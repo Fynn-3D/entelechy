@@ -462,12 +462,6 @@ impl BatchHub {
             self.flush()?;
         }
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        if state.encoder.is_none() {
-            state.uniform_bytes.clear();
-            state.upload_bytes.clear();
-            state.failure_bytes.clear();
-            state.failure_readback = None;
-        }
         let idx = state.ring_idx;
         let mut u_offsets = Vec::with_capacity(slices.len());
         let mut u_cursor = state.uniform_bytes.len();
@@ -731,6 +725,8 @@ impl BatchHub {
         ) = {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             let Some(encoder) = state.encoder.take() else {
+                state.uniform_bytes.clear();
+                state.upload_bytes.clear();
                 state.failure_bytes.clear();
                 state.failure_readback = None;
                 return Ok((None, None));
@@ -813,22 +809,10 @@ impl BatchHub {
         {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             state.last_submission = Some(submission.clone());
-            // Keep Vec allocations warm across frames for zero-alloc steady state.
-            if state.uniform_bytes.capacity() < uniform_data.capacity() {
-                let mut reused = uniform_data;
-                reused.clear();
-                state.uniform_bytes = reused;
-            }
-            if state.upload_bytes.capacity() < upload_data.capacity() {
-                let mut reused = upload_data;
-                reused.clear();
-                state.upload_bytes = reused;
-            }
-            if state.failure_bytes.capacity() < failure_data.capacity() {
-                let mut reused = failure_data;
-                reused.clear();
-                state.failure_bytes = reused;
-            }
+            // Keep Vec allocations warm across frames without overwriting data staged concurrently for the next batch.
+            recycle_vec(&mut state.uniform_bytes, uniform_data);
+            recycle_vec(&mut state.upload_bytes, upload_data);
+            recycle_vec(&mut state.failure_bytes, failure_data);
         }
         drop(encoding);
         if self.wait.parks_with_host() {
@@ -856,5 +840,33 @@ impl BatchHub {
             .unwrap_or_else(|p| p.into_inner())
             .last_submission
             .clone())
+    }
+}
+
+/// Reclaims a submitted staging buffer's allocation only when no concurrent batch has staged new bytes into `slot`.
+fn recycle_vec(slot: &mut Vec<u8>, mut finished: Vec<u8>) {
+    if slot.is_empty() && slot.capacity() < finished.capacity() {
+        finished.clear();
+        *slot = finished;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::recycle_vec;
+
+    /// Recycling keeps a larger capacity when the slot is idle and never overwrites concurrently staged bytes.
+    #[test]
+    fn recycle_vec_preserves_non_empty_slot() {
+        let mut active = vec![1u8, 2, 3, 4];
+        let finished = vec![0u8; 1024];
+        recycle_vec(&mut active, finished);
+        assert_eq!(active, vec![1, 2, 3, 4]);
+
+        let mut idle = Vec::new();
+        let large = vec![9u8; 1024];
+        recycle_vec(&mut idle, large);
+        assert!(idle.is_empty());
+        assert!(idle.capacity() >= 1024);
     }
 }
