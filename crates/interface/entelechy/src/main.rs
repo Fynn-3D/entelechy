@@ -999,6 +999,7 @@ fn replay(args: &[String]) -> Result<(), String> {
     let mut fusion = true;
     let mut files = Vec::new();
     let mut out: Option<PathBuf> = None;
+    let mut saves: Vec<(String, String, PathBuf)> = Vec::new();
     let mut sound_rate = 48_000u32;
     let mut profile = false;
     let mut iter = args.iter();
@@ -1009,6 +1010,12 @@ fn replay(args: &[String]) -> Result<(), String> {
                     iter.next()
                         .ok_or_else(|| "--out needs a value".to_string())?,
                 ));
+            }
+            "--save" => {
+                let binding = iter
+                    .next()
+                    .ok_or_else(|| "--save needs a value".to_string())?;
+                saves.push(parse_save(binding)?);
             }
             "--sound-rate" => {
                 sound_rate = iter
@@ -1041,6 +1048,9 @@ fn replay(args: &[String]) -> Result<(), String> {
     if out.is_some() && (files.len() > 1 || apart) {
         return Err("--out records one run of one replay".into());
     }
+    if !saves.is_empty() && (files.len() > 1 || apart || watch || profile) {
+        return Err("--save records one run of one replay".into());
+    }
     if watch && (out.is_some() || apart) {
         return Err("--watch plays the replays plainly, each as its documents change".into());
     }
@@ -1054,7 +1064,7 @@ fn replay(args: &[String]) -> Result<(), String> {
     // Many replays in one run share their backends, each Kernel prepared
     // once.
     // And each scene's replays share one session, started over for each.
-    let mut resident = if out.is_some() {
+    let mut resident = if out.is_some() || !saves.is_empty() {
         None
     } else {
         Some(entelechy::replay::Resident::new(
@@ -1122,15 +1132,30 @@ fn replay(args: &[String]) -> Result<(), String> {
         } else if let Some(out) = &out {
             let runtime = Session::runtime_for(&backend, limits)?;
             let target = entelechy::render::Target::of(out);
+            let save_dir = match &target {
+                entelechy::render::Target::Directory(dir) => Some(dir.as_path()),
+                entelechy::render::Target::Sound(_) => None,
+            };
             let mut recorder = entelechy::render::Recorder::new(target.clone(), sound_rate)?;
             let started = Instant::now();
             let mut each = |session: &mut Session, report: &entelechy_graph::Report| {
                 recorder.frame(session, report)
             };
-            let ran = entelechy::replay::run_each(&replay, store, runtime, fusion, Some(&mut each));
+            let ran = entelechy::replay::run_with(
+                &replay,
+                store,
+                runtime,
+                fusion,
+                save_dir,
+                &saves,
+                Some(&mut each),
+            );
             let summary = recorder.finish()?;
             recorded("recorded", &target, &summary, sound_rate, started);
             ran
+        } else if !saves.is_empty() {
+            let runtime = Session::runtime_for(&backend, limits)?;
+            entelechy::replay::run_with(&replay, store, runtime, fusion, None, &saves, None)
         } else if let Some(resident) = &mut resident {
             resident.play_as(Some(&file.display().to_string()), &replay, None)
         } else {

@@ -128,7 +128,7 @@ pub use entelechy_documents::sources::{
     package_manifest, read_document, used_documents,
 };
 #[cfg(feature = "documents")]
-pub use observe::parse_target;
+pub use observe::{ElementIndex, parse_target, parse_target_index};
 
 /// What `trace` returns: the reference interpreter's record of one
 /// element, re-exported so interfaces read it here.

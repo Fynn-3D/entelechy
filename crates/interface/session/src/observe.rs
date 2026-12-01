@@ -32,9 +32,33 @@ fn component_of(ty: entelechy_ir::Type, name: &str) -> Option<(usize, entelechy_
     (name.len() == 1 && at < lanes).then_some((at, element))
 }
 
-/// Parses `node.port[index].field.field` (replays and the protocol)
-/// into node, port, element index and field path.
-pub fn parse_target(text: &str) -> Result<(String, String, u32, Vec<String>), String> {
+/// Element coordinate inside `node.port[...]`: flat index `[i]`, 2D grid
+/// `[x, y]`, or 3D volume `[x, y, z]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ElementIndex {
+    /// Linear index along the Field (`x` fastest, then `y`, then `z`).
+    Flat(u32),
+    /// 2D column and row on a `Grid`.
+    Grid(u32, u32),
+    /// 3D column, row, and depth slice on a `Volume`.
+    Volume(u32, u32, u32),
+}
+
+impl std::fmt::Display for ElementIndex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Self::Flat(i) => write!(f, "{i}"),
+            Self::Grid(x, y) => write!(f, "{x}, {y}"),
+            Self::Volume(x, y, z) => write!(f, "{x}, {y}, {z}"),
+        }
+    }
+}
+
+/// Parses `node.port[index].field.field` (where `index` is `i`, `x, y`, or
+/// `x, y, z`) into node, port, element coordinate and field path.
+pub fn parse_target_index(
+    text: &str,
+) -> Result<(String, String, ElementIndex, Vec<String>), String> {
     let (head, rest) = text
         .split_once('[')
         .ok_or_else(|| "name an element as `node.port[index]`".to_string())?;
@@ -43,15 +67,38 @@ pub fn parse_target(text: &str) -> Result<(String, String, u32, Vec<String>), St
         .ok_or_else(|| "name an element as `node.port[index]`".to_string())?;
     let (node, port) =
         entelechy_graph::split_port(head).ok_or_else(|| "name `node.port`".to_string())?;
-    let index = index
-        .parse::<u32>()
-        .map_err(|_| format!("element index `{index}` is not a whole number"))?;
+    let parts: Vec<&str> = index.split(',').map(str::trim).collect();
+    let coord = |part: &str| {
+        part.parse::<u32>()
+            .map_err(|_| format!("element index `{part}` is not a whole number"))
+    };
+    let element = match parts.as_slice() {
+        [i] => ElementIndex::Flat(coord(i)?),
+        [x, y] => ElementIndex::Grid(coord(x)?, coord(y)?),
+        [x, y, z] => ElementIndex::Volume(coord(x)?, coord(y)?, coord(z)?),
+        _ => {
+            return Err(
+                "element index takes 1, 2, or 3 whole numbers: `[i]`, `[x, y]`, or `[x, y, z]`"
+                    .to_string(),
+            );
+        }
+    };
     let path: Vec<String> = tail
         .split('.')
         .filter(|part| !part.is_empty())
         .map(str::to_owned)
         .collect();
-    Ok((node.0.to_string(), port, index, path))
+    Ok((node.0.to_string(), port, element, path))
+}
+
+/// Parses `node.port[index].field.field` with a flat element index into node,
+/// port, element index and field path.
+pub fn parse_target(text: &str) -> Result<(String, String, u32, Vec<String>), String> {
+    let (node, port, index, path) = parse_target_index(text)?;
+    match index {
+        ElementIndex::Flat(i) => Ok((node, port, i, path)),
+        other => Err(format!("expected a flat element index, found `[{other}]`")),
+    }
 }
 
 /// Why a node's output has no value: the name is a placed graph without
@@ -112,16 +159,16 @@ pub(crate) fn why_no_value(
     }
 }
 
-/// Writes a node's output as a file; see [`crate::Session::save`].
-pub(crate) fn save(
-    store: &dyn crate::Store,
+/// Encodes a node's evaluated output into the format `path`'s extension names,
+/// without writing to disk; see [`save`] and [`crate::Session::encode_node`].
+pub(crate) fn encode(
     graph: Option<&Graph>,
     evaluator: &Evaluator,
     runtime: &mut Runtime,
     node: &NodeId,
     port: &str,
     path: &Path,
-) -> Result<(), String> {
+) -> Result<Vec<u8>, String> {
     // A placed graph's output, or a scene output, stands for the node
     // that gives it.
     let (node, port) = graph
@@ -137,10 +184,26 @@ pub(crate) fn save(
     } else {
         None
     };
-    write(store, runtime, handle, path, names.as_deref()).map_err(|why| match why {
+    encode_handle(runtime, handle, path, names.as_deref()).map_err(|why| match why {
         Written::Unfit(what) => format!("`{node}.{port}` is {what}; save it as .field"),
         other => other.to_string(),
     })
+}
+
+/// Writes a node's output as a file; see [`crate::Session::save`].
+pub(crate) fn save(
+    store: &dyn crate::Store,
+    graph: Option<&Graph>,
+    evaluator: &Evaluator,
+    runtime: &mut Runtime,
+    node: &NodeId,
+    port: &str,
+    path: &Path,
+) -> Result<(), String> {
+    let bytes = encode(graph, evaluator, runtime, node, port, path)?;
+    store
+        .write(path, &bytes)
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Why a Field was not written to a file.
@@ -166,6 +229,29 @@ impl std::fmt::Display for Written {
     }
 }
 
+/// Materializes a Field and encodes it into the format `path`'s extension
+/// names; `names` names a data table's columns.
+pub(crate) fn encode_handle(
+    runtime: &mut Runtime,
+    handle: Handle,
+    path: &Path,
+    names: Option<&[String]>,
+) -> Result<Vec<u8>, Written> {
+    runtime
+        .materialize(handle)
+        .map_err(|e| Written::Observe(e.to_string()))?;
+    let data = runtime
+        .host()
+        .data(handle)
+        .map_err(|e| Written::Observe(e.to_string()))?;
+    entelechy_formats::encode(data, &entelechy_formats::extension(path), None, names).map_err(
+        |why| match why {
+            entelechy_formats::EncodeError::Unfit(what) => Written::Unfit(what),
+            other => Written::Encode(other),
+        },
+    )
+}
+
 /// Materializes a Field and writes it to `path` in the format its
 /// extension names, through `store`: the session's one Field-to-file
 /// path, for `save` and `export`; `names` names a data table's columns.
@@ -176,18 +262,7 @@ pub(crate) fn write(
     path: &Path,
     names: Option<&[String]>,
 ) -> Result<(), Written> {
-    runtime
-        .materialize(handle)
-        .map_err(|e| Written::Observe(e.to_string()))?;
-    let data = runtime
-        .host()
-        .data(handle)
-        .map_err(|e| Written::Observe(e.to_string()))?;
-    let bytes = entelechy_formats::encode(data, &entelechy_formats::extension(path), None, names)
-        .map_err(|why| match why {
-        entelechy_formats::EncodeError::Unfit(what) => Written::Unfit(what),
-        other => Written::Encode(other),
-    })?;
+    let bytes = encode_handle(runtime, handle, path, names)?;
     store
         .write(path, &bytes)
         .map_err(|e| Written::Io(path.to_path_buf(), e))
@@ -399,24 +474,61 @@ fn locate(
     })
 }
 
+/// Resolves an [`ElementIndex`] against `domain` into a flat element offset.
+pub(crate) fn resolve_index(
+    domain: entelechy_abi::Domain,
+    index: ElementIndex,
+) -> Result<u32, String> {
+    use entelechy_abi::Domain;
+    match index {
+        ElementIndex::Flat(i) => Ok(i),
+        ElementIndex::Grid(x, y) => match domain {
+            Domain::Grid(w, h) => {
+                if x >= w || y >= h {
+                    return Err(format!("coordinate ({x}, {y}) is outside {w}x{h} grid"));
+                }
+                Ok(y * w + x)
+            }
+            other => Err(format!(
+                "2D index `[{x}, {y}]` requires a Grid output, found {other}"
+            )),
+        },
+        ElementIndex::Volume(x, y, z) => match domain {
+            Domain::Volume(w, h, d) => {
+                if x >= w || y >= h || z >= d {
+                    return Err(format!(
+                        "coordinate ({x}, {y}, {z}) is outside {w}x{h}x{d} volume"
+                    ));
+                }
+                Ok((z * h + y) * w + x)
+            }
+            other => Err(format!(
+                "3D index `[{x}, {y}, {z}]` requires a Volume output, found {other}"
+            )),
+        },
+    }
+}
+
 /// One element field of a node's output; see
-/// [`crate::Session::element_field`].
-pub(crate) fn element_field(
+/// [`crate::Session::element_field_at`].
+pub(crate) fn element_field_at(
     graph: Option<&Graph>,
     evaluator: &Evaluator,
     runtime: &mut Runtime,
     (node, port): (&NodeId, &str),
-    index: u32,
+    index: ElementIndex,
     path: &[String],
 ) -> Result<(entelechy_ir::Type, Vec<u32>), String> {
     let at = locate(graph, runtime, (node, port), path)?;
     let handle = evaluator
         .cached(node, port)
         .ok_or_else(|| "the node has no materialized output; is it wired?".to_string())?;
+    let domain = runtime.host().domain(handle).map_err(|e| e.to_string())?;
+    let flat = resolve_index(domain, index)?;
     runtime.materialize(handle).map_err(|e| e.to_string())?;
     let element = runtime
         .host()
-        .element(handle, index)
+        .element(handle, flat)
         .map_err(|e| e.to_string())?;
     Ok((at.ty, element[at.offset..at.offset + at.words].to_vec()))
 }

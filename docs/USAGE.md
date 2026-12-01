@@ -251,11 +251,12 @@ line, `#` a comment, paths relative to the replay file:
 | `reset [<node.port>]` | forgets every node's committed state, or one port's | `reset`, `reset step.result` |
 | `param <name> <literal>` | sets a graph parameter | `param exposure 1.5` |
 | `expect <x> <y> = <r> <g> <b> [<tolerance>]` | the picture's color at x y from its top left, each channel 0 to 1 as the Kernel wrote it; tolerance 0.01 when not given | `expect 11 10 = 1.0 1.0 1.0`, `expect 11 10 = 1.0 1.0 1.0 0.05` |
-| `expect <node.port[i][.field]> = <value>... [<tolerance>]` | an element of a node's output, or a field of it (a struct's element is compared a field at a time; an array's element is named by its index, `.cells.2`): ints and bools exactly, floats and vectors within the tolerance; `i` counts along the Field, x fastest, then y, then z | `expect step.result[0].score = 1`, `expect step.result[0].cells.2 = 0` |
-| `expect <node.port[i][.field]> < \| <= \| > \| >= <number>...` | every component of it past a bound | `expect fall.result[0].speed > 2.5` |
+| `expect <node.port[i \| x, y \| x, y, z][.field]> = <value>... [<tolerance>]` | an element of a node's output, or a field of it (a struct's element is compared a field at a time; an array's element is named by its index, `.cells.2`): ints and bools exactly, floats and vectors within the tolerance; `i` counts along the Field (x fastest, then y, then z), `[x, y]` indexes a Grid, `[x, y, z]` indexes a Volume | `expect step.result[0].score = 1`, `expect step.result[0].cells.2 = 0`, `expect frame.result[4, 2].r = 0.5` |
+| `expect <node.port[i \| x, y \| x, y, z][.field]> < \| <= \| > \| >= <number>...` | every component of it past a bound | `expect fall.result[0].speed > 2.5` |
 | `expect count <node.port> = <n>` | how many elements a node's output holds | `expect count ground.result = 6889` |
 | `expect placed <node> main \| ordered` | where a node runs: the session's main backend, or ordered work off it; a session with one backend reads both as main | `expect placed ring main`, `expect placed filter ordered` |
-| `show <node.port[i][.field]>` | prints an element of a node's output after the last frame, or a field of it, a struct field by field; it checks nothing, and the run reports what it shows | `show step.result[0]`, `show step.result[0].score` |
+| `show <node.port[i \| x, y \| x, y, z][.field]>` | prints an element of a node's output after the last frame, or a field of it, a struct field by field; it checks nothing, and the run reports what it shows | `show step.result[0]`, `show step.result[0].score`, `show frame.result[4, 2]` |
+| `save <node.port> <file>` | exports a node's output after the last frame (`.png`, `.field`, `.csv`, etc.) into `--out <dir>`, and validates its format when run without `--out` | `save pass.result pass.png` |
 
 Replays run together share their backends, documents and
 compiled Kernels, so a large scene's run faster so than one by one.

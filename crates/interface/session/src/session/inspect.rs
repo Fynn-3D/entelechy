@@ -376,6 +376,30 @@ impl Session {
         }
     }
 
+    /// Encodes an evaluated, pinned node's output in the format `path`'s
+    /// extension names, without writing to disk.
+    pub fn encode_node(
+        &mut self,
+        node: &entelechy_graph::NodeId,
+        port: &str,
+        path: &Path,
+    ) -> Result<Vec<u8>, String> {
+        self.confirm().map_err(|error| error.to_string())?;
+        let (producer, out) = self.producer(node, port);
+        if self.evaluator.cached(&producer, &out).is_none() {
+            return Err(self.why_no_value(node, port));
+        }
+        let docs = self.backing.docs();
+        observe::encode(
+            docs.scene.graph(),
+            &self.evaluator,
+            &mut self.runtime,
+            node,
+            port,
+            path,
+        )
+    }
+
     /// Writes an evaluated, pinned node's output as a file: `.field` for
     /// any Field, `.png`/`.ppm` for pixels (a `Grid<Float>` as gray),
     /// `.pgm` for a `Grid<Float>`, `.wav` at 48 kHz for rows of one or two
@@ -548,6 +572,26 @@ impl Session {
     }
 
     /// One element field of a node's output: its type and words. Named
+    /// `node.port[index].field.field` ([`crate::observe::parse_target_index`]).
+    pub fn element_field_at(
+        &mut self,
+        node: &entelechy_graph::NodeId,
+        port: &str,
+        index: crate::ElementIndex,
+        path: &[String],
+    ) -> Result<(entelechy_ir::Type, Vec<u32>), String> {
+        let (node, port) = self.producer(node, port);
+        observe::element_field_at(
+            self.backing.graph(),
+            &self.evaluator,
+            &mut self.runtime,
+            (&node, &port),
+            index,
+            path,
+        )
+    }
+
+    /// One element field of a node's output: its type and words. Named
     /// `node.port[index].field.field` ([`crate::observe::parse_target`]).
     pub fn element_field(
         &mut self,
@@ -556,15 +600,7 @@ impl Session {
         index: u32,
         path: &[String],
     ) -> Result<(entelechy_ir::Type, Vec<u32>), String> {
-        let (node, port) = self.producer(node, port);
-        observe::element_field(
-            self.backing.graph(),
-            &self.evaluator,
-            &mut self.runtime,
-            (&node, &port),
-            index,
-            path,
-        )
+        self.element_field_at(node, port, crate::ElementIndex::Flat(index), path)
     }
 
     /// The name of each number in an element of what `node.port` names,

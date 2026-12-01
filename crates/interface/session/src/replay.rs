@@ -146,16 +146,17 @@ pub fn forms() -> Vec<Form> {
         ),
         form(
             "expect",
-            "expect <node.port[i][.field]> = <value>... [<tolerance>]",
-            "an element of a node's output, or a field of it (a struct's element is compared a field at a time; an array's element is named by its index, `.cells.2`): ints and bools exactly, floats and vectors within the tolerance; `i` counts along the Field, x fastest, then y, then z",
+            "expect <node.port[i | x, y | x, y, z][.field]> = <value>... [<tolerance>]",
+            "an element of a node's output, or a field of it (a struct's element is compared a field at a time; an array's element is named by its index, `.cells.2`): ints and bools exactly, floats and vectors within the tolerance; `i` counts along the Field (x fastest, then y, then z), `[x, y]` indexes a Grid, `[x, y, z]` indexes a Volume",
             &[
                 "expect step.result[0].score = 1",
                 "expect step.result[0].cells.2 = 0",
+                "expect frame.result[4, 2].r = 0.5",
             ],
         ),
         form(
             "expect",
-            "expect <node.port[i][.field]> < | <= | > | >= <number>...",
+            "expect <node.port[i | x, y | x, y, z][.field]> < | <= | > | >= <number>...",
             "every component of it past a bound",
             &["expect fall.result[0].speed > 2.5"],
         ),
@@ -173,9 +174,19 @@ pub fn forms() -> Vec<Form> {
         ),
         form(
             "show",
-            "show <node.port[i][.field]>",
+            "show <node.port[i | x, y | x, y, z][.field]>",
             "prints an element of a node's output after the last frame, or a field of it, a struct field by field; it checks nothing, and the run reports what it shows",
-            &["show step.result[0]", "show step.result[0].score"],
+            &[
+                "show step.result[0]",
+                "show step.result[0].score",
+                "show frame.result[4, 2]",
+            ],
+        ),
+        form(
+            "save",
+            "save <node.port> <file>",
+            "exports a node's output after the last frame (`.png`, `.field`, `.csv`, etc.) into `--out <dir>`, and validates its format when run without `--out`",
+            &["save pass.result pass.png"],
         ),
     ]
 }
@@ -272,8 +283,8 @@ pub enum Step {
         node: String,
         /// Its output port.
         port: String,
-        /// Element index.
-        index: u32,
+        /// Element index or coordinate (`[i]`, `[x, y]`, or `[x, y, z]`).
+        index: crate::ElementIndex,
         /// Struct fields, outermost first; empty for the element itself.
         path: Vec<String>,
         /// Equal (floats within a tolerance), or a bound.
@@ -290,11 +301,23 @@ pub enum Step {
         node: String,
         /// Its output port.
         port: String,
-        /// Element index.
-        index: u32,
+        /// Element index or coordinate (`[i]`, `[x, y]`, or `[x, y, z]`).
+        index: crate::ElementIndex,
         /// Struct fields, outermost first; empty for the element itself.
         path: Vec<String>,
         /// Line number, for the report.
+        line: u32,
+    },
+    /// Export a node's output after the last frame into `--out <dir>`, or
+    /// validate its encoding when run without `--out`.
+    Save {
+        /// The node.
+        node: String,
+        /// Its output port.
+        port: String,
+        /// Relative output file path under `--out`.
+        path: String,
+        /// Line number, for messages.
         line: u32,
     },
     /// Check how many elements a node's output holds after the last
@@ -407,6 +430,45 @@ fn quoted_text(rest: &str, keyword: &str) -> Result<String, String> {
     Ok(text)
 }
 
+/// Splits a replay line into whitespace-separated tokens while keeping spaces
+/// inside `[...]` attached to the same token (so `node.port[640, 190].x` stays
+/// intact).
+fn split_words(content: &str) -> Vec<&str> {
+    let mut words = Vec::new();
+    let mut start: Option<usize> = None;
+    let mut depth: usize = 0;
+    for (at, ch) in content.char_indices() {
+        match ch {
+            '[' => {
+                if start.is_none() {
+                    start = Some(at);
+                }
+                depth += 1;
+            }
+            ']' => {
+                if start.is_none() {
+                    start = Some(at);
+                }
+                depth = depth.saturating_sub(1);
+            }
+            c if c.is_whitespace() && depth == 0 => {
+                if let Some(begin) = start.take() {
+                    words.push(&content[begin..at]);
+                }
+            }
+            _ => {
+                if start.is_none() {
+                    start = Some(at);
+                }
+            }
+        }
+    }
+    if let Some(begin) = start {
+        words.push(&content[begin..]);
+    }
+    words
+}
+
 /// Parses replay text; relative paths resolve against `base`.
 pub fn parse(text: &str, base: &Path) -> Result<Replay, ReplayError> {
     let mut scene = None;
@@ -432,7 +494,7 @@ pub fn parse(text: &str, base: &Path) -> Result<Replay, ReplayError> {
         if content.is_empty() {
             continue;
         }
-        let words: Vec<&str> = content.split_whitespace().collect();
+        let words = split_words(content);
         let number = |text: &str, what: &str| {
             text.parse::<f32>()
                 .map_err(|_| error(format!("{what} `{text}` is not a number")))
@@ -597,7 +659,7 @@ pub fn parse(text: &str, base: &Path) -> Result<Replay, ReplayError> {
                 });
             }
             ["show", target] if target.contains('[') => {
-                let (node, port, index, path) = crate::parse_target(target).map_err(error)?;
+                let (node, port, index, path) = crate::parse_target_index(target).map_err(error)?;
                 steps.push(Step::Show {
                     node,
                     port,
@@ -606,10 +668,37 @@ pub fn parse(text: &str, base: &Path) -> Result<Replay, ReplayError> {
                     line,
                 });
             }
+            ["save", target, file] => {
+                let (node, port) = entelechy_graph::split_port(target)
+                    .ok_or_else(|| error("`save` takes `node.port` and a relative file".into()))?;
+                let rel = Path::new(*file);
+                if rel.is_absolute()
+                    || rel.components().any(|c| {
+                        matches!(
+                            c,
+                            std::path::Component::ParentDir
+                                | std::path::Component::RootDir
+                                | std::path::Component::Prefix(_)
+                        )
+                    })
+                {
+                    return Err(error(format!(
+                        "`save` takes a relative file path without `..`, found `{file}`"
+                    )));
+                }
+                entelechy_formats::writable(rel)
+                    .map_err(|why| error(format!("save `{file}`: {why}")))?;
+                steps.push(Step::Save {
+                    node: node.0.to_string(),
+                    port,
+                    path: (*file).to_owned(),
+                    line,
+                });
+            }
             ["expect", target, sign, values @ ..]
                 if target.contains('[') && !values.is_empty() && Compare::read(sign).is_some() =>
             {
-                let (node, port, index, path) = crate::parse_target(target).map_err(error)?;
+                let (node, port, index, path) = crate::parse_target_index(target).map_err(error)?;
                 steps.push(Step::ExpectElement {
                     node,
                     port,
@@ -686,6 +775,8 @@ pub struct Outcome {
     pub failures: Vec<String>,
     /// What `show` steps printed, in order.
     pub shown: Vec<String>,
+    /// Intermediate node files written by `save` steps or `--save`, in order.
+    pub saved: Vec<String>,
     /// Groups the backend refused to run fused, each said once.
     pub refused: Vec<String>,
     /// The nodes its outcome depends on: what its frames asked for, and
@@ -696,11 +787,12 @@ pub struct Outcome {
 
 impl Outcome {
     /// The report of a run: the groups refused fused, the shown values,
-    /// then the failures, each a line under the replay's own.
+    /// saved files, then the failures, each a line under the replay's own.
     pub fn lines(&self) -> Vec<String> {
         self.refused
             .iter()
             .chain(&self.shown)
+            .chain(&self.saved)
             .chain(&self.failures)
             .cloned()
             .collect()
@@ -745,13 +837,40 @@ pub fn run_each(
     fusion: bool,
     each: Option<&mut Each<'_>>,
 ) -> Result<Outcome, String> {
-    let store = store_for(replay, store);
-    let mut session = Session::open_in(store, &replay.scene, replay.kernels.as_deref(), runtime);
+    run_with(replay, store, runtime, fusion, None, &[], each)
+}
+
+/// [`run_each`], optionally writing `save` steps into `save_dir` (through
+/// `store`) and pinning/saving `extra_saves` (`--save <node.port>=<file>`)
+/// after the replay's last frame.
+#[allow(clippy::too_many_arguments)]
+pub fn run_with(
+    replay: &Replay,
+    store: std::sync::Arc<dyn crate::Store>,
+    runtime: Runtime,
+    fusion: bool,
+    save_dir: Option<&Path>,
+    extra_saves: &[(String, String, PathBuf)],
+    each: Option<&mut Each<'_>>,
+) -> Result<Outcome, String> {
+    let raw_store = std::sync::Arc::clone(&store);
+    let session_store = store_for(replay, store);
+    let mut session = Session::open_in(
+        session_store,
+        &replay.scene,
+        replay.kernels.as_deref(),
+        runtime,
+    );
     session.set_fusion(fusion);
     session.start_from_nothing_saved();
     let events = session.sync();
     allow_on(replay, &mut session)?;
-    played_on(replay, &mut session, events, each)
+    let saves = SaveConfig {
+        dir: save_dir.map(Path::to_path_buf),
+        extra: extra_saves,
+        store: raw_store,
+    };
+    played_on_with(replay, &mut session, events, Some(saves), each)
 }
 
 /// The store a replay's session reads and writes: `store`, or, where the
@@ -800,16 +919,43 @@ fn loaded(events: Vec<crate::Event>) -> Result<(), String> {
     }
 }
 
+/// Where `save` steps and CLI `--save` targets write during [`played_on_with`].
+struct SaveConfig<'a> {
+    dir: Option<PathBuf>,
+    extra: &'a [(String, String, PathBuf)],
+    store: std::sync::Arc<dyn crate::Store>,
+}
+
 /// A replay played on a session that has just read its documents.
 fn played_on(
     replay: &Replay,
     session: &mut Session,
     events: Vec<crate::Event>,
+    each: Option<&mut Each<'_>>,
+) -> Result<Outcome, String> {
+    played_on_with(replay, session, events, None, each)
+}
+
+/// [`played_on`] with an optional `--out <dir>` target for `save` steps and
+/// CLI `--save` exports written after the final frame.
+fn played_on_with(
+    replay: &Replay,
+    session: &mut Session,
+    events: Vec<crate::Event>,
+    saves: Option<SaveConfig<'_>>,
     mut each: Option<&mut Each<'_>>,
 ) -> Result<Outcome, String> {
     loaded(events)?;
     let session = &mut *session;
     let mut replayer = Replayer::start(replay, session);
+    if let Some(cfg) = &saves {
+        if let Some(dir) = &cfg.dir {
+            replayer.set_save_target(dir.clone(), std::sync::Arc::clone(&cfg.store));
+        }
+        for (node, port, _) in cfg.extra {
+            replayer.pin_node(session, node, port);
+        }
+    }
     let mut asked: std::collections::BTreeSet<entelechy_graph::NodeId> =
         std::collections::BTreeSet::new();
     while let Some(frame) = replayer.next_frame(session)? {
@@ -831,6 +977,26 @@ fn played_on(
             each(session, &report).map_err(|error| format!("frame at {at}: {error}"))?;
         }
         replayer.evaluated(report);
+    }
+    if let Some(cfg) = saves
+        && !cfg.extra.is_empty()
+    {
+        if replayer.outcome.frames == 0 {
+            return Err("--save needs at least one frame in the replay".into());
+        }
+        for (node, port, path) in cfg.extra {
+            let node_id = entelechy_graph::NodeId(node.clone().into());
+            let bytes = session
+                .encode_node(&node_id, port, path)
+                .map_err(|error| format!("cannot save {node}.{port}: {error}"))?;
+            cfg.store
+                .write(path, &bytes)
+                .map_err(|error| format!("{}: {error}", path.display()))?;
+            replayer
+                .outcome
+                .saved
+                .push(format!("saved {node}.{port} -> {}", path.display()));
+        }
     }
     if let Some(graph) = session.graph() {
         replayer.outcome.touched = reaching(graph, &asked);
@@ -1089,6 +1255,8 @@ pub struct Replayer {
     last: Option<Report>,
     named: std::collections::BTreeSet<entelechy_graph::NodeId>,
     producers: Vec<entelechy_graph::NodeId>,
+    /// Output directory and backing store for `save <node.port> <file>` steps.
+    save_target: Option<(PathBuf, std::sync::Arc<dyn crate::Store>)>,
     /// What the replay has observed so far.
     pub outcome: Outcome,
 }
@@ -1105,7 +1273,8 @@ impl Replayer {
             .filter_map(|step| match step {
                 Step::ExpectElement { node, port, .. }
                 | Step::ExpectCount { node, port, .. }
-                | Step::Show { node, port, .. } => Some(
+                | Step::Show { node, port, .. }
+                | Step::Save { node, port, .. } => Some(
                     session
                         .producer(&entelechy_graph::NodeId(node.clone().into()), port)
                         .0,
@@ -1138,8 +1307,25 @@ impl Replayer {
             last: None,
             named,
             producers,
+            save_target: None,
             outcome: Outcome::default(),
         }
+    }
+
+    /// Sets the output directory and backing store where `save` steps write
+    /// their encoded files.
+    pub fn set_save_target(&mut self, dir: PathBuf, store: std::sync::Arc<dyn crate::Store>) {
+        self.save_target = Some((dir, store));
+    }
+
+    /// Pins an extra `node.port` (such as a CLI `--save` target) so frames
+    /// evaluate and keep it materialized.
+    pub fn pin_node(&mut self, session: &mut Session, node: &str, port: &str) {
+        let producer = session
+            .producer(&entelechy_graph::NodeId(node.to_owned().into()), port)
+            .0;
+        session.pin(producer.clone());
+        self.named.insert(producer);
     }
 
     /// The time of the next frame, when there is one.
@@ -1289,6 +1475,32 @@ impl Replayer {
                 outcome
                     .shown
                     .push(format!("line {line}: {target} is {value}"));
+            }
+            Step::Save {
+                node,
+                port,
+                path,
+                line,
+            } => {
+                if last.is_none() {
+                    return Err(format!("line {line}: save before any frame"));
+                }
+                let node_id = entelechy_graph::NodeId(node.clone().into());
+                let bytes = session
+                    .encode_node(&node_id, port, Path::new(path))
+                    .map_err(|message| {
+                        format!("line {line}: save {node}.{port} {path}: {message}")
+                    })?;
+                if let Some((dir, store)) = &self.save_target {
+                    let dest = dir.join(path);
+                    store
+                        .write(&dest, &bytes)
+                        .map_err(|e| format!("line {line}: save {}: {e}", dest.display()))?;
+                    outcome.saved.push(format!(
+                        "line {line}: saved {node}.{port} -> {}",
+                        dest.display()
+                    ));
+                }
             }
             Step::ExpectCount {
                 node,
@@ -1449,11 +1661,11 @@ fn shown(
     session: &mut Session,
     node: &str,
     port: &str,
-    index: u32,
+    index: crate::ElementIndex,
     path: &[String],
 ) -> Result<String, String> {
     let node_id = entelechy_graph::NodeId(node.to_owned().into());
-    let (ty, words) = session.element_field(&node_id, port, index, path)?;
+    let (ty, words) = session.element_field_at(&node_id, port, index, path)?;
     if matches!(ty, entelechy_ir::Type::Struct(_)) {
         let fields = session.element_fields(&node_id, port, path)?;
         let mut parts = Vec::with_capacity(fields.len());
@@ -1479,14 +1691,14 @@ fn check_element(
     session: &mut Session,
     node: &str,
     port: &str,
-    index: u32,
+    index: crate::ElementIndex,
     path: &[String],
     compare: Compare,
     values: &[String],
 ) -> Result<Option<String>, String> {
     use entelechy_ir::{Number, Type};
     let node_id = entelechy_graph::NodeId(node.to_owned().into());
-    let (ty, words) = session.element_field(&node_id, port, index, path)?;
+    let (ty, words) = session.element_field_at(&node_id, port, index, path)?;
     if matches!(ty, Type::Struct(_)) {
         return Err("name a field of the struct; whole structs are not compared".into());
     }
@@ -1577,7 +1789,7 @@ mod tests {
             .collect();
         let replay = parse(&lines.join("\n"), Path::new(".")).unwrap();
         assert!(replay.kernels.is_some(), "`library` is a form");
-        let mut seen = [false; 19];
+        let mut seen = [false; 20];
         for step in &replay.steps {
             seen[match step {
                 Step::Frame(_) => 0,
@@ -1599,6 +1811,7 @@ mod tests {
                 Step::Show { .. } => 16,
                 Step::Type(_) => 17,
                 Step::Clipboard(_) => 18,
+                Step::Save { .. } => 19,
             }] = true;
         }
         assert!(
@@ -1739,18 +1952,48 @@ mod tests {
         let error = parse("scene s\nbutton fourth down\n", Path::new(".")).unwrap_err();
         assert!(error.message.contains("left"), "{error}");
         let replay = parse(
-            "scene s.esn\nexpect step.result[0].score = 1\nexpect mix.result[3] = 0.5 0.25 0.02\n",
+            "scene s.esn\nexpect step.result[0].score = 1\nexpect mix.result[3] = 0.5 0.25 0.02\nexpect frame.result[640, 190].r > 0.1\nshow vol.result[1, 2, 3]\nsave raw.result dbg/raw.png\n",
             Path::new("."),
         )
         .unwrap();
         assert!(matches!(
             &replay.steps[0],
-            Step::ExpectElement { node, port, index: 0, path, values, .. }
+            Step::ExpectElement { node, port, index: crate::ElementIndex::Flat(0), path, values, .. }
                 if node == "step" && port == "result" && path == &["score"] && values == &["1"]
         ));
         assert!(
             matches!(&replay.steps[1], Step::ExpectElement { path, values, .. } if path.is_empty() && values.len() == 3)
         );
+        assert!(matches!(
+            &replay.steps[2],
+            Step::ExpectElement {
+                node,
+                port,
+                index: crate::ElementIndex::Grid(640, 190),
+                path,
+                compare: Compare::Above,
+                values,
+                ..
+            } if node == "frame" && port == "result" && path == &["r"] && values == &["0.1"]
+        ));
+        assert!(matches!(
+            &replay.steps[3],
+            Step::Show {
+                node,
+                port,
+                index: crate::ElementIndex::Volume(1, 2, 3),
+                ..
+            } if node == "vol" && port == "result"
+        ));
+        assert!(matches!(
+            &replay.steps[4],
+            Step::Save { node, port, path, .. }
+                if node == "raw" && port == "result" && path == "dbg/raw.png"
+        ));
+        let error = parse("scene s\nsave a.result ../escape.png\n", Path::new(".")).unwrap_err();
+        assert!(error.message.contains("relative file path"), "{error}");
+        let error = parse("scene s\nsave a.result /abs.png\n", Path::new(".")).unwrap_err();
+        assert!(error.message.contains("relative file path"), "{error}");
         let replay = parse(
             "scene s\nexpect placed ring main\nexpect placed filter ordered\n",
             Path::new("."),

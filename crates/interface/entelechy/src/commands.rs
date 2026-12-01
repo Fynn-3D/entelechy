@@ -384,39 +384,42 @@ and the package format, each its own.",
             name: "replay",
             args: "<file.replay>...",
             summary: "Drive scenes through scripted frames and inputs and check them.",
-            doc: "Drive scenes through scripted frames and inputs and check pixels.",
+            doc: "Drive scenes through scripted frames and inputs and check pixels, elements, and intermediate nodes. --save writes a node's output after the last frame, and --out <dir> writes both the recorded frames and any `save <node.port> <file>` steps inside the replay.",
             flags: with(
-                vec![valued(
-                    "--backend",
-                    "cpu|gpu|jit",
-                    "The backend the replays run on.",
-                ),
-                switch(
-                    "--round-apart",
-                    "Runs each replay three ways, some Kernels rounding as another device might; what fails is a value two Kernels each compute and must hold equal.",
-                ),
-                switch(
-                    "--no-fusion",
-                    "Runs pointwise producers apart from their consumers.",
-                ),
-                switch(
-                    "--profile",
-                    "Times each replay's nodes, its outputs evaluated every frame: each node's time a frame over the frames after the first; and each Kernel's preparing, its compiling and its building.",
-                ),
-                switch(
-                    "--watch",
-                    "Keeps the replays' sessions and plays again, as documents, inputs and replay files change, only the replays a change reaches, those that failed last first.",
-                ),
-                valued(
-                    "--out",
-                    "<dir|file.wav>",
-                    "Records one replay's frames as `render` records its own: a directory for each picture and the sound, or a `.wav` file for the sound alone.",
-                ),
-                valued(
-                    "--sound-rate",
-                    "<hz>",
-                    "The rate the recorded sound is written at (48000 by default).",
-                )],
+                vec![
+                    valued(
+                        "--backend",
+                        "cpu|gpu|jit",
+                        "The backend the replays run on.",
+                    ),
+                    save_flag(),
+                    switch(
+                        "--round-apart",
+                        "Runs each replay three ways, some Kernels rounding as another device might; what fails is a value two Kernels each compute and must hold equal.",
+                    ),
+                    switch(
+                        "--no-fusion",
+                        "Runs pointwise producers apart from their consumers.",
+                    ),
+                    switch(
+                        "--profile",
+                        "Times each replay's nodes, its outputs evaluated every frame: each node's time a frame over the frames after the first; and each Kernel's preparing, its compiling and its building.",
+                    ),
+                    switch(
+                        "--watch",
+                        "Keeps the replays' sessions and plays again, as documents, inputs and replay files change, only the replays a change reaches, those that failed last first.",
+                    ),
+                    valued(
+                        "--out",
+                        "<dir|file.wav>",
+                        "Records one replay's frames as `render` records its own (and writes any `save` steps into `<dir>`), or a `.wav` file for the sound alone.",
+                    ),
+                    valued(
+                        "--sound-rate",
+                        "<hz>",
+                        "The rate the recorded sound is written at (48000 by default).",
+                    ),
+                ],
                 limit_flags(),
             ),
             passes: false,

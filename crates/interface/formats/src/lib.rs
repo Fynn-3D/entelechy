@@ -301,16 +301,28 @@ pub fn encode(
             if domain.shape() != Shape::Grid {
                 return unfit("not a grid");
             }
+            let schema = data.schema();
+            let all_floats = schema.scalars().iter().all(|s| *s == Scalar::Float);
             let values = floats(&data.values());
-            let pixels: Vec<[f32; 4]> = if data.schema().is_pixel() {
+            let pixels: Vec<[f32; 4]> = if schema.is_pixel() {
                 values
                     .chunks_exact(4)
                     .map(|p| [p[0], p[1], p[2], p[3]])
                     .collect()
-            } else if data.schema().value_words() == 1 {
+            } else if all_floats && schema.value_words() == 3 {
+                values
+                    .chunks_exact(3)
+                    .map(|p| [p[0], p[1], p[2], 1.0])
+                    .collect()
+            } else if all_floats && schema.value_words() == 2 {
+                values
+                    .chunks_exact(2)
+                    .map(|p| [p[0], p[1], 0.0, 1.0])
+                    .collect()
+            } else if all_floats && schema.value_words() == 1 {
                 values.iter().map(|v| [*v, *v, *v, 1.0]).collect()
             } else {
-                return unfit("neither pixels nor a Grid<Float>");
+                return unfit("neither pixels nor a 1-, 2- or 3-channel float Grid");
             };
             Ok(png::encode(domain.width(), domain.height(), &pixels))
         }
@@ -393,5 +405,60 @@ fn without_encoding(ty: &str) -> String {
     match ty.split_once(" as ") {
         Some((head, tail)) => format!("{head}{}", tail.find('>').map_or("", |at| &tail[at..])),
         None => ty.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn png_encodes_two_and_three_channel_float_grids_and_rejects_int_grids() {
+        let domain = Domain::Grid(2, 1);
+        let vec2 = FieldData::from_values(
+            Schema::new(vec![Scalar::Float, Scalar::Float]),
+            domain,
+            &[
+                1.0f32.to_bits(),
+                0.0f32.to_bits(),
+                0.0f32.to_bits(),
+                1.0f32.to_bits(),
+            ],
+        )
+        .unwrap();
+        let bytes = encode(&vec2, "png", None, None).unwrap();
+        let decoded = png::decode(&bytes).unwrap();
+        assert_eq!((decoded.width, decoded.height, decoded.channels), (2, 1, 4));
+        assert_eq!(&decoded.samples[0..4], &[1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(&decoded.samples[4..8], &[0.0, 1.0, 0.0, 1.0]);
+
+        let vec3 = FieldData::from_values(
+            Schema::new(vec![Scalar::Float, Scalar::Float, Scalar::Float]),
+            domain,
+            &[
+                0.0f32.to_bits(),
+                0.0f32.to_bits(),
+                1.0f32.to_bits(),
+                1.0f32.to_bits(),
+                1.0f32.to_bits(),
+                0.0f32.to_bits(),
+            ],
+        )
+        .unwrap();
+        let bytes = encode(&vec3, "png", None, None).unwrap();
+        let decoded = png::decode(&bytes).unwrap();
+        assert_eq!(&decoded.samples[0..4], &[0.0, 0.0, 1.0, 1.0]);
+        assert_eq!(&decoded.samples[4..8], &[1.0, 1.0, 0.0, 1.0]);
+
+        let ivec2 = FieldData::from_values(
+            Schema::new(vec![Scalar::Int, Scalar::Int]),
+            domain,
+            &[1, 2, 3, 4],
+        )
+        .unwrap();
+        assert!(matches!(
+            encode(&ivec2, "png", None, None),
+            Err(EncodeError::Unfit(_))
+        ));
     }
 }
