@@ -1494,24 +1494,37 @@ impl Session {
         }
     }
 
-    /// Where the device holds `handle` and its size, when it is wide
-    /// float pixels one deep, shown as it lies. Anything else is shown
-    /// through [`Session::picture`].
+    /// Where the device holds `handle`, its size, and its pixel storage
+    /// encoding when it is a directly presentable depth-1 pixel grid (`Vec4`,
+    /// `Vec4 as f16`, or `Vec4 as unorm8`), shown as it lies without download.
+    /// Anything else is shown through [`Session::picture`].
     pub fn on_device(
         &self,
         handle: Handle,
-    ) -> Option<(&(dyn std::any::Any + Send + Sync), u32, u32)> {
+    ) -> Option<(
+        &(dyn std::any::Any + Send + Sync),
+        u32,
+        u32,
+        entelechy_kernel::Encoding,
+    )> {
         let host = self.runtime.host();
-        let as_it_lies = host
-            .schema(handle)
-            .is_ok_and(|s| s.is_pixel() && s.is_wide())
-            && host.domain(handle).is_ok_and(|d| d.depth() == 1);
-        if !as_it_lies {
+        let schema = host.schema(handle).ok()?;
+        let encoding = if !schema.is_pixel() {
+            return None;
+        } else if schema.is_wide() {
+            entelechy_kernel::Encoding::Word
+        } else {
+            match schema.uniform_encoding()? {
+                e @ (entelechy_kernel::Encoding::F16 | entelechy_kernel::Encoding::Unorm8) => e,
+                _ => return None,
+            }
+        };
+        if !host.domain(handle).is_ok_and(|d| d.depth() == 1) {
             return None;
         }
         let device = host.resident(handle).ok().flatten()?;
         let (width, height) = host.image_size(handle).ok()?;
-        Some((device, width, height))
+        Some((device, width, height, encoding))
     }
 
     /// The Field of `report` the scene gives device `device`, when it

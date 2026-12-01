@@ -244,7 +244,7 @@ impl Held {
         let Some(display) = &self.display else {
             return Ok(None);
         };
-        let Some((device, width, height)) = self.session.on_device(handle) else {
+        let Some((device, width, height, encoding)) = self.session.on_device(handle) else {
             return Ok(None);
         };
         if let Some((window_width, window_height)) = display.webgl_canvas_size(canvas)? {
@@ -260,6 +260,7 @@ impl Held {
                 device,
                 width,
                 height,
+                encoding,
                 window_width,
                 window_height,
                 overlay,
@@ -309,6 +310,7 @@ impl Held {
             device,
             width,
             height,
+            encoding,
             window_width,
             window_height,
             overlay,

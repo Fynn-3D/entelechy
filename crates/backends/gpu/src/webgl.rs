@@ -9,7 +9,7 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use entelechy_abi::{Domain, Handle, Invocation, MadeFrom, Scope, Version};
+use entelechy_abi::{Domain, Encoding, Handle, Invocation, MadeFrom, Scope, Version};
 use entelechy_ir::{Mode, Validated};
 use entelechy_rules::placement::{Placement, placement};
 use entelechy_rules::{
@@ -1504,10 +1504,12 @@ impl WebGlDisplay {
         device: &(dyn Any + Send + Sync),
         width: u32,
         height: u32,
+        encoding: Encoding,
         window_width: u32,
         window_height: u32,
         overlay: Option<Overlay<'_>>,
     ) -> Result<Option<Placement>, String> {
+        let enc = crate::present::encoding_code(encoding)?;
         let image = device
             .downcast_ref::<WebGlImage>()
             .ok_or_else(|| "image is resident on a different backend".to_string())?;
@@ -1524,7 +1526,7 @@ impl WebGlDisplay {
             placed.y as f32,
             placed.width as f32,
             placed.height as f32,
-            0.0,
+            enc,
             overlay.map_or(0.0, |o| o.width as f32),
             overlay.map_or(0.0, |o| o.height as f32),
             0.0,

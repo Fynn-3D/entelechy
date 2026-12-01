@@ -8,6 +8,8 @@
 
 use std::any::Any;
 
+use entelechy_abi::Encoding;
+
 use crate::{DeviceImage, Driver, GpuBackend, WgpuBackend};
 
 #[derive(Clone)]
@@ -63,7 +65,8 @@ impl GpuBackend {
 /// and a CPU blit alike.
 pub use entelechy_rules::placement::{Placement, placement};
 
-/// The WGSL that blits a `vec4<f32>` storage buffer onto the surface.
+/// The WGSL that blits a resident pixel storage buffer (`Vec4`, `Vec4 as f16`,
+/// or `Vec4 as unorm8`) onto the surface.
 pub const BLIT: &str = "
 struct Frame {
     // window width, window height, image width, image height
@@ -74,9 +77,11 @@ struct Frame {
     // y, z: the overlay's width and height, zero for none;
     // w: 1 when the overlay is centered in the window, 0 for top-left
     flags: vec4<f32>,
+    // x: pixel encoding (0 = wide vec4<f32>, 1 = f16, 2 = unorm8)
+    extra: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> frame: Frame;
-@group(0) @binding(1) var<storage, read> image: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> image: array<u32>;
 @group(0) @binding(2) var<storage, read> overlay: array<u32>;
 
 struct Vertex { @builtin(position) position: vec4<f32> };
@@ -113,7 +118,20 @@ fn fs(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let h = u32(frame.sizes.w);
     let x = min(u32(p.x * frame.sizes.z / frame.place.z), w - 1u);
     let y = min(u32(p.y * frame.sizes.w / frame.place.w), h - 1u);
-    let raw = image[y * w + x].rgb;
+    let idx = y * w + x;
+    let enc = u32(frame.extra.x + 0.5);
+    var raw: vec3<f32>;
+    if (enc == 2u) {
+        raw = unpack4x8unorm(image[idx]).rgb;
+    } else if (enc == 1u) {
+        let base = idx * 2u;
+        let rg = unpack2x16float(image[base]);
+        let ba = unpack2x16float(image[base + 1u]);
+        raw = vec3<f32>(rg.x, rg.y, ba.x);
+    } else {
+        let base = idx * 4u;
+        raw = vec3<f32>(bitcast<f32>(image[base]), bitcast<f32>(image[base + 1u]), bitcast<f32>(image[base + 2u]));
+    }
     let nan = (bitcast<vec3<u32>>(raw) & vec3<u32>(0x7FFFFFFFu)) > vec3<u32>(0x7F800000u);
     let c = clamp(select(raw, vec3<f32>(0.0), nan), vec3<f32>(0.0), vec3<f32>(1.0));
     return encode(c);
@@ -204,6 +222,7 @@ impl Display {
         device: &(dyn Any + Send + Sync),
         width: u32,
         height: u32,
+        encoding: Encoding,
         window_width: u32,
         window_height: u32,
         overlay: Option<Overlay<'_>>,
@@ -214,6 +233,7 @@ impl Display {
                 device,
                 width,
                 height,
+                encoding,
                 window_width,
                 window_height,
                 overlay,
@@ -224,6 +244,7 @@ impl Display {
                 device,
                 width,
                 height,
+                encoding,
                 window_width,
                 window_height,
                 overlay,
@@ -367,20 +388,23 @@ impl WgpuDisplay {
         device: &(dyn Any + Send + Sync),
         width: u32,
         height: u32,
+        encoding: Encoding,
         window_width: u32,
         window_height: u32,
         overlay: Option<Overlay<'_>>,
     ) -> Result<Option<Placement>, String> {
+        let enc = encoding_code(encoding)?;
         let image = device
             .downcast_ref::<DeviceImage>()
             .ok_or_else(|| "image is resident on a different backend".to_string())?;
         let buffer = image.buffer.as_ref().ok_or_else(|| {
-            "resident compressed texture cannot be presented directly as wide pixels".to_string()
+            "resident compressed texture cannot be presented directly without unpacking".to_string()
         })?;
         let placement = placement(width, height, window_width, window_height);
         self.present_buffer(
             presenter,
             Some(buffer),
+            enc,
             width,
             height,
             placement,
@@ -400,6 +424,7 @@ impl WgpuDisplay {
         self.present_buffer(
             presenter,
             None,
+            0.0,
             0,
             0,
             Placement::default(),
@@ -415,6 +440,7 @@ impl WgpuDisplay {
         &self,
         presenter: &mut WgpuPresenter,
         image_buffer: Option<&wgpu::Buffer>,
+        encoding: f32,
         width: u32,
         height: u32,
         placement: Placement,
@@ -432,7 +458,7 @@ impl WgpuDisplay {
             presenter.config.height = window_height;
             presenter.surface.configure(gpu_device, &presenter.config);
         }
-        let frame: [f32; 12] = [
+        let frame: [f32; 16] = [
             window_width as f32,
             window_height as f32,
             width as f32,
@@ -445,6 +471,10 @@ impl WgpuDisplay {
             overlay.map_or(0.0, |o| o.width as f32),
             overlay.map_or(0.0, |o| o.height as f32),
             overlay.map_or(0.0, |o| f32::from(u8::from(o.centered))),
+            encoding,
+            0.0,
+            0.0,
+            0.0,
         ];
         let texture = match presenter.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(texture)
@@ -547,6 +577,17 @@ impl WgpuDisplay {
     }
 }
 
+pub(crate) fn encoding_code(encoding: Encoding) -> Result<f32, String> {
+    match encoding {
+        Encoding::Word => Ok(0.0),
+        Encoding::F16 => Ok(1.0),
+        Encoding::Unorm8 => Ok(2.0),
+        other => Err(format!(
+            "pixel encoding `{other}` cannot be presented directly on the GPU"
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -587,5 +628,241 @@ mod tests {
             source: wgpu::ShaderSource::Wgsl(BLIT.into()),
         });
         assert!(pollster::block_on(guard.pop()).is_none());
+    }
+
+    #[test]
+    fn blit_renders_wide_f16_and_unorm8_identically() {
+        let Ok(gpu) = GpuBackend::new() else {
+            eprintln!("skipping: no gpu");
+            return;
+        };
+        let display = gpu.display();
+        #[allow(irrefutable_let_patterns)]
+        let DisplayDriver::Wgpu(wgpu) = &display.0 else {
+            return;
+        };
+        let device = &wgpu.device;
+        let queue = &wgpu.queue;
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("entelechy blit test"),
+            source: wgpu::ShaderSource::Wgsl(BLIT.into()),
+        });
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("entelechy blit test"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("entelechy blit test"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("entelechy blit test"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        // 2x1 test image: pixel 0 = (1.0, 0.5, 0.25, 1.0), pixel 1 = (0.0, 1.0, 0.5, 1.0).
+        let wide_words: Vec<u32> = [1.0f32, 0.5, 0.25, 1.0, 0.0, 1.0, 0.5, 1.0]
+            .into_iter()
+            .map(f32::to_bits)
+            .collect();
+        // IEEE-754 f16 bits: 1.0 = 0x3C00, 0.5 = 0x3800, 0.25 = 0x3400, 0.0 = 0x0000.
+        let f16_words: Vec<u32> = vec![
+            0x3C00u32 | (0x3800u32 << 16),
+            0x3400u32 | (0x3C00u32 << 16),
+            0x3C00u32 << 16,
+            0x3800u32 | (0x3C00u32 << 16),
+        ];
+        // unorm8: 1.0 = 255, 0.5 = 128, 0.25 = 64, 0.0 = 0.
+        let unorm8_words: Vec<u32> = vec![
+            255u32 | (128u32 << 8) | (64u32 << 16) | (255u32 << 24),
+            (255u32 << 8) | (128u32 << 16) | (255u32 << 24),
+        ];
+
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("blit target"),
+            size: wgpu::Extent3d {
+                width: 2,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("blit readback"),
+            size: 256,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let overlay = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("overlay"),
+            size: 16,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let expected: [u8; 8] = [255, 128, 64, 255, 0, 255, 128, 255];
+        for (enc, words) in [
+            (Encoding::Word, &wide_words),
+            (Encoding::F16, &f16_words),
+            (Encoding::Unorm8, &unorm8_words),
+        ] {
+            let code = encoding_code(enc).unwrap();
+            let frame: [f32; 16] = [
+                2.0, 1.0, 2.0, 1.0, 0.0, 0.0, 2.0, 1.0, 0.0, 0.0, 0.0, 0.0, code, 0.0, 0.0, 0.0,
+            ];
+            let frame_bytes: Vec<u8> = frame.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("frame"),
+                size: frame_bytes.len() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            queue.write_buffer(&uniform, 0, &frame_bytes);
+            let img_bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let img_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("img"),
+                size: (img_bytes.len() as u64).max(16),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            queue.write_buffer(&img_buf, 0, &img_bytes);
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("bg"),
+                layout: &layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniform.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: img_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: overlay.as_entire_binding(),
+                    },
+                ],
+            });
+            let mut encoder = device.create_command_encoder(&Default::default());
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("blit"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, &bg, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &target,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &readback,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(256),
+                        rows_per_image: Some(1),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: 2,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+            );
+            queue.submit(Some(encoder.finish()));
+            let slice = readback.slice(0..8);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |res| {
+                let _ = tx.send(res);
+            });
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            rx.recv().unwrap().unwrap();
+            let got: Vec<u8> = slice.get_mapped_range().unwrap().to_vec();
+            readback.unmap();
+            for (i, (&g, &e)) in got.iter().zip(expected.iter()).enumerate() {
+                assert!(
+                    g.abs_diff(e) <= 1,
+                    "{enc} byte {i}: got {g}, expected {e} (all={got:?})"
+                );
+            }
+        }
     }
 }

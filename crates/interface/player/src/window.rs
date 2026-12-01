@@ -336,7 +336,7 @@ impl<H: WindowHooks> WindowRunner<H> {
                 centered: panel.centered,
             });
             if let Some(output) = self.last_output
-                && let Some((device, width, height)) = self.session.on_device(output)
+                && let Some((device, width, height, encoding)) = self.session.on_device(output)
             {
                 window.pre_present_notify();
                 if let Ok(placement) = display.present(
@@ -344,6 +344,7 @@ impl<H: WindowHooks> WindowRunner<H> {
                     device,
                     width,
                     height,
+                    encoding,
                     size.width,
                     size.height,
                     overlay,
@@ -363,7 +364,7 @@ impl<H: WindowHooks> WindowRunner<H> {
         output: entelechy_kernel::Handle,
     ) -> (Option<Placement>, &'static str, bool) {
         if let (Some(window), Some(presenter)) = (&self.window, &mut self.presenter)
-            && let Some((device, width, height)) = self.session.on_device(output)
+            && let Some((device, width, height, encoding)) = self.session.on_device(output)
         {
             let size = window.inner_size();
             if let Some(display) = &self.display {
@@ -379,6 +380,7 @@ impl<H: WindowHooks> WindowRunner<H> {
                     device,
                     width,
                     height,
+                    encoding,
                     size.width,
                     size.height,
                     overlay,

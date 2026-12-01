@@ -862,11 +862,27 @@ void main() {
     uint x = min(uint(p.x * u_frame[0].z / u_frame[1].z), w - 1u);
     uint y = min(uint(p.y * u_frame[0].w / u_frame[1].w), h - 1u);
     uint pixel = y * w + x;
-    uvec4 raw_bits = texelFetch(u_image, ivec2(int(pixel & 2047u), int(pixel >> 11u)), 0);
-    uvec3 rgb_bits = raw_bits.xyz;
-    vec3 raw = uintBitsToFloat(rgb_bits);
-    bvec3 nan = greaterThan(rgb_bits & uvec3(0x7FFFFFFFu), uvec3(0x7F800000u));
-    vec3 clean = mix(raw, vec3(0.0), nan);
+    uint enc = uint(u_frame[2].x + 0.5);
+    vec3 raw;
+    if (enc == 2u) {
+        uint t = pixel >> 2u;
+        uvec4 tex = texelFetch(u_image, ivec2(int(t & 2047u), int(t >> 11u)), 0);
+        uint lane = pixel & 3u;
+        uint word = (lane == 0u) ? tex.x : ((lane == 1u) ? tex.y : ((lane == 2u) ? tex.z : tex.w));
+        raw = vec3(float(word & 255u), float((word >> 8u) & 255u), float((word >> 16u) & 255u)) / 255.0;
+    } else if (enc == 1u) {
+        uint w0 = pixel * 2u;
+        uint t = w0 >> 2u;
+        uvec4 tex = texelFetch(u_image, ivec2(int(t & 2047u), int(t >> 11u)), 0);
+        uvec2 pair = (((w0 >> 1u) & 1u) == 0u) ? tex.xy : tex.zw;
+        vec2 rg = unpackHalf2x16(pair.x);
+        vec2 ba = unpackHalf2x16(pair.y);
+        raw = vec3(rg.x, rg.y, ba.x);
+    } else {
+        uvec4 raw_bits = texelFetch(u_image, ivec2(int(pixel & 2047u), int(pixel >> 11u)), 0);
+        raw = uintBitsToFloat(raw_bits.xyz);
+    }
+    vec3 clean = mix(raw, vec3(0.0), isnan(raw));
     out_color = vec4(clamp(clean, vec3(0.0), vec3(1.0)), 1.0);
 }
 `;

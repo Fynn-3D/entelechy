@@ -9,17 +9,23 @@ use entelechy_session::{Limits, Session};
 
 const KERNELS: &str = "
 kernel t.paint@1 { requires { field.write; } output result: Grid<Vec4>; compute { return vec4(0.5, 0.25, 1.0, 1.0); } }
+kernel t.half@1 { requires { field.write; } output result: Grid<Vec4 as f16>; compute { return vec4(0.5, 0.25, 1.0, 1.0); } }
 kernel t.narrow@1 { requires { field.write; } output result: Grid<Vec4 as unorm8>; compute { return vec4(0.5, 0.25, 1.0, 1.0); } }
+kernel t.signed@1 { requires { field.write; } output result: Grid<Vec4 as snorm8>; compute { return vec4(0.5, 0.25, 1.0, 1.0); } }
 kernel t.count@1 { requires { field.write; } output result: Rows<Int>; compute { return element(); } }
 ";
 
 const SCENE: &str = "
 use \"k.ent\";
 node paint: t.paint@1 { domain = vec2(4, 2); }
+node half: t.half@1 { domain = vec2(4, 2); }
 node narrow: t.narrow@1 { domain = vec2(4, 2); }
+node signed: t.signed@1 { domain = vec2(4, 2); }
 node count: t.count@1 { domain = 3; }
 output picture <- paint.result;
+output half_pic <- half.result;
 output kept <- narrow.result;
+output signed_pic <- signed.result;
 output rows <- count.result;
 ";
 
@@ -67,7 +73,9 @@ fn an_output_is_read_by_its_name_or_first() {
 }
 
 #[test]
-fn only_a_wide_picture_the_device_holds_is_shown_as_it_lies() {
+fn wide_f16_and_unorm8_pictures_on_the_device_are_shown_as_they_lie() {
+    use entelechy_kernel::Encoding;
+
     let dir = scratch("device");
     let mut cpu = open(&dir, "cpu").unwrap();
     cpu.evaluate(&Context::default()).unwrap();
@@ -82,16 +90,22 @@ fn only_a_wide_picture_the_device_holds_is_shown_as_it_lies() {
         return;
     };
     gpu.evaluate(&Context::default()).unwrap();
-    let picture = gpu.output(Some("picture")).unwrap();
-    let (_, width, height) = gpu
-        .on_device(picture)
-        .expect("a wide picture on the device");
-    assert_eq!((width, height), (4, 2));
-    for narrow in ["kept", "rows"] {
-        let handle = gpu.output(Some(narrow)).unwrap();
+    for (name, expected) in [
+        ("picture", Encoding::Word),
+        ("half_pic", Encoding::F16),
+        ("kept", Encoding::Unorm8),
+    ] {
+        let handle = gpu.output(Some(name)).unwrap();
+        let (_, width, height, encoding) = gpu
+            .on_device(handle)
+            .unwrap_or_else(|| panic!("`{name}` should present directly on the device"));
+        assert_eq!((width, height, encoding), (4, 2, expected), "{name}");
+    }
+    for unsupported in ["signed_pic", "rows"] {
+        let handle = gpu.output(Some(unsupported)).unwrap();
         assert!(
             gpu.on_device(handle).is_none(),
-            "`{narrow}` is brought back to be shown"
+            "`{unsupported}` is brought back rather than presented directly"
         );
     }
 }
