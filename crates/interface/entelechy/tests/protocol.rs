@@ -3159,6 +3159,404 @@ fn a_refused_restore_moves_nothing() {
     let _ = std::fs::remove_dir_all(scene.parent().unwrap());
 }
 
+/// A snapshot carries every local `.ent` and placed `.esn` document the
+/// running scene reaches (excluding packages and the root scene itself), and
+/// `restore` with `structure: "snapshot"` writes them back so the restored
+/// world runs identically now and in a fresh session.
+#[test]
+fn a_snapshot_carries_and_restores_local_documents_whole() {
+    let dir = std::env::temp_dir().join(format!(
+        "entelechy-protocol-snap-docs-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("shelf/kept.entpkg/kernels")).unwrap();
+    std::fs::create_dir_all(dir.join("helpers")).unwrap();
+    std::fs::create_dir_all(dir.join("kernels")).unwrap();
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    std::fs::write(
+        dir.join("shelf/kept.entpkg/package.esn"),
+        "package kept@1 { language = 1; ir = 1; }\nuse \"kernels/\";\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("shelf/kept.entpkg/kernels/kept.ent"),
+        "fn pkg_zero() -> Int { return 0; }\n",
+    )
+    .unwrap();
+    let bias_v1 = "fn bias() -> Int { return 1; }\n";
+    let step_v1 = "use \"../helpers/bias.ent\";\nuse \"kept.entpkg\";\nkernel t.step@1 { requires { field.read; field.write; } input previous: Rows<Int>; output result: Rows<Int>; compute { return at(previous, 0) + bias() + pkg_zero(); } }\n";
+    let sub_v1 = "input x: Rows<Int>;\nnode scale: kernel { requires { field.read; field.write; } input x: Rows<Int> <- x; output result: Rows<Int>; domain = 1; compute { return at(x, 0) * 2; } }\noutput result <- scale.result;\n";
+    let scene_text = "use \"kernels/step.ent\";\nnode zero: kernel { requires { field.write; } output result: Rows<Int>; domain = 1; compute { return 0; } }\nnode step: t.step@1 { previous <~ step.result from zero.result; }\nnode part: graph \"sub/part.esn\" { x <- step.result; }\noutput result <- part.result;\n";
+    let scene = dir.join("scene.esn");
+    std::fs::write(dir.join("helpers/bias.ent"), bias_v1).unwrap();
+    std::fs::write(dir.join("kernels/step.ent"), step_v1).unwrap();
+    std::fs::write(dir.join("sub/part.esn"), sub_v1).unwrap();
+    std::fs::write(&scene, scene_text).unwrap();
+
+    let env = [("ENTELECHY_PACKAGES", dir.join("shelf"))];
+    let env_ref = [(env[0].0, env[0].1.as_path())];
+    let words = |response: &Json| -> Vec<u32> {
+        let data = response["data"].as_str().unwrap();
+        let bytes = entelechy_formats::base64::unbase64(data).unwrap();
+        bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    };
+
+    // Frame 0: step=1, part=2. Frame 1: step=2, part=4.
+    let responses = talk_in(
+        &scene,
+        &[],
+        &env_ref,
+        &[
+            json!({ "id": 1, "op": "evaluate", "time": 0.0 }),
+            json!({ "id": 2, "op": "evaluate", "time": 0.1 }),
+            json!({ "id": 3, "op": "read", "format": "words" }),
+            json!({ "id": 4, "op": "snapshot" }),
+        ],
+    );
+    assert_eq!(words(&responses[2]["ok"]), [4], "{}", responses[2]);
+    let snap_v1 = responses[3]["ok"].clone();
+    assert_eq!(snap_v1["snapshot"], 1);
+    let docs = snap_v1["documents"].as_array().unwrap();
+    let paths: Vec<&str> = docs.iter().map(|d| d["path"].as_str().unwrap()).collect();
+    assert_eq!(
+        paths,
+        vec!["helpers/bias.ent", "kernels/step.ent", "sub/part.esn"],
+        "local documents only, excluding root scene and packages: {docs:?}"
+    );
+    assert_eq!(docs[0]["text"], bias_v1);
+    assert_eq!(docs[1]["text"], step_v1);
+    assert_eq!(docs[2]["text"], sub_v1);
+    assert_eq!(
+        docs[0]["version"],
+        format!("{:016x}", entelechy_session::history::digest(bias_v1))
+    );
+
+    // Change ONLY local documents (leaving root scene.esn untouched).
+    let bias_v2 = "fn bias() -> Int { return 10; }\n";
+    let step_v2 = step_v1.replace("+ pkg_zero()", "+ pkg_zero() + 100");
+    let sub_v2 = sub_v1.replace("* 2;", "* 3;");
+    std::fs::write(dir.join("helpers/bias.ent"), bias_v2).unwrap();
+    std::fs::write(dir.join("kernels/step.ent"), &step_v2).unwrap();
+    std::fs::write(dir.join("sub/part.esn"), &sub_v2).unwrap();
+
+    // Run under v2 (frame 0: step=110, part=330), then restore snap_v1 whole.
+    let responses = talk_in(
+        &scene,
+        &[],
+        &env_ref,
+        &[
+            json!({ "id": 1, "op": "evaluate", "time": 0.0 }),
+            json!({ "id": 2, "op": "read", "format": "words" }),
+            json!({ "id": 3, "op": "restore", "snapshot": snap_v1, "laws": "snapshot", "structure": "snapshot" }),
+            json!({ "id": 4, "op": "evaluate", "time": 0.2 }),
+            json!({ "id": 5, "op": "read", "format": "words" }),
+        ],
+    );
+    assert_eq!(words(&responses[1]["ok"]), [330], "v2 ran");
+    assert!(responses[2].get("error").is_none(), "{}", responses[2]);
+    // Restored at step=2, then one frame of v1: step=3, part=6.
+    assert_eq!(words(&responses[4]["ok"]), [6], "{}", responses[4]);
+    // Disk matches snap_v1 verbatim for every local document.
+    assert_eq!(
+        std::fs::read_to_string(dir.join("helpers/bias.ent")).unwrap(),
+        bias_v1
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("kernels/step.ent")).unwrap(),
+        step_v1
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("sub/part.esn")).unwrap(),
+        sub_v1
+    );
+    // A brand-new session started from disk runs v1 (frame 0: step=1, part=2).
+    let fresh = talk_in(
+        &scene,
+        &[],
+        &env_ref,
+        &[
+            json!({ "id": 1, "op": "evaluate", "time": 0.0 }),
+            json!({ "id": 2, "op": "read", "format": "words" }),
+        ],
+    );
+    assert_eq!(
+        words(&fresh[1]["ok"]),
+        [2],
+        "restored disk survives restart"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A snapshot captures the last accepted text of every local document even
+/// when unread syntax errors or synced-and-rejected type errors wait on disk.
+#[test]
+fn a_snapshot_keeps_accepted_local_documents_when_broken_edits_wait_on_disk() {
+    use entelechy_kernel::Context;
+    use entelechy_session::Session;
+
+    let dir = std::env::temp_dir().join(format!(
+        "entelechy-protocol-snap-accepted-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("helpers")).unwrap();
+    std::fs::create_dir_all(dir.join("kernels")).unwrap();
+    let bias_ok = "fn bias() -> Int { return 1; }\n";
+    let step_ok = "use \"../helpers/bias.ent\";\nkernel t.step@1 { requires { field.read; field.write; } input previous: Rows<Int>; output result: Rows<Int>; compute { return at(previous, 0) + bias(); } }\n";
+    let scene_text = "use \"kernels/step.ent\";\nnode zero: kernel { requires { field.write; } output result: Rows<Int>; domain = 1; compute { return 0; } }\nnode step: t.step@1 { previous <~ step.result from zero.result; }\noutput result <- step.result;\n";
+    let scene = dir.join("scene.esn");
+    std::fs::write(dir.join("helpers/bias.ent"), bias_ok).unwrap();
+    std::fs::write(dir.join("kernels/step.ent"), step_ok).unwrap();
+    std::fs::write(&scene, scene_text).unwrap();
+
+    let mut session = Session::open(&scene, None, 1 << 20);
+    session.sync_settled();
+    session.evaluate(&Context::default()).unwrap();
+
+    // Unread half-typed syntax error on disk in kernels/step.ent.
+    std::fs::write(dir.join("kernels/step.ent"), "kernel t.step@1 { oops").unwrap();
+    let snap = session.snapshot().unwrap();
+    assert_eq!(
+        snap.documents,
+        vec![
+            (PathBuf::from("helpers/bias.ent"), bias_ok.to_owned()),
+            (PathBuf::from("kernels/step.ent"), step_ok.to_owned()),
+        ],
+        "unread syntax error must not enter snapshot"
+    );
+
+    // Restore step.ent on disk, write a syntactically valid type error in
+    // helpers/bias.ent, and sync so the session rejects it.
+    std::fs::write(dir.join("kernels/step.ent"), step_ok).unwrap();
+    std::fs::write(
+        dir.join("helpers/bias.ent"),
+        "fn bias() -> Int { return 1.5; }\n",
+    )
+    .unwrap();
+    let bump = std::time::SystemTime::now() + std::time::Duration::from_secs(2);
+    for rel in ["kernels/step.ent", "helpers/bias.ent"] {
+        std::fs::File::options()
+            .write(true)
+            .open(dir.join(rel))
+            .unwrap()
+            .set_modified(bump)
+            .unwrap();
+    }
+    let events = session.sync_settled();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, entelechy_session::Event::Rejected { .. })),
+        "type error in helper should be rejected: {events:?}"
+    );
+    let snap = session.snapshot().unwrap();
+    assert_eq!(
+        snap.documents,
+        vec![
+            (PathBuf::from("helpers/bias.ent"), bias_ok.to_owned()),
+            (PathBuf::from("kernels/step.ent"), step_ok.to_owned()),
+        ],
+        "synced type error must not enter snapshot"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// When a multi-document `restore` fails its trial frame, every file it
+/// overwrote is put back (preserving unread broken edits on disk), every file
+/// and empty directory it recreated is removed again, and the standing world
+/// runs on.
+#[test]
+fn a_refused_multi_document_restore_puts_back_every_document_on_disk() {
+    use entelechy_kernel::Context;
+    use entelechy_session::{Laws, Session, Structure};
+
+    let dir = std::env::temp_dir().join(format!(
+        "entelechy-protocol-snap-rollback-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("helpers")).unwrap();
+    std::fs::create_dir_all(dir.join("kernels")).unwrap();
+    let extra_strict = "fn limit() -> Int { return 3; }\n";
+    let check_strict = "use \"../helpers/extra.ent\";\nkernel t.check@1 { requires { field.read; field.write; } input count: Rows<Int>; output result: Rows<Int>; compute { return 100 / (at(count, 0) - limit()); } }\n";
+    let tally = "kernel t.tally@1 { requires { field.read; field.write; } input previous: Rows<Int>; output result: Rows<Int>; compute { return at(previous, 0) + 1; } }\n";
+    let scene_text = "use \"kernels/tally.ent\";\nuse \"kernels/check.ent\";\nnode zero: kernel { requires { field.write; } output result: Rows<Int>; domain = 1; compute { return 0; } }\nnode tally: t.tally@1 { previous <~ tally.result from zero.result; }\nnode check: t.check@1 { count <- tally.result; }\noutput result <- check.result;\n";
+    let scene = dir.join("scene.esn");
+    std::fs::write(dir.join("helpers/extra.ent"), extra_strict).unwrap();
+    std::fs::write(dir.join("kernels/tally.ent"), tally).unwrap();
+    std::fs::write(dir.join("kernels/check.ent"), check_strict).unwrap();
+    std::fs::write(&scene, scene_text).unwrap();
+
+    let ctx = |time: f64| Context {
+        time,
+        ..Context::default()
+    };
+    // Strict snapshot at count=2: its trial frame hits count=3 and divides by zero.
+    let mut session = Session::open(&scene, None, 1 << 20);
+    session.sync_settled();
+    session.evaluate(&ctx(0.0)).unwrap();
+    session.evaluate(&ctx(0.1)).unwrap();
+    let strict_at_two = session.snapshot().unwrap();
+    assert!(
+        strict_at_two
+            .documents
+            .iter()
+            .any(|(p, _)| p == Path::new("helpers/extra.ent"))
+    );
+
+    // Move to a relaxed check that drops helpers/extra.ent, and remove it.
+    let check_relaxed = "kernel t.check@1 { requires { field.read; field.write; } input count: Rows<Int>; output result: Rows<Int>; compute { return 100 / (at(count, 0) - 1000000); } }\n";
+    std::fs::write(dir.join("kernels/check.ent"), check_relaxed).unwrap();
+    std::fs::remove_dir_all(dir.join("helpers")).unwrap();
+    let bump = std::time::SystemTime::now() + std::time::Duration::from_secs(2);
+    std::fs::File::options()
+        .write(true)
+        .open(dir.join("kernels/check.ent"))
+        .unwrap()
+        .set_modified(bump)
+        .unwrap();
+    session.sync_settled();
+    session.evaluate(&ctx(0.2)).unwrap();
+
+    // Leave a half-typed edit waiting on disk in kernels/check.ent.
+    let half = format!("{check_relaxed}kernel oops {{");
+    std::fs::write(dir.join("kernels/check.ent"), &half).unwrap();
+    let bump2 = bump + std::time::Duration::from_secs(2);
+    std::fs::File::options()
+        .write(true)
+        .open(dir.join("kernels/check.ent"))
+        .unwrap()
+        .set_modified(bump2)
+        .unwrap();
+
+    let (revision, _) = session.position();
+    let refused = session.restore(
+        &strict_at_two,
+        Laws::Current,
+        Structure::Snapshot,
+        &ctx(0.3),
+    );
+    assert!(refused.is_err(), "{refused:?}");
+
+    // Half-typed edit stands on disk, recreated helper file & empty dir are gone.
+    assert_eq!(
+        std::fs::read_to_string(dir.join("kernels/check.ent")).unwrap(),
+        half,
+        "half-typed edit on disk stands"
+    );
+    assert!(
+        !dir.join("helpers/extra.ent").exists(),
+        "recreated file must be removed on refused restore"
+    );
+    assert!(
+        !dir.join("helpers").exists(),
+        "recreated empty directory must be removed on refused restore"
+    );
+    // Standing relaxed world keeps evaluating cleanly and snapshots clean accepted docs.
+    session
+        .evaluate(&ctx(0.4))
+        .expect("standing relaxed world runs on");
+    let after_snap = session.snapshot().unwrap();
+    assert_eq!(
+        after_snap.documents,
+        vec![
+            (PathBuf::from("kernels/check.ent"), check_relaxed.to_owned()),
+            (PathBuf::from("kernels/tally.ent"), tally.to_owned()),
+        ]
+    );
+    assert!(
+        session
+            .attempts_since(revision)
+            .iter()
+            .any(|attempt| format!("{attempt:?}").contains("snapshot")),
+        "refused restore is recorded"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Older v1 snapshots without a `documents` array remain valid, and snapshots
+/// carrying escaping, absolute, root-colliding, replay, or duplicate document
+/// paths are refused without touching disk.
+#[test]
+fn older_v1_snapshots_without_documents_restore_and_bad_document_paths_are_refused() {
+    let scene = tally_world("snap-compat-paths", 1_000_000);
+    let dir = scene.parent().unwrap().to_path_buf();
+    let original_scene = std::fs::read_to_string(&scene).unwrap();
+    let original_lib = std::fs::read_to_string(dir.join("lib.ent")).unwrap();
+
+    let taken = talk(
+        &scene,
+        &[
+            json!({ "id": 1, "op": "evaluate", "time": 0.0 }),
+            json!({ "id": 2, "op": "snapshot" }),
+        ],
+    )[1]["ok"]
+        .clone();
+
+    // Strip `documents` to emulate an older v1 snapshot.
+    let mut legacy = taken.clone();
+    legacy.as_object_mut().unwrap().remove("documents");
+    let edited_scene = original_scene.replace("1000000", "2000000");
+    std::fs::write(&scene, &edited_scene).unwrap();
+    let responses = talk(
+        &scene,
+        &[
+            json!({ "id": 1, "op": "restore", "snapshot": legacy, "laws": "snapshot", "structure": "snapshot" }),
+            json!({ "id": 2, "op": "evaluate", "time": 0.1 }),
+        ],
+    );
+    assert!(responses[0].get("error").is_none(), "{}", responses[0]);
+    assert!(responses[1].get("error").is_none(), "{}", responses[1]);
+    assert_eq!(std::fs::read_to_string(&scene).unwrap(), original_scene);
+
+    // Every invalid document path is refused before touching disk.
+    let bad_cases = [
+        vec![json!({ "path": "../escape.ent", "text": original_lib })],
+        vec![json!({ "path": "/tmp/absolute.ent", "text": original_lib })],
+        vec![json!({ "path": "scene.esn", "text": original_scene })],
+        vec![json!({ "path": "tests/run.replay", "text": "scene \"../scene.esn\"\n" })],
+        vec![
+            json!({ "path": "lib.ent", "text": original_lib }),
+            json!({ "path": "lib.ent", "text": original_lib }),
+        ],
+    ];
+    for (idx, docs) in bad_cases.into_iter().enumerate() {
+        let mut bad = taken.clone();
+        bad["documents"] = Json::Array(docs);
+        bad["scene"]["text"] = json!(edited_scene);
+        let responses = talk(
+            &scene,
+            &[json!({
+                "id": 1,
+                "op": "restore",
+                "snapshot": bad,
+                "laws": "snapshot",
+                "structure": "snapshot"
+            })],
+        );
+        assert!(
+            responses[0].get("error").is_some(),
+            "case {idx} should be refused: {}",
+            responses[0]
+        );
+        assert_eq!(
+            std::fs::read_to_string(&scene).unwrap(),
+            original_scene,
+            "case {idx} must not touch disk"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("lib.ent")).unwrap(),
+            original_lib,
+            "case {idx} must not touch lib.ent"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A scene edited on disk and found by a request's sync is its document's
 /// change; a composed scene is the request's. `document` by version reads
 /// scenes only.

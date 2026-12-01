@@ -65,6 +65,7 @@ impl Session {
                 resized: false,
                 bound: BTreeMap::new(),
                 chosen: None,
+                accepted: BTreeMap::new(),
             })),
         )
     }
@@ -774,7 +775,7 @@ impl Session {
         Ok(Ok(()))
     }
 
-    fn check_documents(
+    pub(super) fn check_documents(
         &self,
         changes: &[(PathBuf, String)],
     ) -> Result<Vec<(PathBuf, String)>, crate::Refusal> {
@@ -841,7 +842,8 @@ impl Session {
                 ));
             }
         }
-        let reached = reached_documents(&overlay, &root, &root_text);
+        let extra = self.backing.docs().scene.library();
+        let reached = reached_documents(&overlay, &root, &root_text, extra);
         for (path, _) in &landed {
             if let Some(reached) = &reached
                 && *path != root
@@ -1254,10 +1256,27 @@ impl Session {
     }
 }
 
-fn reached_documents(store: &dyn Store, root: &Path, text: &str) -> Option<BTreeSet<PathBuf>> {
+pub(super) fn reached_documents(
+    store: &dyn Store,
+    root: &Path,
+    text: &str,
+    extra: Option<&Path>,
+) -> Option<BTreeSet<PathBuf>> {
     let mut reached = BTreeSet::new();
     let mut graphs = vec![(root.to_path_buf(), text.to_owned())];
     let one = |path: &Path| store.canonical(path).unwrap_or_else(|_| store.whole(path));
+    if let Some(extra) = extra {
+        let extra_use = entelechy_language::Use {
+            path: entelechy_language::Spanned {
+                value: store.whole(extra).to_string_lossy().into_owned(),
+                span: entelechy_language::Span::default(),
+            },
+        };
+        let base = root.parent().unwrap_or_else(|| Path::new("."));
+        if let Ok(used) = entelechy_documents::sources::used_documents(store, base, &[extra_use]) {
+            reached.extend(used.iter().map(|used| one(used)));
+        }
+    }
     while let Some((path, text)) = graphs.pop() {
         if !reached.insert(one(&path)) {
             continue;

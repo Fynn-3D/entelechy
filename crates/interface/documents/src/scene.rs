@@ -92,6 +92,7 @@ pub struct Kept {
     stamp: Option<Stamp>,
     uses: Vec<(PathBuf, bool)>,
     sub_graphs: BTreeMap<PathBuf, Option<Stamp>>,
+    depends: BTreeMap<PathBuf, Vec<(PathBuf, Option<Stamp>)>>,
     declared: Declared,
     graph: Option<Arc<Graph>>,
     files: entelechy_scene::Files,
@@ -228,6 +229,25 @@ impl Scene {
         self.sub_graphs
             .iter()
             .map(|(path, stamp)| (path.as_path(), *stamp))
+    }
+
+    /// The documents transitively used by the scene's libraries, with the
+    /// stamp each was read at.
+    pub fn depends(&self) -> impl Iterator<Item = (&Path, Option<Stamp>)> {
+        self.depends
+            .values()
+            .flatten()
+            .map(|(path, stamp)| (path.as_path(), *stamp))
+    }
+
+    /// The documents transitively used by library `path`, with the stamp
+    /// each was read at.
+    pub fn depends_of(&self, path: &Path) -> impl Iterator<Item = (&Path, Option<Stamp>)> {
+        self.depends
+            .get(path)
+            .into_iter()
+            .flatten()
+            .map(|(dep, stamp)| (dep.as_path(), *stamp))
     }
 
     /// The scene's file inputs and outputs, where the caller places them.
@@ -1036,6 +1056,7 @@ impl Scene {
             stamp: self.stamp,
             uses: self.uses.clone(),
             sub_graphs: self.sub_graphs.clone(),
+            depends: self.depends.clone(),
             declared: (
                 self.structs.clone(),
                 self.types.clone(),
@@ -1057,6 +1078,7 @@ impl Scene {
         self.stamp = stamp.or(kept.stamp);
         self.uses = kept.uses;
         self.sub_graphs = kept.sub_graphs;
+        self.depends = kept.depends;
         (self.structs, self.types, self.functions) = kept.declared;
         self.graph = kept.graph;
         self.files = kept.files;
@@ -1064,6 +1086,21 @@ impl Scene {
         self.bound = kept.bound;
         self.text = kept.text;
         self.params = kept.params;
+    }
+
+    /// Updates recorded stamps for placed subgraphs and transitive `use`
+    /// dependencies after a refused restore puts files back on disk.
+    pub fn restamp_documents(&mut self) {
+        let store = self.store.as_ref();
+        for (path, stamp) in &mut self.sub_graphs {
+            *stamp = store.stamp(path);
+        }
+        for used in self.depends.values_mut() {
+            for (path, stamp) in used {
+                *stamp = store.stamp(path);
+            }
+        }
+        self.used_settled = None;
     }
 
     /// Whether a staged scene was superseded since the last call.

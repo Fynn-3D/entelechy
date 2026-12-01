@@ -646,6 +646,17 @@ pub(crate) fn snapshot(session: &mut Session, request: &Request) -> Result<Json,
             })
         })
         .collect();
+    let documents: Vec<Json> = snapshot
+        .documents
+        .iter()
+        .map(|(path, text)| {
+            json!({
+                "path": slash_path(path),
+                "version": crate::create::document_version(text),
+                "text": text,
+            })
+        })
+        .collect();
     let json = json!({
         "snapshot": SNAPSHOT_VERSION,
         "revision": snapshot.revision,
@@ -656,6 +667,7 @@ pub(crate) fn snapshot(session: &mut Session, request: &Request) -> Result<Json,
             "version": crate::create::document_version(text),
             "text": text,
         })),
+        "documents": documents,
     });
     let Some(to) = request.get("to") else {
         return Ok(json);
@@ -832,13 +844,38 @@ fn snapshot_from(json: &Json) -> Result<entelechy_session::Snapshot, Json> {
         .and_then(|scene| scene.get("text"))
         .and_then(Json::as_str)
         .map(str::to_owned);
+    let mut documents = Vec::new();
+    if let Some(list) = json.get("documents").filter(|value| !value.is_null()) {
+        let items = list.as_array().ok_or_else(|| bad("documents"))?;
+        for doc in items {
+            let path = doc
+                .get("path")
+                .and_then(Json::as_str)
+                .ok_or_else(|| bad("a document's path"))?;
+            let text = doc
+                .get("text")
+                .and_then(Json::as_str)
+                .ok_or_else(|| bad("a document's text"))?;
+            documents.push((std::path::PathBuf::from(path), text.to_owned()));
+        }
+    }
     Ok(entelechy_session::Snapshot {
         revision: number("revision")?,
         frame: number("frame")?,
         laws,
         states,
         scene,
+        documents,
     })
+}
+
+/// Formats a scene-relative path with forward slashes so snapshots are portable
+/// across platforms.
+fn slash_path(path: &std::path::Path) -> String {
+    path.components()
+        .map(|component| component.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// The name of the scene's first output, which a read naming none reads.

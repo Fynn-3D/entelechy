@@ -280,6 +280,11 @@ impl History {
         self.sources.get(&hash).map(|(text, _)| text.as_str())
     }
 
+    /// The newest remembered text of `path`, if any.
+    pub fn latest_text(&self, path: &std::path::Path) -> Option<&str> {
+        self.latest.get(path).and_then(|hash| self.source(*hash))
+    }
+
     /// A scene document a remembered change loaded, by digest; Kernel
     /// sources are excluded.
     pub fn scene_text(&self, digest: u64) -> Option<&str> {

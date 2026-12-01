@@ -97,6 +97,10 @@ pub(super) struct Docs {
     pub(super) resized: bool,
     pub(super) bound: BTreeMap<String, PathBuf>,
     pub(super) chosen: Option<(PathBuf, Vec<crate::Allowance>)>,
+    /// Last accepted text of each local scene document (other than the root)
+    /// that loaded or published cleanly, so `snapshot` captures the running
+    /// world even when an unread or refused edit waits on disk.
+    pub(super) accepted: BTreeMap<PathBuf, String>,
 }
 
 /// A request's claim on the scene it wrote, from asked to landed.

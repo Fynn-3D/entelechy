@@ -695,13 +695,13 @@ pub fn operations() -> Vec<Operation> {
         ),
         op(
             "snapshot",
-            "The whole world: its Kernels, its scene and every committed state.",
+            "The whole world: its Kernels, its scene and local documents, and every committed state.",
             vec![may(
                 "to",
                 Ty::Str,
                 "a file to write it to, where `--allow file.write` allows",
             )],
-            "the world's revision and frame (the frames committed since it), every Kernel with its generation and source, every port's committed state; or the file written",
+            "the world's revision and frame (the frames committed since it), every Kernel with its generation and source, its scene and local documents, every port's committed state; or the file written",
         ),
         op(
             "restore",
@@ -717,7 +717,7 @@ pub fn operations() -> Vec<Operation> {
                 may(
                     "structure",
                     Ty::Words(&["current", "snapshot"]),
-                    "which scene; `current` when not given",
+                    "which scene and local documents; `current` when not given",
                 ),
             ]),
             "revision, frame, report",

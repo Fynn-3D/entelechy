@@ -75,6 +75,10 @@ pub struct Snapshot {
     pub states: Vec<StateCopy>,
     /// The scene document the running graph was built from, if any.
     pub scene: Option<String>,
+    /// Every other `.ent` or `.esn` document under the scene's directory that
+    /// the running scene uses or places, as `(relative_path, text)` sorted by
+    /// path.
+    pub documents: Vec<(PathBuf, String)>,
 }
 
 /// What structure a restored snapshot runs in.
@@ -84,7 +88,7 @@ pub enum Structure {
     /// The scene as it stands.
     #[default]
     Current,
-    /// The snapshot's scene document, written back first.
+    /// The snapshot's scene and local documents, written back first.
     Snapshot,
 }
 

@@ -300,6 +300,14 @@ impl Kernels {
         self.owners = kept.owners;
     }
 
+    /// Updates recorded document stamps after a refused restore puts files
+    /// back on disk, so the next sync does not reread the restored bytes.
+    pub fn restamp(&mut self, store: &dyn Store) {
+        for (path, state) in &mut self.documents {
+            state.stamp = store.stamp(path);
+        }
+    }
+
     /// The Kernels document `path` has published.
     pub fn ids_of(&self, path: &Path) -> Vec<KernelId> {
         self.documents
