@@ -71,6 +71,9 @@ impl Evaluator {
     /// that runs has it made again first ([`Evaluator::warm`]). Answers
     /// whether it had outputs to let go.
     pub(super) fn chill(&mut self, id: &NodeId, runtime: &mut Runtime) -> bool {
+        if self.ledger.entry(id).is_none() {
+            return false;
+        }
         let Some(cached) = self.ledger.cache_take(id) else {
             return false;
         };
@@ -314,6 +317,11 @@ impl Ledger {
             forget(&mut self.committed_handles, std::iter::once(gone));
         }
         gone
+    }
+
+    /// How many cached entries hold `handle`.
+    pub(super) fn cached_handle_count(&self, handle: Handle) -> usize {
+        self.cached_handles.get(&handle).copied().unwrap_or(0)
     }
 
     pub(super) fn is_cached(&self, handle: Handle) -> bool {

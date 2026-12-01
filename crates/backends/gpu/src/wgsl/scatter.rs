@@ -644,14 +644,16 @@ pub(crate) fn emit_name(pair: Type) -> String {
 /// Emits `last`'s sparse source-driven gather pass: one invocation per source
 /// pair (`i in 0..n`), writing only when `winner[at] == i + 1u` so untouched
 /// target cells stay intact and sparse/indirect dispatches run only over active
-/// sources rather than the whole target.
+/// sources rather than the whole target. Each winning thread resets
+/// `winner[at]` back to `0u` atomically so the pooled `winner` buffer returns
+/// zeroed without a full-target `clear_buffer`.
 pub fn emit_scatter_gather(module: &Module) -> String {
     let Mode::Scatter { base, .. } = module.manifest.mode else {
         return String::new();
     };
     let target = &module.manifest.inputs[base as usize];
     let stride = target.ty.schema.value_words();
-    let mut out = scatter_header(module, Some(false), Half::Whole, &winners_binding(true));
+    let mut out = scatter_header(module, Some(false), Half::Whole, &winners_binding(false));
     let mut words = Vec::new();
     value_words(
         module,
@@ -677,11 +679,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     }}
     let p = load_pair(i);
     {}
-    if (winner[at] != i + 1u) {{
+    if (atomicLoad(&winner[at]) != i + 1u) {{
         return;
     }}
     let b = at * {stride}u;
 {stores}
+    atomicStore(&winner[at], 0u);
 }}",
         scatter_address(module, "return;")
     );

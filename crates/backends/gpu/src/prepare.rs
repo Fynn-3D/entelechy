@@ -1370,7 +1370,7 @@ impl WgpuBackend {
                                     uniform_entry(wgsl::CONTEXT_BINDING),
                                     storage_entry(wgsl::SCATTER_PAIRS_BINDING, true),
                                     storage_entry(wgsl::SCATTER_OUT_BINDING, false),
-                                    storage_entry(wgsl::SCATTER_WINNER_BINDING, true),
+                                    storage_entry(wgsl::SCATTER_WINNER_BINDING, false),
                                 ],
                             )
                         })

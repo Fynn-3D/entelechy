@@ -823,6 +823,9 @@ struct Telemetry {
     /// Device-resident input bytes that kept a small (`<= FEW_ELEMENTS`) run on
     /// the main device instead of routing it to the ordered backend; `0` otherwise.
     held_on_device: u64,
+    /// Whether the last execution moved its authorized consumable input's
+    /// device storage in place into its output Field.
+    consumed_base: bool,
 }
 
 impl Telemetry {
@@ -892,6 +895,9 @@ pub struct Runtime {
     /// Resident Fields whose readback was queued when they were made
     /// ([`Runtime::prefetch`]), redeemed by [`Runtime::bring_home`].
     coming: hash::QuickMap<Handle, (usize, Box<dyn entelechy_rules::Downloading>)>,
+    /// Optional sole-consumer input handle authorized by the graph evaluator
+    /// for an in-place device storage move during the next execution.
+    consumable: Option<Handle>,
 }
 
 impl Runtime {
@@ -929,6 +935,7 @@ impl Runtime {
             last_placement: None,
             shown_while_building: BTreeSet::new(),
             coming: hash::QuickMap::default(),
+            consumable: None,
         };
         // Native operations are published at generation zero, so graphs
         // bind to them like any Kernel.
@@ -1689,6 +1696,8 @@ impl Runtime {
     /// Starts an evaluation: no Field is yet the main backend's own of it.
     pub fn begin_evaluation(&mut self) {
         self.fresh.clear();
+        self.consumable = None;
+        self.telemetry.consumed_base = false;
         // What the last evaluation's readers spared each run it made. A
         // run none of whose readers ran keeps what they spared it before:
         // readers passed by, their inputs found unchanged, have not
@@ -1917,6 +1926,19 @@ impl Runtime {
         std::mem::take(&mut self.telemetry.moved)
     }
 
+    /// Authorizes the next main-backend execution to move `handle`'s purely
+    /// device-resident storage in place into its output Field instead of
+    /// copying. Cleared automatically after the execution consumes it.
+    pub fn set_consumable(&mut self, handle: Option<Handle>) {
+        self.consumable = handle;
+    }
+
+    /// Whether the last execution moved its authorized consumable input's
+    /// device storage in place into its output Field.
+    pub fn take_consumed_base(&mut self) -> bool {
+        std::mem::take(&mut self.telemetry.consumed_base)
+    }
+
     /// The ordered backend's name, when it is not the main one.
     pub fn ordered_backend_name(&self) -> Option<&'static str> {
         self.ordered.as_ref().map(|backend| backend.name())
@@ -2062,6 +2084,8 @@ impl Runtime {
         repeat: u32,
         chain: (usize, usize),
     ) -> Result<Vec<Handle>, ExecutionError> {
+        self.consumable = None;
+        self.telemetry.consumed_base = false;
         // A backend that runs every time itself keeps the Fields between.
         if let Body::Kernel {
             run,
@@ -2175,18 +2199,28 @@ impl Runtime {
         let granted = self.scope_grants(version);
         self.telemetry.last_measured = None;
         self.telemetry.held_on_device = 0;
+        self.telemetry.consumed_base = false;
+        let consumable = self.consumable.take();
         let backend = Arc::clone(&self.backend);
         let before = backend.uploaded();
-        let answered = {
-            let mut scope = Scope::new(&mut self.host, granted);
-            backend.execute_indirect_scatter(
+        let (answered, consumed) = {
+            let mut scope = Scope::with_consumable(&mut self.host, granted, consumable);
+            let answered = backend.execute_indirect_scatter(
                 prepared.as_ref(),
                 run,
                 invocation,
                 &mut scope,
                 indirect,
-            )
-        }?;
+            );
+            (answered, scope.was_consumed())
+        };
+        self.telemetry.consumed_base = consumed;
+        let Some(answered) = answered else {
+            if !consumed {
+                self.consumable = consumable;
+            }
+            return None;
+        };
         self.telemetry.carried(backend.as_ref(), before);
         self.telemetry.measured(backend.as_ref());
         let outputs = answered.map(|(outputs, check)| {
@@ -2242,6 +2276,8 @@ impl Runtime {
         // answers `None`.
         self.telemetry.last_measured = None;
         self.telemetry.held_on_device = 0;
+        self.telemetry.consumed_base = false;
+        let consumable = self.consumable.take();
         match &version.body {
             Body::Kernel {
                 run,
@@ -2319,10 +2355,14 @@ impl Runtime {
                     ),
                 };
                 let before = backend.uploaded();
-                let outputs = {
-                    let mut scope = Scope::new(&mut self.host, granted);
-                    backend.execute_checked(prepared, run, invocation, &mut scope)
+                let main_consumable = placement.routed.is_none().then_some(consumable).flatten();
+                let (outputs, consumed) = {
+                    let mut scope =
+                        Scope::with_consumable(&mut self.host, granted, main_consumable);
+                    let outputs = backend.execute_checked(prepared, run, invocation, &mut scope);
+                    (outputs, scope.was_consumed())
                 };
+                self.telemetry.consumed_base = consumed;
                 self.telemetry.carried(backend.as_ref(), before);
                 self.telemetry.measured(backend.as_ref());
                 let outputs = outputs.map(|(outputs, check)| {

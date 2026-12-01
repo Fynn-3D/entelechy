@@ -589,6 +589,9 @@ struct Layout {
     /// its domain from the window or its scale, or reads a node the plan
     /// does not run.
     moving: Vec<bool>,
+    /// Transitive closure of `moving`: whether a group itself moves or reads
+    /// any upstream group that moves. Static frame-0 producers have `false`.
+    dynamic: Vec<bool>,
     /// The nodes whose outputs group `at` reads last, which a frame lets go
     /// cold once it has run when they are new frame after frame
     /// ([`CHILL_STREAK`]). What is never let go, and what an `async` node
@@ -664,6 +667,7 @@ impl Layout {
         }
         let mut deps = Vec::with_capacity(groups.len());
         let mut moving = Vec::with_capacity(groups.len());
+        let mut dynamic = Vec::with_capacity(groups.len());
         for group in groups {
             let requires = &group.manifest().requires;
             // A domain written from counts, values and parameters is as its
@@ -686,8 +690,13 @@ impl Layout {
                     Binding::Previous { .. } => moves = true,
                 }
             }
+            let dyn_now = moves
+                || reads
+                    .iter()
+                    .any(|&p| dynamic.get(p).copied().unwrap_or(false));
             deps.push(reads);
             moving.push(moves);
+            dynamic.push(dyn_now);
         }
         let held = held_nodes(graph, pinned);
         let mut chill_after = vec![Vec::new(); groups.len()];
@@ -858,6 +867,7 @@ impl Layout {
             fused: Arc::new(fused),
             readers_at,
             moving,
+            dynamic,
             chill_after,
             host_outputs,
             prefer_host,
@@ -2522,32 +2532,101 @@ impl Evaluator {
                 }
             }
         };
+        let repeat = if group.chain.is_some() {
+            u64::from(group.repeat.max(1))
+        } else {
+            1
+        };
+        let mut seen_inputs: Vec<Handle> = Vec::with_capacity(invocation.inputs.len());
+        let mut read_bytes = 0u64;
+        for &input in &invocation.inputs {
+            if !seen_inputs.contains(&input) {
+                seen_inputs.push(input);
+                if let (Ok(schema), Ok(domain)) =
+                    (runtime.host().schema(input), runtime.host().domain(input))
+                {
+                    read_bytes =
+                        read_bytes.saturating_add(schema.storage_words(domain.count()) as u64 * 4);
+                }
+            }
+        }
+        let read_bytes = read_bytes.saturating_mul(repeat);
+        // When a forward-turn scatter is the sole final consumer of a dynamic,
+        // non-held producer's base Field, authorize the device backend to move
+        // that buffer in place instead of copying the entire target.
+        let consumable_base: Option<(NodeId, Handle)> = if !self.trial
+            && !self.recalling()
+            && group.chain.is_none()
+            && !node.is_async
+            && runtime.has_device()
+            && frame.layout.runs_at.get(&node.id) == Some(&turn)
+            && let entelechy_ir::Mode::Scatter { base, .. } = group.version.manifest().mode
+            && let Some(base_port) = group.version.manifest().inputs.get(base as usize)
+            && let Some(&base_handle) = invocation.inputs.get(base as usize)
+            && let Some(Binding::Now(Source::Node { node: producer, .. })) =
+                node.inputs.get(&base_port.name)
+            && let Some(&p_at) = frame.layout.runs_at.get(producer)
+            && frame.layout.dynamic[p_at]
+            && frame.ran[p_at]
+            && frame.layout.last_read.get(producer) == Some(&turn)
+            && frame.layout.host_outputs[p_at].is_empty()
+            && !frame.holds(producer)
+            && !keep.contains(producer)
+            && !self.is_kept(base_handle)
+            && self.ledger.cached_handle_count(base_handle) == 1
+            && invocation
+                .inputs
+                .iter()
+                .filter(|&&h| h == base_handle)
+                .count()
+                == 1
+        {
+            Some((producer.clone(), base_handle))
+        } else {
+            None
+        };
         // A run the Host has no room for runs again once remembered runs
         // and the outputs this frame has done with are let go; they are
         // made again when a later frame asks.
-        let outputs = match run(runtime) {
-            Err(error) if short_of_room(&error) => {
-                let mut held = frame.held();
-                held.extend(keep.iter().cloned());
-                let made = self.forget_runs_for_room(runtime)
-                    + self.make_room_counted(
-                        &mut frame.let_go,
-                        Room {
-                            at: turn,
-                            running: &node.id,
-                            runs_at: &frame.layout.runs_at,
-                            last_read: &frame.layout.last_read,
-                            readers: &frame.layout.readers,
-                            held: &held,
-                        },
-                        frame.executed.iter(),
-                        runtime,
-                    );
-                if made > 0 { run(runtime) } else { Err(error) }
+        runtime.set_consumable(consumable_base.as_ref().map(|(_, h)| *h));
+        let mut ran = run(runtime);
+        let mut consumed = runtime.take_consumed_base();
+        runtime.set_consumable(None);
+        if !consumed
+            && let Err(ref error) = ran
+            && short_of_room(error)
+        {
+            let mut held = frame.held();
+            held.extend(keep.iter().cloned());
+            let made = self.forget_runs_for_room(runtime)
+                + self.make_room_counted(
+                    &mut frame.let_go,
+                    Room {
+                        at: turn,
+                        running: &node.id,
+                        runs_at: &frame.layout.runs_at,
+                        last_read: &frame.layout.last_read,
+                        readers: &frame.layout.readers,
+                        held: &held,
+                    },
+                    frame.executed.iter(),
+                    runtime,
+                );
+            if made > 0 {
+                let still_live = consumable_base
+                    .as_ref()
+                    .filter(|(p, _)| self.ledger.entry(p).is_some())
+                    .map(|(_, h)| *h);
+                runtime.set_consumable(still_live);
+                ran = run(runtime);
+                consumed = runtime.take_consumed_base();
+                runtime.set_consumable(None);
             }
-            ran => ran,
         }
-        .map_err(|error| EvaluateError::Execution {
+        if consumed && let Some((ref producer, _)) = consumable_base {
+            self.chill(producer, runtime);
+        }
+        let outputs = ran.map_err(|error| EvaluateError::Execution {
             node: node.id.clone(),
             error,
         })?;
@@ -2579,20 +2658,6 @@ impl Evaluator {
                 _ => 0,
             }
         };
-        let repeat = if group.chain.is_some() {
-            u64::from(group.repeat.max(1))
-        } else {
-            1
-        };
-        let mut seen_inputs: Vec<Handle> = Vec::with_capacity(invocation.inputs.len());
-        let mut read_bytes = 0u64;
-        for &input in &invocation.inputs {
-            if !seen_inputs.contains(&input) {
-                seen_inputs.push(input);
-                read_bytes = read_bytes.saturating_add(field_bytes(input));
-            }
-        }
-        let read_bytes = read_bytes.saturating_mul(repeat);
         let written_bytes = outputs
             .iter()
             .map(|&h| field_bytes(h))

@@ -4,7 +4,7 @@
 use super::*;
 use std::ops::Range;
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 static NEXT_IMAGE_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -21,6 +21,9 @@ pub(crate) struct DeviceImage {
     /// per-frame Grids without extra buffer-to-texture mirror copies.
     pub(crate) created_eval: u64,
     pub(crate) buffer: Option<wgpu::Buffer>,
+    /// Set when a sole-consumer scatter moves `buffer` in place to its output
+    /// Field, so dropping this image does not return the live buffer to [`Spare`].
+    pub(crate) moved: AtomicBool,
     /// Where the buffer goes when its Field is released, for the next output
     /// of its size. `None` when the buffer is not the backend's to keep.
     pub(crate) spare: Option<Spare>,
@@ -48,6 +51,7 @@ impl DeviceImage {
             id: NEXT_IMAGE_ID.fetch_add(1, Ordering::Relaxed),
             created_eval,
             buffer: Some(buffer),
+            moved: AtomicBool::new(false),
             spare,
             holds,
             mirror: Mutex::new(None),
@@ -66,6 +70,7 @@ impl DeviceImage {
             id: NEXT_IMAGE_ID.fetch_add(1, Ordering::Relaxed),
             created_eval,
             buffer: None,
+            moved: AtomicBool::new(false),
             spare,
             holds: None,
             mirror: Mutex::new(None),
@@ -95,6 +100,10 @@ pub(crate) struct Held {
 #[derive(Clone, Default)]
 pub(crate) struct Spare {
     pub(crate) held: Arc<Mutex<Vec<Kept>>>,
+    /// Dedicated pool of zero-initialized storage buffers reserved exclusively
+    /// for self-zeroing `Combine::Last` winner tables (every winning gather
+    /// thread resets its slot back to `0u`, avoiding full-target `clear_buffer`).
+    zeroed: Arc<Mutex<Vec<(wgpu::Buffer, u64)>>>,
     /// The evaluations begun, by which what the pile keeps is aged.
     evaluations: Arc<std::sync::atomic::AtomicU64>,
     /// Buffers let go, let go of once the next run is given to the device
@@ -295,10 +304,56 @@ impl Spare {
         }
     }
 
+    /// Takes a zero-initialized `STORAGE` buffer of at least `size` bytes from
+    /// the dedicated self-zeroing pool, or allocates a fresh zeroed one from
+    /// `device`. Callers MUST return it to [`Spare::keep_zeroed`] only after
+    /// restoring every touched word to zero.
+    pub(crate) fn take_zeroed(&self, device: &wgpu::Device, size: u64) -> wgpu::Buffer {
+        let size = size.max(16).div_ceil(16) * 16;
+        let mut zeroed = self.zeroed.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(index) = zeroed
+            .iter()
+            .enumerate()
+            .filter(|(_, (buf, _))| {
+                buf.size() >= size && buf.size() <= size.saturating_mul(2).max(256)
+            })
+            .min_by_key(|(index, (buf, _))| (buf.size(), std::cmp::Reverse(*index)))
+            .map(|(index, _)| index)
+        {
+            return zeroed.remove(index).0;
+        }
+        drop(zeroed);
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("scatter winner (zeroed)"),
+            size,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        })
+    }
+
+    /// Returns a self-zeroed winner buffer to the dedicated zeroed pool.
+    pub(crate) fn keep_zeroed(&self, buffer: wgpu::Buffer) {
+        if buffer.size() > SPARE_BYTES {
+            self.let_go(buffer);
+            return;
+        }
+        let mut zeroed = self.zeroed.lock().unwrap_or_else(|p| p.into_inner());
+        let now = self.evaluations.load(std::sync::atomic::Ordering::Relaxed);
+        zeroed.push((buffer, now));
+        let mut bytes: u64 = zeroed.iter().map(|(buf, _)| buf.size()).sum();
+        while zeroed.len() > SPARE_BUFFERS || bytes > SPARE_BYTES {
+            let (gone, _) = zeroed.remove(0);
+            bytes -= gone.size();
+            lock_gone(&self.gone).push(gone);
+        }
+    }
+
     /// The bytes of the buffers kept.
     pub(crate) fn bytes(&self) -> u64 {
         let held = self.held.lock().unwrap_or_else(|p| p.into_inner());
-        held.iter().map(|(buffer, _, _)| buffer.size()).sum()
+        let zeroed = self.zeroed.lock().unwrap_or_else(|p| p.into_inner());
+        held.iter().map(|(buffer, _, _)| buffer.size()).sum::<u64>()
+            + zeroed.iter().map(|(buffer, _)| buffer.size()).sum::<u64>()
     }
 
     /// An evaluation begins: what was kept before the last one began and
@@ -311,8 +366,16 @@ impl Spare {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             + 1;
         let mut held = self.held.lock().unwrap_or_else(|p| p.into_inner());
+        let mut zeroed = self.zeroed.lock().unwrap_or_else(|p| p.into_inner());
         let mut gone = lock_gone(&self.gone);
         held.retain(|(buffer, _, kept)| {
+            let fresh = kept + 1 >= now;
+            if !fresh {
+                gone.push(buffer.clone());
+            }
+            fresh
+        });
+        zeroed.retain(|(buffer, kept)| {
             let fresh = kept + 1 >= now;
             if !fresh {
                 gone.push(buffer.clone());
@@ -384,7 +447,9 @@ impl Drop for DeviceImage {
         // command that reads it was submitted before whatever writes it next,
         // and one queue runs in order.
         if let Some(spare) = self.spare.take() {
-            if let Some(buffer) = self.buffer.take() {
+            if let Some(buffer) = self.buffer.take()
+                && !self.moved.load(Ordering::Acquire)
+            {
                 spare.keep(buffer, self.holds.take());
             }
             if let Some(unpacked) = self

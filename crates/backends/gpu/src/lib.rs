@@ -1303,23 +1303,36 @@ impl Backend for WgpuBackend {
                     &mut temp_buffers,
                 )
             }
-            (Mode::Scatter { base, .. }, _, Some(scatter)) => self.combine(
-                &mut encoder,
-                scatter,
-                (target, highs),
-                failure.as_ref(),
-                input_buffers[base as usize]
+            (Mode::Scatter { base, .. }, _, Some(scatter)) => {
+                let base_buffer = input_buffers[base as usize]
                     .as_ref()
-                    .expect("scatter base holds a storage buffer"),
-                &context_slice,
-                output_buffer,
-                output_domain.count(),
-                element_count,
-                output_words,
-                None,
-                timing_set.as_ref(),
-                &mut temp_buffers,
-            ),
+                    .expect("scatter base holds a storage buffer");
+                let in_place = self.try_consume_scatter_base(
+                    scope,
+                    invocation.inputs[base as usize],
+                    base_buffer,
+                    scatter,
+                    pipeline.emits,
+                    output_domain.count(),
+                    output_words,
+                );
+                self.combine(
+                    &mut encoder,
+                    scatter,
+                    (target, highs),
+                    in_place,
+                    failure.as_ref(),
+                    base_buffer,
+                    &context_slice,
+                    output_buffer,
+                    output_domain.count(),
+                    element_count,
+                    output_words,
+                    None,
+                    timing_set.as_ref(),
+                    &mut temp_buffers,
+                )
+            }
             _ => output_buffer,
         };
         let (submitted, scoped) = if batched {

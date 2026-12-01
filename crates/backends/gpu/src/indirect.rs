@@ -418,14 +418,25 @@ impl WgpuBackend {
             indirect_args,
         } = staged;
         let final_buffer = if let Some(scatter) = pipeline.scatter.as_ref() {
+            let base_buffer = input_buffers[base as usize]
+                .as_ref()
+                .expect("scatter base holds a storage buffer");
+            let in_place = self.try_consume_scatter_base(
+                scope,
+                invocation.inputs[base as usize],
+                base_buffer,
+                scatter,
+                pipeline.emits,
+                output_domain.count(),
+                output_words,
+            );
             self.combine(
                 &mut encoder,
                 scatter,
                 (target, highs),
+                in_place,
                 failure.as_ref(),
-                input_buffers[base as usize]
-                    .as_ref()
-                    .expect("scatter base holds a storage buffer"),
+                base_buffer,
                 &context_slice,
                 output_buffer,
                 output_domain.count(),

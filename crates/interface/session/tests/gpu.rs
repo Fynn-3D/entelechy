@@ -837,3 +837,231 @@ fn sparse_tile_worklist_indirect_scatter_stays_on_device_and_matches_cpu() {
         );
     }
 }
+
+#[test]
+fn chained_dynamic_scatters_reuse_target_in_place_and_protect_static_pinned_and_failures() {
+    // Verifies sole-consumer in-place scatter reuse in the graph evaluator:
+    //  1) Dynamic intermediates (`dyn_bg -> pass_a -> pass_b -> pass_c`) are
+    //     moved in place and chilled immediately while matching CPU bit-for-bit
+    //     even when later passes read `at(canvas, p)`.
+    //  2) Static frame-0 producers (`static_bg`) are never stolen or re-run.
+    //  3) Paused frames (identical context) skip all nodes cleanly via `Cold`.
+    //  4) Pinning an intermediate (`pass_b`) disables in-place consumption for
+    //     that node so its cached output stays observable and intact.
+    //  5) A runtime failure inside a scatter that consumed its base leaves
+    //     committed state intact and recovers cleanly on the next valid frame.
+    let Some(gpu) = gpu() else { return };
+    let sources = [
+        "kernel test.static_bg@1 {
+            requires { field.write; }
+            output result: Grid<Vec4>;
+            compute {
+                let p = coord();
+                return vec4(p.x * 0.05, p.y * 0.05, 0.25, 1.0);
+            }
+        }",
+        "kernel test.dyn_bg@1 {
+            requires { field.write; time.read; }
+            output result: Grid<Vec4>;
+            compute {
+                let p = coord();
+                return vec4(p.x * 0.02 + time(), p.y * 0.02, 0.5, 1.0);
+            }
+        }",
+        "kernel test.blend_scatter@1 {
+            requires { field.read; field.write; time.read; }
+            input canvas: Grid<Vec4>;
+            param tag: Float = 1.0;
+            param stride: Int = 3;
+            param denom: Int = 1;
+            output result: Grid<Vec4>;
+            struct Write { at: Vec2; value: Vec4; }
+            scatter over canvas into canvas with last {
+                let c = coord();
+                let d = domain();
+                let i = int(c.y) * int(d.x) + int(c.x);
+                let check = i / denom;
+                let w = int(size(canvas).x);
+                let h = int(size(canvas).y);
+                let idx = (i * stride + int(time() * 3.0) + check * 0) % (w * h);
+                let p = vec2(float(idx % w), float(idx / w));
+                let prev = at(canvas, p);
+                return Write {
+                    at: p,
+                    value: vec4(prev.x + tag, prev.y + 0.25, prev.z + 0.125, 1.0),
+                };
+            }
+        }",
+    ];
+    let scene = "
+        param fail_denom: Int = 1;
+        node static_bg: test.static_bg@1 { domain = vec2(16, 12); }
+        node dyn_bg: test.dyn_bg@1 { domain = vec2(16, 12); }
+        node pass_a: test.blend_scatter@1 {
+            canvas <- dyn_bg.result;
+            tag = 1.0;
+            stride = 5;
+            domain = vec2(8, 5);
+        }
+        node pass_b: test.blend_scatter@1 {
+            canvas <- pass_a.result;
+            tag = 2.0;
+            stride = 7;
+            denom = fail_denom;
+            domain = vec2(8, 5);
+        }
+        node pass_c: test.blend_scatter@1 {
+            canvas <- pass_b.result;
+            tag = 4.0;
+            stride = 11;
+            domain = vec2(8, 5);
+        }
+        node from_static: test.blend_scatter@1 {
+            canvas <- static_bg.result;
+            tag = 8.0;
+            stride = 3;
+            domain = vec2(6, 4);
+        }
+        output result <- pass_c.result;
+        output static_out <- from_static.result;
+    ";
+    let graph = entelechy_scene::parse(scene).unwrap();
+    let backend: Box<dyn Backend> = Box::new(gpu);
+    let mut gpu_rt = entelechy_kernel::Runtime::with_backend(1 << 24, backend);
+    gpu_rt.set_small(0);
+    let mut cpu_rt =
+        entelechy_kernel::Runtime::with_backend(1 << 24, Box::new(entelechy_cpu::CpuBackend));
+    for src in sources {
+        load(&mut gpu_rt, src);
+        load(&mut cpu_rt, src);
+    }
+    let mut gpu_eval = entelechy_graph::Evaluator::new();
+    let mut cpu_eval = entelechy_graph::Evaluator::new();
+    let empty = std::collections::BTreeMap::new();
+    let no_params = std::collections::BTreeMap::new();
+
+    let id = |name: &str| entelechy_graph::NodeId::from(name);
+
+    // Frames 0..3: dynamic intermediates are moved in place and chilled while
+    // `static_bg` stays cached and never re-runs after frame 0.
+    for frame in 0..3 {
+        let ctx = Context {
+            time: frame as f64 + 1.0,
+            ..Context::default()
+        };
+        let gpu_report = gpu_eval
+            .evaluate(&graph, &mut gpu_rt, &empty, &ctx, &no_params)
+            .unwrap();
+        let cpu_report = cpu_eval
+            .evaluate(&graph, &mut cpu_rt, &empty, &ctx, &no_params)
+            .unwrap();
+        assert!(
+            gpu_eval.is_cold(&id("dyn_bg")),
+            "frame {frame}: dyn_bg chilled"
+        );
+        assert!(
+            gpu_eval.is_cold(&id("pass_a")),
+            "frame {frame}: pass_a chilled"
+        );
+        assert!(
+            gpu_eval.is_cold(&id("pass_b")),
+            "frame {frame}: pass_b chilled"
+        );
+        assert!(
+            !gpu_eval.is_cold(&id("static_bg"))
+                && gpu_eval.cached(&id("static_bg"), "result").is_some(),
+            "frame {frame}: static_bg must stay cached"
+        );
+        if frame > 0 {
+            assert!(
+                !gpu_report.executed.contains(&id("static_bg")),
+                "frame {frame}: static_bg must not re-run"
+            );
+        }
+        assert_eq!(
+            gpu_rt.image(gpu_report.outputs[0].1).unwrap().pixels(),
+            cpu_rt.image(cpu_report.outputs[0].1).unwrap().pixels(),
+            "frame {frame}: chained result must match CPU bit-for-bit"
+        );
+        assert_eq!(
+            gpu_rt.image(gpu_report.outputs[1].1).unwrap().pixels(),
+            cpu_rt.image(cpu_report.outputs[1].1).unwrap().pixels(),
+            "frame {frame}: static_out must match CPU bit-for-bit"
+        );
+    }
+
+    // Paused frame (same time as frame 2): `Cold` keys let every node skip.
+    let paused_ctx = Context {
+        time: 3.0,
+        ..Context::default()
+    };
+    let paused = gpu_eval
+        .evaluate(&graph, &mut gpu_rt, &empty, &paused_ctx, &no_params)
+        .unwrap();
+    assert!(
+        paused.executed.is_empty(),
+        "paused frame should reuse cached/cold entries without running nodes: {:?}",
+        paused.executed
+    );
+
+    // Pinning `pass_b` prevents `pass_c` from consuming `pass_b` in place.
+    gpu_eval.pin(id("pass_b"));
+    cpu_eval.pin(id("pass_b"));
+    let pinned_ctx = Context {
+        time: 4.0,
+        ..Context::default()
+    };
+    let gpu_pinned = gpu_eval
+        .evaluate(&graph, &mut gpu_rt, &empty, &pinned_ctx, &no_params)
+        .unwrap();
+    let cpu_pinned = cpu_eval
+        .evaluate(&graph, &mut cpu_rt, &empty, &pinned_ctx, &no_params)
+        .unwrap();
+    assert!(
+        !gpu_eval.is_cold(&id("pass_b")),
+        "pinned pass_b must not be chilled"
+    );
+    let gpu_b_handle = gpu_eval.cached(&id("pass_b"), "result").unwrap();
+    let cpu_b_handle = cpu_eval.cached(&id("pass_b"), "result").unwrap();
+    assert_eq!(
+        gpu_rt.image(gpu_b_handle).unwrap().pixels(),
+        cpu_rt.image(cpu_b_handle).unwrap().pixels(),
+        "pinned intermediate pass_b must stay intact and match CPU"
+    );
+    assert_eq!(
+        gpu_rt.image(gpu_pinned.output).unwrap().pixels(),
+        cpu_rt.image(cpu_pinned.output).unwrap().pixels(),
+        "downstream pass_c must match CPU when producer is pinned"
+    );
+    gpu_eval.unpin(&id("pass_b"));
+    cpu_eval.unpin(&id("pass_b"));
+
+    // Runtime failure inside `pass_b` after consuming `pass_a` in place must
+    // fail cleanly and recover bit-identically on the next valid frame.
+    let fail_params = std::collections::BTreeMap::from([("fail_denom".to_owned(), Value::Int(0))]);
+    let fail_ctx = Context {
+        time: 5.0,
+        ..Context::default()
+    };
+    assert!(
+        gpu_eval
+            .evaluate(&graph, &mut gpu_rt, &empty, &fail_ctx, &fail_params)
+            .is_err(),
+        "division by zero in pass_b must fail the frame"
+    );
+    assert!(
+        gpu_eval.is_cold(&id("pass_a")) || gpu_eval.cached(&id("pass_a"), "result").is_none(),
+        "consumed pass_a must not remain cached after pass_b fails"
+    );
+    let recover_gpu = gpu_eval
+        .evaluate(&graph, &mut gpu_rt, &empty, &fail_ctx, &no_params)
+        .unwrap();
+    let recover_cpu = cpu_eval
+        .evaluate(&graph, &mut cpu_rt, &empty, &fail_ctx, &no_params)
+        .unwrap();
+    assert_eq!(
+        gpu_rt.image(recover_gpu.output).unwrap().pixels(),
+        cpu_rt.image(recover_cpu.output).unwrap().pixels(),
+        "recovery frame after in-place scatter failure must match CPU bit-for-bit"
+    );
+}

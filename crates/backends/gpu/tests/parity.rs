@@ -9941,3 +9941,190 @@ fn sparse_indirect_last_tile_scatter_matches_cpu() {
         }
     }
 }
+
+#[test]
+fn self_zeroing_winner_pool_and_in_place_scatter_reuse_match_cpu() {
+    // Exercises two GPU scatter optimizations under heavy collisions in a single
+    // batched evaluation:
+    //  1) Self-zeroing pooled `winner` buffers for `Combine::Last`: a high-index
+    //     colliding pass (1024 sources -> 64 slots) followed immediately by a
+    //     low-index pass (8 sources -> 64 slots) in the same batch must never
+    //     see stale winner indices from the previous pass.
+    //  2) Authorized in-place target reuse (`Scope::with_consumable`): a second
+    //     scatter that reads `at(base, ...)` and mutates its sole-consumer
+    //     device-resident base in place must match CPU bit-for-bit and survive
+    //     releasing the consumed producer handle.
+    let Some(gpu) = gpu() else { return };
+    let scatter_src = "
+        kernel test.collide_last@1 {
+            requires { field.read; field.write; }
+            input base: Rows<Int>;
+            param bias: Int = 0;
+            param stride: Int = 1;
+            output result: Rows<Int>;
+            struct Write { at: Int; value: Int; }
+            scatter over base into base with last {
+                let i = element();
+                if (i % 7 == 0) {
+                    return Write { at: -1, value: 999999 };
+                }
+                let slot = (i * stride + bias) % 64;
+                let prev = at(base, slot);
+                return Write { at: slot, value: prev + i + bias * 100 };
+            }
+        }
+    ";
+    let init_src = "
+        kernel test.init_rows@1 {
+            requires { field.write; }
+            output result: Rows<Int>;
+            compute { return element() + 10; }
+        }
+    ";
+    let scatter_mod = compile(scatter_src).unwrap();
+    let init_mod = compile(init_src).unwrap();
+    let scatter_gpu = gpu.prepare(&scatter_mod).unwrap();
+    let init_gpu = gpu.prepare(&init_mod).unwrap();
+    let mut gpu_host = Host::new(1 << 20);
+    let mut cpu_host = Host::new(1 << 20);
+    let target_dom = Domain::Rows(64);
+
+    // Produce a purely device-resident base Field on the GPU.
+    gpu.evaluation_begun();
+    let gpu_base = {
+        let mut scope = Scope::new(&mut gpu_host, all());
+        gpu.execute_checked(
+            init_gpu.as_ref(),
+            &init_mod,
+            &Invocation {
+                inputs: vec![],
+                params: vec![],
+                domain: target_dom,
+                context: Context::default(),
+            },
+            &mut scope,
+        )
+        .unwrap()
+        .0[0]
+    };
+    let cpu_base = CpuBackend
+        .execute(
+            &init_mod,
+            &Invocation {
+                inputs: vec![],
+                params: vec![],
+                domain: target_dom,
+                context: Context::default(),
+            },
+            &mut Scope::new(&mut cpu_host, all()),
+        )
+        .unwrap()[0];
+
+    // Pass 1: 1024 colliding sources into 64 slots, moving `gpu_base` in place.
+    let (gpu_p1, consumed_p1) = {
+        let mut scope = Scope::with_consumable(&mut gpu_host, all(), Some(gpu_base));
+        let (outs, _) = gpu
+            .execute_checked(
+                scatter_gpu.as_ref(),
+                &scatter_mod,
+                &Invocation {
+                    inputs: vec![gpu_base],
+                    params: vec![Value::Int(3), Value::Int(5)],
+                    domain: Domain::Rows(1024),
+                    context: Context::default(),
+                },
+                &mut scope,
+            )
+            .unwrap();
+        (outs[0], scope.was_consumed())
+    };
+    assert!(
+        consumed_p1,
+        "sole-consumer purely device-resident Combine::Last base should move in place"
+    );
+    // Releasing the moved base immediately must not recycle the live buffer.
+    gpu_host.release(gpu_base).unwrap();
+
+    let cpu_p1 = CpuBackend
+        .execute(
+            &scatter_mod,
+            &Invocation {
+                inputs: vec![cpu_base],
+                params: vec![Value::Int(3), Value::Int(5)],
+                domain: Domain::Rows(1024),
+                context: Context::default(),
+            },
+            &mut Scope::new(&mut cpu_host, all()),
+        )
+        .unwrap()[0];
+
+    // Pass 2 (same batch!): only 8 low-index sources overwrite slots touched by
+    // indices ~1000 in Pass 1. Any non-zero stale winner would drop these writes.
+    let (gpu_p2, consumed_p2) = {
+        let mut scope = Scope::with_consumable(&mut gpu_host, all(), Some(gpu_p1));
+        let (outs, _) = gpu
+            .execute_checked(
+                scatter_gpu.as_ref(),
+                &scatter_mod,
+                &Invocation {
+                    inputs: vec![gpu_p1],
+                    params: vec![Value::Int(1), Value::Int(1)],
+                    domain: Domain::Rows(8),
+                    context: Context::default(),
+                },
+                &mut scope,
+            )
+            .unwrap();
+        (outs[0], scope.was_consumed())
+    };
+    assert!(consumed_p2);
+    gpu_host.release(gpu_p1).unwrap();
+
+    let cpu_p2 = CpuBackend
+        .execute(
+            &scatter_mod,
+            &Invocation {
+                inputs: vec![cpu_p1],
+                params: vec![Value::Int(1), Value::Int(1)],
+                domain: Domain::Rows(8),
+                context: Context::default(),
+            },
+            &mut Scope::new(&mut cpu_host, all()),
+        )
+        .unwrap()[0];
+
+    // Pass 3 (same batch!): allocate another buffer of identical size so any
+    // accidental double-return to `Spare` would clobber `gpu_p2`.
+    let gpu_other = {
+        let mut scope = Scope::new(&mut gpu_host, all());
+        gpu.execute_checked(
+            init_gpu.as_ref(),
+            &init_mod,
+            &Invocation {
+                inputs: vec![],
+                params: vec![],
+                domain: target_dom,
+                context: Context::default(),
+            },
+            &mut scope,
+        )
+        .unwrap()
+        .0[0]
+    };
+    let mark = gpu.submitted().unwrap();
+    mark.wait().unwrap();
+
+    let gpu_words = gpu
+        .download(gpu_host.resident(gpu_p2).unwrap().unwrap(), 64 * 4)
+        .unwrap();
+    let cpu_words = cpu_host.data(cpu_p2).unwrap().storage().to_vec();
+    assert_eq!(
+        gpu_words, cpu_words,
+        "chained self-zeroing winner pool + in-place scatter must match CPU bit-for-bit"
+    );
+    let other_words = gpu
+        .download(gpu_host.resident(gpu_other).unwrap().unwrap(), 64 * 4)
+        .unwrap();
+    let cpu_base_words = cpu_host.data(cpu_base).unwrap().storage().to_vec();
+    assert_eq!(other_words, cpu_base_words);
+}

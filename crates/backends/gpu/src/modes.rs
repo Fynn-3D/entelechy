@@ -630,6 +630,76 @@ impl WgpuBackend {
         compute.dispatch_workgroups(x, y, 1);
     }
 
+    /// Takes ownership of a sole-consumer scatter base's resident storage
+    /// buffer in place when the evaluator authorized moving it and the scatter
+    /// plan only writes the target after the map pass has finished reading all
+    /// inputs. Marks the source [`DeviceImage`] moved so dropping it does not
+    /// return the live buffer to [`Spare`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_consume_scatter_base(
+        &self,
+        scope: &mut Scope<'_>,
+        base_handle: Handle,
+        base_buffer: &wgpu::Buffer,
+        scatter: &Scatter,
+        emits: bool,
+        target_count: usize,
+        output_words: usize,
+    ) -> Option<wgpu::Buffer> {
+        if emits {
+            return None;
+        }
+        let in_place_safe = matches!(
+            scatter,
+            Scatter::Sorted { .. }
+                | Scatter::Parallel {
+                    keys: None,
+                    totals: None,
+                    halves: None,
+                    ..
+                }
+        );
+        if !in_place_safe {
+            return None;
+        }
+        let required = wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_SRC
+            | wgpu::BufferUsages::COPY_DST;
+        let needed_bytes = (target_count * output_words * 4) as u64;
+        let buffer = {
+            let image = scope
+                .resident(base_handle)
+                .ok()
+                .flatten()?
+                .downcast_ref::<DeviceImage>()?;
+            if image.compressed.is_some()
+                || image.holds.is_some()
+                || image.moved.load(std::sync::atomic::Ordering::Acquire)
+            {
+                return None;
+            }
+            let buf = image.buffer.as_ref()?;
+            if buf != base_buffer || !buf.usage().contains(required) || buf.size() < needed_bytes {
+                return None;
+            }
+            buf.clone()
+        };
+        if !scope.consume_resident(base_handle) {
+            return None;
+        }
+        if let Some(image) = scope
+            .resident(base_handle)
+            .ok()
+            .flatten()
+            .and_then(|dev| dev.downcast_ref::<DeviceImage>())
+        {
+            image
+                .moved
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        Some(buffer)
+    }
+
     /// A scatter's combine: the target made ready (unless the emitting entry
     /// did), then the pairs applied by the plan. A float sum sorts pairs by
     /// target and source (bitonic, one small dispatch per step) and folds each
@@ -642,6 +712,7 @@ impl WgpuBackend {
         encoder: &mut wgpu::CommandEncoder,
         scatter: &Scatter,
         (target, highs): (Option<wgpu::Buffer>, Option<wgpu::Buffer>),
+        in_place_target: Option<wgpu::Buffer>,
         failure: Option<&StagedFailure>,
         base_buffer: &wgpu::Buffer,
         context_slice: &crate::batch::UniformSlice,
@@ -664,9 +735,10 @@ impl WgpuBackend {
                 ..
             }
         );
-        let (target, highs) = match target {
-            Some(target) => (target, highs),
-            None => {
+        let (target, highs) = match (target, in_place_target) {
+            (Some(target), _) => (target, highs),
+            (None, Some(stolen)) => (stolen, None),
+            (None, None) => {
                 let target = self.target_buffer(target_count, output_words);
                 let highs = whole.then(|| self.target_buffer(target_count, output_words));
                 self.prepare_target(
@@ -848,15 +920,16 @@ impl WgpuBackend {
                 totals,
                 halves,
             } => {
-                // Winners for `last`, cleared before the pass records into it;
-                // a token buffer where the pass has none to record.
-                let winners = storage(
-                    if gather.is_some() { target_count } else { 1 },
-                    wgpu::BufferUsages::COPY_DST,
-                );
-                if gather.is_some() {
-                    encoder.clear_buffer(&winners, 0, None);
-                }
+                // Winners for `last` come from the dedicated self-zeroing pool:
+                // every winning gather thread atomically resets `winner[at] = 0u`,
+                // eliminating full-target `clear_buffer` traffic. Non-`last`
+                // passes bind a 16-byte dummy token buffer.
+                let winners = if gather.is_some() {
+                    self.spare
+                        .take_zeroed(&self.device, (target_count as u64) * 4)
+                } else {
+                    storage(1, wgpu::BufferUsages::COPY_DST)
+                };
                 let with_winners: Vec<wgpu::BindGroupEntry> = common
                     .iter()
                     .cloned()
@@ -913,7 +986,11 @@ impl WgpuBackend {
                     );
                     dispatch(encoder, &totals.check, &group, &[], over_target);
                 }
-                keep_buffers.push(winners);
+                if gather.is_some() {
+                    self.spare.keep_zeroed(winners);
+                } else {
+                    keep_buffers.push(winners);
+                }
             }
         }
         keep_buffers.push(final_buffer);

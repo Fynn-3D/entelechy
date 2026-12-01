@@ -1255,12 +1255,63 @@ impl From<HostError> for AbiError {
 pub struct Scope<'a> {
     host: &'a mut Host,
     granted: Capabilities,
+    /// Optional single-consumer input handle whose device-resident storage the
+    /// backend may move in place into its output Field instead of copying.
+    consumable: Option<Handle>,
+    /// Set by [`Scope::consume_resident`] when the backend takes `consumable`'s
+    /// device storage in place.
+    consumed: bool,
 }
 
 impl<'a> Scope<'a> {
     /// Wraps the Host with the given grant.
     pub fn new(host: &'a mut Host, granted: Capabilities) -> Self {
-        Self { host, granted }
+        Self::with_consumable(host, granted, None)
+    }
+
+    /// Wraps the Host with the given grant and an optional sole-consumer input
+    /// handle whose purely device-resident storage the backend may move in
+    /// place into its output Field.
+    pub fn with_consumable(
+        host: &'a mut Host,
+        granted: Capabilities,
+        consumable: Option<Handle>,
+    ) -> Self {
+        Self {
+            host,
+            granted,
+            consumable,
+            consumed: false,
+        }
+    }
+
+    /// Claims `field`'s purely device-resident storage for an in-place move
+    /// into this execution's output when `field` was explicitly authorized as
+    /// consumable and holds no Host copy. Requires `field.read` and
+    /// `field.write`.
+    pub fn consume_resident(&mut self, field: Handle) -> bool {
+        if !self.granted.contains(Capability::FieldRead)
+            || !self.granted.contains(Capability::FieldWrite)
+        {
+            return false;
+        }
+        if self.consumable != Some(field) || self.consumed {
+            return false;
+        }
+        if self.host.data(field).is_ok() {
+            return false;
+        }
+        if !matches!(self.host.resident(field), Ok(Some(_))) {
+            return false;
+        }
+        self.consumed = true;
+        true
+    }
+
+    /// Whether [`Scope::consume_resident`] took the authorized input's device
+    /// storage in place during this execution.
+    pub fn was_consumed(&self) -> bool {
+        self.consumed
     }
 
     /// The capabilities this scope grants.
