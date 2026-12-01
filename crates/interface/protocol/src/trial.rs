@@ -346,6 +346,9 @@ pub(crate) fn trial(session: &mut Session, request: &Request) -> Result<Json, Js
                 "routed": p.routed.as_deref(),
                 "uploaded": p.uploaded,
                 "downloaded": p.downloaded,
+                "read_bytes": p.read_bytes,
+                "written_bytes": p.written_bytes,
+                "held_on_device": p.held_on_device,
             })
         })
         .collect();

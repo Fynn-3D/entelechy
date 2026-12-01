@@ -364,6 +364,10 @@ struct Total {
     routed: Option<entelechy_kernel::Routed>,
     uploaded: u64,
     downloaded: u64,
+    read_bytes: u64,
+    written_bytes: u64,
+    elements: u64,
+    held_on_device: u64,
 }
 
 impl Profile {
@@ -377,6 +381,10 @@ impl Profile {
             total.routed.clone_from(&placed.routed);
             total.uploaded += placed.uploaded;
             total.downloaded += placed.downloaded;
+            total.read_bytes += placed.read_bytes;
+            total.written_bytes += placed.written_bytes;
+            total.elements = placed.elements;
+            total.held_on_device = total.held_on_device.max(placed.held_on_device);
         }
     }
 
@@ -405,6 +413,10 @@ impl Profile {
                         routed: total.routed.as_deref().map(str::to_owned),
                         uploaded: 0,
                         downloaded: 0,
+                        read_bytes: 0,
+                        written_bytes: 0,
+                        elements: 0,
+                        held_on_device: 0,
                     },
                     0,
                 )
@@ -413,6 +425,10 @@ impl Profile {
             entry.call = entry.ms;
             entry.uploaded += total.uploaded / per_frame;
             entry.downloaded += total.downloaded / per_frame;
+            entry.read_bytes += total.read_bytes / per_frame;
+            entry.written_bytes += total.written_bytes / per_frame;
+            entry.elements = entry.elements.max(total.elements);
+            entry.held_on_device = entry.held_on_device.max(total.held_on_device);
             *count += 1;
         }
         let mut nodes: Vec<NodeTime> = grouped
@@ -460,6 +476,18 @@ impl Profile {
             "  {:<28} {sum:8.3}  (a node runs alone under a profile, so the sum is more than a frame)",
             "(sum)"
         ));
+        let held: Vec<&str> = nodes
+            .iter()
+            .filter(|time| time.held_on_device > 0)
+            .map(|time| time.node.as_str())
+            .collect();
+        if !held.is_empty() {
+            lines.push(format!(
+                "  warning: {} small node(s) (<= 64 elements) stayed on device because they read device-resident inputs: {}",
+                held.len(),
+                held.join(", ")
+            ));
+        }
         lines
     }
 }
@@ -640,6 +668,31 @@ pub fn table(options: &Options, measured: &[Measured], before: Option<&[Measured
                 "(sum)", entry.best
             )),
         }
+        let total_read: u64 = entry.nodes.iter().map(|time| time.read_bytes).sum();
+        let total_written: u64 = entry.nodes.iter().map(|time| time.written_bytes).sum();
+        if total_read > 0 || total_written > 0 {
+            out.push_str(&format!(
+                "  {:<28} {:>8}  {} read / {} written a frame\n",
+                "(bandwidth)",
+                "",
+                bytes_text(total_read),
+                bytes_text(total_written)
+            ));
+        }
+        let held: Vec<&str> = entry
+            .nodes
+            .iter()
+            .filter(|time| time.held_on_device > 0)
+            .map(|time| time.node.as_str())
+            .collect();
+        if !held.is_empty() {
+            out.push_str(&format!(
+                "  warning: {} small node(s) (<= 64 elements) stayed on {} because they read device-resident inputs (chains control logic onto the device or triggers mid-frame sync): {}\n",
+                held.len(),
+                entry.backend,
+                held.join(", ")
+            ));
+        }
     }
     out
 }
@@ -663,6 +716,15 @@ pub struct NodeTime {
     pub uploaded: u64,
     /// Bytes a frame downloaded back to Host memory.
     pub downloaded: u64,
+    /// Estimated Field storage bytes read a frame.
+    pub read_bytes: u64,
+    /// Estimated Field storage bytes written a frame.
+    pub written_bytes: u64,
+    /// Elements processed per run.
+    pub elements: u64,
+    /// Device-resident input bytes that kept a small (`<= 64`-element) run on
+    /// the device instead of routing it to the ordered backend; `0` otherwise.
+    pub held_on_device: u64,
 }
 
 impl NodeTime {
@@ -671,6 +733,19 @@ impl NodeTime {
         let mut out = self.backend.clone();
         if let Some(why) = &self.routed {
             out.push_str(&format!(" ({why})"));
+        } else if self.held_on_device > 0 {
+            out.push_str(&format!(
+                " (held on device: {} elem(s) reading {} on device)",
+                self.elements,
+                bytes_text(self.held_on_device)
+            ));
+        }
+        if self.read_bytes > 0 || self.written_bytes > 0 {
+            out.push_str(&format!(
+                ", {} r / {} w",
+                bytes_text(self.read_bytes),
+                bytes_text(self.written_bytes)
+            ));
         }
         if self.uploaded > 0 {
             out.push_str(&format!(", {} up", bytes_text(self.uploaded)));
@@ -705,8 +780,13 @@ pub fn json(options: &Options, measured: &[Measured]) -> String {
                 .iter()
                 .map(|time| {
                     format!(
-                        "      {{\"node\": {:?}, \"ms\": {:.4}, \"backend\": {:?}}}",
-                        time.node, time.ms, time.backend
+                        "      {{\"node\": {:?}, \"ms\": {:.4}, \"backend\": {:?}, \"read_bytes\": {}, \"written_bytes\": {}, \"held_on_device\": {}}}",
+                        time.node,
+                        time.ms,
+                        time.backend,
+                        time.read_bytes,
+                        time.written_bytes,
+                        time.held_on_device
                     )
                 })
                 .collect();

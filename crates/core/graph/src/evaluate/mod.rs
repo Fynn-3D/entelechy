@@ -295,6 +295,15 @@ pub struct Placed {
     pub uploaded: u64,
     /// Bytes moved from a device to Host memory.
     pub downloaded: u64,
+    /// Total storage bytes of unique input Fields bound to this run.
+    pub read_bytes: u64,
+    /// Total storage bytes of output Fields written by this run.
+    pub written_bytes: u64,
+    /// Elements processed by this run.
+    pub elements: u64,
+    /// Device-resident input bytes that held a small (`<= 64`-element) run on
+    /// the device instead of routing it to the ordered backend; `0` otherwise.
+    pub held_on_device: u64,
 }
 
 /// State ports carried into a new layout: the reading node, its port,
@@ -2564,12 +2573,50 @@ impl Evaluator {
             self.routed.insert(node.id.clone());
         }
         let moved = runtime.take_moved();
+        let field_bytes = |handle: Handle| -> u64 {
+            match (runtime.host().schema(handle), runtime.host().domain(handle)) {
+                (Ok(schema), Ok(domain)) => schema.storage_words(domain.count()) as u64 * 4,
+                _ => 0,
+            }
+        };
+        let repeat = if group.chain.is_some() {
+            u64::from(group.repeat.max(1))
+        } else {
+            1
+        };
+        let mut seen_inputs: Vec<Handle> = Vec::with_capacity(invocation.inputs.len());
+        let mut read_bytes = 0u64;
+        for &input in &invocation.inputs {
+            if !seen_inputs.contains(&input) {
+                seen_inputs.push(input);
+                read_bytes = read_bytes.saturating_add(field_bytes(input));
+            }
+        }
+        let read_bytes = read_bytes.saturating_mul(repeat);
+        let written_bytes = outputs
+            .iter()
+            .map(|&h| field_bytes(h))
+            .fold(0u64, u64::saturating_add)
+            .saturating_mul(repeat);
+        let elements = match group.version.manifest().mode {
+            entelechy_ir::Mode::Reduce | entelechy_ir::Mode::Prefix { .. } => invocation
+                .inputs
+                .first()
+                .and_then(|input| runtime.host().domain(*input).ok())
+                .map_or(0, |domain| domain.count() as u64),
+            _ => invocation.domain.count() as u64,
+        };
+        let held_on_device = runtime.last_held_on_device();
         frame.placements.push(Placed {
             node: node.id.clone(),
             backend: placement.backend,
             routed: placement.routed,
             uploaded: moved.uploaded,
             downloaded: moved.downloaded,
+            read_bytes,
+            written_bytes,
+            elements,
+            held_on_device,
         });
         // A run made again under a remembered key is the run remembered
         // only on a backend that repeats exactly; else its readers find a

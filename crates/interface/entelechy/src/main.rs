@@ -1534,6 +1534,10 @@ fn evaluate_and_export(
                         routed: placed.routed.as_deref().map(str::to_owned),
                         uploaded: placed.uploaded,
                         downloaded: placed.downloaded,
+                        read_bytes: placed.read_bytes,
+                        written_bytes: placed.written_bytes,
+                        elements: placed.elements,
+                        held_on_device: placed.held_on_device,
                     };
                     eprintln!("  {name:<28} {ms:>9.3} ms  {}", time.placement_text());
                 }

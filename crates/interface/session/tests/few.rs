@@ -185,3 +185,92 @@ fn a_kernel_only_few_runs_use_is_not_built_on_the_device() {
     let picture = session.picture(report.output).unwrap();
     assert!((picture.pixels()[0][0] - 0.75).abs() < 1e-6);
 }
+
+#[test]
+fn small_nodes_reading_device_fields_report_bandwidth_and_held_on_device() {
+    let dir = std::env::temp_dir().join(format!("entelechy-held-bw-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("scene.esn"),
+        "kernel t.grid@1 { requires { field.write; time.read; } output result: Grid<Vec4>; compute {
+    let v = loop 16 with a = coord().x + time() { a * 0.99 + sin(a) };
+    return vec4(v + time(), coord().y, time(), 1.0);
+} }
+kernel t.pick@1 { requires { field.read; field.write; } input img: Grid<Vec4>; output result: Rows<Float>; compute { return at(img, vec2(0.0, 0.0)).x + 1.0; } }
+kernel t.chain@1 { requires { field.read; field.write; } input p: Rows<Float>; output result: Rows<Float>; compute { return at(p, 0) + float(element()); } }
+kernel t.free@1 { requires { field.write; time.read; } output result: Rows<Float>; compute { return time() + float(element()); } }
+node g: t.grid@1 { domain = vec2(256, 256); }
+node pick: t.pick@1 { img <- g.result; domain = 1; }
+node chain: t.chain@1 { p <- pick.result; domain = 4; }
+node free: t.free@1 { domain = 4; }
+output result <- chain.result;
+output independent <- free.result;
+",
+    )
+    .unwrap();
+    let runtime = Runtime::with_backends(
+        1 << 24,
+        Box::new(Device),
+        Some(Box::new(entelechy_cpu::CpuBackend)),
+    );
+    let mut session = Session::open_with(&dir.join("scene.esn"), None, runtime);
+    session.sync();
+    let measured = entelechy_session::bench::measure(
+        &mut session,
+        "device",
+        2,
+        1,
+        60.0,
+        entelechy_kernel::Context::default(),
+        true,
+    )
+    .unwrap();
+    let find = |name: &str| {
+        measured
+            .nodes
+            .iter()
+            .find(|n| n.node == name)
+            .unwrap_or_else(|| panic!("missing `{name}` in {:?}", measured.nodes))
+    };
+    let g = find("g");
+    assert_eq!(g.read_bytes, 0);
+    assert_eq!(g.written_bytes, 256 * 256 * 16);
+    assert_eq!(g.held_on_device, 0);
+    assert!(
+        g.placement_text().contains("1.0 MiB w"),
+        "{}",
+        g.placement_text()
+    );
+
+    let pick = find("pick");
+    assert_eq!(pick.read_bytes, 256 * 256 * 16);
+    assert_eq!(pick.written_bytes, 4);
+    assert_eq!(pick.elements, 1);
+    assert_eq!(pick.held_on_device, 256 * 256 * 16);
+    assert!(
+        pick.placement_text().contains("held on device"),
+        "{}",
+        pick.placement_text()
+    );
+
+    let chain = find("chain");
+    assert_eq!(chain.elements, 4);
+    assert!(chain.held_on_device > 0, "{chain:?}");
+
+    let free = find("free");
+    assert_eq!(free.held_on_device, 0);
+    assert!(free.routed.is_some(), "{free:?}");
+
+    let table = entelechy_session::bench::table(
+        &entelechy_session::bench::Options::default(),
+        &[measured],
+        None,
+    );
+    assert!(table.contains("(bandwidth)"), "{table}");
+    assert!(
+        table.contains("warning: 2 small node(s) (<= 64 elements) stayed on device"),
+        "{table}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

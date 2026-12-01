@@ -734,6 +734,16 @@ fn check_in(
             node.id
         );
     }
+    let manifest_of = |id: &entelechy_ir::KernelId| -> Option<&entelechy_ir::Manifest> {
+        manifests
+            .iter()
+            .chain(&natives)
+            .find(|(m, _, _)| &m.id == id)
+            .map(|(m, _, _)| m)
+    };
+    for warning in cross_device_pulls(&lowered.graph, &read, &manifest_of, file) {
+        say!(note, "{warning}");
+    }
     for (node, kernel, why) in unpublished {
         let at = lowered
             .graph
@@ -879,6 +889,215 @@ pub fn defaulted_domain(
         "node `{}` has no `domain`, so it runs over its first input `{first}`, one element each; its Kernel compares `element()` with `count({first})`, which over that domain is decided the same way every element, so elements past `{first}`'s are never run; write its `domain`",
         node.id
     ))
+}
+
+/// Static scale inferred for a node during `check`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NodeScale {
+    /// Small 1D control node (`<= FEW_ELEMENTS`, 64 elements).
+    SmallRows(u32),
+    /// Large computed `Grid` or `Volume` expected to execute on the device.
+    LargeDevice(entelechy_ir::Shape),
+    Other,
+}
+
+/// Minimum literal `Grid` or `Volume` element count considered a large device
+/// Field by `cross_device_pulls` (above 64×64 so tiny board/table grids stay
+/// quiet).
+const LARGE_DEVICE_ELEMENTS: u64 = 4096;
+
+/// Warnings for reachable small 1D control nodes (`<= 64` elements) that read a
+/// large computed `Grid` or `Volume` produced by another graph node: on a
+/// device this holds the small node and its downstream control chain on the
+/// device or triggers a mid-frame GPU->CPU sync.
+fn cross_device_pulls<'a>(
+    graph: &entelechy_graph::Graph,
+    read: &std::collections::BTreeSet<entelechy_graph::NodeId>,
+    manifest_of: &impl Fn(&entelechy_ir::KernelId) -> Option<&'a entelechy_ir::Manifest>,
+    file: &str,
+) -> Vec<String> {
+    use entelechy_graph::{Binding, Domain, DomainSpec, NodeId, Source};
+    use entelechy_ir::{Mode, Shape};
+    use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+    let order: Vec<&entelechy_graph::Node> = match graph.order() {
+        Ok(indices) => indices.into_iter().map(|i| &graph.nodes[i]).collect(),
+        Err(_) => graph.nodes.iter().collect(),
+    };
+    let mut scales: BTreeMap<&NodeId, NodeScale> = BTreeMap::new();
+    for node in &order {
+        let Some(manifest) = manifest_of(&node.kernel) else {
+            scales.insert(&node.id, NodeScale::Other);
+            continue;
+        };
+        let large_output_shape = manifest
+            .outputs
+            .iter()
+            .find_map(|o| matches!(o.ty.shape, Shape::Grid | Shape::Volume).then_some(o.ty.shape));
+        let inherited = |port_index: usize| -> NodeScale {
+            let Some(input) = manifest.inputs.get(port_index) else {
+                return NodeScale::Other;
+            };
+            let source = match node.inputs.get(&input.name) {
+                Some(Binding::Now(src)) => Some(src),
+                Some(Binding::Previous {
+                    source, initial, ..
+                }) => match source {
+                    Source::Node { node: prev, .. } if prev == &node.id => Some(initial),
+                    other => Some(other),
+                },
+                None => None,
+            };
+            match source {
+                Some(Source::Node { node: producer, .. }) => {
+                    scales.get(producer).copied().unwrap_or(NodeScale::Other)
+                }
+                _ => NodeScale::Other,
+            }
+        };
+        let scale = match manifest.mode {
+            Mode::Reduce | Mode::Prefix { .. } => NodeScale::Other,
+            Mode::Scatter { base, .. } => match inherited(base as usize) {
+                NodeScale::LargeDevice(shape) => NodeScale::LargeDevice(shape),
+                _ => NodeScale::Other,
+            },
+            Mode::Map | Mode::Scan | Mode::Group { .. } => match &node.domain {
+                Some(DomainSpec::Literal(Domain::Rows(n)))
+                    if u64::from(*n) <= entelechy_kernel::FEW_ELEMENTS =>
+                {
+                    NodeScale::SmallRows(*n)
+                }
+                Some(DomainSpec::Literal(Domain::Grid(w, h)))
+                    if u64::from(*w) * u64::from(*h) > LARGE_DEVICE_ELEMENTS =>
+                {
+                    NodeScale::LargeDevice(Shape::Grid)
+                }
+                Some(DomainSpec::Literal(Domain::Volume(w, h, d)))
+                    if u64::from(*w) * u64::from(*h) * u64::from(*d) > LARGE_DEVICE_ELEMENTS =>
+                {
+                    NodeScale::LargeDevice(Shape::Volume)
+                }
+                Some(DomainSpec::Expr(_)) => large_output_shape
+                    .map(NodeScale::LargeDevice)
+                    .unwrap_or(NodeScale::Other),
+                None => inherited(0),
+                _ => NodeScale::Other,
+            },
+        };
+        scales.insert(&node.id, scale);
+    }
+
+    // Adjacency map of reachable small control consumers for counting how many
+    // downstream small nodes a root cross-device read pulls along.
+    let mut small_consumers: BTreeMap<&NodeId, Vec<&NodeId>> = BTreeMap::new();
+    for node in &graph.nodes {
+        if !read.contains(&node.id) {
+            continue;
+        }
+        let Some(manifest) = manifest_of(&node.kernel) else {
+            continue;
+        };
+        if !matches!(manifest.mode, Mode::Map | Mode::Scan)
+            || !matches!(scales.get(&node.id), Some(NodeScale::SmallRows(_)))
+        {
+            continue;
+        }
+        for binding in node.inputs.values() {
+            let src = match binding {
+                Binding::Now(src) => src,
+                Binding::Previous { source, .. } => source,
+            };
+            if let Source::Node { node: producer, .. } = src
+                && producer != &node.id
+                && read.contains(producer)
+            {
+                small_consumers.entry(producer).or_default().push(&node.id);
+            }
+        }
+    }
+
+    let mut warnings = Vec::new();
+    for node in &graph.nodes {
+        if !read.contains(&node.id) {
+            continue;
+        }
+        let Some(manifest) = manifest_of(&node.kernel) else {
+            continue;
+        };
+        if !matches!(manifest.mode, Mode::Map | Mode::Scan) {
+            continue;
+        }
+        let Some(NodeScale::SmallRows(elems)) = scales.get(&node.id).copied() else {
+            continue;
+        };
+        let culprit = manifest.inputs.iter().find_map(|input| {
+            let binding = node.inputs.get(&input.name)?;
+            let src = match binding {
+                Binding::Now(src) => src,
+                Binding::Previous { source, .. } => source,
+            };
+            let Source::Node {
+                node: producer,
+                port: out_port,
+            } = src
+            else {
+                return None;
+            };
+            if producer == &node.id {
+                return None;
+            }
+            let Some(NodeScale::LargeDevice(_)) = scales.get(producer).copied() else {
+                return None;
+            };
+            let prod_node = graph.node(producer)?;
+            let prod_manifest = manifest_of(&prod_node.kernel)?;
+            let out_shape = prod_manifest
+                .outputs
+                .iter()
+                .find(|o| o.name == *out_port)?
+                .ty
+                .shape;
+            matches!(out_shape, Shape::Grid | Shape::Volume).then_some((
+                &input.name,
+                producer,
+                out_port,
+                out_shape,
+            ))
+        });
+        let Some((port, producer, out_port, shape)) = culprit else {
+            continue;
+        };
+        let mut visited: BTreeSet<&NodeId> = BTreeSet::new();
+        let mut queue: VecDeque<&NodeId> = VecDeque::new();
+        visited.insert(&node.id);
+        queue.push_back(&node.id);
+        while let Some(cur) = queue.pop_front() {
+            if let Some(nexts) = small_consumers.get(cur) {
+                for &next in nexts {
+                    if visited.insert(next) {
+                        queue.push_back(next);
+                    }
+                }
+            }
+        }
+        let downstream = visited.len().saturating_sub(1);
+        let kind = match shape {
+            Shape::Grid => "Grid",
+            Shape::Volume => "Volume",
+            Shape::Rows => "Rows",
+        };
+        let chain = if downstream > 0 {
+            format!(" and {downstream} downstream small node(s)")
+        } else {
+            String::new()
+        };
+        let at = node.at.clone().unwrap_or_else(|| file.to_owned());
+        warnings.push(format!(
+            "{at}: warning: small node `{}` ({elems} element(s)) reads computed {kind} `{producer}.{out_port}` through `{port}`; on a device this pulls `{}`{chain} onto the device or triggers a mid-frame sync",
+            node.id, node.id
+        ));
+    }
+    warnings
 }
 
 /// What the compiler finds wrong in `document`'s functions (the one at

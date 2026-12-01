@@ -820,6 +820,9 @@ struct Telemetry {
     moved: Moved,
     /// Whether an unwaited device run failed; see [`Runtime::take_checks`].
     checks: Vec<Box<dyn Check>>,
+    /// Device-resident input bytes that kept a small (`<= FEW_ELEMENTS`) run on
+    /// the main device instead of routing it to the ordered backend; `0` otherwise.
+    held_on_device: u64,
 }
 
 impl Telemetry {
@@ -1724,6 +1727,12 @@ impl Runtime {
         self.last_placement.as_ref()
     }
 
+    /// Device-resident input bytes that kept the last `<= FEW_ELEMENTS` run on
+    /// the device instead of routing it to the ordered backend; `0` otherwise.
+    pub fn last_held_on_device(&self) -> u64 {
+        self.telemetry.held_on_device
+    }
+
     /// Whether the backend the last execution ran on writes the same words
     /// for the same run every time ([`Backend::repeats_exactly`]).
     pub fn last_repeats_exactly(&self) -> bool {
@@ -1759,9 +1768,9 @@ impl Runtime {
         typical: &Typical,
         invocation: &Invocation,
         prefer_host: bool,
-    ) -> (Option<Why>, Option<u64>) {
+    ) -> SizedOff {
         if self.small == 0 || self.ordered.is_none() || !self.backend.has_device() {
-            return (None, None);
+            return SizedOff::default();
         }
         let typical = typical.of(run, &invocation.params);
         let elements = match run.manifest.mode {
@@ -1820,20 +1829,41 @@ impl Runtime {
         let few = elements.max(carried) <= FEW_ELEMENTS
             && (fresh == 0 || (work > FEW_LONG_WORK && fresh <= FEW_FRESH_BYTES));
         if few {
-            return (Some(Why::Few { elements }), spare);
+            return SizedOff {
+                why: Some(Why::Few { elements }),
+                spare,
+                held_on_device: 0,
+            };
         }
         if fresh > 0 {
-            return (None, spare);
+            let held_on_device = if elements.max(carried) <= FEW_ELEMENTS {
+                fresh
+            } else {
+                0
+            };
+            return SizedOff {
+                why: None,
+                spare,
+                held_on_device,
+            };
         }
         // When a downstream hardware ray-query `native.trace@2` pass must read
         // this output on the Host (e.g. dynamic TLAS instances), executing a
         // pure host-input producer directly on the ordered (CPU/JIT) backend
         // avoids a GPU batch flush and staging download altogether.
         if prefer_host && elements.max(carried) <= HOST_BOUND_ELEMENTS && work <= HOST_BOUND_WORK {
-            return (Some(Why::Small { elements, work }), spare);
+            return SizedOff {
+                why: Some(Why::Small { elements, work }),
+                spare,
+                held_on_device: 0,
+            };
         }
         let small = work <= budget;
-        (small.then_some(Why::Small { elements, work }), spare)
+        SizedOff {
+            why: small.then_some(Why::Small { elements, work }),
+            spare,
+            held_on_device: 0,
+        }
     }
 
     /// Counts what a run that executes spares each other run that made what
@@ -2044,8 +2074,9 @@ impl Runtime {
             && self.building(version, prepared.as_ref()).is_none()
         {
             let key = run_key(version, invocation, &mut self.param_scratch);
-            if let (None, spare) = self.sized_off(&key, run, typical, invocation, false) {
-                self.spare(&key, invocation, spare);
+            let sized = self.sized_off(&key, run, typical, invocation, false);
+            if sized.why.is_none() {
+                self.spare(&key, invocation, sized.spare);
                 let granted = self.scope_grants(version);
                 let backend = Arc::clone(&self.backend);
                 let before = backend.uploaded();
@@ -2068,6 +2099,7 @@ impl Runtime {
                     && version.leaves(backend.as_ref());
                 if let Some(outputs) = answered.filter(|_| !left) {
                     self.telemetry.measured(backend.as_ref());
+                    self.telemetry.held_on_device = sized.held_on_device;
                     if outputs.is_ok() {
                         ran_main.store(true, std::sync::atomic::Ordering::Relaxed);
                     }
@@ -2142,6 +2174,7 @@ impl Runtime {
         }
         let granted = self.scope_grants(version);
         self.telemetry.last_measured = None;
+        self.telemetry.held_on_device = 0;
         let backend = Arc::clone(&self.backend);
         let before = backend.uploaded();
         let answered = {
@@ -2208,6 +2241,7 @@ impl Runtime {
         // Cleared per execution: a backend that does not measure this one
         // answers `None`.
         self.telemetry.last_measured = None;
+        self.telemetry.held_on_device = 0;
         match &version.body {
             Body::Kernel {
                 run,
@@ -2219,15 +2253,17 @@ impl Runtime {
                 let key = run_key(version, invocation, &mut self.param_scratch);
                 // The ordered backend, when the main one left the Kernel to
                 // it or the run is small enough; the main one otherwise.
+                let mut held_on_device = 0u64;
                 let sized = match version.routed() {
                     Some(_) => None,
                     None => match self.building(version, prepared.as_ref()) {
                         Some(why) => Some(why),
                         None => {
-                            let (why, spare) =
+                            let decided =
                                 self.sized_off(&key, run, typical, invocation, prefer_host);
-                            self.spare(&key, invocation, spare);
-                            why
+                            self.spare(&key, invocation, decided.spare);
+                            held_on_device = decided.held_on_device;
+                            decided.why
                         }
                     },
                 };
@@ -2250,6 +2286,9 @@ impl Runtime {
                             .map(|on| (Arc::clone(ordered), on, why)),
                         _ => None,
                     };
+                if off.is_none() {
+                    self.telemetry.held_on_device = held_on_device;
+                }
                 if off.is_some() {
                     // The ordered backend reads Host memory, so resident
                     // Fields come back first.
@@ -2385,6 +2424,16 @@ pub struct Placement {
 pub struct Routed {
     why: Why,
     text: std::sync::OnceLock<String>,
+}
+
+/// Outcome of [`Runtime::sized_off`]: optional routing reason, spare budget
+/// passed to upstream producers, and device-resident input bytes that held a
+/// small (`<= FEW_ELEMENTS`) run on the device.
+#[derive(Default)]
+struct SizedOff {
+    why: Option<Why>,
+    spare: Option<u64>,
+    held_on_device: u64,
 }
 
 #[derive(Clone, PartialEq, Eq)]
