@@ -137,6 +137,19 @@ impl fmt::Display for DomainError {
     }
 }
 
+/// Parsed 1D indirect scatter row-count specification derived from a single
+/// `value(port, index)` read, with optional lower clamp (`min_val`) and
+/// Host-resolvable upper clamp (`max_expr`, containing no `value(...)` reads).
+#[derive(Clone, Debug, PartialEq)]
+pub struct IndirectRowsSpec {
+    pub port: String,
+    pub index: u32,
+    pub scale: i32,
+    pub offset: i32,
+    pub min_val: u32,
+    pub max_expr: Option<DomainExpr>,
+}
+
 impl DomainExpr {
     /// Every `value(port, i)` the expression reads; the caller brings
     /// those Fields to the Host before resolving.
@@ -147,12 +160,13 @@ impl DomainExpr {
     }
 
     /// When this expression computes a 1D rows count as a pure integer affine
-    /// function (with optional lower clamp) of a single `value(port, index)` —
-    /// such as `value(entries)`, `max(value(count), 1)`, `max(value(count), 1) * 128`,
-    /// or `value(total) * 256 + 163840` — returns `(port, index, scale, offset, min_val)`
+    /// function (with optional lower/upper clamps) of a single `value(port, index)` —
+    /// such as `value(entries)`, `max(value(count), 1)`,
+    /// `min(max(value(count), 1), count(indices)) * 64`,
+    /// or `value(total) * 256 + 163840` — returns an [`IndirectRowsSpec`]
     /// so a GPU backend can drive `dispatch_workgroups_indirect` directly on the
     /// device without reading the count back to Host memory.
-    pub fn indirect_rows_spec(&self) -> Option<(String, u32, i32, i32, u32)> {
+    pub fn indirect_rows_spec(&self) -> Option<IndirectRowsSpec> {
         fn const_int(expr: &DomainExpr) -> Option<i32> {
             match expr {
                 DomainExpr::Int(v) => i32::try_from(*v).ok(),
@@ -170,11 +184,27 @@ impl DomainExpr {
                 _ => None,
             }
         }
-        fn parse(expr: &DomainExpr) -> Option<(String, u32, i32, i32, u32)> {
+        fn host_bound(expr: &DomainExpr) -> bool {
+            expr.values_read().is_empty()
+        }
+        fn combine_min(existing: Option<DomainExpr>, bound: DomainExpr) -> DomainExpr {
+            match existing {
+                Some(prev) => DomainExpr::Call("min".to_owned(), vec![prev, bound]),
+                None => bound,
+            }
+        }
+        fn parse(expr: &DomainExpr) -> Option<IndirectRowsSpec> {
             match expr {
-                DomainExpr::Value(port, index) => Some((port.clone(), *index, 1, 0, 0)),
+                DomainExpr::Value(port, index) => Some(IndirectRowsSpec {
+                    port: port.clone(),
+                    index: *index,
+                    scale: 1,
+                    offset: 0,
+                    min_val: 0,
+                    max_expr: None,
+                }),
                 DomainExpr::Call(name, args) if name == "max" && args.len() == 2 => {
-                    let (inner, bound) = if let Some(c) = const_int(&args[1]) {
+                    let (mut inner, bound) = if let Some(c) = const_int(&args[1]) {
                         (parse(&args[0])?, c)
                     } else if let Some(c) = const_int(&args[0]) {
                         (parse(&args[1])?, c)
@@ -182,10 +212,22 @@ impl DomainExpr {
                         return None;
                     };
                     let min_v = u32::try_from(bound).ok()?;
-                    Some((inner.0, inner.1, inner.2, inner.3, inner.4.max(min_v)))
+                    inner.min_val = inner.min_val.max(min_v);
+                    Some(inner)
+                }
+                DomainExpr::Call(name, args) if name == "min" && args.len() == 2 => {
+                    let (mut inner, bound) = if host_bound(&args[1]) {
+                        (parse(&args[0])?, args[1].clone())
+                    } else if host_bound(&args[0]) {
+                        (parse(&args[1])?, args[0].clone())
+                    } else {
+                        return None;
+                    };
+                    inner.max_expr = Some(combine_min(inner.max_expr, bound));
+                    Some(inner)
                 }
                 DomainExpr::Binary(DomainOp::Mul, a, b) => {
-                    let (inner, k) = if let Some(c) = const_int(b) {
+                    let (mut inner, k) = if let Some(c) = const_int(b) {
                         (parse(a)?, c)
                     } else if let Some(c) = const_int(a) {
                         (parse(b)?, c)
@@ -195,22 +237,29 @@ impl DomainExpr {
                     if k <= 0 {
                         return None;
                     }
-                    let scale = inner.2.checked_mul(k)?;
-                    let offset = inner.3.checked_mul(k)?;
-                    let min_v = inner.4.checked_mul(k as u32)?;
-                    Some((inner.0, inner.1, scale, offset, min_v))
+                    inner.scale = inner.scale.checked_mul(k)?;
+                    inner.offset = inner.offset.checked_mul(k)?;
+                    inner.min_val = inner.min_val.checked_mul(k as u32)?;
+                    inner.max_expr = inner.max_expr.map(|m| {
+                        DomainExpr::Binary(
+                            DomainOp::Mul,
+                            Box::new(m),
+                            Box::new(DomainExpr::Int(i64::from(k))),
+                        )
+                    });
+                    Some(inner)
                 }
                 DomainExpr::Binary(DomainOp::Add, a, b) => {
-                    let (inner, add) = if let Some(c) = const_int(b) {
+                    let (mut inner, add) = if let Some(c) = const_int(b) {
                         (parse(a)?, c)
                     } else if let Some(c) = const_int(a) {
                         (parse(b)?, c)
                     } else {
                         return None;
                     };
-                    let offset = inner.3.checked_add(add)?;
-                    let min_v = if inner.4 > 0 {
-                        let shifted = i64::from(inner.4) + i64::from(add);
+                    inner.offset = inner.offset.checked_add(add)?;
+                    inner.min_val = if inner.min_val > 0 {
+                        let shifted = i64::from(inner.min_val) + i64::from(add);
                         if shifted <= 0 {
                             return None;
                         }
@@ -218,14 +267,21 @@ impl DomainExpr {
                     } else {
                         0
                     };
-                    Some((inner.0, inner.1, inner.2, offset, min_v))
+                    inner.max_expr = inner.max_expr.map(|m| {
+                        DomainExpr::Binary(
+                            DomainOp::Add,
+                            Box::new(m),
+                            Box::new(DomainExpr::Int(i64::from(add))),
+                        )
+                    });
+                    Some(inner)
                 }
                 DomainExpr::Binary(DomainOp::Sub, a, b) => {
                     let sub = const_int(b)?;
-                    let inner = parse(a)?;
-                    let offset = inner.3.checked_sub(sub)?;
-                    let min_v = if inner.4 > 0 {
-                        let shifted = i64::from(inner.4) - i64::from(sub);
+                    let mut inner = parse(a)?;
+                    inner.offset = inner.offset.checked_sub(sub)?;
+                    inner.min_val = if inner.min_val > 0 {
+                        let shifted = i64::from(inner.min_val) - i64::from(sub);
                         if shifted <= 0 {
                             return None;
                         }
@@ -233,7 +289,14 @@ impl DomainExpr {
                     } else {
                         0
                     };
-                    Some((inner.0, inner.1, inner.2, offset, min_v))
+                    inner.max_expr = inner.max_expr.map(|m| {
+                        DomainExpr::Binary(
+                            DomainOp::Sub,
+                            Box::new(m),
+                            Box::new(DomainExpr::Int(i64::from(sub))),
+                        )
+                    });
+                    Some(inner)
                 }
                 _ => None,
             }

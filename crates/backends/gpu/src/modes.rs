@@ -57,6 +57,7 @@ impl WgpuBackend {
             target: _,
             highs: _,
             indirect_bad_check: _,
+            indirect_args: _,
             bound_inputs: _,
             bound_textures,
             temp_buffers,
@@ -648,6 +649,7 @@ impl WgpuBackend {
         target_count: usize,
         element_count: usize,
         output_words: usize,
+        indirect_args: Option<&wgpu::Buffer>,
         timing: Option<&Timing>,
         keep_buffers: &mut Vec<wgpu::Buffer>,
     ) -> wgpu::Buffer {
@@ -724,6 +726,21 @@ impl WgpuBackend {
             let (x, y) = wgsl::folded(groups);
             compute.dispatch_workgroups(x, y, 1);
         };
+        let dispatch_sources =
+            |encoder: &mut wgpu::CommandEncoder, pass: &Pass, group: &wgpu::BindGroup| {
+                let mut compute = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("entelechy scatter"),
+                    timestamp_writes: timing.map(|timing| timing.compute(None, Some(1))),
+                });
+                compute.set_pipeline(&pass.0);
+                compute.set_bind_group(0, group, &[]);
+                if let Some(args) = indirect_args {
+                    compute.dispatch_workgroups_indirect(args, 0);
+                } else {
+                    let (x, y) = wgsl::folded(over_sources);
+                    compute.dispatch_workgroups(x, y, 1);
+                }
+            };
         match scatter {
             Scatter::Sorted {
                 keys,
@@ -854,7 +871,7 @@ impl WgpuBackend {
                     .collect();
                 if !landed {
                     let group = bind(&apply.1, &with_winners);
-                    dispatch(encoder, apply, &group, &[], over_sources);
+                    dispatch_sources(encoder, apply, &group);
                     // The high words in, the low ones of the pairs that won.
                     if let Some(halves) = halves {
                         self.lows(
@@ -866,12 +883,12 @@ impl WgpuBackend {
                             target_count * output_words,
                         );
                         let group = bind(&halves.apply.1, &with_winners);
-                        dispatch(encoder, &halves.apply, &group, &[], over_sources);
+                        dispatch_sources(encoder, &halves.apply, &group);
                     }
                 }
                 if let Some(gather) = gather {
                     let group = bind(&gather.1, &with_winners);
-                    dispatch(encoder, gather, &group, &[], over_target);
+                    dispatch_sources(encoder, gather, &group);
                 }
                 if let Some(keys) = keys {
                     let group = bind(&keys.in_place.1, &common);

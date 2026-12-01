@@ -755,19 +755,22 @@ impl Layout {
                 let indirect_port =
                     matches!(group.manifest().mode, entelechy_ir::Mode::Scatter { .. })
                         .then(|| {
-                            if group.node.is_async
-                                || !runtime.supports_indirect_scatter(&group.version)
+                            if group.node.is_async {
+                                return None;
+                            }
+                            let spec = expr.indirect_rows_spec()?;
+                            if !runtime
+                                .supports_indirect_scatter(&group.version, spec.max_expr.is_some())
                             {
                                 return None;
                             }
-                            let (port_name, ..) = expr.indirect_rows_spec()?;
                             let slot = group
                                 .manifest()
                                 .inputs
                                 .iter()
-                                .position(|i| i.name == port_name)?;
+                                .position(|i| i.name == spec.port)?;
                             (group.manifest().inputs[slot].element() == Type::Int)
-                                .then_some(port_name)
+                                .then_some(spec.port)
                         })
                         .flatten();
                 for (in_port, _) in expr.values_read() {
@@ -2480,10 +2483,15 @@ impl Evaluator {
                         .map_err(|e| ExecutionError::Device(e.to_string()))?[0]
                         as i32;
                     let val = i64::from(raw) * i64::from(ic.scale) + i64::from(ic.offset);
-                    let clamped = if ic.min_val > 0 {
+                    let lo = if ic.min_val > 0 {
                         val.max(i64::from(ic.min_val))
                     } else {
                         val
+                    };
+                    let clamped = if ic.max_val > 0 {
+                        lo.min(i64::from(ic.max_val))
+                    } else {
+                        lo
                     };
                     let n = u32::try_from(clamped)
                         .ok()

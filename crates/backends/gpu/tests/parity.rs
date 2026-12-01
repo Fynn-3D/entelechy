@@ -8323,7 +8323,7 @@ fn batched_indirect_domain_check_shares_failure_slab_and_reports_non_positive() 
     )
     .unwrap();
     let prep = gpu.prepare(&scatter).unwrap();
-    assert!(gpu.supports_indirect_scatter(prep.as_ref(), &scatter));
+    assert!(gpu.supports_indirect_scatter(prep.as_ref(), &scatter, false));
     let mut host = Host::new(4 << 20);
     let base_words = vec![10u32; 8];
     let base = host
@@ -8355,6 +8355,7 @@ fn batched_indirect_domain_check_shares_failure_slab_and_reports_non_positive() 
             scale: 1,
             offset: 0,
             min_val: 0,
+            max_val: 0,
         };
         let mut scope = Scope::new(&mut host, all());
         let (outs, chk) = gpu
@@ -9402,7 +9403,7 @@ fn browser_page_parks_with_host_batches_can_fail_and_indirect_scatter() {
     )
     .unwrap();
     let ps = gpu.prepare(&scat_mod).unwrap();
-    assert!(gpu.supports_indirect_scatter(ps.as_ref(), &scat_mod));
+    assert!(gpu.supports_indirect_scatter(ps.as_ref(), &scat_mod, false));
     let base_h = host
         .adopt(
             entelechy_abi::FieldData::from_values(
@@ -9442,6 +9443,7 @@ fn browser_page_parks_with_host_batches_can_fail_and_indirect_scatter() {
                     scale: 1,
                     offset: 0,
                     min_val: 0,
+                    max_val: 0,
                 },
             )
             .unwrap()
@@ -9761,6 +9763,179 @@ fn tiled_stencil_fusion_matches_cpu_and_unfused_across_radii_narrow_f16_and_odd_
                 assert!(
                     (g[ch] - c[ch]).abs() <= 1e-5,
                     "R=2 8x8 wide tiled mismatch at {w}x{h} px {i} ch {ch}: gpu={g:?} cpu={c:?}"
+                );
+            }
+        }
+    }
+}
+
+/// Sparse worklist `Combine::Last` scatter onto a 2D `Grid<Vec4>` driven by a
+/// GPU-resident active tile count (`max_val` upper bound) executes all passes
+/// (entry, apply, sparse source-driven gather) indirectly on the GPU and
+/// matches the CPU interpreter bit for bit, including overlapping writes,
+/// untouched cells, `count == 0` lower clamp, and `max_val` upper clamp.
+#[test]
+fn sparse_indirect_last_tile_scatter_matches_cpu() {
+    let Some(gpu) = gpu() else {
+        return;
+    };
+    let module = compile(
+        "kernel test.sparse_tile_shade@1 {
+            requires { field.read; field.write; }
+            input tiles: Rows<Int>;
+            input count_buf: Rows<Int>;
+            input base: Grid<Vec4>;
+            output result: Grid<Vec4>;
+            struct Write { at: Vec2; val: Vec4; }
+            scatter over tiles into base with last {
+                let tid = element();
+                let tile_idx = tid / 16;
+                let local = tid % 16;
+                let tile_id = at(tiles, tile_idx);
+                if tile_id < 0 {
+                    return Write { at: vec2(-1.0, -1.0), val: vec4(0.0, 0.0, 0.0, 0.0) };
+                }
+                // 4x4 tiles over a 16x12 grid (4 tiles wide x 3 tiles tall = 12 tiles).
+                // Tile IDs may repeat in `tiles` to exercise deterministic `last` overwrite.
+                let tx = tile_id % 4;
+                let ty = tile_id / 4;
+                let px = float(tx * 4 + (local % 4));
+                let py = float(ty * 4 + (local / 4));
+                let tint = float(tile_idx + 1) * 0.25;
+                return Write {
+                    at: vec2(px, py),
+                    val: vec4(tint, px * 0.05, py * 0.05, 1.0)
+                };
+            }
+        }",
+    )
+    .unwrap();
+    let prep = gpu.prepare(&module).unwrap();
+    // Non-emitting `Combine::Last` requires a Host-known upper bound (`bounded = true`).
+    assert!(!gpu.supports_indirect_scatter(prep.as_ref(), &module, false));
+    assert!(gpu.supports_indirect_scatter(prep.as_ref(), &module, true));
+
+    let mut host = Host::new(8 << 20);
+    let w = 16u32;
+    let h = 12u32;
+    let mut base_words = Vec::with_capacity((w * h * 4) as usize);
+    for i in 0..(w * h) {
+        let base_v = (i as f32) * 0.001;
+        base_words.extend_from_slice(&[
+            base_v.to_bits(),
+            0.1f32.to_bits(),
+            0.2f32.to_bits(),
+            0.5f32.to_bits(),
+        ]);
+    }
+    let base_h = host
+        .adopt(
+            entelechy_abi::FieldData::from_values(
+                entelechy_abi::Schema::new(vec![entelechy_abi::Scalar::Float; 4]),
+                Domain::Grid(w, h),
+                &base_words,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+    // Active tile list with duplicate tile 5 (tests deterministic `last` winning
+    // over earlier tile_idx) and `-1` sentinel padding for empty dispatches.
+    let tile_list: [i32; 6] = [2, 5, 9, 5, -1, -1];
+    let tile_words: Vec<u32> = tile_list.iter().map(|&v| v as u32).collect();
+    let tiles_h = host
+        .adopt(
+            entelechy_abi::FieldData::from_values(
+                entelechy_abi::Schema::new(vec![entelechy_abi::Scalar::Int]),
+                Domain::Rows(tile_list.len() as u32),
+                &tile_words,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+    // Test 3 cases:
+    //  - raw=4 tiles (64 threads, including duplicate tile 5 overwrite)
+    //  - raw=0 tiles (clamped to min_val=16 threads -> reads tile 0? use sentinel tiles)
+    //  - raw=10 tiles (clamped to max_val=96 threads = 6 tiles!)
+    for (raw_count, tiles_override) in [(4i32, None), (0i32, Some([-1i32; 6])), (10i32, None)] {
+        let active_tiles = match tiles_override {
+            Some(arr) => {
+                let words: Vec<u32> = arr.iter().map(|&v| v as u32).collect();
+                host.adopt(
+                    entelechy_abi::FieldData::from_values(
+                        entelechy_abi::Schema::new(vec![entelechy_abi::Scalar::Int]),
+                        Domain::Rows(arr.len() as u32),
+                        &words,
+                    )
+                    .unwrap(),
+                )
+                .unwrap()
+            }
+            None => tiles_h,
+        };
+        gpu.evaluation_begun();
+        let count_h = host
+            .adopt(
+                entelechy_abi::FieldData::from_values(
+                    entelechy_abi::Schema::new(vec![entelechy_abi::Scalar::Int]),
+                    Domain::Rows(1),
+                    &[raw_count as u32],
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let ic = entelechy_rules::IndirectCount {
+            slot: 1,
+            index: 0,
+            scale: 16,
+            offset: 0,
+            min_val: 16,
+            max_val: 6 * 16,
+        };
+        let (outs, chk) = gpu
+            .execute_indirect_scatter(
+                prep.as_ref(),
+                &module,
+                &Invocation {
+                    inputs: vec![active_tiles, count_h, base_h],
+                    params: vec![],
+                    domain: Domain::Rows(1),
+                    context: Context::default(),
+                },
+                &mut Scope::new(&mut host, all()),
+                ic,
+            )
+            .expect("bounded indirect last scatter supported")
+            .unwrap();
+        let mark = gpu.submitted().unwrap();
+        if let Some(c) = chk {
+            c.wait().unwrap();
+        }
+        mark.wait().unwrap();
+        let gpu_px = materialized(&gpu, &mut host, outs[0]);
+
+        // Reference CPU execution over the exact clamped row count.
+        let expected_rows = (raw_count * 16).clamp(16, 6 * 16) as u32;
+        let cpu_out = CpuBackend
+            .execute(
+                &module,
+                &Invocation {
+                    inputs: vec![active_tiles, count_h, base_h],
+                    params: vec![],
+                    domain: Domain::Rows(expected_rows),
+                    context: Context::default(),
+                },
+                &mut Scope::new(&mut host, all()),
+            )
+            .unwrap()[0];
+        let cpu_px = host.image(cpu_out).unwrap().pixels().to_vec();
+        assert_eq!(gpu_px.len(), cpu_px.len());
+        for (i, (g, c)) in gpu_px.iter().zip(&cpu_px).enumerate() {
+            for ch in 0..4 {
+                assert!(
+                    (g[ch] - c[ch]).abs() <= 1e-6,
+                    "sparse indirect last mismatch raw={raw_count} px {i} ch {ch}: gpu={g:?} cpu={c:?}"
                 );
             }
         }

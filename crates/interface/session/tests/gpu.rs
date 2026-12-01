@@ -675,3 +675,165 @@ output result <- twice.result;
         .unwrap();
     assert_eq!(input(&session).host, 300_000 * 4, "brought back once, kept");
 }
+
+#[test]
+fn sparse_tile_worklist_indirect_scatter_stays_on_device_and_matches_cpu() {
+    // End-to-end sparse tile dispatch: classify tiles -> exclusive scan ->
+    // compact active tile list -> bounded indirect scatter with Combine::Last
+    // (`domain = min(max(value(active_count.result), 1), count(tiles)) * 16`).
+    // Every pass stays on the device with zero GPU->CPU readback and matches
+    // the CPU reference interpreter bit-for-bit across dynamic active counts.
+    let Some(gpu) = gpu() else { return };
+    let sources = [
+        "kernel test.tile_bg@1 {
+            requires { field.write; }
+            output result: Grid<Vec4>;
+            compute {
+                let p = coord();
+                return vec4(p.x * 0.01, p.y * 0.01, 0.0, 1.0);
+            }
+        }",
+        "kernel test.tile_zeros@1 {
+            requires { field.write; }
+            output result: Rows<Int>;
+            compute { return -1; }
+        }",
+        "kernel test.tile_flags@1 {
+            requires { field.write; time.read; }
+            output result: Rows<Int>;
+            compute {
+                let t = element();
+                let phase = int(time() + 0.5);
+                if (phase == 0) { return 0; }
+                if (phase == 1) {
+                    if (t == 1 || t == 5 || t == 10) { return 1; }
+                    return 0;
+                }
+                if (t % 2 == 0 || t == 9) { return 1; }
+                return 0;
+            }
+        }",
+        "kernel test.tile_scan@1 {
+            requires { field.read; field.write; }
+            input flags: Rows<Int>;
+            output result: Rows<Int>;
+            prefix over flags with sum {
+                return int(sample(flags) != 0);
+            }
+        }",
+        "kernel test.tile_count@1 {
+            requires { field.read; field.write; }
+            input flags: Rows<Int>;
+            output result: Rows<Int>;
+            compute over flags { return int(sample(flags) != 0); }
+            merge(a, b) { return a + b; }
+        }",
+        "kernel test.tile_compact@1 {
+            requires { field.read; field.write; }
+            input flags: Rows<Int>;
+            input offsets: Rows<Int>;
+            input empty: Rows<Int>;
+            output result: Rows<Int>;
+            struct Pair { at: Int; value: Int; }
+            scatter over flags into empty with max {
+                let t = element();
+                if (at(flags, t) == 0) {
+                    return Pair { at: -1, value: 0 };
+                }
+                return Pair { at: at(offsets, t) - 1, value: t };
+            }
+        }",
+        "kernel test.tile_shade@1 {
+            requires { field.read; field.write; time.read; }
+            input tiles: Rows<Int>;
+            input active: Rows<Int>;
+            input target: Grid<Vec4>;
+            output result: Grid<Vec4>;
+            struct Pair { at: Vec2; value: Vec4; }
+            scatter over tiles into target with last {
+                let i = element();
+                let n_active = at(active, 0);
+                let slot = i / 16;
+                if (slot >= n_active) {
+                    return Pair { at: vec2(-1.0, -1.0), value: vec4(0.0, 0.0, 0.0, 0.0) };
+                }
+                let tile_id = at(tiles, slot);
+                if (tile_id < 0) {
+                    return Pair { at: vec2(-1.0, -1.0), value: vec4(0.0, 0.0, 0.0, 0.0) };
+                }
+                let local = i % 16;
+                let tx = tile_id % 4;
+                let ty = tile_id / 4;
+                let px = tx * 4 + (local % 4);
+                let py = ty * 4 + (local / 4);
+                let phase = time();
+                return Pair {
+                    at: vec2(float(px), float(py)),
+                    value: vec4(float(tile_id + 1), float(local), phase, 1.0),
+                };
+            }
+        }",
+    ];
+    let scene = "
+        node bg: test.tile_bg@1 { domain = vec2(16, 12); }
+        node empty_tiles: test.tile_zeros@1 { domain = 12; }
+        node flags: test.tile_flags@1 { domain = 12; }
+        node offsets: test.tile_scan@1 { flags <- flags.result; }
+        node active: test.tile_count@1 { flags <- flags.result; }
+        node tiles: test.tile_compact@1 {
+            flags <- flags.result;
+            offsets <- offsets.result;
+            empty <- empty_tiles.result;
+        }
+        node shaded: test.tile_shade@1 {
+            tiles <- tiles.result;
+            active <- active.result;
+            target <- bg.result;
+            domain = min(max(value(active), 1), count(tiles)) * 16;
+        }
+        output result <- shaded.result;
+    ";
+    let graph = entelechy_scene::parse(scene).unwrap();
+    let backend: Box<dyn Backend> = Box::new(gpu);
+    let mut gpu_rt = entelechy_kernel::Runtime::with_backend(1 << 24, backend);
+    gpu_rt.set_small(0);
+    let mut cpu_rt =
+        entelechy_kernel::Runtime::with_backend(1 << 24, Box::new(entelechy_cpu::CpuBackend));
+    for src in sources {
+        load(&mut gpu_rt, src);
+        load(&mut cpu_rt, src);
+    }
+    let mut gpu_eval = entelechy_graph::Evaluator::new();
+    let mut cpu_eval = entelechy_graph::Evaluator::new();
+    let empty = std::collections::BTreeMap::new();
+    let no_params = std::collections::BTreeMap::new();
+    for phase in [0.0_f64, 1.0, 2.0] {
+        let ctx = Context {
+            time: phase,
+            ..Context::default()
+        };
+        let gpu_report = gpu_eval
+            .evaluate(&graph, &mut gpu_rt, &empty, &ctx, &no_params)
+            .unwrap();
+        let cpu_report = cpu_eval
+            .evaluate(&graph, &mut cpu_rt, &empty, &ctx, &no_params)
+            .unwrap();
+        let downloaded: u64 = gpu_report.placements.iter().map(|p| p.downloaded).sum();
+        assert_eq!(
+            downloaded, 0,
+            "phase {phase}: sparse indirect tile scatter must not read back to Host: {:?}",
+            gpu_report.placements
+        );
+        assert_eq!(
+            gpu_rt.host().resident_count(),
+            gpu_rt.host().live(),
+            "phase {phase}: all fields stay device-resident until observed"
+        );
+        let gpu_pixels = gpu_rt.image(gpu_report.output).unwrap().pixels().to_vec();
+        let cpu_pixels = cpu_rt.image(cpu_report.output).unwrap().pixels().to_vec();
+        assert_eq!(
+            gpu_pixels, cpu_pixels,
+            "phase {phase}: GPU sparse indirect tile shading must match CPU bit-for-bit"
+        );
+    }
+}

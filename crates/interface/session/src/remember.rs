@@ -127,8 +127,14 @@ impl Backend for Remembered {
         self.inner
             .execute_checked(made(prepared), module, invocation, scope)
     }
-    fn supports_indirect_scatter(&self, prepared: &dyn Prepared, module: &Validated) -> bool {
-        self.inner.supports_indirect_scatter(made(prepared), module)
+    fn supports_indirect_scatter(
+        &self,
+        prepared: &dyn Prepared,
+        module: &Validated,
+        bounded: bool,
+    ) -> bool {
+        self.inner
+            .supports_indirect_scatter(made(prepared), module, bounded)
     }
     fn execute_indirect_scatter(
         &self,

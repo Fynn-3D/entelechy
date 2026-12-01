@@ -1267,6 +1267,7 @@ impl Backend for WgpuBackend {
             target,
             highs,
             indirect_bad_check: _,
+            indirect_args: _,
         } = staged;
         // The map pass's output is the result, unless a reduction folds it or a
         // scatter combines it into its target.
@@ -1315,6 +1316,7 @@ impl Backend for WgpuBackend {
                 output_domain.count(),
                 element_count,
                 output_words,
+                None,
                 timing_set.as_ref(),
                 &mut temp_buffers,
             ),
@@ -1569,8 +1571,13 @@ impl Backend for WgpuBackend {
         }
     }
 
-    fn supports_indirect_scatter(&self, _prepared: &dyn Prepared, module: &Validated) -> bool {
-        self.supports_indirect_scatter_impl(module)
+    fn supports_indirect_scatter(
+        &self,
+        _prepared: &dyn Prepared,
+        module: &Validated,
+        bounded: bool,
+    ) -> bool {
+        self.supports_indirect_scatter_impl(module, bounded)
     }
 
     fn execute_indirect_scatter(
@@ -2051,8 +2058,14 @@ impl Backend for GpuBackend {
             .execute_repeated(prepared, module, invocation, scope, repeat, chain)
     }
 
-    fn supports_indirect_scatter(&self, prepared: &dyn Prepared, module: &Validated) -> bool {
-        self.inner().supports_indirect_scatter(prepared, module)
+    fn supports_indirect_scatter(
+        &self,
+        prepared: &dyn Prepared,
+        module: &Validated,
+        bounded: bool,
+    ) -> bool {
+        self.inner()
+            .supports_indirect_scatter(prepared, module, bounded)
     }
 
     fn execute_indirect_scatter(

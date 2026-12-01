@@ -13,10 +13,10 @@ struct IndirectSpec {
     scale: i32,
     offset: i32,
     min_val: u32,
+    max_val: u32,
     ctx_words: u32,
     pad0: u32,
     pad1: u32,
-    pad2: u32,
 };
 
 @group(0) @binding(0) var<uniform> spec: IndirectSpec;
@@ -33,7 +33,8 @@ fn main() {
     }
     let raw = bitcast<i32>(count_buf[spec.index]);
     let val = raw * spec.scale + spec.offset;
-    let clamped = select(val, max(val, i32(spec.min_val)), spec.min_val > 0u);
+    let lo = select(val, max(val, i32(spec.min_val)), spec.min_val > 0u);
+    let clamped = select(lo, min(lo, i32(spec.max_val)), spec.max_val > 0u);
     let bad = spec.min_val == 0u && clamped <= 0i;
     let n = select(0u, u32(clamped), clamped > 0i);
     let groups = (n + 63u) / 64u;
@@ -125,8 +126,8 @@ pub(crate) fn spec_bytes(ic: IndirectCount, ctx_words: u32) -> [u8; 32] {
         ic.scale as u32,
         ic.offset as u32,
         ic.min_val,
+        ic.max_val,
         ctx_words,
-        0,
         0,
         0,
     ];
@@ -304,10 +305,14 @@ impl Check for IndirectDomainCheck {
 }
 
 impl WgpuBackend {
-    pub(crate) fn supports_indirect_scatter_impl(&self, module: &entelechy_ir::Validated) -> bool {
+    pub(crate) fn supports_indirect_scatter_impl(
+        &self,
+        module: &entelechy_ir::Validated,
+        bounded: bool,
+    ) -> bool {
         matches!(module.manifest.mode, entelechy_ir::Mode::Scatter { .. })
-            && !wgsl::emitted_pairs(module).is_empty()
             && wgsl::scatter_plan(module) != wgsl::ScatterPlan::Sorted
+            && (!wgsl::emitted_pairs(module).is_empty() || bounded)
     }
 
     pub(crate) fn execute_indirect_scatter_impl(
@@ -318,14 +323,14 @@ impl WgpuBackend {
         scope: &mut entelechy_abi::Scope<'_>,
         indirect: IndirectCount,
     ) -> Option<Result<entelechy_rules::backend::Checked, ExecutionError>> {
-        if !self.supports_indirect_scatter_impl(module) {
+        if !self.supports_indirect_scatter_impl(module, indirect.max_val > 0) {
             return None;
         }
         let pipeline = match self.built_for(prepared, module, invocation, scope) {
             Ok(p) => p,
             Err(e) => return Some(Err(e)),
         };
-        if !pipeline.emits {
+        if !pipeline.emits && indirect.max_val == 0 {
             return None;
         }
         let prep = match self
@@ -360,6 +365,20 @@ impl WgpuBackend {
         let encoding = self.waiter_control.begin_encoding();
         let output_domain = scope.size(invocation.inputs[base as usize])?;
         crate::stage::outputs_fit(module, output_domain, scope)?;
+        let stage_domain = if pipeline.emits {
+            entelechy_abi::Domain::Rows(1)
+        } else {
+            let pairs_domain = entelechy_abi::Domain::Rows(indirect.max_val.max(1));
+            if let Some(pair_schema) =
+                entelechy_ir::schema_of(module.entry.result_type(), &module.structs)
+            {
+                scope.can_hold(&[
+                    (&module.manifest.outputs[0].ty.schema, output_domain),
+                    (&pair_schema, pairs_domain),
+                ])?;
+            }
+            pairs_domain
+        };
         let timing_set = self.timing_set(2);
         let allow_batch = self.batch.can_batch(self.measured(), &self.frames);
         let staged = self.stage_with_indirect(
@@ -367,7 +386,7 @@ impl WgpuBackend {
             module,
             invocation,
             scope,
-            entelechy_abi::Domain::Rows(1),
+            stage_domain,
             timing_set.as_ref(),
             usize::MAX,
             allow_batch,
@@ -396,6 +415,7 @@ impl WgpuBackend {
             target,
             highs,
             indirect_bad_check,
+            indirect_args,
         } = staged;
         let final_buffer = if let Some(scatter) = pipeline.scatter.as_ref() {
             self.combine(
@@ -411,6 +431,7 @@ impl WgpuBackend {
                 output_domain.count(),
                 element_count,
                 output_words,
+                indirect_args.as_ref(),
                 timing_set.as_ref(),
                 &mut temp_buffers,
             )

@@ -641,15 +641,16 @@ pub(crate) fn emit_name(pair: Type) -> String {
     }
 }
 
-/// Emits `last`'s gather pass: each target element takes its winning
-/// pair's value, if any.
+/// Emits `last`'s sparse source-driven gather pass: one invocation per source
+/// pair (`i in 0..n`), writing only when `winner[at] == i + 1u` so untouched
+/// target cells stay intact and sparse/indirect dispatches run only over active
+/// sources rather than the whole target.
 pub fn emit_scatter_gather(module: &Module) -> String {
     let Mode::Scatter { base, .. } = module.manifest.mode else {
         return String::new();
     };
     let target = &module.manifest.inputs[base as usize];
     let stride = target.ty.schema.value_words();
-    let slot = CONTEXT_HEAD + base as usize;
     let mut out = scatter_header(module, Some(false), Half::Whole, &winners_binding(true));
     let mut words = Vec::new();
     value_words(
@@ -669,19 +670,20 @@ pub fn emit_scatter_gather(module: &Module) -> String {
         "
 @compute @workgroup_size({SCATTER_WORKGROUP}, 1, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
-    let count = bitcast<u32>(ctx[{slot}].x) * bitcast<u32>(ctx[{slot}].y) * bitcast<u32>(ctx[{slot}].z);
-    let e = gid.x + gid.y * {SCATTER_SPAN}u;
-    if (e >= count) {{
+    let n = bitcast<u32>(ctx[0].x) * bitcast<u32>(ctx[0].y) * bitcast<u32>(ctx[1].z);
+    let i = gid.x + gid.y * {SCATTER_SPAN}u;
+    if (i >= n) {{
         return;
     }}
-    let w = winner[e];
-    if (w == 0u) {{
+    let p = load_pair(i);
+    {}
+    if (winner[at] != i + 1u) {{
         return;
     }}
-    let p = load_pair(w - 1u);
-    let b = e * {stride}u;
+    let b = at * {stride}u;
 {stores}
-}}"
+}}",
+        scatter_address(module, "return;")
     );
     out
 }

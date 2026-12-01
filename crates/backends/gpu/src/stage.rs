@@ -114,6 +114,9 @@ pub(crate) struct Staged {
     /// unclamped GPU-driven indirect scatter domain resolved to a non-positive
     /// row count.
     pub(crate) indirect_bad_check: Option<crate::indirect::StagedIndirectBad>,
+    /// Indirect dispatch argument buffer `[gx, gy, 1, bad]` for downstream
+    /// scatter apply/gather passes when indirect dispatch is active.
+    pub(crate) indirect_args: Option<wgpu::Buffer>,
 }
 
 /// The domain the entry maps over: a reduction's and a scatter's first
@@ -1352,6 +1355,7 @@ impl WgpuBackend {
             target: target.map(|(_, _, buffer)| buffer),
             highs,
             indirect_bad_check,
+            indirect_args: indirect_prep.map(|ip| ip.indirect_args),
         })
     }
 }

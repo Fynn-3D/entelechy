@@ -25,6 +25,10 @@ pub struct IndirectCount {
     /// Lower clamp bound (`>= 1` statically guarantees a non-empty rows domain;
     /// `0` means no clamp and non-positive results fail domain validation).
     pub min_val: u32,
+    /// Upper clamp bound (`>= 1` caps the indirect row count on the device and
+    /// bounds temporary pair storage for non-emitting parallel scatters;
+    /// `0` means no upper clamp).
+    pub max_val: u32,
 }
 
 /// An operation a backend performs natively: device access, not a Kernel.
@@ -709,8 +713,16 @@ pub trait Backend: Send + Sync {
 
     /// Whether this backend can execute `module` as an indirect scatter driven
     /// by a GPU-resident count without reading the count back to Host memory.
-    fn supports_indirect_scatter(&self, prepared: &dyn Prepared, module: &Validated) -> bool {
-        let _ = (prepared, module);
+    /// `bounded` is true when the domain expression carries a Host-known upper
+    /// clamp (`max_val >= 1`), allowing non-emitting parallel scatters to size
+    /// their temporary pair buffer without reading the count back.
+    fn supports_indirect_scatter(
+        &self,
+        prepared: &dyn Prepared,
+        module: &Validated,
+        bounded: bool,
+    ) -> bool {
+        let _ = (prepared, module, bounded);
         false
     }
 

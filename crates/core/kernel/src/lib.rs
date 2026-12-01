@@ -2108,7 +2108,7 @@ impl Runtime {
 
     /// Whether `version` can execute on the main backend as a GPU-driven
     /// indirect scatter driven by a device-resident count (zero GPU->CPU readback).
-    pub fn supports_indirect_scatter(&self, version: &KernelVersion) -> bool {
+    pub fn supports_indirect_scatter(&self, version: &KernelVersion, bounded: bool) -> bool {
         let Body::Kernel { run, prepared, .. } = &version.body else {
             return false;
         };
@@ -2116,7 +2116,7 @@ impl Runtime {
             && self.building(version, prepared.as_ref()).is_none()
             && self
                 .backend
-                .supports_indirect_scatter(prepared.as_ref(), run)
+                .supports_indirect_scatter(prepared.as_ref(), run, bounded)
     }
 
     /// Executes a `Mode::Scatter` whose 1D execution count stays on the device

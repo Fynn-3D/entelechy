@@ -905,3 +905,44 @@ fn order_hoists_value_count_producers_and_defers_consumers() {
         ]
     );
 }
+
+#[test]
+fn indirect_rows_spec_parses_bounded_tile_worklist_domains() {
+    use entelechy_graph::{DomainExpr, DomainOp};
+    // min(max(value(kept_count), 1), count(tiles)) * 64
+    let expr = DomainExpr::Binary(
+        DomainOp::Mul,
+        Box::new(DomainExpr::Call(
+            "min".into(),
+            vec![
+                DomainExpr::Call(
+                    "max".into(),
+                    vec![
+                        DomainExpr::Value("kept_count".into(), 0),
+                        DomainExpr::Int(1),
+                    ],
+                ),
+                DomainExpr::Count("tiles".into()),
+            ],
+        )),
+        Box::new(DomainExpr::Int(64)),
+    );
+    let spec = expr
+        .indirect_rows_spec()
+        .expect("bounded worklist domain parses as indirect spec");
+    assert_eq!(spec.port, "kept_count");
+    assert_eq!(spec.index, 0);
+    assert_eq!(spec.scale, 64);
+    assert_eq!(spec.offset, 0);
+    assert_eq!(spec.min_val, 64);
+    let max_expr = spec.max_expr.expect("upper bound expression preserved");
+    let resolved = max_expr
+        .resolve(
+            &|name| (name == "tiles").then_some(Domain::Rows(150)),
+            &|_| None,
+            &|_| None,
+            &|_, _| None,
+        )
+        .unwrap();
+    assert_eq!(resolved, Domain::Rows(150 * 64));
+}

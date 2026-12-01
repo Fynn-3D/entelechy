@@ -72,20 +72,31 @@ enum CompiledParam {
     Fault(EvaluateError),
 }
 
+struct CompiledIndirect {
+    slot: usize,
+    index: u32,
+    scale: i32,
+    offset: i32,
+    min_val: u32,
+    max_expr: Option<DomainExpr>,
+}
+
+struct CompiledDomainExpr {
+    expr: DomainExpr,
+    measured: Result<(), EvaluateError>,
+    /// Manifest input slots read by `value(port)` in `expr`.
+    value_slots: Vec<Option<usize>>,
+    /// GPU-driven indirect scatter row-count descriptor when `expr` is a
+    /// 1D count derived from an `Int` input port on a `Mode::Scatter` node.
+    indirect: Option<CompiledIndirect>,
+}
+
 enum CompiledDomain {
     Reduce,
     ReduceFault,
     Literal(Domain),
     FirstInput,
-    Expr {
-        expr: DomainExpr,
-        measured: Result<(), EvaluateError>,
-        /// Manifest input slots read by `value(port)` in `expr`.
-        value_slots: Vec<Option<usize>>,
-        /// GPU-driven indirect scatter row-count descriptor when `expr` is a
-        /// 1D count derived from an `Int` input port on a `Mode::Scatter` node.
-        indirect: Option<entelechy_kernel::IndirectCount>,
-    },
+    Expr(Box<CompiledDomainExpr>),
 }
 
 /// Result of binding a compiled group: handles and cache key ready to check
@@ -321,31 +332,31 @@ impl CompiledPlan {
                                 if matches!(manifest.mode, entelechy_ir::Mode::Scatter { .. })
                                     && !node.is_async
                                 {
-                                    expr.indirect_rows_spec().and_then(
-                                        |(port_name, index, scale, offset, min_val)| {
-                                            let slot = manifest
-                                                .inputs
-                                                .iter()
-                                                .position(|i| i.name == port_name)?;
-                                            (manifest.inputs[slot].element() == Type::Int)
-                                                .then_some(entelechy_kernel::IndirectCount {
-                                                    slot,
-                                                    index,
-                                                    scale,
-                                                    offset,
-                                                    min_val,
-                                                })
-                                        },
-                                    )
+                                    expr.indirect_rows_spec().and_then(|spec| {
+                                        let slot = manifest
+                                            .inputs
+                                            .iter()
+                                            .position(|i| i.name == spec.port)?;
+                                        (manifest.inputs[slot].element() == Type::Int).then_some(
+                                            CompiledIndirect {
+                                                slot,
+                                                index: spec.index,
+                                                scale: spec.scale,
+                                                offset: spec.offset,
+                                                min_val: spec.min_val,
+                                                max_expr: spec.max_expr,
+                                            },
+                                        )
+                                    })
                                 } else {
                                     None
                                 };
-                            CompiledDomain::Expr {
+                            CompiledDomain::Expr(Box::new(CompiledDomainExpr {
                                 expr: expr.clone(),
                                 measured: measured(node, manifest, expr),
                                 value_slots,
                                 indirect,
-                            }
+                            }))
                         }
                         None => CompiledDomain::FirstInput,
                     }
@@ -591,12 +602,13 @@ impl Evaluator {
             CompiledDomain::FirstInput => {
                 first_domain.ok_or_else(|| EvaluateError::NoDomain(node.id.clone()))?
             }
-            CompiledDomain::Expr {
-                expr,
-                measured,
-                value_slots,
-                indirect,
-            } => {
+            CompiledDomain::Expr(compiled_expr) => {
+                let CompiledDomainExpr {
+                    expr,
+                    measured,
+                    value_slots,
+                    indirect,
+                } = compiled_expr.as_ref();
                 measured.clone()?;
                 let manifest = group.version.manifest();
                 let mut read_cold = Vec::new();
@@ -614,28 +626,68 @@ impl Evaluator {
                 // GPU-driven indirect scatter: when the count lives only on the
                 // device and the backend supports indirect scatter dispatch,
                 // keep the count on the GPU with zero GPU->CPU readback!
-                let can_indirect = if let Some(ic) = *indirect
+                let resolved_indirect = if let Some(ci) = indirect
                     && !self.trial
                     && cold.is_empty()
-                    && runtime.supports_indirect_scatter(&group.version)
-                    && let Some(count_handle) = expr_domains[ic.slot].0
+                    && let Some(count_handle) = expr_domains[ci.slot].0
                 {
-                    let count = expr_domains[ic.slot].1.count();
-                    count <= VALUE_MAX_ELEMENTS
-                        && (ic.index as usize) < count
-                        && runtime.host().data(count_handle).is_err()
-                        && runtime
-                            .host()
-                            .resident(count_handle)
-                            .ok()
-                            .flatten()
-                            .is_some()
+                    let max_val = match &ci.max_expr {
+                        None => Some(0u32),
+                        Some(max_e) => {
+                            let port = |name: &str| {
+                                manifest
+                                    .inputs
+                                    .iter()
+                                    .position(|input| input.name == name)
+                                    .map(|index| expr_domains[index].1)
+                            };
+                            let param = |name: &str| {
+                                manifest
+                                    .params
+                                    .iter()
+                                    .position(|p| p.name == name)
+                                    .map(|index| params[index].clone())
+                                    .or_else(|| graph_param(scene.graph, name, scene.params))
+                            };
+                            let no_element = |_: &str, _: u32| None;
+                            match max_e.resolve(
+                                &port,
+                                &param,
+                                &window_context(context),
+                                &no_element,
+                            ) {
+                                Ok(Domain::Rows(cap)) if cap > 0 && cap >= ci.min_val => Some(cap),
+                                _ => None,
+                            }
+                        }
+                    };
+                    max_val.and_then(|max_val| {
+                        let count = expr_domains[ci.slot].1.count();
+                        let ok = runtime.supports_indirect_scatter(&group.version, max_val > 0)
+                            && count <= VALUE_MAX_ELEMENTS
+                            && (ci.index as usize) < count
+                            && runtime.host().data(count_handle).is_err()
+                            && runtime
+                                .host()
+                                .resident(count_handle)
+                                .ok()
+                                .flatten()
+                                .is_some();
+                        ok.then_some(entelechy_kernel::IndirectCount {
+                            slot: ci.slot,
+                            index: ci.index,
+                            scale: ci.scale,
+                            offset: ci.offset,
+                            min_val: ci.min_val,
+                            max_val,
+                        })
+                    })
                 } else {
-                    false
+                    None
                 };
-                if can_indirect {
-                    indirect_dispatch = *indirect;
-                    Domain::Rows(1)
+                if let Some(ic) = resolved_indirect {
+                    indirect_dispatch = Some(ic);
+                    Domain::Rows(ic.max_val.max(1))
                 } else {
                     let fields: Vec<Option<Handle>> =
                         expr_domains.iter().map(|(h, _)| *h).collect();
