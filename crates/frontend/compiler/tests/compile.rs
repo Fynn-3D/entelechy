@@ -547,7 +547,7 @@ fn functions_with_field_parameters_are_instantiated_per_port() {
 fn math_builtins_take_vectors_and_broadcast_floats() {
     let module = compile(
         "kernel test.math@1 { requires { field.write; } output result: Rows<Vec3>; compute {
-            let v = vec3(-1.5, 0.25, 2.0);
+            let v = vec3(float(element()) - 1.5, 0.25, 2.0);
             let a = clamp(v, 0.0, 1.0) + min(v, 0.5) + max(v, 0.5) + mix(v, v * 2.0, v) + pow(v, 2.0);
             let b = ceil(v) + round(v) + sign(v) + log(abs(v)) + tan(v) + asin(clamp(v, -1.0, 1.0)) + acos(clamp(v, -1.0, 1.0)) + atan(v);
             let n = sign(-3) + abs(-2);
