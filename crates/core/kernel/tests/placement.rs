@@ -388,13 +388,28 @@ fn finish_ordered_builds_only_on_ordered_backend_without_touching_device() {
     );
     assert_eq!(ord_prep.load(Ordering::SeqCst), 2);
     assert_eq!(ord_fin.load(Ordering::SeqCst), 1);
+    let stage = |name: &str| {
+        runtime
+            .progress()
+            .now()
+            .seeds
+            .iter()
+            .find(|seed| seed.id.name() == name)
+            .map(|seed| seed.stage)
+    };
+    assert_ne!(
+        stage("test.small"),
+        Some(entelechy_kernel::Stage::Built),
+        "side-channel ordered warmup must not mark a kernel as built on the device"
+    );
 
     // Calling finish_ordered on an already-routed kernel finishes it on ordered
-    // without preparing it a second time.
+    // without preparing it a second time, and records its primary build stage.
     preparer.finish_ordered(&routed);
     assert_eq!(dev_fin.load(Ordering::SeqCst), 0);
     assert_eq!(ord_prep.load(Ordering::SeqCst), 2);
     assert_eq!(ord_fin.load(Ordering::SeqCst), 2);
+    assert_eq!(stage("test.routed"), Some(entelechy_kernel::Stage::Built));
 }
 
 #[test]

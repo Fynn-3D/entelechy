@@ -79,12 +79,12 @@ pub fn optimize(module: Module) -> Module {
     };
     let functions: Vec<Function> = module
         .functions
-        .iter()
-        .map(|f| pre_ctx.function(f))
+        .into_iter()
+        .map(|f| pre_ctx.function_owned(f))
         .collect();
-    let entry = pre_ctx.function(&module.entry);
-    let merge = module.merge.as_ref().map(|f| pre_ctx.function(f));
-    let init = module.init.as_ref().map(|f| pre_ctx.function(f));
+    let entry = pre_ctx.function_owned(module.entry);
+    let merge = module.merge.map(|f| pre_ctx.function_owned(f));
+    let init = module.init.map(|f| pre_ctx.function_owned(f));
     let (functions, entry, merge, init) = pre_ctx.read_through(functions, entry, merge, init);
     let (functions, entry, merge, init) = crate::specialize::specialize_const_args(
         &module.structs,
@@ -101,45 +101,45 @@ pub fn optimize(module: Module) -> Module {
         writers: &writers,
         memories: &memories,
     };
+    // Count calls across all callers once in O(N) instead of O(F^2 * N):
+    // functions precede their callers, so each function's count equals calls
+    // from later functions plus entry/merge/init.
+    let mut module_call_counts = vec![0usize; functions.len()];
+    for (caller_idx, f) in functions.iter().enumerate() {
+        count_calls_below(&f.body, caller_idx, &mut module_call_counts);
+    }
+    count_calls_vec(&entry.body, &mut module_call_counts);
+    if let Some(f) = &merge {
+        count_calls_vec(&f.body, &mut module_call_counts);
+    }
+    if let Some(f) = &init {
+        count_calls_vec(&f.body, &mut module_call_counts);
+    }
     // Functions precede their callers, so a written-out call is already
     // optimized.
     // Whether each is short enough to write out, judged once, as it is
     // optimized.
     let mut inlined: Vec<Function> = Vec::with_capacity(functions.len());
     let mut inlinable: Vec<bool> = Vec::with_capacity(functions.len());
-    for (idx, function) in functions.iter().enumerate() {
-        let flattened = inline_calls(function, &inlined, &inlinable);
-        let optimized = ctx.function(&flattened);
-        let mut module_calls = 0usize;
-        let mut count_in = |body: &[Instruction]| {
-            let mut m = HashMap::new();
-            count_calls(body, &mut m);
-            module_calls = module_calls.saturating_add(m.get(&(idx as u32)).copied().unwrap_or(0));
-        };
-        for later in &functions[idx + 1..] {
-            count_in(&later.body);
-        }
-        count_in(&entry.body);
-        if let Some(f) = &merge {
-            count_in(&f.body);
-        }
-        if let Some(f) = &init {
-            count_in(&f.body);
-        }
+    let mut inlined_sizes: Vec<usize> = Vec::with_capacity(functions.len());
+    for (idx, function) in functions.into_iter().enumerate() {
+        let flattened = inline_calls(function, &inlined, &inlinable, &inlined_sizes);
+        let optimized = ctx.function_owned(flattened);
+        let module_calls = module_call_counts[idx];
         let body_size = size(&optimized.body);
         let allow_dup = body_size <= TINY_INLINE_LIMIT
             || module_calls <= 1
             || module_calls.saturating_sub(1).saturating_mul(body_size) <= INLINE_DUP_LIMIT;
-        inlinable.push(allow_dup && writes_out(&optimized, &module.structs));
+        let can_inline = allow_dup && writes_out(&optimized, body_size, &module.structs);
+        inlinable.push(can_inline);
+        inlined_sizes.push(if can_inline { body_size } else { usize::MAX });
         inlined.push(optimized);
     }
-    let entry = ctx.function(&inline_calls(&entry, &inlined, &inlinable));
-    let merge = merge
-        .as_ref()
-        .map(|f| ctx.function(&inline_calls(f, &inlined, &inlinable)));
-    let init = init
-        .as_ref()
-        .map(|f| ctx.function(&inline_calls(f, &inlined, &inlinable)));
+    let entry = ctx.function_owned(inline_calls(entry, &inlined, &inlinable, &inlined_sizes));
+    let merge =
+        merge.map(|f| ctx.function_owned(inline_calls(f, &inlined, &inlinable, &inlined_sizes)));
+    let init =
+        init.map(|f| ctx.function_owned(inline_calls(f, &inlined, &inlinable, &inlined_sizes)));
     let post_writers = crate::validate::writers(&inlined);
     let post_ctx = Ctx {
         structs: &module.structs,
@@ -172,11 +172,7 @@ pub fn carried_builders(module: &Module) -> Option<Module> {
             matches!(&instruction.op, Op::Each { count, body }
                 if *count as usize * size(&body.body) > UNROLL_LIMIT
                     && counts_at_run_time(&body.body))
-                || instruction
-                    .op
-                    .blocks()
-                    .iter()
-                    .any(|block| holds(&block.body))
+                || instruction.op.any_block(|block| holds(&block.body))
         })
     }
     let functions = module
@@ -245,9 +241,9 @@ fn leads_of(function: &Function, k: u32) -> Option<Leads> {
             if let Some(lead) = lead {
                 leads.insert(instruction.id.0, lead);
             }
-            for block in instruction.op.blocks() {
-                walk(&block.body, k, leads);
-            }
+            instruction
+                .op
+                .for_each_block(|block| walk(&block.body, k, leads));
         }
     }
     let mut leads = HashMap::new();
@@ -279,15 +275,15 @@ fn leads_of(function: &Function, k: u32) -> Option<Leads> {
                 Op::Loop { init, bound, .. } => {
                     !roots.contains(&init.0) && !bound.is_some_and(|b| roots.contains(&b.0))
                 }
-                other => !operands(other).iter().any(|o| roots.contains(&o.0)),
+                other => !other.any_operand(|o| roots.contains(&o.0)),
             };
             if !ok {
                 return false;
             }
-            for block in instruction.op.blocks() {
-                if roots.contains(&block.result.0) || !check(&block.body, roots, calls) {
-                    return false;
-                }
+            if instruction.op.any_block(|block| {
+                roots.contains(&block.result.0) || !check(&block.body, roots, calls)
+            }) {
+                return false;
             }
         }
         true
@@ -415,7 +411,7 @@ impl Ctx<'_> {
                 }
                 instruction.op = Op::Call(callee, args.clone());
             }
-            for block in instruction.op.blocks_mut() {
+            instruction.op.for_each_block_mut(|block| {
                 self.rewrite(
                     &mut block.body,
                     leads,
@@ -425,7 +421,7 @@ impl Ctx<'_> {
                     address,
                     base,
                 );
-            }
+            });
         }
     }
 
@@ -538,9 +534,9 @@ impl Ctx<'_> {
                     }
                     _ => {}
                 }
-                for block in instruction.op.blocks() {
-                    scan(&block.body, memories, types, reads);
-                }
+                instruction
+                    .op
+                    .for_each_block(|block| scan(&block.body, memories, types, reads));
             }
         }
         scan(body, self.memories, &mut types, &mut reads);
@@ -589,9 +585,9 @@ impl Ctx<'_> {
                 }
                 instruction.op = Op::Call(callee, args);
             }
-            for block in instruction.op.blocks_mut() {
+            instruction.op.for_each_block_mut(|block| {
                 self.redirect_body(&mut block.body, types, reads, functions, made, changed);
-            }
+            });
         }
     }
 }
@@ -608,9 +604,9 @@ pub(crate) fn callees_first(
             if let Op::Call(callee, _) = &instruction.op {
                 out.push(*callee);
             }
-            for block in instruction.op.blocks() {
-                callees(&block.body, out);
-            }
+            instruction
+                .op
+                .for_each_block(|block| callees(&block.body, out));
         }
     }
     fn visit(index: usize, functions: &[Function], placed: &mut Vec<bool>, order: &mut Vec<usize>) {
@@ -630,9 +626,9 @@ pub(crate) fn callees_first(
             if let Op::Call(callee, _) = &mut instruction.op {
                 *callee = to[*callee as usize];
             }
-            for block in instruction.op.blocks_mut() {
-                renumber(&mut block.body, to);
-            }
+            instruction
+                .op
+                .for_each_block_mut(|block| renumber(&mut block.body, to));
         }
     }
     let mut placed = vec![false; functions.len()];
@@ -666,15 +662,11 @@ pub(crate) fn callees_first(
 /// unused document helper neither decides what devices take it nor is
 /// emitted. The rest keep their order.
 fn prune(mut module: Module) -> Module {
-    fn calls(body: &[Instruction], found: &mut Vec<bool>) {
+    fn calls(body: &[Instruction], found: &mut [bool]) {
         for instruction in body {
             match &instruction.op {
                 Op::Call(callee, _) => found[*callee as usize] = true,
-                op => {
-                    for block in op.blocks() {
-                        calls(&block.body, found);
-                    }
-                }
+                op => op.for_each_block(|block| calls(&block.body, found)),
             }
         }
     }
@@ -682,11 +674,7 @@ fn prune(mut module: Module) -> Module {
         for instruction in body {
             match &mut instruction.op {
                 Op::Call(callee, _) => *callee = to[*callee as usize],
-                op => {
-                    for block in op.blocks_mut() {
-                        renumber(&mut block.body, to);
-                    }
-                }
+                op => op.for_each_block_mut(|block| renumber(&mut block.body, to)),
             }
         }
     }
@@ -699,8 +687,7 @@ fn prune(mut module: Module) -> Module {
     // Callees precede callers, so one backward pass finds every use.
     for index in (0..count).rev() {
         if used[index] {
-            let body = module.functions[index].body.clone();
-            calls(&body, &mut used);
+            calls(&module.functions[index].body, &mut used);
         }
     }
     if used.iter().all(|&u| u) {
@@ -733,33 +720,51 @@ fn prune(mut module: Module) -> Module {
 
 /// How many instructions a body holds, nested blocks counted.
 pub(crate) fn size(body: &[Instruction]) -> usize {
-    body.iter()
-        .map(|instruction| {
-            1 + instruction
-                .op
-                .blocks()
-                .iter()
-                .map(|block| size(&block.body))
-                .sum::<usize>()
-        })
-        .sum()
+    let mut total = body.len();
+    for instruction in body {
+        instruction
+            .op
+            .for_each_block(|block| total += size(&block.body));
+    }
+    total
 }
 
 /// The greatest value id a body defines, nested blocks counted.
 pub(crate) fn highest(body: &[Instruction]) -> u32 {
-    body.iter()
-        .map(|instruction| {
-            let nested = instruction
+    let mut max_id = 0u32;
+    for instruction in body {
+        max_id = max_id.max(instruction.id.0);
+        instruction
+            .op
+            .for_each_block(|block| max_id = max_id.max(highest(&block.body)));
+    }
+    max_id
+}
+
+/// Whether `body` contains any `Op::Each` at any nesting depth.
+fn has_each(body: &[Instruction]) -> bool {
+    body.iter().any(|instruction| {
+        matches!(instruction.op, Op::Each { .. })
+            || instruction.op.any_block(|block| has_each(&block.body))
+    })
+}
+
+/// Whether `body` contains any `Op::If` at any nesting depth.
+fn has_if(body: &[Instruction]) -> bool {
+    body.iter().any(|instruction| {
+        matches!(instruction.op, Op::If { .. })
+            || instruction.op.any_block(|block| has_if(&block.body))
+    })
+}
+
+/// Whether `body` contains any `Op::Loop` or `Op::Each` at any nesting depth.
+fn has_loop_or_each(body: &[Instruction]) -> bool {
+    body.iter().any(|instruction| {
+        matches!(instruction.op, Op::Loop { .. } | Op::Each { .. })
+            || instruction
                 .op
-                .blocks()
-                .iter()
-                .map(|block| highest(&block.body))
-                .max()
-                .unwrap_or(0);
-            instruction.id.0.max(nested)
-        })
-        .max()
-        .unwrap_or(0)
+                .any_block(|block| has_loop_or_each(&block.body))
+    })
 }
 
 /// `body` with each short `each` builder written out, innermost first:
@@ -778,9 +783,9 @@ fn unrolled(
     let mut out = Vec::with_capacity(body.len());
     for instruction in body {
         let mut instruction = instruction.clone();
-        for block in instruction.op.blocks_mut() {
+        instruction.op.for_each_block_mut(|block| {
             block.body = unrolled(&block.body, structs, next, carry);
-        }
+        });
         let long_and_timed = |count: u32, body: &Block| {
             count as usize * size(&body.body) > UNROLL_LIMIT && counts_at_run_time(&body.body)
         };
@@ -819,9 +824,7 @@ fn counts_at_run_time(body: &[Instruction]) -> bool {
         matches!(instruction.op, Op::Loop { bound: Some(_), .. })
             || instruction
                 .op
-                .blocks()
-                .iter()
-                .any(|block| counts_at_run_time(&block.body))
+                .any_block(|block| counts_at_run_time(&block.body))
     })
 }
 
@@ -977,10 +980,10 @@ fn rehoisted(
             other => rename(other, &renamed),
         }
         let inner = own && !matches!(op, Op::Loop { .. });
-        for block in op.blocks_mut() {
+        op.for_each_block_mut(|block| {
             block.body = rehoisted(&block.body, inner, outer, map, outer_ty);
             block.result = *map.get(&block.result.0).unwrap_or(&block.result);
-        }
+        });
         out.push(Instruction {
             id: instruction.id,
             ty: instruction.ty,
@@ -1081,10 +1084,10 @@ fn copied(
             other => rename(other, &|id| map(ids, id)),
         }
         let inner = own && !matches!(op, Op::Loop { .. } | Op::Each { .. });
-        for block in op.blocks_mut() {
+        op.for_each_block_mut(|block| {
             block.body = copied(&block.body, position, inner, ids, next);
             block.result = map(ids, block.result);
-        }
+        });
         ids.insert(instruction.id.0, fresh);
         copy.push(Instruction {
             id: fresh,
@@ -1100,18 +1103,17 @@ fn copied(
 /// the return value takes the call's place.
 /// Whether a call to `callee` is written out where it is made: it gives
 /// one value and is short, or takes a wide argument and is not long.
-fn writes_out(callee: &Function, structs: &[StructDef]) -> bool {
+fn writes_out(callee: &Function, body_size: usize, structs: &[StructDef]) -> bool {
     if callee.results.len() != 1 {
         return false;
     }
-    let size = size(&callee.body);
     let widest = callee
         .args
         .iter()
         .map(|ty| crate::words(structs, *ty))
         .max()
         .unwrap_or(0);
-    size <= INLINE_LIMIT || (widest >= BIG_ARG_WORDS && size <= INLINE_BIG_LIMIT)
+    body_size <= INLINE_LIMIT || (widest >= BIG_ARG_WORDS && body_size <= INLINE_BIG_LIMIT)
 }
 
 fn count_calls(body: &[Instruction], counts: &mut HashMap<u32, usize>) {
@@ -1119,48 +1121,81 @@ fn count_calls(body: &[Instruction], counts: &mut HashMap<u32, usize>) {
         if let Op::Call(callee, _) = &instruction.op {
             *counts.entry(*callee).or_insert(0) += 1;
         }
-        for block in instruction.op.blocks() {
-            count_calls(&block.body, counts);
-        }
+        instruction
+            .op
+            .for_each_block(|block| count_calls(&block.body, counts));
     }
 }
 
-fn inline_calls(function: &Function, functions: &[Function], inlinable: &[bool]) -> Function {
-    if !inlinable.iter().any(|yes| *yes) {
-        return function.clone();
-    }
-    let sizes: Vec<usize> = functions
-        .iter()
-        .enumerate()
-        .map(|(idx, f)| {
-            if inlinable.get(idx).copied().unwrap_or(false) {
-                size(&f.body)
-            } else {
-                usize::MAX
+fn count_calls_below(body: &[Instruction], caller_idx: usize, counts: &mut [usize]) {
+    for instruction in body {
+        if let Op::Call(callee, _) = &instruction.op {
+            let idx = *callee as usize;
+            if idx < caller_idx
+                && let Some(slot) = counts.get_mut(idx)
+            {
+                *slot = slot.saturating_add(1);
             }
-        })
-        .collect();
+        }
+        instruction
+            .op
+            .for_each_block(|block| count_calls_below(&block.body, caller_idx, counts));
+    }
+}
+
+fn count_calls_vec(body: &[Instruction], counts: &mut [usize]) {
+    for instruction in body {
+        if let Op::Call(callee, _) = &instruction.op
+            && let Some(slot) = counts.get_mut(*callee as usize)
+        {
+            *slot = slot.saturating_add(1);
+        }
+        instruction
+            .op
+            .for_each_block(|block| count_calls_vec(&block.body, counts));
+    }
+}
+
+fn inline_calls(
+    function: Function,
+    functions: &[Function],
+    inlinable: &[bool],
+    sizes: &[usize],
+) -> Function {
+    if !inlinable.iter().any(|yes| *yes) {
+        return function;
+    }
     let mut call_counts = HashMap::new();
     count_calls(&function.body, &mut call_counts);
+    if !call_counts
+        .keys()
+        .any(|&callee| inlinable.get(callee as usize).copied().unwrap_or(false))
+    {
+        return function;
+    }
     let mut pass = Inline {
         functions,
         inlinable,
-        sizes: &sizes,
+        sizes,
         call_counts: &call_counts,
         grown: size(&function.body),
         alias: HashMap::new(),
         next: highest(&function.body) + 1,
     };
-    let body = pass.block(&function.body);
+    let body = pass.block(function.body);
     Function {
-        name: function.name.clone(),
-        args: function.args.clone(),
+        name: function.name,
+        args: function.args,
         body,
-        results: function.results.iter().map(|id| pass.map(*id)).collect(),
+        results: function
+            .results
+            .into_iter()
+            .map(|id| pass.map(id))
+            .collect(),
         bindings: function
             .bindings
-            .iter()
-            .map(|(id, name)| (pass.map(*id), name.clone()))
+            .into_iter()
+            .map(|(id, name)| (pass.map(id), name))
             .collect(),
     }
 }
@@ -1214,73 +1249,99 @@ impl Inline<'_> {
         id
     }
 
-    fn nested(&mut self, block: &Block) -> Block {
-        let body = self.block(&block.body);
+    fn nested(&mut self, block: Block) -> Block {
+        let body = self.block(block.body);
         Block {
             body,
             result: self.map(block.result),
         }
     }
 
-    fn block(&mut self, instructions: &[Instruction]) -> Vec<Instruction> {
+    fn block(&mut self, instructions: Vec<Instruction>) -> Vec<Instruction> {
         let mut out = Vec::with_capacity(instructions.len());
         for instruction in instructions {
-            if let Op::Call(callee, args) = &instruction.op
-                && self.should_inline(*callee)
+            if let Op::Call(callee, ref args) = instruction.op
+                && self.should_inline(callee)
             {
                 let operands: Vec<ValueId> = args.iter().map(|id| self.map(*id)).collect();
-                let body = self.functions[*callee as usize].clone();
+                let callee_fn = &self.functions[callee as usize];
                 let mut ids: HashMap<u32, ValueId> = HashMap::new();
-                self.written(&body.body, &operands, &mut ids, &mut out);
-                let result = Self::renamed(body.results[0], &ids, &operands, &body);
+                self.written(&callee_fn.body, &operands, &mut ids, &mut out);
+                let result = Self::renamed(callee_fn.results[0], &ids, &operands, callee_fn);
                 self.alias.insert(instruction.id.0, result);
                 continue;
             }
-            let op = match &instruction.op {
+            let mut op = instruction.op;
+            match &mut op {
                 Op::If {
                     condition,
                     then,
                     otherwise,
-                } => Op::If {
-                    condition: self.map(*condition),
-                    then: self.nested(then),
-                    otherwise: self.nested(otherwise),
-                },
+                } => {
+                    *condition = self.map(*condition);
+                    let empty = Block {
+                        body: Vec::new(),
+                        result: ValueId(0),
+                    };
+                    *then = self.nested(std::mem::replace(then, empty));
+                    let empty = Block {
+                        body: Vec::new(),
+                        result: ValueId(0),
+                    };
+                    *otherwise = self.nested(std::mem::replace(otherwise, empty));
+                }
                 Op::Match {
                     scrutinee,
                     arms,
                     otherwise,
-                } => Op::Match {
-                    scrutinee: self.map(*scrutinee),
-                    arms: arms
-                        .iter()
-                        .map(|(values, block)| (values.clone(), self.nested(block)))
-                        .collect(),
-                    otherwise: self.nested(otherwise),
-                },
+                } => {
+                    *scrutinee = self.map(*scrutinee);
+                    for (_, block) in arms {
+                        let empty = Block {
+                            body: Vec::new(),
+                            result: ValueId(0),
+                        };
+                        *block = self.nested(std::mem::replace(block, empty));
+                    }
+                    let empty = Block {
+                        body: Vec::new(),
+                        result: ValueId(0),
+                    };
+                    *otherwise = self.nested(std::mem::replace(otherwise, empty));
+                }
                 Op::Loop {
-                    count,
                     bound,
                     init,
                     until,
                     body,
-                } => Op::Loop {
-                    count: *count,
-                    bound: bound.map(|id| self.map(id)),
-                    init: self.map(*init),
-                    until: until.as_ref().map(|block| self.nested(block)),
-                    body: self.nested(body),
-                },
-                Op::Each { count, body } => Op::Each {
-                    count: *count,
-                    body: self.nested(body),
-                },
-                other => {
-                    let mut op = other.clone();
-                    rename(&mut op, &|id| self.map(id));
-                    op
+                    ..
+                } => {
+                    if let Some(bound) = bound {
+                        *bound = self.map(*bound);
+                    }
+                    *init = self.map(*init);
+                    if let Some(until) = until {
+                        let empty = Block {
+                            body: Vec::new(),
+                            result: ValueId(0),
+                        };
+                        *until = self.nested(std::mem::replace(until, empty));
+                    }
+                    let empty = Block {
+                        body: Vec::new(),
+                        result: ValueId(0),
+                    };
+                    *body = self.nested(std::mem::replace(body, empty));
                 }
-            };
+                Op::Each { body, .. } => {
+                    let empty = Block {
+                        body: Vec::new(),
+                        result: ValueId(0),
+                    };
+                    *body = self.nested(std::mem::replace(body, empty));
+                }
+                other => rename(other, &|id| self.map(id)),
+            }
             out.push(Instruction {
                 id: instruction.id,
                 ty: instruction.ty,
@@ -1393,13 +1454,11 @@ fn find_op(body: &[Instruction], id: ValueId) -> Option<&Op> {
         if instruction.id == id {
             return Some(&instruction.op);
         }
-        let nested = instruction
+        if let Some(nested) = instruction
             .op
-            .blocks()
-            .into_iter()
-            .find_map(|block| find_op(&block.body, id));
-        if nested.is_some() {
-            return nested;
+            .find_map_block(|block| find_op(&block.body, id))
+        {
+            return Some(nested);
         }
     }
     None
@@ -1425,89 +1484,110 @@ struct Read {
 
 impl Ctx<'_> {
     pub(crate) fn function(&self, function: &Function) -> Function {
+        self.function_owned(function.clone())
+    }
+
+    pub(crate) fn function_owned(&self, function: Function) -> Function {
+        let Function {
+            name,
+            args,
+            body,
+            results,
+            bindings,
+        } = function;
         // Short builders are written out first, so their positions fold.
-        let mut next = highest(&function.body) + 1;
-        let body = unrolled(&function.body, self.structs, &mut next, false);
+        let mut next = highest(&body) + 1;
+        let body = if has_each(&body) {
+            unrolled(&body, self.structs, &mut next, false)
+        } else {
+            body
+        };
         // Short-circuits fold first, so a loop may lift what they compute.
-        let body = self.folded(&body);
-        let body = self.hoisted(&body);
-        let (body, narrowed) = self.narrowed(&body);
+        let body = if has_if(&body) {
+            self.folded(body)
+        } else {
+            body
+        };
+        let body = if has_loop_or_each(&body) {
+            self.hoisted(body)
+        } else {
+            body
+        };
+        let (body, narrowed) = if self.has_narrowable_read(&body) {
+            self.narrowed(body)
+        } else {
+            (body, HashSet::new())
+        };
         // A narrowed-away read loses its binding name, so a trace shows
         // only work the Kernel does.
-        let bindings: Vec<(ValueId, String)> = function
-            .bindings
-            .iter()
-            .filter(|(id, _)| !narrowed.contains(&id.0))
-            .cloned()
-            .collect();
-        let function = &Function {
-            name: function.name.clone(),
-            args: function.args.clone(),
-            body,
-            results: function.results.clone(),
-            bindings,
+        let bindings: Vec<(ValueId, String)> = if narrowed.is_empty() {
+            bindings
+        } else {
+            bindings
+                .into_iter()
+                .filter(|(id, _)| !narrowed.contains(&id.0))
+                .collect()
         };
-        let mut pass = Simplify {
-            ctx: self,
-            alias: HashMap::new(),
-            defs: HashMap::new(),
-            scopes: Vec::new(),
-        };
-        let body = pass.block(&function.body);
-        let results: Vec<ValueId> = function.results.iter().map(|id| pass.map(*id)).collect();
-        let bindings: Vec<(ValueId, String)> = function
-            .bindings
-            .iter()
-            .map(|(id, name)| (pass.map(*id), name.clone()))
+        let cap = (next as usize).max(1);
+        let mut pass = Simplify::new(self, cap);
+        let body = pass.block(body);
+        let results: Vec<ValueId> = results.into_iter().map(|id| pass.map(id)).collect();
+        let bindings: Vec<(ValueId, String)> = bindings
+            .into_iter()
+            .map(|(id, name)| (pass.map(id), name))
             .collect();
         let bound: HashSet<u32> = bindings.iter().map(|(id, _)| id.0).collect();
-        let body = self.matched(body, &bound);
-        let (body, results, bindings, narrowed_branches) = crate::specialize::narrow_branch_structs(
-            self.structs,
-            body,
-            &results,
-            &bindings,
-            &bound,
-        );
-        let (body, results, bindings) = if narrowed_branches {
-            let mut pass2 = Simplify {
-                ctx: self,
-                alias: HashMap::new(),
-                defs: HashMap::new(),
-                scopes: Vec::new(),
-            };
-            let body = pass2.block(&body);
-            let results: Vec<ValueId> = results.iter().map(|id| pass2.map(*id)).collect();
-            let bindings: Vec<(ValueId, String)> = bindings
-                .iter()
-                .map(|(id, name)| (pass2.map(*id), name.clone()))
-                .collect();
-            (body, results, bindings)
+        let body = if has_if(&body) {
+            self.matched(body, &bound, cap)
         } else {
-            (body, results, bindings)
+            body
+        };
+        let (body, results, bindings, narrowed_branches) =
+            crate::specialize::narrow_branch_structs(self.structs, body, results, bindings, &bound);
+        let (body, results, bindings, sweep_cap) = if narrowed_branches {
+            let cap2 = (highest(&body) as usize).saturating_add(1);
+            let mut pass2 = Simplify::new(self, cap2);
+            let body = pass2.block(body);
+            let results: Vec<ValueId> = results.into_iter().map(|id| pass2.map(id)).collect();
+            let bindings: Vec<(ValueId, String)> = bindings
+                .into_iter()
+                .map(|(id, name)| (pass2.map(id), name))
+                .collect();
+            (body, results, bindings, cap2)
+        } else {
+            (body, results, bindings, cap)
         };
         // Dead values go; what a result, a binding or an effect needs stays.
-        let mut used: HashMap<u32, ()> = HashMap::new();
+        let mut used = DenseSet::new(sweep_cap);
         for id in results.iter().chain(bindings.iter().map(|(id, _)| id)) {
-            used.insert(id.0, ());
+            used.insert(id.0);
         }
-        let body = self.sweep(body, &mut used);
-        // Pre-order numbering again.
-        let mut renumber = Renumber {
-            ids: BTreeMap::new(),
-            next: 0,
-        };
-        let body = renumber.block(&body);
+        let mut body = self.sweep(body, &mut used);
+        // Pre-order numbering again, mutating in place without cloning Ops.
+        let mut renumber = Renumber::new(sweep_cap);
+        renumber.block(&mut body);
         Function {
-            name: function.name.clone(),
-            args: function.args.clone(),
+            name,
+            args,
             body,
-            results: results.iter().map(|id| renumber.map(*id)).collect(),
+            results: results.into_iter().map(|id| renumber.map(id)).collect(),
             bindings: bindings
                 .into_iter()
-                .filter_map(|(id, name)| renumber.ids.get(&id.0).map(|&new| (ValueId(new), name)))
+                .filter_map(|(id, name)| renumber.get(id.0).map(|new| (ValueId(new), name)))
                 .collect(),
         }
+    }
+
+    fn has_narrowable_read(&self, body: &[Instruction]) -> bool {
+        body.iter().any(|instruction| {
+            let own = match &instruction.op {
+                Op::At(input, _) | Op::Sample(input) => self.narrowable(*input, instruction.ty),
+                _ => false,
+            };
+            own || instruction
+                .op
+                .any_block(|block| self.has_narrowable_read(&block.body))
+        })
     }
 
     /// The body reading only the words it uses: a part taken out of a
@@ -1515,7 +1595,7 @@ impl Ctx<'_> {
     /// read stays while anything wants it; the sweep drops it otherwise.
     /// Memories are left alone, since a `put` would split part from copy.
     /// Returns the body and the whole reads left unused.
-    fn narrowed(&self, body: &[Instruction]) -> (Vec<Instruction>, HashSet<u32>) {
+    fn narrowed(&self, body: Vec<Instruction>) -> (Vec<Instruction>, HashSet<u32>) {
         let mut reads: HashMap<u32, Read> = HashMap::new();
         let mut narrowed: HashSet<u32> = HashSet::new();
         let body = self.narrow_body(body, &mut reads, &mut narrowed);
@@ -1524,7 +1604,7 @@ impl Ctx<'_> {
 
     fn narrow_body(
         &self,
-        body: &[Instruction],
+        body: Vec<Instruction>,
         reads: &mut HashMap<u32, Read>,
         narrowed: &mut HashSet<u32>,
     ) -> Vec<Instruction> {
@@ -1570,39 +1650,39 @@ impl Ctx<'_> {
                     continue;
                 }
             }
-            let op = match &instruction.op {
-                Op::At(input, at) if self.narrowable(*input, instruction.ty) => {
+            let op = match instruction.op {
+                Op::At(input, at) if self.narrowable(input, instruction.ty) => {
                     reads.insert(
                         instruction.id.0,
                         Read {
-                            input: *input,
-                            at: Some(*at),
+                            input,
+                            at: Some(at),
                             element: instruction.ty,
                             whole: instruction.id,
                             path: Vec::new(),
                         },
                     );
-                    instruction.op.clone()
+                    Op::At(input, at)
                 }
-                Op::Sample(input) if self.narrowable(*input, instruction.ty) => {
+                Op::Sample(input) if self.narrowable(input, instruction.ty) => {
                     reads.insert(
                         instruction.id.0,
                         Read {
-                            input: *input,
+                            input,
                             at: None,
                             element: instruction.ty,
                             whole: instruction.id,
                             path: Vec::new(),
                         },
                     );
-                    instruction.op.clone()
+                    Op::Sample(input)
                 }
                 Op::If {
                     condition,
                     then,
                     otherwise,
                 } => Op::If {
-                    condition: *condition,
+                    condition,
                     then: self.narrow_block(then, reads, narrowed),
                     otherwise: self.narrow_block(otherwise, reads, narrowed),
                 },
@@ -1611,12 +1691,10 @@ impl Ctx<'_> {
                     arms,
                     otherwise,
                 } => Op::Match {
-                    scrutinee: *scrutinee,
+                    scrutinee,
                     arms: arms
-                        .iter()
-                        .map(|(values, block)| {
-                            (values.clone(), self.narrow_block(block, reads, narrowed))
-                        })
+                        .into_iter()
+                        .map(|(values, block)| (values, self.narrow_block(block, reads, narrowed)))
                         .collect(),
                     otherwise: self.narrow_block(otherwise, reads, narrowed),
                 },
@@ -1627,19 +1705,17 @@ impl Ctx<'_> {
                     until,
                     body,
                 } => Op::Loop {
-                    count: *count,
-                    bound: *bound,
-                    init: *init,
-                    until: until
-                        .as_ref()
-                        .map(|block| self.narrow_block(block, reads, narrowed)),
+                    count,
+                    bound,
+                    init,
+                    until: until.map(|block| self.narrow_block(block, reads, narrowed)),
                     body: self.narrow_block(body, reads, narrowed),
                 },
                 Op::Each { count, body } => Op::Each {
-                    count: *count,
+                    count,
                     body: self.narrow_block(body, reads, narrowed),
                 },
-                other => other.clone(),
+                other => other,
             };
             out.push(Instruction {
                 id: instruction.id,
@@ -1652,12 +1728,12 @@ impl Ctx<'_> {
 
     fn narrow_block(
         &self,
-        block: &Block,
+        block: Block,
         reads: &mut HashMap<u32, Read>,
         narrowed: &mut HashSet<u32>,
     ) -> Block {
         Block {
-            body: self.narrow_body(&block.body, reads, narrowed),
+            body: self.narrow_body(block.body, reads, narrowed),
             result: block.result,
         }
     }
@@ -1671,7 +1747,7 @@ impl Ctx<'_> {
 
     /// The body with every short-circuit whose other side is free and
     /// cannot fail written as one operation (`a && b` evaluates `b` always).
-    fn folded(&self, body: &[Instruction]) -> Vec<Instruction> {
+    fn folded(&self, body: Vec<Instruction>) -> Vec<Instruction> {
         let settled = |block: &Block| match (block.body.len(), block.body.first()) {
             (1, Some(instruction)) if instruction.id == block.result => match instruction.op {
                 Op::Const(Value::Bool(value)) => Some(value),
@@ -1696,7 +1772,7 @@ impl Ctx<'_> {
         };
         let mut out: Vec<Instruction> = Vec::with_capacity(body.len());
         for instruction in body {
-            let op = match &instruction.op {
+            let op = match instruction.op {
                 Op::If {
                     condition,
                     then,
@@ -1708,15 +1784,15 @@ impl Ctx<'_> {
                         (Some(true), None) if cheap(&otherwise) => {
                             let result = otherwise.result;
                             out.extend(otherwise.body);
-                            Op::Binary(BinaryOp::Or, *condition, result)
+                            Op::Binary(BinaryOp::Or, condition, result)
                         }
                         (None, Some(false)) if cheap(&then) => {
                             let result = then.result;
                             out.extend(then.body);
-                            Op::Binary(BinaryOp::And, *condition, result)
+                            Op::Binary(BinaryOp::And, condition, result)
                         }
                         _ => Op::If {
-                            condition: *condition,
+                            condition,
                             then,
                             otherwise,
                         },
@@ -1727,10 +1803,10 @@ impl Ctx<'_> {
                     arms,
                     otherwise,
                 } => Op::Match {
-                    scrutinee: *scrutinee,
+                    scrutinee,
                     arms: arms
-                        .iter()
-                        .map(|(values, block)| (values.clone(), self.folded_block(block)))
+                        .into_iter()
+                        .map(|(values, block)| (values, self.folded_block(block)))
                         .collect(),
                     otherwise: self.folded_block(otherwise),
                 },
@@ -1741,17 +1817,17 @@ impl Ctx<'_> {
                     until,
                     body,
                 } => Op::Loop {
-                    count: *count,
-                    bound: *bound,
-                    init: *init,
-                    until: until.as_ref().map(|block| self.folded_block(block)),
+                    count,
+                    bound,
+                    init,
+                    until: until.map(|block| self.folded_block(block)),
                     body: self.folded_block(body),
                 },
                 Op::Each { count, body } => Op::Each {
-                    count: *count,
+                    count,
                     body: self.folded_block(body),
                 },
-                other => other.clone(),
+                other => other,
             };
             out.push(Instruction {
                 id: instruction.id,
@@ -1762,9 +1838,9 @@ impl Ctx<'_> {
         out
     }
 
-    fn folded_block(&self, block: &Block) -> Block {
+    fn folded_block(&self, block: Block) -> Block {
         Block {
-            body: self.folded(&block.body),
+            body: self.folded(block.body),
             result: block.result,
         }
     }
@@ -1772,16 +1848,16 @@ impl Ctx<'_> {
     /// The body with each loop's invariant instructions (all operands from
     /// outside the loop) lifted before it. Only operations that cannot fail
     /// move, so a failing run reports the same failure.
-    fn hoisted(&self, body: &[Instruction]) -> Vec<Instruction> {
+    fn hoisted(&self, body: Vec<Instruction>) -> Vec<Instruction> {
         let mut out: Vec<Instruction> = Vec::with_capacity(body.len());
         for instruction in body {
-            let op = match &instruction.op {
+            let op = match instruction.op {
                 Op::If {
                     condition,
                     then,
                     otherwise,
                 } => Op::If {
-                    condition: *condition,
+                    condition,
                     then: self.hoisted_block(then),
                     otherwise: self.hoisted_block(otherwise),
                 },
@@ -1790,10 +1866,10 @@ impl Ctx<'_> {
                     arms,
                     otherwise,
                 } => Op::Match {
-                    scrutinee: *scrutinee,
+                    scrutinee,
                     arms: arms
-                        .iter()
-                        .map(|(values, block)| (values.clone(), self.hoisted_block(block)))
+                        .into_iter()
+                        .map(|(values, block)| (values, self.hoisted_block(block)))
                         .collect(),
                     otherwise: self.hoisted_block(otherwise),
                 },
@@ -1809,7 +1885,7 @@ impl Ctx<'_> {
                     let mut kept = Vec::with_capacity(inner.body.len());
                     // The loop's values are inside it until lifted out.
                     let mut within: HashSet<u32> = defined(&inner.body);
-                    if let Some(until) = until {
+                    if let Some(until) = &until {
                         within.extend(defined(&until.body));
                     }
                     for instruction in inner.body {
@@ -1824,9 +1900,9 @@ impl Ctx<'_> {
                                     | Op::Each { .. }
                                     | Op::Call(..)
                             )
-                            && operands(&instruction.op)
-                                .iter()
-                                .all(|operand| !within.contains(&operand.0));
+                            && !instruction
+                                .op
+                                .any_operand(|operand| within.contains(&operand.0));
                         if liftable {
                             within.remove(&instruction.id.0);
                             out.push(instruction);
@@ -1835,10 +1911,10 @@ impl Ctx<'_> {
                         }
                     }
                     Op::Loop {
-                        count: *count,
-                        bound: *bound,
-                        init: *init,
-                        until: until.as_ref().map(|block| self.hoisted_block(block)),
+                        count,
+                        bound,
+                        init,
+                        until: until.map(|block| self.hoisted_block(block)),
                         body: Block {
                             body: kept,
                             result: inner.result,
@@ -1863,9 +1939,9 @@ impl Ctx<'_> {
                                     | Op::Each { .. }
                                     | Op::Call(..)
                             )
-                            && operands(&instruction.op)
-                                .iter()
-                                .all(|operand| !within.contains(&operand.0));
+                            && !instruction
+                                .op
+                                .any_operand(|operand| within.contains(&operand.0));
                         if liftable {
                             within.remove(&instruction.id.0);
                             out.push(instruction);
@@ -1874,14 +1950,14 @@ impl Ctx<'_> {
                         }
                     }
                     Op::Each {
-                        count: *count,
+                        count,
                         body: Block {
                             body: kept,
                             result: inner.result,
                         },
                     }
                 }
-                other => other.clone(),
+                other => other,
             };
             out.push(Instruction {
                 id: instruction.id,
@@ -1892,9 +1968,9 @@ impl Ctx<'_> {
         out
     }
 
-    fn hoisted_block(&self, block: &Block) -> Block {
+    fn hoisted_block(&self, block: Block) -> Block {
         Block {
-            body: self.hoisted(&block.body),
+            body: self.hoisted(block.body),
             result: block.result,
         }
     }
@@ -1906,10 +1982,7 @@ impl Ctx<'_> {
             // it is written, never moved into a branch or shared.
             Op::Put(..) | Op::Emit(_) | Op::Spend(_) | Op::Look | Op::Exchange(..) => true,
             Op::Call(callee, _) => self.writers.get(*callee as usize).copied().unwrap_or(false),
-            other => other
-                .blocks()
-                .into_iter()
-                .any(|block| self.block_has_effects(block)),
+            other => other.any_block(|block| self.block_has_effects(block)),
         }
     }
 
@@ -1928,7 +2001,11 @@ impl Ctx<'_> {
             | Op::Carried
             | Op::Index
             | Op::Exchange(..) => false,
-            Op::If { .. } | Op::Match { .. } | Op::Loop { .. } | Op::Each { .. } => false,
+            Op::If { .. }
+            | Op::Match { .. }
+            | Op::Loop { .. }
+            | Op::Each { .. }
+            | Op::Lanes { .. } => false,
             Op::Call(callee, _) => !self.writers.get(*callee as usize).copied().unwrap_or(false),
             Op::Sample(input)
             | Op::At(input, _)
@@ -1943,10 +2020,10 @@ impl Ctx<'_> {
 
     /// Drops unneeded instructions of a block, marking what the kept ones
     /// need; visited last to first, so a use precedes its definition.
-    fn sweep(&self, body: Vec<Instruction>, used: &mut HashMap<u32, ()>) -> Vec<Instruction> {
+    fn sweep(&self, body: Vec<Instruction>, used: &mut DenseSet) -> Vec<Instruction> {
         let mut kept: Vec<Instruction> = Vec::with_capacity(body.len());
         for instruction in body.into_iter().rev() {
-            if !used.contains_key(&instruction.id.0) && !self.has_effects(&instruction.op) {
+            if !used.contains(instruction.id.0) && !self.has_effects(&instruction.op) {
                 continue;
             }
             let op = match instruction.op {
@@ -1955,7 +2032,7 @@ impl Ctx<'_> {
                     then,
                     otherwise,
                 } => {
-                    used.insert(condition.0, ());
+                    used.insert(condition.0);
                     Op::If {
                         condition,
                         then: self.sweep_block(then, used),
@@ -1967,7 +2044,7 @@ impl Ctx<'_> {
                     arms,
                     otherwise,
                 } => {
-                    used.insert(scrutinee.0, ());
+                    used.insert(scrutinee.0);
                     Op::Match {
                         scrutinee,
                         arms: arms
@@ -1984,9 +2061,9 @@ impl Ctx<'_> {
                     until,
                     body,
                 } => {
-                    used.insert(init.0, ());
+                    used.insert(init.0);
                     if let Some(bound) = bound {
-                        used.insert(bound.0, ());
+                        used.insert(bound.0);
                     }
                     Op::Loop {
                         count,
@@ -2001,9 +2078,7 @@ impl Ctx<'_> {
                     body: self.sweep_block(body, used),
                 },
                 other => {
-                    for operand in operands(&other) {
-                        used.insert(operand.0, ());
-                    }
+                    other.for_each_operand(|operand| used.insert(operand.0));
                     other
                 }
             };
@@ -2017,8 +2092,8 @@ impl Ctx<'_> {
         kept
     }
 
-    fn sweep_block(&self, block: Block, used: &mut HashMap<u32, ()>) -> Block {
-        used.insert(block.result.0, ());
+    fn sweep_block(&self, block: Block, used: &mut DenseSet) -> Block {
+        used.insert(block.result.0);
         Block {
             body: self.sweep(block.body, used),
             result: block.result,
@@ -2028,8 +2103,13 @@ impl Ctx<'_> {
     /// Chains of `if`s testing one `Int` value against literals or short
     /// closed ranges, collapsed into one `match` so wide results cross one
     /// join instead of one per branch.
-    fn matched(&self, body: Vec<Instruction>, bound: &HashSet<u32>) -> Vec<Instruction> {
-        let mut defs: HashMap<u32, (Type, Option<Op>)> = HashMap::new();
+    fn matched(
+        &self,
+        body: Vec<Instruction>,
+        bound: &HashSet<u32>,
+        cap: usize,
+    ) -> Vec<Instruction> {
+        let mut defs = DenseDefs::new(cap);
         self.matched_body(body, bound, &mut defs)
     }
 
@@ -2037,7 +2117,7 @@ impl Ctx<'_> {
         &self,
         body: Vec<Instruction>,
         bound: &HashSet<u32>,
-        defs: &mut HashMap<u32, (Type, Option<Op>)>,
+        defs: &mut DenseDefs,
     ) -> Vec<Instruction> {
         let mut out = Vec::with_capacity(body.len());
         for instruction in body {
@@ -2092,12 +2172,7 @@ impl Ctx<'_> {
         out
     }
 
-    fn matched_block(
-        &self,
-        block: Block,
-        bound: &HashSet<u32>,
-        defs: &mut HashMap<u32, (Type, Option<Op>)>,
-    ) -> Block {
+    fn matched_block(&self, block: Block, bound: &HashSet<u32>, defs: &mut DenseDefs) -> Block {
         Block {
             body: self.matched_body(block.body, bound, defs),
             result: block.result,
@@ -2110,7 +2185,7 @@ impl Ctx<'_> {
         then: Block,
         otherwise: Block,
         bound: &HashSet<u32>,
-        defs: &HashMap<u32, (Type, Option<Op>)>,
+        defs: &DenseDefs,
         out: &mut Vec<Instruction>,
     ) -> Op {
         let Some((scrutinee, first_vals)) = match_set(condition, defs) else {
@@ -2248,16 +2323,13 @@ fn is_condition_prep(instruction: &Instruction) -> bool {
 
 /// `(scrutinee, values)` when `condition` tests one `Int` value against a
 /// non-empty set of `i32` selectors above `i32::MIN`.
-fn match_set(
-    condition: ValueId,
-    defs: &HashMap<u32, (Type, Option<Op>)>,
-) -> Option<(ValueId, Vec<i32>)> {
-    let is_int = |id: ValueId| defs.get(&id.0).is_some_and(|(ty, _)| *ty == Type::Int);
-    let int_const = |id: ValueId| match defs.get(&id.0) {
+fn match_set(condition: ValueId, defs: &DenseDefs) -> Option<(ValueId, Vec<i32>)> {
+    let is_int = |id: ValueId| defs.get(id.0).is_some_and(|(ty, _)| *ty == Type::Int);
+    let int_const = |id: ValueId| match defs.get(id.0) {
         Some((_, Some(Op::Const(Value::Int(c))))) => Some(*c),
         _ => None,
     };
-    let (_, Some(Op::Binary(op, a, b))) = defs.get(&condition.0)? else {
+    let (_, Some(Op::Binary(op, a, b))) = defs.get(condition.0)? else {
         return None;
     };
     match op {
@@ -2297,16 +2369,13 @@ fn match_set(
 
 /// `(scrutinee, is_lower, inclusive_bound)` for a one-sided `Int` comparison
 /// against a literal.
-fn int_bound(
-    condition: ValueId,
-    defs: &HashMap<u32, (Type, Option<Op>)>,
-) -> Option<(ValueId, bool, i32)> {
-    let is_int = |id: ValueId| defs.get(&id.0).is_some_and(|(ty, _)| *ty == Type::Int);
-    let int_const = |id: ValueId| match defs.get(&id.0) {
+fn int_bound(condition: ValueId, defs: &DenseDefs) -> Option<(ValueId, bool, i32)> {
+    let is_int = |id: ValueId| defs.get(id.0).is_some_and(|(ty, _)| *ty == Type::Int);
+    let int_const = |id: ValueId| match defs.get(id.0) {
         Some((_, Some(Op::Const(Value::Int(c))))) => Some(*c),
         _ => None,
     };
-    let (_, Some(Op::Binary(op, a, b))) = defs.get(&condition.0)? else {
+    let (_, Some(Op::Binary(op, a, b))) = defs.get(condition.0)? else {
         return None;
     };
     if is_int(*a)
@@ -2342,9 +2411,9 @@ fn defined(body: &[Instruction]) -> HashSet<u32> {
     fn walk(body: &[Instruction], ids: &mut HashSet<u32>) {
         for instruction in body {
             ids.insert(instruction.id.0);
-            for block in instruction.op.blocks() {
-                walk(&block.body, ids);
-            }
+            instruction
+                .op
+                .for_each_block(|block| walk(&block.body, ids));
         }
     }
     walk(body, &mut ids);
@@ -2363,44 +2432,262 @@ pub(crate) fn can_fail(ty: Type, op: &Op) -> bool {
 
 /// The values an operation reads, blocks aside.
 pub(crate) fn operands(op: &Op) -> Vec<ValueId> {
-    match op {
-        Op::Unary(_, a) => vec![*a],
-        Op::Binary(_, a, b) => vec![*a, *b],
-        Op::Construct(parts) => parts.clone(),
-        Op::Extract(source, _) => vec![*source],
-        Op::Subscript(array, index) => vec![*array, *index],
-        Op::Call(_, args) | Op::Intrinsic(_, args) => args.clone(),
-        Op::At(_, at)
-        | Op::AtLinear(_, at)
-        | Op::Key(at)
-        | Op::Typed(at)
-        | Op::Button(at)
-        | Op::Stick(at) => {
-            vec![*at]
+    let mut out = Vec::new();
+    op.for_each_operand(|id| out.push(id));
+    out
+}
+
+/// Dense `u32 -> u32` map for pre-order `ValueId`s (`u32::MAX` sentinel).
+struct DenseMap(Vec<u32>);
+
+impl DenseMap {
+    fn new(cap: usize) -> Self {
+        Self(vec![u32::MAX; cap])
+    }
+
+    #[inline]
+    fn get(&self, key: u32) -> Option<u32> {
+        self.0.get(key as usize).copied().filter(|&v| v != u32::MAX)
+    }
+
+    #[inline]
+    fn insert(&mut self, key: u32, value: u32) {
+        let idx = key as usize;
+        if idx >= self.0.len() {
+            self.0.resize(idx + 1, u32::MAX);
         }
-        Op::AtFiltered { at, lod, grad, .. } => {
-            let mut out = vec![*at];
-            if let Some(l) = lod {
-                out.push(*l);
-            }
-            if let Some((dx, dy)) = grad {
-                out.push(*dx);
-                out.push(*dy);
-            }
-            out
+        self.0[idx] = value;
+    }
+}
+
+/// Dense `u32` membership set for pre-order `ValueId`s.
+struct DenseSet(Vec<bool>);
+
+impl DenseSet {
+    fn new(cap: usize) -> Self {
+        Self(vec![false; cap])
+    }
+
+    #[inline]
+    fn contains(&self, key: u32) -> bool {
+        self.0.get(key as usize).copied().unwrap_or(false)
+    }
+
+    #[inline]
+    fn insert(&mut self, key: u32) {
+        let idx = key as usize;
+        if idx >= self.0.len() {
+            self.0.resize(idx + 1, false);
         }
-        Op::Part { at, path, .. } => at
-            .iter()
-            .copied()
-            .chain(path.iter().filter_map(|step| match step {
-                Step::Index(index) => Some(*index),
-                Step::Field(_) => None,
-            }))
-            .collect(),
-        Op::Put(_, address, value) | Op::Exchange(address, value) => vec![*address, *value],
-        Op::Spend(counted) | Op::Emit(counted) => vec![*counted],
-        Op::Meet(given) => given.iter().copied().collect(),
-        _ => Vec::new(),
+        self.0[idx] = true;
+    }
+}
+
+/// Dense `u32 -> (Type, Option<Op>)` definition table for pre-order `ValueId`s.
+struct DenseDefs(Vec<Option<(Type, Option<Op>)>>);
+
+impl DenseDefs {
+    fn new(cap: usize) -> Self {
+        Self(vec![None; cap])
+    }
+
+    #[inline]
+    fn get(&self, key: u32) -> Option<&(Type, Option<Op>)> {
+        self.0.get(key as usize).and_then(Option::as_ref)
+    }
+
+    #[inline]
+    fn insert(&mut self, key: u32, value: (Type, Option<Op>)) {
+        let idx = key as usize;
+        if idx >= self.0.len() {
+            self.0.resize(idx + 1, None);
+        }
+        self.0[idx] = Some(value);
+    }
+}
+
+#[inline]
+fn f32_bits(v: f32) -> u32 {
+    if v.is_nan() {
+        f32::NAN.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
+#[inline]
+fn f64_bits(v: f64) -> u64 {
+    if v.is_nan() {
+        f64::NAN.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
+/// Inline-first operand list avoiding heap allocation for 0..=4 operands.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum InlineIds {
+    Len0,
+    Len1(ValueId),
+    Len2(ValueId, ValueId),
+    Len3([ValueId; 3]),
+    Len4([ValueId; 4]),
+    Many(Vec<ValueId>),
+}
+
+impl InlineIds {
+    #[inline]
+    fn of(ids: &[ValueId]) -> Self {
+        match ids {
+            [] => Self::Len0,
+            [a] => Self::Len1(*a),
+            [a, b] => Self::Len2(*a, *b),
+            [a, b, c] => Self::Len3([*a, *b, *c]),
+            [a, b, c, d] => Self::Len4([*a, *b, *c, *d]),
+            other => Self::Many(other.to_vec()),
+        }
+    }
+}
+
+/// Exact structural key for [`Value`] literals without `Debug` formatting on
+/// scalars and vectors.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum ConstKey {
+    Float(u32),
+    Int(i32),
+    Bool(bool),
+    Vec2([u32; 2]),
+    Vec3([u32; 3]),
+    Vec4([u32; 4]),
+    IVec2([i32; 2]),
+    IVec3([i32; 3]),
+    IVec4([i32; 4]),
+    Double(u64),
+    Long(i64),
+    Other(String),
+}
+
+impl ConstKey {
+    #[inline]
+    fn of(value: &Value) -> Self {
+        match value {
+            Value::Float(v) => Self::Float(f32_bits(*v)),
+            Value::Int(v) => Self::Int(*v),
+            Value::Bool(v) => Self::Bool(*v),
+            Value::Vec2(v) => Self::Vec2([f32_bits(v[0]), f32_bits(v[1])]),
+            Value::Vec3(v) => Self::Vec3([f32_bits(v[0]), f32_bits(v[1]), f32_bits(v[2])]),
+            Value::Vec4(v) => Self::Vec4([
+                f32_bits(v[0]),
+                f32_bits(v[1]),
+                f32_bits(v[2]),
+                f32_bits(v[3]),
+            ]),
+            Value::IVec2(v) => Self::IVec2(*v),
+            Value::IVec3(v) => Self::IVec3(*v),
+            Value::IVec4(v) => Self::IVec4(*v),
+            Value::Double(v) => Self::Double(f64_bits(*v)),
+            Value::Long(v) => Self::Long(*v),
+            other => Self::Other(format!("{other:?}")),
+        }
+    }
+}
+
+/// Typed CSE key for pure operations, replacing `format!("{ty}|{op:?}")`.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct CseKey(Type, CseOp);
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum CseOp {
+    Const(ConstKey),
+    Param(u32),
+    Arg(u32),
+    Unary(UnaryOp, ValueId),
+    Binary(BinaryOp, ValueId, ValueId),
+    Construct(InlineIds),
+    Extract(ValueId, u32),
+    Subscript(ValueId, ValueId),
+    Call(u32, InlineIds),
+    Intrinsic(Intrinsic, InlineIds),
+    Nullary(u8),
+    Context1(u8, ValueId),
+    Input0(u8, u32),
+    Input1(u8, u32, ValueId),
+    AtFiltered {
+        input: u32,
+        at: ValueId,
+        repeat: bool,
+        lod: Option<ValueId>,
+        grad: Option<(ValueId, ValueId)>,
+    },
+    Part(u32, Option<ValueId>, Vec<Step>),
+    Meet(Option<ValueId>),
+}
+
+impl CseOp {
+    #[inline]
+    fn of(op: &Op) -> Option<Self> {
+        Some(match op {
+            Op::Const(v) => Self::Const(ConstKey::of(v)),
+            Op::Param(i) => Self::Param(*i),
+            Op::Arg(i) => Self::Arg(*i),
+            Op::Unary(u, a) => Self::Unary(*u, *a),
+            Op::Binary(b, a, c) => Self::Binary(*b, *a, *c),
+            Op::Construct(parts) => Self::Construct(InlineIds::of(parts)),
+            Op::Extract(s, k) => Self::Extract(*s, *k),
+            Op::Subscript(a, i) => Self::Subscript(*a, *i),
+            Op::Call(f, args) => Self::Call(*f, InlineIds::of(args)),
+            Op::Intrinsic(i, args) => Self::Intrinsic(*i, InlineIds::of(args)),
+            Op::Coord => Self::Nullary(0),
+            Op::Domain => Self::Nullary(1),
+            Op::Time => Self::Nullary(2),
+            Op::Clock => Self::Nullary(3),
+            Op::Rate => Self::Nullary(4),
+            Op::Queued => Self::Nullary(5),
+            Op::Pointer => Self::Nullary(6),
+            Op::PointerDown => Self::Nullary(7),
+            Op::Wheel => Self::Nullary(8),
+            Op::Pads => Self::Nullary(9),
+            Op::Window => Self::Nullary(10),
+            Op::Scale => Self::Nullary(11),
+            Op::Element => Self::Nullary(12),
+            Op::Lane => Self::Nullary(13),
+            Op::Button(a) => Self::Context1(0, *a),
+            Op::Stick(a) => Self::Context1(1, *a),
+            Op::Key(a) => Self::Context1(2, *a),
+            Op::Typed(a) => Self::Context1(3, *a),
+            Op::Sample(i) => Self::Input0(0, *i),
+            Op::Count(i) => Self::Input0(1, *i),
+            Op::Size(i) => Self::Input0(2, *i),
+            Op::At(i, a) => Self::Input1(0, *i, *a),
+            Op::AtLinear(i, a) => Self::Input1(1, *i, *a),
+            Op::AtFiltered {
+                input,
+                at,
+                repeat,
+                lod,
+                grad,
+            } => Self::AtFiltered {
+                input: *input,
+                at: *at,
+                repeat: *repeat,
+                lod: *lod,
+                grad: *grad,
+            },
+            Op::Part { input, at, path } => Self::Part(*input, *at, path.clone()),
+            Op::Meet(given) => Self::Meet(*given),
+            Op::If { .. }
+            | Op::Match { .. }
+            | Op::Loop { .. }
+            | Op::Each { .. }
+            | Op::Lanes { .. }
+            | Op::Carried
+            | Op::Index
+            | Op::Exchange(..)
+            | Op::Put(..)
+            | Op::Emit(_)
+            | Op::Spend(_)
+            | Op::Look => return None,
+        })
     }
 }
 
@@ -2409,19 +2696,32 @@ pub(crate) fn operands(op: &Op) -> Vec<ValueId> {
 struct Simplify<'a> {
     ctx: &'a Ctx<'a>,
     /// A value that is another value, by id.
-    alias: HashMap<u32, u32>,
+    alias: DenseMap,
     /// What each kept value is, for the rewrites that look at it.
     /// Each value's type, and its operation when a rewrite reads it (a
     /// literal, a construction, an extraction); a nested block's
     /// operation is not copied.
-    defs: HashMap<u32, (Type, Option<Op>)>,
-    /// The values available for sharing, one table per open block.
-    scopes: Vec<HashMap<String, u32>>,
+    defs: DenseDefs,
+    /// Flat CSE table across all enclosing blocks, paired with `cse_trail` for
+    /// O(1) lookup regardless of nesting depth and exact scope rollback.
+    cse: HashMap<CseKey, u32>,
+    cse_trail: Vec<CseKey>,
 }
 
-impl Simplify<'_> {
+impl<'a> Simplify<'a> {
+    fn new(ctx: &'a Ctx<'a>, cap: usize) -> Self {
+        Self {
+            ctx,
+            alias: DenseMap::new(cap),
+            defs: DenseDefs::new(cap),
+            cse: HashMap::new(),
+            cse_trail: Vec::new(),
+        }
+    }
+
+    #[inline]
     fn map(&self, id: ValueId) -> ValueId {
-        ValueId(*self.alias.get(&id.0).unwrap_or(&id.0))
+        ValueId(self.alias.get(id.0).unwrap_or(id.0))
     }
 
     /// An `if`, simplified, and written as one `and` or `or` when it is a
@@ -2430,8 +2730,8 @@ impl Simplify<'_> {
     fn folded_if(
         &mut self,
         condition: ValueId,
-        then: &Block,
-        otherwise: &Block,
+        then: Block,
+        otherwise: Block,
         out: &mut Vec<Instruction>,
     ) -> Op {
         let condition = self.map(condition);
@@ -2481,44 +2781,44 @@ impl Simplify<'_> {
         }
     }
 
-    fn block(&mut self, instructions: &[Instruction]) -> Vec<Instruction> {
-        self.scopes.push(HashMap::new());
+    fn block(&mut self, instructions: Vec<Instruction>) -> Vec<Instruction> {
+        let scope_mark = self.cse_trail.len();
         let mut out = Vec::with_capacity(instructions.len());
         for instruction in instructions {
+            let id = instruction.id;
             let ty = instruction.ty;
             // A branch on a literal is the block it takes, which joins
             // this one: only that block would have run.
-            if let Some(taken) = self.taken(&instruction.op) {
-                let taken = self.nested(taken);
-                out.extend(taken.body);
-                self.alias.insert(instruction.id.0, taken.result.0);
-                continue;
-            }
+            let op = match self.taken(instruction.op) {
+                Ok(taken) => {
+                    let taken = self.nested(taken);
+                    out.extend(taken.body);
+                    self.alias.insert(id.0, taken.result.0);
+                    continue;
+                }
+                Err(op) => op,
+            };
             if let Op::If {
                 condition,
                 then,
                 otherwise,
-            } = &instruction.op
+            } = op
             {
-                let op = self.folded_if(*condition, then, otherwise, &mut out);
-                self.defs.insert(instruction.id.0, (ty, read_later(&op)));
-                out.push(Instruction {
-                    id: instruction.id,
-                    ty,
-                    op,
-                });
+                let op = self.folded_if(condition, then, otherwise, &mut out);
+                self.defs.insert(id.0, (ty, read_later(&op)));
+                out.push(Instruction { id, ty, op });
                 continue;
             }
-            let op = match &instruction.op {
+            let op = match op {
                 Op::Match {
                     scrutinee,
                     arms,
                     otherwise,
                 } => Op::Match {
-                    scrutinee: self.map(*scrutinee),
+                    scrutinee: self.map(scrutinee),
                     arms: arms
-                        .iter()
-                        .map(|(values, block)| (values.clone(), self.nested(block)))
+                        .into_iter()
+                        .map(|(values, block)| (values, self.nested(block)))
                         .collect(),
                     otherwise: self.nested(otherwise),
                 },
@@ -2530,10 +2830,10 @@ impl Simplify<'_> {
                     body,
                 } => {
                     let loop_op = Op::Loop {
-                        count: *count,
+                        count,
                         bound: bound.map(|bound| self.map(bound)),
-                        init: self.map(*init),
-                        until: until.as_ref().map(|block| self.nested(block)),
+                        init: self.map(init),
+                        until: until.map(|block| self.nested(block)),
                         body: self.nested(body),
                     };
                     // A pure loop over a known count and initial value
@@ -2544,32 +2844,31 @@ impl Simplify<'_> {
                     }
                 }
                 Op::Each { count, body } => Op::Each {
-                    count: *count,
+                    count,
                     body: self.nested(body),
                 },
-                other => {
-                    let mut op = other.clone();
-                    rename(&mut op, &|id| self.map(id));
-                    op
+                mut other => {
+                    rename(&mut other, &|v| self.map(v));
+                    other
                 }
             };
             // A part straight out of its construction is that part.
             if let Op::Extract(source, k) = &op
-                && let Some((_, Some(Op::Construct(parts)))) = self.defs.get(&source.0)
+                && let Some((_, Some(Op::Construct(parts)))) = self.defs.get(source.0)
                 && let Some(part) = parts.get(*k as usize)
                 && self
                     .defs
-                    .get(&part.0)
+                    .get(part.0)
                     .is_some_and(|(part_ty, _)| *part_ty == ty)
             {
-                self.alias.insert(instruction.id.0, part.0);
+                self.alias.insert(id.0, part.0);
                 continue;
             }
             // A vector rebuilt from all of its own components is the vector.
             if let Op::Construct(parts) = &op
                 && let Some(whole) = self.rebuilt(parts, ty)
             {
-                self.alias.insert(instruction.id.0, whole);
+                self.alias.insert(id.0, whole);
                 continue;
             }
             // Literals fold when the backends' arithmetic gives one value.
@@ -2578,34 +2877,31 @@ impl Simplify<'_> {
                 None => op,
             };
             // A repeat of a pure operation is the first one.
-            let key = self.ctx.cse_safe(&op).then(|| format!("{ty}|{op:?}"));
-            if let Some(key) = &key
-                && let Some(first) = self.scopes.iter().rev().find_map(|scope| scope.get(key))
+            if self.ctx.cse_safe(&op)
+                && let Some(cse_op) = CseOp::of(&op)
             {
-                self.alias.insert(instruction.id.0, *first);
-                continue;
+                let key = CseKey(ty, cse_op);
+                if let Some(&first) = self.cse.get(&key) {
+                    self.alias.insert(id.0, first);
+                    continue;
+                }
+                self.cse.insert(key.clone(), id.0);
+                self.cse_trail.push(key);
             }
-            if let Some(key) = key
-                && let Some(scope) = self.scopes.last_mut()
-            {
-                scope.insert(key, instruction.id.0);
-            }
-            self.defs.insert(instruction.id.0, (ty, read_later(&op)));
-            out.push(Instruction {
-                id: instruction.id,
-                ty,
-                op,
-            });
+            self.defs.insert(id.0, (ty, read_later(&op)));
+            out.push(Instruction { id, ty, op });
         }
-        self.scopes.pop();
+        for key in self.cse_trail.drain(scope_mark..) {
+            self.cse.remove(&key);
+        }
         out
     }
 
     /// The block an `if` or a `match` takes when what it tests is a
     /// literal.
-    fn taken<'op>(&self, op: &'op Op) -> Option<&'op Block> {
-        let literal = |id: &ValueId| match self.defs.get(&self.map(*id).0) {
-            Some((_, Some(Op::Const(value)))) => Some(value.clone()),
+    fn taken(&self, op: Op) -> Result<Block, Op> {
+        let literal = |id: ValueId| match self.defs.get(self.map(id).0) {
+            Some((_, Some(Op::Const(value)))) => Some(value),
             _ => None,
         };
         match op {
@@ -2613,29 +2909,39 @@ impl Simplify<'_> {
                 condition,
                 then,
                 otherwise,
-            } => match literal(condition)? {
-                Value::Bool(true) => Some(then),
-                Value::Bool(false) => Some(otherwise),
-                _ => None,
+            } => match literal(condition) {
+                Some(Value::Bool(true)) => Ok(then),
+                Some(Value::Bool(false)) => Ok(otherwise),
+                _ => Err(Op::If {
+                    condition,
+                    then,
+                    otherwise,
+                }),
             },
             Op::Match {
                 scrutinee,
-                arms,
+                mut arms,
                 otherwise,
-            } => match literal(scrutinee)? {
-                Value::Int(value) => Some(
-                    arms.iter()
-                        .find(|(values, _)| values.contains(&value))
-                        .map_or(otherwise, |(_, block)| block),
-                ),
-                _ => None,
+            } => match literal(scrutinee) {
+                Some(&Value::Int(value)) => {
+                    if let Some(pos) = arms.iter().position(|(values, _)| values.contains(&value)) {
+                        Ok(arms.swap_remove(pos).1)
+                    } else {
+                        Ok(otherwise)
+                    }
+                }
+                _ => Err(Op::Match {
+                    scrutinee,
+                    arms,
+                    otherwise,
+                }),
             },
-            _ => None,
+            other => Err(other),
         }
     }
 
-    fn nested(&mut self, block: &Block) -> Block {
-        let body = self.block(&block.body);
+    fn nested(&mut self, block: Block) -> Block {
+        let body = self.block(block.body);
         Block {
             body,
             result: self.map(block.result),
@@ -2645,11 +2951,11 @@ impl Simplify<'_> {
     /// The vector, matrix, array or struct these parts are all of, in
     /// order, if any.
     fn rebuilt(&self, parts: &[ValueId], ty: Type) -> Option<u32> {
-        let (Some(Op::Extract(first, 0)), _) = (&self.defs.get(&parts[0].0)?.1, ()) else {
+        let (Some(Op::Extract(first, 0)), _) = (&self.defs.get(parts[0].0)?.1, ()) else {
             return None;
         };
         let whole = first.0;
-        let (whole_ty, _) = self.defs.get(&whole)?;
+        let (whole_ty, _) = self.defs.get(whole)?;
         if *whole_ty != ty {
             return None;
         }
@@ -2664,7 +2970,7 @@ impl Simplify<'_> {
             return None;
         }
         let all = parts.iter().enumerate().all(|(k, part)| {
-            matches!(self.defs.get(&part.0), Some((_, Some(Op::Extract(source, at)))) if source.0 == whole && *at as usize == k)
+            matches!(self.defs.get(part.0), Some((_, Some(Op::Extract(source, at)))) if source.0 == whole && *at as usize == k)
         });
         all.then_some(whole)
     }
@@ -2793,7 +3099,7 @@ impl Simplify<'_> {
         if let Some(value) = env.get(&id.0) {
             return Some(value.clone());
         }
-        match self.defs.get(&id.0) {
+        match self.defs.get(id.0) {
             Some((_, Some(Op::Const(value)))) => Some(value.clone()),
             _ => None,
         }
@@ -2807,7 +3113,7 @@ impl Simplify<'_> {
         ) {
             return None;
         }
-        let literal = |id: &ValueId| match self.defs.get(&id.0) {
+        let literal = |id: &ValueId| match self.defs.get(id.0) {
             Some((_, Some(Op::Const(value)))) => Some(value.clone()),
             _ => None,
         };
@@ -3037,112 +3343,117 @@ fn fold_intrinsic(intrinsic: Intrinsic, args: &[Value]) -> Option<Value> {
 /// A function numbered again in pre-order, its operands following, as
 /// [`validate`](crate::validate) asks: for a pass that adds instructions or
 /// takes them away.
-pub fn renumbered(function: Function) -> Function {
-    renumbered_from(function).0
+pub fn renumbered(mut function: Function) -> Function {
+    let cap = (highest(&function.body) as usize).saturating_add(1);
+    let mut renumber = Renumber::new(cap);
+    renumber.block(&mut function.body);
+    for id in &mut function.results {
+        *id = renumber.map(*id);
+    }
+    for (id, _) in &mut function.bindings {
+        *id = renumber.map(*id);
+    }
+    function
 }
 
 /// [`renumbered`], and each kept instruction's old id with its new one.
-pub(crate) fn renumbered_from(function: Function) -> (Function, BTreeMap<u32, u32>) {
-    let mut renumber = Renumber {
-        ids: BTreeMap::new(),
-        next: 0,
-    };
-    let body = renumber.block(&function.body);
-    let function = Function {
-        name: function.name,
-        args: function.args,
-        body,
-        results: function
-            .results
-            .iter()
-            .map(|id| renumber.map(*id))
-            .collect(),
-        bindings: function
-            .bindings
-            .into_iter()
-            .map(|(id, name)| (renumber.map(id), name))
-            .collect(),
-    };
-    (function, renumber.ids)
+pub(crate) fn renumbered_from(mut function: Function) -> (Function, BTreeMap<u32, u32>) {
+    let cap = (highest(&function.body) as usize).saturating_add(1);
+    let mut renumber = Renumber::new(cap);
+    renumber.block(&mut function.body);
+    for id in &mut function.results {
+        *id = renumber.map(*id);
+    }
+    for (id, _) in &mut function.bindings {
+        *id = renumber.map(*id);
+    }
+    let map: BTreeMap<u32, u32> = renumber
+        .ids
+        .0
+        .into_iter()
+        .enumerate()
+        .filter_map(|(old, new)| (new != u32::MAX).then_some((old as u32, new)))
+        .collect();
+    (function, map)
 }
 
-/// Pre-order numbering of the kept instructions.
+/// Pre-order numbering of the kept instructions, mutating in place without
+/// cloning `Op` trees.
 struct Renumber {
-    ids: BTreeMap<u32, u32>,
+    ids: DenseMap,
     next: u32,
 }
 
 impl Renumber {
-    fn map(&self, id: ValueId) -> ValueId {
-        ValueId(*self.ids.get(&id.0).unwrap_or(&id.0))
+    fn new(cap: usize) -> Self {
+        Self {
+            ids: DenseMap::new(cap),
+            next: 0,
+        }
     }
 
-    fn block(&mut self, instructions: &[Instruction]) -> Vec<Instruction> {
-        let mut out = Vec::with_capacity(instructions.len());
+    #[inline]
+    fn get(&self, old: u32) -> Option<u32> {
+        self.ids.get(old)
+    }
+
+    #[inline]
+    fn map(&self, id: ValueId) -> ValueId {
+        ValueId(self.ids.get(id.0).unwrap_or(id.0))
+    }
+
+    fn block(&mut self, instructions: &mut [Instruction]) {
         for instruction in instructions {
             let id = ValueId(self.next);
             self.next += 1;
             self.ids.insert(instruction.id.0, id.0);
-            let op = match &instruction.op {
+            instruction.id = id;
+            match &mut instruction.op {
                 Op::If {
                     condition,
                     then,
                     otherwise,
-                } => Op::If {
-                    condition: self.map(*condition),
-                    then: self.nested(then),
-                    otherwise: self.nested(otherwise),
-                },
+                } => {
+                    *condition = self.map(*condition);
+                    self.nested(then);
+                    self.nested(otherwise);
+                }
                 Op::Match {
                     scrutinee,
                     arms,
                     otherwise,
-                } => Op::Match {
-                    scrutinee: self.map(*scrutinee),
-                    arms: arms
-                        .iter()
-                        .map(|(values, block)| (values.clone(), self.nested(block)))
-                        .collect(),
-                    otherwise: self.nested(otherwise),
-                },
+                } => {
+                    *scrutinee = self.map(*scrutinee);
+                    for (_, block) in arms {
+                        self.nested(block);
+                    }
+                    self.nested(otherwise);
+                }
                 Op::Loop {
-                    count,
                     bound,
                     init,
                     until,
                     body,
-                } => Op::Loop {
-                    count: *count,
-                    bound: bound.map(|bound| self.map(bound)),
-                    init: self.map(*init),
-                    until: until.as_ref().map(|block| self.nested(block)),
-                    body: self.nested(body),
-                },
-                Op::Each { count, body } => Op::Each {
-                    count: *count,
-                    body: self.nested(body),
-                },
-                other => {
-                    let mut op = other.clone();
-                    rename(&mut op, &|id| self.map(id));
-                    op
+                    ..
+                } => {
+                    if let Some(bound) = bound {
+                        *bound = self.map(*bound);
+                    }
+                    *init = self.map(*init);
+                    if let Some(until) = until {
+                        self.nested(until);
+                    }
+                    self.nested(body);
                 }
-            };
-            out.push(Instruction {
-                id,
-                ty: instruction.ty,
-                op,
-            });
+                Op::Each { body, .. } => self.nested(body),
+                other => rename(other, &|v| self.map(v)),
+            }
         }
-        out
     }
 
-    fn nested(&mut self, block: &Block) -> Block {
-        let body = self.block(&block.body);
-        Block {
-            body,
-            result: self.map(block.result),
-        }
+    fn nested(&mut self, block: &mut Block) {
+        self.block(&mut block.body);
+        block.result = self.map(block.result);
     }
 }
 
@@ -3150,4 +3461,120 @@ impl Renumber {
 /// extraction, which hold no block.
 fn read_later(op: &Op) -> Option<Op> {
     matches!(op, Op::Const(_) | Op::Construct(_) | Op::Extract(..)).then(|| op.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Capability, Manifest, Mode, Port, PortType};
+
+    #[test]
+    fn typed_cse_rolls_back_sibling_branch_scopes_and_preserves_signed_zero() {
+        // Outer computes `x = element()`; `then` and `otherwise` each compute
+        // `x + 1.0`, which must stay scoped to each branch (rollback on exit),
+        // while `-0.0` and `+0.0` remain distinct constants.
+        let module = Module {
+            manifest: Manifest {
+                id: "test.cse@1".parse().unwrap(),
+                mode: Mode::Map,
+                requires: [Capability::FieldWrite].into_iter().collect(),
+                inputs: vec![],
+                params: vec![],
+                outputs: vec![Port {
+                    name: "out".into(),
+                    ty: PortType {
+                        shape: crate::Shape::Rows,
+                        schema: crate::schema_of(Type::Vec2, &[]).unwrap(),
+                        element: Type::Vec2,
+                    },
+                }],
+                memories: vec![],
+                budget: crate::DEFAULT_BUDGET,
+            },
+            structs: vec![],
+            functions: vec![],
+            entry: Function {
+                name: "compute".into(),
+                args: vec![],
+                body: vec![
+                    Instruction {
+                        id: ValueId(0),
+                        ty: Type::Int,
+                        op: Op::Element,
+                    },
+                    Instruction {
+                        id: ValueId(1),
+                        ty: Type::Int,
+                        op: Op::Const(Value::Int(0)),
+                    },
+                    Instruction {
+                        id: ValueId(2),
+                        ty: Type::Bool,
+                        op: Op::Binary(BinaryOp::Greater, ValueId(0), ValueId(1)),
+                    },
+                    Instruction {
+                        id: ValueId(3),
+                        ty: Type::Float,
+                        op: Op::Const(Value::Float(-0.0)),
+                    },
+                    Instruction {
+                        id: ValueId(4),
+                        ty: Type::Float,
+                        op: Op::Const(Value::Float(0.0)),
+                    },
+                    Instruction {
+                        id: ValueId(5),
+                        ty: Type::Float,
+                        op: Op::If {
+                            condition: ValueId(2),
+                            then: Block {
+                                body: vec![Instruction {
+                                    id: ValueId(6),
+                                    ty: Type::Float,
+                                    op: Op::Intrinsic(Intrinsic::ToFloat, vec![ValueId(0)]),
+                                }],
+                                result: ValueId(6),
+                            },
+                            otherwise: Block {
+                                body: vec![Instruction {
+                                    id: ValueId(7),
+                                    ty: Type::Float,
+                                    op: Op::Intrinsic(Intrinsic::ToFloat, vec![ValueId(0)]),
+                                }],
+                                result: ValueId(7),
+                            },
+                        },
+                    },
+                    Instruction {
+                        id: ValueId(8),
+                        ty: Type::Float,
+                        op: Op::Binary(BinaryOp::Add, ValueId(5), ValueId(3)),
+                    },
+                    Instruction {
+                        id: ValueId(9),
+                        ty: Type::Vec2,
+                        op: Op::Construct(vec![ValueId(8), ValueId(4)]),
+                    },
+                ],
+                results: vec![ValueId(9)],
+                bindings: vec![],
+            },
+            merge: None,
+            init: None,
+        };
+        let optimized = optimize(module);
+        // Validation enforces SSA scoping: if `otherwise` illegally reused
+        // `then`'s CSE entry, validation fails immediately.
+        let validated = crate::validate(optimized).expect("optimized IR must validate");
+        let neg_zero = validated.entry.body.iter().any(
+            |i| matches!(i.op, Op::Const(Value::Float(v)) if v == 0.0 && v.is_sign_negative()),
+        );
+        let pos_zero = validated.entry.body.iter().any(
+            |i| matches!(i.op, Op::Const(Value::Float(v)) if v == 0.0 && v.is_sign_positive()),
+        );
+        assert!(
+            neg_zero && pos_zero,
+            "signed zeros must not be merged by CSE"
+        );
+    }
 }

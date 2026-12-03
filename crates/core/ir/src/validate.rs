@@ -1564,10 +1564,7 @@ fn block_writes(instructions: &[Instruction], writers: &[bool]) -> bool {
         .any(|instruction| match &instruction.op {
             Op::Put(..) | Op::Emit(_) => true,
             Op::Call(callee, _) => writers[*callee as usize],
-            other => other
-                .blocks()
-                .into_iter()
-                .any(|block| block_writes(&block.body, writers)),
+            other => other.any_block(|block| block_writes(&block.body, writers)),
         })
 }
 
@@ -1577,10 +1574,7 @@ fn first_writing_call(instructions: &[Instruction], writers: &[bool]) -> Option<
         .iter()
         .find_map(|instruction| match &instruction.op {
             Op::Call(callee, _) if writers[*callee as usize] => Some(*callee as usize),
-            other => other
-                .blocks()
-                .into_iter()
-                .find_map(|block| first_writing_call(&block.body, writers)),
+            other => other.find_map_block(|block| first_writing_call(&block.body, writers)),
         })
 }
 
@@ -1599,11 +1593,7 @@ fn is_array_of(module: &Module, ty: Type, element: Type, count: u32) -> bool {
 pub(crate) fn runs_lanes(body: &[Instruction]) -> bool {
     body.iter().any(|instruction| {
         matches!(instruction.op, Op::Lanes { .. })
-            || instruction
-                .op
-                .blocks()
-                .iter()
-                .any(|block| runs_lanes(&block.body))
+            || instruction.op.any_block(|block| runs_lanes(&block.body))
     })
 }
 

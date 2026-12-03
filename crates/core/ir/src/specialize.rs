@@ -17,7 +17,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::optimize::{Ctx, callees_first, can_fail, highest, operands, size};
+use crate::optimize::{Ctx, callees_first, can_fail, highest, size};
 use crate::{Block, Function, Instruction, Op, Step, StructDef, Type, Value, ValueId};
 
 /// Maximum specialized helper functions created in one module.
@@ -180,9 +180,7 @@ fn compute_branch_arg_mask(function: &Function, branch_masks: &[u64]) -> u64 {
                     0
                 }
                 op => {
-                    for block in op.blocks() {
-                        walk(&block.body, branch_masks, deps, mask);
-                    }
+                    op.for_each_block(|block| walk(&block.body, branch_masks, deps, mask));
                     0
                 }
             };
@@ -219,12 +217,7 @@ fn has_const_branch_call(body: &[Instruction], branch_masks: &[u64]) -> bool {
                     return true;
                 }
             }
-            if inst
-                .op
-                .blocks()
-                .iter()
-                .any(|b| walk(&b.body, branch_masks, &local))
-            {
+            if inst.op.any_block(|b| walk(&b.body, branch_masks, &local)) {
                 return true;
             }
         }
@@ -235,7 +228,8 @@ fn has_const_branch_call(body: &[Instruction], branch_masks: &[u64]) -> bool {
 
 /// Struct words carried through branches of a single function body.
 fn fn_carried_words(structs: &[StructDef], body: &[Instruction]) -> u64 {
-    body.iter().fold(0u64, |acc, inst| {
+    let mut total = 0u64;
+    for inst in body {
         let own = match (&inst.op, inst.ty) {
             (
                 Op::If { .. } | Op::Match { .. } | Op::Loop { .. } | Op::Each { .. },
@@ -243,11 +237,12 @@ fn fn_carried_words(structs: &[StructDef], body: &[Instruction]) -> u64 {
             ) => crate::words(structs, inst.ty) as u64,
             _ => 0,
         };
-        let nested = inst.op.blocks().into_iter().fold(0u64, |sum, b| {
-            sum.saturating_add(fn_carried_words(structs, &b.body))
+        total = total.saturating_add(own);
+        inst.op.for_each_block(|b| {
+            total = total.saturating_add(fn_carried_words(structs, &b.body));
         });
-        acc.saturating_add(own).saturating_add(nested)
-    })
+    }
+    total
 }
 
 /// Builds a specialized clone of `callee` with constant arguments substituted
@@ -570,7 +565,7 @@ pub(crate) type NarrowedBody = (Vec<Instruction>, Vec<ValueId>, Vec<(ValueId, St
 fn has_struct_branch(body: &[Instruction]) -> bool {
     body.iter().any(|inst| {
         (matches!(inst.ty, Type::Struct(_)) && matches!(inst.op, Op::If { .. } | Op::Match { .. }))
-            || inst.op.blocks().iter().any(|b| has_struct_branch(&b.body))
+            || inst.op.any_block(|b| has_struct_branch(&b.body))
     })
 }
 
@@ -584,12 +579,12 @@ fn has_struct_branch(body: &[Instruction]) -> bool {
 pub(crate) fn narrow_branch_structs(
     structs: &[StructDef],
     body: Vec<Instruction>,
-    results: &[ValueId],
-    bindings: &[(ValueId, String)],
+    results: Vec<ValueId>,
+    bindings: Vec<(ValueId, String)>,
     bound: &HashSet<u32>,
 ) -> NarrowedBody {
     if !has_struct_branch(&body) {
-        return (body, results.to_vec(), bindings.to_vec(), false);
+        return (body, results, bindings, false);
     }
     let mut next_id = highest(&body).saturating_add(1);
     let mut changed = false;
@@ -603,7 +598,7 @@ pub(crate) fn narrow_branch_structs(
     let body = if has_struct_branch(&body) {
         let mut uses: HashMap<u32, FieldUse> = HashMap::new();
         collect_uses(&body, &mut uses);
-        for &r in results {
+        for &r in &results {
             uses.entry(r.0).or_insert(FieldUse::None).record_other();
         }
         for &b in bound {
@@ -624,7 +619,7 @@ pub(crate) fn narrow_branch_structs(
     };
 
     if !changed {
-        return (body, results.to_vec(), bindings.to_vec(), false);
+        return (body, results, bindings, false);
     }
     let resolve = |mut id: ValueId| -> ValueId {
         while let Some(&mapped) = alias.get(&id.0) {
@@ -637,10 +632,10 @@ pub(crate) fn narrow_branch_structs(
     } else {
         remap_body(body, &alias)
     };
-    let results = results.iter().map(|&id| resolve(id)).collect();
+    let results = results.into_iter().map(resolve).collect();
     let bindings = bindings
-        .iter()
-        .map(|(id, name)| (resolve(*id), name.clone()))
+        .into_iter()
+        .map(|(id, name)| (resolve(id), name))
         .collect();
     (body, results, bindings, true)
 }
@@ -665,17 +660,14 @@ fn inspect_arm_construct(block: &Block, expected_fields: usize) -> Option<ArmCon
     fn collect_defs(body: &[Instruction], defs: &mut HashSet<u32>) {
         for inst in body {
             defs.insert(inst.id.0);
-            for b in inst.op.blocks() {
-                collect_defs(&b.body, defs);
-            }
+            inst.op.for_each_block(|b| collect_defs(&b.body, defs));
         }
     }
 
     for inst in &block.body {
         local_defs.insert(inst.id.0);
-        for b in inst.op.blocks() {
-            collect_defs(&b.body, &mut local_defs);
-        }
+        inst.op
+            .for_each_block(|b| collect_defs(&b.body, &mut local_defs));
         match &inst.op {
             Op::Const(val) => {
                 local_consts.insert(
@@ -963,15 +955,15 @@ fn collect_uses(body: &[Instruction], uses: &mut HashMap<u32, FieldUse>) {
                     .record_extract(*field);
             }
             other => {
-                for opnd in operands(other) {
+                other.for_each_operand(|opnd| {
                     uses.entry(opnd.0).or_insert(FieldUse::None).record_other();
-                }
-                for block in other.blocks() {
+                });
+                other.for_each_block(|block| {
                     collect_uses(&block.body, uses);
                     uses.entry(block.result.0)
                         .or_insert(FieldUse::None)
                         .record_other();
-                }
+                });
             }
         }
     }
@@ -983,7 +975,7 @@ fn block_can_fail(block: &Block) -> bool {
     block.body.iter().any(|inst| {
         can_fail(inst.ty, &inst.op)
             || matches!(inst.op, Op::Call(..))
-            || inst.op.blocks().iter().any(|b| block_can_fail(b))
+            || inst.op.any_block(block_can_fail)
     })
 }
 

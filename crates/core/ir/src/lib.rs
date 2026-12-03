@@ -428,7 +428,7 @@ impl fmt::Display for ValueId {
 }
 
 /// Binary operations on scalars, vectors, and truth values.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BinaryOp {
     /// `a + b`
     Add,
@@ -557,7 +557,7 @@ impl BinaryOp {
 }
 
 /// Unary operations.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum UnaryOp {
     /// `-a` on numbers and vectors.
     Neg,
@@ -578,7 +578,7 @@ impl UnaryOp {
 
 /// Pure math intrinsics; their signatures are the one source for the
 /// compiler, the validator and every backend.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Intrinsic {
     /// Largest integer value not greater than the input, componentwise.
     Floor,
@@ -1108,44 +1108,215 @@ pub struct Block {
 }
 
 impl Op {
-    /// The blocks the op carries, in order: an `if`'s two, a `match`'s arms
-    /// then its default, a `loop`'s test then its body. Every walk over
-    /// nested instructions goes through here.
-    pub fn blocks(&self) -> Vec<&Block> {
+    /// Visits each nested block of this op in order without allocating a `Vec`.
+    #[inline]
+    pub fn for_each_block<'a>(&'a self, mut f: impl FnMut(&'a Block)) {
         match self {
             Op::If {
                 then, otherwise, ..
-            } => vec![then, otherwise],
+            } => {
+                f(then);
+                f(otherwise);
+            }
+            Op::Match {
+                arms, otherwise, ..
+            } => {
+                for (_, block) in arms {
+                    f(block);
+                }
+                f(otherwise);
+            }
+            Op::Loop { until, body, .. } => {
+                if let Some(until) = until {
+                    f(until);
+                }
+                f(body);
+            }
+            Op::Each { body, .. } | Op::Lanes { body } => f(body),
+            _ => {}
+        }
+    }
+
+    /// Mutable counterpart to [`Op::for_each_block`].
+    #[inline]
+    pub fn for_each_block_mut<'a>(&'a mut self, mut f: impl FnMut(&'a mut Block)) {
+        match self {
+            Op::If {
+                then, otherwise, ..
+            } => {
+                f(then);
+                f(otherwise);
+            }
+            Op::Match {
+                arms, otherwise, ..
+            } => {
+                for (_, block) in arms {
+                    f(block);
+                }
+                f(otherwise);
+            }
+            Op::Loop { until, body, .. } => {
+                if let Some(until) = until {
+                    f(until);
+                }
+                f(body);
+            }
+            Op::Each { body, .. } | Op::Lanes { body } => f(body),
+            _ => {}
+        }
+    }
+
+    /// Returns `true` if any nested block satisfies `predicate`, stopping early
+    /// without allocating a `Vec`.
+    #[inline]
+    pub fn any_block<'a>(&'a self, mut predicate: impl FnMut(&'a Block) -> bool) -> bool {
+        match self {
+            Op::If {
+                then, otherwise, ..
+            } => predicate(then) || predicate(otherwise),
+            Op::Match {
+                arms, otherwise, ..
+            } => arms.iter().any(|(_, block)| predicate(block)) || predicate(otherwise),
+            Op::Loop { until, body, .. } => {
+                until.as_ref().is_some_and(&mut predicate) || predicate(body)
+            }
+            Op::Each { body, .. } | Op::Lanes { body } => predicate(body),
+            _ => false,
+        }
+    }
+
+    /// Returns the first non-`None` result from applying `f` to each nested
+    /// block in order, without allocating a `Vec`.
+    #[inline]
+    pub fn find_map_block<'a, T>(&'a self, mut f: impl FnMut(&'a Block) -> Option<T>) -> Option<T> {
+        match self {
+            Op::If {
+                then, otherwise, ..
+            } => f(then).or_else(|| f(otherwise)),
             Op::Match {
                 arms, otherwise, ..
             } => arms
                 .iter()
-                .map(|(_, block)| block)
-                .chain(std::iter::once(otherwise))
-                .collect(),
-            Op::Loop { until, body, .. } => until.iter().chain(std::iter::once(body)).collect(),
-            Op::Each { body, .. } | Op::Lanes { body } => vec![body],
-            _ => Vec::new(),
+                .find_map(|(_, block)| f(block))
+                .or_else(|| f(otherwise)),
+            Op::Loop { until, body, .. } => until.as_ref().and_then(&mut f).or_else(|| f(body)),
+            Op::Each { body, .. } | Op::Lanes { body } => f(body),
+            _ => None,
         }
+    }
+
+    /// Visits every direct value operand this op reads (nested blocks aside)
+    /// without allocating a `Vec`.
+    #[inline]
+    pub fn for_each_operand(&self, mut f: impl FnMut(ValueId)) {
+        match self {
+            Op::Unary(_, a) => f(*a),
+            Op::Binary(_, a, b) => {
+                f(*a);
+                f(*b);
+            }
+            Op::Construct(parts) => {
+                for &part in parts {
+                    f(part);
+                }
+            }
+            Op::Extract(source, _) => f(*source),
+            Op::Subscript(array, index) => {
+                f(*array);
+                f(*index);
+            }
+            Op::Call(_, args) | Op::Intrinsic(_, args) => {
+                for &arg in args {
+                    f(arg);
+                }
+            }
+            Op::At(_, at)
+            | Op::AtLinear(_, at)
+            | Op::Key(at)
+            | Op::Typed(at)
+            | Op::Button(at)
+            | Op::Stick(at) => f(*at),
+            Op::AtFiltered { at, lod, grad, .. } => {
+                f(*at);
+                if let Some(l) = lod {
+                    f(*l);
+                }
+                if let Some((dx, dy)) = grad {
+                    f(*dx);
+                    f(*dy);
+                }
+            }
+            Op::Part { at, path, .. } => {
+                if let Some(at) = at {
+                    f(*at);
+                }
+                for step in path {
+                    if let Step::Index(index) = step {
+                        f(*index);
+                    }
+                }
+            }
+            Op::Put(_, address, value) | Op::Exchange(address, value) => {
+                f(*address);
+                f(*value);
+            }
+            Op::Spend(counted) | Op::Emit(counted) | Op::Meet(Some(counted)) => f(*counted),
+            _ => {}
+        }
+    }
+
+    /// Returns `true` if any direct operand of this op (nested blocks aside)
+    /// satisfies `predicate`, stopping early without allocating a `Vec`.
+    #[inline]
+    pub fn any_operand(&self, mut predicate: impl FnMut(ValueId) -> bool) -> bool {
+        match self {
+            Op::Unary(_, a) => predicate(*a),
+            Op::Binary(_, a, b) => predicate(*a) || predicate(*b),
+            Op::Construct(parts) => parts.iter().copied().any(predicate),
+            Op::Extract(source, _) => predicate(*source),
+            Op::Subscript(array, index) => predicate(*array) || predicate(*index),
+            Op::Call(_, args) | Op::Intrinsic(_, args) => args.iter().copied().any(predicate),
+            Op::At(_, at)
+            | Op::AtLinear(_, at)
+            | Op::Key(at)
+            | Op::Typed(at)
+            | Op::Button(at)
+            | Op::Stick(at) => predicate(*at),
+            Op::AtFiltered { at, lod, grad, .. } => {
+                predicate(*at)
+                    || lod.is_some_and(&mut predicate)
+                    || grad.is_some_and(|(dx, dy)| predicate(dx) || predicate(dy))
+            }
+            Op::Part { at, path, .. } => {
+                at.is_some_and(&mut predicate)
+                    || path.iter().any(|step| match step {
+                        Step::Index(index) => predicate(*index),
+                        Step::Field(_) => false,
+                    })
+            }
+            Op::Put(_, address, value) | Op::Exchange(address, value) => {
+                predicate(*address) || predicate(*value)
+            }
+            Op::Spend(counted) | Op::Emit(counted) => predicate(*counted),
+            Op::Meet(given) => given.is_some_and(predicate),
+            _ => false,
+        }
+    }
+
+    /// The blocks the op carries, in order: an `if`'s two, a `match`'s arms
+    /// then its default, a `loop`'s test then its body. Every walk over
+    /// nested instructions goes through here.
+    pub fn blocks(&self) -> Vec<&Block> {
+        let mut out = Vec::new();
+        self.for_each_block(|block| out.push(block));
+        out
     }
 
     /// [`Op::blocks`], to change them.
     pub fn blocks_mut(&mut self) -> Vec<&mut Block> {
-        match self {
-            Op::If {
-                then, otherwise, ..
-            } => vec![then, otherwise],
-            Op::Match {
-                arms, otherwise, ..
-            } => arms
-                .iter_mut()
-                .map(|(_, block)| block)
-                .chain(std::iter::once(otherwise))
-                .collect(),
-            Op::Loop { until, body, .. } => until.iter_mut().chain(std::iter::once(body)).collect(),
-            Op::Each { body, .. } | Op::Lanes { body } => vec![body],
-            _ => Vec::new(),
-        }
+        let mut out = Vec::new();
+        self.for_each_block_mut(|block| out.push(block));
+        out
     }
 }
 
@@ -1389,7 +1560,7 @@ pub enum Op {
 }
 
 /// One step from a whole value towards a part, as [`Op::Part`] takes it.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Step {
     /// A field of a record, a column of a matrix or a component of a
     /// vector, by index: what [`Op::Extract`] takes.
@@ -1466,17 +1637,13 @@ impl Function {
     /// Number of value slots the function defines, nested blocks included.
     pub fn slot_count(&self) -> usize {
         fn count(instructions: &[Instruction]) -> usize {
-            instructions
-                .iter()
-                .map(|instruction| {
-                    1 + instruction
-                        .op
-                        .blocks()
-                        .iter()
-                        .map(|block| count(&block.body))
-                        .sum::<usize>()
-                })
-                .sum()
+            let mut total = instructions.len();
+            for instruction in instructions {
+                instruction
+                    .op
+                    .for_each_block(|block| total += count(&block.body));
+            }
+            total
         }
         count(&self.body)
     }
@@ -1489,11 +1656,7 @@ impl Function {
                 if instruction.id == id {
                     return Some(instruction.ty);
                 }
-                instruction
-                    .op
-                    .blocks()
-                    .into_iter()
-                    .find_map(|block| find(&block.body, id))
+                instruction.op.find_map_block(|block| find(&block.body, id))
             })
         }
         find(&self.body, id)
@@ -1514,12 +1677,7 @@ impl Function {
     pub fn any_type(&self, holds: &dyn Fn(Type) -> bool) -> bool {
         fn walk(instructions: &[Instruction], holds: &dyn Fn(Type) -> bool) -> bool {
             instructions.iter().any(|instruction| {
-                holds(instruction.ty)
-                    || instruction
-                        .op
-                        .blocks()
-                        .iter()
-                        .any(|block| walk(&block.body, holds))
+                holds(instruction.ty) || instruction.op.any_block(|block| walk(&block.body, holds))
             })
         }
         self.args.iter().any(|ty| holds(*ty)) || walk(&self.body, holds)
@@ -1601,9 +1759,7 @@ fn counts_param(
         );
         own || instruction
             .op
-            .blocks()
-            .into_iter()
-            .any(|block| counts_param(&block.body, defined))
+            .any_block(|block| counts_param(&block.body, defined))
     })
 }
 
@@ -1614,9 +1770,9 @@ fn defining<'a>(
 ) {
     for instruction in instructions {
         out.insert(instruction.id, &instruction.op);
-        for block in instruction.op.blocks() {
-            defining(&block.body, out);
-        }
+        instruction
+            .op
+            .for_each_block(|block| defining(&block.body, out));
     }
 }
 

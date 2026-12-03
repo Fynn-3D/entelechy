@@ -629,6 +629,11 @@ impl Preparer {
     /// the ordered backend, so their first execution waits for nothing and no
     /// unused device pipeline is built. Where there is no separate ordered
     /// backend, finishes `version` on the main backend instead.
+    ///
+    /// Side-channel `on_ordered` builds do not touch [`Progress`], matching
+    /// [`Preparer::finish`] and `prepare_finished`, so `Stage::Built` strictly
+    /// reflects device/primary builds and concurrent main+ordered builds never
+    /// race on progress state.
     pub fn finish_ordered(&self, version: &KernelVersion) {
         let Body::Kernel {
             prepared, routed, ..
@@ -652,13 +657,11 @@ impl Preparer {
             });
             return;
         }
-        self.progress.step(version.id(), true, || {
-            if let Some(on_ordered) = version.on_ordered(ordered) {
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    ordered.finish(on_ordered)
-                }));
-            }
-        });
+        if let Some(on_ordered) = version.on_ordered(ordered) {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                ordered.finish(on_ordered)
+            }));
+        }
     }
 
     /// Says the Kernels `ids` are about to be prepared or finished here, so

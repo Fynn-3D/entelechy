@@ -94,19 +94,16 @@ fn measure(function: &Function) -> (usize, Vec<u32>) {
 }
 
 fn count(body: &[Instruction], calls: &mut Vec<u32>) -> usize {
-    body.iter()
-        .map(|instruction| {
-            if let Op::Call(index, _) = &instruction.op {
-                calls.push(*index);
-            }
-            1 + instruction
-                .op
-                .blocks()
-                .into_iter()
-                .map(|block| count(&block.body, calls))
-                .sum::<usize>()
-        })
-        .sum()
+    let mut total = body.len();
+    for instruction in body {
+        if let Op::Call(index, _) = &instruction.op {
+            calls.push(*index);
+        }
+        instruction
+            .op
+            .for_each_block(|block| total += count(&block.body, calls));
+    }
+    total
 }
 
 /// What a module carries through its branches ([`carried`]): the words of
@@ -182,32 +179,33 @@ fn call_sites(body: &[Instruction], into: &mut [u64]) {
         {
             *sites += 1;
         }
-        for block in instruction.op.blocks() {
-            call_sites(&block.body, into);
-        }
+        instruction
+            .op
+            .for_each_block(|block| call_sites(&block.body, into));
     }
 }
 
 /// The words of the struct values `body`'s branches yield, `times` over,
 /// each value's struct counted in `structs`.
 fn merged(module: &Module, body: &[Instruction], times: u64, structs: &mut [u64]) -> u64 {
-    body.iter()
-        .map(|instruction| {
-            let own = match (&instruction.op, instruction.ty) {
-                (
-                    Op::If { .. } | Op::Match { .. } | Op::Loop { .. } | Op::Each { .. },
-                    entelechy_abi::Type::Struct(s),
-                ) => {
-                    if let Some(count) = structs.get_mut(s as usize) {
-                        *count = count.saturating_add(times);
-                    }
-                    (crate::words(&module.structs, instruction.ty) as u64).saturating_mul(times)
+    let mut total = 0u64;
+    for instruction in body {
+        let own = match (&instruction.op, instruction.ty) {
+            (
+                Op::If { .. } | Op::Match { .. } | Op::Loop { .. } | Op::Each { .. },
+                entelechy_abi::Type::Struct(s),
+            ) => {
+                if let Some(count) = structs.get_mut(s as usize) {
+                    *count = count.saturating_add(times);
                 }
-                _ => 0,
-            };
-            instruction.op.blocks().into_iter().fold(own, |sum, block| {
-                sum.saturating_add(merged(module, &block.body, times, structs))
-            })
-        })
-        .fold(0, u64::saturating_add)
+                (crate::words(&module.structs, instruction.ty) as u64).saturating_mul(times)
+            }
+            _ => 0,
+        };
+        total = total.saturating_add(own);
+        instruction.op.for_each_block(|block| {
+            total = total.saturating_add(merged(module, &block.body, times, structs));
+        });
+    }
+    total
 }
