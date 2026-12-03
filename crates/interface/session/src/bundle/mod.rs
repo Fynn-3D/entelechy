@@ -21,7 +21,7 @@ use entelechy_kernel::FieldData;
 
 pub(super) const MAGIC: &[u8; 16] = b"ENTELECHYBUNDLE\0";
 pub(super) const MIN_VERSION: u32 = 1;
-pub(super) const VERSION: u32 = 2;
+pub(super) const VERSION: u32 = 3;
 pub(super) const MAX_ITEMS: usize = 1 << 20;
 pub(super) const MAX_NESTING: usize = MAX_TYPE_DEPTH + 8;
 

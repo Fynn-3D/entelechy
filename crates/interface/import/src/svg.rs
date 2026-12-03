@@ -103,7 +103,7 @@ pub fn import(path: &Path, out_dir: &Path) -> Result<Imported, String> {
         ("view", &fields.view),
     ] {
         let file = out_dir.join(format!("{stem}.{name}.field"));
-        std::fs::write(&file, entelechy_formats::file::encode_data(data))
+        std::fs::write(&file, entelechy_formats::file::encode_data_compressed(data))
             .map_err(|e| format!("{}: {e}", file.display()))?;
         files.push(file);
     }

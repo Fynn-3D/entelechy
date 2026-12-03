@@ -22,6 +22,7 @@ import os
 import socket
 import struct
 import time
+import zlib
 
 import bpy
 import bmesh
@@ -39,16 +40,46 @@ def write_field(path, shape, extent, schema, words):
         f.write(words)
 
 
+def _element_bytes(schema):
+    total = 0
+    for token in schema.split(","):
+        if ":" in token:
+            enc = token.split(":", 1)[1]
+            total += 1 if enc in ("unorm8", "snorm8", "u8", "i8") else 2
+        elif token in ("d", "l"):
+            total += 8
+        else:
+            total += 4
+    return total
+
+
 def read_field(path):
-    """Reads a Field file into (shape, extent, schema, words bytes)."""
+    """Reads a Field file (v1 raw or v2 compressed) into (shape, extent, schema, element bytes)."""
     with open(path, "rb") as f:
         data = f.read()
     first = data.index(b"\n")
-    if data[:first] != b"ENTELECHYFIELD 1":
+    magic = data[:first]
+    if magic not in (b"ENTELECHYFIELD 1", b"ENTELECHYFIELD 2"):
         raise ValueError(f"{path} is not a Field file")
     second = data.index(b"\n", first + 1)
-    shape, w, h, d, schema = data[first + 1:second].decode().split()
-    return shape, (int(w), int(h), int(d)), schema, data[second + 1:]
+    parts = data[first + 1:second].decode().split()
+    shape, w, h, d, schema = parts[:5]
+    body = data[second + 1:]
+    if magic == b"ENTELECHYFIELD 2":
+        codec = parts[5]
+        raw = zlib.decompress(body)
+        if codec == "shuffle+zlib":
+            eb = _element_bytes(schema)
+            if eb > 1 and len(raw) > eb:
+                count = len(raw) // eb
+                out = bytearray(len(raw))
+                for b in range(eb):
+                    out[b::eb] = raw[b * count:(b + 1) * count]
+                raw = bytes(out)
+        elif codec != "zlib":
+            raise ValueError(f"{path} has unknown codec {codec}")
+        body = raw
+    return shape, (int(w), int(h), int(d)), schema, body
 
 
 # --------------------------------------------------------------- mesh rows

@@ -32,8 +32,11 @@ pub fn import(path: &Path, out_dir: &Path) -> Result<Imported, String> {
         .to_owned();
     std::fs::create_dir_all(out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;
     let file_path = out_dir.join(format!("{stem}.notes.field"));
-    std::fs::write(&file_path, entelechy_formats::file::encode_data(&data))
-        .map_err(|e| format!("{}: {e}", file_path.display()))?;
+    std::fs::write(
+        &file_path,
+        entelechy_formats::file::encode_data_compressed(&data),
+    )
+    .map_err(|e| format!("{}: {e}", file_path.display()))?;
     let seconds = song
         .notes
         .iter()

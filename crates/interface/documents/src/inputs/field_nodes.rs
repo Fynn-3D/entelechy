@@ -130,8 +130,8 @@ fn taken(
             }
             want = want.saturating_mul(2);
         };
-        let (schema, domain, from) =
-            entelechy_formats::file::layout(&start).map_err(|e| e.to_string())?;
+        let (schema, domain, compression, from) =
+            entelechy_formats::file::header_info(&start).map_err(|e| e.to_string())?;
         if let Some(element) = element
             && schema.scalars() != element.scalars()
         {
@@ -147,9 +147,24 @@ fn taken(
             }
             .to_string());
         }
-        let (words, bytes) = arrived.words(from);
-        entelechy_formats::file::from_words(schema, domain, words, bytes)
-            .map_err(|e| e.to_string())?
+        match compression {
+            entelechy_formats::file::Compression::None => {
+                let (words, bytes) = arrived.words(from);
+                entelechy_formats::file::from_words(schema, domain, words, bytes)
+                    .map_err(|e| e.to_string())?
+            }
+            kind => {
+                let all: Cow<'_, [u8]> = match arrived.as_bytes() {
+                    Some(slice) => Cow::Borrowed(slice),
+                    None => Cow::Owned(arrived.start(arrived.len())),
+                };
+                let body = all
+                    .get(from..)
+                    .ok_or_else(|| "not a Field file: body starts past end of file".to_owned())?;
+                entelechy_formats::file::decode_body(schema, domain, kind, body)
+                    .map_err(|e| e.to_string())?
+            }
+        }
     } else if is_volume && matches!(ext.as_str(), "ktx2" | "dds" | "png" | "ppm" | "pgm") {
         let bytes: Cow<'_, [u8]> = match arrived.as_bytes() {
             Some(slice) => Cow::Borrowed(slice),

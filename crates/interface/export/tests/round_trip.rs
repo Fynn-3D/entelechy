@@ -9,6 +9,11 @@ fn scratch(name: &str) -> std::path::PathBuf {
     dir
 }
 
+/// Reads and decodes a `.field` file (v1 raw or v2 compressed) for bit-for-bit comparison.
+fn decoded(path: &Path) -> entelechy_host::FieldData {
+    entelechy_formats::file::decode(&std::fs::read(path).unwrap()).unwrap()
+}
+
 /// Writes rows of `layout` as a `.field` file at `path`.
 fn rows(path: &Path, layout: &str, values: &[f32]) {
     let schema: entelechy_host::Schema = layout.parse().unwrap();
@@ -168,14 +173,14 @@ fn the_crate_leaves_as_glb_and_comes_back_the_same() {
         "{:?}",
         imported.notes
     );
-    let before = std::fs::read(assets.join("crate.vertices.field")).unwrap();
-    let after = std::fs::read(&imported.files[0]).unwrap();
+    let before = decoded(&assets.join("crate.vertices.field"));
+    let after = decoded(&imported.files[0]);
     assert_eq!(
         before, after,
         "the vertex rows survived the round trip bit for bit"
     );
-    let before = std::fs::read(assets.join("crate.triangles.field")).unwrap();
-    let after = std::fs::read(&imported.files[1]).unwrap();
+    let before = decoded(&assets.join("crate.triangles.field"));
+    let after = decoded(&imported.files[1]);
     assert_eq!(before, after);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -257,8 +262,8 @@ fn a_rig_leaves_as_glb_and_comes_back_posing_the_same() {
     // Rows passed through untouched are exact.
     for name in ["vertices", "triangles", "weights", "skeleton"] {
         assert_eq!(
-            std::fs::read(path(name)).unwrap(),
-            std::fs::read(back.join(format!("arm.{name}.field"))).unwrap(),
+            decoded(&path(name)),
+            decoded(&back.join(format!("arm.{name}.field"))),
             "{name} survived the round trip bit for bit"
         );
     }
@@ -376,8 +381,8 @@ fn joints_take_the_names_given_in_skeleton_order() {
     assert_eq!(imported.joints, 2);
     for name in ["weights", "skeleton"] {
         assert_eq!(
-            std::fs::read(path(name)).unwrap(),
-            std::fs::read(dir.join("back").join(format!("arm.{name}.field"))).unwrap(),
+            decoded(&path(name)),
+            decoded(&dir.join("back").join(format!("arm.{name}.field"))),
             "{name} survived the named round trip bit for bit"
         );
     }
@@ -450,8 +455,8 @@ fn tangents_and_maps_go_with_the_material() {
 
     let imported = entelechy_import::gltf::import(&out, &dir.join("back"), 30.0).unwrap();
     assert_eq!((imported.vertices, imported.triangles), (24, 12));
-    let before = std::fs::read(dir.join("crate.vertices.field")).unwrap();
-    let after = std::fs::read(&imported.files[0]).unwrap();
+    let before = decoded(&dir.join("crate.vertices.field"));
+    let after = decoded(&imported.files[0]);
     assert_eq!(
         before, after,
         "position, normal and uv came back bit for bit"

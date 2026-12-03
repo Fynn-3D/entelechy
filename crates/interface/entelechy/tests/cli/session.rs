@@ -2778,9 +2778,10 @@ output result <- light.result;
         .save(&entelechy_graph::NodeId("normal".into()), "result", &file)
         .unwrap();
     let bytes = std::fs::read(&file).unwrap();
-    let header = b"ENTELECHYFIELD 1\nGrid 16 9 1 f:snorm8,f:snorm8,f:snorm8\n";
-    assert!(bytes.starts_with(header));
-    assert_eq!(bytes.len(), header.len() + 16 * 9 * 3);
+    let (saved_schema, saved_domain, _, _) = entelechy_formats::file::header_info(&bytes).unwrap();
+    assert_eq!(saved_schema.to_string(), "f:snorm8,f:snorm8,f:snorm8");
+    assert_eq!(saved_domain, entelechy_kernel::Domain::Grid(16, 9));
+    assert!(bytes.len() < 16 * 9 * 3 + 64, "saved {} bytes", bytes.len());
     let back = entelechy_formats::file::decode(&bytes).unwrap();
     let host = session.runtime().host();
     assert_eq!(&back, host.data(normal).unwrap());

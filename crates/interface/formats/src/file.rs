@@ -2,15 +2,60 @@
 //! then the elements as kept, little-endian: a word per scalar, fewer
 //! bytes where the layout keeps a scalar narrow (`f:unorm8`).
 //!
+//! Version 1 stores raw little-endian element bytes verbatim:
+//!
 //! ```text
 //! ENTELECHYFIELD 1
 //! Grid 64 16 1 f,f,f,f
 //! <width * height * depth * bytes-per-element bytes>
 //! ```
+//!
+//! Version 2 names a lossless compression codec after the layout (`zlib`
+//! or `shuffle+zlib`, the latter transposing each element's byte lanes
+//! before zlib compression so exponents and repeated high bytes cluster):
+//!
+//! ```text
+//! ENTELECHYFIELD 2
+//! Rows 38253 1 1 f:f16,f:f16,f:f16 shuffle+zlib
+//! <zlib stream>
+//! ```
 
 use std::fmt;
 
 use entelechy_host::{Domain, FieldData, HostError, Schema, Shape};
+
+/// How a Field file's element bytes are stored after its header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Compression {
+    /// Raw little-endian element bytes (`ENTELECHYFIELD 1`).
+    None,
+    /// Zlib-compressed raw element bytes (`ENTELECHYFIELD 2`, `zlib`).
+    Zlib,
+    /// Element-byte-transposed then zlib-compressed bytes (`ENTELECHYFIELD 2`, `shuffle+zlib`).
+    ShuffleZlib,
+}
+
+impl Compression {
+    /// The codec token written at the end of an `ENTELECHYFIELD 2` header line.
+    fn token(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Zlib => "zlib",
+            Self::ShuffleZlib => "shuffle+zlib",
+        }
+    }
+
+    /// Parses an `ENTELECHYFIELD 2` codec token.
+    fn parse(token: &str) -> Result<Self, FileError> {
+        match token {
+            "zlib" => Ok(Self::Zlib),
+            "shuffle+zlib" => Ok(Self::ShuffleZlib),
+            other => Err(FileError::Header(format!(
+                "`{other}` is not a Field compression codec"
+            ))),
+        }
+    }
+}
 
 /// Why bytes are not a Field file.
 #[derive(Debug)]
@@ -24,6 +69,8 @@ pub enum FileError {
         /// Bytes the file holds.
         found: usize,
     },
+    /// A compressed body could not be inflated.
+    Inflate(String),
     /// The Host refused the Field.
     Host(HostError),
 }
@@ -38,6 +85,7 @@ impl fmt::Display for FileError {
                     "the header promises {expected} bytes, the file holds {found}"
                 )
             }
+            Self::Inflate(message) => write!(f, "compressed Field body is invalid: {message}"),
             Self::Host(error) => write!(f, "{error}"),
         }
     }
@@ -45,12 +93,156 @@ impl fmt::Display for FileError {
 
 impl std::error::Error for FileError {}
 
-const MAGIC: &str = "ENTELECHYFIELD 1";
+const MAGIC_V1: &str = "ENTELECHYFIELD 1";
+const MAGIC_V2: &str = "ENTELECHYFIELD 2";
 
-/// Encodes a Field with its layout and extent, from its storage.
+/// Minimum raw byte length worth attempting lossless compression on.
+const MIN_COMPRESS_BYTES: usize = 64;
+
+/// Header bytes added by switching from `ENTELECHYFIELD 1` to `ENTELECHYFIELD 2`
+/// with ` shuffle+zlib` (13 bytes); compressed payloads must beat this margin.
+const COMPRESS_MARGIN_BYTES: usize = 16;
+
+/// Transposes `raw` by byte lane across elements of `elem_bytes` bytes so
+/// corresponding byte positions across adjacent elements sit contiguously.
+pub fn shuffle_bytes(raw: &[u8], elem_bytes: usize) -> Vec<u8> {
+    if elem_bytes <= 1 || raw.len() <= elem_bytes {
+        return raw.to_vec();
+    }
+    let count = raw.len() / elem_bytes;
+    let body = count * elem_bytes;
+    let mut out = vec![0u8; raw.len()];
+    for i in 0..count {
+        let src = &raw[i * elem_bytes..(i + 1) * elem_bytes];
+        for (b, &byte) in src.iter().enumerate() {
+            out[b * count + i] = byte;
+        }
+    }
+    if body < raw.len() {
+        out[body..].copy_from_slice(&raw[body..]);
+    }
+    out
+}
+
+/// Inverse of [`shuffle_bytes`].
+pub fn unshuffle_bytes(shuffled: &[u8], elem_bytes: usize) -> Vec<u8> {
+    if elem_bytes <= 1 || shuffled.len() <= elem_bytes {
+        return shuffled.to_vec();
+    }
+    let count = shuffled.len() / elem_bytes;
+    let body = count * elem_bytes;
+    let mut out = vec![0u8; shuffled.len()];
+    for b in 0..elem_bytes {
+        let plane = &shuffled[b * count..(b + 1) * count];
+        for (i, &byte) in plane.iter().enumerate() {
+            out[i * elem_bytes + b] = byte;
+        }
+    }
+    if body < shuffled.len() {
+        out[body..].copy_from_slice(&shuffled[body..]);
+    }
+    out
+}
+
+/// Attempts lossless compression of raw element bytes using `zlib` (for
+/// 1-byte elements) or `shuffle+zlib` (for multi-byte elements). Returns
+/// `(Compression::None, Vec::new())` when compression does not shrink the
+/// payload past [`COMPRESS_MARGIN_BYTES`].
+pub fn compress_payload(raw: &[u8], elem_bytes: usize) -> (Compression, Vec<u8>) {
+    if raw.len() < MIN_COMPRESS_BYTES {
+        return (Compression::None, Vec::new());
+    }
+    let (kind, compressed) = if elem_bytes <= 1 {
+        (Compression::Zlib, crate::deflate::zlib(raw))
+    } else {
+        let shuffled = shuffle_bytes(raw, elem_bytes);
+        (Compression::ShuffleZlib, crate::deflate::zlib(&shuffled))
+    };
+    if compressed.len().saturating_add(COMPRESS_MARGIN_BYTES) < raw.len() {
+        (kind, compressed)
+    } else {
+        (Compression::None, Vec::new())
+    }
+}
+
+/// Decodes a raw or compressed payload into `expected` element bytes.
+pub fn decompress_payload(
+    compression: Compression,
+    payload: &[u8],
+    expected: usize,
+    elem_bytes: usize,
+) -> Result<Vec<u8>, FileError> {
+    match compression {
+        Compression::None => {
+            if payload.len() != expected {
+                return Err(FileError::Length {
+                    expected,
+                    found: payload.len(),
+                });
+            }
+            Ok(payload.to_vec())
+        }
+        Compression::Zlib => {
+            let raw = crate::inflate::unzlib(payload, expected)
+                .map_err(|e| FileError::Inflate(e.to_string()))?;
+            if raw.len() != expected {
+                return Err(FileError::Length {
+                    expected,
+                    found: raw.len(),
+                });
+            }
+            Ok(raw)
+        }
+        Compression::ShuffleZlib => {
+            let shuffled = crate::inflate::unzlib(payload, expected)
+                .map_err(|e| FileError::Inflate(e.to_string()))?;
+            if shuffled.len() != expected {
+                return Err(FileError::Length {
+                    expected,
+                    found: shuffled.len(),
+                });
+            }
+            Ok(unshuffle_bytes(&shuffled, elem_bytes))
+        }
+    }
+}
+
+/// Extracts exact little-endian element bytes from packed word storage.
+fn element_bytes_from_storage(schema: &Schema, domain: Domain, storage: &[u32]) -> Vec<u8> {
+    let length = domain.count().saturating_mul(schema.element_bytes());
+    let mut raw = Vec::with_capacity(length);
+    raw.extend(
+        storage
+            .iter()
+            .flat_map(|word| word.to_le_bytes())
+            .take(length),
+    );
+    raw
+}
+
+/// Packs raw little-endian element bytes into word storage, zero-padding the tail.
+fn bytes_to_words(raw: &[u8]) -> Vec<u32> {
+    let mut words = Vec::with_capacity(raw.len().div_ceil(4));
+    let mut chunks = raw.chunks_exact(4);
+    words.extend(
+        chunks
+            .by_ref()
+            .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])),
+    );
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let mut word = [0u8; 4];
+        word[..rem.len()].copy_from_slice(rem);
+        words.push(u32::from_le_bytes(word));
+    }
+    words
+}
+
+/// Encodes a Field with its layout and extent, from its storage, as
+/// uncompressed `ENTELECHYFIELD 1`.
 pub fn encode(schema: &Schema, domain: Domain, storage: &[u32]) -> Vec<u8> {
     let mut bytes = format!(
-        "{MAGIC}\n{} {} {} {} {schema}\n",
+        "{MAGIC_V1}\n{} {} {} {} {schema}\n",
         domain.shape(),
         domain.width(),
         domain.height(),
@@ -67,15 +259,55 @@ pub fn encode(schema: &Schema, domain: Domain, storage: &[u32]) -> Vec<u8> {
     bytes
 }
 
-/// Encodes Field data.
+/// Encodes Field data as uncompressed `ENTELECHYFIELD 1`.
 pub fn encode_data(data: &FieldData) -> Vec<u8> {
     encode(data.schema(), data.domain(), data.storage())
+}
+
+/// Encodes a Field using lossless `ENTELECHYFIELD 2` compression when it
+/// shrinks the file, falling back to `ENTELECHYFIELD 1` for tiny or
+/// incompressible Fields.
+pub fn encode_compressed(schema: &Schema, domain: Domain, storage: &[u32]) -> Vec<u8> {
+    let raw = element_bytes_from_storage(schema, domain, storage);
+    let (compression, payload) = compress_payload(&raw, schema.element_bytes());
+    match compression {
+        Compression::None => {
+            let mut bytes = format!(
+                "{MAGIC_V1}\n{} {} {} {} {schema}\n",
+                domain.shape(),
+                domain.width(),
+                domain.height(),
+                domain.depth()
+            )
+            .into_bytes();
+            bytes.extend_from_slice(&raw);
+            bytes
+        }
+        kind => {
+            let mut bytes = format!(
+                "{MAGIC_V2}\n{} {} {} {} {schema} {}\n",
+                domain.shape(),
+                domain.width(),
+                domain.height(),
+                domain.depth(),
+                kind.token()
+            )
+            .into_bytes();
+            bytes.extend_from_slice(&payload);
+            bytes
+        }
+    }
+}
+
+/// Encodes Field data with [`encode_compressed`].
+pub fn encode_data_compressed(data: &FieldData) -> Vec<u8> {
+    encode_compressed(data.schema(), data.domain(), data.storage())
 }
 
 /// The words a Field file's elements take, from its first bytes: what a
 /// reader checks against its room before it reads the rest.
 pub fn words(start: &[u8]) -> Result<usize, FileError> {
-    let (schema, domain, _) = header(start)?;
+    let (schema, domain, _, _) = header(start)?;
     Ok(domain
         .count()
         .saturating_mul(schema.element_bytes())
@@ -94,6 +326,13 @@ pub fn header_whole(start: &[u8]) -> bool {
 /// A Field file's layout and extent, and the byte its elements start at,
 /// from its first bytes (its whole header, [`header_whole`]).
 pub fn layout(start: &[u8]) -> Result<(Schema, Domain, usize), FileError> {
+    let (schema, domain, _, from) = header(start)?;
+    Ok((schema, domain, from))
+}
+
+/// A Field file's layout, extent, compression codec, and body start offset,
+/// from its first bytes (its whole header, [`header_whole`]).
+pub fn header_info(start: &[u8]) -> Result<(Schema, Domain, Compression, usize), FileError> {
     header(start)
 }
 
@@ -106,7 +345,10 @@ pub fn from_words(
     words: Vec<u32>,
     bytes: usize,
 ) -> Result<FieldData, FileError> {
-    let expected = domain.count().saturating_mul(schema.element_bytes());
+    let expected = domain
+        .count()
+        .checked_mul(schema.element_bytes())
+        .ok_or_else(|| FileError::Header("the Field size overflows".into()))?;
     if bytes != expected {
         return Err(FileError::Length {
             expected,
@@ -116,30 +358,43 @@ pub fn from_words(
     FieldData::from_storage(schema, domain, words).map_err(FileError::Host)
 }
 
-/// Decodes a Field file.
-pub fn decode(bytes: &[u8]) -> Result<FieldData, FileError> {
-    let (schema, domain, start) = header(bytes)?;
-    let body = &bytes[start..];
-    let expected = domain.count().saturating_mul(schema.element_bytes());
-    if body.len() != expected {
-        return Err(FileError::Length {
-            expected,
-            found: body.len(),
-        });
-    }
-    let storage = body
-        .chunks(4)
-        .map(|w| {
-            let mut word = [0u8; 4];
-            word[..w.len()].copy_from_slice(w);
-            u32::from_le_bytes(word)
-        })
-        .collect();
+/// Decodes a Field body given its parsed header metadata (raw or compressed).
+pub fn decode_body(
+    schema: Schema,
+    domain: Domain,
+    compression: Compression,
+    body: &[u8],
+) -> Result<FieldData, FileError> {
+    let expected = domain
+        .count()
+        .checked_mul(schema.element_bytes())
+        .ok_or_else(|| FileError::Header("the Field size overflows".into()))?;
+    let storage = match compression {
+        Compression::None => {
+            if body.len() != expected {
+                return Err(FileError::Length {
+                    expected,
+                    found: body.len(),
+                });
+            }
+            bytes_to_words(body)
+        }
+        kind => {
+            let raw = decompress_payload(kind, body, expected, schema.element_bytes())?;
+            bytes_to_words(&raw)
+        }
+    };
     FieldData::from_storage(schema, domain, storage).map_err(FileError::Host)
 }
 
-/// A Field file's layout and extent, and where its elements start.
-fn header(bytes: &[u8]) -> Result<(Schema, Domain, usize), FileError> {
+/// Decodes a Field file (`ENTELECHYFIELD 1` or `ENTELECHYFIELD 2`).
+pub fn decode(bytes: &[u8]) -> Result<FieldData, FileError> {
+    let (schema, domain, compression, start) = header(bytes)?;
+    decode_body(schema, domain, compression, &bytes[start..])
+}
+
+/// A Field file's layout, extent, compression, and where its body starts.
+fn header(bytes: &[u8]) -> Result<(Schema, Domain, Compression, usize), FileError> {
     let header_end = |from: usize| -> Result<usize, FileError> {
         bytes[from..]
             .iter()
@@ -148,9 +403,16 @@ fn header(bytes: &[u8]) -> Result<(Schema, Domain, usize), FileError> {
             .ok_or_else(|| FileError::Header("the header has no end".into()))
     };
     let first = header_end(0)?;
-    if &bytes[..first] != MAGIC.as_bytes() {
-        return Err(FileError::Header(format!("expected `{MAGIC}` first")));
-    }
+    let magic = &bytes[..first];
+    let version = if magic == MAGIC_V1.as_bytes() {
+        1u8
+    } else if magic == MAGIC_V2.as_bytes() {
+        2u8
+    } else {
+        return Err(FileError::Header(format!(
+            "expected `{MAGIC_V1}` or `{MAGIC_V2}` first"
+        )));
+    };
     let second = header_end(first + 1)?;
     let line = String::from_utf8_lossy(&bytes[first + 1..second]);
     let mut parts = line.split_whitespace();
@@ -170,6 +432,16 @@ fn header(bytes: &[u8]) -> Result<(Schema, Domain, usize), FileError> {
     let schema = next("a layout")?
         .parse::<Schema>()
         .map_err(FileError::Header)?;
+    let compression = if version == 1 {
+        Compression::None
+    } else {
+        Compression::parse(next("a compression codec")?)?
+    };
+    if let Some(extra) = parts.next() {
+        return Err(FileError::Header(format!(
+            "unexpected token `{extra}` in header"
+        )));
+    }
     let domain = if shape == Shape::Rows.to_string() {
         Domain::Rows(width)
     } else if shape == Shape::Grid.to_string() {
@@ -179,7 +451,7 @@ fn header(bytes: &[u8]) -> Result<(Schema, Domain, usize), FileError> {
     } else {
         return Err(FileError::Header(format!("`{shape}` is not a shape")));
     };
-    Ok((schema, domain, second + 1))
+    Ok((schema, domain, compression, second + 1))
 }
 
 #[cfg(test)]
@@ -195,10 +467,18 @@ mod tests {
         let bytes = encode(&schema, Domain::Rows(3), &[0, 0]);
         // Six bytes of elements are two words, known from the header.
         assert_eq!(words(&bytes[..bytes.len() - 6]).unwrap(), 2);
-        let big = format!("{MAGIC}\nRows 1000000000 1 1 f\n");
+        let big = format!("{MAGIC_V1}\nRows 1000000000 1 1 f\n");
         assert_eq!(words(big.as_bytes()).unwrap(), 1_000_000_000);
         let refused = crate::fits(big.as_bytes(), std::path::Path::new("a.field"), 1 << 20);
         assert!(refused.unwrap_err().contains("requested 1000000000 words"));
+        let big_v2 = format!("{MAGIC_V2}\nRows 1000000000 1 1 f shuffle+zlib\n");
+        assert_eq!(words(big_v2.as_bytes()).unwrap(), 1_000_000_000);
+        let refused_v2 = crate::fits(big_v2.as_bytes(), std::path::Path::new("a.field"), 1 << 20);
+        assert!(
+            refused_v2
+                .unwrap_err()
+                .contains("requested 1000000000 words")
+        );
     }
 
     #[test]
@@ -250,5 +530,60 @@ mod tests {
             back.element(1).unwrap()[1],
             entelechy_host::Encoding::Unorm8.decode(Scalar::Float, 64)
         );
+    }
+
+    #[test]
+    fn compressed_fields_round_trip_and_shrink_repetitive_data() {
+        // Multi-byte structured rows (uses shuffle+zlib).
+        let schema: Schema = "f:f16,f:f16,f:f16,i:u16".parse().unwrap();
+        let mut values = Vec::new();
+        for i in 0..512u32 {
+            values.push((i as f32 * 0.01).to_bits());
+            values.push(((i as f32 * 0.02).sin()).to_bits());
+            values.push((1.0f32).to_bits());
+            values.push(i % 16);
+        }
+        let data = FieldData::from_values(schema, Domain::Rows(512), &values).unwrap();
+        let raw = encode_data(&data);
+        let packed = encode_data_compressed(&data);
+        assert!(
+            packed.starts_with(
+                b"ENTELECHYFIELD 2\nRows 512 1 1 f:f16,f:f16,f:f16,i:u16 shuffle+zlib\n"
+            )
+        );
+        assert!(
+            packed.len() * 2 < raw.len(),
+            "packed {} vs raw {}",
+            packed.len(),
+            raw.len()
+        );
+        assert_eq!(decode(&packed).unwrap(), data);
+
+        // Single-byte narrow rows (uses plain zlib).
+        let byte_schema: Schema = "i:u8".parse().unwrap();
+        let byte_vals: Vec<u32> = (0..1024).map(|i| (i / 64) as u32).collect();
+        let byte_data =
+            FieldData::from_values(byte_schema, Domain::Rows(1024), &byte_vals).unwrap();
+        let byte_packed = encode_data_compressed(&byte_data);
+        assert!(byte_packed.starts_with(b"ENTELECHYFIELD 2\nRows 1024 1 1 i:u8 zlib\n"));
+        assert!(byte_packed.len() < 128, "byte_packed {}", byte_packed.len());
+        assert_eq!(decode(&byte_packed).unwrap(), byte_data);
+
+        // Tiny fields fall back cleanly to v1.
+        let tiny = FieldData::from_values(
+            Schema::new(vec![Scalar::Float]),
+            Domain::Rows(2),
+            &[1.0f32.to_bits(), 2.0f32.to_bits()],
+        )
+        .unwrap();
+        let tiny_packed = encode_data_compressed(&tiny);
+        assert!(tiny_packed.starts_with(b"ENTELECHYFIELD 1\n"));
+        assert_eq!(decode(&tiny_packed).unwrap(), tiny);
+
+        // Corrupted compressed payload is refused cleanly.
+        let mut broken = packed.clone();
+        let last = broken.len() - 1;
+        broken[last] ^= 0xFF;
+        assert!(matches!(decode(&broken), Err(FileError::Inflate(_))));
     }
 }

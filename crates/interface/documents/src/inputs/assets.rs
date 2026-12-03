@@ -75,14 +75,27 @@ fn table_names(
 }
 
 /// A Field file's Field and its line, its header read first and its
-/// elements then as words, never held as bytes beside them.
+/// elements then as words (for uncompressed v1) or inflated from the
+/// compressed body (for v2), budget-checked before reading the body.
 fn read_field(store: &dyn Store, path: &Path, room: usize) -> Result<(FieldData, String), String> {
     let start = head_within(store, path, room)?;
-    let (schema, domain, from) =
-        entelechy_formats::file::layout(&start).map_err(|e| e.to_string())?;
-    let (words, bytes) = store.read_words(path, from).map_err(|e| e.to_string())?;
-    let data = entelechy_formats::file::from_words(schema, domain, words, bytes)
-        .map_err(|e| e.to_string())?;
+    let (schema, domain, compression, from) =
+        entelechy_formats::file::header_info(&start).map_err(|e| e.to_string())?;
+    let data = match compression {
+        entelechy_formats::file::Compression::None => {
+            let (words, bytes) = store.read_words(path, from).map_err(|e| e.to_string())?;
+            entelechy_formats::file::from_words(schema, domain, words, bytes)
+                .map_err(|e| e.to_string())?
+        }
+        kind => {
+            let bytes = store.read(path).map_err(|e| e.to_string())?;
+            let body = bytes
+                .get(from..)
+                .ok_or_else(|| "not a Field file: body starts past end of file".to_owned())?;
+            entelechy_formats::file::decode_body(schema, domain, kind, body)
+                .map_err(|e| e.to_string())?
+        }
+    };
     let detail = entelechy_formats::describe(&data);
     Ok((data, detail))
 }

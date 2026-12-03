@@ -38,8 +38,8 @@ impl Bundle {
         // and placing large device-bound inputs at the top of the heap last.
         let input_slices = r.list(MAX_ITEMS, |r| {
             let name = r.str()?;
-            let (schema, domain, raw) = r.field_slice()?;
-            Ok((name, schema, domain, raw))
+            let slice = r.field_slice()?;
+            Ok((name, slice))
         })?;
         let presented = r.list(MAX_ITEMS, |r| Ok((r.str()?, r.str()?)))?;
         let feeds = r.list(MAX_ITEMS, |r| Ok((r.str()?, r.str()?)))?;
@@ -115,11 +115,11 @@ impl Bundle {
             for entry in &mut pending {
                 let is_large = entry
                     .as_ref()
-                    .is_some_and(|(_, (_, _, _, raw))| (raw.len() as u64) >= COPY_LEAST);
+                    .is_some_and(|(_, (_, slice))| (slice.expected as u64) >= COPY_LEAST);
                 if is_large == pass_large
-                    && let Some((idx, (name, schema, domain, raw))) = entry.take()
+                    && let Some((idx, (name, slice))) = entry.take()
                 {
-                    let data = decode_field_data(schema, domain, raw)?;
+                    let data = decode_field_data(slice)?;
                     staged[idx] = Some((name, data));
                 }
             }
@@ -783,37 +783,54 @@ impl<'a> Reader<'a> {
         })
     }
 
-    fn field_slice(&mut self) -> Result<(Schema, Domain, &'a [u8]), String> {
+    fn field_slice(&mut self) -> Result<FieldSlice<'a>, String> {
         let schema: Schema = self.str()?.parse()?;
         let domain = self.domain()?;
         let expected = domain
             .count()
             .checked_mul(schema.element_bytes())
             .ok_or_else(|| "bundle Field size overflow".to_owned())?;
+        let compression = if self.version >= 3 {
+            match self.byte()? {
+                0 => entelechy_formats::file::Compression::None,
+                1 => entelechy_formats::file::Compression::Zlib,
+                2 => entelechy_formats::file::Compression::ShuffleZlib,
+                other => return Err(format!("invalid bundle Field compression tag {other}")),
+            }
+        } else {
+            entelechy_formats::file::Compression::None
+        };
         let byte_len = self.u32()? as usize;
-        if byte_len != expected {
+        if compression == entelechy_formats::file::Compression::None && byte_len != expected {
             return Err(format!(
                 "bundle Field has {byte_len} byte(s), expected {expected}"
             ));
         }
         let raw = self.bytes(byte_len)?;
-        Ok((schema, domain, raw))
+        Ok(FieldSlice {
+            schema,
+            domain,
+            expected,
+            compression,
+            raw,
+        })
     }
 
     fn field_data(&mut self) -> Result<FieldData, String> {
-        let (schema, domain, raw) = self.field_slice()?;
-        decode_field_data(schema, domain, raw)
+        let slice = self.field_slice()?;
+        decode_field_data(slice)
     }
 }
 
-fn decode_field_data(schema: Schema, domain: Domain, raw: &[u8]) -> Result<FieldData, String> {
-    let mut words = Vec::with_capacity(raw.len().div_ceil(4));
-    let (chunks, rem) = raw.as_chunks::<4>();
-    words.extend(chunks.iter().map(|&b| u32::from_le_bytes(b)));
-    if !rem.is_empty() {
-        let mut tail = [0u8; 4];
-        tail[..rem.len()].copy_from_slice(rem);
-        words.push(u32::from_le_bytes(tail));
-    }
-    FieldData::from_storage(schema, domain, words).map_err(|e| e.to_string())
+struct FieldSlice<'a> {
+    schema: Schema,
+    domain: Domain,
+    expected: usize,
+    compression: entelechy_formats::file::Compression,
+    raw: &'a [u8],
+}
+
+fn decode_field_data(slice: FieldSlice<'_>) -> Result<FieldData, String> {
+    entelechy_formats::file::decode_body(slice.schema, slice.domain, slice.compression, slice.raw)
+        .map_err(|e| e.to_string())
 }

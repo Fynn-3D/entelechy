@@ -277,15 +277,16 @@ fn v1_bundle_stream_still_decodes_and_bundled_saves_round_trip_across_sessions()
     assert_eq!(bundle.saves[0].output, "kept");
     assert_eq!(bundle.inputs.len(), 0);
 
-    let encoded_v2 = bundle.encode();
-    let decoded = Bundle::decode(&encoded_v2).expect("v2 bundle decodes");
+    let encoded = bundle.encode();
+    let decoded = Bundle::decode(&encoded).expect("v3 bundle decodes");
     assert_eq!(decoded.saves, bundle.saves);
 
     // Synthesize a legacy v1 stream (version byte 1 at offset 16, no trailing `saves` list).
+    // Works because this scene has zero static inputs and zero fonts.
     let mut no_saves = bundle.clone();
     no_saves.saves.clear();
     let mut legacy_v1 = no_saves.encode();
-    assert_eq!(legacy_v1[16], 2);
+    assert_eq!(legacy_v1[16], 3);
     legacy_v1[16] = 1;
     assert_eq!(
         *legacy_v1.last().unwrap(),
@@ -402,4 +403,37 @@ fn filtered_sampling_ops_round_trip_through_binary_bundle() {
     }
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v3_bundle_compresses_large_fields_and_round_trips() {
+    let dir = scratch("compress");
+    let raw_vals: Vec<u32> = (0..16_384u32).map(|i| i / 64).collect();
+    let big = FieldData::from_values(
+        Schema::new(vec![Scalar::Int]),
+        Domain::Rows(raw_vals.len() as u32),
+        &raw_vals,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("assets/weights.field"),
+        entelechy_formats::file::encode_data_compressed(&big),
+    )
+    .unwrap();
+    let (_docs, encoded) = pack_scene(&dir.join("scene.esn"));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // 16,384 Ints = 65,536 raw bytes; v3 shuffle+zlib bundle must be far smaller.
+    assert!(
+        encoded.len() < 16_384,
+        "expected compressed bundle, got {} bytes",
+        encoded.len()
+    );
+    let decoded = Bundle::decode(&encoded).expect("compressed v3 bundle decodes");
+    let (_, loaded) = decoded
+        .inputs
+        .iter()
+        .find(|(name, _)| name == "weights")
+        .expect("weights input present");
+    assert_eq!(*loaded, big);
 }

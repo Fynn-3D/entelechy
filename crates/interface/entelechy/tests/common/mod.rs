@@ -23,7 +23,12 @@ pub fn schema_of(path: &Path) -> String {
     let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     let text = String::from_utf8_lossy(&bytes[..bytes.len().min(256)]).to_string();
     let mut lines = text.lines();
-    assert_eq!(lines.next(), Some("ENTELECHYFIELD 1"), "{}", path.display());
+    let magic = lines.next();
+    assert!(
+        matches!(magic, Some("ENTELECHYFIELD 1" | "ENTELECHYFIELD 2")),
+        "{}: unexpected header {magic:?}",
+        path.display()
+    );
     lines
         .next()
         .and_then(|line| line.split_whitespace().nth(4))

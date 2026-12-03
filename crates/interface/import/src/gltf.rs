@@ -900,7 +900,7 @@ pub fn import(path: &Path, out_dir: &Path, rate: f32) -> Result<Imported, String
     let vertices_path = out_dir.join(format!("{stem}.vertices.field"));
     std::fs::write(
         &vertices_path,
-        file::encode(
+        file::encode_compressed(
             &rig::Part::Vertices.schema(),
             Domain::Rows(points.len() as u32),
             &vertex_words,
@@ -912,7 +912,7 @@ pub fn import(path: &Path, out_dir: &Path, rate: f32) -> Result<Imported, String
     let triangles_path = out_dir.join(format!("{stem}.triangles.field"));
     std::fs::write(
         &triangles_path,
-        file::encode(
+        file::encode_compressed(
             &rig::Part::Triangles.schema(),
             Domain::Rows(triangles.len() as u32),
             &triangle_words,
@@ -923,7 +923,7 @@ pub fn import(path: &Path, out_dir: &Path, rate: f32) -> Result<Imported, String
     let parts_path = out_dir.join(format!("{stem}.parts.field"));
     std::fs::write(
         &parts_path,
-        file::encode(
+        file::encode_compressed(
             &Schema::new(vec![Scalar::Int]),
             Domain::Rows(triangle_parts.len() as u32),
             &triangle_parts,
@@ -988,7 +988,7 @@ pub fn import(path: &Path, out_dir: &Path, rate: f32) -> Result<Imported, String
         let weights_path = out_dir.join(format!("{stem}.weights.field"));
         std::fs::write(
             &weights_path,
-            file::encode(
+            file::encode_compressed(
                 &rig::Part::Weights.schema(),
                 Domain::Rows(bounds.len() as u32),
                 &weight_words,
@@ -1010,7 +1010,7 @@ pub fn import(path: &Path, out_dir: &Path, rate: f32) -> Result<Imported, String
         let skeleton_path = out_dir.join(format!("{stem}.skeleton.field"));
         std::fs::write(
             &skeleton_path,
-            file::encode(
+            file::encode_compressed(
                 &rig::Part::Skeleton.schema(),
                 Domain::Rows(joints as u32),
                 &skeleton_words,
@@ -1040,7 +1040,7 @@ pub fn import(path: &Path, out_dir: &Path, rate: f32) -> Result<Imported, String
             let clip_path = out_dir.join(format!("{stem}.{name}.clip.field"));
             std::fs::write(
                 &clip_path,
-                file::encode(
+                file::encode_compressed(
                     &rig::Part::Clip.schema(),
                     Domain::Rows((frames * joints) as u32),
                     &values.iter().map(|v| v.to_bits()).collect::<Vec<u32>>(),

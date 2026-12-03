@@ -710,7 +710,7 @@ impl Writer {
             .domain()
             .count()
             .saturating_mul(data.schema().element_bytes());
-        self.u32(byte_len as u32);
+        let mut raw = Vec::with_capacity(byte_len);
         let mut left = byte_len;
         for &word in data.storage() {
             if left == 0 {
@@ -718,11 +718,30 @@ impl Writer {
             }
             let bytes = word.to_le_bytes();
             let take = left.min(4);
-            self.body.extend_from_slice(&bytes[..take]);
+            raw.extend_from_slice(&bytes[..take]);
             left -= take;
         }
         if left > 0 {
-            self.body.extend(std::iter::repeat_n(0, left));
+            raw.extend(std::iter::repeat_n(0, left));
+        }
+        let (compression, payload) =
+            entelechy_formats::file::compress_payload(&raw, data.schema().element_bytes());
+        match compression {
+            entelechy_formats::file::Compression::None => {
+                self.byte(0);
+                self.u32(raw.len() as u32);
+                self.body.extend_from_slice(&raw);
+            }
+            entelechy_formats::file::Compression::Zlib => {
+                self.byte(1);
+                self.u32(payload.len() as u32);
+                self.body.extend_from_slice(&payload);
+            }
+            entelechy_formats::file::Compression::ShuffleZlib => {
+                self.byte(2);
+                self.u32(payload.len() as u32);
+                self.body.extend_from_slice(&payload);
+            }
         }
     }
 }

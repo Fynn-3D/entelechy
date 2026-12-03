@@ -174,10 +174,14 @@ impl Writes {
             }
             let outcome = self.place_in(store, &write.path, false).and_then(|target| {
                 let data = words(&mut self.asked, &write.path, handle, runtime)?;
+                let raw_bytes = data
+                    .domain()
+                    .count()
+                    .saturating_mul(data.schema().element_bytes());
                 encode(&data, &write.path, write.bytes, &|| names(&write.output))
-                    .map(|b| (target, b))
+                    .map(|b| (target, b, raw_bytes))
             });
-            let (target, bytes) = match outcome {
+            let (target, bytes, raw_bytes) = match outcome {
                 Ok(ready) => ready,
                 Err(why) => {
                     self.refuse(&write.output, &write.path, why);
@@ -197,7 +201,8 @@ impl Writes {
                 // to learn it is the file as it stands, evaluation after
                 // evaluation: what makes it runs every time and makes
                 // the same. Said once it has gone on a while.
-                if bytes.len() >= LARGE_UNCHANGED {
+                let brought = raw_bytes.max(bytes.len());
+                if brought >= LARGE_UNCHANGED {
                     let (run, said) = self.unchanged.entry(write.path.clone()).or_default();
                     *run += 1;
                     if *run >= UNCHANGED_RUN && !*said {
@@ -205,7 +210,7 @@ impl Writes {
                         self.events.push(Event::BroughtUnchanged {
                             output: write.output.clone(),
                             path: write.path.clone(),
-                            bytes: bytes.len(),
+                            bytes: brought,
                             frames: *run,
                         });
                     }

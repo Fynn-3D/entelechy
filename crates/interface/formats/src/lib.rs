@@ -289,7 +289,7 @@ pub fn encode(
     let domain = data.domain();
     let floats = |words: &[u32]| -> Vec<f32> { words.iter().map(|w| f32::from_bits(*w)).collect() };
     match extension {
-        "field" => Ok(crate::file::encode_data(data)),
+        "field" => Ok(crate::file::encode_data_compressed(data)),
         "csv" | "json" => {
             let names = names.ok_or(EncodeError::Unnamed)?;
             table::encode(data, names, extension).map_err(EncodeError::Table)
