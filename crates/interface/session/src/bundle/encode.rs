@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use entelechy_abi::{ABI_VERSION, Capability, Domain, Scalar, Shape, Type, Value};
+use entelechy_abi::{ABI_VERSION, BlockFormat, Capability, Domain, Scalar, Shape, Type, Value};
 use entelechy_graph::{
     Binding, Compare, DomainExpr, DomainOp, DomainSpec, Graph, ParamValue, Source,
 };
@@ -706,6 +706,36 @@ impl Writer {
     fn field_data(&mut self, data: &FieldData) {
         self.str(&data.schema().to_string());
         self.domain(data.domain());
+        if let Some(blocks) = data.blocks() {
+            let fmt_tag = match blocks.format() {
+                BlockFormat::Bc1RgbaUnorm => 0u8,
+                BlockFormat::Bc4RUnorm => 1u8,
+                BlockFormat::Bc5RgUnorm => 2u8,
+                BlockFormat::Bc7RgbaUnorm => 3u8,
+            };
+            let raw = blocks.bytes();
+            let compressed = if raw.len() >= 64 {
+                Some(entelechy_formats::deflate::zlib(raw))
+            } else {
+                None
+            };
+            if let Some(payload) = compressed
+                && payload.len().saturating_add(8) < raw.len()
+            {
+                self.byte(4);
+                self.byte(fmt_tag);
+                self.u32(blocks.mip_count());
+                self.u32(payload.len() as u32);
+                self.body.extend_from_slice(&payload);
+            } else {
+                self.byte(3);
+                self.byte(fmt_tag);
+                self.u32(blocks.mip_count());
+                self.u32(raw.len() as u32);
+                self.body.extend_from_slice(raw);
+            }
+            return;
+        }
         let byte_len = data
             .domain()
             .count()

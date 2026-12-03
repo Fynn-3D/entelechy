@@ -5,6 +5,7 @@
 //! part (a node's primitive) in a row of its own and the parts named by
 //! their node, mesh and material. What is left out is named in the notes.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value as Json;
@@ -353,6 +354,107 @@ struct Point {
 struct Bound {
     joints: [u32; 4],
     weights: [f32; 4],
+}
+
+/// Canonical float bits for lossless vertex deduplication (folds `-0.0` into `+0.0`).
+fn canon_bits(v: f32) -> u32 {
+    if v == 0.0 {
+        0.0f32.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
+/// Deduplicates bit-identical vertices (position, normal, uv, and skin binding
+/// when present) and drops unreferenced vertices, preserving original first-seen
+/// vertex order so already-welded meshes stay untouched byte for byte.
+fn weld_mesh(
+    points: &mut Vec<Point>,
+    bounds: &mut Vec<Bound>,
+    triangles: &mut [[u32; 3]],
+) -> usize {
+    let before = points.len();
+    let has_bounds = bounds.len() == before;
+    let mut referenced = vec![false; before];
+    for face in triangles.iter() {
+        for &idx in face {
+            if let Some(slot) = referenced.get_mut(idx as usize) {
+                *slot = true;
+            }
+        }
+    }
+    type Key = ([u32; 8], [u32; 8]);
+    let mut map: HashMap<Key, u32> = HashMap::with_capacity(before);
+    let mut new_points = Vec::with_capacity(before);
+    let mut new_bounds = if has_bounds {
+        Vec::with_capacity(before)
+    } else {
+        Vec::new()
+    };
+    let mut remap = vec![0u32; before];
+    for i in 0..before {
+        if !referenced[i] {
+            continue;
+        }
+        let p = &points[i];
+        let pv = [
+            canon_bits(p.position[0]),
+            canon_bits(p.position[1]),
+            canon_bits(p.position[2]),
+            canon_bits(p.normal[0]),
+            canon_bits(p.normal[1]),
+            canon_bits(p.normal[2]),
+            canon_bits(p.uv[0]),
+            canon_bits(p.uv[1]),
+        ];
+        let bv = if has_bounds {
+            let b = &bounds[i];
+            [
+                b.joints[0],
+                b.joints[1],
+                b.joints[2],
+                b.joints[3],
+                canon_bits(b.weights[0]),
+                canon_bits(b.weights[1]),
+                canon_bits(b.weights[2]),
+                canon_bits(b.weights[3]),
+            ]
+        } else {
+            [0u32; 8]
+        };
+        let key = (pv, bv);
+        let mapped = match map.get(&key) {
+            Some(&existing) => existing,
+            None => {
+                let next = new_points.len() as u32;
+                map.insert(key, next);
+                new_points.push(Point {
+                    position: p.position,
+                    normal: p.normal,
+                    uv: p.uv,
+                });
+                if has_bounds {
+                    new_bounds.push(bounds[i]);
+                }
+                next
+            }
+        };
+        remap[i] = mapped;
+    }
+    if new_points.len() == before {
+        return 0;
+    }
+    for face in triangles.iter_mut() {
+        face[0] = remap[face[0] as usize];
+        face[1] = remap[face[1] as usize];
+        face[2] = remap[face[2] as usize];
+    }
+    let removed = before - new_points.len();
+    *points = new_points;
+    if has_bounds {
+        *bounds = new_bounds;
+    }
+    removed
 }
 
 /// A skin: a parent and an inverse bind matrix per joint.
@@ -871,6 +973,7 @@ pub fn import(path: &Path, out_dir: &Path, rate: f32) -> Result<Imported, String
     if points.is_empty() || triangles.is_empty() {
         return Err("the model has no triangles".into());
     }
+    let _welded = weld_mesh(&mut points, &mut bounds, &mut triangles);
     let mut lo = [f32::MAX; 3];
     let mut hi = [f32::MIN; 3];
     for p in &points {
@@ -1428,5 +1531,43 @@ mod tests {
         let slope = transform_normal(&wide, [1.0, 1.0, 0.0]);
         let k = 1.0 / 1.25f32.sqrt();
         assert!(close(slope, [0.5 * k, k, 0.0]), "{slope:?}");
+    }
+
+    #[test]
+    fn a_split_quad_mesh_welds_duplicate_vertices_losslessly() {
+        // Two adjacent quads sharing an edge, exported as 8 unshared vertices + 1 orphan vertex.
+        let p = |x: f32, y: f32| Point {
+            position: [x, y, 0.0],
+            normal: [0.0, 0.0, 1.0],
+            uv: [x * 0.5, y],
+        };
+        let b = Bound {
+            joints: [0, 1, 0, 0],
+            weights: [0.75, 0.25, 0.0, 0.0],
+        };
+        let mut points = vec![
+            p(0.0, 0.0),
+            p(1.0, 0.0),
+            p(1.0, 1.0),
+            p(0.0, 1.0),
+            // Duplicate shared edge (1,0) and (1,1) with -0.0 normalization
+            Point {
+                position: [1.0, -0.0, -0.0],
+                normal: [0.0, 0.0, 1.0],
+                uv: [0.5, 0.0],
+            },
+            p(2.0, 0.0),
+            p(2.0, 1.0),
+            p(1.0, 1.0),
+            // Unreferenced orphan vertex
+            p(9.0, 9.0),
+        ];
+        let mut bounds = vec![b; points.len()];
+        let mut triangles = vec![[0, 1, 2], [0, 2, 3], [4, 5, 6], [4, 6, 7]];
+        let removed = weld_mesh(&mut points, &mut bounds, &mut triangles);
+        assert_eq!(removed, 3, "2 duplicate edge vertices + 1 orphan removed");
+        assert_eq!(points.len(), 6);
+        assert_eq!(bounds.len(), 6);
+        assert_eq!(triangles, vec![[0, 1, 2], [0, 2, 3], [1, 4, 5], [1, 5, 2]]);
     }
 }

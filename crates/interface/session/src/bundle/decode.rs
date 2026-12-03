@@ -4,7 +4,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use entelechy_abi::{
-    ABI_VERSION, Capabilities, Capability, Domain, PortType, Scalar, Schema, Shape, Type, Value,
+    ABI_VERSION, BlockFormat, Capabilities, Capability, CompressedBlocks, Domain, PortType, Scalar,
+    Schema, Shape, Type, Value,
 };
 use entelechy_graph::{
     Awake, Binding, Compare, DomainExpr, DomainOp, DomainSpec, Graph, GraphParam, Node, NodeId,
@@ -786,33 +787,72 @@ impl<'a> Reader<'a> {
     fn field_slice(&mut self) -> Result<FieldSlice<'a>, String> {
         let schema: Schema = self.str()?.parse()?;
         let domain = self.domain()?;
-        let expected = domain
-            .count()
-            .checked_mul(schema.element_bytes())
-            .ok_or_else(|| "bundle Field size overflow".to_owned())?;
-        let compression = if self.version >= 3 {
-            match self.byte()? {
-                0 => entelechy_formats::file::Compression::None,
-                1 => entelechy_formats::file::Compression::Zlib,
-                2 => entelechy_formats::file::Compression::ShuffleZlib,
-                other => return Err(format!("invalid bundle Field compression tag {other}")),
+        let tag = if self.version >= 3 { self.byte()? } else { 0 };
+        let payload = match tag {
+            0..=2 => {
+                let expected = domain
+                    .count()
+                    .checked_mul(schema.element_bytes())
+                    .ok_or_else(|| "bundle Field size overflow".to_owned())?;
+                let compression = match tag {
+                    0 => entelechy_formats::file::Compression::None,
+                    1 => entelechy_formats::file::Compression::Zlib,
+                    _ => entelechy_formats::file::Compression::ShuffleZlib,
+                };
+                let byte_len = self.u32()? as usize;
+                if compression == entelechy_formats::file::Compression::None && byte_len != expected
+                {
+                    return Err(format!(
+                        "bundle Field has {byte_len} byte(s), expected {expected}"
+                    ));
+                }
+                let raw = self.bytes(byte_len)?;
+                FieldPayload::Elements {
+                    compression,
+                    expected,
+                    raw,
+                }
             }
-        } else {
-            entelechy_formats::file::Compression::None
+            3 | 4 => {
+                let format = match self.byte()? {
+                    0 => BlockFormat::Bc1RgbaUnorm,
+                    1 => BlockFormat::Bc4RUnorm,
+                    2 => BlockFormat::Bc5RgUnorm,
+                    3 => BlockFormat::Bc7RgbaUnorm,
+                    other => return Err(format!("invalid bundle block format tag {other}")),
+                };
+                let mip_count = self.u32()?;
+                let expected = format
+                    .mip_chain_byte_len(domain, mip_count)
+                    .ok_or_else(|| "bundle compressed texture size overflow".to_owned())?;
+                let compressed = tag == 4;
+                let byte_len = self.u32()? as usize;
+                if !compressed && byte_len != expected {
+                    return Err(format!(
+                        "bundle compressed texture has {byte_len} byte(s), expected {expected}"
+                    ));
+                }
+                let raw = self.bytes(byte_len)?;
+                FieldPayload::Blocks {
+                    format,
+                    mip_count,
+                    compressed,
+                    expected,
+                    raw,
+                }
+            }
+            other => return Err(format!("invalid bundle Field compression tag {other}")),
         };
-        let byte_len = self.u32()? as usize;
-        if compression == entelechy_formats::file::Compression::None && byte_len != expected {
-            return Err(format!(
-                "bundle Field has {byte_len} byte(s), expected {expected}"
-            ));
-        }
-        let raw = self.bytes(byte_len)?;
+        let expected = match &payload {
+            FieldPayload::Elements { expected, .. } | FieldPayload::Blocks { expected, .. } => {
+                *expected
+            }
+        };
         Ok(FieldSlice {
             schema,
             domain,
             expected,
-            compression,
-            raw,
+            payload,
         })
     }
 
@@ -822,15 +862,65 @@ impl<'a> Reader<'a> {
     }
 }
 
+enum FieldPayload<'a> {
+    Elements {
+        compression: entelechy_formats::file::Compression,
+        expected: usize,
+        raw: &'a [u8],
+    },
+    Blocks {
+        format: BlockFormat,
+        mip_count: u32,
+        compressed: bool,
+        expected: usize,
+        raw: &'a [u8],
+    },
+}
+
 struct FieldSlice<'a> {
     schema: Schema,
     domain: Domain,
     expected: usize,
-    compression: entelechy_formats::file::Compression,
-    raw: &'a [u8],
+    payload: FieldPayload<'a>,
 }
 
 fn decode_field_data(slice: FieldSlice<'_>) -> Result<FieldData, String> {
-    entelechy_formats::file::decode_body(slice.schema, slice.domain, slice.compression, slice.raw)
-        .map_err(|e| e.to_string())
+    match slice.payload {
+        FieldPayload::Elements {
+            compression,
+            expected: _,
+            raw,
+        } => entelechy_formats::file::decode_body(slice.schema, slice.domain, compression, raw)
+            .map_err(|e| e.to_string()),
+        FieldPayload::Blocks {
+            format,
+            mip_count,
+            compressed,
+            expected,
+            raw,
+        } => {
+            if format.schema() != slice.schema {
+                return Err(format!(
+                    "bundle compressed texture schema {} does not match {format}",
+                    slice.schema
+                ));
+            }
+            let bytes = if compressed {
+                let inflated = entelechy_formats::inflate::unzlib(raw, expected)
+                    .map_err(|e| format!("bundle compressed texture zlib: {e}"))?;
+                if inflated.len() != expected {
+                    return Err(format!(
+                        "bundle compressed texture inflated to {} byte(s), expected {expected}",
+                        inflated.len()
+                    ));
+                }
+                inflated
+            } else {
+                raw.to_vec()
+            };
+            let blocks = CompressedBlocks::new_with_mips(format, slice.domain, mip_count, bytes)
+                .map_err(|e| e.to_string())?;
+            FieldData::from_blocks(slice.domain, blocks).map_err(|e| e.to_string())
+        }
+    }
 }

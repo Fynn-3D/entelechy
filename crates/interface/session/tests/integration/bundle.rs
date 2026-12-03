@@ -437,3 +437,95 @@ fn v3_bundle_compresses_large_fields_and_round_trips() {
         .expect("weights input present");
     assert_eq!(*loaded, big);
 }
+
+#[test]
+fn v3_bundle_preserves_compressed_ktx2_textures_through_bundle() {
+    let dir = std::env::temp_dir().join(format!("entelechy-bundle-ktx2-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let domain = Domain::Grid(64, 64);
+    let mips = entelechy_abi::block::max_mip_count(domain);
+    let bc7 = entelechy_abi::CompressedBlocks::encode_unorm8_mips(
+        entelechy_abi::BlockFormat::Bc7RgbaUnorm,
+        domain,
+        &vec![180u8; 64 * 64 * 4],
+        mips,
+        false,
+    )
+    .unwrap();
+    let bc4 = entelechy_abi::CompressedBlocks::encode_unorm8_mips(
+        entelechy_abi::BlockFormat::Bc4RUnorm,
+        domain,
+        &vec![90u8; 64 * 64],
+        mips,
+        false,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("albedo.ktx2"),
+        entelechy_formats::texture::encode_ktx2(domain, &bc7).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("rough.ktx2"),
+        entelechy_formats::texture::encode_ktx2(domain, &bc4).unwrap(),
+    )
+    .unwrap();
+    let scene_path = dir.join("scene.esn");
+    std::fs::write(
+        &scene_path,
+        "kernel t.read@1 {
+            requires { field.read; field.write; }
+            input albedo: Grid<Vec4 as unorm8>;
+            input rough: Grid<Float as unorm8>;
+            output result: Grid<Vec4>;
+            compute {
+                let p = coord() + vec2(0.5, 0.5);
+                let a = at_linear(albedo, p);
+                let r = at_linear(rough, p);
+                return vec4(a.x, a.y, r, a.w);
+            }
+        }
+        input albedo: Grid<Vec4 as unorm8> = \"albedo.ktx2\";
+        input rough: Grid<Float as unorm8> = \"rough.ktx2\";
+        node out: t.read@1 { albedo <- albedo; rough <- rough; domain = vec2(8, 8); }
+        output result <- out.result;
+        ",
+    )
+    .unwrap();
+
+    let (mut docs, encoded) = pack_scene(&scene_path);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Raw BC7+BC4 mip chains are ~8.2 KiB; zlib-compressed bundle must stay tiny.
+    assert!(
+        encoded.len() < 4096,
+        "expected zlib-compressed BC bundle, got {} bytes",
+        encoded.len()
+    );
+    let decoded = Bundle::decode(&encoded).expect("compressed BC bundle decodes");
+    let (_, loaded_albedo) = decoded
+        .inputs
+        .iter()
+        .find(|(n, _)| n == "albedo")
+        .expect("albedo input present");
+    assert_eq!(loaded_albedo.blocks(), Some(&bc7));
+    let (_, loaded_rough) = decoded
+        .inputs
+        .iter()
+        .find(|(n, _)| n == "rough")
+        .expect("rough input present");
+    assert_eq!(loaded_rough.blocks(), Some(&bc4));
+
+    let mut bundled =
+        Session::open_bundle(decoded, "jit", Limits::default(), Wait::blocking(), false)
+            .expect("BC bundle opens on jit")
+            .session;
+    docs.evaluate(&Context::default()).unwrap();
+    bundled.evaluate(&Context::default()).unwrap();
+    assert_eq!(
+        output_words(&mut bundled, "result"),
+        output_words(&mut docs, "result")
+    );
+}

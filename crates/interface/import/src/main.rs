@@ -16,7 +16,7 @@ usage:
       becomes <stem>.weights.field and <stem>.skeleton.field, and one
       <stem>.<name>.clip.field per animation, sampled at --rate frames a second
       (30 by default), which the `animation` package poses a mesh from; an image
-      (.png, .ppm, .pgm) becomes a mipmapped hardware block-compressed texture
+      (.png, .ppm, .pgm, .field, .ktx2, .dds) becomes a mipmapped hardware block-compressed texture
       <stem>.ktx2 (or --container dds) in --format (bc7/bc5/bc4/bc1, chosen by
       channel count by default; pass --no-mips for a single mip level or
       --normal for BC5 normal-map mip renormalization); a sound (.mp3, .ogg, .flac,
@@ -228,7 +228,7 @@ fn import(args: &[String]) -> Result<(), String> {
                 println!("note: {note}");
             }
         }
-        "png" | "ppm" | "pgm" | "ktx2" | "dds" => {
+        "png" | "ppm" | "pgm" | "field" | "ktx2" | "dds" => {
             let imported =
                 texture::import(&source, &out, format, &container, generate_mips, normal_map)?;
             println!(

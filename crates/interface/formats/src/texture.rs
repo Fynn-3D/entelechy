@@ -223,10 +223,12 @@ pub fn decode_ktx2(bytes: &[u8], max_words: usize) -> Result<FieldData, String> 
                 all_bytes.extend_from_slice(level_slice);
             }
             3 => {
-                let cap = usize::try_from(uncomp_len)
-                    .unwrap_or(expected)
-                    .max(expected);
-                let raw = crate::inflate::unzlib(level_slice, cap)
+                if uncomp_len != expected as u64 {
+                    return Err(format!(
+                        "KTX2 mip level {mip} declares {uncomp_len} uncompressed bytes, expected {expected} for {format} over {level_dom}"
+                    ));
+                }
+                let raw = crate::inflate::unzlib(level_slice, expected)
                     .map_err(|e| format!("KTX2 mip level {mip} zlib supercompression: {e}"))?;
                 if raw.len() != expected {
                     return Err(format!(
@@ -308,8 +310,10 @@ pub fn decode_dds(bytes: &[u8], max_words: usize) -> Result<FieldData, String> {
 }
 
 /// Encodes [`CompressedBlocks`] (including all mip levels) over `domain` into a
-/// conformant KTX 2.0 byte stream (uncompressed supercompression, 16-byte level
-/// alignment per KTX2 §3.11).
+/// conformant KTX 2.0 byte stream (16-byte level alignment per KTX2 §3.11),
+/// applying standard KTX2 zlib supercompression (`supercompressionScheme = 3`)
+/// whenever it shrinks the payload and falling back to uncompressed (`0`)
+/// otherwise.
 pub fn encode_ktx2(domain: Domain, blocks: &CompressedBlocks) -> Result<Vec<u8>, String> {
     if domain.shape() == Shape::Rows {
         return Err("KTX2 requires a Grid or Volume".to_owned());
@@ -320,18 +324,37 @@ pub fn encode_ktx2(domain: Domain, blocks: &CompressedBlocks) -> Result<Vec<u8>,
         0
     };
     let mip_count = blocks.mip_count();
+    let mut raw_total = 0usize;
+    let mut compressed_total = 0usize;
+    let mut compressed_mips = Vec::with_capacity(mip_count as usize);
+    for mip in 0..mip_count {
+        let raw = blocks.mip_bytes(domain, mip);
+        raw_total = raw_total.saturating_add(raw.len());
+        let z = crate::deflate::zlib(raw);
+        compressed_total = compressed_total.saturating_add(z.len());
+        compressed_mips.push(z);
+    }
+    let use_zlib = compressed_total < raw_total;
+    let supercomp: u32 = if use_zlib { 3 } else { 0 };
     let header_and_index = 80 + mip_count as usize * 24;
     // Per KTX2 §3.11, store mip data smallest-first with 16-byte alignment,
     // while keeping the level index ordered mip 0 (largest) .. mip N-1.
     let mut offsets = vec![0usize; mip_count as usize];
-    let mut lengths = vec![0usize; mip_count as usize];
+    let mut byte_lengths = vec![0usize; mip_count as usize];
+    let mut uncomp_lengths = vec![0usize; mip_count as usize];
     let mut cursor = (header_and_index + 15) & !15;
     for mip in (0..mip_count).rev() {
         cursor = (cursor + 15) & !15;
-        let len = blocks.mip_bytes(domain, mip).len();
+        let raw_len = blocks.mip_bytes(domain, mip).len();
+        let stored_len = if use_zlib {
+            compressed_mips[mip as usize].len()
+        } else {
+            raw_len
+        };
         offsets[mip as usize] = cursor;
-        lengths[mip as usize] = len;
-        cursor += len;
+        byte_lengths[mip as usize] = stored_len;
+        uncomp_lengths[mip as usize] = raw_len;
+        cursor += stored_len;
     }
     let mut out = Vec::with_capacity(cursor);
     out.extend_from_slice(&KTX2_MAGIC);
@@ -343,18 +366,22 @@ pub fn encode_ktx2(domain: Domain, blocks: &CompressedBlocks) -> Result<Vec<u8>,
     out.extend_from_slice(&layer_count.to_le_bytes());
     out.extend_from_slice(&1u32.to_le_bytes()); // faceCount = 1
     out.extend_from_slice(&mip_count.to_le_bytes()); // levelCount
-    out.extend_from_slice(&0u32.to_le_bytes()); // supercompressionScheme = None
+    out.extend_from_slice(&supercomp.to_le_bytes()); // supercompressionScheme (0=None, 3=zlib)
     // DFD / KVD / SGD offsets & lengths (all zero).
     out.extend_from_slice(&[0u8; 32]);
     debug_assert_eq!(out.len(), 80);
     for mip in 0..mip_count as usize {
         out.extend_from_slice(&(offsets[mip] as u64).to_le_bytes());
-        out.extend_from_slice(&(lengths[mip] as u64).to_le_bytes());
-        out.extend_from_slice(&(lengths[mip] as u64).to_le_bytes());
+        out.extend_from_slice(&(byte_lengths[mip] as u64).to_le_bytes());
+        out.extend_from_slice(&(uncomp_lengths[mip] as u64).to_le_bytes());
     }
     for mip in (0..mip_count).rev() {
         out.resize(offsets[mip as usize], 0);
-        out.extend_from_slice(blocks.mip_bytes(domain, mip));
+        if use_zlib {
+            out.extend_from_slice(&compressed_mips[mip as usize]);
+        } else {
+            out.extend_from_slice(blocks.mip_bytes(domain, mip));
+        }
     }
     Ok(out)
 }
@@ -550,5 +577,55 @@ mod tests {
         let dds = encode_dds(domain, &blocks).unwrap();
         assert!(decode_ktx2(&ktx, 16).unwrap_err().contains("budget"));
         assert!(decode_dds(&dds, 16).unwrap_err().contains("budget"));
+    }
+
+    #[test]
+    fn ktx2_applies_zlib_supercompression_and_round_trips_mip_chains() {
+        let domain = Domain::Grid(64, 64);
+        let mips = entelechy_host::block::max_mip_count(domain);
+        for format in BlockFormat::ALL {
+            let ch = format.channels();
+            let mut pixels = vec![0u8; domain.count() * ch];
+            for y in 0..64usize {
+                for x in 0..64usize {
+                    let base = (y * 64 + x) * ch;
+                    pixels[base] = ((x / 8) * 32) as u8;
+                    if ch >= 2 {
+                        pixels[base + 1] = ((y / 8) * 32) as u8;
+                    }
+                    if ch >= 4 {
+                        pixels[base + 2] = 128;
+                        pixels[base + 3] = 255;
+                    }
+                }
+            }
+            let blocks = CompressedBlocks::encode_unorm8_mips(
+                format,
+                domain,
+                &pixels,
+                mips,
+                format == BlockFormat::Bc5RgUnorm,
+            )
+            .unwrap();
+            let ktx = encode_ktx2(domain, &blocks).unwrap();
+            let scheme = u32::from_le_bytes(ktx[44..48].try_into().unwrap());
+            assert_eq!(
+                scheme, 3,
+                "expected KTX2 zlib supercompression for {format}"
+            );
+            assert!(
+                ktx.len() * 2 < blocks.bytes().len(),
+                "{format}: ktx {} vs raw blocks {}",
+                ktx.len(),
+                blocks.bytes().len()
+            );
+            let decoded = decode_ktx2(&ktx, usize::MAX).unwrap();
+            assert_eq!(decoded.blocks(), Some(&blocks));
+
+            // Tampering with uncompressedByteLength is rejected cleanly.
+            let mut bad = ktx.clone();
+            bad[96..104].copy_from_slice(&999_999_999u64.to_le_bytes());
+            assert!(decode_ktx2(&bad, usize::MAX).is_err());
+        }
     }
 }
