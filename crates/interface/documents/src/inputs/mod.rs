@@ -167,11 +167,12 @@ fn put_on_device(runtime: &mut Runtime, handle: Handle) -> bool {
 }
 
 /// A file's bytes, when the Field its header describes fits in `room`
-/// words: one too large is refused before its body is read. A header
-/// longer than the bytes first read is read in twice as many until it is
-/// whole or the file ends.
+/// words: one too large is refused before its body is read. Formats whose
+/// headers are not checked ahead of reading are opened once.
 fn read_within(store: &dyn Store, path: &Path, room: usize) -> Result<Vec<u8>, String> {
-    head_within(store, path, room)?;
+    if entelechy_formats::needs_head_check(path) {
+        head_within(store, path, room)?;
+    }
     store.read(path).map_err(|e| e.to_string())
 }
 

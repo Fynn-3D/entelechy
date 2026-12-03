@@ -2,9 +2,10 @@
 //! (bit depths 1 to 16, every color type, palettes; interlaced files are
 //! refused); encodes a pixel grid.
 
+use std::borrow::Cow;
 use std::fmt;
 
-use entelechy_host::{Domain, FieldData, HostError, Scalar, Schema};
+use entelechy_host::{Domain, Encoding, FieldData, HostError, Scalar, Schema};
 
 use crate::deflate::zlib;
 use crate::inflate::{InflateError, unzlib};
@@ -45,18 +46,61 @@ pub struct Decoded {
     pub samples: Vec<f32>,
 }
 
+/// Precomputed slicing-by-4 IEEE 802.3 CRC-32 lookup tables.
+const CRC32_TABLES: [[u32; 256]; 4] = {
+    let mut t = [[0u32; 256]; 4];
+    let mut i = 0;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            c = if c & 1 != 0 {
+                (c >> 1) ^ 0xedb8_8320
+            } else {
+                c >> 1
+            };
+            bit += 1;
+        }
+        t[0][i] = c;
+        i += 1;
+    }
+    let mut k = 1;
+    while k < 4 {
+        let mut i = 0;
+        while i < 256 {
+            let prev = t[k - 1][i];
+            t[k][i] = (prev >> 8) ^ t[0][(prev & 0xff) as usize];
+            i += 1;
+        }
+        k += 1;
+    }
+    t
+};
+
+/// Exact `(i as f32) / 255.0` lookup table for 8-bit samples.
+const U8_TO_F32: [f32; 256] = {
+    let mut table = [0.0f32; 256];
+    let mut i = 0;
+    while i < 256 {
+        table[i] = (i as f32) / 255.0;
+        i += 1;
+    }
+    table
+};
+
 /// CRC-32 as PNG uses it.
 pub fn crc32(bytes: &[u8]) -> u32 {
     let mut crc = 0xffff_ffffu32;
-    for &byte in bytes {
-        crc ^= byte as u32;
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 {
-                (crc >> 1) ^ 0xedb8_8320
-            } else {
-                crc >> 1
-            };
-        }
+    let mut chunks = bytes.chunks_exact(4);
+    for chunk in &mut chunks {
+        let word = crc ^ u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        crc = CRC32_TABLES[3][(word & 0xff) as usize]
+            ^ CRC32_TABLES[2][((word >> 8) & 0xff) as usize]
+            ^ CRC32_TABLES[1][((word >> 16) & 0xff) as usize]
+            ^ CRC32_TABLES[0][(word >> 24) as usize];
+    }
+    for &byte in chunks.remainder() {
+        crc = (crc >> 8) ^ CRC32_TABLES[0][((crc ^ byte as u32) & 0xff) as usize];
     }
     !crc
 }
@@ -66,9 +110,23 @@ pub fn decode(bytes: &[u8]) -> Result<Decoded, PngError> {
     decode_within(bytes, usize::MAX)
 }
 
-/// [`decode`], refusing a picture of more than `most` pixels before its
-/// data is inflated.
-pub fn decode_within(bytes: &[u8], most: usize) -> Result<Decoded, PngError> {
+/// Validated PNG chunks and inflated scanline data, ready for streaming
+/// row-by-row unfiltering and conversion.
+struct InflatedPng {
+    width: u32,
+    height: u32,
+    depth: u8,
+    color: u8,
+    channels: usize,
+    out_channels: usize,
+    stride: usize,
+    bpp: usize,
+    palette: Vec<[u8; 3]>,
+    alpha: Vec<u8>,
+    raw: Vec<u8>,
+}
+
+fn parse_and_inflate(bytes: &[u8], most_pixels: usize) -> Result<InflatedPng, PngError> {
     let format = |message: &str| PngError::Format(message.to_owned());
     if bytes.len() < 8 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" {
         return Err(format("missing signature"));
@@ -77,7 +135,7 @@ pub fn decode_within(bytes: &[u8], most: usize) -> Result<Decoded, PngError> {
     let mut header: Option<(u32, u32, u8, u8)> = None;
     let mut palette: Vec<[u8; 3]> = Vec::new();
     let mut alpha: Vec<u8> = Vec::new();
-    let mut data = Vec::new();
+    let mut idat: Option<Cow<'_, [u8]>> = None;
     loop {
         let head = bytes
             .get(position..position + 8)
@@ -109,7 +167,10 @@ pub fn decode_within(bytes: &[u8], most: usize) -> Result<Decoded, PngError> {
             }
             b"PLTE" => palette = body.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect(),
             b"tRNS" => alpha = body.to_vec(),
-            b"IDAT" => data.extend_from_slice(body),
+            b"IDAT" => match &mut idat {
+                None => idat = Some(Cow::Borrowed(body)),
+                Some(existing) => existing.to_mut().extend_from_slice(body),
+            },
             b"IEND" => break,
             _ => {}
         }
@@ -128,101 +189,286 @@ pub fn decode_within(bytes: &[u8], most: usize) -> Result<Decoded, PngError> {
         return Err(format("bit depth"));
     }
     let pixels = (width as usize).saturating_mul(height as usize);
-    if pixels > most {
+    if pixels > most_pixels {
         return Err(PngError::Format(format!(
-            "{width}x{height} pixels, past the room for {most}"
+            "{width}x{height} pixels, past the room for {most_pixels}"
         )));
     }
     let bits_per_pixel = channels * depth as usize;
     let stride = (width as usize * bits_per_pixel).div_ceil(8);
     let bpp = bits_per_pixel.div_ceil(8);
     let expected = (stride + 1) * height as usize;
-    let raw = unzlib(&data, expected).map_err(PngError::Inflate)?;
+    let compressed = idat.as_deref().unwrap_or(&[]);
+    let raw = unzlib(compressed, expected).map_err(PngError::Inflate)?;
     if raw.len() != expected {
         return Err(format("image data length"));
     }
-    let mut rows = vec![0u8; stride * height as usize];
-    for y in 0..height as usize {
-        let filter = raw[y * (stride + 1)];
-        let line = &raw[y * (stride + 1) + 1..(y + 1) * (stride + 1)];
-        for x in 0..stride {
-            let a = if x >= bpp {
-                rows[y * stride + x - bpp]
-            } else {
-                0
-            };
-            let b = if y > 0 { rows[(y - 1) * stride + x] } else { 0 };
-            let c = if x >= bpp && y > 0 {
-                rows[(y - 1) * stride + x - bpp]
-            } else {
-                0
-            };
-            let predicted = match filter {
-                0 => 0,
-                1 => a,
-                2 => b,
-                3 => ((a as u16 + b as u16) / 2) as u8,
-                4 => {
-                    let p = a as i16 + b as i16 - c as i16;
-                    let (pa, pb, pc) = (
-                        (p - a as i16).abs(),
-                        (p - b as i16).abs(),
-                        (p - c as i16).abs(),
-                    );
-                    if pa <= pb && pa <= pc {
-                        a
-                    } else if pb <= pc {
-                        b
-                    } else {
-                        c
-                    }
-                }
-                _ => return Err(format("filter type")),
-            };
-            rows[y * stride + x] = line[x].wrapping_add(predicted);
-        }
-    }
-    // Samples: palette entries expand to RGB or RGBA; other depths scale.
-    let count = width as usize * height as usize;
     let out_channels = if color == 3 {
         if alpha.is_empty() { 3 } else { 4 }
     } else {
         channels
     };
-    let mut samples = Vec::with_capacity(count * out_channels);
-    let max = ((1u32 << depth) - 1) as f32;
-    for y in 0..height as usize {
-        let row = &rows[y * stride..(y + 1) * stride];
-        for x in 0..width as usize {
-            for channel in 0..channels {
-                let index = x * channels + channel;
-                let value: u32 = match depth {
-                    8 => row[index] as u32,
-                    16 => u16::from_be_bytes([row[index * 2], row[index * 2 + 1]]) as u32,
-                    d => {
-                        let bit = index * d as usize;
-                        ((row[bit / 8] >> (8 - d as usize - bit % 8)) & ((1 << d) - 1)) as u32
-                    }
-                };
-                if color == 3 {
-                    let entry = palette
-                        .get(value as usize)
-                        .ok_or_else(|| format("palette index"))?;
-                    samples.extend(entry.iter().map(|c| *c as f32 / 255.0));
-                    if out_channels == 4 {
-                        samples
-                            .push(alpha.get(value as usize).copied().unwrap_or(255) as f32 / 255.0);
-                    }
-                } else {
-                    samples.push(value as f32 / max);
+    Ok(InflatedPng {
+        width,
+        height,
+        depth,
+        color,
+        channels,
+        out_channels,
+        stride,
+        bpp,
+        palette,
+        alpha,
+        raw,
+    })
+}
+
+#[inline(always)]
+fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    let (a, b, c) = (a as i32, b as i32, c as i32);
+    let pa = (b - c).abs();
+    let pb = (a - c).abs();
+    let pc = (a + b - 2 * c).abs();
+    if pa <= pb && pa <= pc {
+        a as u8
+    } else if pb <= pc {
+        b as u8
+    } else {
+        c as u8
+    }
+}
+
+/// Unfilters one scanline `line` against the previously unfiltered `prev`
+/// row (all zeros for row 0) into `cur`.
+fn unfilter_row(
+    filter: u8,
+    line: &[u8],
+    prev: &[u8],
+    cur: &mut [u8],
+    bpp: usize,
+) -> Result<(), PngError> {
+    let stride = cur.len();
+    match filter {
+        0 => cur.copy_from_slice(line),
+        1 => match bpp {
+            4 => {
+                let mut a = [0u8; 4];
+                for (dst, src) in cur.chunks_exact_mut(4).zip(line.chunks_exact(4)) {
+                    a[0] = src[0].wrapping_add(a[0]);
+                    a[1] = src[1].wrapping_add(a[1]);
+                    a[2] = src[2].wrapping_add(a[2]);
+                    a[3] = src[3].wrapping_add(a[3]);
+                    dst.copy_from_slice(&a);
                 }
+            }
+            3 => {
+                let mut a = [0u8; 3];
+                for (dst, src) in cur.chunks_exact_mut(3).zip(line.chunks_exact(3)) {
+                    a[0] = src[0].wrapping_add(a[0]);
+                    a[1] = src[1].wrapping_add(a[1]);
+                    a[2] = src[2].wrapping_add(a[2]);
+                    dst.copy_from_slice(&a);
+                }
+            }
+            1 => {
+                let mut a = 0u8;
+                for (dst, &src) in cur.iter_mut().zip(line) {
+                    a = src.wrapping_add(a);
+                    *dst = a;
+                }
+            }
+            _ => {
+                let head = bpp.min(stride);
+                cur[..head].copy_from_slice(&line[..head]);
+                for x in head..stride {
+                    cur[x] = line[x].wrapping_add(cur[x - bpp]);
+                }
+            }
+        },
+        2 => {
+            for ((dst, &src), &b) in cur.iter_mut().zip(line).zip(prev) {
+                *dst = src.wrapping_add(b);
+            }
+        }
+        3 => match bpp {
+            4 => {
+                let mut a = [0u8; 4];
+                for ((dst, src), up) in cur
+                    .chunks_exact_mut(4)
+                    .zip(line.chunks_exact(4))
+                    .zip(prev.chunks_exact(4))
+                {
+                    a[0] = src[0].wrapping_add(((a[0] as u16 + up[0] as u16) >> 1) as u8);
+                    a[1] = src[1].wrapping_add(((a[1] as u16 + up[1] as u16) >> 1) as u8);
+                    a[2] = src[2].wrapping_add(((a[2] as u16 + up[2] as u16) >> 1) as u8);
+                    a[3] = src[3].wrapping_add(((a[3] as u16 + up[3] as u16) >> 1) as u8);
+                    dst.copy_from_slice(&a);
+                }
+            }
+            3 => {
+                let mut a = [0u8; 3];
+                for ((dst, src), up) in cur
+                    .chunks_exact_mut(3)
+                    .zip(line.chunks_exact(3))
+                    .zip(prev.chunks_exact(3))
+                {
+                    a[0] = src[0].wrapping_add(((a[0] as u16 + up[0] as u16) >> 1) as u8);
+                    a[1] = src[1].wrapping_add(((a[1] as u16 + up[1] as u16) >> 1) as u8);
+                    a[2] = src[2].wrapping_add(((a[2] as u16 + up[2] as u16) >> 1) as u8);
+                    dst.copy_from_slice(&a);
+                }
+            }
+            1 => {
+                let mut a = 0u8;
+                for ((dst, &src), &b) in cur.iter_mut().zip(line).zip(prev) {
+                    a = src.wrapping_add(((a as u16 + b as u16) >> 1) as u8);
+                    *dst = a;
+                }
+            }
+            _ => {
+                let head = bpp.min(stride);
+                for x in 0..head {
+                    cur[x] = line[x].wrapping_add(prev[x] >> 1);
+                }
+                for x in head..stride {
+                    cur[x] =
+                        line[x].wrapping_add(((cur[x - bpp] as u16 + prev[x] as u16) >> 1) as u8);
+                }
+            }
+        },
+        4 => match bpp {
+            4 => {
+                let mut a = [0u8; 4];
+                let mut c = [0u8; 4];
+                for ((dst, src), up) in cur
+                    .chunks_exact_mut(4)
+                    .zip(line.chunks_exact(4))
+                    .zip(prev.chunks_exact(4))
+                {
+                    a[0] = src[0].wrapping_add(paeth(a[0], up[0], c[0]));
+                    a[1] = src[1].wrapping_add(paeth(a[1], up[1], c[1]));
+                    a[2] = src[2].wrapping_add(paeth(a[2], up[2], c[2]));
+                    a[3] = src[3].wrapping_add(paeth(a[3], up[3], c[3]));
+                    c.copy_from_slice(up);
+                    dst.copy_from_slice(&a);
+                }
+            }
+            3 => {
+                let mut a = [0u8; 3];
+                let mut c = [0u8; 3];
+                for ((dst, src), up) in cur
+                    .chunks_exact_mut(3)
+                    .zip(line.chunks_exact(3))
+                    .zip(prev.chunks_exact(3))
+                {
+                    a[0] = src[0].wrapping_add(paeth(a[0], up[0], c[0]));
+                    a[1] = src[1].wrapping_add(paeth(a[1], up[1], c[1]));
+                    a[2] = src[2].wrapping_add(paeth(a[2], up[2], c[2]));
+                    c.copy_from_slice(up);
+                    dst.copy_from_slice(&a);
+                }
+            }
+            1 => {
+                let mut a = 0u8;
+                let mut c = 0u8;
+                for ((dst, &src), &b) in cur.iter_mut().zip(line).zip(prev) {
+                    a = src.wrapping_add(paeth(a, b, c));
+                    c = b;
+                    *dst = a;
+                }
+            }
+            _ => {
+                let head = bpp.min(stride);
+                for x in 0..head {
+                    cur[x] = line[x].wrapping_add(prev[x]);
+                }
+                for x in head..stride {
+                    cur[x] = line[x].wrapping_add(paeth(cur[x - bpp], prev[x], prev[x - bpp]));
+                }
+            }
+        },
+        _ => return Err(PngError::Format("filter type".to_owned())),
+    }
+    Ok(())
+}
+
+/// Expands one unfiltered scanline `row` into `out_channels` float samples per pixel.
+fn row_to_samples(png: &InflatedPng, row: &[u8], out: &mut Vec<f32>) -> Result<(), PngError> {
+    if png.depth == 8 {
+        if png.color == 3 {
+            let has_alpha = png.out_channels == 4;
+            for &idx in &row[..png.width as usize] {
+                let entry = png
+                    .palette
+                    .get(idx as usize)
+                    .ok_or_else(|| PngError::Format("palette index".to_owned()))?;
+                out.push(U8_TO_F32[entry[0] as usize]);
+                out.push(U8_TO_F32[entry[1] as usize]);
+                out.push(U8_TO_F32[entry[2] as usize]);
+                if has_alpha {
+                    let a = png.alpha.get(idx as usize).copied().unwrap_or(255);
+                    out.push(U8_TO_F32[a as usize]);
+                }
+            }
+        } else {
+            out.extend(row.iter().map(|&b| U8_TO_F32[b as usize]));
+        }
+        return Ok(());
+    }
+    let max = ((1u32 << png.depth) - 1) as f32;
+    let width = png.width as usize;
+    let channels = png.channels;
+    for x in 0..width {
+        for channel in 0..channels {
+            let index = x * channels + channel;
+            let value: u32 = match png.depth {
+                16 => u16::from_be_bytes([row[index * 2], row[index * 2 + 1]]) as u32,
+                d => {
+                    let bit = index * d as usize;
+                    ((row[bit / 8] >> (8 - d as usize - bit % 8)) & ((1 << d) - 1)) as u32
+                }
+            };
+            if png.color == 3 {
+                let entry = png
+                    .palette
+                    .get(value as usize)
+                    .ok_or_else(|| PngError::Format("palette index".to_owned()))?;
+                out.push(U8_TO_F32[entry[0] as usize]);
+                out.push(U8_TO_F32[entry[1] as usize]);
+                out.push(U8_TO_F32[entry[2] as usize]);
+                if png.out_channels == 4 {
+                    let a = png.alpha.get(value as usize).copied().unwrap_or(255);
+                    out.push(U8_TO_F32[a as usize]);
+                }
+            } else {
+                out.push(value as f32 / max);
             }
         }
     }
+    Ok(())
+}
+
+/// [`decode`], refusing a picture of more than `most` pixels before its
+/// data is inflated.
+pub fn decode_within(bytes: &[u8], most: usize) -> Result<Decoded, PngError> {
+    let png = parse_and_inflate(bytes, most)?;
+    let count = png.width as usize * png.height as usize;
+    let mut samples = Vec::with_capacity(count * png.out_channels);
+    let mut prev = vec![0u8; png.stride];
+    let mut cur = vec![0u8; png.stride];
+    let row_bytes = png.stride + 1;
+    for y in 0..png.height as usize {
+        let base = y * row_bytes;
+        let filter = png.raw[base];
+        let line = &png.raw[base + 1..base + row_bytes];
+        unfilter_row(filter, line, &prev, &mut cur, png.bpp)?;
+        row_to_samples(&png, &cur, &mut samples)?;
+        std::mem::swap(&mut prev, &mut cur);
+    }
     Ok(Decoded {
-        width,
-        height,
-        channels: out_channels,
+        width: png.width,
+        height: png.height,
+        channels: png.out_channels,
         samples,
     })
 }
@@ -230,32 +476,327 @@ pub fn decode_within(bytes: &[u8], most: usize) -> Result<Decoded, PngError> {
 /// Decodes a PNG as a grid of pixels (`gray` false) or a `Grid<Float>` of
 /// its luminance or gray samples (`gray` true), of at most `words` words.
 pub fn decode_field(bytes: &[u8], gray: bool, words: usize) -> Result<FieldData, PngError> {
-    let decoded = decode_within(bytes, words / if gray { 1 } else { 4 })?;
-    let domain = Domain::Grid(decoded.width, decoded.height);
-    let pixels = decoded.samples.chunks_exact(decoded.channels);
+    let png = parse_and_inflate(bytes, words / if gray { 1 } else { 4 })?;
+    let domain = Domain::Grid(png.width, png.height);
+    let count = png.width as usize * png.height as usize;
+    let mut prev = vec![0u8; png.stride];
+    let mut cur = vec![0u8; png.stride];
+    let row_bytes = png.stride + 1;
+    let one_bits = 1.0f32.to_bits();
+
     if gray {
-        let words = pixels
-            .map(|p| match decoded.channels {
-                1 | 2 => p[0],
-                _ => p[0] * 0.2126 + p[1] * 0.7152 + p[2] * 0.0722,
-            })
-            .map(f32::to_bits)
-            .collect();
-        FieldData::from_storage(Schema::new(vec![Scalar::Float]), domain, words)
+        let mut out = Vec::with_capacity(count);
+        let mut scratch = Vec::new();
+        for y in 0..png.height as usize {
+            let base = y * row_bytes;
+            unfilter_row(
+                png.raw[base],
+                &png.raw[base + 1..base + row_bytes],
+                &prev,
+                &mut cur,
+                png.bpp,
+            )?;
+            if png.depth == 8 {
+                match png.color {
+                    0 => out.extend(cur.iter().map(|&g| U8_TO_F32[g as usize].to_bits())),
+                    4 => out.extend(
+                        cur.chunks_exact(2)
+                            .map(|p| U8_TO_F32[p[0] as usize].to_bits()),
+                    ),
+                    2 => out.extend(cur.chunks_exact(3).map(|p| {
+                        (U8_TO_F32[p[0] as usize] * 0.2126
+                            + U8_TO_F32[p[1] as usize] * 0.7152
+                            + U8_TO_F32[p[2] as usize] * 0.0722)
+                            .to_bits()
+                    })),
+                    6 => out.extend(cur.chunks_exact(4).map(|p| {
+                        (U8_TO_F32[p[0] as usize] * 0.2126
+                            + U8_TO_F32[p[1] as usize] * 0.7152
+                            + U8_TO_F32[p[2] as usize] * 0.0722)
+                            .to_bits()
+                    })),
+                    _ => {
+                        for &idx in &cur[..png.width as usize] {
+                            let entry = png
+                                .palette
+                                .get(idx as usize)
+                                .ok_or_else(|| PngError::Format("palette index".to_owned()))?;
+                            let lum = U8_TO_F32[entry[0] as usize] * 0.2126
+                                + U8_TO_F32[entry[1] as usize] * 0.7152
+                                + U8_TO_F32[entry[2] as usize] * 0.0722;
+                            out.push(lum.to_bits());
+                        }
+                    }
+                }
+            } else {
+                scratch.clear();
+                row_to_samples(&png, &cur, &mut scratch)?;
+                for p in scratch.chunks_exact(png.out_channels) {
+                    let lum = match png.out_channels {
+                        1 | 2 => p[0],
+                        _ => p[0] * 0.2126 + p[1] * 0.7152 + p[2] * 0.0722,
+                    };
+                    out.push(lum.to_bits());
+                }
+            }
+            std::mem::swap(&mut prev, &mut cur);
+        }
+        FieldData::from_storage(Schema::new(vec![Scalar::Float]), domain, out)
             .map_err(PngError::Host)
     } else {
-        let words = pixels
-            .flat_map(|p| {
-                let (r, g, b, a) = match decoded.channels {
-                    1 => (p[0], p[0], p[0], 1.0),
-                    2 => (p[0], p[0], p[0], p[1]),
-                    3 => (p[0], p[1], p[2], 1.0),
-                    _ => (p[0], p[1], p[2], p[3]),
-                };
-                [r.to_bits(), g.to_bits(), b.to_bits(), a.to_bits()]
-            })
-            .collect();
-        FieldData::from_storage(Schema::pixel(), domain, words).map_err(PngError::Host)
+        let mut out = Vec::with_capacity(count * 4);
+        let mut scratch = Vec::new();
+        for y in 0..png.height as usize {
+            let base = y * row_bytes;
+            unfilter_row(
+                png.raw[base],
+                &png.raw[base + 1..base + row_bytes],
+                &prev,
+                &mut cur,
+                png.bpp,
+            )?;
+            if png.depth == 8 {
+                match png.color {
+                    6 => out.extend(cur.iter().map(|&b| U8_TO_F32[b as usize].to_bits())),
+                    2 => {
+                        for p in cur.chunks_exact(3) {
+                            out.extend_from_slice(&[
+                                U8_TO_F32[p[0] as usize].to_bits(),
+                                U8_TO_F32[p[1] as usize].to_bits(),
+                                U8_TO_F32[p[2] as usize].to_bits(),
+                                one_bits,
+                            ]);
+                        }
+                    }
+                    0 => {
+                        for &g in &cur {
+                            let v = U8_TO_F32[g as usize].to_bits();
+                            out.extend_from_slice(&[v, v, v, one_bits]);
+                        }
+                    }
+                    4 => {
+                        for p in cur.chunks_exact(2) {
+                            let v = U8_TO_F32[p[0] as usize].to_bits();
+                            let a = U8_TO_F32[p[1] as usize].to_bits();
+                            out.extend_from_slice(&[v, v, v, a]);
+                        }
+                    }
+                    _ => {
+                        let has_alpha = png.out_channels == 4;
+                        for &idx in &cur[..png.width as usize] {
+                            let entry = png
+                                .palette
+                                .get(idx as usize)
+                                .ok_or_else(|| PngError::Format("palette index".to_owned()))?;
+                            let a = if has_alpha {
+                                U8_TO_F32
+                                    [png.alpha.get(idx as usize).copied().unwrap_or(255) as usize]
+                                    .to_bits()
+                            } else {
+                                one_bits
+                            };
+                            out.extend_from_slice(&[
+                                U8_TO_F32[entry[0] as usize].to_bits(),
+                                U8_TO_F32[entry[1] as usize].to_bits(),
+                                U8_TO_F32[entry[2] as usize].to_bits(),
+                                a,
+                            ]);
+                        }
+                    }
+                }
+            } else {
+                scratch.clear();
+                row_to_samples(&png, &cur, &mut scratch)?;
+                for p in scratch.chunks_exact(png.out_channels) {
+                    let (r, g, b, a) = match png.out_channels {
+                        1 => (p[0], p[0], p[0], 1.0),
+                        2 => (p[0], p[0], p[0], p[1]),
+                        3 => (p[0], p[1], p[2], 1.0),
+                        _ => (p[0], p[1], p[2], p[3]),
+                    };
+                    out.extend_from_slice(&[r.to_bits(), g.to_bits(), b.to_bits(), a.to_bits()]);
+                }
+            }
+            std::mem::swap(&mut prev, &mut cur);
+        }
+        FieldData::from_storage(Schema::pixel(), domain, out).map_err(PngError::Host)
+    }
+}
+
+/// Decodes a PNG directly into `unorm8` storage (`Grid<Vec4 as unorm8>` or
+/// `Grid<Float as unorm8>`), avoiding intermediate `f32` allocations for
+/// 8-bit images while remaining bit-identical to [`decode_field`] followed by
+/// `Encoding::Unorm8` narrowing.
+pub fn decode_field_unorm8(bytes: &[u8], gray: bool, words: usize) -> Result<FieldData, PngError> {
+    let most_pixels = if gray { words.saturating_mul(4) } else { words };
+    let png = parse_and_inflate(bytes, most_pixels)?;
+    let domain = Domain::Grid(png.width, png.height);
+    let count = png.width as usize * png.height as usize;
+    let mut prev = vec![0u8; png.stride];
+    let mut cur = vec![0u8; png.stride];
+    let row_bytes = png.stride + 1;
+
+    if gray {
+        let schema = Schema::new(vec![Scalar::Float])
+            .with_encoding(Encoding::Unorm8)
+            .map_err(PngError::Format)?;
+        let mut out = Vec::with_capacity(count.div_ceil(4));
+        let mut pack_word = 0u32;
+        let mut pack_shift = 0u32;
+        let mut push_byte = |byte: u8| {
+            pack_word |= (byte as u32) << pack_shift;
+            pack_shift += 8;
+            if pack_shift == 32 {
+                out.push(pack_word);
+                pack_word = 0;
+                pack_shift = 0;
+            }
+        };
+        let mut scratch = Vec::new();
+        for y in 0..png.height as usize {
+            let base = y * row_bytes;
+            unfilter_row(
+                png.raw[base],
+                &png.raw[base + 1..base + row_bytes],
+                &prev,
+                &mut cur,
+                png.bpp,
+            )?;
+            if png.depth == 8 {
+                match png.color {
+                    0 => {
+                        for &g in &cur {
+                            push_byte(g);
+                        }
+                    }
+                    4 => {
+                        for p in cur.chunks_exact(2) {
+                            push_byte(p[0]);
+                        }
+                    }
+                    2 => {
+                        for p in cur.chunks_exact(3) {
+                            let lum = U8_TO_F32[p[0] as usize] * 0.2126
+                                + U8_TO_F32[p[1] as usize] * 0.7152
+                                + U8_TO_F32[p[2] as usize] * 0.0722;
+                            push_byte(Encoding::Unorm8.encode(lum.to_bits()) as u8);
+                        }
+                    }
+                    6 => {
+                        for p in cur.chunks_exact(4) {
+                            let lum = U8_TO_F32[p[0] as usize] * 0.2126
+                                + U8_TO_F32[p[1] as usize] * 0.7152
+                                + U8_TO_F32[p[2] as usize] * 0.0722;
+                            push_byte(Encoding::Unorm8.encode(lum.to_bits()) as u8);
+                        }
+                    }
+                    _ => {
+                        for &idx in &cur[..png.width as usize] {
+                            let entry = png
+                                .palette
+                                .get(idx as usize)
+                                .ok_or_else(|| PngError::Format("palette index".to_owned()))?;
+                            let lum = U8_TO_F32[entry[0] as usize] * 0.2126
+                                + U8_TO_F32[entry[1] as usize] * 0.7152
+                                + U8_TO_F32[entry[2] as usize] * 0.0722;
+                            push_byte(Encoding::Unorm8.encode(lum.to_bits()) as u8);
+                        }
+                    }
+                }
+            } else {
+                scratch.clear();
+                row_to_samples(&png, &cur, &mut scratch)?;
+                for p in scratch.chunks_exact(png.out_channels) {
+                    let lum = match png.out_channels {
+                        1 | 2 => p[0],
+                        _ => p[0] * 0.2126 + p[1] * 0.7152 + p[2] * 0.0722,
+                    };
+                    push_byte(Encoding::Unorm8.encode(lum.to_bits()) as u8);
+                }
+            }
+            std::mem::swap(&mut prev, &mut cur);
+        }
+        if pack_shift > 0 {
+            out.push(pack_word);
+        }
+        FieldData::from_storage(schema, domain, out).map_err(PngError::Host)
+    } else {
+        let schema = Schema::pixel()
+            .with_encoding(Encoding::Unorm8)
+            .map_err(PngError::Format)?;
+        let mut out = Vec::with_capacity(count);
+        let mut scratch = Vec::new();
+        let palette_rgba: Vec<u32> = if png.color == 3 {
+            let has_alpha = png.out_channels == 4;
+            png.palette
+                .iter()
+                .enumerate()
+                .map(|(i, entry)| {
+                    let a = if has_alpha {
+                        png.alpha.get(i).copied().unwrap_or(255)
+                    } else {
+                        255
+                    };
+                    u32::from_le_bytes([entry[0], entry[1], entry[2], a])
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        for y in 0..png.height as usize {
+            let base = y * row_bytes;
+            unfilter_row(
+                png.raw[base],
+                &png.raw[base + 1..base + row_bytes],
+                &prev,
+                &mut cur,
+                png.bpp,
+            )?;
+            if png.depth == 8 {
+                match png.color {
+                    6 => out.extend(
+                        cur.chunks_exact(4)
+                            .map(|p| u32::from_le_bytes([p[0], p[1], p[2], p[3]])),
+                    ),
+                    2 => out.extend(
+                        cur.chunks_exact(3)
+                            .map(|p| u32::from_le_bytes([p[0], p[1], p[2], 255])),
+                    ),
+                    0 => out.extend(cur.iter().map(|&g| u32::from_le_bytes([g, g, g, 255]))),
+                    4 => out.extend(
+                        cur.chunks_exact(2)
+                            .map(|p| u32::from_le_bytes([p[0], p[0], p[0], p[1]])),
+                    ),
+                    _ => {
+                        for &idx in &cur[..png.width as usize] {
+                            let packed = *palette_rgba
+                                .get(idx as usize)
+                                .ok_or_else(|| PngError::Format("palette index".to_owned()))?;
+                            out.push(packed);
+                        }
+                    }
+                }
+            } else {
+                scratch.clear();
+                row_to_samples(&png, &cur, &mut scratch)?;
+                for p in scratch.chunks_exact(png.out_channels) {
+                    let (r, g, b, a) = match png.out_channels {
+                        1 => (p[0], p[0], p[0], 1.0),
+                        2 => (p[0], p[0], p[0], p[1]),
+                        3 => (p[0], p[1], p[2], 1.0),
+                        _ => (p[0], p[1], p[2], p[3]),
+                    };
+                    out.push(u32::from_le_bytes([
+                        Encoding::Unorm8.encode(r.to_bits()) as u8,
+                        Encoding::Unorm8.encode(g.to_bits()) as u8,
+                        Encoding::Unorm8.encode(b.to_bits()) as u8,
+                        Encoding::Unorm8.encode(a.to_bits()) as u8,
+                    ]));
+                }
+            }
+            std::mem::swap(&mut prev, &mut cur);
+        }
+        FieldData::from_storage(schema, domain, out).map_err(PngError::Host)
     }
 }
 
@@ -561,6 +1102,137 @@ mod tests {
                 if colors <= 256 { 3 } else { 6 },
                 "{colors} colors"
             );
+        }
+    }
+
+    #[test]
+    fn crc32_table_matches_bitwise_reference() {
+        let reference = |bytes: &[u8]| {
+            let mut crc = 0xffff_ffffu32;
+            for &byte in bytes {
+                crc ^= byte as u32;
+                for _ in 0..8 {
+                    crc = if crc & 1 != 0 {
+                        (crc >> 1) ^ 0xedb8_8320
+                    } else {
+                        crc >> 1
+                    };
+                }
+            }
+            !crc
+        };
+        let mut data = Vec::with_capacity(257);
+        let mut state = 0x9e37_79b9u32;
+        for _ in 0..257 {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            data.push((state >> 24) as u8);
+        }
+        for len in 0..=64 {
+            assert_eq!(crc32(&data[..len]), reference(&data[..len]), "len={len}");
+        }
+        assert_eq!(crc32(&data), reference(&data));
+    }
+
+    #[test]
+    fn u8_to_f32_lut_and_all_unfilters_are_bit_identical() {
+        for (i, &entry) in U8_TO_F32.iter().enumerate() {
+            assert_eq!(entry.to_bits(), ((i as f32) / 255.0).to_bits());
+        }
+        let mut seed = 0x51a3_c0deu32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 24) as u8
+        };
+        for bpp in [1usize, 2, 3, 4, 6, 8] {
+            let stride = bpp * 11;
+            let prev: Vec<u8> = (0..stride).map(|_| next()).collect();
+            let line: Vec<u8> = (0..stride).map(|_| next()).collect();
+            for filter in 0..5u8 {
+                let mut fast = vec![0u8; stride];
+                unfilter_row(filter, &line, &prev, &mut fast, bpp).unwrap();
+
+                let mut expected = vec![0u8; stride];
+                for x in 0..stride {
+                    let a = if x >= bpp { expected[x - bpp] } else { 0 };
+                    let b = prev[x];
+                    let c = if x >= bpp { prev[x - bpp] } else { 0 };
+                    let pred = match filter {
+                        0 => 0,
+                        1 => a,
+                        2 => b,
+                        3 => ((a as u16 + b as u16) / 2) as u8,
+                        _ => {
+                            let p = a as i16 + b as i16 - c as i16;
+                            let (pa, pb, pc) = (
+                                (p - a as i16).abs(),
+                                (p - b as i16).abs(),
+                                (p - c as i16).abs(),
+                            );
+                            if pa <= pb && pa <= pc {
+                                a
+                            } else if pb <= pc {
+                                b
+                            } else {
+                                c
+                            }
+                        }
+                    };
+                    expected[x] = line[x].wrapping_add(pred);
+                }
+                assert_eq!(fast, expected, "filter={filter} bpp={bpp}");
+            }
+        }
+    }
+
+    #[test]
+    fn decode_field_unorm8_matches_wide_decode_and_narrow_pack() {
+        // Test across all fixture PNGs plus synthetic odd-width RGBA & palette PNGs.
+        let mut synthetic_pixels = Vec::new();
+        for y in 0..7u32 {
+            for x in 0..13u32 {
+                synthetic_pixels.push([
+                    ((x * 19 + y * 31) % 256) as f32 / 255.0,
+                    ((x * 43 + y * 17) % 256) as f32 / 255.0,
+                    ((x * 7 + y * 53) % 256) as f32 / 255.0,
+                    if (x + y).is_multiple_of(3) { 0.5 } else { 1.0 },
+                ]);
+            }
+        }
+        let rgba_odd = encode(13, 7, &synthetic_pixels);
+        let mut many_colors = Vec::new();
+        for i in 0..300u32 {
+            many_colors.push([
+                (i % 256) as f32 / 255.0,
+                ((i * 3) % 256) as f32 / 255.0,
+                ((i * 7) % 256) as f32 / 255.0,
+                ((i * 11) % 256) as f32 / 255.0,
+            ]);
+        }
+        let rgba_truecolor = encode(15, 20, &many_colors);
+
+        let fixtures: &[(&str, &[u8])] = &[
+            ("rgb16x16", RGB16X16),
+            ("gray_sub", GRAY_SUB),
+            ("palette2", PALETTE2),
+            ("rgba16", RGBA16),
+            ("palette_odd", &rgba_odd),
+            ("rgba_truecolor", &rgba_truecolor),
+        ];
+        for &(name, bytes) in fixtures {
+            for gray in [false, true] {
+                let wide = decode_field(bytes, gray, usize::MAX).unwrap();
+                let narrow_schema = wide.schema().with_encoding(Encoding::Unorm8).unwrap();
+                let expected =
+                    FieldData::from_values(narrow_schema, wide.domain(), &wide.values()).unwrap();
+                let direct = decode_field_unorm8(bytes, gray, usize::MAX).unwrap();
+                assert_eq!(direct.schema(), expected.schema(), "{name} gray={gray}");
+                assert_eq!(direct.domain(), expected.domain(), "{name} gray={gray}");
+                assert_eq!(
+                    direct.storage(),
+                    expected.storage(),
+                    "{name} gray={gray} storage mismatch"
+                );
+            }
         }
     }
 }

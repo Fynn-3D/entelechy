@@ -29,7 +29,7 @@ pub mod wav;
 
 use std::path::Path;
 
-use entelechy_host::{BlockFormat, Domain, FieldData, Scalar, Schema, Shape};
+use entelechy_host::{BlockFormat, Domain, Encoding, FieldData, Scalar, Schema, Shape};
 
 /// The extensions [`read`] and [`encode`] know, as an error names them.
 const KNOWN: &str =
@@ -108,6 +108,13 @@ pub fn read(path: &Path, want: Option<&str>) -> Result<(FieldData, String), Stri
     decode(&bytes, path, want, usize::MAX)
 }
 
+/// Whether [`fits`] inspects the leading bytes of a file with `path`'s
+/// extension before reading the rest. Formats that return `false` need no
+/// separate header read.
+pub fn needs_head_check(path: &Path) -> bool {
+    matches!(extension(path).as_str(), "field" | "ktx2" | "dds")
+}
+
 /// Whether `start`, a file's first bytes, holds all its header says of
 /// the Field it decodes to: always, but for a Field file whose header
 /// runs past them.
@@ -168,8 +175,17 @@ pub fn decode(
             Ok((data, detail))
         }
         "png" => {
-            let data = png::decode_field(bytes, gray, words).map_err(|e| e.to_string())?;
-            let detail = describe(&data);
+            let (data, detail) = if want.and_then(want_encoding) == Some(Encoding::Unorm8) {
+                let data =
+                    png::decode_field_unorm8(bytes, gray, words).map_err(|e| e.to_string())?;
+                let wide = Schema::new(data.schema().scalars().to_vec());
+                let detail = format!("{} {} {wide}", data.domain().shape(), data.domain().count());
+                (data, detail)
+            } else {
+                let data = png::decode_field(bytes, gray, words).map_err(|e| e.to_string())?;
+                let detail = describe(&data);
+                (data, detail)
+            };
             Ok((data, detail))
         }
         "ktx2" => {
@@ -408,6 +424,15 @@ fn without_encoding(ty: &str) -> String {
     }
 }
 
+/// The narrow storage encoding named in a port type (`Grid<Vec4 as unorm8>`),
+/// if any valid encoding is spelled.
+fn want_encoding(ty: &str) -> Option<Encoding> {
+    let name = ty
+        .split_once(" as ")
+        .and_then(|(_, tail)| tail.split('>').next())?;
+    Encoding::parse(name.trim())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -460,5 +485,18 @@ mod tests {
             encode(&ivec2, "png", None, None),
             Err(EncodeError::Unfit(_))
         ));
+
+        let (packed, detail) = decode(
+            &bytes,
+            Path::new("albedo.png"),
+            Some("Grid<Vec4 as unorm8>"),
+            usize::MAX,
+        )
+        .unwrap();
+        assert_eq!(
+            packed.schema().to_string(),
+            "f:unorm8,f:unorm8,f:unorm8,f:unorm8"
+        );
+        assert_eq!(detail, "Grid 2 f,f,f,f");
     }
 }

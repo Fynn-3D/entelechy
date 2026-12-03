@@ -46,11 +46,18 @@ const WORDS_PIECE: usize = 1 << 20;
 
 /// Appends little-endian words of `bytes`, the last padded with zeros.
 fn extend_words(words: &mut Vec<u32>, bytes: &[u8]) {
-    words.extend(bytes.chunks(4).map(|w| {
+    let mut chunks = bytes.chunks_exact(4);
+    words.extend(
+        chunks
+            .by_ref()
+            .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])),
+    );
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
         let mut word = [0u8; 4];
-        word[..w.len()].copy_from_slice(w);
-        u32::from_le_bytes(word)
-    }));
+        word[..rem.len()].copy_from_slice(rem);
+        words.push(u32::from_le_bytes(word));
+    }
 }
 
 /// A file being read off the caller's thread ([`Store::read_later`]).

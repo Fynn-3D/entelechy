@@ -1,5 +1,5 @@
-//! DEFLATE (RFC 1951) and zlib (RFC 1950) decoding, bit by bit through
-//! canonical Huffman tables; `deflate` encodes.
+//! DEFLATE (RFC 1951) and zlib (RFC 1950) decoding through canonical
+//! Huffman tables with a 9-bit prefix lookup table; `deflate` encodes.
 
 use std::fmt;
 
@@ -26,44 +26,88 @@ impl std::error::Error for InflateError {}
 struct Bits<'a> {
     bytes: &'a [u8],
     position: usize,
-    acc: u32,
+    acc: u64,
     count: u32,
 }
 
 impl Bits<'_> {
+    /// Tops the 64-bit buffer up with at least 32 bits whenever enough
+    /// input bytes remain, keeping all bits at `>= self.count` zero.
+    #[inline(always)]
+    fn refill(&mut self) {
+        if self.count <= 32 {
+            if self.position + 4 <= self.bytes.len() {
+                let word = u32::from_le_bytes([
+                    self.bytes[self.position],
+                    self.bytes[self.position + 1],
+                    self.bytes[self.position + 2],
+                    self.bytes[self.position + 3],
+                ]);
+                self.acc |= (word as u64) << self.count;
+                self.position += 4;
+                self.count += 32;
+            } else {
+                while self.count <= 56 && self.position < self.bytes.len() {
+                    self.acc |= (self.bytes[self.position] as u64) << self.count;
+                    self.position += 1;
+                    self.count += 8;
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
     fn need(&mut self, n: u32) -> Result<(), InflateError> {
-        while self.count < n {
-            let byte = *self
-                .bytes
-                .get(self.position)
-                .ok_or_else(|| InflateError::Format("stream ends early".into()))?;
-            self.position += 1;
-            self.acc |= (byte as u32) << self.count;
-            self.count += 8;
+        if self.count < n {
+            self.refill();
+            while self.count < n {
+                let byte = *self
+                    .bytes
+                    .get(self.position)
+                    .ok_or_else(|| InflateError::Format("stream ends early".into()))?;
+                self.position += 1;
+                self.acc |= (byte as u64) << self.count;
+                self.count += 8;
+            }
         }
         Ok(())
     }
 
+    #[inline(always)]
     fn bits(&mut self, n: u32) -> Result<u32, InflateError> {
         if n == 0 {
             return Ok(0);
         }
         self.need(n)?;
-        let value = self.acc & ((1u32 << n) - 1);
+        let value = (self.acc as u32) & ((1u32 << n) - 1);
         self.acc >>= n;
         self.count -= n;
         Ok(value)
     }
 
     fn align(&mut self) {
+        let drop = self.count & 7;
+        self.acc >>= drop;
+        self.count -= drop;
+        // Return any whole prefetched bytes so stored blocks read from `position`.
+        let whole_bytes = (self.count / 8) as usize;
+        self.position -= whole_bytes;
         self.acc = 0;
         self.count = 0;
     }
 }
 
-/// A canonical Huffman code: how many codes of each length, and the
-/// symbols in code order.
+/// Primary lookup width for short Huffman codes (covers 100% of fixed codes
+/// and the vast majority of dynamic DEFLATE symbols in a 2 KiB L1 table).
+const FAST_BITS: u32 = 9;
+const FAST_SIZE: usize = 1 << FAST_BITS;
+const FAST_MASK: usize = FAST_SIZE - 1;
+
+/// A canonical Huffman code: a 9-bit LSB-first primary lookup table for
+/// short codes, backed by exact canonical counts and symbols for long
+/// codes (10..=15 bits) and truncated-stream fallback.
 struct Huffman {
+    fast: [u32; FAST_SIZE],
     counts: [u16; 16],
     symbols: Vec<u16>,
 }
@@ -86,10 +130,66 @@ impl Huffman {
                 offsets[length as usize] += 1;
             }
         }
-        Ok(Self { counts, symbols })
+
+        // Build the 9-bit LSB-first lookup table unless the code lengths
+        // are oversubscribed (in which case `decode_slow` preserves exact
+        // canonical behavior).
+        let mut fast = [0u32; FAST_SIZE];
+        let mut oversubscribed = false;
+        let mut first_code = [0u32; 16];
+        let mut code = 0u32;
+        for length in 1..16 {
+            code = (code + counts[length - 1] as u32) << 1;
+            first_code[length] = code;
+            if code + counts[length] as u32 > (1u32 << length) {
+                oversubscribed = true;
+            }
+        }
+        if !oversubscribed {
+            let mut cursor = 0usize;
+            for length in 1..=FAST_BITS as usize {
+                let count = counts[length] as usize;
+                let step = 1usize << length;
+                let shift = 16 - length;
+                let base = first_code[length];
+                for k in 0..count {
+                    let sym = symbols[cursor + k];
+                    let rev = ((base + k as u32) as u16).reverse_bits() as usize >> shift;
+                    let entry = ((sym as u32) << 8) | (length as u32);
+                    let mut idx = rev;
+                    while idx < FAST_SIZE {
+                        fast[idx] = entry;
+                        idx += step;
+                    }
+                }
+                cursor += count;
+            }
+        }
+
+        Ok(Self {
+            fast,
+            counts,
+            symbols,
+        })
     }
 
+    #[inline(always)]
     fn decode(&self, bits: &mut Bits<'_>) -> Result<u16, InflateError> {
+        bits.refill();
+        let entry = self.fast[(bits.acc as usize) & FAST_MASK];
+        if entry != 0 {
+            let len = entry & 0xff;
+            if bits.count >= len {
+                bits.acc >>= len;
+                bits.count -= len;
+                return Ok((entry >> 8) as u16);
+            }
+        }
+        self.decode_slow(bits)
+    }
+
+    #[cold]
+    fn decode_slow(&self, bits: &mut Bits<'_>) -> Result<u16, InflateError> {
         let mut code: i32 = 0;
         let mut first: i32 = 0;
         let mut index: i32 = 0;
@@ -133,7 +233,7 @@ pub fn inflate(bytes: &[u8], most: usize) -> Result<Vec<u8>, InflateError> {
         acc: 0,
         count: 0,
     };
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(bytes.len().saturating_mul(6).min(most).min(16 << 20));
     loop {
         let last = bits.bits(1)? == 1;
         match bits.bits(2)? {
@@ -240,9 +340,18 @@ fn block(
                 }
                 room(out, length, most)?;
                 let start = out.len() - distance;
-                for k in 0..length {
-                    let byte = out[start + k];
-                    out.push(byte);
+                if distance == 1 {
+                    let byte = out[start];
+                    out.resize(out.len() + length, byte);
+                } else if distance >= length {
+                    out.extend_from_within(start..start + length);
+                } else {
+                    let mut remaining = length;
+                    while remaining > 0 {
+                        let step = (out.len() - start).min(remaining);
+                        out.extend_from_within(start..start + step);
+                        remaining -= step;
+                    }
                 }
             }
             _ => return Err(InflateError::Format("literal code".into())),
@@ -251,20 +360,32 @@ fn block(
 }
 
 /// Whether `more` bytes fit after `out` within `most`.
+#[inline(always)]
 fn room(out: &[u8], more: usize, most: usize) -> Result<(), InflateError> {
     if out.len().saturating_add(more) > most {
-        return Err(InflateError::Format(format!(
-            "the stream holds more than the {most} byte(s) it may"
-        )));
+        return room_exceeded(most);
     }
     Ok(())
+}
+
+#[cold]
+fn room_exceeded(most: usize) -> Result<(), InflateError> {
+    Err(InflateError::Format(format!(
+        "the stream holds more than the {most} byte(s) it may"
+    )))
 }
 
 /// Adler-32 of `bytes`.
 pub fn adler32(bytes: &[u8]) -> u32 {
     let (mut a, mut b) = (1u32, 0u32);
     for chunk in bytes.chunks(5552) {
-        for &byte in chunk {
+        let mut quads = chunk.chunks_exact(4);
+        for q in &mut quads {
+            let (x0, x1, x2, x3) = (q[0] as u32, q[1] as u32, q[2] as u32, q[3] as u32);
+            b += (a << 2) + (x0 << 2) + x1 * 3 + (x2 << 1) + x3;
+            a += x0 + x1 + x2 + x3;
+        }
+        for &byte in quads.remainder() {
             a += byte as u32;
             b += a;
         }
@@ -332,5 +453,134 @@ mod tests {
             unzlib(&broken, usize::MAX),
             Err(InflateError::Checksum)
         ));
+    }
+
+    #[test]
+    fn adler32_matches_byte_by_byte_across_chunk_boundaries() {
+        let mut data = Vec::with_capacity(12_000);
+        let mut state = 0x1234_5678u32;
+        for _ in 0..12_000 {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            data.push((state >> 24) as u8);
+        }
+        for len in [0, 1, 2, 3, 4, 5, 5551, 5552, 5553, 5555, 11_104, 12_000] {
+            let slice = &data[..len];
+            let (mut a, mut b) = (1u32, 0u32);
+            for &byte in slice {
+                a = (a + byte as u32) % 65521;
+                b = (b + a) % 65521;
+            }
+            assert_eq!(adler32(slice), (b << 16) | a, "len={len}");
+        }
+    }
+
+    #[test]
+    fn inflates_stored_block_after_prefetched_huffman_block_and_overlaps() {
+        // Build a two-block raw DEFLATE stream:
+        // Block 1 (non-final, fixed Huffman): emits 'A','B','C', repeats dist=3 len=10,
+        // repeats dist=1 len=7, then end-of-block.
+        // Block 2 (final, stored): emits b"hello world!".
+        // The prefetched 64-bit buffer holds bytes of Block 2 before `align()` runs.
+        let mut bit_stream: Vec<bool> = Vec::new();
+        let mut push_bits = |val: u32, n: u32, msb_first: bool| {
+            for k in 0..n {
+                let shift = if msb_first { n - 1 - k } else { k };
+                bit_stream.push(((val >> shift) & 1) == 1);
+            }
+        };
+        push_bits(0, 1, false); // BFINAL = 0
+        push_bits(1, 2, false); // BTYPE = 1 (fixed)
+        // Fixed literals 0..=143 are 8-bit codes 0x30 + sym.
+        for &b in b"ABC" {
+            push_bits(0x30 + b as u32, 8, true);
+        }
+        // Length 10 => symbol 264 => fixed 7-bit code (264 - 256 = 8).
+        push_bits(8, 7, true);
+        // Distance 3 => code 2 (5-bit fixed code 2).
+        push_bits(2, 5, true);
+        // Length 7 => symbol 261 => fixed 7-bit code (261 - 256 = 5).
+        push_bits(5, 7, true);
+        // Distance 1 => code 0 (5-bit fixed code 0).
+        push_bits(0, 5, true);
+        // End of block (256 => 7-bit 0).
+        push_bits(0, 7, true);
+
+        // Block 2: BFINAL = 1, BTYPE = 0 (stored), padded to next byte boundary.
+        push_bits(1, 1, false);
+        push_bits(0, 2, false);
+        while !bit_stream.len().is_multiple_of(8) {
+            bit_stream.push(false);
+        }
+        let mut raw: Vec<u8> = bit_stream
+            .chunks(8)
+            .map(|chunk| {
+                chunk
+                    .iter()
+                    .enumerate()
+                    .fold(0u8, |acc, (k, &bit)| acc | (u8::from(bit) << k))
+            })
+            .collect();
+        let payload = b"hello world!";
+        let len = payload.len() as u16;
+        raw.extend_from_slice(&len.to_le_bytes());
+        raw.extend_from_slice(&(!len).to_le_bytes());
+        raw.extend_from_slice(payload);
+
+        let decoded = inflate(&raw, usize::MAX).unwrap();
+        let mut expected = b"ABCABCABCABCAAAAAAAA".to_vec();
+        expected.extend_from_slice(payload);
+        assert_eq!(decoded, expected);
+
+        // Truncated stream near EOF must fail cleanly even when zero-padded bits
+        // in the accumulator would otherwise resemble a short Huffman code.
+        let truncated = &raw[..2];
+        assert!(inflate(truncated, usize::MAX).is_err());
+    }
+
+    #[test]
+    fn huffman_decodes_long_codes_past_fast_table_width() {
+        // Construct a valid skewed canonical tree with depths 1..=15 so codes
+        // past FAST_BITS (9) exercise `decode_slow` alongside fast codes.
+        let mut lengths = vec![0u8; 16];
+        for depth in 1..=14 {
+            lengths[depth - 1] = depth as u8;
+        }
+        lengths[14] = 15;
+        lengths[15] = 15;
+        let table = Huffman::new(&lengths).unwrap();
+
+        // Canonical codes for depths 1..=14 are 0, 10, 110, ..., 1..10;
+        // depth 15 symbols are 14 ones + 0 and 15 ones.
+        let mut bit_stream: Vec<bool> = Vec::new();
+        for (sym, &length) in lengths.iter().enumerate() {
+            let depth = length as usize;
+            let code: u32 = if sym < 15 {
+                ((1u32 << (depth - 1)) - 1) << 1
+            } else {
+                (1u32 << 15) - 1
+            };
+            for k in 0..depth {
+                let shift = depth - 1 - k;
+                bit_stream.push(((code >> shift) & 1) == 1);
+            }
+        }
+        let bytes: Vec<u8> = bit_stream
+            .chunks(8)
+            .map(|chunk| {
+                chunk
+                    .iter()
+                    .enumerate()
+                    .fold(0u8, |acc, (k, &bit)| acc | (u8::from(bit) << k))
+            })
+            .collect();
+        let mut bits = Bits {
+            bytes: &bytes,
+            position: 0,
+            acc: 0,
+            count: 0,
+        };
+        for sym in 0..16u16 {
+            assert_eq!(table.decode(&mut bits).unwrap(), sym);
+        }
     }
 }
