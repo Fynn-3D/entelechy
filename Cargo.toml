@@ -14,11 +14,32 @@ unsafe_code = "forbid"
 [workspace.lints.clippy]
 all = "warn"
 
+# Third-party crates do not need line tables during workspace development:
+# keeping debug info on workspace crates alone cuts link/.dSYM time and
+# target/debug size sharply while keeping exact workspace backtraces.
+[profile.dev.package."*"]
+debug = false
+
 # The CPU backend runs the examples' replays in the test suite through
 # the debug binary; unoptimised, a frame of the larger examples takes
 # tens of seconds, so that crate alone is optimised in dev builds.
 [profile.dev.package.entelechy-cpu]
 opt-level = 3
+
+# Cranelift runs inside the JIT conformance tests in dev builds; optimising
+# its third-party codegen crates once cuts debug JIT test time sharply
+# without affecting incremental rebuilds of workspace crates.
+[profile.dev.package.cranelift-codegen]
+opt-level = 2
+debug = false
+
+[profile.dev.package.cranelift-frontend]
+opt-level = 2
+debug = false
+
+[profile.dev.package.regalloc2]
+opt-level = 2
+debug = false
 
 # Line tables are enough for a backtrace and compile faster than full
 # debug info.

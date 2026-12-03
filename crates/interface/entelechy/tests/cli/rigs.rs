@@ -3,7 +3,7 @@
 //! to [the contract](../../../docs/RIGS.md): the layouts, and that a
 //! scene posing the rows reads what the importer writes.
 
-mod common;
+use super::common;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

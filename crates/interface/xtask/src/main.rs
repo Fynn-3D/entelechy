@@ -195,14 +195,36 @@ fn verify(all: bool) -> ExitCode {
             ],
         )],
         vec![cargo("test-build", &["test", "--workspace", "--no-run"])],
-        // The bridges wait on the programs they drive, so they run beside
-        // the rest.
+        // `test-build` already built every test binary; run the heaviest
+        // independent test crates alongside the rest of the workspace and
+        // bridges so long single-threaded suites do not leave cores idle.
         vec![
             cargo(
                 "tests",
                 &[
                     "test",
                     "--workspace",
+                    "--exclude",
+                    "entelechy-jit",
+                    "--exclude",
+                    "entelechy-export",
+                    "--exclude",
+                    "entelechy",
+                    "--",
+                    "--skip",
+                    "bridge",
+                    "--skip",
+                    "blender",
+                ],
+            ),
+            cargo("tests-jit", &["test", "-p", "entelechy-jit"]),
+            cargo("tests-export", &["test", "-p", "entelechy-export"]),
+            cargo(
+                "tests-cli",
+                &[
+                    "test",
+                    "-p",
+                    "entelechy",
                     "--",
                     "--skip",
                     "bridge",
@@ -228,6 +250,9 @@ fn verify(all: bool) -> ExitCode {
         "clippy-runner",
         "test-build",
         "tests",
+        "tests-jit",
+        "tests-export",
+        "tests-cli",
         "bridges",
         "wasi",
     ];
@@ -391,6 +416,40 @@ fn pool<T: Sync>(items: &[T], at_once: usize, each: impl Fn(&T) -> bool + Sync) 
     !failed.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// Groups replays by their scene directory and packs scene groups into
+/// bounded batches so sibling replays share one `Resident` backend/session
+/// without letting any single worker accumulate unbounded JIT/device cache.
+fn scene_batches(replays: &[PathBuf], max_per_batch: usize) -> Vec<Vec<PathBuf>> {
+    let mut by_scene: Vec<(Option<PathBuf>, Vec<PathBuf>)> = Vec::new();
+    for replay in replays {
+        let dir = replay.parent().map(Path::to_path_buf);
+        if let Some((_, group)) = by_scene.last_mut().filter(|(key, _)| *key == dir) {
+            group.push(replay.clone());
+        } else {
+            by_scene.push((dir, vec![replay.clone()]));
+        }
+    }
+    let limit = max_per_batch.max(1);
+    let mut batches: Vec<Vec<PathBuf>> = Vec::new();
+    let mut current: Vec<PathBuf> = Vec::new();
+    for (_, group) in by_scene {
+        if !current.is_empty() && current.len() + group.len() > limit {
+            batches.push(std::mem::take(&mut current));
+        }
+        if group.len() > limit {
+            for chunk in group.chunks(limit) {
+                batches.push(chunk.to_vec());
+            }
+        } else {
+            current.extend(group);
+        }
+    }
+    if !current.is_empty() {
+        batches.push(current);
+    }
+    batches
+}
+
 const ENTELECHY: &str = "./target/release/entelechy";
 
 /// Every example's replays, by the release build: each backend in turn;
@@ -402,6 +461,7 @@ const ENTELECHY: &str = "./target/release/entelechy";
 fn replays(out: &Out, engine: bool) -> Result<(), String> {
     let mut all = listed("examples", Some("tests"), ".replay");
     all.extend(listed("packages", Some("tests"), ".replay"));
+    let batches = scene_batches(&all, 12);
     let modes: [&[&str]; 6] = [
         &["--backend", "gpu"],
         &["--backend", "jit"],
@@ -414,10 +474,10 @@ fn replays(out: &Out, engine: bool) -> Result<(), String> {
     // answer every way it runs, and wait for a change that could part it.
     let modes = if engine { &modes[..] } else { &modes[..2] };
     for &mode in modes {
-        let passed = pool(&all, 4, |replay| {
+        let passed = pool(&batches, 4, |batch| {
             run(
                 out,
-                Command::new(ENTELECHY).arg("replay").args(mode).arg(replay),
+                Command::new(ENTELECHY).arg("replay").args(mode).args(batch),
             )
             .is_ok()
         });
@@ -526,12 +586,13 @@ fn wasi(out: &Out) -> Result<(), String> {
     // `stream.replay`), inline where there is no thread, and files found
     // through a package's name.
     all.push(PathBuf::from("packages/text.entpkg/tests/face.replay"));
-    let passed = pool(&all, 8, |replay| {
+    let batches = scene_batches(&all, 5);
+    let passed = pool(&batches, 4, |batch| {
         run(
             out,
             Command::new("wasmtime")
                 .args(["run", "--dir", ".", program, "replay", "--backend", "cpu"])
-                .arg(replay),
+                .args(batch),
         )
         .is_ok()
     });
@@ -553,54 +614,86 @@ fn against_main(out: &Out) -> Result<(), String> {
     for side in ["main", "branch", "tree"] {
         let _ = fs::remove_dir_all(dir.join(side));
     }
-    run(out, Command::new("git").args(["worktree", "prune"]))?;
     fs::create_dir_all(dir.join("main")).map_err(|e| e.to_string())?;
     fs::create_dir_all(dir.join("branch")).map_err(|e| e.to_string())?;
     let tree = dir.join("tree");
-    run(
-        out,
-        Command::new("git")
-            .args(["worktree", "add", "-f"])
-            .arg(&tree)
-            .arg("main"),
-    )?;
-    let built = run(
-        out,
-        Command::new("cargo")
-            .args(["build", "--release", "-p", "entelechy", "--manifest-path"])
-            .arg(tree.join("Cargo.toml"))
-            .env("CARGO_TARGET_DIR", dir.join("target")),
-    );
+    let main_sha = output(Command::new("git").args(["rev-parse", "main"]))
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default();
+    let main_bin = dir.join("target/release/entelechy");
+    let sha_file = dir.join("main.sha");
+    let main_lang = language_version_from_git("main");
+    let branch_lang = language_version(Path::new("."));
+    let same_lang = main_lang.is_some() && main_lang == branch_lang;
+    let cached_main = same_lang
+        && !main_sha.is_empty()
+        && main_bin.is_file()
+        && fs::read_to_string(&sha_file)
+            .ok()
+            .is_some_and(|s| s.trim() == main_sha);
+    let mut used_worktree = false;
+    let built = if cached_main {
+        Ok(())
+    } else {
+        run(out, Command::new("git").args(["worktree", "prune"]))?;
+        run(
+            out,
+            Command::new("git")
+                .args(["worktree", "add", "-f"])
+                .arg(&tree)
+                .arg("main"),
+        )?;
+        used_worktree = true;
+        let built = run(
+            out,
+            Command::new("cargo")
+                .args(["build", "--release", "-p", "entelechy", "--manifest-path"])
+                .arg(tree.join("Cargo.toml"))
+                .env("CARGO_TARGET_DIR", dir.join("target")),
+        );
+        if built.is_ok() && !main_sha.is_empty() {
+            let _ = fs::write(&sha_file, format!("{main_sha}\n"));
+        }
+        built
+    };
     if built.is_ok() {
         let absolute = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let main_entelechy = absolute(&dir.join("target/release/entelechy"));
+        let main_entelechy = absolute(&main_bin);
+        let branch_entelechy = absolute(Path::new(ENTELECHY));
         let here = absolute(Path::new("."));
-        let main_documents = if language_version(&tree) == language_version(Path::new(".")) {
+        let main_documents = if same_lang || language_version(&tree) == branch_lang {
             here.clone()
         } else {
             absolute(&tree)
         };
-        for scene in listed("examples", None, "scene.esn") {
+        let main_dir = absolute(&dir.join("main"));
+        let branch_dir = absolute(&dir.join("branch"));
+        let scenes = listed("examples", None, "scene.esn");
+        pool(&scenes, 6, |scene| {
             let example = scene
                 .parent()
                 .and_then(Path::file_name)
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            for (side, entelechy, documents) in [
-                ("main", main_entelechy.as_path(), main_documents.as_path()),
+            for (out_dir, entelechy, documents) in [
                 (
-                    "branch",
-                    absolute(Path::new(ENTELECHY)).as_path(),
+                    main_dir.as_path(),
+                    main_entelechy.as_path(),
+                    main_documents.as_path(),
+                ),
+                (
+                    branch_dir.as_path(),
+                    branch_entelechy.as_path(),
                     here.as_path(),
                 ),
             ] {
-                let at = absolute(&dir.join(side)).join(&example);
+                let at = out_dir.join(&example);
                 // What a build says, its documents' place written as the
                 // branch's so the two sides read alike.
                 let said = |args: &[&str]| {
                     let said = Command::new(entelechy)
                         .args(args)
-                        .arg(&scene)
+                        .arg(scene)
                         .current_dir(documents)
                         .stdin(Stdio::null())
                         .output();
@@ -634,14 +727,17 @@ fn against_main(out: &Out) -> Result<(), String> {
                     let _ = fs::remove_file(&picture);
                 }
             }
-        }
+            true
+        });
     }
-    let _ = run(
-        out,
-        Command::new("git")
-            .args(["worktree", "remove", "--force"])
-            .arg(&tree),
-    );
+    if used_worktree {
+        let _ = run(
+            out,
+            Command::new("git")
+                .args(["worktree", "remove", "--force"])
+                .arg(&tree),
+        );
+    }
     built?;
     let differences = differences(&dir.join("main"), &dir.join("branch"));
     let mut file = out
@@ -657,9 +753,7 @@ fn against_main(out: &Out) -> Result<(), String> {
     }
 }
 
-/// The language version the tree at `root` declares, read from its source.
-fn language_version(root: &Path) -> Option<u32> {
-    let source = fs::read_to_string(root.join("crates/frontend/language/src/lib.rs")).ok()?;
+fn parse_language_version(source: &str) -> Option<u32> {
     let line = source
         .lines()
         .find(|line| line.starts_with("pub const LANGUAGE_VERSION: u32 = "))?;
@@ -667,6 +761,21 @@ fn language_version(root: &Path) -> Option<u32> {
         .trim_end_matches(';')
         .parse()
         .ok()
+}
+
+/// The language version the tree at `root` declares, read from its source.
+fn language_version(root: &Path) -> Option<u32> {
+    let source = fs::read_to_string(root.join("crates/frontend/language/src/lib.rs")).ok()?;
+    parse_language_version(&source)
+}
+
+/// The language version a git revision declares, without checking out a tree.
+fn language_version_from_git(rev: &str) -> Option<u32> {
+    let source = output(Command::new("git").args([
+        "show",
+        &format!("{rev}:crates/frontend/language/src/lib.rs"),
+    ]))?;
+    parse_language_version(&source)
 }
 
 /// A picture's bytes reduced to a number that differs where they do
@@ -759,5 +868,28 @@ mod tests {
             fingerprint(b"P6 1 1 255 abc"),
             fingerprint(b"P6 1 1 255 abd")
         );
+    }
+
+    #[test]
+    fn scene_batches_keep_sibling_replays_together_within_limit() {
+        let replays: Vec<PathBuf> = [
+            "examples/a/tests/one.replay",
+            "examples/a/tests/two.replay",
+            "examples/b/tests/one.replay",
+            "examples/c/tests/one.replay",
+            "examples/c/tests/two.replay",
+            "examples/c/tests/three.replay",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+        let batches = scene_batches(&replays, 3);
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0].len(), 3);
+        assert_eq!(batches[1].len(), 3);
+        assert_eq!(batches[0][0].parent(), batches[0][1].parent());
+        assert_eq!(batches[1][0].parent(), batches[1][2].parent());
+        let flattened: Vec<PathBuf> = batches.into_iter().flatten().collect();
+        assert_eq!(flattened, replays);
     }
 }

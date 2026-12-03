@@ -3,10 +3,10 @@
 //! default, which answers as a backend with no device would, and nothing
 //! fails to compile.
 
-const TRAIT: &str = include_str!("../../../core/rules/src/backend.rs");
+const TRAIT: &str = include_str!("../../../../core/rules/src/backend.rs");
 const WRAPPERS: [(&str, &str); 2] = [
-    ("Remembered", include_str!("../src/remember.rs")),
-    ("Apart", include_str!("../src/apart.rs")),
+    ("Remembered", include_str!("../../src/remember.rs")),
+    ("Apart", include_str!("../../src/apart.rs")),
 ];
 
 /// The names of the methods a block of Rust from `opening` to its closing
