@@ -1,10 +1,12 @@
 //! `entelechy check`: a document checked through a store, without a session.
 
+use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::path::Path;
 
 use crate::sources::{held, located, said, written_in};
-use crate::sources::{locate_document, read_document, used_documents};
-use crate::store::Store;
+use crate::sources::{locate_document, used_documents};
+use crate::store::{DocumentError, Store};
 
 /// The words a Kernel may carry through its branches before it is said
 /// to be large ([`entelechy_ir::carried`]): a device's compiler takes long over
@@ -295,7 +297,7 @@ pub fn check_document_with(
 /// used by many is looked at once.
 #[derive(Default)]
 struct Pass {
-    used: std::sync::Mutex<std::collections::HashMap<(std::path::PathBuf, bool), UsedChecked>>,
+    used: std::sync::RwLock<HashMap<(std::path::PathBuf, bool), UsedChecked>>,
 }
 
 /// [`check_document_with`], within `pass` when it is one of many.
@@ -340,16 +342,13 @@ fn check_in(
             say!(problem, "{line}");
         }};
     }
-    let text = match store.read_text(path) {
-        Ok(text) => text,
-        Err(error) => {
+    let (text, document) = match store.document_with_text(path) {
+        Ok((text, document)) => (text, (*document).clone()),
+        Err(DocumentError::Io(error)) => {
             say!(problem, "{file}: {error}");
             return checked;
         }
-    };
-    let document = match entelechy_language::parse_document(&text) {
-        Ok(document) => document,
-        Err(error) => {
+        Err(DocumentError::Parse(error)) => {
             say!(problem, "{file}:{error}");
             return checked;
         }
@@ -471,41 +470,46 @@ fn check_in(
     // in turn, the declarations are checked, which Kernels inherit, and
     // its Kernels are not the scene's.
     let published = crate::sources::Expanded::of(store, lowered.uses.clone()).files;
-    let publishes = |path: &Path| {
-        let path = store.canonical(path).unwrap_or_else(|_| path.to_path_buf());
-        published
-            .iter()
-            .any(|file| store.canonical(file).unwrap_or_else(|_| file.clone()) == path)
-    };
+    let canonical = |path: &Path| store.canonical(path).unwrap_or_else(|_| path.to_path_buf());
+    let published_canonical: Vec<std::path::PathBuf> =
+        published.iter().map(|file| canonical(file)).collect();
+    let published_set: HashSet<&OsStr> = published_canonical
+        .iter()
+        .map(|file| file.as_os_str())
+        .collect();
+    let publishes = |path: &Path| published_set.contains(canonical(path).as_os_str());
     // A Kernel id is one Kernel: one the scene publishes from two
     // documents, a session publishes from the first and refuses from the
     // second.
-    let canonical = |path: &Path| store.canonical(path).unwrap_or_else(|_| path.to_path_buf());
-    let mut owners: Vec<(entelechy_ir::KernelId, std::path::PathBuf)> = document
+    let mut owners: HashMap<entelechy_ir::KernelId, std::path::PathBuf> = HashMap::new();
+    let root_canonical = canonical(path);
+    for id in document
         .kernels
         .iter()
         .filter_map(|kernel| crate::sources::named_id(kernel).ok())
-        .map(|id| (id, canonical(path)))
-        .collect();
-    for file in &published {
+    {
+        owners.entry(id).or_insert_with(|| root_canonical.clone());
+    }
+    for (file, file_canonical) in published.iter().zip(&published_canonical) {
         let Ok(parsed) = store.document(file) else {
             continue;
         };
-        let file = canonical(file);
         for id in parsed
             .kernels
             .iter()
             .filter_map(|kernel| crate::sources::named_id(kernel).ok())
         {
-            match owners.iter().find(|(owned, _)| *owned == id) {
-                Some((_, owner)) if *owner != file => say!(
+            match owners.get(&id) {
+                Some(owner) if owner != file_canonical => say!(
                     problem,
                     "{}: {id} is already published by {}; kernel ids are unique",
-                    file.display(),
+                    file_canonical.display(),
                     owner.display()
                 ),
                 Some(_) => {}
-                None => owners.push((id, file.clone())),
+                None => {
+                    owners.insert(id, file_canonical.clone());
+                }
             }
         }
     }
@@ -514,9 +518,12 @@ fn check_in(
     // whose Kernels a session publishes as it publishes the scene's.
     match used_documents(store, base, &document.uses) {
         Ok(mut used) => {
-            for file in &published {
-                let key = canonical(file);
-                if !used.iter().any(|reached| canonical(reached) == key) {
+            let mut used_seen: HashSet<OsString> = used
+                .iter()
+                .map(|reached| canonical(reached).into_os_string())
+                .collect();
+            for (file, key) in published.iter().zip(&published_canonical) {
+                if used_seen.insert(key.as_os_str().to_os_string()) {
                     used.push(file.clone());
                 }
             }
@@ -525,19 +532,19 @@ fn check_in(
             let found = crate::spread::map(&used, |used_path| {
                 let published = publishes(used_path);
                 let Some(pass) = pass else {
-                    return check_used(store, used_path, root, published, show_ir);
+                    return check_used(store, &naming, used_path, root, published, show_ir);
                 };
                 let key = (used_path.to_path_buf(), published);
                 let kept = pass
                     .used
-                    .lock()
+                    .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .get(&key)
                     .cloned();
                 kept.unwrap_or_else(|| {
-                    let found = check_used(store, used_path, root, published, show_ir);
+                    let found = check_used(store, &naming, used_path, root, published, show_ir);
                     pass.used
-                        .lock()
+                        .write()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .insert(key, found.clone());
                     found
@@ -582,6 +589,11 @@ fn check_in(
         .iter()
         .map(|op| (op.manifest(), op.structs(), false))
         .collect();
+    let mut by_kernel: HashMap<&entelechy_ir::KernelId, &Compiled> =
+        HashMap::with_capacity(manifests.len() + natives.len());
+    for entry in manifests.iter().chain(&natives) {
+        by_kernel.entry(&entry.0.id).or_insert(entry);
+    }
     // What a source is, as far as a check can know it: a node's output by
     // its Kernel's port, an input read from a file by the shape it is
     // declared.
@@ -589,10 +601,7 @@ fn check_in(
         match source {
             entelechy_graph::Source::Node { node, port } => {
                 let producer = lowered.graph.node(node)?;
-                let (manifest, _, _) = manifests
-                    .iter()
-                    .chain(&natives)
-                    .find(|(m, _, _)| m.id == producer.kernel)?;
+                let (manifest, _, _) = by_kernel.get(&producer.kernel)?;
                 let output = manifest.outputs.iter().find(|o| o.name == *port)?;
                 Some((output.ty.shape, Some(output.ty.schema.clone())))
             }
@@ -641,11 +650,7 @@ fn check_in(
         if unpublished.iter().any(|(id, _, _)| id == &node.id) {
             continue;
         }
-        let Some((manifest, structs, counted)) = manifests
-            .iter()
-            .chain(&natives)
-            .find(|(m, _, _)| m.id == node.kernel)
-        else {
+        let Some((manifest, structs, counted)) = by_kernel.get(&node.kernel) else {
             continue;
         };
         if let Err(error) = entelechy_graph::binding_fault(&lowered.graph, node, manifest, structs)
@@ -735,11 +740,7 @@ fn check_in(
         );
     }
     let manifest_of = |id: &entelechy_ir::KernelId| -> Option<&entelechy_ir::Manifest> {
-        manifests
-            .iter()
-            .chain(&natives)
-            .find(|(m, _, _)| &m.id == id)
-            .map(|(m, _, _)| m)
+        by_kernel.get(id).map(|(m, _, _)| m)
     };
     for warning in cross_device_pulls(&lowered.graph, &read, &manifest_of, file) {
         say!(note, "{warning}");
@@ -771,16 +772,13 @@ fn check_in(
             .filter_map(|kernel| crate::sources::named_id(kernel).ok())
             .collect();
         // A file reached by more than one spelling of its path, once.
-        let mut files: Vec<std::path::PathBuf> = published
-            .iter()
-            .map(|file| store.canonical(file).unwrap_or_else(|_| file.clone()))
-            .collect();
+        let mut files = published_canonical;
         files.sort();
         files.dedup();
         let theirs = files.iter().map(|file| {
-            let ids = read_document(store, file)
+            let ids = store
+                .document(file)
                 .ok()
-                .and_then(|text| entelechy_language::parse_document(&text).ok())
                 .map(|used| {
                     used.kernels
                         .iter()
@@ -1125,7 +1123,7 @@ fn functions_checked(
     let kept = |parsed: &crate::store::Parsed, key: &String| {
         parsed
             .functions_checked
-            .lock()
+            .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(key)
             .cloned()
@@ -1139,7 +1137,7 @@ fn functions_checked(
     if let (Some(parsed), Some(key)) = (store.parsed(), key) {
         let mut checked = parsed
             .functions_checked
-            .lock()
+            .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // A long session's edits leave keys behind; they go when there
         // are many.
@@ -1159,6 +1157,7 @@ fn functions_checked(
 /// it reaches changes.
 fn check_used(
     store: &dyn Store,
+    naming: &crate::sources::Naming<'_>,
     path: &Path,
     root: &Path,
     published: bool,
@@ -1167,16 +1166,16 @@ fn check_used(
     let mut lines = Vec::new();
     let mut compiled = Vec::new();
     let mut fixes = Vec::new();
-    let text = match store.read_text(path) {
-        Ok(text) => text,
-        Err(error) => {
+    // Parsed once per stamp, reusing both cached text and AST.
+    let (text, parsed) = match store.document_with_text(path) {
+        Ok(pair) => pair,
+        Err(DocumentError::Io(error)) => {
             lines.push((true, format!("{}: {error}", path.display())));
             return (lines, compiled, fixes);
         }
-    };
-    // Parsed once per stamp, however many documents use it.
-    let Ok(parsed) = store.document(path) else {
-        return (lines, compiled, fixes); // reported by `used_documents`
+        Err(DocumentError::Parse(_)) => {
+            return (lines, compiled, fixes); // reported by `used_documents`
+        }
     };
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let checked_key = |reach: &str| {
@@ -1188,18 +1187,20 @@ fn check_used(
             )
         })
     };
-    // Found before anything is named: what is named of an unchanged
-    // reach is worked out again only where it is not kept.
-    if let Ok(Some(reach)) = crate::sources::reach_key(
-        store,
+    // Walk `uses` once: check `used_checked` first, and on a miss scope from
+    // the already-walked reach without walking the `use` graph a second time.
+    let walked = naming.reach(
         Some(path),
         dir,
         &parsed.uses,
         entelechy_language::Own::of(&parsed),
-    ) && let (Some(stored), Some(key)) = (store.parsed(), checked_key(&reach))
+    );
+    if let Ok(ref walked) = walked
+        && let Some(reach) = walked.key()
+        && let (Some(stored), Some(key)) = (store.parsed(), checked_key(reach))
         && let Some(found) = stored
             .used_checked
-            .lock()
+            .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&key)
     {
@@ -1207,13 +1208,13 @@ fn check_used(
     }
     let mut used_document = (*parsed).clone();
     let mut key = None;
-    match crate::sources::declarations_keyed(
-        store,
-        Some(path),
-        dir,
-        &used_document.uses,
-        entelechy_language::Own::of(&used_document),
-    ) {
+    let scoped = walked.and_then(|walked| {
+        let reach_key = walked.key().map(str::to_owned);
+        naming
+            .scope(entelechy_language::Own::of(&used_document), &walked)
+            .map(|declarations| (declarations, reach_key))
+    });
+    match scoped {
         Ok((
             entelechy_language::Declarations {
                 structs,
@@ -1283,7 +1284,7 @@ fn check_used(
     if let (Some(parsed), Some(key)) = (store.parsed(), key) {
         let mut kept = parsed
             .used_checked
-            .lock()
+            .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // A long session's edits leave keys behind; they go when there
         // are many.

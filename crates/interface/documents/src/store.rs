@@ -2,10 +2,11 @@
 //! through a [`Store`]: the [`Disk`], or [`Memory`], files the caller
 //! handed in (a page). The caller chooses; the session behaves the same.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsString;
 use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 /// What is at a path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -323,27 +324,25 @@ pub trait Store: Send + Sync {
 #[cfg(feature = "documents")]
 #[derive(Clone, Debug, Default)]
 pub struct Parsed {
-    documents: std::sync::Arc<Mutex<BTreeMap<PathBuf, ParsedAt>>>,
+    documents: std::sync::Arc<RwLock<HashMap<OsString, ParsedAt>>>,
     /// Each function body's hash, while the body is held
     /// ([`crate::sources::declarations_key`]).
-    pub(crate) bodies: std::sync::Arc<Mutex<crate::sources::BodyHashes>>,
+    pub(crate) bodies: std::sync::Arc<RwLock<crate::sources::BodyHashes>>,
     /// Kernels compiled, by what they were compiled from
     /// ([`crate::kernels::Compiled`]).
-    pub(crate) compiled: std::sync::Arc<Mutex<crate::kernels::Compiled>>,
+    pub(crate) compiled: std::sync::Arc<RwLock<crate::kernels::Compiled>>,
     /// What the compiler found wrong in a document's functions, by the
     /// document, its stamp and the declarations it inherits
     /// ([`crate::check`]): a check of many documents sharing one checks it
     /// once.
-    pub(crate) functions_checked: std::sync::Arc<
-        Mutex<std::collections::HashMap<String, Vec<entelechy_compiler::CompileError>>>,
-    >,
+    pub(crate) functions_checked:
+        std::sync::Arc<RwLock<HashMap<String, Vec<entelechy_compiler::CompileError>>>>,
     /// What checking a document a checked document uses found, by the
     /// document, its stamp, its reach's key
     /// ([`crate::sources::declarations_keyed`]) and how it is said
     /// ([`crate::check`]): each document used by many is checked once a
     /// sync, and again only when it or what it reaches changes.
-    pub(crate) used_checked:
-        std::sync::Arc<Mutex<std::collections::HashMap<String, crate::check::UsedChecked>>>,
+    pub(crate) used_checked: std::sync::Arc<RwLock<HashMap<String, crate::check::UsedChecked>>>,
 }
 
 /// A document as parsed, its source text, and the stamp of the text it was parsed from.
@@ -382,9 +381,9 @@ impl dyn Store + '_ {
         if let (Some(parsed), Some(stamp)) = (self.parsed(), stamp)
             && let Some((seen, text, document)) = parsed
                 .documents
-                .lock()
+                .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(path)
+                .get(path.as_os_str())
             && *seen == stamp
         {
             return Ok((std::sync::Arc::clone(text), std::sync::Arc::clone(document)));
@@ -396,10 +395,10 @@ impl dyn Store + '_ {
         if let (Some(parsed), Some(stamp)) = (self.parsed(), stamp) {
             parsed
                 .documents
-                .lock()
+                .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert(
-                    path.to_path_buf(),
+                    path.as_os_str().to_os_string(),
                     (
                         stamp,
                         std::sync::Arc::clone(&text),
@@ -477,26 +476,29 @@ pub struct Disk {
     #[cfg(feature = "documents")]
     parsed: Parsed,
     /// What a sync found of each path, while one runs.
-    found: std::sync::Arc<Mutex<Option<Found>>>,
+    found: std::sync::Arc<RwLock<Option<Found>>>,
     /// The runs open ([`Store::sync_begins`]).
     runs: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
-/// What a sync found of the file system, by path.
+/// What a sync found of the file system, keyed by raw `OsString` bytes to
+/// avoid `Path::Components` hashing and comparison overhead on every lookup.
 #[derive(Debug, Default)]
 struct Found {
-    lists: std::collections::HashMap<PathBuf, Vec<PathBuf>>,
-    kinds: std::collections::HashMap<PathBuf, Option<Kind>>,
-    stamps: std::collections::HashMap<PathBuf, Option<Stamp>>,
-    resolved: std::collections::HashMap<PathBuf, PathBuf>,
+    lists: HashMap<OsString, Vec<PathBuf>>,
+    meta: HashMap<OsString, Option<(Kind, Stamp)>>,
+    resolved: HashMap<OsString, PathBuf>,
 }
 
 impl Disk {
     /// Forgets what the running sync found: the file system is changing.
     fn forget_found(&self) {
+        if self.runs.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            return;
+        }
         if let Some(found) = self
             .found
-            .lock()
+            .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_mut()
         {
@@ -504,25 +506,42 @@ impl Disk {
         }
     }
 
-    /// `answer` for `path`, from what the running sync found, or asked of
-    /// the file system and kept until the sync ends.
-    fn found<T: Clone>(
-        &self,
-        path: &Path,
-        table: fn(&mut Found) -> &mut std::collections::HashMap<PathBuf, T>,
-        answer: impl FnOnce() -> T,
-    ) -> T {
-        let mut found = self
-            .found
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match found.as_mut() {
-            Some(found) => table(found)
-                .entry(path.to_path_buf())
-                .or_insert_with(answer)
-                .clone(),
-            None => answer(),
+    /// Reads both [`Kind`] and [`Stamp`] from one `metadata` syscall, cached
+    /// per path for the active sync without holding any lock across syscalls.
+    fn meta(&self, path: &Path) -> Option<(Kind, Stamp)> {
+        let probe = || {
+            let metadata = std::fs::metadata(path).ok()?;
+            let kind = if metadata.is_dir() {
+                Kind::Dir
+            } else {
+                Kind::File
+            };
+            let stamp = Stamp(Seen::Disk(metadata.modified().ok(), metadata.len()));
+            Some((kind, stamp))
+        };
+        if self.runs.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            return probe();
         }
+        let key = path.as_os_str();
+        if let Some(cached) = self
+            .found
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(|found| found.meta.get(key).copied())
+        {
+            return cached;
+        }
+        let value = probe();
+        if let Some(found) = self
+            .found
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+        {
+            found.meta.entry(key.to_os_string()).or_insert(value);
+        }
+        value
     }
 }
 
@@ -558,7 +577,7 @@ impl Store for Disk {
         if self.runs.fetch_add(1, std::sync::atomic::Ordering::AcqRel) == 0 {
             *self
                 .found
-                .lock()
+                .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Found::default());
         }
     }
@@ -572,7 +591,7 @@ impl Store for Disk {
         if ended == Ok(1) {
             *self
                 .found
-                .lock()
+                .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         }
     }
@@ -666,31 +685,27 @@ impl Store for Disk {
     }
 
     fn kind(&self, path: &Path) -> Option<Kind> {
-        self.found(
-            path,
-            |found| &mut found.kinds,
-            || {
-                let metadata = std::fs::metadata(path).ok()?;
-                Some(if metadata.is_dir() {
-                    Kind::Dir
-                } else {
-                    Kind::File
-                })
-            },
-        )
+        self.meta(path).map(|(kind, _)| kind)
     }
 
     fn list(&self, dir: &Path) -> io::Result<Vec<PathBuf>> {
         // What a directory holds, as its kind and stamp, is looked at once
         // a sync; a failed read is not kept.
-        let lock = || {
-            self.found
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-        };
-        if let Some(listed) = lock()
+        if self.runs.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            return std::fs::read_dir(dir).map(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .map(|entry| entry.path())
+                    .collect()
+            });
+        }
+        let key = dir.as_os_str();
+        if let Some(listed) = self
+            .found
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
-            .and_then(|found| found.lists.get(dir).cloned())
+            .and_then(|found| found.lists.get(key).cloned())
         {
             return Ok(listed);
         }
@@ -698,43 +713,51 @@ impl Store for Disk {
             .filter_map(Result::ok)
             .map(|entry| entry.path())
             .collect();
-        if let Some(found) = lock().as_mut() {
-            found.lists.insert(dir.to_path_buf(), listed.clone());
+        if let Some(found) = self
+            .found
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+        {
+            found.lists.insert(key.to_os_string(), listed.clone());
         }
         Ok(listed)
     }
 
     fn stamp(&self, path: &Path) -> Option<Stamp> {
-        self.found(
-            path,
-            |found| &mut found.stamps,
-            || {
-                let metadata = std::fs::metadata(path).ok()?;
-                Some(Stamp(Seen::Disk(metadata.modified().ok(), metadata.len())))
-            },
-        )
+        self.meta(path).map(|(_, stamp)| stamp)
     }
 
     /// The platform's resolved path; under WASI, whose sandbox keeps links
     /// inside its directories, the path made whole.
     fn canonical(&self, path: &Path) -> io::Result<PathBuf> {
-        let known = self
+        if self.runs.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            return self.resolved(path);
+        }
+        let key = path.as_os_str();
+        if let Some(resolved) = self
             .found
-            .lock()
+            .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
-            .and_then(|found| found.resolved.get(path).cloned());
-        if let Some(resolved) = known {
+            .and_then(|found| found.resolved.get(key).cloned())
+        {
             return Ok(resolved);
         }
         let resolved = self.resolved(path)?;
         if let Some(found) = self
             .found
-            .lock()
+            .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_mut()
         {
-            found.resolved.insert(path.to_path_buf(), resolved.clone());
+            if resolved.as_os_str() != key {
+                found
+                    .resolved
+                    .entry(resolved.as_os_str().to_os_string())
+                    .or_insert_with(|| resolved.clone());
+            }
+            found.resolved.insert(key.to_os_string(), resolved.clone());
         }
         Ok(resolved)
     }
@@ -1696,5 +1719,48 @@ mod parsed_tests {
             disk.whole(Path::new("/a/b/../c/./lib.ent")),
             PathBuf::from("/a/c/lib.ent")
         );
+    }
+
+    #[test]
+    fn disk_sync_caches_meta_and_canonical_across_concurrent_readers() {
+        let dir = std::env::temp_dir().join(format!(
+            "entelechy-store-sync-rwlock-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let file = dir.join("sub").join("a.ent");
+        std::fs::write(&file, "fn f(x: Float) -> Float { return x; }").unwrap();
+
+        let disk = Disk::default();
+        disk.sync_begins();
+        let via_dot = dir.join("sub").join(".").join("a.ent");
+        let canon = disk.canonical(&via_dot).unwrap();
+        assert_eq!(disk.canonical(&canon).unwrap(), canon);
+        assert_eq!(disk.kind(&canon), Some(Kind::File));
+        let stamp_before = disk.stamp(&canon);
+        assert!(stamp_before.is_some());
+
+        // Concurrent readers share the read lock cleanly without blocking.
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                let disk = &disk;
+                let canon = &canon;
+                scope.spawn(move || {
+                    for _ in 0..32 {
+                        assert_eq!(disk.kind(canon), Some(Kind::File));
+                        assert_eq!(disk.stamp(canon), stamp_before);
+                        assert_eq!(disk.canonical(canon).unwrap(), *canon);
+                    }
+                });
+            }
+        });
+
+        // Writing invalidates the sync cache immediately so new length is visible.
+        disk.write(&canon, b"fn f(x: Float) -> Float { return x + 1.0; }")
+            .unwrap();
+        assert_ne!(disk.stamp(&canon), stamp_before);
+        disk.sync_ends();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

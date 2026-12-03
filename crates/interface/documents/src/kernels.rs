@@ -1004,7 +1004,8 @@ impl Written {
 /// ([`crate::sources::declarations_key`]) each was compiled from: the
 /// same four compile to the same module, so a session reading the same
 /// documents through the store as one before does not compile them again.
-pub(crate) type Compiled = std::collections::HashMap<(PathBuf, String, String, String), Validated>;
+pub(crate) type Compiled =
+    std::collections::HashMap<(std::ffi::OsString, String, String, String), Validated>;
 
 /// A Kernel of the document at `path`, written in `text` and resolved
 /// against its declarations, compiled as a session compiles it
@@ -1043,27 +1044,27 @@ fn compiled(
     kernel: &entelechy_language::Kernel,
 ) -> Result<Validated, entelechy_compiler::CompileError> {
     let key = (
-        path.to_path_buf(),
+        path.as_os_str().to_os_string(),
         id.to_string(),
         text.to_owned(),
         declarations.to_owned(),
     );
-    let lock = |parsed: &crate::store::Parsed| {
+    let lookup = |parsed: &crate::store::Parsed| {
         parsed
             .compiled
-            .lock()
+            .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&key)
             .cloned()
     };
-    if let Some(module) = store.parsed().and_then(lock) {
+    if let Some(module) = store.parsed().and_then(lookup) {
         return Ok(module);
     }
     let module = entelechy_compiler::compile_kernel(kernel, Some(id))?;
     if let Some(parsed) = store.parsed() {
         let mut kept = parsed
             .compiled
-            .lock()
+            .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // A long session's edits leave modules behind; they go when there
         // are many.

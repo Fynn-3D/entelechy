@@ -4,9 +4,10 @@
 //! inherited declarations, and where a missing name is declared.
 //! Stateless; reads through the given store.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 
 use entelechy_kernel::KernelId;
 use entelechy_language::{Document, Kernel};
@@ -490,9 +491,9 @@ pub fn used_documents(
     base: &Path,
     uses: &[entelechy_language::Use],
 ) -> Result<Vec<PathBuf>, String> {
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeMap;
     struct Reach {
-        visited: BTreeSet<PathBuf>,
+        visited: HashSet<OsString>,
         packages: BTreeMap<String, PathBuf>,
         out: Vec<PathBuf>,
     }
@@ -507,7 +508,7 @@ pub fn used_documents(
             used_through_its_manifest(store, base, &path)?;
             for file in expand_use(store, &path, item.path.value.ends_with('/'))? {
                 let key = store.canonical(&file).unwrap_or_else(|_| file.clone());
-                if !reach.visited.insert(key) {
+                if !reach.visited.insert(key.into_os_string()) {
                     continue;
                 }
                 if let Some(package) = package_holding(store, &file) {
@@ -525,7 +526,7 @@ pub fn used_documents(
         Ok(())
     }
     let mut reach = Reach {
-        visited: BTreeSet::new(),
+        visited: HashSet::new(),
         packages: BTreeMap::new(),
         out: Vec::new(),
     };
@@ -593,7 +594,7 @@ pub fn declarations_for(
 #[derive(Default)]
 struct Reach {
     documents: Vec<(PathBuf, std::sync::Arc<Document>)>,
-    uses: std::collections::HashMap<PathBuf, Vec<PathBuf>>,
+    uses: HashMap<OsString, Vec<PathBuf>>,
     packages: std::collections::BTreeMap<String, PathBuf>,
 }
 
@@ -634,13 +635,13 @@ fn scope_reach(
 ) -> Result<Declarations, String> {
     // The names are the language's: it is handed the documents and which
     // uses which.
-    let places: std::collections::HashMap<&Path, usize> = reach
+    let places: HashMap<&OsStr, usize> = reach
         .documents
         .iter()
         .enumerate()
-        .map(|(i, (p, _))| (p.as_path(), i))
+        .map(|(i, (p, _))| (p.as_os_str(), i))
         .collect();
-    let place = |path: &Path| places.get(path).copied();
+    let place = |path: &Path| places.get(path.as_os_str()).copied();
     let sources: Vec<entelechy_language::Source<'_>> = reach
         .documents
         .iter()
@@ -651,12 +652,12 @@ fn scope_reach(
             types: &document.types,
             uses: reach
                 .uses
-                .get(path)
+                .get(path.as_os_str())
                 .map_or(&[][..], Vec::as_slice)
                 .iter()
                 .filter_map(|p| place(p))
                 .collect(),
-            package: package_holding(store, &file_at(store, path)).and_then(|dir| {
+            package: package_holding(store, path).and_then(|dir| {
                 dir.file_stem()
                     .map(|stem| stem.to_string_lossy().into_owned())
             }),
@@ -669,10 +670,25 @@ fn scope_reach(
 }
 
 /// What a scene's lowerings name ([`declarations_for`]) for its places,
-/// by the key of each reach ([`reach_key`]), while they share it: places
+/// by the key of each reach ([`scope_key`]), while they share it: places
 /// reaching the same documents the same way are named once, and what is
 /// named is let go with the last of them.
-pub(crate) type Named = std::sync::Arc<Mutex<std::collections::HashMap<String, Declarations>>>;
+pub(crate) type Named = std::sync::Arc<RwLock<HashMap<String, Declarations>>>;
+
+/// A walked `use` reach together with its cache key, so a caller checking a
+/// downstream cache (such as `used_checked`) can scope directly on a miss
+/// without walking the `use` graph a second time.
+pub(crate) struct ReachedUses {
+    reach: Reach,
+    direct: Vec<PathBuf>,
+    key: Option<String>,
+}
+
+impl ReachedUses {
+    pub(crate) fn key(&self) -> Option<&str> {
+        self.key.as_deref()
+    }
+}
 
 /// A lowering naming through [`Named`].
 pub(crate) struct Naming<'a> {
@@ -691,10 +707,43 @@ impl<'a> Naming<'a> {
         Self { store, named }
     }
 
-    fn named(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, Declarations>> {
-        self.named
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    /// Walks `uses` once and builds its cache key.
+    pub(crate) fn reach(
+        &self,
+        origin: Option<&Path>,
+        base: &Path,
+        uses: &[entelechy_language::Use],
+        own: entelechy_language::Own<'_>,
+    ) -> Result<ReachedUses, String> {
+        let (reach, direct) = reached(self.store, origin, base, uses)?;
+        let key = scope_key(self.store, base, uses, own, &reach.documents);
+        Ok(ReachedUses { reach, direct, key })
+    }
+
+    /// Scopes declarations from a walked [`ReachedUses`], sharing cached
+    /// results under `named`.
+    pub(crate) fn scope(
+        &self,
+        own: entelechy_language::Own<'_>,
+        walked: &ReachedUses,
+    ) -> Result<Declarations, String> {
+        if let Some(key) = &walked.key
+            && let Some(declarations) = self
+                .named
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(key)
+        {
+            return Ok(declarations.clone());
+        }
+        let declarations = scope_reach(self.store, own, &walked.reach, &walked.direct)?;
+        if let Some(key) = &walked.key {
+            self.named
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(key.clone(), declarations.clone());
+        }
+        Ok(declarations)
     }
 
     /// [`declarations_for`], named once a reach.
@@ -728,34 +777,16 @@ impl<'a> Naming<'a> {
         uses: &[entelechy_language::Use],
         own: entelechy_language::Own<'_>,
     ) -> Result<(Declarations, Option<String>, Vec<PathBuf>), String> {
-        let (reach, direct) = reached(self.store, origin, base, uses)?;
-        let used: Vec<PathBuf> = reach.documents.iter().map(|(p, _)| p.clone()).collect();
-        let key = scope_key(self.store, base, uses, own, &reach.documents);
-        if let Some(key) = &key
-            && let Some(declarations) = self.named().get(key)
-        {
-            return Ok((declarations.clone(), Some(key.clone()), used));
-        }
-        let declarations = scope_reach(self.store, own, &reach, &direct)?;
-        if let Some(key) = &key {
-            self.named().insert(key.clone(), declarations.clone());
-        }
-        Ok((declarations, key, used))
+        let walked = self.reach(origin, base, uses, own)?;
+        let used: Vec<PathBuf> = walked
+            .reach
+            .documents
+            .iter()
+            .map(|(p, _)| p.clone())
+            .collect();
+        let declarations = self.scope(own, &walked)?;
+        Ok((declarations, walked.key, used))
     }
-}
-
-/// The key [`declarations_keyed`] answers, without naming anything: what
-/// a cache of what is worked out of a document's declarations looks up
-/// before it works anything out.
-pub(crate) fn reach_key(
-    store: &dyn Store,
-    origin: Option<&Path>,
-    base: &Path,
-    uses: &[entelechy_language::Use],
-    own: entelechy_language::Own<'_>,
-) -> Result<Option<String>, String> {
-    let (reach, _) = reached(store, origin, base, uses)?;
-    Ok(scope_key(store, base, uses, own, &reach.documents))
 }
 
 /// Every document `uses` reaches from `base`, each walked once, and the
@@ -772,7 +803,7 @@ fn reached(
         store: &dyn Store,
         base: &Path,
         uses: &[entelechy_language::Use],
-        visited: &mut std::collections::BTreeSet<PathBuf>,
+        visited: &mut HashSet<OsString>,
         stack: &mut Vec<PathBuf>,
         reach: &mut Reach,
     ) -> Result<Vec<PathBuf>, String> {
@@ -804,7 +835,7 @@ fn reached(
                 if !direct.contains(&file) {
                     direct.push(file.clone());
                 }
-                if !visited.insert(key.clone()) {
+                if !visited.insert(key.as_os_str().to_os_string()) {
                     continue;
                 }
                 if let Some(package) = package_holding(store, &file) {
@@ -818,13 +849,13 @@ fn reached(
                     .to_path_buf();
                 let nested = gather(store, &dir, &document.uses, visited, stack, reach);
                 stack.pop();
-                reach.uses.insert(file.clone(), nested?);
-                reach.documents.push((file.clone(), document));
+                reach.uses.insert(file.as_os_str().to_os_string(), nested?);
+                reach.documents.push((file, document));
             }
         }
         Ok(direct)
     }
-    let mut visited = std::collections::BTreeSet::new();
+    let mut visited = HashSet::new();
     let mut stack: Vec<PathBuf> = origin
         .map(|path| vec![store.canonical(path).unwrap_or_else(|_| path.to_path_buf())])
         .unwrap_or_default();
@@ -879,8 +910,8 @@ fn hidden_builtin(message: &str) -> Option<&str> {
 }
 
 /// The language's builtins by name, gathered once.
-fn builtin_names() -> &'static BTreeSet<&'static str> {
-    static NAMES: std::sync::OnceLock<BTreeSet<&'static str>> = std::sync::OnceLock::new();
+fn builtin_names() -> &'static HashSet<&'static str> {
+    static NAMES: std::sync::OnceLock<HashSet<&'static str>> = std::sync::OnceLock::new();
     NAMES.get_or_init(|| {
         entelechy_compiler::help::builtins()
             .into_iter()
@@ -1090,19 +1121,16 @@ fn hashed(
 pub(crate) type BodyHashes =
     std::collections::HashMap<usize, (std::sync::Weak<entelechy_language::Block>, u128)>;
 
-fn lock(parsed: &Parsed) -> std::sync::MutexGuard<'_, BodyHashes> {
-    parsed
-        .bodies
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
 /// A body's hash, from the store's bodies when it was hashed while held.
 fn body_hash(store: &dyn Store, body: &std::sync::Arc<entelechy_language::Block>) -> u128 {
     use std::fmt::Write;
     let at = std::sync::Arc::as_ptr(body) as usize;
     if let Some(parsed) = store.parsed()
-        && let Some((held, hash)) = lock(parsed).get(&at)
+        && let Some((held, hash)) = parsed
+            .bodies
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&at)
         && held
             .upgrade()
             .is_some_and(|alive| std::sync::Arc::ptr_eq(&alive, body))
@@ -1113,7 +1141,10 @@ fn body_hash(store: &dyn Store, body: &std::sync::Arc<entelechy_language::Block>
     let _ = write!(hashed, "{body:?}");
     let hash = hashed.finish();
     if let Some(parsed) = store.parsed() {
-        let mut bodies = lock(parsed);
+        let mut bodies = parsed
+            .bodies
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Bodies dropped leave their entries; they go when there are many.
         if bodies.len() >= 4096 {
             bodies.retain(|_, (held, _)| held.strong_count() > 0);
