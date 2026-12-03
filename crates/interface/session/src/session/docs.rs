@@ -106,6 +106,7 @@ impl Session {
                 writes: writes::Writes::default(),
                 nothing_saved: false,
                 placed: BTreeMap::new(),
+                placed_at: None,
                 idle: BTreeMap::new(),
                 unrun: BTreeMap::new(),
                 shaped: None,
@@ -1022,6 +1023,34 @@ impl Session {
     }
 
     fn sync_placements(&mut self, events: &mut Vec<Event>) {
+        let Some(graph) = self.backing.docs().scene.shared_graph().cloned() else {
+            let docs = self.backing.docs_mut();
+            docs.placed.clear();
+            docs.placed_at = None;
+            return;
+        };
+        let revision = self.runtime.revision();
+        let handed = self.handed.len();
+        let shown = self.shown_while_building;
+        // Acquire before observing placements so `building_before == false`
+        // proves every spawned background finish completed before we read.
+        let building_before = self
+            .in_flight_finishes
+            .load(std::sync::atomic::Ordering::Acquire)
+            > 0;
+        if !building_before
+            && self.backing.docs().placed_at.as_ref().is_some_and(
+                |(known, at, known_handed, known_shown, known_building)| {
+                    !*known_building
+                        && Arc::ptr_eq(known, &graph)
+                        && *at == revision
+                        && *known_handed == handed
+                        && *known_shown == shown
+                },
+            )
+        {
+            return;
+        }
         let now = self.placements();
         let docs = self.backing.docs_mut();
         for (node, placement) in &now {
@@ -1041,6 +1070,7 @@ impl Session {
             .into_iter()
             .map(|(node, placement)| (node, placement.routed))
             .collect();
+        docs.placed_at = Some((graph, revision, handed, shown, building_before));
     }
 
     /// The events of the later sync on which a request's claimed scene

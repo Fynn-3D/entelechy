@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 #[cfg(feature = "documents")]
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[cfg(feature = "documents")]
 use entelechy_documents::{Event, inputs, kernels, scene, writes};
@@ -35,9 +36,19 @@ pub struct Session {
     pub(crate) copies_let_go: BTreeSet<Handle>,
     pub(super) runtime: Runtime,
     pub(super) evaluator: Evaluator,
-    /// The Kernels the graph's nodes use, by the version last seen
-    /// ([`Session::finish_used`]).
+    /// The Kernels the graph's nodes use on the main backend, by the version
+    /// last seen ([`Session::finish_used`]).
     used: BTreeMap<KernelId, entelechy_kernel::Generation>,
+    /// The `few`-only Kernels finished ahead on the ordered backend, by the
+    /// version last seen ([`Session::finish_used`]).
+    used_ordered: BTreeMap<KernelId, entelechy_kernel::Generation>,
+    /// Last inputs observed by [`Session::finish_used`]; when every field
+    /// matches and no background finish thread is in flight, steady-state
+    /// frames skip graph reachability, `runs_few`, and `shown_only` scans.
+    finish_used_key: Option<FinishUsedKey>,
+    /// Active background `"entelechy-finish"` worker threads still building
+    /// `shown_while_building` Kernels.
+    in_flight_finishes: Arc<AtomicUsize>,
     /// The headless window: size in pixels and scale factor.
     window: Option<([f32; 2], f32)>,
     /// The names asked to stay materialized ([`Session::pin`]), resolved
@@ -69,6 +80,9 @@ pub struct Session {
     /// Kernels queued to finish in turns where no thread can start (a page),
     /// and how many at the front have already been warmed ahead.
     finishing: VecDeque<Arc<entelechy_kernel::KernelVersion>>,
+    /// `few`-only Kernels queued to finish on the ordered backend in turns
+    /// without touching device pipelines or device progress.
+    finishing_ordered: VecDeque<Arc<entelechy_kernel::KernelVersion>>,
     warmed: usize,
     /// Active audio-offload pair `(original_graph, main_graph)`: while
     /// `original_graph` matches the running scene's `Arc<Graph>`, frame
@@ -95,6 +109,9 @@ pub(super) struct Docs {
     pub(super) writes: writes::Writes,
     pub(super) nothing_saved: bool,
     pub(super) placed: BTreeMap<String, Option<entelechy_kernel::Routed>>,
+    /// Last `(graph, runtime_revision, handed_len, shown_while_building,
+    /// in_flight_building)` synced by `sync_placements`.
+    pub(super) placed_at: Option<(Arc<Graph>, u64, usize, bool, bool)>,
     pub(super) idle: BTreeMap<PathBuf, Vec<KernelId>>,
     pub(super) unrun: BTreeMap<String, String>,
     pub(super) shaped: Option<(Arc<Graph>, u64)>,
@@ -275,6 +292,9 @@ impl Session {
             runtime,
             evaluator: Evaluator::new(),
             used: BTreeMap::new(),
+            used_ordered: BTreeMap::new(),
+            finish_used_key: None,
+            in_flight_finishes: Arc::new(AtomicUsize::new(0)),
             window: None,
             pins: Vec::new(),
             node_clock: crate::clocked::NodeClock::default(),
@@ -287,6 +307,7 @@ impl Session {
             shown_while_building: false,
             handed: BTreeSet::new(),
             finishing: VecDeque::new(),
+            finishing_ordered: VecDeque::new(),
             warmed: 0,
             audio_offload: None,
             state_epoch: 0,
@@ -451,9 +472,44 @@ impl Session {
             return;
         }
         let Some(shared) = self.backing.shared_graph().cloned() else {
+            self.finish_used_key = None;
             return;
         };
+        let mut warm_context = self.last_context;
+        if warm_context.window[0] <= 0.0 || warm_context.window[1] <= 0.0 {
+            warm_context.window = [1280.0, 720.0];
+            if warm_context.scale <= 0.0 {
+                warm_context.scale = 1.0;
+            }
+        }
+        let revision = self.runtime.revision();
+        let routes_few = self.runtime.routes_few();
+        let prepares_in_turns = self.runtime.prepares_in_turns();
+        let window_bits = [
+            warm_context.window[0].to_bits(),
+            warm_context.window[1].to_bits(),
+        ];
+        let scale_bits = warm_context.scale.to_bits();
+        let in_flight_before = self.in_flight_finishes.load(Ordering::Acquire) > 0;
         let handles = self.backing.handles();
+        let params = self.backing.params();
+        if !in_flight_before
+            && self.finish_used_key.as_ref().is_some_and(|cached| {
+                !cached.in_flight
+                    && Arc::ptr_eq(&cached.graph, &shared)
+                    && cached.revision == revision
+                    && cached.routes_few == routes_few
+                    && cached.prepares_in_turns == prepares_in_turns
+                    && cached.shown_while_building == self.shown_while_building
+                    && cached.window == window_bits
+                    && cached.scale == scale_bits
+                    && cached.pins == self.pins
+                    && cached.handles == *handles
+                    && cached.params == *params
+            })
+        {
+            return;
+        }
         let output_seeds = shared
             .outputs
             .iter()
@@ -476,20 +532,9 @@ impl Session {
                 .chain(output_seeds)
                 .chain(fallback_seeds),
         );
-        let mut warm_context = self.last_context;
-        if warm_context.window[0] <= 0.0 || warm_context.window[1] <= 0.0 {
-            warm_context.window = [1280.0, 720.0];
-            if warm_context.scale <= 0.0 {
-                warm_context.scale = 1.0;
-            }
-        }
-        let few = self.evaluator.runs_few(
-            &shared,
-            &self.runtime,
-            handles,
-            self.backing.params(),
-            &warm_context,
-        );
+        let few = self
+            .evaluator
+            .runs_few(&shared, &self.runtime, handles, params, &warm_context);
         let graph: &Graph = &shared;
         let mut wanted: BTreeMap<entelechy_ir::KernelId, bool> = BTreeMap::new();
         for node in &graph.nodes {
@@ -500,28 +545,53 @@ impl Session {
         }
         let preparer = self.runtime.preparer();
         let mut now = BTreeMap::new();
+        let mut now_ordered = BTreeMap::new();
         let mut first = Vec::new();
+        let mut first_ordered = Vec::new();
         for node in &graph.nodes {
-            if !wanted.get(&node.kernel).copied().unwrap_or(false) {
+            let Some(&needs_main) = wanted.get(&node.kernel) else {
                 continue;
-            }
+            };
             let Some(version) = self.runtime.kernel(&node.kernel) else {
                 continue;
             };
             let id = version.id().clone();
-            if now.insert(id.clone(), version.generation()).is_none()
-                && !self.used.contains_key(&id)
+            let generation = version.generation();
+            if needs_main {
+                if now.insert(id.clone(), generation).is_none() && !self.used.contains_key(&id) {
+                    first.push(version);
+                }
+            } else if routes_few
+                && now_ordered.insert(id.clone(), generation).is_none()
+                && self.used_ordered.get(&id) != Some(&generation)
             {
-                first.push(version);
+                first_ordered.push(version);
             }
         }
-        if self.runtime.prepares_in_turns() {
+        if prepares_in_turns {
             if !first.is_empty() {
                 preparer.expect(first.iter().map(|version| version.id()));
                 self.finishing.extend(first);
                 self.warm_finishing(&preparer);
             }
+            if !first_ordered.is_empty() {
+                self.finishing_ordered.extend(first_ordered);
+            }
             self.used = now;
+            self.used_ordered = now_ordered;
+            self.finish_used_key = Some(FinishUsedKey {
+                graph: shared,
+                revision,
+                routes_few,
+                prepares_in_turns,
+                shown_while_building: self.shown_while_building,
+                in_flight: in_flight_before,
+                window: window_bits,
+                scale: scale_bits,
+                pins: self.pins.clone(),
+                handles: self.backing.handles().clone(),
+                params: self.backing.params().clone(),
+            });
             return;
         }
         let shown = if self.shown_while_building {
@@ -550,23 +620,49 @@ impl Session {
             .partition(|version| shown.contains(version.id()));
         if !now_first.is_empty() {
             preparer.expect(now_first.iter().map(|version| version.id()));
-            finish_each(&now_first, |version| preparer.finish(version));
+        }
+        if !now_first.is_empty() || !first_ordered.is_empty() {
+            let mut work = Vec::with_capacity(now_first.len() + first_ordered.len());
+            work.extend(now_first.into_iter().map(FinishWork::Main));
+            work.extend(first_ordered.into_iter().map(FinishWork::Ordered));
+            finish_each(&work, |item| match item {
+                FinishWork::Main(version) => preparer.finish(version),
+                FinishWork::Ordered(version) => preparer.finish_ordered(version),
+            });
         }
         let handed_now: Vec<_> = later.iter().map(|version| version.id().clone()).collect();
+        let mut spawned_now = false;
         if !later.is_empty() {
             preparer.expect(later.iter().map(|version| version.id()));
+            let guard = InFlightGuard::new(Arc::clone(&self.in_flight_finishes));
             let started = std::thread::Builder::new()
                 .name("entelechy-finish".into())
                 .spawn(move || {
+                    let _guard = guard;
                     finish_each(&later, |version| preparer.finish(version));
                 });
             if started.is_ok() {
                 self.handed.extend(handed_now);
+                spawned_now = true;
             }
         }
         self.runtime
             .set_shown_while_building(shown.intersection(&self.handed).cloned().collect());
         self.used = now;
+        self.used_ordered = now_ordered;
+        self.finish_used_key = Some(FinishUsedKey {
+            graph: shared,
+            revision,
+            routes_few,
+            prepares_in_turns,
+            shown_while_building: self.shown_while_building,
+            in_flight: in_flight_before || spawned_now,
+            window: window_bits,
+            scale: scale_bits,
+            pins: self.pins.clone(),
+            handles: self.backing.handles().clone(),
+            params: self.backing.params().clone(),
+        });
     }
 
     fn warm_finishing(&mut self, preparer: &entelechy_kernel::Preparer) {
@@ -584,14 +680,16 @@ impl Session {
     }
 
     pub(super) fn finish_turn(&mut self) {
-        if self.finishing.is_empty() {
+        if self.finishing.is_empty() && self.finishing_ordered.is_empty() {
             self.warmed = 0;
             return;
         }
         let preparer = self.runtime.preparer();
         self.warm_finishing(&preparer);
         let began = entelechy_kernel::clock::now();
+        let mut did_work = false;
         while let Some(version) = self.finishing.pop_front() {
+            did_work = true;
             self.warmed = self.warmed.saturating_sub(1);
             preparer.finish(&version);
             self.warm_finishing(&preparer);
@@ -601,11 +699,18 @@ impl Session {
         }
         if self.finishing.is_empty() {
             self.warmed = 0;
+            while !did_work || entelechy_kernel::clock::since(began) < TURN {
+                let Some(version) = self.finishing_ordered.pop_front() else {
+                    break;
+                };
+                preparer.finish_ordered(&version);
+                did_work = true;
+            }
         }
     }
 
     pub(super) fn finish_all_turns(&mut self) {
-        if self.finishing.is_empty() {
+        if self.finishing.is_empty() && self.finishing_ordered.is_empty() {
             self.warmed = 0;
             return;
         }
@@ -617,6 +722,9 @@ impl Session {
             self.warm_finishing(&preparer);
         }
         self.warmed = 0;
+        while let Some(version) = self.finishing_ordered.pop_front() {
+            preparer.finish_ordered(&version);
+        }
     }
 
     /// Whether this session was opened from a compiled [`crate::bundle::Bundle`]
@@ -762,13 +870,17 @@ impl Session {
             Backing::Bundled(b) => b.pending.is_some(),
         };
         let landing = self.runtime.prepares_in_turns() && waiting;
-        self.runtime.prepare_queued() + self.finishing.len() + usize::from(landing)
+        self.runtime.prepare_queued()
+            + self.finishing.len()
+            + self.finishing_ordered.len()
+            + usize::from(landing)
     }
 
     /// Whether the scene last read waits for its Kernels before it
     /// replaces the running one.
     pub fn scene_waiting(&self) -> bool {
         !self.finishing.is_empty()
+            || !self.finishing_ordered.is_empty()
             || match &self.backing {
                 #[cfg(feature = "documents")]
                 Backing::Documents(docs) => docs.scene.waiting() || docs.kernels.preparing(),
@@ -2031,6 +2143,40 @@ pub enum StepError {
         /// Underlying evaluation error.
         error: Box<EvaluateError>,
     },
+}
+
+struct FinishUsedKey {
+    graph: Arc<Graph>,
+    revision: u64,
+    routes_few: bool,
+    prepares_in_turns: bool,
+    shown_while_building: bool,
+    in_flight: bool,
+    window: [u32; 2],
+    scale: u32,
+    pins: Vec<entelechy_graph::NodeId>,
+    handles: BTreeMap<String, Handle>,
+    params: BTreeMap<String, Value>,
+}
+
+enum FinishWork {
+    Main(Arc<entelechy_kernel::KernelVersion>),
+    Ordered(Arc<entelechy_kernel::KernelVersion>),
+}
+
+struct InFlightGuard(Arc<AtomicUsize>);
+
+impl InFlightGuard {
+    fn new(counter: Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(counter)
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 fn finish_each<T: Sync>(items: &[T], f: impl Fn(&T) + Sync) {

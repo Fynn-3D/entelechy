@@ -520,3 +520,135 @@ fn finish_used_warms_window_domains_and_unsupplied_fallbacks() {
     assert!(!finished.iter().any(|id| id == "t.aim@1"), "{finished:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn finish_used_finishes_few_only_kernels_on_ordered_without_device_builds() {
+    use entelechy_kernel::{
+        Backend, ExecutionError, Handle, Invocation, Prepared, Runtime, Scope, Stage, Validated,
+    };
+
+    #[derive(Default)]
+    struct RecordingBackend {
+        name: &'static str,
+        device: bool,
+        finished: std::sync::Mutex<Vec<String>>,
+    }
+    struct NamedKernel(String, std::sync::atomic::AtomicBool);
+    impl Prepared for NamedKernel {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+    impl Backend for &'static RecordingBackend {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+        fn has_device(&self) -> bool {
+            self.device
+        }
+        fn prepare(&self, module: &Validated) -> Result<Box<dyn Prepared>, String> {
+            Ok(Box::new(NamedKernel(
+                module.manifest.id.to_string(),
+                std::sync::atomic::AtomicBool::new(false),
+            )))
+        }
+        fn finish(&self, prepared: &dyn Prepared) {
+            let named = prepared.as_any().downcast_ref::<NamedKernel>().unwrap();
+            if !named.1.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                self.finished.lock().unwrap().push(named.0.clone());
+            }
+        }
+        fn finished(&self, prepared: &dyn Prepared) -> bool {
+            prepared
+                .as_any()
+                .downcast_ref::<NamedKernel>()
+                .unwrap()
+                .1
+                .load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn execute(
+            &self,
+            _prepared: &dyn Prepared,
+            module: &Validated,
+            invocation: &Invocation,
+            scope: &mut Scope<'_>,
+        ) -> Result<Vec<Handle>, ExecutionError> {
+            entelechy_cpu::CpuBackend.execute(module, invocation, scope)
+        }
+    }
+
+    let scene = "kernel t.aim@1 { requires { field.write; } output result: Rows<Int>; compute { return 1; } }\n\
+                 kernel t.cam@1 { requires { field.read; field.write; } input aim: Rows<Int>; output result: Rows<Int>; compute { return at(aim, 0) + 1; } }\n\
+                 kernel t.view@1 { requires { field.read; field.write; } input cam: Rows<Int>; output result: Image; compute { return vec4(float(at(cam, 0)), 0.0, 0.0, 1.0); } }\n\
+                 node aim: t.aim@1 { domain = 1; }\n\
+                 node cam: t.cam@1 { aim <- aim.result; domain = 2; }\n\
+                 node view: t.view@1 { cam <- cam.result; domain = vec2(64, 64); }\n\
+                 output result <- view.result;\n";
+
+    for turns in [false, true] {
+        let dir = std::env::temp_dir().join(format!(
+            "entelechy-finish-ordered-{turns}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("scene.esn"), scene).unwrap();
+
+        let device: &'static RecordingBackend = Box::leak(Box::new(RecordingBackend {
+            name: "recording_gpu",
+            device: true,
+            finished: std::sync::Mutex::new(Vec::new()),
+        }));
+        let ordered: &'static RecordingBackend = Box::leak(Box::new(RecordingBackend {
+            name: "recording_jit",
+            device: false,
+            finished: std::sync::Mutex::new(Vec::new()),
+        }));
+        let runtime = Runtime::with_backends(1 << 20, Box::new(device), Some(Box::new(ordered)));
+        let mut session = Session::open_with(&dir.join("scene.esn"), None, runtime);
+        if turns {
+            session.prepare_in_turns();
+            for _ in 0..20 {
+                session.sync_a_turn();
+                if !session.scene_waiting() {
+                    break;
+                }
+            }
+        } else {
+            session.sync();
+        }
+        // Steady-state sync hits the fast-skip and does not re-finish anything.
+        session.sync();
+
+        let dev_done = device.finished.lock().unwrap().clone();
+        let ord_done = ordered.finished.lock().unwrap().clone();
+        assert_eq!(dev_done, vec!["t.view@1"], "turns={turns}");
+        assert!(
+            ord_done.iter().any(|id| id == "t.aim@1"),
+            "turns={turns}: {ord_done:?}"
+        );
+        assert!(
+            ord_done.iter().any(|id| id == "t.cam@1"),
+            "turns={turns}: {ord_done:?}"
+        );
+        assert!(
+            !ord_done.iter().any(|id| id == "t.view@1"),
+            "turns={turns}: {ord_done:?}"
+        );
+
+        let stage = |name: &str| {
+            session
+                .progress()
+                .now()
+                .seeds
+                .iter()
+                .find(|seed| seed.id.name() == name)
+                .map(|seed| seed.stage)
+        };
+        assert_eq!(stage("t.view"), Some(Stage::Built), "turns={turns}");
+        assert_ne!(stage("t.aim"), Some(Stage::Built), "turns={turns}");
+        assert_ne!(stage("t.cam"), Some(Stage::Built), "turns={turns}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
