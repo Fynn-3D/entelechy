@@ -1597,23 +1597,24 @@ fn build(
     })
 }
 
-/// A target of this shape from the backend's pile, written as an
-/// attachment and read in place by the resolving pass.
+/// A target of this shape from the batch's reusable targets or the backend's
+/// pile, written as an attachment and read in place by the resolving pass.
 fn target(
     gpu: &WgpuBackend,
+    batched: bool,
     label: &str,
     width: u32,
     height: u32,
     format: wgpu::TextureFormat,
 ) -> wgpu::Texture {
-    gpu.targets().take(
-        &gpu.device,
-        label,
-        width,
-        height,
-        format,
-        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-    )
+    let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+    if batched {
+        gpu.batch
+            .take_target(label, width, height, 1, format, usage)
+    } else {
+        gpu.targets()
+            .take(&gpu.device, label, width, height, format, usage)
+    }
 }
 
 /// Rasterizes on the device into a new resident surface grid.
@@ -1885,11 +1886,11 @@ pub(crate) fn rasterize(
             resource: buffer.as_entire_binding(),
         }
     }
-    let places = target(gpu, "surface places", width, height, PLACE_FORMAT);
-    let depth = target(gpu, "surface depth", width, height, DEPTH_FORMAT);
+    let places = target(gpu, batched, "surface places", width, height, PLACE_FORMAT);
+    let depth = target(gpu, batched, "surface depth", width, height, DEPTH_FORMAT);
     let places_view = places.create_view(&Default::default());
     let depth_view = depth.create_view(&Default::default());
-    let hiz_tex = use_hiz.then(|| take_hiz_texture(gpu, width, height));
+    let hiz_tex = use_hiz.then(|| take_hiz_texture(gpu, batched, width, height));
     let hiz_full_view = hiz_tex.as_ref().map(|tex| {
         tex.create_view(&wgpu::TextureViewDescriptor {
             label: Some("surface hiz full"),
@@ -2257,27 +2258,25 @@ pub(crate) fn rasterize(
         }
     }
     // Phase 5: resolve surface / cover keys.
-    {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("entelechy rasterize resolve"),
-            timestamp_writes: timing_set
-                .as_ref()
-                .map(|timing| timing.compute(None, Some(1))),
-        });
-        pass.set_pipeline(if before.is_some() {
-            &pipelines.cover
-        } else {
-            &pipelines.resolve
-        });
-        pass.set_bind_group(0, &resolve_group, &[]);
-        pass.dispatch_workgroups(width.div_ceil(8), height.div_ceil(8), 1);
-    }
-    let timing = gpu.resolve_timing(&mut encoder, timing_set.as_ref(), 2);
+    let resolve_pipeline = if before.is_some() {
+        &pipelines.cover
+    } else {
+        &pipelines.resolve
+    };
     let mut keep_textures = vec![places, depth];
     if let Some(hiz) = hiz_tex {
         keep_textures.push(hiz);
     }
-    if batched {
+    if batched && timing_set.is_none() {
+        // Leave the resolve pass open as the batch's shared ComputePass so
+        // downstream shading/compute nodes coalesce directly onto it.
+        gpu.batch.record_compute(
+            Some(encoder),
+            resolve_pipeline,
+            &resolve_group,
+            &[],
+            (width.div_ceil(8), height.div_ceil(8), 1),
+        );
         gpu.frames.note_batched_run();
         let page_budget = gpu
             .wait
@@ -2285,37 +2284,64 @@ pub(crate) fn rasterize(
             .then(|| gpu.page_pace_ops_budget());
         let keep_buffers = vec![marks, offsets, indices, rows, args, small_rows, keys];
         gpu.batch
-            .finish_node(encoder, est_ops, keep_buffers, keep_textures, page_budget)?;
+            .finish_coalesced_node(est_ops, keep_buffers, keep_textures, page_budget)?;
         if gpu.wait.parks_with_host() && gpu.page_queue.full(0, gpu.page_pace_ops_budget()) {
             gpu.batch.flush()?;
             gpu.drain_page()?;
         }
     } else {
-        let scopes = Scopes::push(&gpu.device);
-        let submission = gpu.submit(encoder.finish());
-        if gpu.wait.parks_with_host() && !gpu.measured() {
-            gpu.page_queue.note(est_ops);
-            if gpu.page_queue.full(0, gpu.page_pace_ops_budget()) {
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("entelechy rasterize resolve"),
+                timestamp_writes: timing_set
+                    .as_ref()
+                    .map(|timing| timing.compute(None, Some(1))),
+            });
+            pass.set_pipeline(resolve_pipeline);
+            pass.set_bind_group(0, &resolve_group, &[]);
+            pass.dispatch_workgroups(width.div_ceil(8), height.div_ceil(8), 1);
+        }
+        let timing = gpu.resolve_timing(&mut encoder, timing_set.as_ref(), 2);
+        if batched {
+            gpu.frames.note_batched_run();
+            let page_budget = gpu
+                .wait
+                .parks_with_host()
+                .then(|| gpu.page_pace_ops_budget());
+            let keep_buffers = vec![marks, offsets, indices, rows, args, small_rows, keys];
+            gpu.batch
+                .finish_node(encoder, est_ops, keep_buffers, keep_textures, page_budget)?;
+            if gpu.wait.parks_with_host() && gpu.page_queue.full(0, gpu.page_pace_ops_budget()) {
+                gpu.batch.flush()?;
                 gpu.drain_page()?;
             }
-        }
-        gpu.settle_measured(submission, timing);
-        if gpu.wait.parks_with_host() && !gpu.measured() {
-            gpu.defer_check(Box::new(scopes.pop_later(gpu.wait, gpu.spent.clone())));
-        } else if let Err(error) = scopes.pop(gpu.wait, "") {
-            return Err(ExecutionError::Device(format!(
-                "rasterize: {}",
-                error.said()
-            )));
-        }
-        for texture in keep_textures {
-            gpu.targets().keep(texture);
-        }
-        for buffer in unbatched_uniforms
-            .into_iter()
-            .chain([marks, offsets, indices, rows, args, small_rows, keys])
-        {
-            spare.keep(buffer, None);
+        } else {
+            let scopes = Scopes::push(&gpu.device);
+            let submission = gpu.submit(encoder.finish());
+            if gpu.wait.parks_with_host() && !gpu.measured() {
+                gpu.page_queue.note(est_ops);
+                if gpu.page_queue.full(0, gpu.page_pace_ops_budget()) {
+                    gpu.drain_page()?;
+                }
+            }
+            gpu.settle_measured(submission, timing);
+            if gpu.wait.parks_with_host() && !gpu.measured() {
+                gpu.defer_check(Box::new(scopes.pop_later(gpu.wait, gpu.spent.clone())));
+            } else if let Err(error) = scopes.pop(gpu.wait, "") {
+                return Err(ExecutionError::Device(format!(
+                    "rasterize: {}",
+                    error.said()
+                )));
+            }
+            for texture in keep_textures {
+                gpu.targets().keep(texture);
+            }
+            for buffer in unbatched_uniforms
+                .into_iter()
+                .chain([marks, offsets, indices, rows, args, small_rows, keys])
+            {
+                spare.keep(buffer, None);
+            }
         }
     }
     let output = scope.adopt_resident(

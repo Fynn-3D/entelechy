@@ -36,9 +36,10 @@ impl WgpuBackend {
             None,
             usize::MAX,
             allow_batch,
+            false,
         )?;
         let Staged {
-            mut encoder,
+            encoder,
             batched,
             bind_group: _,
             dynamic_offsets,
@@ -62,6 +63,7 @@ impl WgpuBackend {
             bound_textures,
             temp_buffers,
         } = staged;
+        let mut encoder = encoder.expect("repeat holds encoder");
         let scopes = (!batched).then(|| Scopes::push(&self.device));
         // The first time reads the input it was given and writes the
         // first of the two; every time after reads what the one before

@@ -132,7 +132,7 @@ pub(crate) struct SpareTextures {
 
 /// How many targets the pile holds, and how many bytes: three per shape
 /// (places, depth, and optional mipmapped Hi-Z pyramid), for several shapes.
-pub(crate) const SPARE_TEXTURES: usize = 12;
+pub(crate) const SPARE_TEXTURES: usize = 32;
 
 pub(crate) const SPARE_TEXTURE_BYTES: u64 = 512 * 1024 * 1024;
 

@@ -46,34 +46,27 @@ fn urem_checked(a: u32, b: u32) -> u32 {
 }
 ";
 
-/// Checked arithmetic componentwise over an `n`-lane integer vector.
-pub(crate) fn checked_vector_helpers(n: u8) -> String {
-    let letters = ["x", "y", "z", "w"];
-    let mut out = String::new();
-    for op in ["add", "sub", "mul", "div", "rem"] {
-        let parts = letters
-            .iter()
-            .take(usize::from(n))
-            .map(|c| format!("{op}_i32(a.{c}, b.{c})"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let _ = writeln!(
-            out,
-            "fn {op}_i32x{n}(a: vec{n}<i32>, b: vec{n}<i32>) -> vec{n}<i32> {{ return vec{n}<i32>({parts}); }}"
-        );
-    }
-    let parts = letters
-        .iter()
-        .take(usize::from(n))
-        .map(|c| format!("neg_i32(a.{c})"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let _ = writeln!(
-        out,
-        "fn neg_i32x{n}(a: vec{n}<i32>) -> vec{n}<i32> {{ return vec{n}<i32>({parts}); }}"
-    );
-    out
-}
+/// Checked arithmetic componentwise over 2-, 3-, and 4-lane integer vectors.
+pub(crate) const CHECKED_VECTOR_HELPERS: &str = "\
+fn add_i32x2(a: vec2<i32>, b: vec2<i32>) -> vec2<i32> { return vec2<i32>(add_i32(a.x, b.x), add_i32(a.y, b.y)); }
+fn sub_i32x2(a: vec2<i32>, b: vec2<i32>) -> vec2<i32> { return vec2<i32>(sub_i32(a.x, b.x), sub_i32(a.y, b.y)); }
+fn mul_i32x2(a: vec2<i32>, b: vec2<i32>) -> vec2<i32> { return vec2<i32>(mul_i32(a.x, b.x), mul_i32(a.y, b.y)); }
+fn div_i32x2(a: vec2<i32>, b: vec2<i32>) -> vec2<i32> { return vec2<i32>(div_i32(a.x, b.x), div_i32(a.y, b.y)); }
+fn rem_i32x2(a: vec2<i32>, b: vec2<i32>) -> vec2<i32> { return vec2<i32>(rem_i32(a.x, b.x), rem_i32(a.y, b.y)); }
+fn neg_i32x2(a: vec2<i32>) -> vec2<i32> { return vec2<i32>(neg_i32(a.x), neg_i32(a.y)); }
+fn add_i32x3(a: vec3<i32>, b: vec3<i32>) -> vec3<i32> { return vec3<i32>(add_i32(a.x, b.x), add_i32(a.y, b.y), add_i32(a.z, b.z)); }
+fn sub_i32x3(a: vec3<i32>, b: vec3<i32>) -> vec3<i32> { return vec3<i32>(sub_i32(a.x, b.x), sub_i32(a.y, b.y), sub_i32(a.z, b.z)); }
+fn mul_i32x3(a: vec3<i32>, b: vec3<i32>) -> vec3<i32> { return vec3<i32>(mul_i32(a.x, b.x), mul_i32(a.y, b.y), mul_i32(a.z, b.z)); }
+fn div_i32x3(a: vec3<i32>, b: vec3<i32>) -> vec3<i32> { return vec3<i32>(div_i32(a.x, b.x), div_i32(a.y, b.y), div_i32(a.z, b.z)); }
+fn rem_i32x3(a: vec3<i32>, b: vec3<i32>) -> vec3<i32> { return vec3<i32>(rem_i32(a.x, b.x), rem_i32(a.y, b.y), rem_i32(a.z, b.z)); }
+fn neg_i32x3(a: vec3<i32>) -> vec3<i32> { return vec3<i32>(neg_i32(a.x), neg_i32(a.y), neg_i32(a.z)); }
+fn add_i32x4(a: vec4<i32>, b: vec4<i32>) -> vec4<i32> { return vec4<i32>(add_i32(a.x, b.x), add_i32(a.y, b.y), add_i32(a.z, b.z), add_i32(a.w, b.w)); }
+fn sub_i32x4(a: vec4<i32>, b: vec4<i32>) -> vec4<i32> { return vec4<i32>(sub_i32(a.x, b.x), sub_i32(a.y, b.y), sub_i32(a.z, b.z), sub_i32(a.w, b.w)); }
+fn mul_i32x4(a: vec4<i32>, b: vec4<i32>) -> vec4<i32> { return vec4<i32>(mul_i32(a.x, b.x), mul_i32(a.y, b.y), mul_i32(a.z, b.z), mul_i32(a.w, b.w)); }
+fn div_i32x4(a: vec4<i32>, b: vec4<i32>) -> vec4<i32> { return vec4<i32>(div_i32(a.x, b.x), div_i32(a.y, b.y), div_i32(a.z, b.z), div_i32(a.w, b.w)); }
+fn rem_i32x4(a: vec4<i32>, b: vec4<i32>) -> vec4<i32> { return vec4<i32>(rem_i32(a.x, b.x), rem_i32(a.y, b.y), rem_i32(a.z, b.z), rem_i32(a.w, b.w)); }
+fn neg_i32x4(a: vec4<i32>) -> vec4<i32> { return vec4<i32>(neg_i32(a.x), neg_i32(a.y), neg_i32(a.z), neg_i32(a.w)); }
+";
 
 /// `Long` helpers by the reference's rules: checked arithmetic, division
 /// and remainder (naga's 64-bit ones fail to compile on the device),
@@ -819,9 +812,7 @@ fn settle_left() {{
             );
         }
         out.push_str(CHECKED_HELPERS);
-        out.push_str(&checked_vector_helpers(2));
-        out.push_str(&checked_vector_helpers(3));
-        out.push_str(&checked_vector_helpers(4));
+        out.push_str(CHECKED_VECTOR_HELPERS);
     } else {
         out.push_str("fn fail(code: u32) {}\n");
     }

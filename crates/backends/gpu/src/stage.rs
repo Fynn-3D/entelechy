@@ -78,7 +78,10 @@ pub(crate) fn param_bytes(params: &[Value]) -> Vec<u8> {
 
 /// What the map pass leaves ready for the mode's remaining passes.
 pub(crate) struct Staged {
-    pub(crate) encoder: wgpu::CommandEncoder,
+    /// Active command encoder when the node needs follow-up passes or was not
+    /// coalesced into the batch's shared compute pass; `None` when the main
+    /// pass was recorded directly into [`crate::batch::BatchHub::record_compute`].
+    pub(crate) encoder: Option<wgpu::CommandEncoder>,
     pub(crate) batched: bool,
     pub(crate) bind_group: wgpu::BindGroup,
     pub(crate) dynamic_offsets: [u32; 3],
@@ -442,6 +445,7 @@ impl WgpuBackend {
         timing: Option<&Timing>,
         slice_limit: usize,
         allow_batch: bool,
+        allow_coalesce: bool,
     ) -> Result<Staged, ExecutionError> {
         self.stage_with_indirect(
             pipeline,
@@ -452,6 +456,7 @@ impl WgpuBackend {
             timing,
             slice_limit,
             allow_batch,
+            allow_coalesce,
             None,
         )
     }
@@ -467,6 +472,7 @@ impl WgpuBackend {
         timing: Option<&Timing>,
         slice_limit: usize,
         allow_batch: bool,
+        allow_coalesce: bool,
         indirect: Option<(
             &crate::indirect::IndirectScatterPipeline,
             entelechy_rules::IndirectCount,
@@ -1206,83 +1212,40 @@ impl WgpuBackend {
                 2,
             )
         };
-        let mut encoder = if batched {
-            self.batch.take_or_open()
-        } else {
-            self.device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("entelechy"),
+        let output_needs_clear = std::iter::once(&output_buffer)
+            .chain(&further_outputs)
+            .enumerate()
+            .any(|(k, _)| {
+                k < wgsl::written_outputs(module)
+                    && wgsl::output_shares_words_for(module, k, self.shader_f16)
+            });
+        let has_lows = matches!(
+            (&target, &pipeline.scatter),
+            (
+                Some(_),
+                Some(Scatter::Parallel {
+                    halves: Some(Halves { entry: Some(_), .. }),
+                    ..
                 })
-        };
-        for (from, to, size) in &copies {
-            encoder.copy_buffer_to_buffer(from, 0, to, 0, *size);
-        }
-        for (pack, copies_in_group) in &pack_copies {
-            for (from, at, size) in copies_in_group {
-                if *size > 0 {
-                    encoder.copy_buffer_to_buffer(from, 0, pack, *at, *size);
-                }
-            }
-        }
+            )
+        );
+        let needs_encoder_prepass = !copies.is_empty()
+            || !pack_copies.is_empty()
+            || !pending_mirrors.is_empty()
+            || indirect_prep.is_some()
+            || (target.is_some() && pipeline.scatter.is_some())
+            || output_needs_clear;
+        let coalesce_main = allow_coalesce
+            && batched
+            && timing.is_none()
+            && indirect_prep.is_none()
+            && target.is_none()
+            && !has_lows
+            && !matches!(failure, Some(StagedFailure::Standalone(..)))
+            && further_slices.is_empty();
+
         for (pack_key, pack) in pending_cache_packs {
             self.pack_cache.insert(pack_key, pack, &self.spare);
-        }
-        for copy in &pending_mirrors {
-            self.encode_mirror_copy(&mut encoder, copy)?;
-        }
-        for (handle, mirror) in commit_mirrors {
-            if let Ok(Some(dev)) = scope.resident(handle)
-                && let Some(image) = dev.downcast_ref::<DeviceImage>()
-            {
-                *image.mirror.lock().unwrap_or_else(|p| p.into_inner()) = Some(mirror);
-            }
-        }
-        if let (Some((prep, ic)), Some(ip)) = (indirect, &indirect_prep) {
-            let count_buf = input_buffers[ic.slot]
-                .as_ref()
-                .expect("indirect scatter count input holds a storage buffer");
-            crate::indirect::encode_prepare_indirect(
-                &self.device,
-                prep,
-                &mut encoder,
-                &ip.spec_slice,
-                count_buf,
-                &ip.ctx_tmpl,
-                &ip.ctx_out,
-                &ip.ctx_uniform,
-                &ip.indirect_args,
-                ip.ctx_bytes,
-                timing,
-            );
-            match &indirect_bad_check {
-                Some(crate::indirect::StagedIndirectBad::Batched { binding, .. }) => {
-                    encoder.copy_buffer_to_buffer(
-                        &ip.indirect_args,
-                        12,
-                        &binding.buffer,
-                        binding.offset,
-                        4,
-                    );
-                }
-                Some(crate::indirect::StagedIndirectBad::Standalone(bad_back)) => {
-                    encoder.copy_buffer_to_buffer(&ip.indirect_args, 12, bad_back, 0, 4);
-                }
-                None => {}
-            }
-        }
-        if let (Some((base, count, buffer)), Some(scatter)) = (&target, &pipeline.scatter) {
-            self.prepare_target(
-                &mut encoder,
-                scatter,
-                buffer,
-                highs.as_ref(),
-                input_buffers[*base as usize]
-                    .as_ref()
-                    .expect("scatter base holds a storage buffer"),
-                &context_slice,
-                *count,
-                output_words,
-            );
         }
         // No failure yet, no work taken, and the most the run may take;
         // standalone runs write directly, while batched runs packed their
@@ -1292,91 +1255,196 @@ impl WgpuBackend {
             record[8..12].copy_from_slice(&failure_limit.to_le_bytes());
             self.queue.write_buffer(word, 0, &record);
         }
-        // A narrow output whose elements share words is stored by atomic
-        // or, which needs every word it lands in to start at zero.
-        for (k, buffer) in std::iter::once(&output_buffer)
-            .chain(&further_outputs)
-            .enumerate()
-        {
-            if k < wgsl::written_outputs(module)
-                && wgsl::output_shares_words_for(module, k, self.shader_f16)
-            {
-                encoder.clear_buffer(buffer, 0, None);
-            }
-        }
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("entelechy kernel"),
-                timestamp_writes: if indirect_prep.is_some() {
-                    timing.map(|timing| timing.compute(None, Some(1)))
-                } else {
-                    timing.map(|timing| timing.compute(Some(0), Some(1)))
-                },
-            });
-            pass.set_pipeline(&pipeline.main.0);
-            pass.set_bind_group(0, &bind_group, &dynamic_offsets[..dynamic_offset_len]);
-            // A scan walks its rows in one invocation.
-            if let Some(ip) = &indirect_prep {
-                pass.dispatch_workgroups_indirect(&ip.indirect_args, 0);
-            } else if module.manifest.mode == Mode::Scan {
-                pass.dispatch_workgroups(1, 1, 1);
+
+        let workgroups = if module.manifest.mode == Mode::Scan {
+            (1, 1, 1)
+        } else {
+            (groups_x, groups_y, groups_z)
+        };
+        let encoder = if coalesce_main && !needs_encoder_prepass {
+            self.batch.record_compute(
+                None,
+                &pipeline.main.0,
+                &bind_group,
+                &dynamic_offsets[..dynamic_offset_len],
+                workgroups,
+            );
+            None
+        } else {
+            let mut encoder = if batched {
+                self.batch.take_or_open()
             } else {
-                pass.dispatch_workgroups(groups_x, groups_y, groups_z);
+                self.device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("entelechy"),
+                    })
+            };
+            for (from, to, size) in &copies {
+                encoder.copy_buffer_to_buffer(from, 0, to, 0, *size);
             }
-        }
-        // An emitting scatter of Longs by halves landed the high words: the
-        // low ones are landed by the entry run again over the same inputs,
-        // emitting the same pairs. Its work is counted on a record of its
-        // own, never read, as the first run's counts the run's.
-        if let (
-            Some((base, count, buffer)),
-            Some(Scatter::Parallel {
-                halves:
-                    Some(Halves {
-                        lows,
-                        entry: Some(entry),
+            for (pack, copies_in_group) in &pack_copies {
+                for (from, at, size) in copies_in_group {
+                    if *size > 0 {
+                        encoder.copy_buffer_to_buffer(from, 0, pack, *at, *size);
+                    }
+                }
+            }
+            for copy in &pending_mirrors {
+                self.encode_mirror_copy(&mut encoder, copy)?;
+            }
+            if let (Some((prep, ic)), Some(ip)) = (indirect, &indirect_prep) {
+                let count_buf = input_buffers[ic.slot]
+                    .as_ref()
+                    .expect("indirect scatter count input holds a storage buffer");
+                crate::indirect::encode_prepare_indirect(
+                    &self.device,
+                    prep,
+                    &mut encoder,
+                    &ip.spec_slice,
+                    count_buf,
+                    &ip.ctx_tmpl,
+                    &ip.ctx_out,
+                    &ip.ctx_uniform,
+                    &ip.indirect_args,
+                    ip.ctx_bytes,
+                    timing,
+                );
+                match &indirect_bad_check {
+                    Some(crate::indirect::StagedIndirectBad::Batched { binding, .. }) => {
+                        encoder.copy_buffer_to_buffer(
+                            &ip.indirect_args,
+                            12,
+                            &binding.buffer,
+                            binding.offset,
+                            4,
+                        );
+                    }
+                    Some(crate::indirect::StagedIndirectBad::Standalone(bad_back)) => {
+                        encoder.copy_buffer_to_buffer(&ip.indirect_args, 12, bad_back, 0, 4);
+                    }
+                    None => {}
+                }
+            }
+            if let (Some((base, count, buffer)), Some(scatter)) = (&target, &pipeline.scatter) {
+                self.prepare_target(
+                    &mut encoder,
+                    scatter,
+                    buffer,
+                    highs.as_ref(),
+                    input_buffers[*base as usize]
+                        .as_ref()
+                        .expect("scatter base holds a storage buffer"),
+                    &context_slice,
+                    *count,
+                    output_words,
+                );
+            }
+            // A narrow output whose elements share words is stored by atomic
+            // or, which needs every word it lands in to start at zero.
+            if output_needs_clear {
+                for (k, buffer) in std::iter::once(&output_buffer)
+                    .chain(&further_outputs)
+                    .enumerate()
+                {
+                    if k < wgsl::written_outputs(module)
+                        && wgsl::output_shares_words_for(module, k, self.shader_f16)
+                    {
+                        encoder.clear_buffer(buffer, 0, None);
+                    }
+                }
+            }
+            if coalesce_main {
+                self.batch.record_compute(
+                    Some(encoder),
+                    &pipeline.main.0,
+                    &bind_group,
+                    &dynamic_offsets[..dynamic_offset_len],
+                    workgroups,
+                );
+                None
+            } else {
+                {
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("entelechy kernel"),
+                        timestamp_writes: if indirect_prep.is_some() {
+                            timing.map(|timing| timing.compute(None, Some(1)))
+                        } else {
+                            timing.map(|timing| timing.compute(Some(0), Some(1)))
+                        },
+                    });
+                    pass.set_pipeline(&pipeline.main.0);
+                    pass.set_bind_group(0, &bind_group, &dynamic_offsets[..dynamic_offset_len]);
+                    // A scan walks its rows in one invocation.
+                    if let Some(ip) = &indirect_prep {
+                        pass.dispatch_workgroups_indirect(&ip.indirect_args, 0);
+                    } else {
+                        pass.dispatch_workgroups(workgroups.0, workgroups.1, workgroups.2);
+                    }
+                }
+                // An emitting scatter of Longs by halves landed the high words: the
+                // low ones are landed by the entry run again over the same inputs,
+                // emitting the same pairs. Its work is counted on a record of its
+                // own, never read, as the first run's counts the run's.
+                if let (
+                    Some((base, count, buffer)),
+                    Some(Scatter::Parallel {
+                        halves:
+                            Some(Halves {
+                                lows,
+                                entry: Some(entry),
+                                ..
+                            }),
                         ..
                     }),
-                ..
-            }),
-        ) = (&target, &pipeline.scatter)
-        {
-            self.lows(
-                &mut encoder,
-                lows,
-                &context_slice,
-                input_buffers[*base as usize]
-                    .as_ref()
-                    .expect("scatter base holds a storage buffer"),
-                buffer,
-                count * output_words,
-            );
-            let counted = pipeline.fails.then(|| {
-                let counted = self.spare.take(
-                    &self.device,
-                    wgsl::FAILURE_BYTES,
-                    wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                );
-                let mut record = [0u8; 32];
-                record[8..12].copy_from_slice(&failure_limit.to_le_bytes());
-                self.queue.write_buffer(&counted, 0, &record);
-                counted
-            });
-            let group = create_main_bind_group("entelechy kernel lows", &entry.1, counted.as_ref());
-            let lows_offsets = [context_slice.offset as u32, params_slice.offset as u32, 0];
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("entelechy kernel lows"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&entry.0);
-            pass.set_bind_group(0, &group, &lows_offsets[..dynamic_offset_len]);
-            if let Some(ip) = &indirect_prep {
-                pass.dispatch_workgroups_indirect(&ip.indirect_args, 0);
-            } else {
-                pass.dispatch_workgroups(groups_x, groups_y, groups_z);
+                ) = (&target, &pipeline.scatter)
+                {
+                    self.lows(
+                        &mut encoder,
+                        lows,
+                        &context_slice,
+                        input_buffers[*base as usize]
+                            .as_ref()
+                            .expect("scatter base holds a storage buffer"),
+                        buffer,
+                        count * output_words,
+                    );
+                    let counted = pipeline.fails.then(|| {
+                        let counted = self.spare.take(
+                            &self.device,
+                            wgsl::FAILURE_BYTES,
+                            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                        );
+                        let mut record = [0u8; 32];
+                        record[8..12].copy_from_slice(&failure_limit.to_le_bytes());
+                        self.queue.write_buffer(&counted, 0, &record);
+                        counted
+                    });
+                    let group =
+                        create_main_bind_group("entelechy kernel lows", &entry.1, counted.as_ref());
+                    let lows_offsets = [context_slice.offset as u32, params_slice.offset as u32, 0];
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("entelechy kernel lows"),
+                        timestamp_writes: None,
+                    });
+                    pass.set_pipeline(&entry.0);
+                    pass.set_bind_group(0, &group, &lows_offsets[..dynamic_offset_len]);
+                    if let Some(ip) = &indirect_prep {
+                        pass.dispatch_workgroups_indirect(&ip.indirect_args, 0);
+                    } else {
+                        pass.dispatch_workgroups(groups_x, groups_y, groups_z);
+                    }
+                    if let Some(counted) = counted {
+                        temp_buffers.push(counted);
+                    }
+                }
+                Some(encoder)
             }
-            if let Some(counted) = counted {
-                temp_buffers.push(counted);
+        };
+        for (handle, mirror) in commit_mirrors {
+            if let Ok(Some(dev)) = scope.resident(handle)
+                && let Some(image) = dev.downcast_ref::<DeviceImage>()
+            {
+                *image.mirror.lock().unwrap_or_else(|p| p.into_inner()) = Some(mirror);
             }
         }
         Ok(Staged {

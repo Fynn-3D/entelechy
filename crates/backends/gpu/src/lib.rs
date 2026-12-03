@@ -1231,6 +1231,7 @@ impl Backend for WgpuBackend {
                     | Mode::Prefix { .. }
                     | Mode::Scatter { .. }
             );
+        let allow_coalesce = matches!(mode, Mode::Map | Mode::Group { .. });
         let staged = self.stage(
             pipeline,
             module,
@@ -1240,6 +1241,7 @@ impl Backend for WgpuBackend {
             timing_set.as_ref(),
             slice_limit,
             allow_batch,
+            allow_coalesce,
         )?;
         let Staged {
             mut encoder,
@@ -1270,7 +1272,7 @@ impl Backend for WgpuBackend {
         // scatter combines it into its target.
         let final_buffer = match (mode, pipeline.reduce.as_ref(), pipeline.scatter.as_ref()) {
             (Mode::Reduce, Some(reduce), _) => self.fold(
-                &mut encoder,
+                encoder.as_mut().expect("reduce holds encoder"),
                 module,
                 reduce,
                 pipeline.reduce_fold,
@@ -1290,7 +1292,7 @@ impl Backend for WgpuBackend {
                     .as_ref()
                     .expect("a prefix prepares its passes");
                 self.run_prefix(
-                    &mut encoder,
+                    encoder.as_mut().expect("prefix holds encoder"),
                     prefix,
                     output_buffer,
                     element_count,
@@ -1314,7 +1316,7 @@ impl Backend for WgpuBackend {
                     output_words,
                 );
                 self.combine(
-                    &mut encoder,
+                    encoder.as_mut().expect("scatter holds encoder"),
                     scatter,
                     (target, highs),
                     in_place,
@@ -1333,20 +1335,37 @@ impl Backend for WgpuBackend {
             _ => output_buffer,
         };
         let (submitted, scoped) = if batched {
-            if let Some(StagedFailure::Standalone(word, back)) = &failure {
-                encoder.copy_buffer_to_buffer(word, 0, back, 0, wgsl::FAILURE_BYTES);
-            }
-            let _ = self.resolve_timing(&mut encoder, timing_set.as_ref(), 2);
-            self.frames.note_batched_run();
             let page_budget = self
                 .wait
                 .parks_with_host()
                 .then(|| self.page_pace_ops_budget());
-            drop(encoding);
-            self.batch
-                .finish_node(encoder, total_ops, temp_buffers, Vec::new(), page_budget)?;
+            if let Some(mut encoder) = encoder {
+                if let Some(StagedFailure::Standalone(word, back)) = &failure {
+                    encoder.copy_buffer_to_buffer(word, 0, back, 0, wgsl::FAILURE_BYTES);
+                }
+                let _ = self.resolve_timing(&mut encoder, timing_set.as_ref(), 2);
+                self.frames.note_batched_run();
+                drop(encoding);
+                self.batch.finish_node(
+                    encoder,
+                    total_ops,
+                    temp_buffers,
+                    Vec::new(),
+                    page_budget,
+                )?;
+            } else {
+                self.frames.note_batched_run();
+                drop(encoding);
+                self.batch.finish_coalesced_node(
+                    total_ops,
+                    temp_buffers,
+                    Vec::new(),
+                    page_budget,
+                )?;
+            }
             (None, None)
         } else {
+            let mut encoder = encoder.expect("unbatched execution holds encoder");
             let scopes = Scopes::push(&self.device);
             let submission = if further_slices.is_empty() {
                 // The failure word, copied for reading once the device is waited for,

@@ -309,6 +309,9 @@ impl BatchFailureReadback {
 
 #[derive(Default)]
 struct BatchState {
+    // Declared BEFORE `encoder` so Rust drop order always ends any open
+    // compute pass before dropping the parent command encoder.
+    compute_pass: Option<wgpu::ComputePass<'static>>,
     encoder: Option<wgpu::CommandEncoder>,
     ring_idx: usize,
     uniform_slabs: [Option<wgpu::Buffer>; RING],
@@ -623,6 +626,7 @@ impl BatchHub {
             .as_ref()
             .expect("upload slab initialized")
             .clone();
+        state.compute_pass = None;
         let encoder = state.encoder.as_mut().expect("batch encoder checked open");
         encoder.copy_buffer_to_buffer(
             &slab,
@@ -637,6 +641,7 @@ impl BatchHub {
     /// Records a buffer-to-buffer copy into the open batch if one is active.
     pub(crate) fn copy_if_open(&self, from: &wgpu::Buffer, to: &wgpu::Buffer, size: u64) -> bool {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.compute_pass = None;
         if let Some(encoder) = state.encoder.as_mut() {
             if size > 0 {
                 encoder.copy_buffer_to_buffer(from, 0, to, 0, size);
@@ -647,9 +652,47 @@ impl BatchHub {
         }
     }
 
-    /// Takes the open frame encoder, or opens a new batch.
+    /// Acquires a scratch render or Hi-Z target for a batched pass, preferring
+    /// an already-resolved target of the exact shape left in this open encoder
+    /// before taking one from the device pool.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn take_target(
+        &self,
+        label: &str,
+        width: u32,
+        height: u32,
+        mip_level_count: u32,
+        format: wgpu::TextureFormat,
+        usage: wgpu::TextureUsages,
+    ) -> wgpu::Texture {
+        {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(index) = state.keep_textures.iter().position(|texture| {
+                texture.width() == width
+                    && texture.height() == height
+                    && texture.mip_level_count() == mip_level_count
+                    && texture.format() == format
+                    && texture.usage() == usage
+            }) {
+                return state.keep_textures.swap_remove(index);
+            }
+        }
+        self.targets.take_mipmapped(
+            &self.device,
+            label,
+            width,
+            height,
+            mip_level_count,
+            format,
+            usage,
+        )
+    }
+
+    /// Takes the open frame encoder (ending any open coalesced compute pass),
+    /// or opens a new batch.
     pub(crate) fn take_or_open(&self) -> wgpu::CommandEncoder {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.compute_pass = None;
         if let Some(encoder) = state.encoder.take() {
             return encoder;
         }
@@ -657,6 +700,73 @@ impl BatchHub {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("entelechy frame"),
             })
+    }
+
+    /// Records a compute dispatch into the batch's shared open `ComputePass`,
+    /// keeping the pass open for consecutive compute nodes so the driver does
+    /// not tear down and recreate a compute command encoder per node.
+    /// When `encoder` is `Some`, installs it back as the active batch encoder
+    /// first (after pre-pass copies/clears).
+    pub(crate) fn record_compute(
+        &self,
+        encoder: Option<wgpu::CommandEncoder>,
+        pipeline: &wgpu::ComputePipeline,
+        bind_group: &wgpu::BindGroup,
+        dynamic_offsets: &[u32],
+        workgroups: (u32, u32, u32),
+    ) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(enc) = encoder {
+            state.compute_pass = None;
+            state.encoder = Some(enc);
+        }
+        if state.encoder.is_none() {
+            state.encoder = Some(self.device.create_command_encoder(
+                &wgpu::CommandEncoderDescriptor {
+                    label: Some("entelechy frame"),
+                },
+            ));
+        }
+        if state.compute_pass.is_none() {
+            let enc = state.encoder.as_mut().expect("batch encoder initialized");
+            state.compute_pass = Some(
+                enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("entelechy frame compute"),
+                    timestamp_writes: None,
+                })
+                .forget_lifetime(),
+            );
+        }
+        let pass = state.compute_pass.as_mut().expect("compute pass open");
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, bind_group, dynamic_offsets);
+        pass.dispatch_workgroups(workgroups.0, workgroups.1, workgroups.2);
+    }
+
+    /// Completes a node recorded via [`BatchHub::record_compute`], deferring
+    /// temporary buffer and texture returns until submission and flushing only
+    /// when the batch reaches its pass ceiling or page budget.
+    pub(crate) fn finish_coalesced_node(
+        &self,
+        ops: u64,
+        keep_buffers: Vec<wgpu::Buffer>,
+        keep_textures: Vec<wgpu::Texture>,
+        page_budget: Option<u64>,
+    ) -> Result<(), ExecutionError> {
+        let should_flush = {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            state.passes = state.passes.saturating_add(1);
+            state.ops = state.ops.saturating_add(ops);
+            state.keep_buffers.extend(keep_buffers);
+            state.keep_textures.extend(keep_textures);
+            let over_passes = state.passes >= MAX_BATCH_PASSES;
+            let over_page = page_budget.is_some_and(|limit| state.ops >= limit);
+            over_passes || over_page
+        };
+        if should_flush {
+            self.flush()?;
+        }
+        Ok(())
     }
 
     /// Returns the encoder after recording one node's passes, deferring
@@ -672,6 +782,7 @@ impl BatchHub {
     ) -> Result<(), ExecutionError> {
         let should_flush = {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            state.compute_pass = None;
             state.encoder = Some(encoder);
             state.passes = state.passes.saturating_add(1);
             state.ops = state.ops.saturating_add(ops);
@@ -724,6 +835,7 @@ impl BatchHub {
             ops,
         ) = {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            state.compute_pass = None;
             let Some(encoder) = state.encoder.take() else {
                 state.uniform_bytes.clear();
                 state.upload_bytes.clear();

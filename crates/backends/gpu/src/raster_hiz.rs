@@ -849,17 +849,28 @@ pub(crate) fn hiz_level_payloads(width: u32, height: u32, has_before: bool) -> V
 }
 
 /// Acquires a pooled mipmapped `R32Float` Hi-Z texture for `(width, height)`.
-pub(crate) fn take_hiz_texture(gpu: &WgpuBackend, width: u32, height: u32) -> wgpu::Texture {
+pub(crate) fn take_hiz_texture(
+    gpu: &WgpuBackend,
+    batched: bool,
+    width: u32,
+    height: u32,
+) -> wgpu::Texture {
     let (w0, h0, mip_count) = hiz_dims(width, height);
-    gpu.targets().take_mipmapped(
-        &gpu.device,
-        "surface hiz",
-        w0,
-        h0,
-        mip_count,
-        HIZ_FORMAT,
-        wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
-    )
+    let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING;
+    if batched {
+        gpu.batch
+            .take_target("surface hiz", w0, h0, mip_count, HIZ_FORMAT, usage)
+    } else {
+        gpu.targets().take_mipmapped(
+            &gpu.device,
+            "surface hiz",
+            w0,
+            h0,
+            mip_count,
+            HIZ_FORMAT,
+            usage,
+        )
+    }
 }
 
 /// Encodes all mip levels of the conservative MAX-Z pyramid into `encoder`.

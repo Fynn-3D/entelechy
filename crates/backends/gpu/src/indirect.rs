@@ -390,10 +390,11 @@ impl WgpuBackend {
             timing_set.as_ref(),
             usize::MAX,
             allow_batch,
+            false,
             Some((prep, indirect)),
         )?;
         let crate::stage::Staged {
-            mut encoder,
+            encoder,
             batched,
             bind_group: _,
             dynamic_offsets: _,
@@ -417,6 +418,7 @@ impl WgpuBackend {
             indirect_bad_check,
             indirect_args,
         } = staged;
+        let mut encoder = encoder.expect("indirect scatter holds encoder");
         let final_buffer = if let Some(scatter) = pipeline.scatter.as_ref() {
             let base_buffer = input_buffers[base as usize]
                 .as_ref()
