@@ -17,8 +17,11 @@
 //! both names each by its package. The qualified name is written by the
 //! name the declaration it reaches holds, so it never reaches the IR.
 
-use std::collections::{BTreeSet, HashMap};
+use std::cell::{OnceCell, RefCell};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
+use crate::reach::{Slot, index_slots};
+use crate::rename::{visit_block_until, visit_type_words, visit_type_words_until};
 use crate::{
     Document, FnDecl, Kernel, NodeKind, Origin, Own, Spanned, StructDecl, TypeAlias, renamed_type,
 };
@@ -177,25 +180,35 @@ pub fn scope(
     // see stays out of its way by a name of its own only when the
     // document reaches for that name; one it never mentions is left as
     // it is, and the names stay plain.
-    let mentioned = std::cell::OnceCell::new();
+    let mentioned = OnceCell::new();
     let mentions = |name: &str| match own.document {
-        Some(document) => mentioned.get_or_init(|| document.mentions()).contains(name),
+        Some(document) => mentioned
+            .get_or_init(|| document.mention_refs())
+            .contains(name),
         None => true,
     };
     // The names the using document writes qualified by a package.
-    let written: Vec<String> = match own.document {
+    let mut written: Vec<String> = match own.document {
         Some(document) => mentioned
-            .get_or_init(|| document.mentions())
+            .get_or_init(|| document.mention_refs())
             .iter()
             .filter(|name| qualified(name).is_some())
-            .cloned()
+            .map(|&name| name.to_owned())
             .collect(),
         None => Vec::new(),
     };
-    let (structs, types, qualified_types) =
-        scoped_types(&mut reach, sources, direct, own, &mentions, &written)?;
+    written.sort_unstable();
+    let (structs, types, qualified_types) = scoped_types(
+        reach.declared,
+        &mut reach.functions,
+        sources,
+        direct,
+        own,
+        &mentions,
+        &written,
+    )?;
     let (functions, qualified_calls) = scoped(
-        &reach,
+        reach.functions,
         sources,
         direct,
         own.functions,
@@ -230,7 +243,22 @@ enum Declared {
     Type(TypeAlias),
 }
 
+/// Borrowed view of a [`Declared`], avoiding clones when comparing against
+/// the using document's own declarations.
+#[derive(Clone, Copy)]
+enum DeclaredRef<'a> {
+    Struct(&'a StructDecl),
+    Type(&'a TypeAlias),
+}
+
 impl Declared {
+    fn as_ref(&self) -> DeclaredRef<'_> {
+        match self {
+            Declared::Struct(d) => DeclaredRef::Struct(d),
+            Declared::Type(d) => DeclaredRef::Type(d),
+        }
+    }
+
     fn name(&self) -> &str {
         match self {
             Declared::Struct(d) => &d.name.value,
@@ -241,37 +269,50 @@ impl Declared {
     /// Whether `other` declares the same: a struct with the same fields in
     /// the same order, or a type of the same target.
     fn same(&self, other: &Declared) -> bool {
+        self.same_ref(other.as_ref())
+    }
+
+    fn same_ref(&self, other: DeclaredRef<'_>) -> bool {
         match (self, other) {
-            (Declared::Struct(a), Declared::Struct(b)) => a
+            (Declared::Struct(a), DeclaredRef::Struct(b)) => a
                 .fields
                 .iter()
                 .map(|(name, ty)| (&name.value, &ty.value))
                 .eq(b.fields.iter().map(|(name, ty)| (&name.value, &ty.value))),
-            (Declared::Type(a), Declared::Type(b)) => a.target.value == b.target.value,
+            (Declared::Type(a), DeclaredRef::Type(b)) => a.target.value == b.target.value,
             _ => false,
         }
     }
 
-    /// The names it writes for types: its fields' types, or its target's;
+    /// Visits the names it writes for types: its fields' types, or its target's;
     /// an enum's variants name none.
-    fn names(&self) -> Vec<String> {
-        let names = std::cell::RefCell::new(Vec::new());
-        let note = |name: &str| {
-            names.borrow_mut().push(name.to_string());
-            None
-        };
+    fn visit_names<'a>(&'a self, mut seen: impl FnMut(&'a str)) {
         match self {
             Declared::Struct(d) => {
                 for (_, ty) in &d.fields {
-                    renamed_type(&ty.value, &note);
+                    visit_type_words(&ty.value, &mut seen);
                 }
             }
             Declared::Type(d) if d.variants().is_none() => {
-                renamed_type(&d.target.value, &note);
+                visit_type_words(&d.target.value, seen);
             }
             Declared::Type(_) => {}
         }
-        names.into_inner()
+    }
+
+    /// Like [`Declared::visit_names`], stopping early as soon as `predicate`
+    /// returns `true`.
+    fn visit_names_until<'a>(&'a self, mut predicate: impl FnMut(&'a str) -> bool) -> bool {
+        match self {
+            Declared::Struct(d) => d
+                .fields
+                .iter()
+                .any(|(_, ty)| visit_type_words_until(&ty.value, &mut predicate)),
+            Declared::Type(d) if d.variants().is_none() => {
+                visit_type_words_until(&d.target.value, predicate)
+            }
+            Declared::Type(_) => false,
+        }
     }
 
     /// This declaration as written in `document`.
@@ -331,17 +372,31 @@ impl Declared {
     }
 }
 
-/// The declarations of `name` the document `file` reaches, by their place
-/// in `declared`: its own, or else those of the documents it uses.
-fn reaching_from(
+/// Whether `decl`'s signature or body names a struct or type matching
+/// `predicate`, visiting the exact names [`FnDecl::retyped`] consults and
+/// stopping early.
+fn fn_retype_names_until<'a>(decl: &'a FnDecl, mut predicate: impl FnMut(&'a str) -> bool) -> bool {
+    decl.args
+        .iter()
+        .any(|(_, ty)| visit_type_words_until(&ty.value, &mut predicate))
+        || visit_type_words_until(&decl.ret.value, &mut predicate)
+        || visit_block_until(&decl.body, &mut |name, call| !call && predicate(name))
+}
+
+/// The declarations among `candidates` (those of one name) the document `file`
+/// reaches, by their place in `declared`: its own, or else those of the
+/// documents it uses.
+fn reaching_from_candidates(
     declared: &[(Declared, Vec<usize>)],
+    candidates: &[usize],
     sources: &[Source<'_>],
     file: usize,
-    name: &str,
 ) -> Vec<usize> {
     let of = |within: &dyn Fn(usize) -> bool| -> Vec<usize> {
-        (0..declared.len())
-            .filter(|&i| declared[i].0.name() == name && declared[i].1.iter().any(|&f| within(f)))
+        candidates
+            .iter()
+            .copied()
+            .filter(|&i| declared[i].1.iter().any(|&f| within(f)))
             .collect()
     };
     let own = of(&|f| f == file);
@@ -355,33 +410,36 @@ fn reaching_from(
 /// Whether the declaration at `at` is alike to the using document's own
 /// `mine`: written alike, and each name it writes reaching, from every
 /// document that writes it, what that name reaches from the using
-/// document, which sees its own declarations (`own_decl`) or else those of
+/// document, which sees its own declarations (`own_by_name`) or else those of
 /// the documents it uses (`direct`).
+#[allow(clippy::too_many_arguments)]
 fn alike_to_own(
     declared: &[(Declared, Vec<usize>)],
+    by_name: &HashMap<&str, Slot>,
     sources: &[Source<'_>],
     direct: &[usize],
-    own_decl: &dyn Fn(&str) -> Option<Declared>,
+    own_by_name: &HashMap<&str, DeclaredRef<'_>>,
     at: usize,
-    mine: &Declared,
+    mine: DeclaredRef<'_>,
     depth: usize,
 ) -> bool {
     let (decl, files) = &declared[at];
-    if depth > 16 || !decl.same(mine) {
+    if depth > 16 || !decl.same_ref(mine) {
         return false;
     }
-    decl.names().iter().all(|name| {
-        let used: Vec<usize> = (0..declared.len())
-            .filter(|&i| {
-                declared[i].0.name() == name && declared[i].1.iter().any(|f| direct.contains(f))
-            })
+    !decl.visit_names_until(|name| {
+        let candidates = by_name.get(name).map_or(&[][..], Slot::as_slice);
+        let used: Vec<usize> = candidates
+            .iter()
+            .copied()
+            .filter(|&i| declared[i].1.iter().any(|f| direct.contains(f)))
             .collect();
-        let theirs = own_decl(name);
-        files.iter().all(|&file| {
-            let reached = reaching_from(declared, sources, file, name);
-            match &theirs {
+        let theirs = own_by_name.get(name).copied();
+        !files.iter().all(|&file| {
+            let reached = reaching_from_candidates(declared, candidates, sources, file);
+            match theirs {
                 Some(own) => matches!(reached.as_slice(), [one]
-                    if alike_to_own(declared, sources, direct, own_decl, *one, own, depth + 1)),
+                    if alike_to_own(declared, by_name, sources, direct, own_by_name, *one, own, depth + 1)),
                 None => reached == used,
             }
         })
@@ -399,6 +457,7 @@ impl Reach {
     fn of(sources: &[Source<'_>]) -> Self {
         let mut functions = Vec::new();
         let mut declared: Vec<(Declared, Vec<usize>)> = Vec::new();
+        let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
         for (file, source) in sources.iter().enumerate() {
             // Each declaration knows where it was written, and as what.
             let document: std::sync::Arc<str> = source.name.as_str().into();
@@ -433,16 +492,24 @@ impl Reach {
                     })
                 }));
             for decl in mine {
-                match declared
-                    .iter_mut()
-                    .find(|(d, _)| d.name() == decl.name() && d.same(&decl))
-                {
-                    Some((_, files)) => {
+                let existing = by_name.get(decl.name()).and_then(|indices| {
+                    indices.iter().copied().find(|&i| declared[i].0.same(&decl))
+                });
+                match existing {
+                    Some(i) => {
+                        let files = &mut declared[i].1;
                         if !files.contains(&file) {
                             files.push(file);
                         }
                     }
-                    None => declared.push((decl, vec![file])),
+                    None => {
+                        let index = declared.len();
+                        by_name
+                            .entry(decl.name().to_owned())
+                            .or_default()
+                            .push(index);
+                        declared.push((decl, vec![file]));
+                    }
                 }
             }
         }
@@ -451,14 +518,22 @@ impl Reach {
         // writes them: those that reach others are another declaration.
         while let Some((at, apart)) = (0..declared.len()).find_map(|at| {
             let (decl, files) = &declared[at];
+            if files.len() < 2 {
+                return None;
+            }
+            let mut names: Vec<&str> = Vec::new();
+            decl.visit_names(|name| names.push(name));
             let reached = |file: usize| -> Vec<Vec<usize>> {
-                decl.names()
+                names
                     .iter()
-                    .map(|name| reaching_from(&declared, sources, file, name))
+                    .map(|name| {
+                        let candidates = by_name.get(*name).map_or(&[][..], Vec::as_slice);
+                        reaching_from_candidates(&declared, candidates, sources, file)
+                    })
                     .collect()
             };
             let first = reached(files[0]);
-            let apart: Vec<usize> = files
+            let apart: Vec<usize> = files[1..]
                 .iter()
                 .copied()
                 .filter(|&file| reached(file) != first)
@@ -468,6 +543,10 @@ impl Reach {
             declared[at].1.retain(|file| !apart.contains(file));
             let document: std::sync::Arc<str> = sources[apart[0]].name.as_str().into();
             let decl = declared[at].0.written_in(document);
+            let index = declared.len();
+            if let Some(indices) = by_name.get_mut(decl.name()) {
+                indices.push(index);
+            }
             declared.push((decl, apart));
         }
         Self {
@@ -494,48 +573,14 @@ fn closure(from: &[usize], out: &mut BTreeSet<usize>) {
 /// two declarations of, and declares neither, is refused where that
 /// document names it.
 fn scoped_types(
-    reach: &mut Reach,
+    declared: Vec<(Declared, Vec<usize>)>,
+    functions: &mut Vec<(FnDecl, usize)>,
     sources: &[Source<'_>],
     direct: &[usize],
     own: Own<'_>,
     mentions: &dyn Fn(&str) -> bool,
     written: &[String],
 ) -> Result<(Vec<StructDecl>, Vec<TypeAlias>, QualifiedNames), String> {
-    let named = |name: &str| {
-        reach
-            .declared
-            .iter()
-            .filter(|(d, _)| d.name() == name)
-            .count()
-    };
-    // What the using document declares itself of a name, if anything: a
-    // declaration alike to the one it reaches is that one.
-    let own_decl = |name: &str| -> Option<Declared> {
-        own.structs
-            .iter()
-            .find(|d| d.name.value == name)
-            .map(|d| Declared::Struct(d.clone()))
-            .or_else(|| {
-                own.types
-                    .iter()
-                    .find(|d| d.name.value == name)
-                    .map(|d| Declared::Type(d.clone()))
-            })
-    };
-    let alike = |at: usize, mine: &Declared| {
-        alike_to_own(&reach.declared, sources, direct, &own_decl, at, mine, 0)
-    };
-    let own_differs = |name: &str| {
-        own_decl(name).is_some_and(|mine| {
-            (0..reach.declared.len())
-                .any(|at| reach.declared[at].0.name() == name && !alike(at, &mine))
-        })
-    };
-    let clashing = |name: &str| named(name) > 1 || own_differs(name);
-    // A reached declaration the using document makes alike itself is its
-    // own, and is not gathered again.
-    let own_alike =
-        |at: usize| own_decl(reach.declared[at].0.name()).is_some_and(|mine| alike(at, &mine));
     let split = |declared: Vec<Declared>| {
         let mut structs = Vec::new();
         let mut types = Vec::new();
@@ -547,227 +592,286 @@ fn scoped_types(
         }
         (structs, types)
     };
-    let mut top = BTreeSet::new();
-    closure(direct, &mut top);
-    // Nothing declared twice, nothing the using document declares, and
-    // nothing it mentions but does not see: every name is plain, as
-    // written.
-    let reached_from = |file: usize| {
-        let mut reached = BTreeSet::new();
-        closure(&sources[file].uses, &mut reached);
-        reached
-    };
-    let declared = &reach.declared;
-    // The declarations of `name` a set of documents reaches.
-    let reaching = |name: &str, reached: &BTreeSet<usize>| -> Vec<usize> {
-        (0..declared.len())
-            .filter(|&i| {
-                declared[i].0.name() == name
-                    && declared[i].1.iter().any(|file| reached.contains(file))
-            })
-            .collect()
-    };
-    // The declarations a name qualified by a package reaches from a set of
-    // documents: those of its name in that package's documents among them.
-    let reaching_qualified = |name: &str, reached: &BTreeSet<usize>| -> Vec<usize> {
-        let Some((package, plain)) = qualified(name) else {
-            return Vec::new();
+    enum ScopedTypes {
+        Fast(Vec<bool>),
+        Slow {
+            out: Vec<Declared>,
+            functions: Vec<(FnDecl, usize)>,
+            qualified: QualifiedNames,
+        },
+    }
+    let outcome = {
+        let by_name = index_slots(&declared, |(d, _)| d.name());
+        let named = |name: &str| by_name.get(name).map_or(0, |slot| slot.as_slice().len());
+        // What the using document declares itself of a name, if anything: a
+        // declaration alike to the one it reaches is that one.
+        let mut own_by_name: HashMap<&str, DeclaredRef<'_>> =
+            HashMap::with_capacity(own.structs.len() + own.types.len());
+        for d in own.structs {
+            own_by_name
+                .entry(d.name.value.as_str())
+                .or_insert(DeclaredRef::Struct(d));
+        }
+        for d in own.types {
+            own_by_name
+                .entry(d.name.value.as_str())
+                .or_insert(DeclaredRef::Type(d));
+        }
+        let alike = |at: usize, mine: DeclaredRef<'_>| {
+            alike_to_own(
+                &declared,
+                &by_name,
+                sources,
+                direct,
+                &own_by_name,
+                at,
+                mine,
+                0,
+            )
         };
-        (0..declared.len())
-            .filter(|&i| {
-                declared[i].0.name() == plain
-                    && declared[i].1.iter().any(|&file| {
+        let own_differs = |name: &str| {
+            own_by_name.get(name).is_some_and(|&mine| {
+                by_name
+                    .get(name)
+                    .is_some_and(|slot| slot.as_slice().iter().any(|&at| !alike(at, mine)))
+            })
+        };
+        let clashing = |name: &str| named(name) > 1 || own_differs(name);
+        // A reached declaration the using document makes alike itself is its
+        // own, and is not gathered again.
+        let own_alike = |at: usize| {
+            own_by_name
+                .get(declared[at].0.name())
+                .is_some_and(|&mine| alike(at, mine))
+        };
+        let mut top = BTreeSet::new();
+        closure(direct, &mut top);
+        let reaches: Vec<OnceCell<BTreeSet<usize>>> =
+            (0..sources.len()).map(|_| OnceCell::new()).collect();
+        let reached_for = |file: usize| -> &BTreeSet<usize> {
+            reaches[file].get_or_init(|| {
+                let mut reached = BTreeSet::new();
+                closure(&sources[file].uses, &mut reached);
+                reached
+            })
+        };
+        // The declarations of `name` a set of documents reaches.
+        let reaching = |name: &str, reached: &BTreeSet<usize>| -> Vec<usize> {
+            let Some(slot) = by_name.get(name) else {
+                return Vec::new();
+            };
+            slot.as_slice()
+                .iter()
+                .copied()
+                .filter(|&i| declared[i].1.iter().any(|file| reached.contains(file)))
+                .collect()
+        };
+        // The declarations a name qualified by a package reaches from a set of
+        // documents: those of its name in that package's documents among them.
+        let reaching_qualified = |name: &str, reached: &BTreeSet<usize>| -> Vec<usize> {
+            let Some((package, plain)) = qualified(name) else {
+                return Vec::new();
+            };
+            let Some(slot) = by_name.get(plain) else {
+                return Vec::new();
+            };
+            slot.as_slice()
+                .iter()
+                .copied()
+                .filter(|&i| {
+                    declared[i].1.iter().any(|&file| {
                         reached.contains(&file) && sources[file].package.as_deref() == Some(package)
                     })
-            })
-            .collect()
-    };
-    // A gathered declaration or function naming a type qualified by a package.
-    let names_qualified = {
-        let found = std::cell::Cell::new(false);
-        let look = |name: &str| {
-            if qualified(name).is_some() {
-                found.set(true);
-            }
-            None
+                })
+                .collect()
         };
-        for (decl, _) in declared {
-            let _ = decl.renamed(decl.name().to_owned(), &look);
-        }
-        for (decl, _) in &reach.functions {
-            let _ = decl.retyped(&look);
-        }
-        found.get()
-    };
-    // A name a gathered document declares, which a gathered declaration
-    // or function names from a document that neither declares nor sees it.
-    let unseen = |file: usize, name: &str| {
-        declared.iter().any(|(d, _)| d.name() == name)
+        // A name a gathered document declares, which a gathered declaration
+        // or function names from a document that neither declares nor sees it.
+        let unseen = |file: usize, name: &str| {
+            let Some(slot) = by_name.get(name) else {
+                return false;
+            };
+            let indices = slot.as_slice();
+            if indices.iter().any(|&i| declared[i].1.contains(&file)) {
+                return false;
+            }
+            let reached = reached_for(file);
+            !indices
+                .iter()
+                .any(|&i| declared[i].1.iter().any(|f| reached.contains(f)))
+        };
+        // Nothing declared twice, nothing the using document declares, and
+        // nothing it mentions but does not see: every name is plain, as
+        // written.
+        let seen = |files: &[usize]| files.iter().any(|file| top.contains(file));
+        let fast = written.is_empty()
             && !declared
                 .iter()
-                .any(|(d, files)| d.name() == name && files.contains(&file))
-            && reaching(name, &reached_from(file)).is_empty()
-    };
-    let names_unseen = {
-        let found = std::cell::Cell::new(false);
-        let look = |file: usize| {
-            let found = &found;
-            move |name: &str| {
-                if !found.get() && unseen(file, name) {
-                    found.set(true);
-                }
-                None
-            }
-        };
-        for (decl, files) in declared {
-            let _ = decl.renamed(decl.name().to_owned(), &look(files[0]));
-        }
-        for (decl, file) in &reach.functions {
-            let _ = decl.retyped(&look(*file));
-        }
-        found.get()
-    };
-    let seen = |files: &Vec<usize>| files.iter().any(|file| top.contains(file));
-    if !names_unseen
-        && !names_qualified
-        && written.is_empty()
-        && !reach
-            .declared
-            .iter()
-            .any(|(d, files)| clashing(d.name()) || (!seen(files) && mentions(d.name())))
-    {
-        let (structs, types) = split(
-            reach
-                .declared
-                .iter()
-                .enumerate()
-                .filter(|&(at, _)| !own_alike(at))
-                .map(|(_, (d, _))| d.clone())
-                .collect(),
-        );
-        return Ok((structs, types, Vec::new()));
-    }
-    // Plain: the one the using document sees by its name, or the only
-    // one of its name, which the document neither declares nor mentions.
-    let plain = |i: usize| {
-        let name = declared[i].0.name();
-        (!own_differs(name) && reaching(name, &top) == [i])
-            || (named(name) == 1 && own_decl(name).is_none() && !mentions(name))
-    };
-    let out_name = |i: usize| {
-        let name = declared[i].0.name();
-        if plain(i) {
-            name.to_owned()
+                .any(|(d, files)| clashing(d.name()) || (!seen(files) && mentions(d.name())))
+            && !declared.iter().any(|(decl, files)| {
+                let file = files[0];
+                decl.visit_names_until(|name| qualified(name).is_some() || unseen(file, name))
+            })
+            && !functions.iter().any(|(decl, file)| {
+                let file = *file;
+                fn_retype_names_until(decl, |name| qualified(name).is_some() || unseen(file, name))
+            });
+        if fast {
+            Ok(ScopedTypes::Fast(
+                (0..declared.len()).map(|at| !own_alike(at)).collect(),
+            ))
         } else {
-            scoped_name(name, &sources[declared[i].1[0]].name)
-        }
-    };
-    // How a document names what it sees: the declaration it makes itself,
-    // or the one it reaches; two it reaches and neither its own is refused.
-    let mut refused: Option<String> = None;
-    let mut reaches: HashMap<usize, BTreeSet<usize>> = HashMap::new();
-    let mut view = |file: usize, name: &str, refused: &mut Option<String>| -> Option<String> {
-        // A qualified name: the one declaration of its name in that
-        // package's documents this one uses.
-        if qualified(name).is_some() {
-            let reached = reaches.entry(file).or_insert_with(|| reached_from(file));
-            return match reaching_qualified(name, reached).as_slice() {
-                [one] => Some(out_name(*one)),
-                _ => {
-                    refused.get_or_insert_with(|| {
-                        unreached(sources, reached, &sources[file].name, name, &|source| {
-                            source
-                                .structs
-                                .iter()
-                                .map(|d| d.name.value.clone())
-                                .chain(source.types.iter().map(|d| d.name.value.clone()))
-                                .collect()
-                        })
-                    });
-                    None
-                }
+            // Plain: the one the using document sees by its name, or the only
+            // one of its name, which the document neither declares nor mentions.
+            let plain = |i: usize| {
+                let name = declared[i].0.name();
+                (!own_differs(name) && reaching(name, &top) == [i])
+                    || (named(name) == 1 && !own_by_name.contains_key(name) && !mentions(name))
             };
-        }
-        let target = match (0..declared.len())
-            .find(|&i| declared[i].0.name() == name && declared[i].1.contains(&file))
-        {
-            Some(i) => i,
-            None => {
-                let reached = reaches.entry(file).or_insert_with(|| reached_from(file));
-                let found = reaching(name, reached);
-                match found.as_slice() {
-                    // Declared by a gathered document this one does not
-                    // see: a name no declaration holds.
-                    [] if declared.iter().any(|(d, _)| d.name() == name) => {
-                        return Some(unseen_name(name));
+            let out_names: Vec<String> = (0..declared.len())
+                .map(|i| {
+                    let name = declared[i].0.name();
+                    if plain(i) {
+                        name.to_owned()
+                    } else {
+                        scoped_name(name, &sources[declared[i].1[0]].name)
                     }
-                    [] => return None,
-                    [one] => *one,
+                })
+                .collect();
+            // How a document names what it sees: the declaration it makes itself,
+            // or the one it reaches; two it reaches and neither its own is refused.
+            let refused: RefCell<Option<String>> = RefCell::new(None);
+            let view = |file: usize, name: &str| -> Option<String> {
+                // A qualified name: the one declaration of its name in that
+                // package's documents this one uses.
+                if qualified(name).is_some() {
+                    let reached = reached_for(file);
+                    return match reaching_qualified(name, reached).as_slice() {
+                        [one] => Some(out_names[*one].clone()),
+                        _ => {
+                            refused.borrow_mut().get_or_insert_with(|| {
+                                unreached(sources, reached, &sources[file].name, name, &|source| {
+                                    source
+                                        .structs
+                                        .iter()
+                                        .map(|d| d.name.value.clone())
+                                        .chain(source.types.iter().map(|d| d.name.value.clone()))
+                                        .collect()
+                                })
+                            });
+                            None
+                        }
+                    };
+                }
+                let slot = by_name.get(name)?;
+                let indices = slot.as_slice();
+                let target = match indices
+                    .iter()
+                    .copied()
+                    .find(|&i| declared[i].1.contains(&file))
+                {
+                    Some(i) => i,
+                    None => {
+                        let reached = reached_for(file);
+                        let mut found = indices
+                            .iter()
+                            .copied()
+                            .filter(|&i| declared[i].1.iter().any(|f| reached.contains(f)));
+                        match (found.next(), found.next()) {
+                            // Declared by a gathered document this one does not
+                            // see: a name no declaration holds.
+                            (None, _) => return Some(unseen_name(name)),
+                            (Some(one), None) => one,
+                            (Some(first), Some(second)) => {
+                                let mut files = vec![
+                                    sources[declared[first].1[0]].name.as_str(),
+                                    sources[declared[second].1[0]].name.as_str(),
+                                ];
+                                files
+                                    .extend(found.map(|i| sources[declared[i].1[0]].name.as_str()));
+                                refused.borrow_mut().get_or_insert_with(|| {
+                                    format!(
+                                        "`{name}` is declared differently by {}, which {} uses: declare `{name}` in it, or rename one of them",
+                                        files.join(" and "),
+                                        sources[file].name
+                                    )
+                                });
+                                return None;
+                            }
+                        }
+                    }
+                };
+                let renamed = out_names[target].as_str();
+                (renamed != name).then(|| renamed.to_owned())
+            };
+            let mut out = Vec::with_capacity(declared.len());
+            for (i, (decl, files)) in declared.iter().enumerate() {
+                if own_alike(i) {
+                    continue;
+                }
+                let rename = |name: &str| view(files[0], name);
+                out.push(decl.renamed(out_names[i].clone(), &rename));
+            }
+            let retyped_functions: Vec<(FnDecl, usize)> = functions
+                .iter()
+                .map(|(decl, file)| {
+                    let rename = |name: &str| view(*file, name);
+                    (decl.retyped(&rename), *file)
+                })
+                .collect();
+            // The using document's own qualified names: the declaration each
+            // reaches from what it uses, by the name it holds there.
+            let mut qualified_names = Vec::new();
+            for name in written {
+                match reaching_qualified(name, &top).as_slice() {
+                    [one] => qualified_names.push((name.clone(), out_names[*one].clone())),
+                    [] => {}
                     many => {
                         let files: Vec<&str> = many
                             .iter()
                             .map(|&i| sources[declared[i].1[0]].name.as_str())
                             .collect();
-                        refused.get_or_insert_with(|| {
+                        refused.borrow_mut().get_or_insert_with(|| {
                             format!(
-                                "`{name}` is declared differently by {}, which {} uses: declare `{name}` in it, or rename one of them",
-                                files.join(" and "),
-                                sources[file].name
+                                "`{name}` is declared differently by {}, of one package",
+                                files.join(" and ")
                             )
                         });
-                        return None;
                     }
                 }
             }
-        };
-        let renamed = out_name(target);
-        (renamed != name).then_some(renamed)
-    };
-    let mut out = Vec::with_capacity(declared.len());
-    for (i, (decl, files)) in declared.iter().enumerate() {
-        if own_alike(i) {
-            continue;
-        }
-        let names = std::cell::RefCell::new(|name: &str| view(files[0], name, &mut refused));
-        let rename = |name: &str| (names.borrow_mut())(name);
-        out.push(decl.renamed(out_name(i), &rename));
-    }
-    let functions: Vec<(FnDecl, usize)> = reach
-        .functions
-        .iter()
-        .map(|(decl, file)| {
-            let names = std::cell::RefCell::new(|name: &str| view(*file, name, &mut refused));
-            let rename = |name: &str| (names.borrow_mut())(name);
-            (decl.retyped(&rename), *file)
-        })
-        .collect();
-    // The using document's own qualified names: the declaration each
-    // reaches from what it uses, by the name it holds there.
-    let mut qualified_names = Vec::new();
-    for name in written {
-        match reaching_qualified(name, &top).as_slice() {
-            [one] => qualified_names.push((name.clone(), out_name(*one))),
-            [] => {}
-            many => {
-                let files: Vec<&str> = many
-                    .iter()
-                    .map(|&i| sources[declared[i].1[0]].name.as_str())
-                    .collect();
-                refused.get_or_insert_with(|| {
-                    format!(
-                        "`{name}` is declared differently by {}, of one package",
-                        files.join(" and ")
-                    )
-                });
+            if let Some(refused) = refused.into_inner() {
+                Err(refused)
+            } else {
+                Ok(ScopedTypes::Slow {
+                    out,
+                    functions: retyped_functions,
+                    qualified: qualified_names,
+                })
             }
         }
+    }?;
+    match outcome {
+        ScopedTypes::Fast(keep) => {
+            let (structs, types) = split(
+                declared
+                    .into_iter()
+                    .zip(keep)
+                    .filter_map(|((d, _), keep)| keep.then_some(d))
+                    .collect(),
+            );
+            Ok((structs, types, Vec::new()))
+        }
+        ScopedTypes::Slow {
+            out,
+            functions: retyped,
+            qualified,
+        } => {
+            *functions = retyped;
+            let (structs, types) = split(out);
+            Ok((structs, types, qualified))
+        }
     }
-    if let Some(refused) = refused {
-        return Err(refused);
-    }
-    reach.functions = functions;
-    let (structs, types) = split(out);
-    Ok((structs, types, qualified_names))
 }
 
 /// The gathered functions, each under one name in the using document's
@@ -779,7 +883,7 @@ fn scoped_types(
 /// its own document's view. A function of a builtin's name stands for it
 /// in its own document only: everywhere else the name is the builtin's.
 fn scoped(
-    reach: &Reach,
+    functions: Vec<(FnDecl, usize)>,
     sources: &[Source<'_>],
     direct: &[usize],
     own: &[FnDecl],
@@ -787,192 +891,201 @@ fn scoped(
     mentions: &dyn Fn(&str) -> bool,
     written: &[String],
 ) -> Result<(Vec<FnDecl>, QualifiedNames), String> {
-    // Which documents declare each name.
-    let mut declaring: HashMap<&str, Vec<usize>> = HashMap::new();
-    for (decl, file) in &reach.functions {
-        let files = declaring.entry(decl.name.value.as_str()).or_default();
-        if !files.contains(file) {
-            files.push(*file);
+    let slow = {
+        // Which documents declare each name.
+        let mut declaring: HashMap<&str, Slot> = HashMap::with_capacity(functions.len());
+        for (decl, file) in &functions {
+            declaring
+                .entry(decl.name.value.as_str())
+                .and_modify(|slot| slot.push_unique(*file))
+                .or_insert(Slot::One(*file));
         }
-    }
-    let hides = |name: &str| is_builtin(name);
-    // Nothing declared twice, nothing the user shadows and no builtin
-    // hidden: every name is plain, as written.
-    let clashing = |name: &str| {
-        declaring.get(name).is_some_and(|files| files.len() > 1)
-            || own.iter().any(|f| f.name.value == name)
-            || hides(name)
-    };
-    // What the using document sees: what it uses.
-    let mut top = BTreeSet::new();
-    closure(direct, &mut top);
-    // The document a name reaches from `reached`: one declaring it.
-    let resolve = |name: &str, reached: &BTreeSet<usize>| -> Option<usize> {
-        let files: Vec<usize> = declaring
-            .get(name)?
-            .iter()
-            .copied()
-            .filter(|file| reached.contains(file))
-            .collect();
-        (files.len() == 1).then(|| files[0])
-    };
-    let mut reaches: HashMap<usize, BTreeSet<usize>> = HashMap::new();
-    for (_, file) in &reach.functions {
-        reaches.entry(*file).or_insert_with(|| {
-            let mut reached = BTreeSet::new();
-            closure(&sources[*file].uses, &mut reached);
-            reached
-        });
-    }
-    // A call a gathered function makes to a name a gathered document
-    // declares, which its own document neither declares nor sees: it
-    // reaches no declaration, wherever the function is called from.
-    let unseen = |name: &str, file: usize| {
-        declaring
-            .get(name)
-            .is_some_and(|files| !files.contains(&file))
-            && !hides(name)
-            && resolve(name, &reaches[&file]).is_none()
-    };
-    let calls_unseen = reach.functions.iter().any(|(decl, file)| {
-        let mut found = false;
-        crate::rename::visit_block(&decl.body, &mut |name, call| {
-            found = found || (call && unseen(name, *file));
-        });
-        found
-    });
-    let calls_qualified = reach.functions.iter().any(|(decl, _)| {
-        let mut found = false;
-        crate::rename::visit_block(&decl.body, &mut |name, call| {
-            found = found || (call && qualified(name).is_some());
-        });
-        found
-    });
-    if !calls_unseen
-        && !calls_qualified
-        && written.is_empty()
-        && !reach.functions.iter().any(|(decl, file)| {
-            clashing(&decl.name.value) || (!top.contains(file) && mentions(&decl.name.value))
-        })
-    {
-        return Ok((
-            reach
-                .functions
-                .iter()
-                .map(|(decl, _)| decl.clone())
-                .collect(),
-            Vec::new(),
-        ));
-    }
-    // The document a qualified call reaches from `reached`: the one of
-    // that package's documents among them declaring its name; `Err` when
-    // none or several do.
-    let resolve_qualified = |name: &str, reached: &BTreeSet<usize>| -> Result<usize, Vec<usize>> {
-        let (package, plain) = qualified(name).unwrap_or(("", name));
-        let files: Vec<usize> = declaring
-            .get(plain)
-            .map(|files| {
-                files
-                    .iter()
-                    .copied()
-                    .filter(|&file| {
-                        reached.contains(&file) && sources[file].package.as_deref() == Some(package)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        match files.as_slice() {
-            [one] => Ok(*one),
-            _ => Err(files),
-        }
-    };
-    let functions_of = |source: &Source<'_>| -> Vec<String> {
-        source
-            .functions
-            .iter()
-            .map(|d| d.name.value.clone())
-            .collect()
-    };
-    let refused: std::cell::RefCell<Option<String>> = std::cell::RefCell::new(None);
-    let seen_by_user = |name: &str, file: usize| {
-        !hides(name)
-            && !own.iter().any(|f| f.name.value == name)
-            && resolve(name, &top) == Some(file)
-    };
-    // A function the using document neither sees, nor mentions, nor
-    // shares a name with another of keeps its name: nothing reaches for
-    // it by that name but the documents that see it.
-    let unique_unmentioned = |name: &str| {
-        declaring.get(name).is_some_and(|files| files.len() == 1)
-            && !own.iter().any(|f| f.name.value == name)
-            && !hides(name)
-            && !mentions(name)
-    };
-    let internal = |name: &str, file: usize| {
-        if seen_by_user(name, file) || unique_unmentioned(name) {
-            name.to_owned()
-        } else {
-            scoped_name(name, &sources[file].name)
-        }
-    };
-    let mut out = Vec::with_capacity(reach.functions.len());
-    for (decl, file) in &reach.functions {
-        let file = *file;
-        let reached = &reaches[&file];
-        let declares = |name: &str| {
+        let own_names: HashSet<&str> = own.iter().map(|f| f.name.value.as_str()).collect();
+        let hides = |name: &str| is_builtin(name);
+        // Nothing declared twice, nothing the user shadows and no builtin
+        // hidden: every name is plain, as written.
+        let clashing = |name: &str| {
             declaring
                 .get(name)
-                .is_some_and(|files| files.contains(&file))
+                .is_some_and(|files| files.as_slice().len() > 1)
+                || own_names.contains(name)
+                || hides(name)
         };
-        let rename = |name: &str| -> Option<String> {
-            if let Some((_, plain)) = qualified(name) {
-                return match resolve_qualified(name, reached) {
-                    Ok(target) => Some(internal(plain, target)),
-                    Err(_) => {
-                        refused.borrow_mut().get_or_insert_with(|| {
-                            unreached(sources, reached, &sources[file].name, name, &functions_of)
-                        });
-                        None
+        // What the using document sees: what it uses.
+        let mut top = BTreeSet::new();
+        closure(direct, &mut top);
+        // The document a name reaches from `reached`: one declaring it.
+        let resolve = |name: &str, reached: &BTreeSet<usize>| -> Option<usize> {
+            let mut matches = declaring
+                .get(name)?
+                .as_slice()
+                .iter()
+                .copied()
+                .filter(|file| reached.contains(file));
+            let first = matches.next()?;
+            matches.next().is_none().then_some(first)
+        };
+        let reaches: Vec<OnceCell<BTreeSet<usize>>> =
+            (0..sources.len()).map(|_| OnceCell::new()).collect();
+        let reached_for = |file: usize| -> &BTreeSet<usize> {
+            reaches[file].get_or_init(|| {
+                let mut reached = BTreeSet::new();
+                closure(&sources[file].uses, &mut reached);
+                reached
+            })
+        };
+        // A call a gathered function makes to a name a gathered document
+        // declares, which its own document neither declares nor sees: it
+        // reaches no declaration, wherever the function is called from.
+        let unseen = |name: &str, file: usize| {
+            declaring
+                .get(name)
+                .is_some_and(|files| !files.as_slice().contains(&file))
+                && !hides(name)
+                && resolve(name, reached_for(file)).is_none()
+        };
+        let fast = written.is_empty()
+            && !functions.iter().any(|(decl, file)| {
+                clashing(&decl.name.value) || (!top.contains(file) && mentions(&decl.name.value))
+            })
+            && !functions.iter().any(|(decl, file)| {
+                let file = *file;
+                visit_block_until(&decl.body, &mut |name, call| {
+                    call && (qualified(name).is_some() || unseen(name, file))
+                })
+            });
+        if fast {
+            None
+        } else {
+            // The document a qualified call reaches from `reached`: the one of
+            // that package's documents among them declaring its name; `Err` when
+            // none or several do.
+            let resolve_qualified =
+                |name: &str, reached: &BTreeSet<usize>| -> Result<usize, Vec<usize>> {
+                    let (package, plain) = qualified(name).unwrap_or(("", name));
+                    let files: Vec<usize> = declaring
+                        .get(plain)
+                        .map(|files| {
+                            files
+                                .as_slice()
+                                .iter()
+                                .copied()
+                                .filter(|&file| {
+                                    reached.contains(&file)
+                                        && sources[file].package.as_deref() == Some(package)
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    match files.as_slice() {
+                        [one] => Ok(*one),
+                        _ => Err(files),
                     }
                 };
-            }
-            let target = if declares(name) {
-                file
-            } else if hides(name) {
-                return None;
-            } else if unseen(name, file) {
-                return Some(unseen_name(name));
-            } else {
-                resolve(name, reached)?
+            let functions_of = |source: &Source<'_>| -> Vec<String> {
+                source
+                    .functions
+                    .iter()
+                    .map(|d| d.name.value.clone())
+                    .collect()
             };
-            let renamed = internal(name, target);
-            (renamed != name).then_some(renamed)
-        };
-        out.push(decl.renamed(internal(&decl.name.value, file), &rename));
-    }
-    if let Some(refused) = refused.into_inner() {
-        return Err(refused);
-    }
-    // The using document's own qualified calls, by the name each function
-    // it reaches holds.
-    let mut calls = Vec::new();
-    for name in written {
-        match resolve_qualified(name, &top) {
-            Ok(target) => {
-                let plain = qualified(name).map_or(name.as_str(), |(_, plain)| plain);
-                calls.push((name.clone(), internal(plain, target)));
+            let refused: RefCell<Option<String>> = RefCell::new(None);
+            let seen_by_user = |name: &str, file: usize| {
+                !hides(name) && !own_names.contains(name) && resolve(name, &top) == Some(file)
+            };
+            // A function the using document neither sees, nor mentions, nor
+            // shares a name with another of keeps its name: nothing reaches for
+            // it by that name but the documents that see it.
+            let unique_unmentioned = |name: &str| {
+                declaring
+                    .get(name)
+                    .is_some_and(|files| files.as_slice().len() == 1)
+                    && !own_names.contains(name)
+                    && !hides(name)
+                    && !mentions(name)
+            };
+            let keeps_plain =
+                |name: &str, file: usize| seen_by_user(name, file) || unique_unmentioned(name);
+            let internal = |name: &str, file: usize| {
+                if keeps_plain(name, file) {
+                    name.to_owned()
+                } else {
+                    scoped_name(name, &sources[file].name)
+                }
+            };
+            let mut out = Vec::with_capacity(functions.len());
+            for (decl, file) in &functions {
+                let file = *file;
+                let reached = reached_for(file);
+                let declares = |name: &str| {
+                    declaring
+                        .get(name)
+                        .is_some_and(|files| files.as_slice().contains(&file))
+                };
+                let rename = |name: &str| -> Option<String> {
+                    if let Some((_, plain)) = qualified(name) {
+                        return match resolve_qualified(name, reached) {
+                            Ok(target) => Some(internal(plain, target)),
+                            Err(_) => {
+                                refused.borrow_mut().get_or_insert_with(|| {
+                                    unreached(
+                                        sources,
+                                        reached,
+                                        &sources[file].name,
+                                        name,
+                                        &functions_of,
+                                    )
+                                });
+                                None
+                            }
+                        };
+                    }
+                    let target = if declares(name) {
+                        file
+                    } else if hides(name) {
+                        return None;
+                    } else if unseen(name, file) {
+                        return Some(unseen_name(name));
+                    } else {
+                        resolve(name, reached)?
+                    };
+                    (!keeps_plain(name, target)).then(|| scoped_name(name, &sources[target].name))
+                };
+                out.push(decl.renamed(internal(&decl.name.value, file), &rename));
             }
-            Err(files) if files.len() > 1 => {
-                let names: Vec<&str> = files.iter().map(|&f| sources[f].name.as_str()).collect();
-                return Err(format!(
-                    "`{name}` is declared by {}, of one package",
-                    names.join(" and ")
-                ));
+            if let Some(refused) = refused.into_inner() {
+                return Err(refused);
             }
-            Err(_) => {}
+            // The using document's own qualified calls, by the name each function
+            // it reaches holds.
+            let mut calls = Vec::new();
+            for name in written {
+                match resolve_qualified(name, &top) {
+                    Ok(target) => {
+                        let plain = qualified(name).map_or(name.as_str(), |(_, plain)| plain);
+                        calls.push((name.clone(), internal(plain, target)));
+                    }
+                    Err(files) if files.len() > 1 => {
+                        let names: Vec<&str> =
+                            files.iter().map(|&f| sources[f].name.as_str()).collect();
+                        return Err(format!(
+                            "`{name}` is declared by {}, of one package",
+                            names.join(" and ")
+                        ));
+                    }
+                    Err(_) => {}
+                }
+            }
+            Some((out, calls))
         }
+    };
+    match slow {
+        Some(result) => Ok(result),
+        None => Ok((
+            functions.into_iter().map(|(decl, _)| decl).collect(),
+            Vec::new(),
+        )),
     }
-    Ok((out, calls))
 }
 /// A document's own declarations, put in front of each of its Kernels'
 /// own: every Kernel of a document sees what its document declares, with
@@ -1027,12 +1140,12 @@ pub(crate) fn unqualify(document: &mut Document, qualified: &Qualified) {
                 held
             }
         };
-        let functions: Vec<String> = kernel
+        let functions: HashSet<String> = kernel
             .functions
             .iter()
             .map(|f| f.name.value.clone())
             .collect();
-        let types: Vec<String> = kernel
+        let types: HashSet<String> = kernel
             .structs
             .iter()
             .map(|d| d.name.value.clone())
@@ -1083,96 +1196,130 @@ fn for_each_kernel(document: &mut Document, change: &dyn Fn(&mut Kernel)) {
 /// the Kernel holds calls it, so its body is never lowered, and renaming
 /// a body is what putting costs.
 fn put_before(kernel: &mut Kernel, outer: (&[StructDecl], &[TypeAlias], &[FnDecl]), suffix: &str) {
-    let mut names = Vec::new();
-    kernel.names(&mut names);
-    let reached: std::collections::HashSet<*const FnDecl> =
-        crate::reach::reached_by_name(names, outer)
-            .2
-            .into_iter()
-            .map(std::ptr::from_ref)
-            .collect();
     let (structs, types, functions) = outer;
-    let own_fns: Vec<String> = kernel
+    let own_fns: HashSet<&str> = kernel
         .functions
         .iter()
-        .map(|f| f.name.value.clone())
+        .map(|f| f.name.value.as_str())
         .collect();
     // Only a name the shared declarations hold too is renamed:
     // one the using document declares alike is not passed, and the
     // shared functions name the Kernel's own.
-    let own_types: Vec<String> = kernel
-        .structs
-        .iter()
-        .map(|s| s.name.value.clone())
-        .chain(kernel.types.iter().map(|t| t.name.value.clone()))
-        .filter(|name| {
-            structs.iter().any(|d| &d.name.value == name)
-                || types.iter().any(|d| &d.name.value == name)
-        })
+    let own_types: HashSet<&str> = if kernel.structs.is_empty() && kernel.types.is_empty() {
+        HashSet::new()
+    } else {
+        let outer_types: HashSet<&str> = structs
+            .iter()
+            .map(|d| d.name.value.as_str())
+            .chain(types.iter().map(|d| d.name.value.as_str()))
+            .collect();
+        kernel
+            .structs
+            .iter()
+            .map(|s| s.name.value.as_str())
+            .chain(kernel.types.iter().map(|t| t.name.value.as_str()))
+            .filter(|name| outer_types.contains(name))
+            .collect()
+    };
+    // Nothing in the Kernel shadows any outer declaration: prepend directly
+    // without walking ASTs or scanning type strings.
+    if own_fns.is_empty() && own_types.is_empty() {
+        let mut all = structs.to_vec();
+        all.append(&mut kernel.structs);
+        kernel.structs = all;
+        let mut aliases = types.to_vec();
+        aliases.append(&mut kernel.types);
+        kernel.types = aliases;
+        let mut shared = functions.to_vec();
+        shared.append(&mut kernel.functions);
+        kernel.functions = shared;
+        return;
+    }
+    let mut names: HashSet<&str> = HashSet::new();
+    kernel.visit_names(&mut |name| {
+        names.insert(name);
+    });
+    let reached: HashSet<*const FnDecl> = crate::reach::reached_by_name(names, outer)
+        .2
+        .into_iter()
+        .map(std::ptr::from_ref)
         .collect();
-    let call = |name: &str| {
-        own_fns
-            .iter()
-            .any(|own| own == name)
-            .then(|| format!("{name}@{suffix}"))
-    };
-    let ty = |name: &str| {
-        own_types
-            .iter()
-            .any(|own| own == name)
-            .then(|| format!("{name}@{suffix}"))
-    };
+    let has_fn_shadow = !own_fns.is_empty();
+    let has_type_shadow = !own_types.is_empty();
+    let call = |name: &str| own_fns.contains(name).then(|| format!("{name}@{suffix}"));
+    let ty = |name: &str| own_types.contains(name).then(|| format!("{name}@{suffix}"));
     let spanned = |old: &Spanned<String>, value: String| Spanned {
         value,
         span: old.span,
     };
-    let mut all: Vec<StructDecl> = structs
-        .iter()
-        .map(|decl| StructDecl {
-            origin: decl.origin.clone(),
-            name: spanned(
-                &decl.name,
-                ty(&decl.name.value).unwrap_or_else(|| decl.name.value.clone()),
-            ),
-            fields: decl
-                .fields
-                .iter()
-                .map(|(name, t)| (name.clone(), spanned(t, renamed_type(&t.value, &ty))))
-                .collect(),
-        })
-        .collect();
-    all.append(&mut kernel.structs);
-    kernel.structs = all;
-    let mut aliases: Vec<TypeAlias> = types
-        .iter()
-        .map(|alias| TypeAlias {
-            origin: alias.origin.clone(),
-            name: spanned(
-                &alias.name,
-                ty(&alias.name.value).unwrap_or_else(|| alias.name.value.clone()),
-            ),
-            target: spanned(&alias.target, renamed_type(&alias.target.value, &ty)),
-        })
-        .collect();
-    aliases.append(&mut kernel.types);
-    kernel.types = aliases;
+    let mut all: Vec<StructDecl> = if has_type_shadow {
+        structs
+            .iter()
+            .map(|decl| StructDecl {
+                origin: decl.origin.clone(),
+                name: spanned(
+                    &decl.name,
+                    ty(&decl.name.value).unwrap_or_else(|| decl.name.value.clone()),
+                ),
+                fields: decl
+                    .fields
+                    .iter()
+                    .map(|(name, t)| (name.clone(), spanned(t, renamed_type(&t.value, &ty))))
+                    .collect(),
+            })
+            .collect()
+    } else {
+        structs.to_vec()
+    };
+    let mut aliases: Vec<TypeAlias> = if has_type_shadow {
+        types
+            .iter()
+            .map(|alias| TypeAlias {
+                origin: alias.origin.clone(),
+                name: spanned(
+                    &alias.name,
+                    ty(&alias.name.value).unwrap_or_else(|| alias.name.value.clone()),
+                ),
+                target: spanned(&alias.target, renamed_type(&alias.target.value, &ty)),
+            })
+            .collect()
+    } else {
+        types.to_vec()
+    };
     let mut shared: Vec<FnDecl> = functions
         .iter()
         .map(|f| {
             if !reached.contains(&std::ptr::from_ref(f)) {
-                let mut unreached = f.signature_retyped(&ty);
-                if let Some(name) = call(&f.name.value) {
+                let mut unreached = if has_type_shadow {
+                    f.signature_retyped(&ty)
+                } else {
+                    f.clone()
+                };
+                if has_fn_shadow && let Some(name) = call(&f.name.value) {
                     unreached.name.value = name;
                 }
                 return unreached;
             }
-            f.renamed(
-                call(&f.name.value).unwrap_or_else(|| f.name.value.clone()),
-                &call,
-            )
-            .retyped(&ty)
+            match (has_fn_shadow, has_type_shadow) {
+                (true, true) => f
+                    .renamed(
+                        call(&f.name.value).unwrap_or_else(|| f.name.value.clone()),
+                        &call,
+                    )
+                    .retyped(&ty),
+                (true, false) => f.renamed(
+                    call(&f.name.value).unwrap_or_else(|| f.name.value.clone()),
+                    &call,
+                ),
+                (false, true) => f.retyped(&ty),
+                (false, false) => unreachable!(),
+            }
         })
         .collect();
+    all.append(&mut kernel.structs);
+    kernel.structs = all;
+    aliases.append(&mut kernel.types);
+    kernel.types = aliases;
     shared.append(&mut kernel.functions);
     kernel.functions = shared;
 }

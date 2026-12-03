@@ -624,6 +624,43 @@ impl Preparer {
         }
     }
 
+    /// Prepares and finishes `version` on the ordered backend without building
+    /// it on the main backend: for Kernels whose small domains route them to
+    /// the ordered backend, so their first execution waits for nothing and no
+    /// unused device pipeline is built. Where there is no separate ordered
+    /// backend, finishes `version` on the main backend instead.
+    pub fn finish_ordered(&self, version: &KernelVersion) {
+        let Body::Kernel {
+            prepared, routed, ..
+        } = &version.body
+        else {
+            return;
+        };
+        let Some(ordered) = self.ordered.as_deref() else {
+            self.progress.step(version.id(), true, || {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    self.backend.finish(prepared.as_ref())
+                }));
+            });
+            return;
+        };
+        if routed.is_some() {
+            self.progress.step(version.id(), true, || {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    ordered.finish(prepared.as_ref())
+                }));
+            });
+            return;
+        }
+        self.progress.step(version.id(), true, || {
+            if let Some(on_ordered) = version.on_ordered(ordered) {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    ordered.finish(on_ordered)
+                }));
+            }
+        });
+    }
+
     /// Says the Kernels `ids` are about to be prepared or finished here, so
     /// what is watched ([`Runtime::progress`]) counts them before they begin.
     pub fn expect<'a>(&self, ids: impl IntoIterator<Item = &'a KernelId>) {

@@ -289,3 +289,135 @@ fn a_chain_of_small_runs_goes_to_the_processor_whole() {
     assert_eq!(placed[0], ("device", "device"));
     assert_eq!(placed[4..], [("processor", "processor"); 2]);
 }
+
+/// Counting backend that records `prepare` and `finish` calls and can decline
+/// specific Kernel IDs.
+struct CountingBackend {
+    name: &'static str,
+    device: bool,
+    decline: Option<&'static str>,
+    prepared: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    finished: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Backend for CountingBackend {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn has_device(&self) -> bool {
+        self.device
+    }
+
+    fn declines(&self, module: &Validated) -> Option<String> {
+        self.decline
+            .filter(|id| module.manifest.id.to_string() == *id)
+            .map(|_| "declined by test".into())
+    }
+
+    fn prepare(&self, module: &Validated) -> Result<Box<dyn Prepared>, String> {
+        self.prepared
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Stub {
+            name: self.name,
+            device: self.device,
+        }
+        .prepare(module)
+    }
+
+    fn finish(&self, _prepared: &dyn Prepared) {
+        self.finished
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn execute(
+        &self,
+        prepared: &dyn Prepared,
+        module: &Validated,
+        invocation: &Invocation,
+        scope: &mut Scope<'_>,
+    ) -> Result<Vec<Handle>, ExecutionError> {
+        Stub {
+            name: self.name,
+            device: self.device,
+        }
+        .execute(prepared, module, invocation, scope)
+    }
+}
+
+#[test]
+fn finish_ordered_builds_only_on_ordered_backend_without_touching_device() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let dev_prep = Arc::new(AtomicUsize::new(0));
+    let dev_fin = Arc::new(AtomicUsize::new(0));
+    let ord_prep = Arc::new(AtomicUsize::new(0));
+    let ord_fin = Arc::new(AtomicUsize::new(0));
+    let mut runtime = Runtime::with_backends(
+        1 << 16,
+        Box::new(CountingBackend {
+            name: "device",
+            device: true,
+            decline: Some("test.routed@1"),
+            prepared: Arc::clone(&dev_prep),
+            finished: Arc::clone(&dev_fin),
+        }),
+        Some(Box::new(CountingBackend {
+            name: "processor",
+            device: false,
+            decline: None,
+            prepared: Arc::clone(&ord_prep),
+            finished: Arc::clone(&ord_fin),
+        })),
+    );
+    let normal = runtime.load(constant("test.small@1", 0), "").unwrap();
+    let routed = runtime.load(constant("test.routed@1", 0), "").unwrap();
+    assert_eq!(dev_prep.load(Ordering::SeqCst), 1);
+    assert_eq!(ord_prep.load(Ordering::SeqCst), 1);
+    assert_eq!(dev_fin.load(Ordering::SeqCst), 0);
+    assert_eq!(ord_fin.load(Ordering::SeqCst), 0);
+
+    let preparer = runtime.preparer();
+    preparer.finish_ordered(&normal);
+    assert_eq!(
+        dev_fin.load(Ordering::SeqCst),
+        0,
+        "finish_ordered must not compile device pipelines"
+    );
+    assert_eq!(ord_prep.load(Ordering::SeqCst), 2);
+    assert_eq!(ord_fin.load(Ordering::SeqCst), 1);
+
+    // Calling finish_ordered on an already-routed kernel finishes it on ordered
+    // without preparing it a second time.
+    preparer.finish_ordered(&routed);
+    assert_eq!(dev_fin.load(Ordering::SeqCst), 0);
+    assert_eq!(ord_prep.load(Ordering::SeqCst), 2);
+    assert_eq!(ord_fin.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn finish_ordered_falls_back_to_main_when_single_backend() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let prep = Arc::new(AtomicUsize::new(0));
+    let fin = Arc::new(AtomicUsize::new(0));
+    let mut runtime = Runtime::with_backends(
+        1 << 16,
+        Box::new(CountingBackend {
+            name: "jit",
+            device: false,
+            decline: None,
+            prepared: Arc::clone(&prep),
+            finished: Arc::clone(&fin),
+        }),
+        None,
+    );
+    let version = runtime.load(constant("test.single@1", 0), "").unwrap();
+    runtime.preparer().finish_ordered(&version);
+    assert_eq!(prep.load(Ordering::SeqCst), 1);
+    assert_eq!(fin.load(Ordering::SeqCst), 1);
+}

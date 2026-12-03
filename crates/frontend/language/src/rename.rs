@@ -98,81 +98,115 @@ pub(crate) fn in_name(c: char) -> bool {
     c.is_alphanumeric() || c == '_' || c == ':'
 }
 
+/// Visits each name word in a type as written (`Rows<Ray>`, `[Ray; 4]`) using
+/// the exact boundaries of [`renamed_type`].
+pub(crate) fn visit_type_words<'a>(ty: &'a str, mut seen: impl FnMut(&'a str)) {
+    for word in ty.split(|c: char| !in_name(c)) {
+        if !word.is_empty() {
+            seen(word);
+        }
+    }
+}
+
+/// Like [`visit_type_words`], stopping early as soon as `predicate` returns `true`.
+pub(crate) fn visit_type_words_until<'a>(
+    ty: &'a str,
+    mut predicate: impl FnMut(&'a str) -> bool,
+) -> bool {
+    ty.split(|c: char| !in_name(c))
+        .any(|word| !word.is_empty() && predicate(word))
+}
+
 /// A type as written, `Rows<Ray>` or `[Ray; 4]`, with each name in it
 /// that `rename` maps written by the new name instead.
 pub fn renamed_type(ty: &str, rename: &dyn Fn(&str) -> Option<String>) -> String {
     let mut out = String::with_capacity(ty.len());
-    let mut word = String::new();
-    let flush = |word: &mut String, out: &mut String| {
-        if !word.is_empty() {
-            match rename(word) {
-                Some(new) => out.push_str(&new),
-                None => out.push_str(word),
-            }
-            word.clear();
-        }
-    };
-    for c in ty.chars() {
+    let mut word_start: Option<usize> = None;
+    for (idx, c) in ty.char_indices() {
         if in_name(c) {
-            word.push(c);
+            if word_start.is_none() {
+                word_start = Some(idx);
+            }
         } else {
-            flush(&mut word, &mut out);
+            if let Some(start) = word_start.take() {
+                let word = &ty[start..idx];
+                match rename(word) {
+                    Some(new) => out.push_str(&new),
+                    None => out.push_str(word),
+                }
+            }
             out.push(c);
         }
     }
-    flush(&mut word, &mut out);
+    if let Some(start) = word_start {
+        let word = &ty[start..];
+        match rename(word) {
+            Some(new) => out.push_str(&new),
+            None => out.push_str(word),
+        }
+    }
     out
 }
 
 /// Whether a block names anything `renames` maps: a call, a struct built,
 /// or an enum named.
 fn block_names(block: &Block, renames: Renames<'_>) -> bool {
-    let mut found = false;
-    visit_block(block, &mut |name, called| {
+    visit_block_until(block, &mut |name, called| {
         let rename = if called { renames.call } else { renames.ty };
-        found |= rename(name).is_some();
-    });
-    found
+        rename(name).is_some()
+    })
 }
 
-pub(crate) fn visit_block(block: &Block, seen: &mut dyn FnMut(&str, bool)) {
+pub(crate) fn visit_block<'a, F: FnMut(&'a str, bool)>(block: &'a Block, seen: &mut F) {
     for (_, value) in &block.lets {
         visit(value, seen);
     }
     visit(&block.result, seen);
 }
 
-pub(crate) fn visit(expr: &Expr, seen: &mut dyn FnMut(&str, bool)) {
+pub(crate) fn visit<'a, F: FnMut(&'a str, bool)>(expr: &'a Expr, seen: &mut F) {
     match &expr.kind {
         ExprKind::Float(_)
         | ExprKind::Int(_)
         | ExprKind::Double(_)
         | ExprKind::Long(_)
         | ExprKind::Bool(_) => {}
-        ExprKind::Name(name) => seen(name, false),
+        ExprKind::Name(name) => seen(name.as_str(), false),
         ExprKind::Call(name, args) => {
-            seen(name, true);
-            args.iter().for_each(|arg| visit(arg, seen));
+            seen(name.as_str(), true);
+            for arg in args {
+                visit(arg, seen);
+            }
         }
         ExprKind::Member(inner, _)
         | ExprKind::Repeat(inner, _)
         | ExprKind::Neg(inner)
         | ExprKind::Not(inner)
         | ExprKind::Break(inner) => visit(inner, seen),
-        ExprKind::Array(items) => items.iter().for_each(|item| visit(item, seen)),
+        ExprKind::Array(items) => {
+            for item in items {
+                visit(item, seen);
+            }
+        }
         ExprKind::Each(_, body) => visit_block(body, seen),
         ExprKind::Subscript(array, index) | ExprKind::Binary(_, array, index) => {
             visit(array, seen);
             visit(index, seen);
         }
         ExprKind::Struct { name, base, fields } => {
-            seen(&name.value, false);
+            seen(name.value.as_str(), false);
             if let Some(base) = base {
                 visit(base, seen);
             }
-            fields.iter().for_each(|(_, value)| visit(value, seen));
+            for (_, value) in fields {
+                visit(value, seen);
+            }
         }
-        ExprKind::Record(fields) => fields.iter().for_each(|(_, value)| visit(value, seen)),
+        ExprKind::Record(fields) => {
+            for (_, value) in fields {
+                visit(value, seen);
+            }
+        }
         ExprKind::If {
             condition,
             then,
@@ -188,7 +222,9 @@ pub(crate) fn visit(expr: &Expr, seen: &mut dyn FnMut(&str, bool)) {
             otherwise,
         } => {
             visit(scrutinee, seen);
-            arms.iter().for_each(|arm| visit_block(&arm.body, seen));
+            for arm in arms {
+                visit_block(&arm.body, seen);
+            }
             if let Some(otherwise) = otherwise {
                 visit_block(otherwise, seen);
             }
@@ -206,6 +242,87 @@ pub(crate) fn visit(expr: &Expr, seen: &mut dyn FnMut(&str, bool)) {
                 visit(until, seen);
             }
             visit_block(body, seen);
+        }
+    }
+}
+
+/// Like [`visit_block`], stopping early as soon as `predicate` returns `true`.
+pub(crate) fn visit_block_until<'a, F: FnMut(&'a str, bool) -> bool>(
+    block: &'a Block,
+    predicate: &mut F,
+) -> bool {
+    for (_, value) in &block.lets {
+        if visit_until(value, predicate) {
+            return true;
+        }
+    }
+    visit_until(&block.result, predicate)
+}
+
+fn visit_until<'a, F: FnMut(&'a str, bool) -> bool>(expr: &'a Expr, predicate: &mut F) -> bool {
+    match &expr.kind {
+        ExprKind::Float(_)
+        | ExprKind::Int(_)
+        | ExprKind::Double(_)
+        | ExprKind::Long(_)
+        | ExprKind::Bool(_) => false,
+        ExprKind::Name(name) => predicate(name.as_str(), false),
+        ExprKind::Call(name, args) => {
+            predicate(name.as_str(), true) || args.iter().any(|arg| visit_until(arg, predicate))
+        }
+        ExprKind::Member(inner, _)
+        | ExprKind::Repeat(inner, _)
+        | ExprKind::Neg(inner)
+        | ExprKind::Not(inner)
+        | ExprKind::Break(inner) => visit_until(inner, predicate),
+        ExprKind::Array(items) => items.iter().any(|item| visit_until(item, predicate)),
+        ExprKind::Each(_, body) => visit_block_until(body, predicate),
+        ExprKind::Subscript(array, index) | ExprKind::Binary(_, array, index) => {
+            visit_until(array, predicate) || visit_until(index, predicate)
+        }
+        ExprKind::Struct { name, base, fields } => {
+            predicate(name.value.as_str(), false)
+                || base.as_deref().is_some_and(|b| visit_until(b, predicate))
+                || fields
+                    .iter()
+                    .any(|(_, value)| visit_until(value, predicate))
+        }
+        ExprKind::Record(fields) => fields
+            .iter()
+            .any(|(_, value)| visit_until(value, predicate)),
+        ExprKind::If {
+            condition,
+            then,
+            otherwise,
+        } => {
+            visit_until(condition, predicate)
+                || visit_block_until(then, predicate)
+                || visit_block_until(otherwise, predicate)
+        }
+        ExprKind::Match {
+            scrutinee,
+            arms,
+            otherwise,
+        } => {
+            visit_until(scrutinee, predicate)
+                || arms
+                    .iter()
+                    .any(|arm| visit_block_until(&arm.body, predicate))
+                || otherwise
+                    .as_ref()
+                    .is_some_and(|o| visit_block_until(o, predicate))
+        }
+        ExprKind::Loop {
+            count,
+            init,
+            until,
+            body,
+            ..
+        } => {
+            visit_until(count, predicate)
+                || visit_until(init, predicate)
+                || until.as_deref().is_some_and(|u| visit_until(u, predicate))
+                || visit_block_until(body, predicate)
         }
     }
 }

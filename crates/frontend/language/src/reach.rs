@@ -6,8 +6,62 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use crate::rename::{visit, visit_block};
+use crate::rename::{visit, visit_block, visit_type_words};
 use crate::{Document, FnDecl, Kernel, NodeKind, NodeMember, StructDecl, TypeAlias};
+
+/// Inline-first index bucket avoiding heap `Vec` allocation for unique names.
+pub(crate) enum Slot {
+    One(usize),
+    Many(Vec<usize>),
+}
+
+impl Slot {
+    pub(crate) fn push(&mut self, index: usize) {
+        match self {
+            Self::One(first) => {
+                let first = *first;
+                *self = Self::Many(vec![first, index]);
+            }
+            Self::Many(list) => list.push(index),
+        }
+    }
+
+    pub(crate) fn push_unique(&mut self, index: usize) {
+        match self {
+            Self::One(first) => {
+                if *first != index {
+                    let first = *first;
+                    *self = Self::Many(vec![first, index]);
+                }
+            }
+            Self::Many(list) => {
+                if !list.contains(&index) {
+                    list.push(index);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn as_slice(&self) -> &[usize] {
+        match self {
+            Self::One(index) => std::slice::from_ref(index),
+            Self::Many(list) => list.as_slice(),
+        }
+    }
+}
+
+pub(crate) fn index_slots<'a, T>(
+    decls: &'a [T],
+    name: impl Fn(&'a T) -> &'a str,
+) -> HashMap<&'a str, Slot> {
+    let mut by: HashMap<&'a str, Slot> = HashMap::with_capacity(decls.len());
+    for (i, decl) in decls.iter().enumerate() {
+        by.entry(name(decl))
+            .and_modify(|slot| slot.push(i))
+            .or_insert(Slot::One(i));
+    }
+    by
+}
 
 /// The declarations a Kernel reaches, each once, in the order it holds
 /// them.
@@ -20,41 +74,23 @@ pub struct Reached<'a> {
     pub types: Vec<&'a TypeAlias>,
 }
 
-/// Each word of a type as written, `Rows<Ray>` or `[Ray; 4]`.
-fn words(ty: &str, out: &mut Vec<String>) {
-    out.extend(
-        ty.split(|c: char| !crate::rename::in_name(c))
-            .filter(|word| !word.is_empty())
-            .map(str::to_owned),
-    );
-}
-
 impl Kernel {
-    /// The names this Kernel's own parts mention, called or named: its
-    /// ports, params, memories and domain, and the blocks it computes
-    /// with; not yet through the functions they call.
-    fn roots(&self, called: &mut Vec<String>, named: &mut Vec<String>) {
-        {
-            let mut seen = |name: &str, call: bool| {
-                if call {
-                    called.push(name.to_owned());
-                } else {
-                    named.push(name.to_owned());
-                }
-            };
-            visit_block(&self.compute, &mut seen);
-            if let Some(domain) = &self.domain {
-                visit(domain, &mut seen);
-            }
-            for param in &self.params {
-                visit(&param.default, &mut seen);
-            }
-            if let Some(merge) = &self.merge {
-                visit_block(&merge.body, &mut seen);
-            }
-            if let Some(carry) = &self.carry {
-                visit(&carry.init, &mut seen);
-            }
+    /// Visits every name this Kernel's own parts mention (`call` true when in
+    /// call position, false when named as a type/value): its ports, params,
+    /// memories and domain, and the blocks it computes with.
+    fn visit_roots<'a>(&'a self, mut seen: impl FnMut(&'a str, bool)) {
+        visit_block(&self.compute, &mut seen);
+        if let Some(domain) = &self.domain {
+            visit(domain, &mut seen);
+        }
+        for param in &self.params {
+            visit(&param.default, &mut seen);
+        }
+        if let Some(merge) = &self.merge {
+            visit_block(&merge.body, &mut seen);
+        }
+        if let Some(carry) = &self.carry {
+            visit(&carry.init, &mut seen);
         }
         for port in self
             .inputs
@@ -62,75 +98,142 @@ impl Kernel {
             .chain(&self.outputs)
             .chain(&self.memories)
         {
-            words(&port.ty.value, named);
+            visit_type_words(&port.ty.value, |word| seen(word, false));
         }
         for param in &self.params {
-            words(&param.ty.value, named);
+            visit_type_words(&param.ty.value, |word| seen(word, false));
         }
         if let Some(scatter) = &self.scatter {
-            named.push(scatter.into.value.clone());
-            called.push(scatter.combine.value.clone());
+            seen(scatter.into.value.as_str(), false);
+            seen(scatter.combine.value.as_str(), true);
         }
         if let Some(prefix) = &self.prefix {
-            called.push(prefix.combine.value.clone());
+            seen(prefix.combine.value.as_str(), true);
         }
     }
 
     /// The declarations this Kernel reaches from its own parts
-    /// ([`Kernel::roots`]); then through each function reached, its
+    /// ([`Kernel::visit_roots`]); then through each function reached, its
     /// signature and body, and each struct or type reached, its fields
     /// and target.
     pub fn reached(&self) -> Reached<'_> {
-        let mut called: Vec<String> = Vec::new();
-        let mut named: Vec<String> = Vec::new();
-        self.roots(&mut called, &mut named);
-        let mut functions: BTreeSet<usize> = BTreeSet::new();
-        let mut structs: BTreeSet<usize> = BTreeSet::new();
-        let mut types: BTreeSet<usize> = BTreeSet::new();
+        let by_function = index_slots(&self.functions, |d| d.name.value.as_str());
+        let by_struct = index_slots(&self.structs, |d| d.name.value.as_str());
+        let by_type = index_slots(&self.types, |d| d.name.value.as_str());
+
+        let mut called: Vec<&str> = Vec::new();
+        let mut named: Vec<&str> = Vec::new();
+        let mut called_seen: HashSet<&str> = HashSet::new();
+        let mut named_seen: HashSet<&str> = HashSet::new();
+
+        self.visit_roots(|name, call| {
+            if call {
+                if called_seen.insert(name) {
+                    called.push(name);
+                }
+            } else if named_seen.insert(name) {
+                named.push(name);
+            }
+        });
+
+        let mut functions = vec![false; self.functions.len()];
+        let mut structs = vec![false; self.structs.len()];
+        let mut types = vec![false; self.types.len()];
+
         while !called.is_empty() || !named.is_empty() {
             while let Some(name) = called.pop() {
-                for (i, function) in self.functions.iter().enumerate() {
-                    if function.name.value == name && functions.insert(i) {
-                        visit_block(&function.body, &mut |name, call| {
-                            if call {
-                                called.push(name.to_owned());
-                            } else {
-                                named.push(name.to_owned());
+                let Some(slot) = by_function.get(name) else {
+                    continue;
+                };
+                for &i in slot.as_slice() {
+                    if functions[i] {
+                        continue;
+                    }
+                    functions[i] = true;
+                    let function = &self.functions[i];
+                    visit_block(&function.body, &mut |name, call| {
+                        if call {
+                            if called_seen.insert(name) {
+                                called.push(name);
+                            }
+                        } else if named_seen.insert(name) {
+                            named.push(name);
+                        }
+                    });
+                    for (_, ty) in &function.args {
+                        visit_type_words(&ty.value, |word| {
+                            if named_seen.insert(word) {
+                                named.push(word);
                             }
                         });
-                        for (_, ty) in &function.args {
-                            words(&ty.value, &mut named);
+                    }
+                    visit_type_words(&function.ret.value, |word| {
+                        if named_seen.insert(word) {
+                            named.push(word);
                         }
-                        words(&function.ret.value, &mut named);
-                        for generic in &function.generics {
-                            named.push(generic.value.clone());
+                    });
+                    for generic in &function.generics {
+                        let g = generic.value.as_str();
+                        if named_seen.insert(g) {
+                            named.push(g);
                         }
                     }
                 }
             }
             while let Some(name) = named.pop() {
-                for (i, decl) in self.structs.iter().enumerate() {
-                    if decl.name.value == name && structs.insert(i) {
-                        for (_, ty) in &decl.fields {
-                            words(&ty.value, &mut named);
+                if let Some(slot) = by_struct.get(name) {
+                    for &i in slot.as_slice() {
+                        if structs[i] {
+                            continue;
+                        }
+                        structs[i] = true;
+                        for (_, ty) in &self.structs[i].fields {
+                            visit_type_words(&ty.value, |word| {
+                                if named_seen.insert(word) {
+                                    named.push(word);
+                                }
+                            });
                         }
                     }
                 }
-                for (i, decl) in self.types.iter().enumerate() {
-                    if decl.name.value == name && types.insert(i) {
-                        words(&decl.target.value, &mut named);
+                if let Some(slot) = by_type.get(name) {
+                    for &i in slot.as_slice() {
+                        if types[i] {
+                            continue;
+                        }
+                        types[i] = true;
+                        visit_type_words(&self.types[i].target.value, |word| {
+                            if named_seen.insert(word) {
+                                named.push(word);
+                            }
+                        });
                     }
                 }
                 // A function passed by name, as a scan's or a fold's rule.
-                if self.functions.iter().any(|f| f.name.value == name) {
+                if by_function.contains_key(name) && called_seen.insert(name) {
                     called.push(name);
                 }
             }
         }
         Reached {
-            functions: functions.into_iter().map(|i| &self.functions[i]).collect(),
-            structs: structs.into_iter().map(|i| &self.structs[i]).collect(),
-            types: types.into_iter().map(|i| &self.types[i]).collect(),
+            functions: self
+                .functions
+                .iter()
+                .enumerate()
+                .filter_map(|(i, d)| functions[i].then_some(d))
+                .collect(),
+            structs: self
+                .structs
+                .iter()
+                .enumerate()
+                .filter_map(|(i, d)| structs[i].then_some(d))
+                .collect(),
+            types: self
+                .types
+                .iter()
+                .enumerate()
+                .filter_map(|(i, d)| types[i].then_some(d))
+                .collect(),
         }
     }
 }
@@ -153,15 +256,15 @@ impl Kernel {
     }
 }
 
-/// Each name a type as written may hold, scoped ones (`Ray@a.ent`) whole
+/// Visits each name a type as written may hold, scoped ones (`Ray@a.ent`) whole
 /// and in their words: more than [`words`] finds, never less.
-fn type_names(ty: &str, out: &mut Vec<String>) {
-    out.extend(
-        ty.split(|c: char| c.is_whitespace() || "<>[];,()".contains(c))
-            .filter(|word| !word.is_empty())
-            .map(str::to_owned),
-    );
-    words(ty, out);
+fn visit_type_names<'a>(ty: &'a str, mut seen: impl FnMut(&'a str)) {
+    for word in ty.split(|c: char| c.is_whitespace() || "<>[];,()".contains(c)) {
+        if !word.is_empty() {
+            seen(word);
+        }
+    }
+    visit_type_words(ty, seen);
 }
 
 /// The declarations of `outer` reached by name from `names`, in the order
@@ -170,131 +273,181 @@ fn type_names(ty: &str, out: &mut Vec<String>) {
 /// declaration holds is followed into each, so what is reached holds all
 /// a Kernel naming only `names` reaches ([`Kernel::reached`]), whichever
 /// of them its names come to stand for.
-pub(crate) fn reached_by_name<'a>(
-    names: Vec<String>,
+pub(crate) fn reached_by_name<'a, 'b>(
+    names: impl IntoIterator<Item = &'b str>,
     outer: (&'a [StructDecl], &'a [TypeAlias], &'a [FnDecl]),
 ) -> (Vec<&'a StructDecl>, Vec<&'a TypeAlias>, Vec<&'a FnDecl>) {
     let (structs, types, functions) = outer;
-    fn index<'a, T>(
-        decls: &'a [T],
-        name: impl Fn(&'a T) -> &'a str,
-    ) -> HashMap<&'a str, Vec<usize>> {
-        let mut by: HashMap<&str, Vec<usize>> = HashMap::new();
-        for (i, decl) in decls.iter().enumerate() {
-            by.entry(name(decl)).or_default().push(i);
+    let by_struct = index_slots(structs, |d| d.name.value.as_str());
+    let by_type = index_slots(types, |d| d.name.value.as_str());
+    let by_function = index_slots(functions, |d| d.name.value.as_str());
+
+    let mut found_structs = vec![false; structs.len()];
+    let mut found_types = vec![false; types.len()];
+    let mut found_functions = vec![false; functions.len()];
+    let mut followed: HashSet<&'a str> = HashSet::new();
+    let mut pending: Vec<&'a str> = Vec::new();
+
+    for name in names {
+        let canonical = by_function
+            .get_key_value(name)
+            .or_else(|| by_struct.get_key_value(name))
+            .or_else(|| by_type.get_key_value(name))
+            .map(|(&key, _)| key);
+        if let Some(key) = canonical
+            && followed.insert(key)
+        {
+            pending.push(key);
         }
-        by
     }
-    let by_struct = index(structs, |d| d.name.value.as_str());
-    let by_type = index(types, |d| d.name.value.as_str());
-    let by_function = index(functions, |d| d.name.value.as_str());
-    let (mut found_structs, mut found_types, mut found_functions) =
-        (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
-    let mut followed: HashSet<String> = HashSet::new();
-    let mut pending = names;
-    while let Some(name) = pending.pop() {
-        if followed.contains(&name) {
-            continue;
-        }
-        for &i in by_function.get(name.as_str()).into_iter().flatten() {
-            if found_functions.insert(i) {
+
+    while let Some(key) = pending.pop() {
+        if let Some(slot) = by_function.get(key) {
+            for &i in slot.as_slice() {
+                if found_functions[i] {
+                    continue;
+                }
+                found_functions[i] = true;
                 let function = &functions[i];
-                visit_block(&function.body, &mut |name, _| pending.push(name.to_owned()));
+                visit_block(&function.body, &mut |n, _| {
+                    if followed.insert(n) {
+                        pending.push(n);
+                    }
+                });
                 for (_, ty) in &function.args {
-                    type_names(&ty.value, &mut pending);
+                    visit_type_names(&ty.value, |n| {
+                        if followed.insert(n) {
+                            pending.push(n);
+                        }
+                    });
                 }
-                type_names(&function.ret.value, &mut pending);
-                pending.extend(function.generics.iter().map(|g| g.value.clone()));
+                visit_type_names(&function.ret.value, |n| {
+                    if followed.insert(n) {
+                        pending.push(n);
+                    }
+                });
+                for g in &function.generics {
+                    let n = g.value.as_str();
+                    if followed.insert(n) {
+                        pending.push(n);
+                    }
+                }
             }
         }
-        for &i in by_struct.get(name.as_str()).into_iter().flatten() {
-            if found_structs.insert(i) {
+        if let Some(slot) = by_struct.get(key) {
+            for &i in slot.as_slice() {
+                if found_structs[i] {
+                    continue;
+                }
+                found_structs[i] = true;
                 for (_, ty) in &structs[i].fields {
-                    type_names(&ty.value, &mut pending);
+                    visit_type_names(&ty.value, |n| {
+                        if followed.insert(n) {
+                            pending.push(n);
+                        }
+                    });
                 }
             }
         }
-        for &i in by_type.get(name.as_str()).into_iter().flatten() {
-            if found_types.insert(i) {
-                type_names(&types[i].target.value, &mut pending);
+        if let Some(slot) = by_type.get(key) {
+            for &i in slot.as_slice() {
+                if found_types[i] {
+                    continue;
+                }
+                found_types[i] = true;
+                visit_type_names(&types[i].target.value, |n| {
+                    if followed.insert(n) {
+                        pending.push(n);
+                    }
+                });
             }
         }
-        followed.insert(name);
     }
     (
-        found_structs.into_iter().map(|i| &structs[i]).collect(),
-        found_types.into_iter().map(|i| &types[i]).collect(),
-        found_functions.into_iter().map(|i| &functions[i]).collect(),
+        structs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, d)| found_structs[i].then_some(d))
+            .collect(),
+        types
+            .iter()
+            .enumerate()
+            .filter_map(|(i, d)| found_types[i].then_some(d))
+            .collect(),
+        functions
+            .iter()
+            .enumerate()
+            .filter_map(|(i, d)| found_functions[i].then_some(d))
+            .collect(),
     )
 }
 
 impl Kernel {
-    /// Every name this Kernel's own code mentions, called or named: its
-    /// parts ([`Kernel::roots`]) and every declaration it holds, whether
+    /// Visits every name this Kernel's own code mentions, called or named: its
+    /// parts ([`Kernel::visit_roots`]) and every declaration it holds, whether
     /// its parts reach it or not.
-    pub(crate) fn names(&self, out: &mut Vec<String>) {
-        let mut named = Vec::new();
-        self.roots(out, &mut named);
-        out.append(&mut named);
+    pub(crate) fn visit_names<'a>(&'a self, seen: &mut impl FnMut(&'a str)) {
+        self.visit_roots(|name, _| seen(name));
         for function in &self.functions {
-            function_names(function, out);
+            visit_function_names(function, seen);
         }
         for decl in &self.structs {
             for (_, ty) in &decl.fields {
-                words(&ty.value, out);
+                visit_type_words(&ty.value, &mut *seen);
             }
         }
         for decl in &self.types {
-            words(&decl.target.value, out);
+            visit_type_words(&decl.target.value, &mut *seen);
         }
     }
 }
 
-fn function_names(function: &FnDecl, out: &mut Vec<String>) {
-    visit_block(&function.body, &mut |name, _| out.push(name.to_owned()));
+fn visit_function_names<'a>(function: &'a FnDecl, seen: &mut impl FnMut(&'a str)) {
+    visit_block(&function.body, &mut |name, _| seen(name));
     for (_, ty) in &function.args {
-        words(&ty.value, out);
+        visit_type_words(&ty.value, &mut *seen);
     }
-    words(&function.ret.value, out);
+    visit_type_words(&function.ret.value, &mut *seen);
 }
 
 impl Document {
-    /// Every name this document's own code mentions, called or named: its
-    /// functions, structs and types, its Kernels (inline in its nodes
-    /// too), its inputs and params, its requirements, its nodes' values
-    /// and the types they fill. A name it does not mention, it cannot
-    /// reach for, whether or not it sees it.
-    pub fn mentions(&self) -> BTreeSet<String> {
-        let mut out: Vec<String> = Vec::new();
+    /// Borrowed set of every name this document's own code mentions, avoiding
+    /// intermediate `String` allocations.
+    pub(crate) fn mention_refs<'a>(&'a self) -> HashSet<&'a str> {
+        let mut out: HashSet<&'a str> = HashSet::new();
+        let mut seen = |name: &'a str| {
+            out.insert(name);
+        };
         for function in &self.functions {
-            function_names(function, &mut out);
+            visit_function_names(function, &mut seen);
         }
         for decl in &self.structs {
             for (_, ty) in &decl.fields {
-                words(&ty.value, &mut out);
+                visit_type_words(&ty.value, &mut seen);
             }
         }
         for decl in &self.types {
-            words(&decl.target.value, &mut out);
+            visit_type_words(&decl.target.value, &mut seen);
         }
-        let kernel_names = |kernel: &Kernel, out: &mut Vec<String>| kernel.names(out);
         for kernel in &self.kernels {
-            kernel_names(kernel, &mut out);
+            kernel.visit_names(&mut seen);
         }
         for port in &self.inputs {
-            words(&port.ty.value, &mut out);
+            visit_type_words(&port.ty.value, &mut seen);
         }
         for param in &self.params {
-            words(&param.ty.value, &mut out);
-            visit(&param.default, &mut |name, _| out.push(name.to_owned()));
+            visit_type_words(&param.ty.value, &mut seen);
+            visit(&param.default, &mut |name, _| seen(name));
         }
         for require in &self.requires {
-            visit(&require.condition, &mut |name, _| out.push(name.to_owned()));
+            visit(&require.condition, &mut |name, _| seen(name));
         }
         for node in &self.nodes {
             match &node.kind {
-                NodeKind::Inline(kernel) => kernel_names(kernel, &mut out),
-                NodeKind::Fill(ty) | NodeKind::Fields { ty, .. } => words(&ty.value, &mut out),
+                NodeKind::Inline(kernel) => kernel.visit_names(&mut seen),
+                NodeKind::Fill(ty) | NodeKind::Fields { ty, .. } => {
+                    visit_type_words(&ty.value, &mut seen);
+                }
                 NodeKind::Reference(_)
                 | NodeKind::SubGraph(_)
                 | NodeKind::Font(_)
@@ -302,11 +455,20 @@ impl Document {
             }
             for member in &node.members {
                 if let NodeMember::Set(_, value) = member {
-                    visit(value, &mut |name, _| out.push(name.to_owned()));
+                    visit(value, &mut |name, _| seen(name));
                 }
             }
         }
-        out.into_iter().collect()
+        out
+    }
+
+    /// Every name this document's own code mentions, called or named: its
+    /// functions, structs and types, its Kernels (inline in its nodes
+    /// too), its inputs and params, its requirements, its nodes' values
+    /// and the types they fill. A name it does not mention, it cannot
+    /// reach for, whether or not it sees it.
+    pub fn mentions(&self) -> BTreeSet<String> {
+        self.mention_refs().into_iter().map(str::to_owned).collect()
     }
 }
 
@@ -374,5 +536,41 @@ kernel t.k@1 { requires { field.write; } output result: Rows<Shape>; compute { r
             assert!(mentions.contains(name), "{name}: {mentions:?}");
         }
         assert!(!mentions.contains("deep"));
+    }
+
+    #[test]
+    fn reached_follows_functions_passed_by_name_and_preserves_order_with_duplicates() {
+        let document = parse_document(
+            "struct First { a: Float; }
+struct Unused { x: Float; }
+struct Second { b: First; }
+fn rule(a: Float, b: Float) -> Float { return a + b; }
+fn unused_fn() -> Unused { return Unused { x: 0.0 }; }
+fn entry(v: Second) -> Float { return fold(rule, v.b.a); }
+kernel t.k@1 { requires { field.read; field.write; } input s: Rows<Second>; output result: Rows<Float>; compute { return entry(s[0]); } }
+",
+        )
+        .unwrap();
+        let mut kernel = document.kernels[0].clone();
+        // Include a duplicate declaration of `rule` to verify Slot::Many handling
+        // preserves every matching declaration in original order.
+        kernel.functions = document.functions.clone();
+        kernel.functions.push(document.functions[0].clone());
+        kernel.structs = document.structs.clone();
+        kernel.types = document.types.clone();
+
+        let reached = kernel.reached();
+        let fn_names: Vec<&str> = reached
+            .functions
+            .iter()
+            .map(|f| f.name.value.as_str())
+            .collect();
+        let struct_names: Vec<&str> = reached
+            .structs
+            .iter()
+            .map(|s| s.name.value.as_str())
+            .collect();
+        assert_eq!(fn_names, ["rule", "entry", "rule"]);
+        assert_eq!(struct_names, ["First", "Second"]);
     }
 }
