@@ -70,27 +70,208 @@ fn mul_i32(a: i32, b: i32) -> i32 {
 }
 ";
 
+const LANES: [&str; 4] = ["x", "y", "z", "w"];
+
+fn lane_list(func: &str, n: usize, params: &[&str]) -> String {
+    LANES[..n]
+        .iter()
+        .map(|l| {
+            let call_args = params
+                .iter()
+                .map(|p| format!("{p}.{l}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{func}({call_args})")
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Checked arithmetic componentwise over 2-, 3-, and 4-lane integer vectors.
-pub(crate) const CHECKED_VECTOR_HELPERS: &str = "\
-fn add_i32x2(a: vec2<i32>, b: vec2<i32>) -> vec2<i32> { return vec2<i32>(add_i32(a.x, b.x), add_i32(a.y, b.y)); }
-fn sub_i32x2(a: vec2<i32>, b: vec2<i32>) -> vec2<i32> { return vec2<i32>(sub_i32(a.x, b.x), sub_i32(a.y, b.y)); }
-fn mul_i32x2(a: vec2<i32>, b: vec2<i32>) -> vec2<i32> { return vec2<i32>(mul_i32(a.x, b.x), mul_i32(a.y, b.y)); }
-fn div_i32x2(a: vec2<i32>, b: vec2<i32>) -> vec2<i32> { return vec2<i32>(div_i32(a.x, b.x), div_i32(a.y, b.y)); }
-fn rem_i32x2(a: vec2<i32>, b: vec2<i32>) -> vec2<i32> { return vec2<i32>(rem_i32(a.x, b.x), rem_i32(a.y, b.y)); }
-fn neg_i32x2(a: vec2<i32>) -> vec2<i32> { return vec2<i32>(neg_i32(a.x), neg_i32(a.y)); }
-fn add_i32x3(a: vec3<i32>, b: vec3<i32>) -> vec3<i32> { return vec3<i32>(add_i32(a.x, b.x), add_i32(a.y, b.y), add_i32(a.z, b.z)); }
-fn sub_i32x3(a: vec3<i32>, b: vec3<i32>) -> vec3<i32> { return vec3<i32>(sub_i32(a.x, b.x), sub_i32(a.y, b.y), sub_i32(a.z, b.z)); }
-fn mul_i32x3(a: vec3<i32>, b: vec3<i32>) -> vec3<i32> { return vec3<i32>(mul_i32(a.x, b.x), mul_i32(a.y, b.y), mul_i32(a.z, b.z)); }
-fn div_i32x3(a: vec3<i32>, b: vec3<i32>) -> vec3<i32> { return vec3<i32>(div_i32(a.x, b.x), div_i32(a.y, b.y), div_i32(a.z, b.z)); }
-fn rem_i32x3(a: vec3<i32>, b: vec3<i32>) -> vec3<i32> { return vec3<i32>(rem_i32(a.x, b.x), rem_i32(a.y, b.y), rem_i32(a.z, b.z)); }
-fn neg_i32x3(a: vec3<i32>) -> vec3<i32> { return vec3<i32>(neg_i32(a.x), neg_i32(a.y), neg_i32(a.z)); }
-fn add_i32x4(a: vec4<i32>, b: vec4<i32>) -> vec4<i32> { return vec4<i32>(add_i32(a.x, b.x), add_i32(a.y, b.y), add_i32(a.z, b.z), add_i32(a.w, b.w)); }
-fn sub_i32x4(a: vec4<i32>, b: vec4<i32>) -> vec4<i32> { return vec4<i32>(sub_i32(a.x, b.x), sub_i32(a.y, b.y), sub_i32(a.z, b.z), sub_i32(a.w, b.w)); }
-fn mul_i32x4(a: vec4<i32>, b: vec4<i32>) -> vec4<i32> { return vec4<i32>(mul_i32(a.x, b.x), mul_i32(a.y, b.y), mul_i32(a.z, b.z), mul_i32(a.w, b.w)); }
-fn div_i32x4(a: vec4<i32>, b: vec4<i32>) -> vec4<i32> { return vec4<i32>(div_i32(a.x, b.x), div_i32(a.y, b.y), div_i32(a.z, b.z), div_i32(a.w, b.w)); }
-fn rem_i32x4(a: vec4<i32>, b: vec4<i32>) -> vec4<i32> { return vec4<i32>(rem_i32(a.x, b.x), rem_i32(a.y, b.y), rem_i32(a.z, b.z), rem_i32(a.w, b.w)); }
-fn neg_i32x4(a: vec4<i32>) -> vec4<i32> { return vec4<i32>(neg_i32(a.x), neg_i32(a.y), neg_i32(a.z), neg_i32(a.w)); }
+fn emit_checked_vector_helpers(out: &mut String) {
+    for n in 2..=4 {
+        let vec_ty = format!("vec{n}<i32>");
+        for op in ["add", "sub", "mul", "div", "rem"] {
+            let args = lane_list(&format!("{op}_i32"), n, &["a", "b"]);
+            let _ = writeln!(
+                out,
+                "fn {op}_i32x{n}(a: {vec_ty}, b: {vec_ty}) -> {vec_ty} {{ return {vec_ty}({args}); }}"
+            );
+        }
+        let args = lane_list("neg_i32", n, &["a"]);
+        let _ = writeln!(
+            out,
+            "fn neg_i32x{n}(a: {vec_ty}) -> {vec_ty} {{ return {vec_ty}({args}); }}"
+        );
+    }
+}
+
+/// Scalar reference float helpers whose branch/bit logic has no direct
+/// componentwise form (`pow_ref`, `pow_pos_const`, `atan2_ref`).
+const FLOAT_SCALAR_HELPERS: &str = "
+// IEEE 754 `pow`, where WGSL's own `pow` is `exp2(y * log2(x))` and leaves
+// zero or negative bases undefined (a page's WebGPU answers NaN for any
+// negative base, integer exponents included).
+fn pow_ref(x: f32, y: f32) -> f32 {
+    let xb = bitcast<u32>(x);
+    let yb = bitcast<u32>(y);
+    let xa = xb & 0x7FFFFFFFu;
+    let ya = yb & 0x7FFFFFFFu;
+    if (xb >= 0x00800000u && xb < 0x7F800000u && ya >= 0x00800000u && ya < 0x7F800000u) {
+        return pow(x, y);
+    }
+    if (ya == 0u || xb == 0x3F800000u) { return 1.0; }
+    if (xa > 0x7F800000u || ya > 0x7F800000u) { return bitcast<f32>(whole_u32(0x7FC00000u)); }
+    let ay = bitcast<f32>(ya);
+    let y_int = ya < 0x7F800000u && trunc(y) == y;
+    let y_odd = y_int && ay < 16777216.0 && (u32(ay) & 1u) == 1u;
+    let odd_sign = select(0u, xb & 0x80000000u, y_odd);
+    if (xa == 0u) {
+        return bitcast<f32>(odd_sign | select(0u, 0x7F800000u, (yb >> 31u) == 1u));
+    }
+    if (ya == 0x7F800000u && xa == 0x3F800000u) { return 1.0; }
+    if (ya == 0x7F800000u) {
+        return select(0.0, bitcast<f32>(whole_u32(0x7F800000u)), (xa > 0x3F800000u) == ((yb >> 31u) == 0u));
+    }
+    if (xa == 0x7F800000u) {
+        return bitcast<f32>(odd_sign | select(0x7F800000u, 0u, (yb >> 31u) == 1u));
+    }
+    if ((xb >> 31u) == 1u && !y_int) { return bitcast<f32>(whole_u32(0x7FC00000u)); }
+    if ((xb >> 31u) == 1u) {
+        let p = pow(bitcast<f32>(xa), y);
+        return select(p, -p, y_odd);
+    }
+    return pow(x, y);
+}
+// Branchless IEEE 754 `pow(x, y)` for a finite positive non-integer constant `y > 0`.
+fn pow_pos_const(x: f32, y: f32) -> f32 {
+    let xb = bitcast<u32>(x);
+    let xa = xb & 0x7FFFFFFFu;
+    let safe = select(1.0, x, xb > 0u && xb < 0x7F800000u);
+    let r = pow(safe, y);
+    let zero = xa == 0u;
+    let inf = xa == 0x7F800000u;
+    let bad = (xb >> 31u) == 1u || xa > 0x7F800000u;
+    return select(select(select(r, bitcast<f32>(whole_u32(0x7FC00000u)), bad), bitcast<f32>(whole_u32(0x7F800000u)), inf), 0.0, zero);
+}
+// The angle of (x, y) from the x axis, as the reference gives it where
+// y is a zero: a device's own answers not-a-number when both are zero —
+// which is the middle pixel of anything drawn in polar coordinates —
+// and loses the sign of a zero y beside a negative x. Everything else
+// is the device's.
+fn atan2_ref(y: f32, x: f32) -> f32 {
+    let yb = bitcast<u32>(y);
+    let xb = bitcast<u32>(x);
+    // Exact axis angles for y == ±0 (±0 or ±pi) and x == ±0 (±pi/2, avoiding
+    // Metal's sign flip on atan2(y, -0.0)) — branchless so hot loops stay flat.
+    let zy = (yb & 0x7FFFFFFFu) == 0u && !is_nan(x);
+    let zx = (xb & 0x7FFFFFFFu) == 0u && !is_nan(y);
+    let turn = select(0u, 0x40490FDBu, (xb >> 31u) == 1u);
+    let on_y = bitcast<f32>((yb & 0x80000000u) | 0x3FC90FDBu);
+    let on_x = bitcast<f32>((yb & 0x80000000u) | turn);
+    return select(select(atan2(y, x), on_y, zx), on_x, zy);
+}
 ";
+
+/// Emits reference float/vector helpers for widths 1..=4 (`is_nan`, `saturate_ref`,
+/// `max_zero`, `min_zero`, `max_const`, `min_const`, `clamp_const`, `step_const`,
+/// `max_ref`, `min_ref`, `step_ref`, `smoothstep_ref`, and lane wrappers for
+/// `pow_ref`, `pow_pos_const`, and `to_int`).
+fn emit_float_helpers(out: &mut String) {
+    out.push_str(FLOAT_SCALAR_HELPERS.trim_start());
+    for n in 1..=4 {
+        let sfx = if n == 1 { String::new() } else { n.to_string() };
+        let (ft, ut, bt, and_op, or_op) = if n == 1 {
+            ("f32".into(), "u32".into(), "bool".into(), "&&", "||")
+        } else {
+            (
+                format!("vec{n}<f32>"),
+                format!("vec{n}<u32>"),
+                format!("vec{n}<bool>"),
+                "&",
+                "|",
+            )
+        };
+        let flit = |v: &str| {
+            if n == 1 {
+                v.into()
+            } else {
+                format!("{ft}({v})")
+            }
+        };
+        let ulit = |v: &str| {
+            if n == 1 {
+                v.into()
+            } else {
+                format!("{ut}({v})")
+            }
+        };
+        let (f0, f1) = (flit("0.0"), flit("1.0"));
+        let (u1, umask, uinf, usign) = (
+            ulit("1u"),
+            ulit("0x7FFFFFFFu"),
+            ulit("0x7F800000u"),
+            ulit("0x80000000u"),
+        );
+        let _ = writeln!(
+            out,
+            "fn is_nan{sfx}(x: {ft}) -> {bt} {{
+    return (bitcast<{ut}>(x) & {umask}) > {uinf};
+}}
+fn saturate_ref{sfx}(u: {ft}) -> {ft} {{
+    return select(min(u, {f1}), {f0}, (bitcast<{ut}>(u) - {u1}) >= {uinf});
+}}
+fn max_zero{sfx}(u: {ft}) -> {ft} {{
+    return select(u, {f0}, (bitcast<{ut}>(u) - {u1}) >= {uinf});
+}}
+fn min_zero{sfx}(u: {ft}) -> {ft} {{
+    return select({f0}, u, (bitcast<{ut}>(u) - {usign}) <= {uinf});
+}}
+fn max_const{sfx}(x: {ft}, c: {ft}) -> {ft} {{
+    return select(max(x, c), c, is_nan{sfx}(x));
+}}
+fn min_const{sfx}(x: {ft}, c: {ft}) -> {ft} {{
+    return select(min(x, c), c, is_nan{sfx}(x));
+}}
+fn clamp_const{sfx}(x: {ft}, lo: {ft}, hi: {ft}) -> {ft} {{
+    return select(min(x, hi), lo, is_nan{sfx}(x) {or_op} (x <= lo));
+}}
+fn step_const{sfx}(e: {ft}, x: {ft}) -> {ft} {{
+    return select({f0}, {f1}, (x >= e) {and_op} !is_nan{sfx}(x));
+}}
+fn max_ref{sfx}(a: {ft}, b: {ft}) -> {ft} {{
+    let ua = bitcast<{ut}>(a);
+    let ub = bitcast<{ut}>(b);
+    let m = select(max(a, b), bitcast<{ft}>(ua & ub), a == b);
+    return select(select(m, a, (ub & {umask}) > {uinf}), b, (ua & {umask}) > {uinf});
+}}
+fn min_ref{sfx}(a: {ft}, b: {ft}) -> {ft} {{
+    let ua = bitcast<{ut}>(a);
+    let ub = bitcast<{ut}>(b);
+    let m = select(min(a, b), bitcast<{ft}>(ua | ub), a == b);
+    return select(select(m, a, (ub & {umask}) > {uinf}), b, (ua & {umask}) > {uinf});
+}}
+fn step_ref{sfx}(e: {ft}, x: {ft}) -> {ft} {{
+    return select({f0}, {f1}, (x >= e) {and_op} (max(bitcast<{ut}>(e) & {umask}, bitcast<{ut}>(x) & {umask}) <= {uinf}));
+}}
+fn smoothstep_ref{sfx}(l: {ft}, h: {ft}, x: {ft}) -> {ft} {{
+    let t = saturate_ref{sfx}((x - l) / (h - l));
+    return t * t * (3.0 - 2.0 * t);
+}}"
+        );
+        if n >= 2 {
+            let pow_args = lane_list("pow_ref", n, &["x", "y"]);
+            let pow_pos_args = lane_list("pow_pos_const", n, &["x", "y"]);
+            let to_int_args = lane_list("to_int", n, &["v"]);
+            let _ = writeln!(
+                out,
+                "fn pow_ref{n}(x: {ft}, y: {ft}) -> {ft} {{ return {ft}({pow_args}); }}
+fn pow_pos_const{n}(x: {ft}, y: {ft}) -> {ft} {{ return {ft}({pow_pos_args}); }}
+fn to_int{n}(v: {ft}) -> vec{n}<i32> {{ return vec{n}<i32>({to_int_args}); }}"
+            );
+        }
+    }
+}
 
 /// `Long` helpers by the reference's rules: checked arithmetic, division
 /// and remainder (naga's 64-bit ones fail to compile on the device),
@@ -608,271 +789,9 @@ fn to_int(x: f32) -> i32 {{
     let lo = x <= -2147483648.0;
     let safe = select(x, 0.0, nan || hi || lo);
     return select(select(select(i32(safe), -2147483648, lo), 2147483647, hi), 0, nan);
-}}
-// The angle of (x, y) from the x axis, as the reference gives it where
-// y is a zero: a device's own answers not-a-number when both are zero —
-// which is the middle pixel of anything drawn in polar coordinates —
-// and loses the sign of a zero y beside a negative x. Everything else
-// is the device's.
-// Whether x is not a number, on the words: `x != x` is what a compiler
-// told there are no NaNs folds to false.
-fn is_nan(x: f32) -> bool {{
-    return (bitcast<u32>(x) & 0x7FFFFFFFu) > 0x7F800000u;
-}}
-fn is_nan2(x: vec2<f32>) -> vec2<bool> {{
-    return (bitcast<vec2<u32>>(x) & vec2<u32>(0x7FFFFFFFu)) > vec2<u32>(0x7F800000u);
-}}
-fn is_nan3(x: vec3<f32>) -> vec3<bool> {{
-    return (bitcast<vec3<u32>>(x) & vec3<u32>(0x7FFFFFFFu)) > vec3<u32>(0x7F800000u);
-}}
-fn is_nan4(x: vec4<f32>) -> vec4<bool> {{
-    return (bitcast<vec4<u32>>(x) & vec4<u32>(0x7FFFFFFFu)) > vec4<u32>(0x7F800000u);
-}}
-// IEEE 754 `pow`, where WGSL's own `pow` is `exp2(y * log2(x))` and leaves
-// zero or negative bases undefined (a page's WebGPU answers NaN for any
-// negative base, integer exponents included).
-fn pow_ref(x: f32, y: f32) -> f32 {{
-    let xb = bitcast<u32>(x);
-    let yb = bitcast<u32>(y);
-    let xa = xb & 0x7FFFFFFFu;
-    let ya = yb & 0x7FFFFFFFu;
-    if (xb >= 0x00800000u && xb < 0x7F800000u && ya >= 0x00800000u && ya < 0x7F800000u) {{
-        return pow(x, y);
-    }}
-    if (ya == 0u || xb == 0x3F800000u) {{ return 1.0; }}
-    if (xa > 0x7F800000u || ya > 0x7F800000u) {{ return bitcast<f32>(whole_u32(0x7FC00000u)); }}
-    let ay = bitcast<f32>(ya);
-    let y_int = ya < 0x7F800000u && trunc(y) == y;
-    let y_odd = y_int && ay < 16777216.0 && (u32(ay) & 1u) == 1u;
-    let odd_sign = select(0u, xb & 0x80000000u, y_odd);
-    if (xa == 0u) {{
-        return bitcast<f32>(odd_sign | select(0u, 0x7F800000u, (yb >> 31u) == 1u));
-    }}
-    if (ya == 0x7F800000u && xa == 0x3F800000u) {{ return 1.0; }}
-    if (ya == 0x7F800000u) {{
-        return select(0.0, bitcast<f32>(whole_u32(0x7F800000u)), (xa > 0x3F800000u) == ((yb >> 31u) == 0u));
-    }}
-    if (xa == 0x7F800000u) {{
-        return bitcast<f32>(odd_sign | select(0x7F800000u, 0u, (yb >> 31u) == 1u));
-    }}
-    if ((xb >> 31u) == 1u && !y_int) {{ return bitcast<f32>(whole_u32(0x7FC00000u)); }}
-    if ((xb >> 31u) == 1u) {{
-        let p = pow(bitcast<f32>(xa), y);
-        return select(p, -p, y_odd);
-    }}
-    return pow(x, y);
-}}
-fn pow_ref2(x: vec2<f32>, y: vec2<f32>) -> vec2<f32> {{
-    return vec2<f32>(pow_ref(x.x, y.x), pow_ref(x.y, y.y));
-}}
-fn pow_ref3(x: vec3<f32>, y: vec3<f32>) -> vec3<f32> {{
-    return vec3<f32>(pow_ref(x.x, y.x), pow_ref(x.y, y.y), pow_ref(x.z, y.z));
-}}
-fn pow_ref4(x: vec4<f32>, y: vec4<f32>) -> vec4<f32> {{
-    return vec4<f32>(pow_ref(x.x, y.x), pow_ref(x.y, y.y), pow_ref(x.z, y.z), pow_ref(x.w, y.w));
-}}
-// Branchless IEEE 754 `pow(x, y)` for a finite positive non-integer constant `y > 0`.
-fn pow_pos_const(x: f32, y: f32) -> f32 {{
-    let xb = bitcast<u32>(x);
-    let xa = xb & 0x7FFFFFFFu;
-    let safe = select(1.0, x, xb > 0u && xb < 0x7F800000u);
-    let r = pow(safe, y);
-    let zero = xa == 0u;
-    let inf = xa == 0x7F800000u;
-    let bad = (xb >> 31u) == 1u || xa > 0x7F800000u;
-    return select(select(select(r, bitcast<f32>(whole_u32(0x7FC00000u)), bad), bitcast<f32>(whole_u32(0x7F800000u)), inf), 0.0, zero);
-}}
-fn pow_pos_const2(x: vec2<f32>, y: vec2<f32>) -> vec2<f32> {{
-    return vec2<f32>(pow_pos_const(x.x, y.x), pow_pos_const(x.y, y.y));
-}}
-fn pow_pos_const3(x: vec3<f32>, y: vec3<f32>) -> vec3<f32> {{
-    return vec3<f32>(pow_pos_const(x.x, y.x), pow_pos_const(x.y, y.y), pow_pos_const(x.z, y.z));
-}}
-fn pow_pos_const4(x: vec4<f32>, y: vec4<f32>) -> vec4<f32> {{
-    return vec4<f32>(pow_pos_const(x.x, y.x), pow_pos_const(x.y, y.y), pow_pos_const(x.z, y.z), pow_pos_const(x.w, y.w));
-}}
-fn atan2_ref(y: f32, x: f32) -> f32 {{
-    let yb = bitcast<u32>(y);
-    let xb = bitcast<u32>(x);
-    // Exact axis angles for y == ±0 (±0 or ±pi) and x == ±0 (±pi/2, avoiding
-    // Metal's sign flip on atan2(y, -0.0)) — branchless so hot loops stay flat.
-    let zy = (yb & 0x7FFFFFFFu) == 0u && !is_nan(x);
-    let zx = (xb & 0x7FFFFFFFu) == 0u && !is_nan(y);
-    let turn = select(0u, 0x40490FDBu, (xb >> 31u) == 1u);
-    let on_y = bitcast<f32>((yb & 0x80000000u) | 0x3FC90FDBu);
-    let on_x = bitcast<f32>((yb & 0x80000000u) | turn);
-    return select(select(atan2(y, x), on_y, zx), on_x, zy);
-}}
-fn saturate_ref(u: f32) -> f32 {{
-    return select(min(u, 1.0), 0.0, (bitcast<u32>(u) - 1u) >= 0x7F800000u);
-}}
-fn saturate_ref2(u: vec2<f32>) -> vec2<f32> {{
-    return select(min(u, vec2<f32>(1.0)), vec2<f32>(0.0), (bitcast<vec2<u32>>(u) - vec2<u32>(1u)) >= vec2<u32>(0x7F800000u));
-}}
-fn saturate_ref3(u: vec3<f32>) -> vec3<f32> {{
-    return select(min(u, vec3<f32>(1.0)), vec3<f32>(0.0), (bitcast<vec3<u32>>(u) - vec3<u32>(1u)) >= vec3<u32>(0x7F800000u));
-}}
-fn saturate_ref4(u: vec4<f32>) -> vec4<f32> {{
-    return select(min(u, vec4<f32>(1.0)), vec4<f32>(0.0), (bitcast<vec4<u32>>(u) - vec4<u32>(1u)) >= vec4<u32>(0x7F800000u));
-}}
-fn max_zero(u: f32) -> f32 {{
-    return select(u, 0.0, (bitcast<u32>(u) - 1u) >= 0x7F800000u);
-}}
-fn max_zero2(u: vec2<f32>) -> vec2<f32> {{
-    return select(u, vec2<f32>(0.0), (bitcast<vec2<u32>>(u) - vec2<u32>(1u)) >= vec2<u32>(0x7F800000u));
-}}
-fn max_zero3(u: vec3<f32>) -> vec3<f32> {{
-    return select(u, vec3<f32>(0.0), (bitcast<vec3<u32>>(u) - vec3<u32>(1u)) >= vec3<u32>(0x7F800000u));
-}}
-fn max_zero4(u: vec4<f32>) -> vec4<f32> {{
-    return select(u, vec4<f32>(0.0), (bitcast<vec4<u32>>(u) - vec4<u32>(1u)) >= vec4<u32>(0x7F800000u));
-}}
-fn min_zero(u: f32) -> f32 {{
-    return select(0.0, u, (bitcast<u32>(u) - 0x80000000u) <= 0x7F800000u);
-}}
-fn min_zero2(u: vec2<f32>) -> vec2<f32> {{
-    return select(vec2<f32>(0.0), u, (bitcast<vec2<u32>>(u) - vec2<u32>(0x80000000u)) <= vec2<u32>(0x7F800000u));
-}}
-fn min_zero3(u: vec3<f32>) -> vec3<f32> {{
-    return select(vec3<f32>(0.0), u, (bitcast<vec3<u32>>(u) - vec3<u32>(0x80000000u)) <= vec3<u32>(0x7F800000u));
-}}
-fn min_zero4(u: vec4<f32>) -> vec4<f32> {{
-    return select(vec4<f32>(0.0), u, (bitcast<vec4<u32>>(u) - vec4<u32>(0x80000000u)) <= vec4<u32>(0x7F800000u));
-}}
-fn max_const(x: f32, c: f32) -> f32 {{
-    return select(max(x, c), c, is_nan(x));
-}}
-fn max_const2(x: vec2<f32>, c: vec2<f32>) -> vec2<f32> {{
-    return select(max(x, c), c, is_nan2(x));
-}}
-fn max_const3(x: vec3<f32>, c: vec3<f32>) -> vec3<f32> {{
-    return select(max(x, c), c, is_nan3(x));
-}}
-fn max_const4(x: vec4<f32>, c: vec4<f32>) -> vec4<f32> {{
-    return select(max(x, c), c, is_nan4(x));
-}}
-fn min_const(x: f32, c: f32) -> f32 {{
-    return select(min(x, c), c, is_nan(x));
-}}
-fn min_const2(x: vec2<f32>, c: vec2<f32>) -> vec2<f32> {{
-    return select(min(x, c), c, is_nan2(x));
-}}
-fn min_const3(x: vec3<f32>, c: vec3<f32>) -> vec3<f32> {{
-    return select(min(x, c), c, is_nan3(x));
-}}
-fn min_const4(x: vec4<f32>, c: vec4<f32>) -> vec4<f32> {{
-    return select(min(x, c), c, is_nan4(x));
-}}
-fn clamp_const(x: f32, lo: f32, hi: f32) -> f32 {{
-    return select(min(x, hi), lo, is_nan(x) || x <= lo);
-}}
-fn clamp_const2(x: vec2<f32>, lo: vec2<f32>, hi: vec2<f32>) -> vec2<f32> {{
-    return select(min(x, hi), lo, is_nan2(x) | (x <= lo));
-}}
-fn clamp_const3(x: vec3<f32>, lo: vec3<f32>, hi: vec3<f32>) -> vec3<f32> {{
-    return select(min(x, hi), lo, is_nan3(x) | (x <= lo));
-}}
-fn clamp_const4(x: vec4<f32>, lo: vec4<f32>, hi: vec4<f32>) -> vec4<f32> {{
-    return select(min(x, hi), lo, is_nan4(x) | (x <= lo));
-}}
-fn step_const(e: f32, x: f32) -> f32 {{
-    return select(0.0, 1.0, (x >= e) && !is_nan(x));
-}}
-fn step_const2(e: vec2<f32>, x: vec2<f32>) -> vec2<f32> {{
-    return select(vec2<f32>(0.0), vec2<f32>(1.0), (x >= e) & !is_nan2(x));
-}}
-fn step_const3(e: vec3<f32>, x: vec3<f32>) -> vec3<f32> {{
-    return select(vec3<f32>(0.0), vec3<f32>(1.0), (x >= e) & !is_nan3(x));
-}}
-fn step_const4(e: vec4<f32>, x: vec4<f32>) -> vec4<f32> {{
-    return select(vec4<f32>(0.0), vec4<f32>(1.0), (x >= e) & !is_nan4(x));
-}}
-fn max_ref(a: f32, b: f32) -> f32 {{
-    let ua = bitcast<u32>(a);
-    let ub = bitcast<u32>(b);
-    let m = select(max(a, b), bitcast<f32>(ua & ub), a == b);
-    return select(select(m, a, (ub & 0x7FFFFFFFu) > 0x7F800000u), b, (ua & 0x7FFFFFFFu) > 0x7F800000u);
-}}
-fn min_ref(a: f32, b: f32) -> f32 {{
-    let ua = bitcast<u32>(a);
-    let ub = bitcast<u32>(b);
-    let m = select(min(a, b), bitcast<f32>(ua | ub), a == b);
-    return select(select(m, a, (ub & 0x7FFFFFFFu) > 0x7F800000u), b, (ua & 0x7FFFFFFFu) > 0x7F800000u);
-}}
-fn step_ref(e: f32, x: f32) -> f32 {{
-    return select(0.0, 1.0, (x >= e) && max(bitcast<u32>(e) & 0x7FFFFFFFu, bitcast<u32>(x) & 0x7FFFFFFFu) <= 0x7F800000u);
-}}
-fn smoothstep_ref(l: f32, h: f32, x: f32) -> f32 {{
-    let t = saturate_ref((x - l) / (h - l));
-    return t * t * (3.0 - 2.0 * t);
-}}
-fn max_ref2(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {{
-    let ua = bitcast<vec2<u32>>(a);
-    let ub = bitcast<vec2<u32>>(b);
-    let m = select(max(a, b), bitcast<vec2<f32>>(ua & ub), a == b);
-    return select(select(m, a, (ub & vec2<u32>(0x7FFFFFFFu)) > vec2<u32>(0x7F800000u)), b, (ua & vec2<u32>(0x7FFFFFFFu)) > vec2<u32>(0x7F800000u));
-}}
-fn min_ref2(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {{
-    let ua = bitcast<vec2<u32>>(a);
-    let ub = bitcast<vec2<u32>>(b);
-    let m = select(min(a, b), bitcast<vec2<f32>>(ua | ub), a == b);
-    return select(select(m, a, (ub & vec2<u32>(0x7FFFFFFFu)) > vec2<u32>(0x7F800000u)), b, (ua & vec2<u32>(0x7FFFFFFFu)) > vec2<u32>(0x7F800000u));
-}}
-fn step_ref2(e: vec2<f32>, x: vec2<f32>) -> vec2<f32> {{
-    return select(vec2<f32>(0.0), vec2<f32>(1.0), (x >= e) & (max(bitcast<vec2<u32>>(e) & vec2<u32>(0x7FFFFFFFu), bitcast<vec2<u32>>(x) & vec2<u32>(0x7FFFFFFFu)) <= vec2<u32>(0x7F800000u)));
-}}
-fn smoothstep_ref2(l: vec2<f32>, h: vec2<f32>, x: vec2<f32>) -> vec2<f32> {{
-    let t = saturate_ref2((x - l) / (h - l));
-    return t * t * (3.0 - 2.0 * t);
-}}
-fn max_ref3(a: vec3<f32>, b: vec3<f32>) -> vec3<f32> {{
-    let ua = bitcast<vec3<u32>>(a);
-    let ub = bitcast<vec3<u32>>(b);
-    let m = select(max(a, b), bitcast<vec3<f32>>(ua & ub), a == b);
-    return select(select(m, a, (ub & vec3<u32>(0x7FFFFFFFu)) > vec3<u32>(0x7F800000u)), b, (ua & vec3<u32>(0x7FFFFFFFu)) > vec3<u32>(0x7F800000u));
-}}
-fn min_ref3(a: vec3<f32>, b: vec3<f32>) -> vec3<f32> {{
-    let ua = bitcast<vec3<u32>>(a);
-    let ub = bitcast<vec3<u32>>(b);
-    let m = select(min(a, b), bitcast<vec3<f32>>(ua | ub), a == b);
-    return select(select(m, a, (ub & vec3<u32>(0x7FFFFFFFu)) > vec3<u32>(0x7F800000u)), b, (ua & vec3<u32>(0x7FFFFFFFu)) > vec3<u32>(0x7F800000u));
-}}
-fn step_ref3(e: vec3<f32>, x: vec3<f32>) -> vec3<f32> {{
-    return select(vec3<f32>(0.0), vec3<f32>(1.0), (x >= e) & (max(bitcast<vec3<u32>>(e) & vec3<u32>(0x7FFFFFFFu), bitcast<vec3<u32>>(x) & vec3<u32>(0x7FFFFFFFu)) <= vec3<u32>(0x7F800000u)));
-}}
-fn smoothstep_ref3(l: vec3<f32>, h: vec3<f32>, x: vec3<f32>) -> vec3<f32> {{
-    let t = saturate_ref3((x - l) / (h - l));
-    return t * t * (3.0 - 2.0 * t);
-}}
-fn max_ref4(a: vec4<f32>, b: vec4<f32>) -> vec4<f32> {{
-    let ua = bitcast<vec4<u32>>(a);
-    let ub = bitcast<vec4<u32>>(b);
-    let m = select(max(a, b), bitcast<vec4<f32>>(ua & ub), a == b);
-    return select(select(m, a, (ub & vec4<u32>(0x7FFFFFFFu)) > vec4<u32>(0x7F800000u)), b, (ua & vec4<u32>(0x7FFFFFFFu)) > vec4<u32>(0x7F800000u));
-}}
-fn min_ref4(a: vec4<f32>, b: vec4<f32>) -> vec4<f32> {{
-    let ua = bitcast<vec4<u32>>(a);
-    let ub = bitcast<vec4<u32>>(b);
-    let m = select(min(a, b), bitcast<vec4<f32>>(ua | ub), a == b);
-    return select(select(m, a, (ub & vec4<u32>(0x7FFFFFFFu)) > vec4<u32>(0x7F800000u)), b, (ua & vec4<u32>(0x7FFFFFFFu)) > vec4<u32>(0x7F800000u));
-}}
-fn step_ref4(e: vec4<f32>, x: vec4<f32>) -> vec4<f32> {{
-    return select(vec4<f32>(0.0), vec4<f32>(1.0), (x >= e) & (max(bitcast<vec4<u32>>(e) & vec4<u32>(0x7FFFFFFFu), bitcast<vec4<u32>>(x) & vec4<u32>(0x7FFFFFFFu)) <= vec4<u32>(0x7F800000u)));
-}}
-fn smoothstep_ref4(l: vec4<f32>, h: vec4<f32>, x: vec4<f32>) -> vec4<f32> {{
-    let t = saturate_ref4((x - l) / (h - l));
-    return t * t * (3.0 - 2.0 * t);
-}}
-fn to_int2(v: vec2<f32>) -> vec2<i32> {{
-    return vec2<i32>(to_int(v.x), to_int(v.y));
-}}
-fn to_int3(v: vec3<f32>) -> vec3<i32> {{
-    return vec3<i32>(to_int(v.x), to_int(v.y), to_int(v.z));
-}}
-fn to_int4(v: vec4<f32>) -> vec4<i32> {{
-    return vec4<i32>(to_int(v.x), to_int(v.y), to_int(v.z), to_int(v.w));
 }}"
     );
+    emit_float_helpers(out);
     // This invocation's element (set by `main`), its failure code (`0u` = ok,
     // `1u..=3u` = pending element failure, `4u` = already published / suppressed
     // by run work limit or group taint), and its work count.
@@ -976,7 +895,7 @@ fn settle_left() {{
         } else {
             out.push_str(CHECKED_MUL_I32);
         }
-        out.push_str(CHECKED_VECTOR_HELPERS);
+        emit_checked_vector_helpers(out);
     } else {
         out.push_str("fn fail(code: u32) {}\nfn fail_if(cond: bool, code: u32) {}\n");
     }
@@ -1016,13 +935,6 @@ fn at_in{index}(c: vec2<f32>) -> {ty} {{
 fn load_in{index}(index: u32) -> {ty} {{
     let w = bitcast<u32>(ctx[{slot}].x);
     return texel_in{index}(index % w, index / w);
-}}
-fn index_in{index}(c: vec2<f32>) -> u32 {{
-    let w = bitcast<u32>(ctx[{slot}].x);
-    let h = bitcast<u32>(ctx[{slot}].y);
-    let x = min(u32(select(floor(c.x), 0.0, is_nan(c.x))), w - 1u);
-    let y = min(u32(select(floor(c.y), 0.0, is_nan(c.y))), h - 1u);
-    return y * w + x;
 }}"
                     );
                 }
@@ -1055,24 +967,15 @@ fn load_in{index}(index: u32) -> {ty} {{
     let h = bitcast<u32>(ctx[{slot}].y);
     let row = index / w;
     return texel_in{index}(index % w, row % h, row / h);
-}}
-fn index_in{index}(c: vec3<f32>) -> u32 {{
-    let w = bitcast<u32>(ctx[{slot}].x);
-    let h = bitcast<u32>(ctx[{slot}].y);
-    let d = bitcast<u32>(ctx[{slot}].z);
-    let x = min(u32(select(floor(c.x), 0.0, is_nan(c.x))), w - 1u);
-    let y = min(u32(select(floor(c.y), 0.0, is_nan(c.y))), h - 1u);
-    let z = min(u32(select(floor(c.z), 0.0, is_nan(c.z))), d - 1u);
-    return (z * h + y) * w + x;
 }}"
                     );
                 }
                 Shape::Rows => unreachable!("rows inputs are never textured"),
             }
-            continue;
-        }
-        // Native hardware `f16` storage array load (`array<f16>` / `array<vec2<f16>>` / `array<vec4<f16>>`).
-        if let Some(native) = native_f16_input(module, index, packs, textured, shader_f16, &parts) {
+        } else if let Some(native) =
+            native_f16_input(module, index, packs, textured, shader_f16, &parts)
+        {
+            // Native hardware `f16` storage array load (`array<f16>` / `array<vec2<f16>>` / `array<vec4<f16>>`).
             let body = native_f16_load_body(module, &format!("in{index}"), element, native);
             let _ = writeln!(
                 out,
@@ -1580,6 +1483,54 @@ fn clean_grad(g: vec2<f32>) -> vec2<f32> {{
     );
 }
 
+/// Software anisotropic multi-tap fallback shared by 2D and 2D-array inputs.
+fn emit_soft_aniso(out: &mut String, index: usize, ty: &str, is_array: bool) {
+    let coord_ty = if is_array { "vec3<f32>" } else { "vec2<f32>" };
+    let tap_expr = if is_array {
+        "vec3<f32>(c.xy + major * t, c.z)"
+    } else {
+        "c + major * t"
+    };
+    let _ = writeln!(
+        out,
+        "fn soft_aniso_in{index}(c: {coord_ty}, ddx: vec2<f32>, ddy: vec2<f32>, repeat_xy: bool) -> {ty} {{
+    let gx = clean_grad(ddx);
+    let gy = clean_grad(ddy);
+    let lx = length(gx);
+    let ly = length(gy);
+    var major = gy;
+    var p_max = ly;
+    var p_min = lx;
+    if (lx >= ly) {{
+        major = gx;
+        p_max = lx;
+        p_min = ly;
+    }}
+    var ratio = 1.0;
+    if (p_min > 1e-6) {{
+        ratio = min(p_max / p_min, 16.0);
+    }} else if (p_max > 1.0) {{
+        ratio = min(p_max, 16.0);
+    }}
+    let n_taps = clamp(u32(ceil(ratio)), 1u, 16u);
+    var lod = 0.0;
+    if (p_max > 1e-6) {{
+        lod = max(log2(max(p_max / f32(n_taps), 1e-6)), 0.0);
+    }}
+    if (n_taps == 1u) {{
+        return soft_lod_in{index}(c, lod, repeat_xy);
+    }}
+    var acc = {ty}(0.0);
+    let inv_n = 1.0 / f32(n_taps);
+    for (var k: u32 = 0u; k < n_taps; k = k + 1u) {{
+        let t = (f32(k) + 0.5) * inv_n - 0.5;
+        acc = acc + soft_lod_in{index}({tap_expr}, lod, repeat_xy);
+    }}
+    return acc * inv_n;
+}}"
+    );
+}
+
 /// Emits filtered sampling helpers (`repeat_in{i}`, `lod_*_in{i}`, `grad_*_in{i}`)
 /// actually referenced by `Op::AtFiltered` on input `index`.
 #[allow(clippy::too_many_arguments)]
@@ -1800,44 +1751,7 @@ fn soft_lod_in{index}(c: vec2<f32>, lod: f32, repeat_xy: bool) -> {ty} {{
 }}"
             );
             if need_clamp_grad || need_repeat_grad {
-                let _ = writeln!(
-                    out,
-                    "fn soft_aniso_in{index}(c: vec2<f32>, ddx: vec2<f32>, ddy: vec2<f32>, repeat_xy: bool) -> {ty} {{
-    let gx = clean_grad(ddx);
-    let gy = clean_grad(ddy);
-    let lx = length(gx);
-    let ly = length(gy);
-    var major = gy;
-    var p_max = ly;
-    var p_min = lx;
-    if (lx >= ly) {{
-        major = gx;
-        p_max = lx;
-        p_min = ly;
-    }}
-    var ratio = 1.0;
-    if (p_min > 1e-6) {{
-        ratio = min(p_max / p_min, 16.0);
-    }} else if (p_max > 1.0) {{
-        ratio = min(p_max, 16.0);
-    }}
-    let n_taps = clamp(u32(ceil(ratio)), 1u, 16u);
-    var lod = 0.0;
-    if (p_max > 1e-6) {{
-        lod = max(log2(max(p_max / f32(n_taps), 1e-6)), 0.0);
-    }}
-    if (n_taps == 1u) {{
-        return soft_lod_in{index}(c, lod, repeat_xy);
-    }}
-    var acc = {ty}(0.0);
-    let inv_n = 1.0 / f32(n_taps);
-    for (var k: u32 = 0u; k < n_taps; k = k + 1u) {{
-        let t = (f32(k) + 0.5) * inv_n - 0.5;
-        acc = acc + soft_lod_in{index}(c + major * t, lod, repeat_xy);
-    }}
-    return acc * inv_n;
-}}"
-                );
+                emit_soft_aniso(out, index, &ty, false);
             }
             for (needed, name, samp, repeat_lit) in [
                 (need_clamp_lod, "lod_clamp", "samp_clamp", "false"),
@@ -1947,45 +1861,7 @@ fn soft_lod_in{index}(c: vec3<f32>, lod: f32, repeat_xy: bool) -> {ty} {{
 }}"
             );
             if need_clamp_grad || need_repeat_grad {
-                let _ = writeln!(
-                    out,
-                    "fn soft_aniso_in{index}(c: vec3<f32>, ddx: vec2<f32>, ddy: vec2<f32>, repeat_xy: bool) -> {ty} {{
-    let gx = clean_grad(ddx);
-    let gy = clean_grad(ddy);
-    let lx = length(gx);
-    let ly = length(gy);
-    var major = gy;
-    var p_max = ly;
-    var p_min = lx;
-    if (lx >= ly) {{
-        major = gx;
-        p_max = lx;
-        p_min = ly;
-    }}
-    var ratio = 1.0;
-    if (p_min > 1e-6) {{
-        ratio = min(p_max / p_min, 16.0);
-    }} else if (p_max > 1.0) {{
-        ratio = min(p_max, 16.0);
-    }}
-    let n_taps = clamp(u32(ceil(ratio)), 1u, 16u);
-    var lod = 0.0;
-    if (p_max > 1e-6) {{
-        lod = max(log2(max(p_max / f32(n_taps), 1e-6)), 0.0);
-    }}
-    if (n_taps == 1u) {{
-        return soft_lod_in{index}(c, lod, repeat_xy);
-    }}
-    var acc = {ty}(0.0);
-    let inv_n = 1.0 / f32(n_taps);
-    for (var k: u32 = 0u; k < n_taps; k = k + 1u) {{
-        let t = (f32(k) + 0.5) * inv_n - 0.5;
-        let tap_c = vec3<f32>(c.xy + major * t, c.z);
-        acc = acc + soft_lod_in{index}(tap_c, lod, repeat_xy);
-    }}
-    return acc * inv_n;
-}}"
-                );
+                emit_soft_aniso(out, index, &ty, true);
             }
             for (needed, name, samp, repeat_lit) in [
                 (need_clamp_lod, "lod_clamp", "samp_clamp", "false"),

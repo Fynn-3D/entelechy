@@ -1272,17 +1272,20 @@ const REST_WAIT_MOST: u32 = 10;
 /// one short wait to find unchanged and spares all that reads it.
 const SMALL_COMPARED: usize = 4096;
 
+/// Storage size in bytes of a known Field, or `None` when unknown.
+fn field_bytes(host: &entelechy_kernel::Host, handle: Handle) -> Option<u64> {
+    match (host.domain(handle), host.schema(handle)) {
+        (Ok(domain), Ok(schema)) => Some(schema.storage_words(domain.count()) as u64 * 4),
+        _ => None,
+    }
+}
+
 /// The bytes `outputs` hold; a handle the Host does not know counts as
 /// past any bound.
 fn outputs_bytes(runtime: &Runtime, outputs: &[Handle]) -> usize {
     let host = runtime.host();
-    outputs.iter().fold(0usize, |sum, handle| {
-        match (host.domain(*handle), host.schema(*handle)) {
-            (Ok(domain), Ok(schema)) => {
-                sum.saturating_add(schema.storage_words(domain.count()) * 4)
-            }
-            _ => usize::MAX,
-        }
+    outputs.iter().fold(0usize, |sum, &handle| {
+        field_bytes(host, handle).map_or(usize::MAX, |bytes| sum.saturating_add(bytes as usize))
     })
 }
 
@@ -1521,50 +1524,43 @@ impl Evaluator {
                                  check_state_source: bool,
                                  max_promote: u64|
          -> bool {
-            let mut promoted_seen: Vec<Handle> = Vec::new();
-            let mut promoted_bytes = 0u64;
-            let mut check_handle = |handle: Handle| -> bool {
-                if runtime.device_only_bytes(handle, max_promote).is_some() {
-                    return true;
-                }
-                if max_promote > 0
-                    && !promoted_seen.contains(&handle)
-                    && let Some(bytes) = runtime.device_only_bytes(handle, 0)
-                {
-                    promoted_seen.push(handle);
-                    promoted_bytes = promoted_bytes.saturating_add(bytes);
-                    if promoted_bytes > max_promote {
-                        return true;
+            let mut handles: Vec<Handle> = Vec::new();
+            let source_on_device = |source: &Source, handles: &mut Vec<Handle>| -> bool {
+                match source {
+                    Source::Node { node, .. } => !off_device.contains(node),
+                    Source::External(name) => {
+                        if let Some(&handle) = externals.get(name) {
+                            handles.push(handle);
+                        }
+                        false
                     }
                 }
-                false
             };
-            let source_on_device =
-                |source: &Source, check_handle: &mut dyn FnMut(Handle) -> bool| -> bool {
-                    match source {
-                        Source::Node { node, .. } => !off_device.contains(node),
-                        Source::External(name) => {
-                            externals.get(name).copied().is_some_and(check_handle)
+            for binding in node.inputs.values() {
+                match binding {
+                    Binding::Now(source) => {
+                        if source_on_device(source, &mut handles) {
+                            return true;
                         }
                     }
-                };
-            node.inputs.values().any(|binding| match binding {
-                Binding::Now(source) => source_on_device(source, &mut check_handle),
-                Binding::Previous {
-                    source, initial, ..
-                } => {
-                    if let Source::Node { node: src, port } = source
-                        && let Some(committed) = self.ledger.committed(&(src.clone(), port.clone()))
-                        && check_handle(committed)
-                    {
-                        return true;
+                    Binding::Previous {
+                        source, initial, ..
+                    } => {
+                        if let Source::Node { node: src, port } = source
+                            && let Some(committed) =
+                                self.ledger.committed(&(src.clone(), port.clone()))
+                        {
+                            handles.push(committed);
+                        }
+                        if source_on_device(initial, &mut handles)
+                            || (check_state_source && source_on_device(source, &mut handles))
+                        {
+                            return true;
+                        }
                     }
-                    if source_on_device(initial, &mut check_handle) {
-                        return true;
-                    }
-                    check_state_source && source_on_device(source, &mut check_handle)
                 }
-            })
+            }
+            runtime.device_inputs_bytes(handles, max_promote).is_some()
         };
 
         let mut domains = BTreeMap::new();
@@ -2774,11 +2770,8 @@ impl Evaluator {
         for &input in &invocation.inputs {
             if !seen_inputs.contains(&input) {
                 seen_inputs.push(input);
-                if let (Ok(schema), Ok(domain)) =
-                    (runtime.host().schema(input), runtime.host().domain(input))
-                {
-                    read_bytes =
-                        read_bytes.saturating_add(schema.storage_words(domain.count()) as u64 * 4);
+                if let Some(bytes) = field_bytes(runtime.host(), input) {
+                    read_bytes = read_bytes.saturating_add(bytes);
                 }
             }
         }
@@ -2888,15 +2881,9 @@ impl Evaluator {
             self.routed.remove(&node.id);
         }
         let moved = runtime.take_moved();
-        let field_bytes = |handle: Handle| -> u64 {
-            match (runtime.host().schema(handle), runtime.host().domain(handle)) {
-                (Ok(schema), Ok(domain)) => schema.storage_words(domain.count()) as u64 * 4,
-                _ => 0,
-            }
-        };
         let written_bytes = outputs
             .iter()
-            .map(|&h| field_bytes(h))
+            .filter_map(|&h| field_bytes(runtime.host(), h))
             .fold(0u64, u64::saturating_add)
             .saturating_mul(repeat);
         let elements = match group.version.manifest().mode {

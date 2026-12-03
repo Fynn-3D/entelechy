@@ -1842,7 +1842,7 @@ impl Runtime {
     /// prefetched from a prior frame (`coming`), or a settled uncompressed
     /// static Field within `max_promote_bytes` and Host headroom that can be
     /// promoted once.
-    pub fn device_only_bytes(&self, handle: Handle, max_promote_bytes: u64) -> Option<u64> {
+    fn device_only_bytes(&self, handle: Handle, max_promote_bytes: u64) -> Option<u64> {
         let bytes = || match (self.host.schema(handle), self.host.domain(handle)) {
             (Ok(schema), Ok(domain)) => schema.storage_words(domain.count()) as u64 * 4,
             _ => u64::MAX / 4,
@@ -1867,10 +1867,36 @@ impl Runtime {
         None
     }
 
-    /// Whether reading `handle` on the ordered backend keeps a run on the
-    /// device under `max_promote_bytes` ([`Runtime::device_only_bytes`]).
-    pub fn holds_on_device(&self, handle: Handle, max_promote_bytes: u64) -> bool {
-        self.device_only_bytes(handle, max_promote_bytes).is_some()
+    /// Total device-only bytes across `handles` that keep a run on the device
+    /// under `max_promote_bytes` (enforced both per Field and across distinct
+    /// promotable static Fields); `None` when every handle is off the device
+    /// or promotable within the cap.
+    pub fn device_inputs_bytes(
+        &self,
+        handles: impl IntoIterator<Item = Handle>,
+        max_promote_bytes: u64,
+    ) -> Option<u64> {
+        let mut held_any = false;
+        let mut held = 0u64;
+        let mut promotable = 0u64;
+        let mut seen: Vec<Handle> = Vec::new();
+        for handle in handles {
+            if let Some(bytes) = self.device_only_bytes(handle, max_promote_bytes) {
+                held_any = true;
+                held = held.saturating_add(bytes);
+            } else if max_promote_bytes > 0
+                && !seen.contains(&handle)
+                && let Some(bytes) = self.device_only_bytes(handle, 0)
+            {
+                seen.push(handle);
+                promotable = promotable.saturating_add(bytes);
+            }
+        }
+        if promotable > max_promote_bytes {
+            held_any = true;
+            held = held.saturating_add(promotable);
+        }
+        held_any.then_some(held)
     }
 
     /// Maximum bytes of settled static device-only Fields a single
@@ -1937,21 +1963,9 @@ impl Runtime {
         } else {
             0
         };
-        let mut fresh = 0u64;
-        let mut promotable = 0u64;
-        for (idx, &input) in invocation.inputs.iter().enumerate() {
-            if let Some(bytes) = self.device_only_bytes(input, promote_cap) {
-                fresh = fresh.saturating_add(bytes);
-            } else if promote_cap > 0
-                && !invocation.inputs[..idx].contains(&input)
-                && let Some(bytes) = self.device_only_bytes(input, 0)
-            {
-                promotable = promotable.saturating_add(bytes);
-            }
-        }
-        if promotable > promote_cap {
-            fresh = fresh.saturating_add(promotable);
-        }
+        let fresh = self
+            .device_inputs_bytes(invocation.inputs.iter().copied(), promote_cap)
+            .unwrap_or(0);
         let work = elements.saturating_mul(typical).saturating_add(carried);
         // Fewer elements than one of the device's groups holds gain nothing
         // there, the device running them a thread each, far slower than
