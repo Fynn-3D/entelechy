@@ -1687,6 +1687,21 @@ impl Host {
         })
     }
 
+    /// Whether `handle` holds hardware block-compressed texels (in Host memory
+    /// or resident on a device with an explicit compressed byte footprint).
+    pub fn is_block_compressed(&self, handle: Handle) -> bool {
+        let Ok(slot) = self.slot(handle) else {
+            return false;
+        };
+        match &slot.storage {
+            Storage::Data(data) => data.blocks().is_some(),
+            Storage::Resident {
+                kept, device_bytes, ..
+            } => device_bytes.is_some() || kept.as_ref().is_some_and(|d| d.blocks().is_some()),
+            Storage::Free => false,
+        }
+    }
+
     /// Gives a Field's words a copy on a device, `device`, which the Host
     /// keeps beside its own. Layout, extent and identity stay.
     pub fn make_resident(
@@ -2625,5 +2640,30 @@ mod tests {
         );
         assert!("d:f16".parse::<Schema>().is_err());
         assert!("l:u8".parse::<Schema>().is_err());
+    }
+
+    #[test]
+    fn is_block_compressed_distinguishes_compressed_host_and_resident_fields() {
+        let mut host = Host::new(4096);
+        let plain = host.create(Schema::pixel(), Domain::Grid(4, 4)).unwrap();
+        assert!(!host.is_block_compressed(plain));
+
+        let resident_plain = host
+            .adopt_resident(Schema::pixel(), Domain::Grid(4, 4), Box::new(()))
+            .unwrap();
+        assert!(!host.is_block_compressed(resident_plain));
+
+        let blocks =
+            CompressedBlocks::new(BlockFormat::Bc7RgbaUnorm, Domain::Grid(4, 4), vec![0u8; 16])
+                .unwrap();
+        let host_bc = host
+            .adopt(FieldData::from_blocks(Domain::Grid(4, 4), blocks).unwrap())
+            .unwrap();
+        assert!(host.is_block_compressed(host_bc));
+
+        let resident_bc = host
+            .adopt_resident_bytes(Schema::pixel(), Domain::Grid(4, 4), 16, Box::new(()))
+            .unwrap();
+        assert!(host.is_block_compressed(resident_bc));
     }
 }

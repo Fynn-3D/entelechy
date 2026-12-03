@@ -436,3 +436,207 @@ fn finish_ordered_falls_back_to_main_when_single_backend() {
     assert_eq!(prep.load(Ordering::SeqCst), 1);
     assert_eq!(fin.load(Ordering::SeqCst), 1);
 }
+
+/// Device backend that stores resident buffers as `Vec<u32>` so `download`
+/// materializes them into Host memory on promotion.
+struct ResidentDevice;
+
+impl Backend for ResidentDevice {
+    fn name(&self) -> &'static str {
+        "device"
+    }
+
+    fn has_device(&self) -> bool {
+        true
+    }
+
+    fn prepare(&self, module: &Validated) -> Result<Box<dyn Prepared>, String> {
+        Stub {
+            name: "device",
+            device: true,
+        }
+        .prepare(module)
+    }
+
+    fn execute(
+        &self,
+        prepared: &dyn Prepared,
+        module: &Validated,
+        invocation: &Invocation,
+        scope: &mut Scope<'_>,
+    ) -> Result<Vec<Handle>, ExecutionError> {
+        let Given(value) = prepared.as_any().downcast_ref::<Given>().unwrap();
+        let words: Vec<u32> = value.iter().map(|v| v.to_bits()).collect();
+        let port = &module.manifest.outputs[0];
+        let payload = words.repeat(invocation.domain.count());
+        Ok(vec![scope.adopt_resident(
+            port.ty.schema.clone(),
+            invocation.domain,
+            Box::new(payload),
+        )?])
+    }
+
+    fn download(
+        &self,
+        device: &(dyn Any + Send + Sync),
+        byte_len: usize,
+    ) -> Result<Vec<u32>, String> {
+        let words = device
+            .downcast_ref::<Vec<u32>>()
+            .ok_or_else(|| "missing resident payload".to_owned())?;
+        Ok(words[..byte_len / 4].to_vec())
+    }
+}
+
+#[test]
+fn few_runs_promote_settled_static_inputs_once_but_stay_on_device_for_active_large_or_compressed() {
+    // Budget 4 MiB -> static_promote_cap() == 1 MiB.
+    let mut runtime = Runtime::with_backends(
+        1 << 20,
+        Box::new(ResidentDevice),
+        Some(Box::new(Stub {
+            name: "processor",
+            device: false,
+        })),
+    );
+    let typical = constant("test.prod@1", 0).typical_work().max(1);
+    runtime.set_small(100 * typical);
+    let schema = entelechy_abi::Schema::pixel();
+    let producer = runtime.load(constant("test.prod@1", 0), "").unwrap();
+    let reader1 = runtime.load(constant("test.read1@1", 1), "").unwrap();
+    let reader2 = runtime.load(constant("test.read2@1", 2), "").unwrap();
+
+    // 1. Settled static uncompressed input within cap (64 KiB <= 1 MiB):
+    //    `<= FEW_ELEMENTS` promotes it once into Host memory and runs on processor.
+    let static_small = runtime
+        .host_mut()
+        .adopt_resident(
+            schema.clone(),
+            Domain::Grid(64, 64),
+            Box::new(vec![0u32; 64 * 64 * 4]),
+        )
+        .unwrap();
+    assert!(runtime.host().data(static_small).is_err());
+    runtime.begin_evaluation();
+    let out = runtime
+        .execute(&reader1, &invocation(vec![static_small], 1, 0))
+        .unwrap()[0];
+    assert_eq!(runtime.last_placement().unwrap().backend, "processor");
+    assert_eq!(runtime.last_held_on_device(), 0);
+    assert!(
+        runtime.host().data(static_small).is_ok(),
+        "settled static input promoted once into Host memory"
+    );
+    runtime.host_mut().release(out).unwrap();
+
+    // 2. `> FEW_ELEMENTS` (`small` budget) run does NOT promote a device-only input.
+    let static_for_small = runtime
+        .host_mut()
+        .adopt_resident(
+            schema.clone(),
+            Domain::Grid(32, 32),
+            Box::new(vec![0u32; 32 * 32 * 4]),
+        )
+        .unwrap();
+    let out = runtime
+        .execute(&reader1, &invocation(vec![static_for_small], 80, 0))
+        .unwrap()[0];
+    assert_eq!(runtime.last_placement().unwrap().backend, "device");
+    assert!(runtime.host().data(static_for_small).is_err());
+    runtime.host_mut().release(out).unwrap();
+
+    // 3. Oversized (> cap) static input stays on device even for `domain = 1`.
+    let static_huge = runtime
+        .host_mut()
+        .adopt_resident(
+            schema.clone(),
+            Domain::Grid(512, 256),
+            Box::new(vec![0u32; 512 * 256 * 4]),
+        )
+        .unwrap();
+    let out = runtime
+        .execute(&reader1, &invocation(vec![static_huge], 1, 0))
+        .unwrap()[0];
+    assert_eq!(runtime.last_placement().unwrap().backend, "device");
+    assert_eq!(runtime.last_held_on_device(), 512 * 256 * 16);
+    assert!(runtime.host().data(static_huge).is_err());
+    runtime.host_mut().release(out).unwrap();
+
+    // 4. Aggregate of multiple settled inputs exceeding cap stays on device.
+    let half_a = runtime
+        .host_mut()
+        .adopt_resident(
+            schema.clone(),
+            Domain::Grid(256, 192),
+            Box::new(vec![0u32; 256 * 192 * 4]),
+        )
+        .unwrap();
+    let half_b = runtime
+        .host_mut()
+        .adopt_resident(
+            schema.clone(),
+            Domain::Grid(256, 192),
+            Box::new(vec![0u32; 256 * 192 * 4]),
+        )
+        .unwrap();
+    let out = runtime
+        .execute(&reader2, &invocation(vec![half_a, half_b], 1, 0))
+        .unwrap()[0];
+    assert_eq!(runtime.last_placement().unwrap().backend, "device");
+    assert!(runtime.host().data(half_a).is_err());
+    assert!(runtime.host().data(half_b).is_err());
+    runtime.host_mut().release(out).unwrap();
+
+    // 5. Block-compressed resident texture never promotes.
+    let compressed = runtime
+        .host_mut()
+        .adopt_resident_bytes(schema.clone(), Domain::Grid(4, 4), 16, Box::new(()))
+        .unwrap();
+    let out = runtime
+        .execute(&reader1, &invocation(vec![compressed], 1, 0))
+        .unwrap()[0];
+    assert_eq!(runtime.last_placement().unwrap().backend, "device");
+    assert!(runtime.host().data(compressed).is_err());
+    runtime.host_mut().release(out).unwrap();
+
+    // 6. Active `fresh` (Frame 1) and `prev_fresh` (Frame 2) device outputs hold
+    //    `few` readers on device; once settled (Frame 3), promotes once.
+    runtime.begin_evaluation();
+    let made = runtime
+        .execute(&producer, &invocation(vec![], 1000, 0))
+        .unwrap()[0];
+    assert_eq!(runtime.last_placement().unwrap().backend, "device");
+    let r1 = runtime
+        .execute(&reader1, &invocation(vec![made], 1, 0))
+        .unwrap()[0];
+    assert_eq!(
+        runtime.last_placement().unwrap().backend,
+        "device",
+        "same-frame fresh GPU output stays on device"
+    );
+    runtime.host_mut().release(r1).unwrap();
+
+    runtime.begin_evaluation();
+    let r2 = runtime
+        .execute(&reader1, &invocation(vec![made], 1, 0))
+        .unwrap()[0];
+    assert_eq!(
+        runtime.last_placement().unwrap().backend,
+        "device",
+        "previous-frame in-flight GPU output stays on device"
+    );
+    runtime.host_mut().release(r2).unwrap();
+
+    runtime.begin_evaluation();
+    let r3 = runtime
+        .execute(&reader1, &invocation(vec![made], 1, 0))
+        .unwrap()[0];
+    assert_eq!(
+        runtime.last_placement().unwrap().backend,
+        "processor",
+        "settled cached GPU output promotes once into Host memory"
+    );
+    assert!(runtime.host().data(made).is_ok());
+    runtime.host_mut().release(r3).unwrap();
+    runtime.host_mut().release(made).unwrap();
+}

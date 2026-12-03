@@ -987,9 +987,16 @@ fn runs_off_device_accounts_for_device_externals_state_edges_and_small_chains() 
                 .unwrap(),
         )
         .unwrap();
+    // Settled static device-only external within `static_promote_cap` (256 KiB <= 1 MiB):
+    // promotable once into Host memory for `<= FEW_ELEMENTS` runs.
+    let settled_dev_ext = runtime
+        .host_mut()
+        .adopt_resident(schema.clone(), Domain::Grid(128, 128), Box::new(()))
+        .unwrap();
+    // Oversized device-only external (> 1 MiB cap for 4 MiB test budget): stays on device.
     let device_ext = runtime
         .host_mut()
-        .adopt_resident(schema, Domain::Grid(256, 256), Box::new(()))
+        .adopt_resident(schema, Domain::Grid(512, 256), Box::new(()))
         .unwrap();
 
     // 1. Pure `few` node + self-loop `<~` state `few` node.
@@ -1019,14 +1026,28 @@ fn runs_off_device_accounts_for_device_externals_state_edges_and_small_chains() 
         at: None,
     };
 
-    // 2. Host external reader stays `few`; device-only external reader and its
-    // downstream `domain = 1` consumer stay on the device.
+    // 2. Host external reader and settled-promotable external reader stay `few`;
+    // oversized device-only external reader and its downstream `domain = 1`
+    // consumer stay on the device.
     let reads_host_ext = Node {
         id: id("reads_host_ext"),
         kernel: "test.read@1".parse().unwrap(),
         inputs: BTreeMap::from([(
             "source".into(),
             Binding::Now(Source::External("host_ext".into())),
+        )]),
+        params: BTreeMap::new(),
+        domain: Some(DomainSpec::Literal(Domain::Rows(1))),
+        is_async: false,
+        awake: Vec::new(),
+        at: None,
+    };
+    let reads_settled_dev_ext = Node {
+        id: id("reads_settled_dev_ext"),
+        kernel: "test.read@1".parse().unwrap(),
+        inputs: BTreeMap::from([(
+            "source".into(),
+            Binding::Now(Source::External("settled_dev_ext".into())),
         )]),
         params: BTreeMap::new(),
         domain: Some(DomainSpec::Literal(Domain::Rows(1))),
@@ -1109,6 +1130,7 @@ fn runs_off_device_accounts_for_device_externals_state_edges_and_small_chains() 
             zero,
             self_state,
             reads_host_ext,
+            reads_settled_dev_ext,
             reads_dev_ext,
             after_dev_ext,
             big_gpu,
@@ -1120,7 +1142,12 @@ fn runs_off_device_accounts_for_device_externals_state_edges_and_small_chains() 
         ],
         "big_gpu",
     );
-    scene.externals = vec!["host_ext".into(), "dev_ext".into(), "missing_gpu".into()];
+    scene.externals = vec![
+        "host_ext".into(),
+        "settled_dev_ext".into(),
+        "dev_ext".into(),
+        "missing_gpu".into(),
+    ];
     scene.fallbacks.push((
         "missing_gpu".into(),
         Source::Node {
@@ -1132,6 +1159,7 @@ fn runs_off_device_accounts_for_device_externals_state_edges_and_small_chains() 
 
     let externals = BTreeMap::from([
         ("host_ext".into(), host_ext),
+        ("settled_dev_ext".into(), settled_dev_ext),
         ("dev_ext".into(), device_ext),
     ]);
     let mut evaluator = Evaluator::new();
@@ -1146,6 +1174,7 @@ fn runs_off_device_accounts_for_device_externals_state_edges_and_small_chains() 
     assert!(off.few.contains(&id("zero")), "{off:?}");
     assert!(off.few.contains(&id("self_state")), "{off:?}");
     assert!(off.few.contains(&id("reads_host_ext")), "{off:?}");
+    assert!(off.few.contains(&id("reads_settled_dev_ext")), "{off:?}");
 
     for held_on_device in [
         "reads_dev_ext",
@@ -1179,5 +1208,440 @@ fn runs_off_device_accounts_for_device_externals_state_edges_and_small_chains() 
             &Context::default(),
         ),
         off.few
+    );
+}
+
+#[test]
+fn static_gpu_producer_materializes_once_for_dynamic_few_state_reader() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct ResidentStub {
+        downloads: Arc<AtomicUsize>,
+    }
+
+    impl Backend for ResidentStub {
+        fn name(&self) -> &'static str {
+            "device"
+        }
+        fn has_device(&self) -> bool {
+            true
+        }
+        fn prepare(&self, module: &Validated) -> Result<Box<dyn Prepared>, String> {
+            Stub.prepare(module)
+        }
+        fn execute(
+            &self,
+            prepared: &dyn Prepared,
+            module: &Validated,
+            invocation: &Invocation,
+            scope: &mut Scope<'_>,
+        ) -> Result<Vec<Handle>, ExecutionError> {
+            let Given { value, .. } = prepared.as_any().downcast_ref::<Given>().unwrap();
+            let pixel: Vec<u32> = value.iter().map(|v| v.to_bits()).collect();
+            let words = pixel.repeat(invocation.domain.count());
+            let schema = module.manifest.outputs[0].ty.schema.clone();
+            Ok(vec![scope.adopt_resident(
+                schema,
+                invocation.domain,
+                Box::new(words),
+            )?])
+        }
+        fn download(
+            &self,
+            device: &(dyn std::any::Any + Send + Sync),
+            byte_len: usize,
+        ) -> Result<Vec<u32>, String> {
+            self.downloads.fetch_add(1, Ordering::SeqCst);
+            let words = device
+                .downcast_ref::<Vec<u32>>()
+                .ok_or_else(|| "missing resident words".to_owned())?;
+            Ok(words[..byte_len / 4].to_vec())
+        }
+    }
+
+    let downloads = Arc::new(AtomicUsize::new(0));
+    let mut runtime = Runtime::with_backends(
+        1 << 22,
+        Box::new(ResidentStub {
+            downloads: Arc::clone(&downloads),
+        }),
+        Some(Box::new(Stub)),
+    );
+    // Small budget below `tiles` (400 elems) so `tiles` runs on GPU on Frame 1.
+    runtime.set_small(100);
+    runtime
+        .load(kernel("test.tiles@1", 0.5, false, &[]), "")
+        .unwrap();
+    runtime
+        .load(kernel("test.zero@1", 0.0, false, &[]), "")
+        .unwrap();
+
+    // `game` reads `previous <~ game.result`, `tiles <- tiles.result`, and `time.read`.
+    let game_mod = entelechy_ir::validate(Module {
+        manifest: Manifest {
+            id: "test.game@1".parse().unwrap(),
+            mode: Mode::Map,
+            requires: [
+                Capability::FieldRead,
+                Capability::FieldWrite,
+                Capability::TimeRead,
+            ]
+            .into_iter()
+            .collect(),
+            inputs: vec![
+                Port {
+                    name: "previous".into(),
+                    ty: PortType::image(),
+                },
+                Port {
+                    name: "tiles".into(),
+                    ty: PortType::image(),
+                },
+            ],
+            params: vec![],
+            outputs: vec![Port {
+                name: "result".into(),
+                ty: PortType::image(),
+            }],
+            memories: vec![],
+            budget: entelechy_ir::DEFAULT_BUDGET,
+        },
+        structs: vec![],
+        functions: vec![],
+        entry: Function {
+            name: "compute".into(),
+            args: vec![],
+            body: vec![Instruction {
+                id: ValueId(0),
+                ty: Type::Vec4,
+                op: Op::Const(Value::Vec4([0.25, 0.0, 0.0, 1.0])),
+            }],
+            results: vec![ValueId(0)],
+            bindings: vec![],
+        },
+        merge: None,
+        init: None,
+    })
+    .unwrap();
+    runtime.load(game_mod, "").unwrap();
+
+    let mut tiles = node("tiles", "test.tiles@1", None);
+    tiles.domain = Some(DomainSpec::Literal(Domain::Grid(20, 20)));
+    let mut zero = node("zero", "test.zero@1", None);
+    zero.domain = Some(DomainSpec::Literal(Domain::Grid(1, 1)));
+    let game = Node {
+        id: id("game"),
+        kernel: "test.game@1".parse().unwrap(),
+        inputs: BTreeMap::from([
+            (
+                "previous".into(),
+                Binding::Previous {
+                    source: Source::Node {
+                        node: id("game"),
+                        port: "result".into(),
+                    },
+                    initial: Source::Node {
+                        node: id("zero"),
+                        port: "result".into(),
+                    },
+                    migration: None,
+                },
+            ),
+            (
+                "tiles".into(),
+                Binding::Now(Source::Node {
+                    node: id("tiles"),
+                    port: "result".into(),
+                }),
+            ),
+        ]),
+        params: BTreeMap::new(),
+        domain: Some(DomainSpec::Literal(Domain::Grid(1, 1))),
+        is_async: false,
+        awake: Vec::new(),
+        at: None,
+    };
+    let scene = graph(vec![tiles, zero, game], "game");
+    let mut evaluator = Evaluator::new();
+    evaluator.set_fusion(false);
+
+    for step in 0..4 {
+        let report = evaluator
+            .evaluate(
+                &scene,
+                &mut runtime,
+                &BTreeMap::new(),
+                &Context {
+                    time: step as f64,
+                    ..Context::default()
+                },
+                &BTreeMap::new(),
+            )
+            .unwrap();
+        let game_placed = report
+            .placements
+            .iter()
+            .find(|p| p.node == id("game"))
+            .expect("game executed");
+        assert_eq!(
+            game_placed.backend, "stub",
+            "frame {step}: game must run on ordered backend without entering a GPU <~ self-loop"
+        );
+    }
+    assert_eq!(
+        downloads.load(Ordering::SeqCst),
+        1,
+        "static GPU producer output is materialized exactly once on Frame 1"
+    );
+}
+
+#[test]
+fn moving_input_gpu_state_node_rests_when_no_reader_is_spared() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct CountingResidentDevice {
+        compares: Arc<AtomicUsize>,
+    }
+
+    impl Backend for CountingResidentDevice {
+        fn name(&self) -> &'static str {
+            "device"
+        }
+        fn has_device(&self) -> bool {
+            true
+        }
+        fn prepare(&self, module: &Validated) -> Result<Box<dyn Prepared>, String> {
+            Stub.prepare(module)
+        }
+        fn execute(
+            &self,
+            prepared: &dyn Prepared,
+            module: &Validated,
+            invocation: &Invocation,
+            scope: &mut Scope<'_>,
+        ) -> Result<Vec<Handle>, ExecutionError> {
+            let Given { value, clocked, .. } = prepared.as_any().downcast_ref::<Given>().unwrap();
+            let mut pixel = *value;
+            if *clocked {
+                pixel[0] += invocation.context.time as f32;
+            }
+            let raw: Vec<u32> = pixel.iter().map(|v| v.to_bits()).collect();
+            let words = raw.repeat(invocation.domain.count());
+            let schema = module.manifest.outputs[0].ty.schema.clone();
+            Ok(vec![scope.adopt_resident(
+                schema,
+                invocation.domain,
+                Box::new(words),
+            )?])
+        }
+        fn same_resident(
+            &self,
+            a: &(dyn std::any::Any + Send + Sync),
+            b: &(dyn std::any::Any + Send + Sync),
+            byte_len: usize,
+        ) -> Result<bool, String> {
+            self.compares.fetch_add(1, Ordering::SeqCst);
+            let wa = a.downcast_ref::<Vec<u32>>().unwrap();
+            let wb = b.downcast_ref::<Vec<u32>>().unwrap();
+            Ok(wa[..byte_len / 4] == wb[..byte_len / 4])
+        }
+    }
+
+    let compares = Arc::new(AtomicUsize::new(0));
+    let mut runtime = Runtime::with_backend(
+        1 << 20,
+        Box::new(CountingResidentDevice {
+            compares: Arc::clone(&compares),
+        }),
+    );
+    runtime.set_small(0);
+    runtime
+        .load(kernel("test.zero@1", 0.0, false, &[]), "")
+        .unwrap();
+    runtime
+        .load(
+            kernel("test.driver@1", 1.0, false, &[Capability::TimeRead]),
+            "",
+        )
+        .unwrap();
+    // `steady_state` reads `previous <~ steady_state.result` and `driver <- driver.result`,
+    // always returning the same constant words.
+    let state_mod = entelechy_ir::validate(Module {
+        manifest: Manifest {
+            id: "test.state@1".parse().unwrap(),
+            mode: Mode::Map,
+            requires: [Capability::FieldRead, Capability::FieldWrite]
+                .into_iter()
+                .collect(),
+            inputs: vec![
+                Port {
+                    name: "previous".into(),
+                    ty: PortType::image(),
+                },
+                Port {
+                    name: "driver".into(),
+                    ty: PortType::image(),
+                },
+            ],
+            params: vec![],
+            outputs: vec![Port {
+                name: "result".into(),
+                ty: PortType::image(),
+            }],
+            memories: vec![],
+            budget: entelechy_ir::DEFAULT_BUDGET,
+        },
+        structs: vec![],
+        functions: vec![],
+        entry: Function {
+            name: "compute".into(),
+            args: vec![],
+            body: vec![Instruction {
+                id: ValueId(0),
+                ty: Type::Vec4,
+                op: Op::Const(Value::Vec4([0.5, 0.0, 0.0, 1.0])),
+            }],
+            results: vec![ValueId(0)],
+            bindings: vec![],
+        },
+        merge: None,
+        init: None,
+    })
+    .unwrap();
+    runtime.load(state_mod, "").unwrap();
+    // `sink` reads both `steady_state` and `driver`, so it runs every frame anyway.
+    let sink_mod = entelechy_ir::validate(Module {
+        manifest: Manifest {
+            id: "test.sink@1".parse().unwrap(),
+            mode: Mode::Map,
+            requires: [Capability::FieldRead, Capability::FieldWrite]
+                .into_iter()
+                .collect(),
+            inputs: vec![
+                Port {
+                    name: "state".into(),
+                    ty: PortType::image(),
+                },
+                Port {
+                    name: "driver".into(),
+                    ty: PortType::image(),
+                },
+            ],
+            params: vec![],
+            outputs: vec![Port {
+                name: "result".into(),
+                ty: PortType::image(),
+            }],
+            memories: vec![],
+            budget: entelechy_ir::DEFAULT_BUDGET,
+        },
+        structs: vec![],
+        functions: vec![],
+        entry: Function {
+            name: "compute".into(),
+            args: vec![],
+            body: vec![Instruction {
+                id: ValueId(0),
+                ty: Type::Vec4,
+                op: Op::Const(Value::Vec4([0.75, 0.0, 0.0, 1.0])),
+            }],
+            results: vec![ValueId(0)],
+            bindings: vec![],
+        },
+        merge: None,
+        init: None,
+    })
+    .unwrap();
+    runtime.load(sink_mod, "").unwrap();
+
+    let mut zero = node("zero", "test.zero@1", None);
+    zero.domain = Some(DomainSpec::Literal(Domain::Grid(1, 1)));
+    let mut driver = node("driver", "test.driver@1", None);
+    driver.domain = Some(DomainSpec::Literal(Domain::Grid(1, 1)));
+    let steady_state = Node {
+        id: id("steady_state"),
+        kernel: "test.state@1".parse().unwrap(),
+        inputs: BTreeMap::from([
+            (
+                "previous".into(),
+                Binding::Previous {
+                    source: Source::Node {
+                        node: id("steady_state"),
+                        port: "result".into(),
+                    },
+                    initial: Source::Node {
+                        node: id("zero"),
+                        port: "result".into(),
+                    },
+                    migration: None,
+                },
+            ),
+            (
+                "driver".into(),
+                Binding::Now(Source::Node {
+                    node: id("driver"),
+                    port: "result".into(),
+                }),
+            ),
+        ]),
+        params: BTreeMap::new(),
+        domain: Some(DomainSpec::Literal(Domain::Grid(1, 1))),
+        is_async: false,
+        awake: Vec::new(),
+        at: None,
+    };
+    let sink = Node {
+        id: id("sink"),
+        kernel: "test.sink@1".parse().unwrap(),
+        inputs: BTreeMap::from([
+            (
+                "state".into(),
+                Binding::Now(Source::Node {
+                    node: id("steady_state"),
+                    port: "result".into(),
+                }),
+            ),
+            (
+                "driver".into(),
+                Binding::Now(Source::Node {
+                    node: id("driver"),
+                    port: "result".into(),
+                }),
+            ),
+        ]),
+        params: BTreeMap::new(),
+        domain: Some(DomainSpec::Literal(Domain::Grid(64, 64))),
+        is_async: false,
+        awake: Vec::new(),
+        at: None,
+    };
+    let scene = graph(vec![zero, driver, steady_state, sink], "sink");
+    let mut evaluator = Evaluator::new();
+    evaluator.set_fusion(false);
+
+    for step in 1..=40 {
+        evaluator
+            .evaluate(
+                &scene,
+                &mut runtime,
+                &BTreeMap::new(),
+                &Context {
+                    time: step as f64,
+                    ..Context::default()
+                },
+                &BTreeMap::new(),
+            )
+            .unwrap();
+    }
+    let total_compares = compares.load(Ordering::SeqCst);
+    assert!(
+        total_compares <= 20,
+        "moving-input GPU state node whose readers all run must rest instead of comparing every frame (got {total_compares})"
     );
 }

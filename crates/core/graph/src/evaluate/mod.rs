@@ -582,10 +582,11 @@ struct Layout {
     held: BTreeSet<NodeId>,
     /// Whether each group runs; every group when `None`.
     runs: Option<Vec<bool>>,
-    /// Who reads each node `<-` in the graph, fused or not, and the nodes
-    /// a scene's output or a state reads ([`Evaluator::weigh_alike`]).
+    /// Who reads each node `<-` in the graph, fused or not, and who reads it
+    /// `<~` as state or exposes it as a graph output ([`Evaluator::weigh_alike`]).
     graph_readers: BTreeMap<NodeId, Vec<NodeId>>,
-    kept: BTreeSet<NodeId>,
+    state_readers: BTreeMap<NodeId, Vec<NodeId>>,
+    graph_outputs: BTreeSet<NodeId>,
     /// The nodes fused into others, each once, in order.
     absorbed: Vec<NodeId>,
     /// The nodes of the groups a frame runs, in order, and each group's
@@ -621,6 +622,11 @@ struct Layout {
     /// whose TLAS build reads them in Host memory: modest pure host-input runs
     /// prefer the ordered (CPU/JIT) backend to avoid a GPU flush and download.
     prefer_host: Vec<bool>,
+    /// Output slots of static (`!dynamic`) groups read by a dynamic
+    /// `<= FEW_ELEMENTS` group: materialized once on Frame 1 when small so
+    /// downstream control/state chains start in Host memory instead of
+    /// entering a `<~` GPU self-loop.
+    static_few_outputs: Vec<Vec<usize>>,
     /// `(output_slot, reader)` pairs for each group's executing readers,
     /// prefetched when `reader` runs routed off the main device.
     slot_readers: Vec<Vec<(usize, NodeId)>>,
@@ -658,9 +664,12 @@ impl Layout {
                 .collect()
         });
         let mut graph_readers: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
+        let mut state_readers: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
+        let mut graph_outputs: BTreeSet<NodeId> = BTreeSet::new();
         let mut kept: BTreeSet<NodeId> = BTreeSet::new();
         for (_, source) in &graph.outputs {
             if let Source::Node { node, .. } = source {
+                graph_outputs.insert(node.clone());
                 kept.insert(node.clone());
             }
         }
@@ -675,6 +684,10 @@ impl Layout {
                         source: Source::Node { node, .. },
                         ..
                     } => {
+                        state_readers
+                            .entry(node.clone())
+                            .or_default()
+                            .push(reader.id.clone());
                         kept.insert(node.clone());
                     }
                     _ => {}
@@ -766,6 +779,7 @@ impl Layout {
         };
         let mut host_outputs = vec![Vec::new(); groups.len()];
         let mut prefer_host = vec![false; groups.len()];
+        let mut static_few_outputs = vec![Vec::new(); groups.len()];
         let mut slot_readers: Vec<Vec<(usize, NodeId)>> = vec![Vec::new(); groups.len()];
         let mark_host = |host_outputs: &mut [Vec<usize>], at: usize, slot: usize| {
             if !host_outputs[at].contains(&slot) {
@@ -784,7 +798,13 @@ impl Layout {
                 }
             }
         }
-        for group in groups {
+        for (reader_at, group) in groups.iter().enumerate() {
+            let reader_is_dynamic_few = dynamic[reader_at]
+                && matches!(
+                    group.node.domain,
+                    Some(DomainSpec::Literal(domain))
+                        if domain.count() as u64 <= entelechy_kernel::FEW_ELEMENTS
+                );
             if let Some(DomainSpec::Expr(expr)) = &group.node.domain {
                 let indirect_port =
                     matches!(group.manifest().mode, entelechy_ir::Mode::Scatter { .. })
@@ -847,6 +867,21 @@ impl Layout {
                 }
             }
             for binding in group.node.inputs.values() {
+                if reader_is_dynamic_few {
+                    let initial = match binding {
+                        Binding::Previous { initial, .. } => Some(initial),
+                        Binding::Now(_) => None,
+                    };
+                    if let Some(Source::Node {
+                        node: producer,
+                        port,
+                    }) = initial
+                        && let Some((at, slot)) = output_slot(producer, port)
+                        && !dynamic[at]
+                    {
+                        mark_host(&mut static_few_outputs, at, slot);
+                    }
+                }
                 let source = match binding {
                     Binding::Now(source) | Binding::Previous { source, .. } => source,
                 };
@@ -856,6 +891,9 @@ impl Layout {
                 } = source
                     && let Some((at, slot)) = output_slot(producer, port)
                 {
+                    if reader_is_dynamic_few && !dynamic[at] {
+                        mark_host(&mut static_few_outputs, at, slot);
+                    }
                     if group.node.is_async {
                         mark_host(&mut host_outputs, at, slot);
                     } else {
@@ -875,7 +913,8 @@ impl Layout {
             held,
             runs,
             graph_readers,
-            kept,
+            state_readers,
+            graph_outputs,
             absorbed: absorbed.into_iter().cloned().collect(),
             names: Arc::new(names),
             place,
@@ -887,6 +926,7 @@ impl Layout {
             chill_after,
             host_outputs,
             prefer_host,
+            static_few_outputs,
             slot_readers,
             compiled,
         }
@@ -1161,6 +1201,10 @@ pub struct Evaluator {
     /// Small nodes this evaluation found unchanged; see
     /// [`Evaluator::weigh_alike`].
     alike: Vec<NodeId>,
+    /// Moving-input state nodes found unchanged on the previous evaluation,
+    /// checked on the next evaluation to see whether any `<~` reader was
+    /// actually spared ([`Evaluator::weigh_alike`]).
+    alike_state: Vec<NodeId>,
     /// The plan last asked which of its nodes' outputs are made once, and
     /// those nodes with their readers ([`made_once`]).
     made_once: Option<(Arc<Vec<Group>>, Vec<MadeOnce>)>,
@@ -1340,6 +1384,8 @@ impl Evaluator {
         let (cache, committed) = self.ledger.take_all();
         self.fused.clear();
         self.routed.clear();
+        self.alike.clear();
+        self.alike_state.clear();
         for (_, pending) in std::mem::take(&mut self.pending) {
             runtime.discard(pending.ticket);
         }
@@ -1365,6 +1411,8 @@ impl Evaluator {
     /// dropped, since they began from the forgotten state.
     pub fn reset_state(&mut self, runtime: &mut Runtime) {
         self.pruned = false;
+        self.alike.clear();
+        self.alike_state.clear();
         self.recover(runtime);
         // A frame in flight that failed leaves the state it began from,
         // which is forgotten here all the same.
@@ -1467,39 +1515,57 @@ impl Evaluator {
             .map(|(at, node)| (&node.id, at))
             .collect();
         let small_budget = runtime.small_budget();
-        let handle_on_device = |handle: Handle| {
-            runtime.host().data(handle).is_err()
-                && runtime.host().resident(handle).ok().flatten().is_some()
-        };
-        let source_on_device = |source: &Source, off_device: &BTreeSet<NodeId>| -> bool {
-            match source {
-                Source::Node { node, .. } => !off_device.contains(node),
-                Source::External(name) => {
-                    externals.get(name).copied().is_some_and(handle_on_device)
+        let promote_cap = runtime.static_promote_cap();
+        let node_reads_device = |node: &Node,
+                                 off_device: &BTreeSet<NodeId>,
+                                 check_state_source: bool,
+                                 max_promote: u64|
+         -> bool {
+            let mut promoted_seen: Vec<Handle> = Vec::new();
+            let mut promoted_bytes = 0u64;
+            let mut check_handle = |handle: Handle| -> bool {
+                if runtime.device_only_bytes(handle, max_promote).is_some() {
+                    return true;
                 }
-            }
-        };
-        let binding_on_device =
-            |binding: &Binding, off_device: &BTreeSet<NodeId>, check_state_source: bool| -> bool {
-                match binding {
-                    Binding::Now(source) => source_on_device(source, off_device),
-                    Binding::Previous {
-                        source, initial, ..
-                    } => {
-                        if let Source::Node { node: src, port } = source
-                            && let Some(committed) =
-                                self.ledger.committed(&(src.clone(), port.clone()))
-                            && handle_on_device(committed)
-                        {
-                            return true;
-                        }
-                        if source_on_device(initial, off_device) {
-                            return true;
-                        }
-                        check_state_source && source_on_device(source, off_device)
+                if max_promote > 0
+                    && !promoted_seen.contains(&handle)
+                    && let Some(bytes) = runtime.device_only_bytes(handle, 0)
+                {
+                    promoted_seen.push(handle);
+                    promoted_bytes = promoted_bytes.saturating_add(bytes);
+                    if promoted_bytes > max_promote {
+                        return true;
                     }
                 }
+                false
             };
+            let source_on_device =
+                |source: &Source, check_handle: &mut dyn FnMut(Handle) -> bool| -> bool {
+                    match source {
+                        Source::Node { node, .. } => !off_device.contains(node),
+                        Source::External(name) => {
+                            externals.get(name).copied().is_some_and(check_handle)
+                        }
+                    }
+                };
+            node.inputs.values().any(|binding| match binding {
+                Binding::Now(source) => source_on_device(source, &mut check_handle),
+                Binding::Previous {
+                    source, initial, ..
+                } => {
+                    if let Source::Node { node: src, port } = source
+                        && let Some(committed) = self.ledger.committed(&(src.clone(), port.clone()))
+                        && check_handle(committed)
+                    {
+                        return true;
+                    }
+                    if source_on_device(initial, &mut check_handle) {
+                        return true;
+                    }
+                    check_state_source && source_on_device(source, &mut check_handle)
+                }
+            })
+        };
 
         let mut domains = BTreeMap::new();
         // `off_device_few` holds statically routed nodes plus `few` candidates
@@ -1536,31 +1602,25 @@ impl Evaluator {
                 module.manifest.mode,
                 entelechy_ir::Mode::Map | entelechy_ir::Mode::Scan
             );
-            let reads_device_few = node
-                .inputs
-                .values()
-                .any(|binding| binding_on_device(binding, &off_device_few, false));
             if counted
-                && !reads_device_few
                 && planned
                     .runs
                     .is_some_and(|runs| runs.count() as u64 <= entelechy_kernel::FEW_ELEMENTS)
+                && !node_reads_device(node, &off_device_few, false, promote_cap)
             {
                 off_device_few.insert(node.id.clone());
                 off_device_any.insert(node.id.clone());
                 few_candidates.push(at);
                 continue;
             }
-            let reads_device_any = node
-                .inputs
-                .values()
-                .any(|binding| binding_on_device(binding, &off_device_any, false));
-            if reads_device_any {
-                continue;
-            }
             let (Some(elements), Some(carried)) = (planned.elements, planned.carried) else {
                 continue;
             };
+            let is_few_domain = elements.max(carried) <= entelechy_kernel::FEW_ELEMENTS;
+            let cap = if is_few_domain { promote_cap } else { 0 };
+            if node_reads_device(node, &off_device_any, false, cap) {
+                continue;
+            }
             let typical = if module.typical_reads_params() {
                 let Some(resolved) = plan::resolved_params(graph, node, module, overrides) else {
                     continue;
@@ -1570,7 +1630,7 @@ impl Evaluator {
                 module.typical_work()
             };
             let work = elements.saturating_mul(typical).saturating_add(carried);
-            if elements.max(carried) <= entelechy_kernel::FEW_ELEMENTS || work <= small_budget {
+            if is_few_domain || work <= small_budget {
                 off_device_any.insert(node.id.clone());
                 small_candidates.push(at);
             }
@@ -1583,11 +1643,7 @@ impl Evaluator {
             let mut changed = false;
             few_candidates.retain(|&at| {
                 let node = &graph.nodes[at];
-                let reads_device = node
-                    .inputs
-                    .values()
-                    .any(|binding| binding_on_device(binding, &off_device_few, true));
-                if reads_device {
+                if node_reads_device(node, &off_device_few, true, promote_cap) {
                     off_device_few.remove(&node.id);
                     small_candidates.push(at);
                     changed = true;
@@ -1604,11 +1660,15 @@ impl Evaluator {
             let mut changed = false;
             small_candidates.retain(|&at| {
                 let node = &graph.nodes[at];
-                let reads_device = node
-                    .inputs
-                    .values()
-                    .any(|binding| binding_on_device(binding, &off_device_any, true));
-                if reads_device {
+                let cap = if domains
+                    .get(&node.id)
+                    .is_some_and(|d| d.count() as u64 <= entelechy_kernel::FEW_ELEMENTS)
+                {
+                    promote_cap
+                } else {
+                    0
+                };
+                if node_reads_device(node, &off_device_any, true, cap) {
                     off_device_any.remove(&node.id);
                     changed = true;
                     false
@@ -2389,11 +2449,12 @@ impl Evaluator {
             } else {
                 std::borrow::Cow::Owned(layout.held.iter().chain(&asked).cloned().collect())
             };
-            self.weigh_alike(&layout, &ran);
             if matches!(demand, Demand::Read(_)) {
+                self.alike.clear();
                 self.wait_for_checks(checks, runtime)?;
                 return Ok(Evaluated::None);
             }
+            self.weigh_alike(&layout, &ran);
             let state_only = matches!(demand, Demand::State(_));
             let mut outputs = Vec::with_capacity(layout.compiled.outputs.len());
             for (name, source) in &layout.compiled.outputs {
@@ -2863,6 +2924,34 @@ impl Evaluator {
             None => self.store(&node.id, key, outputs, output_names, runtime),
         }
         if on_main && !self.trial && runtime.has_device() {
+            // Static Frame-0 producers that feed a dynamic `<= FEW_ELEMENTS`
+            // node materialize their modest uncompressed output once on Frame 1
+            // so downstream control/state chains start in Host memory rather
+            // than entering a `<~` GPU self-loop.
+            if runtime.routes_few()
+                && !frame.layout.dynamic[at]
+                && !frame.layout.static_few_outputs[at].is_empty()
+                && let Some(cached) = self.ledger.entry(&node.id)
+            {
+                let cap = entelechy_kernel::FEW_FRESH_BYTES.min(runtime.static_promote_cap());
+                let mut to_materialize: Vec<Handle> = Vec::new();
+                for &slot in &frame.layout.static_few_outputs[at] {
+                    if let Some(&handle) = cached.outputs.get(slot)
+                        && !to_materialize.contains(&handle)
+                        && runtime.host().data(handle).is_err()
+                        && !runtime.host().is_block_compressed(handle)
+                        && runtime
+                            .host()
+                            .field_bytes(handle)
+                            .is_ok_and(|bytes| bytes.device <= cap)
+                    {
+                        to_materialize.push(handle);
+                    }
+                }
+                for handle in to_materialize {
+                    let _ = runtime.materialize(handle);
+                }
+            }
             let host_slots = &frame.layout.host_outputs[at];
             let readers = &frame.layout.slot_readers[at];
             if (!host_slots.is_empty() || !readers.is_empty())
@@ -3065,13 +3154,15 @@ impl Evaluator {
     }
 
     /// Weighs each small node found unchanged this evaluation: it spared
-    /// what reads it only if a reader did not run. Where every reader ran
-    /// all the same, for what else it reads, the comparison waited for the
+    /// what reads it only if a reader did not run. Where every `<-` reader
+    /// ran all the same, for what else it reads, the comparison waited for the
     /// device for nothing and rests as one that found a change does
-    /// ([`Rest`]). A node read as state, or as a graph's output, is kept
-    /// compared: what it spares shows after this evaluation.
+    /// ([`Rest`]). A node read as state (`<~`) is checked on the next
+    /// evaluation too: if every `<~` reader still ran anyway, it rests rather
+    /// than stalling the device every frame, while state that settles keeps
+    /// comparing immediately.
     fn weigh_alike(&mut self, layout: &Layout, ran: &[bool]) {
-        if self.alike.is_empty() {
+        if self.alike.is_empty() && self.alike_state.is_empty() {
             return;
         }
         // A reader ran when its group did, asked by the group's place: a
@@ -3085,11 +3176,31 @@ impl Evaluator {
                 .or_else(|| layout.fused_at.get(reader))
                 .is_some_and(|at| ran[*at])
         };
+        for id in std::mem::take(&mut self.alike_state) {
+            let state_readers = layout.state_readers.get(&id).map_or(&[][..], Vec::as_slice);
+            if !state_readers.is_empty() && state_readers.iter().all(ran) {
+                let rest = self.rest.entry(id).or_default();
+                if rest.since > 0 {
+                    rest.found_changed();
+                }
+            } else {
+                self.rest.remove(&id);
+            }
+        }
         for id in std::mem::take(&mut self.alike) {
             let readers = layout.graph_readers.get(&id).map_or(&[][..], Vec::as_slice);
-            let held = layout.kept.contains(&id);
-            if !held && !readers.is_empty() && readers.iter().all(ran) {
-                self.rest.entry(id).or_default().found_changed();
+            let state_readers = layout.state_readers.get(&id).map_or(&[][..], Vec::as_slice);
+            let is_output = layout.graph_outputs.contains(&id);
+            if !is_output && readers.iter().all(ran) {
+                if state_readers.is_empty() {
+                    if !readers.is_empty() {
+                        self.rest.entry(id).or_default().found_changed();
+                    } else {
+                        self.rest.remove(&id);
+                    }
+                } else {
+                    self.alike_state.push(id);
+                }
             } else {
                 self.rest.remove(&id);
             }

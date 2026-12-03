@@ -54,6 +54,12 @@ pub const FEW_FRESH_BYTES: u64 = 1 << 20;
 /// device costs; fewer stay, the device's work kept whole.
 pub const FEW_LONG_WORK: u64 = 100_000;
 
+/// Maximum byte size of a settled, uncompressed device-only Field (such as
+/// a static heightmap input or a Frame-0 lookup table) that a `<= FEW_ELEMENTS`
+/// run may promote once into Host memory rather than staying held on the
+/// device and chaining control logic onto the GPU.
+pub const STATIC_PROMOTE_BYTES: u64 = 4 << 20;
+
 /// Maximum element count for routing a pure host-input producer directly onto
 /// the ordered (CPU/JIT) backend when a downstream hardware ray-query
 /// `native.trace@2` pass requires its output in Host memory (avoiding a
@@ -913,6 +919,10 @@ pub struct Runtime {
     /// for the device's work before it. A Field made before, state or an
     /// input, comes back once while the device has little else to do.
     fresh: hash::QuickSet<Handle>,
+    /// Fields the main backend made in the previous evaluation, which may
+    /// still be in flight under 2-frame device overlap; treated as active on
+    /// the device so dynamic `<~` state chains never stall on readbacks.
+    prev_fresh: hash::QuickSet<Handle>,
     /// The run that made each Field of this evaluation, wherever it ran,
     /// and whether a run of this evaluation read it.
     made: hash::QuickMap<Handle, (RunKey, bool)>,
@@ -967,6 +977,7 @@ impl Runtime {
             grants: Capability::ALL.into_iter().collect(),
             small: DEFAULT_SMALL,
             fresh: hash::QuickSet::default(),
+            prev_fresh: hash::QuickSet::default(),
             made: hash::QuickMap::default(),
             made_scratch: hash::QuickMap::default(),
             param_scratch: Vec::new(),
@@ -1549,6 +1560,8 @@ impl Runtime {
             self.host
                 .materialize(handle, words)
                 .map_err(|e| ExecutionError::Abi(e.into()))?;
+            self.fresh.remove(&handle);
+            self.prev_fresh.remove(&handle);
             return Ok(byte_len as u64);
         }
         let Some(device) = self
@@ -1576,6 +1589,8 @@ impl Runtime {
         self.host
             .materialize(handle, words)
             .map_err(|e| ExecutionError::Abi(e.into()))?;
+        self.fresh.remove(&handle);
+        self.prev_fresh.remove(&handle);
         Ok(byte_len as u64)
     }
 
@@ -1739,8 +1754,11 @@ impl Runtime {
         })
     }
 
-    /// Starts an evaluation: no Field is yet the main backend's own of it.
+    /// Starts an evaluation: rotates the previous evaluation's fresh device
+    /// outputs into `prev_fresh` (still potentially in flight under 2-frame
+    /// overlap) and starts a new `fresh` set for this evaluation.
     pub fn begin_evaluation(&mut self) {
+        std::mem::swap(&mut self.prev_fresh, &mut self.fresh);
         self.fresh.clear();
         self.consumable = None;
         self.telemetry.consumed_base = false;
@@ -1801,6 +1819,49 @@ impl Runtime {
         ran.peek().is_some() && ran.all(|backend| backend.repeats_exactly())
     }
 
+    /// Returns the device-only byte size of `handle` if reading it on the
+    /// ordered backend would stall or exceed `max_promote_bytes`; returns
+    /// `None` when `handle` is already in Host memory, not on a device,
+    /// prefetched from a prior frame (`coming`), or a settled uncompressed
+    /// static Field within `max_promote_bytes` and Host headroom that can be
+    /// promoted once.
+    pub fn device_only_bytes(&self, handle: Handle, max_promote_bytes: u64) -> Option<u64> {
+        let bytes = || match (self.host.schema(handle), self.host.domain(handle)) {
+            (Ok(schema), Ok(domain)) => schema.storage_words(domain.count()) as u64 * 4,
+            _ => u64::MAX / 4,
+        };
+        if self.fresh.contains(&handle) {
+            return Some(bytes());
+        }
+        if self.host.data(handle).is_ok() || self.coming.contains_key(&handle) {
+            return None;
+        }
+        let Ok(Some(_)) = self.host.resident(handle) else {
+            return None;
+        };
+        let needed = bytes();
+        if self.prev_fresh.contains(&handle) || self.host.is_block_compressed(handle) {
+            return Some(needed);
+        }
+        let cap = max_promote_bytes.min((self.host.budget_words() as u64).saturating_mul(4) / 4);
+        if cap == 0 || needed > cap {
+            return Some(needed);
+        }
+        None
+    }
+
+    /// Whether reading `handle` on the ordered backend keeps a run on the
+    /// device under `max_promote_bytes` ([`Runtime::device_only_bytes`]).
+    pub fn holds_on_device(&self, handle: Handle, max_promote_bytes: u64) -> bool {
+        self.device_only_bytes(handle, max_promote_bytes).is_some()
+    }
+
+    /// Maximum bytes of settled static device-only Fields a single
+    /// `<= FEW_ELEMENTS` run may promote once into Host memory.
+    pub fn static_promote_cap(&self) -> u64 {
+        STATIC_PROMOTE_BYTES.min((self.host.budget_words() as u64).saturating_mul(4) / 4)
+    }
+
     /// Why a run of a Kernel the main backend takes goes to the ordered one
     /// by its size, or `None`: its elements times its typical work are at
     /// most `small` and what its readers spared it, and it reads no Field
@@ -1846,25 +1907,34 @@ impl Runtime {
                 .map_or(0, |domain| domain.count() as u64),
             _ => 0,
         };
+        let is_few_domain = elements.max(carried) <= FEW_ELEMENTS;
         // What it reads that lives only on the device without an already-queued
         // async readback (`self.coming`): running on the ordered backend would
-        // flush the open GPU batch and stall waiting to download it.
-        let fresh: u64 = invocation
-            .inputs
-            .iter()
-            .filter(|input| {
-                self.fresh.contains(*input)
-                    || (!self.coming.contains_key(*input)
-                        && self.host.data(**input).is_err()
-                        && self.host.resident(**input).ok().flatten().is_some())
-            })
-            .map(
-                |input| match (self.host.schema(*input), self.host.domain(*input)) {
-                    (Ok(schema), Ok(domain)) => schema.storage_words(domain.count()) as u64 * 4,
-                    _ => u64::MAX / 4,
-                },
-            )
-            .fold(0, u64::saturating_add);
+        // flush the open GPU batch and stall waiting to download it. For
+        // `<= FEW_ELEMENTS` runs, settled uncompressed device-only Fields
+        // within `static_promote_cap()` (both per-Field and in aggregate) may
+        // promote once into Host memory so static assets do not trap small
+        // control logic onto the GPU forever.
+        let promote_cap = if is_few_domain {
+            self.static_promote_cap()
+        } else {
+            0
+        };
+        let mut fresh = 0u64;
+        let mut promotable = 0u64;
+        for (idx, &input) in invocation.inputs.iter().enumerate() {
+            if let Some(bytes) = self.device_only_bytes(input, promote_cap) {
+                fresh = fresh.saturating_add(bytes);
+            } else if promote_cap > 0
+                && !invocation.inputs[..idx].contains(&input)
+                && let Some(bytes) = self.device_only_bytes(input, 0)
+            {
+                promotable = promotable.saturating_add(bytes);
+            }
+        }
+        if promotable > promote_cap {
+            fresh = fresh.saturating_add(promotable);
+        }
         let work = elements.saturating_mul(typical).saturating_add(carried);
         // Fewer elements than one of the device's groups holds gain nothing
         // there, the device running them a thread each, far slower than
