@@ -52,13 +52,19 @@ impl Session {
     /// frame to frame, so the device's words serve every frame, and what
     /// reads it on the processor brings them back, once, and keeps them.
     pub(crate) fn let_go_of_input_copies(&mut self) {
-        let handles: Vec<Handle> = self.input_handles().values().copied().collect();
-        self.copies_let_go.retain(|handle| handles.contains(handle));
-        for handle in handles {
+        if !self.runtime.has_device() {
+            return;
+        }
+        let handles = self.backing.handles();
+        if !self.copies_let_go.is_empty() {
+            self.copies_let_go
+                .retain(|handle| handles.values().any(|h| h == handle));
+        }
+        let host = self.runtime.host_mut();
+        for &handle in handles.values() {
             if self.copies_let_go.contains(&handle) {
                 continue;
             }
-            let host = self.host_mut();
             let on_device = host.resident(handle).is_ok_and(|device| device.is_some());
             if on_device
                 && host

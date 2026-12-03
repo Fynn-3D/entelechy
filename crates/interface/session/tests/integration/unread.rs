@@ -58,6 +58,17 @@ fn a_frame_runs_what_an_output_a_state_or_a_pin_reads_and_nothing_else() {
     session.pin(entelechy_graph::NodeId("lonely".into()));
     let failed = session.evaluate(&Context::default());
     assert!(failed.is_err(), "a pinned node runs: {failed:?}");
+    // Unpinned, the cached repin state invalidates so it stops running again.
+    session.unpin(&entelechy_graph::NodeId("lonely".into()));
+    session
+        .evaluate(&Context::default())
+        .expect("unpinning stops evaluating the unread node");
+    // Pinning again after unpin re-applies immediately.
+    session.pin(entelechy_graph::NodeId("lonely".into()));
+    assert!(
+        session.evaluate(&Context::default()).is_err(),
+        "re-pinning after unpin must take effect"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

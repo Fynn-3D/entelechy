@@ -266,6 +266,7 @@ impl Session {
                 self.evaluator.unpin(&inner);
             }
         }
+        self.repin_at = None;
         self.reset_state();
         {
             let docs = self.backing.docs_mut();
@@ -527,7 +528,9 @@ impl Session {
         &mut self,
         overrides: entelechy_documents::overrides::Overrides,
     ) -> Result<(), String> {
-        self.backing.docs_mut().scene.place(overrides)
+        self.backing.docs_mut().scene.place(overrides)?;
+        self.repin_at = None;
+        Ok(())
     }
 
     /// Where the caller places the scene's inputs and outputs.
@@ -588,6 +591,7 @@ impl Session {
             .map(|grant| crate::parse_allow(&format!("{grant}={}", dir.display())))
             .collect::<Result<Vec<_>, _>>()?;
         self.backing.docs_mut().scene.place(overrides)?;
+        self.repin_at = None;
         if let Some((before, _)) = self.backing.docs_mut().chosen.take() {
             let docs = self.backing.docs_mut();
             let store = Arc::clone(docs.scene.store());

@@ -617,14 +617,17 @@ impl Session {
             Backing::Bundled(b) => b.fonts.len(),
         };
         for idx in 0..count {
-            let (source, seen) = match &self.backing {
+            let (handle, seen) = match &self.backing {
                 #[cfg(feature = "documents")]
                 Backing::Documents(_) => return,
-                Backing::Bundled(b) => (b.fonts[idx].atlas.codes.clone(), b.fonts[idx].seen),
-            };
-            let handle = match &source {
-                Source::Node { node, port } => self.cached(node, port),
-                Source::External(name) => self.backing.handles().get(name).copied(),
+                Backing::Bundled(b) => {
+                    let font = &b.fonts[idx];
+                    let handle = match &font.atlas.codes {
+                        Source::Node { node, port } => self.cached(node, port),
+                        Source::External(name) => b.handles.get(name).copied(),
+                    };
+                    (handle, font.seen)
+                }
             };
             let Some(handle) = handle else {
                 continue;

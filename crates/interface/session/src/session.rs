@@ -39,12 +39,13 @@ pub struct Session {
     /// The Kernels the graph's nodes use on the main backend, by the version
     /// last seen ([`Session::finish_used`]).
     used: BTreeMap<KernelId, entelechy_kernel::Generation>,
-    /// The `few`-only Kernels finished ahead on the ordered backend, by the
-    /// version last seen ([`Session::finish_used`]).
+    /// The `few`-only and `small`-budget Kernels finished ahead on the ordered
+    /// backend, by the version last seen ([`Session::finish_used`]).
     used_ordered: BTreeMap<KernelId, entelechy_kernel::Generation>,
     /// Last inputs observed by [`Session::finish_used`]; when every field
     /// matches and no background finish thread is in flight, steady-state
-    /// frames skip graph reachability, `runs_few`, and `shown_only` scans.
+    /// frames skip graph reachability, `runs_off_device`, and `shown_only`
+    /// scans.
     finish_used_key: Option<FinishUsedKey>,
     /// Active background `"entelechy-finish"` worker threads still building
     /// `shown_while_building` Kernels.
@@ -54,6 +55,9 @@ pub struct Session {
     /// The names asked to stay materialized ([`Session::pin`]), resolved
     /// against the running graph before each evaluation.
     pub(super) pins: Vec<entelechy_graph::NodeId>,
+    /// Last graph [`Session::repin`] applied pins for; invalidated on pin
+    /// changes, scene overrides, audio-offload transitions, or graph swaps.
+    pub(super) repin_at: Option<Arc<Graph>>,
     /// Each clocked frame's nodes' runs, until the device tells the frame.
     node_clock: crate::clocked::NodeClock,
     /// The clipboard: the session's own, or the system's given.
@@ -297,6 +301,7 @@ impl Session {
             in_flight_finishes: Arc::new(AtomicUsize::new(0)),
             window: None,
             pins: Vec::new(),
+            repin_at: None,
             node_clock: crate::clocked::NodeClock::default(),
             board: crate::clipboard::Board::default(),
             watched: crate::preparing::Watched::default(),
@@ -484,6 +489,7 @@ impl Session {
         }
         let revision = self.runtime.revision();
         let routes_few = self.runtime.routes_few();
+        let small_budget = self.runtime.small_budget();
         let prepares_in_turns = self.runtime.prepares_in_turns();
         let window_bits = [
             warm_context.window[0].to_bits(),
@@ -499,6 +505,7 @@ impl Session {
                     && Arc::ptr_eq(&cached.graph, &shared)
                     && cached.revision == revision
                     && cached.routes_few == routes_few
+                    && cached.small_budget == small_budget
                     && cached.prepares_in_turns == prepares_in_turns
                     && cached.shown_while_building == self.shown_while_building
                     && cached.window == window_bits
@@ -532,16 +539,24 @@ impl Session {
                 .chain(output_seeds)
                 .chain(fallback_seeds),
         );
-        let few = self
-            .evaluator
-            .runs_few(&shared, &self.runtime, handles, params, &warm_context);
+        let off =
+            self.evaluator
+                .runs_off_device(&shared, &self.runtime, handles, params, &warm_context);
         let graph: &Graph = &shared;
-        let mut wanted: BTreeMap<entelechy_ir::KernelId, bool> = BTreeMap::new();
+        // Per reached Kernel: `(needs_main, needs_ordered)`.
+        // - `few`-only Kernels need only `ordered` (skipping device pipelines).
+        // - `small`-budget Kernels keep their device pipeline if needed while
+        //   also warming `ordered` in parallel ahead of Frame 1.
+        let mut wanted: BTreeMap<entelechy_ir::KernelId, (bool, bool)> = BTreeMap::new();
         for node in &graph.nodes {
             if !reached.contains(&node.id) {
                 continue;
             }
-            *wanted.entry(node.kernel.clone()).or_default() |= !few.contains(&node.id);
+            let in_few = off.few.contains(&node.id);
+            let in_small = off.small.contains(&node.id);
+            let entry = wanted.entry(node.kernel.clone()).or_default();
+            entry.0 |= !in_few;
+            entry.1 |= in_few || in_small;
         }
         let preparer = self.runtime.preparer();
         let mut now = BTreeMap::new();
@@ -549,7 +564,7 @@ impl Session {
         let mut first = Vec::new();
         let mut first_ordered = Vec::new();
         for node in &graph.nodes {
-            let Some(&needs_main) = wanted.get(&node.kernel) else {
+            let Some(&(needs_main, needs_ordered)) = wanted.get(&node.kernel) else {
                 continue;
             };
             let Some(version) = self.runtime.kernel(&node.kernel) else {
@@ -557,11 +572,14 @@ impl Session {
             };
             let id = version.id().clone();
             let generation = version.generation();
-            if needs_main {
-                if now.insert(id.clone(), generation).is_none() && !self.used.contains_key(&id) {
-                    first.push(version);
-                }
-            } else if routes_few
+            if needs_main
+                && now.insert(id.clone(), generation).is_none()
+                && !self.used.contains_key(&id)
+            {
+                first.push(Arc::clone(&version));
+            }
+            if needs_ordered
+                && routes_few
                 && now_ordered.insert(id.clone(), generation).is_none()
                 && self.used_ordered.get(&id) != Some(&generation)
             {
@@ -583,6 +601,7 @@ impl Session {
                 graph: shared,
                 revision,
                 routes_few,
+                small_budget,
                 prepares_in_turns,
                 shown_while_building: self.shown_while_building,
                 in_flight: in_flight_before,
@@ -654,6 +673,7 @@ impl Session {
             graph: shared,
             revision,
             routes_few,
+            small_budget,
             prepares_in_turns,
             shown_while_building: self.shown_while_building,
             in_flight: in_flight_before || spawned_now,
@@ -934,11 +954,6 @@ impl Session {
         self.evaluator.cold_nodes()
     }
 
-    /// The Host, to let go of what it keeps ([`crate::memory`]).
-    pub(crate) fn host_mut(&mut self) -> &mut entelechy_kernel::Host {
-        self.runtime.host_mut()
-    }
-
     /// The scene's inputs, by name, and the Fields they are now.
     pub(crate) fn input_handles(&self) -> &BTreeMap<String, Handle> {
         self.backing.handles()
@@ -1134,7 +1149,9 @@ impl Session {
             self.one_frame_in_flight();
         }
         #[cfg(feature = "documents")]
-        if let Backing::Documents(docs) = &mut self.backing {
+        if let Backing::Documents(docs) = &mut self.backing
+            && !docs.scene.files().sequences.is_empty()
+        {
             let store = Arc::clone(docs.scene.store());
             docs.inputs
                 .select_frames(store.as_ref(), self.runtime.host_mut(), time);
@@ -1202,37 +1219,37 @@ impl Session {
         match &mut self.backing {
             #[cfg(feature = "documents")]
             Backing::Documents(docs) => {
-                docs.writes
-                    .ask(&docs.scene.files().writes, &report.outputs, &self.runtime);
-                let to_clipboard: Vec<String> = docs
-                    .scene
-                    .files()
-                    .presented
-                    .iter()
-                    .filter(|p| p.device == crate::devices::CLIPBOARD)
-                    .map(|p| p.output.clone())
-                    .collect();
-                self.write_confirmed();
-                self.board.after(
-                    to_clipboard.iter().map(String::as_str),
-                    report,
-                    &mut self.runtime,
-                );
+                if !docs.scene.files().writes.is_empty() {
+                    docs.writes
+                        .ask(&docs.scene.files().writes, &report.outputs, &self.runtime);
+                    self.write_confirmed();
+                }
+                if let Backing::Documents(docs) = &self.backing {
+                    self.board.after(
+                        docs.scene
+                            .files()
+                            .presented
+                            .iter()
+                            .filter(|p| p.device == crate::devices::CLIPBOARD)
+                            .map(|p| p.output.as_str()),
+                        report,
+                        &mut self.runtime,
+                    );
+                }
             }
             Backing::Bundled(b) => {
-                let to_clipboard: Vec<String> = b
-                    .presented
-                    .iter()
-                    .filter(|(_, dev)| dev == crate::devices::CLIPBOARD)
-                    .map(|(out, _)| out.clone())
-                    .collect();
                 self.board.after(
-                    to_clipboard.iter().map(String::as_str),
+                    b.presented
+                        .iter()
+                        .filter(|(_, dev)| dev == crate::devices::CLIPBOARD)
+                        .map(|(out, _)| out.as_str()),
                     report,
                     &mut self.runtime,
                 );
-                self.ask_bundled_saves(&report.outputs);
-                self.write_bundled_confirmed();
+                if !b.saves.is_empty() {
+                    self.ask_bundled_saves(&report.outputs);
+                    self.write_bundled_confirmed();
+                }
             }
         }
     }
@@ -1277,10 +1294,19 @@ impl Session {
     }
 
     pub(super) fn hold_progress(&mut self) {
-        let own = self.runtime.progress();
         match &mut self.backing {
             #[cfg(feature = "documents")]
             Backing::Documents(docs) => {
+                if !docs
+                    .scene
+                    .files()
+                    .feeds
+                    .iter()
+                    .any(|feed| feed.device == crate::devices::PROGRESS)
+                {
+                    return;
+                }
+                let own = self.runtime.progress();
                 let progresses = docs.scene.files().fed_by(crate::devices::PROGRESS);
                 let already = progresses.iter().all(|name| docs.inputs.holds(name));
                 let inputs = &mut docs.inputs;
@@ -1298,6 +1324,14 @@ impl Session {
                     }));
             }
             Backing::Bundled(b) => {
+                if !b
+                    .feeds
+                    .iter()
+                    .any(|(_, dev)| dev == crate::devices::PROGRESS)
+                {
+                    return;
+                }
+                let own = self.runtime.progress();
                 let progresses: Vec<String> = b
                     .feeds
                     .iter()
@@ -1394,12 +1428,16 @@ impl Session {
     pub fn pin(&mut self, node: entelechy_graph::NodeId) {
         if !self.pins.contains(&node) {
             self.pins.push(node);
+            self.repin_at = None;
         }
         self.repin();
     }
 
     /// What would execute right now, in order, with fusion applied.
     pub fn plan(&mut self) -> Result<Vec<entelechy_graph::PlanEntry>, EvaluateError> {
+        if self.is_audio_offloaded() {
+            self.repin_at = None;
+        }
         self.repin();
         let graph = self.backing.shared_graph().cloned().ok_or_else(no_scene)?;
         let mut context = self.last_context;
@@ -1424,6 +1462,7 @@ impl Session {
         for inner in self.pinned_by(node) {
             self.evaluator.unpin(&inner);
         }
+        self.repin_at = None;
     }
 
     pub(super) fn pinned_by(&self, name: &entelechy_graph::NodeId) -> Vec<entelechy_graph::NodeId> {
@@ -1451,6 +1490,14 @@ impl Session {
     }
 
     pub(super) fn repin(&mut self) {
+        let key = (!self.scene_waiting())
+            .then(|| self.backing.shared_graph().cloned())
+            .flatten();
+        if let (Some(current), Some(cached)) = (&key, &self.repin_at)
+            && Arc::ptr_eq(current, cached)
+        {
+            return;
+        }
         for name in self.pins.clone() {
             for node in self.pinned_by(&name) {
                 self.evaluator.pin(node);
@@ -1472,6 +1519,7 @@ impl Session {
                 }
             }
         }
+        self.repin_at = key;
     }
 
     pub(super) fn await_written(&mut self) {
@@ -1733,6 +1781,7 @@ impl Session {
             let current = self.backing.shared_graph()?.clone();
             Some((current, Arc::clone(&slice.main_graph)))
         });
+        self.repin_at = None;
     }
 
     /// Whether [`Session::evaluate`] currently skips an offloaded audio cone
@@ -1932,7 +1981,11 @@ impl Session {
             if !self.pins.contains(candidate) && !temporary_pins.contains(candidate) {
                 temporary_pins.push(candidate.clone());
                 self.pins.push(candidate.clone());
+                self.repin_at = None;
             }
+        }
+        if self.is_audio_offloaded() {
+            self.repin_at = None;
         }
         self.repin();
 
@@ -2149,6 +2202,7 @@ struct FinishUsedKey {
     graph: Arc<Graph>,
     revision: u64,
     routes_few: bool,
+    small_budget: u64,
     prepares_in_turns: bool,
     shown_while_building: bool,
     in_flight: bool,

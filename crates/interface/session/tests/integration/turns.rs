@@ -579,10 +579,12 @@ fn finish_used_finishes_few_only_kernels_on_ordered_without_device_builds() {
 
     let scene = "kernel t.aim@1 { requires { field.write; } output result: Rows<Int>; compute { return 1; } }\n\
                  kernel t.cam@1 { requires { field.read; field.write; } input aim: Rows<Int>; output result: Rows<Int>; compute { return at(aim, 0) + 1; } }\n\
-                 kernel t.view@1 { requires { field.read; field.write; } input cam: Rows<Int>; output result: Image; compute { return vec4(float(at(cam, 0)), 0.0, 0.0, 1.0); } }\n\
+                 kernel t.phys@1 { requires { field.read; field.write; } input cam: Rows<Int>; output result: Rows<Int>; compute { return at(cam, 0) + element(); } }\n\
+                 kernel t.view@1 { requires { field.read; field.write; } input phys: Rows<Int>; output result: Image; compute { return vec4(float(at(phys, 0)), 0.0, 0.0, 1.0); } }\n\
                  node aim: t.aim@1 { domain = 1; }\n\
                  node cam: t.cam@1 { aim <- aim.result; domain = 2; }\n\
-                 node view: t.view@1 { cam <- cam.result; domain = vec2(64, 64); }\n\
+                 node phys: t.phys@1 { cam <- cam.result; domain = 200; }\n\
+                 node view: t.view@1 { phys <- phys.result; domain = vec2(1024, 1024); }\n\
                  output result <- view.result;\n";
 
     for turns in [false, true] {
@@ -622,13 +624,36 @@ fn finish_used_finishes_few_only_kernels_on_ordered_without_device_builds() {
 
         let dev_done = device.finished.lock().unwrap().clone();
         let ord_done = ordered.finished.lock().unwrap().clone();
-        assert_eq!(dev_done, vec!["t.view@1"], "turns={turns}");
+        // Large GPU (`t.view@1`): device only.
+        // Small-budget (`t.phys@1`): device AND ordered warmed in parallel.
+        // Few-only (`t.aim@1`, `t.cam@1`): ordered only (never touches device).
+        assert!(
+            dev_done.iter().any(|id| id == "t.view@1"),
+            "turns={turns}: {dev_done:?}"
+        );
+        assert!(
+            dev_done.iter().any(|id| id == "t.phys@1"),
+            "turns={turns}: {dev_done:?}"
+        );
+        assert!(
+            !dev_done.iter().any(|id| id == "t.aim@1"),
+            "turns={turns}: {dev_done:?}"
+        );
+        assert!(
+            !dev_done.iter().any(|id| id == "t.cam@1"),
+            "turns={turns}: {dev_done:?}"
+        );
+
         assert!(
             ord_done.iter().any(|id| id == "t.aim@1"),
             "turns={turns}: {ord_done:?}"
         );
         assert!(
             ord_done.iter().any(|id| id == "t.cam@1"),
+            "turns={turns}: {ord_done:?}"
+        );
+        assert!(
+            ord_done.iter().any(|id| id == "t.phys@1"),
             "turns={turns}: {ord_done:?}"
         );
         assert!(
@@ -646,6 +671,7 @@ fn finish_used_finishes_few_only_kernels_on_ordered_without_device_builds() {
                 .map(|seed| seed.stage)
         };
         assert_eq!(stage("t.view"), Some(Stage::Built), "turns={turns}");
+        assert_eq!(stage("t.phys"), Some(Stage::Built), "turns={turns}");
         assert_ne!(stage("t.aim"), Some(Stage::Built), "turns={turns}");
         assert_ne!(stage("t.cam"), Some(Stage::Built), "turns={turns}");
 

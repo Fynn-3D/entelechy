@@ -61,7 +61,17 @@ impl Session {
 
     pub(super) fn follow_rows(&mut self) {
         let rows = match &self.backing {
-            Backing::Documents(docs) => docs.scene.times_rows(),
+            Backing::Documents(docs) => {
+                if !self.scene_waiting()
+                    && docs
+                        .scene
+                        .graph()
+                        .is_none_or(|graph| graph.times_rows.is_empty())
+                {
+                    return;
+                }
+                docs.scene.times_rows()
+            }
             Backing::Bundled(_) => return,
         };
         for (row, held) in rows {
@@ -125,7 +135,12 @@ impl Session {
 
     pub(super) fn write_confirmed(&mut self) {
         let writes = match &self.backing {
-            Backing::Documents(docs) => docs.scene.files().writes.clone(),
+            Backing::Documents(docs) => {
+                if docs.scene.files().writes.is_empty() {
+                    return;
+                }
+                docs.scene.files().writes.clone()
+            }
             Backing::Bundled(_) => return,
         };
         let named: Vec<(String, Result<Vec<String>, String>)> = writes
@@ -162,6 +177,9 @@ impl Session {
         context: &Context,
         demand: &BTreeSet<entelechy_graph::NodeId>,
     ) -> Result<Report, EvaluateError> {
+        if self.is_audio_offloaded() {
+            self.repin_at = None;
+        }
         self.before_tick(context.time, true);
         let mut demand = demand.clone();
         demand.extend(self.fed_sources());
@@ -197,6 +215,9 @@ impl Session {
         port: &str,
         words: Vec<u32>,
     ) -> Result<(), EvaluateError> {
+        if self.is_audio_offloaded() {
+            self.repin_at = None;
+        }
         self.repin();
         let graph = self.backing.shared_graph().cloned().ok_or_else(no_scene)?;
         self.evaluator
@@ -220,6 +241,9 @@ impl Session {
         node: &entelechy_graph::NodeId,
         port: &str,
     ) -> Result<(), EvaluateError> {
+        if self.is_audio_offloaded() {
+            self.repin_at = None;
+        }
         self.repin();
         let graph = self.backing.shared_graph().cloned().ok_or_else(no_scene)?;
         self.evaluator
@@ -237,19 +261,12 @@ impl Session {
     }
 
     pub(super) fn feed_field_nodes(&mut self) {
-        let Backing::Documents(docs) = &self.backing else {
-            return;
+        let count = match &self.backing {
+            Backing::Documents(docs) => docs.scene.files().field_nodes.len(),
+            Backing::Bundled(_) => return,
         };
-        let nodes = docs.scene.files().field_nodes.clone();
-        if nodes.is_empty() {
-            return;
-        }
-        let store = Arc::clone(docs.scene.store());
-        let reads = Arc::clone(&docs.reads);
-        let readable =
-            |path: &Path| entelechy_documents::reads::lock(&reads).check(store.as_ref(), path);
-        for node in &nodes {
-            let handle = match &node.paths {
+        for idx in 0..count {
+            let handle = match &self.backing.docs().scene.files().field_nodes[idx].paths {
                 entelechy_graph::Source::Node { node, port } => self.cached(node, port),
                 entelechy_graph::Source::External(name) => {
                     self.backing.docs().inputs.handles().get(name).copied()
@@ -258,9 +275,16 @@ impl Session {
             let Some(handle) = handle else {
                 continue;
             };
-            if self.backing.docs().inputs.field_node_saw(node, handle) {
+            let docs = self.backing.docs();
+            let node = &docs.scene.files().field_nodes[idx];
+            if docs.inputs.field_node_saw(node, handle) {
                 continue;
             }
+            let node = node.clone();
+            let store = Arc::clone(docs.scene.store());
+            let reads = Arc::clone(&docs.reads);
+            let readable =
+                |path: &Path| entelechy_documents::reads::lock(&reads).check(store.as_ref(), path);
             let paths = self
                 .runtime
                 .materialize(handle)
@@ -280,7 +304,7 @@ impl Session {
             docs.inputs.give_field_paths(
                 store.as_ref(),
                 &readable,
-                node,
+                &node,
                 handle,
                 paths,
                 &mut self.runtime,
@@ -289,19 +313,12 @@ impl Session {
     }
 
     pub(super) fn feed_file_nodes(&mut self) {
-        let Backing::Documents(docs) = &self.backing else {
-            return;
+        let count = match &self.backing {
+            Backing::Documents(docs) => docs.scene.files().file_nodes.len(),
+            Backing::Bundled(_) => return,
         };
-        let nodes = docs.scene.files().file_nodes.clone();
-        if nodes.is_empty() {
-            return;
-        }
-        let store = Arc::clone(docs.scene.store());
-        let reads = Arc::clone(&docs.reads);
-        let readable =
-            |path: &Path| entelechy_documents::reads::lock(&reads).check(store.as_ref(), path);
-        for node in &nodes {
-            let handle = match &node.paths {
+        for idx in 0..count {
+            let handle = match &self.backing.docs().scene.files().file_nodes[idx].paths {
                 entelechy_graph::Source::Node { node, port } => self.cached(node, port),
                 entelechy_graph::Source::External(name) => {
                     self.backing.docs().inputs.handles().get(name).copied()
@@ -310,9 +327,16 @@ impl Session {
             let Some(handle) = handle else {
                 continue;
             };
-            if self.backing.docs().inputs.file_node_saw(node, handle) {
+            let docs = self.backing.docs();
+            let node = &docs.scene.files().file_nodes[idx];
+            if docs.inputs.file_node_saw(node, handle) {
                 continue;
             }
+            let node = node.clone();
+            let store = Arc::clone(docs.scene.store());
+            let reads = Arc::clone(&docs.reads);
+            let readable =
+                |path: &Path| entelechy_documents::reads::lock(&reads).check(store.as_ref(), path);
             let paths = self
                 .runtime
                 .materialize(handle)
@@ -332,7 +356,7 @@ impl Session {
             docs.inputs.give_paths(
                 store.as_ref(),
                 &readable,
-                node,
+                &node,
                 handle,
                 paths,
                 self.runtime.host_mut(),
@@ -341,12 +365,12 @@ impl Session {
     }
 
     pub(super) fn feed_document_fonts(&mut self) {
-        let Backing::Documents(docs) = &self.backing else {
-            return;
+        let count = match &self.backing {
+            Backing::Documents(docs) => docs.scene.files().fonts.len(),
+            Backing::Bundled(_) => return,
         };
-        let fonts = docs.scene.files().fonts.clone();
-        for font in &fonts {
-            let handle = match &font.codes {
+        for idx in 0..count {
+            let handle = match &self.backing.docs().scene.files().fonts[idx].codes {
                 entelechy_graph::Source::Node { node, port } => self.cached(node, port),
                 entelechy_graph::Source::External(name) => {
                     self.backing.docs().inputs.handles().get(name).copied()
@@ -355,9 +379,12 @@ impl Session {
             let Some(handle) = handle else {
                 continue;
             };
-            if self.backing.docs().inputs.font_saw(font, handle) {
+            let docs = self.backing.docs();
+            let font = &docs.scene.files().fonts[idx];
+            if docs.inputs.font_saw(font, handle) {
                 continue;
             }
+            let font = font.clone();
             let codes = self
                 .runtime
                 .materialize(handle)
@@ -372,7 +399,7 @@ impl Session {
                 });
             let docs = self.backing.docs_mut();
             docs.inputs
-                .give_codes(font, handle, codes, self.runtime.host_mut());
+                .give_codes(&font, handle, codes, self.runtime.host_mut());
         }
     }
 
@@ -467,6 +494,9 @@ impl Session {
                 .select_frames(store.as_ref(), self.runtime.host_mut(), context.time);
         }
         self.hold_progress();
+        if self.is_audio_offloaded() {
+            self.repin_at = None;
+        }
         self.repin();
         let readers = BTreeSet::from([target.id.clone()]);
         let tried = match self.backing.shared_graph().cloned() {
@@ -507,6 +537,7 @@ impl Session {
         for source in pinned {
             self.evaluator.unpin(&source);
         }
+        self.repin_at = None;
         traced.map(|(trace, module)| Traced {
             place: trace
                 .fault
