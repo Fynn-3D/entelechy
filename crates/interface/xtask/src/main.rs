@@ -118,6 +118,8 @@ fn verify(all: bool) -> ExitCode {
     if !engine {
         log.line("no IR, compiler or backend changed since main: replays on jit and gpu alone");
     }
+    let test_bins: Mutex<Vec<TestBin>> = Mutex::new(Vec::new());
+    let test_bins_ref = &test_bins;
     let groups: Vec<Vec<Step>> = vec![
         vec![cargo("fmt", &["fmt", "--all"])],
         vec![("packages", Box::new(named_packages))],
@@ -194,45 +196,22 @@ fn verify(all: bool) -> ExitCode {
                 "warnings",
             ],
         )],
-        vec![cargo("test-build", &["test", "--workspace", "--no-run"])],
-        // `test-build` already built every test binary; run the heaviest
-        // independent test crates alongside the rest of the workspace and
-        // bridges so long single-threaded suites do not leave cores idle.
+        vec![(
+            "test-build",
+            Box::new(move |out: &Out| build_tests(out, test_bins_ref)),
+        )],
+        // Run the compiled test binaries directly (no second Cargo feature
+        // unification pass or artifact-dir lock contention): regular workspace
+        // suites run concurrently in a pool beside `bridges`.
         vec![
-            cargo(
+            (
                 "tests",
-                &[
-                    "test",
-                    "--workspace",
-                    "--exclude",
-                    "entelechy-jit",
-                    "--exclude",
-                    "entelechy-export",
-                    "--exclude",
-                    "entelechy",
-                    "--",
-                    "--skip",
-                    "bridge",
-                    "--skip",
-                    "blender",
-                ],
+                Box::new(move |out: &Out| run_test_bins(out, test_bins_ref, false)),
             ),
-            cargo("tests-jit", &["test", "-p", "entelechy-jit"]),
-            cargo("tests-export", &["test", "-p", "entelechy-export"]),
-            cargo(
-                "tests-cli",
-                &[
-                    "test",
-                    "-p",
-                    "entelechy",
-                    "--",
-                    "--skip",
-                    "bridge",
-                    "--skip",
-                    "blender",
-                ],
+            (
+                "bridges",
+                Box::new(move |out: &Out| run_test_bins(out, test_bins_ref, true)),
             ),
-            cargo("bridges", &["test", "-p", "entelechy", "--test", "bridges"]),
         ],
         vec![cargo("release", &["build", "--release"])],
         vec![
@@ -250,9 +229,6 @@ fn verify(all: bool) -> ExitCode {
         "clippy-runner",
         "test-build",
         "tests",
-        "tests-jit",
-        "tests-export",
-        "tests-cli",
         "bridges",
         "wasi",
     ];
@@ -335,6 +311,172 @@ fn changed_since_main(places: &[&str]) -> bool {
         .lines()
         .chain(untracked.lines())
         .any(|path| places.iter().any(|place| path.starts_with(place)))
+}
+
+/// A compiled test executable reported by `cargo test --workspace --no-run`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TestBin {
+    name: String,
+    manifest_dir: PathBuf,
+    executable: PathBuf,
+    is_bridges: bool,
+}
+
+/// Builds every workspace test binary once under unified workspace features and
+/// records the resulting test executables for parallel direct execution.
+fn build_tests(out: &Out, bins: &Mutex<Vec<TestBin>>) -> Result<(), String> {
+    let said = Command::new("cargo")
+        .args([
+            "test",
+            "--workspace",
+            "--no-run",
+            "--message-format=json-render-diagnostics",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| format!("cargo test --no-run: {error}"))?;
+    {
+        let mut file = out
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = file.write_all(&said.stderr);
+    }
+    if !said.status.success() {
+        return Err(format!("\"cargo\" ended {}", said.status));
+    }
+    let stdout = String::from_utf8_lossy(&said.stdout);
+    let mut found: Vec<TestBin> = stdout.lines().filter_map(parse_test_artifact).collect();
+    // Schedule the longest suites first so parallel workers never leave a long
+    // tail running alone at the end.
+    found.sort_by_key(|bin| {
+        let rank = match bin.name.as_str() {
+            "cli" => 0,
+            "matrix" => 1,
+            "integration" => 2,
+            "entelechy_gpu" => 3,
+            "gpu" => 4,
+            "fuzz" => 5,
+            "parity" => 6,
+            "sources" => 7,
+            _ => 8,
+        };
+        (rank, bin.name.clone())
+    });
+    *bins
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = found;
+    Ok(())
+}
+
+/// Executes compiled test binaries collected by [`build_tests`]: either the
+/// `bridges` suite alone or every other workspace test binary in a worker pool.
+fn run_test_bins(out: &Out, bins: &Mutex<Vec<TestBin>>, bridges_only: bool) -> Result<(), String> {
+    let selected: Vec<TestBin> = bins
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .filter(|bin| bin.is_bridges == bridges_only)
+        .cloned()
+        .collect();
+    if selected.is_empty() {
+        return Err(if bridges_only {
+            "no `bridges` test binary was built".into()
+        } else {
+            "no workspace test binaries were built".into()
+        });
+    }
+    let workers = if bridges_only { 1 } else { 4 };
+    let passed = pool(&selected, workers, |bin| {
+        let mut cmd = Command::new(&bin.executable);
+        if !bridges_only {
+            cmd.args(["--skip", "bridge", "--skip", "blender"]);
+        }
+        cmd.current_dir(&bin.manifest_dir)
+            .env("CARGO_MANIFEST_DIR", &bin.manifest_dir);
+        let said = cmd.stdin(Stdio::null()).output();
+        match said {
+            Ok(said) => {
+                let mut file = out
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let _ = writeln!(file, "=== {} ===", bin.executable.display());
+                let _ = file.write_all(&said.stdout);
+                let _ = file.write_all(&said.stderr);
+                said.status.success()
+            }
+            Err(error) => {
+                let mut file = out
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let _ = writeln!(file, "{}: {error}", bin.executable.display());
+                false
+            }
+        }
+    });
+    if passed {
+        Ok(())
+    } else if bridges_only {
+        Err("a bridge test failed".into())
+    } else {
+        Err("a workspace test failed".into())
+    }
+}
+
+/// Extracts a test executable entry from one line of Cargo's JSON output.
+fn parse_test_artifact(line: &str) -> Option<TestBin> {
+    if !line.contains("\"reason\":\"compiler-artifact\"") {
+        return None;
+    }
+    let profile_start = line.find("\"profile\":{")?;
+    let profile_slice = &line[profile_start..];
+    let profile_end = profile_slice.find('}')?;
+    if !profile_slice[..profile_end].contains("\"test\":true") {
+        return None;
+    }
+    let executable = json_string_field(line, "\"executable\":")?;
+    let manifest_path = json_string_field(line, "\"manifest_path\":")?;
+    let target_start = line.find("\"target\":{")?;
+    let name = json_string_field(&line[target_start..], "\"name\":")?;
+    let manifest = PathBuf::from(&manifest_path);
+    let manifest_dir = manifest.parent()?.to_path_buf();
+    let is_bridges = name == "bridges"
+        && manifest_dir
+            .file_name()
+            .is_some_and(|dir| dir == "entelechy");
+    Some(TestBin {
+        name,
+        manifest_dir,
+        executable: PathBuf::from(executable),
+        is_bridges,
+    })
+}
+
+/// Reads the JSON string value immediately following `key` (returns `None` for
+/// `null` or missing keys).
+fn json_string_field(text: &str, key: &str) -> Option<String> {
+    let rest = &text[text.find(key)? + key.len()..];
+    let rest = rest.trim_start();
+    let mut chars = rest.chars();
+    if chars.next()? != '"' {
+        return None;
+    }
+    let mut out = String::new();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => return Some(out),
+            '\\' => match chars.next()? {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                '/' => out.push('/'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                other => out.push(other),
+            },
+            other => out.push(other),
+        }
+    }
+    None
 }
 
 /// A step that runs cargo with `args`.
@@ -891,5 +1033,29 @@ mod tests {
         assert_eq!(batches[1][0].parent(), batches[1][2].parent());
         let flattened: Vec<PathBuf> = batches.into_iter().flatten().collect();
         assert_eq!(flattened, replays);
+    }
+
+    #[test]
+    fn parse_test_artifact_filters_non_test_bins_and_identifies_bridges() {
+        let non_test = r#"{"reason":"compiler-artifact","manifest_path":"/repo/crates/interface/entelechy/Cargo.toml","target":{"name":"entelechy"},"profile":{"test":false},"executable":"/repo/target/debug/entelechy"}"#;
+        assert_eq!(parse_test_artifact(non_test), None);
+
+        let bridges = r#"{"reason":"compiler-artifact","manifest_path":"/repo/crates/interface/entelechy/Cargo.toml","target":{"name":"bridges"},"profile":{"test":true},"executable":"/repo/target/debug/deps/bridges-abc"}"#;
+        let parsed = parse_test_artifact(bridges).expect("bridges test binary");
+        assert_eq!(parsed.name, "bridges");
+        assert!(parsed.is_bridges);
+        assert_eq!(
+            parsed.manifest_dir,
+            PathBuf::from("/repo/crates/interface/entelechy")
+        );
+        assert_eq!(
+            parsed.executable,
+            PathBuf::from("/repo/target/debug/deps/bridges-abc")
+        );
+
+        let cli = r#"{"reason":"compiler-artifact","manifest_path":"/repo/crates/interface/entelechy/Cargo.toml","target":{"name":"cli"},"profile":{"test":true},"executable":"/repo/target/debug/deps/cli-def"}"#;
+        let parsed = parse_test_artifact(cli).expect("cli test binary");
+        assert_eq!(parsed.name, "cli");
+        assert!(!parsed.is_bridges);
     }
 }
