@@ -166,8 +166,16 @@ impl WgpuBackend {
                 .wait
                 .parks_with_host()
                 .then(|| self.page_pace_ops_budget());
-            let elems = (domain.count() as u64).saturating_mul(u64::from(repeat));
-            let ops = elems.saturating_mul(effective_page_unit_ops(module, &invocation.params));
+            let ops = if page_budget.is_some() {
+                let elems = (domain.count() as u64).saturating_mul(u64::from(repeat));
+                let unit_ops = prepared
+                    .as_any()
+                    .downcast_ref::<Lazy>()
+                    .map_or(1, |lazy| lazy.effective_page_unit_ops(&invocation.params));
+                elems.saturating_mul(unit_ops)
+            } else {
+                0
+            };
             let mut keep = temp_buffers;
             keep.push(other);
             drop(encoding);

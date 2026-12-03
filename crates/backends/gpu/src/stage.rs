@@ -274,11 +274,21 @@ impl WgpuBackend {
         scope: &mut Scope<'_>,
         handle: Handle,
     ) -> Result<wgpu::Buffer, ExecutionError> {
+        self.bind_input_meta(scope, handle).map(|(buf, _, _)| buf)
+    }
+
+    /// Binds a Host or resident input and returns `(buffer, image_id, created_eval)`.
+    pub(crate) fn bind_input_meta(
+        &self,
+        scope: &mut Scope<'_>,
+        handle: Handle,
+    ) -> Result<(wgpu::Buffer, u64, u64), ExecutionError> {
         if let Some(image) = scope
             .resident(handle)?
             .and_then(|device| device.downcast_ref::<DeviceImage>())
         {
-            return self.buffer_of(image);
+            let buf = self.buffer_of(image)?;
+            return Ok((buf, image.id, image.created_eval));
         }
         let usage = wgpu::BufferUsages::STORAGE
             | wgpu::BufferUsages::COPY_SRC
@@ -320,15 +330,11 @@ impl WgpuBackend {
             words: scope.version(handle)?,
             made,
         };
-        scope.make_resident(
-            handle,
-            Box::new(DeviceImage::new(
-                buffer.clone(),
-                Some(self.spare.clone()),
-                Some(holds),
-            )),
-        )?;
-        Ok(buffer)
+        let device_image = DeviceImage::new(buffer.clone(), Some(self.spare.clone()), Some(holds));
+        let image_id = device_image.id;
+        let created_eval = device_image.created_eval;
+        scope.make_resident(handle, Box::new(device_image))?;
+        Ok((buffer, image_id, created_eval))
     }
 
     /// A copy, on the device, of the buffer a resident Field holding
@@ -493,6 +499,7 @@ impl WgpuBackend {
         // the rest once and leave them resident.
         let mut input_buffers: Vec<Option<wgpu::Buffer>> =
             Vec::with_capacity(invocation.inputs.len());
+        let mut input_meta: Vec<Option<(u64, u64)>> = Vec::with_capacity(invocation.inputs.len());
         let mut input_extents: Vec<entelechy_abi::Domain> =
             Vec::with_capacity(invocation.inputs.len());
         let mut input_block_mips: Vec<Option<u32>> = Vec::with_capacity(invocation.inputs.len());
@@ -511,9 +518,10 @@ impl WgpuBackend {
                 && self.upload_compressed(scope, *handle)?.is_some()
             {
                 input_buffers.push(None);
+                input_meta.push(None);
                 continue;
             }
-            let bound = self.bind_input(scope, *handle)?;
+            let (bound, image_id, created_eval) = self.bind_input_meta(scope, *handle)?;
             if is_memory {
                 let size = (port.ty.schema.storage_words(extent.count()) * 4) as u64;
                 let copy = self.spare.take(
@@ -528,8 +536,10 @@ impl WgpuBackend {
                 copies.push((bound, copy.clone(), size));
                 memory_outputs.push((index, copy.clone(), extent));
                 input_buffers.push(Some(copy));
+                input_meta.push(None);
             } else {
                 input_buffers.push(Some(bound));
+                input_meta.push(Some((image_id, created_eval)));
             }
         }
         // What the pass binds for its inputs: each its own, except packed ones
@@ -548,78 +558,89 @@ impl WgpuBackend {
         let mut bound_textures: Vec<(u32, wgpu::TextureView)> =
             Vec::with_capacity(pipeline.textured.len());
         let mut mirror_plans: Vec<texture::MirrorPlan> = Vec::new();
-        let mut handle_wants_mips: std::collections::HashMap<
-            (Handle, wgpu::TextureViewDimension),
-            bool,
-        > = std::collections::HashMap::new();
-        for &index in &pipeline.textured {
-            let handle = invocation.inputs[index];
-            let force_2d_array = pipeline.grad_volumes.contains(&index);
-            if let Some((_, view_dim, _)) =
-                texture::format_for(&module.manifest.inputs[index], force_2d_array)
-            {
-                let entry = handle_wants_mips.entry((handle, view_dim)).or_insert(false);
-                if pipeline.mipmapped.contains(&index) {
-                    *entry = true;
+        if !pipeline.textured.is_empty() {
+            let mut handle_wants_mips: Vec<((Handle, wgpu::TextureViewDimension), bool)> =
+                Vec::with_capacity(pipeline.textured.len());
+            for &index in &pipeline.textured {
+                let handle = invocation.inputs[index];
+                let force_2d_array = pipeline.grad_volumes.contains(&index);
+                if let Some((_, view_dim, _)) =
+                    texture::format_for(&module.manifest.inputs[index], force_2d_array)
+                {
+                    let want = pipeline.mipmapped.contains(&index);
+                    if let Some((_, existing)) = handle_wants_mips
+                        .iter_mut()
+                        .find(|(k, _)| *k == (handle, view_dim))
+                    {
+                        *existing |= want;
+                    } else {
+                        handle_wants_mips.push(((handle, view_dim), want));
+                    }
                 }
             }
-        }
-        let mut planned_views: std::collections::HashMap<
-            (Handle, wgpu::TextureViewDimension),
-            wgpu::TextureView,
-        > = std::collections::HashMap::new();
-        for &index in &pipeline.textured {
-            let handle = invocation.inputs[index];
-            let binding = wgsl::INPUT_BINDING + index as u32;
-            let force_2d_array = pipeline.grad_volumes.contains(&index);
-            let (_, view_dim, _) =
-                texture::format_for(&module.manifest.inputs[index], force_2d_array).ok_or_else(
-                    || {
-                        ExecutionError::Device(format!(
-                            "port `{}` has no hardware texture format",
-                            module.manifest.inputs[index].name
-                        ))
-                    },
+            let mut planned_views: Vec<((Handle, wgpu::TextureViewDimension), wgpu::TextureView)> =
+                Vec::with_capacity(pipeline.textured.len());
+            for &index in &pipeline.textured {
+                let handle = invocation.inputs[index];
+                let binding = wgsl::INPUT_BINDING + index as u32;
+                let force_2d_array = pipeline.grad_volumes.contains(&index);
+                let (_, view_dim, _) =
+                    texture::format_for(&module.manifest.inputs[index], force_2d_array)
+                        .ok_or_else(|| {
+                            ExecutionError::Device(format!(
+                                "port `{}` has no hardware texture format",
+                                module.manifest.inputs[index].name
+                            ))
+                        })?;
+                if let Some((_, view)) =
+                    planned_views.iter().find(|(k, _)| *k == (handle, view_dim))
+                {
+                    bound_textures.push((binding, view.clone()));
+                    continue;
+                }
+                let image = scope
+                    .resident(handle)?
+                    .and_then(|dev| dev.downcast_ref::<DeviceImage>())
+                    .ok_or_else(|| {
+                        ExecutionError::Device(
+                            "textured input is not resident on the GPU".to_owned(),
+                        )
+                    })?;
+                let want_mips = handle_wants_mips
+                    .iter()
+                    .find(|(k, _)| *k == (handle, view_dim))
+                    .is_some_and(|(_, w)| *w);
+                let blocks_mips = input_block_mips[index];
+                let (view, plan) = self.plan_texture_mirror(
+                    image,
+                    handle,
+                    &module.manifest.inputs[index],
+                    input_extents[index],
+                    index,
+                    want_mips,
+                    force_2d_array,
+                    blocks_mips,
                 )?;
-            if let Some(view) = planned_views.get(&(handle, view_dim)) {
-                bound_textures.push((binding, view.clone()));
-                continue;
-            }
-            let image = scope
-                .resident(handle)?
-                .and_then(|dev| dev.downcast_ref::<DeviceImage>())
-                .ok_or_else(|| {
-                    ExecutionError::Device("textured input is not resident on the GPU".to_owned())
-                })?;
-            let want_mips = handle_wants_mips
-                .get(&(handle, view_dim))
-                .copied()
-                .unwrap_or(false);
-            let blocks_mips = input_block_mips[index];
-            let (view, plan) = self.plan_texture_mirror(
-                image,
-                handle,
-                &module.manifest.inputs[index],
-                input_extents[index],
-                index,
-                want_mips,
-                force_2d_array,
-                blocks_mips,
-            )?;
-            planned_views.insert((handle, view_dim), view.clone());
-            bound_textures.push((binding, view));
-            if let Some(plan) = plan {
-                mirror_plans.push(plan);
+                planned_views.push(((handle, view_dim), view.clone()));
+                bound_textures.push((binding, view));
+                if let Some(plan) = plan {
+                    mirror_plans.push(plan);
+                }
             }
         }
         type PackSliceCopy = (wgpu::Buffer, u64, u64);
         let max_binding_bytes = self.device.limits().max_storage_buffer_binding_size;
+        let now_eval = self.spare.current_eval();
         let mut pack_copies: Vec<(wgpu::Buffer, Vec<PackSliceCopy>)> =
             Vec::with_capacity(pipeline.packed.len());
+        let mut pending_cache_packs: Vec<(crate::pool::PackKey, wgpu::Buffer)> = Vec::new();
+        let mut transient_packs: Vec<wgpu::Buffer> = Vec::new();
         let mut offsets: Vec<u32> = Vec::new();
         for (pack_idx, group) in pipeline.packed.iter().enumerate() {
             let mut packed_words = 0u64;
             let mut copies_in_group = Vec::with_capacity(group.len());
+            let mut pack_key: crate::pool::PackKey = Vec::with_capacity(group.len());
+            let mut all_static = now_eval >= 1;
             for &index in group {
                 let extent = input_extents[index];
                 let words = module.manifest.inputs[index]
@@ -632,13 +653,22 @@ impl WgpuBackend {
                     )
                 })?;
                 offsets.push(offset);
+                let byte_len = words * 4;
+                if let Some((image_id, created_eval)) = input_meta[index] {
+                    pack_key.push((image_id, byte_len));
+                    if created_eval >= now_eval {
+                        all_static = false;
+                    }
+                } else {
+                    all_static = false;
+                }
                 copies_in_group.push((
                     input_buffers[index]
                         .as_ref()
                         .expect("packed input holds a storage buffer")
                         .clone(),
                     packed_words * 4,
-                    words * 4,
+                    byte_len,
                 ));
                 packed_words += words;
             }
@@ -654,18 +684,32 @@ impl WgpuBackend {
                     max_binding_bytes / (1024 * 1024),
                 )));
             }
+            if pack_key.len() == group.len()
+                && let Some(cached) = self.pack_cache.get(&pack_key)
+            {
+                bound_inputs.push((wgsl::packed_binding(pack_idx), cached));
+                continue;
+            }
             let pack = self.spare.take(
                 &self.device,
                 byte_size,
                 wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             );
             bound_inputs.push((wgsl::packed_binding(pack_idx), pack.clone()));
+            if all_static
+                && pack_key.len() == group.len()
+                && pack.size() <= crate::pool::MAX_PACK_CACHE_BYTES / 2
+            {
+                pending_cache_packs.push((pack_key, pack.clone()));
+            } else {
+                transient_packs.push(pack.clone());
+            }
             pack_copies.push((pack, copies_in_group));
         }
         // Context head (see `wgsl::CONTEXT_HEAD`), then one [w, h, d, 0] per
         // input; extents and the fold are the bits of `u32`s. Built after
         // `bind_input` so `write_words` is done with `self.staging`.
-        let mut temp_buffers: Vec<wgpu::Buffer> = Vec::new();
+        let mut temp_buffers: Vec<wgpu::Buffer> = transient_packs;
         struct IndirectPrep {
             ctx_tmpl: wgpu::Buffer,
             ctx_out: wgpu::Buffer,
@@ -1179,6 +1223,9 @@ impl WgpuBackend {
                     encoder.copy_buffer_to_buffer(from, 0, pack, *at, *size);
                 }
             }
+        }
+        for (pack_key, pack) in pending_cache_packs {
+            self.pack_cache.insert(pack_key, pack, &self.spare);
         }
         for copy in &pending_mirrors {
             self.encode_mirror_copy(&mut encoder, copy)?;

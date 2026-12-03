@@ -403,7 +403,7 @@ impl WgpuBackend {
             context_slice,
             params_slice: _,
             input_buffers,
-            bound_inputs,
+            bound_inputs: _,
             bound_textures: _,
             mut temp_buffers,
             memory_outputs,
@@ -456,19 +456,13 @@ impl WgpuBackend {
             }
             let _ = self.resolve_timing(&mut encoder, timing_set.as_ref(), 2);
             self.frames.note_batched_run();
-            let mut keep_buffers: Vec<wgpu::Buffer> = bound_inputs
-                .iter()
-                .filter(|(binding, _)| wgsl::is_packed_binding(*binding))
-                .map(|(_, buffer)| buffer.clone())
-                .collect();
-            keep_buffers.extend(temp_buffers);
             let page_budget = self
                 .wait
                 .parks_with_host()
                 .then(|| self.page_pace_ops_budget());
             drop(encoding);
             self.batch
-                .finish_node(encoder, total_ops, keep_buffers, Vec::new(), page_budget)?;
+                .finish_node(encoder, total_ops, temp_buffers, Vec::new(), page_budget)?;
             (None, None)
         } else {
             let scopes = Scopes::push(&self.device);
@@ -482,11 +476,6 @@ impl WgpuBackend {
             }
             drop(encoding);
             self.settle_measured(sub.clone(), timing);
-            for (binding, buffer) in &bound_inputs {
-                if wgsl::is_packed_binding(*binding) {
-                    self.spare.keep(buffer.clone(), None);
-                }
-            }
             for buffer in temp_buffers {
                 self.spare.keep(buffer, None);
             }

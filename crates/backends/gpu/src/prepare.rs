@@ -432,16 +432,88 @@ impl<P> Scatter<P> {
     }
 }
 
-/// A Kernel as the device prepared it: validated, its pipelines built the
-/// first time a run needs them, or when [`Backend::finish`] asks; once
-/// built, kept. A device's compiler that fails on it then is remembered
-/// ([`GpuBackend::declines`]), so a runtime with another backend runs it
-/// there.
+/// A Kernel as the device prepared it: checked against device limits, its WGSL
+/// emitted and pipelines built the first time a run needs them (or when
+/// [`Backend::warm`] / [`Backend::finish`] asks); once built, kept. A device's
+/// compiler that fails on it then is remembered ([`GpuBackend::declines`]), so
+/// a runtime with another backend runs it there.
 type BuiltPipeline = (Pipeline, Vec<Arc<CachedPass>>);
+
+/// Device codegen capabilities captured by [`Lazy`] so WGSL emission can be
+/// deferred until the Kernel actually warms or executes on the GPU.
+#[derive(Clone, Copy)]
+pub(crate) struct ShaderCaps {
+    pub(crate) int64: bool,
+    pub(crate) int64_atomics: bool,
+    pub(crate) float32_filterable: bool,
+    pub(crate) subgroups: wgsl::SubgroupCaps,
+    pub(crate) shader_f16: bool,
+}
+
+impl ShaderCaps {
+    pub(crate) fn longs(self, module: &Validated) -> wgsl::Longs {
+        if self.int64 && (self.int64_atomics || !wgsl::long_extremes(module)) {
+            wgsl::Longs::Native
+        } else {
+            wgsl::Longs::Pairs
+        }
+    }
+}
+
+/// Cached per-element effective operation count used only for browser WebGPU
+/// page TDR pacing (`wait.parks_with_host()`), initialized lazily on first use.
+struct PageWork {
+    worst_heavy: bool,
+    static_typical: Option<u64>,
+    last_params: Mutex<Option<(Vec<Value>, u64)>>,
+}
+
+impl PageWork {
+    fn new(module: &Validated) -> Self {
+        let worst_heavy = module.worst_work() >= 1_000_000_000;
+        let static_typical = (!module.typical_reads_params()).then(|| {
+            let typical = module.typical_work().max(1);
+            if worst_heavy {
+                typical.saturating_mul(6)
+            } else {
+                typical
+            }
+        });
+        Self {
+            worst_heavy,
+            static_typical,
+            last_params: Mutex::new(None),
+        }
+    }
+
+    fn unit_ops(&self, module: &Validated, params: &[Value]) -> u64 {
+        if let Some(ops) = self.static_typical {
+            return ops;
+        }
+        let mut last = self
+            .last_params
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((seen, ops)) = last.as_ref()
+            && seen.as_slice() == params
+        {
+            return *ops;
+        }
+        let typical = module.typical_work_given(params).max(1);
+        let ops = if self.worst_heavy {
+            typical.saturating_mul(6)
+        } else {
+            typical
+        };
+        *last = Some((params.to_vec(), ops));
+        ops
+    }
+}
 
 pub(crate) struct Lazy {
     id: String,
     module: Validated,
+    caps: ShaderCaps,
     /// Its input groups packed into storage buffers, known before it is built.
     pub(crate) packed: Vec<Vec<usize>>,
     /// Its inputs mirrored into hardware 2D/3D textures, known before it is built.
@@ -468,9 +540,18 @@ pub(crate) struct Lazy {
     /// Lazily built variant omitting per-frame dynamic plain-2D-linear Grid
     /// mirrors while keeping all static/mipmapped/volume hardware textures.
     dynamic: OnceLock<Result<(Vec<usize>, BuiltPipeline), String>>,
+    /// Lazily computed page-pacing unit work (never touched on native devices).
+    page_work: OnceLock<PageWork>,
 }
 
 impl Lazy {
+    /// Cached effective operations per element for browser page pacing.
+    pub(crate) fn effective_page_unit_ops(&self, params: &[Value]) -> u64 {
+        self.page_work
+            .get_or_init(|| PageWork::new(&self.module))
+            .unit_ops(&self.module, params)
+    }
+
     /// Whether the pipelines are built, or failed to be: a run would wait
     /// for nothing.
     pub(crate) fn is_built(&self) -> bool {
@@ -482,14 +563,21 @@ impl Lazy {
         if self.is_built() || self.device_lost.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
-        if let Some(shaders) = self
+        let mut guard = self
             .shaders
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-        {
-            shaders.visit(&mut |shader: &Shader| shader.warm(&self.device, &self.passes));
-        }
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let shaders = guard.get_or_insert_with(|| {
+            emit_shaders(
+                &self.device,
+                &self.passes,
+                self.caps,
+                &self.module,
+                self.textured.clone(),
+                self.packed.clone(),
+            )
+        });
+        shaders.visit(&mut |shader: &Shader| shader.warm(&self.device, &self.passes));
     }
 
     /// The pipelines, built now if they are not yet; a second caller waits
@@ -514,7 +602,16 @@ impl Lazy {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .take()
-                    .ok_or_else(|| format!("`{}` was left unbuilt by a failed build", self.id))?;
+                    .unwrap_or_else(|| {
+                        emit_shaders(
+                            &self.device,
+                            &self.passes,
+                            self.caps,
+                            &self.module,
+                            self.textured.clone(),
+                            self.packed.clone(),
+                        )
+                    });
                 let device = &self.device;
                 let wait = self.wait;
                 let passes = &self.passes;
@@ -689,35 +786,55 @@ impl WgpuBackend {
             // paying `RowPad + copy_buffer_to_texture` mirror copies each frame.
             let now = self.spare.current_eval();
             if now >= 1 && !lazy.plain_2d_linear.is_empty() {
-                let mut drop_dynamic = Vec::new();
-                for &index in &lazy.plain_2d_linear {
+                let is_dynamic_plain = |index: usize| -> bool {
                     let handle = invocation.inputs[index];
-                    if let Ok(Some(dev)) = scope.resident(handle)
-                        && let Some(img) = dev.downcast_ref::<DeviceImage>()
-                        && img.holds.is_none()
-                        && img.compressed.is_none()
-                        && img.created_eval == now
-                        && img
-                            .mirror
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .is_none()
-                    {
-                        drop_dynamic.push(index);
-                    }
-                }
-                if !drop_dynamic.is_empty() {
-                    let desired: Vec<usize> = lazy
-                        .textured
-                        .iter()
-                        .copied()
-                        .filter(|idx| !drop_dynamic.contains(idx))
-                        .collect();
-                    let extra_packs = self.packing(module, &desired).len();
-                    if extra_packs <= lazy.packed.len()
-                        && let Some(result) = lazy.built_dynamic(self, desired)
-                    {
-                        return result;
+                    scope.resident(handle).ok().flatten().is_some_and(|dev| {
+                        dev.downcast_ref::<DeviceImage>().is_some_and(|img| {
+                            img.holds.is_none()
+                                && img.compressed.is_none()
+                                && img.created_eval == now
+                                && img
+                                    .mirror
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .is_none()
+                        })
+                    })
+                };
+                if lazy.plain_2d_linear.iter().copied().any(is_dynamic_plain) {
+                    if let Some(slot) = lazy.dynamic.get() {
+                        match slot {
+                            Ok((built_textured, (pipeline, _))) => {
+                                let matches = lazy
+                                    .textured
+                                    .iter()
+                                    .copied()
+                                    .filter(|idx| {
+                                        !lazy.plain_2d_linear.contains(idx)
+                                            || !is_dynamic_plain(*idx)
+                                    })
+                                    .eq(built_textured.iter().copied());
+                                if matches {
+                                    return Ok(pipeline);
+                                }
+                            }
+                            Err(error) => return Err(ExecutionError::Device(error.clone())),
+                        }
+                    } else {
+                        let desired: Vec<usize> = lazy
+                            .textured
+                            .iter()
+                            .copied()
+                            .filter(|idx| {
+                                !lazy.plain_2d_linear.contains(idx) || !is_dynamic_plain(*idx)
+                            })
+                            .collect();
+                        let extra_packs = self.packing(module, &desired).len();
+                        if extra_packs <= lazy.packed.len()
+                            && let Some(result) = lazy.built_dynamic(self, desired)
+                        {
+                            return result;
+                        }
                     }
                 }
             }
@@ -813,12 +930,35 @@ pub(crate) fn sampler_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
 }
 
 impl WgpuBackend {
+    pub(crate) fn shader_caps(&self) -> ShaderCaps {
+        ShaderCaps {
+            int64: self.int64,
+            int64_atomics: self.int64_atomics,
+            float32_filterable: self.float32_filterable,
+            subgroups: self.subgroups,
+            shader_f16: self.shader_f16,
+        }
+    }
+
     /// Why this device does not run `module`, if it does not: more
     /// buffers than it binds at once, a `Double` it has no arithmetic for,
     /// or a `Long` where the device has none or the mode folds words it
     /// would have to fold in pairs.
     pub(crate) fn refusal(&self, module: &Validated) -> Option<String> {
-        if let Some(why) = self.wider_than_device(module) {
+        let textured = self.textured_inputs(module);
+        let packed = self.packing(module, &textured);
+        let filtered = wgsl::filtered_uses(module);
+        self.refusal_with(module, &textured, &packed, &filtered)
+    }
+
+    fn refusal_with(
+        &self,
+        module: &Validated,
+        textured: &[usize],
+        packed: &[Vec<usize>],
+        filtered: &wgsl::FilteredUses,
+    ) -> Option<String> {
+        if let Some(why) = self.wider_than_device_with(module, textured, packed) {
             return Some(why);
         }
         let braces = wgsl::brace_depth(module);
@@ -831,15 +971,12 @@ impl WgpuBackend {
         if module.holds(entelechy_abi::Type::Double) {
             return Some("it holds a Double, which the device does not compute".to_owned());
         }
-        let filtered = wgsl::filtered_uses(module);
-        if !filtered.mipmapped.is_empty() {
-            let textured = self.textured_inputs(module);
-            if filtered.mipmapped.iter().any(|idx| !textured.contains(idx)) {
-                return Some(
-                    "it samples mipmaps on an input that cannot bind as a hardware texture"
-                        .to_owned(),
-                );
-            }
+        if !filtered.mipmapped.is_empty()
+            && filtered.mipmapped.iter().any(|idx| !textured.contains(idx))
+        {
+            return Some(
+                "it samples mipmaps on an input that cannot bind as a hardware texture".to_owned(),
+            );
         }
         // Workgroup shared memory: a `group N`'s exchange arrays (unless
         // register-only via `subgroupShuffle`), or a tiled stencil map's caches.
@@ -896,22 +1033,19 @@ impl WgpuBackend {
         )
     }
 
-    /// Why `module`'s widest pass binds more buffers than this device does at
-    /// once, if it does. Counted: its uniforms (context and parameters) and
-    /// storage (every buffer input, every output it writes, the failure record
-    /// where it can fail, an emitting scatter's target), against the device's
-    /// storage, uniform and total buffer limits. Such a module runs on the
-    /// ordered backend.
-    pub(crate) fn wider_than_device(&self, module: &Validated) -> Option<String> {
+    fn wider_than_device_with(
+        &self,
+        module: &Validated,
+        textured: &[usize],
+        groups: &[Vec<usize>],
+    ) -> Option<String> {
         let (uniforms, unpacked_total) = wgsl::bindings(module);
-        let textured = self.textured_inputs(module);
         let unpacked = unpacked_total.saturating_sub(textured.len());
         let inputs = module.manifest.inputs.len();
         let written = wgsl::written_outputs(module);
         let failure = usize::from(wgsl::can_fail(module));
         let emitting = usize::from(!wgsl::emitted_pairs(module).is_empty())
             * (1 + usize::from(wgsl::highs_beside(module)));
-        let groups = self.packing(module, &textured);
         let packed_count: usize = groups.iter().map(Vec::len).sum();
         let storage = unpacked - packed_count + groups.len();
         let limits = self.device.limits();
@@ -950,99 +1084,14 @@ impl WgpuBackend {
         None
     }
 
-    /// One pass from WGSL with the given bindings, validated as the device
-    /// takes it and not yet built, or why not ([`Unbuilt`]).
-    pub(crate) fn pass(
-        &self,
-        label: &str,
-        source: &str,
-        entries: &[wgpu::BindGroupLayoutEntry],
-    ) -> Result<Shader, Unbuilt> {
-        // Only what the entry point reaches goes to the device.
-        let pruned = wgsl::pruned(source);
-        let shared = match self.passes.known_source(&pruned) {
-            Some(known) => known,
-            None => {
-                // A page asks nothing back here: each answer is a round trip to a
-                // device process busy compiling, and what is made here is checked
-                // again where the pipeline is built from it.
-                let page = self.wait.parks_with_host();
-                let scopes = (!page).then(|| Scopes::push(&self.device));
-                // Validated as the device takes it, and let go ([`Shader`]). A page
-                // cannot let a module go but to its collector: there the source is
-                // validated as the pipeline is built.
-                if !page {
-                    drop(
-                        self.device
-                            .create_shader_module(wgpu::ShaderModuleDescriptor {
-                                label: Some(label),
-                                source: wgpu::ShaderSource::Wgsl(pruned.as_str().into()),
-                            }),
-                    );
-                }
-                if let Some(scopes) = scopes {
-                    scopes.pop(self.wait, &pruned)?;
-                }
-                self.passes.remember_source(pruned)
-            }
-        };
-        let layout = self.passes.layout(&self.device, label, entries);
-        Ok(Shader {
-            label: label.to_owned(),
-            source: shared,
-            entries: entries.into(),
-            layout,
-        })
-    }
-
-    /// `module` as the device takes it, every pass validated and none
-    /// built ([`Lazy`]), or why it cannot run here.
-    pub(crate) fn prepare_kernel(&self, module: &Validated) -> Result<Lazy, Unbuilt> {
-        // A long builder holding a loop counted at run time runs as a loop
-        // carrying its array: as a builder's loop, Chrome's WebGPU (its
-        // robustness on) computes it wrong; taken back once it does not
-        // (HANDOFF.md).
-        let carried = entelechy_ir::carried_builders(module)
-            .map(entelechy_ir::validate)
-            .transpose()
-            .map_err(|error| Unbuilt::from(format!("`{}`: {error}", module.manifest.id)))?;
-        let module = carried.as_ref().unwrap_or(module);
-        let shaders = self.shaders(module)?;
-        let plain_2d_linear = wgsl::plain_2d_linear_inputs(module, &shaders.textured);
-        Ok(Lazy {
-            id: module.manifest.id.to_string(),
-            module: module.clone(),
-            packed: shaders.packed.clone(),
-            textured: shaders.textured.clone(),
-            plain_2d_linear,
-            mipmapped: shaders.mipmapped.clone(),
-            grad_volumes: shaders.grad_volumes.clone(),
-            device: self.device.clone(),
-            wait: self.wait,
-            passes: Arc::clone(&self.passes),
-            unbuilt: Arc::clone(&self.unbuilt),
-            heard: Arc::clone(&self.heard),
-            device_lost: Arc::clone(&self.device_lost),
-            shaders: Mutex::new(Some(shaders)),
-            built: OnceLock::new(),
-            untextured: OnceLock::new(),
-            dynamic: OnceLock::new(),
-        })
-    }
-
-    /// `module`'s passes, validated.
-    fn shaders(&self, module: &Validated) -> Result<Pipeline<Shader>, Unbuilt> {
-        let textured = self.textured_inputs(module);
-        self.shaders_with_textures(module, textured)
-    }
-
-    /// `module`'s passes, validated with the given `textured` input indices.
-    pub(crate) fn shaders_with_textures(
+    fn check_prepare_limits(
         &self,
         module: &Validated,
-        textured: Vec<usize>,
-    ) -> Result<Pipeline<Shader>, Unbuilt> {
-        if let Some(reason) = self.refusal(module) {
+        textured: &[usize],
+        packed: &[Vec<usize>],
+        filtered: &wgsl::FilteredUses,
+    ) -> Result<(), Unbuilt> {
+        if let Some(reason) = self.refusal_with(module, textured, packed, filtered) {
             return Err((format!(
                 "`{}`: {reason}; a session with an ordered backend runs it there",
                 module.manifest.id
@@ -1058,7 +1107,8 @@ impl WgpuBackend {
                 return Err((format!(
                     "`{}` keeps its scalars in more than one encoding ({}); a port keeps them one way",
                     port.name, port.ty.schema
-                )).into());
+                ))
+                .into());
             }
         }
         if !matches!(
@@ -1076,347 +1126,418 @@ impl WgpuBackend {
             ))
             .into());
         }
-        // A Kernel's ports are buffers the device binds at once, checked here
-        // so a Kernel too wide for this device gets this error instead of the
-        // driver's validation; a session asks `declines` first and runs it
-        // elsewhere.
-        if let Some(why) = self.refusal(module) {
-            return Err((format!(
-                "`{}`: {why}; the interpreter and the JIT have no such limit",
-                module.manifest.id
-            ))
-            .into());
-        }
-        let written = wgsl::written_outputs(module);
+        Ok(())
+    }
+
+    /// `module` checked against device limits, ready to emit WGSL and compile
+    /// its pipelines lazily when first warmed, finished, or run on the GPU.
+    pub(crate) fn prepare_kernel(&self, module: &Validated) -> Result<Lazy, Unbuilt> {
+        // A long builder holding a loop counted at run time runs as a loop
+        // carrying its array: as a builder's loop, Chrome's WebGPU (its
+        // robustness on) computes it wrong; taken back once it does not
+        // (HANDOFF.md).
+        let carried = entelechy_ir::carried_builders(module)
+            .map(entelechy_ir::validate)
+            .transpose()
+            .map_err(|error| Unbuilt::from(format!("`{}`: {error}", module.manifest.id)))?;
+        let module = carried.as_ref().unwrap_or(module);
+        let textured = self.textured_inputs(module);
         let packed = self.packing(module, &textured);
-        let is_packed = |index: usize| packed.iter().any(|group| group.contains(&index));
-        let longs = self.longs(module);
         let filtered = wgsl::filtered_uses(module);
-        let samplers = wgsl::samplers_for(module, &textured, self.float32_filterable);
-        let source = wgsl::emit_full_with_caps(
+        self.check_prepare_limits(module, &textured, &packed, &filtered)?;
+        let plain_2d_linear = if textured.is_empty() {
+            Vec::new()
+        } else {
+            wgsl::plain_2d_linear_inputs(module, &textured)
+        };
+        Ok(Lazy {
+            id: module.manifest.id.to_string(),
+            module: module.clone(),
+            caps: self.shader_caps(),
+            packed,
+            textured,
+            plain_2d_linear,
+            mipmapped: filtered.mipmapped,
+            grad_volumes: filtered.grad_volumes,
+            device: self.device.clone(),
+            wait: self.wait,
+            passes: Arc::clone(&self.passes),
+            unbuilt: Arc::clone(&self.unbuilt),
+            heard: Arc::clone(&self.heard),
+            device_lost: Arc::clone(&self.device_lost),
+            shaders: Mutex::new(None),
+            built: OnceLock::new(),
+            untextured: OnceLock::new(),
+            dynamic: OnceLock::new(),
+            page_work: OnceLock::new(),
+        })
+    }
+
+    /// `module`'s passes emitted with the given `textured` input indices.
+    pub(crate) fn shaders_with_textures(
+        &self,
+        module: &Validated,
+        textured: Vec<usize>,
+    ) -> Result<Pipeline<Shader>, Unbuilt> {
+        let packed = self.packing(module, &textured);
+        let filtered = wgsl::filtered_uses(module);
+        self.check_prepare_limits(module, &textured, &packed, &filtered)?;
+        Ok(emit_shaders(
+            &self.device,
+            &self.passes,
+            self.shader_caps(),
+            module,
+            textured,
+            packed,
+        ))
+    }
+}
+
+/// Prunes and interns WGSL source plus its shared bind group layout without
+/// invoking a redundant throwaway `create_shader_module`; [`Shader::built`]
+/// compiles and validates the shader once when the pipeline is actually built.
+fn make_shader_pass(
+    device: &wgpu::Device,
+    passes: &PassCache,
+    label: &str,
+    source: &str,
+    entries: &[wgpu::BindGroupLayoutEntry],
+) -> Shader {
+    // Only what the entry point reaches goes to the device.
+    let pruned = wgsl::pruned(source);
+    let shared = passes
+        .known_source(&pruned)
+        .unwrap_or_else(|| passes.remember_source(pruned));
+    let layout = passes.layout(device, label, entries);
+    Shader {
+        label: label.to_owned(),
+        source: shared,
+        entries: entries.into(),
+        layout,
+    }
+}
+
+/// Emits every WGSL pass of `module` for the given `textured` and `packed`
+/// input layout, ready for [`Shader::warm`] or [`Shader::built`].
+fn emit_shaders(
+    device: &wgpu::Device,
+    passes: &PassCache,
+    caps: ShaderCaps,
+    module: &Validated,
+    textured: Vec<usize>,
+    packed: Vec<Vec<usize>>,
+) -> Pipeline<Shader> {
+    let pass = |label: &str, source: &str, entries: &[wgpu::BindGroupLayoutEntry]| -> Shader {
+        make_shader_pass(device, passes, label, source, entries)
+    };
+    let written = wgsl::written_outputs(module);
+    let is_packed = |index: usize| packed.iter().any(|group| group.contains(&index));
+    let longs = caps.longs(module);
+    let filtered = wgsl::filtered_uses(module);
+    let samplers = wgsl::samplers_for(module, &textured, caps.float32_filterable);
+    let source = wgsl::emit_full_with_caps(
+        module,
+        &packed,
+        &textured,
+        longs,
+        wgsl::first_half(module, longs),
+        caps.float32_filterable,
+        caps.subgroups,
+        caps.shader_f16,
+    );
+    let mut entries = vec![
+        dynamic_uniform_entry(wgsl::CONTEXT_BINDING),
+        dynamic_uniform_entry(wgsl::PARAMS_BINDING),
+        storage_entry(wgsl::OUTPUT_BINDING, false),
+    ];
+    for (index, port) in module.manifest.inputs.iter().enumerate() {
+        if is_packed(index) {
+            continue;
+        }
+        if textured.contains(&index) {
+            let force_2d_array = filtered.grad_volumes.contains(&index);
+            let (_, view_dim, _) = crate::texture::format_for(port, force_2d_array)
+                .expect("textured input has a hardware texture format");
+            let filterable = wgsl::input_is_filterable(module, index, caps.float32_filterable);
+            entries.push(texture_entry(
+                wgsl::INPUT_BINDING + index as u32,
+                view_dim,
+                filterable,
+            ));
+            continue;
+        }
+        let memory = module.manifest.memories.contains(&port.name);
+        entries.push(storage_entry(wgsl::INPUT_BINDING + index as u32, !memory));
+    }
+    if samplers.clamp {
+        entries.push(sampler_entry(wgsl::SAMPLER_CLAMP_BINDING));
+    }
+    if samplers.repeat {
+        entries.push(sampler_entry(wgsl::SAMPLER_REPEAT_BINDING));
+    }
+    if samplers.aniso_clamp {
+        entries.push(sampler_entry(wgsl::SAMPLER_ANISO_CLAMP_BINDING));
+    }
+    if samplers.aniso_repeat {
+        entries.push(sampler_entry(wgsl::SAMPLER_ANISO_REPEAT_BINDING));
+    }
+    for pack_idx in 0..packed.len() {
+        entries.push(storage_entry(wgsl::packed_binding(pack_idx), true));
+    }
+    for k in 1..written {
+        entries.push(storage_entry(wgsl::output_binding(module, k), false));
+    }
+    let fails = wgsl::can_fail(module);
+    if fails {
+        entries.push(dynamic_storage_entry(wgsl::FAILURE_BINDING, false));
+    }
+    let emits = !wgsl::emitted_pairs(module).is_empty();
+    if emits {
+        entries.push(storage_entry(wgsl::EMIT_BINDING, false));
+        if wgsl::highs_beside(module) {
+            entries.push(storage_entry(wgsl::EMIT_HIGHS_BINDING, false));
+        }
+    }
+    let main = pass(&module.manifest.id.to_string(), &source, &entries);
+    let (reduce, reduce_fold) = if module.manifest.mode == entelechy_ir::Mode::Reduce {
+        let max_wg = u64::from(device.limits().max_compute_workgroup_storage_size);
+        let strategy = wgsl::reduce_strategy(module, caps.subgroups, max_wg);
+        let reduce_source = wgsl::emit_reduce_with_caps(
             module,
             &packed,
-            &textured,
             longs,
-            wgsl::first_half(module, longs),
-            self.float32_filterable,
-            self.subgroups,
-            self.shader_f16,
+            strategy,
+            caps.subgroups,
+            caps.shader_f16,
         );
+        // The map pass's bindings, then the fold's own.
+        let (count_binding, in_binding, out_binding) = wgsl::reduce_bindings(module);
         let mut entries = vec![
-            dynamic_uniform_entry(wgsl::CONTEXT_BINDING),
-            dynamic_uniform_entry(wgsl::PARAMS_BINDING),
-            storage_entry(wgsl::OUTPUT_BINDING, false),
+            uniform_entry(wgsl::CONTEXT_BINDING),
+            uniform_entry(wgsl::PARAMS_BINDING),
         ];
-        for (index, port) in module.manifest.inputs.iter().enumerate() {
-            if is_packed(index) {
-                continue;
+        for index in 0..module.manifest.inputs.len() {
+            if !is_packed(index) {
+                entries.push(storage_entry(wgsl::INPUT_BINDING + index as u32, true));
             }
-            if textured.contains(&index) {
-                let force_2d_array = filtered.grad_volumes.contains(&index);
-                let (_, view_dim, _) = crate::texture::format_for(port, force_2d_array)
-                    .expect("textured input has a hardware texture format");
-                let filterable = wgsl::input_is_filterable(module, index, self.float32_filterable);
-                entries.push(texture_entry(
-                    wgsl::INPUT_BINDING + index as u32,
-                    view_dim,
-                    filterable,
-                ));
-                continue;
-            }
-            let memory = module.manifest.memories.contains(&port.name);
-            entries.push(storage_entry(wgsl::INPUT_BINDING + index as u32, !memory));
-        }
-        if samplers.clamp {
-            entries.push(sampler_entry(wgsl::SAMPLER_CLAMP_BINDING));
-        }
-        if samplers.repeat {
-            entries.push(sampler_entry(wgsl::SAMPLER_REPEAT_BINDING));
-        }
-        if samplers.aniso_clamp {
-            entries.push(sampler_entry(wgsl::SAMPLER_ANISO_CLAMP_BINDING));
-        }
-        if samplers.aniso_repeat {
-            entries.push(sampler_entry(wgsl::SAMPLER_ANISO_REPEAT_BINDING));
         }
         for pack_idx in 0..packed.len() {
             entries.push(storage_entry(wgsl::packed_binding(pack_idx), true));
         }
-        for k in 1..written {
-            entries.push(storage_entry(wgsl::output_binding(module, k), false));
-        }
-        let fails = wgsl::can_fail(module);
+        entries.extend([
+            uniform_entry(count_binding),
+            storage_entry(in_binding, true),
+            storage_entry(out_binding, false),
+        ]);
         if fails {
-            entries.push(dynamic_storage_entry(wgsl::FAILURE_BINDING, false));
+            entries.push(storage_entry(wgsl::FAILURE_BINDING, false));
         }
-        let emits = !wgsl::emitted_pairs(module).is_empty();
-        if emits {
-            entries.push(storage_entry(wgsl::EMIT_BINDING, false));
-            if wgsl::highs_beside(module) {
-                entries.push(storage_entry(wgsl::EMIT_HIGHS_BINDING, false));
-            }
-        }
-        let main = self.pass(&module.manifest.id.to_string(), &source, &entries)?;
-        let (reduce, reduce_fold) = if module.manifest.mode == entelechy_ir::Mode::Reduce {
-            let max_wg = u64::from(self.device.limits().max_compute_workgroup_storage_size);
-            let strategy = wgsl::reduce_strategy(module, self.subgroups, max_wg);
-            let reduce_source = wgsl::emit_reduce_with_caps(
-                module,
-                &packed,
-                longs,
-                strategy,
-                self.subgroups,
-                self.shader_f16,
-            );
-            // The map pass's bindings, then the fold's own.
-            let (count_binding, in_binding, out_binding) = wgsl::reduce_bindings(module);
-            let mut entries = vec![
-                uniform_entry(wgsl::CONTEXT_BINDING),
-                uniform_entry(wgsl::PARAMS_BINDING),
-            ];
-            for index in 0..module.manifest.inputs.len() {
-                if !is_packed(index) {
-                    entries.push(storage_entry(wgsl::INPUT_BINDING + index as u32, true));
-                }
-            }
-            for pack_idx in 0..packed.len() {
-                entries.push(storage_entry(wgsl::packed_binding(pack_idx), true));
-            }
+        (
+            Some(pass("reduce", &reduce_source, &entries)),
+            strategy.fold_factor(),
+        )
+    } else {
+        (None, entelechy_rules::reduce::FOLD)
+    };
+    let prefix = if matches!(module.manifest.mode, entelechy_ir::Mode::Prefix { .. }) {
+        let mut entries = vec![
+            uniform_entry(wgsl::PREFIX_PLAN_BINDING),
+            storage_entry(wgsl::PREFIX_OUT_BINDING, false),
+            storage_entry(wgsl::PREFIX_SUMS_BINDING, false),
+        ];
+        // A whole sum's high words, and where its first total that
+        // does not fit is recorded.
+        if wgsl::sums_whole(module) {
             entries.extend([
-                uniform_entry(count_binding),
-                storage_entry(in_binding, true),
-                storage_entry(out_binding, false),
+                storage_entry(wgsl::PREFIX_OUT_HIGHS_BINDING, false),
+                storage_entry(wgsl::PREFIX_SUMS_HIGHS_BINDING, false),
+                storage_entry(wgsl::FAILURE_BINDING, false),
             ]);
-            if fails {
-                entries.push(storage_entry(wgsl::FAILURE_BINDING, false));
-            }
-            (
-                Some(self.pass("reduce", &reduce_source, &entries)?),
-                strategy.fold_factor(),
-            )
-        } else {
-            (None, entelechy_rules::reduce::FOLD)
-        };
-        let prefix = if matches!(module.manifest.mode, entelechy_ir::Mode::Prefix { .. }) {
-            let mut entries = vec![
-                uniform_entry(wgsl::PREFIX_PLAN_BINDING),
-                storage_entry(wgsl::PREFIX_OUT_BINDING, false),
-                storage_entry(wgsl::PREFIX_SUMS_BINDING, false),
-            ];
-            // A whole sum's high words, and where its first total that
-            // does not fit is recorded.
-            if wgsl::sums_whole(module) {
-                entries.extend([
-                    storage_entry(wgsl::PREFIX_OUT_HIGHS_BINDING, false),
-                    storage_entry(wgsl::PREFIX_SUMS_HIGHS_BINDING, false),
-                    storage_entry(wgsl::FAILURE_BINDING, false),
-                ]);
-            }
-            Some(Prefix {
-                blocks: self.pass(
-                    "prefix blocks",
-                    &wgsl::emit_prefix_with_subgroups(
-                        module,
-                        wgsl::PrefixPass::Blocks,
-                        self.subgroups,
-                    ),
-                    &entries,
-                )?,
-                offsets: self.pass(
-                    "prefix offsets",
-                    &wgsl::emit_prefix_with_subgroups(
-                        module,
-                        wgsl::PrefixPass::Offsets,
-                        self.subgroups,
-                    ),
-                    &entries,
-                )?,
+        }
+        Some(Prefix {
+            blocks: pass(
+                "prefix blocks",
+                &wgsl::emit_prefix_with_subgroups(module, wgsl::PrefixPass::Blocks, caps.subgroups),
+                &entries,
+            ),
+            offsets: pass(
+                "prefix offsets",
+                &wgsl::emit_prefix_with_subgroups(
+                    module,
+                    wgsl::PrefixPass::Offsets,
+                    caps.subgroups,
+                ),
+                &entries,
+            ),
+            whole: wgsl::sums_whole(module),
+        })
+    } else {
+        None
+    };
+    let scatter = if matches!(module.manifest.mode, entelechy_ir::Mode::Scatter { .. }) {
+        let apply_entries: Vec<wgpu::BindGroupLayoutEntry> = [
+            uniform_entry(wgsl::CONTEXT_BINDING),
+            storage_entry(wgsl::SCATTER_PAIRS_BINDING, true),
+            storage_entry(wgsl::SCATTER_OUT_BINDING, false),
+            storage_entry(wgsl::SCATTER_WINNER_BINDING, false),
+        ]
+        .into_iter()
+        .chain(wgsl::sums_whole(module).then(|| storage_entry(wgsl::SCATTER_HIGHS_BINDING, false)))
+        .collect();
+        let scatter = match wgsl::scatter_plan(module) {
+            wgsl::ScatterPlan::Sorted => Scatter::Sorted {
+                keys: pass(
+                    "scatter sort keys",
+                    &wgsl::emit_scatter_sort_keys(module),
+                    &[
+                        uniform_entry(wgsl::CONTEXT_BINDING),
+                        storage_entry(wgsl::SCATTER_PAIRS_BINDING, true),
+                        storage_entry(wgsl::SCATTER_SORT_KEYS_BINDING, false),
+                        storage_entry(wgsl::SCATTER_SORT_ORDER_BINDING, false),
+                        dynamic_uniform_entry(wgsl::SCATTER_SORT_PARAMS_BINDING),
+                    ],
+                ),
+                step: pass(
+                    "scatter sort step",
+                    &wgsl::emit_scatter_sort_step(),
+                    &[
+                        storage_entry(wgsl::SCATTER_SORT_KEYS_BINDING, false),
+                        storage_entry(wgsl::SCATTER_SORT_ORDER_BINDING, false),
+                        dynamic_uniform_entry(wgsl::SCATTER_SORT_PARAMS_BINDING),
+                    ],
+                ),
+                fold: pass(
+                    "scatter fold",
+                    &wgsl::emit_scatter_fold(module),
+                    &[
+                        uniform_entry(wgsl::CONTEXT_BINDING),
+                        storage_entry(wgsl::SCATTER_PAIRS_BINDING, true),
+                        storage_entry(wgsl::SCATTER_OUT_BINDING, false),
+                        storage_entry(wgsl::SCATTER_SORT_KEYS_BINDING, true),
+                        storage_entry(wgsl::SCATTER_SORT_ORDER_BINDING, true),
+                        dynamic_uniform_entry(wgsl::SCATTER_SORT_PARAMS_BINDING),
+                    ]
+                    .into_iter()
+                    // Where it folds integers whole, the first total
+                    // that does not fit is recorded.
+                    .chain(
+                        wgsl::sums_whole(module)
+                            .then(|| storage_entry(wgsl::FAILURE_BINDING, false)),
+                    )
+                    .collect::<Vec<_>>(),
+                ),
                 whole: wgsl::sums_whole(module),
-            })
-        } else {
-            None
-        };
-        let scatter = if matches!(module.manifest.mode, entelechy_ir::Mode::Scatter { .. }) {
-            let apply_entries: Vec<wgpu::BindGroupLayoutEntry> = [
-                uniform_entry(wgsl::CONTEXT_BINDING),
-                storage_entry(wgsl::SCATTER_PAIRS_BINDING, true),
-                storage_entry(wgsl::SCATTER_OUT_BINDING, false),
-                storage_entry(wgsl::SCATTER_WINNER_BINDING, false),
-            ]
-            .into_iter()
-            .chain(
-                wgsl::sums_whole(module).then(|| storage_entry(wgsl::SCATTER_HIGHS_BINDING, false)),
-            )
-            .collect();
-            let scatter = match wgsl::scatter_plan(module) {
-                wgsl::ScatterPlan::Sorted => Scatter::Sorted {
-                    keys: self.pass(
-                        "scatter sort keys",
-                        &wgsl::emit_scatter_sort_keys(module),
-                        &[
-                            uniform_entry(wgsl::CONTEXT_BINDING),
-                            storage_entry(wgsl::SCATTER_PAIRS_BINDING, true),
-                            storage_entry(wgsl::SCATTER_SORT_KEYS_BINDING, false),
-                            storage_entry(wgsl::SCATTER_SORT_ORDER_BINDING, false),
-                            dynamic_uniform_entry(wgsl::SCATTER_SORT_PARAMS_BINDING),
-                        ],
-                    )?,
-                    step: self.pass(
-                        "scatter sort step",
-                        &wgsl::emit_scatter_sort_step(),
-                        &[
-                            storage_entry(wgsl::SCATTER_SORT_KEYS_BINDING, false),
-                            storage_entry(wgsl::SCATTER_SORT_ORDER_BINDING, false),
-                            dynamic_uniform_entry(wgsl::SCATTER_SORT_PARAMS_BINDING),
-                        ],
-                    )?,
-                    fold: self.pass(
-                        "scatter fold",
-                        &wgsl::emit_scatter_fold(module),
+            },
+            wgsl::ScatterPlan::Parallel { last, keys } => Scatter::Parallel {
+                apply: pass(
+                    "scatter apply",
+                    &wgsl::emit_scatter_half(module, wgsl::first_half(module, longs)),
+                    &apply_entries,
+                ),
+                halves: wgsl::by_halves(module, longs).then(|| Halves {
+                    lows: pass(
+                        "scatter lows",
+                        &wgsl::emit_scatter_lows(module),
                         &[
                             uniform_entry(wgsl::CONTEXT_BINDING),
                             storage_entry(wgsl::SCATTER_PAIRS_BINDING, true),
                             storage_entry(wgsl::SCATTER_OUT_BINDING, false),
-                            storage_entry(wgsl::SCATTER_SORT_KEYS_BINDING, true),
-                            storage_entry(wgsl::SCATTER_SORT_ORDER_BINDING, true),
-                            dynamic_uniform_entry(wgsl::SCATTER_SORT_PARAMS_BINDING),
-                        ]
-                        .into_iter()
-                        // Where it folds integers whole, the first total
-                        // that does not fit is recorded.
-                        .chain(
-                            wgsl::sums_whole(module)
-                                .then(|| storage_entry(wgsl::FAILURE_BINDING, false)),
-                        )
-                        .collect::<Vec<_>>(),
-                    )?,
-                    whole: wgsl::sums_whole(module),
-                },
-                wgsl::ScatterPlan::Parallel { last, keys } => Scatter::Parallel {
-                    apply: self.pass(
-                        "scatter apply",
-                        &wgsl::emit_scatter_half(module, wgsl::first_half(module, longs)),
+                        ],
+                    ),
+                    apply: pass(
+                        "scatter apply lows",
+                        &wgsl::emit_scatter_half(module, wgsl::Half::Low),
                         &apply_entries,
-                    )?,
-                    halves: wgsl::by_halves(module, longs)
-                        .then(|| -> Result<Halves<Shader>, Unbuilt> {
-                            Ok(Halves {
-                                lows: self.pass(
-                                    "scatter lows",
-                                    &wgsl::emit_scatter_lows(module),
-                                    &[
-                                        uniform_entry(wgsl::CONTEXT_BINDING),
-                                        storage_entry(wgsl::SCATTER_PAIRS_BINDING, true),
-                                        storage_entry(wgsl::SCATTER_OUT_BINDING, false),
-                                    ],
-                                )?,
-                                apply: self.pass(
-                                    "scatter apply lows",
-                                    &wgsl::emit_scatter_half(module, wgsl::Half::Low),
-                                    &apply_entries,
-                                )?,
-                                entry: emits
-                                    .then(|| {
-                                        self.pass(
-                                            &format!("{} lows", module.manifest.id),
-                                            &wgsl::emit_full_with_caps(
-                                                module,
-                                                &packed,
-                                                &textured,
-                                                longs,
-                                                wgsl::Half::Low,
-                                                self.float32_filterable,
-                                                self.subgroups,
-                                                self.shader_f16,
-                                            ),
-                                            &entries,
-                                        )
-                                    })
-                                    .transpose()?,
-                            })
-                        })
-                        .transpose()?,
-                    totals: wgsl::sums_whole(module)
-                        .then(|| -> Result<Totals<Shader>, Unbuilt> {
-                            Ok(Totals {
-                                from_base: self.pass(
-                                    "scatter highs from the base",
-                                    &wgsl::emit_scatter_highs(module),
-                                    &[
-                                        uniform_entry(wgsl::CONTEXT_BINDING),
-                                        storage_entry(wgsl::SCATTER_PAIRS_BINDING, true),
-                                        storage_entry(wgsl::SCATTER_HIGHS_BINDING, false),
-                                    ],
-                                )?,
-                                check: self.pass(
-                                    "scatter totals",
-                                    &wgsl::emit_scatter_totals(module),
-                                    &[
-                                        uniform_entry(wgsl::CONTEXT_BINDING),
-                                        storage_entry(wgsl::SCATTER_OUT_BINDING, true),
-                                        storage_entry(wgsl::SCATTER_HIGHS_BINDING, true),
-                                        storage_entry(wgsl::FAILURE_BINDING, false),
-                                    ],
-                                )?,
-                            })
-                        })
-                        .transpose()?,
-                    gather: last
-                        .then(|| {
-                            self.pass(
-                                "scatter gather",
-                                &wgsl::emit_scatter_gather(module),
-                                &[
-                                    uniform_entry(wgsl::CONTEXT_BINDING),
-                                    storage_entry(wgsl::SCATTER_PAIRS_BINDING, true),
-                                    storage_entry(wgsl::SCATTER_OUT_BINDING, false),
-                                    storage_entry(wgsl::SCATTER_WINNER_BINDING, false),
-                                ],
-                            )
-                        })
-                        .transpose()?,
-                    // Halves compare words in their own order, kept as they are.
-                    keys: (keys && !wgsl::by_halves(module, longs))
-                        .then(|| -> Result<Keys<Shader>, Unbuilt> {
-                            let entries = [
-                                uniform_entry(wgsl::CONTEXT_BINDING),
-                                storage_entry(wgsl::SCATTER_PAIRS_BINDING, true),
-                                storage_entry(wgsl::SCATTER_OUT_BINDING, false),
-                            ];
-                            Ok(Keys {
-                                in_place: self.pass(
-                                    "scatter keys",
-                                    &wgsl::emit_scatter_keys(module, false),
-                                    &entries,
-                                )?,
-                                from_base: self.pass(
-                                    "scatter keys from the base",
-                                    &wgsl::emit_scatter_keys(module, true),
-                                    &entries,
-                                )?,
-                            })
-                        })
-                        .transpose()?,
-                },
-            };
-            Some(scatter)
-        } else {
-            None
+                    ),
+                    entry: emits.then(|| {
+                        pass(
+                            &format!("{} lows", module.manifest.id),
+                            &wgsl::emit_full_with_caps(
+                                module,
+                                &packed,
+                                &textured,
+                                longs,
+                                wgsl::Half::Low,
+                                caps.float32_filterable,
+                                caps.subgroups,
+                                caps.shader_f16,
+                            ),
+                            &entries,
+                        )
+                    }),
+                }),
+                totals: wgsl::sums_whole(module).then(|| Totals {
+                    from_base: pass(
+                        "scatter highs from the base",
+                        &wgsl::emit_scatter_highs(module),
+                        &[
+                            uniform_entry(wgsl::CONTEXT_BINDING),
+                            storage_entry(wgsl::SCATTER_PAIRS_BINDING, true),
+                            storage_entry(wgsl::SCATTER_HIGHS_BINDING, false),
+                        ],
+                    ),
+                    check: pass(
+                        "scatter totals",
+                        &wgsl::emit_scatter_totals(module),
+                        &[
+                            uniform_entry(wgsl::CONTEXT_BINDING),
+                            storage_entry(wgsl::SCATTER_OUT_BINDING, true),
+                            storage_entry(wgsl::SCATTER_HIGHS_BINDING, true),
+                            storage_entry(wgsl::FAILURE_BINDING, false),
+                        ],
+                    ),
+                }),
+                gather: last.then(|| {
+                    pass(
+                        "scatter gather",
+                        &wgsl::emit_scatter_gather(module),
+                        &[
+                            uniform_entry(wgsl::CONTEXT_BINDING),
+                            storage_entry(wgsl::SCATTER_PAIRS_BINDING, true),
+                            storage_entry(wgsl::SCATTER_OUT_BINDING, false),
+                            storage_entry(wgsl::SCATTER_WINNER_BINDING, false),
+                        ],
+                    )
+                }),
+                // Halves compare words in their own order, kept as they are.
+                keys: (keys && !wgsl::by_halves(module, longs)).then(|| {
+                    let entries = [
+                        uniform_entry(wgsl::CONTEXT_BINDING),
+                        storage_entry(wgsl::SCATTER_PAIRS_BINDING, true),
+                        storage_entry(wgsl::SCATTER_OUT_BINDING, false),
+                    ];
+                    Keys {
+                        in_place: pass(
+                            "scatter keys",
+                            &wgsl::emit_scatter_keys(module, false),
+                            &entries,
+                        ),
+                        from_base: pass(
+                            "scatter keys from the base",
+                            &wgsl::emit_scatter_keys(module, true),
+                            &entries,
+                        ),
+                    }
+                }),
+            },
         };
-        Ok(Pipeline {
-            id: NEXT_PIPELINE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            main,
-            reduce,
-            reduce_fold,
-            scatter,
-            prefix,
-            fails,
-            emits,
-            packed,
-            textured,
-            mipmapped: filtered.mipmapped,
-            grad_volumes: filtered.grad_volumes,
-            samplers,
-        })
+        Some(scatter)
+    } else {
+        None
+    };
+    Pipeline {
+        id: NEXT_PIPELINE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        main,
+        reduce,
+        reduce_fold,
+        scatter,
+        prefix,
+        fails,
+        emits,
+        packed,
+        textured,
+        mipmapped: filtered.mipmapped,
+        grad_volumes: filtered.grad_volumes,
+        samplers,
     }
 }

@@ -567,6 +567,13 @@ pub(crate) fn specialize_const_args(
 
 pub(crate) type NarrowedBody = (Vec<Instruction>, Vec<ValueId>, Vec<(ValueId, String)>, bool);
 
+fn has_struct_branch(body: &[Instruction]) -> bool {
+    body.iter().any(|inst| {
+        (matches!(inst.ty, Type::Struct(_)) && matches!(inst.op, Op::If { .. } | Op::Match { .. }))
+            || inst.op.blocks().iter().any(|b| has_struct_branch(&b.body))
+    })
+}
+
 /// Narrows `Op::If` and `Op::Match` instructions yielding `Type::Struct` by:
 /// 1. Factoring invariant struct fields out of arms when all arms construct the
 ///    struct and only a single field varies.
@@ -581,26 +588,40 @@ pub(crate) fn narrow_branch_structs(
     bindings: &[(ValueId, String)],
     bound: &HashSet<u32>,
 ) -> NarrowedBody {
+    if !has_struct_branch(&body) {
+        return (body, results.to_vec(), bindings.to_vec(), false);
+    }
     let mut next_id = highest(&body).saturating_add(1);
     let mut changed = false;
 
     // Pass B1: invariant struct-field factoring (bottom-up).
     let body = factor_body(structs, body, bound, &mut next_id, &mut changed);
 
-    // Pass B2: single-field projection pushdown (top-level and nested blocks).
+    // Pass B2: single-field projection pushdown (single O(N) use-map over the
+    // whole function, since ValueIds are unique across all nested blocks).
     let mut alias: HashMap<u32, ValueId> = HashMap::new();
-    let mut narrowed_branches: HashMap<u32, u32> = HashMap::new();
-    let pinned_results: HashSet<u32> = results.iter().map(|id| id.0).collect();
-    let body = pushdown_body(
-        structs,
-        body,
-        bound,
-        &pinned_results,
-        &mut next_id,
-        &mut narrowed_branches,
-        &mut alias,
-        &mut changed,
-    );
+    let body = if has_struct_branch(&body) {
+        let mut uses: HashMap<u32, FieldUse> = HashMap::new();
+        collect_uses(&body, &mut uses);
+        for &r in results {
+            uses.entry(r.0).or_insert(FieldUse::None).record_other();
+        }
+        for &b in bound {
+            uses.entry(b).or_insert(FieldUse::None).record_other();
+        }
+        let mut narrowed_branches: HashMap<u32, u32> = HashMap::new();
+        pushdown_body(
+            structs,
+            body,
+            &uses,
+            &mut next_id,
+            &mut narrowed_branches,
+            &mut alias,
+            &mut changed,
+        )
+    } else {
+        body
+    };
 
     if !changed {
         return (body, results.to_vec(), bindings.to_vec(), false);
@@ -969,18 +990,16 @@ fn block_can_fail(block: &Block) -> bool {
 fn pushdown_block(
     structs: &[StructDef],
     block: Block,
-    bound: &HashSet<u32>,
+    uses: &HashMap<u32, FieldUse>,
     next_id: &mut u32,
     narrowed_branches: &mut HashMap<u32, u32>,
     alias: &mut HashMap<u32, ValueId>,
     changed: &mut bool,
 ) -> Block {
-    let pinned = HashSet::from([block.result.0]);
     let body = pushdown_body(
         structs,
         block.body,
-        bound,
-        &pinned,
+        uses,
         next_id,
         narrowed_branches,
         alias,
@@ -993,26 +1012,15 @@ fn pushdown_block(
     Block { body, result: res }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn pushdown_body(
     structs: &[StructDef],
     body: Vec<Instruction>,
-    bound: &HashSet<u32>,
-    pinned_results: &HashSet<u32>,
+    uses: &HashMap<u32, FieldUse>,
     next_id: &mut u32,
     narrowed_branches: &mut HashMap<u32, u32>,
     alias: &mut HashMap<u32, ValueId>,
     changed: &mut bool,
 ) -> Vec<Instruction> {
-    let mut uses: HashMap<u32, FieldUse> = HashMap::new();
-    collect_uses(&body, &mut uses);
-    for &p in pinned_results {
-        uses.entry(p).or_insert(FieldUse::None).record_other();
-    }
-    for &b in bound {
-        uses.entry(b).or_insert(FieldUse::None).record_other();
-    }
-
     let mut out = Vec::with_capacity(body.len());
 
     for inst in body {
@@ -1036,7 +1044,7 @@ fn pushdown_body(
                 then: pushdown_block(
                     structs,
                     then,
-                    bound,
+                    uses,
                     next_id,
                     narrowed_branches,
                     alias,
@@ -1045,7 +1053,7 @@ fn pushdown_body(
                 otherwise: pushdown_block(
                     structs,
                     otherwise,
-                    bound,
+                    uses,
                     next_id,
                     narrowed_branches,
                     alias,
@@ -1066,7 +1074,7 @@ fn pushdown_body(
                             pushdown_block(
                                 structs,
                                 b,
-                                bound,
+                                uses,
                                 next_id,
                                 narrowed_branches,
                                 alias,
@@ -1078,7 +1086,7 @@ fn pushdown_body(
                 otherwise: pushdown_block(
                     structs,
                     otherwise,
-                    bound,
+                    uses,
                     next_id,
                     narrowed_branches,
                     alias,
@@ -1096,20 +1104,12 @@ fn pushdown_body(
                 bound: limit,
                 init,
                 until: until.map(|b| {
-                    pushdown_block(
-                        structs,
-                        b,
-                        bound,
-                        next_id,
-                        narrowed_branches,
-                        alias,
-                        changed,
-                    )
+                    pushdown_block(structs, b, uses, next_id, narrowed_branches, alias, changed)
                 }),
                 body: pushdown_block(
                     structs,
                     body,
-                    bound,
+                    uses,
                     next_id,
                     narrowed_branches,
                     alias,
@@ -1121,7 +1121,7 @@ fn pushdown_body(
                 body: pushdown_block(
                     structs,
                     body,
-                    bound,
+                    uses,
                     next_id,
                     narrowed_branches,
                     alias,
@@ -1132,7 +1132,7 @@ fn pushdown_body(
                 body: pushdown_block(
                     structs,
                     body,
-                    bound,
+                    uses,
                     next_id,
                     narrowed_branches,
                     alias,
@@ -1144,8 +1144,7 @@ fn pushdown_body(
 
         if let Type::Struct(s_idx) = ty
             && matches!(op, Op::If { .. } | Op::Match { .. })
-            && uses.get(&id.0) == Some(&FieldUse::Only(field_of(&uses, id.0)))
-            && let FieldUse::Only(field) = uses[&id.0]
+            && let Some(&FieldUse::Only(field)) = uses.get(&id.0)
             && let Some(s_def) = structs.get(s_idx as usize)
             && let Some(field_def) = s_def.fields.get(field as usize)
             && crate::words(structs, field_def.ty) < crate::words(structs, ty)
@@ -1206,13 +1205,6 @@ fn pushdown_body(
         out.push(Instruction { id, ty, op });
     }
     out
-}
-
-fn field_of(uses: &HashMap<u32, FieldUse>, id: u32) -> u32 {
-    match uses.get(&id) {
-        Some(FieldUse::Only(f)) => *f,
-        _ => u32::MAX,
-    }
 }
 
 fn remap_id(mut id: ValueId, alias: &HashMap<u32, ValueId>) -> ValueId {

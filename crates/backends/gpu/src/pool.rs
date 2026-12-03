@@ -533,6 +533,93 @@ impl BindGroupCache {
     }
 }
 
+/// Maximum number of immutable packed input buffers retained in [`PackCache`].
+const MAX_CACHED_PACKS: usize = 64;
+/// Maximum combined byte budget for [`PackCache`] (`256 MiB`).
+pub(crate) const MAX_PACK_CACHE_BYTES: u64 = 256 * 1024 * 1024;
+/// Evaluations a cached packed input buffer survives without being used.
+const PACK_MAX_AGE: u64 = 7;
+
+/// Content-addressed identity key for a packed read-only input group: the exact
+/// ordered sequence of immutable `(DeviceImage.id, byte_len)` slices.
+pub(crate) type PackKey = Vec<(u64, u64)>;
+
+/// Bounded, evaluation-aged cache of packed read-only input buffers keyed by
+/// immutable [`DeviceImage::id`] sequences, avoiding per-frame GPU
+/// `copy_buffer_to_buffer` traffic and [`BindGroupCache`] misses on static
+/// packed inputs.
+#[derive(Default)]
+pub(crate) struct PackCache {
+    entries: Mutex<std::collections::HashMap<PackKey, (wgpu::Buffer, u64)>>,
+    evaluations: AtomicU64,
+}
+
+impl PackCache {
+    /// Returns a cached packed buffer matching `key` and refreshes its age.
+    pub(crate) fn get(&self, key: &[(u64, u64)]) -> Option<wgpu::Buffer> {
+        let now = self.evaluations.load(Ordering::Relaxed);
+        let mut map = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((buffer, last_eval)) = map.get_mut(key) {
+            *last_eval = now;
+            return Some(buffer.clone());
+        }
+        None
+    }
+
+    /// Inserts an immutable packed buffer populated for `key`, retiring evicted
+    /// entries via [`Spare::let_go`] so in-flight GPU passes remain safe.
+    pub(crate) fn insert(&self, key: PackKey, buffer: wgpu::Buffer, spare: &Spare) {
+        let size = buffer.size();
+        if size > MAX_PACK_CACHE_BYTES / 2 {
+            spare.let_go(buffer);
+            return;
+        }
+        let now = self.evaluations.load(Ordering::Relaxed);
+        let mut map = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((old, _)) = map.insert(key, (buffer, now)) {
+            spare.let_go(old);
+        }
+        let mut total_bytes: u64 = map.values().map(|(b, _)| b.size()).sum();
+        while map.len() > MAX_CACHED_PACKS || total_bytes > MAX_PACK_CACHE_BYTES {
+            let Some(oldest_key) = map
+                .iter()
+                .min_by_key(|(_, (_, last_eval))| *last_eval)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some((gone, _)) = map.remove(&oldest_key) {
+                total_bytes = total_bytes.saturating_sub(gone.size());
+                spare.let_go(gone);
+            }
+        }
+    }
+
+    /// Ages cached packed buffers at the start of an evaluation, retiring any
+    /// untouched for more than [`PACK_MAX_AGE`] frames via [`Spare::let_go`].
+    pub(crate) fn evaluation_begun(&self, spare: &Spare) {
+        let now = self.evaluations.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut map = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        map.retain(|_, (buffer, last_eval)| {
+            let keep = *last_eval + PACK_MAX_AGE >= now;
+            if !keep {
+                spare.let_go(buffer.clone());
+            }
+            keep
+        });
+    }
+
+    /// Combined size in bytes of all cached packed input buffers.
+    pub(crate) fn bytes(&self) -> u64 {
+        self.entries
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .map(|(b, _)| b.size())
+            .sum()
+    }
+}
+
 impl WgpuBackend {
     /// The pile of released Fields' buffers, for the parts of the backend that
     /// make their own outputs.

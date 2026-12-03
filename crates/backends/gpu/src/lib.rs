@@ -202,6 +202,9 @@ pub(crate) struct WgpuBackend {
     /// Bounded, evaluation-aged cache of `Pipeline.main` bind groups keyed by
     /// pipeline identity and bound resources (offsets are passed dynamically).
     bind_groups: BindGroupCache,
+    /// Bounded, evaluation-aged cache of immutable packed read-only input
+    /// buffers keyed by `(DeviceImage.id, byte_len)` sequences.
+    pack_cache: PackCache,
 }
 
 /// Runs and target slice duration on a page's device before draining, keeping
@@ -233,15 +236,6 @@ pub(crate) fn record_page_rate(
         (prev / 4).max(sample)
     };
     ns_per_mop.store(next, std::sync::atomic::Ordering::Relaxed);
-}
-
-fn effective_page_unit_ops(module: &Validated, params: &[Value]) -> u64 {
-    let typical = module.typical_work_given(params).max(1);
-    if module.worst_work() >= 1_000_000_000 {
-        typical.saturating_mul(6)
-    } else {
-        typical
-    }
 }
 
 #[derive(Clone, Default)]
@@ -702,6 +696,7 @@ impl WgpuBackend {
             test_slice_limit: 0,
             batch,
             bind_groups: BindGroupCache::default(),
+            pack_cache: PackCache::default(),
         })
     }
 
@@ -751,19 +746,14 @@ impl WgpuBackend {
         Ok(())
     }
 
-    fn slice_limit_for(
-        &self,
-        module: &Validated,
-        params: &[Value],
-        domain: entelechy_abi::Domain,
-    ) -> usize {
+    fn slice_limit_for(&self, unit_ops: u64, domain: entelechy_abi::Domain) -> usize {
         if self.test_slice_limit > 0 {
             return self.test_slice_limit;
         }
         if !self.wait.parks_with_host() || self.measured() {
             return usize::MAX;
         }
-        let unit_ops = effective_page_unit_ops(module, params);
+        let unit_ops = unit_ops.max(1);
         let total_ops = (domain.count() as u64).saturating_mul(unit_ops);
         let slice_ops_budget = self.page_slice_ops_budget();
         if total_ops <= slice_ops_budget {
@@ -937,6 +927,7 @@ impl Backend for WgpuBackend {
         self.mirrors.evaluation_begun();
         self.trace_cache.evaluation_begun();
         self.bind_groups.evaluation_begun();
+        self.pack_cache.evaluation_begun(&self.spare);
     }
 
     fn memory(&self) -> Vec<(&'static str, u64)> {
@@ -948,6 +939,7 @@ impl Backend for WgpuBackend {
             ("spare buffers", self.spare.bytes()),
             ("spare targets", self.targets.bytes()),
             ("spare mirrors", self.mirrors.bytes()),
+            ("packed inputs", self.pack_cache.bytes()),
             ("failure words", failures),
         ]
     }
@@ -1197,6 +1189,9 @@ impl Backend for WgpuBackend {
         scope: &mut Scope<'_>,
     ) -> Result<entelechy_rules::backend::Checked, ExecutionError> {
         check_invocation(module, invocation, scope)?;
+        let lazy = prepared.as_any().downcast_ref::<Lazy>().ok_or_else(|| {
+            ExecutionError::Device("kernel was prepared by a different backend".into())
+        })?;
         let pipeline = self.built_for(prepared, module, invocation, scope)?;
         let _guard = self
             .lock
@@ -1213,15 +1208,17 @@ impl Backend for WgpuBackend {
             _ => domain,
         };
         outputs_fit(module, output_domain, scope)?;
-        let unit_ops = effective_page_unit_ops(module, &invocation.params);
-        let total_ops = (domain.count() as u64).saturating_mul(unit_ops);
-        let slice_limit = self.slice_limit_for(module, &invocation.params, domain);
-        if self.wait.parks_with_host()
-            && !self.measured()
-            && self.page_queue.full(total_ops, self.page_pace_ops_budget())
-        {
-            self.drain_page()?;
-        }
+        let (total_ops, slice_limit) = if self.wait.parks_with_host() && !self.measured() {
+            let unit_ops = lazy.effective_page_unit_ops(&invocation.params);
+            let total_ops = (domain.count() as u64).saturating_mul(unit_ops);
+            let slice_limit = self.slice_limit_for(unit_ops, domain);
+            if self.page_queue.full(total_ops, self.page_pace_ops_budget()) {
+                self.drain_page()?;
+            }
+            (total_ops, slice_limit)
+        } else {
+            (0, self.slice_limit_for(1, domain))
+        };
         // Under a profile, the device's clock around every pass; the set is
         // made first so the opening timestamp is the encoder's first command.
         let timing_set = self.timing_set(2);
@@ -1341,19 +1338,13 @@ impl Backend for WgpuBackend {
             }
             let _ = self.resolve_timing(&mut encoder, timing_set.as_ref(), 2);
             self.frames.note_batched_run();
-            let mut keep_buffers: Vec<wgpu::Buffer> = bound_inputs
-                .iter()
-                .filter(|(binding, _)| wgsl::is_packed_binding(*binding))
-                .map(|(_, buffer)| buffer.clone())
-                .collect();
-            keep_buffers.extend(temp_buffers);
             let page_budget = self
                 .wait
                 .parks_with_host()
                 .then(|| self.page_pace_ops_budget());
             drop(encoding);
             self.batch
-                .finish_node(encoder, total_ops, keep_buffers, Vec::new(), page_budget)?;
+                .finish_node(encoder, total_ops, temp_buffers, Vec::new(), page_budget)?;
             (None, None)
         } else {
             let scopes = Scopes::push(&self.device);
@@ -1440,13 +1431,8 @@ impl Backend for WgpuBackend {
                 drop(encoding);
                 last_sub.expect("further_slices is non-empty")
             };
-            // The packed inputs' copies are read by this run alone and go back to
-            // the pile now that its submissions are queued.
-            for (binding, buffer) in &bound_inputs {
-                if wgsl::is_packed_binding(*binding) {
-                    self.spare.keep(buffer.clone(), None);
-                }
-            }
+            // Transient pack copies and scratch buffers go back to the pile now
+            // that the submissions are queued; static packed groups stay in `pack_cache`.
             for buffer in temp_buffers {
                 self.spare.keep(buffer, None);
             }
@@ -1558,7 +1544,11 @@ impl Backend for WgpuBackend {
         }
         if self.wait.parks_with_host() {
             let elems = (domain.count() as u64).saturating_mul(u64::from(repeat));
-            let ops = elems.saturating_mul(effective_page_unit_ops(module, &invocation.params));
+            let unit_ops = prepared
+                .as_any()
+                .downcast_ref::<Lazy>()
+                .map_or(1, |lazy| lazy.effective_page_unit_ops(&invocation.params));
+            let ops = elems.saturating_mul(unit_ops);
             if ops > self.page_pace_ops_budget() {
                 return None;
             }
@@ -2160,5 +2150,34 @@ mod page_pacing_tests {
         // Slow integrated GPU taking 250 ms for 100 Mop snaps up immediately.
         record_page_rate(&rate, 100_000_000, 250_000_000);
         assert_eq!(rate.load(Ordering::Relaxed), 2_500_000);
+    }
+
+    #[test]
+    fn pack_cache_reuses_static_buffers_and_evicts_aged_entries() {
+        let Ok(backend) = WgpuBackend::with_wait(Wait::blocking()) else {
+            return;
+        };
+        let cache = PackCache::default();
+        let spare = Spare::default();
+        let buf = backend.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pack cache test"),
+            size: 64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let key = vec![(101u64, 32u64), (202u64, 32u64)];
+        cache.insert(key.clone(), buf.clone(), &spare);
+        assert_eq!(cache.bytes(), 64);
+
+        let hit = cache.get(&key).expect("matching static pack key hits");
+        assert_eq!(hit, buf);
+        assert!(cache.get(&[(101, 32), (999, 32)]).is_none());
+
+        for _ in 0..8 {
+            cache.evaluation_begun(&spare);
+        }
+        assert!(cache.get(&key).is_none(), "untouched pack must age out");
+        assert_eq!(cache.bytes(), 0);
+        spare.bury();
     }
 }

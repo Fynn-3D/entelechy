@@ -405,6 +405,10 @@ struct Lazy {
     isa: Arc<dyn TargetIsa>,
     memo: Arc<CodeMemo>,
     module: Mutex<Option<Validated>>,
+    /// Per-input-port flag indicating whether the module samples that input
+    /// with explicit `lod` or `grad`, precomputed once in [`Backend::prepare`]
+    /// so `shared()` never rescans the IR per invocation.
+    mipmapped_inputs: Box<[bool]>,
     compiled: OnceLock<Arc<SharedSlot>>,
 }
 
@@ -529,6 +533,7 @@ impl Backend for JitBackend {
         // A group's entry runs its lanes ([`entelechy_ir::lanes`]).
         let laned = entelechy_ir::lanes(module).map_err(|error| error.to_string())?;
         check_ports(&laned)?;
+        let mipmapped_inputs = collect_mipmapped_inputs(&laned);
         if frame::bound(&laned) > frame::MAX_FRAME_BYTES {
             let compiled = compile_checked(&laned, self.isa.clone())?;
             let slot = Arc::new(OnceLock::new());
@@ -539,6 +544,7 @@ impl Backend for JitBackend {
                 isa: self.isa.clone(),
                 memo: Arc::clone(&self.memo),
                 module: Mutex::new(None),
+                mipmapped_inputs,
                 compiled: cell,
             }));
         }
@@ -546,6 +552,7 @@ impl Backend for JitBackend {
             isa: self.isa.clone(),
             memo: Arc::clone(&self.memo),
             module: Mutex::new(Some(laned)),
+            mipmapped_inputs,
             compiled: OnceLock::new(),
         }))
     }
@@ -557,9 +564,11 @@ impl Backend for JitBackend {
         if let Some(reason) = frame::refusal(&laned, None) {
             return Err(reason);
         }
+        let mipmapped_inputs = collect_mipmapped_inputs(&laned);
         let lazy = Lazy {
             memo: Arc::clone(&self.memo),
             module: Mutex::new(Some(laned)),
+            mipmapped_inputs,
             compiled: OnceLock::new(),
         };
         if wasm::aot_only() {
@@ -596,24 +605,38 @@ impl Backend for JitBackend {
             ));
         };
         let compiled = lazy.built()?;
+        let mipmapped = &lazy.mipmapped_inputs;
         check_invocation(module, invocation, scope)?;
         match module.manifest.mode {
-            Mode::Group { size } => run(compiled.entry, module, invocation, scope, Some(size)),
-            Mode::Map => run(compiled.entry, module, invocation, scope, None),
+            Mode::Group { size } => run(
+                compiled.entry,
+                module,
+                mipmapped,
+                invocation,
+                scope,
+                Some(size),
+            ),
+            Mode::Map => run(compiled.entry, module, mipmapped, invocation, scope, None),
             Mode::Scan => {
                 let init = compiled.init.expect("a scan compiles its init");
-                run_scan(compiled.entry, init, module, invocation, scope)
+                run_scan(compiled.entry, init, module, mipmapped, invocation, scope)
             }
             Mode::Reduce => {
                 let merge = compiled.merge.expect("a reduction compiles its merge");
-                run_reduce(compiled.entry, merge, module, invocation, scope)
+                run_reduce(compiled.entry, merge, module, mipmapped, invocation, scope)
             }
-            Mode::Prefix { combine } => {
-                run_prefix(compiled.entry, module, invocation, scope, combine)
-            }
+            Mode::Prefix { combine } => run_prefix(
+                compiled.entry,
+                module,
+                mipmapped,
+                invocation,
+                scope,
+                combine,
+            ),
             Mode::Scatter { base, combine } => run_scatter(
                 compiled.entry,
                 module,
+                mipmapped,
                 invocation,
                 scope,
                 base as usize,
@@ -676,36 +699,44 @@ struct Shared {
 unsafe impl Sync for Shared {}
 unsafe impl Send for Shared {}
 
-/// Returns whether `module` samples input `target` with explicit `lod` or
-/// `grad`, so `shared()` pre-populates its heap-pinned `MipPyramid`.
-fn input_needs_mipmaps(module: &Validated, target: u32) -> bool {
-    fn walk(body: &[entelechy_ir::Instruction], target: u32) -> bool {
-        body.iter().any(|instr| {
-            matches!(
-                instr.op,
-                entelechy_ir::Op::AtFiltered {
-                    input,
-                    lod: Some(_),
-                    ..
-                } | entelechy_ir::Op::AtFiltered {
-                    input,
-                    grad: Some(_),
-                    ..
-                } if input == target
-            ) || instr
-                .op
-                .blocks()
-                .iter()
-                .any(|block| walk(&block.body, target))
-        })
+/// Precomputes which input ports `module` samples with explicit `lod` or
+/// `grad`, so `shared()` checks each input in O(1) without walking the IR.
+fn collect_mipmapped_inputs(module: &Validated) -> Box<[bool]> {
+    let mut flags = vec![false; module.manifest.inputs.len()];
+    if flags.is_empty() {
+        return flags.into_boxed_slice();
     }
-    module
+    fn walk(body: &[entelechy_ir::Instruction], flags: &mut [bool]) {
+        for instr in body {
+            if let entelechy_ir::Op::AtFiltered {
+                input,
+                lod: Some(_),
+                ..
+            }
+            | entelechy_ir::Op::AtFiltered {
+                input,
+                grad: Some(_),
+                ..
+            } = instr.op
+                && let Some(slot) = flags.get_mut(input as usize)
+            {
+                *slot = true;
+            }
+            for block in instr.op.blocks() {
+                walk(&block.body, flags);
+            }
+        }
+    }
+    for func in module
         .functions
         .iter()
         .chain([&module.entry])
         .chain(module.merge.iter())
         .chain(module.init.iter())
-        .any(|func| walk(&func.body, target))
+    {
+        walk(&func.body, &mut flags);
+    }
+    flags.into_boxed_slice()
 }
 
 /// The inputs' views and their context for a run over `domain`. Named
@@ -713,6 +744,7 @@ fn input_needs_mipmaps(module: &Validated, target: u32) -> bool {
 /// own writes and the inputs stay intact.
 fn shared(
     module: &Validated,
+    mipmapped_inputs: &[bool],
     invocation: &Invocation,
     scope: &mut Scope<'_>,
     domain: Domain,
@@ -739,7 +771,7 @@ fn shared(
             memories.push((index, copy, changed));
             (pointer.cast_const(), len, changed_at, std::ptr::null())
         } else {
-            let pyramid_ptr = if input_needs_mipmaps(module, index as u32) {
+            let pyramid_ptr = if mipmapped_inputs.get(index).copied().unwrap_or(false) {
                 scope
                     .field_data(*handle)?
                     .mip_pyramid()
@@ -1120,13 +1152,14 @@ fn compute_into(
 fn run(
     entry: usize,
     module: &Validated,
+    mipmapped_inputs: &[bool],
     invocation: &Invocation,
     scope: &mut Scope<'_>,
     group: Option<u32>,
 ) -> Result<Vec<Handle>, ExecutionError> {
     let entry: Entry = unsafe { std::mem::transmute::<usize, Entry>(entry) };
     let domain = invocation.domain;
-    let shared = shared(module, invocation, scope, domain)?;
+    let shared = shared(module, mipmapped_inputs, invocation, scope, domain)?;
     let strides: Vec<usize> = module
         .manifest
         .outputs
@@ -1209,13 +1242,14 @@ fn run_reduce(
     entry: usize,
     merge: usize,
     module: &Validated,
+    mipmapped_inputs: &[bool],
     invocation: &Invocation,
     scope: &mut Scope<'_>,
 ) -> Result<Vec<Handle>, ExecutionError> {
     let entry: Entry = unsafe { std::mem::transmute::<usize, Entry>(entry) };
     let merge: Merge = unsafe { std::mem::transmute::<usize, Merge>(merge) };
     let domain = scope.size(invocation.inputs[0])?;
-    let shared = shared(module, invocation, scope, domain)?;
+    let shared = shared(module, mipmapped_inputs, invocation, scope, domain)?;
     let port = &module.manifest.outputs[0];
     let stride = port.ty.schema.value_words();
     let count = domain.count();
@@ -1297,6 +1331,7 @@ fn run_reduce(
 fn run_prefix(
     entry: usize,
     module: &Validated,
+    mipmapped_inputs: &[bool],
     invocation: &Invocation,
     scope: &mut Scope<'_>,
     combine: Combine,
@@ -1305,7 +1340,7 @@ fn run_prefix(
     let domain = scope.size(invocation.inputs[0])?;
     let port = &module.manifest.outputs[0];
     let stride = port.ty.schema.value_words();
-    let shared = shared(module, invocation, scope, domain)?;
+    let shared = shared(module, mipmapped_inputs, invocation, scope, domain)?;
     if !shared
         .held
         .take(entelechy_rules::held_values(false, domain.count(), stride))
@@ -1449,6 +1484,7 @@ fn fold_prefix<E: Send>(
 fn run_scatter(
     entry: usize,
     module: &Validated,
+    mipmapped_inputs: &[bool],
     invocation: &Invocation,
     scope: &mut Scope<'_>,
     base: usize,
@@ -1460,7 +1496,7 @@ fn run_scatter(
     let address = entelechy_rules::address_words(target);
     let port = &module.manifest.outputs[0];
     let stride = port.ty.schema.value_words();
-    let shared = shared(module, invocation, scope, sources)?;
+    let shared = shared(module, mipmapped_inputs, invocation, scope, sources)?;
     let pair_words = address + stride;
     // Held against the Host's room: the returned pairs (one an element)
     // before the run, emitted pairs as they come, and the parts' copies
@@ -1696,13 +1732,14 @@ fn run_scan(
     entry: usize,
     init: usize,
     module: &Validated,
+    mipmapped_inputs: &[bool],
     invocation: &Invocation,
     scope: &mut Scope<'_>,
 ) -> Result<Vec<Handle>, ExecutionError> {
     let entry: ScanEntry = unsafe { std::mem::transmute::<usize, ScanEntry>(entry) };
     let init: Init = unsafe { std::mem::transmute::<usize, Init>(init) };
     let domain = entelechy_rules::check_scan(invocation, scope)?;
-    let shared = shared(module, invocation, scope, domain)?;
+    let shared = shared(module, mipmapped_inputs, invocation, scope, domain)?;
     let port = &module.manifest.outputs[0];
     let stride = port.ty.schema.value_words();
     let count = domain.count();
@@ -2334,6 +2371,38 @@ mod tests {
         assert_eq!(weak.strong_count(), 1);
         drop(prep_b);
         assert_eq!(weak.strong_count(), 0);
+    }
+
+    #[test]
+    fn precomputed_mipmapped_inputs_match_lod_and_grad_reads_only() {
+        let jit = JitBackend::new().expect("jit");
+        let module = valid(
+            "kernel test.mips_mask@1 {
+                requires { field.read; field.write; }
+                input plain_at: Grid<Float>;
+                input repeat_2: Grid<Float>;
+                input with_lod: Grid<Float>;
+                input with_grad: Grid<Float>;
+                output out: Grid<Float>;
+                fn sample_lod(uv: Vec2) -> Float {
+                    return at_linear(with_lod, uv, 1.0);
+                }
+                compute {
+                    let c = coord();
+                    let a = at(plain_at, c);
+                    let b = at_repeat(repeat_2, c);
+                    let d = sample_lod(c);
+                    let e = at_repeat(with_grad, c, vec2(1.0, 0.0), vec2(0.0, 1.0));
+                    return a + b + d + e;
+                }
+            }",
+        );
+        let prep = jit.prepare(&module).expect("prepare");
+        let lazy = prep
+            .as_any()
+            .downcast_ref::<Lazy>()
+            .expect("jit lazy prepared");
+        assert_eq!(lazy.mipmapped_inputs.as_ref(), &[false, false, true, true]);
     }
 }
 
