@@ -41,19 +41,19 @@ pub(crate) fn emit_function(
         let _ = writeln!(out, "fn {name}({args}) -> {} {{", wgsl_type(ret));
     }
     let mut types = std::collections::HashMap::new();
-    let mut const_floats = std::collections::HashMap::new();
+    let mut const_f32s = std::collections::HashMap::new();
     let mut const_safe_div = std::collections::HashSet::new();
     let mut const_nonzero_int = std::collections::HashSet::new();
     types_and_consts_in(
         &function.body,
         &mut types,
-        &mut const_floats,
+        &mut const_f32s,
         &mut const_safe_div,
         &mut const_nonzero_int,
     );
     let mut emitter = Emitter {
         types,
-        const_floats,
+        const_f32s,
         const_safe_div,
         const_nonzero_int,
         out,
@@ -236,8 +236,9 @@ pub(crate) struct Emitter<'a> {
     loops: Vec<(ValueId, bool)>,
     /// Every value's type by id, gathered once.
     types: std::collections::HashMap<u32, Type>,
-    /// Uniform constant float values by id, for exact small-integer `pow` expansion.
-    const_floats: std::collections::HashMap<u32, f32>,
+    /// Per-lane constant float values by id (`([lanes], lane_count)`), for exact
+    /// constant-bound `min`/`max`/`clamp`/`step` and constant-exponent `pow` fast paths.
+    const_f32s: std::collections::HashMap<u32, ([f32; 4], u8)>,
     /// Constant 32-bit integer (or integer-vector) values whose lanes are all
     /// neither `0` nor `-1`, so signed division and remainder cannot fail.
     const_safe_div: std::collections::HashSet<u32>,
@@ -270,40 +271,33 @@ pub(crate) fn meets(body: &[Instruction]) -> bool {
     })
 }
 
-/// Every value `body` defines, with its type, uniform float constant, and
-/// safe constant-divisor properties, in nested blocks too.
+/// Every value `body` defines, with its type, constant float lanes (including
+/// constant vector constructions), and safe constant-divisor properties, in
+/// nested blocks too.
 fn types_and_consts_in(
     body: &[entelechy_ir::Instruction],
     types: &mut std::collections::HashMap<u32, Type>,
-    const_floats: &mut std::collections::HashMap<u32, f32>,
+    const_f32s: &mut std::collections::HashMap<u32, ([f32; 4], u8)>,
     const_safe_div: &mut std::collections::HashSet<u32>,
     const_nonzero_int: &mut std::collections::HashSet<u32>,
 ) {
     let safe_signed = |n: i32| n != 0 && n != -1;
     for instruction in body {
         types.insert(instruction.id.0, instruction.ty);
-        if let Op::Const(value) = &instruction.op {
-            let uniform = match *value {
-                Value::Float(f) => Some(f),
-                Value::Vec2([a, b]) if a.to_bits() == b.to_bits() => Some(a),
-                Value::Vec3([a, b, c])
-                    if a.to_bits() == b.to_bits() && a.to_bits() == c.to_bits() =>
-                {
-                    Some(a)
+        match &instruction.op {
+            Op::Const(value) => match *value {
+                Value::Float(f) => {
+                    const_f32s.insert(instruction.id.0, ([f, f, f, f], 1));
                 }
-                Value::Vec4([a, b, c, d])
-                    if a.to_bits() == b.to_bits()
-                        && a.to_bits() == c.to_bits()
-                        && a.to_bits() == d.to_bits() =>
-                {
-                    Some(a)
+                Value::Vec2([a, b]) => {
+                    const_f32s.insert(instruction.id.0, ([a, b, 0.0, 0.0], 2));
                 }
-                _ => None,
-            };
-            if let Some(f) = uniform {
-                const_floats.insert(instruction.id.0, f);
-            }
-            match *value {
+                Value::Vec3([a, b, c]) => {
+                    const_f32s.insert(instruction.id.0, ([a, b, c, 0.0], 3));
+                }
+                Value::Vec4(lanes) => {
+                    const_f32s.insert(instruction.id.0, (lanes, 4));
+                }
                 Value::Int(n) => {
                     if n != 0 {
                         const_nonzero_int.insert(instruction.id.0);
@@ -322,13 +316,37 @@ fn types_and_consts_in(
                     const_safe_div.insert(instruction.id.0);
                 }
                 _ => {}
+            },
+            Op::Construct(parts) if float_lanes(instruction.ty) => {
+                let mut lanes = [0.0f32; 4];
+                let mut count = 0usize;
+                let mut all_const = true;
+                for part in parts {
+                    if let Some(&(p_lanes, p_count)) = const_f32s.get(&part.0) {
+                        let n = p_count as usize;
+                        if count + n <= 4 {
+                            lanes[count..count + n].copy_from_slice(&p_lanes[..n]);
+                            count += n;
+                        } else {
+                            all_const = false;
+                            break;
+                        }
+                    } else {
+                        all_const = false;
+                        break;
+                    }
+                }
+                if all_const && count == usize::from(instruction.ty.components().unwrap_or(1)) {
+                    const_f32s.insert(instruction.id.0, (lanes, count as u8));
+                }
             }
+            _ => {}
         }
         for block in instruction.op.blocks() {
             types_and_consts_in(
                 &block.body,
                 types,
-                const_floats,
+                const_f32s,
                 const_safe_div,
                 const_nonzero_int,
             );
@@ -765,7 +783,7 @@ impl Emitter<'_> {
                 function_name(*index as usize),
                 args.iter().map(v).collect::<Vec<_>>().join(", ")
             ),
-            Op::Intrinsic(intrinsic, args) => self.intrinsic(*intrinsic, args, *ty),
+            Op::Intrinsic(intrinsic, args) => self.intrinsic(*id, depth, *intrinsic, args, *ty),
             // The loop's counter holds the iterations whose body ran.
             Op::Spend(counted) => {
                 self.line(depth, &format!("work = work + u32(it{});", counted.0));
@@ -1160,7 +1178,125 @@ impl Emitter<'_> {
         self.line(depth, &format!("let v{}: {ty_name} = {expression};", id.0));
     }
 
-    fn intrinsic(&self, intrinsic: Intrinsic, args: &[ValueId], ty: Type) -> String {
+    /// Returns the constant float lanes of `id` broadcast to `n` (`1..=4`) lanes,
+    /// or `None` if `id` is not a compile-time float constant.
+    fn const_lanes(&self, id: ValueId, n: usize) -> Option<[f32; 4]> {
+        let &(lanes, count) = self.const_f32s.get(&id.0)?;
+        if count == 1 {
+            Some([lanes[0]; 4])
+        } else if count as usize == n {
+            Some(lanes)
+        } else {
+            None
+        }
+    }
+
+    /// Emits exact binary exponentiation for a uniform positive integer exponent
+    /// `1..=128`: identical on every IEEE 754 special value (`±0`, `±inf`, `NaN`,
+    /// negative bases) with minimal multiplies and zero branches.
+    fn emit_pow_int(
+        &mut self,
+        id: ValueId,
+        depth: usize,
+        ty: Type,
+        base: String,
+        k: u32,
+    ) -> String {
+        if k == 1 {
+            return base;
+        }
+        if k == 2 {
+            return format!("({base} * {base})");
+        }
+        if k == 3 {
+            return format!("(({base} * {base}) * {base})");
+        }
+        let ty_name = wgsl_type(ty);
+        let mut cur = base;
+        let mut acc: Option<String> = None;
+        let mut rem = k;
+        let mut step = 0u32;
+        while rem > 0 {
+            if (rem & 1) != 0 {
+                if rem == 1 {
+                    return match acc {
+                        None => cur,
+                        Some(a) => format!("({a} * {cur})"),
+                    };
+                }
+                acc = Some(match acc {
+                    None => cur.clone(),
+                    Some(a) => {
+                        let tmp = format!("p{}_{step}", id.0);
+                        step += 1;
+                        self.line(depth, &format!("let {tmp}: {ty_name} = ({a} * {cur});"));
+                        tmp
+                    }
+                });
+            }
+            rem >>= 1;
+            if rem > 0 {
+                let tmp = format!("p{}_{step}", id.0);
+                step += 1;
+                self.line(depth, &format!("let {tmp}: {ty_name} = ({cur} * {cur});"));
+                cur = tmp;
+            }
+        }
+        unreachable!("k >= 4 terminates at rem == 1")
+    }
+
+    /// Emits the tightest IEEE 754-2019 exact float `min` or `max` expression
+    /// for two operands `a` and `b`, using `max_zero`/`min_zero` or
+    /// `max_const`/`min_const` whenever either operand is a known constant.
+    fn float_minmax_expr(
+        &self,
+        is_max: bool,
+        ty: Type,
+        suffix: &str,
+        a: (ValueId, &str),
+        b: (ValueId, &str),
+    ) -> String {
+        let n = usize::from(ty.components().unwrap_or(1));
+        let (zero_fn, const_fn, ref_fn) = if is_max {
+            ("max_zero", "max_const", "max_ref")
+        } else {
+            ("min_zero", "min_const", "min_ref")
+        };
+        let classify = |id: ValueId| -> Option<bool> {
+            let lanes = self.const_lanes(id, n)?;
+            if lanes[..n].iter().all(|f| f.to_bits() == 0) {
+                Some(true) // exact +0.0 on every lane
+            } else if lanes[..n].iter().all(|f| !f.is_nan() && *f != 0.0) {
+                Some(false) // non-NaN, non-zero on every lane
+            } else {
+                None
+            }
+        };
+        if let Some(is_pos_zero) = classify(b.0) {
+            return if is_pos_zero {
+                format!("{zero_fn}{suffix}({})", a.1)
+            } else {
+                format!("{const_fn}{suffix}({}, {})", a.1, b.1)
+            };
+        }
+        if let Some(is_pos_zero) = classify(a.0) {
+            return if is_pos_zero {
+                format!("{zero_fn}{suffix}({})", b.1)
+            } else {
+                format!("{const_fn}{suffix}({}, {})", b.1, a.1)
+            };
+        }
+        format!("{ref_fn}{suffix}({}, {})", a.1, b.1)
+    }
+
+    fn intrinsic(
+        &mut self,
+        id: ValueId,
+        depth: usize,
+        intrinsic: Intrinsic,
+        args: &[ValueId],
+        ty: Type,
+    ) -> String {
         let v = |id: &ValueId| format!("v{}", id.0);
         let list = args.iter().map(v).collect::<Vec<_>>().join(", ");
         let splat = |id: &ValueId, target: Type| {
@@ -1223,18 +1359,37 @@ impl Emitter<'_> {
                 (_, Type::IVec4) => format!("to_int4({list})"),
                 _ => format!("to_int({list})"),
             },
-            // Small positive integer constant exponents expand directly to multiplies:
-            // identical on every IEEE 754 special value (±0, ±inf, NaN, negative bases)
-            // without pulling the 30-line `pow_ref` helper into DXC's AlwaysInliner.
+            // Positive integer constant exponents (`1..=128`) expand directly to
+            // minimal binary-exponentiation multiplies; finite positive non-integer
+            // constant exponents use branchless `pow_pos_const`; general exponents
+            // fall back to `pow_ref`. All three match IEEE 754 on `±0`, `±inf`,
+            // `NaN`, and negative bases.
             Intrinsic::Pow => {
                 let base = splat(&args[0], ty);
-                match self.const_floats.get(&args[1].0).copied() {
-                    Some(1.0) => base,
-                    Some(2.0) => format!("({base} * {base})"),
-                    Some(3.0) => format!("(({base} * {base}) * {base})"),
-                    Some(4.0) => format!("(({base} * {base}) * ({base} * {base}))"),
-                    _ => format!("{}({}, {})", suffix("pow_ref"), base, splat(&args[1], ty)),
+                let n = usize::from(ty.components().unwrap_or(1));
+                if let Some(lanes) = self.const_lanes(args[1], n) {
+                    let first = lanes[0];
+                    let uniform = lanes[..n].iter().all(|f| f.to_bits() == first.to_bits());
+                    if uniform
+                        && first.is_finite()
+                        && (1.0..=128.0).contains(&first)
+                        && first.fract() == 0.0
+                    {
+                        return self.emit_pow_int(id, depth, ty, base, first as u32);
+                    }
+                    if lanes[..n]
+                        .iter()
+                        .all(|f| f.is_finite() && *f > 0.0 && f.fract() != 0.0)
+                    {
+                        return format!(
+                            "{}({}, {})",
+                            suffix("pow_pos_const"),
+                            base,
+                            splat(&args[1], ty)
+                        );
+                    }
                 }
+                format!("{}({}, {})", suffix("pow_ref"), base, splat(&args[1], ty))
             }
             // A device's `tanh` may give NaN far out (Metal's from 45 on);
             // a Float's tanh is exactly ±1 past ±9.01, so the argument is
@@ -1245,8 +1400,8 @@ impl Emitter<'_> {
             }
             // `atan2_ref` defines the angle at the origin.
             Intrinsic::Atan2 => format!("atan2_ref({}, {})", v(&args[0]), v(&args[1])),
-            // Float `min`, `max`, `clamp` follow the shared rule; see
-            // `max_ref` in the preamble.
+            // Float `min`, `max`, `clamp` follow IEEE 754-2019 maximumNumber /
+            // minimumNumber; constant bounds select compact exact fast paths.
             Intrinsic::Min | Intrinsic::Max | Intrinsic::Clamp if float_lanes(ty) => {
                 let suffix = match ty {
                     Type::Vec2 => "2",
@@ -1254,14 +1409,56 @@ impl Emitter<'_> {
                     Type::Vec4 => "4",
                     _ => "",
                 };
+                let n = usize::from(ty.components().unwrap_or(1));
                 let a: Vec<String> = args.iter().map(|arg| splat(arg, ty)).collect();
                 match intrinsic {
-                    Intrinsic::Min => format!("min_ref{suffix}({}, {})", a[0], a[1]),
-                    Intrinsic::Max => format!("max_ref{suffix}({}, {})", a[0], a[1]),
-                    _ => format!(
-                        "min_ref{suffix}(max_ref{suffix}({}, {}), {})",
-                        a[0], a[1], a[2]
+                    Intrinsic::Min => self.float_minmax_expr(
+                        false,
+                        ty,
+                        suffix,
+                        (args[0], &a[0]),
+                        (args[1], &a[1]),
                     ),
+                    Intrinsic::Max => {
+                        self.float_minmax_expr(true, ty, suffix, (args[0], &a[0]), (args[1], &a[1]))
+                    }
+                    _ => {
+                        if let (Some(lo), Some(hi)) =
+                            (self.const_lanes(args[1], n), self.const_lanes(args[2], n))
+                        {
+                            if (0..n).all(|k| lo[k].to_bits() == 0 && hi[k] == 1.0) {
+                                return format!("saturate_ref{suffix}({})", a[0]);
+                            }
+                            if (0..n).all(|k| {
+                                !lo[k].is_nan()
+                                    && !hi[k].is_nan()
+                                    && lo[k] < hi[k]
+                                    && lo[k].to_bits() != (-0.0f32).to_bits()
+                                    && hi[k] != 0.0
+                            }) {
+                                return format!(
+                                    "clamp_const{suffix}({}, {}, {})",
+                                    a[0], a[1], a[2]
+                                );
+                            }
+                        }
+                        let lower = self.float_minmax_expr(
+                            true,
+                            ty,
+                            suffix,
+                            (args[0], &a[0]),
+                            (args[1], &a[1]),
+                        );
+                        if let Some(hi) = self.const_lanes(args[2], n) {
+                            if hi[..n].iter().all(|f| f.to_bits() == 0) {
+                                return format!("min_zero{suffix}({lower})");
+                            }
+                            if hi[..n].iter().all(|f| !f.is_nan() && *f != 0.0) {
+                                return format!("min_const{suffix}({lower}, {})", a[2]);
+                            }
+                        }
+                        format!("min_ref{suffix}({lower}, {})", a[2])
+                    }
                 }
             }
             // Every operand at the result's type; a Float broadcasts.
@@ -1307,12 +1504,23 @@ impl Emitter<'_> {
                 v(&args[0]),
                 v(&args[1])
             ),
-            Intrinsic::Step => format!(
-                "{}({}, {})",
-                suffix("step_ref"),
-                splat(&args[0], ty),
-                splat(&args[1], ty)
-            ),
+            Intrinsic::Step => {
+                let n = usize::from(ty.components().unwrap_or(1));
+                let helper = if self
+                    .const_lanes(args[0], n)
+                    .is_some_and(|lanes| lanes[..n].iter().all(|f| !f.is_nan()))
+                {
+                    "step_const"
+                } else {
+                    "step_ref"
+                };
+                format!(
+                    "{}({}, {})",
+                    suffix(helper),
+                    splat(&args[0], ty),
+                    splat(&args[1], ty)
+                )
+            }
             // The interpreter's rule, defined where `low >= high`; see
             // `smoothstep_ref` in the preamble.
             Intrinsic::Smoothstep => format!(

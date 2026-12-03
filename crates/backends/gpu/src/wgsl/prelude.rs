@@ -478,6 +478,8 @@ pub(crate) fn emit_preamble(
         for k in 0..written_outputs(module) {
             let element = if let Some(native) = native_f16_output(module, k, shader_f16) {
                 native.wgsl_elem()
+            } else if let Some(native) = native_word_output(module, k) {
+                native.wgsl_elem()
             } else if output_shares_words_for(module, k, shader_f16) {
                 // Elements that share words are stored by atomic or.
                 "atomic<u32>"
@@ -524,7 +526,12 @@ pub(crate) fn emit_preamble(
             "read"
         };
         let elem = native_f16_input(module, index, packs, textured, shader_f16, &parts)
-            .map_or("u32", NativeF16Binding::wgsl_elem);
+            .map(NativeF16Binding::wgsl_elem)
+            .or_else(|| {
+                native_word_input(module, index, packs, textured, &parts)
+                    .map(NativeWordBinding::wgsl_elem)
+            })
+            .unwrap_or("u32");
         let _ = writeln!(
             out,
             "@group(0) @binding({}) var<storage, {access}> in{index}: array<{elem}>;",
@@ -664,83 +671,196 @@ fn pow_ref3(x: vec3<f32>, y: vec3<f32>) -> vec3<f32> {{
 fn pow_ref4(x: vec4<f32>, y: vec4<f32>) -> vec4<f32> {{
     return vec4<f32>(pow_ref(x.x, y.x), pow_ref(x.y, y.y), pow_ref(x.z, y.z), pow_ref(x.w, y.w));
 }}
+// Branchless IEEE 754 `pow(x, y)` for a finite positive non-integer constant `y > 0`.
+fn pow_pos_const(x: f32, y: f32) -> f32 {{
+    let xb = bitcast<u32>(x);
+    let xa = xb & 0x7FFFFFFFu;
+    let safe = select(1.0, x, xb > 0u && xb < 0x7F800000u);
+    let r = pow(safe, y);
+    let zero = xa == 0u;
+    let inf = xa == 0x7F800000u;
+    let bad = (xb >> 31u) == 1u || xa > 0x7F800000u;
+    return select(select(select(r, bitcast<f32>(whole_u32(0x7FC00000u)), bad), bitcast<f32>(whole_u32(0x7F800000u)), inf), 0.0, zero);
+}}
+fn pow_pos_const2(x: vec2<f32>, y: vec2<f32>) -> vec2<f32> {{
+    return vec2<f32>(pow_pos_const(x.x, y.x), pow_pos_const(x.y, y.y));
+}}
+fn pow_pos_const3(x: vec3<f32>, y: vec3<f32>) -> vec3<f32> {{
+    return vec3<f32>(pow_pos_const(x.x, y.x), pow_pos_const(x.y, y.y), pow_pos_const(x.z, y.z));
+}}
+fn pow_pos_const4(x: vec4<f32>, y: vec4<f32>) -> vec4<f32> {{
+    return vec4<f32>(pow_pos_const(x.x, y.x), pow_pos_const(x.y, y.y), pow_pos_const(x.z, y.z), pow_pos_const(x.w, y.w));
+}}
 fn atan2_ref(y: f32, x: f32) -> f32 {{
     let yb = bitcast<u32>(y);
     let xb = bitcast<u32>(x);
-    if ((yb & 0x7FFFFFFFu) == 0u && !is_nan(x)) {{
-        // Zero where x is positive, pi where it is negative or a
-        // negative zero, and the sign of y carried onto it.
-        let turn = select(0u, 0x40490FDBu, (xb >> 31u) == 1u);
-        return bitcast<f32>((yb & 0x80000000u) | turn);
-    }}
-    return atan2(y, x);
+    // Exact axis angles for y == ±0 (±0 or ±pi) and x == ±0 (±pi/2, avoiding
+    // Metal's sign flip on atan2(y, -0.0)) — branchless so hot loops stay flat.
+    let zy = (yb & 0x7FFFFFFFu) == 0u && !is_nan(x);
+    let zx = (xb & 0x7FFFFFFFu) == 0u && !is_nan(y);
+    let turn = select(0u, 0x40490FDBu, (xb >> 31u) == 1u);
+    let on_y = bitcast<f32>((yb & 0x80000000u) | 0x3FC90FDBu);
+    let on_x = bitcast<f32>((yb & 0x80000000u) | turn);
+    return select(select(atan2(y, x), on_y, zx), on_x, zy);
+}}
+fn saturate_ref(u: f32) -> f32 {{
+    return select(min(u, 1.0), 0.0, (bitcast<u32>(u) - 1u) >= 0x7F800000u);
+}}
+fn saturate_ref2(u: vec2<f32>) -> vec2<f32> {{
+    return select(min(u, vec2<f32>(1.0)), vec2<f32>(0.0), (bitcast<vec2<u32>>(u) - vec2<u32>(1u)) >= vec2<u32>(0x7F800000u));
+}}
+fn saturate_ref3(u: vec3<f32>) -> vec3<f32> {{
+    return select(min(u, vec3<f32>(1.0)), vec3<f32>(0.0), (bitcast<vec3<u32>>(u) - vec3<u32>(1u)) >= vec3<u32>(0x7F800000u));
+}}
+fn saturate_ref4(u: vec4<f32>) -> vec4<f32> {{
+    return select(min(u, vec4<f32>(1.0)), vec4<f32>(0.0), (bitcast<vec4<u32>>(u) - vec4<u32>(1u)) >= vec4<u32>(0x7F800000u));
+}}
+fn max_zero(u: f32) -> f32 {{
+    return select(u, 0.0, (bitcast<u32>(u) - 1u) >= 0x7F800000u);
+}}
+fn max_zero2(u: vec2<f32>) -> vec2<f32> {{
+    return select(u, vec2<f32>(0.0), (bitcast<vec2<u32>>(u) - vec2<u32>(1u)) >= vec2<u32>(0x7F800000u));
+}}
+fn max_zero3(u: vec3<f32>) -> vec3<f32> {{
+    return select(u, vec3<f32>(0.0), (bitcast<vec3<u32>>(u) - vec3<u32>(1u)) >= vec3<u32>(0x7F800000u));
+}}
+fn max_zero4(u: vec4<f32>) -> vec4<f32> {{
+    return select(u, vec4<f32>(0.0), (bitcast<vec4<u32>>(u) - vec4<u32>(1u)) >= vec4<u32>(0x7F800000u));
+}}
+fn min_zero(u: f32) -> f32 {{
+    return select(0.0, u, (bitcast<u32>(u) - 0x80000000u) <= 0x7F800000u);
+}}
+fn min_zero2(u: vec2<f32>) -> vec2<f32> {{
+    return select(vec2<f32>(0.0), u, (bitcast<vec2<u32>>(u) - vec2<u32>(0x80000000u)) <= vec2<u32>(0x7F800000u));
+}}
+fn min_zero3(u: vec3<f32>) -> vec3<f32> {{
+    return select(vec3<f32>(0.0), u, (bitcast<vec3<u32>>(u) - vec3<u32>(0x80000000u)) <= vec3<u32>(0x7F800000u));
+}}
+fn min_zero4(u: vec4<f32>) -> vec4<f32> {{
+    return select(vec4<f32>(0.0), u, (bitcast<vec4<u32>>(u) - vec4<u32>(0x80000000u)) <= vec4<u32>(0x7F800000u));
+}}
+fn max_const(x: f32, c: f32) -> f32 {{
+    return select(max(x, c), c, is_nan(x));
+}}
+fn max_const2(x: vec2<f32>, c: vec2<f32>) -> vec2<f32> {{
+    return select(max(x, c), c, is_nan2(x));
+}}
+fn max_const3(x: vec3<f32>, c: vec3<f32>) -> vec3<f32> {{
+    return select(max(x, c), c, is_nan3(x));
+}}
+fn max_const4(x: vec4<f32>, c: vec4<f32>) -> vec4<f32> {{
+    return select(max(x, c), c, is_nan4(x));
+}}
+fn min_const(x: f32, c: f32) -> f32 {{
+    return select(min(x, c), c, is_nan(x));
+}}
+fn min_const2(x: vec2<f32>, c: vec2<f32>) -> vec2<f32> {{
+    return select(min(x, c), c, is_nan2(x));
+}}
+fn min_const3(x: vec3<f32>, c: vec3<f32>) -> vec3<f32> {{
+    return select(min(x, c), c, is_nan3(x));
+}}
+fn min_const4(x: vec4<f32>, c: vec4<f32>) -> vec4<f32> {{
+    return select(min(x, c), c, is_nan4(x));
+}}
+fn clamp_const(x: f32, lo: f32, hi: f32) -> f32 {{
+    return select(min(x, hi), lo, is_nan(x) || x <= lo);
+}}
+fn clamp_const2(x: vec2<f32>, lo: vec2<f32>, hi: vec2<f32>) -> vec2<f32> {{
+    return select(min(x, hi), lo, is_nan2(x) | (x <= lo));
+}}
+fn clamp_const3(x: vec3<f32>, lo: vec3<f32>, hi: vec3<f32>) -> vec3<f32> {{
+    return select(min(x, hi), lo, is_nan3(x) | (x <= lo));
+}}
+fn clamp_const4(x: vec4<f32>, lo: vec4<f32>, hi: vec4<f32>) -> vec4<f32> {{
+    return select(min(x, hi), lo, is_nan4(x) | (x <= lo));
+}}
+fn step_const(e: f32, x: f32) -> f32 {{
+    return select(0.0, 1.0, (x >= e) && !is_nan(x));
+}}
+fn step_const2(e: vec2<f32>, x: vec2<f32>) -> vec2<f32> {{
+    return select(vec2<f32>(0.0), vec2<f32>(1.0), (x >= e) & !is_nan2(x));
+}}
+fn step_const3(e: vec3<f32>, x: vec3<f32>) -> vec3<f32> {{
+    return select(vec3<f32>(0.0), vec3<f32>(1.0), (x >= e) & !is_nan3(x));
+}}
+fn step_const4(e: vec4<f32>, x: vec4<f32>) -> vec4<f32> {{
+    return select(vec4<f32>(0.0), vec4<f32>(1.0), (x >= e) & !is_nan4(x));
 }}
 fn max_ref(a: f32, b: f32) -> f32 {{
-    let tie = bitcast<f32>(bitcast<u32>(a) & bitcast<u32>(b));
-    let m = select(max(a, b), tie, a == b);
-    return select(select(m, a, is_nan(b)), b, is_nan(a));
+    let ua = bitcast<u32>(a);
+    let ub = bitcast<u32>(b);
+    let m = select(max(a, b), bitcast<f32>(ua & ub), a == b);
+    return select(select(m, a, (ub & 0x7FFFFFFFu) > 0x7F800000u), b, (ua & 0x7FFFFFFFu) > 0x7F800000u);
 }}
 fn min_ref(a: f32, b: f32) -> f32 {{
-    let tie = bitcast<f32>(bitcast<u32>(a) | bitcast<u32>(b));
-    let m = select(min(a, b), tie, a == b);
-    return select(select(m, a, is_nan(b)), b, is_nan(a));
+    let ua = bitcast<u32>(a);
+    let ub = bitcast<u32>(b);
+    let m = select(min(a, b), bitcast<f32>(ua | ub), a == b);
+    return select(select(m, a, (ub & 0x7FFFFFFFu) > 0x7F800000u), b, (ua & 0x7FFFFFFFu) > 0x7F800000u);
 }}
 fn step_ref(e: f32, x: f32) -> f32 {{
-    return select(0.0, 1.0, x >= e && !is_nan(e) && !is_nan(x));
+    return select(0.0, 1.0, (x >= e) && max(bitcast<u32>(e) & 0x7FFFFFFFu, bitcast<u32>(x) & 0x7FFFFFFFu) <= 0x7F800000u);
 }}
 fn smoothstep_ref(l: f32, h: f32, x: f32) -> f32 {{
-    let t = min_ref(max_ref((x - l) / (h - l), f32(0.0)), f32(1.0));
+    let t = saturate_ref((x - l) / (h - l));
     return t * t * (3.0 - 2.0 * t);
 }}
 fn max_ref2(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {{
-    let tie = bitcast<vec2<f32>>(bitcast<vec2<u32>>(a) & bitcast<vec2<u32>>(b));
-    let m = select(max(a, b), tie, a == b);
-    return select(select(m, a, is_nan2(b)), b, is_nan2(a));
+    let ua = bitcast<vec2<u32>>(a);
+    let ub = bitcast<vec2<u32>>(b);
+    let m = select(max(a, b), bitcast<vec2<f32>>(ua & ub), a == b);
+    return select(select(m, a, (ub & vec2<u32>(0x7FFFFFFFu)) > vec2<u32>(0x7F800000u)), b, (ua & vec2<u32>(0x7FFFFFFFu)) > vec2<u32>(0x7F800000u));
 }}
 fn min_ref2(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {{
-    let tie = bitcast<vec2<f32>>(bitcast<vec2<u32>>(a) | bitcast<vec2<u32>>(b));
-    let m = select(min(a, b), tie, a == b);
-    return select(select(m, a, is_nan2(b)), b, is_nan2(a));
+    let ua = bitcast<vec2<u32>>(a);
+    let ub = bitcast<vec2<u32>>(b);
+    let m = select(min(a, b), bitcast<vec2<f32>>(ua | ub), a == b);
+    return select(select(m, a, (ub & vec2<u32>(0x7FFFFFFFu)) > vec2<u32>(0x7F800000u)), b, (ua & vec2<u32>(0x7FFFFFFFu)) > vec2<u32>(0x7F800000u));
 }}
 fn step_ref2(e: vec2<f32>, x: vec2<f32>) -> vec2<f32> {{
-    return select(vec2<f32>(0.0), vec2<f32>(1.0), (x >= e) & !is_nan2(e) & !is_nan2(x));
+    return select(vec2<f32>(0.0), vec2<f32>(1.0), (x >= e) & (max(bitcast<vec2<u32>>(e) & vec2<u32>(0x7FFFFFFFu), bitcast<vec2<u32>>(x) & vec2<u32>(0x7FFFFFFFu)) <= vec2<u32>(0x7F800000u)));
 }}
 fn smoothstep_ref2(l: vec2<f32>, h: vec2<f32>, x: vec2<f32>) -> vec2<f32> {{
-    let t = min_ref2(max_ref2((x - l) / (h - l), vec2<f32>(0.0)), vec2<f32>(1.0));
+    let t = saturate_ref2((x - l) / (h - l));
     return t * t * (3.0 - 2.0 * t);
 }}
 fn max_ref3(a: vec3<f32>, b: vec3<f32>) -> vec3<f32> {{
-    let tie = bitcast<vec3<f32>>(bitcast<vec3<u32>>(a) & bitcast<vec3<u32>>(b));
-    let m = select(max(a, b), tie, a == b);
-    return select(select(m, a, is_nan3(b)), b, is_nan3(a));
+    let ua = bitcast<vec3<u32>>(a);
+    let ub = bitcast<vec3<u32>>(b);
+    let m = select(max(a, b), bitcast<vec3<f32>>(ua & ub), a == b);
+    return select(select(m, a, (ub & vec3<u32>(0x7FFFFFFFu)) > vec3<u32>(0x7F800000u)), b, (ua & vec3<u32>(0x7FFFFFFFu)) > vec3<u32>(0x7F800000u));
 }}
 fn min_ref3(a: vec3<f32>, b: vec3<f32>) -> vec3<f32> {{
-    let tie = bitcast<vec3<f32>>(bitcast<vec3<u32>>(a) | bitcast<vec3<u32>>(b));
-    let m = select(min(a, b), tie, a == b);
-    return select(select(m, a, is_nan3(b)), b, is_nan3(a));
+    let ua = bitcast<vec3<u32>>(a);
+    let ub = bitcast<vec3<u32>>(b);
+    let m = select(min(a, b), bitcast<vec3<f32>>(ua | ub), a == b);
+    return select(select(m, a, (ub & vec3<u32>(0x7FFFFFFFu)) > vec3<u32>(0x7F800000u)), b, (ua & vec3<u32>(0x7FFFFFFFu)) > vec3<u32>(0x7F800000u));
 }}
 fn step_ref3(e: vec3<f32>, x: vec3<f32>) -> vec3<f32> {{
-    return select(vec3<f32>(0.0), vec3<f32>(1.0), (x >= e) & !is_nan3(e) & !is_nan3(x));
+    return select(vec3<f32>(0.0), vec3<f32>(1.0), (x >= e) & (max(bitcast<vec3<u32>>(e) & vec3<u32>(0x7FFFFFFFu), bitcast<vec3<u32>>(x) & vec3<u32>(0x7FFFFFFFu)) <= vec3<u32>(0x7F800000u)));
 }}
 fn smoothstep_ref3(l: vec3<f32>, h: vec3<f32>, x: vec3<f32>) -> vec3<f32> {{
-    let t = min_ref3(max_ref3((x - l) / (h - l), vec3<f32>(0.0)), vec3<f32>(1.0));
+    let t = saturate_ref3((x - l) / (h - l));
     return t * t * (3.0 - 2.0 * t);
 }}
 fn max_ref4(a: vec4<f32>, b: vec4<f32>) -> vec4<f32> {{
-    let tie = bitcast<vec4<f32>>(bitcast<vec4<u32>>(a) & bitcast<vec4<u32>>(b));
-    let m = select(max(a, b), tie, a == b);
-    return select(select(m, a, is_nan4(b)), b, is_nan4(a));
+    let ua = bitcast<vec4<u32>>(a);
+    let ub = bitcast<vec4<u32>>(b);
+    let m = select(max(a, b), bitcast<vec4<f32>>(ua & ub), a == b);
+    return select(select(m, a, (ub & vec4<u32>(0x7FFFFFFFu)) > vec4<u32>(0x7F800000u)), b, (ua & vec4<u32>(0x7FFFFFFFu)) > vec4<u32>(0x7F800000u));
 }}
 fn min_ref4(a: vec4<f32>, b: vec4<f32>) -> vec4<f32> {{
-    let tie = bitcast<vec4<f32>>(bitcast<vec4<u32>>(a) | bitcast<vec4<u32>>(b));
-    let m = select(min(a, b), tie, a == b);
-    return select(select(m, a, is_nan4(b)), b, is_nan4(a));
+    let ua = bitcast<vec4<u32>>(a);
+    let ub = bitcast<vec4<u32>>(b);
+    let m = select(min(a, b), bitcast<vec4<f32>>(ua | ub), a == b);
+    return select(select(m, a, (ub & vec4<u32>(0x7FFFFFFFu)) > vec4<u32>(0x7F800000u)), b, (ua & vec4<u32>(0x7FFFFFFFu)) > vec4<u32>(0x7F800000u));
 }}
 fn step_ref4(e: vec4<f32>, x: vec4<f32>) -> vec4<f32> {{
-    return select(vec4<f32>(0.0), vec4<f32>(1.0), (x >= e) & !is_nan4(e) & !is_nan4(x));
+    return select(vec4<f32>(0.0), vec4<f32>(1.0), (x >= e) & (max(bitcast<vec4<u32>>(e) & vec4<u32>(0x7FFFFFFFu), bitcast<vec4<u32>>(x) & vec4<u32>(0x7FFFFFFFu)) <= vec4<u32>(0x7F800000u)));
 }}
 fn smoothstep_ref4(l: vec4<f32>, h: vec4<f32>, x: vec4<f32>) -> vec4<f32> {{
-    let t = min_ref4(max_ref4((x - l) / (h - l), vec4<f32>(0.0)), vec4<f32>(1.0));
+    let t = saturate_ref4((x - l) / (h - l));
     return t * t * (3.0 - 2.0 * t);
 }}
 fn to_int2(v: vec2<f32>) -> vec2<i32> {{
@@ -959,6 +1079,13 @@ fn index_in{index}(c: vec3<f32>) -> u32 {{
                 "fn load_in{index}(index: u32) -> {} {{\n{body}\n}}",
                 wgsl_type(element)
             );
+        } else if native_word_input(module, index, packs, textured, &parts).is_some() {
+            let body = native_word_load_body(&format!("in{index}"), element);
+            let _ = writeln!(
+                out,
+                "fn load_in{index}(index: u32) -> {} {{\n{body}\n}}",
+                wgsl_type(element)
+            );
         } else {
             // Words per element, or bytes for a narrow input.
             let encoding = input_encoding(module, index);
@@ -1122,7 +1249,8 @@ fn urem_u32(a: u32, b: u32) -> u32 {{
         }
         if manifest.memories.contains(&port.name) {
             let native_mem = native_f16_input(module, index, packs, textured, shader_f16, &parts);
-            emit_memory_writer(out, module, index, port, native_mem);
+            let native_word = native_word_input(module, index, packs, textured, &parts);
+            emit_memory_writer(out, module, index, port, native_mem, native_word);
         }
     }
     out.push('\n');
@@ -1255,12 +1383,15 @@ pub(crate) fn emit_memory_writer(
     index: usize,
     port: &entelechy_ir::Port,
     native_f16: Option<NativeF16Binding>,
+    native_word: Option<NativeWordBinding>,
 ) {
     let element = port.element();
     let slot = CONTEXT_HEAD + index;
     let encoding = input_encoding(module, index);
     let body = if let Some(binding) = native_f16 {
         native_f16_store_body(module, &format!("in{index}"), element, binding)
+    } else if let Some(binding) = native_word {
+        native_word_store_body(&format!("in{index}"), binding)
     } else if encoding == Encoding::Word {
         let stride = port.ty.schema.value_words();
         let mut stores = Vec::new();

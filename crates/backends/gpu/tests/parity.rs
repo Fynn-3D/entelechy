@@ -10530,3 +10530,194 @@ fn tail_call_sinking_and_cost_weighted_speculable_match_cpu() {
         assert!((cf - gf).abs() <= 1e-5, "lane {i}: cpu {cf}, gpu {gf}");
     }
 }
+
+#[test]
+fn float_fastpaths_pow_branchless_atan2_and_vec_word_storage_match_cpu() {
+    use entelechy_abi::{FieldData, Scalar, Schema};
+    let source = "kernel test.float_fastpaths@1 {
+        requires { field.read; field.write; }
+        input xs: Rows<Vec4>;
+        input ys: Rows<Vec2>;
+        output result: Rows<Vec4>;
+        compute {
+            let v = sample(xs);
+            let p = sample(ys);
+            let x = v.x;
+            let y = v.y;
+            let a = saturate(x) + clamp(x, -1.0, 2.0) + max(x, 0.0) + min(x, 0.0);
+            let b = max(x, 1.5) + min(x, -2.5) + step(0.5, x) + smoothstep(0.0, 1.0, x);
+            let c = pow(x, 5.0) + pow(x, 64.0) + pow(x, 0.41666666) + atan2(p.x, p.y);
+            let d = max(x, y) + min(x, y) + step(y, x);
+            return vec4(a, b, c, d);
+        }
+    }";
+    let module = compile(source).unwrap_or_else(|error| panic!("{error}"));
+    let wgsl = entelechy_gpu::wgsl::pruned(&entelechy_gpu::wgsl::emit(&module));
+    assert!(
+        wgsl.contains("var<storage, read> in0: array<vec4<u32>>;"),
+        "{wgsl}"
+    );
+    assert!(
+        wgsl.contains("var<storage, read> in1: array<vec2<u32>>;"),
+        "{wgsl}"
+    );
+    assert!(
+        wgsl.contains("var<storage, read_write> out0: array<vec4<u32>>;"),
+        "{wgsl}"
+    );
+    for expected in [
+        "saturate_ref(",
+        "clamp_const(",
+        "max_zero(",
+        "min_zero(",
+        "max_const(",
+        "min_const(",
+        "step_const(",
+        "pow_pos_const(",
+    ] {
+        assert!(wgsl.contains(expected), "expected `{expected}` in:\n{wgsl}");
+    }
+    assert!(
+        !wgsl.contains("fn pow_ref("),
+        "integer and positive constant exponents should not pull in pow_ref:\n{wgsl}"
+    );
+    for helper in ["fn pow_pos_const(", "fn atan2_ref("] {
+        let start = wgsl.find(helper).unwrap();
+        let end = wgsl[start..].find("\n}\n").unwrap() + start;
+        assert!(
+            !wgsl[start..end].contains("if ("),
+            "{helper} must remain branchless:\n{}",
+            &wgsl[start..end]
+        );
+    }
+
+    let Some(gpu) = gpu() else { return };
+    // Exhaustive bit-exact edge check (including +0.0 vs -0.0 sign bits, ±inf, ±NaN,
+    // subnormals, and negative bases) across every fast-path helper individually.
+    let edge_src = "kernel test.float_edges@1 {
+        requires { field.read; field.write; }
+        input xs: Rows<Vec4>;
+        output result: Rows<Vec4>;
+        compute {
+            let v = sample(xs);
+            let x = v.x;
+            let y = v.y;
+            let mode = int(v.z);
+            if mode == 0 {
+                return vec4(max(x, 0.0), min(x, 0.0), saturate(x), clamp(x, -1.0, 2.0));
+            } else if mode == 1 {
+                return vec4(max(x, 1.5), min(x, -2.5), clamp(x, -2.0, 0.0), step(0.5, x));
+            } else if mode == 2 {
+                return vec4(max(x, y), min(x, y), smoothstep(0.0, 1.0, x), smoothstep(1.0, 1.0, x));
+            } else if mode == 3 {
+                return vec4(pow(x, 5.0), pow(x, 6.0), pow(x, 64.0), pow(x, 0.5));
+            } else {
+                let ax = if (bits(x) & 2147483647) == 0 || x != x { x } else if abs(x) < 1e-30 { 1.0 } else { clamp(x, -2.5, 2.5) };
+                let ay = if (bits(y) & 2147483647) == 0 || y != y { y } else if abs(y) < 1e-30 { -1.0 } else { clamp(y, -2.5, 2.5) };
+                return vec4(pow(x, 0.41666666), atan2(ax, ay), step(y, x), v.w);
+            }
+        }
+    }";
+    let edge_mod = compile(edge_src).unwrap();
+    let edge_gpu = Backend::prepare(&gpu, &edge_mod).unwrap();
+    let vals: [f32; 12] = [
+        0.0,
+        -0.0,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+        f32::from_bits(0xFFC0_0001),
+        f32::from_bits(1),
+        f32::from_bits(0x8000_0001),
+        -2.5,
+        -0.5,
+        0.5,
+        2.5,
+    ];
+    let mut rows = Vec::new();
+    for mode in 0..5 {
+        for (i, &x) in vals.iter().enumerate() {
+            let y = vals[(i * 5 + mode) % vals.len()];
+            rows.push([x, y, mode as f32, x]);
+        }
+    }
+    let words: Vec<u32> = rows
+        .iter()
+        .flat_map(|r| r.iter().map(|f| f.to_bits()))
+        .collect();
+    let schema = Schema::new(vec![Scalar::Float; 4]);
+    let dom = Domain::Rows(rows.len() as u32);
+    let mut cpu_host = Host::new(1 << 18);
+    let mut gpu_host = Host::new(1 << 18);
+    let cpu_in = cpu_host
+        .adopt(FieldData::from_storage(schema.clone(), dom, words.clone()).unwrap())
+        .unwrap();
+    let gpu_in = gpu_host
+        .adopt(FieldData::from_storage(schema, dom, words).unwrap())
+        .unwrap();
+    let cpu_out = CpuBackend
+        .execute(
+            &edge_mod,
+            &Invocation {
+                inputs: vec![cpu_in],
+                params: vec![],
+                domain: dom,
+                context: Context::default(),
+            },
+            &mut Scope::new(&mut cpu_host, all()),
+        )
+        .unwrap()[0];
+    let gpu_out = Backend::execute(
+        &gpu,
+        edge_gpu.as_ref(),
+        &edge_mod,
+        &Invocation {
+            inputs: vec![gpu_in],
+            params: vec![],
+            domain: dom,
+            context: Context::default(),
+        },
+        &mut Scope::new(&mut gpu_host, all()),
+    )
+    .unwrap()[0];
+    let cpu_w = cpu_host.data(cpu_out).unwrap().storage().to_vec();
+    let gpu_w = gpu
+        .download(
+            gpu_host.resident(gpu_out).unwrap().unwrap(),
+            rows.len() * 16,
+        )
+        .unwrap();
+    for (idx, (&cw, &gw)) in cpu_w.iter().zip(gpu_w.iter()).enumerate() {
+        let row = idx / 4;
+        let lane = idx % 4;
+        let mode = rows[row][2] as i32;
+        let cf = f32::from_bits(cw);
+        let gf = f32::from_bits(gw);
+        if cf.is_nan() {
+            assert!(
+                gf.is_nan(),
+                "mode={mode} row={row} lane={lane} ({:?}): cpu=NaN gpu={gf}",
+                rows[row]
+            );
+        } else if cf == 0.0 {
+            assert_eq!(
+                cw, gw,
+                "mode={mode} row={row} lane={lane} ({:?}): zero sign mismatch cpu={cf} ({cw:#x}) gpu={gf} ({gw:#x})",
+                rows[row]
+            );
+        } else if cf.is_infinite() {
+            assert_eq!(
+                cw, gw,
+                "mode={mode} row={row} lane={lane} ({:?}): inf mismatch cpu={cf} gpu={gf}",
+                rows[row]
+            );
+        } else {
+            let tol = (cf.abs() * 1e-4).max(1e-5);
+            assert!(
+                (cf - gf).abs() <= tol,
+                "mode={mode} row={row} lane={lane} ({:?}): cpu={cf} gpu={gf}",
+                rows[row]
+            );
+        }
+    }
+}

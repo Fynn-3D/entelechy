@@ -69,6 +69,72 @@ impl NativeF16Binding {
     }
 }
 
+/// Native 64-bit / 128-bit vectorized `Encoding::Word` storage element type
+/// (`array<vec2<u32>>` or `array<vec4<u32>>`), reducing scalar loads/stores
+/// and Naga bounds checks by 2x–4x while preserving exact float bit patterns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NativeWordBinding {
+    Vec2,
+    Vec4,
+}
+
+impl NativeWordBinding {
+    pub(crate) const fn wgsl_elem(self) -> &'static str {
+        match self {
+            Self::Vec2 => "vec2<u32>",
+            Self::Vec4 => "vec4<u32>",
+        }
+    }
+}
+
+fn word_vec_binding(ty: Type) -> Option<NativeWordBinding> {
+    match ty {
+        Type::Vec4 | Type::IVec4 => Some(NativeWordBinding::Vec4),
+        Type::Vec2 | Type::IVec2 => Some(NativeWordBinding::Vec2),
+        _ => None,
+    }
+}
+
+/// Native vectorized `u32` storage binding for input `index` when it is an
+/// unpacked, untextured, non-`Op::Part` `Encoding::Word` `Vec2`/`Vec4` buffer.
+pub(crate) fn native_word_input(
+    module: &Module,
+    index: usize,
+    packs: &[Vec<usize>],
+    textured: &[usize],
+    parts: &std::collections::BTreeSet<usize>,
+) -> Option<NativeWordBinding> {
+    if input_encoding(module, index) != Encoding::Word
+        || textured.contains(&index)
+        || packs.iter().any(|group| group.contains(&index))
+        || parts.contains(&index)
+    {
+        return None;
+    }
+    word_vec_binding(module.manifest.inputs[index].element())
+}
+
+/// Native vectorized `u32` storage binding for written output `k` when it is a
+/// non-scatter `Encoding::Word` `Vec2`/`Vec4` buffer.
+pub(crate) fn native_word_output(module: &Module, k: usize) -> Option<NativeWordBinding> {
+    if matches!(module.manifest.mode, Mode::Scatter { .. })
+        || output_encoding(module, k) != Encoding::Word
+    {
+        return None;
+    }
+    word_vec_binding(module.manifest.outputs[k].element())
+}
+
+/// Generates a single vectorized `array<vec2<u32>>` / `array<vec4<u32>>` load.
+pub(crate) fn native_word_load_body(buf: &str, ty: Type) -> String {
+    format!("    return bitcast<{}>({buf}[index]);", wgsl_type(ty))
+}
+
+/// Generates a single vectorized `array<vec2<u32>>` / `array<vec4<u32>>` store.
+pub(crate) fn native_word_store_body(buf: &str, binding: NativeWordBinding) -> String {
+    format!("    {buf}[index] = bitcast<{}>(v);", binding.wgsl_elem())
+}
+
 /// Indices of input ports read via `Op::Part` anywhere in `module`.
 pub(crate) fn part_inputs(module: &Module) -> std::collections::BTreeSet<usize> {
     fn walk(body: &[Instruction], out: &mut std::collections::BTreeSet<usize>) {
