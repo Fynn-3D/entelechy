@@ -70,7 +70,7 @@ fn module_has_loop(module: &entelechy_ir::Module) -> bool {
             matches!(
                 instr.op,
                 entelechy_ir::Op::Loop { .. } | entelechy_ir::Op::Each { .. }
-            ) || instr.op.blocks().iter().any(|b| walk(&b.body))
+            ) || instr.op.any_block(|b| walk(&b.body))
         })
     }
     walk(&module.entry.body) || module.functions.iter().any(|f| walk(&f.body))
@@ -441,7 +441,7 @@ impl Evaluator {
         for position in 0..groups.len() {
             // The elements this group runs over and the extent its
             // readers see, where known before execution.
-            let Planned { runs, extent } = plans[position].clone();
+            let Planned { runs, extent, .. } = plans[position].clone();
             // Each binding names a producer to try; one fed through
             // several ports is tried once, with all of them.
             let bindings: Vec<Binding> = groups[position].node.inputs.values().cloned().collect();
@@ -1449,7 +1449,24 @@ impl Evaluator {
             entelechy_kernel::Extent::OneRow => Some(Domain::Rows(1)),
             entelechy_kernel::Extent::Input(at) => input(at),
         };
-        Planned { runs, extent }
+        let elements = match manifest.mode {
+            entelechy_ir::Mode::Reduce | entelechy_ir::Mode::Prefix { .. } => {
+                input(0).map(|domain| domain.count() as u64)
+            }
+            _ => runs.map(|domain| domain.count() as u64),
+        };
+        let carried = match manifest.mode {
+            entelechy_ir::Mode::Scatter { base, .. } => {
+                input(base as usize).map(|domain| domain.count() as u64)
+            }
+            _ => Some(0),
+        };
+        Planned {
+            runs,
+            extent,
+            elements,
+            carried,
+        }
     }
 
     /// The domain a group's `domain` resolves to before execution; `None`
@@ -1525,6 +1542,35 @@ pub(super) struct Planned {
     pub runs: Option<Domain>,
     /// The extent its outputs have, which its readers see.
     pub extent: Option<Domain>,
+    /// Element count used by runtime sizing (`input(0)` for reductions and
+    /// prefixes, `runs` otherwise).
+    pub elements: Option<u64>,
+    /// Target element count carried by a scatter (`input(base)`), or `Some(0)`
+    /// for other modes.
+    pub carried: Option<u64>,
+}
+
+/// Resolves a node's manifest parameters from node overrides, graph params,
+/// and manifest defaults; `None` if any parameter is still unresolved.
+pub(super) fn resolved_params(
+    graph: &Graph,
+    node: &Node,
+    module: &entelechy_ir::Module,
+    overrides: &BTreeMap<String, Value>,
+) -> Option<Vec<Value>> {
+    module
+        .manifest
+        .params
+        .iter()
+        .map(|param| match node.params.get(&param.name) {
+            Some(ParamValue::Literal(value)) => {
+                entelechy_ir::value_as(value, param.ty, &module.structs)
+            }
+            Some(ParamValue::Graph(name)) => graph_param(graph, name, overrides)
+                .and_then(|value| entelechy_ir::value_as(&value, param.ty, &module.structs)),
+            None => Some(param.default.clone()),
+        })
+        .collect()
 }
 
 /// The values of a producer's extent params ([`entelechy_ir::extent_params`]):

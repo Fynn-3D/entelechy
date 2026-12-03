@@ -946,3 +946,238 @@ fn indirect_rows_spec_parses_bounded_tile_worklist_domains() {
         .unwrap();
     assert_eq!(resolved, Domain::Rows(150 * 64));
 }
+
+#[test]
+fn runs_off_device_accounts_for_device_externals_state_edges_and_small_chains() {
+    struct DeviceStub;
+    impl Backend for DeviceStub {
+        fn name(&self) -> &'static str {
+            "device"
+        }
+        fn has_device(&self) -> bool {
+            true
+        }
+        fn prepare(&self, module: &Validated) -> Result<Box<dyn Prepared>, String> {
+            Stub.prepare(module)
+        }
+        fn execute(
+            &self,
+            prepared: &dyn Prepared,
+            module: &Validated,
+            invocation: &Invocation,
+            scope: &mut Scope<'_>,
+        ) -> Result<Vec<Handle>, ExecutionError> {
+            Stub.execute(prepared, module, invocation, scope)
+        }
+    }
+
+    let mut runtime = Runtime::with_backends(1 << 20, Box::new(DeviceStub), Some(Box::new(Stub)));
+    runtime
+        .load(kernel("test.src@1", 0.1, false, &[]), "")
+        .unwrap();
+    runtime
+        .load(kernel("test.read@1", 0.2, true, &[]), "")
+        .unwrap();
+
+    let schema = entelechy_ir::schema_of(Type::Vec4, &[]).unwrap();
+    let host_ext = runtime
+        .host_mut()
+        .adopt(
+            entelechy_abi::FieldData::from_storage(schema.clone(), Domain::Rows(4), vec![0u32; 16])
+                .unwrap(),
+        )
+        .unwrap();
+    let device_ext = runtime
+        .host_mut()
+        .adopt_resident(schema, Domain::Grid(256, 256), Box::new(()))
+        .unwrap();
+
+    // 1. Pure `few` node + self-loop `<~` state `few` node.
+    let mut zero = node("zero", "test.src@1", None);
+    zero.domain = Some(DomainSpec::Literal(Domain::Rows(1)));
+    let self_state = Node {
+        id: id("self_state"),
+        kernel: "test.read@1".parse().unwrap(),
+        inputs: BTreeMap::from([(
+            "source".into(),
+            Binding::Previous {
+                source: Source::Node {
+                    node: id("self_state"),
+                    port: "result".into(),
+                },
+                initial: Source::Node {
+                    node: id("zero"),
+                    port: "result".into(),
+                },
+                migration: None,
+            },
+        )]),
+        params: BTreeMap::new(),
+        domain: Some(DomainSpec::Literal(Domain::Rows(1))),
+        is_async: false,
+        awake: Vec::new(),
+        at: None,
+    };
+
+    // 2. Host external reader stays `few`; device-only external reader and its
+    // downstream `domain = 1` consumer stay on the device.
+    let reads_host_ext = Node {
+        id: id("reads_host_ext"),
+        kernel: "test.read@1".parse().unwrap(),
+        inputs: BTreeMap::from([(
+            "source".into(),
+            Binding::Now(Source::External("host_ext".into())),
+        )]),
+        params: BTreeMap::new(),
+        domain: Some(DomainSpec::Literal(Domain::Rows(1))),
+        is_async: false,
+        awake: Vec::new(),
+        at: None,
+    };
+    let reads_dev_ext = Node {
+        id: id("reads_dev_ext"),
+        kernel: "test.read@1".parse().unwrap(),
+        inputs: BTreeMap::from([(
+            "source".into(),
+            Binding::Now(Source::External("dev_ext".into())),
+        )]),
+        params: BTreeMap::new(),
+        domain: Some(DomainSpec::Literal(Domain::Rows(1))),
+        is_async: false,
+        awake: Vec::new(),
+        at: None,
+    };
+    let mut after_dev_ext = node("after_dev_ext", "test.read@1", Some("reads_dev_ext"));
+    after_dev_ext.domain = Some(DomainSpec::Literal(Domain::Rows(1)));
+
+    // 3. Large GPU node (`work > small_budget`) feeding a `<~` state edge
+    // whose initial source is off-device (`zero`): fix-point removes both
+    // `gpu_feedback` and `after_gpu_feedback` from `few` and `small`.
+    let mut big_gpu = node("big_gpu", "test.src@1", None);
+    big_gpu.domain = Some(DomainSpec::Literal(Domain::Grid(1024, 1024)));
+    let gpu_feedback = Node {
+        id: id("gpu_feedback"),
+        kernel: "test.read@1".parse().unwrap(),
+        inputs: BTreeMap::from([(
+            "source".into(),
+            Binding::Previous {
+                source: Source::Node {
+                    node: id("big_gpu"),
+                    port: "result".into(),
+                },
+                initial: Source::Node {
+                    node: id("zero"),
+                    port: "result".into(),
+                },
+                migration: None,
+            },
+        )]),
+        params: BTreeMap::new(),
+        domain: Some(DomainSpec::Literal(Domain::Rows(1))),
+        is_async: false,
+        awake: Vec::new(),
+        at: None,
+    };
+    let mut after_gpu_feedback = node("after_gpu_feedback", "test.read@1", Some("gpu_feedback"));
+    after_gpu_feedback.domain = Some(DomainSpec::Literal(Domain::Rows(1)));
+
+    // 4. Unsupplied external falling back to `big_gpu`: stays on the device.
+    let reads_gpu_fallback = Node {
+        id: id("reads_gpu_fallback"),
+        kernel: "test.read@1".parse().unwrap(),
+        inputs: BTreeMap::from([(
+            "source".into(),
+            Binding::Now(Source::External("missing_gpu".into())),
+        )]),
+        params: BTreeMap::new(),
+        domain: Some(DomainSpec::Literal(Domain::Rows(1))),
+        is_async: false,
+        awake: Vec::new(),
+        at: None,
+    };
+
+    // 5. Small-budget chain (`domain = 200`, low typical work <= small_budget)
+    // feeding a `domain = 1` node (`after_small`): neither suppresses device
+    // builds (`few`), both are classified in `small` for parallel ordered warm.
+    let mut small_prod = node("small_prod", "test.src@1", None);
+    small_prod.domain = Some(DomainSpec::Literal(Domain::Rows(200)));
+    let mut after_small = node("after_small", "test.read@1", Some("small_prod"));
+    after_small.domain = Some(DomainSpec::Literal(Domain::Rows(1)));
+
+    let mut scene = graph(
+        vec![
+            zero,
+            self_state,
+            reads_host_ext,
+            reads_dev_ext,
+            after_dev_ext,
+            big_gpu,
+            gpu_feedback,
+            after_gpu_feedback,
+            reads_gpu_fallback,
+            small_prod,
+            after_small,
+        ],
+        "big_gpu",
+    );
+    scene.externals = vec!["host_ext".into(), "dev_ext".into(), "missing_gpu".into()];
+    scene.fallbacks.push((
+        "missing_gpu".into(),
+        Source::Node {
+            node: id("big_gpu"),
+            port: "result".into(),
+        },
+    ));
+    scene.order().expect("test graph must order cleanly");
+
+    let externals = BTreeMap::from([
+        ("host_ext".into(), host_ext),
+        ("dev_ext".into(), device_ext),
+    ]);
+    let mut evaluator = Evaluator::new();
+    let off = evaluator.runs_off_device(
+        &scene,
+        &runtime,
+        &externals,
+        &BTreeMap::new(),
+        &Context::default(),
+    );
+
+    assert!(off.few.contains(&id("zero")), "{off:?}");
+    assert!(off.few.contains(&id("self_state")), "{off:?}");
+    assert!(off.few.contains(&id("reads_host_ext")), "{off:?}");
+
+    for held_on_device in [
+        "reads_dev_ext",
+        "after_dev_ext",
+        "big_gpu",
+        "gpu_feedback",
+        "after_gpu_feedback",
+        "reads_gpu_fallback",
+    ] {
+        assert!(
+            !off.few.contains(&id(held_on_device)),
+            "{held_on_device}: {off:?}"
+        );
+        assert!(
+            !off.small.contains(&id(held_on_device)),
+            "{held_on_device}: {off:?}"
+        );
+    }
+
+    assert!(!off.few.contains(&id("small_prod")), "{off:?}");
+    assert!(!off.few.contains(&id("after_small")), "{off:?}");
+    assert!(off.small.contains(&id("small_prod")), "{off:?}");
+    assert!(off.small.contains(&id("after_small")), "{off:?}");
+
+    assert_eq!(
+        evaluator.runs_few(
+            &scene,
+            &runtime,
+            &externals,
+            &BTreeMap::new(),
+            &Context::default(),
+        ),
+        off.few
+    );
+}

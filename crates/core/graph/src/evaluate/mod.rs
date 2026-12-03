@@ -306,6 +306,22 @@ pub struct Placed {
     pub held_on_device: u64,
 }
 
+/// Nodes predicted before execution to execute on the ordered backend rather
+/// than the main device ([`Evaluator::runs_off_device`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OffDevice {
+    /// `Map`/`Scan` nodes over [`entelechy_kernel::FEW_ELEMENTS`] or fewer
+    /// elements whose transitive inputs stay off the device. A Kernel used
+    /// only by `few` nodes skips device pipeline compilation at load time.
+    pub few: BTreeSet<NodeId>,
+    /// Nodes outside `few` whose estimated work fits within
+    /// [`Runtime::small_budget`] (or `<= FEW_ELEMENTS` for reductions,
+    /// prefixes, and scatters) and whose transitive inputs stay off the
+    /// device. Callers may warm these on the ordered backend ahead of Frame 1
+    /// without skipping device builds.
+    pub small: BTreeSet<NodeId>,
+}
+
 /// State ports carried into a new layout: the reading node, its port,
 /// and the Kernel that carried it.
 pub type Migrated = Vec<(NodeId, String, KernelId)>;
@@ -1410,28 +1426,39 @@ impl Evaluator {
         Some(cached.outputs[index])
     }
 
-    /// The nodes the runtime will give its ordered backend however the
-    /// graph is placed, as far as is known before anything runs: each runs
-    /// over [`entelechy_kernel::FEW_ELEMENTS`] or fewer elements, and what
-    /// it reads now is the caller's, state, or such a node's, nothing a
-    /// device made in the evaluation. None where the runtime keeps every run
-    /// on its main backend. A Kernel only these run needs nothing built on
-    /// the main backend's device.
-    pub fn runs_few(
+    /// The nodes predicted before execution to run on the ordered backend
+    /// rather than the main device ([`OffDevice`]).
+    ///
+    /// - `few`: `Map`/`Scan` nodes over [`entelechy_kernel::FEW_ELEMENTS`] or
+    ///   fewer elements that read nothing living on the device (neither a
+    ///   device node, nor a device-only external input, nor a `<~` state edge
+    ///   fed by a device node or device-only Field). A Kernel used only by
+    ///   `few` nodes needs no device pipeline built at load time.
+    /// - `small`: nodes outside `few` whose estimated work fits within
+    ///   [`Runtime::small_budget`] (or `<= FEW_ELEMENTS` for reductions,
+    ///   prefixes, and scatters) and whose transitive inputs stay off the
+    ///   device. Callers may warm these on the ordered backend in parallel
+    ///   ahead of Frame 1 without suppressing device pipelines.
+    pub fn runs_off_device(
         &mut self,
         graph: &impl AsGraph,
         runtime: &Runtime,
         externals: &BTreeMap<String, Handle>,
         overrides: &BTreeMap<String, Value>,
         context: &Context,
-    ) -> BTreeSet<NodeId> {
-        let mut few = BTreeSet::new();
-        let (graph, shared) = (graph.graph(), graph.shared());
+    ) -> OffDevice {
+        let mut out = OffDevice::default();
         if !runtime.routes_few() {
-            return few;
+            return out;
         }
+        let substituted = self.with_fallbacks(graph, externals);
+        let shared = match &substituted {
+            Some(substituted) => Some(substituted),
+            None => graph.shared(),
+        };
+        let graph = substituted.as_deref().unwrap_or(graph.graph());
         let Ok(order) = self.order_of(graph, shared) else {
-            return few;
+            return out;
         };
         let nodes: BTreeMap<&NodeId, usize> = graph
             .nodes
@@ -1439,8 +1466,51 @@ impl Evaluator {
             .enumerate()
             .map(|(at, node)| (&node.id, at))
             .collect();
+        let small_budget = runtime.small_budget();
+        let handle_on_device = |handle: Handle| {
+            runtime.host().data(handle).is_err()
+                && runtime.host().resident(handle).ok().flatten().is_some()
+        };
+        let source_on_device = |source: &Source, off_device: &BTreeSet<NodeId>| -> bool {
+            match source {
+                Source::Node { node, .. } => !off_device.contains(node),
+                Source::External(name) => {
+                    externals.get(name).copied().is_some_and(handle_on_device)
+                }
+            }
+        };
+        let binding_on_device =
+            |binding: &Binding, off_device: &BTreeSet<NodeId>, check_state_source: bool| -> bool {
+                match binding {
+                    Binding::Now(source) => source_on_device(source, off_device),
+                    Binding::Previous {
+                        source, initial, ..
+                    } => {
+                        if let Source::Node { node: src, port } = source
+                            && let Some(committed) =
+                                self.ledger.committed(&(src.clone(), port.clone()))
+                            && handle_on_device(committed)
+                        {
+                            return true;
+                        }
+                        if source_on_device(initial, off_device) {
+                            return true;
+                        }
+                        check_state_source && source_on_device(source, off_device)
+                    }
+                }
+            };
+
         let mut domains = BTreeMap::new();
-        let mut off_device = BTreeSet::new();
+        // `off_device_few` holds statically routed nodes plus `few` candidates
+        // alone, so `few` stays strictly conservative about skipping device
+        // pipeline builds. `off_device_any` additionally includes `small`
+        // candidates so chains of small CPU/JIT nodes are warmed together.
+        let mut off_device_few = BTreeSet::new();
+        let mut off_device_any = BTreeSet::new();
+        let mut few_candidates: Vec<usize> = Vec::new();
+        let mut small_candidates: Vec<usize> = Vec::new();
+
         for &at in order.iter() {
             let node = &graph.nodes[at];
             let Some(version) = runtime.kernel(&node.kernel) else {
@@ -1453,30 +1523,131 @@ impl Evaluator {
                 domains.insert(node.id.clone(), extent);
             }
             if runtime.placement(&version).routed.is_some() {
-                off_device.insert(node.id.clone());
+                off_device_few.insert(node.id.clone());
+                off_device_any.insert(node.id.clone());
                 continue;
             }
+            let Some(module) = version.module() else {
+                continue;
+            };
             // A reduction, a prefix and a scatter run over more than their
-            // output says: only a map's and a scan's runs are counted here.
+            // output says: only a map's and a scan's runs skip device builds.
             let counted = matches!(
-                version.manifest().mode,
+                module.manifest.mode,
                 entelechy_ir::Mode::Map | entelechy_ir::Mode::Scan
             );
-            let reads_device = node.inputs.values().any(|binding| match binding {
-                Binding::Now(Source::Node { node, .. }) => !off_device.contains(node),
-                _ => false,
-            });
+            let reads_device_few = node
+                .inputs
+                .values()
+                .any(|binding| binding_on_device(binding, &off_device_few, false));
             if counted
-                && !reads_device
+                && !reads_device_few
                 && planned
                     .runs
                     .is_some_and(|runs| runs.count() as u64 <= entelechy_kernel::FEW_ELEMENTS)
             {
-                off_device.insert(node.id.clone());
-                few.insert(node.id.clone());
+                off_device_few.insert(node.id.clone());
+                off_device_any.insert(node.id.clone());
+                few_candidates.push(at);
+                continue;
+            }
+            let reads_device_any = node
+                .inputs
+                .values()
+                .any(|binding| binding_on_device(binding, &off_device_any, false));
+            if reads_device_any {
+                continue;
+            }
+            let (Some(elements), Some(carried)) = (planned.elements, planned.carried) else {
+                continue;
+            };
+            let typical = if module.typical_reads_params() {
+                let Some(resolved) = plan::resolved_params(graph, node, module, overrides) else {
+                    continue;
+                };
+                module.typical_work_given(&resolved)
+            } else {
+                module.typical_work()
+            };
+            let work = elements.saturating_mul(typical).saturating_add(carried);
+            if elements.max(carried) <= entelechy_kernel::FEW_ELEMENTS || work <= small_budget {
+                off_device_any.insert(node.id.clone());
+                small_candidates.push(at);
             }
         }
-        few
+
+        // Fix-point pass: drop any `few` candidate whose `<~` state source (or
+        // transitively invalidated upstream input) lives on the device, so
+        // device-held state readers build their device pipelines ahead of time.
+        loop {
+            let mut changed = false;
+            few_candidates.retain(|&at| {
+                let node = &graph.nodes[at];
+                let reads_device = node
+                    .inputs
+                    .values()
+                    .any(|binding| binding_on_device(binding, &off_device_few, true));
+                if reads_device {
+                    off_device_few.remove(&node.id);
+                    small_candidates.push(at);
+                    changed = true;
+                    false
+                } else {
+                    true
+                }
+            });
+            if !changed {
+                break;
+            }
+        }
+        loop {
+            let mut changed = false;
+            small_candidates.retain(|&at| {
+                let node = &graph.nodes[at];
+                let reads_device = node
+                    .inputs
+                    .values()
+                    .any(|binding| binding_on_device(binding, &off_device_any, true));
+                if reads_device {
+                    off_device_any.remove(&node.id);
+                    changed = true;
+                    false
+                } else {
+                    true
+                }
+            });
+            if !changed {
+                break;
+            }
+        }
+
+        out.few = few_candidates
+            .into_iter()
+            .map(|at| graph.nodes[at].id.clone())
+            .collect();
+        out.small = small_candidates
+            .into_iter()
+            .map(|at| graph.nodes[at].id.clone())
+            .collect();
+        out
+    }
+
+    /// The nodes the runtime will give its ordered backend however the
+    /// graph is placed, as far as is known before anything runs: each runs
+    /// over [`entelechy_kernel::FEW_ELEMENTS`] or fewer elements, and what
+    /// it reads now or through `<~` state is off the device. None where the
+    /// runtime keeps every run on its main backend. A Kernel only these run
+    /// needs nothing built on the main backend's device.
+    pub fn runs_few(
+        &mut self,
+        graph: &impl AsGraph,
+        runtime: &Runtime,
+        externals: &BTreeMap<String, Handle>,
+        overrides: &BTreeMap<String, Value>,
+        context: &Context,
+    ) -> BTreeSet<NodeId> {
+        self.runs_off_device(graph, runtime, externals, overrides, context)
+            .few
     }
 
     /// What would execute for `graph` now under `context` (its window and

@@ -1712,6 +1712,12 @@ impl Runtime {
         self.small = operations;
     }
 
+    /// The operation budget below which pure Host-input runs route to the
+    /// ordered backend ([`Runtime::set_small`]).
+    pub fn small_budget(&self) -> u64 {
+        self.small
+    }
+
     /// Sets the Kernels whose runs go to the ordered backend while the
     /// main one has not finished them ([`Backend::finished`]), and to the
     /// main one from the run after it has: what a device's compiler still
