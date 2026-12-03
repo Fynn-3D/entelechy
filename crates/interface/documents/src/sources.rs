@@ -1049,6 +1049,17 @@ pub(crate) fn reached_key(store: &dyn Store, kernel: &Kernel) -> String {
     hashed(store, &reached.structs, &reached.types, &reached.functions)
 }
 
+/// Trims `kernel` to its reached declarations and hashes them in one
+/// [`Kernel::reached`] pass.
+pub(crate) fn trim_and_key(store: &dyn Store, kernel: &Kernel) -> (Kernel, String) {
+    let trimmed = kernel.trimmed();
+    let structs: Vec<&entelechy_language::StructDecl> = trimmed.structs.iter().collect();
+    let types: Vec<&entelechy_language::TypeAlias> = trimmed.types.iter().collect();
+    let functions: Vec<&entelechy_language::FnDecl> = trimmed.functions.iter().collect();
+    let key = hashed(store, &structs, &types, &functions);
+    (trimmed, key)
+}
+
 fn hashed(
     store: &dyn Store,
     structs: &[&entelechy_language::StructDecl],

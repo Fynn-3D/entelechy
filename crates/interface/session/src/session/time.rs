@@ -532,6 +532,7 @@ impl Session {
         });
         let mut scene_loaded = false;
         let mut published_paths: Vec<PathBuf> = Vec::new();
+        let mut seen_published: BTreeSet<PathBuf> = BTreeSet::new();
         let mut rejected_paths: BTreeSet<PathBuf> = BTreeSet::new();
         {
             let docs = self.backing.docs_mut();
@@ -555,7 +556,9 @@ impl Session {
                             .unwrap_or_default();
                         docs.history
                             .published(id, *generation, &source, document(path));
-                        published_paths.push(path.clone());
+                        if seen_published.insert(path.clone()) {
+                            published_paths.push(path.clone());
+                        }
                     }
                     Event::Retired { path, id } => docs.history.retired(id, document(path)),
                     Event::SceneLoaded => scene_loaded = true,
@@ -585,17 +588,39 @@ impl Session {
         if !published_paths.is_empty() {
             let store = self.store();
             let root = self.backing.docs().scene.root();
+            let dir = root.parent().unwrap_or_else(|| Path::new("."));
+            let home = store.canonical(dir).unwrap_or_else(|_| store.whole(dir));
+            let package_dirs: Vec<PathBuf> = store
+                .packages()
+                .iter()
+                .map(|packages| {
+                    store
+                        .canonical(packages)
+                        .unwrap_or_else(|_| store.whole(packages))
+                })
+                .collect();
             let root_canon = store.canonical(root).unwrap_or_else(|_| store.whole(root));
             let mut updated: Vec<(PathBuf, String)> = Vec::new();
+            let mut seen_landed: BTreeSet<PathBuf> = BTreeSet::new();
+            let mut skipped_whole: BTreeSet<PathBuf> = BTreeSet::new();
+            let mut accepted_whole: BTreeSet<PathBuf> = BTreeSet::new();
             let mut note = |path: &Path, expected: Option<Option<Stamp>>| {
-                let Ok(landed) = self.composable(&store.whole(path)) else {
+                let whole = store.whole(path);
+                if skipped_whole.contains(&whole) || accepted_whole.contains(&whole) {
+                    return;
+                }
+                let Ok(landed) =
+                    super::docs::composable_within(store, dir, &home, &package_dirs, &whole)
+                else {
+                    skipped_whole.insert(whole);
                     return;
                 };
                 if landed == root_canon
                     || landed.extension().and_then(|e| e.to_str()) == Some("replay")
                     || rejected_paths.contains(&landed)
-                    || updated.iter().any(|(seen, _)| *seen == landed)
+                    || seen_landed.contains(&landed)
                 {
+                    skipped_whole.insert(whole);
                     return;
                 }
                 if let Some(stamp) = expected
@@ -603,10 +628,10 @@ impl Session {
                 {
                     return;
                 }
-                if store.document(&landed).is_ok()
-                    && let Ok(text) = store.read_text(&landed)
-                {
-                    updated.push((landed, text));
+                if let Ok((text, _)) = store.document_with_text(&landed) {
+                    seen_landed.insert(landed.clone());
+                    accepted_whole.insert(whole);
+                    updated.push((landed, (*text).clone()));
                 }
             };
             let mut root_published = false;

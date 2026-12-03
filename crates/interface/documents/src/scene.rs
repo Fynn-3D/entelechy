@@ -1518,9 +1518,9 @@ fn read_library(
 ) -> (Read, Depends) {
     let mut depends = None;
     let mut said = Vec::new();
-    let text = match store.read_text(&path) {
-        Ok(text) => text,
-        Err(error) => {
+    let (text, cached) = match store.document_with_text(&path) {
+        Ok(found) => found,
+        Err(crate::store::DocumentError::Io(error)) => {
             said.push(Event::Rejected {
                 path: path.clone(),
                 error: Diagnostic::new(error.to_string()),
@@ -1535,10 +1535,7 @@ fn read_library(
                 depends,
             );
         }
-    };
-    let document = match entelechy_language::parse_document(&text) {
-        Ok(document) => document,
-        Err(error) => {
+        Err(crate::store::DocumentError::Parse(error)) => {
             said.push(Event::Rejected {
                 path: path.clone(),
                 error: Diagnostic::from(&error),
@@ -1554,7 +1551,7 @@ fn read_library(
             );
         }
     };
-    if !is_library(&document) {
+    if !is_library(&cached) {
         said.push(Event::Rejected {
             path: path.clone(),
             error: Diagnostic {
@@ -1577,7 +1574,7 @@ fn read_library(
         .parent()
         .unwrap_or_else(|| Path::new("."))
         .to_path_buf();
-    let mut document = document;
+    let mut document = (*cached).clone();
     let naming = Naming::sharing(store, Arc::clone(named));
     match naming.within(
         Some(&path),

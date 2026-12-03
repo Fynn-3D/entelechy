@@ -93,9 +93,10 @@ pub struct Kernels {
     /// Kernels compiled, and prepared when new, ahead of staging this
     /// sync ([`Kernels::prime`]).
     primed: BTreeMap<KernelId, Primed>,
-    /// What each Kernel [`Kernels::prime`] saw this sync reaches, by its
-    /// id and text: staging the same Kernel finds it here.
-    reaches_now: BTreeMap<(KernelId, String), String>,
+    /// What each Kernel [`Kernels::prime`] saw this sync reaches (both its
+    /// hash key and trimmed AST), by its id and text: staging the same Kernel
+    /// takes both directly without recomputing `Kernel::reached`.
+    reaches_now: BTreeMap<(KernelId, String), (String, Kernel)>,
     /// The Kernels a document defines that its last change could not
     /// publish, each with the first reason it was refused (`path:line:col:
     /// message`); gone once the Kernel is published.
@@ -142,7 +143,7 @@ pub(crate) struct Ledger {
 /// ([`Kernels::take_made`]).
 pub(crate) struct Made {
     primed: Vec<(KernelId, Primed)>,
-    reaches: Vec<((KernelId, String), String)>,
+    reaches: Vec<((KernelId, String), (String, Kernel))>,
 }
 
 impl Ledger {
@@ -157,20 +158,20 @@ impl Ledger {
                 }
             }
         }
-        let keys: Vec<String> = if distinct.len() < 2 {
+        let trimmed_and_keys: Vec<(Kernel, String)> = if distinct.len() < 2 {
             distinct
                 .iter()
-                .map(|(_, d)| crate::sources::reached_key(store, &d.kernel))
+                .map(|(_, d)| crate::sources::trim_and_key(store, &d.kernel))
                 .collect()
         } else {
             crate::spread::map(&distinct, |(_, d)| {
-                crate::sources::reached_key(store, &d.kernel)
+                crate::sources::trim_and_key(store, &d.kernel)
             })
         };
         let mut reaches_now = Vec::with_capacity(distinct.len());
         let mut jobs: Vec<(&Path, &Defined, String, Option<Arc<KernelVersion>>)> = Vec::new();
-        for ((path, d), reaches) in distinct.into_iter().zip(keys) {
-            reaches_now.push(((d.id.clone(), d.text.clone()), reaches.clone()));
+        for ((path, d), (trimmed, reaches)) in distinct.into_iter().zip(trimmed_and_keys) {
+            reaches_now.push(((d.id.clone(), d.text.clone()), (reaches.clone(), trimmed)));
             let running = self.running.get(&d.id).cloned();
             let unchanged = self.documents.get(path).is_some_and(|before| {
                 before.kernels.get(&d.id) == Some(&d.text)
@@ -660,7 +661,15 @@ impl Kernels {
                 }
                 None => {}
             }
-            asts.insert(id.clone(), kernel.trimmed());
+            let precomputed = self.reaches_now.remove(&(id.clone(), text.clone()));
+            let (reaches, trimmed) = match precomputed {
+                Some((reaches, trimmed)) => (reaches, trimmed),
+                None => {
+                    let (trimmed, reaches) = crate::sources::trim_and_key(store, &kernel);
+                    (reaches, trimmed)
+                }
+            };
+            asts.insert(id.clone(), trimmed);
             if let Some(owner) = self.owners.get(&id)
                 && owner != path
             {
@@ -678,10 +687,6 @@ impl Kernels {
             let same_text = previous.get(&id) == Some(&text);
             // What it reaches of what it inherits: a declaration it does
             // not reach changing changes nothing it compiles to.
-            let reaches = match self.reaches_now.get(&(id.clone(), text.clone())) {
-                Some(reaches) => reaches.clone(),
-                None => crate::sources::reached_key(store, &kernel),
-            };
             let same_reach = before.reached.get(&id) == Some(&reaches);
             reached.insert(id.clone(), reaches.clone());
             if same_text && same_reach && runtime.kernel(&id).is_some() {

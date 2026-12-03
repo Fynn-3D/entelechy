@@ -14,6 +14,57 @@ use entelechy_kernel::{Expect, KernelId, Runtime};
 use super::{BEST, Backing, Claim, Docs, Session, TURN};
 use crate::{Limits, Publishing, SessionError};
 
+/// Resolves `path` (relative to `dir` or whole) as a document a compose may
+/// write under `home` and outside every directory in `package_dirs`.
+pub(super) fn composable_within(
+    store: &dyn Store,
+    dir: &Path,
+    home: &Path,
+    package_dirs: &[PathBuf],
+    path: &Path,
+) -> Result<PathBuf, String> {
+    let wanted = store.whole(&dir.join(path));
+    if !matches!(
+        wanted.extension().and_then(|e| e.to_str()),
+        Some("ent" | "esn" | "replay")
+    ) {
+        return Err(format!(
+            "`{}` is not a document: a compose writes `.ent`, `.esn` and `.replay` files",
+            path.display()
+        ));
+    }
+    let mut existing = wanted.clone();
+    let mut rest = Vec::new();
+    while store.kind(&existing).is_none() {
+        let (Some(up), Some(name)) = (existing.parent(), existing.file_name()) else {
+            break;
+        };
+        rest.push(name.to_owned());
+        existing = up.to_path_buf();
+    }
+    let mut landed = store.canonical(&existing).unwrap_or(existing);
+    for name in rest.iter().rev() {
+        landed.push(name);
+    }
+    if !landed.starts_with(home) {
+        return Err(format!(
+            "`{}` is outside the scene's directory `{}`: a compose writes the scene's documents there and nowhere else",
+            path.display(),
+            home.display()
+        ));
+    }
+    for packages in package_dirs {
+        if landed.starts_with(packages) {
+            return Err(format!(
+                "`{}` is in the package directory `{}`: a package is kept as it was found, not composed",
+                path.display(),
+                packages.display()
+            ));
+        }
+    }
+    Ok(landed)
+}
+
 impl Session {
     /// Creates a CPU-backed session; [`Session::sync`] loads files.
     /// `library` is an extra directory or file of Kernels.
@@ -665,49 +716,16 @@ impl Session {
             .parent()
             .unwrap_or_else(|| Path::new("."));
         let home = store.canonical(dir).unwrap_or_else(|_| store.whole(dir));
-        let wanted = store.whole(&dir.join(path));
-        if !matches!(
-            wanted.extension().and_then(|e| e.to_str()),
-            Some("ent" | "esn" | "replay")
-        ) {
-            return Err(format!(
-                "`{}` is not a document: a compose writes `.ent`, `.esn` and `.replay` files",
-                path.display()
-            ));
-        }
-        let mut existing = wanted.clone();
-        let mut rest = Vec::new();
-        while store.kind(&existing).is_none() {
-            let (Some(up), Some(name)) = (existing.parent(), existing.file_name()) else {
-                break;
-            };
-            rest.push(name.to_owned());
-            existing = up.to_path_buf();
-        }
-        let mut landed = store.canonical(&existing).unwrap_or(existing);
-        for name in rest.iter().rev() {
-            landed.push(name);
-        }
-        if !landed.starts_with(&home) {
-            return Err(format!(
-                "`{}` is outside the scene's directory `{}`: a compose writes the scene's documents there and nowhere else",
-                path.display(),
-                home.display()
-            ));
-        }
-        for packages in store.packages() {
-            let packages = store
-                .canonical(packages)
-                .unwrap_or_else(|_| store.whole(packages));
-            if landed.starts_with(&packages) {
-                return Err(format!(
-                    "`{}` is in the package directory `{}`: a package is kept as it was found, not composed",
-                    path.display(),
-                    packages.display()
-                ));
-            }
-        }
-        Ok(landed)
+        let package_dirs: Vec<PathBuf> = store
+            .packages()
+            .iter()
+            .map(|packages| {
+                store
+                    .canonical(packages)
+                    .unwrap_or_else(|_| store.whole(packages))
+            })
+            .collect();
+        composable_within(store, dir, &home, &package_dirs, path)
     }
 
     /// The document a compose names by `path` ([`Session::composable`]):

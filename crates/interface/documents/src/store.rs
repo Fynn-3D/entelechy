@@ -346,35 +346,52 @@ pub struct Parsed {
         std::sync::Arc<Mutex<std::collections::HashMap<String, crate::check::UsedChecked>>>,
 }
 
-/// A document as parsed, and the stamp of the text it was parsed from.
+/// A document as parsed, its source text, and the stamp of the text it was parsed from.
 #[cfg(feature = "documents")]
-type ParsedAt = (Stamp, std::sync::Arc<entelechy_language::Document>);
+type ParsedAt = (
+    Stamp,
+    std::sync::Arc<String>,
+    std::sync::Arc<entelechy_language::Document>,
+);
+
+/// Why [`Store::document_with_text`] could not return a parsed document.
+#[cfg(feature = "documents")]
+#[derive(Debug)]
+pub enum DocumentError {
+    /// Reading the file failed.
+    Io(io::Error),
+    /// Parsing the file's text failed.
+    Parse(entelechy_language::ParseError),
+}
 
 impl dyn Store + '_ {
-    /// The document at `path`, parsed; an error names the path. A store
-    /// that keeps parsed documents parses a file once per stamp.
+    /// The document at `path` together with its source text, parsed once per
+    /// stamp when the store keeps [`Parsed`] documents.
     #[cfg(feature = "documents")]
-    pub fn document(
+    pub fn document_with_text(
         &self,
         path: &Path,
-    ) -> Result<std::sync::Arc<entelechy_language::Document>, String> {
+    ) -> Result<
+        (
+            std::sync::Arc<String>,
+            std::sync::Arc<entelechy_language::Document>,
+        ),
+        DocumentError,
+    > {
         let stamp = self.stamp(path);
         if let (Some(parsed), Some(stamp)) = (self.parsed(), stamp)
-            && let Some((seen, document)) = parsed
+            && let Some((seen, text, document)) = parsed
                 .documents
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .get(path)
             && *seen == stamp
         {
-            return Ok(std::sync::Arc::clone(document));
+            return Ok((std::sync::Arc::clone(text), std::sync::Arc::clone(document)));
         }
-        let text = self
-            .read_text(path)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let text = std::sync::Arc::new(self.read_text(path).map_err(DocumentError::Io)?);
         let document = std::sync::Arc::new(
-            entelechy_language::parse_document(&text)
-                .map_err(|e| format!("{}:{e}", path.display()))?,
+            entelechy_language::parse_document(&text).map_err(DocumentError::Parse)?,
         );
         if let (Some(parsed), Some(stamp)) = (self.parsed(), stamp) {
             parsed
@@ -383,10 +400,29 @@ impl dyn Store + '_ {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert(
                     path.to_path_buf(),
-                    (stamp, std::sync::Arc::clone(&document)),
+                    (
+                        stamp,
+                        std::sync::Arc::clone(&text),
+                        std::sync::Arc::clone(&document),
+                    ),
                 );
         }
-        Ok(document)
+        Ok((text, document))
+    }
+
+    /// The document at `path`, parsed; an error names the path. A store
+    /// that keeps parsed documents parses a file once per stamp.
+    #[cfg(feature = "documents")]
+    pub fn document(
+        &self,
+        path: &Path,
+    ) -> Result<std::sync::Arc<entelechy_language::Document>, String> {
+        self.document_with_text(path)
+            .map(|(_, document)| document)
+            .map_err(|error| match error {
+                DocumentError::Io(e) => format!("{}: {e}", path.display()),
+                DocumentError::Parse(e) => format!("{}:{e}", path.display()),
+            })
     }
 
     /// The file's text.
@@ -704,10 +740,12 @@ impl Store for Disk {
     }
 
     fn whole(&self, path: &Path) -> PathBuf {
-        match std::env::current_dir() {
-            Ok(dir) if path.is_relative() => folded(&dir.join(path)),
-            _ => folded(path),
+        if path.is_relative()
+            && let Ok(dir) = std::env::current_dir()
+        {
+            return folded(&dir.join(path));
         }
+        folded(path)
     }
 }
 
@@ -1637,5 +1675,26 @@ mod parsed_tests {
             .unwrap();
         let changed = store.document(path).unwrap();
         assert_eq!(changed.functions[0].name.value, "g");
+    }
+
+    #[test]
+    fn document_with_text_shares_cached_text_and_ast_without_rereading() {
+        let counting = Counting::default();
+        let path = Path::new("/s/lib.ent");
+        counting
+            .files
+            .put(path, b"fn f(x: Float) -> Float { return x; }".to_vec());
+        let store: &dyn Store = &counting;
+        let (text1, doc1) = store.document_with_text(path).unwrap();
+        let (text2, doc2) = store.document_with_text(path).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&text1, &text2));
+        assert!(std::sync::Arc::ptr_eq(&doc1, &doc2));
+        assert_eq!(counting.reads.load(Ordering::Relaxed), 1);
+
+        let disk = Disk::default();
+        assert_eq!(
+            disk.whole(Path::new("/a/b/../c/./lib.ent")),
+            PathBuf::from("/a/c/lib.ent")
+        );
     }
 }
