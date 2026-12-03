@@ -80,6 +80,50 @@ impl Backend for &'static Device {
 }
 
 #[test]
+fn a_fused_group_is_pre_fused_and_built_ahead_without_building_absorbed_producers() {
+    let dir = std::env::temp_dir().join(format!("entelechy-prefused-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("scene.esn"),
+        "kernel t.ramp@1 { requires { field.write; } output result: Rows<Float>; compute { return float(element()); } }
+kernel t.twice@1 { requires { field.read; field.write; } input x: Rows<Float>; output result: Rows<Float>; compute { return sample(x) * 2.0; } }
+node ramp: t.ramp@1 { domain = 1000; }
+node twice: t.twice@1 { x <- ramp.result; }
+output result <- twice.result;
+",
+    )
+    .unwrap();
+    let device: &'static Device = Box::leak(Box::default());
+    let mut runtime = Runtime::with_backends(
+        1 << 20,
+        Box::new(device),
+        Some(Box::new(entelechy_cpu::CpuBackend)),
+    );
+    runtime.set_small(0);
+    let mut session = Session::open_with(&dir.join("scene.esn"), None, runtime);
+    session.sync();
+    // Frame 0 already executes fused with zero wasted builds of absorbed raw Kernels.
+    let report = session.evaluate(&Context::default()).unwrap();
+    assert!(!report.fused.is_empty(), "Frame 0 runs fused immediately");
+    let builds = device.builds.lock().unwrap().clone();
+    let count = |name: &str| builds.iter().filter(|(id, _)| id == name).count();
+    assert_eq!(count("t.ramp@1"), 0, "{builds:?}");
+    assert_eq!(count("t.twice@1"), 0, "{builds:?}");
+    assert_eq!(count("fused.twice@1"), 1, "{builds:?}");
+    assert!(builds.iter().all(|(_, by)| *by == "finish"), "{builds:?}");
+    let shown: Vec<String> = session
+        .progress()
+        .now()
+        .seeds
+        .iter()
+        .map(|seed| seed.id.to_string())
+        .collect();
+    assert!(shown.iter().any(|id| id == "fused.twice@1"), "{shown:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_fused_group_is_built_as_it_is_prepared_not_by_its_first_run() {
     let dir = std::env::temp_dir().join(format!("entelechy-fused-ahead-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -102,16 +146,22 @@ output result <- twice.result;
     );
     runtime.set_small(0);
     let mut session = Session::open_with(&dir.join("scene.esn"), None, runtime);
+    // Pin `ramp` first so the unfused versions build on sync, then unpin so
+    // the fused group prepares dynamically beside `t.twice@1` after startup.
+    let ramp = entelechy_graph::NodeId("ramp".into());
+    session.pin(ramp.clone());
     session.sync();
+    session.evaluate(&Context::default()).unwrap();
+    session.unpin(&ramp);
     let mut fused = false;
     for _ in 0..4 {
         let report = session.evaluate(&Context::default()).unwrap();
         fused |= !report.fused.is_empty();
         session.sync();
     }
-    assert!(fused, "the two nodes fuse");
-    // The node's version and the group, each built once by finishing,
-    // none by a run.
+    assert!(fused, "the two nodes fuse once unpinned");
+    // The node's version and the dynamically fused group, each built once by
+    // finishing, none by a run.
     let builds = device.builds.lock().unwrap().clone();
     let count = |name: &str| builds.iter().filter(|(id, _)| id == name).count();
     assert_eq!(count("t.twice@1"), 1, "{builds:?}");

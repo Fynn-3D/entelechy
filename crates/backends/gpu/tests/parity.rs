@@ -3635,8 +3635,12 @@ fn hardware_texture_mirroring_matches_cpu_across_2d_3d_aligned_unaligned_and_nar
         compute {
             let uv = (coord() + vec2(0.5, 0.5)) / domain();
             let a = at_linear(g_u8, uv * size(g_u8));
-            let b = at_linear(g_s8, uv * size(g_s8));
-            let c = at_linear(g_f16, uv * size(g_f16));
+            let b = loop 2 with acc = vec2(0.0, 0.0) {
+                acc + at_linear(g_s8, uv * size(g_s8) + vec2(float(index()) * 0.25, 0.0)) * 0.5
+            };
+            let c = loop 2 with acc = vec4(0.0, 0.0, 0.0, 0.0) {
+                acc + at_linear(g_f16, uv * size(g_f16) + vec2(float(index()) * 0.25, 0.0)) * 0.5
+            };
             let p3 = vec3(uv.x, uv.y, fract(uv.x * 1.7 + uv.y * 0.9));
             let d = at_linear(v_f16, p3 * size(v_f16)) + at(v_f16, p3 * size(v_f16));
             let e = at_linear(v_u8, p3 * size(v_u8));
@@ -3831,6 +3835,60 @@ fn hardware_texture_mirroring_matches_cpu_across_2d_3d_aligned_unaligned_and_nar
         entelechy_gpu::wgsl::textured_inputs(&wide_loop, 16),
         vec![0],
         "loop AtLinear on a wide 2D grid should mirror as a hardware texture"
+    );
+
+    // Non-Unorm8 narrow (`f16`/`snorm8`) 2D grids sampled via non-loop AtLinear
+    // stay zero-copy storage buffers when slots allow (avoiding Frame-0 mirror
+    // copies and Frame-1 dynamic recompiles), while `Unorm8` and loop-sampled
+    // narrow grids mirror as hardware textures. When tiny `Rows` packing already
+    // absorbs a storage overflow and spilling cannot eliminate packing, dynamic
+    // non-loop 2D grids stay unpacked storage buffers instead of spilling.
+    let narrow_non_loop = compile(
+        "kernel test.narrow_non_loop@1 {
+            requires { field.read; field.write; }
+            input g_u8: Grid<Vec4 as unorm8>;
+            input g_f16: Grid<Vec4 as f16>;
+            input g_s8: Grid<Vec2 as snorm8>;
+            input g_f16_loop: Grid<Vec4 as f16>;
+            input r0: Rows<Float>;
+            input r1: Rows<Float>;
+            input r2: Rows<Float>;
+            input r3: Rows<Float>;
+            output out: Grid<Vec4>;
+            compute {
+                let uv = (coord() + vec2(0.5, 0.5)) / domain();
+                let u = at_linear(g_u8, uv * size(g_u8));
+                let f = at_linear(g_f16, uv * size(g_f16));
+                let s = at_linear(g_s8, uv * size(g_s8));
+                let l = loop 2 with acc = vec4(0.0, 0.0, 0.0, 0.0) {
+                    acc + at(g_f16_loop, coord() + vec2(float(index()), 0.0))
+                };
+                let r = at(r0, 0) + at(r1, 0) + at(r2, 0) + at(r3, 0);
+                return u + f + vec4(s.x, s.y, r, 0.0) + l;
+            }
+        }",
+    )
+    .unwrap();
+    assert_eq!(
+        entelechy_gpu::wgsl::textured_inputs(&narrow_non_loop, 16),
+        vec![0, 3],
+        "only unorm8 and loop-sampled narrow 2D grids should mirror by default"
+    );
+    // 8 inputs + 1 output = 9 storage buffers; 2 textured (`g_u8`, `g_f16_loop`)
+    // leaves 7 storage buffers. With max_storage = 4 (`over = 3`), the 2 spill
+    // grids cannot eliminate packing (over = 3 > 2), whereas packing the 4 Rows
+    // inputs saves 3 slots (`wide_over = 0`) with zero wide grids packed.
+    assert_eq!(
+        entelechy_gpu::wgsl::textured_inputs_for_limits(&narrow_non_loop, 16, 16, 4),
+        vec![0, 3],
+        "should not spill non-loop f16/snorm8 grids when Rows packing already absorbs the overflow"
+    );
+    // With max_storage = 3 (`over = 4 > rows_saved = 3`), `wide_over = 1` spills
+    // exactly 1 grid to avoid packing wide grids.
+    assert_eq!(
+        entelechy_gpu::wgsl::textured_inputs_for_limits(&narrow_non_loop, 16, 16, 3),
+        vec![0, 1, 3],
+        "should spill exactly wide_over grids once Rows packing is exhausted"
     );
 }
 

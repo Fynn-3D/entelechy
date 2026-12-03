@@ -577,17 +577,25 @@ pub fn bindings(module: &Module) -> (usize, usize) {
 /// that are never read via `Op::Part`, prioritizing workloads where hardware
 /// Morton tiling and 1-cycle unpack outweigh buffer-to-texture mirroring:
 /// - Any 3D `Volume` read via `Op::AtLinear` or `Op::At`.
-/// - Any narrow-encoded (`F16`, `Unorm8`, `Snorm8`) 2D `Grid` read via
-///   `Op::AtLinear` or inside a loop via `Op::At`.
-/// - Any wide (`Word`) 2D `Grid` sampled via `Op::AtLinear` inside a loop
-///   (including through helper calls).
+/// - Any `Unorm8` 2D `Grid` read via `Op::AtLinear` or `Op::At` (including
+///   hardware BC4/BC5/BC7 compressed assets).
+/// - Any narrow-encoded (`F16`, `Snorm8`) 2D `Grid` read inside a loop via
+///   `Op::At` (including through helper calls).
+/// - Any 2D `Grid` (`Word`, `F16`, `Unorm8`, `Snorm8`) sampled via
+///   `Op::AtLinear` inside a loop (including through helper calls).
+///
+/// Non-`Unorm8`, non-mipmapped 2D `Grid`s sampled outside loops stay in
+/// zero-copy L2-cached storage buffers when binding slots allow, avoiding
+/// redundant per-frame `RowPad + copy_buffer_to_texture` mirrors and Frame-1
+/// dynamic pipeline recompilation.
 pub fn textured_inputs(module: &Module, max_textures: usize) -> Vec<usize> {
     textured_inputs_for_limits(module, max_textures, usize::MAX, usize::MAX)
 }
 
-/// Like [`textured_inputs`], also promoting non-loop wide 2D `Grid` `AtLinear`
-/// inputs into free texture slots whenever doing so keeps storage bindings
-/// within `(max_buffers, max_storage)` without packing copies.
+/// Like [`textured_inputs`], also promoting non-loop 2D `Grid` `AtLinear`
+/// inputs into free texture slots whenever doing so eliminates storage packing
+/// altogether or avoids packing wide `Grid`/`Volume` inputs after tiny `Rows`
+/// inputs have absorbed their share of the overflow.
 pub fn textured_inputs_for_limits(
     module: &Module,
     max_textures: usize,
@@ -729,7 +737,7 @@ pub fn textured_inputs_for_limits(
             Shape::Grid
                 if (enc == Encoding::Unorm8
                     && (linear_used.contains(&index) || at_used.contains(&index)))
-                    || (narrow && (linear_used.contains(&index) || loop_at.contains(&index)))
+                    || (narrow && loop_at.contains(&index))
                     || loop_linear.contains(&index) =>
             {
                 primary_grids.push(index);
@@ -753,8 +761,22 @@ pub fn textured_inputs_for_limits(
             .saturating_sub(max_buffers)
             .max(remaining_storage.saturating_sub(max_storage));
         if over > 0 {
-            let room = (max_textures - chosen.len()).min(over);
-            chosen.extend(spill_grids.into_iter().take(room));
+            let avail = max_textures - chosen.len();
+            let (_, rows_count) = packing_candidates(module, &chosen);
+            let rows_saved = rows_count.saturating_sub(1);
+            let wide_over = over.saturating_sub(rows_saved);
+            // Spill non-loop 2D grids only to avoid packing altogether or to
+            // keep wide grids out of pack buffers once tiny `Rows` inputs have
+            // already absorbed what they can.
+            let need = if over <= spill_grids.len().min(avail) {
+                over
+            } else {
+                wide_over
+            };
+            if need > 0 {
+                let room = avail.min(need);
+                chosen.extend(spill_grids.into_iter().take(room));
+            }
         }
     }
     chosen.sort_unstable();

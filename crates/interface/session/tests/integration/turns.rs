@@ -299,7 +299,7 @@ fn finishing_used_kernels_warms_a_bounded_window_and_skips_unreached_kernels() {
     );
     for i in 1..18 {
         text.push_str(&format!(
-            "kernel t.k{i}@1 {{ requires {{ field.read; field.write; }} input x: Rows<Int>; output result: Rows<Int>; compute {{ return sample(x) + 1; }} }}\n"
+            "kernel t.k{i}@1 {{ requires {{ field.read; field.write; }} input x: Rows<Int>; output result: Rows<Int>; compute {{ return at(x, 0) + 1; }} }}\n"
         ));
     }
     text.push_str("node n0: t.k0@1 { domain = 64; }\n");
@@ -677,4 +677,288 @@ fn finish_used_finishes_few_only_kernels_on_ordered_without_device_builds() {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+#[test]
+fn finishing_in_turns_pre_fuses_and_skips_absorbed_producers() {
+    use std::sync::{Mutex, OnceLock};
+
+    use entelechy_abi::{Handle, Invocation, Scope};
+    use entelechy_ir::Validated;
+    use entelechy_kernel::{Backend, ExecutionError, Prepared, Runtime};
+
+    #[derive(Default)]
+    struct RecordingDevice {
+        warmed: Mutex<Vec<String>>,
+        finished: Mutex<Vec<String>>,
+    }
+    struct Slot {
+        inner: Box<dyn Prepared>,
+        id: String,
+        warmed: OnceLock<()>,
+        built: OnceLock<()>,
+    }
+    impl Prepared for Slot {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+    impl Backend for &'static RecordingDevice {
+        fn name(&self) -> &'static str {
+            "recording_turns"
+        }
+        fn has_device(&self) -> bool {
+            true
+        }
+        fn prepare(&self, module: &Validated) -> Result<Box<dyn Prepared>, String> {
+            Ok(Box::new(Slot {
+                inner: entelechy_cpu::CpuBackend.prepare(module)?,
+                id: module.manifest.id.to_string(),
+                warmed: OnceLock::new(),
+                built: OnceLock::new(),
+            }))
+        }
+        fn warm(&self, prepared: &dyn Prepared) {
+            let slot = prepared.as_any().downcast_ref::<Slot>().unwrap();
+            if slot.built.get().is_none() {
+                slot.warmed.get_or_init(|| {
+                    self.warmed.lock().unwrap().push(slot.id.clone());
+                });
+            }
+        }
+        fn finish(&self, prepared: &dyn Prepared) {
+            let slot = prepared.as_any().downcast_ref::<Slot>().unwrap();
+            slot.built.get_or_init(|| {
+                self.finished.lock().unwrap().push(slot.id.clone());
+            });
+        }
+        fn finished(&self, prepared: &dyn Prepared) -> bool {
+            prepared
+                .as_any()
+                .downcast_ref::<Slot>()
+                .is_none_or(|slot| slot.built.get().is_some())
+        }
+        fn execute(
+            &self,
+            prepared: &dyn Prepared,
+            module: &Validated,
+            invocation: &Invocation,
+            scope: &mut Scope<'_>,
+        ) -> Result<Vec<Handle>, ExecutionError> {
+            let inner = &prepared.as_any().downcast_ref::<Slot>().unwrap().inner;
+            Backend::execute(
+                &entelechy_cpu::CpuBackend,
+                inner.as_ref(),
+                module,
+                invocation,
+                scope,
+            )
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("entelechy-turns-prefuse-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut text = String::from(
+        "kernel t.k0@1 { requires { field.write; } output result: Rows<Int>; compute { return element() * 2; } }\n",
+    );
+    for i in 1..6 {
+        text.push_str(&format!(
+            "kernel t.k{i}@1 {{ requires {{ field.read; field.write; }} input x: Rows<Int>; output result: Rows<Int>; compute {{ return sample(x) + 1; }} }}\n"
+        ));
+    }
+    text.push_str("node n0: t.k0@1 { domain = 64; }\n");
+    for i in 1..6 {
+        let prev = i - 1;
+        text.push_str(&format!(
+            "node n{i}: t.k{i}@1 {{ x <- n{prev}.result; domain = 64; }}\n"
+        ));
+    }
+    text.push_str("output result <- n5.result;\n");
+    std::fs::write(dir.join("scene.esn"), text).unwrap();
+
+    let device: &'static RecordingDevice = Box::leak(Box::default());
+    let mut runtime = Runtime::with_backends(
+        1 << 20,
+        Box::new(device),
+        Some(Box::new(entelechy_cpu::CpuBackend)),
+    );
+    runtime.set_small(0);
+    let mut session = Session::open_with(&dir.join("scene.esn"), None, runtime);
+    session.prepare_in_turns();
+    for _ in 0..20 {
+        session.sync_a_turn();
+        if !session.scene_waiting() {
+            break;
+        }
+    }
+    assert!(!session.scene_waiting());
+    let warmed = device.warmed.lock().unwrap().clone();
+    let finished = device.finished.lock().unwrap().clone();
+    assert_eq!(warmed, vec!["fused.n5@1"], "{warmed:?}");
+    assert_eq!(finished, vec!["fused.n5@1"], "{finished:?}");
+    let report = session.evaluate(&Context::default()).unwrap();
+    assert!(!report.fused.is_empty(), "Frame 0 runs fused immediately");
+    assert_eq!(result(&mut session)[0], 5);
+    assert_eq!(result(&mut session)[3], 11);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn warm_finishing_serializes_heavy_shaders_while_warming_light_shaders_in_parallel() {
+    use std::collections::BTreeSet;
+    use std::sync::{Mutex, OnceLock};
+
+    use entelechy_abi::{Handle, Invocation, Scope};
+    use entelechy_ir::Validated;
+    use entelechy_kernel::{Backend, ExecutionError, Prepared, Runtime};
+
+    #[derive(Default)]
+    struct WatchdogDevice {
+        in_flight: Mutex<BTreeSet<String>>,
+        max_total: Mutex<usize>,
+        max_heavy: Mutex<usize>,
+        finished: Mutex<Vec<String>>,
+    }
+    struct Slot {
+        inner: Box<dyn Prepared>,
+        id: String,
+        warmed: OnceLock<()>,
+        built: OnceLock<()>,
+    }
+    impl Prepared for Slot {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+    impl Backend for &'static WatchdogDevice {
+        fn name(&self) -> &'static str {
+            "watchdog_gpu"
+        }
+        fn has_device(&self) -> bool {
+            true
+        }
+        fn prepare(&self, module: &Validated) -> Result<Box<dyn Prepared>, String> {
+            Ok(Box::new(Slot {
+                inner: entelechy_cpu::CpuBackend.prepare(module)?,
+                id: module.manifest.id.to_string(),
+                warmed: OnceLock::new(),
+                built: OnceLock::new(),
+            }))
+        }
+        fn warm(&self, prepared: &dyn Prepared) {
+            let slot = prepared.as_any().downcast_ref::<Slot>().unwrap();
+            if slot.built.get().is_some() {
+                return;
+            }
+            slot.warmed.get_or_init(|| {
+                let mut active = self.in_flight.lock().unwrap();
+                active.insert(slot.id.clone());
+                let total = active.len();
+                let heavy = active.iter().filter(|id| id.contains("heavy")).count();
+                let mut peak_total = self.max_total.lock().unwrap();
+                *peak_total = (*peak_total).max(total);
+                let mut peak_heavy = self.max_heavy.lock().unwrap();
+                *peak_heavy = (*peak_heavy).max(heavy);
+            });
+        }
+        fn finish(&self, prepared: &dyn Prepared) {
+            let slot = prepared.as_any().downcast_ref::<Slot>().unwrap();
+            slot.built.get_or_init(|| {
+                self.in_flight.lock().unwrap().remove(&slot.id);
+                self.finished.lock().unwrap().push(slot.id.clone());
+            });
+        }
+        fn finished(&self, prepared: &dyn Prepared) -> bool {
+            prepared
+                .as_any()
+                .downcast_ref::<Slot>()
+                .is_none_or(|slot| slot.built.get().is_some())
+        }
+        fn execute(
+            &self,
+            prepared: &dyn Prepared,
+            module: &Validated,
+            invocation: &Invocation,
+            scope: &mut Scope<'_>,
+        ) -> Result<Vec<Handle>, ExecutionError> {
+            let inner = &prepared.as_any().downcast_ref::<Slot>().unwrap().inner;
+            Backend::execute(
+                &entelechy_cpu::CpuBackend,
+                inner.as_ref(),
+                module,
+                invocation,
+                scope,
+            )
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("entelechy-turns-watchdog-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // 3 heavy shaders (`typical_work > 8_000`) placed back-to-back in graph
+    // order, followed by 6 light shaders. Interleaving + heavy-exclusivity must
+    // warm light shaders concurrently beside each heavy shader while never
+    // putting 2 heavy shaders in flight at once.
+    let mut text = String::new();
+    for h in 0..3 {
+        text.push_str(&format!(
+            "kernel t.heavy{h}@1 {{ requires {{ field.write; }} output result: Rows<Int>; compute {{ return loop 10000 with acc = element() {{ acc + 1 }}; }} }}\n"
+        ));
+    }
+    for l in 0..6 {
+        text.push_str(&format!(
+            "kernel t.light{l}@1 {{ requires {{ field.write; }} output result: Rows<Int>; compute {{ return element() + {l}; }} }}\n"
+        ));
+    }
+    text.push_str(
+        "kernel t.sum@1 { requires { field.read; field.write; } \
+         input h0: Rows<Int>; input h1: Rows<Int>; input h2: Rows<Int>; \
+         input l0: Rows<Int>; input l1: Rows<Int>; input l2: Rows<Int>; \
+         input l3: Rows<Int>; input l4: Rows<Int>; input l5: Rows<Int>; \
+         output result: Rows<Int>; \
+         compute { return at(h0, 0) + at(h1, 0) + at(h2, 0) + at(l0, 0) + at(l1, 0) + at(l2, 0) + at(l3, 0) + at(l4, 0) + at(l5, 0); } }\n",
+    );
+    for h in 0..3 {
+        text.push_str(&format!("node h{h}: t.heavy{h}@1 {{ domain = 64; }}\n"));
+    }
+    for l in 0..6 {
+        text.push_str(&format!("node l{l}: t.light{l}@1 {{ domain = 64; }}\n"));
+    }
+    text.push_str(
+        "node out: t.sum@1 { h0 <- h0.result; h1 <- h1.result; h2 <- h2.result; \
+         l0 <- l0.result; l1 <- l1.result; l2 <- l2.result; \
+         l3 <- l3.result; l4 <- l4.result; l5 <- l5.result; domain = 64; }\n\
+         output result <- out.result;\n",
+    );
+    std::fs::write(dir.join("scene.esn"), text).unwrap();
+
+    let device: &'static WatchdogDevice = Box::leak(Box::default());
+    let mut runtime = Runtime::with_backends(
+        1 << 20,
+        Box::new(device),
+        Some(Box::new(entelechy_cpu::CpuBackend)),
+    );
+    runtime.set_small(0);
+    let mut session = Session::open_with(&dir.join("scene.esn"), None, runtime);
+    session.prepare_in_turns();
+    for _ in 0..40 {
+        session.sync_a_turn();
+        if !session.scene_waiting() {
+            break;
+        }
+    }
+    assert!(!session.scene_waiting());
+    assert_eq!(
+        *device.max_heavy.lock().unwrap(),
+        1,
+        "at most one heavy shader may warm in flight at once"
+    );
+    let peak_total = *device.max_total.lock().unwrap();
+    assert!(
+        (2..=4).contains(&peak_total),
+        "expected light shaders to warm alongside a heavy shader within WARM_AHEAD=4, saw {peak_total}"
+    );
+    assert_eq!(device.finished.lock().unwrap().len(), 10);
+    let _ = std::fs::remove_dir_all(&dir);
 }

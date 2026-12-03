@@ -61,6 +61,7 @@ pub use error::EvaluateError;
 use layout::{Frame, Layout, LayoutFor, MadeOnce};
 use ledger::Room;
 pub use off_device::OffDevice;
+pub use plan::AheadGroup;
 use plan::{graph_param, suggest};
 pub use report::{
     Fusions, Held, Holding, Migrated, Placed, PlanEntry, Refused, Report, Reset, Reused, StateStep,

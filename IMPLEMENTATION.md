@@ -174,9 +174,18 @@ compiler fails on is declined from then on and runs on the JIT, said as
 any routing is ([GPU `declines`](crates/backends/gpu/src/lib.rs),
 `prepare_on` in [the runtime](crates/core/kernel/src/lib.rs),
 [unbuilt](crates/interface/session/tests/unbuilt.rs)). The device
-builds a Kernel's pipelines when it is needed: a session's graph's
-reachable GPU Kernels as they publish (sliced across turns with a
-bounded warm-ahead window on a page: [turns](crates/interface/session/tests/turns.rs)), a replacement before it is ready where the
+builds a Kernel's pipelines when it is needed: a session pre-fuses its
+graph's reachable groups lazily ahead of finishing
+([`Evaluator::plan_ahead`](crates/core/graph/src/evaluate/plan.rs),
+[fused built ahead](crates/interface/session/tests/integration/fused_built_ahead.rs))
+so absorbed producers skip device builds while executing GPU Kernels
+build as they publish (sliced across turns on a page with heavy shaders
+serialized and light shaders interleaved across a bounded warm-ahead
+window: [turns](crates/interface/session/tests/integration/turns.rs));
+non-`Unorm8`, non-mipmapped 2D `Grid`s sampled outside loops stay in
+zero-copy storage buffers rather than mirroring and recompiling a
+dynamic variant on Frame 1 ([`textured_inputs_for_limits`](crates/backends/gpu/src/wgsl/mod.rs));
+a replacement builds before it is ready where the
 version it replaces ran there, anything else at its first run
 ([`Lazy`](crates/backends/gpu/src/prepare.rs),
 [lazy](crates/interface/session/tests/lazy.rs)); a changed library

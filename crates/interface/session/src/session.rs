@@ -283,10 +283,52 @@ type Opened = (Box<dyn Backend>, Option<Box<dyn Backend>>, Option<Display>);
 /// one each.
 pub(super) const TURN: std::time::Duration = std::time::Duration::from_millis(12);
 /// How many Kernels at most warm their device pipelines concurrently ahead
-/// of [`Session::finish_turn`] in a page, keeping the browser's GPU process
-/// fed without saturating Windows DXC / Dawn worker threads past Chrome's
-/// GPU watchdog.
-const WARM_AHEAD: usize = 2;
+/// of [`Session::finish_turn`] in a page: keeps the browser's shader compiler
+/// pool fed across light passes while permitting at most one heavy shader in
+/// flight so Windows DXC / Dawn never saturates past Chrome's GPU watchdog.
+const WARM_AHEAD: usize = 4;
+
+/// Whether `version` is heavy enough that only one such shader should compile
+/// in flight at a time in a browser page (Windows DXC / Dawn watchdog guard).
+fn is_heavy_shader(version: &entelechy_kernel::KernelVersion) -> bool {
+    version
+        .module()
+        .is_some_and(|m| m.typical_work() > 8_000 || m.functions.len() > 20)
+}
+
+/// Interleaves heavy and light shaders (`1` heavy followed by `WARM_AHEAD - 1`
+/// light shaders) so light shaders compile concurrently on idle compiler
+/// threads behind each heavy shader without ever placing two heavy shaders in
+/// flight together.
+fn interleave_heavy_and_light(
+    versions: Vec<Arc<entelechy_kernel::KernelVersion>>,
+) -> Vec<Arc<entelechy_kernel::KernelVersion>> {
+    let mut heavy = VecDeque::new();
+    let mut light = VecDeque::new();
+    for version in versions {
+        if is_heavy_shader(&version) {
+            heavy.push_back(version);
+        } else {
+            light.push_back(version);
+        }
+    }
+    if heavy.is_empty() || light.is_empty() {
+        return heavy.into_iter().chain(light).collect();
+    }
+    let lights_per_heavy = WARM_AHEAD.saturating_sub(1).max(1);
+    let mut out = Vec::with_capacity(heavy.len() + light.len());
+    while let Some(h) = heavy.pop_front() {
+        out.push(h);
+        for _ in 0..lights_per_heavy {
+            let Some(l) = light.pop_front() else {
+                break;
+            };
+            out.push(l);
+        }
+    }
+    out.extend(light);
+    out
+}
 
 impl Session {
     pub(super) fn from_backing(runtime: Runtime, backing: Backing) -> Self {
@@ -491,6 +533,7 @@ impl Session {
         let routes_few = self.runtime.routes_few();
         let small_budget = self.runtime.small_budget();
         let prepares_in_turns = self.runtime.prepares_in_turns();
+        let fusion = self.evaluator.fusion();
         let window_bits = [
             warm_context.window[0].to_bits(),
             warm_context.window[1].to_bits(),
@@ -507,6 +550,7 @@ impl Session {
                     && cached.routes_few == routes_few
                     && cached.small_budget == small_budget
                     && cached.prepares_in_turns == prepares_in_turns
+                    && cached.fusion == fusion
                     && cached.shown_while_building == self.shown_while_building
                     && cached.window == window_bits
                     && cached.scale == scale_bits
@@ -517,6 +561,9 @@ impl Session {
         {
             return;
         }
+        self.repin();
+        let handles = self.backing.handles();
+        let params = self.backing.params();
         let output_seeds = shared
             .outputs
             .iter()
@@ -542,52 +589,90 @@ impl Session {
         let off =
             self.evaluator
                 .runs_off_device(&shared, &self.runtime, handles, params, &warm_context);
+        let planned =
+            self.evaluator
+                .plan_ahead(&shared, &mut self.runtime, handles, params, &warm_context);
         let graph: &Graph = &shared;
-        // Per reached Kernel: `(needs_main, needs_ordered)`.
+        // Per reached executing Kernel: `(version, raw_kernel_ids, needs_main, needs_ordered)`.
+        // - Pre-fusing ahead of finishing lets us warm only the executing fused
+        //   Kernels and skip raw producers that fusion absorbs.
         // - `few`-only Kernels need only `ordered` (skipping device pipelines).
         // - `small`-budget Kernels keep their device pipeline if needed while
         //   also warming `ordered` in parallel ahead of Frame 1.
-        let mut wanted: BTreeMap<entelechy_ir::KernelId, (bool, bool)> = BTreeMap::new();
-        for node in &graph.nodes {
-            if !reached.contains(&node.id) {
-                continue;
+        let mut order_ids: Vec<entelechy_ir::KernelId> = Vec::new();
+        let mut wanted: BTreeMap<
+            entelechy_ir::KernelId,
+            (
+                Arc<entelechy_kernel::KernelVersion>,
+                Vec<entelechy_ir::KernelId>,
+                bool,
+                bool,
+            ),
+        > = BTreeMap::new();
+        if let Some(groups) = planned {
+            for group in groups {
+                let is_reached = reached.contains(&group.node)
+                    || group.absorbed.iter().any(|id| reached.contains(id));
+                if !is_reached {
+                    continue;
+                }
+                let in_few = off.few.contains(&group.node)
+                    && group.absorbed.iter().all(|id| off.few.contains(id));
+                let in_small = off.small.contains(&group.node);
+                let id = group.version.id().clone();
+                let entry = wanted.entry(id.clone()).or_insert_with(|| {
+                    order_ids.push(id);
+                    (group.version, Vec::new(), false, false)
+                });
+                entry.1.push(group.kernel);
+                entry.2 |= !in_few;
+                entry.3 |= in_few || in_small;
             }
-            let in_few = off.few.contains(&node.id);
-            let in_small = off.small.contains(&node.id);
-            let entry = wanted.entry(node.kernel.clone()).or_default();
-            entry.0 |= !in_few;
-            entry.1 |= in_few || in_small;
+        } else {
+            for node in &graph.nodes {
+                if !reached.contains(&node.id) {
+                    continue;
+                }
+                let Some(version) = self.runtime.kernel(&node.kernel) else {
+                    continue;
+                };
+                let in_few = off.few.contains(&node.id);
+                let in_small = off.small.contains(&node.id);
+                let id = version.id().clone();
+                let entry = wanted.entry(id.clone()).or_insert_with(|| {
+                    order_ids.push(id);
+                    (version, Vec::new(), false, false)
+                });
+                entry.1.push(node.kernel.clone());
+                entry.2 |= !in_few;
+                entry.3 |= in_few || in_small;
+            }
         }
         let preparer = self.runtime.preparer();
         let mut now = BTreeMap::new();
         let mut now_ordered = BTreeMap::new();
         let mut first = Vec::new();
         let mut first_ordered = Vec::new();
-        for node in &graph.nodes {
-            let Some(&(needs_main, needs_ordered)) = wanted.get(&node.kernel) else {
-                continue;
-            };
-            let Some(version) = self.runtime.kernel(&node.kernel) else {
-                continue;
-            };
-            let id = version.id().clone();
+        for id in &order_ids {
+            let (version, _, needs_main, needs_ordered) = &wanted[id];
             let generation = version.generation();
-            if needs_main
+            if *needs_main
                 && now.insert(id.clone(), generation).is_none()
-                && !self.used.contains_key(&id)
+                && self.used.get(id) != Some(&generation)
             {
-                first.push(Arc::clone(&version));
+                first.push(Arc::clone(version));
             }
-            if needs_ordered
+            if *needs_ordered
                 && routes_few
                 && now_ordered.insert(id.clone(), generation).is_none()
-                && self.used_ordered.get(&id) != Some(&generation)
+                && self.used_ordered.get(id) != Some(&generation)
             {
-                first_ordered.push(version);
+                first_ordered.push(Arc::clone(version));
             }
         }
         if prepares_in_turns {
             if !first.is_empty() {
+                let first = interleave_heavy_and_light(first);
                 preparer.expect(first.iter().map(|version| version.id()));
                 self.finishing.extend(first);
                 self.warm_finishing(&preparer);
@@ -603,6 +688,7 @@ impl Session {
                 routes_few,
                 small_budget,
                 prepares_in_turns,
+                fusion,
                 shown_while_building: self.shown_while_building,
                 in_flight: in_flight_before,
                 window: window_bits,
@@ -613,7 +699,7 @@ impl Session {
             });
             return;
         }
-        let shown = if self.shown_while_building {
+        let mut shown = if self.shown_while_building {
             match &self.backing {
                 #[cfg(feature = "documents")]
                 Backing::Documents(docs) => shown_kernels(
@@ -634,6 +720,13 @@ impl Session {
         } else {
             BTreeSet::new()
         };
+        if !shown.is_empty() {
+            for (id, (_, raw_ids, _, _)) in &wanted {
+                if raw_ids.iter().any(|raw| shown.contains(raw)) {
+                    shown.insert(id.clone());
+                }
+            }
+        }
         let (later, now_first): (Vec<_>, Vec<_>) = first
             .into_iter()
             .partition(|version| shown.contains(version.id()));
@@ -675,6 +768,7 @@ impl Session {
             routes_few,
             small_budget,
             prepares_in_turns,
+            fusion,
             shown_while_building: self.shown_while_building,
             in_flight: in_flight_before || spawned_now,
             window: window_bits,
@@ -686,15 +780,23 @@ impl Session {
     }
 
     fn warm_finishing(&mut self, preparer: &entelechy_kernel::Preparer) {
-        let heavy = self.finishing.iter().take(WARM_AHEAD).any(|version| {
-            version
-                .module()
-                .is_some_and(|m| m.typical_work() > 8_000 || m.functions.len() > 20)
-        });
-        let limit = if heavy { 1 } else { WARM_AHEAD };
-        let target = self.finishing.len().min(limit);
+        let mut heavy_in_flight = self
+            .finishing
+            .iter()
+            .take(self.warmed)
+            .filter(|version| is_heavy_shader(version))
+            .count();
+        let target = self.finishing.len().min(WARM_AHEAD);
         while self.warmed < target {
-            preparer.warm(&self.finishing[self.warmed]);
+            let next = &self.finishing[self.warmed];
+            let next_heavy = is_heavy_shader(next);
+            if next_heavy && heavy_in_flight >= 1 {
+                break;
+            }
+            preparer.warm(next);
+            if next_heavy {
+                heavy_in_flight += 1;
+            }
             self.warmed += 1;
         }
     }
@@ -2204,6 +2306,7 @@ struct FinishUsedKey {
     routes_few: bool,
     small_budget: u64,
     prepares_in_turns: bool,
+    fusion: bool,
     shown_while_building: bool,
     in_flight: bool,
     window: [u32; 2],

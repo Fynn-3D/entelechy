@@ -829,8 +829,12 @@ impl WgpuBackend {
                                 !lazy.plain_2d_linear.contains(idx) || !is_dynamic_plain(*idx)
                             })
                             .collect();
-                        let extra_packs = self.packing(module, &desired).len();
-                        if extra_packs <= lazy.packed.len()
+                        let desired_packed = self.packing(module, &desired);
+                        let lazy_packed_inputs: usize = lazy.packed.iter().map(Vec::len).sum();
+                        let desired_packed_inputs: usize =
+                            desired_packed.iter().map(Vec::len).sum();
+                        if desired_packed.len() <= lazy.packed.len()
+                            && desired_packed_inputs <= lazy_packed_inputs
                             && let Some(result) = lazy.built_dynamic(self, desired)
                         {
                             return result;

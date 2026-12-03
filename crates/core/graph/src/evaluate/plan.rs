@@ -18,6 +18,21 @@ const MAX_FUSED_CARRIED: u64 = 5_000;
 /// core baseline) allowed for tiled stencil fusion.
 const MAX_STENCIL_TILE_BYTES: u64 = 14 * 1024;
 
+/// One executing unit predicted ahead of a graph's first evaluation
+/// ([`Evaluator::plan_ahead`]): its representative node, that node's raw
+/// Kernel id, the executing [`KernelVersion`] (fused when fusion applies), and
+/// any producer nodes absorbed into it.
+pub struct AheadGroup {
+    /// Representative node whose outputs this group produces.
+    pub node: NodeId,
+    /// Raw Kernel id declared on `node` before fusion.
+    pub kernel: KernelId,
+    /// Executing Kernel version (fused or raw), lazily prepared.
+    pub version: Arc<KernelVersion>,
+    /// Upstream producer nodes absorbed into this group.
+    pub absorbed: Vec<NodeId>,
+}
+
 /// WGSL-aligned `(size, align)` of an IR type for estimating workgroup shared
 /// memory of tiled stencil fusion candidates.
 fn wgsl_type_layout(structs: &[entelechy_ir::StructDef], ty: Type) -> (u64, u64) {
@@ -166,6 +181,44 @@ impl Evaluator {
         Ok(order)
     }
 
+    /// Plans the graph ahead of its first evaluation, lazily preparing any
+    /// fused groups inline (without compiling device pipelines) so a session
+    /// can warm only the executing Kernels instead of producers that fusion
+    /// will absorb.
+    ///
+    /// Returns `None` if the graph cannot be planned yet (e.g., an unpublished
+    /// Kernel or invalid binding), allowing callers to fall back to raw nodes.
+    pub fn plan_ahead(
+        &mut self,
+        graph: &impl AsGraph,
+        runtime: &mut Runtime,
+        externals: &BTreeMap<String, Handle>,
+        overrides: &BTreeMap<String, Value>,
+        context: &Context,
+    ) -> Option<Vec<AheadGroup>> {
+        let substituted = self.with_fallbacks(graph, externals);
+        let shared = match &substituted {
+            Some(substituted) => Some(substituted),
+            None => graph.shared(),
+        };
+        let graph = substituted.as_deref().unwrap_or(graph.graph());
+        let order = self.order_of(graph, shared).ok()?;
+        let groups = self
+            .plan_with(graph, &order, runtime, externals, overrides, context, true)
+            .ok()?;
+        Some(
+            groups
+                .iter()
+                .map(|group| AheadGroup {
+                    node: group.node.id.clone(),
+                    kernel: group.node.kernel.clone(),
+                    version: Arc::clone(&group.version),
+                    absorbed: group.absorbed.clone(),
+                })
+                .collect(),
+        )
+    }
+
     /// Decides what executes: every node as its own group, then producers
     /// folded into their sole pointwise consumers when fusion is on.
     /// `order` is [`Evaluator::order_of`] this graph.
@@ -177,6 +230,20 @@ impl Evaluator {
         externals: &BTreeMap<String, Handle>,
         overrides: &BTreeMap<String, Value>,
         context: &Context,
+    ) -> Result<Arc<Vec<Group>>, EvaluateError> {
+        self.plan_with(graph, order, runtime, externals, overrides, context, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn plan_with(
+        &mut self,
+        graph: &Graph,
+        order: &[usize],
+        runtime: &mut Runtime,
+        externals: &BTreeMap<String, Handle>,
+        overrides: &BTreeMap<String, Value>,
+        context: &Context,
+        inline_lazy: bool,
     ) -> Result<Arc<Vec<Group>>, EvaluateError> {
         // What a plan is made from besides the graph, each small: the last
         // plan stands while all of it is the same, checked in place before
@@ -199,7 +266,15 @@ impl Evaluator {
             return Ok(Arc::clone(executing));
         }
         let states = self.state_extents(graph, runtime);
-        let made = self.plan_anew(graph, order, runtime, externals, overrides, context)?;
+        let made = self.plan_anew(
+            graph,
+            order,
+            runtime,
+            externals,
+            overrides,
+            context,
+            inline_lazy,
+        )?;
         // A fused version still preparing joins a later plan: until none
         // is, each frame plans again.
         self.planned_from = self.pending.is_empty().then(|| {
@@ -274,6 +349,7 @@ impl Evaluator {
 
     /// Decides what executes, as [`Evaluator::plan`] says, for inputs it
     /// has not planned for.
+    #[allow(clippy::too_many_arguments)]
     fn plan_anew(
         &mut self,
         graph: &Graph,
@@ -282,6 +358,7 @@ impl Evaluator {
         externals: &BTreeMap<String, Handle>,
         overrides: &BTreeMap<String, Value>,
         context: &Context,
+        inline_lazy: bool,
     ) -> Result<Arc<Vec<Group>>, EvaluateError> {
         let has_device = runtime.has_device();
         let host_native_mask = native_host_mask(runtime);
@@ -1104,7 +1181,9 @@ impl Evaluator {
             let id = group.node.id.clone();
             let members = group.members();
             let beside = Arc::clone(&group.version);
-            match self.fused_version(runtime, &id, members, &beside, || Ok((*module).clone()))? {
+            match self.fused_version(runtime, &id, members, &beside, inline_lazy, || {
+                Ok((*module).clone())
+            })? {
                 Some(version) => group.version = version,
                 None => {
                     settled = false;
@@ -1278,12 +1357,14 @@ impl Evaluator {
 
     /// The fused version for `parts` when ready (kept, prepared inline, or
     /// collected from the worker); `None` while it is still preparing.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn fused_version(
         &mut self,
         runtime: &mut Runtime,
         consumer: &NodeId,
         members: Members,
         beside: &KernelVersion,
+        inline_lazy: bool,
         fuse: impl FnOnce() -> Result<entelechy_ir::Validated, entelechy_ir::FuseError>,
     ) -> Result<Option<Arc<KernelVersion>>, EvaluateError> {
         if let Some(existing) = self.fused.get(consumer)
@@ -1302,11 +1383,19 @@ impl Evaluator {
             node: consumer.clone(),
             message,
         };
-        let ticket = match self.pending.get(consumer) {
-            Some(pending) if pending.members == members => pending.ticket,
+        let result = match self.pending.get(consumer) {
+            Some(pending) if pending.members == members => {
+                let ticket = pending.ticket;
+                let Some(result) = runtime.poll(ticket) else {
+                    return Ok(None);
+                };
+                self.pending.remove(consumer);
+                result
+            }
             other => {
                 if let Some(superseded) = other {
                     runtime.discard(superseded.ticket);
+                    self.pending.remove(consumer);
                 }
                 // A declined fusion (a Field the port cannot take, a
                 // budgeted Kernel) runs unfused, as does one the backend
@@ -1341,21 +1430,25 @@ impl Evaluator {
                         .collect::<Vec<_>>()
                         .join(" + ")
                 );
-                let ticket = runtime.prepare_later_beside(module, source, beside);
-                self.pending.insert(
-                    consumer.clone(),
-                    Pending {
-                        members: members.clone(),
-                        ticket,
-                    },
-                );
-                ticket
+                if inline_lazy {
+                    runtime.prepare_module(module, &source)
+                } else {
+                    let ticket = runtime.prepare_later_beside(module, source, beside);
+                    self.pending.insert(
+                        consumer.clone(),
+                        Pending {
+                            members: members.clone(),
+                            ticket,
+                        },
+                    );
+                    let Some(result) = runtime.poll(ticket) else {
+                        return Ok(None);
+                    };
+                    self.pending.remove(consumer);
+                    result
+                }
             }
         };
-        let Some(result) = runtime.poll(ticket) else {
-            return Ok(None);
-        };
-        self.pending.remove(consumer);
         let candidate = match result {
             Ok(candidate) => candidate,
             // The backend took each member alone but refuses the group (a
