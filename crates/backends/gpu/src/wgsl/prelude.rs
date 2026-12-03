@@ -3,46 +3,70 @@
 
 use super::*;
 
-/// Checked integer arithmetic: WGSL's results (wrapping, `x / 0` is `x`,
-/// `x % 0` is zero), recording the element and code where the reference
-/// fails.
+/// Checked integer arithmetic (excluding `mul_i32`, which is emitted by
+/// [`CHECKED_MUL_I64`] or [`CHECKED_MUL_I32`] depending on `SHADER_INT64`):
+/// WGSL's results (wrapping, `x / 0` is `x`, `x % 0` is zero), recording the
+/// first failure into private `fail_code` without branches or mid-kernel
+/// atomics; `flush_fail()` publishes it once at the element's epilogue.
 pub(crate) const CHECKED_HELPERS: &str = "
 fn add_i32(a: i32, b: i32) -> i32 {
     let r = a + b;
-    if (((a ^ r) & (b ^ r)) < 0) { fail(1u); }
+    fail_if(((a ^ r) & (b ^ r)) < 0, 1u);
     return r;
 }
 fn sub_i32(a: i32, b: i32) -> i32 {
     let r = a - b;
-    if (((a ^ b) & (a ^ r)) < 0) { fail(1u); }
-    return r;
-}
-fn mul_i32(a: i32, b: i32) -> i32 {
-    let r = a * b;
-    if (mulhi_i32(a, b) != (r >> 31u)) { fail(1u); }
+    fail_if(((a ^ b) & (a ^ r)) < 0, 1u);
     return r;
 }
 fn div_i32(a: i32, b: i32) -> i32 {
-    if (b == 0) { fail(2u); return a; }
-    if (a == i32(-2147483647 - 1) && b == -1) { fail(1u); return a; }
-    return whole_i32(a) / b;
+    let zero = b == 0;
+    let over = a == i32(-2147483647 - 1) && b == -1;
+    let bad = zero || over;
+    fail_if(bad, select(1u, 2u, zero));
+    return select(whole_i32(a) / select(b, 1, bad), a, bad);
 }
 fn rem_i32(a: i32, b: i32) -> i32 {
-    if (b == 0) { fail(2u); return 0; }
-    if (a == i32(-2147483647 - 1) && b == -1) { fail(1u); return 0; }
-    return whole_i32(a) % b;
+    let zero = b == 0;
+    let over = a == i32(-2147483647 - 1) && b == -1;
+    let bad = zero || over;
+    fail_if(bad, select(1u, 2u, zero));
+    return select(whole_i32(a) % select(b, 1, bad), 0, bad);
 }
 fn neg_i32(a: i32) -> i32 {
-    if (a == i32(-2147483647 - 1)) { fail(1u); }
+    fail_if(a == i32(-2147483647 - 1), 1u);
     return 0 - a;
 }
 fn udiv_checked(a: u32, b: u32) -> u32 {
-    if (b == 0u) { fail(2u); return a; }
-    return udiv_u32(a, b);
+    let zero = b == 0u;
+    fail_if(zero, 2u);
+    return select(udiv_u32(a, select(b, 1u, zero)), a, zero);
 }
 fn urem_checked(a: u32, b: u32) -> u32 {
-    if (b == 0u) { fail(2u); return 0u; }
-    return urem_u32(a, b);
+    let zero = b == 0u;
+    fail_if(zero, 2u);
+    return select(urem_u32(a, select(b, 1u, zero)), 0u, zero);
+}
+";
+
+/// Checked 32-bit multiply using native 64-bit integer arithmetic when the
+/// device supports `SHADER_INT64`: three instructions instead of 16-bit split
+/// `umulhi_u32` + `mulhi_i32`.
+pub(crate) const CHECKED_MUL_I64: &str = "
+fn mul_i32(a: i32, b: i32) -> i32 {
+    let p = i64(a) * i64(b);
+    let r = i32(p);
+    fail_if(p != i64(r), 1u);
+    return r;
+}
+";
+
+/// Checked 32-bit multiply on devices without `SHADER_INT64`.
+pub(crate) const CHECKED_MUL_I32: &str = "
+fn mul_i32(a: i32, b: i32) -> i32 {
+    let r = a * b;
+    fail_if(mulhi_i32(a, b) != (r >> 31u), 1u);
+    return r;
 }
 ";
 
@@ -148,21 +172,21 @@ fn mulhi_i64(a: i64, b: i64) -> i64 {
 }
 fn add_i64(a: i64, b: i64) -> i64 {
     let r = a + b;
-    if (((a ^ r) & (b ^ r)) < 0li) { fail(1u); }
+    fail_if(((a ^ r) & (b ^ r)) < 0li, 1u);
     return r;
 }
 fn sub_i64(a: i64, b: i64) -> i64 {
     let r = a - b;
-    if (((a ^ b) & (a ^ r)) < 0li) { fail(1u); }
+    fail_if(((a ^ b) & (a ^ r)) < 0li, 1u);
     return r;
 }
 fn mul_i64(a: i64, b: i64) -> i64 {
     let r = a * b;
-    if (mulhi_i64(a, b) != (r >> 63u)) { fail(1u); }
+    fail_if(mulhi_i64(a, b) != (r >> 63u), 1u);
     return r;
 }
 fn neg_i64(a: i64) -> i64 {
-    if (a == -9223372036854775807li - 1li) { fail(1u); }
+    fail_if(a == -9223372036854775807li - 1li, 1u);
     return 0li - a;
 }
 fn add_i64x2(a: vec2<i64>, b: vec2<i64>) -> vec2<i64> { return vec2<i64>(add_i64(a.x, b.x), add_i64(a.y, b.y)); }
@@ -259,16 +283,16 @@ fn mul_wrap_i64(a: i64, b: i64) -> i64 {
 }
 fn add_i64(a: i64, b: i64) -> i64 {
     let r = add_wrap_i64(a, b);
-    if ((((a.y ^ r.y) & (b.y ^ r.y)) >> 31u) != 0u) { fail(1u); }
+    fail_if((((a.y ^ r.y) & (b.y ^ r.y)) >> 31u) != 0u, 1u);
     return r;
 }
 fn sub_i64(a: i64, b: i64) -> i64 {
     let r = sub_wrap_i64(a, b);
-    if ((((a.y ^ b.y) & (a.y ^ r.y)) >> 31u) != 0u) { fail(1u); }
+    fail_if((((a.y ^ b.y) & (a.y ^ r.y)) >> 31u) != 0u, 1u);
     return r;
 }
 fn neg_i64(a: i64) -> i64 {
-    if (long_is_min(a)) { fail(1u); }
+    fail_if(long_is_min(a), 1u);
     return neg_wrap_i64(a);
 }
 // The magnitude as an unsigned pair (the most negative's is 2^63).
@@ -532,21 +556,24 @@ pub(crate) fn emit_preamble(
         );
     }
     out.push('\n');
-    for index in 0..module.structs.len() {
-        let _ = writeln!(out, "{}", struct_decl(module, index));
+    let structs_used = used_structs(module);
+    for (index, &used) in structs_used.iter().enumerate() {
+        if used {
+            let _ = writeln!(out, "{}", struct_decl(module, index));
+        }
     }
     let _ = writeln!(
         out,
         "fn key_down(code: i32) -> bool {{
-    if (code < 0 || code > 255) {{ return false; }}
-    let c = u32(code);
+    let ok = code >= 0 && code <= 255;
+    let c = u32(clamp(code, 0, 255));
     let word = bitcast<u32>(ctx[2u + (c >> 7u)][(c >> 5u) & 3u]);
-    return ((word >> (c & 31u)) & 1u) == 1u;
+    return ok && (((word >> (c & 31u)) & 1u) == 1u);
 }}
 fn typed_at(k: i32) -> i32 {{
-    if (k < 0 || k > 31) {{ return 0; }}
-    let c = u32(k);
-    return bitcast<i32>(ctx[8u + (c >> 2u)][c & 3u]);
+    let ok = k >= 0 && k <= 31;
+    let c = u32(clamp(k, 0, 31));
+    return select(0, bitcast<i32>(ctx[8u + (c >> 2u)][c & 3u]), ok);
 }}
 fn stick_at(which: i32) -> vec2<f32> {{
     if (which == 0) {{ return ctx[6].xy; }}
@@ -555,8 +582,9 @@ fn stick_at(which: i32) -> vec2<f32> {{
     return vec2<f32>(0.0, 0.0);
 }}
 fn button_down(code: i32) -> bool {{
-    if (code < 0 || code > 23) {{ return false; }}
-    return ((u32(ctx[0].w) >> u32(code)) & 1u) == 1u;
+    let ok = code >= 0 && code <= 23;
+    let c = u32(clamp(code, 0, 23));
+    return ok && (((u32(ctx[0].w) >> c) & 1u) == 1u);
 }}
 // A Float to an Int the way the reference converts it: truncated
 // toward zero, saturating at the ends of the range, and zero for what
@@ -568,10 +596,11 @@ fn to_int(x: f32) -> i32 {{
     // Not a number is the ones exponent with something in the
     // mantissa, tested on the word: `x != x` is what a compiler told
     // there are no NaNs folds to false, and this one is told that.
-    if (is_nan(x)) {{ return 0; }}
-    if (x >= 2147483648.0) {{ return 2147483647; }}
-    if (x <= -2147483648.0) {{ return -2147483648; }}
-    return i32(x);
+    let nan = is_nan(x);
+    let hi = x >= 2147483648.0;
+    let lo = x <= -2147483648.0;
+    let safe = select(x, 0.0, nan || hi || lo);
+    return select(select(select(i32(safe), -2147483648, lo), 2147483647, hi), 0, nan);
 }}
 // The angle of (x, y) from the x axis, as the reference gives it where
 // y is a zero: a device's own answers not-a-number when both are zero —
@@ -724,10 +753,11 @@ fn to_int4(v: vec4<f32>) -> vec4<i32> {{
     return vec4<i32>(to_int(v.x), to_int(v.y), to_int(v.z), to_int(v.w));
 }}"
     );
-    // This invocation's element (set by `main`), its failure flag and
-    // its work count.
+    // This invocation's element (set by `main`), its failure code (`0u` = ok,
+    // `1u..=3u` = pending element failure, `4u` = already published / suppressed
+    // by run work limit or group taint), and its work count.
     out.push_str(
-        "var<private> current: u32;\nvar<private> failed_here: bool;\nvar<private> work: u32;\n",
+        "var<private> current: u32;\nvar<private> fail_code: u32;\nvar<private> work: u32;\n",
     );
     // The next work count that needs a look: the end of the block or one
     // past the budget, so an iteration costs one add and one compare.
@@ -745,15 +775,24 @@ fn begin_work() {{
     );
     if can_fail(module) {
         // An invocation records only its first failure, where the
-        // reference stops.
+        // reference stops, into a single private `fail_code` so checked
+        // arithmetic stays branchless and atomic-free; `flush_fail` publishes
+        // `1u..=3u` once per element at the entry epilogue and sets `4u` so
+        // later elements in a scan or tile loop cannot overwrite it.
         let _ = writeln!(
             out,
             "struct Failure {{ word: atomic<u32>, blocks: atomic<u32>, limit: u32, left: atomic<u32>, total: atomic<u32> }}
 @group(0) @binding({FAILURE_BINDING}) var<storage, read_write> failure: Failure;
 fn fail(code: u32) {{
-    if (!failed_here) {{
-        failed_here = true;
-        atomicMax(&failure.word, 0xFFFFFFFFu - (current * 4u + code));
+    fail_code = select(fail_code, code, fail_code == 0u);
+}}
+fn fail_if(cond: bool, code: u32) {{
+    fail_code = select(fail_code, code, cond && (fail_code == 0u));
+}}
+fn flush_fail() {{
+    if (fail_code != 0u && fail_code <= 3u) {{
+        atomicMax(&failure.word, 0xFFFFFFFFu - (current * 4u + fail_code));
+        fail_code = 4u;
     }}
 }}
 // Hands the run the blocks this element filled; true once the run has
@@ -762,7 +801,7 @@ fn spend(blocks: u32) -> bool {{
     if (atomicAdd(&failure.blocks, blocks) + blocks <= failure.limit) {{
         return false;
     }}
-    failed_here = true;
+    fail_code = select(fail_code, 4u, fail_code == 0u);
     return true;
 }}"
         );
@@ -812,9 +851,14 @@ fn settle_left() {{
             );
         }
         out.push_str(CHECKED_HELPERS);
+        if longs == Longs::Native {
+            out.push_str(CHECKED_MUL_I64);
+        } else {
+            out.push_str(CHECKED_MUL_I32);
+        }
         out.push_str(CHECKED_VECTOR_HELPERS);
     } else {
-        out.push_str("fn fail(code: u32) {}\n");
+        out.push_str("fn fail(code: u32) {}\nfn fail_if(cond: bool, code: u32) {}\n");
     }
     if module.holds(Type::Long) {
         if longs == Longs::Pairs {
@@ -1010,7 +1054,8 @@ fn index_in{index}(c: vec3<f32>) -> u32 {{
         "fn whole_i32(x: i32) -> i32 {{ return x * i32({OPAQUE_ONE}); }}
 fn whole_u32(x: u32) -> u32 {{ return x * u32({OPAQUE_ONE}); }}
 fn whole_v2(x: vec2<i32>) -> vec2<i32> {{ return x * i32({OPAQUE_ONE}); }}
-fn whole_v3(x: vec3<i32>) -> vec3<i32> {{ return x * i32({OPAQUE_ONE}); }}"
+fn whole_v3(x: vec3<i32>) -> vec3<i32> {{ return x * i32({OPAQUE_ONE}); }}
+fn whole_v4(x: vec4<i32>) -> vec4<i32> {{ return x * i32({OPAQUE_ONE}); }}"
     );
     // Rotations by a runtime count (a shift by the width is invalid),
     // the high half of a 64-bit product from 16-bit halves, and unsigned
@@ -1057,7 +1102,7 @@ fn urem_u32(a: u32, b: u32) -> u32 {{
     if any_narrow(module) {
         emit_encodings(out);
     }
-    emit_mixers(out, module);
+    emit_mixers(out, module, &structs_used);
     if uses.any {
         emit_filter_axis_helpers(out);
     }
@@ -1114,11 +1159,69 @@ pub(crate) fn mix_call(module: &Module, ty: Type, a: &str, b: &str, t: &str) -> 
     }
 }
 
-/// Emits `mix_S{k}` for every float struct, in table order (nested
+/// Marks every struct index in `module.structs` transitively referenced by
+/// the manifest ports, parameters, or any function body, so dead structs
+/// imported from shared modules are omitted from the WGSL preamble.
+fn used_structs(module: &Module) -> Vec<bool> {
+    let mut used = vec![false; module.structs.len()];
+    let mut stack = Vec::new();
+    let mark = |ty: Type, used: &mut [bool], stack: &mut Vec<usize>| {
+        if let Type::Struct(index) = ty {
+            let idx = index as usize;
+            if idx < used.len() && !used[idx] {
+                used[idx] = true;
+                stack.push(idx);
+            }
+        }
+    };
+    fn walk_body(body: &[Instruction], used: &mut [bool], stack: &mut Vec<usize>) {
+        for instruction in body {
+            if let Type::Struct(index) = instruction.ty {
+                let idx = index as usize;
+                if idx < used.len() && !used[idx] {
+                    used[idx] = true;
+                    stack.push(idx);
+                }
+            }
+            for block in instruction.op.blocks() {
+                walk_body(&block.body, used, stack);
+            }
+        }
+    }
+    for port in &module.manifest.inputs {
+        mark(port.element(), &mut used, &mut stack);
+    }
+    for port in &module.manifest.outputs {
+        mark(port.element(), &mut used, &mut stack);
+    }
+    for param in &module.manifest.params {
+        mark(param.ty, &mut used, &mut stack);
+    }
+    for function in module
+        .functions
+        .iter()
+        .chain([&module.entry])
+        .chain(module.merge.iter())
+        .chain(module.init.iter())
+    {
+        for &arg in &function.args {
+            mark(arg, &mut used, &mut stack);
+        }
+        walk_body(&function.body, &mut used, &mut stack);
+    }
+    while let Some(idx) = stack.pop() {
+        for field in &module.structs[idx].fields {
+            mark(field.ty, &mut used, &mut stack);
+        }
+    }
+    used
+}
+
+/// Emits `mix_S{k}` for every used float struct, in table order (nested
 /// first).
-pub(crate) fn emit_mixers(out: &mut String, module: &Module) {
+pub(crate) fn emit_mixers(out: &mut String, module: &Module, structs_used: &[bool]) {
     for (index, def) in module.structs.iter().enumerate() {
-        if !all_floats(module, Type::Struct(index as u32)) {
+        if !structs_used[index] || !all_floats(module, Type::Struct(index as u32)) {
             continue;
         }
         let fields = def

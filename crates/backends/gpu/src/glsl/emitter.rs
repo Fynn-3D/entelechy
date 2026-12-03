@@ -78,33 +78,7 @@ fn types_in(body: &[Instruction], out: &mut std::collections::HashMap<u32, Type>
 }
 
 fn speculable(block: &Block) -> bool {
-    block.body.len() <= 16
-        && block.body.iter().all(|instruction| {
-            !matches!(
-                instruction.op,
-                Op::Loop { .. }
-                    | Op::Each { .. }
-                    | Op::If { .. }
-                    | Op::Match { .. }
-                    | Op::Put(..)
-                    | Op::Emit(_)
-                    | Op::Call(..)
-                    | Op::Spend(_)
-                    | Op::Look
-            ) && !fails_op(&instruction.op, instruction.ty)
-        })
-}
-
-fn fails_op(op: &Op, ty: Type) -> bool {
-    match op {
-        Op::Binary(
-            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem,
-            ..,
-        )
-        | Op::Unary(UnaryOp::Neg, _) => ty.is_int_kind(),
-        Op::Intrinsic(Intrinsic::Udiv | Intrinsic::Urem, _) => true,
-        _ => false,
-    }
+    crate::wgsl::speculable(block)
 }
 
 fn checked_name(ty: Type) -> String {

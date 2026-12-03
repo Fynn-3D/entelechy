@@ -265,6 +265,7 @@ fn {name}(a0: vec2<f32>, a1: vec2<f32>) -> {ret_ty} {{
             &mut out, module, merge, "merge", false, packs, textured, longs, false, shader_f16,
         );
     }
+    let flush = flush_fail(module);
     if let Some(init) = &module.init {
         emit_function(
             &mut out, module, init, "init", false, packs, textured, longs, false, shader_f16,
@@ -280,11 +281,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     }}
     let n = bitcast<u32>(ctx[0].x);
     var carried: {} = init();
+    {flush}
     for (var i: u32 = 0u; i < n; i = i + 1u) {{
         storageBarrier();
         current = i;
         begin_work();
         carried = entry(vec3<f32>(f32(i), 0.0, 0.0), i, carried);
+        {flush}
         store_out0(i, carried);
         {keep}
     }}
@@ -358,6 +361,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation
         begin_work();
         let coord = vec3<f32>(f32(x), f32(y), f32(z));
         {store}
+        {flush}
         atomicAdd(&leftover, work & {mask}u);
     }}
     workgroupBarrier();
@@ -386,6 +390,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation
         let cy = clamp(tile_origin.y + ly, 0i, hi);
         current = u32(cy) * w + u32(cx);
         tile_{index}[s_{index}] = {compute_name}(vec2<f32>(f32(cx), f32(cy)), dom_f);
+        {flush}
     }}"
             );
         }
@@ -416,6 +421,7 @@ fn main(
     begin_work();
     let coord = vec3<f32>(f32(x), f32(y), 0.0);
     {store}
+    {flush}
 }}"
         );
         return out;
@@ -449,6 +455,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     begin_work();
     let coord = vec3<f32>(f32(x), f32(y), f32(z));
     {store}
+    {flush}
 }}"
     );
     out
@@ -499,12 +506,14 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
             store_out0(element, v);
         }"
     };
+    let flush = flush_fail(module);
     if !module.accounted() {
         let _ = writeln!(
             out,
             "{head}
     begin_work();
     {store}
+    {flush}
 }}"
         );
         return;
@@ -536,6 +545,7 @@ fn group_look() -> bool {{
     if (workgroupUniformLoad(&group_open) != 0u) {{
         begin_work();
         {store}
+        {flush}
         atomicAdd(&leftover, work & {mask}u);
     }}
     workgroupBarrier();
@@ -582,12 +592,14 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(subgroup_invocation_id) 
             store_out0(element, v);
         }"
     };
+    let flush = flush_fail(module);
     if !module.accounted() {
         let _ = writeln!(
             out,
             "{head}
     begin_work();
     {store}
+    {flush}
 }}"
         );
         return;
@@ -606,6 +618,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(subgroup_invocation_id) 
     if (subgroupBroadcastFirst(open_u) != 0u) {{
         begin_work();
         {store}
+        {flush}
         let total_left = subgroupAdd(work & {mask}u);
         if (sid == 0u) {{
             owed = total_left;

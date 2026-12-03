@@ -324,9 +324,11 @@ fn main(
             store_level(block, wave_vals[0]);
         }}
     }}
+    {flush}
 {settle_waves}
 }}",
                 keep = keep_left(module),
+                flush = flush_fail(module),
             );
         }
         ReduceStrategy::Workgroup256 => {
@@ -375,9 +377,11 @@ fn main(
     if (lid == 0u) {{
         store_level(block, wg_vals[0]);
     }}
+    {flush}
 {settle_wg}
 }}",
                 keep = keep_left(module),
+                flush = flush_fail(module),
             );
         }
         ReduceStrategy::Serial16 => {
@@ -419,10 +423,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
         if ((run & 1u) == 1u) {{ held[pairs] = held[run - 1u]; }}
         run = (run + 1u) / 2u;
     }}
+    {flush}
     {settle}
     store_level(index, held[0]);
 }}",
                 keep = keep_left(module),
+                flush = flush_fail(module),
                 settle = settle_left(module),
             );
         }

@@ -13,6 +13,7 @@ use entelechy_ir::{
 };
 
 mod emitter;
+pub(crate) use emitter::speculable;
 mod map;
 mod prefix;
 mod prelude;
@@ -477,7 +478,16 @@ pub fn brace_depth(module: &Module) -> usize {
             .map(|instruction| match &instruction.op {
                 Op::If {
                     then, otherwise, ..
-                } => 1 + nest(&then.body).max(nest(&otherwise.body)),
+                } => {
+                    if emitter::speculable(then)
+                        && emitter::speculable(otherwise)
+                        && emitter::selectable(instruction.ty)
+                    {
+                        0
+                    } else {
+                        1 + nest(&then.body).max(nest(&otherwise.body))
+                    }
+                }
                 Op::Loop { until, body, .. } => {
                     1 + nest(&body.body).max(until.as_ref().map_or(0, |until| nest(&until.body)))
                 }
@@ -503,7 +513,8 @@ pub fn brace_depth(module: &Module) -> usize {
         .chain(module.init.iter())
         .map(|function| 1 + nest(&function.body))
         .max()
-        .unwrap_or(1)
+        .unwrap_or(2)
+        .max(2)
 }
 
 /// Binding index of the first buffer that packs inputs; see [`packed_inputs`].
@@ -1439,6 +1450,16 @@ fn keep_left(module: &Module) -> &'static str {
 fn settle_left(module: &Module) -> &'static str {
     if module.accounted() {
         "settle_left();"
+    } else {
+        ""
+    }
+}
+
+/// The call at an element's end that publishes its first recorded failure,
+/// keeping every checked arithmetic operation branchless and atomic-free.
+fn flush_fail(module: &Module) -> &'static str {
+    if can_fail(module) {
+        "flush_fail();"
     } else {
         ""
     }

@@ -10128,3 +10128,405 @@ fn self_zeroing_winner_pool_and_in_place_scatter_reuse_match_cpu() {
     let cpu_base_words = cpu_host.data(cpu_base).unwrap().storage().to_vec();
     assert_eq!(other_words, cpu_base_words);
 }
+
+#[test]
+fn branchless_wgsl_checks_single_fail_code_i64_mul_and_const_divisors() {
+    use entelechy_abi::{FieldData, Scalar, Schema};
+    let source = "
+        kernel test.checked_shape@1 {
+            requires { field.read; field.write; }
+            struct Dead { a: Float; b: Vec3; }
+            struct Used { x: Int; y: Int; }
+            input xs: Rows<Used>;
+            input fs: Rows<Float>;
+            output result: Rows<Int>;
+            compute {
+                let u = sample(xs);
+                let safe_div = u.x / 6 + u.y % 16 + udiv(u.x, 7);
+                let dyn_div = u.x / u.y + u.x % u.y;
+                let prod = u.x * u.y;
+                return safe_div + dyn_div + prod + int(sample(fs)) - (-u.x);
+            }
+        }
+    ";
+    let module = compile(source).unwrap_or_else(|error| panic!("{error}"));
+    let native_wgsl = entelechy_gpu::wgsl::pruned(&entelechy_gpu::wgsl::emit_packed_longs(
+        &module,
+        &[],
+        entelechy_gpu::wgsl::Longs::Native,
+    ));
+    let pairs_wgsl = entelechy_gpu::wgsl::pruned(&entelechy_gpu::wgsl::emit_packed_longs(
+        &module,
+        &[],
+        entelechy_gpu::wgsl::Longs::Pairs,
+    ));
+
+    // Single private `fail_code` (no `failed_here`), single `atomicMax(&failure.word`
+    // only inside `flush_fail()`, and unused `struct Dead` omitted.
+    assert!(!native_wgsl.contains("failed_here"), "{native_wgsl}");
+    assert!(native_wgsl.contains("var<private> fail_code: u32;"));
+    assert_eq!(
+        native_wgsl.matches("atomicMax(&failure.word").count(),
+        1,
+        "only flush_fail() should emit failure.word atomicMax"
+    );
+    assert!(
+        !native_wgsl.contains("struct S0 "),
+        "unused struct Dead should be omitted from WGSL preamble"
+    );
+    assert!(
+        native_wgsl.contains("let p = i64(a) * i64(b);"),
+        "Longs::Native should use 64-bit mul_i32"
+    );
+    assert!(
+        pairs_wgsl.contains("mulhi_i32(a, b)"),
+        "Longs::Pairs should keep 32-bit mulhi_i32"
+    );
+    assert!(
+        native_wgsl.contains("udiv_u32(") && !native_wgsl.contains("udiv_checked("),
+        "constant non-zero udiv should bypass udiv_checked"
+    );
+    // Checked arithmetic helpers and `to_int` must stay branch-free.
+    for helper in [
+        "fn add_i32(",
+        "fn sub_i32(",
+        "fn mul_i32(",
+        "fn div_i32(",
+        "fn rem_i32(",
+        "fn neg_i32(",
+        "fn to_int(",
+    ] {
+        let start = native_wgsl
+            .find(helper)
+            .unwrap_or_else(|| panic!("missing {helper}"));
+        let end = native_wgsl[start..].find("\n}\n").unwrap() + start;
+        let body = &native_wgsl[start..end];
+        assert!(
+            !body.contains("if ("),
+            "{helper} must remain branchless:\n{body}"
+        );
+    }
+    // In `entry`, constant `/ 6` and `% 16` should emit direct ops while dynamic
+    // `u.x / u.y` and `u.x % u.y` call `div_i32` / `rem_i32` once each.
+    let entry_start = native_wgsl.find("fn entry(").unwrap();
+    let entry_end = native_wgsl[entry_start..].find("\n}\n").unwrap() + entry_start;
+    let entry_body = &native_wgsl[entry_start..entry_end];
+    assert_eq!(entry_body.matches("div_i32(").count(), 1, "{entry_body}");
+    assert_eq!(entry_body.matches("rem_i32(").count(), 1, "{entry_body}");
+
+    let Some(gpu) = gpu() else { return };
+    // First-failure precedence: overflow then div-by-zero reports overflow;
+    // div-by-zero then overflow reports div-by-zero.
+    let order_src = "kernel test.fail_order@1 {
+        requires { field.read; field.write; }
+        input mode: Rows<Int>;
+        output result: Rows<Int>;
+        compute {
+            let m = sample(mode);
+            let big = 2147483647;
+            let z = 0;
+            if m == 0 {
+                let a = big + 1;
+                return a + (1 / z);
+            } else {
+                let a = 1 / z;
+                return a + (big + 1);
+            }
+        }
+    }";
+    let order_mod = compile(order_src).unwrap();
+    let order_gpu = Backend::prepare(&gpu, &order_mod).unwrap();
+    for m in [0i32, 1i32] {
+        let mut cpu_host = Host::new(1 << 16);
+        let mut gpu_host = Host::new(1 << 16);
+        let schema = Schema::new(vec![Scalar::Int]);
+        let cpu_in = cpu_host
+            .adopt(
+                FieldData::from_storage(schema.clone(), Domain::Rows(1), vec![m as u32]).unwrap(),
+            )
+            .unwrap();
+        let gpu_in = gpu_host
+            .adopt(FieldData::from_storage(schema, Domain::Rows(1), vec![m as u32]).unwrap())
+            .unwrap();
+        let inv = |h| Invocation {
+            inputs: vec![h],
+            params: vec![],
+            domain: Domain::Rows(1),
+            context: Context::default(),
+        };
+        let cpu_err = CpuBackend
+            .execute(
+                &order_mod,
+                &inv(cpu_in),
+                &mut Scope::new(&mut cpu_host, all()),
+            )
+            .unwrap_err();
+        let gpu_err = Backend::execute(
+            &gpu,
+            order_gpu.as_ref(),
+            &order_mod,
+            &inv(gpu_in),
+            &mut Scope::new(&mut gpu_host, all()),
+        )
+        .unwrap_err();
+        assert_eq!(cpu_err, gpu_err, "first-failure precedence for mode {m}");
+    }
+
+    // `to_int` edge values match CPU bit-for-bit.
+    let to_int_src = "kernel test.to_int_edges@1 {
+        requires { field.read; field.write; }
+        input xs: Rows<Float>;
+        output result: Rows<Int>;
+        compute { return int(sample(xs)); }
+    }";
+    let to_int_mod = compile(to_int_src).unwrap();
+    let to_int_gpu = Backend::prepare(&gpu, &to_int_mod).unwrap();
+    let edges = [
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        2147483648.0f32,
+        -2147483648.0f32,
+        2147483520.0f32,
+        -2147483520.0f32,
+        -0.0f32,
+        42.9f32,
+        -42.9f32,
+    ];
+    let edge_words: Vec<u32> = edges.iter().map(|f| f.to_bits()).collect();
+    let mut cpu_host = Host::new(1 << 16);
+    let mut gpu_host = Host::new(1 << 16);
+    let schema = Schema::new(vec![Scalar::Float]);
+    let cpu_in = cpu_host
+        .adopt(
+            FieldData::from_storage(
+                schema.clone(),
+                Domain::Rows(edges.len() as u32),
+                edge_words.clone(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let gpu_in = gpu_host
+        .adopt(
+            FieldData::from_storage(schema, Domain::Rows(edges.len() as u32), edge_words).unwrap(),
+        )
+        .unwrap();
+    let cpu_out = CpuBackend
+        .execute(
+            &to_int_mod,
+            &Invocation {
+                inputs: vec![cpu_in],
+                params: vec![],
+                domain: Domain::Rows(edges.len() as u32),
+                context: Context::default(),
+            },
+            &mut Scope::new(&mut cpu_host, all()),
+        )
+        .unwrap()[0];
+    let gpu_out = Backend::execute(
+        &gpu,
+        to_int_gpu.as_ref(),
+        &to_int_mod,
+        &Invocation {
+            inputs: vec![gpu_in],
+            params: vec![],
+            domain: Domain::Rows(edges.len() as u32),
+            context: Context::default(),
+        },
+        &mut Scope::new(&mut gpu_host, all()),
+    )
+    .unwrap()[0];
+    let cpu_words = cpu_host.data(cpu_out).unwrap().storage().to_vec();
+    let gpu_words = gpu
+        .download(
+            gpu_host.resident(gpu_out).unwrap().unwrap(),
+            edges.len() * 4,
+        )
+        .unwrap();
+    assert_eq!(
+        cpu_words, gpu_words,
+        "branchless to_int edges must match CPU"
+    );
+
+    // `Mode::Scan` multi-element first-failure: element 2 overflows, element 4 divides by zero;
+    // GPU must report element 2's overflow identically to CPU.
+    let scan_src = "kernel test.scan_first_fail@1 {
+        requires { field.read; field.write; }
+        input xs: Rows<Int>;
+        output result: Rows<Int>;
+        scan over xs with acc = 0 {
+            let x = sample(xs);
+            let big = 2147483647;
+            let z = 0;
+            if x == 1 { return big + x; }
+            if x == 2 { return 1 / z; }
+            return acc + x;
+        }
+    }";
+    let scan_mod = compile(scan_src).unwrap();
+    let scan_gpu = Backend::prepare(&gpu, &scan_mod).unwrap();
+    let scan_data = [0u32, 0, 1, 0, 2, 0];
+    let mut cpu_host = Host::new(1 << 16);
+    let mut gpu_host = Host::new(1 << 16);
+    let ischema = Schema::new(vec![Scalar::Int]);
+    let cpu_in = cpu_host
+        .adopt(
+            FieldData::from_storage(ischema.clone(), Domain::Rows(6), scan_data.to_vec()).unwrap(),
+        )
+        .unwrap();
+    let gpu_in = gpu_host
+        .adopt(FieldData::from_storage(ischema, Domain::Rows(6), scan_data.to_vec()).unwrap())
+        .unwrap();
+    let cpu_err = CpuBackend
+        .execute(
+            &scan_mod,
+            &Invocation {
+                inputs: vec![cpu_in],
+                params: vec![],
+                domain: Domain::Rows(6),
+                context: Context::default(),
+            },
+            &mut Scope::new(&mut cpu_host, all()),
+        )
+        .unwrap_err();
+    let gpu_err = Backend::execute(
+        &gpu,
+        scan_gpu.as_ref(),
+        &scan_mod,
+        &Invocation {
+            inputs: vec![gpu_in],
+            params: vec![],
+            domain: Domain::Rows(6),
+            context: Context::default(),
+        },
+        &mut Scope::new(&mut gpu_host, all()),
+    )
+    .unwrap_err();
+    assert_eq!(
+        cpu_err, gpu_err,
+        "scan first-failure element and kind must match CPU"
+    );
+}
+
+#[test]
+fn tail_call_sinking_and_cost_weighted_speculable_match_cpu() {
+    use entelechy_abi::{FieldData, Scalar, Schema};
+    // Make `heavy` contain a loop so the compiler keeps it as a called IR helper
+    // (`fn_0`) rather than inlining it, exercising WGSL tail-call sinking.
+    let source = "
+        fn heavy(a: Int, b: Float) -> Float {
+            return loop 4 with acc = 0.0 {
+                let k = float(index() + 1);
+                acc + sin(b * k + float(a)) + cos(b * 2.0 + k) * 0.25
+            };
+        }
+        kernel test.sink_spec@1 {
+            requires { field.read; field.write; }
+            input ks: Rows<Int>;
+            output result: Rows<Vec4>;
+            compute {
+                let k = sample(ks);
+                let via_if = if k < 0 {
+                    heavy(k, 1.0)
+                } else if k == 0 {
+                    heavy(10, 2.0)
+                } else {
+                    heavy(k * 2, 3.0)
+                };
+                let via_match = match k {
+                    0 => heavy(1, 0.5),
+                    1 => heavy(2, 1.5),
+                    _ => heavy(3, 2.5),
+                };
+                let dst = vec4(via_if, via_match, 0.2, if k == 0 { 0.0 } else { 0.5 });
+                let src = vec4(0.3, 0.4, 0.5, if k == 0 { 0.0 } else { 0.4 });
+                let a = src.w + dst.w * (1.0 - src.w);
+                let blended = if a <= 0.0 {
+                    vec4(0.0, 0.0, 0.0, 0.0)
+                } else {
+                    let rgb = (vec3(src.x, src.y, src.z) * src.w + vec3(dst.x, dst.y, dst.z) * dst.w * (1.0 - src.w)) / a;
+                    vec4(rgb.x, rgb.y, rgb.z, a)
+                };
+                let digits = if k >= 10000 { 5 } else if k >= 1000 { 4 } else if k >= 100 { 3 } else if k >= 10 { 2 } else { 1 };
+                return vec4(blended.x, blended.y, blended.z, float(digits));
+            }
+        }
+    ";
+    let module = compile(source).unwrap_or_else(|error| panic!("{error}"));
+    let wgsl = entelechy_gpu::wgsl::pruned(&entelechy_gpu::wgsl::emit(&module));
+    let entry_start = wgsl.find("fn entry(").unwrap();
+    let entry_end = wgsl[entry_start..].find("\n}\n").unwrap() + entry_start;
+    let entry_body = &wgsl[entry_start..entry_end];
+    // 3-arm `if/else if` + 3-arm `match` should each sink to a single `fn_0(` call (2 total, not 6!).
+    assert_eq!(
+        entry_body.matches("fn_0(").count(),
+        2,
+        "common tail calls in if/else-if and match must sink to one call each:\n{entry_body}"
+    );
+    // Only the 2 outer `if` branches for `via_if` should remain (`over` blend and 5-way
+    // `digits` ladder must both speculate completely to `select(...)` with zero `if (`).
+    assert_eq!(
+        entry_body.matches("if (").count(),
+        2,
+        "over blend and pure else-if ladder must speculate without branches:\n{entry_body}"
+    );
+
+    let Some(gpu) = gpu() else { return };
+    let prepared = Backend::prepare(&gpu, &module).unwrap();
+    let inputs = [-5i32, 0, 1, 15, 250, 2500, 25000, 7];
+    let words: Vec<u32> = inputs.iter().map(|&n| n as u32).collect();
+    let mut cpu_host = Host::new(1 << 16);
+    let mut gpu_host = Host::new(1 << 16);
+    let schema = Schema::new(vec![Scalar::Int]);
+    let cpu_in = cpu_host
+        .adopt(
+            FieldData::from_storage(
+                schema.clone(),
+                Domain::Rows(inputs.len() as u32),
+                words.clone(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let gpu_in = gpu_host
+        .adopt(FieldData::from_storage(schema, Domain::Rows(inputs.len() as u32), words).unwrap())
+        .unwrap();
+    let cpu_out = CpuBackend
+        .execute(
+            &module,
+            &Invocation {
+                inputs: vec![cpu_in],
+                params: vec![],
+                domain: Domain::Rows(inputs.len() as u32),
+                context: Context::default(),
+            },
+            &mut Scope::new(&mut cpu_host, all()),
+        )
+        .unwrap()[0];
+    let gpu_out = Backend::execute(
+        &gpu,
+        prepared.as_ref(),
+        &module,
+        &Invocation {
+            inputs: vec![gpu_in],
+            params: vec![],
+            domain: Domain::Rows(inputs.len() as u32),
+            context: Context::default(),
+        },
+        &mut Scope::new(&mut gpu_host, all()),
+    )
+    .unwrap()[0];
+    let cpu_w = cpu_host.data(cpu_out).unwrap().storage().to_vec();
+    let gpu_w = gpu
+        .download(
+            gpu_host.resident(gpu_out).unwrap().unwrap(),
+            inputs.len() * 16,
+        )
+        .unwrap();
+    for (i, (&cw, &gw)) in cpu_w.iter().zip(gpu_w.iter()).enumerate() {
+        let cf = f32::from_bits(cw);
+        let gf = f32::from_bits(gw);
+        assert!((cf - gf).abs() <= 1e-5, "lane {i}: cpu {cf}, gpu {gf}");
+    }
+}

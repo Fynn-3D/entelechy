@@ -42,10 +42,20 @@ pub(crate) fn emit_function(
     }
     let mut types = std::collections::HashMap::new();
     let mut const_floats = std::collections::HashMap::new();
-    types_and_consts_in(&function.body, &mut types, &mut const_floats);
+    let mut const_safe_div = std::collections::HashSet::new();
+    let mut const_nonzero_int = std::collections::HashSet::new();
+    types_and_consts_in(
+        &function.body,
+        &mut types,
+        &mut const_floats,
+        &mut const_safe_div,
+        &mut const_nonzero_int,
+    );
     let mut emitter = Emitter {
         types,
         const_floats,
+        const_safe_div,
+        const_nonzero_int,
         out,
         module,
         function,
@@ -80,24 +90,119 @@ pub(crate) fn emit_function(
 }
 
 /// Whether a block is short plain arithmetic, cheaper computed than
-/// branched around: no loop, branch, call, write, or failing operation.
+/// branched around: no loop, switch, call, write, or failing operation.
+/// Zero-cost structural ops (`Const`, `Arg`, `Extract`, `Construct`, etc.) do
+/// not consume the ALU budget, nested pure `Op::If` chains stay branchless,
+/// and memory/filtered reads carry high cost so load-heavy arms remain guarded.
 pub(crate) fn speculable(block: &Block) -> bool {
-    // A failing arm runs only when taken, so failures match the reference.
-    block.body.len() <= 16
-        && block.body.iter().all(|instruction| {
-            !matches!(
-                instruction.op,
-                Op::Loop { .. }
-                    | Op::Each { .. }
-                    | Op::If { .. }
-                    | Op::Match { .. }
-                    | Op::Put(..)
-                    | Op::Emit(_)
-                    | Op::Call(..)
-                    | Op::Spend(_)
-                    | Op::Look
-            ) && !fails(&instruction.op, instruction.ty)
-        })
+    let mut nodes = 0usize;
+    speculable_cost(block, &mut nodes).is_some_and(|cost| cost <= 16)
+}
+
+fn speculable_cost(block: &Block, nodes: &mut usize) -> Option<usize> {
+    let mut cost = 0usize;
+    for instruction in &block.body {
+        *nodes += 1;
+        if *nodes > 48 {
+            return None;
+        }
+        // A failing arm runs only when taken, so failures match the reference.
+        if fails(&instruction.op, instruction.ty) {
+            return None;
+        }
+        match &instruction.op {
+            Op::Loop { .. }
+            | Op::Each { .. }
+            | Op::Match { .. }
+            | Op::Put(..)
+            | Op::Emit(_)
+            | Op::Call(..)
+            | Op::Spend(_)
+            | Op::Look
+            | Op::Exchange(..)
+            | Op::Lanes { .. }
+            | Op::Meet(_) => return None,
+            Op::If {
+                then, otherwise, ..
+            } => {
+                if !selectable(instruction.ty) {
+                    return None;
+                }
+                cost += 1;
+                cost += speculable_cost(then, nodes)?;
+                cost += speculable_cost(otherwise, nodes)?;
+            }
+            Op::Const(_)
+            | Op::Arg(_)
+            | Op::Extract(..)
+            | Op::Construct(_)
+            | Op::Carried
+            | Op::Index
+            | Op::Coord
+            | Op::Domain
+            | Op::Time
+            | Op::Clock
+            | Op::Rate
+            | Op::Queued
+            | Op::Pointer
+            | Op::Wheel
+            | Op::Pads
+            | Op::Window
+            | Op::Scale
+            | Op::Element
+            | Op::Count(_)
+            | Op::Size(_)
+            | Op::Lane => {}
+            Op::AtLinear(..) | Op::AtFiltered { .. } => return None,
+            Op::Sample(_) | Op::At(..) | Op::Part { .. } => {
+                cost += 8;
+            }
+            Op::Param(_)
+            | Op::Unary(..)
+            | Op::Binary(..)
+            | Op::Subscript(..)
+            | Op::Intrinsic(..)
+            | Op::PointerDown
+            | Op::Button(_)
+            | Op::Stick(_)
+            | Op::Key(_)
+            | Op::Typed(_) => {
+                cost += 1;
+            }
+        }
+        if cost > 16 {
+            return None;
+        }
+    }
+    Some(cost)
+}
+
+/// If every control-flow exit of `block` yields the result of calling the same
+/// helper function `callee`, returns `Some(callee)`.
+fn tail_call_callee(block: &Block) -> Option<u32> {
+    let last = block.body.last()?;
+    if last.id != block.result {
+        return None;
+    }
+    match &last.op {
+        Op::Call(callee, _) => Some(*callee),
+        Op::If {
+            then, otherwise, ..
+        } => {
+            let a = tail_call_callee(then)?;
+            let b = tail_call_callee(otherwise)?;
+            (a == b).then_some(a)
+        }
+        Op::Match {
+            arms, otherwise, ..
+        } if !arms.is_empty() => {
+            let first = tail_call_callee(otherwise)?;
+            arms.iter()
+                .all(|(_, arm)| tail_call_callee(arm) == Some(first))
+                .then_some(first)
+        }
+        _ => None,
+    }
 }
 
 /// The checked helper suffix for an integer type: `i32`, `i32x2`, `i64x3`.
@@ -133,6 +238,11 @@ pub(crate) struct Emitter<'a> {
     types: std::collections::HashMap<u32, Type>,
     /// Uniform constant float values by id, for exact small-integer `pow` expansion.
     const_floats: std::collections::HashMap<u32, f32>,
+    /// Constant 32-bit integer (or integer-vector) values whose lanes are all
+    /// neither `0` nor `-1`, so signed division and remainder cannot fail.
+    const_safe_div: std::collections::HashSet<u32>,
+    /// Constant non-zero 32-bit integer values, so unsigned `udiv`/`urem` cannot fail.
+    const_nonzero_int: std::collections::HashSet<u32>,
     /// Whether a Long is a pair of words, every operation on it a helper
     /// (`LONG_PAIR_HELPERS`).
     pairs: bool,
@@ -160,13 +270,16 @@ pub(crate) fn meets(body: &[Instruction]) -> bool {
     })
 }
 
-/// Every value `body` defines, with its type (and uniform float constant, if any),
-/// in nested blocks too.
+/// Every value `body` defines, with its type, uniform float constant, and
+/// safe constant-divisor properties, in nested blocks too.
 fn types_and_consts_in(
     body: &[entelechy_ir::Instruction],
     types: &mut std::collections::HashMap<u32, Type>,
     const_floats: &mut std::collections::HashMap<u32, f32>,
+    const_safe_div: &mut std::collections::HashSet<u32>,
+    const_nonzero_int: &mut std::collections::HashSet<u32>,
 ) {
+    let safe_signed = |n: i32| n != 0 && n != -1;
     for instruction in body {
         types.insert(instruction.id.0, instruction.ty);
         if let Op::Const(value) = &instruction.op {
@@ -190,9 +303,35 @@ fn types_and_consts_in(
             if let Some(f) = uniform {
                 const_floats.insert(instruction.id.0, f);
             }
+            match *value {
+                Value::Int(n) => {
+                    if n != 0 {
+                        const_nonzero_int.insert(instruction.id.0);
+                    }
+                    if safe_signed(n) {
+                        const_safe_div.insert(instruction.id.0);
+                    }
+                }
+                Value::IVec2(lanes) if lanes.into_iter().all(safe_signed) => {
+                    const_safe_div.insert(instruction.id.0);
+                }
+                Value::IVec3(lanes) if lanes.into_iter().all(safe_signed) => {
+                    const_safe_div.insert(instruction.id.0);
+                }
+                Value::IVec4(lanes) if lanes.into_iter().all(safe_signed) => {
+                    const_safe_div.insert(instruction.id.0);
+                }
+                _ => {}
+            }
         }
         for block in instruction.op.blocks() {
-            types_and_consts_in(&block.body, types, const_floats);
+            types_and_consts_in(
+                &block.body,
+                types,
+                const_floats,
+                const_safe_div,
+                const_nonzero_int,
+            );
         }
     }
 }
@@ -222,6 +361,69 @@ impl Emitter<'_> {
         format!("v{}", block.result.0)
     }
 
+    /// Declares one temporary `var` per argument of helper `callee` so every
+    /// branch of a sunk `if` / `switch` can populate the shared call's inputs.
+    fn declare_sunk_args(&mut self, depth: usize, id: u32, callee: u32) -> Vec<String> {
+        let mut vars = Vec::new();
+        for (k, arg_ty) in self.module.functions[callee as usize]
+            .args
+            .iter()
+            .enumerate()
+        {
+            let name = format!("c{id}_{k}");
+            self.line(depth, &format!("var {name}: {};", wgsl_type(*arg_ty)));
+            vars.push(name);
+        }
+        vars
+    }
+
+    /// Emits `block` with its final tail call to the shared callee replaced by
+    /// assignments into `arg_vars`, preserving exact evaluation order.
+    fn emit_sunk_block(&mut self, block: &Block, depth: usize, arg_vars: &[String]) {
+        let (prefix, last) = block.body.split_at(block.body.len() - 1);
+        self.instructions(prefix, depth);
+        match &last[0].op {
+            Op::Call(_, args) => {
+                for (var, arg) in arg_vars.iter().zip(args.iter()) {
+                    self.line(depth, &format!("{var} = v{};", arg.0));
+                }
+            }
+            Op::If {
+                condition,
+                then,
+                otherwise,
+            } => {
+                self.line(depth, &format!("if (v{}) {{", condition.0));
+                self.emit_sunk_block(then, depth + 1, arg_vars);
+                self.line(depth, "} else {");
+                self.emit_sunk_block(otherwise, depth + 1, arg_vars);
+                self.line(depth, "}");
+            }
+            Op::Match {
+                scrutinee,
+                arms,
+                otherwise,
+            } => {
+                self.line(depth, &format!("switch (v{}) {{", scrutinee.0));
+                for (values, arm) in arms {
+                    let selectors = values
+                        .iter()
+                        .map(|value| format!("{value}i"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    self.line(depth + 1, &format!("case {selectors}: {{"));
+                    self.emit_sunk_block(arm, depth + 2, arg_vars);
+                    self.line(depth + 1, "}");
+                }
+                self.line(depth + 1, "default: {");
+                self.emit_sunk_block(otherwise, depth + 2, arg_vars);
+                self.line(depth + 1, "}");
+                self.line(depth, "}");
+            }
+            _ => unreachable!("tail_call_callee verified every exit is a matching call"),
+        }
+    }
+
     fn instruction(&mut self, Instruction { id, ty, op }: &Instruction, depth: usize) {
         let v = |id: &ValueId| format!("v{}", id.0);
         let ty_name = wgsl_type(*ty);
@@ -246,7 +448,7 @@ impl Emitter<'_> {
                 if self.subgroup_group {
                     self.line(
                         depth,
-                        "if (subgroupAny(failed_here)) { group_failed = true; failed_here = true; }",
+                        "if (subgroupAny(fail_code != 0u)) { group_failed = true; fail_code = select(fail_code, 4u, fail_code == 0u); }",
                     );
                     let lane_var = format!("sg_l_{}", id.0);
                     self.line(
@@ -269,9 +471,12 @@ impl Emitter<'_> {
                 }
                 let meet = meet_name(*ty);
                 self.line(depth, &format!("{meet}[group_lane] = {};", v(value)));
-                self.line(depth, "if (failed_here) { group_failed = 1u; }");
+                self.line(depth, "if (fail_code != 0u) { group_failed = 1u; }");
                 self.line(depth, "workgroupBarrier();");
-                self.line(depth, "if (group_failed != 0u) { failed_here = true; }");
+                self.line(
+                    depth,
+                    "if (group_failed != 0u) { fail_code = select(fail_code, 4u, fail_code == 0u); }",
+                );
                 self.line(
                     depth,
                     &format!(
@@ -419,10 +624,15 @@ impl Emitter<'_> {
                 if let Some(name) = checked
                     && ty.is_int_kind()
                 {
-                    let helper = checked_name(*ty);
-                    let text = format!("{name}_{helper}({}, {})", widen(a), widen(b));
-                    self.line(depth, &format!("let v{}: {ty_name} = {text};", id.0));
-                    return;
+                    let safe_const = matches!(op, BinaryOp::Div | BinaryOp::Rem)
+                        && !ty.is_64bit()
+                        && self.const_safe_div.contains(&b.0);
+                    if !safe_const {
+                        let helper = checked_name(*ty);
+                        let text = format!("{name}_{helper}({}, {})", widen(a), widen(b));
+                        self.line(depth, &format!("let v{}: {ty_name} = {text};", id.0));
+                        return;
+                    }
                 }
                 match op {
                     BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor if long => {
@@ -508,10 +718,11 @@ impl Emitter<'_> {
                     BinaryOp::Div | BinaryOp::Rem if *ty == Type::Int || int_vector => {
                         let whole = match ty.int_components() {
                             Some(2) => "whole_v2",
-                            Some(_) => "whole_v3",
-                            None => "whole_i32",
+                            Some(3) => "whole_v3",
+                            Some(4) => "whole_v4",
+                            _ => "whole_i32",
                         };
-                        format!("({whole}({}) {symbol} {})", widen(a), v(b))
+                        format!("({whole}({}) {symbol} {})", widen(a), widen(b))
                     }
                     _ => format!("({} {symbol} {})", v(a), v(b)),
                 }
@@ -605,6 +816,26 @@ impl Emitter<'_> {
                 then,
                 otherwise,
             } => {
+                if let (Some(a), Some(b)) = (tail_call_callee(then), tail_call_callee(otherwise))
+                    && a == b
+                {
+                    let arg_vars = self.declare_sunk_args(depth, id.0, a);
+                    self.line(depth, &format!("if ({}) {{", v(condition)));
+                    self.emit_sunk_block(then, depth + 1, &arg_vars);
+                    self.line(depth, "} else {");
+                    self.emit_sunk_block(otherwise, depth + 1, &arg_vars);
+                    self.line(depth, "}");
+                    self.line(
+                        depth,
+                        &format!(
+                            "let v{}: {ty_name} = {}({});",
+                            id.0,
+                            function_name(a as usize),
+                            arg_vars.join(", ")
+                        ),
+                    );
+                    return;
+                }
                 self.line(depth, &format!("var v{}: {ty_name};", id.0));
                 self.line(depth, &format!("if ({}) {{", v(condition)));
                 let result = self.block(then, depth + 1);
@@ -620,6 +851,39 @@ impl Emitter<'_> {
                 arms,
                 otherwise,
             } => {
+                if !arms.is_empty()
+                    && let Some(callee) = tail_call_callee(otherwise)
+                    && arms
+                        .iter()
+                        .all(|(_, arm)| tail_call_callee(arm) == Some(callee))
+                {
+                    let arg_vars = self.declare_sunk_args(depth, id.0, callee);
+                    self.line(depth, &format!("switch ({}) {{", v(scrutinee)));
+                    for (values, block) in arms {
+                        let selectors = values
+                            .iter()
+                            .map(|value| format!("{value}i"))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        self.line(depth + 1, &format!("case {selectors}: {{"));
+                        self.emit_sunk_block(block, depth + 2, &arg_vars);
+                        self.line(depth + 1, "}");
+                    }
+                    self.line(depth + 1, "default: {");
+                    self.emit_sunk_block(otherwise, depth + 2, &arg_vars);
+                    self.line(depth + 1, "}");
+                    self.line(depth, "}");
+                    self.line(
+                        depth,
+                        &format!(
+                            "let v{}: {ty_name} = {}({});",
+                            id.0,
+                            function_name(callee as usize),
+                            arg_vars.join(", ")
+                        ),
+                    );
+                    return;
+                }
                 // WGSL's switch: every selector a literal, no fallthrough.
                 self.line(depth, &format!("var v{}: {ty_name};", id.0));
                 self.line(depth, &format!("switch ({}) {{", v(scrutinee)));
@@ -1021,16 +1285,22 @@ impl Emitter<'_> {
             Intrinsic::Rotl => format!("rotl_i32({list})"),
             Intrinsic::Rotr => format!("rotr_i32({list})"),
             Intrinsic::Ult => format!("(u32({}) < u32({}))", v(&args[0]), v(&args[1])),
-            Intrinsic::Udiv => format!(
-                "i32(udiv_checked(u32({}), u32({})))",
-                v(&args[0]),
-                v(&args[1])
-            ),
-            Intrinsic::Urem => format!(
-                "i32(urem_checked(u32({}), u32({})))",
-                v(&args[0]),
-                v(&args[1])
-            ),
+            Intrinsic::Udiv => {
+                let helper = if self.const_nonzero_int.contains(&args[1].0) {
+                    "udiv_u32"
+                } else {
+                    "udiv_checked"
+                };
+                format!("i32({helper}(u32({}), u32({})))", v(&args[0]), v(&args[1]))
+            }
+            Intrinsic::Urem => {
+                let helper = if self.const_nonzero_int.contains(&args[1].0) {
+                    "urem_u32"
+                } else {
+                    "urem_checked"
+                };
+                format!("i32({helper}(u32({}), u32({})))", v(&args[0]), v(&args[1]))
+            }
             Intrinsic::Mulhi => format!("mulhi_i32({list})"),
             Intrinsic::Umulhi => format!(
                 "i32(umulhi_u32(u32({}), u32({})))",
