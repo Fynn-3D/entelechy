@@ -16,6 +16,7 @@ mod group;
 mod lanes;
 mod optimize;
 mod size;
+mod specialize;
 mod validate;
 
 use std::fmt;

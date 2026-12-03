@@ -86,6 +86,14 @@ pub fn optimize(module: Module) -> Module {
     let merge = module.merge.as_ref().map(|f| pre_ctx.function(f));
     let init = module.init.as_ref().map(|f| pre_ctx.function(f));
     let (functions, entry, merge, init) = pre_ctx.read_through(functions, entry, merge, init);
+    let (functions, entry, merge, init) = crate::specialize::specialize_const_args(
+        &module.structs,
+        &memories,
+        functions,
+        entry,
+        merge,
+        init,
+    );
 
     let writers = crate::validate::writers(&functions);
     let ctx = Ctx {
@@ -591,7 +599,7 @@ impl Ctx<'_> {
 /// The functions ordered so each comes after those it calls, the first
 /// written first where they are free to be, and every call, the entry
 /// points' too, renumbered to match.
-fn callees_first(
+pub(crate) fn callees_first(
     functions: Vec<Function>,
     points: Vec<Function>,
 ) -> (Vec<Function>, Vec<Function>) {
@@ -724,7 +732,7 @@ fn prune(mut module: Module) -> Module {
 }
 
 /// How many instructions a body holds, nested blocks counted.
-fn size(body: &[Instruction]) -> usize {
+pub(crate) fn size(body: &[Instruction]) -> usize {
     body.iter()
         .map(|instruction| {
             1 + instruction
@@ -738,7 +746,7 @@ fn size(body: &[Instruction]) -> usize {
 }
 
 /// The greatest value id a body defines, nested blocks counted.
-fn highest(body: &[Instruction]) -> u32 {
+pub(crate) fn highest(body: &[Instruction]) -> u32 {
     body.iter()
         .map(|instruction| {
             let nested = instruction
@@ -1397,10 +1405,10 @@ fn find_op(body: &[Instruction], id: ValueId) -> Option<&Op> {
     None
 }
 
-struct Ctx<'a> {
-    structs: &'a [StructDef],
-    writers: &'a [bool],
-    memories: &'a [bool],
+pub(crate) struct Ctx<'a> {
+    pub(crate) structs: &'a [StructDef],
+    pub(crate) writers: &'a [bool],
+    pub(crate) memories: &'a [bool],
 }
 
 /// Where a part of one input element comes from: the input, the address,
@@ -1416,7 +1424,7 @@ struct Read {
 }
 
 impl Ctx<'_> {
-    fn function(&self, function: &Function) -> Function {
+    pub(crate) fn function(&self, function: &Function) -> Function {
         // Short builders are written out first, so their positions fold.
         let mut next = highest(&function.body) + 1;
         let body = unrolled(&function.body, self.structs, &mut next, false);
@@ -1454,6 +1462,30 @@ impl Ctx<'_> {
             .collect();
         let bound: HashSet<u32> = bindings.iter().map(|(id, _)| id.0).collect();
         let body = self.matched(body, &bound);
+        let (body, results, bindings, narrowed_branches) = crate::specialize::narrow_branch_structs(
+            self.structs,
+            body,
+            &results,
+            &bindings,
+            &bound,
+        );
+        let (body, results, bindings) = if narrowed_branches {
+            let mut pass2 = Simplify {
+                ctx: self,
+                alias: HashMap::new(),
+                defs: HashMap::new(),
+                scopes: Vec::new(),
+            };
+            let body = pass2.block(&body);
+            let results: Vec<ValueId> = results.iter().map(|id| pass2.map(*id)).collect();
+            let bindings: Vec<(ValueId, String)> = bindings
+                .iter()
+                .map(|(id, name)| (pass2.map(*id), name.clone()))
+                .collect();
+            (body, results, bindings)
+        } else {
+            (body, results, bindings)
+        };
         // Dead values go; what a result, a binding or an effect needs stays.
         let mut used: HashMap<u32, ()> = HashMap::new();
         for id in results.iter().chain(bindings.iter().map(|(id, _)| id)) {
@@ -2325,7 +2357,7 @@ const LOOP_BUDGET: u32 = 20_000;
 
 /// Whether an operation can fail: integer arithmetic overflows and
 /// divides by zero. Floats never fail; a Field read is clamped.
-fn can_fail(ty: Type, op: &Op) -> bool {
+pub(crate) fn can_fail(ty: Type, op: &Op) -> bool {
     ty.is_int_kind() && matches!(op, Op::Binary(..) | Op::Intrinsic(..))
 }
 
