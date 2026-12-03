@@ -185,7 +185,7 @@ pub fn carried_builders(module: &Module) -> Option<Module> {
         return None;
     }
     let carried = |function: &Function| {
-        let mut next = highest(&function.body) + 1;
+        let mut next = highest(&function.body).saturating_add(1);
         renumbered(Function {
             body: unrolled(&function.body, &module.structs, &mut next, true),
             ..function.clone()
@@ -1180,7 +1180,7 @@ fn inline_calls(
         call_counts: &call_counts,
         grown: size(&function.body),
         alias: HashMap::new(),
-        next: highest(&function.body) + 1,
+        next: highest(&function.body).saturating_add(1),
     };
     let body = pass.block(function.body);
     Function {
@@ -1496,8 +1496,8 @@ impl Ctx<'_> {
             bindings,
         } = function;
         // Short builders are written out first, so their positions fold.
-        let mut next = highest(&body) + 1;
         let body = if has_each(&body) {
+            let mut next = highest(&body).saturating_add(1);
             unrolled(&body, self.structs, &mut next, false)
         } else {
             body
@@ -1528,7 +1528,7 @@ impl Ctx<'_> {
                 .filter(|(id, _)| !narrowed.contains(&id.0))
                 .collect()
         };
-        let cap = (next as usize).max(1);
+        let cap = dense_cap(&body);
         let mut pass = Simplify::new(self, cap);
         let body = pass.block(body);
         let results: Vec<ValueId> = results.into_iter().map(|id| pass.map(id)).collect();
@@ -1545,7 +1545,7 @@ impl Ctx<'_> {
         let (body, results, bindings, narrowed_branches) =
             crate::specialize::narrow_branch_structs(self.structs, body, results, bindings, &bound);
         let (body, results, bindings, sweep_cap) = if narrowed_branches {
-            let cap2 = (highest(&body) as usize).saturating_add(1);
+            let cap2 = dense_cap(&body);
             let mut pass2 = Simplify::new(self, cap2);
             let body = pass2.block(body);
             let results: Vec<ValueId> = results.into_iter().map(|id| pass2.map(id)).collect();
@@ -1558,7 +1558,7 @@ impl Ctx<'_> {
             (body, results, bindings, cap)
         };
         // Dead values go; what a result, a binding or an effect needs stays.
-        let mut used = DenseSet::new(sweep_cap);
+        let mut used = IdSet::new(sweep_cap);
         for id in results.iter().chain(bindings.iter().map(|(id, _)| id)) {
             used.insert(id.0);
         }
@@ -2020,7 +2020,7 @@ impl Ctx<'_> {
 
     /// Drops unneeded instructions of a block, marking what the kept ones
     /// need; visited last to first, so a use precedes its definition.
-    fn sweep(&self, body: Vec<Instruction>, used: &mut DenseSet) -> Vec<Instruction> {
+    fn sweep(&self, body: Vec<Instruction>, used: &mut IdSet) -> Vec<Instruction> {
         let mut kept: Vec<Instruction> = Vec::with_capacity(body.len());
         for instruction in body.into_iter().rev() {
             if !used.contains(instruction.id.0) && !self.has_effects(&instruction.op) {
@@ -2092,7 +2092,7 @@ impl Ctx<'_> {
         kept
     }
 
-    fn sweep_block(&self, block: Block, used: &mut DenseSet) -> Block {
+    fn sweep_block(&self, block: Block, used: &mut IdSet) -> Block {
         used.insert(block.result.0);
         Block {
             body: self.sweep(block.body, used),
@@ -2109,7 +2109,7 @@ impl Ctx<'_> {
         bound: &HashSet<u32>,
         cap: usize,
     ) -> Vec<Instruction> {
-        let mut defs = DenseDefs::new(cap);
+        let mut defs = IdDefs::new(cap);
         self.matched_body(body, bound, &mut defs)
     }
 
@@ -2117,7 +2117,7 @@ impl Ctx<'_> {
         &self,
         body: Vec<Instruction>,
         bound: &HashSet<u32>,
-        defs: &mut DenseDefs,
+        defs: &mut IdDefs,
     ) -> Vec<Instruction> {
         let mut out = Vec::with_capacity(body.len());
         for instruction in body {
@@ -2172,7 +2172,7 @@ impl Ctx<'_> {
         out
     }
 
-    fn matched_block(&self, block: Block, bound: &HashSet<u32>, defs: &mut DenseDefs) -> Block {
+    fn matched_block(&self, block: Block, bound: &HashSet<u32>, defs: &mut IdDefs) -> Block {
         Block {
             body: self.matched_body(block.body, bound, defs),
             result: block.result,
@@ -2185,7 +2185,7 @@ impl Ctx<'_> {
         then: Block,
         otherwise: Block,
         bound: &HashSet<u32>,
-        defs: &DenseDefs,
+        defs: &IdDefs,
         out: &mut Vec<Instruction>,
     ) -> Op {
         let Some((scrutinee, first_vals)) = match_set(condition, defs) else {
@@ -2323,7 +2323,7 @@ fn is_condition_prep(instruction: &Instruction) -> bool {
 
 /// `(scrutinee, values)` when `condition` tests one `Int` value against a
 /// non-empty set of `i32` selectors above `i32::MIN`.
-fn match_set(condition: ValueId, defs: &DenseDefs) -> Option<(ValueId, Vec<i32>)> {
+fn match_set(condition: ValueId, defs: &IdDefs) -> Option<(ValueId, Vec<i32>)> {
     let is_int = |id: ValueId| defs.get(id.0).is_some_and(|(ty, _)| *ty == Type::Int);
     let int_const = |id: ValueId| match defs.get(id.0) {
         Some((_, Some(Op::Const(Value::Int(c))))) => Some(*c),
@@ -2369,7 +2369,7 @@ fn match_set(condition: ValueId, defs: &DenseDefs) -> Option<(ValueId, Vec<i32>)
 
 /// `(scrutinee, is_lower, inclusive_bound)` for a one-sided `Int` comparison
 /// against a literal.
-fn int_bound(condition: ValueId, defs: &DenseDefs) -> Option<(ValueId, bool, i32)> {
+fn int_bound(condition: ValueId, defs: &IdDefs) -> Option<(ValueId, bool, i32)> {
     let is_int = |id: ValueId| defs.get(id.0).is_some_and(|(ty, _)| *ty == Type::Int);
     let int_const = |id: ValueId| match defs.get(id.0) {
         Some((_, Some(Op::Const(Value::Int(c))))) => Some(*c),
@@ -2437,72 +2437,148 @@ pub(crate) fn operands(op: &Op) -> Vec<ValueId> {
     out
 }
 
-/// Dense `u32 -> u32` map for pre-order `ValueId`s (`u32::MAX` sentinel).
-struct DenseMap(Vec<u32>);
+/// Hard ceiling on inline dense-table length so optimizer scratch memory stays
+/// strictly proportional to instruction count and bounded even for huge bodies.
+const MAX_DENSE_IDS: usize = 1 << 16;
 
-impl DenseMap {
-    fn new(cap: usize) -> Self {
-        Self(vec![u32::MAX; cap])
+/// Bounded dense-table capacity sized strictly from instruction count, never
+/// from raw [`ValueId`] magnitudes (callers such as `--round-apart` allocate
+/// temporary IDs downward from `u32::MAX` before calling [`renumbered`]).
+#[inline]
+fn dense_cap(body: &[Instruction]) -> usize {
+    let n = size(body);
+    if n == 0 {
+        return 0;
+    }
+    n.saturating_add(n >> 2)
+        .saturating_add(16)
+        .min(MAX_DENSE_IDS)
+}
+
+/// Hybrid `u32 -> u32` map: O(1) slice for dense IDs `0..dense.len()`, zero-cost
+/// `HashMap` fallback for sparse/high IDs (`key >= dense.len()`) or sentinel
+/// values (`u32::MAX`). Never resizes `dense` on arbitrary keys.
+struct IdMap {
+    dense: Vec<u32>,
+    sparse: HashMap<u32, u32>,
+}
+
+impl IdMap {
+    fn new(dense_cap: usize) -> Self {
+        Self {
+            dense: vec![u32::MAX; dense_cap.min(MAX_DENSE_IDS)],
+            sparse: HashMap::new(),
+        }
     }
 
     #[inline]
     fn get(&self, key: u32) -> Option<u32> {
-        self.0.get(key as usize).copied().filter(|&v| v != u32::MAX)
+        if let Some(&v) = self.dense.get(key as usize) {
+            if v != u32::MAX {
+                return Some(v);
+            }
+            if self.sparse.is_empty() {
+                return None;
+            }
+        }
+        self.sparse.get(&key).copied()
     }
 
     #[inline]
     fn insert(&mut self, key: u32, value: u32) {
-        let idx = key as usize;
-        if idx >= self.0.len() {
-            self.0.resize(idx + 1, u32::MAX);
+        if let Some(slot) = self.dense.get_mut(key as usize) {
+            if value != u32::MAX {
+                *slot = value;
+                if !self.sparse.is_empty() {
+                    self.sparse.remove(&key);
+                }
+            } else {
+                *slot = u32::MAX;
+                self.sparse.insert(key, value);
+            }
+        } else {
+            self.sparse.insert(key, value);
         }
-        self.0[idx] = value;
+    }
+
+    fn into_btree_map(self) -> BTreeMap<u32, u32> {
+        let mut map: BTreeMap<u32, u32> = self
+            .dense
+            .into_iter()
+            .enumerate()
+            .filter_map(|(old, new)| (new != u32::MAX).then_some((old as u32, new)))
+            .collect();
+        map.extend(self.sparse);
+        map
     }
 }
 
-/// Dense `u32` membership set for pre-order `ValueId`s.
-struct DenseSet(Vec<bool>);
+/// Hybrid `u32` membership set: O(1) slice for dense IDs `0..dense.len()`,
+/// `HashSet` fallback for sparse/high IDs. Never resizes `dense`.
+struct IdSet {
+    dense: Vec<bool>,
+    sparse: HashSet<u32>,
+}
 
-impl DenseSet {
-    fn new(cap: usize) -> Self {
-        Self(vec![false; cap])
+impl IdSet {
+    fn new(dense_cap: usize) -> Self {
+        Self {
+            dense: vec![false; dense_cap.min(MAX_DENSE_IDS)],
+            sparse: HashSet::new(),
+        }
     }
 
     #[inline]
     fn contains(&self, key: u32) -> bool {
-        self.0.get(key as usize).copied().unwrap_or(false)
+        if let Some(&present) = self.dense.get(key as usize) {
+            present
+        } else {
+            self.sparse.contains(&key)
+        }
     }
 
     #[inline]
     fn insert(&mut self, key: u32) {
-        let idx = key as usize;
-        if idx >= self.0.len() {
-            self.0.resize(idx + 1, false);
+        if let Some(slot) = self.dense.get_mut(key as usize) {
+            *slot = true;
+        } else {
+            self.sparse.insert(key);
         }
-        self.0[idx] = true;
     }
 }
 
-/// Dense `u32 -> (Type, Option<Op>)` definition table for pre-order `ValueId`s.
-struct DenseDefs(Vec<Option<(Type, Option<Op>)>>);
+/// Hybrid `u32 -> (Type, Option<Op>)` definition table: O(1) slice for dense
+/// IDs `0..dense.len()`, `HashMap` fallback for sparse/high IDs. Never resizes
+/// `dense`.
+struct IdDefs {
+    dense: Vec<Option<(Type, Option<Op>)>>,
+    sparse: HashMap<u32, (Type, Option<Op>)>,
+}
 
-impl DenseDefs {
-    fn new(cap: usize) -> Self {
-        Self(vec![None; cap])
+impl IdDefs {
+    fn new(dense_cap: usize) -> Self {
+        Self {
+            dense: vec![None; dense_cap.min(MAX_DENSE_IDS)],
+            sparse: HashMap::new(),
+        }
     }
 
     #[inline]
     fn get(&self, key: u32) -> Option<&(Type, Option<Op>)> {
-        self.0.get(key as usize).and_then(Option::as_ref)
+        if let Some(slot) = self.dense.get(key as usize) {
+            slot.as_ref()
+        } else {
+            self.sparse.get(&key)
+        }
     }
 
     #[inline]
     fn insert(&mut self, key: u32, value: (Type, Option<Op>)) {
-        let idx = key as usize;
-        if idx >= self.0.len() {
-            self.0.resize(idx + 1, None);
+        if let Some(slot) = self.dense.get_mut(key as usize) {
+            *slot = Some(value);
+        } else {
+            self.sparse.insert(key, value);
         }
-        self.0[idx] = Some(value);
     }
 }
 
@@ -2696,12 +2772,12 @@ impl CseOp {
 struct Simplify<'a> {
     ctx: &'a Ctx<'a>,
     /// A value that is another value, by id.
-    alias: DenseMap,
+    alias: IdMap,
     /// What each kept value is, for the rewrites that look at it.
     /// Each value's type, and its operation when a rewrite reads it (a
     /// literal, a construction, an extraction); a nested block's
     /// operation is not copied.
-    defs: DenseDefs,
+    defs: IdDefs,
     /// Flat CSE table across all enclosing blocks, paired with `cse_trail` for
     /// O(1) lookup regardless of nesting depth and exact scope rollback.
     cse: HashMap<CseKey, u32>,
@@ -2712,8 +2788,8 @@ impl<'a> Simplify<'a> {
     fn new(ctx: &'a Ctx<'a>, cap: usize) -> Self {
         Self {
             ctx,
-            alias: DenseMap::new(cap),
-            defs: DenseDefs::new(cap),
+            alias: IdMap::new(cap),
+            defs: IdDefs::new(cap),
             cse: HashMap::new(),
             cse_trail: Vec::new(),
         }
@@ -3344,7 +3420,7 @@ fn fold_intrinsic(intrinsic: Intrinsic, args: &[Value]) -> Option<Value> {
 /// [`validate`](crate::validate) asks: for a pass that adds instructions or
 /// takes them away.
 pub fn renumbered(mut function: Function) -> Function {
-    let cap = (highest(&function.body) as usize).saturating_add(1);
+    let cap = dense_cap(&function.body);
     let mut renumber = Renumber::new(cap);
     renumber.block(&mut function.body);
     for id in &mut function.results {
@@ -3358,7 +3434,7 @@ pub fn renumbered(mut function: Function) -> Function {
 
 /// [`renumbered`], and each kept instruction's old id with its new one.
 pub(crate) fn renumbered_from(mut function: Function) -> (Function, BTreeMap<u32, u32>) {
-    let cap = (highest(&function.body) as usize).saturating_add(1);
+    let cap = dense_cap(&function.body);
     let mut renumber = Renumber::new(cap);
     renumber.block(&mut function.body);
     for id in &mut function.results {
@@ -3367,27 +3443,21 @@ pub(crate) fn renumbered_from(mut function: Function) -> (Function, BTreeMap<u32
     for (id, _) in &mut function.bindings {
         *id = renumber.map(*id);
     }
-    let map: BTreeMap<u32, u32> = renumber
-        .ids
-        .0
-        .into_iter()
-        .enumerate()
-        .filter_map(|(old, new)| (new != u32::MAX).then_some((old as u32, new)))
-        .collect();
+    let map = renumber.ids.into_btree_map();
     (function, map)
 }
 
 /// Pre-order numbering of the kept instructions, mutating in place without
 /// cloning `Op` trees.
 struct Renumber {
-    ids: DenseMap,
+    ids: IdMap,
     next: u32,
 }
 
 impl Renumber {
     fn new(cap: usize) -> Self {
         Self {
-            ids: DenseMap::new(cap),
+            ids: IdMap::new(cap),
             next: 0,
         }
     }
@@ -3576,5 +3646,104 @@ mod tests {
             neg_zero && pos_zero,
             "signed zeros must not be merged by CSE"
         );
+    }
+
+    #[test]
+    fn renumbered_handles_sparse_u32_max_ids_like_round_apart() {
+        // Mirrors `entelechy-session`'s `--round-apart`, which synthesizes
+        // temporary instructions counting down from `u32::MAX` before calling
+        // `renumbered`. Dense storage must remain O(instruction_count).
+        let func = Function {
+            name: "compute".into(),
+            args: vec![Type::Float, Type::Float],
+            body: vec![
+                Instruction {
+                    id: ValueId(0),
+                    ty: Type::Float,
+                    op: Op::Arg(0),
+                },
+                Instruction {
+                    id: ValueId(1),
+                    ty: Type::Float,
+                    op: Op::Arg(1),
+                },
+                Instruction {
+                    id: ValueId(u32::MAX),
+                    ty: Type::Float,
+                    op: Op::Const(Value::Float(1.0)),
+                },
+                Instruction {
+                    id: ValueId(u32::MAX - 1),
+                    ty: Type::Float,
+                    op: Op::Binary(BinaryOp::Div, ValueId(u32::MAX), ValueId(1)),
+                },
+                Instruction {
+                    id: ValueId(2),
+                    ty: Type::Float,
+                    op: Op::Binary(BinaryOp::Mul, ValueId(0), ValueId(u32::MAX - 1)),
+                },
+            ],
+            results: vec![ValueId(2)],
+            bindings: vec![(ValueId(u32::MAX - 1), "inv".into())],
+        };
+
+        let dense = renumbered(func.clone());
+        let ids: Vec<u32> = dense.body.iter().map(|i| i.id.0).collect();
+        assert_eq!(ids, vec![0, 1, 2, 3, 4]);
+        assert_eq!(
+            dense.body[3].op,
+            Op::Binary(BinaryOp::Div, ValueId(2), ValueId(1))
+        );
+        assert_eq!(
+            dense.body[4].op,
+            Op::Binary(BinaryOp::Mul, ValueId(0), ValueId(3))
+        );
+        assert_eq!(dense.results, vec![ValueId(4)]);
+        assert_eq!(dense.bindings, vec![(ValueId(3), "inv".into())]);
+
+        let (dense_from, map) = renumbered_from(func);
+        assert_eq!(dense_from, dense);
+        assert_eq!(
+            map,
+            BTreeMap::from([(0, 0), (1, 1), (2, 4), (u32::MAX - 1, 3), (u32::MAX, 2),])
+        );
+    }
+
+    #[test]
+    fn id_tables_keep_dense_bounded_and_handle_u32_max_sentinel() {
+        let mut map = IdMap::new(8);
+        assert_eq!(map.dense.len(), 8);
+        map.insert(0, u32::MAX);
+        map.insert(u32::MAX, 42);
+        map.insert(u32::MAX - 1, u32::MAX);
+        assert_eq!(map.dense.len(), 8);
+        assert_eq!(map.get(0), Some(u32::MAX));
+        assert_eq!(map.get(1), None);
+        assert_eq!(map.get(u32::MAX), Some(42));
+        assert_eq!(map.get(u32::MAX - 1), Some(u32::MAX));
+        map.insert(0, 7);
+        assert_eq!(map.get(0), Some(7));
+        let btree = map.into_btree_map();
+        assert_eq!(
+            btree,
+            BTreeMap::from([(0, 7), (u32::MAX - 1, u32::MAX), (u32::MAX, 42)])
+        );
+
+        let mut set = IdSet::new(8);
+        set.insert(3);
+        set.insert(u32::MAX);
+        assert_eq!(set.dense.len(), 8);
+        assert!(set.contains(3));
+        assert!(!set.contains(4));
+        assert!(set.contains(u32::MAX));
+        assert!(!set.contains(u32::MAX - 1));
+
+        let mut defs = IdDefs::new(8);
+        defs.insert(2, (Type::Int, None));
+        defs.insert(u32::MAX, (Type::Float, Some(Op::Const(Value::Float(1.0)))));
+        assert_eq!(defs.dense.len(), 8);
+        assert_eq!(defs.get(2).map(|(ty, _)| *ty), Some(Type::Int));
+        assert!(defs.get(1).is_none());
+        assert_eq!(defs.get(u32::MAX).map(|(ty, _)| *ty), Some(Type::Float));
     }
 }
