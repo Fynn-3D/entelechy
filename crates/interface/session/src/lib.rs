@@ -16,6 +16,7 @@
 #![warn(missing_docs)]
 
 pub mod apart;
+pub mod audio_slice;
 #[cfg(feature = "documents")]
 pub mod banner;
 pub mod bench;

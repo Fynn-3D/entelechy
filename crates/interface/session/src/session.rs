@@ -70,6 +70,14 @@ pub struct Session {
     /// and how many at the front have already been warmed ahead.
     finishing: VecDeque<Arc<entelechy_kernel::KernelVersion>>,
     warmed: usize,
+    /// Active audio-offload pair `(original_graph, main_graph)`: while
+    /// `original_graph` matches the running scene's `Arc<Graph>`, frame
+    /// evaluation runs `main_graph` and skips the audio-private cone owned by
+    /// an external real-time sound worker.
+    audio_offload: Option<(Arc<Graph>, Arc<Graph>)>,
+    /// Monotonic counter incremented by [`Session::reset_state`] so an
+    /// offloaded real-time sound worker resets its own state in lockstep.
+    state_epoch: u64,
 }
 
 pub(super) enum Backing {
@@ -280,6 +288,8 @@ impl Session {
             handed: BTreeSet::new(),
             finishing: VecDeque::new(),
             warmed: 0,
+            audio_offload: None,
+            state_epoch: 0,
         }
     }
 
@@ -1042,7 +1052,13 @@ impl Session {
     pub fn evaluate(&mut self, context: &Context) -> Result<Report, EvaluateError> {
         self.before_tick(context.time, false);
         self.last_context = *context;
-        let graph = self.backing.shared_graph().cloned().ok_or_else(no_scene)?;
+        let current = self.backing.shared_graph().cloned().ok_or_else(no_scene)?;
+        let graph = match &self.audio_offload {
+            Some((for_graph, main_graph)) if Arc::ptr_eq(for_graph, &current) => {
+                Arc::clone(main_graph)
+            }
+            _ => current,
+        };
         let evaluated = self.evaluator.evaluate(
             &graph,
             &mut self.runtime,
@@ -1197,11 +1213,17 @@ impl Session {
         self.evaluator.reset_state(&mut self.runtime);
         self.has_evaluated = false;
         self.last_report = None;
+        self.state_epoch = self.state_epoch.wrapping_add(1);
         #[cfg(feature = "documents")]
         if let Backing::Documents(docs) = &mut self.backing {
             docs.history
                 .changed(crate::Change::Reset, docs.origin.clone());
         }
+    }
+
+    /// Monotonic counter incremented each time [`Session::reset_state`] runs.
+    pub fn state_epoch(&self) -> u64 {
+        self.state_epoch
     }
 
     /// The most recent successful evaluation report, if any.
@@ -1565,6 +1587,124 @@ impl Session {
         let handle = self.presented(report, crate::devices::SOUND)?;
         let channels = self.runtime.host().schema(handle).ok()?.value_words();
         Some((handle, channels))
+    }
+
+    /// Name of the output declared `to sound`, if any.
+    pub fn sound_output_name(&self) -> Option<&str> {
+        self.backing.presented_output(crate::devices::SOUND)
+    }
+
+    /// Shared handle to the currently loaded graph, for identity checks.
+    pub fn shared_graph(&self) -> Option<Arc<Graph>> {
+        self.backing.shared_graph().cloned()
+    }
+
+    /// Extracts an audio-exclusive DAG slice for independent real-time sound
+    /// evaluation, respecting both session pins and any `extra_pinned` nodes
+    /// (such as a live preview node).
+    pub fn audio_slice(
+        &self,
+        extra_pinned: &[entelechy_graph::NodeId],
+    ) -> Option<crate::audio_slice::AudioSlice> {
+        let graph = self.backing.graph()?;
+        let sound_output = self.sound_output_name()?;
+        let mut pinned = self.pins.clone();
+        pinned.extend(extra_pinned.iter().cloned());
+        crate::audio_slice::AudioSlice::extract(graph, sound_output, &self.runtime, &pinned)
+    }
+
+    /// Enables or disables skipping the audio-private cone during
+    /// [`Session::evaluate`] while an external real-time sound worker owns
+    /// `slice`. Automatically disengages if the loaded graph changes.
+    pub fn set_audio_offload(&mut self, slice: Option<&crate::audio_slice::AudioSlice>) {
+        self.audio_offload = slice.and_then(|slice| {
+            let current = self.backing.shared_graph()?.clone();
+            Some((current, Arc::clone(&slice.main_graph)))
+        });
+    }
+
+    /// Whether [`Session::evaluate`] currently skips an offloaded audio cone
+    /// for the active graph.
+    pub fn is_audio_offloaded(&self) -> bool {
+        matches!(
+            (&self.audio_offload, self.backing.shared_graph()),
+            (Some((for_graph, _)), Some(current)) if Arc::ptr_eq(for_graph, current)
+        )
+    }
+
+    /// Collects the validated IR modules, generations, and sources for every
+    /// Kernel referenced by `slice`.
+    pub fn audio_modules(
+        &self,
+        slice: &crate::audio_slice::AudioSlice,
+    ) -> Option<Vec<crate::audio_slice::AudioModule>> {
+        let mut modules = Vec::with_capacity(slice.kernels.len());
+        for id in &slice.kernels {
+            let version = self.runtime.kernel(id)?;
+            let module = version.module()?.clone();
+            modules.push(crate::audio_slice::AudioModule {
+                id: id.clone(),
+                generation: version.generation(),
+                module,
+                source: version.source().to_owned(),
+            });
+        }
+        Some(modules)
+    }
+
+    /// Captures a lightweight Host-memory snapshot of all boundary outputs
+    /// from `main_graph`, changed scene externals, and graph parameters for
+    /// `slice`. Returns `None` if any required boundary Field is missing,
+    /// device-only, or exceeds [`crate::audio_slice::MAX_BOUNDARY_BYTES`].
+    pub fn capture_audio_snapshot(
+        &self,
+        slice: &crate::audio_slice::AudioSlice,
+        known_externals: &BTreeMap<String, Handle>,
+    ) -> Option<crate::audio_slice::AudioSnapshot> {
+        let host = self.runtime.host();
+        let mut boundaries = Vec::with_capacity(slice.boundaries.len());
+        let mut boundary_bytes = 0usize;
+        for boundary in &slice.boundaries {
+            let handle = self.cached(&boundary.node, &boundary.port)?;
+            let data = host.data(handle).ok()?;
+            boundary_bytes = boundary_bytes.saturating_add(data.values().len() * 4);
+            if boundary_bytes > crate::audio_slice::MAX_BOUNDARY_BYTES {
+                return None;
+            }
+            boundaries.push((boundary.external.clone(), data.clone()));
+        }
+
+        let handles = self.backing.handles();
+        let mut changed_externals = Vec::new();
+        let mut ext_bytes = 0usize;
+        for name in &slice.externals {
+            let Some(&handle) = handles.get(name) else {
+                continue;
+            };
+            if known_externals.get(name) == Some(&handle) {
+                continue;
+            }
+            let data = host.data(handle).ok()?;
+            ext_bytes = ext_bytes.saturating_add(data.values().len() * 4);
+            if ext_bytes > crate::audio_slice::MAX_EXTERNAL_BYTES {
+                return None;
+            }
+            changed_externals.push((name.clone(), handle, data.clone()));
+        }
+
+        Some(crate::audio_slice::AudioSnapshot {
+            boundaries,
+            changed_externals,
+            params: self.backing.params().clone(),
+        })
+    }
+
+    /// Builds a lightweight processor-only runtime (JIT where available,
+    /// otherwise interpreter) for an offloaded real-time sound worker.
+    pub fn audio_runtime(budget_words: usize) -> Result<Runtime, String> {
+        let backend = Self::ordered_beside_gpu()
+            .ok_or_else(|| "no processor backend available for real-time audio".to_owned())?;
+        Ok(Runtime::with_backend(budget_words, backend))
     }
 
     /// A Field of pixels as an image, brought back from the device first.

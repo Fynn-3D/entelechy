@@ -514,6 +514,20 @@ impl Play {
         self.said.push(format!("paused at {at:.3} s"));
     }
 
+    /// The currently previewed node (F6), if any.
+    pub fn preview_node(&self) -> Option<&entelechy_graph::NodeId> {
+        self.preview.as_ref()
+    }
+
+    /// Snapshot of currently held pointer, keyboard, and gamepad inputs
+    /// without one-shot wheel or text-typing impulses, for an offloaded
+    /// real-time sound worker.
+    pub fn held_input(&self) -> entelechy_abi::InputState {
+        let mut input = self.input;
+        input.wheel = [0.0, 0.0];
+        input
+    }
+
     /// The context of the person's frame on `view`.
     pub fn context(&self, view: View) -> Context {
         Context {
@@ -992,10 +1006,11 @@ impl Play {
     }
 
     /// The sound to hear now, as words, `sound` being the frame's sound
-    /// output ([`Shown::sound`]). Overlapping, it is the frame before's,
-    /// confirmed by now and fetched behind its own work alone, while this
-    /// frame's is fetched for the next: hearing never waits for the frame
-    /// just made. Otherwise this frame's, brought back now.
+    /// output ([`Shown::sound`]). Overlapping, a sound already resident in
+    /// Host memory (such as an ordered/JIT synthesis node) is returned
+    /// immediately after draining any prior device fetch, avoiding an extra
+    /// frame of latency and an empty first block; a device-resident sound is
+    /// fetched behind its own frame so hearing never stalls rendering.
     pub fn heard(
         &mut self,
         session: &mut Session,
@@ -1003,6 +1018,16 @@ impl Play {
     ) -> Option<Vec<u32>> {
         if session.overlaps() {
             let fetch = session.fetch(sound).ok()?;
+            if session.runtime().host().data(sound).is_ok() {
+                let mut words = match self.sound_behind.take().map(entelechy_kernel::Fetch::take) {
+                    Some(Ok(data)) => data.values().to_vec(),
+                    _ => Vec::new(),
+                };
+                if let Ok(data) = fetch.take() {
+                    words.extend_from_slice(&data.values());
+                }
+                return (!words.is_empty()).then_some(words);
+            }
             return match self
                 .sound_behind
                 .replace(fetch)
@@ -1632,5 +1657,97 @@ mod tests {
             play.panel().is_none(),
             "fault banner vanishes to zero pixels once a frame succeeds"
         );
+    }
+
+    #[cfg(feature = "documents")]
+    #[test]
+    fn host_resident_sound_is_heard_immediately_when_overlapping() {
+        use entelechy_abi::{Handle, Invocation, Scope};
+        use entelechy_kernel::{Backend, Check, ExecutionError, Prepared, Runtime};
+        use entelechy_rules::backend::Checked;
+
+        struct OverlappingCpu(entelechy_cpu::CpuBackend);
+        struct OkCheck;
+        impl Check for OkCheck {
+            fn wait(self: Box<Self>) -> Result<(), ExecutionError> {
+                Ok(())
+            }
+        }
+        impl Backend for OverlappingCpu {
+            fn name(&self) -> &'static str {
+                "overlap-cpu"
+            }
+            fn has_device(&self) -> bool {
+                true
+            }
+            fn submitted(&self) -> Option<Box<dyn Check>> {
+                Some(Box::new(OkCheck))
+            }
+            fn prepare(
+                &self,
+                module: &entelechy_ir::Validated,
+            ) -> Result<Box<dyn Prepared>, String> {
+                self.0.prepare(module)
+            }
+            fn execute(
+                &self,
+                prepared: &dyn Prepared,
+                module: &entelechy_ir::Validated,
+                invocation: &Invocation,
+                scope: &mut Scope<'_>,
+            ) -> Result<Vec<Handle>, ExecutionError> {
+                Backend::execute(&self.0, prepared, module, invocation, scope)
+            }
+            fn execute_checked(
+                &self,
+                prepared: &dyn Prepared,
+                module: &entelechy_ir::Validated,
+                invocation: &Invocation,
+                scope: &mut Scope<'_>,
+            ) -> Result<Checked, ExecutionError> {
+                let outs = Backend::execute(&self.0, prepared, module, invocation, scope)?;
+                Ok((outs, Some(Box::new(OkCheck))))
+            }
+        }
+
+        fn zero_clock() -> f64 {
+            0.0
+        }
+        let store = std::sync::Arc::new(crate::Memory::default());
+        let scene = std::path::Path::new("scene.esn");
+        store.put(
+            scene,
+            b"node pic: kernel { requires { field.write; } output result: Image; domain = vec2(2, 2); compute { return vec4(0.0, 0.0, 0.0, 1.0); } }
+node snd: kernel { requires { field.write; } output result: Rows<Vec2>; domain = 4; compute { return vec2(0.25, -0.25); } }
+output picture <- pic.result;
+output sound <- snd.result to sound;
+"
+            .to_vec(),
+        );
+        let runtime = Runtime::with_backends(
+            1 << 20,
+            Box::new(OverlappingCpu(entelechy_cpu::CpuBackend)),
+            None,
+        );
+        let mut session = crate::Session::open_in(store, scene, None, runtime);
+        let _ = session.sync();
+        let mut play = Play::new(zero_clock);
+        let view = View {
+            window: [4.0, 4.0],
+            scale: 1.0,
+            rate: 48_000.0,
+            queued: 0,
+        };
+        let Frame::Shown(shown) = play.frame(&mut session, view) else {
+            panic!("expected Frame::Shown");
+        };
+        assert!(session.overlaps());
+        let sound = shown.sound.expect("sound handle");
+        let words = play
+            .heard(&mut session, sound)
+            .expect("host-resident sound returns immediately on frame 0");
+        assert_eq!(words.len(), 8);
+        assert_eq!(f32::from_bits(words[0]), 0.25);
+        assert_eq!(f32::from_bits(words[1]), -0.25);
     }
 }

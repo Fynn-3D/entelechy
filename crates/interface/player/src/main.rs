@@ -864,6 +864,7 @@ impl entelechy_protocol::Served for ServedRunner<'_> {
             }
             if let Some(paused) = request.get("paused").and_then(Json::as_bool) {
                 self.0.play.pause(paused);
+                self.0.sync_audio_pause();
             }
             if let Some(step) = request.get("step").and_then(Json::as_i64) {
                 self.0.play.step(step.clamp(-100_000, 100_000) as i32);

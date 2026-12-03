@@ -6,4 +6,5 @@
 pub mod audio;
 pub mod gamepad;
 pub mod pointer;
+pub mod sound_worker;
 pub mod window;
