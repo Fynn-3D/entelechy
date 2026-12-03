@@ -298,8 +298,8 @@ impl Backend for Apart {
     fn has_compute_device(&self) -> bool {
         self.inner.has_compute_device()
     }
-    fn needs_host_trace_instances(&self) -> bool {
-        self.inner.needs_host_trace_instances()
+    fn native_host_inputs(&self, op: entelechy_kernel::NativeOp) -> &'static [usize] {
+        self.inner.native_host_inputs(op)
     }
     fn download(
         &self,

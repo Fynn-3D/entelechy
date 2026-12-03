@@ -28,7 +28,7 @@ directions: a test needing a higher crate lives in that crate's tests.
 | --- | --- | --- |
 | Host Core | [host](crates/core/host/src/lib.rs) | handles, budgets, bounds; `.field` in [entelechy-formats](crates/interface/formats/src/file.rs), [its bytes pinned](crates/interface/formats/tests/field_file.rs) |
 | Capability ABI | [abi](crates/core/abi/src/lib.rs), [names](crates/core/abi/src/names.rs) | [capability set pinned to `ABI_VERSION`](crates/core/abi/tests/contract.rs) |
-| Entelechy IR | [ir](crates/core/ir/src/lib.rs), [validation](crates/core/ir/src/validate.rs), [display](crates/core/ir/src/display.rs), [fusion](crates/core/ir/src/fuse.rs), [optimizer](crates/core/ir/src/optimize.rs) | [fusion bit-identity](crates/backends/cpu/tests/fusion.rs) |
+| Entelechy IR | [ir](crates/core/ir/src/lib.rs), [validation](crates/core/ir/src/validate.rs), [display](crates/core/ir/src/display.rs), [fusion](crates/core/ir/src/fuse.rs), [optimizer](crates/core/ir/src/optimize/mod.rs) | [fusion bit-identity](crates/backends/cpu/tests/fusion.rs) |
 | Kernel language | [language](crates/frontend/language/src/lib.rs), [parser](crates/frontend/language/src/parser.rs), [lexer](crates/frontend/language/src/lexer.rs), [scope](crates/frontend/language/src/scope.rs) | parser tests in place; [names a document sees, case by case](crates/interface/session/tests/scope.rs) |
 | Compiler | [compiler](crates/frontend/compiler/src/lib.rs), [lowering](crates/frontend/compiler/src/lower/), [help](crates/frontend/compiler/src/help.rs) | [compile tests](crates/frontend/compiler/tests/compile.rs), [surface at its version](crates/frontend/compiler/tests/surface.rs), [help written as the language takes it](crates/frontend/compiler/tests/help_examples.rs), [every signature and its capability compiled](crates/frontend/compiler/tests/help_signatures.rs) |
 | File writes | [writes](crates/interface/documents/src/writes.rs), [bundled saves](crates/interface/session/src/session/saves.rs); `else` fallback in the [evaluator](crates/core/graph/src/evaluate/mod.rs) | [session](crates/interface/session/tests/writes.rs), [bundle saves](crates/interface/session/tests/bundle.rs), [runner saves](crates/interface/player/tests/runner.rs), [lowering](crates/frontend/scene/src/lib.rs), [save replay](examples/data/tests/save.replay) |
@@ -38,7 +38,7 @@ directions: a test needing a higher crate lives in that crate's tests.
 | JIT backend | [jit](crates/backends/jit/src/lib.rs), [Cranelift emission](crates/backends/jit/src/codegen.rs), [WebAssembly emission](crates/backends/jit/src/wasm) | [parity](crates/backends/jit/tests/parity.rs), [matrix](crates/backends/jit/tests/matrix.rs), [as WebAssembly in node](crates/interface/entelechy/tests/wasm.rs) |
 | GPU backend | [gpu](crates/backends/gpu/src/lib.rs), [WGSL](crates/backends/gpu/src/wgsl/mod.rs), [GLSL ES 3.00](crates/backends/gpu/src/glsl/mod.rs), [WebGL2](crates/backends/gpu/src/webgl.rs), [indirect](crates/backends/gpu/src/indirect.rs), [rasterizer](crates/backends/gpu/src/raster.rs), [ray tracer](crates/backends/gpu/src/trace.rs), [presenter](crates/backends/gpu/src/present.rs), [wait](crates/backends/gpu/src/wait.rs) | [parity](crates/backends/gpu/tests/parity.rs), [matrix](crates/backends/gpu/tests/matrix.rs) (skip without an adapter), [shader names](crates/backends/gpu/tests/names.rs), [WebGL2 in Chrome](bridges/web/test.html) |
 | Conformance matrix | [matrix](crates/backends/conformance/src/lib.rs) | bit for bit [on the JIT](crates/backends/jit/tests/matrix.rs), ints exact and floats to rounding [on the GPU](crates/backends/gpu/tests/matrix.rs) |
-| Kernel Runtime | [runtime](crates/core/kernel/src/lib.rs), [off-frame runs](crates/core/kernel/src/later.rs), [clock](crates/core/kernel/src/clock.rs) | [hot swap](crates/core/kernel/tests/swap.rs), [async](crates/interface/session/tests/later.rs), [mixed backends](crates/interface/session/tests/mixed.rs) |
+| Kernel Runtime | [runtime](crates/core/kernel/src/lib.rs), [placement](crates/core/kernel/src/placement.rs), [off-frame runs](crates/core/kernel/src/later.rs), [clock](crates/core/kernel/src/clock.rs) | [hot swap](crates/core/kernel/tests/swap.rs), [placement](crates/core/kernel/tests/placement.rs), [async](crates/interface/session/tests/later.rs), [mixed backends](crates/interface/session/tests/mixed.rs) |
 | Scene documents | [scene](crates/frontend/scene/src/lib.rs), [domain](crates/frontend/scene/src/domain.rs) | lowering tests in place, [every form lowered](crates/frontend/scene/tests/surface.rs) |
 | Graph Runtime | [graph](crates/core/graph/src/lib.rs), [evaluator](crates/core/graph/src/evaluate/mod.rs), [domain](crates/core/graph/src/domain.rs) | [composition tests](crates/core/graph/tests/composition.rs), [with the compiler](crates/interface/session/tests/composition.rs) |
 | Documents | [documents](crates/interface/documents/src/lib.rs): [scene](crates/interface/documents/src/scene.rs), [kernels](crates/interface/documents/src/kernels.rs), [inputs](crates/interface/documents/src/inputs/mod.rs), [sources](crates/interface/documents/src/sources.rs), [catalog](crates/interface/documents/src/catalog.rs), [store](crates/interface/documents/src/store.rs); [formats](crates/interface/formats/src/lib.rs) | [layers](crates/interface/entelechy/tests/layers.rs) |
@@ -255,9 +255,9 @@ avoids `select` ([prelude](crates/backends/gpu/src/wgsl/prelude.rs)).
   GPU-timed hardware ray queries (`EXPERIMENTAL_RAY_QUERY`, with automatic
   double-buffered `DynamicHwBlas` and `DynamicHwTlas` promotion for
   deforming meshes and animating instances, same-frame `DynamicHwTlas`
-  slot reuse before any Host readback, and hardware-RT-only Host routing
-  + scheduler hoisting/async prefetch for `meshes`/`instances` producers
-  via `Backend::needs_host_trace_instances`) or a zero-readback full-GPU
+  slot reuse before any Host readback, and backend-declared Host-input
+  routing + scheduler hoisting/async prefetch for `meshes`/`instances`
+  producers via `Backend::native_host_inputs`) or a zero-readback full-GPU
   LBVH builder (30-bit Morton + 8-pass GPU radix sort + Karras binary
   radix tree + race-free 2-tier in-place dynamic AABB refit, multi-mesh
   BLAS slicing via `encode_slice_into`, and full-GPU dynamic TLAS LBVH
@@ -399,7 +399,7 @@ avoids `select` ([prelude](crates/backends/gpu/src/wgsl/prelude.rs)).
   [places](crates/frontend/compiler/src/lib.rs),
   [test](crates/interface/entelechy/tests/session.rs)).
 - The optimizer rewrites exactly and moves nothing that can fail
-  ([optimize](crates/core/ir/src/optimize.rs), [test](crates/backends/cpu/tests/optimizer.rs)).
+  ([optimize](crates/core/ir/src/optimize/mod.rs), [test](crates/backends/cpu/tests/optimizer.rs)).
 - A platform without threads, links, native code or a clock does the same
   work another way ([decision](docs/DECISIONS.md#a-platform-is-the-hosts-world-what-a-scene-computes-is-not), [later](crates/core/kernel/src/later.rs),
   [store](crates/interface/documents/src/store.rs), [clock](crates/core/kernel/src/clock.rs),

@@ -116,6 +116,18 @@ fn stencil_tile_bytes(
     )
 }
 
+/// Compact, allocation-free fingerprint of which native operations have
+/// backend-declared Host-read input slots (`Backend::native_host_inputs`).
+fn native_host_mask(runtime: &Runtime) -> u64 {
+    let mut mask = 0u64;
+    for (bit, &op) in entelechy_kernel::NativeOp::ALL.iter().enumerate() {
+        if !runtime.native_host_inputs(op).is_empty() {
+            mask |= 1u64 << bit;
+        }
+    }
+    mask
+}
+
 impl Evaluator {
     /// The order `graph` runs in, kept while the graph is the one before.
     /// A changed graph forgets the plan made for the one before, so a plan
@@ -171,14 +183,14 @@ impl Evaluator {
         // anything is copied.
         self.ensure_state_ports(graph);
         let has_device = runtime.has_device();
-        let hoist_trace = runtime.needs_host_trace_instances();
+        let host_native_mask = native_host_mask(runtime);
         if let Some((last, executing)) = &self.planned_from
             && last.kernels == runtime.revision()
             && last.window == context.window
             && last.scale == context.scale
             && last.fusion == self.fusion
             && last.has_device == has_device
-            && last.hoist_trace == hoist_trace
+            && last.host_native_mask == host_native_mask
             && last.pinned == self.pinned
             && last.overrides == *overrides
             && last.externals == *externals
@@ -202,7 +214,7 @@ impl Evaluator {
                     pinned: self.pinned.clone(),
                     fusion: self.fusion,
                     has_device,
-                    hoist_trace,
+                    host_native_mask,
                 },
                 Arc::clone(&made),
             )
@@ -272,9 +284,20 @@ impl Evaluator {
         context: &Context,
     ) -> Result<Arc<Vec<Group>>, EvaluateError> {
         let has_device = runtime.has_device();
-        let hoist_trace = runtime.needs_host_trace_instances();
+        let host_native_mask = native_host_mask(runtime);
         let scheduled = if has_device {
-            std::borrow::Cow::Owned(graph.schedule_for_device_for(order, hoist_trace))
+            std::borrow::Cow::Owned(graph.schedule_for_device_with(order, |node, visit| {
+                if let Some(version) = runtime.kernel(&node.kernel)
+                    && let Some(op) = version.native()
+                {
+                    let inputs = &version.manifest().inputs;
+                    for &slot in runtime.native_host_inputs(op) {
+                        if let Some(port) = inputs.get(slot) {
+                            visit(&port.name);
+                        }
+                    }
+                }
+            }))
         } else {
             std::borrow::Cow::Borrowed(order)
         };
@@ -333,7 +356,7 @@ impl Evaluator {
         if let Some((last, executing)) = &self.last_plan
             && last.fusion == self.fusion
             && last.has_device == has_device
-            && last.hoist_trace == hoist_trace
+            && last.host_native_mask == host_native_mask
             && last.parts == parts
             && last.pinned == self.pinned
         {
@@ -344,7 +367,7 @@ impl Evaluator {
             pinned: self.pinned.clone(),
             fusion: self.fusion,
             has_device,
-            hoist_trace,
+            host_native_mask,
         };
         let mut groups: Vec<Group> = order
             .iter()
@@ -1522,7 +1545,7 @@ pub(super) struct PlanInputs {
     pinned: BTreeSet<NodeId>,
     fusion: bool,
     has_device: bool,
-    hoist_trace: bool,
+    host_native_mask: u64,
 }
 
 /// What a plan was made from besides the graph: each node's law and
@@ -1532,7 +1555,7 @@ pub(super) struct PlanKey {
     pinned: BTreeSet<NodeId>,
     fusion: bool,
     has_device: bool,
-    hoist_trace: bool,
+    host_native_mask: u64,
 }
 
 /// What the plan knows of a group before execution.

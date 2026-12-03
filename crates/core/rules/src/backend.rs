@@ -780,12 +780,13 @@ pub trait Backend: Send + Sync {
         self.has_device()
     }
 
-    /// Whether `native.trace@2` reads its `meshes` and `instances` inputs in
-    /// Host memory (e.g. hardware ray-query TLAS construction on `wgpu`, which
-    /// populates CPU-side `TlasInstance` descriptors). Backends using GPU
-    /// compute BVH/TLAS builders return `false` so instances stay on-device.
-    fn needs_host_trace_instances(&self) -> bool {
-        false
+    /// Input slots of native operation `op` that this backend reads in Host
+    /// memory rather than on the device (default empty). The runtime and graph
+    /// scheduler use this to hoist producers, prefer Host execution for modest
+    /// pure host-input producers, and queue or redeem async readbacks.
+    fn native_host_inputs(&self, op: NativeOp) -> &'static [usize] {
+        let _ = op;
+        &[]
     }
 
     /// Downloads the words in the first `byte_len` bytes of a resource

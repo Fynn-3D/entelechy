@@ -15,8 +15,7 @@
 //! worker the same calls prepare inline, deterministically.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 pub use entelechy_abi::pad;
 pub use entelechy_abi::{
@@ -31,860 +30,27 @@ pub use entelechy_rules::{
     Prepared, check_domain_shape, check_input_types, extent, input_type_fault,
 };
 
-/// The operations a run may take, by its elements times its Kernel's
-/// typical work, and go to the ordered backend when the main one is a
-/// device: about what a device's dispatch costs in time, spent on the
-/// processor instead.
-pub const DEFAULT_SMALL: u64 = 400_000;
-
-/// The elements a run may have and go to the ordered backend however much
-/// each takes: fewer than one of a device's groups holds, which the device
-/// runs a thread each.
-pub const FEW_ELEMENTS: u64 = 64;
-
-/// The most a run of [`FEW_ELEMENTS`] may read of what the device made in
-/// the same evaluation and still go to the ordered backend, which waits
-/// for it and brings it down.
-pub const FEW_FRESH_BYTES: u64 = 1 << 20;
-
-/// The operations past which a run of [`FEW_ELEMENTS`] that reads what the
-/// device made in the same evaluation still goes to the ordered backend:
-/// run a thread at a time on a device they take longer (two thirds of a
-/// millisecond, at the 6.6 ns an operation measured) than waiting for the
-/// device costs; fewer stay, the device's work kept whole.
-pub const FEW_LONG_WORK: u64 = 100_000;
-
-/// Maximum byte size of a settled, uncompressed device-only Field (such as
-/// a static heightmap input or a Frame-0 lookup table) that a `<= FEW_ELEMENTS`
-/// run may promote once into Host memory rather than staying held on the
-/// device and chaining control logic onto the GPU.
-pub const STATIC_PROMOTE_BYTES: u64 = 4 << 20;
-
-/// Maximum element count for routing a pure host-input producer directly onto
-/// the ordered (CPU/JIT) backend when a downstream hardware ray-query
-/// `native.trace@2` pass requires its output in Host memory (avoiding a
-/// mid-frame GPU->CPU flush and staging download).
-pub const HOST_BOUND_ELEMENTS: u64 = 4_096;
-
-/// Maximum typical operation budget for routing a pure host-input
-/// `native.trace@2` producer directly onto the ordered backend.
-pub const HOST_BOUND_WORK: u64 = 16_000_000;
-
-/// The runs placement remembers what their readers spared, past which
-/// it forgets them all ([`Runtime::begin_evaluation`]).
-const MAX_SPARED: usize = 1 << 14;
-
-/// Shared Kernel identity for placement keys: copies share the allocation,
-/// and equal copies match by pointer before comparing text.
-#[derive(Clone, Eq)]
-struct VersionTag(Arc<KernelId>);
-
-impl PartialEq for VersionTag {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0) || *self.0 == *other.0
-    }
-}
-
-impl std::hash::Hash for VersionTag {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.0.hash(state);
-    }
-}
-
-/// Flattened parameter words of an invocation: kept inline up to eight words
-/// so common runs allocate nothing on the heap.
-#[derive(Clone, PartialEq, Eq)]
-enum ParamWords {
-    Inline { len: u8, words: [u32; 8] },
-    Heap(Arc<[u32]>),
-}
-
-impl ParamWords {
-    fn as_slice(&self) -> &[u32] {
-        match self {
-            Self::Inline { len, words } => &words[..usize::from(*len)],
-            Self::Heap(words) => words,
-        }
-    }
-}
-
-impl std::hash::Hash for ParamWords {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.as_slice().hash(state);
-    }
-}
-
-/// A run as placement knows it from one evaluation to the next: its
-/// Kernel, version, extent and its parameters' words, so two nodes of
-/// one Kernel that differ by a parameter are two runs.
-type RunKey = (VersionTag, Generation, Domain, ParamWords);
-
-fn run_key(version: &KernelVersion, invocation: &Invocation, scratch: &mut Vec<u32>) -> RunKey {
-    scratch.clear();
-    for param in &invocation.params {
-        param.push_words(scratch);
-    }
-    let params = if scratch.len() <= 8 {
-        let mut words = [0u32; 8];
-        words[..scratch.len()].copy_from_slice(scratch);
-        ParamWords::Inline {
-            len: scratch.len() as u8,
-            words,
-        }
-    } else {
-        ParamWords::Heap(Arc::from(scratch.as_slice()))
-    };
-    (
-        VersionTag(Arc::clone(&version.id)),
-        version.generation(),
-        invocation.domain,
-        params,
-    )
-}
-
-/// The operations one element of a Kernel's run takes as a rule, for
-/// sizing it: [`Validated::typical_work`], or, where a loop counts a
-/// parameter, [`Validated::typical_work_given`] the run's own.
-#[derive(Debug)]
-struct Typical {
-    work: u64,
-    by_params: bool,
-    /// The last parameters a run was sized by, and their work: a run's
-    /// parameters seldom change from frame to frame.
-    given: Mutex<Option<(Vec<Value>, u64)>>,
-}
-
-impl Typical {
-    /// The work one element of a run given `params` takes.
-    fn of(&self, run: &Validated, params: &[Value]) -> u64 {
-        if !self.by_params {
-            return self.work;
-        }
-        let mut given = self
-            .given
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some((last, work)) = given.as_ref()
-            && last.as_slice() == params
-        {
-            return *work;
-        }
-        let work = run.typical_work_given(params);
-        *given = Some((params.to_vec(), work));
-        work
-    }
-}
-
 pub mod clock;
 mod hash;
 mod later;
+mod placement;
 mod prepare;
 pub mod progress;
+mod types;
+
 pub use later::Run;
+pub use placement::{
+    DEFAULT_SMALL, FEW_ELEMENTS, FEW_FRESH_BYTES, FEW_LONG_WORK, HOST_BOUND_ELEMENTS,
+    HOST_BOUND_WORK, Placement, Routed, STATIC_PROMOTE_BYTES,
+};
 pub use progress::{Preparing, Progress, Seed, Stage};
+pub use types::{
+    Candidate, Expect, Fetch, Generation, KernelVersion, LoadError, Moved, PrepareError, Preparer,
+    StaleCandidate, Ticket,
+};
 
-/// Monotonic counter identifying one published version, unique across
-/// all Kernels in a runtime.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Generation(pub u64);
-
-impl fmt::Display for Generation {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "g{}", self.0)
-    }
-}
-
-/// What a version executes: compiled IR the backend prepared, or one of
-/// the backend's native operations.
-enum Body {
-    Kernel {
-        /// The Kernel as compiled, read by fusion and inspection.
-        module: Box<Validated>,
-        /// The module the backend runs: the Kernel with its work accounted
-        /// ([`entelechy_ir::account`]).
-        run: Box<Validated>,
-        prepared: Box<dyn Prepared>,
-        /// Why the main backend left it to the ordered one, decided when it
-        /// was prepared; `None` when it runs on the main backend.
-        routed: Option<Arc<str>>,
-        /// The operations one element takes as a rule
-        /// ([`Validated::typical_work`]), for sizing a run.
-        typical: Typical,
-        /// The module prepared on the ordered backend, the first time a run
-        /// small enough goes there; `None` when that backend refuses it.
-        on_ordered: std::sync::OnceLock<Option<Box<dyn Prepared>>>,
-        /// Why the main backend left it at a run, having prepared it (its
-        /// device's own compiler failed on it when the run needed it
-        /// built): the runs from then on go to the ordered backend.
-        left: std::sync::OnceLock<Arc<str>>,
-        /// Whether a run went to the main backend, so a replacement is
-        /// finished there ([`Backend::finish`]) before it takes this one's
-        /// place.
-        ran_main: std::sync::atomic::AtomicBool,
-    },
-    Native(NativeOp),
-}
-
-/// An immutable published Kernel version.
-pub struct KernelVersion {
-    id: Arc<KernelId>,
-    generation: Generation,
-    manifest: Manifest,
-    source: String,
-    body: Body,
-}
-
-impl fmt::Debug for KernelVersion {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "KernelVersion({} {})", self.id, self.generation)
-    }
-}
-
-impl KernelVersion {
-    /// The Kernel id.
-    pub fn id(&self) -> &KernelId {
-        &self.id
-    }
-
-    /// The generation this version was published as.
-    pub fn generation(&self) -> Generation {
-        self.generation
-    }
-
-    /// The manifest.
-    pub fn manifest(&self) -> &Manifest {
-        &self.manifest
-    }
-
-    /// The validated IR, or `None` for a native operation.
-    pub fn module(&self) -> Option<&Validated> {
-        match &self.body {
-            Body::Kernel { module, .. } => Some(module),
-            Body::Native(_) => None,
-        }
-    }
-
-    /// The native operation this version stands for, if it is one.
-    pub fn native(&self) -> Option<NativeOp> {
-        match &self.body {
-            Body::Native(op) => Some(*op),
-            Body::Kernel { .. } => None,
-        }
-    }
-
-    /// The source this version was compiled from.
-    pub fn source(&self) -> &str {
-        &self.source
-    }
-
-    /// Why the main backend left this version to the ordered one, when it
-    /// did: in preparing it, or at a run.
-    pub(crate) fn routed(&self) -> Option<&Arc<str>> {
-        match &self.body {
-            Body::Kernel { routed, left, .. } => routed.as_ref().or_else(|| left.get()),
-            Body::Native(_) => None,
-        }
-    }
-
-    /// Where runs of this version went: the main backend, and the ordered
-    /// one for runs the size sent there.
-    pub(crate) fn ahead(&self) -> Ahead {
-        match &self.body {
-            Body::Kernel {
-                ran_main,
-                on_ordered,
-                routed: None,
-                ..
-            } => Ahead {
-                main: ran_main.load(std::sync::atomic::Ordering::Relaxed),
-                ordered: on_ordered.get().is_some_and(Option::is_some),
-            },
-            _ => Ahead::default(),
-        }
-    }
-
-    /// What the ordered backend runs this version from: what was prepared
-    /// there when the main backend left it in preparing it, or else what
-    /// was prepared there the first time a run went there; `None` when
-    /// that backend refuses it.
-    pub(crate) fn on_ordered(&self, ordered: &dyn Backend) -> Option<&dyn Prepared> {
-        match &self.body {
-            Body::Kernel {
-                routed: Some(_),
-                prepared,
-                ..
-            } => Some(prepared.as_ref()),
-            Body::Kernel {
-                run, on_ordered, ..
-            } => on_ordered
-                .get_or_init(|| prepared_quietly(ordered, run))
-                .as_deref(),
-            Body::Native(_) => None,
-        }
-    }
-
-    /// After a run on `main` failed: whether `main` now declines this
-    /// version (its device's own compiler failed on it as the run needed
-    /// it built), recorded once, the runs from then on going to the
-    /// ordered backend.
-    pub(crate) fn leaves(&self, main: &dyn Backend) -> bool {
-        let Body::Kernel {
-            run, routed, left, ..
-        } = &self.body
-        else {
-            return false;
-        };
-        if routed.is_some() || left.get().is_some() {
-            return false;
-        }
-        match main.declines(run) {
-            Some(why) => {
-                let _ = left.set(why.into());
-                true
-            }
-            None => false,
-        }
-    }
-}
-
-/// A compiled, validated, backend-prepared Kernel not yet published.
-pub struct Candidate {
-    module: Validated,
-    /// The module the backend prepared: `module` with its work accounted.
-    run: Validated,
-    source: String,
-    prepared: Box<dyn Prepared>,
-    /// Why the main backend left it to the ordered one, if it did.
-    routed: Option<String>,
-    /// What it was prepared with on the ordered backend before it was
-    /// ready, for runs the size sends there; `None` when it was not.
-    ordered_ahead: Option<Option<Box<dyn Prepared>>>,
-}
-
-impl fmt::Debug for Candidate {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Candidate({})", self.id())
-    }
-}
-
-impl Candidate {
-    /// The id the candidate will publish as.
-    pub fn id(&self) -> &KernelId {
-        &self.module.manifest.id
-    }
-
-    /// The manifest.
-    pub fn manifest(&self) -> &Manifest {
-        &self.module.manifest
-    }
-
-    /// The validated IR.
-    pub fn module(&self) -> &Validated {
-        &self.module
-    }
-
-    /// The version made of it, as `id` at `generation`.
-    fn into_version(self, id: KernelId, generation: Generation) -> KernelVersion {
-        KernelVersion {
-            id: Arc::new(id),
-            generation,
-            manifest: self.module.manifest.clone(),
-            source: self.source,
-            body: Body::Kernel {
-                typical: Typical {
-                    work: self.run.typical_work(),
-                    by_params: self.run.typical_reads_params(),
-                    given: Mutex::new(None),
-                },
-                module: Box::new(self.module),
-                run: Box::new(self.run),
-                prepared: self.prepared,
-                routed: self.routed.map(Arc::from),
-                on_ordered: {
-                    let on = std::sync::OnceLock::new();
-                    if let Some(ahead) = self.ordered_ahead {
-                        let _ = on.set(ahead);
-                    }
-                    on
-                },
-                left: std::sync::OnceLock::new(),
-                ran_main: std::sync::atomic::AtomicBool::new(false),
-            },
-        }
-    }
-}
-
-/// Why a candidate could not be prepared.
-#[derive(Debug)]
-pub enum PrepareError {
-    /// The backend rejected the module; the message is backend-specific.
-    Backend(String),
-    /// Accounting the module's work made it invalid: a runtime fault,
-    /// reported.
-    Accounting(String),
-    /// The backend panicked preparing the module; caught, so the running
-    /// Kernel and the worker live on.
-    Panicked(String),
-    /// The Kernel requires capabilities the runtime does not grant.
-    NotGranted {
-        /// The Kernel.
-        id: KernelId,
-        /// Required capabilities that are not granted.
-        missing: Capabilities,
-    },
-}
-
-impl fmt::Display for PrepareError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Backend(message) => write!(f, "backend rejected the kernel: {message}"),
-            Self::Accounting(message) => {
-                write!(f, "accounting the kernel's work made it invalid: {message}")
-            }
-            Self::Panicked(message) => {
-                write!(f, "the backend failed preparing the kernel: {message}")
-            }
-            Self::NotGranted { id, missing } => write!(
-                f,
-                "{id} requires {missing}, which this session does not grant"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for PrepareError {}
-
-/// What the publisher believes the registry currently holds for the id.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Expect {
-    /// No version is published yet.
-    Absent,
-    /// Exactly this generation is current.
-    Generation(Generation),
-    /// Publish regardless of the current state.
-    Any,
-}
-
-/// The registry did not match the publisher's expectation.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StaleCandidate {
-    /// The Kernel id.
-    pub id: KernelId,
-    /// What the publisher expected.
-    pub expected: Expect,
-    /// What the registry holds.
-    pub actual: Option<Generation>,
-}
-
-impl fmt::Display for StaleCandidate {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let actual = match self.actual {
-            Some(generation) => generation.to_string(),
-            None => "nothing".to_owned(),
-        };
-        if self.actual == Some(Generation(0)) {
-            return write!(
-                f,
-                "cannot publish {}: it is a native operation of the backend",
-                self.id
-            );
-        }
-        match self.expected {
-            Expect::Absent => write!(
-                f,
-                "cannot publish {} as new: {actual} is already published",
-                self.id
-            ),
-            Expect::Generation(generation) => write!(
-                f,
-                "cannot replace {} {generation}: the registry holds {actual}",
-                self.id
-            ),
-            Expect::Any => write!(f, "cannot publish {}", self.id),
-        }
-    }
-}
-
-impl std::error::Error for StaleCandidate {}
-
-/// Errors from the combined prepare-and-publish path.
-#[derive(Debug)]
-pub enum LoadError {
-    /// The candidate could not be prepared.
-    Prepare(PrepareError),
-    /// The registry state did not match.
-    Stale(StaleCandidate),
-}
-
-impl fmt::Display for LoadError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Prepare(error) => write!(f, "{error}"),
-            Self::Stale(error) => write!(f, "{error}"),
-        }
-    }
-}
-
-impl std::error::Error for LoadError {}
-
-/// A preparation handed to the worker; redeemed with [`Runtime::poll`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Ticket(u64);
-
-impl fmt::Display for Ticket {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "t{}", self.0)
-    }
-}
-
-/// Prepares a module on `main`, or on `ordered` when there is one and
-/// `main` declines the module; the candidate keeps `main`'s reason, so
-/// where it runs is decided once.
-/// Whether every capability `module` requires is in `grants`.
-fn granted_by(grants: &Capabilities, module: &Validated) -> Result<(), PrepareError> {
-    let missing: Capabilities = module
-        .manifest
-        .requires
-        .iter()
-        .filter(|capability| !grants.contains(*capability))
-        .collect();
-    if missing.iter().next().is_none() {
-        return Ok(());
-    }
-    Err(PrepareError::NotGranted {
-        id: module.manifest.id.clone(),
-        missing,
-    })
-}
-
-/// A runtime's backends and grants, to prepare modules on many threads at
-/// once ([`Runtime::preparer`]); a candidate it makes is the one the
-/// runtime would make.
-#[derive(Clone)]
-pub struct Preparer {
-    backend: Arc<dyn Backend>,
-    ordered: Option<Arc<dyn Backend>>,
-    grants: Capabilities,
-    progress: Progress,
-}
-
-impl Preparer {
-    /// Starts asynchronous backend work for `version` ([`Backend::warm`])
-    /// without blocking until it finishes.
-    pub fn warm(&self, version: &KernelVersion) {
-        let Body::Kernel {
-            prepared,
-            routed,
-            left,
-            ..
-        } = &version.body
-        else {
-            return;
-        };
-        if routed.is_none() && left.get().is_none() {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                self.backend.warm(prepared.as_ref())
-            }));
-        }
-    }
-
-    /// Finishes `version` on the backend that prepared it
-    /// ([`Backend::finish`]), so its first run there waits for nothing; where
-    /// the main backend could not build it after all, its runs go to the
-    /// ordered backend from now on and finish there. A panic in the backend
-    /// leaves it for that run to report.
-    pub fn finish(&self, version: &KernelVersion) {
-        let Body::Kernel {
-            prepared,
-            routed,
-            left,
-            ..
-        } = &version.body
-        else {
-            return;
-        };
-        if routed.is_some() {
-            if let Some(ordered) = self.ordered.as_deref() {
-                self.progress.step(version.id(), true, || {
-                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        ordered.finish(prepared.as_ref())
-                    }));
-                });
-            }
-            return;
-        }
-        if left.get().is_none() {
-            self.progress.step(version.id(), true, || {
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    self.backend.finish(prepared.as_ref())
-                }));
-            });
-            if let Some(ordered) = self.ordered.as_deref()
-                && version.leaves(self.backend.as_ref())
-                && let Some(on_ordered) = version.on_ordered(ordered)
-            {
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    ordered.finish(on_ordered)
-                }));
-            }
-        }
-    }
-
-    /// Prepares and finishes `version` on the ordered backend without building
-    /// it on the main backend: for Kernels whose small domains route them to
-    /// the ordered backend, so their first execution waits for nothing and no
-    /// unused device pipeline is built. Where there is no separate ordered
-    /// backend, finishes `version` on the main backend instead.
-    ///
-    /// Side-channel `on_ordered` builds do not touch [`Progress`], matching
-    /// [`Preparer::finish`] and `prepare_finished`, so `Stage::Built` strictly
-    /// reflects device/primary builds and concurrent main+ordered builds never
-    /// race on progress state.
-    pub fn finish_ordered(&self, version: &KernelVersion) {
-        let Body::Kernel {
-            prepared, routed, ..
-        } = &version.body
-        else {
-            return;
-        };
-        let Some(ordered) = self.ordered.as_deref() else {
-            self.progress.step(version.id(), true, || {
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    self.backend.finish(prepared.as_ref())
-                }));
-            });
-            return;
-        };
-        if routed.is_some() {
-            self.progress.step(version.id(), true, || {
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    ordered.finish(prepared.as_ref())
-                }));
-            });
-            return;
-        }
-        if let Some(on_ordered) = version.on_ordered(ordered) {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                ordered.finish(on_ordered)
-            }));
-        }
-    }
-
-    /// Says the Kernels `ids` are about to be prepared or finished here, so
-    /// what is watched ([`Runtime::progress`]) counts them before they begin.
-    pub fn expect<'a>(&self, ids: impl IntoIterator<Item = &'a KernelId>) {
-        self.progress.expect(ids);
-    }
-
-    /// Prepares `module` to replace `running` as [`Runtime::prepare_later`]
-    /// does: made ready where `running` ran.
-    pub fn prepare_replacing(
-        &self,
-        module: Validated,
-        source: &str,
-        running: &KernelVersion,
-    ) -> Result<Candidate, PrepareError> {
-        granted_by(&self.grants, &module)?;
-        let mut ahead = running.ahead();
-        if let Body::Kernel {
-            prepared,
-            routed: Some(_),
-            ..
-        } = &running.body
-            && let Some(ordered) = self.ordered.as_deref()
-        {
-            ahead.ordered |= ordered.finished(prepared.as_ref());
-        }
-        prepare_finished(
-            self.backend.as_ref(),
-            self.ordered.as_deref(),
-            module,
-            source.to_owned(),
-            ahead,
-            &self.progress,
-        )
-    }
-
-    /// Prepares `module` as [`Runtime::prepare_module`] does.
-    pub fn prepare(&self, module: Validated, source: &str) -> Result<Candidate, PrepareError> {
-        granted_by(&self.grants, &module)?;
-        prepare_on(
-            self.backend.as_ref(),
-            self.ordered.as_deref(),
-            module,
-            source.to_owned(),
-            &self.progress,
-        )
-    }
-}
-
-fn prepare_on(
-    main: &dyn Backend,
-    ordered: Option<&dyn Backend>,
-    module: Validated,
-    source: String,
-    progress: &Progress,
-) -> Result<Candidate, PrepareError> {
-    let id = module.manifest.id.clone();
-    progress.step(&id, false, || {
-        prepare_unrecorded(main, ordered, module, source)
-    })
-}
-
-fn prepare_unrecorded(
-    main: &dyn Backend,
-    ordered: Option<&dyn Backend>,
-    module: Validated,
-    source: String,
-) -> Result<Candidate, PrepareError> {
-    let routed = ordered.and_then(|_| main.declines(&module));
-    let backend = match ordered {
-        Some(ordered) if routed.is_some() => ordered,
-        _ => main,
-    };
-    // Work accounting is one rule in the IR, shared by every backend.
-    let run =
-        entelechy_ir::account(&module).map_err(|e| PrepareError::Accounting(e.to_string()))?;
-    let prepared = prepared_on(backend, &run);
-    // The main backend found in preparing it that it cannot run it after
-    // all (its device's own compiler failed on a valid shader): it says so
-    // now, and the ordered backend runs it, as it runs what the main one
-    // declines beforehand.
-    let (prepared, routed) = match (prepared, ordered) {
-        (Err(error), Some(ordered)) if routed.is_none() => match main.declines(&run) {
-            Some(why) => (prepared_on(ordered, &run)?, Some(why)),
-            None => return Err(error),
-        },
-        (prepared, _) => (prepared?, routed),
-    };
-    Ok(Candidate {
-        module,
-        run,
-        source,
-        prepared,
-        routed,
-        ordered_ahead: None,
-    })
-}
-
-/// Where a running version ran, so its replacement is made ready there
-/// before it takes its place: finished on the main backend
-/// ([`Backend::finish`]), prepared on the ordered one for runs the size
-/// sends there.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct Ahead {
-    main: bool,
-    ordered: bool,
-}
-
-/// `module` prepared as [`prepare_on`] does, made ready where `ahead`
-/// says; prepared again where the main backend could not build it after
-/// all, for the ordered backend to run.
-pub(crate) fn prepare_finished(
-    main: &dyn Backend,
-    ordered: Option<&dyn Backend>,
-    module: Validated,
-    source: String,
-    ahead: Ahead,
-    progress: &Progress,
-) -> Result<Candidate, PrepareError> {
-    let mut candidate = prepare_on(main, ordered, module, source, progress)?;
-    if candidate.routed.is_some() {
-        if ahead.ordered
-            && let Some(ordered) = ordered
-        {
-            progress.step(&candidate.module.manifest.id, true, || {
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    ordered.finish(candidate.prepared.as_ref())
-                }));
-            });
-        }
-        return Ok(candidate);
-    }
-    if ahead.main {
-        progress.step(&candidate.module.manifest.id, true, || {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                main.finish(candidate.prepared.as_ref())
-            }));
-        });
-        if ordered.is_some() && main.declines(&candidate.run).is_some() {
-            let rerouted = prepare_on(main, ordered, candidate.module, candidate.source, progress)?;
-            if let Some(ordered) = ordered {
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    ordered.finish(rerouted.prepared.as_ref())
-                }));
-            }
-            return Ok(rerouted);
-        }
-    }
-    if let Some(ordered) = ordered.filter(|_| ahead.ordered) {
-        let on_ordered = prepared_quietly(ordered, &candidate.run);
-        if let Some(prepared) = on_ordered.as_deref() {
-            let _ =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ordered.finish(prepared)));
-        }
-        candidate.ordered_ahead = Some(on_ordered);
-    }
-    Ok(candidate)
-}
-
-/// `run` prepared on `backend`. A backend panic is reported as a
-/// rejection; the candidate is dropped unseen by the registry.
-fn prepared_on(backend: &dyn Backend, run: &Validated) -> Result<Box<dyn Prepared>, PrepareError> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| backend.prepare(run)))
-        .map_err(|panic| {
-            let said = panic
-                .downcast_ref::<&str>()
-                .map(|s| (*s).to_owned())
-                .or_else(|| panic.downcast_ref::<String>().cloned())
-                .unwrap_or_else(|| "a panic".to_owned());
-            PrepareError::Panicked(said)
-        })?
-        .map_err(PrepareError::Backend)
-}
-
-/// `run` prepared on `backend`, or `None` where it declines or fails it: a
-/// run small enough for the ordered backend then stays on the main one.
-fn prepared_quietly(backend: &dyn Backend, run: &Validated) -> Option<Box<dyn Prepared>> {
-    if backend.declines(run).is_some() {
-        return None;
-    }
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| backend.prepare(run)))
-        .ok()?
-        .ok()
-}
-
-/// What executions answer besides their outputs, kept until taken: bytes
-/// moved between Host and device, the device's time for the last
-/// execution, and checks of unwaited device runs.
-#[derive(Default)]
-struct Telemetry {
-    /// The device's time for the last execution, when measured; see
-    /// [`Runtime::last_measured`].
-    last_measured: Option<std::time::Duration>,
-    /// Bytes carried since last taken; see [`Runtime::take_moved`].
-    moved: Moved,
-    /// Whether an unwaited device run failed; see [`Runtime::take_checks`].
-    checks: Vec<Box<dyn Check>>,
-    /// Device-resident input bytes that kept a small (`<= FEW_ELEMENTS`) run on
-    /// the main device instead of routing it to the ordered backend; `0` otherwise.
-    held_on_device: u64,
-    /// Whether the last execution moved its authorized consumable input's
-    /// device storage in place into its output Field.
-    consumed_base: bool,
-}
-
-impl Telemetry {
-    /// Counts what `backend` uploaded since it said `before`.
-    fn carried(&mut self, backend: &dyn Backend, before: u64) {
-        self.moved.uploaded += backend.uploaded().saturating_sub(before);
-    }
-
-    /// Keeps what `backend` measured of the execution just done.
-    fn measured(&mut self, backend: &dyn Backend) {
-        self.last_measured = backend.last_device_time();
-    }
-}
+use placement::{Placer, Why};
+use types::{Ahead, Body, Telemetry, granted_by, prepare_finished, prepare_on};
 
 /// The Kernel Runtime.
 pub struct Runtime {
@@ -909,42 +75,11 @@ pub struct Runtime {
     /// [`Runtime::set_grants`]. A Kernel is prepared only when its
     /// requirements are granted, and runs with exactly those.
     grants: Capabilities,
-    /// The most operations a run may take, by its elements and its
-    /// Kernel's typical work, and go to the ordered backend: a device's
-    /// dispatch costs more than a small run takes on the processor. Zero
-    /// keeps every run on the main backend.
-    small: u64,
-    /// Fields the main backend made in this evaluation: a small run that
-    /// reads one stays on the main backend, as bringing it back would wait
-    /// for the device's work before it. A Field made before, state or an
-    /// input, comes back once while the device has little else to do.
-    fresh: hash::QuickSet<Handle>,
-    /// Fields the main backend made in the previous evaluation, which may
-    /// still be in flight under 2-frame device overlap; treated as active on
-    /// the device so dynamic `<~` state chains never stall on readbacks.
-    prev_fresh: hash::QuickSet<Handle>,
-    /// The run that made each Field of this evaluation, wherever it ran,
-    /// and whether a run of this evaluation read it.
-    made: hash::QuickMap<Handle, (RunKey, bool)>,
-    /// Reusable scratch map drained from `made` at evaluation boundaries.
-    made_scratch: hash::QuickMap<RunKey, bool>,
-    /// Reusable scratch words for building placement keys.
-    param_scratch: Vec<u32>,
-    /// What the readers of each run in this evaluation would spare it,
-    /// summed ([`Runtime::sized_off`]).
-    sparing: hash::QuickMap<RunKey, u64>,
-    /// What its readers spared each run the last evaluation that made it
-    /// and ran any of them: beside `small`, the operations it may take and
-    /// go to the ordered backend.
-    spared: hash::QuickMap<RunKey, u64>,
-    /// Where the last execution ran, and why when off the main backend.
-    last_placement: Option<Placement>,
-    /// The Kernels whose runs go to the ordered backend while the main one
-    /// has not finished them ([`Runtime::set_shown_while_building`]).
-    shown_while_building: BTreeSet<KernelId>,
+    /// Dual-backend placement and Field residency state machine.
+    placer: Placer,
     /// Resident Fields whose readback was queued when they were made
     /// ([`Runtime::prefetch`]), redeemed by [`Runtime::bring_home`].
-    coming: hash::QuickMap<Handle, (usize, Box<dyn entelechy_rules::Downloading>)>,
+    coming: hash::QuickMap<Handle, (usize, Box<dyn Downloading>)>,
     /// Optional sole-consumer input handle authorized by the graph evaluator
     /// for an in-place device storage move during the next execution.
     consumable: Option<Handle>,
@@ -975,16 +110,7 @@ impl Runtime {
             telemetry: Telemetry::default(),
             runs: later::Runs::new(),
             grants: Capability::ALL.into_iter().collect(),
-            small: DEFAULT_SMALL,
-            fresh: hash::QuickSet::default(),
-            prev_fresh: hash::QuickSet::default(),
-            made: hash::QuickMap::default(),
-            made_scratch: hash::QuickMap::default(),
-            param_scratch: Vec::new(),
-            sparing: hash::QuickMap::default(),
-            spared: hash::QuickMap::default(),
-            last_placement: None,
-            shown_while_building: BTreeSet::new(),
+            placer: Placer::default(),
             coming: hash::QuickMap::default(),
             consumable: None,
         };
@@ -1178,10 +304,10 @@ impl Runtime {
         self.backend.has_compute_device()
     }
 
-    /// Whether `native.trace@2` reads its `meshes` and `instances` inputs in
-    /// Host memory on the main backend (hardware ray-query TLAS construction).
-    pub fn needs_host_trace_instances(&self) -> bool {
-        self.backend.needs_host_trace_instances()
+    /// Input slots of `op` that the main backend reads in Host memory rather
+    /// than on the device ([`Backend::native_host_inputs`]).
+    pub fn native_host_inputs(&self, op: NativeOp) -> &'static [usize] {
+        self.backend.native_host_inputs(op)
     }
 
     /// Waits for the backend's device to finish what it was given. See
@@ -1577,8 +703,7 @@ impl Runtime {
             self.host
                 .materialize(handle, words)
                 .map_err(|e| ExecutionError::Abi(e.into()))?;
-            self.fresh.remove(&handle);
-            self.prev_fresh.remove(&handle);
+            self.placer.on_materialized(handle);
             return Ok(byte_len as u64);
         }
         let Some(device) = self
@@ -1606,8 +731,7 @@ impl Runtime {
         self.host
             .materialize(handle, words)
             .map_err(|e| ExecutionError::Abi(e.into()))?;
-        self.fresh.remove(&handle);
-        self.prev_fresh.remove(&handle);
+        self.placer.on_materialized(handle);
         Ok(byte_len as u64)
     }
 
@@ -1709,7 +833,9 @@ impl Runtime {
     pub fn placement(&self, version: &KernelVersion) -> Placement {
         if let (Body::Kernel { prepared, .. }, Some(ordered), None) =
             (&version.body, &self.ordered, version.routed())
-            && let Some(why) = self.building(version, prepared.as_ref())
+            && let Some(why) =
+                self.placer
+                    .building(self.backend.as_ref(), true, version, prepared.as_ref())
         {
             return Placement {
                 backend: ordered.name(),
@@ -1735,19 +861,19 @@ impl Runtime {
     /// device made in its evaluation goes to the ordered backend: there is
     /// one beside a device, and sizing is on.
     pub fn routes_few(&self) -> bool {
-        self.small != 0 && self.ordered.is_some() && self.backend.has_device()
+        self.placer.small() != 0 && self.ordered.is_some() && self.backend.has_device()
     }
 
     /// Sets the most operations a run may take and go to the ordered
     /// backend (see [`DEFAULT_SMALL`]); zero keeps every run on the main one.
     pub fn set_small(&mut self, operations: u64) {
-        self.small = operations;
+        self.placer.set_small(operations);
     }
 
     /// The operation budget below which pure Host-input runs route to the
     /// ordered backend ([`Runtime::set_small`]).
     pub fn small_budget(&self) -> u64 {
-        self.small
+        self.placer.small()
     }
 
     /// Sets the Kernels whose runs go to the ordered backend while the
@@ -1757,55 +883,15 @@ impl Runtime {
     /// then depends on how long the compiler takes, so only Kernels whose
     /// outputs no state and no written file reads belong here.
     pub fn set_shown_while_building(&mut self, ids: BTreeSet<KernelId>) {
-        self.shown_while_building = ids;
+        self.placer.set_shown_while_building(ids);
     }
 
-    /// Why a run of `version` goes to the ordered backend because the main
-    /// one is still building it ([`Runtime::set_shown_while_building`]).
-    fn building(&self, version: &KernelVersion, prepared: &dyn Prepared) -> Option<Why> {
-        (self.ordered.is_some()
-            && self.shown_while_building.contains(version.id())
-            && !self.backend.finished(prepared))
-        .then(|| Why::Building {
-            main: self.backend.name(),
-        })
-    }
-
-    /// Starts an evaluation: rotates the previous evaluation's fresh device
-    /// outputs into `prev_fresh` (still potentially in flight under 2-frame
-    /// overlap) and starts a new `fresh` set for this evaluation.
+    /// Starts an evaluation: rotates previous device outputs into in-flight
+    /// tracking and settles per-run spared budgets from the previous frame.
     pub fn begin_evaluation(&mut self) {
-        std::mem::swap(&mut self.prev_fresh, &mut self.fresh);
-        self.fresh.clear();
+        self.placer.begin_evaluation();
         self.consumable = None;
         self.telemetry.consumed_base = false;
-        // What the last evaluation's readers spared each run it made. A
-        // run none of whose readers ran keeps what they spared it before:
-        // readers passed by, their inputs found unchanged, have not
-        // stopped sparing it, and taking it for unspared would send it to
-        // the main backend for one evaluation and its readers after it,
-        // then back, turn and turn about.
-        self.made_scratch.clear();
-        for (_, (key, read)) in self.made.drain() {
-            *self.made_scratch.entry(key).or_default() |= read;
-        }
-        for (key, read) in self.made_scratch.drain() {
-            match self.sparing.remove(&key) {
-                Some(spare) => {
-                    self.spared.insert(key, spare);
-                }
-                // Read by runs that spared it nothing: spared nothing.
-                None if read => {
-                    self.spared.remove(&key);
-                }
-                None => {}
-            }
-        }
-        self.sparing.clear();
-        // Runs of versions since replaced are not kept for ever.
-        if self.spared.len() > MAX_SPARED {
-            self.spared.clear();
-        }
         self.backend.evaluation_begun();
         if let Some(ordered) = &self.ordered {
             ordered.evaluation_begun();
@@ -1814,7 +900,7 @@ impl Runtime {
 
     /// Where the last execution ran, and why when off the main backend.
     pub fn last_placement(&self) -> Option<&Placement> {
-        self.last_placement.as_ref()
+        self.placer.last_placement()
     }
 
     /// Device-resident input bytes that kept the last `<= FEW_ELEMENTS` run on
@@ -1826,7 +912,7 @@ impl Runtime {
     /// Whether the backend the last execution ran on writes the same words
     /// for the same run every time ([`Backend::repeats_exactly`]).
     pub fn last_repeats_exactly(&self) -> bool {
-        let Some(placement) = &self.last_placement else {
+        let Some(placement) = self.placer.last_placement() else {
             return false;
         };
         let mut ran = std::iter::once(&self.backend)
@@ -1834,37 +920,6 @@ impl Runtime {
             .filter(|backend| backend.name() == placement.backend)
             .peekable();
         ran.peek().is_some() && ran.all(|backend| backend.repeats_exactly())
-    }
-
-    /// Returns the device-only byte size of `handle` if reading it on the
-    /// ordered backend would stall or exceed `max_promote_bytes`; returns
-    /// `None` when `handle` is already in Host memory, not on a device,
-    /// prefetched from a prior frame (`coming`), or a settled uncompressed
-    /// static Field within `max_promote_bytes` and Host headroom that can be
-    /// promoted once.
-    fn device_only_bytes(&self, handle: Handle, max_promote_bytes: u64) -> Option<u64> {
-        let bytes = || match (self.host.schema(handle), self.host.domain(handle)) {
-            (Ok(schema), Ok(domain)) => schema.storage_words(domain.count()) as u64 * 4,
-            _ => u64::MAX / 4,
-        };
-        if self.fresh.contains(&handle) {
-            return Some(bytes());
-        }
-        if self.host.data(handle).is_ok() || self.coming.contains_key(&handle) {
-            return None;
-        }
-        let Ok(Some(_)) = self.host.resident(handle) else {
-            return None;
-        };
-        let needed = bytes();
-        if self.prev_fresh.contains(&handle) || self.host.is_block_compressed(handle) {
-            return Some(needed);
-        }
-        let cap = max_promote_bytes.min((self.host.budget_words() as u64).saturating_mul(4) / 4);
-        if cap == 0 || needed > cap {
-            return Some(needed);
-        }
-        None
     }
 
     /// Total device-only bytes across `handles` that keep a run on the device
@@ -1876,190 +931,14 @@ impl Runtime {
         handles: impl IntoIterator<Item = Handle>,
         max_promote_bytes: u64,
     ) -> Option<u64> {
-        let mut held_any = false;
-        let mut held = 0u64;
-        let mut promotable = 0u64;
-        let mut seen: Vec<Handle> = Vec::new();
-        for handle in handles {
-            if let Some(bytes) = self.device_only_bytes(handle, max_promote_bytes) {
-                held_any = true;
-                held = held.saturating_add(bytes);
-            } else if max_promote_bytes > 0
-                && !seen.contains(&handle)
-                && let Some(bytes) = self.device_only_bytes(handle, 0)
-            {
-                seen.push(handle);
-                promotable = promotable.saturating_add(bytes);
-            }
-        }
-        if promotable > max_promote_bytes {
-            held_any = true;
-            held = held.saturating_add(promotable);
-        }
-        held_any.then_some(held)
+        self.placer
+            .device_inputs_bytes(&self.host, &self.coming, handles, max_promote_bytes)
     }
 
     /// Maximum bytes of settled static device-only Fields a single
     /// `<= FEW_ELEMENTS` run may promote once into Host memory.
     pub fn static_promote_cap(&self) -> u64 {
-        STATIC_PROMOTE_BYTES.min((self.host.budget_words() as u64).saturating_mul(4) / 4)
-    }
-
-    /// Why a run of a Kernel the main backend takes goes to the ordered one
-    /// by its size, or `None`: its elements times its typical work are at
-    /// most `small` and what its readers spared it, and it reads no Field
-    /// the main backend made in this evaluation.
-    ///
-    /// A run small enough on its own spares each run that made what it
-    /// reads `small` less its own work: were they on the main backend, it
-    /// would stay there beside them, a dispatch of its own; were they not,
-    /// it goes to the ordered backend too. A run its readers spare more
-    /// than it takes goes there with them, whichever backend it ran on, so
-    /// the choice holds from one evaluation to the next, and spares the
-    /// runs it reads what is left, so a chain of small runs goes whole. It
-    /// reads the runs and nothing of time.
-    /// The second answer is what the run spares those runs, when it is
-    /// small enough on its own; [`Runtime::spare`] counts it once it runs.
-    fn sized_off(
-        &self,
-        key: &RunKey,
-        run: &Validated,
-        typical: &Typical,
-        invocation: &Invocation,
-        prefer_host: bool,
-    ) -> SizedOff {
-        if self.small == 0 || self.ordered.is_none() || !self.backend.has_device() {
-            return SizedOff::default();
-        }
-        let typical = typical.of(run, &invocation.params);
-        let elements = match run.manifest.mode {
-            entelechy_ir::Mode::Reduce | entelechy_ir::Mode::Prefix { .. } => invocation
-                .inputs
-                .first()
-                .and_then(|input| self.host.domain(*input).ok())
-                .map_or(0, |domain| domain.count()),
-            _ => invocation.domain.count(),
-        } as u64;
-        // A scatter carries its target whole: where it runs, the target
-        // is copied and written there, and its readers take it from there.
-        let carried = match run.manifest.mode {
-            entelechy_ir::Mode::Scatter { base, .. } => invocation
-                .inputs
-                .get(base as usize)
-                .and_then(|input| self.host.domain(*input).ok())
-                .map_or(0, |domain| domain.count() as u64),
-            _ => 0,
-        };
-        let is_few_domain = elements.max(carried) <= FEW_ELEMENTS;
-        // What it reads that lives only on the device without an already-queued
-        // async readback (`self.coming`): running on the ordered backend would
-        // flush the open GPU batch and stall waiting to download it. For
-        // `<= FEW_ELEMENTS` runs, settled uncompressed device-only Fields
-        // within `static_promote_cap()` (both per-Field and in aggregate) may
-        // promote once into Host memory so static assets do not trap small
-        // control logic onto the GPU forever.
-        let promote_cap = if is_few_domain {
-            self.static_promote_cap()
-        } else {
-            0
-        };
-        let fresh = self
-            .device_inputs_bytes(invocation.inputs.iter().copied(), promote_cap)
-            .unwrap_or(0);
-        let work = elements.saturating_mul(typical).saturating_add(carried);
-        // Fewer elements than one of the device's groups holds gain nothing
-        // there, the device running them a thread each, far slower than
-        // the processor. They leave it, but for one that reads what the
-        // device made in this evaluation: the processor would wait for
-        // the device and bring it down, breaking the device's work in
-        // two, which pays only when the run itself is long
-        // ([`FEW_LONG_WORK`]) and what comes down is not large.
-        // What its readers spared it counts as its own budget, and what is
-        // left of that it spares the runs it reads in turn: a chain of
-        // small runs goes to the ordered backend whole, not its tail alone
-        // with the head left on the device for the tail to wait on.
-        let spared = self.spared.get(key).copied().unwrap_or(0);
-        let budget = self.small.saturating_add(spared);
-        let alone = elements.max(carried) <= FEW_ELEMENTS || work <= budget;
-        let spare = alone.then(|| budget.saturating_sub(work));
-        let few = elements.max(carried) <= FEW_ELEMENTS
-            && (fresh == 0 || (work > FEW_LONG_WORK && fresh <= FEW_FRESH_BYTES));
-        if few {
-            return SizedOff {
-                why: Some(Why::Few {
-                    elements,
-                    long: work > FEW_LONG_WORK,
-                }),
-                spare,
-                held_on_device: 0,
-            };
-        }
-        if fresh > 0 {
-            let held_on_device = if elements.max(carried) <= FEW_ELEMENTS {
-                fresh
-            } else {
-                0
-            };
-            return SizedOff {
-                why: None,
-                spare,
-                held_on_device,
-            };
-        }
-        // When a downstream hardware ray-query `native.trace@2` pass must read
-        // this output on the Host (e.g. dynamic TLAS instances), executing a
-        // pure host-input producer directly on the ordered (CPU/JIT) backend
-        // avoids a GPU batch flush and staging download altogether.
-        if prefer_host && elements.max(carried) <= HOST_BOUND_ELEMENTS && work <= HOST_BOUND_WORK {
-            return SizedOff {
-                why: Some(Why::Small { elements, work }),
-                spare,
-                held_on_device: 0,
-            };
-        }
-        let small = work <= budget;
-        SizedOff {
-            why: small.then_some(Why::Small { elements, work }),
-            spare,
-            held_on_device: 0,
-        }
-    }
-
-    /// Counts what a run that executes spares each other run that made what
-    /// it reads ([`Runtime::sized_off`]).
-    /// A reader that spares nothing is noted too: the run it reads was
-    /// read in this evaluation, and is spared what its readers of this
-    /// evaluation spare it, not what others did before.
-    fn spare(&mut self, own: &RunKey, invocation: &Invocation, spare: Option<u64>) {
-        let Some(spare) = spare else {
-            for input in &invocation.inputs {
-                if let Some((_, read)) = self.made.get_mut(input) {
-                    *read = true;
-                }
-            }
-            return;
-        };
-        for input in &invocation.inputs {
-            if let Some((key, read)) = self.made.get_mut(input)
-                && key != own
-            {
-                *read = true;
-                let sum = self.sparing.entry(key.clone()).or_default();
-                *sum = sum.saturating_add(spare);
-            }
-        }
-    }
-
-    /// Remembers which run made `outputs`, for its readers to spare it.
-    fn made_by(&mut self, key: RunKey, outputs: &[Handle]) {
-        let mut iter = outputs.iter().copied();
-        let Some(first) = iter.next() else {
-            return;
-        };
-        for output in iter {
-            self.made.insert(output, (key.clone(), false));
-        }
-        self.made.insert(first, (key, false));
+        self.placer.static_promote_cap(&self.host)
     }
 
     /// The checks executions answered since the last call, in run order.
@@ -2112,7 +991,7 @@ impl Runtime {
         &mut self,
         candidates: Vec<(Candidate, Expect)>,
     ) -> Result<Vec<Arc<KernelVersion>>, StaleCandidate> {
-        let mut seen = std::collections::BTreeSet::new();
+        let mut seen = BTreeSet::new();
         for (candidate, expect) in &candidates {
             self.expected(candidate.id(), *expect)?;
             // One change publishes an id once.
@@ -2245,12 +1124,30 @@ impl Runtime {
             ..
         } = &version.body
             && version.routed().is_none()
-            && self.building(version, prepared.as_ref()).is_none()
+            && self
+                .placer
+                .building(
+                    self.backend.as_ref(),
+                    self.ordered.is_some(),
+                    version,
+                    prepared.as_ref(),
+                )
+                .is_none()
         {
-            let key = run_key(version, invocation, &mut self.param_scratch);
-            let sized = self.sized_off(&key, run, typical, invocation, false);
+            let key = self.placer.run_key(version, invocation);
+            let sized = self.placer.sized_off(
+                &self.host,
+                &self.coming,
+                self.backend.has_device(),
+                self.ordered.is_some(),
+                &key,
+                run,
+                typical,
+                invocation,
+                false,
+            );
             if sized.why.is_none() {
-                self.spare(&key, invocation, sized.spare);
+                self.placer.spare(&key, invocation, sized.spare);
                 let granted = self.scope_grants(version);
                 let backend = Arc::clone(&self.backend);
                 let before = backend.uploaded();
@@ -2277,13 +1174,13 @@ impl Runtime {
                     if outputs.is_ok() {
                         ran_main.store(true, std::sync::atomic::Ordering::Relaxed);
                     }
-                    self.last_placement = Some(Placement {
+                    self.placer.set_last_placement(Placement {
                         backend: backend.name(),
                         routed: None,
                     });
                     let outputs = held_to(version.manifest(), &mut self.host, outputs)?;
-                    self.fresh.extend(outputs.iter().copied());
-                    self.made_by(key, &outputs);
+                    self.placer.record_fresh(&outputs);
+                    self.placer.made_by(key, &outputs);
                     return Ok(outputs);
                 }
             }
@@ -2319,7 +1216,15 @@ impl Runtime {
             return false;
         };
         version.routed().is_none()
-            && self.building(version, prepared.as_ref()).is_none()
+            && self
+                .placer
+                .building(
+                    self.backend.as_ref(),
+                    self.ordered.is_some(),
+                    version,
+                    prepared.as_ref(),
+                )
+                .is_none()
             && self
                 .backend
                 .supports_indirect_scatter(prepared.as_ref(), run, bounded)
@@ -2343,7 +1248,17 @@ impl Runtime {
         else {
             return None;
         };
-        if version.routed().is_some() || self.building(version, prepared.as_ref()).is_some() {
+        if version.routed().is_some()
+            || self
+                .placer
+                .building(
+                    self.backend.as_ref(),
+                    self.ordered.is_some(),
+                    version,
+                    prepared.as_ref(),
+                )
+                .is_some()
+        {
             return None;
         }
         let granted = self.scope_grants(version);
@@ -2380,15 +1295,15 @@ impl Runtime {
         if outputs.is_ok() {
             ran_main.store(true, std::sync::atomic::Ordering::Relaxed);
         }
-        self.last_placement = Some(Placement {
+        self.placer.set_last_placement(Placement {
             backend: backend.name(),
             routed: None,
         });
-        let key = run_key(version, invocation, &mut self.param_scratch);
+        let key = self.placer.run_key(version, invocation);
         let result = held_to(version.manifest(), &mut self.host, outputs);
         if let Ok(ref handles) = result {
-            self.fresh.extend(handles.iter().copied());
-            self.made_by(key, handles);
+            self.placer.record_fresh(handles);
+            self.placer.made_by(key, handles);
         }
         Some(result)
     }
@@ -2404,8 +1319,7 @@ impl Runtime {
     }
 
     /// Executes like [`Runtime::execute`], hinting that a downstream operation
-    /// (such as hardware ray-query `native.trace@2` TLAS construction) must
-    /// read the output in Host memory, so modest pure host-input producers
+    /// must read the output in Host memory, so modest pure host-input producers
     /// prefer the ordered (CPU/JIT) backend over a GPU round-trip.
     pub fn execute_for_host(
         &mut self,
@@ -2436,18 +1350,32 @@ impl Runtime {
                 ran_main,
                 ..
             } => {
-                let key = run_key(version, invocation, &mut self.param_scratch);
+                let key = self.placer.run_key(version, invocation);
                 // The ordered backend, when the main one left the Kernel to
                 // it or the run is small enough; the main one otherwise.
                 let mut held_on_device = 0u64;
                 let sized = match version.routed() {
                     Some(_) => None,
-                    None => match self.building(version, prepared.as_ref()) {
+                    None => match self.placer.building(
+                        self.backend.as_ref(),
+                        self.ordered.is_some(),
+                        version,
+                        prepared.as_ref(),
+                    ) {
                         Some(why) => Some(why),
                         None => {
-                            let decided =
-                                self.sized_off(&key, run, typical, invocation, prefer_host);
-                            self.spare(&key, invocation, decided.spare);
+                            let decided = self.placer.sized_off(
+                                &self.host,
+                                &self.coming,
+                                self.backend.has_device(),
+                                self.ordered.is_some(),
+                                &key,
+                                run,
+                                typical,
+                                invocation,
+                                prefer_host,
+                            );
+                            self.placer.spare(&key, invocation, decided.spare);
                             held_on_device = decided.held_on_device;
                             decided.why
                         }
@@ -2533,29 +1461,27 @@ impl Runtime {
                         ran_main.store(true, std::sync::atomic::Ordering::Relaxed);
                     }
                 }
-                self.last_placement = Some(placement);
+                self.placer.set_last_placement(placement);
                 let outputs = held_to(version.manifest(), &mut self.host, outputs)?;
                 if main {
-                    self.fresh.extend(outputs.iter().copied());
+                    self.placer.record_fresh(&outputs);
                 }
-                self.made_by(key, &outputs);
+                self.placer.made_by(key, &outputs);
                 Ok(outputs)
             }
             Body::Native(op) => {
-                // Redeem any already-queued async prefetch for hardware RT
-                // `meshes` (3) / `instances` (4) so `trace_hw` reads Host RAM
-                // directly without triggering a redundant synchronous download.
-                if *op == NativeOp::TraceInstances && self.backend.needs_host_trace_instances() {
-                    for slot in [3usize, 4usize] {
-                        if let Some(&handle) = invocation.inputs.get(slot)
-                            && self.coming.contains_key(&handle)
-                        {
-                            let brought = self.bring_home(handle)?;
-                            self.telemetry.moved.downloaded += brought;
-                        }
+                // Redeem any already-queued async prefetch for native inputs
+                // this backend reads in Host memory so execution avoids a
+                // redundant synchronous download.
+                for &slot in self.backend.native_host_inputs(*op) {
+                    if let Some(&handle) = invocation.inputs.get(slot)
+                        && self.coming.contains_key(&handle)
+                    {
+                        let brought = self.bring_home(handle)?;
+                        self.telemetry.moved.downloaded += brought;
                     }
                 }
-                self.last_placement = Some(Placement {
+                self.placer.set_last_placement(Placement {
                     backend: self.backend.name(),
                     routed: None,
                 });
@@ -2568,7 +1494,7 @@ impl Runtime {
                 self.telemetry.carried(backend.as_ref(), before);
                 self.telemetry.measured(backend.as_ref());
                 let outputs = held_to(version.manifest(), &mut self.host, outputs)?;
-                self.fresh.extend(outputs.iter().copied());
+                self.placer.record_fresh(&outputs);
                 Ok(outputs)
             }
         }
@@ -2596,146 +1522,4 @@ pub(crate) fn held_to(
         manifest.id,
         manifest.outputs.len()
     )))
-}
-
-/// Where a version executes: the backend's name, and why it is not the
-/// main backend when it is not.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Placement {
-    /// The backend that runs it.
-    pub backend: &'static str,
-    /// Why the main backend does not run it, when it does not.
-    pub routed: Option<Routed>,
-}
-
-/// Why a run left the main backend, read as text. The text is written
-/// the first time it is read: a run records its reason, a report reads it.
-#[derive(Clone)]
-pub struct Routed {
-    why: Why,
-    text: std::sync::OnceLock<String>,
-}
-
-/// Outcome of [`Runtime::sized_off`]: optional routing reason, spare budget
-/// passed to upstream producers, and device-resident input bytes that held a
-/// small (`<= FEW_ELEMENTS`) run on the device.
-#[derive(Default)]
-struct SizedOff {
-    why: Option<Why>,
-    spare: Option<u64>,
-    held_on_device: u64,
-}
-
-#[derive(Clone, PartialEq, Eq)]
-enum Why {
-    /// The main backend declined the Kernel.
-    Declined { main: &'static str, why: Arc<str> },
-    /// Too few elements for a device's groups (`long`: exceeds [`FEW_LONG_WORK`]).
-    Few { elements: u64, long: bool },
-    /// Too little work for a device's dispatch.
-    Small { elements: u64, work: u64 },
-    /// The main backend's device is still building it.
-    Building { main: &'static str },
-}
-
-impl Routed {
-    fn new(why: Why) -> Self {
-        Self {
-            why,
-            text: std::sync::OnceLock::new(),
-        }
-    }
-
-    /// Whether this routing forces the run onto the ordered backend even when
-    /// an upstream input is device-resident (declined by the main backend,
-    /// still building, or a long `<= FEW_ELEMENTS` run past [`FEW_LONG_WORK`]).
-    /// Cheap device-capable `few`/`small` runs return `false` so upstream
-    /// device producers do not eagerly flush readbacks and trap `<~` feedback
-    /// on the processor.
-    pub fn prefers_prefetch(&self) -> bool {
-        match self.why {
-            Why::Declined { .. } | Why::Building { .. } => true,
-            Why::Few { long, .. } => long,
-            Why::Small { .. } => false,
-        }
-    }
-}
-
-impl std::ops::Deref for Routed {
-    type Target = str;
-    fn deref(&self) -> &str {
-        self.text.get_or_init(|| match &self.why {
-            Why::Declined { main, why } => format!("not on {main}: {why}"),
-            Why::Few { elements, .. } => {
-                format!("few: {elements} elements, which a device runs a thread each")
-            }
-            Why::Small { elements, work } => {
-                format!("small: {elements} elements, about {work} operations")
-            }
-            Why::Building { main } => format!("shown here while {main} builds it"),
-        })
-    }
-}
-
-impl PartialEq for Routed {
-    fn eq(&self, other: &Self) -> bool {
-        self.why == other.why
-    }
-}
-
-impl Eq for Routed {}
-
-impl fmt::Debug for Routed {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&**self, f)
-    }
-}
-
-impl fmt::Display for Routed {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self)
-    }
-}
-
-/// Bytes carried between Host memory and a device.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Moved {
-    /// Brought to a device from Host memory.
-    pub uploaded: u64,
-    /// Brought back to Host memory from a device, for a backend that reads
-    /// there.
-    pub downloaded: u64,
-}
-
-/// A Field's words on their way: [`Runtime::fetch`].
-pub enum Fetch {
-    /// In Host memory already.
-    Here(FieldData),
-    /// Coming from a device.
-    Coming {
-        /// How the words are laid out.
-        schema: Schema,
-        /// Over what extent.
-        domain: Domain,
-        /// The words on their way.
-        coming: Box<dyn Downloading>,
-    },
-}
-
-impl Fetch {
-    /// The Field's words, once they have come.
-    pub fn take(self) -> Result<FieldData, ExecutionError> {
-        match self {
-            Self::Here(data) => Ok(data),
-            Self::Coming {
-                schema,
-                domain,
-                coming,
-            } => {
-                let words = coming.take().map_err(ExecutionError::Device)?;
-                FieldData::from_storage(schema, domain, words)
-                    .map_err(|e| ExecutionError::Abi(e.into()))
-            }
-        }
-    }
 }

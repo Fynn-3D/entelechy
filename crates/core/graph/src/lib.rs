@@ -962,19 +962,17 @@ impl Graph {
     /// consumers run last (priority 0). Graphs without `value(...)` domains
     /// return `canonical` unchanged.
     pub fn schedule_for_device(&self, canonical: &[usize]) -> Vec<usize> {
-        self.schedule_for_device_for(canonical, false)
+        self.schedule_for_device_with(canonical, |_, _| {})
     }
 
-    /// Like [`Graph::schedule_for_device`], and when `hoist_trace_instances`
-    /// is true (hardware ray-query backends whose `native.trace@2` TLAS build
-    /// reads `meshes`/`instances` in Host memory) also hoists `native.trace@2`
-    /// `meshes`/`instances` producers to priority 2 and schedules their
-    /// `native.trace@2` consumers at priority 0 so async prefetch overlaps
-    /// behind independent GPU work.
-    pub fn schedule_for_device_for(
+    /// Like [`Graph::schedule_for_device`], additionally hoisting producers of
+    /// any input ports reported by `host_read_ports` (inputs a device backend
+    /// reads in Host memory) to priority 2 and deferring their consumers to
+    /// priority 0 so async readback overlaps behind independent GPU work.
+    pub fn schedule_for_device_with(
         &self,
         canonical: &[usize],
-        hoist_trace_instances: bool,
+        mut host_read_ports: impl FnMut(&Node, &mut dyn FnMut(&str)),
     ) -> Vec<usize> {
         let n = self.nodes.len();
         let index = self.index();
@@ -1003,23 +1001,18 @@ impl Graph {
                     }
                 }
             }
-            if hoist_trace_instances
-                && node.kernel.name() == "native.trace"
-                && node.kernel.version() == 2
-            {
-                let mut hoisted = false;
-                for port in ["meshes", "instances"] {
-                    if let Some(Binding::Now(source)) = node.inputs.get(port)
-                        && let Some(src_idx) = producer(source)
-                    {
-                        feeds_value[src_idx] = true;
-                        hoisted = true;
-                    }
+            let mut hoisted = false;
+            host_read_ports(node, &mut |port| {
+                if let Some(Binding::Now(source)) = node.inputs.get(port)
+                    && let Some(src_idx) = producer(source)
+                {
+                    feeds_value[src_idx] = true;
+                    hoisted = true;
                 }
-                if hoisted {
-                    any_value_domain = true;
-                    is_value_consumer[u] = true;
-                }
+            });
+            if hoisted {
+                any_value_domain = true;
+                is_value_consumer[u] = true;
             }
         }
         if !any_value_domain {

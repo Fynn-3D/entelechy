@@ -7827,7 +7827,9 @@ fn hw_trace_instances_dynamic_multi_pass_zero_stall() {
     use std::collections::BTreeMap;
 
     let Some(gpu_backend) = gpu() else { return };
-    let needs_host = gpu_backend.needs_host_trace_instances();
+    let needs_host = !gpu_backend
+        .native_host_inputs(entelechy_kernel::NativeOp::TraceInstances)
+        .is_empty();
 
     let verts_src = "kernel test.dyn_verts@1 {
         requires { field.write; }
@@ -8001,9 +8003,14 @@ fn hw_trace_instances_dynamic_multi_pass_zero_stall() {
     };
 
     // Verify device scheduler hoists `insts` and `meshes` ahead of independent passes
-    // when `hoist_trace_instances = true`, while keeping canonical order when false.
+    // when the backend declares Host-read input ports, while keeping canonical order otherwise.
     let canonical = graph.order().unwrap();
-    let hoisted = graph.schedule_for_device_for(&canonical, true);
+    let hoisted = graph.schedule_for_device_with(&canonical, |node, visit| {
+        if node.kernel.name() == "native.trace" && node.kernel.version() == 2 {
+            visit("meshes");
+            visit("instances");
+        }
+    });
     let pos = |order: &[usize], name: &str| {
         order
             .iter()

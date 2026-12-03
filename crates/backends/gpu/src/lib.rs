@@ -1005,8 +1005,12 @@ impl Backend for WgpuBackend {
         true
     }
 
-    fn needs_host_trace_instances(&self) -> bool {
-        self.ray_query
+    fn native_host_inputs(&self, op: NativeOp) -> &'static [usize] {
+        if self.ray_query && op == NativeOp::TraceInstances {
+            &[3, 4]
+        } else {
+            &[]
+        }
     }
 
     fn declines(&self, module: &Validated) -> Option<String> {
@@ -2118,8 +2122,8 @@ impl Backend for GpuBackend {
         self.inner().has_compute_device()
     }
 
-    fn needs_host_trace_instances(&self) -> bool {
-        self.inner().needs_host_trace_instances()
+    fn native_host_inputs(&self, op: NativeOp) -> &'static [usize] {
+        self.inner().native_host_inputs(op)
     }
 
     fn download(
