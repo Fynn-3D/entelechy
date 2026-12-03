@@ -182,6 +182,7 @@ impl Session {
             graph,
             params,
             inputs,
+            dct_sources: _,
             presented,
             feeds,
             fonts,
@@ -871,11 +872,23 @@ impl Session {
             .map(|(name, handle)| (name.clone(), *handle))
             .collect();
         let mut inputs = Vec::with_capacity(handle_entries.len());
+        let mut dct_sources = BTreeMap::new();
         for (name, handle) in handle_entries {
             let data = self
                 .field(handle)
                 .map_err(|e| format!("input `{name}`: {e}"))?
                 .clone();
+            if let Some(asset) = files.assets.iter().find(|a| !a.bytes && a.name == name)
+                && entelechy_formats::extension(&asset.path) == "field"
+                && let Ok(raw) = store.read(&asset.path)
+                && let Ok((schema, domain, entelechy_formats::file::Compression::DctZlib, from)) =
+                    entelechy_formats::file::header_info(&raw)
+                && schema == *data.schema()
+                && domain == data.domain()
+                && let Some(body) = raw.get(from..)
+            {
+                dct_sources.insert(name.clone(), body.to_vec());
+            }
             inputs.push((name, data));
         }
 
@@ -896,6 +909,7 @@ impl Session {
             graph,
             params,
             inputs,
+            dct_sources,
             presented,
             feeds,
             fonts,

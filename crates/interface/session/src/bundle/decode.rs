@@ -107,6 +107,7 @@ impl Bundle {
         let mut staged: Vec<Option<(String, FieldData)>> = Vec::with_capacity(input_slices.len());
         staged.resize_with(input_slices.len(), || None);
         let mut inputs = Vec::with_capacity(input_slices.len());
+        let mut dct_sources = BTreeMap::new();
         let mut pending = input_slices
             .into_iter()
             .enumerate()
@@ -120,6 +121,9 @@ impl Bundle {
                 if is_large == pass_large
                     && let Some((idx, (name, slice))) = entry.take()
                 {
+                    if let FieldPayload::Dct { raw } = slice.payload {
+                        dct_sources.insert(name.clone(), raw.to_vec());
+                    }
                     let data = decode_field_data(slice)?;
                     staged[idx] = Some((name, data));
                 }
@@ -135,6 +139,7 @@ impl Bundle {
             graph,
             params,
             inputs,
+            dct_sources,
             presented,
             feeds,
             fonts,
@@ -841,12 +846,22 @@ impl<'a> Reader<'a> {
                     raw,
                 }
             }
+            5 => {
+                let byte_len = self.u32()? as usize;
+                let raw = self.bytes(byte_len)?;
+                FieldPayload::Dct { raw }
+            }
             other => return Err(format!("invalid bundle Field compression tag {other}")),
         };
         let expected = match &payload {
             FieldPayload::Elements { expected, .. } | FieldPayload::Blocks { expected, .. } => {
                 *expected
             }
+            FieldPayload::Dct { .. } => BlockFormat::for_channels(schema.scalars().len())
+                .and_then(|fmt| {
+                    fmt.mip_chain_byte_len(domain, entelechy_abi::block::max_mip_count(domain))
+                })
+                .unwrap_or_else(|| domain.count().saturating_mul(schema.element_bytes())),
         };
         Ok(FieldSlice {
             schema,
@@ -875,6 +890,9 @@ enum FieldPayload<'a> {
         expected: usize,
         raw: &'a [u8],
     },
+    Dct {
+        raw: &'a [u8],
+    },
 }
 
 struct FieldSlice<'a> {
@@ -892,6 +910,9 @@ fn decode_field_data(slice: FieldSlice<'_>) -> Result<FieldData, String> {
             raw,
         } => entelechy_formats::file::decode_body(slice.schema, slice.domain, compression, raw)
             .map_err(|e| e.to_string()),
+        FieldPayload::Dct { raw } => {
+            entelechy_formats::dct::decode_field(slice.schema, slice.domain, raw, true)
+        }
         FieldPayload::Blocks {
             format,
             mip_count,

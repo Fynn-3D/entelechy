@@ -92,11 +92,19 @@ fn read_field(store: &dyn Store, path: &Path, room: usize) -> Result<(FieldData,
             let body = bytes
                 .get(from..)
                 .ok_or_else(|| "not a Field file: body starts past end of file".to_owned())?;
-            entelechy_formats::file::decode_body(schema, domain, kind, body)
+            entelechy_formats::file::decode_body_for_runtime(schema, domain, kind, body)
                 .map_err(|e| e.to_string())?
         }
     };
-    let detail = entelechy_formats::describe(&data);
+    let detail = if let Some(blocks) = data.blocks() {
+        format!(
+            "{} (dct -> {})",
+            entelechy_formats::describe(&data),
+            blocks.format().name()
+        )
+    } else {
+        entelechy_formats::describe(&data)
+    };
     Ok((data, detail))
 }
 

@@ -33,6 +33,8 @@ pub enum Compression {
     Zlib,
     /// Element-byte-transposed then zlib-compressed bytes (`ENTELECHYFIELD 2`, `shuffle+zlib`).
     ShuffleZlib,
+    /// Frequency-domain 8x8 DCT + zlib texture payload (`ENTELECHYFIELD 2`, `dct+zlib`).
+    DctZlib,
 }
 
 impl Compression {
@@ -42,6 +44,7 @@ impl Compression {
             Self::None => "none",
             Self::Zlib => "zlib",
             Self::ShuffleZlib => "shuffle+zlib",
+            Self::DctZlib => "dct+zlib",
         }
     }
 
@@ -50,6 +53,7 @@ impl Compression {
         match token {
             "zlib" => Ok(Self::Zlib),
             "shuffle+zlib" => Ok(Self::ShuffleZlib),
+            "dct+zlib" => Ok(Self::DctZlib),
             other => Err(FileError::Header(format!(
                 "`{other}` is not a Field compression codec"
             ))),
@@ -204,6 +208,9 @@ pub fn decompress_payload(
             }
             Ok(unshuffle_bytes(&shuffled, elem_bytes))
         }
+        Compression::DctZlib => Err(FileError::Inflate(
+            "dct+zlib payloads decode through decode_body with schema and domain".into(),
+        )),
     }
 }
 
@@ -304,6 +311,34 @@ pub fn encode_data_compressed(data: &FieldData) -> Vec<u8> {
     encode_compressed(data.schema(), data.domain(), data.storage())
 }
 
+/// Encodes interleaved `unorm8` 1-, 2-, or 4-channel texture pixels as a
+/// compact frequency-domain `ENTELECHYFIELD 2` (`dct+zlib`) file.
+pub fn encode_dct_unorm8(
+    domain: Domain,
+    ch: usize,
+    pixels: &[u8],
+    quality: u8,
+    normal_map: bool,
+    gpu_bc: bool,
+) -> Result<Vec<u8>, FileError> {
+    let schema = entelechy_host::BlockFormat::for_channels(ch)
+        .ok_or_else(|| FileError::Header(format!("DCT requires 1, 2, or 4 channels, got {ch}")))?
+        .schema();
+    let payload = crate::dct::encode_unorm8(domain, ch, pixels, quality, normal_map, gpu_bc)
+        .map_err(FileError::Header)?;
+    let mut bytes = format!(
+        "{MAGIC_V2}\n{} {} {} {} {schema} {}\n",
+        domain.shape(),
+        domain.width(),
+        domain.height(),
+        domain.depth(),
+        Compression::DctZlib.token()
+    )
+    .into_bytes();
+    bytes.extend_from_slice(&payload);
+    Ok(bytes)
+}
+
 /// The words a Field file's elements take, from its first bytes: what a
 /// reader checks against its room before it reads the rest.
 pub fn words(start: &[u8]) -> Result<usize, FileError> {
@@ -359,12 +394,41 @@ pub fn from_words(
 }
 
 /// Decodes a Field body given its parsed header metadata (raw or compressed).
+/// `dct+zlib` bodies decode to plain `unorm8` storage; use
+/// [`decode_body_for_runtime`] when loading into a live scene to promote
+/// GPU-marked textures straight into mipmapped hardware BC blocks.
 pub fn decode_body(
     schema: Schema,
     domain: Domain,
     compression: Compression,
     body: &[u8],
 ) -> Result<FieldData, FileError> {
+    decode_body_inner(schema, domain, compression, body, false)
+}
+
+/// Decodes a Field body for live runtime playback, promoting `dct+zlib`
+/// textures marked with [`crate::dct::FLAG_GPU_BC`] straight into mipmapped
+/// hardware block-compressed storage (`BC4`/`BC5`/`BC7`).
+pub fn decode_body_for_runtime(
+    schema: Schema,
+    domain: Domain,
+    compression: Compression,
+    body: &[u8],
+) -> Result<FieldData, FileError> {
+    decode_body_inner(schema, domain, compression, body, true)
+}
+
+fn decode_body_inner(
+    schema: Schema,
+    domain: Domain,
+    compression: Compression,
+    body: &[u8],
+    promote_bc: bool,
+) -> Result<FieldData, FileError> {
+    if compression == Compression::DctZlib {
+        return crate::dct::decode_field(schema, domain, body, promote_bc)
+            .map_err(FileError::Inflate);
+    }
     let expected = domain
         .count()
         .checked_mul(schema.element_bytes())

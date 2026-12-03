@@ -161,7 +161,7 @@ fn taken(
                 let body = all
                     .get(from..)
                     .ok_or_else(|| "not a Field file: body starts past end of file".to_owned())?;
-                entelechy_formats::file::decode_body(schema, domain, kind, body)
+                entelechy_formats::file::decode_body_for_runtime(schema, domain, kind, body)
                     .map_err(|e| e.to_string())?
             }
         }

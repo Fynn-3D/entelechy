@@ -529,3 +529,81 @@ fn v3_bundle_preserves_compressed_ktx2_textures_through_bundle() {
         output_words(&mut docs, "result")
     );
 }
+
+#[test]
+fn v3_bundle_preserves_dct_field_textures_and_promotes_to_gpu_bc() {
+    let dir = std::env::temp_dir().join(format!("entelechy-bundle-dct-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let domain = Domain::Grid(64, 64);
+    let mut rgba = vec![255u8; 64 * 64 * 4];
+    for y in 0..64usize {
+        for x in 0..64usize {
+            let p = (y * 64 + x) * 4;
+            rgba[p] = ((x * 4).min(255)) as u8;
+            rgba[p + 1] = ((y * 4).min(255)) as u8;
+            rgba[p + 2] = 160;
+        }
+    }
+    let dct_bytes =
+        entelechy_formats::file::encode_dct_unorm8(domain, 4, &rgba, 88, false, true).unwrap();
+    std::fs::write(dir.join("albedo.field"), &dct_bytes).unwrap();
+    let scene_path = dir.join("scene.esn");
+    std::fs::write(
+        &scene_path,
+        "kernel t.read@1 {
+            requires { field.read; field.write; }
+            input albedo: Grid<Vec4 as unorm8>;
+            output result: Grid<Vec4>;
+            compute {
+                return at_linear(albedo, coord() + vec2(0.5, 0.5));
+            }
+        }
+        input albedo: Grid<Vec4 as unorm8> = \"albedo.field\";
+        node out: t.read@1 { albedo <- albedo; domain = vec2(8, 8); }
+        output result <- out.result;
+        ",
+    )
+    .unwrap();
+
+    let (mut docs, encoded) = pack_scene(&scene_path);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let decoded = Bundle::decode(&encoded).expect("DCT v3 bundle decodes");
+    assert_eq!(
+        decoded.encode(),
+        encoded,
+        "DCT bundle round-trips byte for byte"
+    );
+    assert!(
+        decoded.dct_sources.contains_key("albedo"),
+        "dct_sources preserved for compact re-encoding"
+    );
+    let (_, loaded) = decoded
+        .inputs
+        .iter()
+        .find(|(n, _)| n == "albedo")
+        .expect("albedo input present");
+    let blocks = loaded
+        .blocks()
+        .expect("dct+zlib texture promoted to hardware BC blocks");
+    assert_eq!(blocks.format(), entelechy_abi::BlockFormat::Bc7RgbaUnorm);
+    assert!(
+        encoded.len() < blocks.bytes().len(),
+        "bundle ({} B) stays smaller than raw BC7 mip chain ({} B)",
+        encoded.len(),
+        blocks.bytes().len()
+    );
+
+    let mut bundled =
+        Session::open_bundle(decoded, "jit", Limits::default(), Wait::blocking(), false)
+            .expect("DCT bundle opens on jit")
+            .session;
+    docs.evaluate(&Context::default()).unwrap();
+    bundled.evaluate(&Context::default()).unwrap();
+    assert_eq!(
+        output_words(&mut bundled, "result"),
+        output_words(&mut docs, "result")
+    );
+}

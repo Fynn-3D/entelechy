@@ -106,7 +106,13 @@ Packages built from existing modes, with no engine feature of their own.
   normal-map renormalization in the Host ([block](crates/core/host/src/block.rs)),
   deterministic CPU/JIT mipmap pyramid & 16x anisotropic reference filter
   ([mip](crates/core/host/src/mip.rs)), multi-mip zero-decompression `.ktx2`
-  and `.dds` containers in [formats](crates/interface/formats/src/texture.rs)
+  (zlib-supercompressed) and `.dds` containers in
+  [formats](crates/interface/formats/src/texture.rs), unified `dct+zlib`
+  frequency-domain `.field` texture storage with automatic runtime promotion to
+  mipmapped `BC4`/`BC5`/`BC7` and `Bundle` v3 passthrough in
+  [dct](crates/interface/formats/src/dct.rs),
+  [file](crates/interface/formats/src/file.rs),
+  [bundle](crates/interface/session/src/bundle/mod.rs),
   and [import](crates/interface/import/src/texture.rs), native
   `TEXTURE_COMPRESSION_BC` multi-mip 2D and `Texture2DArray` residency with
   multi-mip GPU-to-GPU compressed layer `join`, 1-pass direct `textureStore`

@@ -28,7 +28,11 @@ impl Bundle {
         }
         w.list(&self.inputs, |w, (name, data)| {
             w.str(name);
-            w.field_data(data);
+            if let Some(dct_payload) = self.dct_sources.get(name) {
+                w.field_dct(data, dct_payload);
+            } else {
+                w.field_data(data);
+            }
         });
         w.list(&self.presented, |w, (out, dev)| {
             w.str(out);
@@ -703,6 +707,14 @@ impl Writer {
         });
     }
 
+    fn field_dct(&mut self, data: &FieldData, payload: &[u8]) {
+        self.str(&data.schema().to_string());
+        self.domain(data.domain());
+        self.byte(5);
+        self.u32(payload.len() as u32);
+        self.body.extend_from_slice(payload);
+    }
+
     fn field_data(&mut self, data: &FieldData) {
         self.str(&data.schema().to_string());
         self.domain(data.domain());
@@ -757,7 +769,8 @@ impl Writer {
         let (compression, payload) =
             entelechy_formats::file::compress_payload(&raw, data.schema().element_bytes());
         match compression {
-            entelechy_formats::file::Compression::None => {
+            entelechy_formats::file::Compression::None
+            | entelechy_formats::file::Compression::DctZlib => {
                 self.byte(0);
                 self.u32(raw.len() as u32);
                 self.body.extend_from_slice(&raw);

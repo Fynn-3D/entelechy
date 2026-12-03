@@ -10,16 +10,21 @@ use entelechy_import::{audio, font, gltf, midi, svg, texture};
 
 const USAGE: &str = "\
 usage:
-  entelechy-import <file> [--out <dir>] [--rate <fps>] [--chars <text>] [--format bc7|bc5|bc4|bc1] [--container ktx2|dds] [--no-mips] [--normal]
+  entelechy-import <file> [--out <dir>] [--rate <fps>] [--chars <text>]
+                   [--format bc7|bc5|bc4|bc1] [--container ktx2|dds|field]
+                   [--quality <1..100>] [--max-size <px>] [--channel r|g|b|a]
+                   [--no-mips] [--normal]
       A model (.gltf, .glb) becomes <stem>.vertices.field, <stem>.triangles.field
       and, when it has one in PNG, <stem>.albedo.png. A model with a skin also
       becomes <stem>.weights.field and <stem>.skeleton.field, and one
       <stem>.<name>.clip.field per animation, sampled at --rate frames a second
       (30 by default), which the `animation` package poses a mesh from; an image
       (.png, .ppm, .pgm, .field, .ktx2, .dds) becomes a mipmapped hardware block-compressed texture
-      <stem>.ktx2 (or --container dds) in --format (bc7/bc5/bc4/bc1, chosen by
-      channel count by default; pass --no-mips for a single mip level or
-      --normal for BC5 normal-map mip renormalization); a sound (.mp3, .ogg, .flac,
+      <stem>.ktx2 (or --container dds, or --container field for a compact dct+zlib
+      .field that promotes to hardware BC on GPU load) in --format (bc7/bc5/bc4/bc1,
+      chosen by channel count by default; pass --quality 1..100 for dct+zlib,
+      --max-size <px> to downscale, --channel r|g|b|a to extract one channel,
+      --no-mips for a single mip level, or --normal for normal-map renormalization); a sound (.mp3, .ogg, .flac,
       .m4a, .aac, .mka, .wav) becomes <stem>.wav at its own rate; a score (.mid,
       .midi) becomes <stem>.notes.field, a row a note with its seconds, its key,
       how hard it was struck and its channel; a drawing (.svg) becomes
@@ -55,6 +60,9 @@ fn import(args: &[String]) -> Result<(), String> {
     let mut container = "ktx2".to_owned();
     let mut generate_mips = true;
     let mut normal_map = false;
+    let mut quality = 88u8;
+    let mut max_size = None;
+    let mut channel = None;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -79,8 +87,34 @@ fn import(args: &[String]) -> Result<(), String> {
             "--container" => {
                 container = iter
                     .next()
-                    .ok_or("--container needs `ktx2` or `dds`")?
+                    .ok_or("--container needs `ktx2`, `dds`, or `field`")?
                     .to_ascii_lowercase();
+            }
+            "--quality" => {
+                let text = iter.next().ok_or("--quality needs an integer 1..=100")?;
+                quality = text
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|&v| (1..=100).contains(&v))
+                    .ok_or_else(|| format!("--quality takes 1..=100, found `{text}`"))?;
+            }
+            "--max-size" => {
+                let text = iter
+                    .next()
+                    .ok_or("--max-size needs a positive pixel size")?;
+                max_size = Some(text.parse::<u32>().ok().filter(|&v| v > 0).ok_or_else(|| {
+                    format!("--max-size takes a positive integer, found `{text}`")
+                })?);
+            }
+            "--channel" => {
+                let text = iter.next().ok_or("--channel needs r, g, b, or a")?;
+                channel = Some(match text.to_ascii_lowercase().as_str() {
+                    "r" | "x" | "0" => 0,
+                    "g" | "y" | "1" => 1,
+                    "b" | "z" | "2" => 2,
+                    "a" | "w" | "3" => 3,
+                    _ => return Err(format!("--channel takes r, g, b, or a, found `{text}`")),
+                });
             }
             "--no-mips" => generate_mips = false,
             "--normal" => normal_map = true,
@@ -229,8 +263,19 @@ fn import(args: &[String]) -> Result<(), String> {
             }
         }
         "png" | "ppm" | "pgm" | "field" | "ktx2" | "dds" => {
-            let imported =
-                texture::import(&source, &out, format, &container, generate_mips, normal_map)?;
+            let imported = texture::import(
+                &source,
+                &out,
+                &texture::Options {
+                    format,
+                    container,
+                    generate_mips,
+                    normal_map,
+                    quality,
+                    max_size,
+                    channel,
+                },
+            )?;
             println!(
                 "wrote {}: {}x{} ({} layer(s), {} mip(s), {}, {} bytes)",
                 imported.file.display(),

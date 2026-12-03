@@ -13,6 +13,7 @@
 
 pub mod base122;
 pub mod base64;
+pub mod dct;
 pub mod deflate;
 pub mod directory;
 pub mod file;

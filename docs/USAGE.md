@@ -298,14 +298,17 @@ entelechy export examples/voxel/scene.esn --out voxel.html   # one page that pla
 - TrueType or OpenType: glyphs, outlines and metrics for `--chars`, or
   every character; a scene may also read a font itself with
   `node glyphs: font "x.ttf" { codes <- wanted.result; }`.
-- PNG, PPM, or PGM images: hardware block-compressed textures (`.ktx2` by
-  default, or `--container dds`) with `--format bc7|bc5|bc4|bc1` (default
-  `bc7` for color, `bc4` for grayscale `.pgm`). Generates full mipmap chains
-  down to `1x1` by default (`--no-mips` writes mip 0 only; `--normal`
-  renormalizes tangent-space BC5 XY normals at each mip level). Scenes read
-  `.ktx2` and `.dds` directly into `Grid<... as unorm8>` or streamed
-  `Volume<... as unorm8>` `fields` nodes with zero CPU decompression on
-  hardware supporting `TEXTURE_COMPRESSION_BC`.
+- PNG, PPM, PGM, `.field`, `.ktx2`, or `.dds` images: hardware block-compressed
+  textures (`.ktx2` with standard zlib supercompression by default, or
+  `--container dds`) with `--format bc7|bc5|bc4|bc1` (default `bc7` for color,
+  `bc4` for grayscale), or compact unified `.field` textures (`--container field`)
+  using `dct+zlib` (`--quality <1..100>`, `--max-size <px>`, `--channel r|g|b|a`).
+  Generates full mipmap chains down to `1x1` by default (`--no-mips` writes mip 0
+  only; `--normal` renormalizes tangent-space BC5 XY normals at each mip level).
+  Scenes read `.ktx2`, `.dds`, and `dct+zlib` `.field` textures directly into
+  `Grid<... as unorm8>` or streamed `Volume<... as unorm8>` `fields` nodes;
+  `dct+zlib` `.field` textures stay compact on disk and inside `.bundle` exports
+  while promoting straight into mipmapped hardware `BC4`/`BC5`/`BC7` on load.
 
 `entelechy-export` writes Host files as other software's formats:
 vertices, triangles and PNGs as a GLB (`<stem>.normal.png`,

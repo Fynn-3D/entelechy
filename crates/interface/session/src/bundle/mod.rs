@@ -36,6 +36,10 @@ pub struct Bundle {
     pub params: BTreeMap<String, Value>,
     /// Static external Fields (assets and bound images), by external name.
     pub inputs: Vec<(String, FieldData)>,
+    /// Compact `dct+zlib` source payloads preserved for inputs loaded from
+    /// frequency-domain `.field` files, so re-encoding stays JPEG/WebP-sized
+    /// while runtime playback holds hardware BC blocks.
+    pub dct_sources: BTreeMap<String, Vec<u8>>,
     /// Scene outputs sent `to` a Host device: `(output, device)`.
     pub presented: Vec<(String, String)>,
     /// Scene inputs fed `=` by a Host device: `(input, device)`.
