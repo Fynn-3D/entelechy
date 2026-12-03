@@ -640,3 +640,219 @@ fn few_runs_promote_settled_static_inputs_once_but_stay_on_device_for_active_lar
     runtime.host_mut().release(r3).unwrap();
     runtime.host_mut().release(made).unwrap();
 }
+
+#[test]
+fn prefers_prefetch_and_cross_residency_same_words() {
+    use entelechy_abi::{Domain, FieldData, Scalar, Schema};
+
+    struct CrossDevice;
+    impl Backend for CrossDevice {
+        fn name(&self) -> &'static str {
+            "device"
+        }
+        fn has_device(&self) -> bool {
+            true
+        }
+        fn declines(&self, module: &Validated) -> Option<String> {
+            (module.manifest.id.to_string() == "test.declined@1").then(|| "declined".into())
+        }
+        fn prepare(&self, _: &Validated) -> Result<Box<dyn Prepared>, String> {
+            Ok(Box::new(Given([0.0; 4])))
+        }
+        fn execute(
+            &self,
+            _: &dyn Prepared,
+            module: &Validated,
+            invocation: &Invocation,
+            scope: &mut Scope<'_>,
+        ) -> Result<Vec<Handle>, ExecutionError> {
+            let port = &module.manifest.outputs[0];
+            let words = vec![7u32; invocation.domain.count() * port.ty.schema.value_words()];
+            Ok(vec![scope.adopt_resident(
+                port.ty.schema.clone(),
+                invocation.domain,
+                Box::new(words),
+            )?])
+        }
+        fn download(
+            &self,
+            device: &(dyn Any + Send + Sync),
+            _byte_len: usize,
+        ) -> Result<Vec<u32>, String> {
+            Ok(device.downcast_ref::<Vec<u32>>().unwrap().clone())
+        }
+    }
+
+    struct AnyProcessor;
+    impl Backend for AnyProcessor {
+        fn name(&self) -> &'static str {
+            "processor"
+        }
+        fn prepare(&self, _: &Validated) -> Result<Box<dyn Prepared>, String> {
+            Ok(Box::new(Given([0.0; 4])))
+        }
+        fn execute(
+            &self,
+            _: &dyn Prepared,
+            module: &Validated,
+            invocation: &Invocation,
+            scope: &mut Scope<'_>,
+        ) -> Result<Vec<Handle>, ExecutionError> {
+            let port = &module.manifest.outputs[0];
+            let words = vec![0u32; invocation.domain.count() * port.ty.schema.value_words()];
+            Ok(vec![scope.adopt_storage(
+                port.ty.schema.clone(),
+                invocation.domain,
+                words,
+            )?])
+        }
+    }
+
+    let long_module = entelechy_ir::validate(Module {
+        manifest: Manifest {
+            id: "test.long@1".parse().unwrap(),
+            mode: Mode::Map,
+            requires: [Capability::FieldWrite].into_iter().collect(),
+            inputs: vec![],
+            params: vec![entelechy_ir::Param {
+                name: "which".into(),
+                ty: Type::Int,
+                default: Value::Int(0),
+            }],
+            outputs: vec![Port {
+                name: "out".into(),
+                ty: PortType::image(),
+            }],
+            memories: vec![],
+            budget: entelechy_ir::DEFAULT_BUDGET,
+        },
+        structs: vec![],
+        functions: vec![],
+        entry: Function {
+            name: "compute".into(),
+            args: vec![],
+            body: vec![
+                Instruction {
+                    id: ValueId(0),
+                    ty: Type::Vec4,
+                    op: Op::Const(Value::Vec4([1.0, 0.0, 0.0, 1.0])),
+                },
+                Instruction {
+                    id: ValueId(1),
+                    ty: Type::Vec4,
+                    op: Op::Loop {
+                        count: 500,
+                        bound: None,
+                        init: ValueId(0),
+                        until: None,
+                        body: entelechy_ir::Block {
+                            body: vec![
+                                Instruction {
+                                    id: ValueId(2),
+                                    ty: Type::Vec4,
+                                    op: Op::Carried,
+                                },
+                                Instruction {
+                                    id: ValueId(3),
+                                    ty: Type::Vec4,
+                                    op: Op::Loop {
+                                        count: 500,
+                                        bound: None,
+                                        init: ValueId(2),
+                                        until: None,
+                                        body: entelechy_ir::Block {
+                                            body: vec![Instruction {
+                                                id: ValueId(4),
+                                                ty: Type::Vec4,
+                                                op: Op::Carried,
+                                            }],
+                                            result: ValueId(4),
+                                        },
+                                    },
+                                },
+                            ],
+                            result: ValueId(3),
+                        },
+                    },
+                },
+            ],
+            results: vec![ValueId(1)],
+            bindings: vec![],
+        },
+        merge: None,
+        init: None,
+    })
+    .unwrap();
+
+    let mut runtime =
+        Runtime::with_backends(1 << 20, Box::new(CrossDevice), Some(Box::new(AnyProcessor)));
+    let declined = runtime.load(constant("test.declined@1", 0), "").unwrap();
+    let short = runtime.load(constant("test.short@1", 0), "").unwrap();
+    let long = runtime.load(long_module, "").unwrap();
+
+    // Declined -> prefers_prefetch = true.
+    let h = runtime
+        .execute(&declined, &invocation(vec![], 1, 0))
+        .unwrap()[0];
+    assert!(
+        runtime
+            .last_placement()
+            .unwrap()
+            .routed
+            .as_ref()
+            .unwrap()
+            .prefers_prefetch()
+    );
+    runtime.host_mut().release(h).unwrap();
+
+    // Cheap `<= FEW_ELEMENTS` -> prefers_prefetch = false.
+    let h = runtime.execute(&short, &invocation(vec![], 1, 0)).unwrap()[0];
+    assert!(
+        !runtime
+            .last_placement()
+            .unwrap()
+            .routed
+            .as_ref()
+            .unwrap()
+            .prefers_prefetch()
+    );
+    runtime.host_mut().release(h).unwrap();
+
+    // Long `<= FEW_ELEMENTS` (`work > FEW_LONG_WORK`) -> prefers_prefetch = true.
+    let h = runtime.execute(&long, &invocation(vec![], 1, 0)).unwrap()[0];
+    assert!(
+        runtime
+            .last_placement()
+            .unwrap()
+            .routed
+            .as_ref()
+            .unwrap()
+            .prefers_prefetch()
+    );
+    runtime.host_mut().release(h).unwrap();
+
+    // `same_words` compares Host vs device-resident Fields accurately.
+    let schema = Schema::new(vec![Scalar::Int]);
+    let domain = Domain::Rows(4);
+    let host_same = runtime
+        .host_mut()
+        .adopt(FieldData::from_storage(schema.clone(), domain, vec![7, 7, 7, 7]).unwrap())
+        .unwrap();
+    let host_diff = runtime
+        .host_mut()
+        .adopt(FieldData::from_storage(schema.clone(), domain, vec![7, 7, 7, 8]).unwrap())
+        .unwrap();
+    let dev = runtime
+        .host_mut()
+        .adopt_resident(schema.clone(), domain, Box::new(vec![7u32, 7, 7, 7]))
+        .unwrap();
+    let compressed = runtime
+        .host_mut()
+        .adopt_resident_bytes(schema, domain, 16, Box::new(vec![7u32, 7, 7, 7]))
+        .unwrap();
+
+    assert!(runtime.same_words(host_same, dev));
+    assert!(runtime.same_words(dev, host_same));
+    assert!(!runtime.same_words(host_diff, dev));
+    assert!(!runtime.same_words(host_same, compressed));
+}

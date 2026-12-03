@@ -1563,6 +1563,11 @@ impl Ctx<'_> {
             used.insert(id.0);
         }
         let mut body = self.sweep(body, &mut used);
+        // After dead whole loads are swept, any remaining `Op::Part` whose
+        // parent `Op::At`/`Op::Sample`/`Op::Part` survived in a dominating
+        // scope can extract directly from that live value instead of re-reading
+        // the storage buffer.
+        self.reuse_live_loads(&mut body);
         // Pre-order numbering again, mutating in place without cloning Ops.
         let mut renumber = Renumber::new(sweep_cap);
         renumber.block(&mut body);
@@ -1766,7 +1771,8 @@ impl Ctx<'_> {
                             | Op::Each { .. }
                             | Op::Call(..)
                     ) && !self.has_effects(&instruction.op)
-                        && self.cse_safe(&instruction.op)
+                        && (self.cse_safe(&instruction.op)
+                            || matches!(instruction.op, Op::Carried | Op::Index))
                         && !can_fail(instruction.ty, &instruction.op)
                 })
         };
@@ -2100,6 +2106,87 @@ impl Ctx<'_> {
         }
     }
 
+    /// Replaces `Op::Part` reads whose parent immutable `Op::At`/`Op::Sample`
+    /// or prefix `Op::Part` survived `sweep` in a dominating scope with direct
+    /// `Op::Extract` projections from that live value, eliminating redundant
+    /// global memory reads without ever reviving dead wide loads.
+    fn reuse_live_loads(&self, body: &mut [Instruction]) {
+        type LoadKey = (u32, Option<ValueId>, Vec<Step>);
+        struct State<'a> {
+            structs: &'a [StructDef],
+            memories: &'a [bool],
+            live: HashMap<LoadKey, (ValueId, Type)>,
+            trail: Vec<LoadKey>,
+        }
+        impl State<'_> {
+            fn is_immutable(&self, input: u32) -> bool {
+                !self.memories.get(input as usize).copied().unwrap_or(true)
+            }
+
+            fn record(&mut self, key: LoadKey, val: (ValueId, Type)) {
+                if !self.live.contains_key(&key) {
+                    self.live.insert(key.clone(), val);
+                    self.trail.push(key);
+                }
+            }
+
+            fn walk(&mut self, body: &mut [Instruction]) {
+                let mark = self.trail.len();
+                for instruction in body.iter_mut() {
+                    match &instruction.op {
+                        Op::At(input, at) if self.is_immutable(*input) => {
+                            self.record(
+                                (*input, Some(*at), Vec::new()),
+                                (instruction.id, instruction.ty),
+                            );
+                        }
+                        Op::Sample(input) if self.is_immutable(*input) => {
+                            self.record(
+                                (*input, None, Vec::new()),
+                                (instruction.id, instruction.ty),
+                            );
+                        }
+                        Op::Part { input, at, path } if self.is_immutable(*input) => {
+                            let input = *input;
+                            let at = *at;
+                            let mut replaced = None;
+                            if crate::words(self.structs, instruction.ty) < BIG_ARG_WORDS
+                                && let Some((Step::Field(k), prefix)) = path.split_last()
+                            {
+                                let parent_key = (input, at, prefix.to_vec());
+                                if let Some(&(parent_id, parent_ty)) = self.live.get(&parent_key)
+                                    && extract_field_ty(self.structs, parent_ty, *k)
+                                        == Some(instruction.ty)
+                                {
+                                    replaced = Some(Op::Extract(parent_id, *k));
+                                }
+                            }
+                            let key = (input, at, path.clone());
+                            if let Some(op) = replaced {
+                                instruction.op = op;
+                            }
+                            self.record(key, (instruction.id, instruction.ty));
+                        }
+                        _ => {}
+                    }
+                    instruction
+                        .op
+                        .for_each_block_mut(|block| self.walk(&mut block.body));
+                }
+                for key in self.trail.drain(mark..) {
+                    self.live.remove(&key);
+                }
+            }
+        }
+        let mut state = State {
+            structs: self.structs,
+            memories: self.memories,
+            live: HashMap::new(),
+            trail: Vec::new(),
+        };
+        state.walk(body);
+    }
+
     /// Chains of `if`s testing one `Int` value against literals or short
     /// closed ranges, collapsed into one `match` so wide results cross one
     /// join instead of one per branch.
@@ -2424,10 +2511,37 @@ fn defined(body: &[Instruction]) -> HashSet<u32> {
 /// loops.
 const LOOP_BUDGET: u32 = 20_000;
 
-/// Whether an operation can fail: integer arithmetic overflows and
-/// divides by zero. Floats never fail; a Field read is clamped.
+/// Result type of `Op::Extract(source, k)` for a struct, matrix, or vector.
+fn extract_field_ty(structs: &[StructDef], source: Type, k: u32) -> Option<Type> {
+    if let Type::Struct(index) = source {
+        structs
+            .get(index as usize)?
+            .fields
+            .get(k as usize)
+            .map(|f| f.ty)
+    } else if let (Some(order), Some(column)) = (source.order(), source.column()) {
+        (k < u32::from(order)).then_some(column)
+    } else {
+        let (count, lane) = source.lanes()?;
+        (k < u32::from(count)).then_some(lane)
+    }
+}
+
+/// Whether an operation can fail: signed integer negation/arithmetic
+/// overflows and signed/unsigned integer division or remainder by zero.
+/// Floats never fail; bitwise, shift, comparison, conversion, min/max/clamp
+/// ops, and Field reads are clamped or total.
 pub(crate) fn can_fail(ty: Type, op: &Op) -> bool {
-    ty.is_int_kind() && matches!(op, Op::Binary(..) | Op::Intrinsic(..))
+    match op {
+        Op::Unary(UnaryOp::Neg, _) => ty.is_int_kind(),
+        Op::Binary(
+            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem,
+            _,
+            _,
+        ) => ty.is_int_kind(),
+        Op::Intrinsic(Intrinsic::Udiv | Intrinsic::Urem, _) => true,
+        _ => false,
+    }
 }
 
 /// The values an operation reads, blocks aside.
@@ -2697,11 +2811,15 @@ enum CseOp {
     },
     Part(u32, Option<ValueId>, Vec<Step>),
     Meet(Option<ValueId>),
+    /// Loop-carried value scoped to its enclosing `Op::Loop` depth (`0` for `Scan` entry).
+    Carried(u32),
+    /// Loop/builder iteration index scoped to its enclosing `Op::Loop` or `Op::Each` depth.
+    Index(u32),
 }
 
 impl CseOp {
     #[inline]
-    fn of(op: &Op) -> Option<Self> {
+    fn of(op: &Op, loop_depth: u32, index_depth: u32) -> Option<Self> {
         Some(match op {
             Op::Const(v) => Self::Const(ConstKey::of(v)),
             Op::Param(i) => Self::Param(*i),
@@ -2751,13 +2869,13 @@ impl CseOp {
             },
             Op::Part { input, at, path } => Self::Part(*input, *at, path.clone()),
             Op::Meet(given) => Self::Meet(*given),
+            Op::Carried => Self::Carried(loop_depth),
+            Op::Index => Self::Index(index_depth),
             Op::If { .. }
             | Op::Match { .. }
             | Op::Loop { .. }
             | Op::Each { .. }
             | Op::Lanes { .. }
-            | Op::Carried
-            | Op::Index
             | Op::Exchange(..)
             | Op::Put(..)
             | Op::Emit(_)
@@ -2782,6 +2900,10 @@ struct Simplify<'a> {
     /// O(1) lookup regardless of nesting depth and exact scope rollback.
     cse: HashMap<CseKey, u32>,
     cse_trail: Vec<CseKey>,
+    /// Current `Op::Loop` nesting depth for loop-scoped `Op::Carried` CSE.
+    loop_depth: u32,
+    /// Current `Op::Loop` / `Op::Each` nesting depth for loop-scoped `Op::Index` CSE.
+    index_depth: u32,
 }
 
 impl<'a> Simplify<'a> {
@@ -2792,12 +2914,33 @@ impl<'a> Simplify<'a> {
             defs: IdDefs::new(cap),
             cse: HashMap::new(),
             cse_trail: Vec::new(),
+            loop_depth: 0,
+            index_depth: 0,
         }
     }
 
     #[inline]
     fn map(&self, id: ValueId) -> ValueId {
         ValueId(self.alias.get(id.0).unwrap_or(id.0))
+    }
+
+    #[inline]
+    fn cse_in_scope(&self, op: &Op) -> bool {
+        self.ctx.cse_safe(op) || matches!(op, Op::Carried | Op::Index)
+    }
+
+    fn register_cse(&mut self, instructions: &[Instruction]) {
+        for instruction in instructions {
+            if self.cse_in_scope(&instruction.op)
+                && let Some(cse_op) = CseOp::of(&instruction.op, self.loop_depth, self.index_depth)
+            {
+                let key = CseKey(instruction.ty, cse_op);
+                if !self.cse.contains_key(&key) {
+                    self.cse.insert(key.clone(), instruction.id.0);
+                    self.cse_trail.push(key);
+                }
+            }
+        }
     }
 
     /// An `if`, simplified, and written as one `and` or `or` when it is a
@@ -2809,16 +2952,27 @@ impl<'a> Simplify<'a> {
         then: Block,
         otherwise: Block,
         out: &mut Vec<Instruction>,
-    ) -> Op {
+    ) -> Result<ValueId, Op> {
         let condition = self.map(condition);
         let then = self.nested(then);
         let otherwise = self.nested(otherwise);
-        let settled = |block: &Block| match (block.body.len(), block.body.first()) {
-            (1, Some(instruction)) if instruction.id == block.result => match instruction.op {
-                Op::Const(Value::Bool(value)) => Some(value),
+        if then.body.is_empty() && otherwise.body.is_empty() && then.result == otherwise.result {
+            return Ok(then.result);
+        }
+        let settled = |block: &Block| {
+            if block.body.is_empty() {
+                return match self.defs.get(block.result.0) {
+                    Some((_, Some(Op::Const(Value::Bool(value))))) => Some(*value),
+                    _ => None,
+                };
+            }
+            match (block.body.len(), block.body.first()) {
+                (1, Some(instruction)) if instruction.id == block.result => match instruction.op {
+                    Op::Const(Value::Bool(value)) => Some(value),
+                    _ => None,
+                },
                 _ => None,
-            },
-            _ => None,
+            }
         };
         let ctx = self.ctx;
         let cheap = |block: &Block| {
@@ -2832,28 +2986,33 @@ impl<'a> Simplify<'a> {
                             | Op::Each { .. }
                             | Op::Call(..)
                     ) && !ctx.has_effects(&instruction.op)
-                        && ctx.cse_safe(&instruction.op)
+                        && (ctx.cse_safe(&instruction.op)
+                            || matches!(instruction.op, Op::Carried | Op::Index))
                         && !can_fail(instruction.ty, &instruction.op)
                 })
         };
         match (settled(&then), settled(&otherwise)) {
+            (Some(true), Some(false)) => Ok(condition),
+            (Some(false), Some(true)) => Err(Op::Unary(UnaryOp::Not, condition)),
             // `a || b`: true where `a` holds, else what `b` says.
             (Some(true), None) if cheap(&otherwise) => {
                 let result = otherwise.result;
+                self.register_cse(&otherwise.body);
                 out.extend(otherwise.body);
-                Op::Binary(BinaryOp::Or, condition, result)
+                Err(Op::Binary(BinaryOp::Or, condition, result))
             }
             // `a && b`: what `b` says where `a` holds, else false.
             (None, Some(false)) if cheap(&then) => {
                 let result = then.result;
+                self.register_cse(&then.body);
                 out.extend(then.body);
-                Op::Binary(BinaryOp::And, condition, result)
+                Err(Op::Binary(BinaryOp::And, condition, result))
             }
-            _ => Op::If {
+            _ => Err(Op::If {
                 condition,
                 then,
                 otherwise,
-            },
+            }),
         }
     }
 
@@ -2868,24 +3027,30 @@ impl<'a> Simplify<'a> {
             let op = match self.taken(instruction.op) {
                 Ok(taken) => {
                     let taken = self.nested(taken);
+                    self.register_cse(&taken.body);
                     out.extend(taken.body);
                     self.alias.insert(id.0, taken.result.0);
                     continue;
                 }
                 Err(op) => op,
             };
-            if let Op::If {
-                condition,
-                then,
-                otherwise,
-            } = op
-            {
-                let op = self.folded_if(condition, then, otherwise, &mut out);
-                self.defs.insert(id.0, (ty, read_later(&op)));
-                out.push(Instruction { id, ty, op });
-                continue;
-            }
             let op = match op {
+                Op::If {
+                    condition,
+                    then,
+                    otherwise,
+                } => match self.folded_if(condition, then, otherwise, &mut out) {
+                    Ok(same) => {
+                        self.alias.insert(id.0, same.0);
+                        continue;
+                    }
+                    Err(folded @ Op::If { .. }) => {
+                        self.defs.insert(id.0, (ty, read_later(&folded)));
+                        out.push(Instruction { id, ty, op: folded });
+                        continue;
+                    }
+                    Err(folded) => folded,
+                },
                 Op::Match {
                     scrutinee,
                     arms,
@@ -2905,12 +3070,22 @@ impl<'a> Simplify<'a> {
                     until,
                     body,
                 } => {
+                    let bound = bound.map(|bound| self.map(bound));
+                    let init = self.map(init);
+                    let prev_loop = self.loop_depth;
+                    let prev_index = self.index_depth;
+                    self.loop_depth += 1;
+                    self.index_depth += 1;
+                    let until = until.map(|block| self.nested(block));
+                    let body = self.nested(body);
+                    self.loop_depth = prev_loop;
+                    self.index_depth = prev_index;
                     let loop_op = Op::Loop {
                         count,
-                        bound: bound.map(|bound| self.map(bound)),
-                        init: self.map(init),
-                        until: until.map(|block| self.nested(block)),
-                        body: self.nested(body),
+                        bound,
+                        init,
+                        until,
+                        body,
                     };
                     // A pure loop over a known count and initial value
                     // runs here, once.
@@ -2919,10 +3094,13 @@ impl<'a> Simplify<'a> {
                         None => loop_op,
                     }
                 }
-                Op::Each { count, body } => Op::Each {
-                    count,
-                    body: self.nested(body),
-                },
+                Op::Each { count, body } => {
+                    let prev_index = self.index_depth;
+                    self.index_depth += 1;
+                    let body = self.nested(body);
+                    self.index_depth = prev_index;
+                    Op::Each { count, body }
+                }
                 mut other => {
                     rename(&mut other, &|v| self.map(v));
                     other
@@ -2953,8 +3131,8 @@ impl<'a> Simplify<'a> {
                 None => op,
             };
             // A repeat of a pure operation is the first one.
-            if self.ctx.cse_safe(&op)
-                && let Some(cse_op) = CseOp::of(&op)
+            if self.cse_in_scope(&op)
+                && let Some(cse_op) = CseOp::of(&op, self.loop_depth, self.index_depth)
             {
                 let key = CseKey(ty, cse_op);
                 if let Some(&first) = self.cse.get(&key) {
@@ -3185,7 +3363,15 @@ impl<'a> Simplify<'a> {
     fn fold(&self, op: &Op, ty: Type) -> Option<Value> {
         if !matches!(
             ty,
-            Type::Float | Type::Int | Type::Bool | Type::Vec2 | Type::Vec3 | Type::Vec4
+            Type::Float
+                | Type::Int
+                | Type::Bool
+                | Type::Vec2
+                | Type::Vec3
+                | Type::Vec4
+                | Type::IVec2
+                | Type::IVec3
+                | Type::IVec4
         ) {
             return None;
         }
@@ -3200,6 +3386,52 @@ impl<'a> Simplify<'a> {
                 let values: Option<Vec<Value>> = args.iter().map(literal).collect();
                 fold_intrinsic(*intrinsic, &values?)
             }
+            Op::Construct(parts) => match (ty, parts.as_slice()) {
+                (Type::Vec2, [a, b]) => match (literal(a)?, literal(b)?) {
+                    (Value::Float(x), Value::Float(y)) => Some(Value::Vec2([x, y])),
+                    _ => None,
+                },
+                (Type::Vec3, [a, b, c]) => match (literal(a)?, literal(b)?, literal(c)?) {
+                    (Value::Float(x), Value::Float(y), Value::Float(z)) => {
+                        Some(Value::Vec3([x, y, z]))
+                    }
+                    _ => None,
+                },
+                (Type::Vec4, [a, b, c, d]) => {
+                    match (literal(a)?, literal(b)?, literal(c)?, literal(d)?) {
+                        (Value::Float(x), Value::Float(y), Value::Float(z), Value::Float(w)) => {
+                            Some(Value::Vec4([x, y, z, w]))
+                        }
+                        _ => None,
+                    }
+                }
+                (Type::IVec2, [a, b]) => match (literal(a)?, literal(b)?) {
+                    (Value::Int(x), Value::Int(y)) => Some(Value::IVec2([x, y])),
+                    _ => None,
+                },
+                (Type::IVec3, [a, b, c]) => match (literal(a)?, literal(b)?, literal(c)?) {
+                    (Value::Int(x), Value::Int(y), Value::Int(z)) => Some(Value::IVec3([x, y, z])),
+                    _ => None,
+                },
+                (Type::IVec4, [a, b, c, d]) => {
+                    match (literal(a)?, literal(b)?, literal(c)?, literal(d)?) {
+                        (Value::Int(x), Value::Int(y), Value::Int(z), Value::Int(w)) => {
+                            Some(Value::IVec4([x, y, z, w]))
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            },
+            Op::Extract(source, k) => match literal(source)? {
+                Value::Vec2(v) => v.get(*k as usize).copied().map(Value::Float),
+                Value::Vec3(v) => v.get(*k as usize).copied().map(Value::Float),
+                Value::Vec4(v) => v.get(*k as usize).copied().map(Value::Float),
+                Value::IVec2(v) => v.get(*k as usize).copied().map(Value::Int),
+                Value::IVec3(v) => v.get(*k as usize).copied().map(Value::Int),
+                Value::IVec4(v) => v.get(*k as usize).copied().map(Value::Int),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -3745,5 +3977,539 @@ mod tests {
         assert_eq!(defs.get(2).map(|(ty, _)| *ty), Some(Type::Int));
         assert!(defs.get(1).is_none());
         assert_eq!(defs.get(u32::MAX).map(|(ty, _)| *ty), Some(Type::Float));
+    }
+
+    #[test]
+    fn loop_scoped_cse_dedups_carried_and_index_and_folds_short_circuits_and_const_vecs() {
+        // Outer loop carries `Vec2`; inner `if` short-circuit uses `Carried`
+        // and outer CSE'd `false`; a nested loop has its own `Carried` and
+        // `Index` which must never alias the outer loop's; constant `Construct`
+        // folds into `Op::Const(Vec2)` while preserving `-0.0`.
+        let module = Module {
+            manifest: Manifest {
+                id: "test.loop_cse@1".parse().unwrap(),
+                mode: Mode::Map,
+                requires: [Capability::FieldWrite].into_iter().collect(),
+                inputs: vec![],
+                params: vec![],
+                outputs: vec![Port {
+                    name: "out".into(),
+                    ty: PortType {
+                        shape: crate::Shape::Rows,
+                        schema: crate::schema_of(Type::Vec2, &[]).unwrap(),
+                        element: Type::Vec2,
+                    },
+                }],
+                memories: vec![],
+                budget: crate::DEFAULT_BUDGET,
+            },
+            structs: vec![],
+            functions: vec![],
+            entry: Function {
+                name: "compute".into(),
+                args: vec![],
+                body: vec![
+                    Instruction {
+                        id: ValueId(0),
+                        ty: Type::Int,
+                        op: Op::Element,
+                    },
+                    Instruction {
+                        id: ValueId(1),
+                        ty: Type::Float,
+                        op: Op::Const(Value::Float(-0.0)),
+                    },
+                    Instruction {
+                        id: ValueId(2),
+                        ty: Type::Float,
+                        op: Op::Const(Value::Float(1.0)),
+                    },
+                    Instruction {
+                        id: ValueId(3),
+                        ty: Type::Vec2,
+                        op: Op::Construct(vec![ValueId(1), ValueId(2)]),
+                    },
+                    Instruction {
+                        id: ValueId(4),
+                        ty: Type::Bool,
+                        op: Op::Const(Value::Bool(false)),
+                    },
+                    Instruction {
+                        id: ValueId(5),
+                        ty: Type::Int,
+                        op: Op::Const(Value::Int(0)),
+                    },
+                    Instruction {
+                        id: ValueId(6),
+                        ty: Type::Bool,
+                        op: Op::Binary(BinaryOp::Greater, ValueId(0), ValueId(5)),
+                    },
+                    Instruction {
+                        id: ValueId(7),
+                        ty: Type::Vec2,
+                        op: Op::Loop {
+                            count: 4,
+                            bound: Some(ValueId(0)),
+                            init: ValueId(3),
+                            until: None,
+                            body: Block {
+                                body: vec![
+                                    Instruction {
+                                        id: ValueId(8),
+                                        ty: Type::Vec2,
+                                        op: Op::Carried,
+                                    },
+                                    Instruction {
+                                        id: ValueId(9),
+                                        ty: Type::Int,
+                                        op: Op::Index,
+                                    },
+                                    // Second `Carried` and `Index` in same loop must CSE.
+                                    Instruction {
+                                        id: ValueId(10),
+                                        ty: Type::Vec2,
+                                        op: Op::Carried,
+                                    },
+                                    Instruction {
+                                        id: ValueId(11),
+                                        ty: Type::Int,
+                                        op: Op::Index,
+                                    },
+                                    // Short-circuit `&&` yielding outer `const false` (`%4`)
+                                    // with `ToInt` + `Carried` must fold into `BinaryOp::And`.
+                                    Instruction {
+                                        id: ValueId(12),
+                                        ty: Type::Bool,
+                                        op: Op::If {
+                                            condition: ValueId(6),
+                                            then: Block {
+                                                body: vec![
+                                                    Instruction {
+                                                        id: ValueId(13),
+                                                        ty: Type::Float,
+                                                        op: Op::Extract(ValueId(10), 0),
+                                                    },
+                                                    Instruction {
+                                                        id: ValueId(14),
+                                                        ty: Type::Int,
+                                                        op: Op::Intrinsic(
+                                                            Intrinsic::ToInt,
+                                                            vec![ValueId(13)],
+                                                        ),
+                                                    },
+                                                    Instruction {
+                                                        id: ValueId(15),
+                                                        ty: Type::Bool,
+                                                        op: Op::Binary(
+                                                            BinaryOp::Equal,
+                                                            ValueId(14),
+                                                            ValueId(11),
+                                                        ),
+                                                    },
+                                                ],
+                                                result: ValueId(15),
+                                            },
+                                            otherwise: Block {
+                                                body: vec![],
+                                                result: ValueId(4),
+                                            },
+                                        },
+                                    },
+                                    // Identical second short-circuit must CSE with the first.
+                                    Instruction {
+                                        id: ValueId(16),
+                                        ty: Type::Bool,
+                                        op: Op::If {
+                                            condition: ValueId(6),
+                                            then: Block {
+                                                body: vec![
+                                                    Instruction {
+                                                        id: ValueId(17),
+                                                        ty: Type::Float,
+                                                        op: Op::Extract(ValueId(8), 0),
+                                                    },
+                                                    Instruction {
+                                                        id: ValueId(18),
+                                                        ty: Type::Int,
+                                                        op: Op::Intrinsic(
+                                                            Intrinsic::ToInt,
+                                                            vec![ValueId(17)],
+                                                        ),
+                                                    },
+                                                    Instruction {
+                                                        id: ValueId(19),
+                                                        ty: Type::Bool,
+                                                        op: Op::Binary(
+                                                            BinaryOp::Equal,
+                                                            ValueId(18),
+                                                            ValueId(9),
+                                                        ),
+                                                    },
+                                                ],
+                                                result: ValueId(19),
+                                            },
+                                            otherwise: Block {
+                                                body: vec![],
+                                                result: ValueId(4),
+                                            },
+                                        },
+                                    },
+                                    // Nested loop must get distinct `Carried` and `Index`.
+                                    Instruction {
+                                        id: ValueId(20),
+                                        ty: Type::Int,
+                                        op: Op::Loop {
+                                            count: 2,
+                                            bound: Some(ValueId(0)),
+                                            init: ValueId(9),
+                                            until: None,
+                                            body: Block {
+                                                body: vec![
+                                                    Instruction {
+                                                        id: ValueId(21),
+                                                        ty: Type::Int,
+                                                        op: Op::Carried,
+                                                    },
+                                                    Instruction {
+                                                        id: ValueId(22),
+                                                        ty: Type::Int,
+                                                        op: Op::Index,
+                                                    },
+                                                    Instruction {
+                                                        id: ValueId(23),
+                                                        ty: Type::Int,
+                                                        op: Op::Binary(
+                                                            BinaryOp::BitXor,
+                                                            ValueId(21),
+                                                            ValueId(22),
+                                                        ),
+                                                    },
+                                                ],
+                                                result: ValueId(23),
+                                            },
+                                        },
+                                    },
+                                    Instruction {
+                                        id: ValueId(24),
+                                        ty: Type::Float,
+                                        op: Op::Intrinsic(Intrinsic::ToFloat, vec![ValueId(20)]),
+                                    },
+                                    Instruction {
+                                        id: ValueId(25),
+                                        ty: Type::Bool,
+                                        op: Op::Binary(BinaryOp::Or, ValueId(12), ValueId(16)),
+                                    },
+                                    Instruction {
+                                        id: ValueId(26),
+                                        ty: Type::Float,
+                                        op: Op::If {
+                                            condition: ValueId(25),
+                                            then: Block {
+                                                body: vec![],
+                                                result: ValueId(24),
+                                            },
+                                            otherwise: Block {
+                                                body: vec![],
+                                                result: ValueId(2),
+                                            },
+                                        },
+                                    },
+                                    Instruction {
+                                        id: ValueId(27),
+                                        ty: Type::Float,
+                                        op: Op::Extract(ValueId(8), 1),
+                                    },
+                                    Instruction {
+                                        id: ValueId(28),
+                                        ty: Type::Vec2,
+                                        op: Op::Construct(vec![ValueId(26), ValueId(27)]),
+                                    },
+                                ],
+                                result: ValueId(28),
+                            },
+                        },
+                    },
+                ],
+                results: vec![ValueId(7)],
+                bindings: vec![],
+            },
+            merge: None,
+            init: None,
+        };
+        let optimized = optimize(module);
+        let validated = crate::validate(optimized).expect("optimized IR must validate");
+        // Constant `vec2(-0.0, 1.0)` must fold with `-0.0` sign preserved.
+        assert!(validated.entry.body.iter().any(|i| matches!(
+            i.op,
+            Op::Const(Value::Vec2([x, y])) if x == 0.0 && x.is_sign_negative() && y == 1.0
+        )));
+        let outer_body = validated
+            .entry
+            .body
+            .iter()
+            .find_map(|i| match &i.op {
+                Op::Loop { body, .. } => Some(&body.body),
+                _ => None,
+            })
+            .expect("outer loop present");
+        let outer_carried = outer_body
+            .iter()
+            .filter(|i| matches!(i.op, Op::Carried))
+            .count();
+        let outer_index = outer_body
+            .iter()
+            .filter(|i| matches!(i.op, Op::Index))
+            .count();
+        assert_eq!(outer_carried, 1, "duplicate Carried in same loop must CSE");
+        assert_eq!(outer_index, 1, "duplicate Index in same loop must CSE");
+        // Both short-circuit `if`s folded into one CSE'd `And`, leaving only the final `if`.
+        let if_count = outer_body
+            .iter()
+            .filter(|i| matches!(i.op, Op::If { .. }))
+            .count();
+        assert_eq!(
+            if_count, 1,
+            "short-circuit ifs with outer const false and ToInt must fold and CSE"
+        );
+        // `can_fail` must accurately distinguish failing vs total integer ops.
+        assert!(can_fail(Type::Int, &Op::Unary(UnaryOp::Neg, ValueId(0))));
+        assert!(can_fail(
+            Type::Int,
+            &Op::Intrinsic(Intrinsic::Udiv, vec![ValueId(0), ValueId(1)])
+        ));
+        assert!(!can_fail(
+            Type::Int,
+            &Op::Intrinsic(Intrinsic::ToInt, vec![ValueId(0)])
+        ));
+        assert!(!can_fail(
+            Type::Int,
+            &Op::Binary(BinaryOp::BitAnd, ValueId(0), ValueId(1))
+        ));
+    }
+
+    #[test]
+    fn reuse_live_loads_replaces_redundant_part_only_when_parent_survives_sweep() {
+        let pair_ty = Type::Struct(0);
+        let pair_def = StructDef {
+            name: "Pair".into(),
+            fields: vec![
+                crate::Field {
+                    name: "a".into(),
+                    ty: Type::Float,
+                },
+                crate::Field {
+                    name: "b".into(),
+                    ty: Type::Float,
+                },
+            ],
+            element: None,
+        };
+        let structs = vec![pair_def];
+        let pair_schema = crate::schema_of(pair_ty, &structs).unwrap();
+        let make_module = |keep_whole: bool, is_memory: bool| Module {
+            manifest: Manifest {
+                id: "test.reuse_loads@1".parse().unwrap(),
+                mode: if is_memory { Mode::Scan } else { Mode::Map },
+                requires: [Capability::FieldRead, Capability::FieldWrite]
+                    .into_iter()
+                    .collect(),
+                inputs: if is_memory {
+                    vec![
+                        Port {
+                            name: "xs".into(),
+                            ty: PortType {
+                                shape: crate::Shape::Rows,
+                                schema: crate::schema_of(Type::Float, &structs).unwrap(),
+                                element: Type::Float,
+                            },
+                        },
+                        Port {
+                            name: "pairs".into(),
+                            ty: PortType {
+                                shape: crate::Shape::Rows,
+                                schema: pair_schema.clone(),
+                                element: pair_ty,
+                            },
+                        },
+                    ]
+                } else {
+                    vec![Port {
+                        name: "pairs".into(),
+                        ty: PortType {
+                            shape: crate::Shape::Rows,
+                            schema: pair_schema.clone(),
+                            element: pair_ty,
+                        },
+                    }]
+                },
+                params: vec![],
+                outputs: if keep_whole {
+                    vec![
+                        Port {
+                            name: "out".into(),
+                            ty: PortType {
+                                shape: crate::Shape::Rows,
+                                schema: pair_schema.clone(),
+                                element: pair_ty,
+                            },
+                        },
+                        Port {
+                            name: if is_memory { "pairs" } else { "kept" }.into(),
+                            ty: PortType {
+                                shape: crate::Shape::Rows,
+                                schema: pair_schema.clone(),
+                                element: pair_ty,
+                            },
+                        },
+                    ]
+                } else {
+                    vec![Port {
+                        name: "out".into(),
+                        ty: PortType {
+                            shape: crate::Shape::Rows,
+                            schema: crate::schema_of(Type::Float, &structs).unwrap(),
+                            element: Type::Float,
+                        },
+                    }]
+                },
+                memories: if is_memory {
+                    vec!["pairs".into()]
+                } else {
+                    vec![]
+                },
+                budget: crate::DEFAULT_BUDGET,
+            },
+            structs: structs.clone(),
+            functions: vec![],
+            entry: Function {
+                name: "compute".into(),
+                args: vec![],
+                body: if keep_whole {
+                    let pair_input = u32::from(is_memory);
+                    vec![
+                        Instruction {
+                            id: ValueId(0),
+                            ty: Type::Int,
+                            op: Op::Element,
+                        },
+                        Instruction {
+                            id: ValueId(1),
+                            ty: pair_ty,
+                            op: Op::At(pair_input, ValueId(0)),
+                        },
+                        Instruction {
+                            id: ValueId(2),
+                            ty: Type::Float,
+                            op: Op::Part {
+                                input: pair_input,
+                                at: Some(ValueId(0)),
+                                path: vec![Step::Field(0)],
+                            },
+                        },
+                        Instruction {
+                            id: ValueId(3),
+                            ty: Type::Float,
+                            op: Op::Extract(ValueId(1), 1),
+                        },
+                        Instruction {
+                            id: ValueId(4),
+                            ty: Type::Float,
+                            op: Op::Binary(BinaryOp::Add, ValueId(2), ValueId(3)),
+                        },
+                        Instruction {
+                            id: ValueId(5),
+                            ty: pair_ty,
+                            op: Op::Construct(vec![ValueId(4), ValueId(3)]),
+                        },
+                    ]
+                } else {
+                    vec![
+                        Instruction {
+                            id: ValueId(0),
+                            ty: Type::Int,
+                            op: Op::Element,
+                        },
+                        Instruction {
+                            id: ValueId(1),
+                            ty: pair_ty,
+                            op: Op::At(0, ValueId(0)),
+                        },
+                        Instruction {
+                            id: ValueId(2),
+                            ty: Type::Float,
+                            op: Op::Extract(ValueId(1), 0),
+                        },
+                    ]
+                },
+                results: if keep_whole && !is_memory {
+                    vec![ValueId(5), ValueId(1)]
+                } else if keep_whole {
+                    vec![ValueId(5)]
+                } else {
+                    vec![ValueId(2)]
+                },
+                bindings: vec![],
+            },
+            merge: None,
+            init: is_memory.then(|| Function {
+                name: "init".into(),
+                args: vec![],
+                body: vec![
+                    Instruction {
+                        id: ValueId(0),
+                        ty: Type::Float,
+                        op: Op::Const(Value::Float(0.0)),
+                    },
+                    Instruction {
+                        id: ValueId(1),
+                        ty: pair_ty,
+                        op: Op::Construct(vec![ValueId(0), ValueId(0)]),
+                    },
+                ],
+                results: vec![ValueId(1)],
+                bindings: vec![],
+            }),
+        };
+
+        // 1. Live whole load: redundant `Op::Part` collapses to `Op::Extract`.
+        let live = crate::validate(optimize(make_module(true, false))).unwrap();
+        assert!(
+            live.entry
+                .body
+                .iter()
+                .all(|i| !matches!(i.op, Op::Part { .. })),
+            "redundant Part must become Extract when whole At survived sweep: {:?}",
+            live.entry.body
+        );
+
+        // 2. Dead whole load: `narrowed` + `sweep` still drop the whole `Op::At`.
+        let narrowed = crate::validate(optimize(make_module(false, false))).unwrap();
+        assert!(
+            narrowed
+                .entry
+                .body
+                .iter()
+                .all(|i| !matches!(i.op, Op::At(..))),
+            "dead whole At must stay swept: {:?}",
+            narrowed.entry.body
+        );
+        assert!(
+            narrowed
+                .entry
+                .body
+                .iter()
+                .any(|i| matches!(i.op, Op::Part { .. })),
+            "narrowed Part must remain when whole At was dead"
+        );
+
+        // 3. Memory input: `Op::Part` is never rewritten across mutable memory.
+        let mem = crate::validate(optimize(make_module(true, true))).unwrap();
+        assert!(
+            mem.entry
+                .body
+                .iter()
+                .any(|i| matches!(i.op, Op::Part { .. })),
+            "memory input must not rewrite Part into Extract"
+        );
     }
 }

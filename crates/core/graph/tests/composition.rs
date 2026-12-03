@@ -505,6 +505,7 @@ fn state_read_on_the_processor_queues_its_readback_when_made() {
     }
     struct LoggedDevice {
         events: Arc<Mutex<Vec<&'static str>>>,
+        decline_step: bool,
     }
     impl Backend for LoggedDevice {
         fn name(&self) -> &'static str {
@@ -512,6 +513,10 @@ fn state_read_on_the_processor_queues_its_readback_when_made() {
         }
         fn has_device(&self) -> bool {
             true
+        }
+        fn declines(&self, module: &Validated) -> Option<String> {
+            (self.decline_step && module.manifest.id.to_string().contains("step"))
+                .then(|| "processor only".into())
         }
         fn prepare(&self, module: &Validated) -> Result<Box<dyn Prepared>, String> {
             Stub.prepare(module)
@@ -523,8 +528,11 @@ fn state_read_on_the_processor_queues_its_readback_when_made() {
             invocation: &Invocation,
             scope: &mut Scope<'_>,
         ) -> Result<Vec<Handle>, ExecutionError> {
-            let tag = if module.manifest.id.to_string().contains("depths") {
+            let name = module.manifest.id.to_string();
+            let tag = if name.contains("depths") {
                 "depths"
+            } else if name.contains("step") {
+                "step"
             } else {
                 "picture"
             };
@@ -564,79 +572,85 @@ fn state_read_on_the_processor_queues_its_readback_when_made() {
         }
     }
 
-    let events = Arc::new(Mutex::new(Vec::new()));
-    let mut runtime = Runtime::with_backends(
-        1 << 20,
-        Box::new(LoggedDevice {
-            events: Arc::clone(&events),
-        }),
-        Some(Box::new(Stub)),
-    );
-    runtime.set_small(10);
-    runtime
-        .load(kernel("test.init@1", 0.0, false, &[]), "")
-        .unwrap();
-    runtime
-        .load(
-            kernel("test.step@1", 1.0, true, &[Capability::TimeRead]),
-            "",
-        )
-        .unwrap();
-    runtime
-        .load(kernel("test.depths@1", 2.0, true, &[]), "")
-        .unwrap();
-    runtime
-        .load(kernel("test.picture@1", 3.0, true, &[]), "")
-        .unwrap();
-
-    let mut init = node("init", "test.init@1", None);
-    init.domain = Some(DomainSpec::Literal(Domain::Grid(1, 1)));
-
-    let mut step = node("step", "test.step@1", None);
-    step.domain = Some(DomainSpec::Literal(Domain::Grid(1, 1)));
-    step.inputs.insert(
-        "source".into(),
-        Binding::Previous {
-            source: Source::Node {
-                node: id("depths"),
-                port: "result".into(),
-            },
-            initial: Source::Node {
-                node: id("init"),
-                port: "result".into(),
-            },
-            migration: None,
-        },
-    );
-
-    let mut depths = node("depths", "test.depths@1", Some("step"));
-    depths.domain = Some(DomainSpec::Literal(Domain::Grid(128, 1)));
-
-    let mut picture = node("picture", "test.picture@1", Some("depths"));
-    picture.domain = Some(DomainSpec::Literal(Domain::Grid(128, 1)));
-
-    let scene = graph(vec![init, step, depths, picture], "picture");
-    let mut evaluator = Evaluator::new();
-
-    for t in [0.0, 1.0] {
-        let context = Context {
-            time: t,
-            ..Context::default()
-        };
-        evaluator
-            .evaluate(
-                &scene,
-                &mut runtime,
-                &BTreeMap::new(),
-                &context,
-                &BTreeMap::new(),
+    let run_scene = |decline_step: bool| -> Vec<&'static str> {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let mut runtime = Runtime::with_backends(
+            1 << 20,
+            Box::new(LoggedDevice {
+                events: Arc::clone(&events),
+                decline_step,
+            }),
+            Some(Box::new(Stub)),
+        );
+        runtime.set_small(10);
+        runtime
+            .load(kernel("test.init@1", 0.0, false, &[]), "")
+            .unwrap();
+        runtime
+            .load(
+                kernel("test.step@1", 1.0, true, &[Capability::TimeRead]),
+                "",
             )
             .unwrap();
-    }
+        runtime
+            .load(kernel("test.depths@1", 2.0, true, &[]), "")
+            .unwrap();
+        runtime
+            .load(kernel("test.picture@1", 3.0, true, &[]), "")
+            .unwrap();
 
+        let mut init = node("init", "test.init@1", None);
+        init.domain = Some(DomainSpec::Literal(Domain::Grid(1, 1)));
+
+        let mut step = node("step", "test.step@1", None);
+        step.domain = Some(DomainSpec::Literal(Domain::Grid(1, 1)));
+        step.inputs.insert(
+            "source".into(),
+            Binding::Previous {
+                source: Source::Node {
+                    node: id("depths"),
+                    port: "result".into(),
+                },
+                initial: Source::Node {
+                    node: id("init"),
+                    port: "result".into(),
+                },
+                migration: None,
+            },
+        );
+
+        let mut depths = node("depths", "test.depths@1", Some("step"));
+        depths.domain = Some(DomainSpec::Literal(Domain::Grid(128, 1)));
+
+        let mut picture = node("picture", "test.picture@1", Some("depths"));
+        picture.domain = Some(DomainSpec::Literal(Domain::Grid(128, 1)));
+
+        let scene = graph(vec![init, step, depths, picture], "picture");
+        let mut evaluator = Evaluator::new();
+
+        for t in [0.0, 1.0] {
+            let context = Context {
+                time: t,
+                ..Context::default()
+            };
+            evaluator
+                .evaluate(
+                    &scene,
+                    &mut runtime,
+                    &BTreeMap::new(),
+                    &context,
+                    &BTreeMap::new(),
+                )
+                .unwrap();
+        }
+        events.lock().unwrap().clone()
+    };
+
+    // Processor-bound `<~` reader (declined by device): prefetches `depths`
+    // ahead of `picture` so readback overlaps.
     assert_eq!(
-        &events.lock().unwrap()[..],
-        &[
+        run_scene(true),
+        vec![
             "depths",
             "download_later",
             "picture",
@@ -645,6 +659,13 @@ fn state_read_on_the_processor_queues_its_readback_when_made() {
             "download_later",
             "picture",
         ]
+    );
+
+    // Cheap device-capable `<~` reader: stays on the device on Frame 2 via
+    // `prev_fresh` with zero readback prefetch or mid-frame sync.
+    assert_eq!(
+        run_scene(false),
+        vec!["depths", "picture", "step", "depths", "picture"]
     );
 }
 

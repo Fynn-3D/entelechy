@@ -2878,10 +2878,14 @@ impl Evaluator {
             .cloned()
             .unwrap_or_else(|| runtime.placement(&group.version));
         let on_main = placement.routed.is_none();
-        if on_main {
-            self.routed.remove(&node.id);
-        } else {
+        if placement
+            .routed
+            .as_ref()
+            .is_some_and(entelechy_kernel::Routed::prefers_prefetch)
+        {
             self.routed.insert(node.id.clone());
+        } else {
+            self.routed.remove(&node.id);
         }
         let moved = runtime.take_moved();
         let field_bytes = |handle: Handle| -> u64 {
@@ -2933,7 +2937,7 @@ impl Evaluator {
                 && !frame.layout.static_few_outputs[at].is_empty()
                 && let Some(cached) = self.ledger.entry(&node.id)
             {
-                let cap = entelechy_kernel::FEW_FRESH_BYTES.min(runtime.static_promote_cap());
+                let cap = runtime.static_promote_cap();
                 let mut to_materialize: Vec<Handle> = Vec::new();
                 for &slot in &frame.layout.static_few_outputs[at] {
                     if let Some(&handle) = cached.outputs.get(slot)
@@ -3083,6 +3087,19 @@ impl Evaluator {
             }
             let kept = previous.outputs.clone();
             let epoch = previous.epoch;
+            // If the node moved from device to Host with identical words, attach
+            // the Host copy onto the kept handle so subsequent frames compare in
+            // Host memory without touching the device again.
+            for (&old, &new) in kept.iter().zip(&outputs) {
+                if runtime.host().data(old).is_err()
+                    && !runtime.host().is_block_compressed(old)
+                    && let Ok(data) = runtime.host().data(new)
+                    && data.blocks().is_none()
+                {
+                    let words = data.storage().to_vec();
+                    let _ = runtime.host_mut().materialize(old, words);
+                }
+            }
             for output in &outputs {
                 if !kept.contains(output)
                     && !self.ledger.is_cached(*output)

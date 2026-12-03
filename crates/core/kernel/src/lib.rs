@@ -1452,8 +1452,10 @@ impl Runtime {
     }
 
     /// Whether two Fields hold the same words: compared in Host memory
-    /// when both are there, on the device when both are resident on it.
-    /// Fields of different extents or layouts, or apart, are not.
+    /// when both are there, on the device when both are resident on it, or
+    /// across Host and device when one lives on each (so a small node moving
+    /// between backends keeps its cache epoch when its output words match).
+    /// Fields of different extents or layouts are not.
     pub fn same_words(&self, a: Handle, b: Handle) -> bool {
         if a == b {
             return true;
@@ -1473,11 +1475,26 @@ impl Runtime {
         if domain != other || schema != layout {
             return false;
         }
-        let (Ok(Some(x)), Ok(Some(y))) = (host.resident(a), host.resident(b)) else {
-            return false;
-        };
         let byte_len = schema.storage_words(domain.count()) * 4;
-        self.backend.same_resident(x, y, byte_len).unwrap_or(false)
+        if let (Ok(Some(x)), Ok(Some(y))) = (host.resident(a), host.resident(b)) {
+            return self.backend.same_resident(x, y, byte_len).unwrap_or(false);
+        }
+        if host.is_block_compressed(a) || host.is_block_compressed(b) {
+            return false;
+        }
+        let (host_data, device) = match (
+            host.data(a),
+            host.resident(b),
+            host.data(b),
+            host.resident(a),
+        ) {
+            (Ok(h), Ok(Some(d)), _, _) | (_, _, Ok(h), Ok(Some(d))) => (h, d),
+            _ => return false,
+        };
+        self.backend
+            .download(device, byte_len)
+            .ok()
+            .is_some_and(|words| words.as_slice() == host_data.storage())
     }
 
     /// A Field's words taken later ([`Fetch::take`]): from Host memory
@@ -1955,7 +1972,10 @@ impl Runtime {
             && (fresh == 0 || (work > FEW_LONG_WORK && fresh <= FEW_FRESH_BYTES));
         if few {
             return SizedOff {
-                why: Some(Why::Few { elements }),
+                why: Some(Why::Few {
+                    elements,
+                    long: work > FEW_LONG_WORK,
+                }),
                 spare,
                 held_on_device: 0,
             };
@@ -2596,8 +2616,8 @@ struct SizedOff {
 enum Why {
     /// The main backend declined the Kernel.
     Declined { main: &'static str, why: Arc<str> },
-    /// Too few elements for a device's groups.
-    Few { elements: u64 },
+    /// Too few elements for a device's groups (`long`: exceeds [`FEW_LONG_WORK`]).
+    Few { elements: u64, long: bool },
     /// Too little work for a device's dispatch.
     Small { elements: u64, work: u64 },
     /// The main backend's device is still building it.
@@ -2611,6 +2631,20 @@ impl Routed {
             text: std::sync::OnceLock::new(),
         }
     }
+
+    /// Whether this routing forces the run onto the ordered backend even when
+    /// an upstream input is device-resident (declined by the main backend,
+    /// still building, or a long `<= FEW_ELEMENTS` run past [`FEW_LONG_WORK`]).
+    /// Cheap device-capable `few`/`small` runs return `false` so upstream
+    /// device producers do not eagerly flush readbacks and trap `<~` feedback
+    /// on the processor.
+    pub fn prefers_prefetch(&self) -> bool {
+        match self.why {
+            Why::Declined { .. } | Why::Building { .. } => true,
+            Why::Few { long, .. } => long,
+            Why::Small { .. } => false,
+        }
+    }
 }
 
 impl std::ops::Deref for Routed {
@@ -2618,7 +2652,7 @@ impl std::ops::Deref for Routed {
     fn deref(&self) -> &str {
         self.text.get_or_init(|| match &self.why {
             Why::Declined { main, why } => format!("not on {main}: {why}"),
-            Why::Few { elements } => {
+            Why::Few { elements, .. } => {
                 format!("few: {elements} elements, which a device runs a thread each")
             }
             Why::Small { elements, work } => {
