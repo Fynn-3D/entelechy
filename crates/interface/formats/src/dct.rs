@@ -12,7 +12,7 @@
 //! into mipmapped hardware block-compressed textures (`BC4`/`BC5`/`BC7`), giving
 //! JPEG/WebP-class disk & bundle sizes alongside 4x-8x compressed GPU VRAM residency.
 
-use entelechy_host::{BlockFormat, CompressedBlocks, Domain, Encoding, FieldData, Schema, Shape};
+use entelechy_host::{BlockFormat, BlockHint, Domain, Encoding, FieldData, Schema, Shape};
 
 /// Payload version written in byte 0 of the 8-byte DCT payload header.
 const DCT_VERSION: u8 = 1;
@@ -293,73 +293,98 @@ pub fn encode_unorm8(
     let total_blocks = blocks_per_layer * layers;
     let basis = dct_basis();
 
-    // Spectral-planar quantized coefficients: [plane][band][block]
-    let mut coeffs: Vec<Vec<i16>> = (0..coded_planes)
-        .map(|_| vec![0i16; 64 * total_blocks])
-        .collect();
+    // Per-block quantized zigzag coefficients: `[block_idx * coded_planes + plane][band]`.
+    let mut block_coeffs = vec![[0i16; 64]; total_blocks * coded_planes];
 
-    let mut block_in = [[0.0f32; 64]; 4];
-    let mut block_dct = [0.0f32; 64];
-
-    for layer in 0..layers {
-        let layer_off = layer * w * h * ch;
-        for ty in 0..by {
-            for tx in 0..bx {
-                let block_idx = layer * blocks_per_layer + ty * bx + tx;
-                for dy in 0..8 {
-                    let sy = (ty * 8 + dy).min(h - 1);
-                    for dx in 0..8 {
-                        let sx = (tx * 8 + dx).min(w - 1);
-                        let p = layer_off + (sy * w + sx) * ch;
-                        let cell = dy * 8 + dx;
-                        match ch {
-                            1 => {
-                                block_in[0][cell] = f32::from(pixels[p]) - 128.0;
-                            }
-                            2 => {
-                                block_in[0][cell] = f32::from(pixels[p]) - 128.0;
-                                block_in[1][cell] = f32::from(pixels[p + 1]) - 128.0;
-                            }
-                            4 => {
-                                let r = f32::from(pixels[p]);
-                                let g = f32::from(pixels[p + 1]);
-                                let b = f32::from(pixels[p + 2]);
-                                block_in[0][cell] = (0.299 * r + 0.587 * g + 0.114 * b) - 128.0;
-                                block_in[1][cell] = -0.168_736 * r - 0.331_264 * g + 0.5 * b;
-                                block_in[2][cell] = 0.5 * r - 0.418_688 * g - 0.081_312 * b;
-                                if !opaque_alpha {
-                                    block_in[3][cell] = f32::from(pixels[p + 3]) - 128.0;
-                                }
-                            }
-                            _ => unreachable!(),
+    let encode_block_slice = |start_block: usize, dst_chunks: &mut [[i16; 64]]| {
+        let mut block_in = [[0.0f32; 64]; 4];
+        let mut block_dct = [0.0f32; 64];
+        for (local_b, dst_planes) in dst_chunks.chunks_exact_mut(coded_planes).enumerate() {
+            let block_idx = start_block + local_b;
+            let layer = block_idx / blocks_per_layer;
+            let rem = block_idx % blocks_per_layer;
+            let ty = rem / bx;
+            let tx = rem % bx;
+            let layer_off = layer * w * h * ch;
+            for dy in 0..8 {
+                let sy = (ty * 8 + dy).min(h - 1);
+                for dx in 0..8 {
+                    let sx = (tx * 8 + dx).min(w - 1);
+                    let p = layer_off + (sy * w + sx) * ch;
+                    let cell = dy * 8 + dx;
+                    match ch {
+                        1 => {
+                            block_in[0][cell] = f32::from(pixels[p]) - 128.0;
                         }
-                    }
-                }
-                for plane in 0..coded_planes {
-                    fdct_8x8(&basis, &block_in[plane], &mut block_dct);
-                    let qt = &qtables[plane];
-                    let dst = &mut coeffs[plane];
-                    for (band, &zz) in ZIGZAG.iter().enumerate() {
-                        let q = f32::from(qt[zz]);
-                        let qv = (block_dct[zz] / q).round().clamp(-2048.0, 2047.0) as i16;
-                        dst[band * total_blocks + block_idx] = qv;
+                        2 => {
+                            block_in[0][cell] = f32::from(pixels[p]) - 128.0;
+                            block_in[1][cell] = f32::from(pixels[p + 1]) - 128.0;
+                        }
+                        4 => {
+                            let r = f32::from(pixels[p]);
+                            let g = f32::from(pixels[p + 1]);
+                            let b = f32::from(pixels[p + 2]);
+                            block_in[0][cell] = (0.299 * r + 0.587 * g + 0.114 * b) - 128.0;
+                            block_in[1][cell] = -0.168_736 * r - 0.331_264 * g + 0.5 * b;
+                            block_in[2][cell] = 0.5 * r - 0.418_688 * g - 0.081_312 * b;
+                            if !opaque_alpha {
+                                block_in[3][cell] = f32::from(pixels[p + 3]) - 128.0;
+                            }
+                        }
+                        _ => unreachable!(),
                     }
                 }
             }
+            for plane in 0..coded_planes {
+                fdct_8x8(&basis, &block_in[plane], &mut block_dct);
+                let qt = &qtables[plane];
+                let dst = &mut dst_planes[plane];
+                for (band, &zz) in ZIGZAG.iter().enumerate() {
+                    let q = f32::from(qt[zz]);
+                    dst[band] = (block_dct[zz] / q).round().clamp(-2048.0, 2047.0) as i16;
+                }
+            }
+        }
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let workers = if total_blocks >= 256 {
+            std::thread::available_parallelism()
+                .map(usize::from)
+                .unwrap_or(1)
+                .min(total_blocks)
+        } else {
+            1
+        };
+        if workers >= 2 {
+            let blocks_per_chunk = total_blocks.div_ceil(workers);
+            std::thread::scope(|scope| {
+                for (chunk_idx, chunk) in block_coeffs
+                    .chunks_mut(blocks_per_chunk * coded_planes)
+                    .enumerate()
+                {
+                    let start_block = chunk_idx * blocks_per_chunk;
+                    scope.spawn(move || encode_block_slice(start_block, chunk));
+                }
+            });
+        } else {
+            encode_block_slice(0, &mut block_coeffs);
         }
     }
+    #[cfg(target_arch = "wasm32")]
+    encode_block_slice(0, &mut block_coeffs);
 
     // Serialize band-planar stream: [plane: 64B qtable, band 0 DPCM, bands 1..64 raw]
     let mut stream = Vec::with_capacity(coded_planes * (64 + total_blocks * 16));
     for plane in 0..coded_planes {
         stream.extend_from_slice(&qtables[plane]);
-        let src = &coeffs[plane];
         // Band 0 (DC): DPCM per layer for strong spatial coherence.
         for layer in 0..layers {
             let mut prev = 0i16;
             let base = layer * blocks_per_layer;
             for i in 0..blocks_per_layer {
-                let dc = src[base + i];
+                let dc = block_coeffs[(base + i) * coded_planes + plane][0];
                 let diff = dc.wrapping_sub(prev);
                 push_coeff(&mut stream, diff);
                 prev = dc;
@@ -367,9 +392,8 @@ pub fn encode_unorm8(
         }
         // Bands 1..64 (AC): contiguous spectral planes cluster zeros across the whole image.
         for band in 1..64 {
-            let band_slice = &src[band * total_blocks..(band + 1) * total_blocks];
-            for &v in band_slice {
-                push_coeff(&mut stream, v);
+            for block in block_coeffs.iter().skip(plane).step_by(coded_planes) {
+                push_coeff(&mut stream, block[band]);
             }
         }
     }
@@ -489,18 +513,26 @@ pub fn decode_unorm8(domain: Domain, ch: usize, payload: &[u8]) -> Result<(Vec<u
     }
 
     let basis = dct_basis();
-    let total_bytes = w
+    let layer_bytes = w
         .checked_mul(h)
-        .and_then(|v| v.checked_mul(layers))
         .and_then(|v| v.checked_mul(ch))
         .ok_or_else(|| "DCT output pixel count overflow".to_owned())?;
+    let total_bytes = layer_bytes
+        .checked_mul(layers)
+        .ok_or_else(|| "DCT output pixel count overflow".to_owned())?;
     let mut pixels = vec![0u8; total_bytes];
-    let mut block_q = [0.0f32; 64];
-    let mut block_out = [[0.0f32; 64]; 4];
+    let row_bytes = w * ch;
+    let strip_bytes = 8 * row_bytes;
 
-    for layer in 0..layers {
-        let layer_off = layer * w * h * ch;
-        for ty in 0..by {
+    let decode_strip_slice = |layer: usize, start_ty: usize, dst: &mut [u8]| {
+        let mut block_q = [0.0f32; 64];
+        let mut block_out = [[0.0f32; 64]; 4];
+        let strip_count = dst.len().div_ceil(strip_bytes);
+        for local_ty in 0..strip_count {
+            let ty = start_ty + local_ty;
+            let y_base = ty * 8;
+            let y_end = (y_base + 8).min(h) - y_base;
+            let strip_off = local_ty * strip_bytes;
             for tx in 0..bx {
                 let block_idx = layer * blocks_per_layer + ty * bx + tx;
                 for plane in 0..coded_planes {
@@ -512,23 +544,22 @@ pub fn decode_unorm8(domain: Domain, ch: usize, payload: &[u8]) -> Result<(Vec<u
                     }
                     idct_8x8(&basis, &block_q, &mut block_out[plane]);
                 }
-                let y_end = (ty * 8 + 8).min(h) - ty * 8;
                 let x_end = (tx * 8 + 8).min(w) - tx * 8;
                 for dy in 0..y_end {
-                    let sy = ty * 8 + dy;
+                    let row_off = strip_off + dy * row_bytes;
                     for dx in 0..x_end {
                         let sx = tx * 8 + dx;
                         let cell = dy * 8 + dx;
-                        let p = layer_off + (sy * w + sx) * ch;
+                        let p = row_off + sx * ch;
                         match ch {
                             1 => {
-                                pixels[p] =
+                                dst[p] =
                                     (block_out[0][cell] + 128.0).round().clamp(0.0, 255.0) as u8;
                             }
                             2 => {
-                                pixels[p] =
+                                dst[p] =
                                     (block_out[0][cell] + 128.0).round().clamp(0.0, 255.0) as u8;
-                                pixels[p + 1] =
+                                dst[p + 1] =
                                     (block_out[1][cell] + 128.0).round().clamp(0.0, 255.0) as u8;
                             }
                             4 => {
@@ -536,25 +567,23 @@ pub fn decode_unorm8(domain: Domain, ch: usize, payload: &[u8]) -> Result<(Vec<u
                                     let y0 = block_out[0][cell] + 128.0;
                                     let cb = block_out[1][cell];
                                     let cr = block_out[2][cell];
-                                    pixels[p] = (y0 + 1.402 * cr).round().clamp(0.0, 255.0) as u8;
-                                    pixels[p + 1] = (y0 - 0.344_136 * cb - 0.714_136 * cr)
+                                    dst[p] = (y0 + 1.402 * cr).round().clamp(0.0, 255.0) as u8;
+                                    dst[p + 1] = (y0 - 0.344_136 * cb - 0.714_136 * cr)
                                         .round()
                                         .clamp(0.0, 255.0)
                                         as u8;
-                                    pixels[p + 2] =
-                                        (y0 + 1.772 * cb).round().clamp(0.0, 255.0) as u8;
+                                    dst[p + 2] = (y0 + 1.772 * cb).round().clamp(0.0, 255.0) as u8;
                                 } else {
-                                    pixels[p] =
-                                        (block_out[0][cell] + 128.0).round().clamp(0.0, 255.0)
-                                            as u8;
-                                    pixels[p + 1] =
+                                    dst[p] = (block_out[0][cell] + 128.0).round().clamp(0.0, 255.0)
+                                        as u8;
+                                    dst[p + 1] =
                                         (block_out[1][cell] + 128.0).round().clamp(0.0, 255.0)
                                             as u8;
-                                    pixels[p + 2] =
+                                    dst[p + 2] =
                                         (block_out[2][cell] + 128.0).round().clamp(0.0, 255.0)
                                             as u8;
                                 }
-                                pixels[p + 3] = if opaque_alpha {
+                                dst[p + 3] = if opaque_alpha {
                                     255
                                 } else {
                                     (block_out[3][cell] + 128.0).round().clamp(0.0, 255.0) as u8
@@ -566,15 +595,42 @@ pub fn decode_unorm8(domain: Domain, ch: usize, payload: &[u8]) -> Result<(Vec<u
                 }
             }
         }
+    };
+
+    for (layer, layer_pixels) in pixels.chunks_exact_mut(layer_bytes).enumerate() {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let workers = if blocks_per_layer >= 256 && by >= 2 {
+                std::thread::available_parallelism()
+                    .map(usize::from)
+                    .unwrap_or(1)
+                    .min(by)
+            } else {
+                1
+            };
+            if workers >= 2 {
+                let strips_per_chunk = by.div_ceil(workers);
+                let chunk_bytes = strips_per_chunk * strip_bytes;
+                std::thread::scope(|scope| {
+                    for (chunk_idx, chunk) in layer_pixels.chunks_mut(chunk_bytes).enumerate() {
+                        let start_ty = chunk_idx * strips_per_chunk;
+                        scope.spawn(move || decode_strip_slice(layer, start_ty, chunk));
+                    }
+                });
+                continue;
+            }
+        }
+        decode_strip_slice(layer, 0, layer_pixels);
     }
 
     Ok((pixels, flags))
 }
 
 /// Decodes a `dct+zlib` payload into a [`FieldData`]. When `promote_bc` is true
-/// and [`FLAG_GPU_BC`] is set, encodes the decoded pixels directly into
-/// mipmapped hardware block-compressed storage (`BC4`/`BC5`/`BC7`) so the GPU
-/// samples compressed VRAM blocks with zero Host RAM copy.
+/// and [`FLAG_GPU_BC`] is set, attaches a [`BlockHint`] so BC-capable GPU
+/// backends transcode the decoded `unorm8` texels directly into mipmapped
+/// hardware `BC4`/`BC5`/`BC7` on-device without burning CPU cycles on load,
+/// while CPU/JIT and non-BC devices read the exact `unorm8` pixels directly.
 pub fn decode_field(
     schema: Schema,
     domain: Domain,
@@ -583,17 +639,6 @@ pub fn decode_field(
 ) -> Result<FieldData, String> {
     let ch = validate_target(domain, &schema)?;
     let (pixels, flags) = decode_unorm8(domain, ch, payload)?;
-    if promote_bc
-        && (flags & FLAG_GPU_BC) != 0
-        && let Some(format) = BlockFormat::for_channels(ch)
-    {
-        let mips = entelechy_host::block::max_mip_count(domain);
-        let normal_map = (flags & FLAG_NORMAL) != 0 && format == BlockFormat::Bc5RgUnorm;
-        let blocks =
-            CompressedBlocks::encode_unorm8_mips(format, domain, &pixels, mips, normal_map)
-                .map_err(|e| e.to_string())?;
-        return FieldData::from_blocks(domain, blocks).map_err(|e| e.to_string());
-    }
     let mut words = Vec::with_capacity(pixels.len().div_ceil(4));
     let mut chunks = pixels.chunks_exact(4);
     words.extend(
@@ -607,7 +652,15 @@ pub fn decode_field(
         tail[..rem.len()].copy_from_slice(rem);
         words.push(u32::from_le_bytes(tail));
     }
-    FieldData::from_storage(schema, domain, words).map_err(|e| e.to_string())
+    let mut data = FieldData::from_storage(schema, domain, words).map_err(|e| e.to_string())?;
+    if promote_bc
+        && (flags & FLAG_GPU_BC) != 0
+        && let Some(format) = BlockFormat::for_channels(ch)
+    {
+        let normal_map = (flags & FLAG_NORMAL) != 0 && format == BlockFormat::Bc5RgUnorm;
+        data = data.with_block_hint(BlockHint { format, normal_map });
+    }
+    Ok(data)
 }
 
 /// Extracts `unorm8` pixels of `target_ch` channels from an arbitrary `FieldData`
@@ -803,15 +856,15 @@ mod tests {
             };
             assert!(psnr > 36.0, "ch={ch}: PSNR {psnr:.2} dB too low");
 
-            // Runtime promotion produces hardware CompressedBlocks matching expected BlockFormat.
+            // Runtime decode keeps exact unorm8 texels with a GPU BlockHint so
+            // BC-capable GPUs transcode on-device with zero CPU BC encode cost.
             let schema = BlockFormat::for_channels(ch).unwrap().schema();
             let bc_field = decode_field(schema, domain, &payload, true).unwrap();
-            let blocks = bc_field.blocks().expect("promoted to hardware BC blocks");
-            assert_eq!(blocks.format(), BlockFormat::for_channels(ch).unwrap());
-            assert_eq!(
-                blocks.mip_count(),
-                entelechy_host::block::max_mip_count(domain)
-            );
+            let hint = bc_field
+                .block_hint()
+                .expect("dct+zlib texture carries GPU BC promotion hint");
+            assert_eq!(hint.format, BlockFormat::for_channels(ch).unwrap());
+            assert_eq!(hint.normal_map, normal && ch == 2);
         }
     }
 

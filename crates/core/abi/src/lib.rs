@@ -12,9 +12,9 @@ use std::fmt;
 use std::str::FromStr;
 
 pub use entelechy_host::{
-    BlockFormat, Census, CompressedBlocks, Domain, Encoding, FieldBytes, FieldData, Handle, Host,
-    HostError, Image, MadeFrom, MipPyramid, PAGE_WORDS, Pages, Pixel, Scalar, Schema, Shape,
-    Version,
+    BlockFormat, BlockHint, Census, CompressedBlocks, Domain, Encoding, FieldBytes, FieldData,
+    Handle, Host, HostError, Image, MadeFrom, MipPyramid, PAGE_WORDS, Pages, Pixel, Scalar, Schema,
+    Shape, Version,
 };
 pub use entelechy_host::{DEFAULT_WORK, MAX_WORK, block, encoding, mip};
 
@@ -1392,6 +1392,13 @@ impl<'a> Scope<'a> {
     pub fn blocks(&self, field: Handle) -> Result<Option<&CompressedBlocks>, AbiError> {
         self.require(Capability::FieldRead)?;
         Ok(self.host.data(field)?.blocks())
+    }
+
+    /// On-device hardware block-compression hint for an uncompressed `unorm8`
+    /// input Field, when present. Requires `field.read`.
+    pub fn block_hint(&self, field: Handle) -> Result<Option<BlockHint>, AbiError> {
+        self.require(Capability::FieldRead)?;
+        Ok(self.host.data(field)?.block_hint())
     }
 
     /// Borrows the Host [`FieldData`] behind an input handle (for CPU/JIT

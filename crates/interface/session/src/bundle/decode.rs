@@ -114,6 +114,7 @@ impl Bundle {
             .map(Some)
             .collect::<Vec<_>>();
         for pass_large in [false, true] {
+            let mut batch: Vec<(usize, String, FieldSlice<'_>)> = Vec::new();
             for entry in &mut pending {
                 let is_large = entry
                     .as_ref()
@@ -124,9 +125,76 @@ impl Bundle {
                     if let FieldPayload::Dct { raw } = slice.payload {
                         dct_sources.insert(name.clone(), raw.to_vec());
                     }
-                    let data = decode_field_data(slice)?;
-                    staged[idx] = Some((name, data));
+                    batch.push((idx, name, slice));
                 }
+            }
+            if batch.is_empty() {
+                continue;
+            }
+            let decoded_batch: Vec<Result<FieldData, String>> = {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let workers = if batch.len() >= 2 {
+                        std::thread::available_parallelism()
+                            .map(usize::from)
+                            .unwrap_or(1)
+                            .min(batch.len())
+                    } else {
+                        1
+                    };
+                    if workers >= 2 {
+                        let next = std::sync::atomic::AtomicUsize::new(0);
+                        let results: std::sync::Mutex<Vec<Option<Result<FieldData, String>>>> =
+                            std::sync::Mutex::new((0..batch.len()).map(|_| None).collect());
+                        let batch_ref = &batch;
+                        let run = || {
+                            loop {
+                                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                let Some((_, _, slice)) = batch_ref.get(i) else {
+                                    break;
+                                };
+                                let res = decode_field_data(slice);
+                                results
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)[i] =
+                                    Some(res);
+                            }
+                        };
+                        std::thread::scope(|scope| {
+                            for _ in 0..workers {
+                                if std::thread::Builder::new()
+                                    .name("entelechy-bundle".into())
+                                    .spawn_scoped(scope, run)
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        });
+                        run();
+                        results
+                            .into_inner()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .into_iter()
+                            .map(|r| r.expect("every batch slice decoded"))
+                            .collect()
+                    } else {
+                        batch
+                            .iter()
+                            .map(|(_, _, slice)| decode_field_data(slice))
+                            .collect()
+                    }
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    batch
+                        .iter()
+                        .map(|(_, _, slice)| decode_field_data(slice))
+                        .collect()
+                }
+            };
+            for ((idx, name, _), data) in batch.into_iter().zip(decoded_batch) {
+                staged[idx] = Some((name, data?));
             }
         }
         drop(pending);
@@ -873,7 +941,7 @@ impl<'a> Reader<'a> {
 
     fn field_data(&mut self) -> Result<FieldData, String> {
         let slice = self.field_slice()?;
-        decode_field_data(slice)
+        decode_field_data(&slice)
     }
 }
 
@@ -902,16 +970,21 @@ struct FieldSlice<'a> {
     payload: FieldPayload<'a>,
 }
 
-fn decode_field_data(slice: FieldSlice<'_>) -> Result<FieldData, String> {
+fn decode_field_data(slice: &FieldSlice<'_>) -> Result<FieldData, String> {
     match slice.payload {
         FieldPayload::Elements {
             compression,
             expected: _,
             raw,
-        } => entelechy_formats::file::decode_body(slice.schema, slice.domain, compression, raw)
-            .map_err(|e| e.to_string()),
+        } => entelechy_formats::file::decode_body(
+            slice.schema.clone(),
+            slice.domain,
+            compression,
+            raw,
+        )
+        .map_err(|e| e.to_string()),
         FieldPayload::Dct { raw } => {
-            entelechy_formats::dct::decode_field(slice.schema, slice.domain, raw, true)
+            entelechy_formats::dct::decode_field(slice.schema.clone(), slice.domain, raw, true)
         }
         FieldPayload::Blocks {
             format,

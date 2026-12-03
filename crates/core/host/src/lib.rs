@@ -14,7 +14,7 @@ pub mod block;
 pub mod encoding;
 pub mod mip;
 
-pub use block::{BlockFormat, CompressedBlocks};
+pub use block::{BlockFormat, BlockHint, CompressedBlocks};
 pub use encoding::Encoding;
 pub use mip::MipPyramid;
 
@@ -589,6 +589,7 @@ pub struct FieldData {
     domain: Domain,
     storage: Vec<u32>,
     compressed: Option<Box<CompressedPayload>>,
+    block_hint: Option<BlockHint>,
     mips: std::sync::OnceLock<Option<Box<mip::MipPyramid>>>,
 }
 
@@ -604,6 +605,7 @@ impl Clone for FieldData {
                     decoded: std::sync::OnceLock::new(),
                 })
             }),
+            block_hint: self.block_hint,
             mips: std::sync::OnceLock::new(),
         }
     }
@@ -619,6 +621,7 @@ impl fmt::Debug for FieldData {
                 "blocks",
                 &self.compressed.as_ref().map(|c| c.blocks.format()),
             )
+            .field("block_hint", &self.block_hint)
             .finish()
     }
 }
@@ -644,6 +647,7 @@ impl FieldData {
             domain,
             storage,
             compressed: None,
+            block_hint: None,
             mips: std::sync::OnceLock::new(),
         })
     }
@@ -666,6 +670,7 @@ impl FieldData {
             domain,
             storage,
             compressed: None,
+            block_hint: None,
             mips: std::sync::OnceLock::new(),
         })
     }
@@ -694,6 +699,7 @@ impl FieldData {
                 blocks,
                 decoded: std::sync::OnceLock::new(),
             })),
+            block_hint: None,
             mips: std::sync::OnceLock::new(),
         })
     }
@@ -715,6 +721,7 @@ impl FieldData {
             domain,
             storage,
             compressed: None,
+            block_hint: None,
             mips: std::sync::OnceLock::new(),
         })
     }
@@ -731,8 +738,28 @@ impl FieldData {
             domain: Domain::Grid(image.width, image.height),
             storage,
             compressed: None,
+            block_hint: None,
             mips: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Marks an uncompressed `unorm8` Grid/Volume Field for on-device hardware
+    /// block-compression (`BC4`/`BC5`/`BC7` with full mipmaps) when uploaded to
+    /// a BC-capable GPU backend; ignored if the schema or shape does not fit.
+    pub fn with_block_hint(mut self, hint: BlockHint) -> Self {
+        if self.compressed.is_none()
+            && self.domain.shape() != Shape::Rows
+            && self.schema == hint.format.schema()
+        {
+            self.block_hint = Some(hint);
+        }
+        self
+    }
+
+    /// On-device hardware block-compression hint, when set on an uncompressed
+    /// `unorm8` Grid/Volume Field.
+    pub fn block_hint(&self) -> Option<BlockHint> {
+        self.block_hint
     }
 
     /// Lazily-built deterministic mipmap pyramid for CPU/JIT filtered sampling.
@@ -794,6 +821,7 @@ impl FieldData {
     /// once if needed and invalidating any cached mipmap pyramid.
     fn storage_mut_uncompressed(&mut self) -> &mut Vec<u32> {
         self.mips = std::sync::OnceLock::new();
+        self.block_hint = None;
         if let Some(mut c) = self.compressed.take() {
             self.storage = c
                 .decoded

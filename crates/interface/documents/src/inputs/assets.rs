@@ -102,6 +102,12 @@ fn read_field(store: &dyn Store, path: &Path, room: usize) -> Result<(FieldData,
             entelechy_formats::describe(&data),
             blocks.format().name()
         )
+    } else if let Some(hint) = data.block_hint() {
+        format!(
+            "{} (dct -> gpu {})",
+            entelechy_formats::describe(&data),
+            hint.format.name()
+        )
     } else {
         entelechy_formats::describe(&data)
     };

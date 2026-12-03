@@ -17,6 +17,7 @@ mod lanes;
 mod optimize;
 mod size;
 mod specialize;
+mod usage;
 mod validate;
 
 use std::fmt;
@@ -36,6 +37,7 @@ pub use fuse::{
 pub use group::group_fault;
 pub use lanes::lanes;
 pub use optimize::{carried_builders, optimize, renumbered};
+pub use usage::{PortUsage, input_usage};
 pub use validate::{Validated, ValidationError, linear_index_type, validate};
 
 /// The IR version, raised when a module's validity or meaning changes.

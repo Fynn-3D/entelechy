@@ -155,7 +155,7 @@ fn put_on_device(runtime: &mut Runtime, handle: Handle) -> bool {
     let compressed = runtime
         .host()
         .data(handle)
-        .is_ok_and(|data| data.blocks().is_some());
+        .is_ok_and(|data| data.blocks().is_some() || data.block_hint().is_some());
     runtime.has_device()
         && (compressed
             || runtime

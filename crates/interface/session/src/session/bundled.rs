@@ -66,11 +66,16 @@ pub(super) fn hold_in(
 }
 
 fn put_on_device(runtime: &mut Runtime, handle: Handle) -> bool {
+    let compressed = runtime
+        .host()
+        .data(handle)
+        .is_ok_and(|data| data.blocks().is_some() || data.block_hint().is_some());
     runtime.has_device()
-        && runtime
-            .host()
-            .field_bytes(handle)
-            .is_ok_and(|bytes| bytes.host >= COPY_LEAST)
+        && (compressed
+            || runtime
+                .host()
+                .field_bytes(handle)
+                .is_ok_and(|bytes| bytes.host >= COPY_LEAST))
         && runtime.upload(handle).unwrap_or(false)
         && runtime.host_mut().let_go_of_copy(handle).is_ok()
 }

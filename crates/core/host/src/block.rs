@@ -202,6 +202,18 @@ impl fmt::Display for BlockFormat {
     }
 }
 
+/// Hint carried by an uncompressed `unorm8` Grid/Volume Field instructing a
+/// BC-capable GPU backend to transcode it directly into a mipmapped hardware
+/// block-compressed texture on upload rather than burning CPU cycles encoding
+/// blocks ahead of time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BlockHint {
+    /// Target hardware 4x4 block format matching the Field's channel count.
+    pub format: BlockFormat,
+    /// Renormalize tangent-space XY normals when generating mip levels (BC5).
+    pub normal_map: bool,
+}
+
 /// Immutable hardware-native 4x4 block-compressed bytes for a `Grid` or stacked
 /// `Volume` (2D texture array) Field, carrying `1..=max_mip_count` mip levels.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -420,45 +432,77 @@ fn encode_unorm8_level(
     let bx_count = w.div_ceil(4);
     let by_count = h.div_ceil(4);
     let bsize = format.block_bytes();
+    let total_rows = d * by_count;
+    let row_bytes = bx_count * bsize;
     let base_len = out.len();
-    out.resize(base_len + d * bx_count * by_count * bsize, 0);
-    let layer_blocks = bx_count * by_count;
+    out.resize(base_len + total_rows * row_bytes, 0);
+    let level_out = &mut out[base_len..];
 
-    for z in 0..d {
-        for by in 0..by_count {
-            for bx in 0..bx_count {
-                let mut tile = [[0u8; 4]; 16];
-                for py in 0..4 {
-                    let y = (by * 4 + py).min(h - 1);
-                    for px in 0..4 {
-                        let x = (bx * 4 + px).min(w - 1);
-                        let idx = ((z * h + y) * w + x) * ch;
-                        let t = &mut tile[py * 4 + px];
-                        t[..ch].copy_from_slice(&pixels[idx..idx + ch]);
-                        if ch < 4 {
-                            t[3] = 255;
-                        }
+    let encode_row = |global_row: usize, row_dst: &mut [u8]| {
+        let z = global_row / by_count;
+        let by = global_row % by_count;
+        for bx in 0..bx_count {
+            let mut tile = [[0u8; 4]; 16];
+            for py in 0..4 {
+                let y = (by * 4 + py).min(h - 1);
+                for px in 0..4 {
+                    let x = (bx * 4 + px).min(w - 1);
+                    let idx = ((z * h + y) * w + x) * ch;
+                    let t = &mut tile[py * 4 + px];
+                    t[..ch].copy_from_slice(&pixels[idx..idx + ch]);
+                    if ch < 4 {
+                        t[3] = 255;
                     }
-                }
-                let block_idx = z * layer_blocks + by * bx_count + bx;
-                let dst =
-                    &mut out[base_len + block_idx * bsize..base_len + (block_idx + 1) * bsize];
-                match format {
-                    BlockFormat::Bc1RgbaUnorm => encode_bc1_block(&tile, dst),
-                    BlockFormat::Bc4RUnorm => {
-                        let r = tile.map(|p| p[0]);
-                        encode_bc4_block(&r, dst);
-                    }
-                    BlockFormat::Bc5RgUnorm => {
-                        let r = tile.map(|p| p[0]);
-                        let g = tile.map(|p| p[1]);
-                        encode_bc4_block(&r, &mut dst[0..8]);
-                        encode_bc4_block(&g, &mut dst[8..16]);
-                    }
-                    BlockFormat::Bc7RgbaUnorm => encode_bc7_block(&tile, dst),
                 }
             }
+            let dst = &mut row_dst[bx * bsize..(bx + 1) * bsize];
+            match format {
+                BlockFormat::Bc1RgbaUnorm => encode_bc1_block(&tile, dst),
+                BlockFormat::Bc4RUnorm => {
+                    let r = tile.map(|p| p[0]);
+                    encode_bc4_block(&r, dst);
+                }
+                BlockFormat::Bc5RgUnorm => {
+                    let r = tile.map(|p| p[0]);
+                    let g = tile.map(|p| p[1]);
+                    encode_bc4_block(&r, &mut dst[0..8]);
+                    encode_bc4_block(&g, &mut dst[8..16]);
+                }
+                BlockFormat::Bc7RgbaUnorm => encode_bc7_block(&tile, dst),
+            }
         }
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let total_blocks = total_rows * bx_count;
+        let workers = if total_blocks >= 512 && total_rows >= 2 {
+            std::thread::available_parallelism()
+                .map(usize::from)
+                .unwrap_or(1)
+                .min(total_rows)
+        } else {
+            1
+        };
+        if workers >= 2 {
+            let rows_per_chunk = total_rows.div_ceil(workers);
+            let chunk_bytes = rows_per_chunk * row_bytes;
+            std::thread::scope(|scope| {
+                for (chunk_idx, chunk) in level_out.chunks_mut(chunk_bytes).enumerate() {
+                    let start_row = chunk_idx * rows_per_chunk;
+                    scope.spawn(move || {
+                        for (local_row, row_dst) in chunk.chunks_exact_mut(row_bytes).enumerate() {
+                            encode_row(start_row + local_row, row_dst);
+                        }
+                    });
+                }
+            });
+            return;
+        }
+    }
+
+    for (global_row, row_dst) in level_out.chunks_exact_mut(row_bytes).enumerate() {
+        encode_row(global_row, row_dst);
     }
 }
 

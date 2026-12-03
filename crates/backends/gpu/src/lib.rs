@@ -11,6 +11,7 @@
 //! failures are reported as the CPU reports them.
 
 mod batch;
+mod bc_encode;
 mod failure;
 pub mod glsl;
 mod indirect;
@@ -106,6 +107,9 @@ pub(crate) struct WgpuBackend {
     row_pad: OnceLock<Result<texture::RowPadPipeline, String>>,
     /// The pass that unpacks a hardware BCn texture into a storage buffer when needed.
     decompress_bc: OnceLock<Result<texture::DecompressBcPipelines, String>>,
+    /// The passes that downsample and encode `unorm8` textures directly into
+    /// hardware BC4/BC5/BC7 textures on the GPU, built on first use.
+    encode_bc: OnceLock<Result<bc_encode::BcEncodePipelines, String>>,
     /// The passes that generate 2D/2D-array/3D mipmap chains on the GPU.
     mip_gen: OnceLock<Result<texture::MipGenPipelines, String>>,
     /// The 1-thread compute pipeline preparing GPU-driven indirect scatter args.
@@ -662,6 +666,7 @@ impl WgpuBackend {
             same: OnceLock::new(),
             row_pad: OnceLock::new(),
             decompress_bc: OnceLock::new(),
+            encode_bc: OnceLock::new(),
             mip_gen: OnceLock::new(),
             indirect_scatter: OnceLock::new(),
             sampler_clamp,

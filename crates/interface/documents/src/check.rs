@@ -433,6 +433,7 @@ fn check_in(
                     module.manifest.clone(),
                     module.structs.clone(),
                     first_counted_against(&module),
+                    entelechy_ir::input_usage(&module),
                 ));
                 if let Some(large) = large(&module) {
                     say!(note, "{file}: {large}");
@@ -587,7 +588,28 @@ fn check_in(
     // Kernel the scene publishes, or one of the backend's natives.
     let natives: Vec<Compiled> = entelechy_kernel::NativeOp::ALL
         .iter()
-        .map(|op| (op.manifest(), op.structs(), false))
+        .map(|op| {
+            let manifest = op.manifest();
+            let usage = manifest
+                .inputs
+                .iter()
+                .map(|port| {
+                    let lanes = port
+                        .element()
+                        .lanes()
+                        .filter(|&(n, _)| n <= 4)
+                        .map_or(0, |(n, _)| (1u8 << n) - 1);
+                    entelechy_ir::PortUsage {
+                        read: true,
+                        metadata: true,
+                        written: false,
+                        lanes,
+                        dead_reads: false,
+                    }
+                })
+                .collect();
+            (manifest, op.structs(), false, usage)
+        })
         .collect();
     let mut by_kernel: HashMap<&entelechy_ir::KernelId, &Compiled> =
         HashMap::with_capacity(manifests.len() + natives.len());
@@ -601,7 +623,7 @@ fn check_in(
         match source {
             entelechy_graph::Source::Node { node, port } => {
                 let producer = lowered.graph.node(node)?;
-                let (manifest, _, _) = by_kernel.get(&producer.kernel)?;
+                let (manifest, _, _, _) = by_kernel.get(&producer.kernel)?;
                 let output = manifest.outputs.iter().find(|o| o.name == *port)?;
                 Some((output.ty.shape, Some(output.ty.schema.clone())))
             }
@@ -650,7 +672,7 @@ fn check_in(
         if unpublished.iter().any(|(id, _, _)| id == &node.id) {
             continue;
         }
-        let Some((manifest, structs, counted)) = by_kernel.get(&node.kernel) else {
+        let Some((manifest, structs, counted, _)) = by_kernel.get(&node.kernel) else {
             continue;
         };
         if let Err(error) = entelechy_graph::binding_fault(&lowered.graph, node, manifest, structs)
@@ -740,10 +762,22 @@ fn check_in(
         );
     }
     let manifest_of = |id: &entelechy_ir::KernelId| -> Option<&entelechy_ir::Manifest> {
-        by_kernel.get(id).map(|(m, _, _)| m)
+        by_kernel.get(id).map(|(m, _, _, _)| m)
     };
     for warning in cross_device_pulls(&lowered.graph, &read, &manifest_of, file) {
         say!(note, "{warning}");
+    }
+    if !document.nodes.is_empty() {
+        for note_line in input_asset_notes(
+            &document,
+            &lowered.graph,
+            &lowered.files,
+            &read,
+            &by_kernel,
+            file,
+        ) {
+            say!(note, "{note_line}");
+        }
     }
     for (node, kernel, why) in unpublished {
         let at = lowered
@@ -814,10 +848,15 @@ fn check_in(
 /// What checking one document a scene uses found, in order, and the
 /// Kernels that compiled, each its manifest and structs: its declarations, and its Kernels when the
 /// scene publishes them (`published`).
-/// A compiled Kernel's manifest, the structs its ports name, and whether
+/// A compiled Kernel's manifest, the structs its ports name, whether
 /// it weighs its element against its first input's count
-/// ([`first_counted_against`]).
-pub(crate) type Compiled = (entelechy_ir::Manifest, Vec<entelechy_ir::StructDef>, bool);
+/// ([`first_counted_against`]), and how its body uses each input port.
+pub(crate) type Compiled = (
+    entelechy_ir::Manifest,
+    Vec<entelechy_ir::StructDef>,
+    bool,
+    Vec<entelechy_ir::PortUsage>,
+);
 /// What checking a used document found ([`check_used`]): its lines, and its
 /// Kernels compiled.
 pub(crate) type UsedChecked = (
@@ -1098,6 +1137,322 @@ fn cross_device_pulls<'a>(
     warnings
 }
 
+/// Static asset-efficiency notes for file-backed scene inputs: flags file
+/// inputs no reachable node reads, bound inputs whose reads are statically
+/// dead (dropped or multiplied by zero), and `Grid`/`Volume` vector textures
+/// whose reachable consumers only ever sample 1 or 2 channels.
+fn input_asset_notes(
+    document: &entelechy_language::Document,
+    graph: &entelechy_graph::Graph,
+    files: &entelechy_scene::Files,
+    read: &std::collections::BTreeSet<entelechy_graph::NodeId>,
+    by_kernel: &HashMap<&entelechy_ir::KernelId, &Compiled>,
+    file: &str,
+) -> Vec<String> {
+    use entelechy_graph::{Binding, DomainExpr, DomainSpec, Source};
+    use entelechy_ir::{Mode, PortUsage, Shape};
+
+    #[derive(Default)]
+    struct AssetUse {
+        bound: bool,
+        usage: PortUsage,
+        conservative: bool,
+    }
+
+    let mut uses: HashMap<&str, AssetUse> = HashMap::new();
+    fn mark_conservative<'a>(uses: &mut HashMap<&'a str, AssetUse>, source: &'a Source) {
+        if let Source::External(name) = source {
+            let entry = uses.entry(name.as_str()).or_default();
+            entry.bound = true;
+            entry.usage.read = true;
+            entry.conservative = true;
+        }
+    }
+
+    for (_, source) in &graph.outputs {
+        mark_conservative(&mut uses, source);
+    }
+    for (_, source) in &graph.fallbacks {
+        mark_conservative(&mut uses, source);
+    }
+    for font in &files.fonts {
+        mark_conservative(&mut uses, &font.codes);
+    }
+    for fnode in &files.file_nodes {
+        mark_conservative(&mut uses, &fnode.paths);
+    }
+    for fnode in &files.field_nodes {
+        mark_conservative(&mut uses, &fnode.paths);
+    }
+
+    fn walk_domain_expr<'a>(
+        expr: &'a DomainExpr,
+        node: &'a entelechy_graph::Node,
+        uses: &mut HashMap<&'a str, AssetUse>,
+    ) {
+        let mut mark_port = |port: &str, value_read: bool| {
+            let Some(binding) = node.inputs.get(port) else {
+                return;
+            };
+            let sources: [Option<&Source>; 2] = match binding {
+                Binding::Now(s) => [Some(s), None],
+                Binding::Previous {
+                    source, initial, ..
+                } => [Some(source), Some(initial)],
+            };
+            for src in sources.into_iter().flatten() {
+                if let Source::External(name) = src {
+                    let entry = uses.entry(name.as_str()).or_default();
+                    entry.bound = true;
+                    if value_read {
+                        entry.usage.read = true;
+                        entry.conservative = true;
+                    } else {
+                        entry.usage.metadata = true;
+                    }
+                }
+            }
+        };
+        match expr {
+            DomainExpr::Count(port) | DomainExpr::Size(port) => mark_port(port, false),
+            DomainExpr::Value(port, _) => mark_port(port, true),
+            DomainExpr::Vector(parts) | DomainExpr::Call(_, parts) => {
+                for part in parts {
+                    walk_domain_expr(part, node, uses);
+                }
+            }
+            DomainExpr::Neg(inner) => walk_domain_expr(inner, node, uses),
+            DomainExpr::Binary(_, a, b) => {
+                walk_domain_expr(a, node, uses);
+                walk_domain_expr(b, node, uses);
+            }
+            DomainExpr::Int(_)
+            | DomainExpr::Float(_)
+            | DomainExpr::Name(_)
+            | DomainExpr::Context(_) => {}
+        }
+    }
+
+    for node in &graph.nodes {
+        if !read.contains(&node.id) {
+            continue;
+        }
+        for awake in &node.awake {
+            mark_conservative(&mut uses, &awake.source);
+        }
+        let Some((manifest, _, _, port_usages)) = by_kernel.get(&node.kernel) else {
+            for binding in node.inputs.values() {
+                match binding {
+                    Binding::Now(s) => mark_conservative(&mut uses, s),
+                    Binding::Previous {
+                        source, initial, ..
+                    } => {
+                        mark_conservative(&mut uses, source);
+                        mark_conservative(&mut uses, initial);
+                    }
+                }
+            }
+            continue;
+        };
+        match &node.domain {
+            Some(DomainSpec::Expr(expr)) => walk_domain_expr(expr, node, &mut uses),
+            None if manifest.mode != Mode::Reduce => {
+                if let Some(first) = manifest.inputs.first()
+                    && let Some(binding) = node.inputs.get(&first.name)
+                {
+                    let sources: [Option<&Source>; 2] = match binding {
+                        Binding::Now(s) => [Some(s), None],
+                        Binding::Previous {
+                            source, initial, ..
+                        } => [Some(source), Some(initial)],
+                    };
+                    for src in sources.into_iter().flatten() {
+                        if let Source::External(name) = src {
+                            let entry = uses.entry(name.as_str()).or_default();
+                            entry.bound = true;
+                            entry.usage.metadata = true;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        for (port_name, binding) in &node.inputs {
+            let sources: [Option<&Source>; 2] = match binding {
+                Binding::Now(s) => [Some(s), None],
+                Binding::Previous {
+                    source, initial, ..
+                } => [Some(source), Some(initial)],
+            };
+            let port_idx = manifest.inputs.iter().position(|p| p.name == *port_name);
+            for src in sources.into_iter().flatten() {
+                let Source::External(name) = src else {
+                    continue;
+                };
+                let entry = uses.entry(name.as_str()).or_default();
+                entry.bound = true;
+                let Some(idx) = port_idx else {
+                    entry.usage.read = true;
+                    entry.conservative = true;
+                    continue;
+                };
+                if let Some(&pu) = port_usages.get(idx) {
+                    entry.usage.merge(pu);
+                    if pu.read && manifest.inputs[idx].element().lanes().is_none() {
+                        entry.conservative = true;
+                    }
+                } else {
+                    entry.usage.read = true;
+                    entry.conservative = true;
+                }
+            }
+        }
+    }
+
+    let mut notes = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    for asset in &files.assets {
+        if asset.bytes || !seen.insert(asset.name.as_str()) {
+            continue;
+        }
+        let decl = document.inputs.iter().find(|d| d.name.value == asset.name);
+        let at = decl
+            .map(|d| format!("{file}:{}:{}", d.name.span.line, d.name.span.column))
+            .unwrap_or_else(|| file.to_owned());
+        let label = decl
+            .and_then(|d| d.file.as_ref().map(|s| s.value.clone()))
+            .or_else(|| {
+                asset
+                    .path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| asset.path.display().to_string());
+
+        let Some(info) = uses.get(asset.name.as_str()) else {
+            notes.push(format!(
+                "{at}: nothing reads input `{}` (`{label}`), so loading it does no work",
+                asset.name
+            ));
+            continue;
+        };
+        if !info.bound {
+            notes.push(format!(
+                "{at}: nothing reads input `{}` (`{label}`), so loading it does no work",
+                asset.name
+            ));
+            continue;
+        }
+        if !info.usage.is_live() {
+            if info.usage.dead_reads {
+                notes.push(format!(
+                    "{at}: input `{}` (`{label}`) is bound, but every read of it is dead (unused or multiplied by zero)",
+                    asset.name
+                ));
+            } else {
+                notes.push(format!(
+                    "{at}: input `{}` (`{label}`) is bound, but no reachable Kernel reads it",
+                    asset.name
+                ));
+            }
+            continue;
+        }
+        if !info.usage.read || info.usage.written || info.conservative {
+            continue;
+        }
+        let Some((shape, elem_ty, enc_name)) = parse_vector_grid_type(&asset.ty) else {
+            continue;
+        };
+        let Some((n, scalar_ty)) = elem_ty.lanes() else {
+            continue;
+        };
+        let n = usize::from(n);
+        if !(2..=4).contains(&n) {
+            continue;
+        }
+        let used_mask = info.usage.lanes & ((1u8 << n) - 1);
+        let used_count = used_mask.count_ones() as usize;
+        // Hardware GPU textures have no 3-channel color format (Vec4/BC7 is already the
+        // narrowest color format, and dct+zlib omits opaque alpha automatically).
+        if used_count == 0 || used_count >= n || (n == 4 && used_count == 3) {
+            continue;
+        }
+        const NAMES: [&str; 4] = [".x", ".y", ".z", ".w"];
+        const FLAGS: [&str; 4] = ["r", "g", "b", "a"];
+        let active: Vec<&str> = (0..n)
+            .filter(|&k| (used_mask & (1u8 << k)) != 0)
+            .map(|k| NAMES[k])
+            .collect();
+        let shape_name = match shape {
+            Shape::Grid => "Grid",
+            Shape::Volume => "Volume",
+            Shape::Rows => "Rows",
+        };
+        let enc_suffix = enc_name.map(|e| format!(" as {e}")).unwrap_or_default();
+        let elem_name = match (scalar_ty, used_count) {
+            (entelechy_ir::Type::Float, 1) => "Float",
+            (entelechy_ir::Type::Float, 2) => "Vec2",
+            (entelechy_ir::Type::Int, 1) => "Int",
+            (entelechy_ir::Type::Int, 2) => "IVec2",
+            (entelechy_ir::Type::Double, 1) => "Double",
+            (entelechy_ir::Type::Double, 2) => "DVec2",
+            _ => continue,
+        };
+        let narrow_ty = format!("{shape_name}<{elem_name}{enc_suffix}>");
+        if used_count == 1 {
+            let k = used_mask.trailing_zeros() as usize;
+            let import_hint =
+                if scalar_ty == entelechy_ir::Type::Float && enc_name == Some("unorm8") {
+                    format!(
+                        " (e.g. `entelechy-import --container field --channel {}`)",
+                        FLAGS[k]
+                    )
+                } else {
+                    String::new()
+                };
+            notes.push(format!(
+                "{at}: input `{}` (`{}`) only reads channel {} (1 of {n}); narrowing to `{narrow_ty}`{import_hint} cuts storage and VRAM",
+                asset.name, asset.ty, active[0]
+            ));
+        } else {
+            notes.push(format!(
+                "{at}: input `{}` (`{}`) only reads channels {} ({used_count} of {n}); narrowing to `{narrow_ty}` cuts storage and VRAM",
+                asset.name,
+                asset.ty,
+                active.join(", ")
+            ));
+        }
+    }
+
+    notes
+}
+
+fn parse_vector_grid_type(
+    ty: &str,
+) -> Option<(entelechy_ir::Shape, entelechy_ir::Type, Option<&str>)> {
+    use entelechy_ir::{Shape, Type};
+    let ty = ty.trim();
+    if ty == "Image" {
+        return Some((Shape::Grid, Type::Vec4, None));
+    }
+    let (shape, inner) =
+        if let Some(rest) = ty.strip_prefix("Grid<").and_then(|s| s.strip_suffix('>')) {
+            (Shape::Grid, rest.trim())
+        } else if let Some(rest) = ty.strip_prefix("Volume<").and_then(|s| s.strip_suffix('>')) {
+            (Shape::Volume, rest.trim())
+        } else {
+            return None;
+        };
+    let (elem_str, enc_str) = match inner.split_once(" as ") {
+        Some((e, enc)) => (e.trim(), Some(enc.trim())),
+        None => (inner, None),
+    };
+    let elem_ty = elem_str.parse::<Type>().ok()?;
+    Some((shape, elem_ty, enc_str))
+}
+
 /// What the compiler finds wrong in `document`'s functions (the one at
 /// `path`), its inherited declarations given: kept by the document's
 /// stamp and its reach's key (every document it reaches with its stamp,
@@ -1258,6 +1613,7 @@ fn check_used(
                     module.manifest.clone(),
                     module.structs.clone(),
                     first_counted_against(&module),
+                    entelechy_ir::input_usage(&module),
                 ));
                 if let Some(large) = large(&module) {
                     lines.push((false, format!("{}: {large}", path.display())));
@@ -1294,4 +1650,104 @@ fn check_used(
         kept.insert(key, (lines.clone(), compiled.clone(), fixes.clone()));
     }
     (lines, compiled, fixes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::Memory;
+
+    #[test]
+    fn check_flags_unused_dead_zeroed_and_narrowable_texture_inputs_without_rgb_false_positives() {
+        let mem = Memory::default();
+        let scene = r#"
+fn unpack_xy(v: Vec4) -> Vec2 {
+    let t = v * 2.0 - 1.0;
+    return vec2(t.x, t.y);
+}
+
+kernel demo.shade@1 {
+    requires { field.read; field.write; }
+    input albedo: Grid<Vec4 as unorm8>;
+    input normal_rgba: Grid<Vec4 as unorm8>;
+    input sss_rgba: Grid<Vec4 as unorm8>;
+    input dead_tex: Grid<Vec4 as unorm8>;
+    output out: Grid<Vec4>;
+    compute {
+        let uv = coord() + vec2(0.5, 0.5);
+        let alb = at_linear(albedo, uv);
+        let nxy = unpack_xy(at_linear(normal_rgba, uv));
+        let sss = at_linear(sss_rgba, uv).z;
+        let dead = at_linear(dead_tex, uv * size(dead_tex));
+        let rgb = vec3(alb.x + nxy.x + dead.x * 0.0, alb.y + nxy.y, alb.z * sss);
+        return vec4(rgb, 1.0);
+    }
+}
+
+input albedo: Grid<Vec4 as unorm8> = "albedo.field";
+input normal_rgba: Grid<Vec4 as unorm8> = "normal.field";
+input sss_rgba: Grid<Vec4 as unorm8> = "sss.field";
+input dead_tex: Grid<Vec4 as unorm8> = "dead.field";
+input orphan: Grid<Float as unorm8> = "orphan.field";
+
+node shade: demo.shade@1 {
+    albedo <- albedo;
+    normal_rgba <- normal_rgba;
+    sss_rgba <- sss_rgba;
+    dead_tex <- dead_tex;
+    domain = vec2(16, 16);
+}
+output result <- shade.out;
+"#;
+        mem.put(Path::new("scene.esn"), scene.as_bytes().to_vec());
+        let checked = check_document(&mem, Path::new("scene.esn"), false);
+        assert_eq!(
+            checked.problems(),
+            0,
+            "unexpected problems: {:?}",
+            checked.lines
+        );
+
+        let notes: Vec<&str> = checked
+            .lines
+            .iter()
+            .filter(|(problem, _)| !*problem)
+            .map(|(_, line)| line.as_str())
+            .collect();
+        let joined = notes.join("\n");
+
+        assert!(
+            notes
+                .iter()
+                .any(|l| l.contains("nothing reads input `orphan`")),
+            "expected orphan unused-input note in:\n{joined}"
+        );
+        assert!(
+            notes
+                .iter()
+                .any(|l| l.contains("input `dead_tex`") && l.contains("every read of it is dead")),
+            "expected dead_tex zeroed-read note in:\n{joined}"
+        );
+        assert!(
+            notes.iter().any(|l| {
+                l.contains("input `sss_rgba`")
+                    && l.contains("only reads channel .z (1 of 4)")
+                    && l.contains("Grid<Float as unorm8>")
+                    && l.contains("--channel b")
+            }),
+            "expected sss_rgba single-channel narrowing note in:\n{joined}"
+        );
+        assert!(
+            notes.iter().any(|l| {
+                l.contains("input `normal_rgba`")
+                    && l.contains("only reads channels .x, .y (2 of 4)")
+                    && l.contains("Grid<Vec2 as unorm8>")
+            }),
+            "expected normal_rgba 2-channel narrowing note in:\n{joined}"
+        );
+        assert!(
+            !notes.iter().any(|l| l.contains("input `albedo`")),
+            "RGB Vec4 texture must not produce a false-positive channel warning:\n{joined}"
+        );
+    }
 }

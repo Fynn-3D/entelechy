@@ -585,15 +585,17 @@ fn v3_bundle_preserves_dct_field_textures_and_promotes_to_gpu_bc() {
         .iter()
         .find(|(n, _)| n == "albedo")
         .expect("albedo input present");
-    let blocks = loaded
-        .blocks()
-        .expect("dct+zlib texture promoted to hardware BC blocks");
-    assert_eq!(blocks.format(), entelechy_abi::BlockFormat::Bc7RgbaUnorm);
+    let hint = loaded
+        .block_hint()
+        .expect("dct+zlib texture carries GPU BC promotion hint without CPU BC stall");
+    assert_eq!(hint.format, entelechy_abi::BlockFormat::Bc7RgbaUnorm);
+    let bc7_chain_bytes = entelechy_abi::BlockFormat::Bc7RgbaUnorm
+        .mip_chain_byte_len(domain, entelechy_abi::block::max_mip_count(domain))
+        .unwrap();
     assert!(
-        encoded.len() < blocks.bytes().len(),
-        "bundle ({} B) stays smaller than raw BC7 mip chain ({} B)",
+        encoded.len() < bc7_chain_bytes,
+        "bundle ({} B) stays smaller than raw BC7 mip chain ({bc7_chain_bytes} B)",
         encoded.len(),
-        blocks.bytes().len()
     );
 
     let mut bundled =
@@ -602,8 +604,29 @@ fn v3_bundle_preserves_dct_field_textures_and_promotes_to_gpu_bc() {
             .session;
     docs.evaluate(&Context::default()).unwrap();
     bundled.evaluate(&Context::default()).unwrap();
-    assert_eq!(
-        output_words(&mut bundled, "result"),
-        output_words(&mut docs, "result")
-    );
+    let jit_words = output_words(&mut bundled, "result");
+    assert_eq!(jit_words, output_words(&mut docs, "result"));
+
+    // On a GPU adapter, opening the same compact DCT bundle transcodes on-device
+    // straight into hardware BC7 with matching texels and zero CPU BC encode.
+    if let Ok(opened) = Session::open_bundle(
+        Bundle::decode(&encoded).unwrap(),
+        "gpu",
+        Limits::default(),
+        Wait::blocking(),
+        false,
+    ) {
+        let mut gpu_session = opened.session;
+        gpu_session.evaluate(&Context::default()).unwrap();
+        let gpu_words = output_words(&mut gpu_session, "result");
+        assert_eq!(gpu_words.len(), jit_words.len());
+        for (idx, (&jw, &gw)) in jit_words.iter().zip(&gpu_words).enumerate() {
+            let jf = f32::from_bits(jw);
+            let gf = f32::from_bits(gw);
+            assert!(
+                (jf - gf).abs() <= 0.03,
+                "GPU-transcoded DCT bundle mismatch at word {idx}: jit={jf} vs gpu={gf}"
+            );
+        }
+    }
 }

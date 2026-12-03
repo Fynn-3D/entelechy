@@ -4065,6 +4065,208 @@ fn hardware_block_compressed_textures_match_cpu_across_bc1_bc4_bc5_bc7_and_2d_ar
 }
 
 #[test]
+fn gpu_bc_transcode_matches_cpu_and_uses_exact_bc_vram() {
+    let Some(gpu) = gpu() else { return };
+    if !gpu.supports_texture_compression_bc() {
+        return;
+    }
+    use entelechy_abi::{BlockFormat, BlockHint, CompressedBlocks, FieldData};
+
+    let source = r#"
+kernel test.sample_transcoded@1 {
+    requires { field.read; field.write; }
+    input bc4: Grid<Float as unorm8>;
+    input bc5: Grid<Vec2 as unorm8>;
+    input bc7: Grid<Vec4 as unorm8>;
+    input vol: Volume<Vec4 as unorm8>;
+    output out: Grid<Vec4>;
+    compute {
+        let uv = (coord() + vec2(0.5, 0.5)) / domain();
+        let lod = if coord().x >= 12.0 { 2.0 } else { 0.0 };
+        let r = at_linear(bc4, uv * size(bc4), lod);
+        let n = at_linear(bc5, uv * size(bc5), lod);
+        let c = at_linear(bc7, uv * size(bc7), lod);
+        let vs = size(vol);
+        let v = at_linear(vol, vec3(uv.x * vs.x, uv.y * vs.y, 1.0), lod);
+        return vec4(
+            0.25 * r + 0.25 * n.x + 0.25 * c.x + 0.25 * v.x,
+            0.35 * n.y + 0.35 * c.y + 0.30 * v.y,
+            0.50 * c.z + 0.50 * v.z,
+            0.50 * c.w + 0.50 * v.w,
+        );
+    }
+}
+"#;
+    let module = compile(source).unwrap();
+
+    let pack_words = |bytes: &[u8]| -> Vec<u32> {
+        let mut words = Vec::with_capacity(bytes.len().div_ceil(4));
+        for chunk in bytes.chunks(4) {
+            let mut b = [0u8; 4];
+            b[..chunk.len()].copy_from_slice(chunk);
+            words.push(u32::from_le_bytes(b));
+        }
+        words
+    };
+
+    let make_pixels = |fmt: BlockFormat, dom: Domain, seed: u32, normal: bool| -> Vec<u8> {
+        let w = dom.width() as usize;
+        let h = dom.height() as usize;
+        let d = dom.depth() as usize;
+        let ch = fmt.channels();
+        let mut pixels = vec![0u8; w * h * d * ch];
+        for z in 0..d {
+            for y in 0..h {
+                for x in 0..w {
+                    let fx = x as f32 / (w.saturating_sub(1).max(1) as f32);
+                    let fy = y as f32 / (h.saturating_sub(1).max(1) as f32);
+                    let fz = z as f32 / (d.max(1) as f32);
+                    let base = ((z * h + y) * w + x) * ch;
+                    if normal && ch == 2 {
+                        let nx = 0.5 * (fx * 4.0 + seed as f32).sin();
+                        let ny = 0.5 * (fy * 3.0 + fz * 2.0).cos();
+                        pixels[base] = ((nx * 0.5 + 0.5) * 255.0).round() as u8;
+                        pixels[base + 1] = ((ny * 0.5 + 0.5) * 255.0).round() as u8;
+                    } else {
+                        let vals = [
+                            ((0.15 + 0.75 * fx + 0.1 * fz) * 255.0).clamp(0.0, 255.0) as u8,
+                            ((0.15 + 0.75 * fy + 0.1 * fz) * 255.0).clamp(0.0, 255.0) as u8,
+                            ((0.2 + 0.6 * ((fx + fy + fz + seed as f32 * 0.1) * 3.0).sin().abs())
+                                * 255.0) as u8,
+                            if x < w / 2 { 255 } else { 96 },
+                        ];
+                        pixels[base..base + ch].copy_from_slice(&vals[..ch]);
+                    }
+                }
+            }
+        }
+        pixels
+    };
+
+    // Include odd non-multiple-of-4 dimensions (19x13), normal-renormalized BC5,
+    // sharp-alpha BC7, and multi-layer 2D-array Volume BC7.
+    let specs = [
+        (BlockFormat::Bc4RUnorm, Domain::Grid(19, 13), 1u32, false),
+        (BlockFormat::Bc5RgUnorm, Domain::Grid(32, 24), 2u32, true),
+        (BlockFormat::Bc7RgbaUnorm, Domain::Grid(32, 32), 3u32, false),
+        (
+            BlockFormat::Bc7RgbaUnorm,
+            Domain::Volume(24, 16, 3),
+            4u32,
+            false,
+        ),
+    ];
+
+    let mut cpu_host = Host::new(8 << 20);
+    let mut gpu_host = Host::new(8 << 20);
+    let mut cpu_handles = Vec::new();
+    let mut gpu_handles = Vec::new();
+    let mut expected_vram = Vec::new();
+
+    for (fmt, dom, seed, normal) in specs {
+        let pixels = make_pixels(fmt, dom, seed, normal);
+        let mips = entelechy_abi::block::max_mip_count(dom);
+        let ref_blocks =
+            CompressedBlocks::encode_unorm8_mips(fmt, dom, &pixels, mips, normal).unwrap();
+        let bc_bytes = ref_blocks.bytes().len() as u64;
+        cpu_handles.push(
+            cpu_host
+                .adopt(FieldData::from_blocks(dom, ref_blocks).unwrap())
+                .unwrap(),
+        );
+        let hinted = FieldData::from_storage(fmt.schema(), dom, pack_words(&pixels))
+            .unwrap()
+            .with_block_hint(BlockHint {
+                format: fmt,
+                normal_map: normal,
+            });
+        gpu_handles.push(gpu_host.adopt(hinted).unwrap());
+        expected_vram.push((fmt, dom, bc_bytes));
+    }
+
+    {
+        let mut scope = Scope::new(&mut gpu_host, all());
+        for &h in &gpu_handles {
+            assert!(Backend::upload(&gpu, h, &mut scope).unwrap());
+        }
+    }
+    for (idx, &h) in gpu_handles.iter().enumerate() {
+        gpu_host.let_go_of_copy(h).unwrap();
+        let bytes = gpu_host.field_bytes(h).unwrap();
+        assert_eq!(bytes.host, 0, "Host RAM copy must be released");
+        assert_eq!(
+            bytes.device, expected_vram[idx].2,
+            "GPU-transcoded VRAM for {:?} over {} must equal exact BC mip chain bytes",
+            expected_vram[idx].0, expected_vram[idx].1
+        );
+    }
+
+    let out_domain = Domain::Grid(24, 16);
+    let cpu = CpuBackend;
+    let cpu_prep = cpu.prepare(&module).unwrap();
+    let cpu_out = {
+        let mut scope = Scope::new(&mut cpu_host, all());
+        Backend::execute(
+            &cpu,
+            cpu_prep.as_ref(),
+            &module,
+            &Invocation {
+                inputs: cpu_handles,
+                params: vec![],
+                domain: out_domain,
+                context: Context::default(),
+            },
+            &mut scope,
+        )
+        .unwrap()[0]
+    };
+    let cpu_words = cpu_host.data(cpu_out).unwrap().storage().to_vec();
+
+    let gpu_prep = gpu.prepare(&module).unwrap();
+    let gpu_out = {
+        let mut scope = Scope::new(&mut gpu_host, all());
+        gpu.execute(
+            gpu_prep.as_ref(),
+            &module,
+            &Invocation {
+                inputs: gpu_handles.clone(),
+                params: vec![],
+                domain: out_domain,
+                context: Context::default(),
+            },
+            &mut scope,
+        )
+        .unwrap()[0]
+    };
+    let gpu_words = {
+        let dev = gpu_host.resident(gpu_out).unwrap().unwrap();
+        gpu.download(dev, out_domain.count() * 16).unwrap()
+    };
+
+    for (idx, (&cw, &gw)) in cpu_words.iter().zip(gpu_words.iter()).enumerate() {
+        let cf = f32::from_bits(cw);
+        let gf = f32::from_bits(gw);
+        assert!(
+            (cf - gf).abs() <= 0.02,
+            "GPU BC transcode vs CPU BC reference mismatch at word {idx}: cpu={cf} vs gpu={gf} (diff={})",
+            (cf - gf).abs()
+        );
+    }
+
+    // Download path on GPU-transcoded BC textures must unpack without error.
+    for &gh in &gpu_handles {
+        let dev = gpu_host.resident(gh).unwrap().unwrap();
+        let byte_len = gpu_host
+            .schema(gh)
+            .unwrap()
+            .storage_words(gpu_host.domain(gh).unwrap().count())
+            * 4;
+        let unpacked = gpu.download(dev, byte_len).unwrap();
+        assert_eq!(unpacked.len() * 4, byte_len);
+    }
+}
+
+#[test]
 fn hardware_compressed_volume_join_copies_blocks_gpu_to_gpu_without_decompression() {
     let Some(gpu) = gpu() else { return };
     if !gpu.supports_texture_compression_bc() {

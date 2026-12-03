@@ -257,11 +257,16 @@ impl WgpuBackend {
         if scope.resident(handle)?.is_some() {
             return Ok(None);
         }
-        let Some(blocks) = scope.blocks(handle)? else {
+        let ct = if let Some(blocks) = scope.blocks(handle)? {
+            let domain = scope.size(handle)?;
+            self.create_compressed_texture(domain, blocks)?
+        } else if let Some(hint) = scope.block_hint(handle)? {
+            let domain = scope.size(handle)?;
+            let storage = scope.storage(handle)?;
+            self.create_compressed_texture_from_unorm8(domain, storage, hint)?
+        } else {
             return Ok(None);
         };
-        let domain = scope.size(handle)?;
-        let ct = self.create_compressed_texture(domain, blocks)?;
         let view = ct.view.clone();
         let bytes = ct.bytes;
         scope.make_resident_bytes(

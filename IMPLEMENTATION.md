@@ -108,10 +108,11 @@ Packages built from existing modes, with no engine feature of their own.
   ([mip](crates/core/host/src/mip.rs)), multi-mip zero-decompression `.ktx2`
   (zlib-supercompressed) and `.dds` containers in
   [formats](crates/interface/formats/src/texture.rs), unified `dct+zlib`
-  frequency-domain `.field` texture storage with automatic runtime promotion to
-  mipmapped `BC4`/`BC5`/`BC7` and `Bundle` v3 passthrough in
-  [dct](crates/interface/formats/src/dct.rs),
+  frequency-domain `.field` texture storage with on-device GPU compute
+  mipmap + `BC4`/`BC5`/`BC7` transcoding (`BlockHint`) and `Bundle` v3
+  passthrough in [dct](crates/interface/formats/src/dct.rs),
   [file](crates/interface/formats/src/file.rs),
+  [bc_encode](crates/backends/gpu/src/bc_encode.rs),
   [bundle](crates/interface/session/src/bundle/mod.rs),
   and [import](crates/interface/import/src/texture.rs), native
   `TEXTURE_COMPRESSION_BC` multi-mip 2D and `Texture2DArray` residency with
@@ -183,8 +184,11 @@ document is read and compiled off the frames where replacements prepare
 there ([compile ahead](crates/interface/session/tests/compile_ahead.rs));
 `entelechy check` says a
 Kernel is large by the words it carries through its branches
-([`carried`](crates/core/ir/src/size.rs)), and which published Kernels
-no node uses ([large](crates/interface/session/tests/large.rs)). A `Long` on the device
+([`carried`](crates/core/ir/src/size.rs)), which published Kernels
+no node uses ([large](crates/interface/session/tests/large.rs)), and which
+file inputs are unread, dead-read, or only sample a narrowable subset of
+texture channels ([`usage`](crates/core/ir/src/usage.rs),
+[check](crates/interface/documents/src/check.rs)). A `Long` on the device
 avoids `select` ([prelude](crates/backends/gpu/src/wgsl/prelude.rs)).
 
 ### Fusion, repetition, native operations
