@@ -20,19 +20,23 @@ const MAX_STENCIL_TILE_BYTES: u64 = 14 * 1024;
 
 /// Minimum flattened call-tree instructions before specializing a Kernel on
 /// literal `Int`/`Bool` selector parameters, keeping small shaders shared.
+#[cfg(feature = "specialize")]
 const SPEC_MIN_FLATTENED: u64 = 1_000;
 /// Minimum flattened instruction reduction required to keep a specialized
 /// Kernel version.
+#[cfg(feature = "specialize")]
 const SPEC_MIN_SAVED: u64 = 400;
 
 /// Fixed `Int` or `Bool` literal selector parameter value used as a cache key
 /// for literal-parameter Kernel specialization.
+#[cfg(feature = "specialize")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) enum SpecConst {
     Int(i32),
     Bool(bool),
 }
 
+#[cfg(feature = "specialize")]
 impl SpecConst {
     fn from_value(value: &Value) -> Option<Self> {
         match *value {
@@ -52,7 +56,103 @@ impl SpecConst {
 
 /// Cache key identifying a Kernel specialized on a sorted set of fixed
 /// literal/default selector parameter values at a specific generation.
+#[cfg(feature = "specialize")]
 pub(super) type SpecKey = (KernelId, Generation, Vec<(u32, SpecConst)>);
+
+/// Collects fixed literal or default `Int`/`Bool` selector parameters on `node`
+/// that drive control-flow branches inside `module`, when `module` is heavy
+/// enough to benefit from specialization.
+#[cfg(feature = "specialize")]
+fn fixed_selector_consts(
+    node: &Node,
+    module: &entelechy_ir::Module,
+) -> Option<(u64, Vec<(u32, SpecConst)>)> {
+    let before_flat = entelechy_ir::flattened_instructions(module);
+    if before_flat < SPEC_MIN_FLATTENED {
+        return None;
+    }
+    let mask = entelechy_ir::selector_param_mask(module);
+    if mask == 0 {
+        return None;
+    }
+    let mut fixed = Vec::new();
+    for (k, param) in module.manifest.params.iter().enumerate() {
+        if k >= 64 || (mask & (1u64 << k)) == 0 {
+            continue;
+        }
+        let literal = match node.params.get(&param.name) {
+            Some(ParamValue::Literal(val)) => {
+                entelechy_ir::value_as(val, param.ty, &module.structs)
+                    .and_then(|v| SpecConst::from_value(&v))
+            }
+            None => SpecConst::from_value(&param.default),
+            Some(ParamValue::Graph(_)) => None,
+        };
+        if let Some(c) = literal {
+            fixed.push((k as u32, c));
+        }
+    }
+    (!fixed.is_empty()).then_some((before_flat, fixed))
+}
+
+/// Specializes `module` on `fixed` selector parameters and validates the result
+/// when it shrinks flattened instruction count past the specialization bar.
+#[cfg(feature = "specialize")]
+fn try_specialize_module(
+    kernel: &KernelId,
+    module: &entelechy_ir::Module,
+    before_flat: u64,
+    fixed: &[(u32, SpecConst)],
+) -> Option<(KernelId, entelechy_ir::Validated)> {
+    let fixed_values: Vec<(u32, Value)> =
+        fixed.iter().map(|&(idx, c)| (idx, c.to_value())).collect();
+    let mut specialized = entelechy_ir::specialize_params(module, &fixed_values)?;
+    let after_flat = entelechy_ir::flattened_instructions(&specialized);
+    if after_flat.saturating_mul(3) > before_flat.saturating_mul(2)
+        || after_flat.saturating_add(SPEC_MIN_SAVED) > before_flat
+    {
+        return None;
+    }
+    let id = specialized_id(kernel, fixed);
+    specialized.manifest.id = id.clone();
+    let validated = entelechy_ir::validate(specialized).ok()?;
+    Some((id, validated))
+}
+
+/// Pre-specializes heavy literal-selector Kernel nodes in `graph` ahead of
+/// static bundling, rewriting each qualifying node's `kernel` id to its shared
+/// specialized id and returning the validated specialized modules.
+///
+/// Exported Bundles then carry pruned specialized Kernels directly so slim
+/// playback runtimes (such as single-file HTML pages) need neither the IR
+/// optimizer nor startup specialization passes.
+#[cfg(feature = "specialize")]
+pub fn specialize_graph_for_bundle<'a>(
+    graph: &mut Graph,
+    resolve: impl Fn(&KernelId) -> Option<&'a entelechy_ir::Validated>,
+) -> BTreeMap<KernelId, entelechy_ir::Module> {
+    type BundleSpecKey = (KernelId, Vec<(u32, SpecConst)>);
+    let mut cache: BTreeMap<BundleSpecKey, Option<KernelId>> = BTreeMap::new();
+    let mut modules: BTreeMap<KernelId, entelechy_ir::Module> = BTreeMap::new();
+    for node in &mut graph.nodes {
+        let Some(module) = resolve(&node.kernel) else {
+            continue;
+        };
+        let Some((before_flat, fixed)) = fixed_selector_consts(node, module) else {
+            continue;
+        };
+        let key: BundleSpecKey = (node.kernel.clone(), fixed.clone());
+        let specialized = cache.entry(key).or_insert_with(|| {
+            let (id, validated) = try_specialize_module(&node.kernel, module, before_flat, &fixed)?;
+            modules.insert(id.clone(), validated.into_module());
+            Some(id)
+        });
+        if let Some(id) = specialized {
+            node.kernel = id.clone();
+        }
+    }
+    modules
+}
 
 /// One executing unit predicted ahead of a graph's first evaluation
 /// ([`Evaluator::plan_ahead`]): its representative node, that node's raw
@@ -504,13 +604,17 @@ impl Evaluator {
             .collect();
         if !self.fusion {
             self.fused.clear();
-            self.specialized.clear();
-            self.specialized_declined.clear();
+            #[cfg(feature = "specialize")]
+            {
+                self.specialized.clear();
+                self.specialized_declined.clear();
+            }
             self.forget_pending(runtime, |_| false);
             let executing = Arc::new(groups);
             self.last_plan = Some((key, Arc::clone(&executing)));
             return Ok(executing);
         }
+        #[cfg(feature = "specialize")]
         self.specialize_groups(&mut groups, runtime);
         // How many readers each output has: bindings and graph outputs.
         let mut readers: BTreeMap<(NodeId, String), usize> = BTreeMap::new();
@@ -1272,40 +1376,16 @@ impl Evaluator {
     /// Specializes heavy Kernels whose literal or default `Int`/`Bool`
     /// parameters drive control-flow branches, pruning unreachable arms ahead
     /// of fusion and device shader compilation.
+    #[cfg(feature = "specialize")]
     fn specialize_groups(&mut self, groups: &mut [Group], runtime: &mut Runtime) {
         let mut active_keys: BTreeSet<SpecKey> = BTreeSet::new();
         for group in groups.iter_mut() {
             let Some(module) = group.version.module() else {
                 continue;
             };
-            let before_flat = entelechy_ir::flattened_instructions(module);
-            if before_flat < SPEC_MIN_FLATTENED {
+            let Some((before_flat, fixed)) = fixed_selector_consts(&group.node, module) else {
                 continue;
-            }
-            let mask = entelechy_ir::selector_param_mask(module);
-            if mask == 0 {
-                continue;
-            }
-            let mut fixed = Vec::new();
-            for (k, param) in module.manifest.params.iter().enumerate() {
-                if k >= 64 || (mask & (1u64 << k)) == 0 {
-                    continue;
-                }
-                let literal = match group.node.params.get(&param.name) {
-                    Some(ParamValue::Literal(val)) => {
-                        entelechy_ir::value_as(val, param.ty, &module.structs)
-                            .and_then(|v| SpecConst::from_value(&v))
-                    }
-                    None => SpecConst::from_value(&param.default),
-                    Some(ParamValue::Graph(_)) => None,
-                };
-                if let Some(c) = literal {
-                    fixed.push((k as u32, c));
-                }
-            }
-            if fixed.is_empty() {
-                continue;
-            }
+            };
             let spec_key: SpecKey = (
                 group.node.kernel.clone(),
                 group.version.generation(),
@@ -1322,23 +1402,9 @@ impl Evaluator {
                 }
                 continue;
             }
-            let fixed_values: Vec<(u32, Value)> =
-                fixed.iter().map(|&(idx, c)| (idx, c.to_value())).collect();
-            let Some(mut specialized) = entelechy_ir::specialize_params(module, &fixed_values)
+            let Some((id, validated)) =
+                try_specialize_module(&group.node.kernel, module, before_flat, &fixed)
             else {
-                self.specialized_declined.insert(spec_key);
-                continue;
-            };
-            let after_flat = entelechy_ir::flattened_instructions(&specialized);
-            if after_flat.saturating_mul(3) > before_flat.saturating_mul(2)
-                || after_flat.saturating_add(SPEC_MIN_SAVED) > before_flat
-            {
-                self.specialized_declined.insert(spec_key);
-                continue;
-            }
-            let id = specialized_id(&group.node.kernel, &fixed);
-            specialized.manifest.id = id.clone();
-            let Ok(validated) = entelechy_ir::validate(specialized) else {
                 self.specialized_declined.insert(spec_key);
                 continue;
             };
@@ -1896,6 +1962,7 @@ pub(super) fn fused_id(node: &NodeId) -> KernelId {
 
 /// The id a literal-selector specialized Kernel executes under:
 /// `spec.<kernel>_p<idx>_<val>@<version>`.
+#[cfg(feature = "specialize")]
 fn specialized_id(kernel: &KernelId, fixed: &[(u32, SpecConst)]) -> KernelId {
     use std::hash::{Hash, Hasher};
     let mut segment: String = kernel

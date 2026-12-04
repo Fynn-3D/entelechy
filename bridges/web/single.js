@@ -199,12 +199,12 @@ function written(event) {
   return event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.isComposing ? event.key : "";
 }
 
-async function gzipPipe(bytes, decompress) {
-  if (typeof CompressionStream !== "function" || typeof DecompressionStream !== "function") return null;
+async function inflateStream(bytes, format = "gzip") {
+  if (typeof DecompressionStream !== "function") return null;
   try {
     const stream = new Blob([bytes])
       .stream()
-      .pipeThrough(decompress ? new DecompressionStream("gzip") : new CompressionStream("gzip"));
+      .pipeThrough(new DecompressionStream(format));
     return new Uint8Array(await new Response(stream).arrayBuffer());
   } catch {
     return null;
@@ -294,7 +294,7 @@ class SinglePlayer {
     this.listen();
   }
 
-  static async start({ glue, wasm, bundle, bundleGzip = null, backend, pointer, canvas, shown, told = () => {}, onfail = null }) {
+  static async start({ glue, wasm, bundle, bundleZlib = null, bundleGzip = null, backend, pointer, canvas, shown, told = () => {}, onfail = null }) {
     globalThis.entelechy_webgl_canvas = shown || null;
     globalThis.entelechy_webgl ??= makeWebGlHost();
     const host = makeHost();
@@ -324,7 +324,16 @@ class SinglePlayer {
 
     await told(0.35, "opening scene");
     const chosenBackend = backend || "best";
-    const bundleGz = chosenBackend === "jit" ? null : (bundleGzip || (await gzipPipe(bundle, false)));
+    const bundlePacked =
+      chosenBackend === "jit"
+        ? null
+        : bundleZlib
+          ? { bytes: bundleZlib, format: "deflate" }
+          : bundleGzip
+            ? { bytes: bundleGzip, format: "gzip" }
+            : null;
+    bundleZlib = null;
+    bundleGzip = null;
     const session = await allocAndOpenBundle(exports, bundle, chosenBackend);
     bundle = null;
 
@@ -351,7 +360,7 @@ class SinglePlayer {
       canvas,
       shown,
       pointer,
-      needsGpu ? null : bundleGz,
+      needsGpu ? null : bundlePacked,
       needsGpu,
       onfail,
     );
@@ -783,7 +792,7 @@ class SinglePlayer {
     const candidates = globalThis.entelechy_webgl_only ? ["jit"] : ["webgl2", "jit"];
     for (const mode of candidates) {
       try {
-        const raw = await gzipPipe(gz, true);
+        const raw = await inflateStream(gz.bytes || gz, gz.format || "gzip");
         if (!raw) return false;
         if (this.session) {
           try { this.x.entelechy_close(this.session); } catch {}

@@ -630,3 +630,89 @@ fn v3_bundle_preserves_dct_field_textures_and_promotes_to_gpu_bc() {
         }
     }
 }
+
+#[test]
+fn bundle_pre_specializes_literal_selector_kernels_and_drops_raw_uber_kernel() {
+    let dir = std::env::temp_dir().join(format!("entelechy-bundle-spec-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut text = String::new();
+    for b in 0..3 {
+        text.push_str(&format!(
+            "fn branch{b}(x: Float) -> Float {{\n    let a0 = x + {}.0;\n",
+            b + 1
+        ));
+        for k in 1..40 {
+            text.push_str(&format!(
+                "    let a{k} = sin(a{} * 1.{k} + {}.0) * 0.5 + a{};\n",
+                k - 1,
+                b + 1,
+                k - 1
+            ));
+        }
+        text.push_str("    return a39;\n}\n");
+    }
+    text.push_str(
+        "fn pick(x: Float, k: Int) -> Float {\n\
+         if k == 0 { return branch0(x); }\n\
+         if k == 1 { return branch1(x); }\n\
+         return branch2(x);\n\
+         }\n\
+         kernel s.uber@1 {\n\
+             requires { field.write; }\n\
+             param kind: Int = 0;\n\
+             output result: Rows<Float>;\n\
+             compute {\n\
+                 let x = float(element()) * 0.01;\n\
+                 return pick(x, kind) + pick(x + 0.1, kind) + pick(x + 0.2, kind) + pick(x + 0.3, kind);\n\
+             }\n\
+         }\n\
+         kernel s.add@1 {\n\
+             requires { field.read; field.write; }\n\
+             input a: Rows<Float>; input b: Rows<Float>;\n\
+             output result: Rows<Float>;\n\
+             compute { return sample(a) + sample(b); }\n\
+         }\n\
+         node n1: s.uber@1 { kind = 1; domain = 16; }\n\
+         node n2: s.uber@1 { kind = 2; domain = 16; }\n\
+         node out: s.add@1 { a <- n1.result; b <- n2.result; domain = 16; }\n\
+         output result <- out.result;\n",
+    );
+    let scene_path = dir.join("scene.esn");
+    std::fs::write(&scene_path, text).unwrap();
+
+    let built = Session::build("cpu", Limits::default(), Wait::blocking()).unwrap();
+    let mut doc_session = Session::open_with(&scene_path, None, built.runtime);
+    doc_session.sync();
+    doc_session.evaluate(&Context::default()).unwrap();
+    let expected = output_words(&mut doc_session, "result");
+
+    let bundle = doc_session
+        .bundle_with_fonts(|_, _, _| unreachable!("no fonts"))
+        .unwrap();
+    let ids: Vec<String> = bundle
+        .modules
+        .iter()
+        .map(|m| m.manifest.id.to_string())
+        .collect();
+    assert!(
+        !ids.iter().any(|id| id == "s.uber@1"),
+        "raw unspecialized uber-kernel should be dropped from bundle: {ids:?}"
+    );
+    assert!(
+        ids.iter().any(|id| id == "spec.s_uber_p0_1@1")
+            && ids.iter().any(|id| id == "spec.s_uber_p0_2@1"),
+        "bundle must carry pre-specialized kernels directly: {ids:?}"
+    );
+
+    let decoded = Bundle::decode(&bundle.encode()).unwrap();
+    let mut bundled =
+        Session::open_bundle(decoded, "jit", Limits::default(), Wait::blocking(), false)
+            .unwrap()
+            .session;
+    bundled.evaluate(&Context::default()).unwrap();
+    assert_eq!(output_words(&mut bundled, "result"), expected);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -15,6 +15,8 @@ mod hash;
 pub use domain::{Compare, DomainError, DomainExpr, DomainOp, DomainSpec, Requirement};
 pub use entelechy_abi::{Context, Domain, InputState, Value};
 pub use entelechy_ir::KernelId;
+#[cfg(feature = "specialize")]
+pub use evaluate::specialize_graph_for_bundle;
 pub use evaluate::{
     AheadGroup, Bound, EvaluateError, Evaluator, Fusions, Held, Holding, OffDevice, Placed,
     PlanEntry, Refused, Report, Reused, StateStep, binding_fault, borrowed_domain, type_fault,

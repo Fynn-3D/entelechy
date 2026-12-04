@@ -62,6 +62,8 @@ use layout::{Frame, Layout, LayoutFor, MadeOnce};
 use ledger::Room;
 pub use off_device::OffDevice;
 pub use plan::AheadGroup;
+#[cfg(feature = "specialize")]
+pub use plan::specialize_graph_for_bundle;
 use plan::{graph_param, suggest};
 pub use report::{
     Fusions, Held, Holding, Migrated, Placed, PlanEntry, Refused, Report, Reset, Reused, StateStep,
@@ -322,9 +324,11 @@ pub struct Evaluator {
     fused: BTreeMap<NodeId, Fused>,
     /// Literal-selector specialized Kernel versions shared across nodes with
     /// matching `(KernelId, Generation, fixed selector params)`.
+    #[cfg(feature = "specialize")]
     specialized: BTreeMap<plan::SpecKey, Arc<KernelVersion>>,
     /// Literal-selector specialization attempts that did not shrink enough to
     /// justify a dedicated pipeline, remembered per generation.
+    #[cfg(feature = "specialize")]
     specialized_declined: BTreeSet<plan::SpecKey>,
     /// Groups fusion declined, by consumer, at their generations, with
     /// why; retried when one changes.
@@ -523,8 +527,11 @@ impl Evaluator {
         self.drop_in_flight(&mut released, runtime);
         let (cache, committed) = self.ledger.take_all();
         self.fused.clear();
-        self.specialized.clear();
-        self.specialized_declined.clear();
+        #[cfg(feature = "specialize")]
+        {
+            self.specialized.clear();
+            self.specialized_declined.clear();
+        }
         self.routed.clear();
         self.alike.clear();
         self.alike_state.clear();

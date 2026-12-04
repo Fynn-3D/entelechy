@@ -896,14 +896,27 @@ fn warm_finishing_serializes_heavy_shaders_while_warming_light_shaders_in_parall
     let dir = std::env::temp_dir().join(format!("entelechy-turns-watchdog-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    // 3 heavy shaders (`typical_work > 8_000`) placed back-to-back in graph
-    // order, followed by 6 light shaders. Interleaving + heavy-exclusivity must
-    // warm light shaders concurrently beside each heavy shader while never
-    // putting 2 heavy shaders in flight at once.
+    // 5 genuinely compile-heavy shaders (`sizes.total() > 1_200`) placed
+    // back-to-back in graph order, followed by 6 light shaders. Work-stealing
+    // LPT backfill must keep at most `MAX_HEAVY_IN_FLIGHT` (3) heavy shaders
+    // in flight while warming light shaders alongside them within `WARM_AHEAD` (8).
     let mut text = String::new();
-    for h in 0..3 {
+    for h in 0..5 {
         text.push_str(&format!(
-            "kernel t.heavy{h}@1 {{ requires {{ field.write; }} output result: Rows<Int>; compute {{ return loop 10000 with acc = element() {{ acc + 1 }}; }} }}\n"
+            "fn work{h}(x: Float) -> Float {{\n    let a0 = x + {h}.0;\n"
+        ));
+        for k in 1..360 {
+            text.push_str(&format!(
+                "    let a{k} = sin(a{} * 0.999 + {}.001) + a{};\n",
+                k - 1,
+                h + 1,
+                k - 1
+            ));
+        }
+        text.push_str(&format!(
+            "    return a359;\n}}\n\
+             kernel t.heavy{h}@1 {{ requires {{ field.write; }} output result: Rows<Int>; \
+             compute {{ return int(work{h}(float(element()))); }} }}\n"
         ));
     }
     for l in 0..6 {
@@ -914,12 +927,13 @@ fn warm_finishing_serializes_heavy_shaders_while_warming_light_shaders_in_parall
     text.push_str(
         "kernel t.sum@1 { requires { field.read; field.write; } \
          input h0: Rows<Int>; input h1: Rows<Int>; input h2: Rows<Int>; \
+         input h3: Rows<Int>; input h4: Rows<Int>; \
          input l0: Rows<Int>; input l1: Rows<Int>; input l2: Rows<Int>; \
          input l3: Rows<Int>; input l4: Rows<Int>; input l5: Rows<Int>; \
          output result: Rows<Int>; \
-         compute { return at(h0, 0) + at(h1, 0) + at(h2, 0) + at(l0, 0) + at(l1, 0) + at(l2, 0) + at(l3, 0) + at(l4, 0) + at(l5, 0); } }\n",
+         compute { return at(h0, 0) + at(h1, 0) + at(h2, 0) + at(h3, 0) + at(h4, 0) + at(l0, 0) + at(l1, 0) + at(l2, 0) + at(l3, 0) + at(l4, 0) + at(l5, 0); } }\n",
     );
-    for h in 0..3 {
+    for h in 0..5 {
         text.push_str(&format!("node h{h}: t.heavy{h}@1 {{ domain = 64; }}\n"));
     }
     for l in 0..6 {
@@ -927,6 +941,7 @@ fn warm_finishing_serializes_heavy_shaders_while_warming_light_shaders_in_parall
     }
     text.push_str(
         "node out: t.sum@1 { h0 <- h0.result; h1 <- h1.result; h2 <- h2.result; \
+         h3 <- h3.result; h4 <- h4.result; \
          l0 <- l0.result; l1 <- l1.result; l2 <- l2.result; \
          l3 <- l3.result; l4 <- l4.result; l5 <- l5.result; domain = 64; }\n\
          output result <- out.result;\n",
@@ -951,15 +966,15 @@ fn warm_finishing_serializes_heavy_shaders_while_warming_light_shaders_in_parall
     assert!(!session.scene_waiting());
     assert_eq!(
         *device.max_heavy.lock().unwrap(),
-        1,
-        "at most one heavy shader may warm in flight at once"
+        3,
+        "up to MAX_HEAVY_IN_FLIGHT=3 heavy shaders may warm concurrently"
     );
     let peak_total = *device.max_total.lock().unwrap();
     assert!(
-        (2..=4).contains(&peak_total),
-        "expected light shaders to warm alongside a heavy shader within WARM_AHEAD=4, saw {peak_total}"
+        (4..=8).contains(&peak_total),
+        "expected light shaders to warm alongside heavy shaders within WARM_AHEAD=8, saw {peak_total}"
     );
-    assert_eq!(device.finished.lock().unwrap().len(), 10);
+    assert_eq!(device.finished.lock().unwrap().len(), 12);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1078,32 +1093,44 @@ fn literal_selector_specialization_warms_pruned_kernels_and_orders_heavy_lpt() {
              }\n\
          }\n",
     );
-    text.push_str(
-        "kernel t.heavy_small@1 { requires { field.write; } output result: Rows<Float>; \
-         compute { return loop 9000 with acc = float(element()) { acc + 0.001 }; } }\n",
-    );
-    text.push_str("fn work_big(x: Float) -> Float {\n    let b0 = x + 1.0;\n");
-    for k in 1..120 {
-        text.push_str(&format!("    let b{k} = b{} * 0.99 + 0.01;\n", k - 1));
+    // 4 compile-heavy kernels in ASCENDING size order in the graph (`h0 < h1 < h2 < h3`).
+    // Work-stealing LPT backfill must launch the top 3 (`h3, h2, h1`) in the opening
+    // wave before `h0`, while finishing `h1` first so `h0` backfills immediately.
+    for (idx, steps) in [(0, 340), (1, 380), (2, 420), (3, 480)] {
+        text.push_str(&format!(
+            "fn work_h{idx}(x: Float) -> Float {{\n    let b0 = x + 1.0;\n"
+        ));
+        for k in 1..steps {
+            text.push_str(&format!(
+                "    let b{k} = sin(b{} * 0.99 + 0.01) + b{};\n",
+                k - 1,
+                k - 1
+            ));
+        }
+        text.push_str(&format!(
+            "    return b{};\n}}\n\
+             kernel t.heavy{idx}@1 {{ requires {{ field.write; }} output result: Rows<Float>; \
+             compute {{ return work_h{idx}(float(element())); }} }}\n",
+            steps - 1
+        ));
     }
-    text.push_str("    return b119;\n}\n");
-    text.push_str(
-        "kernel t.heavy_big@1 { requires { field.write; } output result: Rows<Float>; \
-         compute { let x = float(element()); return loop 9000 with acc = x { work_big(acc) + work_big(acc + 1.0) }; } }\n",
-    );
     text.push_str(
         "kernel t.join@1 { requires { field.read; field.write; } \
          input u1a: Rows<Float>; input u1b: Rows<Float>; input u2: Rows<Float>; \
-         input hs: Rows<Float>; input hb: Rows<Float>; output result: Rows<Float>; \
-         compute { return at(u1a, 0) + at(u1b, 0) + at(u2, 0) + at(hs, 0) + at(hb, 0); } }\n",
+         input h0: Rows<Float>; input h1: Rows<Float>; input h2: Rows<Float>; input h3: Rows<Float>; \
+         output result: Rows<Float>; \
+         compute { return at(u1a, 0) + at(u1b, 0) + at(u2, 0) + at(h0, 0) + at(h1, 0) + at(h2, 0) + at(h3, 0); } }\n",
     );
     text.push_str(
         "node u1a: t.uber@1 { kind = 1; domain = 64; }\n\
          node u1b: t.uber@1 { kind = 1; domain = 64; }\n\
          node u2: t.uber@1 { kind = 2; domain = 64; }\n\
-         node hs: t.heavy_small@1 { domain = 64; }\n\
-         node hb: t.heavy_big@1 { domain = 64; }\n\
-         node out: t.join@1 { u1a <- u1a.result; u1b <- u1b.result; u2 <- u2.result; hs <- hs.result; hb <- hb.result; domain = 64; }\n\
+         node h0: t.heavy0@1 { domain = 64; }\n\
+         node h1: t.heavy1@1 { domain = 64; }\n\
+         node h2: t.heavy2@1 { domain = 64; }\n\
+         node h3: t.heavy3@1 { domain = 64; }\n\
+         node out: t.join@1 { u1a <- u1a.result; u1b <- u1b.result; u2 <- u2.result; \
+         h0 <- h0.result; h1 <- h1.result; h2 <- h2.result; h3 <- h3.result; domain = 64; }\n\
          output result <- out.result;\n",
     );
     std::fs::write(dir.join("scene.esn"), text).unwrap();
@@ -1141,14 +1168,17 @@ fn literal_selector_specialization_warms_pruned_kernels_and_orders_heavy_lpt() {
         warmed.iter().any(|id| id == "spec.t_uber_p0_2@1"),
         "u2 must warm specialized kind=2 kernel: {warmed:?}"
     );
-    let hb_at = warmed.iter().position(|id| id == "t.heavy_big@1").unwrap();
-    let hs_at = warmed
-        .iter()
-        .position(|id| id == "t.heavy_small@1")
-        .unwrap();
+    let h0_at = warmed.iter().position(|id| id == "t.heavy0@1").unwrap();
+    let h1_at = warmed.iter().position(|id| id == "t.heavy1@1").unwrap();
+    let h2_at = warmed.iter().position(|id| id == "t.heavy2@1").unwrap();
+    let h3_at = warmed.iter().position(|id| id == "t.heavy3@1").unwrap();
     assert!(
-        hb_at < hs_at,
-        "heavier shader must warm before lighter heavy shader (LPT): {warmed:?}"
+        h1_at < h0_at && h2_at < h0_at && h3_at < h0_at,
+        "top-3 heaviest shaders must warm in the opening wave before the 4th: {warmed:?}"
+    );
+    assert!(
+        h1_at < h2_at && h2_at < h3_at,
+        "opening wave must order shortest-first for immediate backfill while keeping h3 in the initial window: {warmed:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

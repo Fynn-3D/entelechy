@@ -716,6 +716,24 @@ impl Session {
 
         let static_chars = self.static_font_chars(&graph, &files);
 
+        // Pre-specialize heavy literal-selector nodes into the bundled graph so
+        // slim playback runtimes receive pruned Kernels directly without linking
+        // or running the IR optimizer at startup.
+        let specialized_modules = {
+            let versions: BTreeMap<KernelId, Arc<entelechy_kernel::KernelVersion>> = graph
+                .nodes
+                .iter()
+                .filter_map(|node| {
+                    self.runtime
+                        .kernel(&node.kernel)
+                        .map(|v| (node.kernel.clone(), v))
+                })
+                .collect();
+            entelechy_graph::specialize_graph_for_bundle(&mut graph, |id| {
+                versions.get(id).and_then(|v| v.module())
+            })
+        };
+
         let mut wanted_ids = BTreeSet::new();
         for node in &graph.nodes {
             wanted_ids.insert(node.kernel.clone());
@@ -731,12 +749,15 @@ impl Session {
         }
         let mut modules = Vec::new();
         for id in wanted_ids {
-            let version = self
-                .runtime
-                .kernel(&id)
-                .ok_or_else(|| format!("Kernel `{id}` is not published"))?;
-            if let Some(validated) = version.module() {
-                let mut m = validated.clone().into_module();
+            let mut module_opt = specialized_modules.get(&id).cloned();
+            if module_opt.is_none() {
+                let version = self
+                    .runtime
+                    .kernel(&id)
+                    .ok_or_else(|| format!("Kernel `{id}` is not published"))?;
+                module_opt = version.module().map(|v| v.clone().into_module());
+            }
+            if let Some(mut m) = module_opt {
                 for f in &mut m.functions {
                     f.bindings.clear();
                 }

@@ -109,11 +109,11 @@ wrote), `runtime` (`entelechy_single_bg.wasm`) and `bundle` (`Bundle::encode`).
     }
     return out.subarray(0, n);
   };
-  const inflated = async (id) => {
-    const packed = unpack(takeText(id));
+  const inflateBytes = async (packed) => {
     const stream = new Blob([packed]).stream().pipeThrough(new DecompressionStream("deflate"));
     return new Uint8Array(await new Response(stream).arrayBuffer());
   };
+  const inflated = (id) => inflateBytes(unpack(takeText(id)));
   const loading = document.getElementById("loading");
   const told = (part, what) => {
     loading.dataset.stage = part >= 0.55 ? "3" : part >= 0.28 ? "2" : part >= 0.08 ? "1" : "0";
@@ -124,10 +124,11 @@ wrote), `runtime` (`entelechy_single_bg.wasm`) and `bundle` (`Bundle::encode`).
   const words = async (id) => new TextDecoder().decode(await inflated(id));
   try {
     await told(0.06, "unpacking");
+    const packedBundle = unpack(takeText("bundle"));
     const [playerSource, wasm, bundle, glue] = await Promise.all([
       words("player"),
       inflated("runtime"),
-      inflated("bundle"),
+      inflateBytes(packedBundle),
       words("glue"),
     ]);
     const script = document.createElement("script");
@@ -137,6 +138,7 @@ wrote), `runtime` (`entelechy_single_bg.wasm`) and `bundle` (`Bundle::encode`).
       glue,
       wasm,
       bundle,
+      bundleZlib: packedBundle,
       backend: document.body.dataset.backend,
       pointer: document.body.dataset.pointer,
       canvas: document.getElementById("view"),

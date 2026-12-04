@@ -283,64 +283,86 @@ type Opened = (Box<dyn Backend>, Option<Box<dyn Backend>>, Option<Display>);
 /// one each.
 pub(super) const TURN: std::time::Duration = std::time::Duration::from_millis(12);
 /// How many Kernels at most warm their device pipelines concurrently ahead
-/// of [`Session::finish_turn`] in a page: keeps the browser's shader compiler
-/// pool fed across light passes while permitting at most one heavy shader in
-/// flight so Windows DXC / Dawn never saturates past Chrome's GPU watchdog.
-const WARM_AHEAD: usize = 4;
+/// of [`Session::finish_turn`] in a page, feeding the browser's multi-threaded
+/// shader compiler pool while capping concurrent heavy shaders at
+/// [`MAX_HEAVY_IN_FLIGHT`].
+const WARM_AHEAD: usize = 8;
+/// Maximum heavy shaders permitted in flight concurrently in a browser page.
+/// With literal-selector specialization and WGSL multi-call outlining keeping
+/// individual heavy shaders bounded, three concurrent heavy builds saturate
+/// browser DXC/Metal compiler workers while staying clear of Dawn watchdogs.
+const MAX_HEAVY_IN_FLIGHT: usize = 3;
 
 /// Estimated shader compile weight for LPT (longest-processing-time-first)
-/// heavy-shader ordering in page turn queues.
+/// ordering in page turn queues.
+///
+/// Large shaders (`total > 1_200`) have multi-call fanout capped by WGSL
+/// outlining, so emitted IR size (`total`) tracks GPU driver compile time
+/// monotonically. Compact shaders (`total <= 1_200`, such as procedural
+/// noise/FBM kernels) often inline helpers directly in DXC, so their flattened
+/// call-graph size (`total.max(flat)`) better predicts compile time.
 fn shader_compile_weight(version: &entelechy_kernel::KernelVersion) -> u64 {
     version.module().map_or(0, |m| {
-        let flat = entelechy_ir::flattened_instructions(m);
         let total = entelechy_ir::sizes(m).total() as u64;
-        flat.max(total)
+        if total > 1_200 {
+            total
+        } else {
+            total.max(entelechy_ir::flattened_instructions(m))
+        }
     })
 }
 
-/// Whether `version` is heavy enough that only one such shader should compile
-/// in flight at a time in a browser page (Windows DXC / Dawn watchdog guard).
+/// Whether `version` is genuinely heavy to compile on a GPU driver: measured
+/// by actual emitted IR size (`sizes(m).total() > 1_200`), since WGSL
+/// multi-call outlining bounds call-graph expansion for compact shaders.
 fn is_heavy_shader(version: &entelechy_kernel::KernelVersion) -> bool {
-    version.module().is_some_and(|m| {
-        m.typical_work() > 8_000
-            || m.functions.len() > 20
-            || entelechy_ir::flattened_instructions(m) > 4_000
-    })
+    version
+        .module()
+        .is_some_and(|m| entelechy_ir::sizes(m).total() > 1_200)
 }
 
-/// Interleaves heavy and light shaders (`1` heavy followed by `WARM_AHEAD - 1`
-/// light shaders) with heavy shaders ordered longest-first (LPT) so large
-/// shaders start compiling immediately while light shaders compile concurrently
-/// on idle compiler threads without ever placing two heavy shaders in flight.
+/// Orders turn-based pipeline compilation for work-stealing LPT backfill:
+///
+/// 1. Both heavy and light shaders are sorted longest-first (`H_0 >= H_1 >= ...`,
+///    `L_0 >= L_1 >= ...`).
+/// 2. The opening wave of `k = min(heavy.len(), MAX_HEAVY_IN_FLIGHT)` heaviest
+///    shaders is placed in ascending order `[H_{k-1}, ..., H_0]` at the front,
+///    followed by the `WARM_AHEAD - k` heaviest light shaders so all `k` heavy
+///    shaders (including the single heaviest `H_0`) and the slowest light
+///    shaders launch immediately at `t = 0`, while [`Session::finish_turn`]
+///    wakes up on the shortest of the wave (`H_{k-1}`) and immediately
+///    backfills `H_k` onto the freed compiler thread instead of idling behind
+///    `H_0`.
+/// 3. Remaining heavy shaders sit at the backfill horizon (`WARM_AHEAD`) in
+///    LPT order, followed by remaining light shaders.
 fn interleave_heavy_and_light(
     versions: Vec<Arc<entelechy_kernel::KernelVersion>>,
 ) -> Vec<Arc<entelechy_kernel::KernelVersion>> {
-    let mut heavy_vec = Vec::new();
-    let mut light = VecDeque::new();
+    let mut heavy = Vec::new();
+    let mut light = Vec::new();
     for version in versions {
         if is_heavy_shader(&version) {
-            heavy_vec.push(version);
+            heavy.push(version);
         } else {
-            light.push_back(version);
+            light.push(version);
         }
     }
-    heavy_vec.sort_by_key(|a| std::cmp::Reverse(shader_compile_weight(a)));
-    let mut heavy = VecDeque::from(heavy_vec);
-    if heavy.is_empty() || light.is_empty() {
-        return heavy.into_iter().chain(light).collect();
+    heavy.sort_by_key(|a| std::cmp::Reverse(shader_compile_weight(a)));
+    light.sort_by_key(|a| std::cmp::Reverse(shader_compile_weight(a)));
+    if heavy.is_empty() {
+        return light;
     }
-    let lights_per_heavy = WARM_AHEAD.saturating_sub(1).max(1);
     let mut out = Vec::with_capacity(heavy.len() + light.len());
-    while let Some(h) = heavy.pop_front() {
-        out.push(h);
-        for _ in 0..lights_per_heavy {
-            let Some(l) = light.pop_front() else {
-                break;
-            };
-            out.push(l);
-        }
-    }
-    out.extend(light);
+    let mut heavy_iter = heavy.into_iter();
+    let mut wave: Vec<_> = heavy_iter.by_ref().take(MAX_HEAVY_IN_FLIGHT).collect();
+    wave.reverse();
+    let wave_len = wave.len();
+    out.extend(wave);
+    let opening_lights = WARM_AHEAD.saturating_sub(wave_len);
+    let mut light_iter = light.into_iter();
+    out.extend(light_iter.by_ref().take(opening_lights));
+    out.extend(heavy_iter);
+    out.extend(light_iter);
     out
 }
 
@@ -804,7 +826,7 @@ impl Session {
         while self.warmed < target {
             let next = &self.finishing[self.warmed];
             let next_heavy = is_heavy_shader(next);
-            if next_heavy && heavy_in_flight >= 1 {
+            if next_heavy && heavy_in_flight >= MAX_HEAVY_IN_FLIGHT {
                 break;
             }
             preparer.warm(next);

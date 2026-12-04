@@ -17,14 +17,14 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 # protocol. Disabled for exported single-file HTML pages, which play a
 # compiled `Bundle` (`entelechy_open_bundle` and `entelechy_play_*`).
 default = ["full"]
-full = ["entelechy-session/documents", "dep:entelechy-protocol"]
+full = ["entelechy-session/documents", "entelechy-graph/specialize", "dep:entelechy-protocol"]
 
 [dependencies]
 entelechy-session = { path = "../../interface/session", default-features = false }
 entelechy-protocol = { path = "../../interface/protocol", optional = true }
 entelechy-abi = { path = "../../core/abi" }
 entelechy-ir = { path = "../../core/ir" }
-entelechy-graph = { path = "../../core/graph" }
+entelechy-graph = { path = "../../core/graph", default-features = false }
 entelechy-kernel = { path = "../../core/kernel" }
 entelechy-gpu = { path = "../../backends/gpu" }
 

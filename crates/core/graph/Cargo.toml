@@ -10,6 +10,13 @@ rust-version.workspace = true
 # The crate has no doc tests, so `cargo test` skips the rustdoc pass.
 doctest = false
 
+[features]
+# Runtime literal-selector Kernel specialization (`entelechy_ir::specialize_params`).
+# Enabled on desktop hosts and during Bundle export; disabled on slim playback-only
+# WebAssembly builds whose Bundles arrive pre-specialized.
+default = ["specialize"]
+specialize = []
+
 [dependencies]
 entelechy-kernel = { path = "../../core/kernel" }
 entelechy-ir = { path = "../../core/ir" }
