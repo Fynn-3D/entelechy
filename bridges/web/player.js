@@ -159,6 +159,7 @@ class EntelechyPlayer {
     this.pixels = promising("entelechy_play_pixels");
     this.sound = promising("entelechy_play_sound");
     this.running = false;
+    this.shownFrames = 0;
     this.pads = new Map();
     this.audio = null;
     this.held = 0;
@@ -186,9 +187,11 @@ class EntelechyPlayer {
   /// pairs, or [path, length] for a file the page's server keeps, read
   /// from there when it is read), on `backend`, or as the Player does
   /// when none is named: the GPU, else the JIT, else the interpreter.
-  static async open({ glue, host, wasm, files, scene, replay, backend, pointer, canvas, shown }) {
+  static async open({ glue, host, wasm, files, scene, replay, backend, pointer, canvas, shown, onloading, onpreparing, enforceComputeGpu = false }) {
     globalThis.entelechy_webgl_canvas = shown || null;
     const entelechy = await EntelechyInPage.load(glue, host, wasm);
+    if (onloading) entelechy.onloading = onloading;
+    if (onpreparing) entelechy.onpreparing = onpreparing;
     globalThis.entelechy_files_base = new URL(".", location.href).href;
     for (const [path, bytes] of files) {
       if (typeof bytes === "number") entelechy.putElsewhere(path, bytes);
@@ -198,8 +201,12 @@ class EntelechyPlayer {
     // passed over are among what the play says.
     const on = backend || "best";
     if (replay) await entelechy.openReplay(replay, on);
-    else await entelechy.open(scene, on);
+    else await entelechy.open(scene, on, { enforceComputeGpu });
     return new EntelechyPlayer(entelechy, canvas, shown, pointer);
+  }
+
+  backendName() {
+    return this.entelechy.backend();
   }
 
   get session() {
@@ -434,6 +441,7 @@ class EntelechyPlayer {
     const framed = await this.frame(this.session, this.canvas.width, this.canvas.height, scale, rate);
     this.say();
     if (framed === 0) {
+      this.shownFrames++;
       await this.play();
       await this.show();
       wear(this.canvas, this.entelechy.pointerLook());
@@ -572,6 +580,9 @@ class EntelechyWorkerPlayer {
     this.said = [];
     this.onsaid = (line) => console.log(line);
     this.onpreparing = null;
+    this.onloading = null;
+    this.onfirstframe = null;
+    this.backend = "";
     this.audio = null;
     this.asked = new Map();
     this.next = 0;
@@ -588,11 +599,13 @@ class EntelechyWorkerPlayer {
   /// has the console told each pipeline the device is asked to compile,
   /// before and after. Resolves once the scene has loaded and its frames
   /// run.
-  static openInWorker({ worker, glue, files, scene, replay, backend, pointer, canvas, shown, onpreparing, trace, webgl }) {
+  static openInWorker({ worker, glue, files, scene, replay, backend, pointer, canvas, shown, onpreparing, onloading, onfirstframe, trace, webgl, enforceComputeGpu = false }) {
     const at = new URL(worker || "player-worker.js", location.href);
     const host = new URL("entelechy-host.mjs", at).href;
     const player = new EntelechyWorkerPlayer(new Worker(at), canvas, shown, pointer);
     player.onpreparing = onpreparing || null;
+    player.onloading = onloading || null;
+    player.onfirstframe = onfirstframe || null;
     const offscreen = shown.transferControlToOffscreen();
     shown.style.display = "block";
     return new Promise((resolve, reject) => {
@@ -603,13 +616,17 @@ class EntelechyWorkerPlayer {
       const buffers = files.filter(([, bytes]) => typeof bytes !== "number").map(([, bytes]) => bytes.buffer);
       player.worker.postMessage(
         {
-          open: { glue: new URL(glue, location.href).href, host, files, base: new URL(".", location.href).href, scene, replay, backend, canvas: offscreen, id: shown.id, trace: !!trace, webgl: !!webgl },
+          open: { glue: new URL(glue, location.href).href, host, files, base: new URL(".", location.href).href, scene, replay, backend, canvas: offscreen, id: shown.id, trace: !!trace, webgl: !!webgl, enforceComputeGpu: !!enforceComputeGpu },
           size: player.fit(),
         },
         [offscreen, ...buffers],
       );
       player.listen();
     });
+  }
+
+  backendName() {
+    return this.backend;
   }
 
   /// The window's size in device pixels: both canvases, and the worker's.
@@ -628,7 +645,17 @@ class EntelechyWorkerPlayer {
       this.onsaid(data.said);
     } else if (data.preparing !== undefined) {
       if (this.onpreparing) this.onpreparing(data.preparing);
+    } else if (data.loading !== undefined) {
+      if (data.loading.backend) this.backend = data.loading.backend;
+      if (this.onloading) this.onloading(data.loading);
+    } else if (data.firstFrame) {
+      if (this.onfirstframe) {
+        const done = this.onfirstframe;
+        this.onfirstframe = null;
+        done();
+      }
     } else if (data.opened) {
+      if (typeof data.opened === "object" && data.opened.backend) this.backend = data.opened.backend;
       opened(this);
     } else if (data.presented !== undefined) {
       this.shown.style.display = data.presented ? "block" : "none";
@@ -647,8 +674,15 @@ class EntelechyWorkerPlayer {
     } else if (data.failed !== undefined) {
       // The title holds what the page has room for; the console the whole.
       document.title = `Entelechy: ${data.failed}`;
-      console.error(`Entelechy: ${data.failed}`);
-      if (data.fatal) refused(new Error(data.failed));
+      if (data.fatal) {
+        const err = new Error(data.failed);
+        if (data.code) err.code = data.code;
+        if (data.reason) err.reason = data.reason;
+        if (data.hasWebgl !== undefined) err.hasWebgl = data.hasWebgl;
+        refused(err);
+      } else {
+        console.error(`Entelechy: ${data.failed}`);
+      }
     } else if (data.stopped !== undefined) {
       this.onsaid(`stopped: ${data.stopped}`);
     } else if (data.answer !== undefined) {

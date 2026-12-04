@@ -359,28 +359,121 @@ class EntelechyInPage {
     this.withText(path, (name) => this.x.entelechy_files_put_elsewhere(this.files, name, length));
   }
 
+  /// Active runtime backend name (`"gpu"`, `"webgl2"`, `"jit"`, `"cpu"`),
+  /// readable even while a turn is suspended on a browser Promise.
+  backend() {
+    if (!this.session || typeof this.x.entelechy_play_backend !== "function") return "";
+    return this.text(this.x.entelechy_play_backend(this.session));
+  }
+
+  /// Whether the loaded scene requires a compute GPU rather than WebGL2 or
+  /// single-threaded CPU fallback.
+  needsComputeGpu() {
+    return (
+      Boolean(this.session) &&
+      typeof this.x.entelechy_play_needs_gpu === "function" &&
+      this.x.entelechy_play_needs_gpu(this.session) === 1
+    );
+  }
+
+  /// Whether the session's main backend is a compute GPU (`wgpu`).
+  hasComputeGpu() {
+    return (
+      !this.session ||
+      typeof this.x.entelechy_play_compute_gpu !== "function" ||
+      this.x.entelechy_play_compute_gpu(this.session) === 1
+    );
+  }
+
+  /// Structured diagnostic error when a compute-heavy 3D scene opens without
+  /// WebGPU compute, explaining the exact browser cause and WebGL2 status.
+  static diagnoseComputeGpu(rawBackend) {
+    const hasWebgl = rawBackend === "webgl2";
+    const hasNavGpu = typeof navigator !== "undefined" && Boolean(navigator.gpu);
+    const hasJspi = typeof WebAssembly !== "undefined" && typeof WebAssembly.Suspending === "function";
+    let reason;
+    if (!hasNavGpu) {
+      reason = "This browser does not expose WebGPU (navigator.gpu is unavailable).";
+    } else if (!hasJspi) {
+      reason = "This browser lacks WebAssembly JSPI (WebAssembly.Suspending) needed for async WebGPU shaders.";
+    } else {
+      reason = "WebGPU compute could not open on this graphics driver or hardware-acceleration setting.";
+    }
+    const detail = hasWebgl
+      ? `${reason} WebGL2 runs 2D/Map scenes automatically, but this 3D world relies on compute and ray-tracing passes that WebGL2 would push onto slow single-threaded CPU.`
+      : `${reason} This 3D world uses GPU compute passes that are too heavy for single-threaded CPU fallback.`;
+    const err = new Error(detail);
+    err.code = "NO_COMPUTE_GPU";
+    err.reason = reason;
+    err.hasWebgl = hasWebgl;
+    return err;
+  }
+
   /// Opens `scene`, a path among the files put: on the JIT, whose code
   /// this page loads, or on `gpu`, the browser's WebGPU, or `cpu`.
   /// Resolves once it has loaded: in a page its Kernels prepare a few a
   /// sync, the page given a turn between syncs.
-  async open(scene, backend = "jit") {
+  async open(scene, backend = "jit", options = {}) {
     if (this.session) this.x.entelechy_close(this.session);
     this.session = await this.withText(scene, (name) =>
       this.withText(backend, (on) => this.open_files(this.files, name, on)),
     );
     if (!this.session) throw new Error(this.text(this.x.entelechy_open_error()));
-    await this.loaded();
+    await this.loaded(options);
   }
 
   /// Takes turns of loading until no Kernel waits to prepare, giving the
-  /// page a turn between them; `onpreparing`, when set, hears how many wait.
-  async loaded() {
+  /// page a turn between them; `onpreparing`, when set, hears how many wait,
+  /// and `onloading` receives live `{ part, detail, backend, left }` snapshots
+  /// polled even while a turn is suspended awaiting a browser shader Promise.
+  async loaded({ enforceComputeGpu = false } = {}) {
+    const checkComputeGate = () => {
+      if (!enforceComputeGpu) return;
+      if (this.needsComputeGpu() && !this.hasComputeGpu()) {
+        const rawBackend = this.backend();
+        try {
+          this.x.entelechy_close(this.session);
+        } catch {}
+        this.session = 0;
+        throw EntelechyInPage.diagnoseComputeGpu(rawBackend);
+      }
+    };
+    const backend = this.backend();
+    const hasLoading = typeof this.x.entelechy_play_loading === "function";
+    const progressPtr = hasLoading && this.onloading ? this.x.entelechy_alloc(4) : 0;
     let left = this.x.entelechy_play_preparing(this.session);
-    while (left > 0) {
-      if (this.onpreparing) this.onpreparing(left);
-      await new Promise((turn) => setTimeout(turn, 0));
-      left = await this.turn(this.session);
-      if (left < 0) throw new Error(this.text(this.x.entelechy_error(this.session)));
+    const emitLoading = () => {
+      if (!this.onloading || !this.session) return;
+      if (hasLoading && progressPtr) {
+        const detailPtr = this.x.entelechy_play_loading(this.session, progressPtr);
+        const part = new Float32Array(this.x.memory.buffer, progressPtr, 1)[0];
+        const detail = detailPtr ? this.text(detailPtr) : "";
+        this.onloading({ part, detail, backend, left });
+      } else {
+        this.onloading({ part: null, detail: "", backend, left });
+      }
+    };
+    checkComputeGate();
+    emitLoading();
+    const ticker = this.onloading && left > 0 ? setInterval(emitLoading, 100) : null;
+    let lastYield = performance.now();
+    try {
+      while (left > 0) {
+        if (this.onpreparing) this.onpreparing(left);
+        emitLoading();
+        if (performance.now() - lastYield >= 32) {
+          await new Promise((turn) => setTimeout(turn, 0));
+          lastYield = performance.now();
+        }
+        left = await this.turn(this.session);
+        if (left < 0) throw new Error(this.text(this.x.entelechy_error(this.session)));
+        checkComputeGate();
+      }
+      checkComputeGate();
+      emitLoading();
+    } finally {
+      if (ticker !== null) clearInterval(ticker);
+      if (progressPtr) this.x.entelechy_free(progressPtr, 4);
     }
     if (this.onpreparing) this.onpreparing(0);
   }

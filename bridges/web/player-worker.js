@@ -38,6 +38,7 @@ let held = 0;
 let ring = 0;
 let failed = "";
 let running = false;
+let shownFirst = false;
 
 /// The blocks the card holds at most, as the Player's ring.
 const BLOCKS_AHEAD = 4;
@@ -102,6 +103,10 @@ async function step() {
     await play();
     const look = entelechy.pointerLook();
     if (look !== null) post({ pointer: look }, look === "system" ? [] : [look.rgba.buffer]);
+    if (!shownFirst) {
+      shownFirst = true;
+      post({ firstFrame: true });
+    }
   } else if (framed === 1) {
     post({ preparing: x.entelechy_play_preparing(session) });
   } else if (framed < 0) {
@@ -163,7 +168,7 @@ function run() {
   next(loop);
 }
 
-async function open({ glue, host, files, base, scene, replay, backend, canvas, id, trace, webgl }) {
+async function open({ glue, host, files, base, scene, replay, backend, canvas, id, trace, webgl, enforceComputeGpu }) {
   // Entelechy's device tells the console each pipeline it compiles.
   self.entelechy_trace = !!trace;
   self.entelechy_webgl_only = !!webgl;
@@ -187,18 +192,27 @@ async function open({ glue, host, files, base, scene, replay, backend, canvas, i
     else entelechy.put(path, bytes);
   }
   entelechy.onpreparing = (left) => post({ preparing: left });
+  entelechy.onloading = (info) => post({ loading: info });
   const on = backend || "best";
   if (replay) await entelechy.openReplay(replay, on);
-  else await entelechy.open(scene, on);
+  else await entelechy.open(scene, on, { enforceComputeGpu: !!enforceComputeGpu });
   say();
-  post({ opened: true });
+  post({ opened: { backend: entelechy.backend() } });
   run();
 }
 
 self.onmessage = ({ data }) => {
   if (data.open) {
     size = data.size;
-    open(data.open).catch((error) => post({ failed: error.message, fatal: true }));
+    open(data.open).catch((error) =>
+      post({
+        failed: error.message,
+        code: error.code,
+        reason: error.reason,
+        hasWebgl: error.hasWebgl,
+        fatal: true,
+      }),
+    );
     return;
   }
   if (data.size) {

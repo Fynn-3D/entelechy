@@ -342,17 +342,45 @@ class SinglePlayer {
       typeof exports.entelechy_play_needs_gpu === "function" && exports.entelechy_play_needs_gpu(session) === 1;
     const hasComputeGpu =
       typeof exports.entelechy_play_compute_gpu !== "function" || exports.entelechy_play_compute_gpu(session) === 1;
+    const readStr = (ptr) => {
+      if (!ptr) return "";
+      const mem = new Uint8Array(exports.memory.buffer);
+      let end = ptr;
+      while (mem[end]) end++;
+      return new TextDecoder().decode(mem.subarray(ptr, end));
+    };
+    const rawBackend =
+      typeof exports.entelechy_play_backend === "function"
+        ? readStr(exports.entelechy_play_backend(session))
+        : "";
     if (
       needsGpu &&
       !hasComputeGpu &&
       chosenBackend !== "jit" &&
+      chosenBackend !== "cpu" &&
       !globalThis.entelechy_webgl_only &&
       !globalThis.entelechy_force_fallback
     ) {
       try { exports.entelechy_close(session); } catch {}
-      throw new Error(
-        "WebGPU compute is unavailable on this browser or graphics driver; this 3D world is too heavy for single-threaded CPU fallback (add ?on=jit to force CPU mode)"
-      );
+      const hasWebgl = rawBackend === "webgl2";
+      const hasNavGpu = typeof navigator !== "undefined" && Boolean(navigator.gpu);
+      const hasJspi = typeof WebAssembly !== "undefined" && typeof WebAssembly.Suspending === "function";
+      let reason;
+      if (!hasNavGpu) {
+        reason = "This browser does not expose WebGPU (navigator.gpu is unavailable).";
+      } else if (!hasJspi) {
+        reason = "This browser lacks WebAssembly JSPI (WebAssembly.Suspending) needed for async WebGPU shaders.";
+      } else {
+        reason = "WebGPU compute could not open on this graphics driver or hardware-acceleration setting.";
+      }
+      const detail = hasWebgl
+        ? `${reason} WebGL2 runs 2D/Map scenes automatically, but this 3D world relies on compute and ray-tracing passes that WebGL2 would push onto slow single-threaded CPU.`
+        : `${reason} This 3D world uses GPU compute passes that are too heavy for single-threaded CPU fallback.`;
+      const err = new Error(detail);
+      err.code = "NO_COMPUTE_GPU";
+      err.reason = reason;
+      err.hasWebgl = hasWebgl;
+      throw err;
     }
 
     const player = new SinglePlayer(
@@ -365,10 +393,6 @@ class SinglePlayer {
       needsGpu,
       onfail,
     );
-    const rawBackend =
-      typeof exports.entelechy_play_backend === "function"
-        ? player.text(exports.entelechy_play_backend(session))
-        : "";
     const badge =
       rawBackend === "gpu"
         ? "web · webgpu"

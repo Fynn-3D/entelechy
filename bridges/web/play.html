@@ -6,12 +6,55 @@
 <!-- Entelechy in the page imports its host's functions as `entelechy`. -->
 <script type="importmap">{ "imports": { "entelechy": "./entelechy-host.mjs" } }</script>
 <style>
-  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  html, body { margin: 0; height: 100%; background: #000000; overflow: hidden; user-select: none; }
   canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; outline: none; }
   #shown { pointer-events: none; display: none; }
+  /* Minimalist Obsidian + 6-Square Living Seed Boot Screen (matching native Player & single.html) */
+  #loading { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
+    background: #000000; color: #ffffff; font: 500 12px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    transition: opacity .28s linear; z-index: 10; }
+  #loading.done { opacity: 0; pointer-events: none; }
+  #loading .card { display: flex; flex-direction: column; align-items: center; gap: 14px;
+    width: min(348px, calc(100vw - 32px)); box-sizing: border-box; padding: 28px 24px;
+    background: #050505; border: 1px solid #262626; }
+  #loading .badge { font: 600 11px/1.2 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: #000000;
+    background: #ffb000; padding: 2px 8px; letter-spacing: .04em; }
+  #loading .emblem { width: 75px; height: 63px; }
+  #loading .tier path { transition: fill .16s linear; }
+  #loading .t2 path { fill: #373737; }
+  #loading .t3 path { fill: #282828; }
+  #loading[data-stage="2"] .t2 path,
+  #loading[data-stage="3"] .t2 path,
+  #loading[data-stage="3"] .t3 path { fill: #ffffff; }
+  #loading .wm { font: 700 22px/1 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+    letter-spacing: -.045em; color: #ffffff; margin-top: -2px; }
+  #loading .name { font: 500 13px/1.3 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    color: #ffffff; max-width: 100%; text-align: center; overflow-wrap: anywhere; }
+  #loading .name:empty { display: none; }
+  #loading .bar { width: min(260px, 100%); height: 2px; background: #262626; overflow: hidden; }
+  #loading .bar i { display: block; height: 100%; width: 6%; background: #ffb000; transition: width .12s linear; }
+  #loading.resting .bar { background: #1a1a1a; height: 2px; display: flex; justify-content: center; }
+  #loading.resting .bar i { width: 24px !important; }
+  #loading .what { min-height: 1.4em; width: 100%; font-size: 11px; line-height: 1.4; color: #8c8c8c;
+    text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #loading.failed .bar i { background: #ff3b30; width: 100% !important; }
+  #loading.failed .what { color: #fca5a5; white-space: normal; overflow: visible; overflow-wrap: anywhere; }
+  #loading .actions { display: none; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 2px; }
+  #loading.failed .actions:not(:empty) { display: flex; }
+  #loading .actions button { font: 600 11px/1.2 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    padding: 6px 12px; border: 1px solid #3a3a3a; background: #111111; color: #ffffff; cursor: pointer; }
+  #loading .actions button:hover { border-color: #ffb000; color: #ffb000; }
+  #loading .actions button.primary { background: #ffb000; border-color: #ffb000; color: #000000; }
+  #loading .actions button.primary:hover { background: #ffc233; border-color: #ffc233; color: #000000; }
+  #prompt { position: absolute; left: 50%; bottom: 20px; transform: translateX(-50%); padding: 6px 14px;
+    background: rgba(0, 0, 0, .9); border: 1px solid #3a3a3a; color: #ffffff;
+    font: 500 11.5px/1.3 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    pointer-events: none; opacity: 0; transition: opacity .18s; }
+  body.ready[data-pointer="lock"]:not(.locked) #prompt,
+  body.ready[data-pointer="hold"]:not(.locked) #prompt { opacity: 1; }
 </style>
 </head>
-<body>
+<body data-pointer="free">
 <!--
 The Player in a page: the picture and nothing else, as the Player's
 window is. Served (node bridges/web/serve.mjs), it plays what its address
@@ -19,7 +62,8 @@ names:
   play.html?scene=examples/voxel/scene.esn
   play.html?replay=examples/ant/tests/ant.replay
 with `on=gpu|jit|cpu` for what runs it (the GPU, else the JIT, else the
-interpreter, when none is named), `roots=a,b` for the directories handed
+interpreter, when none is named), `webgl=1` to force WebGL2, `force=1` to
+override the compute-GPU guard, `roots=a,b` for the directories handed
 in and watched (the scene's example and the packages when none are
 named), `glue=` for where Entelechy built for a page is, and `worker=1` to
 run Entelechy in a worker (player-worker.js), off the page's thread. F5 resets the
@@ -29,6 +73,29 @@ page's console.
 -->
 <canvas id="view" tabindex="0"></canvas>
 <canvas id="shown"></canvas>
+<div id="prompt">Click to capture mouse · Esc to release</div>
+<div id="loading" data-stage="0">
+  <div class="card">
+    <span class="badge">web · loading</span>
+    <svg class="emblem" viewBox="0 0 50 42" shape-rendering="crispEdges" aria-hidden="true">
+      <g class="tier t3">
+        <path d="M0 2h10v10H0z M20 2h10v10H20z M40 2h10v10H40z"/>
+      </g>
+      <g class="tier t2">
+        <path d="M10 12h10v10H10z M30 12h10v10H30z"/>
+      </g>
+      <g class="tier t1">
+        <rect x="20" y="22" width="10" height="10" fill="#FFB000"/>
+        <rect x="15" y="38" width="20" height="2" fill="#595959"/>
+      </g>
+    </svg>
+    <div class="wm">entelechy</div>
+    <div class="name"></div>
+    <div class="bar"><i></i></div>
+    <div class="what">preparing scene...</div>
+    <div class="actions"></div>
+  </div>
+</div>
 <script src="entelechy.js"></script>
 <script src="player.js"></script>
 <script>
@@ -37,44 +104,164 @@ page's console.
   const scene = query.get("scene");
   const replay = query.get("replay");
   const named = scene || replay;
+  const inWorker = !!query.get("worker");
+  const webgl = !!query.get("webgl");
+  const force = !!query.get("force");
+  const trace = !!query.get("trace");
+  const pointer = query.get("pointer") || "free";
+  document.body.dataset.pointer = pointer;
+
+  const loading = document.getElementById("loading");
+  const badgeEl = loading.querySelector(".badge");
+  const nameEl = loading.querySelector(".name");
+  const barFill = loading.querySelector("i");
+  const whatEl = loading.querySelector(".what");
+  const actionsEl = loading.querySelector(".actions");
+  const prefix = inWorker ? "worker" : "web";
+
+  const formatBadge = (raw) => {
+    if (raw === "gpu") return `${prefix} · webgpu`;
+    if (raw) return `${prefix} · ${raw}`;
+    return `${prefix} · loading`;
+  };
+  const paint = (part, what, badge) => {
+    loading.dataset.stage = part >= 0.55 ? "3" : part >= 0.28 ? "2" : part >= 0.08 ? "1" : "0";
+    barFill.style.width = `${Math.max(6, Math.min(100, part * 100)).toFixed(1)}%`;
+    whatEl.textContent = what;
+    if (badge) badgeEl.textContent = badge;
+  };
+  const told = (part, what, badge) => {
+    paint(part, what, badge);
+    return new Promise((shown) => requestAnimationFrame(() => setTimeout(shown, 0)));
+  };
+  const finishLoading = () => {
+    if (loading.classList.contains("done")) return;
+    paint(1, "");
+    document.body.classList.add("ready");
+    loading.classList.add("done");
+    setTimeout(() => loading.remove(), 350);
+  };
+  const reloadWith = (updates) => {
+    const url = new URL(location.href);
+    for (const [k, v] of Object.entries(updates)) {
+      if (v === null) url.searchParams.delete(k);
+      else url.searchParams.set(k, v);
+    }
+    location.href = url.href;
+  };
+  const addAction = (label, primary, onClick) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.textContent = label;
+    if (primary) btn.className = "primary";
+    btn.addEventListener("click", onClick);
+    actionsEl.appendChild(btn);
+  };
+
   if (!named) {
     document.title = "Entelechy Player: name a scene or a replay in the address";
+    loading.classList.add("resting");
+    loading.dataset.stage = "3";
+    badgeEl.textContent = `${prefix} · ready`;
+    whatEl.textContent = "add ?scene=examples/voxel/scene.esn";
     return;
   }
+
+  const parts = named.replace(/\\/g, "/").split("/").filter(Boolean);
+  const label =
+    parts.length >= 2 && /^scene\.esn$/i.test(parts[parts.length - 1])
+      ? parts[parts.length - 2]
+      : parts[parts.length - 1] || named;
+  nameEl.textContent = label;
+
   const top = named.split("/").slice(0, 2).join("/");
   const roots = (query.get("roots") || `${top},packages`).split(",");
+  const backend = query.get("on");
+  const enforceComputeGpu = Boolean(
+    scene && !replay && !webgl && !force && backend !== "jit" && backend !== "cpu",
+  );
+  let high = 0.08;
+  let lastBadge = `${prefix} · loading`;
+  const onloading = ({ part, detail, backend: rawBackend, left }) => {
+    if (rawBackend) lastBadge = formatBadge(rawBackend);
+    if (typeof part === "number" && Number.isFinite(part)) {
+      const normalized = Math.max(0, Math.min(1, (part - 0.08) / 0.91));
+      high = Math.max(high, 0.2 + normalized * 0.74);
+    } else if (left === 0) {
+      high = Math.max(high, 0.92);
+    }
+    paint(high, detail || "preparing scene...", lastBadge);
+  };
+
   try {
+    await told(0.08, "fetching scene files...", `${prefix} · loading`);
     const list = await (await fetch(`/list?roots=${roots.join(",")}`)).json();
     const files = await Promise.all(
       list.map(async (path) => [path, new Uint8Array(await (await fetch(`/${path}`)).arrayBuffer())]),
     );
-    const webgl = !!query.get("webgl");
+    await told(0.18, "starting entelechy...", `${prefix} · loading`);
     if (webgl) globalThis.entelechy_webgl_only = true;
+    if (force) globalThis.entelechy_force_fallback = true;
+    if (trace) globalThis.entelechy_trace = true;
     const options = {
       glue: query.get("glue") || "../../target/page/entelechy_ffi.js",
       files,
       scene,
       replay,
-      backend: query.get("on"),
-      pointer: query.get("pointer") || "free",
+      backend,
+      pointer,
       canvas: document.getElementById("view"),
       shown: document.getElementById("shown"),
       webgl,
+      trace,
+      onloading,
+      enforceComputeGpu,
     };
-    if (query.get("worker")) {
-      globalThis.player = await EntelechyPlayer.openInWorker({ ...options, worker: "player-worker.js" });
+    if (inWorker) {
+      const player = await EntelechyPlayer.openInWorker({
+        ...options,
+        worker: "player-worker.js",
+        onfirstframe: finishLoading,
+      });
+      globalThis.player = player;
+      const b = player.backendName();
+      if (b) lastBadge = formatBadge(b);
+      paint(0.95, "building first frame...", lastBadge);
+      if (replay) finishLoading();
+      else setTimeout(finishLoading, 1500);
       document.getElementById("view").focus();
       return;
     }
     const player = await EntelechyPlayer.open(options);
     globalThis.player = player;
+    const b = player.backendName();
+    if (b) lastBadge = formatBadge(b);
     player.say();
     player.watch(roots);
+    if (!replay) {
+      await told(0.95, "building first frame...", lastBadge);
+      await player.step();
+    }
+    finishLoading();
     document.getElementById("view").focus();
     player.run();
   } catch (error) {
-    document.title = `Entelechy Player: ${error.message}`;
-    console.error(error);
+    document.title = `Entelechy: ${error.message}`;
+    loading.classList.add("failed");
+    whatEl.textContent = error.message;
+    actionsEl.textContent = "";
+    if (error && error.code === "NO_COMPUTE_GPU") {
+      badgeEl.textContent = error.hasWebgl ? `${prefix} · webgl2` : `${prefix} · no webgpu`;
+      addAction("retry webgpu", true, () => reloadWith({ on: null, webgl: null, force: null }));
+      if (error.hasWebgl) {
+        addAction("try webgl2 + cpu (slow)", false, () => reloadWith({ on: "gpu", webgl: "1", force: "1" }));
+      } else {
+        addAction("try cpu jit (slow)", false, () => reloadWith({ on: "jit", webgl: null, force: "1" }));
+      }
+      console.warn(error.message);
+    } else {
+      console.error(error);
+    }
   }
 })();
 </script>
