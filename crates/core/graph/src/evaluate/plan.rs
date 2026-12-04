@@ -18,6 +18,42 @@ const MAX_FUSED_CARRIED: u64 = 5_000;
 /// core baseline) allowed for tiled stencil fusion.
 const MAX_STENCIL_TILE_BYTES: u64 = 14 * 1024;
 
+/// Minimum flattened call-tree instructions before specializing a Kernel on
+/// literal `Int`/`Bool` selector parameters, keeping small shaders shared.
+const SPEC_MIN_FLATTENED: u64 = 1_000;
+/// Minimum flattened instruction reduction required to keep a specialized
+/// Kernel version.
+const SPEC_MIN_SAVED: u64 = 400;
+
+/// Fixed `Int` or `Bool` literal selector parameter value used as a cache key
+/// for literal-parameter Kernel specialization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) enum SpecConst {
+    Int(i32),
+    Bool(bool),
+}
+
+impl SpecConst {
+    fn from_value(value: &Value) -> Option<Self> {
+        match *value {
+            Value::Int(n) => Some(Self::Int(n)),
+            Value::Bool(b) => Some(Self::Bool(b)),
+            _ => None,
+        }
+    }
+
+    fn to_value(self) -> Value {
+        match self {
+            Self::Int(n) => Value::Int(n),
+            Self::Bool(b) => Value::Bool(b),
+        }
+    }
+}
+
+/// Cache key identifying a Kernel specialized on a sorted set of fixed
+/// literal/default selector parameter values at a specific generation.
+pub(super) type SpecKey = (KernelId, Generation, Vec<(u32, SpecConst)>);
+
 /// One executing unit predicted ahead of a graph's first evaluation
 /// ([`Evaluator::plan_ahead`]): its representative node, that node's raw
 /// Kernel id, the executing [`KernelVersion`] (fused when fusion applies), and
@@ -468,11 +504,14 @@ impl Evaluator {
             .collect();
         if !self.fusion {
             self.fused.clear();
+            self.specialized.clear();
+            self.specialized_declined.clear();
             self.forget_pending(runtime, |_| false);
             let executing = Arc::new(groups);
             self.last_plan = Some((key, Arc::clone(&executing)));
             return Ok(executing);
         }
+        self.specialize_groups(&mut groups, runtime);
         // How many readers each output has: bindings and graph outputs.
         let mut readers: BTreeMap<(NodeId, String), usize> = BTreeMap::new();
         let mut count = |source: &Source| {
@@ -1230,6 +1269,99 @@ impl Evaluator {
         Ok(executing)
     }
 
+    /// Specializes heavy Kernels whose literal or default `Int`/`Bool`
+    /// parameters drive control-flow branches, pruning unreachable arms ahead
+    /// of fusion and device shader compilation.
+    fn specialize_groups(&mut self, groups: &mut [Group], runtime: &mut Runtime) {
+        let mut active_keys: BTreeSet<SpecKey> = BTreeSet::new();
+        for group in groups.iter_mut() {
+            let Some(module) = group.version.module() else {
+                continue;
+            };
+            let before_flat = entelechy_ir::flattened_instructions(module);
+            if before_flat < SPEC_MIN_FLATTENED {
+                continue;
+            }
+            let mask = entelechy_ir::selector_param_mask(module);
+            if mask == 0 {
+                continue;
+            }
+            let mut fixed = Vec::new();
+            for (k, param) in module.manifest.params.iter().enumerate() {
+                if k >= 64 || (mask & (1u64 << k)) == 0 {
+                    continue;
+                }
+                let literal = match group.node.params.get(&param.name) {
+                    Some(ParamValue::Literal(val)) => {
+                        entelechy_ir::value_as(val, param.ty, &module.structs)
+                            .and_then(|v| SpecConst::from_value(&v))
+                    }
+                    None => SpecConst::from_value(&param.default),
+                    Some(ParamValue::Graph(_)) => None,
+                };
+                if let Some(c) = literal {
+                    fixed.push((k as u32, c));
+                }
+            }
+            if fixed.is_empty() {
+                continue;
+            }
+            let spec_key: SpecKey = (
+                group.node.kernel.clone(),
+                group.version.generation(),
+                fixed.clone(),
+            );
+            active_keys.insert(spec_key.clone());
+            if self.specialized_declined.contains(&spec_key) {
+                continue;
+            }
+            if let Some(cached) = self.specialized.get(&spec_key) {
+                group.version = Arc::clone(cached);
+                if let Some(first) = group.parts.first_mut() {
+                    first.1 = cached.generation();
+                }
+                continue;
+            }
+            let fixed_values: Vec<(u32, Value)> =
+                fixed.iter().map(|&(idx, c)| (idx, c.to_value())).collect();
+            let Some(mut specialized) = entelechy_ir::specialize_params(module, &fixed_values)
+            else {
+                self.specialized_declined.insert(spec_key);
+                continue;
+            };
+            let after_flat = entelechy_ir::flattened_instructions(&specialized);
+            if after_flat.saturating_mul(3) > before_flat.saturating_mul(2)
+                || after_flat.saturating_add(SPEC_MIN_SAVED) > before_flat
+            {
+                self.specialized_declined.insert(spec_key);
+                continue;
+            }
+            let id = specialized_id(&group.node.kernel, &fixed);
+            specialized.manifest.id = id.clone();
+            let Ok(validated) = entelechy_ir::validate(specialized) else {
+                self.specialized_declined.insert(spec_key);
+                continue;
+            };
+            let source = format!("// specialized: {} ({fixed:?})\n", group.node.kernel);
+            match runtime.prepare_module(validated, &source) {
+                Ok(candidate) => {
+                    let version = runtime.detach(candidate, id);
+                    self.specialized.insert(spec_key, Arc::clone(&version));
+                    group.version = Arc::clone(&version);
+                    if let Some(first) = group.parts.first_mut() {
+                        first.1 = version.generation();
+                    }
+                }
+                Err(_) => {
+                    self.specialized_declined.insert(spec_key);
+                }
+            }
+        }
+        self.specialized.retain(|k, _| active_keys.contains(k));
+        self.specialized_declined
+            .retain(|k| active_keys.contains(k));
+    }
+
     /// Runs `times = N` with a `carry` (N nodes, each chained to the one
     /// before on one port) as one repeated execution; intermediates are
     /// never made. The last node keeps its name and output.
@@ -1760,6 +1892,48 @@ pub(super) fn fused_id(node: &NodeId) -> KernelId {
         segment
     };
     KernelId::new(&format!("fused.{segment}"), 1).expect("sanitized segment forms a valid id")
+}
+
+/// The id a literal-selector specialized Kernel executes under:
+/// `spec.<kernel>_p<idx>_<val>@<version>`.
+fn specialized_id(kernel: &KernelId, fixed: &[(u32, SpecConst)]) -> KernelId {
+    use std::hash::{Hash, Hasher};
+    let mut segment: String = kernel
+        .name()
+        .chars()
+        .map(|c| match c.to_ascii_lowercase() {
+            c @ ('a'..='z' | '0'..='9' | '_') => c,
+            _ => '_',
+        })
+        .collect();
+    if segment.starts_with(|c: char| c.is_ascii_digit()) || segment.is_empty() {
+        segment.insert(0, 'k');
+    }
+    let mut suffix = String::new();
+    for &(idx, val) in fixed {
+        suffix.push_str("_p");
+        suffix.push_str(&idx.to_string());
+        suffix.push('_');
+        match val {
+            SpecConst::Int(n) if n < 0 => {
+                suffix.push('n');
+                suffix.push_str(&n.unsigned_abs().to_string());
+            }
+            SpecConst::Int(n) => suffix.push_str(&n.to_string()),
+            SpecConst::Bool(true) => suffix.push('t'),
+            SpecConst::Bool(false) => suffix.push('f'),
+        }
+    }
+    if segment.len() + suffix.len() > 80 {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        kernel.hash(&mut hasher);
+        fixed.hash(&mut hasher);
+        let hash = hasher.finish();
+        segment.truncate(48);
+        suffix = format!("_{hash:016x}");
+    }
+    KernelId::new(&format!("spec.{segment}{suffix}"), kernel.version())
+        .expect("sanitized specialized segment forms a valid id")
 }
 
 /// A graph parameter's value: the caller's override, or its default.

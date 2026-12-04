@@ -195,6 +195,7 @@ pub fn emit_full_with_caps(
         let _ = writeln!(out, "var<private> tile_origin: vec2<i32>;");
     }
     emit_functions(module, half, &mut out);
+    let outline = OutlineInfo::compute(module);
     for (index, function) in module.functions.iter().enumerate() {
         if shader_f16 && function.name == entelechy_ir::QUANTIZE_F16_FN {
             let _ = writeln!(
@@ -220,6 +221,7 @@ pub fn emit_full_with_caps(
                 longs,
                 false,
                 shader_f16,
+                &outline,
             );
             let tile_w = tile_wg + 2 * radius;
             let tile_n = tile_w * tile_w;
@@ -247,6 +249,7 @@ fn {name}(a0: vec2<f32>, a1: vec2<f32>) -> {ret_ty} {{
             longs,
             false,
             shader_f16,
+            &outline,
         );
         out.push('\n');
     }
@@ -261,16 +264,19 @@ fn {name}(a0: vec2<f32>, a1: vec2<f32>) -> {ret_ty} {{
         longs,
         subgroup_group,
         shader_f16,
+        &outline,
     );
     if let Some(merge) = &module.merge {
         emit_function(
             &mut out, module, merge, "merge", false, packs, textured, longs, false, shader_f16,
+            &outline,
         );
     }
     let flush = flush_fail(module);
     if let Some(init) = &module.init {
         emit_function(
             &mut out, module, init, "init", false, packs, textured, longs, false, shader_f16,
+            &outline,
         );
         // Ordered work: one invocation walks the rows, carrying the value.
         let _ = writeln!(

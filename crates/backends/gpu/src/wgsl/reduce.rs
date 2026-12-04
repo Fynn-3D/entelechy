@@ -190,6 +190,7 @@ pub fn emit_reduce_with_caps(
 }}",
         wgsl_type(element_ty)
     );
+    let outline = OutlineInfo::compute(module);
     for (index, function) in module.functions.iter().enumerate() {
         emit_function(
             &mut out,
@@ -202,6 +203,7 @@ pub fn emit_reduce_with_caps(
             longs,
             false,
             shader_f16,
+            &outline,
         );
         out.push('\n');
     }
@@ -216,6 +218,7 @@ pub fn emit_reduce_with_caps(
         longs,
         false,
         shader_f16,
+        &outline,
     );
     let element = wgsl_type(element_ty);
     match strategy {

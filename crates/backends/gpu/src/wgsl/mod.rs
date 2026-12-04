@@ -15,6 +15,7 @@ use entelechy_ir::{
 mod emitter;
 pub(crate) use emitter::speculable;
 mod map;
+mod outline;
 mod prefix;
 mod prelude;
 mod prune;
@@ -24,6 +25,7 @@ mod storage;
 
 use emitter::*;
 pub use map::*;
+use outline::*;
 pub use prefix::*;
 use prelude::*;
 pub use prune::pruned;

@@ -14,6 +14,7 @@ pub(crate) fn emit_function(
     longs: Longs,
     subgroup_group: bool,
     shader_f16: bool,
+    outline: &OutlineInfo,
 ) {
     let args = if entry && module.manifest.mode == Mode::Scan {
         format!(
@@ -51,6 +52,11 @@ pub(crate) fn emit_function(
         &mut const_safe_div,
         &mut const_nonzero_int,
     );
+    let total_uses = if outline.is_enabled() {
+        count_function_uses(function)
+    } else {
+        std::collections::HashMap::new()
+    };
     let mut emitter = Emitter {
         types,
         const_f32s,
@@ -66,6 +72,9 @@ pub(crate) fn emit_function(
         group_look: false,
         subgroup_group,
         shader_f16,
+        outline,
+        total_uses,
+        next_batch: 0,
     };
     emitter.instructions(&function.body, 1);
     if stores {
@@ -257,6 +266,12 @@ pub(crate) struct Emitter<'a> {
     subgroup_group: bool,
     /// Whether native `SHADER_F16` `array<f16>` storage bindings are active.
     shader_f16: bool,
+    /// Per-module multi-call outlining metadata for heavy flattened shaders.
+    outline: &'a OutlineInfo,
+    /// Total uses per `ValueId` in `function` (populated only when outlining).
+    total_uses: std::collections::HashMap<u32, usize>,
+    /// Monotonic batch counter within `function` for unique WGSL local names.
+    next_batch: u32,
 }
 
 /// Whether `body` holds an exchange, in nested blocks too.
@@ -369,8 +384,97 @@ impl Emitter<'_> {
     }
 
     fn instructions(&mut self, instructions: &[Instruction], depth: usize) {
-        for instruction in instructions {
-            self.instruction(instruction, depth);
+        if !self.outline.is_enabled() {
+            for instruction in instructions {
+                self.instruction(instruction, depth);
+            }
+            return;
+        }
+        let mut i = 0;
+        while i < instructions.len() {
+            if let Some(batch) = find_batch(instructions, i, self.outline, &self.total_uses) {
+                self.emit_call_batch(instructions, &batch, depth);
+                i = batch.end + 1;
+            } else {
+                self.instruction(&instructions[i], depth);
+                i += 1;
+            }
+        }
+    }
+
+    /// Emits a validated straight-line batch of calls to one helper as an
+    /// `OPAQUE_ONE`-bounded loop with a single call site so DXC cannot inline
+    /// `K` duplicate copies of the callee into `main()`.
+    fn emit_call_batch(&mut self, instructions: &[Instruction], batch: &CallBatch, depth: usize) {
+        let b = self.next_batch;
+        self.next_batch += 1;
+        for &idx in &batch.hoisted {
+            self.instruction(&instructions[idx], depth);
+        }
+        let ret_ty = wgsl_type(batch.ret_ty);
+        let count = batch.calls.len();
+        for j in 0..count {
+            self.line(depth, &format!("var br{b}_{j}: {ret_ty};"));
+        }
+        self.line(
+            depth,
+            &format!("for (var bi{b}: i32 = 0; bi{b} < {count}i * i32({OPAQUE_ONE}); bi{b} = bi{b} + 1) {{"),
+        );
+        let arg_tys = &self.module.functions[batch.callee as usize].args;
+        let arg_names: Vec<String> = (0..arg_tys.len())
+            .map(|m| {
+                let name = format!("ba{b}_{m}");
+                self.line(
+                    depth + 1,
+                    &format!("var {name}: {};", wgsl_type(arg_tys[m])),
+                );
+                name
+            })
+            .collect();
+        let has_setup = batch.calls.iter().any(|(_, _, setup)| !setup.is_empty());
+        if !arg_names.is_empty() || has_setup {
+            self.line(depth + 1, &format!("switch (bi{b}) {{"));
+            for (j, (_, args, setup)) in batch.calls.iter().enumerate() {
+                let case = if j + 1 == count {
+                    "default".to_owned()
+                } else {
+                    format!("case {j}i")
+                };
+                self.line(depth + 2, &format!("{case}: {{"));
+                for &idx in setup {
+                    self.instruction(&instructions[idx], depth + 3);
+                }
+                for (name, arg) in arg_names.iter().zip(args.iter()) {
+                    self.line(depth + 3, &format!("{name} = v{};", arg.0));
+                }
+                self.line(depth + 2, "}");
+            }
+            self.line(depth + 1, "}");
+        }
+        self.line(
+            depth + 1,
+            &format!(
+                "let bv{b}: {ret_ty} = {}({});",
+                function_name(batch.callee as usize),
+                arg_names.join(", ")
+            ),
+        );
+        self.line(depth + 1, &format!("switch (bi{b}) {{"));
+        for j in 0..count {
+            let case = if j + 1 == count {
+                "default".to_owned()
+            } else {
+                format!("case {j}i")
+            };
+            self.line(depth + 2, &format!("{case}: {{ br{b}_{j} = bv{b}; }}"));
+        }
+        self.line(depth + 1, "}");
+        self.line(depth, "}");
+        for (j, (res_id, _, _)) in batch.calls.iter().enumerate() {
+            self.line(depth, &format!("let v{}: {ret_ty} = br{b}_{j};", res_id.0));
+        }
+        for &idx in &batch.deferred {
+            self.instruction(&instructions[idx], depth);
         }
     }
 

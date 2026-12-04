@@ -288,30 +288,44 @@ pub(super) const TURN: std::time::Duration = std::time::Duration::from_millis(12
 /// flight so Windows DXC / Dawn never saturates past Chrome's GPU watchdog.
 const WARM_AHEAD: usize = 4;
 
+/// Estimated shader compile weight for LPT (longest-processing-time-first)
+/// heavy-shader ordering in page turn queues.
+fn shader_compile_weight(version: &entelechy_kernel::KernelVersion) -> u64 {
+    version.module().map_or(0, |m| {
+        let flat = entelechy_ir::flattened_instructions(m);
+        let total = entelechy_ir::sizes(m).total() as u64;
+        flat.max(total)
+    })
+}
+
 /// Whether `version` is heavy enough that only one such shader should compile
 /// in flight at a time in a browser page (Windows DXC / Dawn watchdog guard).
 fn is_heavy_shader(version: &entelechy_kernel::KernelVersion) -> bool {
-    version
-        .module()
-        .is_some_and(|m| m.typical_work() > 8_000 || m.functions.len() > 20)
+    version.module().is_some_and(|m| {
+        m.typical_work() > 8_000
+            || m.functions.len() > 20
+            || entelechy_ir::flattened_instructions(m) > 4_000
+    })
 }
 
 /// Interleaves heavy and light shaders (`1` heavy followed by `WARM_AHEAD - 1`
-/// light shaders) so light shaders compile concurrently on idle compiler
-/// threads behind each heavy shader without ever placing two heavy shaders in
-/// flight together.
+/// light shaders) with heavy shaders ordered longest-first (LPT) so large
+/// shaders start compiling immediately while light shaders compile concurrently
+/// on idle compiler threads without ever placing two heavy shaders in flight.
 fn interleave_heavy_and_light(
     versions: Vec<Arc<entelechy_kernel::KernelVersion>>,
 ) -> Vec<Arc<entelechy_kernel::KernelVersion>> {
-    let mut heavy = VecDeque::new();
+    let mut heavy_vec = Vec::new();
     let mut light = VecDeque::new();
     for version in versions {
         if is_heavy_shader(&version) {
-            heavy.push_back(version);
+            heavy_vec.push(version);
         } else {
             light.push_back(version);
         }
     }
+    heavy_vec.sort_by_key(|a| std::cmp::Reverse(shader_compile_weight(a)));
+    let mut heavy = VecDeque::from(heavy_vec);
     if heavy.is_empty() || light.is_empty() {
         return heavy.into_iter().chain(light).collect();
     }

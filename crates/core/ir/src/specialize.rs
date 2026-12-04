@@ -1334,6 +1334,169 @@ fn remap_op(op: Op, alias: &HashMap<u32, ValueId>) -> Op {
     }
 }
 
+/// Returns a bitmask of `Int`/`Bool` Kernel parameter indices (`0..64`) in
+/// `module.manifest.params` that directly or transitively drive an `Op::If`
+/// condition or `Op::Match` scrutinee anywhere in the module.
+pub fn selector_param_mask(module: &crate::Module) -> u64 {
+    fn walk_params(
+        body: &[Instruction],
+        branch_masks: &[u64],
+        deps: &mut HashMap<u32, u64>,
+        mask: &mut u64,
+    ) {
+        for inst in body {
+            let dep = match &inst.op {
+                Op::Param(p) if *p < 64 && matches!(inst.ty, Type::Int | Type::Bool) => 1u64 << *p,
+                Op::Unary(_, a) => deps.get(&a.0).copied().unwrap_or(0),
+                Op::Binary(_, a, b) => {
+                    deps.get(&a.0).copied().unwrap_or(0) | deps.get(&b.0).copied().unwrap_or(0)
+                }
+                Op::If {
+                    condition,
+                    then,
+                    otherwise,
+                } => {
+                    let cdep = deps.get(&condition.0).copied().unwrap_or(0);
+                    *mask |= cdep;
+                    walk_params(&then.body, branch_masks, deps, mask);
+                    walk_params(&otherwise.body, branch_masks, deps, mask);
+                    if matches!(inst.ty, Type::Int | Type::Bool) {
+                        cdep | deps.get(&then.result.0).copied().unwrap_or(0)
+                            | deps.get(&otherwise.result.0).copied().unwrap_or(0)
+                    } else {
+                        0
+                    }
+                }
+                Op::Match {
+                    scrutinee,
+                    arms,
+                    otherwise,
+                } => {
+                    let sdep = deps.get(&scrutinee.0).copied().unwrap_or(0);
+                    *mask |= sdep;
+                    let mut out_dep = sdep;
+                    for (_, arm) in arms {
+                        walk_params(&arm.body, branch_masks, deps, mask);
+                        out_dep |= deps.get(&arm.result.0).copied().unwrap_or(0);
+                    }
+                    walk_params(&otherwise.body, branch_masks, deps, mask);
+                    out_dep |= deps.get(&otherwise.result.0).copied().unwrap_or(0);
+                    if matches!(inst.ty, Type::Int | Type::Bool) {
+                        out_dep
+                    } else {
+                        0
+                    }
+                }
+                Op::Call(callee, args) => {
+                    let sub_mask = branch_masks.get(*callee as usize).copied().unwrap_or(0);
+                    if sub_mask != 0 {
+                        for (slot, arg) in args.iter().enumerate() {
+                            if slot < 64 && (sub_mask & (1u64 << slot)) != 0 {
+                                *mask |= deps.get(&arg.0).copied().unwrap_or(0);
+                            }
+                        }
+                    }
+                    0
+                }
+                op => {
+                    op.for_each_block(|block| walk_params(&block.body, branch_masks, deps, mask));
+                    0
+                }
+            };
+            if dep != 0 {
+                deps.insert(inst.id.0, dep);
+            }
+        }
+    }
+
+    if module
+        .manifest
+        .params
+        .iter()
+        .all(|p| !matches!(p.ty, Type::Int | Type::Bool))
+    {
+        return 0;
+    }
+    let mut branch_masks = Vec::with_capacity(module.functions.len());
+    for function in &module.functions {
+        let mask = compute_branch_arg_mask(function, &branch_masks);
+        branch_masks.push(mask);
+    }
+    let mut param_mask = 0u64;
+    for function in module
+        .functions
+        .iter()
+        .chain(std::iter::once(&module.entry))
+        .chain(&module.merge)
+        .chain(&module.init)
+    {
+        let mut deps = HashMap::new();
+        walk_params(&function.body, &branch_masks, &mut deps, &mut param_mask);
+    }
+    param_mask
+}
+
+/// Specializes `module` by replacing each fixed `Int`/`Bool` selector parameter
+/// in `fixed` with its constant literal and re-running the IR optimizer so dead
+/// branches and unreachable helpers fold away.
+///
+/// The returned module keeps `module.manifest` verbatim so node bindings,
+/// uniform layouts, and diagnostics remain unchanged. Returns `None` when none
+/// of `fixed` drives a branch in `module`.
+pub fn specialize_params(module: &crate::Module, fixed: &[(u32, Value)]) -> Option<crate::Module> {
+    fn substitute_body(body: &mut [Instruction], table: &HashMap<u32, Value>) {
+        for inst in body {
+            if let Op::Param(p) = inst.op
+                && let Some(val) = table.get(&p)
+            {
+                inst.op = Op::Const(val.clone());
+            } else {
+                inst.op
+                    .for_each_block_mut(|block| substitute_body(&mut block.body, table));
+            }
+        }
+    }
+
+    if module.accounted() {
+        return None;
+    }
+    let mask = selector_param_mask(module);
+    if mask == 0 {
+        return None;
+    }
+    let mut table = HashMap::new();
+    for (idx, val) in fixed {
+        if *idx >= 64 || (mask & (1u64 << *idx)) == 0 {
+            continue;
+        }
+        let Some(param) = module.manifest.params.get(*idx as usize) else {
+            continue;
+        };
+        let matches_ty = matches!(
+            (param.ty, val),
+            (Type::Int, Value::Int(_)) | (Type::Bool, Value::Bool(_))
+        );
+        if matches_ty {
+            table.insert(*idx, val.clone());
+        }
+    }
+    if table.is_empty() {
+        return None;
+    }
+    let mut specialized = module.clone();
+    for function in &mut specialized.functions {
+        substitute_body(&mut function.body, &table);
+    }
+    substitute_body(&mut specialized.entry.body, &table);
+    if let Some(merge) = &mut specialized.merge {
+        substitute_body(&mut merge.body, &table);
+    }
+    if let Some(init) = &mut specialized.init {
+        substitute_body(&mut init.body, &table);
+    }
+    Some(crate::optimize::optimize(specialized))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1938,6 +2101,156 @@ mod tests {
         assert!(
             has_div,
             "potentially failing division in arm must be preserved"
+        );
+    }
+
+    #[test]
+    fn specialize_params_prunes_dead_branches_and_helpers_and_preserves_manifest() {
+        // Two heavy-ish branches behind a helper taking `param kind`, called
+        // twice from entry (like finite-difference `pbr_normal`).
+        let arm_body = |mult: f32| Function {
+            name: format!("arm_{mult}"),
+            args: vec![Type::Float],
+            body: vec![
+                inst(0, Type::Float, Op::Arg(0)),
+                inst(1, Type::Float, Op::Const(Value::Float(mult))),
+                inst(
+                    2,
+                    Type::Float,
+                    Op::Binary(BinaryOp::Mul, ValueId(0), ValueId(1)),
+                ),
+                inst(3, Type::Float, Op::Const(Value::Float(1.0))),
+                inst(
+                    4,
+                    Type::Float,
+                    Op::Binary(BinaryOp::Add, ValueId(2), ValueId(3)),
+                ),
+            ],
+            results: vec![ValueId(4)],
+            bindings: vec![],
+        };
+        let dispatch = Function {
+            name: "dispatch".into(),
+            args: vec![Type::Float, Type::Int],
+            body: vec![
+                inst(0, Type::Float, Op::Arg(0)),
+                inst(1, Type::Int, Op::Arg(1)),
+                inst(2, Type::Int, Op::Const(Value::Int(0))),
+                inst(
+                    3,
+                    Type::Bool,
+                    Op::Binary(BinaryOp::Equal, ValueId(1), ValueId(2)),
+                ),
+                inst(
+                    4,
+                    Type::Float,
+                    Op::If {
+                        condition: ValueId(3),
+                        then: Block {
+                            body: vec![inst(5, Type::Float, Op::Call(0, vec![ValueId(0)]))],
+                            result: ValueId(5),
+                        },
+                        otherwise: Block {
+                            body: vec![inst(6, Type::Float, Op::Call(1, vec![ValueId(0)]))],
+                            result: ValueId(6),
+                        },
+                    },
+                ),
+            ],
+            results: vec![ValueId(4)],
+            bindings: vec![],
+        };
+        let entry = Function {
+            name: "entry".into(),
+            args: vec![],
+            body: vec![
+                inst(0, Type::Float, Op::Sample(0)),
+                inst(1, Type::Int, Op::Param(0)),
+                inst(2, Type::Float, Op::Call(2, vec![ValueId(0), ValueId(1)])),
+                inst(3, Type::Float, Op::Const(Value::Float(0.5))),
+                inst(
+                    4,
+                    Type::Float,
+                    Op::Binary(BinaryOp::Add, ValueId(0), ValueId(3)),
+                ),
+                inst(5, Type::Float, Op::Call(2, vec![ValueId(4), ValueId(1)])),
+                inst(
+                    6,
+                    Type::Float,
+                    Op::Binary(BinaryOp::Sub, ValueId(5), ValueId(2)),
+                ),
+            ],
+            results: vec![ValueId(6)],
+            bindings: vec![],
+        };
+        let module = Module {
+            manifest: Manifest {
+                id: KernelId::new("test.spec_params", 1).unwrap(),
+                mode: Mode::Map,
+                requires: [Capability::FieldRead, Capability::FieldWrite]
+                    .into_iter()
+                    .collect(),
+                inputs: vec![Port {
+                    name: "x".into(),
+                    ty: PortType {
+                        element: Type::Float,
+                        shape: Shape::Rows,
+                        schema: Schema::new(vec![Scalar::Float]),
+                    },
+                }],
+                outputs: vec![Port {
+                    name: "result".into(),
+                    ty: PortType {
+                        element: Type::Float,
+                        shape: Shape::Rows,
+                        schema: Schema::new(vec![Scalar::Float]),
+                    },
+                }],
+                params: vec![
+                    crate::Param {
+                        name: "kind".into(),
+                        ty: Type::Int,
+                        default: Value::Int(0),
+                    },
+                    crate::Param {
+                        name: "unused_int".into(),
+                        ty: Type::Int,
+                        default: Value::Int(7),
+                    },
+                ],
+                memories: vec![],
+                budget: crate::DEFAULT_BUDGET,
+            },
+            structs: vec![],
+            functions: vec![arm_body(2.0), arm_body(5.0), dispatch],
+            entry,
+            merge: None,
+            init: None,
+        };
+        validate(module.clone()).expect("base module validates");
+
+        assert_eq!(selector_param_mask(&module), 1u64);
+        assert!(
+            specialize_params(&module, &[(1, Value::Int(9))]).is_none(),
+            "non-selector param must not specialize"
+        );
+
+        let before_flat = crate::flattened_instructions(&module);
+        let spec = specialize_params(&module, &[(0, Value::Int(1))])
+            .expect("selector param must specialize");
+        validate(spec.clone()).expect("specialized module validates");
+        assert_eq!(
+            spec.manifest.params, module.manifest.params,
+            "manifest params must remain verbatim"
+        );
+        assert!(
+            crate::flattened_instructions(&spec) < before_flat,
+            "flattened instructions must shrink after pruning dead branch"
+        );
+        assert!(
+            spec.functions.is_empty(),
+            "specialized constant-selector arm should inline and prune dead helpers: {:?}",
+            spec.functions.iter().map(|f| &f.name).collect::<Vec<_>>()
         );
     }
 }

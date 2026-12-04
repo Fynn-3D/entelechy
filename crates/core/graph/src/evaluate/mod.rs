@@ -320,6 +320,12 @@ pub struct Evaluator {
     fusion: bool,
     pinned: BTreeSet<NodeId>,
     fused: BTreeMap<NodeId, Fused>,
+    /// Literal-selector specialized Kernel versions shared across nodes with
+    /// matching `(KernelId, Generation, fixed selector params)`.
+    specialized: BTreeMap<plan::SpecKey, Arc<KernelVersion>>,
+    /// Literal-selector specialization attempts that did not shrink enough to
+    /// justify a dedicated pipeline, remembered per generation.
+    specialized_declined: BTreeSet<plan::SpecKey>,
     /// Groups fusion declined, by consumer, at their generations, with
     /// why; retried when one changes.
     declined: BTreeMap<NodeId, (Members, String)>,
@@ -517,6 +523,8 @@ impl Evaluator {
         self.drop_in_flight(&mut released, runtime);
         let (cache, committed) = self.ledger.take_all();
         self.fused.clear();
+        self.specialized.clear();
+        self.specialized_declined.clear();
         self.routed.clear();
         self.alike.clear();
         self.alike_state.clear();

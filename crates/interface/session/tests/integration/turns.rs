@@ -962,3 +962,193 @@ fn warm_finishing_serializes_heavy_shaders_while_warming_light_shaders_in_parall
     assert_eq!(device.finished.lock().unwrap().len(), 10);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn literal_selector_specialization_warms_pruned_kernels_and_orders_heavy_lpt() {
+    use std::sync::{Mutex, OnceLock};
+
+    use entelechy_abi::{Handle, Invocation, Scope};
+    use entelechy_ir::Validated;
+    use entelechy_kernel::{Backend, ExecutionError, Prepared, Runtime};
+
+    #[derive(Default)]
+    struct RecordingDevice {
+        warmed: Mutex<Vec<String>>,
+        finished: Mutex<Vec<String>>,
+    }
+    struct Slot {
+        inner: Box<dyn Prepared>,
+        id: String,
+        warmed: OnceLock<()>,
+        built: OnceLock<()>,
+    }
+    impl Prepared for Slot {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+    impl Backend for &'static RecordingDevice {
+        fn name(&self) -> &'static str {
+            "gpu"
+        }
+        fn prepare(&self, module: &Validated) -> Result<Box<dyn Prepared>, String> {
+            Ok(Box::new(Slot {
+                inner: entelechy_cpu::CpuBackend.prepare(module)?,
+                id: module.manifest.id.to_string(),
+                warmed: OnceLock::new(),
+                built: OnceLock::new(),
+            }))
+        }
+        fn warm(&self, prepared: &dyn Prepared) {
+            let slot = prepared.as_any().downcast_ref::<Slot>().unwrap();
+            if slot.built.get().is_some() {
+                return;
+            }
+            slot.warmed.get_or_init(|| {
+                self.warmed.lock().unwrap().push(slot.id.clone());
+            });
+        }
+        fn finish(&self, prepared: &dyn Prepared) {
+            let slot = prepared.as_any().downcast_ref::<Slot>().unwrap();
+            slot.built.get_or_init(|| {
+                self.finished.lock().unwrap().push(slot.id.clone());
+            });
+        }
+        fn finished(&self, prepared: &dyn Prepared) -> bool {
+            prepared
+                .as_any()
+                .downcast_ref::<Slot>()
+                .is_none_or(|slot| slot.built.get().is_some())
+        }
+        fn execute(
+            &self,
+            prepared: &dyn Prepared,
+            module: &Validated,
+            invocation: &Invocation,
+            scope: &mut Scope<'_>,
+        ) -> Result<Vec<Handle>, ExecutionError> {
+            let inner = &prepared.as_any().downcast_ref::<Slot>().unwrap().inner;
+            Backend::execute(
+                &entelechy_cpu::CpuBackend,
+                inner.as_ref(),
+                module,
+                invocation,
+                scope,
+            )
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("entelechy-turns-spec-lpt-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Heavy uber-shader with 3 branches driven by `param kind`, called by two
+    // nodes with literal `kind = 1` (shared) and one with `kind = 2`. Plus two
+    // heavy non-specialized kernels where the heavier one sits AFTER the lighter
+    // one in graph order to verify LPT ordering.
+    let mut text = String::new();
+    for b in 0..3 {
+        text.push_str(&format!(
+            "fn branch{b}(x: Float) -> Float {{\n    let a0 = x + {}.0;\n",
+            b + 1
+        ));
+        for k in 1..40 {
+            text.push_str(&format!(
+                "    let a{k} = sin(a{} * 1.{k} + {}.0) * 0.5 + a{};\n",
+                k - 1,
+                b + 1,
+                k - 1
+            ));
+        }
+        text.push_str("    return a39;\n}\n");
+    }
+    text.push_str(
+        "fn pick(x: Float, k: Int) -> Float {\n\
+         if k == 0 { return branch0(x); }\n\
+         if k == 1 { return branch1(x); }\n\
+         return branch2(x);\n\
+         }\n\
+         kernel t.uber@1 {\n\
+             requires { field.write; }\n\
+             param kind: Int = 0;\n\
+             output result: Rows<Float>;\n\
+             compute {\n\
+                 let x = float(element()) * 0.01;\n\
+                 return pick(x, kind) + pick(x + 0.1, kind) + pick(x + 0.2, kind) + pick(x + 0.3, kind);\n\
+             }\n\
+         }\n",
+    );
+    text.push_str(
+        "kernel t.heavy_small@1 { requires { field.write; } output result: Rows<Float>; \
+         compute { return loop 9000 with acc = float(element()) { acc + 0.001 }; } }\n",
+    );
+    text.push_str("fn work_big(x: Float) -> Float {\n    let b0 = x + 1.0;\n");
+    for k in 1..120 {
+        text.push_str(&format!("    let b{k} = b{} * 0.99 + 0.01;\n", k - 1));
+    }
+    text.push_str("    return b119;\n}\n");
+    text.push_str(
+        "kernel t.heavy_big@1 { requires { field.write; } output result: Rows<Float>; \
+         compute { let x = float(element()); return loop 9000 with acc = x { work_big(acc) + work_big(acc + 1.0) }; } }\n",
+    );
+    text.push_str(
+        "kernel t.join@1 { requires { field.read; field.write; } \
+         input u1a: Rows<Float>; input u1b: Rows<Float>; input u2: Rows<Float>; \
+         input hs: Rows<Float>; input hb: Rows<Float>; output result: Rows<Float>; \
+         compute { return at(u1a, 0) + at(u1b, 0) + at(u2, 0) + at(hs, 0) + at(hb, 0); } }\n",
+    );
+    text.push_str(
+        "node u1a: t.uber@1 { kind = 1; domain = 64; }\n\
+         node u1b: t.uber@1 { kind = 1; domain = 64; }\n\
+         node u2: t.uber@1 { kind = 2; domain = 64; }\n\
+         node hs: t.heavy_small@1 { domain = 64; }\n\
+         node hb: t.heavy_big@1 { domain = 64; }\n\
+         node out: t.join@1 { u1a <- u1a.result; u1b <- u1b.result; u2 <- u2.result; hs <- hs.result; hb <- hb.result; domain = 64; }\n\
+         output result <- out.result;\n",
+    );
+    std::fs::write(dir.join("scene.esn"), text).unwrap();
+
+    let device: &'static RecordingDevice = Box::leak(Box::default());
+    let mut runtime = Runtime::with_backends(
+        1 << 20,
+        Box::new(device),
+        Some(Box::new(entelechy_cpu::CpuBackend)),
+    );
+    runtime.set_small(0);
+    let mut session = Session::open_with(&dir.join("scene.esn"), None, runtime);
+    session.prepare_in_turns();
+    for _ in 0..40 {
+        session.sync_a_turn();
+        if !session.scene_waiting() {
+            break;
+        }
+    }
+    assert!(!session.scene_waiting());
+    let warmed = device.warmed.lock().unwrap().clone();
+    assert!(
+        !warmed.iter().any(|id| id == "t.uber@1"),
+        "raw unspecialized uber-shader must never warm: {warmed:?}"
+    );
+    assert_eq!(
+        warmed
+            .iter()
+            .filter(|id| id.as_str() == "spec.t_uber_p0_1@1")
+            .count(),
+        1,
+        "u1a and u1b must share one specialized kind=1 kernel: {warmed:?}"
+    );
+    assert!(
+        warmed.iter().any(|id| id == "spec.t_uber_p0_2@1"),
+        "u2 must warm specialized kind=2 kernel: {warmed:?}"
+    );
+    let hb_at = warmed.iter().position(|id| id == "t.heavy_big@1").unwrap();
+    let hs_at = warmed
+        .iter()
+        .position(|id| id == "t.heavy_small@1")
+        .unwrap();
+    assert!(
+        hb_at < hs_at,
+        "heavier shader must warm before lighter heavy shader (LPT): {warmed:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

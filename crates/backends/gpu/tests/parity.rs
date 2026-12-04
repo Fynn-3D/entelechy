@@ -10988,3 +10988,135 @@ fn float_fastpaths_pow_branchless_atan2_and_vec_word_storage_match_cpu() {
         }
     }
 }
+
+#[test]
+fn wgsl_multi_call_outlining_matches_cpu_and_preserves_failure_order() {
+    use entelechy_abi::{FieldData, Scalar, Schema};
+    // Build a heavy multi-level call DAG (> 2,000 flattened instructions) like
+    // procedural PBR / SDF finite-difference normals: 4 calls to `leaf`, 4 calls
+    // to `mid` with checked integer setup + float post-processing, and 4 calls
+    // to `top` from `compute`.
+    let source = "
+fn leaf(x: Float, f: Int, s: Int) -> Float {
+    let p = x * float(f);
+    let ix = int(floor(p));
+    let w0 = ((ix % f) + f) % f;
+    let w1 = (((ix + 1) % f) + f) % f;
+    let h0 = float((w0 * 374761 + s * 127) & 1023) / 1024.0;
+    let h1 = float((w1 * 374761 + s * 127) & 1023) / 1024.0;
+    let u = fract(p);
+    let sm = u * u * (3.0 - 2.0 * u);
+    let a = mix(h0, h1, sm);
+    let b = sin(a * 6.283185 + float(s) * 0.1) * 0.5 + 0.5;
+    let c = cos(b * 3.14159 + u) * 0.5 + 0.5;
+    return a * 0.5 + b * 0.3 + c * 0.2;
+}
+fn mid(x: Float, f: Int, s: Int) -> Float {
+    let v0 = 1.0 - abs(leaf(x, f, s) * 2.0 - 1.0);
+    let v1 = 1.0 - abs(leaf(x + 0.13, f * 2, s + 13) * 2.0 - 1.0);
+    let v2 = 1.0 - abs(leaf(x + 0.29, f * 4, s + 29) * 2.0 - 1.0);
+    let v3 = 1.0 - abs(leaf(x + 0.53, f * 8, s + 53) * 2.0 - 1.0);
+    return v0 * 0.5 + v1 * 0.27 + v2 * 0.15 + v3 * 0.08;
+}
+fn top(x: Float, f: Int) -> Float {
+    let m0 = mid(x, f, 101);
+    let m1 = mid(fract(x * 1.7 + 0.11), f, 107);
+    let m2 = mid(fract(x * 2.3 + 0.37), f, 113);
+    let m3 = mid(fract(x * 3.1 + 0.71), f, 127);
+    return m0 * 0.4 + m1 * 0.3 + m2 * 0.2 + m3 * 0.1;
+}
+kernel test.outlined@1 {
+    requires { field.read; field.write; }
+    input xs: Rows<Float>;
+    param freq: Int = 4;
+    output result: Rows<Float>;
+    compute {
+        let x = sample(xs);
+        let h0 = top(x - 0.01, freq);
+        let h1 = top(x + 0.01, freq);
+        let h2 = top(x - 0.02, freq);
+        let h3 = top(x + 0.02, freq);
+        return (h1 - h0) + (h3 - h2) * 0.5;
+    }
+}";
+    let module = compile(source).unwrap_or_else(|error| panic!("{error}"));
+    assert!(
+        entelechy_ir::flattened_instructions(&module) >= 2_000,
+        "expected flattened >= 2000, got {}",
+        entelechy_ir::flattened_instructions(&module)
+    );
+    let wgsl = entelechy_gpu::wgsl::pruned(&entelechy_gpu::wgsl::emit(&module));
+    assert!(
+        wgsl.contains("for (var bi0: i32 = 0; bi0 < 4i * i32(ctx[5].z); bi0 = bi0 + 1)"),
+        "expected OPAQUE_ONE call-batch loop in WGSL:\n{wgsl}"
+    );
+
+    let Some(gpu) = gpu() else { return };
+    let prepared = Backend::prepare(&gpu, &module).unwrap();
+    let inputs: Vec<f32> = (0..64).map(|i| (i as f32 + 0.5) / 64.0).collect();
+    let words: Vec<u32> = inputs.iter().map(|f| f.to_bits()).collect();
+    let schema = Schema::new(vec![Scalar::Float]);
+    let dom = Domain::Rows(inputs.len() as u32);
+    let mut cpu_host = Host::new(1 << 16);
+    let mut gpu_host = Host::new(1 << 16);
+    let cpu_in = cpu_host
+        .adopt(FieldData::from_storage(schema.clone(), dom, words.clone()).unwrap())
+        .unwrap();
+    let gpu_in = gpu_host
+        .adopt(FieldData::from_storage(schema, dom, words).unwrap())
+        .unwrap();
+    let inv = |input, freq| Invocation {
+        inputs: vec![input],
+        params: vec![Value::Int(freq)],
+        domain: dom,
+        context: Context::default(),
+    };
+    let cpu_out = CpuBackend
+        .execute(
+            &module,
+            &inv(cpu_in, 4),
+            &mut Scope::new(&mut cpu_host, all()),
+        )
+        .unwrap()[0];
+    let gpu_out = Backend::execute(
+        &gpu,
+        prepared.as_ref(),
+        &module,
+        &inv(gpu_in, 4),
+        &mut Scope::new(&mut gpu_host, all()),
+    )
+    .unwrap()[0];
+    let cpu_w = cpu_host.data(cpu_out).unwrap().storage().to_vec();
+    let gpu_w = gpu
+        .download(
+            gpu_host.resident(gpu_out).unwrap().unwrap(),
+            inputs.len() * 4,
+        )
+        .unwrap();
+    for (i, (&cw, &gw)) in cpu_w.iter().zip(gpu_w.iter()).enumerate() {
+        let cf = f32::from_bits(cw);
+        let gf = f32::from_bits(gw);
+        assert!(
+            (cf - gf).abs() <= 1e-5,
+            "outlined mismatch at {i}: cpu={cf} gpu={gf}"
+        );
+    }
+
+    // Overflow in `f * 8` inside call setup must trigger the same failure on GPU as CPU.
+    let cpu_err = CpuBackend
+        .execute(
+            &module,
+            &inv(cpu_in, i32::MAX / 4),
+            &mut Scope::new(&mut cpu_host, all()),
+        )
+        .expect_err("expected integer overflow on CPU");
+    let gpu_err = Backend::execute(
+        &gpu,
+        prepared.as_ref(),
+        &module,
+        &inv(gpu_in, i32::MAX / 4),
+        &mut Scope::new(&mut gpu_host, all()),
+    )
+    .expect_err("expected integer overflow on GPU");
+    assert_eq!(format!("{cpu_err}"), format!("{gpu_err}"));
+}

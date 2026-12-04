@@ -126,15 +126,16 @@ pub struct Carried {
     pub roots: u64,
 }
 
-/// A module's [`Carried`].
-pub fn carried(module: &Module) -> Carried {
+/// How many times each helper function is expanded from the module's roots
+/// when every call site is inlined, as a shader compiler without a call stack
+/// flattens the call graph.
+pub fn call_multiplicities(module: &Module) -> Vec<u64> {
     let n = module.functions.len();
     let roots: Vec<&Function> = std::iter::once(&module.entry)
         .chain(&module.merge)
         .chain(&module.init)
         .collect();
-    // How often each function is written out: a function calls only those
-    // below it, so its callers are above it and counted first.
+    // A function calls only those below it, so callers are above and counted first.
     let mut calls_from = vec![vec![0u64; n]; n];
     let mut from_roots = vec![0u64; n];
     for (f, function) in module.functions.iter().enumerate() {
@@ -149,6 +150,61 @@ pub fn carried(module: &Module) -> Carried {
             sum.saturating_add(written[caller].saturating_mul(calls_from[caller][f]))
         });
     }
+    written
+}
+
+/// For each helper function, the total instruction count one call expands into
+/// when all transitive helper calls are inlined.
+pub fn expanded_function_sizes(module: &Module) -> Vec<u64> {
+    let n = module.functions.len();
+    let mut expanded = vec![0u64; n];
+    let mut calls = vec![0u64; n];
+    for (f, function) in module.functions.iter().enumerate() {
+        calls[..f].fill(0);
+        call_sites(&function.body, &mut calls[..f]);
+        let own = count_only(&function.body) as u64;
+        let sub = (0..f).fold(0u64, |sum, callee| {
+            sum.saturating_add(calls[callee].saturating_mul(expanded[callee]))
+        });
+        expanded[f] = own.saturating_add(sub);
+    }
+    expanded
+}
+
+/// Total instructions a module expands to when every helper call site is
+/// inlined into the roots (approximating DXIL / non-call-stack shader size).
+pub fn flattened_instructions(module: &Module) -> u64 {
+    let written = call_multiplicities(module);
+    let mut total: u64 = std::iter::once(&module.entry)
+        .chain(&module.merge)
+        .chain(&module.init)
+        .map(|f| count_only(&f.body) as u64)
+        .sum();
+    for (f, function) in module.functions.iter().enumerate() {
+        let own = count_only(&function.body) as u64;
+        total = total.saturating_add(written[f].saturating_mul(own));
+    }
+    total
+}
+
+fn count_only(body: &[Instruction]) -> usize {
+    let mut total = body.len();
+    for instruction in body {
+        instruction
+            .op
+            .for_each_block(|block| total += count_only(&block.body));
+    }
+    total
+}
+
+/// A module's [`Carried`].
+pub fn carried(module: &Module) -> Carried {
+    let n = module.functions.len();
+    let roots: Vec<&Function> = std::iter::once(&module.entry)
+        .chain(&module.merge)
+        .chain(&module.init)
+        .collect();
+    let written = call_multiplicities(module);
     let mut structs = vec![0u64; module.structs.len()];
     let mut functions = vec![0u64; n];
     let mut total = 0u64;

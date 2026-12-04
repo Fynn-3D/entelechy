@@ -10,7 +10,10 @@
 mod account;
 mod display;
 pub use display::{NamedManifest, port_type_name, type_name};
-pub use size::{Carried, Sizes, carried, sizes};
+pub use size::{
+    Carried, Sizes, call_multiplicities, carried, expanded_function_sizes, flattened_instructions,
+    sizes,
+};
 mod fuse;
 mod group;
 mod lanes;
@@ -37,6 +40,7 @@ pub use fuse::{
 pub use group::group_fault;
 pub use lanes::lanes;
 pub use optimize::{carried_builders, optimize, renumbered};
+pub use specialize::{selector_param_mask, specialize_params};
 pub use usage::{PortUsage, input_usage};
 pub use validate::{Validated, ValidationError, linear_index_type, validate};
 
