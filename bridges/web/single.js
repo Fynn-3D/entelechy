@@ -294,7 +294,8 @@ class SinglePlayer {
     this.listen();
   }
 
-  static async start({ glue, wasm, bundle, bundleZlib = null, bundleGzip = null, backend, pointer, canvas, shown, told = () => {}, onfail = null }) {
+  static async start({ glue, wasm, bundle, bundleZlib = null, bundleGzip = null, backend, pointer, canvas, shown, told = () => {}, paint = null, onfail = null }) {
+    const show = (part, what, badge) => (paint ? paint(part, what, badge) : told(part, what, badge));
     globalThis.entelechy_webgl_canvas = shown || null;
     globalThis.entelechy_webgl ??= makeWebGlHost();
     const host = makeHost();
@@ -310,7 +311,7 @@ class SinglePlayer {
       .replaceAll("from 'entelechy'", `from ${JSON.stringify(hostUrl)}`);
     glue = null;
     const glueUrl = URL.createObjectURL(new Blob([patched], { type: "text/javascript" }));
-    await told(0.2, "starting Entelechy");
+    await told(0.14, "starting entelechy...");
     let exports;
     try {
       const mod = await import(glueUrl);
@@ -322,7 +323,7 @@ class SinglePlayer {
       URL.revokeObjectURL(hostUrl);
     }
 
-    await told(0.35, "opening scene");
+    await told(0.2, "opening scene...");
     const chosenBackend = backend || "best";
     const bundlePacked =
       chosenBackend === "jit"
@@ -364,20 +365,77 @@ class SinglePlayer {
       needsGpu,
       onfail,
     );
+    const rawBackend =
+      typeof exports.entelechy_play_backend === "function"
+        ? player.text(exports.entelechy_play_backend(session))
+        : "";
+    const badge =
+      rawBackend === "gpu"
+        ? "web · webgpu"
+        : rawBackend
+          ? `web · ${rawBackend}`
+          : hasComputeGpu
+            ? "web · webgpu"
+            : `web · ${chosenBackend}`;
+
     let left = exports.entelechy_play_preparing(session);
     let most = left;
-    let high = 0.4;
-    while (left > 0) {
-      most = Math.max(most, left);
-      high = Math.max(high, 0.4 + 0.52 * (1 - left / most));
-      await told(high, `preparing ${most - left} of ${most}`);
-      left = await player.inTurn(() => player.turn(session));
-      player.say();
-      if (left < 0) throw new Error(player.text(exports.entelechy_error(session)));
+    let high = 0.28;
+    const hasLoading = typeof exports.entelechy_play_loading === "function";
+    const progressPtr = hasLoading ? exports.entelechy_alloc(4) : 0;
+    const readLoading = () => {
+      if (!hasLoading || !progressPtr) return null;
+      const detailPtr = exports.entelechy_play_loading(session, progressPtr);
+      const rawPart = new Float32Array(exports.memory.buffer, progressPtr, 1)[0];
+      const detail = detailPtr ? player.text(detailPtr) : "";
+      return { rawPart, detail };
+    };
+    const startedBuild = performance.now();
+    const refreshLoading = () => {
+      const info = readLoading();
+      if (info) {
+        // Pre-compiled bundles cross Stage::Compiled (~0.58) almost instantly;
+        // remap 0.08..0.58 onto 0.28..0.34 (lighting Tier 2 on connect) and
+        // 0.58..0.98 onto 0.34..0.94 so Tier 3 lights mid-build alongside
+        // gentle time creep during heavy-shader compilation.
+        const r = info.rawPart;
+        const base =
+          r <= 0.58
+            ? 0.28 + Math.max(0, (r - 0.08) / 0.5) * 0.06
+            : 0.34 + Math.min(1, (r - 0.58) / 0.4) * 0.6;
+        const elapsed = (performance.now() - startedBuild) / 1000;
+        const creep = 0.26 * (1 - Math.exp(-elapsed * 0.22));
+        const target = Math.min(0.92, Math.max(base, 0.34 + creep));
+        high = Math.max(high, base >= 0.92 ? Math.min(0.94, base) : target);
+        show(high, info.detail || "preparing scene...", badge);
+      } else {
+        high = Math.max(high, 0.28 + 0.66 * (1 - left / Math.max(1, most)));
+        show(high, `${most - left}/${most} kernels ready`, badge);
+      }
+    };
+    const initial = readLoading();
+    await told(high, initial?.detail || "preparing scene...", badge);
+    const ticker = left > 0 ? setInterval(refreshLoading, 100) : null;
+    let lastYield = performance.now();
+    try {
+      while (left > 0) {
+        most = Math.max(most, left);
+        refreshLoading();
+        if (performance.now() - lastYield >= 48) {
+          await new Promise((r) => requestAnimationFrame(r));
+          lastYield = performance.now();
+        }
+        left = await player.inTurn(() => player.turn(session));
+        player.say();
+        if (left < 0) throw new Error(player.text(exports.entelechy_error(session)));
+      }
+    } finally {
+      if (ticker !== null) clearInterval(ticker);
+      if (progressPtr) exports.entelechy_free(progressPtr, 4);
     }
     player.say();
     if (player.canvas.clientWidth > 0 && player.canvas.clientHeight > 0) {
-      await told(0.95, "building first frame");
+      await told(0.95, "building first frame...", badge);
       for (let guard = 0; guard < 16 && player.shownFrames === 0 && !player.failed; guard++) {
         await player.step();
       }

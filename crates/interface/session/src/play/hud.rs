@@ -215,7 +215,19 @@ pub fn loading_card(badge: &str, title: &str, progress: &entelechy_kernel::Progr
                 format!("{built}/{total} · {verb} {}", seed.id)
             }
         }
-        None => format!("{built}/{total} kernels ready"),
+        None if built > 0 => format!("{built}/{total} kernels ready"),
+        None => {
+            let compiled = now
+                .seeds
+                .iter()
+                .filter(|seed| seed.stage == Stage::Compiled)
+                .count();
+            if compiled > 0 {
+                format!("{compiled}/{total} kernels prepared")
+            } else {
+                "preparing scene...".to_owned()
+            }
+        }
     };
     StageCard {
         badge: badge.to_owned(),

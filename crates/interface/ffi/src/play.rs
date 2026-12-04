@@ -552,6 +552,54 @@ pub unsafe extern "C" fn entelechy_play_compute_gpu(session: *const EntelechySes
     unsafe { enter(session) }.is_some_and(|s| s.session.runtime().has_compute_device()) as c_int
 }
 
+/// The active backend name (`"gpu"`, `"webgl2"`, `"jit"`, `"cpu"`), or `""` for
+/// NULL. Safe to read even while another call is suspended inside `session`.
+///
+/// # Safety
+/// `session` is NULL or a live session.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn entelechy_play_backend(session: *const EntelechySession) -> *const c_char {
+    match unsafe { session.as_ref() } {
+        Some(session) => session.backend.as_ptr(),
+        None => crate::EMPTY.as_ptr(),
+    }
+}
+
+/// Live Kernel preparation progress and formatted status line (sharing
+/// [`hud::loading_card`] with the native Player), writing progress in `0.0..=1.0`
+/// to `out_progress` when non-NULL and returning the status string (valid until
+/// the next `entelechy_play_loading` or `entelechy_close`). Safe to poll even
+/// while `entelechy_play_turn` is suspended awaiting a browser Promise.
+///
+/// # Safety
+/// `session` is NULL or a live session; `out_progress` is NULL or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn entelechy_play_loading(
+    session: *const EntelechySession,
+    out_progress: *mut f32,
+) -> *const c_char {
+    let Some(session) = (unsafe { session.as_ref() }) else {
+        if !out_progress.is_null() {
+            unsafe { *out_progress = 0.0 };
+        }
+        return crate::EMPTY.as_ptr();
+    };
+    let rendered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        hud::loading_card("", "", &session.progress)
+    }));
+    let Ok(card) = rendered else {
+        return crate::EMPTY.as_ptr();
+    };
+    if !out_progress.is_null() {
+        unsafe { *out_progress = card.progress.unwrap_or(0.0) };
+    }
+    let Ok(mut slot) = session.loading_detail.try_borrow_mut() else {
+        return crate::EMPTY.as_ptr();
+    };
+    *slot = c_string(&card.detail);
+    slot.as_ptr()
+}
+
 /// The Kernels still waiting their turn to prepare (a page prepares a few
 /// each frame, and a frame waits until the scene's are all prepared): what
 /// a page shows while it loads. Zero once they are, or where they prepare

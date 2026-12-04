@@ -86,6 +86,17 @@ pub struct EntelechyField {
 /// touch what is held at once.
 pub struct EntelechySession {
     inside: Cell<bool>,
+    /// Live Kernel preparation progress (`Arc<Mutex<_>>`), readable even while
+    /// another call (such as `entelechy_play_turn`) is suspended awaiting a
+    /// browser Promise, without aliasing `held`.
+    progress: entelechy_kernel::Progress,
+    /// Stable active backend label (`"gpu"`, `"webgl2"`, `"jit"`, `"cpu"`),
+    /// readable without entering `held`.
+    backend: CString,
+    /// Last formatted loading detail string from `entelechy_play_loading`,
+    /// kept outside `held` so live progress polling never collides with an
+    /// in-flight suspended turn.
+    loading_detail: RefCell<CString>,
     held: UnsafeCell<Held>,
 }
 
@@ -474,8 +485,20 @@ fn new_session(
     display: Option<entelechy_gpu::present::Display>,
     play: entelechy_session::play::Play,
 ) -> *mut EntelechySession {
+    let progress = session.progress();
+    let backend_name = session.runtime().backend_name();
+    let backend = c_string(
+        if backend_name == "gpu" && !session.runtime().has_compute_device() {
+            "webgl2"
+        } else {
+            backend_name
+        },
+    );
     Box::into_raw(Box::new(EntelechySession {
         inside: Cell::new(false),
+        progress,
+        backend,
+        loading_detail: RefCell::new(CString::default()),
         held: UnsafeCell::new(Held {
             session,
             error: CString::default(),
@@ -1479,6 +1502,13 @@ mod tests {
             assert_eq!(unsafe { entelechy_evaluate(session, std::ptr::null()) }, -1);
             let answer = unsafe { CStr::from_ptr(entelechy_request(session, status.as_ptr())) };
             assert!(answer.to_bytes().is_empty());
+            // Read-only loading status and backend stay readable while a turn is suspended.
+            let backend = unsafe { CStr::from_ptr(entelechy_play_backend(session)) };
+            assert_eq!(backend.to_str().unwrap(), "cpu");
+            let mut progress = -1.0f32;
+            let detail = unsafe { CStr::from_ptr(entelechy_play_loading(session, &mut progress)) };
+            assert!((0.0..=1.0).contains(&progress), "progress={progress}");
+            assert!(!detail.to_bytes().is_empty());
             // Not freed under the call inside it.
             unsafe { entelechy_close(session) };
         }

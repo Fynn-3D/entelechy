@@ -218,6 +218,13 @@ int entelechy_play_resting(const EntelechySession *session);
 int entelechy_play_needs_gpu(const EntelechySession *session);
 /* Whether the session's main backend is a compute GPU (`wgpu`), 1 or 0. */
 int entelechy_play_compute_gpu(const EntelechySession *session);
+/* The active backend name ("gpu", "webgl2", "jit", "cpu"), or "" for NULL.
+ * Safe to read even while another call is suspended inside `session`. */
+const char *entelechy_play_backend(const EntelechySession *session);
+/* Live Kernel preparation progress (0.0..=1.0 written to `out_progress` when
+ * non-NULL) and status line (valid until the next call or close). Safe to poll
+ * even while `entelechy_play_turn` is suspended awaiting a browser Promise. */
+const char *entelechy_play_loading(const EntelechySession *session, float *out_progress);
 /* The Kernels still waiting their turn to prepare (a page prepares a few a
  * frame, and frames wait until the scene's are prepared); 0 once they are,
  * or where they prepare on threads. */
