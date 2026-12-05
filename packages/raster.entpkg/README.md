@@ -2,8 +2,8 @@
 
 Triangles turned into the surface a camera sees, drawn alike on every
 backend: plain, tiled and through a cutout mask; and translucent
-triangles over it, in any order. `native.rasterize`, and `native.cover`
-for the keys alone, are its fast paths.
+triangles over it, in any order. `native.rasterize`, `native.cover`,
+and `native.veil` are its fast paths.
 
 **Layer:** Graphics. **Uses:** [`parallel`](../parallel.entpkg/README.md).
 
@@ -28,7 +28,8 @@ use "raster.entpkg";
   light they add and the share of the surface left showing, summed whole
   or tiled so any order of triangles gives the same pixel. Kernels:
   `raster.unveiled@1`, `raster.veil@1`, `raster.veil_boxes@1`,
-  `raster.veil_small@1`, `raster.veil_tiles@1`, `raster.veiled@1`.
+  `raster.veil_small@1`, `raster.veil_tiles@1`, `raster.veil_textured@1`,
+  `raster.veiled@1`.
 
 ## Graph presets
 
@@ -44,13 +45,15 @@ use "raster.entpkg";
 - `graphs/tiled_window.esn` — The tiled form of `window.esn`.
 - `graphs/veil.esn` — Translucent triangles, their tints and the opaque
   surface in; the light and what shows through out.
+- `graphs/veil_textured.esn` — The textured form of `veil.esn`, modulated
+  by a `sprite` image.
 - `graphs/veil_tiled.esn` — The tiled form of `veil.esn`.
 - `graphs/window.esn` — The raster preset at the window's size.
 
 ## Tests
 
 `tests/` holds scenes and their replays, run on every backend:
-`clip.replay`, `degenerate.replay`, `near.replay`,
+`clip.replay`, `degenerate.replay`, `native_veil.replay`, `near.replay`,
 `tiles.replay`, `veil.replay`. Every Kernel of the package is
 reached by one of them.
 

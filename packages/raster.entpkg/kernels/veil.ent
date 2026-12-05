@@ -205,6 +205,61 @@ kernel raster.veil_tiles@1 {
     }
 }
 
+/// Every pixel's sums of light and absorption over the translucent
+/// triangles in front of `surface`, modulated by `sprite` sampled bilinearly
+/// at each fragment's perspective-correct `uv`, added to `light`.
+kernel raster.veil_textured@1 {
+    requires { field.read; field.write; }
+    input triangles: Rows<Face>;
+    input vertices: Rows<Corner>;
+    input tints: Rows<Vec4>;
+    input surface: Grid<Surface>;
+    input sprite: Image;
+    input light: Grid<IVec4>;
+    /// The depth over which a fragment fades out as it nears the surface (0 not at all).
+    param soft: Float = 0.0;
+    output result: Grid<IVec4>;
+    struct Drop { pixel: Vec2; sums: IVec4; }
+    scatter over triangles into light with sum {
+        let k = corners(sample(triangles), vertices, size(light));
+        let b = boxed(k, size(light));
+        let none = Drop { pixel: vec2(-1.0, -1.0), sums: ivec4(0, 0, 0, 0) };
+        if b.w == 0 { return none; }
+        let va = at(vertices, k.ia);
+        let vb = at(vertices, k.ib);
+        let vc = at(vertices, k.ic);
+        let ta = at(tints, k.ia);
+        let tb = at(tints, k.ib);
+        let tc = at(tints, k.ic);
+        let texels = size(sprite);
+        loop b.h with dy = 0 {
+            loop b.w with dx = 0 {
+                let px = b.x0 + dx;
+                let py = b.y0 + dy;
+                let z = depth_at(k, px, py);
+                let s = at(surface, int(floor((vec2(px, py) + 0.5) * vec2(size(surface)) / vec2(size(light)))));
+                let behind = if s.id >= 0 { s.depth } else { 1.0 };
+                if z >= 0.0 && z < behind {
+                    let fade = if soft > 0.0 { saturate((behind - z) / soft) } else { 1.0 };
+                    let tx = at_linear(sprite, uv_at(k, va, vb, vc, px, py) * texels);
+                    let a = saturate(tx.a);
+                    let t = tint_at(k, ta, tb, tc, px, py);
+                    let modulated = vec4(
+                        max(t.x, 0.0) * max(tx.r, 0.0) * a,
+                        max(t.y, 0.0) * max(tx.g, 0.0) * a,
+                        max(t.z, 0.0) * max(tx.b, 0.0) * a,
+                        clamp(t.w, 0.0, 0.999) * a
+                    );
+                    emit(Drop { pixel: vec2(px, py), sums: veil_of(modulated, fade) });
+                }
+                dx + 1
+            };
+            dy + 1
+        };
+        return none;
+    }
+}
+
 /// The sums read back: the light the translucent triangles add (`rgb`)
 /// and the share of the opaque surface left showing through them (`a`).
 /// A picture is the surface's color times `a`, plus `rgb`.

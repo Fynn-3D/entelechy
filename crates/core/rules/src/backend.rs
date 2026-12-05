@@ -60,11 +60,18 @@ pub enum NativeOp {
     /// BLASes and rebuilding only the TLAS when instances move; see
     /// [`crate::trace`] for the contract.
     TraceInstances,
+    /// Order-independent translucent triangle accumulation over an opaque
+    /// `surface`, matching `raster.entpkg/graphs/veil.esn`; see [`crate::veil`].
+    Veil,
+    /// Textured order-independent translucent triangle accumulation over an
+    /// opaque `surface`, matching `raster.entpkg/graphs/veil_textured.esn`;
+    /// see [`crate::veil`].
+    VeilTextured,
 }
 
 impl NativeOp {
     /// Every native operation.
-    pub const ALL: [NativeOp; 7] = [
+    pub const ALL: [NativeOp; 9] = [
         NativeOp::Rasterize,
         NativeOp::RasterizeCutout,
         NativeOp::RasterizeCanvas,
@@ -72,6 +79,8 @@ impl NativeOp {
         NativeOp::Cover,
         NativeOp::Trace,
         NativeOp::TraceInstances,
+        NativeOp::Veil,
+        NativeOp::VeilTextured,
     ];
 
     /// The id a graph binds to.
@@ -84,6 +93,8 @@ impl NativeOp {
             Self::Cover => KernelId::new("native.cover", 1).expect("valid id"),
             Self::Trace => KernelId::new("native.trace", 1).expect("valid id"),
             Self::TraceInstances => KernelId::new("native.trace", 2).expect("valid id"),
+            Self::Veil => KernelId::new("native.veil", 1).expect("valid id"),
+            Self::VeilTextured => KernelId::new("native.veil", 2).expect("valid id"),
         }
     }
 
@@ -273,12 +284,83 @@ impl NativeOp {
             });
             return manifest;
         }
+        if matches!(self, Self::Veil | Self::VeilTextured) {
+            let mut inputs = vec![
+                Port {
+                    name: "vertices".into(),
+                    ty: PortType {
+                        element: Type::Struct(0),
+                        shape: Shape::Rows,
+                        schema: crate::raster::vertex_schema(),
+                    },
+                },
+                Port {
+                    name: "triangles".into(),
+                    ty: PortType {
+                        element: Type::Struct(1),
+                        shape: Shape::Rows,
+                        schema: crate::raster::triangle_schema(),
+                    },
+                },
+                Port {
+                    name: "tints".into(),
+                    ty: PortType {
+                        element: Type::Vec4,
+                        shape: Shape::Rows,
+                        schema: crate::veil::light_schema(),
+                    },
+                },
+                Port {
+                    name: "surface".into(),
+                    ty: PortType {
+                        element: Type::Struct(2),
+                        shape: Shape::Grid,
+                        schema: crate::raster::surface_schema(),
+                    },
+                },
+            ];
+            if self == Self::VeilTextured {
+                inputs.push(Port {
+                    name: "sprite".into(),
+                    ty: PortType {
+                        element: Type::Struct(3),
+                        shape: Shape::Grid,
+                        schema: crate::raster::mask_schema(),
+                    },
+                });
+            }
+            return Manifest {
+                id: self.id(),
+                mode: entelechy_ir::Mode::Map,
+                memories: Vec::new(),
+                budget: entelechy_ir::DEFAULT_BUDGET,
+                requires: [Capability::FieldRead, Capability::FieldWrite]
+                    .into_iter()
+                    .collect::<Capabilities>(),
+                inputs,
+                params: vec![entelechy_ir::Param {
+                    name: "soft".into(),
+                    ty: Type::Float,
+                    default: entelechy_abi::Value::Float(0.0),
+                }],
+                outputs: vec![Port {
+                    name: "light".into(),
+                    ty: PortType {
+                        element: Type::Vec4,
+                        shape: Shape::Grid,
+                        schema: crate::veil::light_schema(),
+                    },
+                }],
+            };
+        }
         match self {
             Self::RasterizeCutout
             | Self::RasterizeCanvas
             | Self::RasterizeCutoutCanvas
             | Self::Cover
-            | Self::TraceInstances => {
+            | Self::TraceInstances
+            | Self::Veil
+            | Self::VeilTextured => {
                 unreachable!("answered above")
             }
             Self::Trace => Manifest {
@@ -451,6 +533,34 @@ impl NativeOp {
 //   output hits: Rows<{ t: Float; bary: Vec2; triangle: Int; instance: Int; custom: Int; front: Bool; }>
 // The geometry package's `geometry.trace_instances@1`, fast: caches per-mesh
 // BLASes and updates only the TLAS when instance transforms change.
+"
+            }
+            Self::Veil => {
+                "\
+// native.veil@1: hardware order-independent translucent rasterizer.
+//   input vertices: Rows<{ clip: Vec4; normal: Vec3; uv: Vec2; }>
+//   input triangles: Rows<{ a: Int; b: Int; c: Int; }>
+//   input tints: Rows<Vec4>
+//   input surface: Grid<{ depth: Float; normal: Vec3; uv: Vec2; id: Int; }>
+//   param soft: Float = 0.0
+//   output light: Grid<Vec4>
+// The raster package's `veil.esn`, fast: sums premultiplied HDR light (`rgb`)
+// and Beer-Lambert absorption (`-ln(1 - a * fade)`) for translucent fragments
+// nearer than `surface.depth`, resolving transmittance as `exp(-absorb)` in `a`.
+"
+            }
+            Self::VeilTextured => {
+                "\
+// native.veil@2: hardware textured order-independent translucent rasterizer.
+//   input vertices: Rows<{ clip: Vec4; normal: Vec3; uv: Vec2; }>
+//   input triangles: Rows<{ a: Int; b: Int; c: Int; }>
+//   input tints: Rows<Vec4>
+//   input surface: Grid<{ depth: Float; normal: Vec3; uv: Vec2; id: Int; }>
+//   input sprite: Image
+//   param soft: Float = 0.0
+//   output light: Grid<Vec4>
+// The raster package's `veil_textured.esn`, fast: as `native.veil@1`, modulated
+// at each fragment by bilinear `sprite` RGBA sampled at perspective-correct `uv`.
 "
             }
             Self::Rasterize => {

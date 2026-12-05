@@ -1,0 +1,11 @@
+scene native_veil.esn
+window 64 32
+
+# native.veil@1 and native.veil@2 match the pure-.ent veil presets across
+# CPU, JIT and GPU within Rgba16Float accumulation tolerance.
+frame 0.0
+expect diff_plain.result[0] <= 0.005
+expect diff_order.result[0] <= 0.005
+expect diff_half.result[0] <= 0.005
+expect diff_soft.result[0] <= 0.005
+expect diff_tex.result[0] <= 0.005

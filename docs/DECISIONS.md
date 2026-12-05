@@ -546,14 +546,18 @@ tests and the web bridge's, in a headless Chrome.
 ## The rasterizer is a package; the native one is its fast path
 
 A scene places `packages/raster.entpkg` to turn triangles into a
-surface, and binds a preset's native operation (`native.rasterize@1` to
-`@3`, or `native.cover@1` for `raster.cover@4`'s keys alone) in its place
-where it wants speed. Both keep one rule: a pixel is
-covered where its center is inside the triangle's box and on or inside
-all three edges, holding the nearest fragment, the earlier on a tie. On
-the interpreter and the JIT the native path is exact to the rule; on a
-GPU it is exact inside drawn triangles, and the device's rasterizer may
-differ at edges.
+surface or translucent veil, and binds a preset's native operation
+(`native.rasterize@1` to `@4`, `native.cover@1` for `raster.cover@4`'s
+keys alone, or `native.veil@1` and `@2` for `veil.esn` and
+`veil_textured.esn`) in its place where it wants speed. Both keep one
+rule: opaque triangles cover each pixel whose center is inside the
+triangle's box and on or inside all three edges, holding the nearest
+fragment, the earlier on a tie; translucent veils sum each in-front
+fragment's light and absorption `-ln(1 - a)` in any order. On the
+interpreter and the JIT the native paths are exact to the rules; on a
+GPU they are exact inside drawn triangles (within `Rgba16Float`
+accumulation for `native.veil`), and the device's rasterizer may differ
+at edges.
 
 **Why.** As Kernels, rasterization is typed, traced, hot-reloaded and
 changeable by an author; a native operation is a package's fast path
@@ -572,9 +576,11 @@ the package's presets and Kernels a scene puts in its place, each held to
 it by a replay; a need the presets do not meet is met by composing, in
 the package or the scene, not by another native operation.
 
-**Where.** The package and its presets; `entelechy_rules::raster`; the
-GPU's [parity tests](../crates/backends/gpu/tests/parity.rs); the mesh
-example's edge, native, cutout and canvas replays.
+**Where.** The package and its presets; `entelechy_rules::raster` and
+`entelechy_rules::veil`; the GPU's
+[parity tests](../crates/backends/gpu/tests/parity.rs); the package's
+`native_veil` replay and the mesh example's edge, native, cutout and
+canvas replays.
 
 ## Where a run goes is the backend's; what it computes is not
 

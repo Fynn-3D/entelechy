@@ -1072,6 +1072,8 @@ impl Backend for CpuBackend {
             }
             NativeOp::Trace => entelechy_rules::trace::trace(invocation, scope),
             NativeOp::TraceInstances => entelechy_rules::trace::trace_instances(invocation, scope),
+            NativeOp::Veil => entelechy_rules::veil::veil(invocation, scope),
+            NativeOp::VeilTextured => entelechy_rules::veil::veil_textured(invocation, scope),
         }
     }
 }

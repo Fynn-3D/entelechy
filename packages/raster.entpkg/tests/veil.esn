@@ -22,7 +22,19 @@ node corners: kernel {
         let y0 = if q == 4 { 0.0 } else { -1.0 };
         let y1 = if q == 4 { 0.25 } else { 1.0 };
         let depth = [0.5, 0.3, 0.7, 0.45, 0.25][q];
-        return Corner { clip: vec4(mix(x0, x1, s.x), mix(y0, y1, s.y), depth, 1.0), normal: vec3(0.0, 0.0, 1.0), uv: vec2(0.0, 0.0) };
+        return Corner { clip: vec4(mix(x0, x1, s.x), mix(y0, y1, s.y), depth, 1.0), normal: vec3(0.0, 0.0, 1.0), uv: s };
+    }
+}
+node sprite: kernel {
+    requires { field.write; }
+    output result: Image;
+    domain = vec2(2, 2);
+    compute {
+        return if coord().x < 1.0 {
+            vec4(1.0, 1.0, 0.0, 0.5)
+        } else {
+            vec4(0.5, 1.0, 1.0, 1.0)
+        };
     }
 }
 node tints: kernel {
@@ -78,20 +90,23 @@ node half_sums: raster.veil@1 { triangles <- sheets.result; vertices <- corners.
 node half: raster.veiled@1 { sums <- half_sums.result; }
 node faded: graph "../graphs/veil.esn" { vertices <- corners.result; triangles <- soft_sheet.result; tints <- tints.result; surface <- raster.surface; soft = 0.1; }
 node faded_tiled: graph "../graphs/veil_tiled.esn" { vertices <- corners.result; triangles <- soft_sheet.result; tints <- tints.result; surface <- raster.surface; soft = 0.1; tile = 8; pool = 3; }
+node textured: graph "../graphs/veil_textured.esn" { vertices <- corners.result; triangles <- sheets.result; tints <- tints.result; surface <- raster.surface; sprite <- sprite.result; }
 
 // The probes, in thousandths: at a left pixel (16, 16) and a right one
 // (48, 16), the light's red, green, blue and the share left of the
 // surface; then the soft sheet's red at both; then the half-size sums'
 // blue and share left at the same two places; then the small spark over
-// both sheets in `mixed_tiled` at (36, 14).
+// both sheets in `mixed_tiled` at (36, 14); then the textured veil at
+// (8, 16) (left sprite texel) and (56, 16) (right sprite texel).
 node probe: kernel {
     requires { field.read; field.write; }
     input glow: Grid<Vec4> <- glow.light;
     input faded: Grid<Vec4> <- faded.light;
     input half: Grid<Vec4> <- half.result;
     input tiled: Grid<Vec4> <- mixed_tiled.light;
+    input tex: Grid<Vec4> <- textured.light;
     output result: Rows<Int>;
-    domain = 18;
+    domain = 26;
     compute {
         let i = element();
         let p = if i < 4 || i == 8 { ivec2(16, 16) } else { ivec2(48, 16) };
@@ -99,7 +114,21 @@ node probe: kernel {
         let hp = if i == 10 || i == 11 { ivec2(8, 8) } else { ivec2(24, 8) };
         let hv = at(half, hp);
         let sp = at(tiled, ivec2(36, 14));
-        let v = if i < 8 { [g.x, g.y, g.z, g.w][i % 4] } else if i < 10 { at(faded, p).x } else if i < 14 { if i % 2 == 0 { hv.z } else { hv.w } } else { [sp.x, sp.y, sp.z, sp.w][i - 14] };
+        let tl = at(tex, ivec2(8, 16));
+        let tr = at(tex, ivec2(56, 16));
+        let v = if i < 8 {
+            [g.x, g.y, g.z, g.w][i % 4]
+        } else if i < 10 {
+            at(faded, p).x
+        } else if i < 14 {
+            if i % 2 == 0 { hv.z } else { hv.w }
+        } else if i < 18 {
+            [sp.x, sp.y, sp.z, sp.w][i - 14]
+        } else if i < 22 {
+            [tl.x, tl.y, tl.z, tl.w][i - 18]
+        } else {
+            [tr.x, tr.y, tr.z, tr.w][i - 22]
+        };
         return int(round(v * 1000.0));
     }
 }

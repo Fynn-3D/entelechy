@@ -11120,3 +11120,336 @@ kernel test.outlined@1 {
     .expect_err("expected integer overflow on GPU");
     assert_eq!(format!("{cpu_err}"), format!("{gpu_err}"));
 }
+
+#[test]
+fn native_veil_plain_and_textured_match_cpu() {
+    use entelechy_abi::{Encoding, FieldData, Scalar, Schema};
+    use entelechy_rules::NativeOp;
+    use entelechy_rules::raster::{mask_schema, surface_schema, triangle_schema, vertex_schema};
+    use entelechy_rules::veil::light_schema;
+
+    let Some(gpu) = gpu() else { return };
+
+    let push_vertex = |out: &mut Vec<u32>, clip: [f32; 4], uv: [f32; 2]| {
+        for f in [
+            clip[0], clip[1], clip[2], clip[3], 0.0, 0.0, 1.0, uv[0], uv[1],
+        ] {
+            out.push(f.to_bits());
+        }
+    };
+    let push_tint = |out: &mut Vec<u32>, t: [f32; 4]| {
+        for f in t {
+            out.push(f.to_bits());
+        }
+    };
+
+    // Build two overlapping full-ish translucent quads at different depths plus
+    // a behind-camera triangle and a degenerate zero-area triangle.
+    let mut verts = Vec::new();
+    let mut tints = Vec::new();
+    // Sheet A (z = 0.25, w = 1.0): warm amber glow + moderate absorption
+    push_vertex(&mut verts, [-0.8, 0.8, 0.25, 1.0], [0.0, 0.0]);
+    push_vertex(&mut verts, [0.8, 0.8, 0.25, 1.0], [1.0, 0.0]);
+    push_vertex(&mut verts, [0.8, -0.8, 0.25, 1.0], [1.0, 1.0]);
+    push_vertex(&mut verts, [-0.8, -0.8, 0.25, 1.0], [0.0, 1.0]);
+    push_tint(&mut tints, [0.9, 0.35, 0.05, 0.45]);
+    push_tint(&mut tints, [0.7, 0.55, 0.15, 0.35]);
+    push_tint(&mut tints, [0.3, 0.25, 0.85, 0.55]);
+    push_tint(&mut tints, [0.5, 0.15, 0.45, 0.40]);
+    // Sheet B (z = 0.48, perspective w = 1.5..0.8): cool cyan mist, close to opaque depth 0.5
+    push_vertex(
+        &mut verts,
+        [-0.6 * 1.5, 0.6 * 1.5, 0.48 * 1.5, 1.5],
+        [0.0, 0.0],
+    );
+    push_vertex(
+        &mut verts,
+        [0.9 * 0.8, 0.6 * 0.8, 0.48 * 0.8, 0.8],
+        [1.0, 0.0],
+    );
+    push_vertex(
+        &mut verts,
+        [0.9 * 0.8, -0.9 * 0.8, 0.48 * 0.8, 0.8],
+        [1.0, 1.0],
+    );
+    push_vertex(
+        &mut verts,
+        [-0.6 * 1.5, -0.9 * 1.5, 0.48 * 1.5, 1.5],
+        [0.0, 1.0],
+    );
+    push_tint(&mut tints, [0.1, 0.7, 1.2, 0.5]);
+    push_tint(&mut tints, [0.2, 0.9, 0.8, 0.6]);
+    push_tint(&mut tints, [0.05, 0.4, 0.9, 0.3]);
+    push_tint(&mut tints, [0.15, 0.5, 0.6, 0.4]);
+    // Unusable behind-camera vertex (w = -1.0)
+    push_vertex(&mut verts, [0.0, 0.0, 0.2, -1.0], [0.5, 0.5]);
+    push_tint(&mut tints, [5.0, 5.0, 5.0, 0.9]);
+
+    let tris_fwd: Vec<u32> = [
+        0i32, 1, 2, 0, 2, 3, // Sheet A
+        4, 5, 6, 4, 6, 7, // Sheet B
+        0, 1, 8, // behind-camera (must be skipped)
+        0, 0, 1, // zero-area (must be skipped)
+    ]
+    .into_iter()
+    .map(|i| i as u32)
+    .collect();
+    let tris_rev: Vec<u32> = [
+        4i32, 6, 7, 4, 5, 6, // Sheet B first
+        0, 2, 3, 0, 1, 2, // Sheet A second
+        0, 1, 8, 0, 0, 1,
+    ]
+    .into_iter()
+    .map(|i| i as u32)
+    .collect();
+
+    // Opaque surface (32x24): left half at depth 0.5 (occludes behind 0.5 & softens Sheet B),
+    // bottom-left corner at depth 0.2 (occludes BOTH sheets), right half open (id = -1).
+    let (surf_w, surf_h) = (32u32, 24u32);
+    let mut surf_words = Vec::with_capacity((surf_w * surf_h * 7) as usize);
+    for y in 0..surf_h {
+        for x in 0..surf_w {
+            let (depth, id) = if x < surf_w / 2 && y >= surf_h / 2 {
+                (0.20f32, 2i32)
+            } else if x < surf_w / 2 {
+                (0.50f32, 1i32)
+            } else {
+                (1.0f32, -1i32)
+            };
+            surf_words.extend([
+                depth.to_bits(),
+                0.0f32.to_bits(),
+                0.0f32.to_bits(),
+                1.0f32.to_bits(),
+                0.0f32.to_bits(),
+                0.0f32.to_bits(),
+                id as u32,
+            ]);
+        }
+    }
+
+    // Non-256-aligned sprite (13x11) to exercise row-padded mirror upload on GPU.
+    let (spr_w, spr_h) = (13u32, 11u32);
+    let mut sprite_words = Vec::with_capacity((spr_w * spr_h * 4) as usize);
+    let mut sprite_unorm8 = Vec::with_capacity((spr_w * spr_h) as usize);
+    for y in 0..spr_h {
+        for x in 0..spr_w {
+            let u = (x as f32 + 0.5) / spr_w as f32;
+            let v = (y as f32 + 0.5) / spr_h as f32;
+            let dx = u - 0.5;
+            let dy = v - 0.5;
+            let alpha = (1.0 - (dx * dx + dy * dy).sqrt() * 2.1).clamp(0.0, 1.0);
+            let r = (0.25 + 0.75 * u).clamp(0.0, 1.0);
+            let g = (0.20 + 0.80 * v).clamp(0.0, 1.0);
+            let b = (0.90 - 0.50 * u).clamp(0.0, 1.0);
+            sprite_words.extend([r.to_bits(), g.to_bits(), b.to_bits(), alpha.to_bits()]);
+            let q = |c: f32| (c * 255.0).round() as u32;
+            sprite_unorm8.push(q(r) | (q(g) << 8) | (q(b) << 16) | (q(alpha) << 24));
+        }
+    }
+    let unorm8_schema = Schema::encoded(vec![Scalar::Float; 4], vec![Encoding::Unorm8; 4]).unwrap();
+
+    let run = |backend: &dyn Backend,
+               op: NativeOp,
+               tris: &[u32],
+               out_dom: Domain,
+               soft: f32,
+               use_unorm8: bool|
+     -> Vec<f32> {
+        let mut host = Host::new(1 << 20);
+        let vh = host
+            .adopt(
+                FieldData::from_storage(
+                    vertex_schema(),
+                    Domain::Rows((verts.len() / 9) as u32),
+                    verts.clone(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let th = host
+            .adopt(
+                FieldData::from_storage(
+                    triangle_schema(),
+                    Domain::Rows((tris.len() / 3) as u32),
+                    tris.to_vec(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let ch = host
+            .adopt(
+                FieldData::from_storage(
+                    light_schema(),
+                    Domain::Rows((tints.len() / 4) as u32),
+                    tints.clone(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let sh = host
+            .adopt(
+                FieldData::from_storage(
+                    surface_schema(),
+                    Domain::Grid(surf_w, surf_h),
+                    surf_words.clone(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let mut inputs = vec![vh, th, ch, sh];
+        if op == NativeOp::VeilTextured {
+            let spr_h_handle = if use_unorm8 {
+                host.adopt(
+                    FieldData::from_storage(
+                        unorm8_schema.clone(),
+                        Domain::Grid(spr_w, spr_h),
+                        sprite_unorm8.clone(),
+                    )
+                    .unwrap(),
+                )
+                .unwrap()
+            } else {
+                host.adopt(
+                    FieldData::from_storage(
+                        mask_schema(),
+                        Domain::Grid(spr_w, spr_h),
+                        sprite_words.clone(),
+                    )
+                    .unwrap(),
+                )
+                .unwrap()
+            };
+            inputs.push(spr_h_handle);
+        }
+        let inv = Invocation {
+            inputs,
+            params: vec![Value::Float(soft)],
+            domain: out_dom,
+            context: Context::default(),
+        };
+        let out = backend
+            .execute_native(op, &inv, &mut Scope::new(&mut host, all()))
+            .unwrap()[0];
+        let words = if let Some(res) = host.resident(out).unwrap() {
+            backend.download(res, out_dom.count() * 4 * 4).unwrap()
+        } else {
+            host.data(out).unwrap().storage().to_vec()
+        };
+        words.into_iter().map(f32::from_bits).collect()
+    };
+
+    let check_close = |label: &str, w: u32, h: u32, a: &[f32], b: &[f32], tol: f32| {
+        assert_eq!(a.len(), b.len(), "{label}: length mismatch");
+        let mut max_diff = 0.0f32;
+        let mut worst = (0, 0, 0);
+        // Check interior pixels (skip 1-pixel triangle edge tie-breaks where hardware
+        // top-left fill rule may differ from inclusive software edge test).
+        for y in 0..h {
+            for x in 0..w {
+                let idx = (y * w + x) as usize * 4;
+                // Skip exact triangle boundary pixels where either side has zero absorption
+                // while the other doesn't.
+                let a_hit = a[idx + 3] < 0.999 || a[idx] > 0.001;
+                let b_hit = b[idx + 3] < 0.999 || b[idx] > 0.001;
+                if a_hit != b_hit {
+                    continue;
+                }
+                for c in 0..4 {
+                    let d = (a[idx + c] - b[idx + c]).abs();
+                    if d > max_diff {
+                        max_diff = d;
+                        worst = (x, y, c);
+                    }
+                }
+            }
+        }
+        assert!(
+            max_diff <= tol,
+            "{label}: max interior diff {max_diff} > {tol} at {worst:?}"
+        );
+    };
+
+    // 1. Plain `native.veil@1` at half-resolution with soft fade = 0.10.
+    let half = Domain::Grid(16, 12);
+    let cpu_plain_fwd = run(&CpuBackend, NativeOp::Veil, &tris_fwd, half, 0.10, false);
+    let gpu_plain_fwd = run(&gpu, NativeOp::Veil, &tris_fwd, half, 0.10, false);
+    let gpu_plain_rev = run(&gpu, NativeOp::Veil, &tris_rev, half, 0.10, false);
+    check_close(
+        "veil@1 gpu vs cpu",
+        16,
+        12,
+        &cpu_plain_fwd,
+        &gpu_plain_fwd,
+        8e-3,
+    );
+    // Order independence on GPU: reversed triangles must match within f16 rounding.
+    check_close(
+        "veil@1 gpu fwd vs rev",
+        16,
+        12,
+        &gpu_plain_fwd,
+        &gpu_plain_rev,
+        2e-3,
+    );
+    // Sanity: bottom-left quadrant (occluded at depth 0.2) must be untouched [0, 0, 0, 1].
+    let occ_idx = (9 * 16 + 3) * 4;
+    assert_eq!(gpu_plain_fwd[occ_idx], 0.0);
+    assert_eq!(gpu_plain_fwd[occ_idx + 3], 1.0);
+    // Sanity: open right-half center must show positive glow and transmittance < 0.6.
+    let open_idx = (6 * 16 + 11) * 4;
+    assert!(
+        gpu_plain_fwd[open_idx] > 0.4,
+        "expected glow, got {:?}",
+        &gpu_plain_fwd[open_idx..open_idx + 4]
+    );
+    assert!(
+        gpu_plain_fwd[open_idx + 3] < 0.6,
+        "expected absorption, got {:?}",
+        &gpu_plain_fwd[open_idx..open_idx + 4]
+    );
+
+    // 2. Degenerate-only triangles -> identity [0, 0, 0, 1] everywhere on GPU.
+    let gpu_empty = run(&gpu, NativeOp::Veil, &[0, 0, 0], half, 0.0, false);
+    for px in gpu_empty.chunks_exact(4) {
+        assert_eq!(px, [0.0, 0.0, 0.0, 1.0]);
+    }
+
+    // 3. Textured `native.veil@2` at full resolution with Word and Unorm8 sprites.
+    let full = Domain::Grid(32, 24);
+    let cpu_tex_word = run(
+        &CpuBackend,
+        NativeOp::VeilTextured,
+        &tris_fwd,
+        full,
+        0.05,
+        false,
+    );
+    let gpu_tex_word = run(&gpu, NativeOp::VeilTextured, &tris_fwd, full, 0.05, false);
+    check_close(
+        "veil@2 Word gpu vs cpu",
+        32,
+        24,
+        &cpu_tex_word,
+        &gpu_tex_word,
+        1.2e-2,
+    );
+
+    let cpu_tex_u8 = run(
+        &CpuBackend,
+        NativeOp::VeilTextured,
+        &tris_fwd,
+        full,
+        0.05,
+        true,
+    );
+    let gpu_tex_u8 = run(&gpu, NativeOp::VeilTextured, &tris_fwd, full, 0.05, true);
+    check_close(
+        "veil@2 Unorm8 gpu vs cpu",
+        32,
+        24,
+        &cpu_tex_u8,
+        &gpu_tex_u8,
+        1.2e-2,
+    );
+}

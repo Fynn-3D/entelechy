@@ -1653,9 +1653,9 @@ pub(crate) fn rasterize(
             let (vertices, triangles) = check_rasterize(invocation, scope)?;
             (vertices, triangles, None, 0.0)
         }
-        NativeOp::Trace | NativeOp::TraceInstances => {
+        NativeOp::Trace | NativeOp::TraceInstances | NativeOp::Veil | NativeOp::VeilTextured => {
             return Err(ExecutionError::Device(
-                "rasterizer called for trace op".into(),
+                "rasterizer called for non-raster op".into(),
             ));
         }
     };

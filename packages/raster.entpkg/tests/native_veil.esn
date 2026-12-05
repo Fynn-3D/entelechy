@@ -1,0 +1,178 @@
+// Hardware fast paths `native.veil@1` and `native.veil@2` held to the
+// pure-`.ent` rules in `graphs/veil.esn` and `graphs/veil_textured.esn`:
+// overlapping front/back sheets, reversed order, half-size sums, soft
+// depth fade near the opaque surface, and bilinear sprite modulation.
+use "../kernels/";
+
+node corners: kernel {
+    requires { field.write; }
+    output result: Rows<Corner>;
+    domain = 16;
+    compute {
+        let v = element();
+        let q = v / 4;
+        let s = [vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(1.0, 1.0), vec2(0.0, 1.0)][v % 4];
+        let x0 = -1.0;
+        let x1 = if q == 0 { 0.0 } else { 1.0 };
+        let depth = [0.5, 0.3, 0.7, 0.45][q];
+        return Corner { clip: vec4(mix(x0, x1, s.x), mix(-1.0, 1.0, s.y), depth, 1.0), normal: vec3(0.0, 0.0, 1.0), uv: s };
+    }
+}
+node tints: kernel {
+    requires { field.write; }
+    output result: Rows<Vec4>;
+    domain = 16;
+    compute { return [vec4(0.0, 0.0, 0.0, 0.0), vec4(0.5, 0.25, 0.0, 0.5), vec4(0.0, 0.0, 1.0, 0.5), vec4(1.0, 0.0, 0.0, 0.0)][element() / 4]; }
+}
+node sprite: kernel {
+    requires { field.write; }
+    output result: Image;
+    domain = vec2(4, 4);
+    compute {
+        let u = (coord().x + 0.5) / 4.0;
+        let v = (coord().y + 0.5) / 4.0;
+        return vec4(0.25 + 0.75 * u, 0.2 + 0.8 * v, 1.0 - 0.5 * u, 0.25 + 0.75 * v);
+    }
+}
+node opaque: kernel {
+    requires { field.write; }
+    output result: Rows<Face>;
+    domain = 2;
+    compute { let t = element(); return if t == 0 { Face { a: 0, b: 1, c: 2 } } else { Face { a: 0, b: 2, c: 3 } }; }
+}
+node sheets: kernel {
+    requires { field.write; }
+    output result: Rows<Face>;
+    domain = 4;
+    compute { let t = element(); let b = 4 + (t / 2) * 4; return if t % 2 == 0 { Face { a: b, b: b + 1, c: b + 2 } } else { Face { a: b, b: b + 2, c: b + 3 } }; }
+}
+node reversed: kernel {
+    requires { field.write; }
+    output result: Rows<Face>;
+    domain = 4;
+    compute { let t = 3 - element(); let b = 4 + (t / 2) * 4; return if t % 2 == 0 { Face { a: b, b: b + 1, c: b + 2 } } else { Face { a: b, b: b + 2, c: b + 3 } }; }
+}
+node soft_sheet: kernel {
+    requires { field.write; }
+    output result: Rows<Face>;
+    domain = 2;
+    compute { let t = element(); return if t == 0 { Face { a: 12, b: 13, c: 14 } } else { Face { a: 12, b: 14, c: 15 } }; }
+}
+
+node raster: native.rasterize@1 {
+    vertices <- corners.result;
+    triangles <- opaque.result;
+    domain = vec2(64, 32);
+}
+
+node ref_plain: graph "../graphs/veil.esn" {
+    vertices <- corners.result;
+    triangles <- sheets.result;
+    tints <- tints.result;
+    surface <- raster.surface;
+}
+node native_plain: native.veil@1 {
+    vertices <- corners.result;
+    triangles <- sheets.result;
+    tints <- tints.result;
+    surface <- raster.surface;
+    domain = vec2(64, 32);
+}
+node native_rev: native.veil@1 {
+    vertices <- corners.result;
+    triangles <- reversed.result;
+    tints <- tints.result;
+    surface <- raster.surface;
+    domain = vec2(64, 32);
+}
+
+node half_unveiled: raster.unveiled@1 { surface <- raster.surface; domain = vec2(32, 16); }
+node half_sums: raster.veil@1 { triangles <- sheets.result; vertices <- corners.result; tints <- tints.result; surface <- raster.surface; light <- half_unveiled.result; }
+node ref_half: raster.veiled@1 { sums <- half_sums.result; }
+node native_half: native.veil@1 {
+    vertices <- corners.result;
+    triangles <- sheets.result;
+    tints <- tints.result;
+    surface <- raster.surface;
+    domain = vec2(32, 16);
+}
+
+node ref_soft: graph "../graphs/veil.esn" {
+    vertices <- corners.result;
+    triangles <- soft_sheet.result;
+    tints <- tints.result;
+    surface <- raster.surface;
+    soft = 0.1;
+}
+node native_soft: native.veil@1 {
+    vertices <- corners.result;
+    triangles <- soft_sheet.result;
+    tints <- tints.result;
+    surface <- raster.surface;
+    soft = 0.1;
+    domain = vec2(64, 32);
+}
+
+node ref_tex: graph "../graphs/veil_textured.esn" {
+    vertices <- corners.result;
+    triangles <- sheets.result;
+    tints <- tints.result;
+    surface <- raster.surface;
+    sprite <- sprite.result;
+}
+node native_tex: native.veil@2 {
+    vertices <- corners.result;
+    triangles <- sheets.result;
+    tints <- tints.result;
+    surface <- raster.surface;
+    sprite <- sprite.result;
+    domain = vec2(64, 32);
+}
+
+fn channel_diff(a: Vec4, b: Vec4) -> Float {
+    let d = abs(a - b);
+    return max(max(d.x, d.y), max(d.z, d.w));
+}
+
+node diff_plain: kernel {
+    requires { field.read; field.write; }
+    input a: Grid<Vec4> <- native_plain.light;
+    input b: Grid<Vec4> <- ref_plain.light;
+    output result: Rows<Float>;
+    compute over a { return channel_diff(sample(a), sample(b)); }
+    merge(a, b) { return max(a, b); }
+}
+node diff_order: kernel {
+    requires { field.read; field.write; }
+    input a: Grid<Vec4> <- native_plain.light;
+    input b: Grid<Vec4> <- native_rev.light;
+    output result: Rows<Float>;
+    compute over a { return channel_diff(sample(a), sample(b)); }
+    merge(a, b) { return max(a, b); }
+}
+node diff_half: kernel {
+    requires { field.read; field.write; }
+    input a: Grid<Vec4> <- native_half.light;
+    input b: Grid<Vec4> <- ref_half.result;
+    output result: Rows<Float>;
+    compute over a { return channel_diff(sample(a), sample(b)); }
+    merge(a, b) { return max(a, b); }
+}
+node diff_soft: kernel {
+    requires { field.read; field.write; }
+    input a: Grid<Vec4> <- native_soft.light;
+    input b: Grid<Vec4> <- ref_soft.light;
+    output result: Rows<Float>;
+    compute over a { return channel_diff(sample(a), sample(b)); }
+    merge(a, b) { return max(a, b); }
+}
+node diff_tex: kernel {
+    requires { field.read; field.write; }
+    input a: Grid<Vec4> <- native_tex.light;
+    input b: Grid<Vec4> <- ref_tex.light;
+    output result: Rows<Float>;
+    compute over a { return channel_diff(sample(a), sample(b)); }
+    merge(a, b) { return max(a, b); }
+}
+
+output diff_plain <- diff_plain.result;

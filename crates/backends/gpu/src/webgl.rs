@@ -1407,6 +1407,47 @@ impl Backend for WebGlBackend {
                     &words,
                 )?])
             }
+            NativeOp::Veil | NativeOp::VeilTextured => {
+                let inp = if op == NativeOp::VeilTextured {
+                    entelechy_rules::veil::check_veil_textured(invocation, scope)?
+                } else {
+                    entelechy_rules::veil::check_veil(invocation, scope)?
+                };
+                let surf_size = scope.size(inp.surface)?;
+                let sprite_data = match inp.sprite {
+                    Some(h) => {
+                        let sz = scope.size(h)?;
+                        Some((self.input_values(scope, h)?, sz.width(), sz.height()))
+                    }
+                    None => None,
+                };
+                let sprite =
+                    sprite_data
+                        .as_ref()
+                        .map(|(words, w, h)| entelechy_rules::veil::Sprite {
+                            words,
+                            width: *w,
+                            height: *h,
+                        });
+                let words = entelechy_rules::veil::veil_words(
+                    &self.input_values(scope, inp.vertices)?,
+                    &self.input_values(scope, inp.triangles)?,
+                    &self.input_values(scope, inp.tints)?,
+                    &self.input_values(scope, inp.surface)?,
+                    surf_size.width(),
+                    surf_size.height(),
+                    domain.width(),
+                    domain.height(),
+                    inp.soft,
+                    sprite,
+                );
+                Ok(vec![self.adopt_words(
+                    scope,
+                    entelechy_rules::veil::light_schema(),
+                    domain,
+                    &words,
+                )?])
+            }
         }
     }
 

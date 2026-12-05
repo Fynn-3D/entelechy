@@ -30,6 +30,7 @@ mod texture;
 mod timing;
 mod trace;
 mod trace_lbvh;
+mod veil;
 mod wait;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 mod webgl;
@@ -95,6 +96,8 @@ pub(crate) struct WgpuBackend {
     unbuilt: Arc<Mutex<Vec<(Validated, String)>>>,
     /// The rasterizer's pipelines, built on first use.
     raster: OnceLock<Result<raster::RasterPipelines, String>>,
+    /// Hardware translucent rasterizer (`native.veil@1` and `@2`) pipelines.
+    veil: OnceLock<Result<veil::VeilPipelines, String>>,
     /// Hardware ray-query pipelines (`enable wgpu_ray_query;`), built on first use.
     trace_hw: OnceLock<Result<trace::HwTraceSlot, String>>,
     /// Portable GPU Compute BVH ray-tracing pipelines, built on first use.
@@ -660,6 +663,7 @@ impl WgpuBackend {
             written: Mutex::new((Vec::new(), Vec::new())),
             staging: Mutex::new(StageScratch::default()),
             raster: OnceLock::new(),
+            veil: OnceLock::new(),
             trace_hw: OnceLock::new(),
             trace_bvh: OnceLock::new(),
             trace_cache: trace::TraceCache::default(),
@@ -1598,6 +1602,9 @@ impl Backend for WgpuBackend {
             | NativeOp::Cover => raster::rasterize(self, &self.raster, invocation, scope, op),
             NativeOp::Trace | NativeOp::TraceInstances => {
                 trace::trace(self, &self.trace_hw, &self.trace_bvh, invocation, scope, op)
+            }
+            NativeOp::Veil | NativeOp::VeilTextured => {
+                veil::veil(self, &self.veil, invocation, scope, op)
             }
         }
     }

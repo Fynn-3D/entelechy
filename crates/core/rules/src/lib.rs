@@ -10,6 +10,7 @@ pub mod placement;
 pub mod raster;
 pub mod reduce;
 pub mod trace;
+pub mod veil;
 
 pub use backend::{Backend, Check, ClockedFrame, Downloading, IndirectCount, NativeOp, Prepared};
 
