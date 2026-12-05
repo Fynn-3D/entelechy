@@ -582,9 +582,10 @@ fn the_protocol_serves_sockets_and_a_quit_ends_only_its_connection() {
         json!({ "id": 5, "op": "quit" }),
     ]);
     // The scene's three; the rasterizer (plain, cutout, canvas, cutout-canvas),
-    // the cover, and single-mesh/instanced ray tracing are natives.
+    // the cover, single-mesh/instanced ray tracing, and plain/textured veil are
+    // natives.
     assert_eq!(second[0]["ok"]["kernels"], 3, "{}", second[0]);
-    assert_eq!(second[0]["ok"]["natives"], 7, "{}", second[0]);
+    assert_eq!(second[0]["ok"]["natives"], 9, "{}", second[0]);
     let mut stdin = child.0.stdin.take().unwrap();
     writeln!(stdin, "{}", json!({ "id": 6, "op": "quit" })).unwrap();
     drop(stdin);
