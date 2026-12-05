@@ -35,6 +35,7 @@ pub mod remember;
 #[cfg(feature = "documents")]
 pub mod replay;
 mod session;
+pub mod summary;
 pub mod watch;
 
 use std::fmt;
@@ -129,7 +130,10 @@ pub use entelechy_documents::sources::{
     package_manifest, read_document, used_documents,
 };
 #[cfg(feature = "documents")]
-pub use observe::{ElementIndex, parse_target, parse_target_index};
+pub use observe::{
+    FieldTarget, parse_field_target, parse_field_target_index, parse_target, parse_target_index,
+};
+pub use summary::ElementIndex;
 
 /// What `trace` returns: the reference interpreter's record of one
 /// element, re-exported so interfaces read it here.

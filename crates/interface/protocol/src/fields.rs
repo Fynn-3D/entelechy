@@ -124,12 +124,29 @@ pub(crate) fn write(session: &mut Session, request: &Request) -> Result<Json, Js
     Ok(json!({ "node": node, "port": port, "words": count }))
 }
 
-/// Reads an output or a node's port: pixels, words, or a Field file.
+/// Reads an output, a node's port, or a scene input: pixels, words, or a Field file.
 pub(crate) fn read(session: &mut Session, request: &Request) -> Result<Json, Json> {
     session
         .graph()
         .ok_or_else(|| failure("no scene is loaded"))?;
-    let handle = if let Some(node) = request.get("node").and_then(Json::as_str) {
+    let input = request.get("input").and_then(Json::as_str);
+    let node = request.get("node").and_then(Json::as_str);
+    let output = request.get("output").and_then(Json::as_str);
+    if input.is_some() && (node.is_some() || output.is_some() || request.get("port").is_some()) {
+        return Err(failure(
+            "`read` takes one of `input`, `node` (with `port`), or `output`",
+        ));
+    }
+    let handle = if let Some(name) = input {
+        session.external(name).ok_or_else(|| {
+            let known = session.input_names();
+            let near = entelechy_language::nearest(name, known.iter().map(String::as_str));
+            failure(format!(
+                "`{name}` is not a loaded input of this scene{}",
+                entelechy_language::suggestion(near)
+            ))
+        })?
+    } else if let Some(node) = node {
         let port = request
             .get("port")
             .and_then(Json::as_str)
@@ -158,8 +175,7 @@ pub(crate) fn read(session: &mut Session, request: &Request) -> Result<Json, Jso
                 }
             })?
     } else {
-        let name = request.get("output").and_then(Json::as_str);
-        session.output(name).map_err(failure)?
+        session.output(output).map_err(failure)?
     };
     let (domain, schema) = {
         let host = session.runtime().host();
@@ -177,26 +193,29 @@ pub(crate) fn read(session: &mut Session, request: &Request) -> Result<Json, Jso
         "schema": schema.to_string(),
     });
     // An element of several numbers names each, in the order they come.
-    let named = match request.get("node").and_then(Json::as_str) {
-        Some(node) => (
-            node.to_owned(),
-            request
-                .get("port")
-                .and_then(Json::as_str)
-                .unwrap_or("result")
-                .to_owned(),
-        ),
-        None => (
-            request
-                .get("output")
-                .and_then(Json::as_str)
-                .map(str::to_owned)
-                .or_else(|| graph_output(session))
-                .unwrap_or_default(),
-            "result".to_owned(),
-        ),
+    let names = if let Some(name) = input {
+        session.input_element_names(name)
+    } else {
+        let named = match node {
+            Some(node) => (
+                node.to_owned(),
+                request
+                    .get("port")
+                    .and_then(Json::as_str)
+                    .unwrap_or("result")
+                    .to_owned(),
+            ),
+            None => (
+                output
+                    .map(str::to_owned)
+                    .or_else(|| graph_output(session))
+                    .unwrap_or_default(),
+                "result".to_owned(),
+            ),
+        };
+        session.element_names(&entelechy_graph::NodeId(named.0.into()), &named.1)
     };
-    if let Ok(names) = session.element_names(&entelechy_graph::NodeId(named.0.into()), &named.1)
+    if let Ok(names) = names
         && names.len() > 1
     {
         described["fields"] = json!(names);
@@ -317,21 +336,13 @@ fn values(
     Ok(answer)
 }
 
-/// Coordinate of flat element `index` in `domain`: a whole index for `Rows`,
-/// `[x, y]` for `Grid`, or `[x, y, z]` for `Volume` (matching `trace`).
-fn coord_json(domain: entelechy_kernel::Domain, index: usize) -> Json {
-    match domain {
-        entelechy_kernel::Domain::Rows(_) => json!(index),
-        entelechy_kernel::Domain::Grid(w, _) => {
-            let w = (w as usize).max(1);
-            json!([index % w, index / w])
-        }
-        entelechy_kernel::Domain::Volume(w, h, _) => {
-            let w = (w as usize).max(1);
-            let h = (h as usize).max(1);
-            let plane = w * h;
-            json!([index % w, (index / w) % h, index / plane])
-        }
+/// Formats an [`entelechy_session::ElementIndex`] as JSON: a whole index for
+/// `Rows`, `[x, y]` for `Grid`, or `[x, y, z]` for `Volume`.
+fn index_json(index: entelechy_session::ElementIndex) -> Json {
+    match index {
+        entelechy_session::ElementIndex::Flat(i) => json!(i),
+        entelechy_session::ElementIndex::Grid(x, y) => json!([x, y]),
+        entelechy_session::ElementIndex::Volume(x, y, z) => json!([x, y, z]),
     }
 }
 
@@ -345,116 +356,16 @@ pub(crate) struct FieldStats {
     pub(crate) first_nonfinite_at: Option<[u32; 3]>,
 }
 
-fn coord_triple(domain: entelechy_kernel::Domain, index: usize) -> [u32; 3] {
-    match domain {
-        entelechy_kernel::Domain::Rows(_) => [index as u32, 0, 0],
-        entelechy_kernel::Domain::Grid(w, _) => {
-            let w = (w as usize).max(1);
-            [(index % w) as u32, (index / w) as u32, 0]
-        }
-        entelechy_kernel::Domain::Volume(w, h, _) => {
-            let w = (w as usize).max(1);
-            let h = (h as usize).max(1);
-            let plane = w * h;
-            [
-                (index % w) as u32,
-                ((index / w) % h) as u32,
-                (index / plane) as u32,
-            ]
-        }
-    }
-}
-
 /// Computes per-component statistics and nonfinite totals across every element
-/// of `handle`.
+/// of `handle` via [`entelechy_session::summary::summarize`].
 pub(crate) fn field_stats(
     session: &mut Session,
     handle: entelechy_kernel::Handle,
 ) -> Result<FieldStats, Json> {
     let data = session.field(handle).map_err(|e| failure(e.to_string()))?;
-    let domain = data.domain();
-    let schema = data.schema().clone();
-    let per = schema.value_words().max(1);
-    let words = data.values();
-    #[derive(Clone)]
-    struct Stat {
-        least: f64,
-        least_at: Option<usize>,
-        most: f64,
-        most_at: Option<usize>,
-        sum: f64,
-        sum_sq: f64,
-        finite: u64,
-        nan: u64,
-        inf: u64,
-        first_nonfinite: Option<usize>,
-        nonzero: u64,
-    }
-    impl Default for Stat {
-        fn default() -> Self {
-            Self {
-                least: f64::INFINITY,
-                least_at: None,
-                most: f64::NEG_INFINITY,
-                most_at: None,
-                sum: 0.0,
-                sum_sq: 0.0,
-                finite: 0,
-                nan: 0,
-                inf: 0,
-                first_nonfinite: None,
-                nonzero: 0,
-            }
-        }
-    }
-    let mut seen: Vec<Stat> = Vec::new();
-    let mut first_bad: Option<usize> = None;
-    for (idx, element) in words.chunks_exact(per).enumerate() {
-        let numbers = Number::of_element(&schema, element);
-        if seen.is_empty() {
-            seen = vec![Stat::default(); numbers.len()];
-        }
-        for (slot, number) in seen.iter_mut().zip(numbers) {
-            let v = match number {
-                Number::Float(v) => f64::from(v),
-                Number::Double(v) => v,
-                Number::Int(v) => f64::from(v),
-                Number::Long(v) => v as f64,
-                Number::Bool(v) => f64::from(u8::from(v)),
-            };
-            if v != 0.0 {
-                slot.nonzero += 1;
-            }
-            if v.is_finite() {
-                if v < slot.least || slot.least_at.is_none() {
-                    slot.least = v;
-                    slot.least_at = Some(idx);
-                }
-                if v > slot.most || slot.most_at.is_none() {
-                    slot.most = v;
-                    slot.most_at = Some(idx);
-                }
-                slot.sum += v;
-                slot.sum_sq += v * v;
-                slot.finite += 1;
-            } else {
-                if v.is_nan() {
-                    slot.nan += 1;
-                } else {
-                    slot.inf += 1;
-                }
-                if slot.first_nonfinite.is_none() {
-                    slot.first_nonfinite = Some(idx);
-                }
-                if first_bad.is_none() {
-                    first_bad = Some(idx);
-                }
-            }
-        }
-    }
-    let total_nan: u64 = seen.iter().map(|s| s.nan).sum();
-    let total_inf: u64 = seen.iter().map(|s| s.inf).sum();
-    let each: Vec<Json> = seen
+    let stats = entelechy_session::summary::summarize(data);
+    let each: Vec<Json> = stats
+        .scalars
         .into_iter()
         .map(|stat| {
             let nonfinite = stat.nan + stat.inf;
@@ -469,15 +380,14 @@ pub(crate) fn field_stats(
                     "rms": null,
                 })
             } else {
-                let n = stat.finite as f64;
                 json!({
-                    "min": stat.least,
-                    "max": stat.most,
-                    "min_at": stat.least_at.map(|at| coord_json(domain, at)),
-                    "max_at": stat.most_at.map(|at| coord_json(domain, at)),
+                    "min": stat.min.map(|(v, _)| v),
+                    "max": stat.max.map(|(v, _)| v),
+                    "min_at": stat.min.map(|(_, at)| index_json(at)),
+                    "max_at": stat.max.map(|(_, at)| index_json(at)),
                     "sum": stat.sum,
-                    "mean": stat.sum / n,
-                    "rms": (stat.sum_sq / n).sqrt(),
+                    "mean": stat.mean,
+                    "rms": stat.rms,
                 })
             };
             one["nonzero"] = json!(stat.nonzero);
@@ -485,19 +395,20 @@ pub(crate) fn field_stats(
                 one["nonfinite"] = json!(nonfinite);
                 one["nan"] = json!(stat.nan);
                 one["inf"] = json!(stat.inf);
-                one["first_nonfinite"] =
-                    json!(stat.first_nonfinite.map(|at| coord_json(domain, at)));
+                one["first_nonfinite"] = json!(stat.first_nonfinite.map(index_json));
             }
             one
         })
         .collect();
     Ok(FieldStats {
         summary: each,
-        nonfinite: total_nan + total_inf,
-        nan: total_nan,
-        inf: total_inf,
-        first_nonfinite: first_bad.map(|at| coord_json(domain, at)),
-        first_nonfinite_at: first_bad.map(|at| coord_triple(domain, at)),
+        nonfinite: stats.nonfinite,
+        nan: stats.nan,
+        inf: stats.inf,
+        first_nonfinite: stats.first_nonfinite.map(index_json),
+        first_nonfinite_at: stats
+            .first_nonfinite
+            .map(entelechy_session::ElementIndex::to_triple),
     })
 }
 

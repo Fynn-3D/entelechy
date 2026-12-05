@@ -658,6 +658,68 @@ impl Session {
         observe::element_fields(self.backing.graph(), &self.runtime, (&node, &port), path)
     }
 
+    /// The names of the scene inputs currently loaded on this session, sorted.
+    pub fn input_names(&self) -> Vec<String> {
+        self.backing.handles().keys().cloned().collect()
+    }
+
+    fn loaded_input(&self, name: &str) -> Result<Handle, String> {
+        if let Some(handle) = self.backing.handles().get(name).copied() {
+            return Ok(handle);
+        }
+        let known = self.input_names();
+        let near = entelechy_language::nearest(name, known.iter().map(String::as_str));
+        Err(format!(
+            "`{name}` is not a loaded input of this scene{}",
+            entelechy_language::suggestion(near)
+        ))
+    }
+
+    /// Encodes a loaded scene input into the format `path`'s extension names,
+    /// without writing to disk.
+    pub fn encode_input(&mut self, name: &str, path: &Path) -> Result<Vec<u8>, String> {
+        let handle = self.loaded_input(name)?;
+        observe::encode_input(self.backing.graph(), &mut self.runtime, handle, name, path)
+    }
+
+    /// How many elements a loaded scene input holds.
+    pub fn input_element_count(&self, name: &str) -> Result<usize, String> {
+        let handle = self.loaded_input(name)?;
+        observe::input_element_count(&self.runtime, handle)
+    }
+
+    /// One element field of a loaded scene input: its type and words.
+    pub fn input_element_field_at(
+        &mut self,
+        name: &str,
+        index: crate::ElementIndex,
+        path: &[String],
+    ) -> Result<(entelechy_ir::Type, Vec<u32>), String> {
+        let handle = self.loaded_input(name)?;
+        observe::input_element_field_at(
+            self.backing.graph(),
+            &mut self.runtime,
+            handle,
+            name,
+            index,
+            path,
+        )
+    }
+
+    /// The fields of the struct `path` names in a loaded scene input's element,
+    /// in order; none for a value that is not a struct.
+    pub fn input_element_fields(&self, name: &str, path: &[String]) -> Result<Vec<String>, String> {
+        let handle = self.loaded_input(name)?;
+        observe::input_element_fields(self.backing.graph(), &self.runtime, handle, name, path)
+    }
+
+    /// The name of each number in an element of a loaded scene input, in the
+    /// order a read gives them; one number alone is `""`.
+    pub fn input_element_names(&self, name: &str) -> Result<Vec<String>, String> {
+        let handle = self.loaded_input(name)?;
+        observe::input_element_names(self.backing.graph(), &self.runtime, handle, name)
+    }
+
     /// Writes a Field to a file in the format its extension names, as
     /// [`Session::save`] does, but for a data table, whose columns only a
     /// node's Kernel names. Only where [`Session::allowed_write`] allows,

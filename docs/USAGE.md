@@ -251,12 +251,12 @@ line, `#` a comment, paths relative to the replay file:
 | `reset [<node.port>]` | forgets every node's committed state, or one port's | `reset`, `reset step.result` |
 | `param <name> <literal>` | sets a graph parameter | `param exposure 1.5` |
 | `expect <x> <y> = <r> <g> <b> [<tolerance>]` | the picture's color at x y from its top left, each channel 0 to 1 as the Kernel wrote it; tolerance 0.01 when not given | `expect 11 10 = 1.0 1.0 1.0`, `expect 11 10 = 1.0 1.0 1.0 0.05` |
-| `expect <node.port[i \| x, y \| x, y, z][.field]> = <value>... [<tolerance>]` | an element of a node's output, or a field of it (a struct's element is compared a field at a time; an array's element is named by its index, `.cells.2`): ints and bools exactly, floats and vectors within the tolerance; `i` counts along the Field (x fastest, then y, then z), `[x, y]` indexes a Grid, `[x, y, z]` indexes a Volume | `expect step.result[0].score = 1`, `expect step.result[0].cells.2 = 0`, `expect frame.result[4, 2].r = 0.5` |
-| `expect <node.port[i \| x, y \| x, y, z][.field]> < \| <= \| > \| >= <number>...` | every component of it past a bound | `expect fall.result[0].speed > 2.5` |
-| `expect count <node.port> = <n>` | how many elements a node's output holds | `expect count ground.result = 6889` |
+| `expect <node.port\|input>[i \| x, y \| x, y, z][.field] = <value>... [<tolerance>]` | an element of a node's output (after a frame) or a scene input (before or after a frame), or a field of it (a struct's element is compared a field at a time; an array's element is named by its index, `.cells.2`): ints and bools exactly, floats and vectors within the tolerance; `i` counts along the Field (x fastest, then y, then z), `[x, y]` indexes a Grid, `[x, y, z]` indexes a Volume | `expect step.result[0].score = 1`, `expect step.result[0].cells.2 = 0`, `expect frame.result[4, 2].r = 0.5`, `expect palette[0].r = 1.0` |
+| `expect <node.port\|input>[i \| x, y \| x, y, z][.field] < \| <= \| > \| >= <number>...` | every component of it past a bound | `expect fall.result[0].speed > 2.5` |
+| `expect count <node.port\|input> = <n>` | how many elements a node's output or a scene input holds | `expect count ground.result = 6889`, `expect count palette = 16` |
 | `expect placed <node> main \| ordered` | where a node runs: the session's main backend, or ordered work off it; a session with one backend reads both as main | `expect placed ring main`, `expect placed filter ordered` |
-| `show <node.port[i \| x, y \| x, y, z][.field]>` | prints an element of a node's output after the last frame, or a field of it, a struct field by field; it checks nothing, and the run reports what it shows | `show step.result[0]`, `show step.result[0].score`, `show frame.result[4, 2]` |
-| `save <node.port> <file>` | exports a node's output after the last frame (`.png`, `.field`, `.csv`, etc.) into `--save-dir <dir>` or `--out <dir>`, and validates its format when neither is given | `save pass.result pass.png` |
+| `show <node.port\|input>[i \| x, y \| x, y, z][.field]` | prints an element of a node's output (after a frame) or a scene input (before or after a frame), or a field of it, a struct field by field; it checks nothing, and the run reports what it shows | `show step.result[0]`, `show step.result[0].score`, `show frame.result[4, 2]`, `show palette[0]` |
+| `save <node.port\|input> <file>` | exports a node's output (after a frame) or a scene input (before or after a frame) (`.png`, `.field`, `.csv`, etc.) into `--save-dir <dir>` or `--out <dir>`, and validates its format when neither is given | `save pass.result pass.png`, `save palette palette.csv` |
 
 Replays run together share their backends, documents and
 compiled Kernels, so a large scene's run faster so than one by one.
@@ -267,8 +267,28 @@ Kernels each compute and must hold equal, so compute it in one
 ([why](DECISIONS.md#the-rasterizer-is-a-package-the-native-one-is-its-fast-path));
 a replay that holds two forms equal word for word says `alike` and is
 left out. `--save-dir <dir>` writes only the replays' `save` steps into
-`<dir>`, without recording every frame or sound; `--out` records a
-replay's frames as `render` does.
+`<dir>`, without recording every frame or sound, and combines with
+`--watch` to re-save affected outputs over the kept warm session; `--out`
+records a replay's frames as `render` does.
+
+## Inspect a file
+
+```sh
+entelechy inspect examples/mesh/parts/model/assets/crate.vertices.field --at 0
+entelechy inspect examples/mesh/parts/model/assets/crate.albedo.png --at 0,0 --head 0
+entelechy inspect assets/parts.field --histogram --json
+```
+
+Decodes `.field`, `.png`, `.ktx2`, `.dds`, `.ppm`, `.pgm`, `.wav`, `.mid`,
+and `.ies` Host Field files (plus lightweight previews of `.csv` and `.json`
+data tables) without compiling a scene or opening a backend. Prints domain,
+layout, compression, per-scalar statistics (including non-finite counts and
+coordinates), discrete histograms for `Int`/`Long`/`Bool` columns (shown
+automatically for single-column Fields with at most 32 distinct values, or on
+every discrete column with `--histogram`), leading elements (`--head <n>`),
+and elements at specific flat, 2D Grid, or 3D Volume coordinates
+(`--at <i|x,y|x,y,z>`). `--json` emits a structured JSON object (or an array
+for multiple files).
 
 ## Import and export
 

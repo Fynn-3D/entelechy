@@ -643,15 +643,20 @@ pub fn operations() -> Vec<Operation> {
         ),
         op(
             "read",
-            "Reads an output or a node's port.",
+            "Reads an output, a node's port, or a scene input.",
             vec![
                 may(
                     "output",
                     Ty::Str,
-                    "a scene output; the first when neither it nor `node` is given",
+                    "a scene output; the first when none of `output`, `node` or `input` is given",
                 ),
                 may("node", Ty::Str, "a node, with `port`"),
                 may("port", Ty::Str, "the node's port; `result` when not given"),
+                may(
+                    "input",
+                    Ty::Str,
+                    "a scene input, readable before or after any frame",
+                ),
                 may(
                     "format",
                     Ty::Words(&["png", "rgba32f", "ppm", "summary", "words", "field"]),

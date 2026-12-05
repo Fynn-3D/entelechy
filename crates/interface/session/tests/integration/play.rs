@@ -311,6 +311,7 @@ fn keys_whose_release_went_elsewhere_are_let_go() {
 /// replay step naming a port takes it after the last dot.
 #[test]
 fn a_placed_nodes_port_is_what_follows_the_last_dot() {
+    use entelechy_session::FieldTarget;
     use entelechy_session::replay::{Step, parse};
     let text = "scene scene.esn\nframe 0.0\nreset fx.gray.result\nexpect count fx.gray.result = 4\nexpect fx.gray.result[0].size = 1\n";
     let replay = parse(text, Path::new(".")).unwrap();
@@ -318,10 +319,15 @@ fn a_placed_nodes_port_is_what_follows_the_last_dot() {
         .steps
         .iter()
         .filter_map(|step| match step {
-            Step::ResetPort { node, port } | Step::ExpectCount { node, port, .. } => {
-                Some((node.clone(), port.clone()))
-            }
-            Step::ExpectElement { node, port, .. } => Some((node.clone(), port.clone())),
+            Step::ResetPort { node, port }
+            | Step::ExpectCount {
+                target: FieldTarget::Port { node, port },
+                ..
+            } => Some((node.clone(), port.clone())),
+            Step::ExpectElement {
+                target: FieldTarget::Port { node, port },
+                ..
+            } => Some((node.clone(), port.clone())),
             _ => None,
         })
         .collect();

@@ -804,4 +804,109 @@ output result <- pic.result;
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn read_inspects_scene_inputs_before_any_frame() {
+        let dir = std::env::temp_dir().join(format!(
+            "entelechy-protocol-read-input-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let verts = entelechy_formats::file::encode(
+            &entelechy_kernel::Schema::new(vec![
+                entelechy_kernel::Scalar::Float,
+                entelechy_kernel::Scalar::Float,
+                entelechy_kernel::Scalar::Float,
+                entelechy_kernel::Scalar::Int,
+            ]),
+            entelechy_kernel::Domain::Rows(3),
+            &[
+                1.0f32.to_bits(),
+                2.0f32.to_bits(),
+                3.0f32.to_bits(),
+                5,
+                4.0f32.to_bits(),
+                5.0f32.to_bits(),
+                6.0f32.to_bits(),
+                2,
+                7.0f32.to_bits(),
+                8.0f32.to_bits(),
+                9.0f32.to_bits(),
+                5,
+            ],
+        );
+        std::fs::write(dir.join("verts.field"), verts).unwrap();
+        std::fs::write(
+            dir.join("k.ent"),
+            r#"struct Vertex { pos: Vec3; part: Int; }
+kernel test.read_part@1 {
+    requires { field.read; field.write; }
+    input verts: Rows<Vertex>;
+    output result: Rows<Int>;
+    compute { return sample(verts).part; }
+}
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("scene.esn"),
+            r#"use "k.ent";
+input verts_in: Rows<Vertex> = "verts.field";
+node pass: test.read_part@1 {
+    verts <- verts_in;
+    domain = count(verts);
+}
+output result <- pass.result;
+"#,
+        )
+        .unwrap();
+        let mut session = Session::open(
+            &dir.join("scene.esn"),
+            None,
+            entelechy_session::DEFAULT_BUDGET_WORDS,
+        );
+        session.sync();
+
+        // Readable immediately before any `evaluate` call, with struct field names.
+        let summary = handle(&mut session, &json!({ "op": "read", "input": "verts_in" })).unwrap();
+        assert_eq!(summary["count"], 3);
+        assert_eq!(
+            summary["fields"],
+            json!(["pos.x", "pos.y", "pos.z", "part"])
+        );
+        assert_eq!(summary["summary"][3]["min"], 2.0);
+        assert_eq!(summary["summary"][3]["max"], 5.0);
+
+        let elems = handle(
+            &mut session,
+            &json!({ "op": "read", "input": "verts_in", "from": 1, "count": 2 }),
+        )
+        .unwrap();
+        assert_eq!(elems["values"][0], json!([4.0, 5.0, 6.0, 2]));
+        assert_eq!(elems["values"][1], json!([7.0, 8.0, 9.0, 5]));
+
+        // Unknown input suggests near miss.
+        let err = handle(&mut session, &json!({ "op": "read", "input": "vert_in" })).unwrap_err();
+        assert!(
+            err["message"].as_str().unwrap().contains("verts_in"),
+            "{err}"
+        );
+
+        // Mutually exclusive with `node`.
+        let conflict = handle(
+            &mut session,
+            &json!({ "op": "read", "input": "verts_in", "node": "pass" }),
+        )
+        .unwrap_err();
+        assert!(
+            conflict["message"]
+                .as_str()
+                .unwrap()
+                .contains("one of `input`, `node`"),
+            "{conflict}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

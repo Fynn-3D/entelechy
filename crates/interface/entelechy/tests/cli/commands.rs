@@ -227,3 +227,242 @@ save pic.result sub/shot_two.png
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `entelechy inspect` decodes `.field`, `.png`, `.csv`, and `.json` files
+/// without opening a backend, printing metadata, stats, histograms, `--at`
+/// queries, and `--json` output.
+#[test]
+fn inspect_reports_field_image_and_table_metadata_stats_and_samples() {
+    let dir = std::env::temp_dir().join(format!("entelechy-cli-inspect-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Low-cardinality Int `.field` (v2 compressed): auto-prints histogram + `--at`.
+    let parts_path = dir.join("parts.field");
+    let part_words: Vec<u32> = (0..100).map(|i| i % 4).collect();
+    let parts_data = entelechy_kernel::FieldData::from_storage(
+        entelechy_kernel::Schema::new(vec![entelechy_kernel::Scalar::Int]),
+        entelechy_kernel::Domain::Rows(100),
+        part_words,
+    )
+    .unwrap();
+    std::fs::write(
+        &parts_path,
+        entelechy_formats::file::encode_data(&parts_data),
+    )
+    .unwrap();
+
+    let out = entelechy(&[
+        "inspect",
+        parts_path.to_str().unwrap(),
+        "--at",
+        "7",
+        "--head",
+        "2",
+    ]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("Rows 100 (100 elements)"), "{text}");
+    assert!(text.contains("histogram ([0], 4 distinct):"), "{text}");
+    assert!(text.contains("3: 25 (25.0%)"), "{text}");
+    assert!(text.contains("[7] = 3"), "{text}");
+
+    // 2. Float `.field` with NaN flags NONFINITE + `--json` emits clean JSON.
+    let verts_path = dir.join("verts.field");
+    let verts_words = vec![
+        1.0f32.to_bits(),
+        (-2.5f32).to_bits(),
+        3.0f32.to_bits(),
+        f32::NAN.to_bits(),
+    ];
+    std::fs::write(
+        &verts_path,
+        entelechy_formats::file::encode(
+            &entelechy_kernel::Schema::new(vec![
+                entelechy_kernel::Scalar::Float,
+                entelechy_kernel::Scalar::Float,
+            ]),
+            entelechy_kernel::Domain::Rows(2),
+            &verts_words,
+        ),
+    )
+    .unwrap();
+
+    let json_out = entelechy(&[
+        "inspect",
+        verts_path.to_str().unwrap(),
+        "--at",
+        "0",
+        "--json",
+    ]);
+    assert!(json_out.status.success(), "stderr: {}", stderr(&json_out));
+    let v: serde_json::Value =
+        serde_json::from_slice(&json_out.stdout).expect("valid inspect json");
+    assert_eq!(v["kind"], "field");
+    assert_eq!(v["count"], 2);
+    assert_eq!(v["columns"][1]["nan"], 1);
+    assert_eq!(v["columns"][1]["first_nonfinite"], 1);
+    assert_eq!(v["samples"][0]["values"], serde_json::json!([1.0, -2.5]));
+
+    // 3. PNG Grid with 2D `--at x,y` and RGBA channel labels.
+    let png_path = dir.join("tex.png");
+    let png = entelechy_formats::png::encode(
+        2,
+        2,
+        &[
+            [1.0, 0.0, 0.0, 1.0],
+            [0.0, 1.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0, 1.0],
+            [1.0, 1.0, 1.0, 1.0],
+        ],
+    );
+    std::fs::write(&png_path, png).unwrap();
+    let img_out = entelechy(&[
+        "inspect",
+        png_path.to_str().unwrap(),
+        "--at",
+        "1,0",
+        "--head",
+        "0",
+    ]);
+    assert!(img_out.status.success(), "stderr: {}", stderr(&img_out));
+    let img_text = String::from_utf8_lossy(&img_out.stdout);
+    assert!(img_text.contains("Grid 2x2 (4 elements)"), "{img_text}");
+    assert!(img_text.contains("r (f):"), "{img_text}");
+    assert!(img_text.contains("[1, 0] = 0 1 0 1"), "{img_text}");
+    assert!(!img_text.contains("head ("), "{img_text}");
+
+    // 4. CSV table lightweight preview with `--at`.
+    let csv_path = dir.join("actions.csv");
+    std::fs::write(
+        &csv_path,
+        "#name,speed,tag\nidle,0,calm\ndash,12.5,fast\nwalk,3.5,calm\n",
+    )
+    .unwrap();
+    let csv_out = entelechy(&["inspect", csv_path.to_str().unwrap(), "--at", "1"]);
+    assert!(csv_out.status.success(), "stderr: {}", stderr(&csv_out));
+    let csv_text = String::from_utf8_lossy(&csv_out.stdout);
+    assert!(
+        csv_text.contains("rows: 3  columns (3): #name, speed, tag"),
+        "{csv_text}"
+    );
+    assert!(
+        csv_text.contains("[1] = #name=dash, speed=12.5, tag=fast"),
+        "{csv_text}"
+    );
+
+    // 5. Multiple files with `--json` emit a JSON array.
+    let multi = entelechy(&[
+        "inspect",
+        parts_path.to_str().unwrap(),
+        csv_path.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(multi.status.success(), "stderr: {}", stderr(&multi));
+    let arr: serde_json::Value = serde_json::from_slice(&multi.stdout).expect("valid array");
+    assert_eq!(arr.as_array().map(Vec::len), Some(2));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `entelechy replay --watch --save-dir <dir>` keeps the session warm across
+/// edits and automatically re-writes affected `save` outputs into `<dir>`.
+#[test]
+fn replay_watch_with_save_dir_rewrites_saved_outputs_on_edit() {
+    struct KillOnDrop(std::process::Child);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("entelechy-cli-watch-save-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let scene = dir.join("scene.esn");
+    let make_scene = |red: f32| {
+        format!(
+            "kernel t.fill@1 {{
+    requires {{ field.write; }}
+    output result: Image;
+    compute {{ return vec4({red:.2}, 0.25, 0.5, 1.0); }}
+}}
+node pic: t.fill@1 {{ domain = vec2(4, 4); }}
+output result <- pic.result;
+"
+        )
+    };
+    std::fs::write(&scene, make_scene(0.25)).unwrap();
+    let replay = dir.join("shot.replay");
+    std::fs::write(
+        &replay,
+        "scene scene.esn\nframe 0.0\nsave pic.result shot.png\n",
+    )
+    .unwrap();
+    let save_dir = dir.join("saves");
+    let shot = save_dir.join("shot.png");
+
+    let child = Command::new(env!("CARGO_BIN_EXE_entelechy"))
+        .args([
+            "replay",
+            "--backend",
+            "cpu",
+            "--watch",
+            "--save-dir",
+            save_dir.to_str().unwrap(),
+            replay.to_str().unwrap(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn watch replay");
+    let _guard = KillOnDrop(child);
+
+    let read_red = |path: &std::path::Path| -> Option<f32> {
+        let bytes = std::fs::read(path).ok()?;
+        let img = entelechy_formats::png::decode(&bytes).ok()?;
+        img.samples.first().copied()
+    };
+
+    // Wait for initial save (red ~ 0.25).
+    let start = std::time::Instant::now();
+    loop {
+        if let Some(r) = read_red(&shot)
+            && (r - 0.25).abs() < 0.02
+        {
+            break;
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(10),
+            "initial save never appeared at {}",
+            shot.display()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+
+    // Ensure mtime advances even on coarse filesystems, then edit the scene.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    std::fs::write(&scene, make_scene(0.75)).unwrap();
+
+    // Wait for warm watch session to re-save shot.png with red ~ 0.75.
+    let edited = std::time::Instant::now();
+    loop {
+        if let Some(r) = read_red(&shot)
+            && (r - 0.75).abs() < 0.02
+        {
+            break;
+        }
+        assert!(
+            edited.elapsed() < std::time::Duration::from_secs(10),
+            "updated save never reflected edit (last red={:?})",
+            read_red(&shot)
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+
+    drop(_guard);
+    let _ = std::fs::remove_dir_all(&dir);
+}

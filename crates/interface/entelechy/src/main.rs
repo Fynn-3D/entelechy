@@ -55,6 +55,7 @@ fn main() -> ExitCode {
         Some("bench") => measure(&args[1..]),
         Some("graph") => graph(&args[1..]),
         Some("catalog") => catalog_cmd(&args[1..]),
+        Some("inspect") => inspect_cmd(&args[1..]),
         Some("trace") => trace(&args[1..]),
         Some("help") => help(&args[1..]),
         Some("version") => {
@@ -1055,9 +1056,9 @@ fn replay(args: &[String]) -> Result<(), String> {
     if out.is_some() && (files.len() > 1 || apart) {
         return Err("--out records one run of one replay".into());
     }
-    if save_dir.is_some() && (out.is_some() || apart || watch || profile) {
+    if save_dir.is_some() && (out.is_some() || apart || profile) {
         return Err(
-            "--save-dir writes `save` steps from a plain run, without --out, --round-apart, --watch or --profile"
+            "--save-dir writes `save` steps from a plain or --watch run, without --out, --round-apart or --profile"
                 .into(),
         );
     }
@@ -1090,14 +1091,7 @@ fn replay(args: &[String]) -> Result<(), String> {
         ))
     };
     let mut failed = 0;
-    // Each replay played: its file, itself, the nodes it touched, and
-    // whether it failed.
-    let mut played: Vec<(
-        PathBuf,
-        entelechy::replay::Replay,
-        std::collections::BTreeSet<String>,
-        bool,
-    )> = Vec::new();
+    let mut played: Vec<PlayedReplay> = Vec::new();
     for file in &files {
         let text = std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
         let base = file.parent().unwrap_or_else(|| Path::new("."));
@@ -1191,24 +1185,39 @@ fn replay(args: &[String]) -> Result<(), String> {
             let runtime = Session::runtime_for(&backend, limits)?;
             entelechy::replay::run_fused(&replay, store, runtime, fusion)
         };
-        let touched = ran
+        let (touched, touched_inputs) = ran
             .as_ref()
-            .map(|outcome| outcome.touched.clone())
+            .map(|outcome| (outcome.touched.clone(), outcome.touched_inputs.clone()))
             .unwrap_or_default();
         let passed = said_outcome(file, ran);
         if !passed {
             failed += 1;
         }
-        played.push((file.clone(), replay, touched, !passed));
+        played.push(PlayedReplay {
+            file: file.clone(),
+            replay,
+            touched,
+            touched_inputs,
+            failed: !passed,
+        });
     }
     if watch && let Some(resident) = resident {
-        return watch_replays(resident, played);
+        return watch_replays(resident, played, save_dir.as_deref());
     }
     if failed > 0 {
         Err(format!("{failed} replay(s) failed"))
     } else {
         Ok(())
     }
+}
+
+/// One replay tracked across `--watch` iterations.
+struct PlayedReplay {
+    file: PathBuf,
+    replay: entelechy::replay::Replay,
+    touched: std::collections::BTreeSet<String>,
+    touched_inputs: std::collections::BTreeSet<String>,
+    failed: bool,
 }
 
 /// Says how a replay went; whether it passed.
@@ -1250,34 +1259,32 @@ fn said_outcome(file: &Path, ran: Result<entelechy::replay::Outcome, String>) ->
 /// plays only the replays it reaches (a node they touched runs a Kernel
 /// published again, or reads an input read again; the graph rebuilt
 /// otherwise, or the replay's own file changed: all of the scene's), the
-/// ones that failed last first, each said as it ends.
+/// ones that failed last first, each said as it ends. With `--save-dir`,
+/// `save` steps re-write into `save_dir` on every affected edit.
 fn watch_replays(
     mut resident: entelechy::replay::Resident,
-    mut played: Vec<(
-        PathBuf,
-        entelechy::replay::Replay,
-        std::collections::BTreeSet<String>,
-        bool,
-    )>,
+    mut played: Vec<PlayedReplay>,
+    save_dir: Option<&Path>,
 ) -> Result<(), String> {
     let stamp = |path: &Path| std::fs::metadata(path).and_then(|m| m.modified()).ok();
-    let watched = |resident: &entelechy::replay::Resident,
-                   played: &[(
-        PathBuf,
-        entelechy::replay::Replay,
-        std::collections::BTreeSet<String>,
-        bool,
-    )]| {
-        let mut all: Vec<PathBuf> = resident.watched();
-        all.extend(played.iter().map(|(file, ..)| file.clone()));
-        all.into_iter()
-            .map(|path| {
-                let at = stamp(&path);
-                (path, at)
-            })
-            .collect::<Vec<_>>()
-    };
-    let mut seen = watched(&resident, &played);
+    // Remember every watched file even if a broken edit temporarily evicts a
+    // session, so fixing the edit still wakes the watcher and re-opens it.
+    let mut known: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
+    let collect_watched =
+        |resident: &entelechy::replay::Resident,
+         played: &[PlayedReplay],
+         known: &mut std::collections::BTreeSet<PathBuf>| {
+            known.extend(resident.watched());
+            for entry in played {
+                known.insert(entry.file.clone());
+                known.insert(entry.replay.scene.clone());
+            }
+            known
+                .iter()
+                .map(|path| (path.clone(), stamp(path)))
+                .collect::<Vec<_>>()
+        };
+    let mut seen = collect_watched(&resident, &played, &mut known);
     eprintln!(
         "watching {} file(s) of {} replay(s); edit and save",
         seen.len(),
@@ -1285,7 +1292,7 @@ fn watch_replays(
     );
     loop {
         std::thread::sleep(Duration::from_millis(200));
-        let now = watched(&resident, &played);
+        let now = collect_watched(&resident, &played, &mut known);
         if now == seen {
             continue;
         }
@@ -1301,39 +1308,56 @@ fn watch_replays(
                 println!("{said}");
             }
         }
+        let non_replay_changed = changed_files
+            .iter()
+            .any(|path| !played.iter().any(|entry| &entry.file == path));
         // A replay's own file, changed: read again, and played.
         let mut again: Vec<usize> = Vec::new();
-        for (index, (file, replay, touched, _)) in played.iter_mut().enumerate() {
-            if changed_files.contains(file) {
-                if let Ok(text) = std::fs::read_to_string(&*file)
-                    && let Ok(parsed) = entelechy::replay::parse(
+        for (index, entry) in played.iter_mut().enumerate() {
+            if changed_files.contains(&entry.file) {
+                match std::fs::read_to_string(&entry.file).and_then(|text| {
+                    entelechy::replay::parse(
                         &text,
-                        file.parent().unwrap_or_else(|| Path::new(".")),
+                        entry.file.parent().unwrap_or_else(|| Path::new(".")),
                     )
-                {
-                    *replay = parsed;
+                    .map_err(|error| std::io::Error::other(error.to_string()))
+                }) {
+                    Ok(parsed) => entry.replay = parsed,
+                    Err(error) => eprintln!("{}: {error}", entry.file.display()),
                 }
                 again.push(index);
-            } else if resident.affects(&changes, &replay.scene, touched) {
+            } else if resident.affects(&changes, &entry.replay.scene, &entry.touched)
+                || resident.affects_inputs(&changes, &entry.replay.scene, &entry.touched_inputs)
+                || (non_replay_changed && !changes.contains_key(&entry.replay.scene))
+            {
                 again.push(index);
             }
         }
         // The ones that failed last, first.
-        again.sort_by_key(|&index| !played[index].3);
+        again.sort_by_key(|&index| !played[index].failed);
+        if let Some(dir) = save_dir {
+            let _ = std::fs::create_dir_all(dir);
+        }
         let mut failed = 0;
         for &index in &again {
-            let (file, replay, ..) = &played[index];
-            let ran = resident.play_as(Some(&file.display().to_string()), replay, None);
-            let touched = ran
+            let entry = &played[index];
+            let ran = resident.play_saving(
+                Some(&entry.file.display().to_string()),
+                &entry.replay,
+                None,
+                save_dir,
+            );
+            let (touched, touched_inputs) = ran
                 .as_ref()
-                .map(|outcome| outcome.touched.clone())
+                .map(|outcome| (outcome.touched.clone(), outcome.touched_inputs.clone()))
                 .unwrap_or_default();
-            let passed = said_outcome(file, ran);
+            let passed = said_outcome(&entry.file, ran);
             if !passed {
                 failed += 1;
             }
-            played[index].2 = touched;
-            played[index].3 = !passed;
+            played[index].touched = touched;
+            played[index].touched_inputs = touched_inputs;
+            played[index].failed = !passed;
         }
         eprintln!(
             "{} of {} replay(s) reached by the change, {failed} failed, in {:.1} s",
@@ -1341,7 +1365,7 @@ fn watch_replays(
             played.len(),
             started.elapsed().as_secs_f64()
         );
-        seen = watched(&resident, &played);
+        seen = collect_watched(&resident, &played, &mut known);
     }
 }
 
@@ -1718,4 +1742,45 @@ fn rounded_apart(
         );
     }
     Ok(all)
+}
+
+fn inspect_cmd(args: &[String]) -> Result<(), String> {
+    let mut options = entelechy::inspect::Options::default();
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--at" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| "--at needs an index or coordinate".to_string())?;
+                options.at.push(entelechy::inspect::parse_index(value)?);
+            }
+            "--head" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| "--head needs a non-negative integer".to_string())?;
+                options.head = value
+                    .parse::<usize>()
+                    .map_err(|_| format!("--head takes a whole number, found `{value}`"))?;
+            }
+            "--histogram" => options.histogram = true,
+            "--json" => options.json = true,
+            other if other.starts_with("--") => return Err(format!("unknown flag {other}")),
+            other => files.push(PathBuf::from(other)),
+        }
+    }
+    if files.is_empty() {
+        return Err("inspect needs at least one file".into());
+    }
+    let mut reports = Vec::with_capacity(files.len());
+    for file in &files {
+        reports.push(entelechy::inspect::inspect_file(file, &options)?);
+    }
+    if options.json {
+        println!("{}", entelechy::inspect::format_json(&reports));
+    } else {
+        print!("{}", entelechy::inspect::format_text(&reports, &options));
+    }
+    Ok(())
 }

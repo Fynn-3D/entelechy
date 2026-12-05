@@ -13,6 +13,7 @@ use entelechy_graph::{Evaluator, Graph, Node, NodeId};
 use entelechy_kernel::{Context, Handle, KernelVersion, Runtime, Validated, Value};
 
 use crate::SessionError;
+use crate::summary::ElementIndex;
 
 /// A vector component by letter (`xyzw` or `rgba`): its word and type.
 fn component_of(ty: entelechy_ir::Type, name: &str) -> Option<(usize, entelechy_ir::Type)> {
@@ -32,26 +33,63 @@ fn component_of(ty: entelechy_ir::Type, name: &str) -> Option<(usize, entelechy_
     (name.len() == 1 && at < lanes).then_some((at, element))
 }
 
-/// Element coordinate inside `node.port[...]`: flat index `[i]`, 2D grid
-/// `[x, y]`, or 3D volume `[x, y, z]`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ElementIndex {
-    /// Linear index along the Field (`x` fastest, then `y`, then `z`).
-    Flat(u32),
-    /// 2D column and row on a `Grid`.
-    Grid(u32, u32),
-    /// 3D column, row, and depth slice on a `Volume`.
-    Volume(u32, u32, u32),
+/// What an observation target names: a node's output port (`node.port`)
+/// or a scene-level graph `input` (`name`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FieldTarget {
+    /// A node's output port (`node.port`, or `place.node.port` for a placed graph).
+    Port {
+        /// The producing node.
+        node: String,
+        /// The output port.
+        port: String,
+    },
+    /// A scene-level graph `input` (no dot).
+    Input(String),
 }
 
-impl std::fmt::Display for ElementIndex {
+impl std::fmt::Display for FieldTarget {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match *self {
-            Self::Flat(i) => write!(f, "{i}"),
-            Self::Grid(x, y) => write!(f, "{x}, {y}"),
-            Self::Volume(x, y, z) => write!(f, "{x}, {y}, {z}"),
+        match self {
+            Self::Port { node, port } => write!(f, "{node}.{port}"),
+            Self::Input(name) => f.write_str(name),
         }
     }
+}
+
+/// Parses `node.port` (cut at the last dot) or a bare graph `input` name.
+pub fn parse_field_target(text: &str) -> Result<FieldTarget, String> {
+    if let Some((node, port)) = entelechy_graph::split_port(text) {
+        return Ok(FieldTarget::Port {
+            node: node.0.to_string(),
+            port,
+        });
+    }
+    if !text.is_empty() && !text.contains('.') {
+        return Ok(FieldTarget::Input(text.to_owned()));
+    }
+    Err("name `node.port` or a scene `input`".to_string())
+}
+
+/// Parses `target[index].field.field` where `target` is `node.port` or a
+/// bare graph `input` name and `index` is `i`, `x, y`, or `x, y, z`.
+pub fn parse_field_target_index(
+    text: &str,
+) -> Result<(FieldTarget, ElementIndex, Vec<String>), String> {
+    let (head, rest) = text
+        .split_once('[')
+        .ok_or_else(|| "name an element as `node.port[index]` or `input[index]`".to_string())?;
+    let (index, tail) = rest
+        .split_once(']')
+        .ok_or_else(|| "name an element as `node.port[index]` or `input[index]`".to_string())?;
+    let target = parse_field_target(head)?;
+    let element = ElementIndex::parse(index)?;
+    let path: Vec<String> = tail
+        .split('.')
+        .filter(|part| !part.is_empty())
+        .map(str::to_owned)
+        .collect();
+    Ok((target, element, path))
 }
 
 /// Parses `node.port[index].field.field` (where `index` is `i`, `x, y`, or
@@ -59,36 +97,11 @@ impl std::fmt::Display for ElementIndex {
 pub fn parse_target_index(
     text: &str,
 ) -> Result<(String, String, ElementIndex, Vec<String>), String> {
-    let (head, rest) = text
-        .split_once('[')
-        .ok_or_else(|| "name an element as `node.port[index]`".to_string())?;
-    let (index, tail) = rest
-        .split_once(']')
-        .ok_or_else(|| "name an element as `node.port[index]`".to_string())?;
-    let (node, port) =
-        entelechy_graph::split_port(head).ok_or_else(|| "name `node.port`".to_string())?;
-    let parts: Vec<&str> = index.split(',').map(str::trim).collect();
-    let coord = |part: &str| {
-        part.parse::<u32>()
-            .map_err(|_| format!("element index `{part}` is not a whole number"))
-    };
-    let element = match parts.as_slice() {
-        [i] => ElementIndex::Flat(coord(i)?),
-        [x, y] => ElementIndex::Grid(coord(x)?, coord(y)?),
-        [x, y, z] => ElementIndex::Volume(coord(x)?, coord(y)?, coord(z)?),
-        _ => {
-            return Err(
-                "element index takes 1, 2, or 3 whole numbers: `[i]`, `[x, y]`, or `[x, y, z]`"
-                    .to_string(),
-            );
-        }
-    };
-    let path: Vec<String> = tail
-        .split('.')
-        .filter(|part| !part.is_empty())
-        .map(str::to_owned)
-        .collect();
-    Ok((node.0.to_string(), port, element, path))
+    let (target, element, path) = parse_field_target_index(text)?;
+    match target {
+        FieldTarget::Port { node, port } => Ok((node, port, element, path)),
+        FieldTarget::Input(_) => Err("name `node.port`".to_string()),
+    }
 }
 
 /// Parses `node.port[index].field.field` with a flat element index into node,
@@ -186,6 +199,26 @@ pub(crate) fn encode(
     };
     encode_handle(runtime, handle, path, names.as_deref()).map_err(|why| match why {
         Written::Unfit(what) => format!("`{node}.{port}` is {what}; save it as .field"),
+        other => other.to_string(),
+    })
+}
+
+/// Encodes a loaded scene input into the format `path`'s extension names,
+/// without writing to disk; see [`crate::Session::encode_input`].
+pub(crate) fn encode_input(
+    graph: Option<&Graph>,
+    runtime: &mut Runtime,
+    handle: Handle,
+    name: &str,
+    path: &Path,
+) -> Result<Vec<u8>, String> {
+    let names = if entelechy_formats::table::is_table(&entelechy_formats::extension(path)) {
+        Some(input_element_names(graph, runtime, handle, name)?)
+    } else {
+        None
+    };
+    encode_handle(runtime, handle, path, names.as_deref()).map_err(|why| match why {
+        Written::Unfit(what) => format!("`{name}` is {what}; save it as .field"),
         other => other.to_string(),
     })
 }
@@ -398,34 +431,13 @@ struct Located {
     structs: Vec<entelechy_ir::StructDef>,
 }
 
-fn locate(
-    graph: Option<&Graph>,
-    runtime: &Runtime,
-    (node, port): (&NodeId, &str),
+fn locate_in(
+    mut ty: entelechy_ir::Type,
+    structs: Vec<entelechy_ir::StructDef>,
     path: &[String],
+    describe_unnamed: &str,
 ) -> Result<Located, String> {
     use entelechy_ir::Type;
-    let kernel = graph
-        .and_then(|graph| graph.nodes.iter().find(|n| &n.id == node))
-        .map(|n| n.kernel.clone())
-        .ok_or_else(|| format!("no node `{node}` in the scene"))?;
-    let version = runtime
-        .kernel(&kernel)
-        .ok_or_else(|| format!("`{kernel}` is not published"))?;
-    let output = version
-        .manifest()
-        .outputs
-        .iter()
-        .find(|o| o.name == port)
-        .ok_or_else(|| format!("`{kernel}` has no output `{port}`"))?;
-    // Struct table: the module's, or a native operation's own.
-    let structs: Vec<entelechy_ir::StructDef> = match (version.module(), version.native()) {
-        (Some(module), _) => module.structs.clone(),
-        (None, Some(op)) => op.structs(),
-        (None, None) => Vec::new(),
-    };
-    // Follow the path to a word offset and type.
-    let mut ty = output.element();
     let mut offset = 0usize;
     let words_of = |ty: Type| entelechy_ir::schema_of(ty, &structs).map_or(1, |s| s.value_words());
     for field in path {
@@ -441,7 +453,7 @@ fn locate(
         };
         let def = structs
             .get(id as usize)
-            .ok_or_else(|| format!("`{kernel}` does not name the fields of its `{port}`"))?;
+            .ok_or_else(|| describe_unnamed.to_owned())?;
         let mut found = None;
         for f in &def.fields {
             if &f.name == field {
@@ -474,39 +486,160 @@ fn locate(
     })
 }
 
-/// Resolves an [`ElementIndex`] against `domain` into a flat element offset.
-pub(crate) fn resolve_index(
-    domain: entelechy_abi::Domain,
-    index: ElementIndex,
-) -> Result<u32, String> {
-    use entelechy_abi::Domain;
-    match index {
-        ElementIndex::Flat(i) => Ok(i),
-        ElementIndex::Grid(x, y) => match domain {
-            Domain::Grid(w, h) => {
-                if x >= w || y >= h {
-                    return Err(format!("coordinate ({x}, {y}) is outside {w}x{h} grid"));
-                }
-                Ok(y * w + x)
-            }
-            other => Err(format!(
-                "2D index `[{x}, {y}]` requires a Grid output, found {other}"
-            )),
-        },
-        ElementIndex::Volume(x, y, z) => match domain {
-            Domain::Volume(w, h, d) => {
-                if x >= w || y >= h || z >= d {
-                    return Err(format!(
-                        "coordinate ({x}, {y}, {z}) is outside {w}x{h}x{d} volume"
-                    ));
-                }
-                Ok((z * h + y) * w + x)
-            }
-            other => Err(format!(
-                "3D index `[{x}, {y}, {z}]` requires a Volume output, found {other}"
-            )),
-        },
+fn locate(
+    graph: Option<&Graph>,
+    runtime: &Runtime,
+    (node, port): (&NodeId, &str),
+    path: &[String],
+) -> Result<Located, String> {
+    let kernel = graph
+        .and_then(|graph| graph.nodes.iter().find(|n| &n.id == node))
+        .map(|n| n.kernel.clone())
+        .ok_or_else(|| format!("no node `{node}` in the scene"))?;
+    let version = runtime
+        .kernel(&kernel)
+        .ok_or_else(|| format!("`{kernel}` is not published"))?;
+    let output = version
+        .manifest()
+        .outputs
+        .iter()
+        .find(|o| o.name == port)
+        .ok_or_else(|| format!("`{kernel}` has no output `{port}`"))?;
+    // Struct table: the module's, or a native operation's own.
+    let structs: Vec<entelechy_ir::StructDef> = match (version.module(), version.native()) {
+        (Some(module), _) => module.structs.clone(),
+        (None, Some(op)) => op.structs(),
+        (None, None) => Vec::new(),
+    };
+    locate_in(
+        output.element(),
+        structs,
+        path,
+        &format!("`{kernel}` does not name the fields of its `{port}`"),
+    )
+}
+
+/// Converts a Host scalar layout into an IR element type (and synthetic
+/// struct table when an element has more than 4 or mixed scalars and no
+/// reading Kernel gives its fields names).
+fn type_from_schema(
+    schema: &entelechy_kernel::Schema,
+    name: &str,
+) -> (entelechy_ir::Type, Vec<entelechy_ir::StructDef>) {
+    use entelechy_ir::{Field, StructDef, Type};
+    use entelechy_kernel::Scalar;
+    let scalar_ty = |s: Scalar| match s {
+        Scalar::Float => Type::Float,
+        Scalar::Double => Type::Double,
+        Scalar::Int => Type::Int,
+        Scalar::Long => Type::Long,
+        Scalar::Bool => Type::Bool,
+    };
+    let scalars = schema.scalars();
+    match scalars {
+        [s] => (scalar_ty(*s), Vec::new()),
+        [Scalar::Float, Scalar::Float] => (Type::Vec2, Vec::new()),
+        [Scalar::Float, Scalar::Float, Scalar::Float] => (Type::Vec3, Vec::new()),
+        [Scalar::Float, Scalar::Float, Scalar::Float, Scalar::Float] => (Type::Vec4, Vec::new()),
+        [Scalar::Int, Scalar::Int] => (Type::IVec2, Vec::new()),
+        [Scalar::Int, Scalar::Int, Scalar::Int] => (Type::IVec3, Vec::new()),
+        [Scalar::Int, Scalar::Int, Scalar::Int, Scalar::Int] => (Type::IVec4, Vec::new()),
+        many => {
+            let fields = many
+                .iter()
+                .enumerate()
+                .map(|(i, s)| Field {
+                    name: format!("_{i}"),
+                    ty: scalar_ty(*s),
+                })
+                .collect();
+            (
+                Type::Struct(0),
+                vec![StructDef {
+                    name: name.to_owned(),
+                    fields,
+                    element: None,
+                }],
+            )
+        }
     }
+}
+
+/// Finds the element type and struct table for scene input `name` from the
+/// first Kernel reading it whose input schema matches the loaded Field; falls
+/// back to the Host schema when no node reads the input.
+fn input_type_and_structs(
+    graph: Option<&Graph>,
+    runtime: &Runtime,
+    handle: Handle,
+    name: &str,
+) -> Result<(entelechy_ir::Type, Vec<entelechy_ir::StructDef>), String> {
+    let host_schema = runtime
+        .host()
+        .schema(handle)
+        .map_err(|e| e.to_string())?
+        .clone();
+    let mut fallback: Option<(entelechy_ir::Type, Vec<entelechy_ir::StructDef>)> = None;
+    if let Some(graph) = graph {
+        for node in &graph.nodes {
+            let Some(version) = runtime.kernel(&node.kernel) else {
+                continue;
+            };
+            let structs: Vec<entelechy_ir::StructDef> = match (version.module(), version.native()) {
+                (Some(module), _) => module.structs.clone(),
+                (None, Some(op)) => op.structs(),
+                (None, None) => Vec::new(),
+            };
+            for (port, binding) in &node.inputs {
+                let reads = match binding {
+                    entelechy_graph::Binding::Now(source) => {
+                        matches!(source, entelechy_graph::Source::External(n) if n == name)
+                    }
+                    entelechy_graph::Binding::Previous {
+                        source, initial, ..
+                    } => {
+                        matches!(source, entelechy_graph::Source::External(n) if n == name)
+                            || matches!(initial, entelechy_graph::Source::External(n) if n == name)
+                    }
+                };
+                if !reads {
+                    continue;
+                }
+                let Some(input) = version.manifest().inputs.iter().find(|i| &i.name == port) else {
+                    continue;
+                };
+                let ty = input.element();
+                let matches_schema = entelechy_ir::schema_of(ty, &structs)
+                    .is_some_and(|s| s.scalars() == host_schema.scalars());
+                if !matches_schema {
+                    continue;
+                }
+                if matches!(ty, entelechy_ir::Type::Struct(_)) {
+                    return Ok((ty, structs));
+                }
+                if fallback.is_none() {
+                    fallback = Some((ty, structs.clone()));
+                }
+            }
+        }
+    }
+    Ok(fallback.unwrap_or_else(|| type_from_schema(&host_schema, name)))
+}
+
+fn locate_input(
+    graph: Option<&Graph>,
+    runtime: &Runtime,
+    handle: Handle,
+    name: &str,
+    path: &[String],
+) -> Result<Located, String> {
+    let (ty, structs) = input_type_and_structs(graph, runtime, handle, name)?;
+    locate_in(
+        ty,
+        structs,
+        path,
+        &format!("input `{name}` does not name its fields"),
+    )
 }
 
 /// One element field of a node's output; see
@@ -524,7 +657,7 @@ pub(crate) fn element_field_at(
         .cached(node, port)
         .ok_or_else(|| "the node has no materialized output; is it wired?".to_string())?;
     let domain = runtime.host().domain(handle).map_err(|e| e.to_string())?;
-    let flat = resolve_index(domain, index)?;
+    let flat = index.to_flat(domain)?;
     runtime.materialize(handle).map_err(|e| e.to_string())?;
     let element = runtime
         .host()
@@ -563,6 +696,69 @@ pub(crate) fn element_names(
     let at = locate(graph, runtime, (node, port), &[])?;
     entelechy_ir::number_names(at.ty, &at.structs)
         .ok_or_else(|| format!("`{node}.{port}` holds a struct its Kernel does not describe"))
+}
+
+/// One element field of a loaded scene input; see
+/// [`crate::Session::input_element_field_at`].
+pub(crate) fn input_element_field_at(
+    graph: Option<&Graph>,
+    runtime: &mut Runtime,
+    handle: Handle,
+    name: &str,
+    index: ElementIndex,
+    path: &[String],
+) -> Result<(entelechy_ir::Type, Vec<u32>), String> {
+    let at = locate_input(graph, runtime, handle, name, path)?;
+    let domain = runtime.host().domain(handle).map_err(|e| e.to_string())?;
+    let flat = index.to_flat(domain)?;
+    runtime.materialize(handle).map_err(|e| e.to_string())?;
+    let element = runtime
+        .host()
+        .element(handle, flat)
+        .map_err(|e| e.to_string())?;
+    Ok((at.ty, element[at.offset..at.offset + at.words].to_vec()))
+}
+
+/// The fields of a struct a path names in a loaded scene input's element, in
+/// order; none for a value that is not a struct.
+pub(crate) fn input_element_fields(
+    graph: Option<&Graph>,
+    runtime: &Runtime,
+    handle: Handle,
+    name: &str,
+    path: &[String],
+) -> Result<Vec<String>, String> {
+    let at = locate_input(graph, runtime, handle, name, path)?;
+    Ok(match at.ty {
+        entelechy_ir::Type::Struct(id) => at
+            .structs
+            .get(id as usize)
+            .map(|def| def.fields.iter().map(|f| f.name.clone()).collect())
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    })
+}
+
+/// The name of each number in an element of a loaded scene input, in the
+/// order a read gives them; see [`crate::Session::input_element_names`].
+pub(crate) fn input_element_names(
+    graph: Option<&Graph>,
+    runtime: &Runtime,
+    handle: Handle,
+    name: &str,
+) -> Result<Vec<String>, String> {
+    let at = locate_input(graph, runtime, handle, name, &[])?;
+    entelechy_ir::number_names(at.ty, &at.structs)
+        .ok_or_else(|| format!("input `{name}` holds a struct its Kernel does not describe"))
+}
+
+/// How many elements a loaded scene input holds.
+pub(crate) fn input_element_count(runtime: &Runtime, handle: Handle) -> Result<usize, String> {
+    runtime
+        .host()
+        .domain(handle)
+        .map(|domain| domain.count())
+        .map_err(|e| e.to_string())
 }
 
 /// One pixel of a cached image; see [`crate::Session::read_pixel`].

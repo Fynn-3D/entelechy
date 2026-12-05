@@ -39,7 +39,7 @@ pub enum Compression {
 
 impl Compression {
     /// The codec token written at the end of an `ENTELECHYFIELD 2` header line.
-    fn token(self) -> &'static str {
+    pub fn token(self) -> &'static str {
         match self {
             Self::None => "none",
             Self::Zlib => "zlib",

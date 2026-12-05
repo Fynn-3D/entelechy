@@ -44,6 +44,36 @@ pub fn is_table(extension: &str) -> bool {
     extension == "csv" || extension == "json"
 }
 
+/// A data table's columns and raw rows as parsed by [`inspect`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TableData {
+    /// Ordered column/key names seen across the table.
+    pub columns: Vec<String>,
+    /// Each row's `(column, value)` cells as written.
+    pub rows: Vec<Vec<(String, String)>>,
+}
+
+/// Reads a CSV or JSON data table as its ordered column names and raw cell
+/// rows, without needing a Kernel's element layout.
+pub fn inspect(bytes: &[u8], extension: &str) -> Result<TableData, String> {
+    let text = std::str::from_utf8(bytes).map_err(|_| "the table is not UTF-8 text".to_owned())?;
+    let records = match extension {
+        "csv" => csv_records(text)?,
+        "json" => json_records(text)?,
+        other => return Err(format!("`.{other}` is not a data table; use .csv or .json")),
+    };
+    let mut columns = Vec::new();
+    for record in &records {
+        for (name, _) in &record.cells {
+            if !columns.iter().any(|existing| existing == name) {
+                columns.push(name.clone());
+            }
+        }
+    }
+    let rows = records.into_iter().map(|r| r.cells).collect();
+    Ok(TableData { columns, rows })
+}
+
 /// The names of a table's rows, its `#name` cells in order (empty where
 /// a row has none): what another table's `table:name` cells count by.
 pub fn row_names(bytes: &[u8], extension: &str) -> Result<Vec<String>, String> {

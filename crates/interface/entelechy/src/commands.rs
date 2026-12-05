@@ -396,7 +396,7 @@ and the package format, each its own.",
                     valued(
                         "--save-dir",
                         "<dir>",
-                        "Writes only the replay's `save` steps into `<dir>`, without recording every frame or sound.",
+                        "Writes only the replay's `save` steps into `<dir>`, without recording every frame or sound; combines with `--watch` to re-save on every edit over the kept session.",
                     ),
                     switch(
                         "--round-apart",
@@ -541,6 +541,39 @@ tokens, --package, --kind, --mode, --input, --output, or --requires;
                     "Also include packages and local `.ent` files beside this scene.",
                 ),
                 switch("--json", "Print structured JSON instead of human-readable lines."),
+            ],
+            passes: false,
+        },
+        Command {
+            name: "inspect",
+            args: "<file>...",
+            summary: "Inspect .field, image, audio, MIDI, IES, CSV, or JSON files without running a scene.",
+            doc: "\
+Decode one or more asset files (`.field`, `.png`, `.ktx2`, `.dds`, `.ppm`,
+`.pgm`, `.wav`, `.mid`, `.ies`, `.csv`, `.json`) without compiling a scene
+or opening any execution backend. Prints domain, layout, compression, per-column
+statistics, discrete value histograms (automatically for low-cardinality `Int`
+or `Bool` fields), leading elements, and specific elements queried by `--at`.
+`--json` prints a JSON object for one file or an array for several.",
+            flags: vec![
+                repeated(
+                    "--at",
+                    "<i|x,y|x,y,z>",
+                    "Prints the element at this flat index, 2D Grid coordinate, or 3D Volume coordinate (row index for tables).",
+                ),
+                valued(
+                    "--head",
+                    "<n>",
+                    "Leading elements or rows to print (4 by default; 0 omits them).",
+                ),
+                switch(
+                    "--histogram",
+                    "Prints discrete value counts for `Int`, `Long`, or `Bool` columns (up to 64 distinct values).",
+                ),
+                switch(
+                    "--json",
+                    "Prints structured JSON instead of human-readable text.",
+                ),
             ],
             passes: false,
         },

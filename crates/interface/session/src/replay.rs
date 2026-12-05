@@ -146,25 +146,29 @@ pub fn forms() -> Vec<Form> {
         ),
         form(
             "expect",
-            "expect <node.port[i | x, y | x, y, z][.field]> = <value>... [<tolerance>]",
-            "an element of a node's output, or a field of it (a struct's element is compared a field at a time; an array's element is named by its index, `.cells.2`): ints and bools exactly, floats and vectors within the tolerance; `i` counts along the Field (x fastest, then y, then z), `[x, y]` indexes a Grid, `[x, y, z]` indexes a Volume",
+            "expect <node.port|input>[i | x, y | x, y, z][.field] = <value>... [<tolerance>]",
+            "an element of a node's output (after a frame) or a scene input (before or after a frame), or a field of it (a struct's element is compared a field at a time; an array's element is named by its index, `.cells.2`): ints and bools exactly, floats and vectors within the tolerance; `i` counts along the Field (x fastest, then y, then z), `[x, y]` indexes a Grid, `[x, y, z]` indexes a Volume",
             &[
                 "expect step.result[0].score = 1",
                 "expect step.result[0].cells.2 = 0",
                 "expect frame.result[4, 2].r = 0.5",
+                "expect palette[0].r = 1.0",
             ],
         ),
         form(
             "expect",
-            "expect <node.port[i | x, y | x, y, z][.field]> < | <= | > | >= <number>...",
+            "expect <node.port|input>[i | x, y | x, y, z][.field] < | <= | > | >= <number>...",
             "every component of it past a bound",
             &["expect fall.result[0].speed > 2.5"],
         ),
         form(
             "expect",
-            "expect count <node.port> = <n>",
-            "how many elements a node's output holds",
-            &["expect count ground.result = 6889"],
+            "expect count <node.port|input> = <n>",
+            "how many elements a node's output or a scene input holds",
+            &[
+                "expect count ground.result = 6889",
+                "expect count palette = 16",
+            ],
         ),
         form(
             "expect",
@@ -174,19 +178,20 @@ pub fn forms() -> Vec<Form> {
         ),
         form(
             "show",
-            "show <node.port[i | x, y | x, y, z][.field]>",
-            "prints an element of a node's output after the last frame, or a field of it, a struct field by field; it checks nothing, and the run reports what it shows",
+            "show <node.port|input>[i | x, y | x, y, z][.field]",
+            "prints an element of a node's output (after a frame) or a scene input (before or after a frame), or a field of it, a struct field by field; it checks nothing, and the run reports what it shows",
             &[
                 "show step.result[0]",
                 "show step.result[0].score",
                 "show frame.result[4, 2]",
+                "show palette[0]",
             ],
         ),
         form(
             "save",
-            "save <node.port> <file>",
-            "exports a node's output after the last frame (`.png`, `.field`, `.csv`, etc.) into `--save-dir <dir>` or `--out <dir>`, and validates its format when neither is given",
-            &["save pass.result pass.png"],
+            "save <node.port|input> <file>",
+            "exports a node's output (after a frame) or a scene input (before or after a frame) (`.png`, `.field`, `.csv`, etc.) into `--save-dir <dir>` or `--out <dir>`, and validates its format when neither is given",
+            &["save pass.result pass.png", "save palette palette.csv"],
         ),
     ]
 }
@@ -277,12 +282,10 @@ pub enum Step {
         /// The value.
         value: entelechy_kernel::Value,
     },
-    /// Check a field of an element of a node's output after the last frame.
+    /// Check a field of an element of a node's output or a scene input.
     ExpectElement {
-        /// The node.
-        node: String,
-        /// Its output port.
-        port: String,
+        /// The node output (`node.port`) or scene input (`name`).
+        target: crate::FieldTarget,
         /// Element index or coordinate (`[i]`, `[x, y]`, or `[x, y, z]`).
         index: crate::ElementIndex,
         /// Struct fields, outermost first; empty for the element itself.
@@ -294,13 +297,10 @@ pub enum Step {
         /// Line number, for messages.
         line: u32,
     },
-    /// Print an element of a node's output after the last frame, or a
-    /// field of it.
+    /// Print an element of a node's output or a scene input, or a field of it.
     Show {
-        /// The node.
-        node: String,
-        /// Its output port.
-        port: String,
+        /// The node output (`node.port`) or scene input (`name`).
+        target: crate::FieldTarget,
         /// Element index or coordinate (`[i]`, `[x, y]`, or `[x, y, z]`).
         index: crate::ElementIndex,
         /// Struct fields, outermost first; empty for the element itself.
@@ -308,25 +308,20 @@ pub enum Step {
         /// Line number, for the report.
         line: u32,
     },
-    /// Export a node's output after the last frame into `--out <dir>`, or
-    /// validate its encoding when run without `--out`.
+    /// Export a node's output or a scene input into `--save-dir`/`--out`, or
+    /// validate its encoding when run without one.
     Save {
-        /// The node.
-        node: String,
-        /// Its output port.
-        port: String,
-        /// Relative output file path under `--out`.
+        /// The node output (`node.port`) or scene input (`name`).
+        target: crate::FieldTarget,
+        /// Relative output file path under `--save-dir`/`--out`.
         path: String,
         /// Line number, for messages.
         line: u32,
     },
-    /// Check how many elements a node's output holds after the last
-    /// frame.
+    /// Check how many elements a node's output or a scene input holds.
     ExpectCount {
-        /// The node.
-        node: String,
-        /// Its output port.
-        port: String,
+        /// The node output (`node.port`) or scene input (`name`).
+        target: crate::FieldTarget,
         /// Expected element count.
         count: usize,
         /// Line number, for messages.
@@ -631,11 +626,11 @@ pub fn parse(text: &str, base: &Path) -> Result<Replay, ReplayError> {
                 });
             }
             ["expect", "count", target, "=", count] => {
-                let (node, port) = entelechy_graph::split_port(target)
-                    .ok_or_else(|| error("`expect count` takes `node.port`".to_owned()))?;
+                let target = crate::parse_field_target(target).map_err(|_| {
+                    error("`expect count` takes `node.port` or a scene `input`".to_owned())
+                })?;
                 steps.push(Step::ExpectCount {
-                    node: node.0.to_string(),
-                    port,
+                    target,
                     count: count.parse::<usize>().map_err(|_| {
                         error(format!("`{count}` is not a whole number of elements"))
                     })?,
@@ -659,18 +654,19 @@ pub fn parse(text: &str, base: &Path) -> Result<Replay, ReplayError> {
                 });
             }
             ["show", target] if target.contains('[') => {
-                let (node, port, index, path) = crate::parse_target_index(target).map_err(error)?;
+                let (target, index, path) =
+                    crate::parse_field_target_index(target).map_err(error)?;
                 steps.push(Step::Show {
-                    node,
-                    port,
+                    target,
                     index,
                     path,
                     line,
                 });
             }
             ["save", target, file] => {
-                let (node, port) = entelechy_graph::split_port(target)
-                    .ok_or_else(|| error("`save` takes `node.port` and a relative file".into()))?;
+                let target = crate::parse_field_target(target).map_err(|_| {
+                    error("`save` takes `node.port` or a scene `input` and a relative file".into())
+                })?;
                 let rel = Path::new(*file);
                 if rel.is_absolute()
                     || rel.components().any(|c| {
@@ -689,8 +685,7 @@ pub fn parse(text: &str, base: &Path) -> Result<Replay, ReplayError> {
                 entelechy_formats::writable(rel)
                     .map_err(|why| error(format!("save `{file}`: {why}")))?;
                 steps.push(Step::Save {
-                    node: node.0.to_string(),
-                    port,
+                    target,
                     path: (*file).to_owned(),
                     line,
                 });
@@ -698,10 +693,10 @@ pub fn parse(text: &str, base: &Path) -> Result<Replay, ReplayError> {
             ["expect", target, sign, values @ ..]
                 if target.contains('[') && !values.is_empty() && Compare::read(sign).is_some() =>
             {
-                let (node, port, index, path) = crate::parse_target_index(target).map_err(error)?;
+                let (target, index, path) =
+                    crate::parse_field_target_index(target).map_err(error)?;
                 steps.push(Step::ExpectElement {
-                    node,
-                    port,
+                    target,
                     index,
                     path,
                     compare: Compare::read(sign).expect("matched"),
@@ -783,6 +778,9 @@ pub struct Outcome {
     /// every node those read, now or as committed state, by the graph,
     /// whether a frame ran them or spared them as unchanged.
     pub touched: std::collections::BTreeSet<String>,
+    /// Scene inputs inspected directly by the replay (e.g. `show input[0]`,
+    /// `expect count input = n`, `save input out.csv`).
+    pub touched_inputs: std::collections::BTreeSet<String>,
 }
 
 impl Outcome {
@@ -1230,6 +1228,23 @@ impl Resident {
         })
     }
 
+    /// Whether what changed reaches any directly-inspected scene input of
+    /// `scene`.
+    pub fn affects_inputs(
+        &self,
+        changed: &std::collections::HashMap<std::path::PathBuf, Changed>,
+        scene: &std::path::Path,
+        inputs: &std::collections::BTreeSet<String>,
+    ) -> bool {
+        let Some(change) = changed.get(scene) else {
+            return false;
+        };
+        if change.whole {
+            return true;
+        }
+        inputs.iter().any(|input| change.inputs.contains(input))
+    }
+
     /// The documents and files every kept session reads, to watch.
     pub fn watched(&self) -> Vec<std::path::PathBuf> {
         let mut all: Vec<std::path::PathBuf> =
@@ -1278,10 +1293,22 @@ impl Replayer {
             .steps
             .iter()
             .filter_map(|step| match step {
-                Step::ExpectElement { node, port, .. }
-                | Step::ExpectCount { node, port, .. }
-                | Step::Show { node, port, .. }
-                | Step::Save { node, port, .. } => Some(
+                Step::ExpectElement {
+                    target: crate::FieldTarget::Port { node, port },
+                    ..
+                }
+                | Step::ExpectCount {
+                    target: crate::FieldTarget::Port { node, port },
+                    ..
+                }
+                | Step::Show {
+                    target: crate::FieldTarget::Port { node, port },
+                    ..
+                }
+                | Step::Save {
+                    target: crate::FieldTarget::Port { node, port },
+                    ..
+                } => Some(
                     session
                         .producer(&entelechy_graph::NodeId(node.clone().into()), port)
                         .0,
@@ -1439,93 +1466,117 @@ impl Replayer {
                 let _ = session.sync();
             }
             Step::ExpectElement {
-                node,
-                port,
+                target,
                 index,
                 path,
                 compare,
                 values,
                 line,
             } => {
-                if last.is_none() {
-                    return Err(format!("line {line}: expect before any frame"));
+                match target {
+                    crate::FieldTarget::Port { .. } if last.is_none() => {
+                        return Err(format!("line {line}: expect before any frame"));
+                    }
+                    crate::FieldTarget::Input(name) => {
+                        outcome.touched_inputs.insert(name.clone());
+                    }
+                    crate::FieldTarget::Port { .. } => {}
                 }
                 outcome.checks += 1;
-                let target = format!(
-                    "{node}.{port}[{index}]{}",
+                let label = format!(
+                    "{target}[{index}]{}",
                     path.iter().map(|p| format!(".{p}")).collect::<String>()
                 );
-                match check_element(session, node, port, *index, path, *compare, values) {
+                match check_element(session, target, *index, path, *compare, values) {
                     Ok(None) => {}
                     Ok(Some(mismatch)) => outcome
                         .failures
-                        .push(format!("line {line}: {target} {mismatch}")),
-                    Err(message) => return Err(format!("line {line}: {target}: {message}")),
+                        .push(format!("line {line}: {label} {mismatch}")),
+                    Err(message) => return Err(format!("line {line}: {label}: {message}")),
                 }
             }
             Step::Show {
-                node,
-                port,
+                target,
                 index,
                 path,
                 line,
             } => {
-                if last.is_none() {
-                    return Err(format!("line {line}: show before any frame"));
+                match target {
+                    crate::FieldTarget::Port { .. } if last.is_none() => {
+                        return Err(format!("line {line}: show before any frame"));
+                    }
+                    crate::FieldTarget::Input(name) => {
+                        outcome.touched_inputs.insert(name.clone());
+                    }
+                    crate::FieldTarget::Port { .. } => {}
                 }
-                let target = format!(
-                    "{node}.{port}[{index}]{}",
+                let label = format!(
+                    "{target}[{index}]{}",
                     path.iter().map(|p| format!(".{p}")).collect::<String>()
                 );
-                let value = shown(session, node, port, *index, path)
-                    .map_err(|message| format!("line {line}: {target}: {message}"))?;
+                let value = shown(session, target, *index, path)
+                    .map_err(|message| format!("line {line}: {label}: {message}"))?;
                 outcome
                     .shown
-                    .push(format!("line {line}: {target} is {value}"));
+                    .push(format!("line {line}: {label} is {value}"));
             }
-            Step::Save {
-                node,
-                port,
-                path,
-                line,
-            } => {
-                if last.is_none() {
-                    return Err(format!("line {line}: save before any frame"));
-                }
-                let node_id = entelechy_graph::NodeId(node.clone().into());
-                let bytes = session
-                    .encode_node(&node_id, port, Path::new(path))
-                    .map_err(|message| {
-                        format!("line {line}: save {node}.{port} {path}: {message}")
-                    })?;
+            Step::Save { target, path, line } => {
+                let bytes = match target {
+                    crate::FieldTarget::Port { node, port } => {
+                        if last.is_none() {
+                            return Err(format!("line {line}: save before any frame"));
+                        }
+                        let node_id = entelechy_graph::NodeId(node.clone().into());
+                        session
+                            .encode_node(&node_id, port, Path::new(path))
+                            .map_err(|message| {
+                                format!("line {line}: save {target} {path}: {message}")
+                            })?
+                    }
+                    crate::FieldTarget::Input(name) => {
+                        outcome.touched_inputs.insert(name.clone());
+                        session
+                            .encode_input(name, Path::new(path))
+                            .map_err(|message| {
+                                format!("line {line}: save {target} {path}: {message}")
+                            })?
+                    }
+                };
                 if let Some((dir, store)) = &self.save_target {
                     let dest = dir.join(path);
                     store
                         .write(&dest, &bytes)
                         .map_err(|e| format!("line {line}: save {}: {e}", dest.display()))?;
-                    outcome.saved.push(format!(
-                        "line {line}: saved {node}.{port} -> {}",
-                        dest.display()
-                    ));
+                    outcome
+                        .saved
+                        .push(format!("line {line}: saved {target} -> {}", dest.display()));
                 }
             }
             Step::ExpectCount {
-                node,
-                port,
+                target,
                 count,
                 line,
             } => {
-                if last.is_none() {
-                    return Err(format!("line {line}: expect before any frame"));
-                }
+                let actual = match target {
+                    crate::FieldTarget::Port { node, port } => {
+                        if last.is_none() {
+                            return Err(format!("line {line}: expect before any frame"));
+                        }
+                        session.element_count(&entelechy_graph::NodeId(node.clone().into()), port)
+                    }
+                    crate::FieldTarget::Input(name) => {
+                        outcome.touched_inputs.insert(name.clone());
+                        session.input_element_count(name)
+                    }
+                };
                 outcome.checks += 1;
-                match session.element_count(&entelechy_graph::NodeId(node.clone().into()), port) {
+                match actual {
                     Ok(actual) if actual == *count => {}
                     Ok(actual) => outcome.failures.push(format!(
-                        "line {line}: {node}.{port} holds {actual} element(s), expected {count}"
+                        "line {line}: {target} holds {actual} element(s), expected {count}"
                     )),
                     Err(message) => {
-                        return Err(format!("line {line}: count {node}.{port}: {message}"));
+                        return Err(format!("line {line}: count {target}: {message}"));
                     }
                 }
             }
@@ -1662,26 +1713,36 @@ fn written(n: &entelechy_ir::Number) -> String {
     }
 }
 
-/// An element field of a node's output as `show` prints it: its numbers,
-/// or a struct's fields in braces, each named.
+/// An element field of a node's output or a scene input as `show` prints it:
+/// its numbers, or a struct's fields in braces, each named.
 fn shown(
     session: &mut Session,
-    node: &str,
-    port: &str,
+    target: &crate::FieldTarget,
     index: crate::ElementIndex,
     path: &[String],
 ) -> Result<String, String> {
-    let node_id = entelechy_graph::NodeId(node.to_owned().into());
-    let (ty, words) = session.element_field_at(&node_id, port, index, path)?;
+    let (ty, words) = match target {
+        crate::FieldTarget::Port { node, port } => {
+            let node_id = entelechy_graph::NodeId(node.clone().into());
+            session.element_field_at(&node_id, port, index, path)?
+        }
+        crate::FieldTarget::Input(name) => session.input_element_field_at(name, index, path)?,
+    };
     if matches!(ty, entelechy_ir::Type::Struct(_)) {
-        let fields = session.element_fields(&node_id, port, path)?;
+        let fields = match target {
+            crate::FieldTarget::Port { node, port } => {
+                let node_id = entelechy_graph::NodeId(node.clone().into());
+                session.element_fields(&node_id, port, path)?
+            }
+            crate::FieldTarget::Input(name) => session.input_element_fields(name, path)?,
+        };
         let mut parts = Vec::with_capacity(fields.len());
         for field in fields {
             let mut deeper = path.to_vec();
             deeper.push(field.clone());
             parts.push(format!(
                 "{field}: {}",
-                shown(session, node, port, index, &deeper)?
+                shown(session, target, index, &deeper)?
             ));
         }
         return Ok(format!("{{ {} }}", parts.join(", ")));
@@ -1692,20 +1753,25 @@ fn shown(
     Ok(numbers.iter().map(written).collect::<Vec<_>>().join(" "))
 }
 
-/// Compares one element field of a node's output with the written values:
-/// `Ok(None)` matched, `Ok(Some(text))` the mismatch, `Err` unreadable.
+/// Compares one element field of a node's output or a scene input with the
+/// written values: `Ok(None)` matched, `Ok(Some(text))` the mismatch, `Err`
+/// unreadable.
 fn check_element(
     session: &mut Session,
-    node: &str,
-    port: &str,
+    target: &crate::FieldTarget,
     index: crate::ElementIndex,
     path: &[String],
     compare: Compare,
     values: &[String],
 ) -> Result<Option<String>, String> {
     use entelechy_ir::{Number, Type};
-    let node_id = entelechy_graph::NodeId(node.to_owned().into());
-    let (ty, words) = session.element_field_at(&node_id, port, index, path)?;
+    let (ty, words) = match target {
+        crate::FieldTarget::Port { node, port } => {
+            let node_id = entelechy_graph::NodeId(node.clone().into());
+            session.element_field_at(&node_id, port, index, path)?
+        }
+        crate::FieldTarget::Input(name) => session.input_element_field_at(name, index, path)?,
+    };
     if matches!(ty, Type::Struct(_)) {
         return Err("name a field of the struct; whole structs are not compared".into());
     }
@@ -1959,14 +2025,19 @@ mod tests {
         let error = parse("scene s\nbutton fourth down\n", Path::new(".")).unwrap_err();
         assert!(error.message.contains("left"), "{error}");
         let replay = parse(
-            "scene s.esn\nexpect step.result[0].score = 1\nexpect mix.result[3] = 0.5 0.25 0.02\nexpect frame.result[640, 190].r > 0.1\nshow vol.result[1, 2, 3]\nsave raw.result dbg/raw.png\n",
+            "scene s.esn\nexpect step.result[0].score = 1\nexpect mix.result[3] = 0.5 0.25 0.02\nexpect frame.result[640, 190].r > 0.1\nshow vol.result[1, 2, 3]\nsave raw.result dbg/raw.png\nshow parts[912]\nexpect parts[912] = 5\nexpect count parts = 5112\nsave parts dbg/parts.csv\n",
             Path::new("."),
         )
         .unwrap();
         assert!(matches!(
             &replay.steps[0],
-            Step::ExpectElement { node, port, index: crate::ElementIndex::Flat(0), path, values, .. }
-                if node == "step" && port == "result" && path == &["score"] && values == &["1"]
+            Step::ExpectElement {
+                target: crate::FieldTarget::Port { node, port },
+                index: crate::ElementIndex::Flat(0),
+                path,
+                values,
+                ..
+            } if node == "step" && port == "result" && path == &["score"] && values == &["1"]
         ));
         assert!(
             matches!(&replay.steps[1], Step::ExpectElement { path, values, .. } if path.is_empty() && values.len() == 3)
@@ -1974,8 +2045,7 @@ mod tests {
         assert!(matches!(
             &replay.steps[2],
             Step::ExpectElement {
-                node,
-                port,
+                target: crate::FieldTarget::Port { node, port },
                 index: crate::ElementIndex::Grid(640, 190),
                 path,
                 compare: Compare::Above,
@@ -1986,16 +2056,51 @@ mod tests {
         assert!(matches!(
             &replay.steps[3],
             Step::Show {
-                node,
-                port,
+                target: crate::FieldTarget::Port { node, port },
                 index: crate::ElementIndex::Volume(1, 2, 3),
                 ..
             } if node == "vol" && port == "result"
         ));
         assert!(matches!(
             &replay.steps[4],
-            Step::Save { node, port, path, .. }
-                if node == "raw" && port == "result" && path == "dbg/raw.png"
+            Step::Save {
+                target: crate::FieldTarget::Port { node, port },
+                path,
+                ..
+            } if node == "raw" && port == "result" && path == "dbg/raw.png"
+        ));
+        assert!(matches!(
+            &replay.steps[5],
+            Step::Show {
+                target: crate::FieldTarget::Input(name),
+                index: crate::ElementIndex::Flat(912),
+                ..
+            } if name == "parts"
+        ));
+        assert!(matches!(
+            &replay.steps[6],
+            Step::ExpectElement {
+                target: crate::FieldTarget::Input(name),
+                index: crate::ElementIndex::Flat(912),
+                values,
+                ..
+            } if name == "parts" && values == &["5"]
+        ));
+        assert!(matches!(
+            &replay.steps[7],
+            Step::ExpectCount {
+                target: crate::FieldTarget::Input(name),
+                count: 5112,
+                ..
+            } if name == "parts"
+        ));
+        assert!(matches!(
+            &replay.steps[8],
+            Step::Save {
+                target: crate::FieldTarget::Input(name),
+                path,
+                ..
+            } if name == "parts" && path == "dbg/parts.csv"
         ));
         let error = parse("scene s\nsave a.result ../escape.png\n", Path::new(".")).unwrap_err();
         assert!(error.message.contains("relative file path"), "{error}");
@@ -2016,5 +2121,125 @@ mod tests {
         assert!(error.message.contains("scene"), "{error}");
         let error = parse("scene s\nexpect 1 = 2\n", Path::new(".")).unwrap_err();
         assert_eq!(error.line, 2);
+    }
+
+    /// Scene `input` fields can be inspected, asserted, counted, and saved
+    /// directly in a replay — even with zero frames evaluated.
+    #[test]
+    fn scene_inputs_are_inspected_counted_and_saved_without_any_frame() {
+        let dir =
+            std::env::temp_dir().join(format!("entelechy-replay-inputs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let verts = entelechy_formats::file::encode(
+            &entelechy_kernel::Schema::new(vec![
+                entelechy_kernel::Scalar::Float,
+                entelechy_kernel::Scalar::Float,
+                entelechy_kernel::Scalar::Float,
+                entelechy_kernel::Scalar::Int,
+            ]),
+            entelechy_kernel::Domain::Rows(2),
+            &[
+                1.0f32.to_bits(),
+                2.5f32.to_bits(),
+                (-0.5f32).to_bits(),
+                5,
+                0.0f32.to_bits(),
+                1.0f32.to_bits(),
+                2.0f32.to_bits(),
+                3,
+            ],
+        );
+        std::fs::write(dir.join("verts.field"), verts).unwrap();
+        let img = entelechy_formats::png::encode(
+            2,
+            2,
+            &[
+                [1.0, 0.0, 0.0, 1.0],
+                [0.0, 1.0, 0.0, 1.0],
+                [0.0, 0.0, 1.0, 1.0],
+                [1.0, 1.0, 0.0, 1.0],
+            ],
+        );
+        std::fs::write(dir.join("albedo.png"), img).unwrap();
+        std::fs::write(
+            dir.join("k.ent"),
+            r#"struct Vertex { pos: Vec3; part: Int; }
+kernel test.read_part@1 {
+    requires { field.read; field.write; }
+    input verts: Rows<Vertex>;
+    output result: Rows<Int>;
+    compute { return sample(verts).part; }
+}
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("scene.esn"),
+            r#"use "k.ent";
+input verts_in: Rows<Vertex> = "verts.field";
+input albedo_in: Image = "albedo.png";
+node pass: test.read_part@1 {
+    verts <- verts_in;
+    domain = count(verts);
+}
+output result <- pass.result;
+"#,
+        )
+        .unwrap();
+
+        let replay = parse(
+            r#"scene scene.esn
+expect count verts_in = 2
+expect verts_in[0].part = 5
+expect verts_in[0].pos = 1.0 2.5 -0.5
+expect verts_in[1].pos.z > 1.5
+show verts_in[0]
+show verts_in[1].pos
+expect count albedo_in = 4
+expect albedo_in[1, 0].g = 1.0
+show albedo_in[0, 1]
+save verts_in out/verts.csv
+"#,
+            &dir,
+        )
+        .unwrap();
+        let save_dir = dir.join("saved");
+        let store: std::sync::Arc<dyn crate::Store> = std::sync::Arc::new(crate::Disk::default());
+        let outcome = run_with(
+            &replay,
+            store,
+            Session::runtime_for("cpu", crate::Limits::default()).unwrap(),
+            true,
+            Some(&save_dir),
+            &[],
+            None,
+        )
+        .unwrap();
+        assert_eq!(outcome.frames, 0);
+        assert_eq!(outcome.checks, 6);
+        assert!(outcome.failures.is_empty(), "{:?}", outcome.failures);
+        assert!(
+            outcome.shown[0].contains("{ pos: 1 2.5 -0.5, part: 5 }"),
+            "{:?}",
+            outcome.shown
+        );
+        assert!(outcome.shown[1].ends_with("0 1 2"), "{:?}", outcome.shown);
+        assert!(outcome.shown[2].contains("0 0 1 1"), "{:?}", outcome.shown);
+        assert!(outcome.touched_inputs.contains("verts_in"));
+        assert!(outcome.touched_inputs.contains("albedo_in"));
+        let csv = std::fs::read_to_string(save_dir.join("out/verts.csv")).unwrap();
+        assert!(csv.starts_with("pos.x,pos.y,pos.z,part\n"), "{csv}");
+
+        // Unknown input fails cleanly with a near-miss suggestion.
+        let bad = parse("scene scene.esn\nshow vert_in[0]\n", &dir).unwrap();
+        let err = run(
+            &bad,
+            Session::runtime_for("cpu", crate::Limits::default()).unwrap(),
+        )
+        .unwrap_err();
+        assert!(err.contains("verts_in"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
