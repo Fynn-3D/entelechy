@@ -999,6 +999,7 @@ fn replay(args: &[String]) -> Result<(), String> {
     let mut fusion = true;
     let mut files = Vec::new();
     let mut out: Option<PathBuf> = None;
+    let mut save_dir: Option<PathBuf> = None;
     let mut saves: Vec<(String, String, PathBuf)> = Vec::new();
     let mut sound_rate = 48_000u32;
     let mut profile = false;
@@ -1009,6 +1010,12 @@ fn replay(args: &[String]) -> Result<(), String> {
                 out = Some(PathBuf::from(
                     iter.next()
                         .ok_or_else(|| "--out needs a value".to_string())?,
+                ));
+            }
+            "--save-dir" => {
+                save_dir = Some(PathBuf::from(
+                    iter.next()
+                        .ok_or_else(|| "--save-dir needs a value".to_string())?,
                 ));
             }
             "--save" => {
@@ -1048,6 +1055,12 @@ fn replay(args: &[String]) -> Result<(), String> {
     if out.is_some() && (files.len() > 1 || apart) {
         return Err("--out records one run of one replay".into());
     }
+    if save_dir.is_some() && (out.is_some() || apart || watch || profile) {
+        return Err(
+            "--save-dir writes `save` steps from a plain run, without --out, --round-apart, --watch or --profile"
+                .into(),
+        );
+    }
     if !saves.is_empty() && (files.len() > 1 || apart || watch || profile) {
         return Err("--save records one run of one replay".into());
     }
@@ -1056,6 +1069,9 @@ fn replay(args: &[String]) -> Result<(), String> {
     }
     if profile && (out.is_some() || apart || watch) {
         return Err("--profile times one plain run of each replay".into());
+    }
+    if let Some(dir) = &save_dir {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
     // Their documents, each parsed once while its file is unchanged.
     let store = std::sync::Arc::new(entelechy_session::Disk::with_packages(
@@ -1155,9 +1171,22 @@ fn replay(args: &[String]) -> Result<(), String> {
             ran
         } else if !saves.is_empty() {
             let runtime = Session::runtime_for(&backend, limits)?;
-            entelechy::replay::run_with(&replay, store, runtime, fusion, None, &saves, None)
+            entelechy::replay::run_with(
+                &replay,
+                store,
+                runtime,
+                fusion,
+                save_dir.as_deref(),
+                &saves,
+                None,
+            )
         } else if let Some(resident) = &mut resident {
-            resident.play_as(Some(&file.display().to_string()), &replay, None)
+            resident.play_saving(
+                Some(&file.display().to_string()),
+                &replay,
+                None,
+                save_dir.as_deref(),
+            )
         } else {
             let runtime = Session::runtime_for(&backend, limits)?;
             entelechy::replay::run_fused(&replay, store, runtime, fusion)

@@ -305,5 +305,5 @@ Kernels (`.ent`) compute; scenes (`.esn`) compose them into a running world. Who
 - **expect**: `expect count <node.port> = <n>` how many elements a node's output holds
 - **expect**: `expect placed <node> main | ordered` where a node runs: the session's main backend, or ordered work off it; a session with one backend reads both as main
 - **show**: `show <node.port[i | x, y | x, y, z][.field]>` prints an element of a node's output after the last frame, or a field of it, a struct field by field; it checks nothing, and the run reports what it shows
-- **save**: `save <node.port> <file>` exports a node's output after the last frame (`.png`, `.field`, `.csv`, etc.) into `--out <dir>`, and validates its format when run without `--out`
+- **save**: `save <node.port> <file>` exports a node's output after the last frame (`.png`, `.field`, `.csv`, etc.) into `--save-dir <dir>` or `--out <dir>`, and validates its format when neither is given
 <!-- end -->

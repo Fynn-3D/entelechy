@@ -107,3 +107,123 @@ fn an_output_in_no_written_format_is_refused_before_the_scene_runs() {
         );
     }
 }
+
+/// `--save-dir` writes only `save` steps (across multiple replays with warm
+/// sessions, without per-frame `0000.png` or `sound.wav`), refuses conflicting
+/// flags, and `--out` writes every frame via the parallel PNG encoder pool.
+#[test]
+fn replay_save_dir_and_parallel_out_recorder() {
+    let dir = std::env::temp_dir().join(format!("entelechy-cli-save-dir-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("scene.esn"),
+        "kernel t.frame@1 {
+    requires { field.write; time.read; }
+    output result: Image;
+    compute {
+        let t = float(time());
+        return vec4(clamp(t, 0.0, 1.0), 0.25, 0.5, 1.0);
+    }
+}
+node pic: t.frame@1 { domain = vec2(8, 6); }
+output result <- pic.result;
+",
+    )
+    .unwrap();
+    let r1 = dir.join("one.replay");
+    let r2 = dir.join("two.replay");
+    std::fs::write(
+        &r1,
+        "scene scene.esn
+frame 0.0 to 1.0 every 0.25
+save pic.result shot_one.png
+",
+    )
+    .unwrap();
+    std::fs::write(
+        &r2,
+        "scene scene.esn
+frame 0.5
+save pic.result sub/shot_two.png
+",
+    )
+    .unwrap();
+
+    // 1. `--save-dir` across TWO replays writes ONLY the saved files, zero 0000.png.
+    let save_dir = dir.join("saves");
+    let out = entelechy(&[
+        "replay",
+        "--backend",
+        "cpu",
+        "--save-dir",
+        save_dir.to_str().unwrap(),
+        r1.to_str().unwrap(),
+        r2.to_str().unwrap(),
+    ]);
+    assert!(
+        out.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        stderr(&out)
+    );
+    assert!(save_dir.join("shot_one.png").is_file());
+    assert!(save_dir.join("sub/shot_two.png").is_file());
+    assert!(!save_dir.join("0000.png").exists());
+    assert!(!save_dir.join("sound.wav").exists());
+    let p1 = entelechy_formats::png::decode(&std::fs::read(save_dir.join("shot_one.png")).unwrap())
+        .unwrap();
+    assert_eq!((p1.width, p1.height), (8, 6));
+    assert!((p1.samples[0] - 1.0).abs() < 0.02);
+    let p2 =
+        entelechy_formats::png::decode(&std::fs::read(save_dir.join("sub/shot_two.png")).unwrap())
+            .unwrap();
+    assert!((p2.samples[0] - 0.5).abs() < 0.02);
+
+    // 2. Conflicting `--save-dir` + `--out` is refused clearly.
+    let conflict = entelechy(&[
+        "replay",
+        "--save-dir",
+        save_dir.to_str().unwrap(),
+        "--out",
+        dir.join("both").to_str().unwrap(),
+        r1.to_str().unwrap(),
+    ]);
+    assert!(!conflict.status.success());
+    assert!(
+        stderr(&conflict).contains("--save-dir"),
+        "{}",
+        stderr(&conflict)
+    );
+
+    // 3. `--out` with parallel PNG Recorder writes all 5 frames + `shot_one.png`.
+    let out_dir = dir.join("recorded");
+    let rec = entelechy(&[
+        "replay",
+        "--backend",
+        "cpu",
+        "--out",
+        out_dir.to_str().unwrap(),
+        r1.to_str().unwrap(),
+    ]);
+    assert!(
+        rec.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&rec.stdout),
+        stderr(&rec)
+    );
+    for i in 0..5u32 {
+        let f = out_dir.join(format!("{i:04}.png"));
+        assert!(f.is_file(), "missing {}", f.display());
+        let img = entelechy_formats::png::decode(&std::fs::read(&f).unwrap()).unwrap();
+        let expected_r = (i as f32) * 0.25;
+        assert!(
+            (img.samples[0] - expected_r).abs() < 0.02,
+            "frame {i}: got {}, expected {expected_r}",
+            img.samples[0]
+        );
+    }
+    assert!(out_dir.join("shot_one.png").is_file());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

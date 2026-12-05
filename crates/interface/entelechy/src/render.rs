@@ -10,6 +10,8 @@
 //! every frame. A replay records the frames its steps evaluate.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::{self, JoinHandle};
 
 use entelechy_graph::Report;
 use entelechy_kernel::{Context, Handle};
@@ -85,13 +87,107 @@ impl Target {
     }
 }
 
-/// A recording in progress: each evaluated frame's picture written as it
-/// comes, its sound gathered and written once it is finished.
+struct PngJob {
+    path: PathBuf,
+    width: u32,
+    height: u32,
+    pixels: Vec<[f32; 4]>,
+}
+
+/// Bounded worker pool that encodes and writes PNG frames across CPU cores in
+/// parallel with frame evaluation.
+struct PngPool {
+    sender: Option<mpsc::SyncSender<PngJob>>,
+    workers: Vec<JoinHandle<()>>,
+    error: Arc<Mutex<Option<String>>>,
+}
+
+impl PngPool {
+    fn start() -> Self {
+        let count = thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .clamp(1, 8);
+        let (tx, rx) = mpsc::sync_channel::<PngJob>(count * 2);
+        let shared = Arc::new(Mutex::new(rx));
+        let error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let mut workers = Vec::with_capacity(count);
+        for _ in 0..count {
+            let rx = Arc::clone(&shared);
+            let error = Arc::clone(&error);
+            workers.push(thread::spawn(move || {
+                loop {
+                    let job = {
+                        let guard = rx.lock().unwrap_or_else(|p| p.into_inner());
+                        guard.recv()
+                    };
+                    let Ok(job) = job else {
+                        break;
+                    };
+                    if error.lock().unwrap_or_else(|p| p.into_inner()).is_some() {
+                        continue;
+                    }
+                    let encoded = png::encode(job.width, job.height, &job.pixels);
+                    if let Err(e) = std::fs::write(&job.path, encoded) {
+                        let mut slot = error.lock().unwrap_or_else(|p| p.into_inner());
+                        if slot.is_none() {
+                            *slot = Some(format!("{}: {e}", job.path.display()));
+                        }
+                    }
+                }
+            }));
+        }
+        Self {
+            sender: Some(tx),
+            workers,
+            error,
+        }
+    }
+
+    fn enqueue(&self, job: PngJob) -> Result<(), String> {
+        if let Some(err) = self.error.lock().unwrap_or_else(|p| p.into_inner()).clone() {
+            return Err(err);
+        }
+        let Some(tx) = &self.sender else {
+            return Err("png encoder pool closed".into());
+        };
+        tx.send(job)
+            .map_err(|_| "png encoder worker stopped unexpectedly".to_string())
+    }
+
+    fn finish(&mut self) -> Result<(), String> {
+        self.sender.take();
+        let mut panicked = false;
+        for handle in self.workers.drain(..) {
+            if handle.join().is_err() {
+                panicked = true;
+            }
+        }
+        if let Some(err) = self.error.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            return Err(err);
+        }
+        if panicked {
+            return Err("png encoder worker panicked".into());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for PngPool {
+    fn drop(&mut self) {
+        let _ = self.finish();
+    }
+}
+
+/// A recording in progress: each evaluated frame's picture encoded and
+/// written in parallel as it comes, its sound gathered and written once it
+/// is finished.
 pub struct Recorder {
     target: Target,
     sound_rate: u32,
     summary: Summary,
     sound: Vec<u32>,
+    pool: Option<PngPool>,
 }
 
 impl Recorder {
@@ -106,6 +202,7 @@ impl Recorder {
             sound_rate,
             summary: Summary::default(),
             sound: Vec::new(),
+            pool: None,
         })
     }
 
@@ -131,8 +228,13 @@ impl Recorder {
         if let Some((dir, handle)) = picture {
             let (width, height, pixels) = pixels_of(session, handle)?;
             let path = dir.join(picture_name(self.summary.pictures));
-            std::fs::write(&path, png::encode(width, height, &pixels))
-                .map_err(|e| format!("{}: {e}", path.display()))?;
+            let pool = self.pool.get_or_insert_with(PngPool::start);
+            pool.enqueue(PngJob {
+                path,
+                width,
+                height,
+                pixels,
+            })?;
             self.summary.pictures += 1;
             self.summary.size.get_or_insert((width, height));
         }
@@ -145,8 +247,12 @@ impl Recorder {
         Ok(())
     }
 
-    /// Writes the sound gathered, and says what was recorded.
-    pub fn finish(self) -> Result<Summary, String> {
+    /// Waits for every queued PNG write, writes the sound gathered, and
+    /// says what was recorded.
+    pub fn finish(mut self) -> Result<Summary, String> {
+        if let Some(mut pool) = self.pool.take() {
+            pool.finish()?;
+        }
         if self.summary.channels > 0 {
             let path = self.target.sound_path();
             std::fs::write(

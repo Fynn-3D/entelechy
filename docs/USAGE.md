@@ -256,7 +256,7 @@ line, `#` a comment, paths relative to the replay file:
 | `expect count <node.port> = <n>` | how many elements a node's output holds | `expect count ground.result = 6889` |
 | `expect placed <node> main \| ordered` | where a node runs: the session's main backend, or ordered work off it; a session with one backend reads both as main | `expect placed ring main`, `expect placed filter ordered` |
 | `show <node.port[i \| x, y \| x, y, z][.field]>` | prints an element of a node's output after the last frame, or a field of it, a struct field by field; it checks nothing, and the run reports what it shows | `show step.result[0]`, `show step.result[0].score`, `show frame.result[4, 2]` |
-| `save <node.port> <file>` | exports a node's output after the last frame (`.png`, `.field`, `.csv`, etc.) into `--out <dir>`, and validates its format when run without `--out` | `save pass.result pass.png` |
+| `save <node.port> <file>` | exports a node's output after the last frame (`.png`, `.field`, `.csv`, etc.) into `--save-dir <dir>` or `--out <dir>`, and validates its format when neither is given | `save pass.result pass.png` |
 
 Replays run together share their backends, documents and
 compiled Kernels, so a large scene's run faster so than one by one.
@@ -266,7 +266,9 @@ Kernels rounding as another device might: what fails is a value two
 Kernels each compute and must hold equal, so compute it in one
 ([why](DECISIONS.md#the-rasterizer-is-a-package-the-native-one-is-its-fast-path));
 a replay that holds two forms equal word for word says `alike` and is
-left out. `--out` records a replay's frames as `render` does.
+left out. `--save-dir <dir>` writes only the replays' `save` steps into
+`<dir>`, without recording every frame or sound; `--out` records a
+replay's frames as `render` does.
 
 ## Import and export
 

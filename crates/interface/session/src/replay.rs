@@ -185,7 +185,7 @@ pub fn forms() -> Vec<Form> {
         form(
             "save",
             "save <node.port> <file>",
-            "exports a node's output after the last frame (`.png`, `.field`, `.csv`, etc.) into `--out <dir>`, and validates its format when run without `--out`",
+            "exports a node's output after the last frame (`.png`, `.field`, `.csv`, etc.) into `--save-dir <dir>` or `--out <dir>`, and validates its format when neither is given",
             &["save pass.result pass.png"],
         ),
     ]
@@ -926,18 +926,8 @@ struct SaveConfig<'a> {
     store: std::sync::Arc<dyn crate::Store>,
 }
 
-/// A replay played on a session that has just read its documents.
-fn played_on(
-    replay: &Replay,
-    session: &mut Session,
-    events: Vec<crate::Event>,
-    each: Option<&mut Each<'_>>,
-) -> Result<Outcome, String> {
-    played_on_with(replay, session, events, None, each)
-}
-
-/// [`played_on`] with an optional `--out <dir>` target for `save` steps and
-/// CLI `--save` exports written after the final frame.
+/// [`Session`] replay with an optional `--save-dir`/`--out` target for `save`
+/// steps and CLI `--save` exports written after the final frame.
 fn played_on_with(
     replay: &Replay,
     session: &mut Session,
@@ -1094,10 +1084,27 @@ impl Resident {
         replay: &Replay,
         split: Option<u32>,
     ) -> Result<Outcome, String> {
+        self.play_saving(name, replay, split, None)
+    }
+
+    /// [`Resident::play_as`], optionally writing the replay's `save` steps
+    /// into `save_dir` without recording every frame.
+    pub fn play_saving(
+        &mut self,
+        name: Option<&str>,
+        replay: &Replay,
+        split: Option<u32>,
+        save_dir: Option<&Path>,
+    ) -> Result<Outcome, String> {
         let runtime = |warm: &crate::Warm| match split {
             Some(split) => warm.runtime_apart(split),
             None => warm.runtime(),
         };
+        let saves = save_dir.map(|dir| SaveConfig {
+            dir: Some(dir.to_path_buf()),
+            extra: &[],
+            store: std::sync::Arc::clone(&self.store),
+        });
         // What a replay that writes wrote is its run's alone: it plays on
         // a session of its own, from the files as they are.
         if !replay.allowed.is_empty() {
@@ -1112,7 +1119,7 @@ impl Resident {
             session.start_from_nothing_saved();
             let events = session.sync();
             allow_on(replay, &mut session)?;
-            return played_on(replay, &mut session, events, None);
+            return played_on_with(replay, &mut session, events, saves, None);
         }
         let key = (replay.scene.clone(), replay.kernels.clone(), split);
         let events = match self.sessions.get_mut(&key) {
@@ -1133,7 +1140,7 @@ impl Resident {
         };
         let session = self.sessions.get_mut(&key).expect("kept above");
         session.recall_as(name.map(str::to_owned));
-        let played = played_on(replay, session, events, None);
+        let played = played_on_with(replay, session, events, saves, None);
         session.recall_as(None);
         if played.is_err() {
             // A failed run leaves the session as no replay should find it.

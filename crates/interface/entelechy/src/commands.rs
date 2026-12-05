@@ -384,7 +384,7 @@ and the package format, each its own.",
             name: "replay",
             args: "<file.replay>...",
             summary: "Drive scenes through scripted frames and inputs and check them.",
-            doc: "Drive scenes through scripted frames and inputs and check pixels, elements, and intermediate nodes. --save writes a node's output after the last frame, and --out <dir> writes both the recorded frames and any `save <node.port> <file>` steps inside the replay.",
+            doc: "Drive scenes through scripted frames and inputs and check pixels, elements, and intermediate nodes. --save writes a node's output after the last frame, --save-dir <dir> writes only the replay's `save <node.port> <file>` steps into `<dir>` without recording every frame, and --out <dir> writes both the recorded frames and any `save` steps.",
             flags: with(
                 vec![
                     valued(
@@ -393,6 +393,11 @@ and the package format, each its own.",
                         "The backend the replays run on.",
                     ),
                     save_flag(),
+                    valued(
+                        "--save-dir",
+                        "<dir>",
+                        "Writes only the replay's `save` steps into `<dir>`, without recording every frame or sound.",
+                    ),
                     switch(
                         "--round-apart",
                         "Runs each replay three ways, some Kernels rounding as another device might; what fails is a value two Kernels each compute and must hold equal.",
