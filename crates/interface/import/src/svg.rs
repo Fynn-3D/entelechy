@@ -472,7 +472,7 @@ mod tests {
         assert!(i.segments > 64, "{}", i.segments);
         // Every point lies on the circle, to the tolerance.
         let words = f.segments.storage();
-        for s in words.chunks_exact(4) {
+        for s in words.as_chunks::<4>().0 {
             let (x, y) = (f32::from_bits(s[0]), f32::from_bits(s[1]));
             let r = (x - 100.0).hypot(y - 100.0);
             assert!((r - 80.0).abs() < 0.05, "{r}");

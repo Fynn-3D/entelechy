@@ -91,15 +91,15 @@ const U8_TO_F32: [f32; 256] = {
 /// CRC-32 as PNG uses it.
 pub fn crc32(bytes: &[u8]) -> u32 {
     let mut crc = 0xffff_ffffu32;
-    let mut chunks = bytes.chunks_exact(4);
-    for chunk in &mut chunks {
-        let word = crc ^ u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    let (chunks, rem) = bytes.as_chunks::<4>();
+    for chunk in chunks {
+        let word = crc ^ u32::from_le_bytes(*chunk);
         crc = CRC32_TABLES[3][(word & 0xff) as usize]
             ^ CRC32_TABLES[2][((word >> 8) & 0xff) as usize]
             ^ CRC32_TABLES[1][((word >> 16) & 0xff) as usize]
             ^ CRC32_TABLES[0][(word >> 24) as usize];
     }
-    for &byte in chunks.remainder() {
+    for &byte in rem {
         crc = (crc >> 8) ^ CRC32_TABLES[0][((crc ^ byte as u32) & 0xff) as usize];
     }
     !crc
@@ -165,7 +165,14 @@ fn parse_and_inflate(bytes: &[u8], most_pixels: usize) -> Result<InflatedPng, Pn
                 }
                 header = Some((width, height, body[8], body[9]));
             }
-            b"PLTE" => palette = body.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect(),
+            b"PLTE" => {
+                palette = body
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .map(|c| [c[0], c[1], c[2]])
+                    .collect()
+            }
             b"tRNS" => alpha = body.to_vec(),
             b"IDAT" => match &mut idat {
                 None => idat = Some(Cow::Borrowed(body)),
@@ -253,7 +260,12 @@ fn unfilter_row(
         1 => match bpp {
             4 => {
                 let mut a = [0u8; 4];
-                for (dst, src) in cur.chunks_exact_mut(4).zip(line.chunks_exact(4)) {
+                for (dst, src) in cur
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(line.as_chunks::<4>().0.iter())
+                {
                     a[0] = src[0].wrapping_add(a[0]);
                     a[1] = src[1].wrapping_add(a[1]);
                     a[2] = src[2].wrapping_add(a[2]);
@@ -263,7 +275,12 @@ fn unfilter_row(
             }
             3 => {
                 let mut a = [0u8; 3];
-                for (dst, src) in cur.chunks_exact_mut(3).zip(line.chunks_exact(3)) {
+                for (dst, src) in cur
+                    .as_chunks_mut::<3>()
+                    .0
+                    .iter_mut()
+                    .zip(line.as_chunks::<3>().0.iter())
+                {
                     a[0] = src[0].wrapping_add(a[0]);
                     a[1] = src[1].wrapping_add(a[1]);
                     a[2] = src[2].wrapping_add(a[2]);
@@ -294,9 +311,11 @@ fn unfilter_row(
             4 => {
                 let mut a = [0u8; 4];
                 for ((dst, src), up) in cur
-                    .chunks_exact_mut(4)
-                    .zip(line.chunks_exact(4))
-                    .zip(prev.chunks_exact(4))
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(line.as_chunks::<4>().0.iter())
+                    .zip(prev.as_chunks::<4>().0.iter())
                 {
                     a[0] = src[0].wrapping_add(((a[0] as u16 + up[0] as u16) >> 1) as u8);
                     a[1] = src[1].wrapping_add(((a[1] as u16 + up[1] as u16) >> 1) as u8);
@@ -308,9 +327,11 @@ fn unfilter_row(
             3 => {
                 let mut a = [0u8; 3];
                 for ((dst, src), up) in cur
-                    .chunks_exact_mut(3)
-                    .zip(line.chunks_exact(3))
-                    .zip(prev.chunks_exact(3))
+                    .as_chunks_mut::<3>()
+                    .0
+                    .iter_mut()
+                    .zip(line.as_chunks::<3>().0.iter())
+                    .zip(prev.as_chunks::<3>().0.iter())
                 {
                     a[0] = src[0].wrapping_add(((a[0] as u16 + up[0] as u16) >> 1) as u8);
                     a[1] = src[1].wrapping_add(((a[1] as u16 + up[1] as u16) >> 1) as u8);
@@ -341,9 +362,11 @@ fn unfilter_row(
                 let mut a = [0u8; 4];
                 let mut c = [0u8; 4];
                 for ((dst, src), up) in cur
-                    .chunks_exact_mut(4)
-                    .zip(line.chunks_exact(4))
-                    .zip(prev.chunks_exact(4))
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(line.as_chunks::<4>().0.iter())
+                    .zip(prev.as_chunks::<4>().0.iter())
                 {
                     a[0] = src[0].wrapping_add(paeth(a[0], up[0], c[0]));
                     a[1] = src[1].wrapping_add(paeth(a[1], up[1], c[1]));
@@ -357,9 +380,11 @@ fn unfilter_row(
                 let mut a = [0u8; 3];
                 let mut c = [0u8; 3];
                 for ((dst, src), up) in cur
-                    .chunks_exact_mut(3)
-                    .zip(line.chunks_exact(3))
-                    .zip(prev.chunks_exact(3))
+                    .as_chunks_mut::<3>()
+                    .0
+                    .iter_mut()
+                    .zip(line.as_chunks::<3>().0.iter())
+                    .zip(prev.as_chunks::<3>().0.iter())
                 {
                     a[0] = src[0].wrapping_add(paeth(a[0], up[0], c[0]));
                     a[1] = src[1].wrapping_add(paeth(a[1], up[1], c[1]));
@@ -500,16 +525,18 @@ pub fn decode_field(bytes: &[u8], gray: bool, words: usize) -> Result<FieldData,
                 match png.color {
                     0 => out.extend(cur.iter().map(|&g| U8_TO_F32[g as usize].to_bits())),
                     4 => out.extend(
-                        cur.chunks_exact(2)
+                        cur.as_chunks::<2>()
+                            .0
+                            .iter()
                             .map(|p| U8_TO_F32[p[0] as usize].to_bits()),
                     ),
-                    2 => out.extend(cur.chunks_exact(3).map(|p| {
+                    2 => out.extend(cur.as_chunks::<3>().0.iter().map(|p| {
                         (U8_TO_F32[p[0] as usize] * 0.2126
                             + U8_TO_F32[p[1] as usize] * 0.7152
                             + U8_TO_F32[p[2] as usize] * 0.0722)
                             .to_bits()
                     })),
-                    6 => out.extend(cur.chunks_exact(4).map(|p| {
+                    6 => out.extend(cur.as_chunks::<4>().0.iter().map(|p| {
                         (U8_TO_F32[p[0] as usize] * 0.2126
                             + U8_TO_F32[p[1] as usize] * 0.7152
                             + U8_TO_F32[p[2] as usize] * 0.0722)
@@ -559,7 +586,7 @@ pub fn decode_field(bytes: &[u8], gray: bool, words: usize) -> Result<FieldData,
                 match png.color {
                     6 => out.extend(cur.iter().map(|&b| U8_TO_F32[b as usize].to_bits())),
                     2 => {
-                        for p in cur.chunks_exact(3) {
+                        for p in cur.as_chunks::<3>().0 {
                             out.extend_from_slice(&[
                                 U8_TO_F32[p[0] as usize].to_bits(),
                                 U8_TO_F32[p[1] as usize].to_bits(),
@@ -575,7 +602,7 @@ pub fn decode_field(bytes: &[u8], gray: bool, words: usize) -> Result<FieldData,
                         }
                     }
                     4 => {
-                        for p in cur.chunks_exact(2) {
+                        for p in cur.as_chunks::<2>().0 {
                             let v = U8_TO_F32[p[0] as usize].to_bits();
                             let a = U8_TO_F32[p[1] as usize].to_bits();
                             out.extend_from_slice(&[v, v, v, a]);
@@ -670,12 +697,12 @@ pub fn decode_field_unorm8(bytes: &[u8], gray: bool, words: usize) -> Result<Fie
                         }
                     }
                     4 => {
-                        for p in cur.chunks_exact(2) {
+                        for p in cur.as_chunks::<2>().0 {
                             push_byte(p[0]);
                         }
                     }
                     2 => {
-                        for p in cur.chunks_exact(3) {
+                        for p in cur.as_chunks::<3>().0 {
                             let lum = U8_TO_F32[p[0] as usize] * 0.2126
                                 + U8_TO_F32[p[1] as usize] * 0.7152
                                 + U8_TO_F32[p[2] as usize] * 0.0722;
@@ -683,7 +710,7 @@ pub fn decode_field_unorm8(bytes: &[u8], gray: bool, words: usize) -> Result<Fie
                         }
                     }
                     6 => {
-                        for p in cur.chunks_exact(4) {
+                        for p in cur.as_chunks::<4>().0 {
                             let lum = U8_TO_F32[p[0] as usize] * 0.2126
                                 + U8_TO_F32[p[1] as usize] * 0.7152
                                 + U8_TO_F32[p[2] as usize] * 0.0722;
@@ -755,16 +782,22 @@ pub fn decode_field_unorm8(bytes: &[u8], gray: bool, words: usize) -> Result<Fie
             if png.depth == 8 {
                 match png.color {
                     6 => out.extend(
-                        cur.chunks_exact(4)
+                        cur.as_chunks::<4>()
+                            .0
+                            .iter()
                             .map(|p| u32::from_le_bytes([p[0], p[1], p[2], p[3]])),
                     ),
                     2 => out.extend(
-                        cur.chunks_exact(3)
+                        cur.as_chunks::<3>()
+                            .0
+                            .iter()
                             .map(|p| u32::from_le_bytes([p[0], p[1], p[2], 255])),
                     ),
                     0 => out.extend(cur.iter().map(|&g| u32::from_le_bytes([g, g, g, 255]))),
                     4 => out.extend(
-                        cur.chunks_exact(2)
+                        cur.as_chunks::<2>()
+                            .0
+                            .iter()
                             .map(|p| u32::from_le_bytes([p[0], p[0], p[0], p[1]])),
                     ),
                     _ => {

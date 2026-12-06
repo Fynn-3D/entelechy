@@ -133,7 +133,9 @@ impl BundledFont {
                 .collect(),
             BundledAtlas::Fields { glyphs, .. } => glyphs
                 .values()
-                .chunks_exact(8)
+                .as_chunks::<8>()
+                .0
+                .iter()
                 .map(|row| row[0])
                 .filter(|&code| code as i32 >= 0)
                 .collect(),
@@ -168,7 +170,12 @@ pub fn glyphs_from_atlas(
     if !sw.len().is_multiple_of(4) {
         return Err(format!("font `{}`: malformed segment atlas", font.node));
     }
-    let sorted_rows: Vec<&[u32]> = gw[8..].chunks_exact(8).collect();
+    let sorted_rows: Vec<&[u32]> = gw[8..]
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|row| row.as_slice())
+        .collect();
     let missing_advance = gw[1];
     let missing = [-1i32 as u32, missing_advance, 0, 0, 0, 0, 0, 0];
 

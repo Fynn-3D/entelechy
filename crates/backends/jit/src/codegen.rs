@@ -835,7 +835,7 @@ impl<'a, 'b> Fx<'a, 'b> {
         let stride = byte_size(&element_types) as i64;
         let slot = self.b.create_sized_stack_slot(StackSlotData::new(
             StackSlotKind::ExplicitSlot,
-            byte_size(&array_types).max(4) as u32,
+            byte_size(&array_types).max(4),
             3,
         ));
         let header = self.b.create_block();
@@ -1297,7 +1297,7 @@ impl<'a, 'b> Fx<'a, 'b> {
         let types = word_types(self.module, self.ty(&id));
         let slot = self.b.create_sized_stack_slot(StackSlotData::new(
             StackSlotKind::ExplicitSlot,
-            byte_size(&types).max(4) as u32,
+            byte_size(&types).max(4),
             3,
         ));
         for (word, at) in words.iter().zip(byte_offsets(&types)) {
@@ -2242,7 +2242,7 @@ impl<'a, 'b> Fx<'a, 'b> {
                 let tys = word_types(self.module, ty);
                 let slot = self.b.create_sized_stack_slot(StackSlotData::new(
                     StackSlotKind::ExplicitSlot,
-                    byte_size(&tys).max(4) as u32,
+                    byte_size(&tys).max(4),
                     3,
                 ));
                 let out = self.b.ins().stack_addr(self.ptr, slot, 0);
@@ -2472,7 +2472,7 @@ impl<'a, 'b> Fx<'a, 'b> {
                 let stride = byte_size(&element_types) as i64;
                 let slot = self.b.create_sized_stack_slot(StackSlotData::new(
                     StackSlotKind::ExplicitSlot,
-                    byte_size(&array_types).max(4) as u32,
+                    byte_size(&array_types).max(4),
                     3,
                 ));
                 let base = self.b.ins().stack_addr(self.ptr, slot, 0);

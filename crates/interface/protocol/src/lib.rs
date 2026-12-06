@@ -183,7 +183,9 @@ mod tests {
     fn the_document_shows_every_operation_and_every_operation_is_answered() {
         let path =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../docs/PROTOCOL.md");
-        let text = std::fs::read_to_string(&path).unwrap();
+        let text = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("\r\n", "\n");
         let start = text
             .find("\n| op |")
             .expect("PROTOCOL.md has the operations table")
@@ -415,7 +417,9 @@ mod tests {
         let mut wrong = Vec::new();
         let mut regions = 0;
         for path in files {
-            let text = std::fs::read_to_string(&path).unwrap();
+            let text = std::fs::read_to_string(&path)
+                .unwrap()
+                .replace("\r\n", "\n");
             let name = path.file_name().unwrap().to_string_lossy().into_owned();
             // Each region, replaced by its rendering.
             let mut out = String::new();

@@ -891,16 +891,23 @@ fn scope_key(
     Some(key)
 }
 
+/// Formats a path with forward slashes so relative `use "..."` spellings and
+/// diagnostic paths are portable and valid `.ent`/`.esn` string literals on
+/// Windows as well as Unix.
+fn slash(path: &Path) -> String {
+    path.display().to_string().replace('\\', "/")
+}
+
 /// `path` as a document beside `document` names it: from `document`'s
 /// directory when it lies under it, whole otherwise.
 fn shown_from(store: &dyn Store, document: &Path, path: &Path) -> String {
     let base = document.parent().unwrap_or_else(|| Path::new("."));
     let base = store.canonical(base).unwrap_or_else(|_| base.to_path_buf());
     let path = store.canonical(path).unwrap_or_else(|_| path.to_path_buf());
-    path.strip_prefix(&base)
-        .unwrap_or(&path)
-        .display()
-        .to_string()
+    match path.strip_prefix(&base) {
+        Ok(rest) => slash(rest),
+        Err(_) => path.display().to_string(),
+    }
 }
 
 /// The function a diagnostic says hides the builtin of its name.
@@ -1039,18 +1046,18 @@ fn relative_to(store: &dyn Store, path: &Path, from: &Path) -> String {
         store.canonical(from).unwrap_or_else(|_| from.to_path_buf()),
     );
     if let Ok(rest) = path.strip_prefix(&from) {
-        return rest.display().to_string();
+        return slash(rest);
     }
     let mut up = PathBuf::new();
     let mut base = from.as_path();
     while let Some(parent) = base.parent() {
         up.push("..");
         if let Ok(rest) = path.strip_prefix(parent) {
-            return up.join(rest).display().to_string();
+            return slash(&up.join(rest));
         }
         base = parent;
     }
-    path.display().to_string()
+    slash(&path)
 }
 
 /// A key for a set of shared declarations: a hash, 128 bits, of all
@@ -1249,7 +1256,7 @@ fn sources_named(store: &dyn Store, document: &Path, message: &str) -> String {
         let (before, after) = rest.split_at(at);
         let source_len = after[1..]
             .find(|c: char| c.is_whitespace() || matches!(c, '`' | ',' | ';' | ')' | '>' | '<'))
-            .map_or(after.len() - 1, |end| end);
+            .unwrap_or(after.len() - 1);
         let source = &after[1..1 + source_len];
         // A Kernel's version (`t.k@1`) or a renamed one's place: only a
         // document names a file.

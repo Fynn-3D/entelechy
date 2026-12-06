@@ -15,7 +15,11 @@ use std::path::{Path, PathBuf};
 use entelechy_language::LANGUAGE_VERSION;
 
 fn surface() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/surface")
+    if cfg!(target_os = "wasi") {
+        PathBuf::from("tests/surface")
+    } else {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/surface")
+    }
 }
 
 /// A path as the document's directory sees it.
@@ -159,8 +163,17 @@ fn lowered(path: &Path) -> Result<String, String> {
 #[test]
 fn every_scene_form_lowers_as_recorded() {
     let bless = std::env::var_os("ENTELECHY_BLESS").is_some();
-    let mut documents: Vec<PathBuf> = std::fs::read_dir(surface())
-        .unwrap()
+    let entries = match std::fs::read_dir(surface()) {
+        Ok(entries) => entries,
+        Err(error)
+            if cfg!(target_os = "wasi") && error.kind() == std::io::ErrorKind::Unsupported =>
+        {
+            eprintln!("skipped: WASI host does not implement fd_readdir ({error})");
+            return;
+        }
+        Err(error) => panic!("read_dir({}): {error}", surface().display()),
+    };
+    let mut documents: Vec<PathBuf> = entries
         .flatten()
         .map(|entry| entry.path())
         .filter(|path| path.extension().is_some_and(|ext| ext == "esn"))
@@ -174,7 +187,9 @@ fn every_scene_form_lowers_as_recorded() {
         let now = lowered(document)
             .map(|graph| format!("language {LANGUAGE_VERSION}\n{graph}"))
             .map_err(|error| format!("{}: {error}", relative(document, &surface())));
-        let recorded = std::fs::read_to_string(&record).ok();
+        let recorded = std::fs::read_to_string(&record)
+            .ok()
+            .map(|text| text.replace("\r\n", "\n"));
         let (version, before) = match &recorded {
             Some(text) => {
                 let (head, rest) = text.split_once('\n').unwrap_or((text, ""));

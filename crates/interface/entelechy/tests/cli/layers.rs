@@ -383,7 +383,9 @@ fn the_documents_run_on_the_runtime_they_are_given() {
 /// still forbid `unsafe`.
 #[test]
 fn only_the_jit_and_the_ffi_may_be_unsafe() {
-    let workspace = std::fs::read_to_string(root().join("Cargo.toml")).unwrap();
+    let workspace = std::fs::read_to_string(root().join("Cargo.toml"))
+        .unwrap()
+        .replace("\r\n", "\n");
     assert!(
         workspace.contains("[workspace.lints.rust]\nunsafe_code = \"forbid\""),
         "the workspace's lints forbid unsafe code"

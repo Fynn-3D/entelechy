@@ -1372,7 +1372,7 @@ impl Play {
         let mib = |bytes: u64| format!("{:>6.1} MiB", bytes as f64 / (1024.0 * 1024.0));
         let used = host.used_words() as u64 * 4;
         let budget = host.budget_words() as u64 * 4;
-        let share = if budget > 0 { used * 100 / budget } else { 0 };
+        let share = (used * 100).checked_div(budget).unwrap_or(0);
         let groups = [
             format!(
                 "{}{off} | window {}x{} x{:.0} | {view} {width}x{height}",

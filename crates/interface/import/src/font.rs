@@ -171,7 +171,12 @@ pub fn read_compact(
 pub fn read(bytes: &[u8], chars: Option<&str>) -> Result<(Fields, Imported), String> {
     let (compact, mut imported) = read_compact(bytes, chars, false)?;
     let (glyphs, segments, metrics) = compact.to_fields()?;
-    let any_segments = glyphs.storage().chunks_exact(8).any(|row| row[3] > 0);
+    let any_segments = glyphs
+        .storage()
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .any(|row| row[3] > 0);
     imported.segments = if any_segments {
         segments.domain().count()
     } else {

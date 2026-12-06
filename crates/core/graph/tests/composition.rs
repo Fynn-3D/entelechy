@@ -698,10 +698,8 @@ fn fusion_stops_past_instruction_bound() {
             });
             ValueId(0)
         };
-        let mut next = body.len() as u32;
-        for _ in 0..ops {
+        for next in (body.len() as u32..).take(ops) {
             let id_now = ValueId(next);
-            next += 1;
             body.push(Instruction {
                 id: id_now,
                 ty: Type::Vec4,

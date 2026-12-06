@@ -206,10 +206,9 @@ impl DomainExpr {
                 DomainExpr::Call(name, args) if name == "max" && args.len() == 2 => {
                     let (mut inner, bound) = if let Some(c) = const_int(&args[1]) {
                         (parse(&args[0])?, c)
-                    } else if let Some(c) = const_int(&args[0]) {
-                        (parse(&args[1])?, c)
                     } else {
-                        return None;
+                        let c = const_int(&args[0])?;
+                        (parse(&args[1])?, c)
                     };
                     let min_v = u32::try_from(bound).ok()?;
                     inner.min_val = inner.min_val.max(min_v);
@@ -229,10 +228,9 @@ impl DomainExpr {
                 DomainExpr::Binary(DomainOp::Mul, a, b) => {
                     let (mut inner, k) = if let Some(c) = const_int(b) {
                         (parse(a)?, c)
-                    } else if let Some(c) = const_int(a) {
-                        (parse(b)?, c)
                     } else {
-                        return None;
+                        let c = const_int(a)?;
+                        (parse(b)?, c)
                     };
                     if k <= 0 {
                         return None;
@@ -252,10 +250,9 @@ impl DomainExpr {
                 DomainExpr::Binary(DomainOp::Add, a, b) => {
                     let (mut inner, add) = if let Some(c) = const_int(b) {
                         (parse(a)?, c)
-                    } else if let Some(c) = const_int(a) {
-                        (parse(b)?, c)
                     } else {
-                        return None;
+                        let c = const_int(a)?;
+                        (parse(b)?, c)
                     };
                     inner.offset = inner.offset.checked_add(add)?;
                     inner.min_val = if inner.min_val > 0 {

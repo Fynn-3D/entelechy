@@ -139,9 +139,15 @@ fn broken(before: &BTreeMap<String, Entry>, now: &BTreeMap<String, Entry>) -> Ve
 
 #[test]
 fn the_surface_a_source_may_use_is_the_one_recorded() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/surface.txt");
+    let path = if cfg!(target_os = "wasi") {
+        std::path::PathBuf::from("tests/surface.txt")
+    } else {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/surface.txt")
+    };
     let now = current();
-    let recorded = std::fs::read_to_string(&path).unwrap_or_default();
+    let recorded = std::fs::read_to_string(&path)
+        .unwrap_or_default()
+        .replace("\r\n", "\n");
     let (version, before) = if recorded.is_empty() {
         (0, BTreeMap::new())
     } else {

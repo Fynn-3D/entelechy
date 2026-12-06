@@ -735,7 +735,11 @@ fn a_request_reads_beside_the_scene_or_where_the_program_allowed() {
     assert!(!session.is_null(), "{}", unsafe {
         str_of(entelechy_ffi::entelechy_open_error())
     });
-    let secret = elsewhere.join("secret.bin").display().to_string();
+    let secret = elsewhere
+        .join("secret.bin")
+        .display()
+        .to_string()
+        .replace('\\', "/");
     let quoted = text(&secret)
         .replace('\\', "\\\\")
         .replace('"', "\\\"")

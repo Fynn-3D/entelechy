@@ -47,13 +47,8 @@ const WORDS_PIECE: usize = 1 << 20;
 
 /// Appends little-endian words of `bytes`, the last padded with zeros.
 fn extend_words(words: &mut Vec<u32>, bytes: &[u8]) {
-    let mut chunks = bytes.chunks_exact(4);
-    words.extend(
-        chunks
-            .by_ref()
-            .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])),
-    );
-    let rem = chunks.remainder();
+    let (chunks, rem) = bytes.as_chunks::<4>();
+    words.extend(chunks.iter().map(|w| u32::from_le_bytes(*w)));
     if !rem.is_empty() {
         let mut word = [0u8; 4];
         word[..rem.len()].copy_from_slice(rem);
@@ -583,6 +578,9 @@ impl Store for Disk {
     }
 
     fn sync_ends(&self) {
+        // Keep `fetch_update` for the workspace's 1.93 MSRV (`try_update`
+        // stabilized in Rust 1.99).
+        #[allow(deprecated)]
         let ended = self.runs.fetch_update(
             std::sync::atomic::Ordering::AcqRel,
             std::sync::atomic::Ordering::Acquire,
@@ -781,9 +779,23 @@ impl Disk {
                 }
                 Ok(self.whole(path))
             }
-            resolved => resolved,
+            Ok(resolved) => Ok(strip_verbatim(resolved)),
+            Err(error) => Err(error),
         }
     }
+}
+
+/// Drops the Windows verbatim drive prefix (`\\?\C:\...` -> `C:\...`) returned
+/// by `std::fs::canonicalize`, leaving UNC paths and other OS paths untouched.
+fn strip_verbatim(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(text) = path.to_str()
+        && let Some(rest) = text.strip_prefix(r"\\?\")
+        && rest.as_bytes().get(1) == Some(&b':')
+    {
+        return PathBuf::from(rest);
+    }
+    path
 }
 
 /// Files handed in by the caller, kept in memory. A path is its name with
@@ -1715,6 +1727,12 @@ mod parsed_tests {
         assert_eq!(counting.reads.load(Ordering::Relaxed), 1);
 
         let disk = Disk::default();
+        #[cfg(windows)]
+        assert_eq!(
+            disk.whole(Path::new(r"C:\a\b\..\c\.\lib.ent")),
+            PathBuf::from(r"C:\a\c\lib.ent")
+        );
+        #[cfg(not(windows))]
         assert_eq!(
             disk.whole(Path::new("/a/b/../c/./lib.ent")),
             PathBuf::from("/a/c/lib.ent")

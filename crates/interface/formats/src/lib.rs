@@ -206,7 +206,9 @@ pub fn decode(
             let data = if gray && data.schema().is_pixel() {
                 let words = data
                     .storage()
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .map(|p| {
                         (f32::from_bits(p[0]) * 0.2126
                             + f32::from_bits(p[1]) * 0.7152
@@ -323,17 +325,23 @@ pub fn encode(
             let values = floats(&data.values());
             let pixels: Vec<[f32; 4]> = if schema.is_pixel() {
                 values
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .map(|p| [p[0], p[1], p[2], p[3]])
                     .collect()
             } else if all_floats && schema.value_words() == 3 {
                 values
-                    .chunks_exact(3)
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
                     .map(|p| [p[0], p[1], p[2], 1.0])
                     .collect()
             } else if all_floats && schema.value_words() == 2 {
                 values
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|p| [p[0], p[1], 0.0, 1.0])
                     .collect()
             } else if all_floats && schema.value_words() == 1 {

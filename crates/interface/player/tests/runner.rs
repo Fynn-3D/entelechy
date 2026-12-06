@@ -4,7 +4,9 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use entelechy_export::{native, page};
+#[cfg(target_os = "macos")]
+use entelechy_export::native;
+use entelechy_export::page;
 use entelechy_session::bundle::{PointerMode, Standalone, pack_executable};
 
 fn repository() -> PathBuf {

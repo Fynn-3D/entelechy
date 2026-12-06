@@ -128,7 +128,9 @@ fn a_font_node_is_baked_with_the_characters_named() {
     let mapped: Vec<u32> = all
         .glyphs
         .values()
-        .chunks_exact(8)
+        .as_chunks::<8>()
+        .0
+        .iter()
         .map(|row| row[0])
         .filter(|&code| code as i32 >= 0)
         .collect();

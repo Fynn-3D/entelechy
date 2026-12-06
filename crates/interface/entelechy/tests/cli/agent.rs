@@ -70,8 +70,10 @@ impl Agent {
             .expect("the node's state reads");
         let bytes = entelechy_formats::base64::unbase64(read["data"].as_str().unwrap()).unwrap();
         let words = bytes
-            .chunks_exact(4)
-            .map(|word| u32::from_le_bytes(word.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|word| u32::from_le_bytes(*word))
             .collect();
         (read["schema"].as_str().unwrap().to_owned(), words)
     }
@@ -85,7 +87,9 @@ impl Agent {
             .expect("the output reads");
         let bytes = entelechy_formats::base64::unbase64(read["data"].as_str().unwrap()).unwrap();
         bytes
-            .chunks_exact(16)
+            .as_chunks::<16>()
+            .0
+            .iter()
             .map(|pixel| {
                 std::array::from_fn(|k| {
                     f32::from_le_bytes(pixel[k * 4..k * 4 + 4].try_into().unwrap())

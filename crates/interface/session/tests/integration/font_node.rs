@@ -110,7 +110,10 @@ fn a_font_by_absolute_path_elsewhere_gives_fields_from_the_first_frame() {
     std::fs::remove_dir_all(dir.join("fonts")).unwrap();
     std::fs::write(
         dir.join("scene.esn"),
-        SCENE.replace("fonts/sample.ttf", font.to_str().unwrap()),
+        SCENE.replace(
+            "fonts/sample.ttf",
+            &font.to_str().unwrap().replace('\\', "/"),
+        ),
     )
     .unwrap();
     let mut session = open(&dir);

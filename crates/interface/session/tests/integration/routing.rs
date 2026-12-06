@@ -306,13 +306,10 @@ fn compared(path: &Path, split: Split) -> (Vec<String>, usize, usize) {
         .count();
     let mut one = Replayer::start(&replay, &mut whole);
     let mut other = Replayer::start(&replay, &mut halved);
-    loop {
-        let (Some(a), Some(b)) = (
-            one.next_frame(&mut whole).unwrap(),
-            other.next_frame(&mut halved).unwrap(),
-        ) else {
-            break;
-        };
+    while let (Some(a), Some(b)) = (
+        one.next_frame(&mut whole).unwrap(),
+        other.next_frame(&mut halved).unwrap(),
+    ) {
         let (x, y) = match (whole.evaluate(&a.context), halved.evaluate(&b.context)) {
             (Ok(x), Ok(y)) => (x, y),
             (x, y) => {

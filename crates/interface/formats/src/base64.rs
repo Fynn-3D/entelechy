@@ -68,8 +68,8 @@ pub fn unbase64(text: &str) -> Result<Vec<u8>, String> {
 /// Standard base64 with padding.
 pub fn base64(bytes: &[u8]) -> String {
     let mut out = Vec::with_capacity(bytes.len().div_ceil(3) * 4);
-    let mut groups = bytes.chunks_exact(3);
-    for group in groups.by_ref() {
+    let (groups, tail) = bytes.as_chunks::<3>();
+    for group in groups {
         let word = (group[0] as u32) << 16 | (group[1] as u32) << 8 | group[2] as u32;
         out.extend_from_slice(&[
             ALPHABET[(word >> 18) as usize & 63],
@@ -78,7 +78,6 @@ pub fn base64(bytes: &[u8]) -> String {
             ALPHABET[word as usize & 63],
         ]);
     }
-    let tail = groups.remainder();
     if !tail.is_empty() {
         let word = (tail[0] as u32) << 16 | tail.get(1).map_or(0, |b| (*b as u32) << 8);
         out.push(ALPHABET[(word >> 18) as usize & 63]);

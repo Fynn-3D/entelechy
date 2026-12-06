@@ -399,7 +399,7 @@ fn tangents_and_maps_go_with_the_material() {
         entelechy_formats::file::decode(&std::fs::read(dir.join("crate.vertices.field")).unwrap())
             .unwrap();
     let mut with_tangent = Vec::new();
-    for row in plain.storage().chunks_exact(8) {
+    for row in plain.storage().as_chunks::<8>().0 {
         with_tangent.extend(row.iter().map(|w| f32::from_bits(*w)));
         with_tangent.extend([1.0, 0.0, 0.0, -1.0]);
     }

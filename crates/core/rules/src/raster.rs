@@ -342,8 +342,10 @@ pub fn cover(
 pub fn cover_words(surface: &[u32], before: &[u32]) -> Vec<u32> {
     let mut out = Vec::with_capacity(before.len());
     for (texel, was) in surface
-        .chunks_exact(SURFACE_WORDS)
-        .zip(before.chunks_exact(2))
+        .as_chunks::<SURFACE_WORDS>()
+        .0
+        .iter()
+        .zip(before.as_chunks::<2>().0.iter())
     {
         let was = (u64::from(was[0]) | (u64::from(was[1]) << 32)) as i64;
         let id = texel[SURFACE_WORDS - 1];
@@ -435,7 +437,7 @@ pub fn rasterize_masked(
     let row = width as usize;
     let cutout = cutout.as_ref();
     let draw = |first: usize, out: &mut [u32], depth: &mut [f32]| {
-        for pixel in out.chunks_exact_mut(SURFACE_WORDS) {
+        for pixel in out.as_chunks_mut::<SURFACE_WORDS>().0 {
             pixel[0] = 1.0f32.to_bits();
             pixel[SURFACE_WORDS - 1] = (-1i32) as u32;
         }
@@ -564,7 +566,9 @@ fn set_up(vertices: &[u32], triangles: &[u32], width: u32, height: u32) -> Vec<V
     let per_thread = count.div_ceil(threads).max(1);
     let set_up_run = |first: usize, words: &[u32]| -> Vec<Drawn> {
         words
-            .chunks_exact(TRIANGLE_WORDS)
+            .as_chunks::<TRIANGLE_WORDS>()
+            .0
+            .iter()
             .enumerate()
             .filter_map(|(k, tri)| one(first + k, tri))
             .collect()
@@ -745,7 +749,7 @@ mod tests {
         let edge = |a: &Screen, b: &Screen, px: f32, py: f32| -> f32 {
             (b.x - a.x) * (py - a.y) - (b.y - a.y) * (px - a.x)
         };
-        for (id, tri) in triangles.chunks_exact(TRIANGLE_WORDS).enumerate() {
+        for (id, tri) in triangles.as_chunks::<TRIANGLE_WORDS>().0.iter().enumerate() {
             let index = |word: u32| (word as i32).clamp(0, vertex_count as i32 - 1) as u32;
             let (Some(a), Some(b), Some(c)) = (
                 vertex(index(tri[0])),

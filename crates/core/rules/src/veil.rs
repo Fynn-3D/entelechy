@@ -336,7 +336,10 @@ pub fn veil_words(
         let surf_max_x = (surf_w - 1) as usize;
         let surf_max_y = (surf_h - 1) as usize;
 
-        for tri in triangles[..tri_count * TRIANGLE_WORDS].chunks_exact(TRIANGLE_WORDS) {
+        for tri in triangles[..tri_count * TRIANGLE_WORDS]
+            .as_chunks::<TRIANGLE_WORDS>()
+            .0
+        {
             let clamp_v = |w: u32| (w as i32).clamp(0, vertex_count as i32 - 1) as u32;
             let (ia, ib, ic) = (clamp_v(tri[0]), clamp_v(tri[1]), clamp_v(tri[2]));
             let (Some(a), Some(b), Some(c)) = (point(ia), point(ib), point(ic)) else {

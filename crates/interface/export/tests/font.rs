@@ -21,7 +21,9 @@ fn summary(fields: &Fields) -> (Vec<Row>, [f32; 3]) {
     let rows = fields
         .glyphs
         .values()
-        .chunks_exact(8)
+        .as_chunks::<8>()
+        .0
+        .iter()
         .map(|r| {
             let f = |k: usize| f32::from_bits(r[k]);
             (r[0] as i32, r[1] as i32, [f(4), f(5), f(6), f(7)])
@@ -110,7 +112,9 @@ fn a_straight_outline_comes_back_point_for_point() {
         .map(|w| f32::from_bits(*w))
         .collect();
     let corners: Vec<(f32, f32)> = segments[a[2] as usize * 4..][..16]
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|s| (s[0], s[1]))
         .collect();
     for corner in [(0.1, 0.1), (0.6, 0.1), (0.6, 0.7), (0.1, 0.7)] {
@@ -237,7 +241,9 @@ fn a_font_of_some_characters_holds_those_alone() {
     let codes: Vec<i32> = back
         .glyphs
         .values()
-        .chunks_exact(8)
+        .as_chunks::<8>()
+        .0
+        .iter()
         .map(|r| r[0] as i32)
         .collect();
     assert_eq!(codes, vec![-1, 'l' as i32, 'o' as i32]);

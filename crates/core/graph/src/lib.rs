@@ -693,10 +693,8 @@ impl Graph {
                 Binding::Previous {
                     source: Source::Node { node: from, .. },
                     ..
-                } if from != id => {
-                    if !reads.committed.contains(from) {
-                        reads.committed.push(from.clone());
-                    }
+                } if from != id && !reads.committed.contains(from) => {
+                    reads.committed.push(from.clone());
                 }
                 _ => {}
             }

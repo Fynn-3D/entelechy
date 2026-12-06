@@ -873,7 +873,9 @@ impl FieldData {
         }
         let pixels = self
             .values()
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|c| {
                 [
                     f32::from_bits(c[0]),
@@ -1836,12 +1838,10 @@ impl Host {
     /// WebAssembly, whose linear memory never shrinks); the oldest beyond go.
     fn keep_spare(&mut self, words: Vec<u32>, holds: Option<Version>, made: Option<Lineage>) {
         const KEPT: usize = 256;
-        const MOST_WORDS: usize = if cfg!(target_arch = "wasm32") {
-            4 << 20
-        } else {
-            usize::MAX
-        };
-        let room = (self.budget_words / 4).min(MOST_WORDS);
+        #[cfg(target_arch = "wasm32")]
+        let room = (self.budget_words / 4).min(4 << 20);
+        #[cfg(not(target_arch = "wasm32"))]
+        let room = self.budget_words / 4;
         if words.is_empty() || words.len() > room {
             return;
         }

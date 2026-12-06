@@ -379,13 +379,13 @@ fn room_exceeded(most: usize) -> Result<(), InflateError> {
 pub fn adler32(bytes: &[u8]) -> u32 {
     let (mut a, mut b) = (1u32, 0u32);
     for chunk in bytes.chunks(5552) {
-        let mut quads = chunk.chunks_exact(4);
-        for q in &mut quads {
+        let (quads, rem) = chunk.as_chunks::<4>();
+        for q in quads {
             let (x0, x1, x2, x3) = (q[0] as u32, q[1] as u32, q[2] as u32, q[3] as u32);
             b += (a << 2) + (x0 << 2) + x1 * 3 + (x2 << 1) + x3;
             a += x0 + x1 + x2 + x3;
         }
-        for &byte in quads.remainder() {
+        for &byte in rem {
             a += byte as u32;
             b += a;
         }

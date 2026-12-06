@@ -91,7 +91,9 @@ pub fn decode(bytes: &[u8]) -> Result<Image, PpmError> {
         .get(cursor..cursor + count * 3)
         .ok_or_else(|| PpmError::Format("pixel data is truncated".into()))?;
     let pixels = data
-        .chunks_exact(3)
+        .as_chunks::<3>()
+        .0
+        .iter()
         .map(|rgb| {
             [
                 rgb[0] as f32 / 255.0,
@@ -116,7 +118,9 @@ pub fn decode_field(bytes: &[u8]) -> Result<FieldData, PpmError> {
                 .get(cursor..cursor + count * 3)
                 .ok_or_else(|| PpmError::Format("pixel data is truncated".into()))?;
             let words = data
-                .chunks_exact(3)
+                .as_chunks::<3>()
+                .0
+                .iter()
                 .flat_map(|rgb| {
                     [
                         (rgb[0] as f32 / 255.0).to_bits(),

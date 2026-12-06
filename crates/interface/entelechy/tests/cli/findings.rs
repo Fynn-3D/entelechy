@@ -172,6 +172,7 @@ fn wanting(answer: &Json, expect: &Json) -> Vec<String> {
     // The answer as sent, and every string in it as written.
     let mut text = answer.to_string();
     strings(answer, &mut text);
+    let text = text.replace("\r\n", "\n");
     let empty = |v: &Json| {
         v.is_null()
             || v.as_str().is_some_and(str::is_empty)

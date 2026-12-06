@@ -113,7 +113,9 @@ pub(crate) fn write(session: &mut Session, request: &Request) -> Result<Json, Js
             return Err(failure("`data` must be whole 32-bit words"));
         }
         bytes
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
             .collect()
     };
@@ -739,7 +741,9 @@ fn snapshot_from(json: &Json) -> Result<entelechy_session::Snapshot, Json> {
             return Err(bad("a state's data is whole words"));
         }
         let words = bytes
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect();
         states.push(entelechy_session::StateCopy {

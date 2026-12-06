@@ -11,20 +11,23 @@
 
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { WASI } from "node:wasi";
 
 process.removeAllListeners("warning");
 const here = dirname(fileURLToPath(import.meta.url));
-await import(join(here, "entelechy.js"));
+await import(pathToFileURL(join(here, "entelechy.js")).href);
 const [file, ...args] = process.argv.slice(2);
 const wasi = new WASI({
   version: "preview1",
   args: [file, ...args],
   env: process.env,
-  // The current directory, for relative paths, and the root, for the
+  // The current directory, for relative paths, and on POSIX the root, for the
   // absolute ones a test builds from where its crate is.
-  preopens: { ".": process.cwd(), "/": "/" },
+  preopens:
+    process.platform === "win32"
+      ? { ".": process.cwd() }
+      : { ".": process.cwd(), "/": "/" },
   returnOnExit: true,
 });
 let instance = null;

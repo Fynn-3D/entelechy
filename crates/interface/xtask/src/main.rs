@@ -730,11 +730,15 @@ fn wasi(out: &Out) -> Result<(), String> {
     all.push(PathBuf::from("packages/text.entpkg/tests/face.replay"));
     let batches = scene_batches(&all, 5);
     let passed = pool(&batches, 4, |batch| {
+        let posix: Vec<String> = batch
+            .iter()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .collect();
         run(
             out,
             Command::new("wasmtime")
                 .args(["run", "--dir", ".", program, "replay", "--backend", "cpu"])
-                .args(batch),
+                .args(&posix),
         )
         .is_ok()
     });
@@ -762,7 +766,10 @@ fn against_main(out: &Out) -> Result<(), String> {
     let main_sha = output(Command::new("git").args(["rev-parse", "main"]))
         .map(|s| s.trim().to_owned())
         .unwrap_or_default();
-    let main_bin = dir.join("target/release/entelechy");
+    let main_bin = dir.join(format!(
+        "target/release/entelechy{}",
+        std::env::consts::EXE_SUFFIX
+    ));
     let sha_file = dir.join("main.sha");
     let main_lang = language_version_from_git("main");
     let branch_lang = language_version(Path::new("."));
@@ -842,9 +849,9 @@ fn against_main(out: &Out) -> Result<(), String> {
                     let text = said
                         .map(|s| [s.stdout, s.stderr].concat())
                         .unwrap_or_default();
-                    String::from_utf8_lossy(&text).replace(
-                        documents.to_string_lossy().as_ref(),
-                        here.to_string_lossy().as_ref(),
+                    String::from_utf8_lossy(&text).replace(r"\\?\", "").replace(
+                        &documents.to_string_lossy().replace(r"\\?\", ""),
+                        &here.to_string_lossy().replace(r"\\?\", ""),
                     )
                 };
                 let _ = fs::write(at.with_extension("check"), said(&["check"]));

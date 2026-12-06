@@ -78,14 +78,10 @@ fn two_declarations_of_one_name_are_each_their_documents() {
         NOTHING,
     )
     .unwrap();
-    let a = format!(
-        "Surface@{}",
-        dir.canonicalize().unwrap().join("a.ent").display()
-    );
-    let b = format!(
-        "Surface@{}",
-        dir.canonicalize().unwrap().join("b.ent").display()
-    );
+    let disk = entelechy_session::Disk::default();
+    let base = entelechy_session::Store::canonical(&disk, &dir).unwrap();
+    let a = format!("Surface@{}", base.join("a.ent").display());
+    let b = format!("Surface@{}", base.join("b.ent").display());
     let names: Vec<&str> = structs.iter().map(|d| d.name.value.as_str()).collect();
     assert_eq!(names, [a.as_str(), b.as_str()]);
     assert_eq!(types[0].target.value, format!("Rows<{a}>"));
@@ -132,12 +128,11 @@ fn a_name_two_used_documents_declare_is_refused_where_named() {
         entelechy_language::Own::of(&own),
     )
     .unwrap();
+    let disk = entelechy_session::Disk::default();
+    let base = entelechy_session::Store::canonical(&disk, &dir).unwrap();
     assert_eq!(
         structs[0].name.value,
-        format!(
-            "Surface@{}",
-            dir.canonicalize().unwrap().join("a.ent").display()
-        )
+        format!("Surface@{}", base.join("a.ent").display())
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1215,7 +1210,12 @@ fn a_package_not_found_is_said_with_where_it_was_looked_for() {
     .unwrap();
     let store = entelechy_session::Disk::with_packages(vec![dir.join("packages")]);
     let checked = entelechy_session::check_document(&store, &dir.join("scene.esn"), false);
-    let said = format!("{checked:?}");
+    let said: String = checked
+        .lines
+        .iter()
+        .map(|(_, line)| line.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
     assert!(
         said.contains("no package `absent.entpkg` is found"),
         "{said}"

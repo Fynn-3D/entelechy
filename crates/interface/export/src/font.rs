@@ -96,7 +96,9 @@ pub fn face(inputs: &[FieldData], family: &str, chars: Option<&str>) -> Result<F
     let rows = glyphs.values();
     let lines: Vec<[f64; 4]> = segments
         .values()
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|s| [0, 1, 2, 3].map(|k| f64::from(f32::from_bits(s[k]))))
         .collect();
     let (units, ascent, descent, gap) = match metrics {
@@ -129,7 +131,7 @@ pub fn face(inputs: &[FieldData], family: &str, chars: Option<&str>) -> Result<F
     };
     let mut shared: HashMap<(u32, u32, u32), u16> = HashMap::new();
     let mut missing = false;
-    for row in rows.chunks_exact(8) {
+    for row in rows.as_chunks::<8>().0 {
         let code = row[0] as i32;
         let advance = u16::try_from((row[1] as i32).max(0)).unwrap_or(u16::MAX);
         let (first, count) = (row[2] as usize, row[3] as usize);

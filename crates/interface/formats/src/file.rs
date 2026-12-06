@@ -230,13 +230,8 @@ fn element_bytes_from_storage(schema: &Schema, domain: Domain, storage: &[u32]) 
 /// Packs raw little-endian element bytes into word storage, zero-padding the tail.
 fn bytes_to_words(raw: &[u8]) -> Vec<u32> {
     let mut words = Vec::with_capacity(raw.len().div_ceil(4));
-    let mut chunks = raw.chunks_exact(4);
-    words.extend(
-        chunks
-            .by_ref()
-            .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])),
-    );
-    let rem = chunks.remainder();
+    let (chunks, rem) = raw.as_chunks::<4>();
+    words.extend(chunks.iter().map(|w| u32::from_le_bytes(*w)));
     if !rem.is_empty() {
         let mut word = [0u8; 4];
         word[..rem.len()].copy_from_slice(rem);

@@ -171,18 +171,18 @@ pub(crate) fn problems_text(
             }
             let (file, at, message) = placed(&line);
             // A document that fails where it is used is said after its
-            // user's name: `user.ent:/path/used.ent`.
+            // user's name: `user.ent:/path/used.ent`. Scan right-to-left so a
+            // Windows drive colon (`C:\...`) inside the used path is skipped.
             let file = file
-                .rsplit_once(':')
-                .map(|(_, used)| used)
-                .filter(|used| store.exists(Path::new(used)))
+                .rmatch_indices(':')
+                .map(|(colon, _)| &file[colon + 1..])
+                .find(|used| store.exists(Path::new(used)))
                 .unwrap_or(&file);
             let file = named(Path::new(file));
-            let file = file
-                .strip_prefix(&base)
-                .unwrap_or(&file)
-                .display()
-                .to_string();
+            let file = match file.strip_prefix(&base) {
+                Ok(relative) => relative.display().to_string().replace('\\', "/"),
+                Err(_) => file.display().to_string(),
+            };
             found.insert((file, at.0, at.1, message));
         }
     }
@@ -217,11 +217,10 @@ pub(crate) fn outline_text(
     let mut text = String::new();
     for document in documents {
         let file = named(document);
-        let file = file
-            .strip_prefix(&base)
-            .unwrap_or(&file)
-            .display()
-            .to_string();
+        let file = match file.strip_prefix(&base) {
+            Ok(relative) => relative.display().to_string().replace('\\', "/"),
+            Err(_) => file.display().to_string(),
+        };
         // Parsed once per stamp: a document unchanged is not parsed again.
         let Ok(parsed) = store.document(document) else {
             continue;
@@ -712,7 +711,7 @@ fn check_in(
             .map(|(_, source)| source);
         let why = match crate::devices::named(&present.device) {
             Err(why) => Some(why),
-            Ok(_) => source.and_then(&bound).and_then(|(shape, schema)| {
+            Ok(_) => source.and_then(bound).and_then(|(shape, schema)| {
                 crate::devices::fault(&present.device, shape, schema.as_ref()?)
             }),
         };
@@ -1440,10 +1439,11 @@ fn parse_vector_grid_type(
     let (shape, inner) =
         if let Some(rest) = ty.strip_prefix("Grid<").and_then(|s| s.strip_suffix('>')) {
             (Shape::Grid, rest.trim())
-        } else if let Some(rest) = ty.strip_prefix("Volume<").and_then(|s| s.strip_suffix('>')) {
-            (Shape::Volume, rest.trim())
         } else {
-            return None;
+            let rest = ty
+                .strip_prefix("Volume<")
+                .and_then(|s| s.strip_suffix('>'))?;
+            (Shape::Volume, rest.trim())
         };
     let (elem_str, enc_str) = match inner.split_once(" as ") {
         Some((e, enc)) => (e.trim(), Some(enc.trim())),

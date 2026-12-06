@@ -354,7 +354,7 @@ pub fn publishable_text(
         }
     }
     // Later ranges first, so earlier offsets stay valid.
-    edits.sort_by(|a, b| b.0.start.cmp(&a.0.start));
+    edits.sort_by_key(|a| std::cmp::Reverse(a.0.start));
     for (range, replacement) in edits {
         text.replace_range(range.start - base..range.end - base, &replacement);
     }

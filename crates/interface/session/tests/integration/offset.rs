@@ -393,7 +393,11 @@ fn a_counting_reader_and_the_group_it_counts_arrive_together_from_the_worker() {
         );
         frames += 1;
         assert!(frames < 2000, "the worker delivers both");
-        std::thread::sleep(std::time::Duration::from_millis(1));
+        if frames < 10 {
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
     assert!(frames > 5, "`join` waited for `tally`");
 }

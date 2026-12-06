@@ -937,7 +937,7 @@ pub fn import(path: &Path, out_dir: &Path, rate: f32) -> Result<Imported, String
             parts.push(
                 serde_json::json!({"node": name(node), "mesh": name(mesh), "material": material}),
             );
-            for face in indices.chunks_exact(3) {
+            for face in indices.as_chunks::<3>().0 {
                 if face.iter().any(|i| *i as usize >= count) {
                     return Err("an index points past its primitive's vertices".into());
                 }

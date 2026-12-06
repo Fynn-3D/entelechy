@@ -417,7 +417,12 @@ fn scatters_apply_in_element_order_with_the_same_rule() {
         Domain::Rows(count),
     );
     assert_eq!(cpu, jit);
-    let mass: f32 = cpu[0].chunks_exact(2).map(|c| f32::from_bits(c[0])).sum();
+    let mass: f32 = cpu[0]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| f32::from_bits(c[0]))
+        .sum();
     assert!(mass > 50.0, "the drops inside landed: {mass}");
     // The other rules and an integer target: min, max and last over rows.
     for rule in ["min", "max", "last"] {

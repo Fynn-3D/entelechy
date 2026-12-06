@@ -179,10 +179,8 @@ fn frame<'a>(module: &Module, function: &'a Function) -> Frame<'a> {
                 }
                 // An each builds its array in a stack slot.
                 Op::Each { .. } => total += words(&module.structs, instruction.ty),
-                Op::Call(callee, _) => {
-                    if !calls.contains(&(*callee as usize)) {
-                        calls.push(*callee as usize);
-                    }
+                Op::Call(callee, _) if !calls.contains(&(*callee as usize)) => {
+                    calls.push(*callee as usize);
                 }
                 _ => {}
             }

@@ -243,7 +243,7 @@ pub fn encode_unorm8(
         flags |= FLAG_NORMAL;
     }
     let opaque_alpha = if ch == 4 {
-        let opaque = pixels.chunks_exact(4).all(|px| px[3] == 255);
+        let opaque = pixels.as_chunks::<4>().0.iter().all(|px| px[3] == 255);
         flags |= FLAG_YCBCR;
         if opaque {
             flags |= FLAG_OPAQUE_ALPHA;
@@ -640,13 +640,8 @@ pub fn decode_field(
     let ch = validate_target(domain, &schema)?;
     let (pixels, flags) = decode_unorm8(domain, ch, payload)?;
     let mut words = Vec::with_capacity(pixels.len().div_ceil(4));
-    let mut chunks = pixels.chunks_exact(4);
-    words.extend(
-        chunks
-            .by_ref()
-            .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])),
-    );
-    let rem = chunks.remainder();
+    let (chunks, rem) = pixels.as_chunks::<4>();
+    words.extend(chunks.iter().map(|w| u32::from_le_bytes(*w)));
     if !rem.is_empty() {
         let mut tail = [0u8; 4];
         tail[..rem.len()].copy_from_slice(rem);
@@ -880,7 +875,7 @@ mod tests {
         let payload = encode_unorm8(domain, 4, &pixels, 85, false, true).unwrap();
         let (decoded, flags) = decode_unorm8(domain, 4, &payload).unwrap();
         assert_ne!(flags & FLAG_OPAQUE_ALPHA, 0);
-        assert!(decoded.chunks_exact(4).all(|px| px[3] == 255));
+        assert!(decoded.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
     }
 
     #[test]

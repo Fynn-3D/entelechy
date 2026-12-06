@@ -809,7 +809,7 @@ impl Session {
             .scene
             .root()
             .parent()
-            .map(&one_path)
+            .map(one_path)
             .unwrap_or_default();
 
         let mut saves = Vec::with_capacity(files.writes.len());

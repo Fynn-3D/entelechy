@@ -12,6 +12,7 @@ const WRAPPERS: [(&str, &str); 2] = [
 /// The names of the methods a block of Rust from `opening` to its closing
 /// `}` at the start of a line declares at its first indent.
 fn methods(source: &str, opening: &str) -> Vec<String> {
+    let source = source.replace("\r\n", "\n");
     let start = source
         .find(opening)
         .unwrap_or_else(|| panic!("`{opening}` is not in the source"));

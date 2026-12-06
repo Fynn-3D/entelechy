@@ -291,7 +291,7 @@ pub fn write_rig(
         let joint_count = rig.skeleton.domain().count();
         let mut joint_indices = Vec::with_capacity(count * 8);
         let mut joint_weights = Vec::with_capacity(count * 16);
-        for row in rig.weights.values().chunks_exact(8) {
+        for row in rig.weights.values().as_chunks::<8>().0 {
             for word in &row[..4] {
                 let index = *word as i32;
                 if index < 0 || index as usize >= joint_count {
@@ -308,13 +308,17 @@ pub fn write_rig(
         let parents: Vec<i32> = rig
             .skeleton
             .values()
-            .chunks_exact(17)
+            .as_chunks::<17>()
+            .0
+            .iter()
             .map(|row| row[0] as i32)
             .collect();
         let bind_matrices: Vec<[f32; 16]> = rig
             .skeleton
             .values()
-            .chunks_exact(17)
+            .as_chunks::<17>()
+            .0
+            .iter()
             .map(|row| {
                 let mut m = [0.0f32; 16];
                 for (slot, word) in m.iter_mut().zip(&row[1..]) {
@@ -462,8 +466,9 @@ pub fn write_rig(
                 rig.map(|rig| {
                     rig.skeleton
                         .values()
-                        .chunks_exact(17)
-                        .nth(*index)
+                        .as_chunks::<17>()
+                        .0
+                        .get(*index)
                         .map(|row| row[0] as i32)
                         == Some(-1)
                 })

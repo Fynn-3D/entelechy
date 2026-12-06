@@ -235,7 +235,7 @@ impl Ledger {
             .iter()
             .map(|(key, handle)| (key, *handle))
             .collect();
-        ports.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+        ports.sort_unstable_by_key(|(a, _)| *a);
         ports.into_iter()
     }
 

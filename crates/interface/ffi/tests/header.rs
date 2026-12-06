@@ -97,12 +97,13 @@ fn header_fields(name: &str) -> Vec<(String, String)> {
 
 /// The fields of the Rust `#[repr(C)] pub struct <name>`, in order.
 fn rust_fields(name: &str) -> Vec<(String, String)> {
+    let source = SOURCE.replace("\r\n", "\n");
     let open = format!("#[repr(C)]\n#[derive(Clone, Copy, Debug)]\npub struct {name} {{");
-    let start = SOURCE
+    let start = source
         .find(&open)
         .unwrap_or_else(|| panic!("no #[repr(C)] struct {name} in the source"))
         + open.len();
-    let body = &SOURCE[start..start + SOURCE[start..].find('}').unwrap()];
+    let body = &source[start..start + source[start..].find('}').unwrap()];
     body.lines()
         .map(str::trim)
         .filter_map(|line| line.strip_prefix("pub "))

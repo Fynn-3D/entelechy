@@ -422,12 +422,13 @@ fn a_tool_beside_entelechy_runs_as_an_entelechy_command() {
     let dir = std::env::temp_dir().join(format!("entelechy-beside-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let entelechy = dir.join("entelechy");
+    let suffix = std::env::consts::EXE_SUFFIX;
+    let entelechy = dir.join(format!("entelechy{suffix}"));
     std::fs::copy(env!("CARGO_BIN_EXE_entelechy"), &entelechy).unwrap();
     // A stand-in for `entelechy-export`: `entelechy` itself, which answers `version`.
     std::fs::copy(
         env!("CARGO_BIN_EXE_entelechy"),
-        dir.join("entelechy-export"),
+        dir.join(format!("entelechy-export{suffix}")),
     )
     .unwrap();
     let output = Command::new(&entelechy)
@@ -456,7 +457,9 @@ fn a_tool_beside_entelechy_runs_as_an_entelechy_command() {
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("runs `entelechy-player`, beside `entelechy` or on PATH"),
+        stderr.contains(&format!(
+            "runs `entelechy-player{suffix}`, beside `entelechy` or on PATH"
+        )),
         "{stderr}"
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -1527,6 +1530,11 @@ fn a_failure_in_a_used_function_is_placed_in_its_document() {
         )
         .unwrap();
     };
+    let a_canonical = entelechy_session::Store::canonical(
+        &entelechy_session::Disk::default(),
+        &lib.join("a.ent"),
+    )
+    .unwrap();
     for call in ["by_a", "by_b"] {
         write(call);
         let mut session = Session::open(&scene, None, 1 << 20);
@@ -1540,11 +1548,7 @@ fn a_failure_in_a_used_function_is_placed_in_its_document() {
         }
         let error = error.unwrap_err();
         let place = session.failure_place(&error, &context).expect("placed");
-        assert_eq!(
-            place.path,
-            lib.join("a.ent").canonicalize().unwrap(),
-            "{place}"
-        );
+        assert_eq!(place.path, a_canonical, "{place}");
         assert_eq!((place.line, place.column), (3, 12), "{place}");
         assert_eq!(place.function.as_deref(), Some("grow"));
     }
@@ -1560,11 +1564,7 @@ fn a_failure_in_a_used_function_is_placed_in_its_document() {
     let context = Context::default();
     let error = session.evaluate(&context).unwrap_err();
     let place = session.failure_place(&error, &context).expect("placed");
-    assert_eq!(
-        place.path,
-        lib.join("a.ent").canonicalize().unwrap(),
-        "{place}"
-    );
+    assert_eq!(place.path, a_canonical, "{place}");
     assert_eq!((place.line, place.column), (3, 12), "{place}");
     assert_eq!(place.function.as_deref(), Some("grow"));
     let _ = std::fs::remove_dir_all(&dir);
@@ -1931,7 +1931,7 @@ fn packages_pack_unpack_describe_and_refuse_a_newer_language() {
         .env_remove("ENTELECHY_PACKAGES")
         .output()
         .unwrap();
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = String::from_utf8_lossy(&output.stdout).replace('\\', "/");
     assert!(!output.status.success(), "{stdout}");
     assert!(
         stdout.contains("no package `pixelfx.entpkg` is found: not at `elsewhere/pixelfx.entpkg`, no package directory is set; add the directory that holds `pixelfx.entpkg` to `ENTELECHY_PACKAGES`"),

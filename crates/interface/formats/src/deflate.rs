@@ -67,9 +67,9 @@ fn distance_code(distance: u16) -> usize {
 /// How many leading bytes two equally long runs share, eight at a time.
 fn common(a: &[u8], b: &[u8]) -> usize {
     let mut length = 0;
-    for (x, y) in a.chunks_exact(8).zip(b.chunks_exact(8)) {
-        let x = u64::from_le_bytes(x.try_into().expect("eight bytes"));
-        let y = u64::from_le_bytes(y.try_into().expect("eight bytes"));
+    for (x, y) in a.as_chunks::<8>().0.iter().zip(b.as_chunks::<8>().0.iter()) {
+        let x = u64::from_le_bytes(*x);
+        let y = u64::from_le_bytes(*y);
         if x != y {
             return length + ((x ^ y).trailing_zeros() / 8) as usize;
         }

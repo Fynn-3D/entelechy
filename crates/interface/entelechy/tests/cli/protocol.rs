@@ -466,8 +466,10 @@ output stirred <- stir.result;
     let back: Vec<f32> =
         entelechy_formats::base64::unbase64(again[3]["ok"]["data"].as_str().unwrap())
             .unwrap()
-            .chunks_exact(4)
-            .map(|w| f32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|w| f32::from_le_bytes(*w))
             .collect();
     assert_eq!(
         back,
@@ -488,8 +490,10 @@ output stirred <- stir.result;
         let data = response["ok"]["data"].as_str().unwrap();
         entelechy_formats::base64::unbase64(data)
             .unwrap()
-            .chunks_exact(4)
-            .map(|w| f32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|w| f32::from_le_bytes(*w))
             .collect()
     };
     assert_eq!(floats(1), vec![1.0, 1.0]);
@@ -815,7 +819,8 @@ fn a_peer_that_never_reads_its_answers_is_held_back_and_others_are_served() {
     let mut sent = 0;
     let mut still = std::time::Instant::now();
     while sent < all.len() && still.elapsed() < std::time::Duration::from_secs(2) {
-        match greedy.write(&all.as_bytes()[sent..]) {
+        let end = (sent + 65_536).min(all.len());
+        match greedy.write(&all.as_bytes()[sent..end]) {
             Ok(n) => {
                 sent += n;
                 still = std::time::Instant::now();
@@ -1908,7 +1913,9 @@ fn compose_writes_the_scenes_documents_together_or_none() {
         .map(|d| d["path"].as_str().unwrap())
         .collect();
     assert!(
-        named.len() == 2 && named[0].ends_with("kernels/a.ent") && named[1].ends_with("scene.esn"),
+        named.len() == 2
+            && std::path::Path::new(named[0]).ends_with("kernels/a.ent")
+            && std::path::Path::new(named[1]).ends_with("scene.esn"),
         "{named:?}"
     );
     assert_eq!(largest(&responses[2]), Some(2.0), "{}", responses[2]);
@@ -1966,10 +1973,7 @@ fn compose_writes_the_scenes_documents_together_or_none() {
     );
     let fault = &responses[3]["error"];
     assert!(
-        fault["path"]
-            .as_str()
-            .unwrap_or_default()
-            .ends_with("kernels/a.ent"),
+        std::path::Path::new(fault["path"].as_str().unwrap_or_default()).ends_with("kernels/a.ent"),
         "{fault}"
     );
     assert!(
@@ -2062,18 +2066,14 @@ fn compose_writes_the_scenes_replays_and_they_play() {
     let written = &responses[0]["ok"];
     assert_eq!(written["written"], true, "{}", responses[0]);
     assert!(
-        written["documents"][0]["path"]
-            .as_str()
-            .unwrap()
+        std::path::Path::new(written["documents"][0]["path"].as_str().unwrap())
             .ends_with("tests/k.replay"),
         "{written}"
     );
     assert_eq!(responses[1]["ok"]["text"], replay, "{}", responses[1]);
     let bad = &responses[2]["error"];
     assert!(
-        bad["path"]
-            .as_str()
-            .unwrap_or_default()
+        std::path::Path::new(bad["path"].as_str().unwrap_or_default())
             .ends_with("tests/bad.replay"),
         "{bad}"
     );
@@ -2175,8 +2175,8 @@ fn composed_documents_are_remembered_and_rolled_back() {
         .collect();
     assert!(
         first.len() == 2
-            && first[0].0.ends_with("kernels/a.ent")
-            && first[1].0.ends_with("scene.esn"),
+            && std::path::Path::new(first[0].0).ends_with("kernels/a.ent")
+            && std::path::Path::new(first[1].0).ends_with("scene.esn"),
         "{first:?}"
     );
     assert_eq!(first[0].1, version(&times("2.0")));
@@ -2225,7 +2225,11 @@ fn a_served_scene_reads_beside_its_documents_or_where_allowed() {
         )
     };
     std::fs::write(&scene, text("beside.bin")).unwrap();
-    let secret = elsewhere.join("secret.bin").display().to_string();
+    let secret = elsewhere
+        .join("secret.bin")
+        .display()
+        .to_string()
+        .replace('\\', "/");
     let escape = "../elsewhere/secret.bin";
     let kinds = |answer: &Json| -> Vec<String> {
         answer["ok"]["events"]
@@ -2641,8 +2645,10 @@ fn a_snapshot_takes_committed_state_and_the_laws_it_ran_under() {
         let data = response["data"].as_str().unwrap();
         let bytes = entelechy_formats::base64::unbase64(data).unwrap();
         bytes
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
             .collect()
     };
     let allow = format!("file.write={}", dir.join("saves").display());
@@ -3201,8 +3207,10 @@ fn a_snapshot_carries_and_restores_local_documents_whole() {
         let data = response["data"].as_str().unwrap();
         let bytes = entelechy_formats::base64::unbase64(data).unwrap();
         bytes
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
             .collect()
     };
 
@@ -3939,10 +3947,17 @@ fn a_composed_scene_cannot_widen_what_it_may_read() {
     std::fs::write(outside.join("secret.txt"), "not for the agent").unwrap();
     let scene = dir.join("scene.esn");
     let original = std::fs::read_to_string(&scene).unwrap();
-    let using = format!("use \"{}/\";\n{original}", outside.display());
+    let using = format!(
+        "use \"{}/\";\n{original}",
+        outside.display().to_string().replace('\\', "/")
+    );
     let placing = format!(
         "{original}\nnode far: graph \"{}\" {{ }}\n",
-        outside.join("secret.txt").display()
+        outside
+            .join("secret.txt")
+            .display()
+            .to_string()
+            .replace('\\', "/")
     );
     let responses = talk(
         &scene,

@@ -1897,7 +1897,9 @@ mod tests {
             }
         }
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../docs/USAGE.md");
-        let text = std::fs::read_to_string(&path).unwrap();
+        let text = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("\r\n", "\n");
         let start = text
             .find("\n| form |")
             .expect("USAGE.md has the replay forms")
