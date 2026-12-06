@@ -23,10 +23,29 @@ mod saves;
 #[cfg(feature = "documents")]
 mod time;
 
-#[cfg(any(feature = "documents", target_os = "ios"))]
+#[cfg(all(
+    feature = "jit",
+    not(target_os = "ios"),
+    any(feature = "cpu", target_os = "ios")
+))]
 pub(super) const BEST: &[&str] = &["gpu", "jit", "cpu"];
-#[cfg(not(any(feature = "documents", target_os = "ios")))]
+#[cfg(all(
+    feature = "jit",
+    not(target_os = "ios"),
+    not(any(feature = "cpu", target_os = "ios"))
+))]
 pub(super) const BEST: &[&str] = &["gpu", "jit"];
+#[cfg(all(
+    not(all(feature = "jit", not(target_os = "ios"))),
+    any(feature = "cpu", target_os = "ios")
+))]
+pub(super) const BEST: &[&str] = &["gpu", "cpu"];
+#[cfg(not(any(
+    all(feature = "jit", not(target_os = "ios")),
+    feature = "cpu",
+    target_os = "ios"
+)))]
+pub(super) const BEST: &[&str] = &["gpu"];
 
 /// A scene, the Kernels it uses, and the runtime state built from them.
 pub struct Session {
@@ -457,9 +476,9 @@ impl Session {
 
     fn opened(backend: &str, wait: entelechy_gpu::Wait) -> Result<Opened, String> {
         match backend {
-            #[cfg(any(feature = "documents", target_os = "ios"))]
+            #[cfg(any(feature = "cpu", target_os = "ios"))]
             "cpu" => Ok((Box::new(entelechy_cpu::CpuBackend), None, None)),
-            #[cfg(not(any(feature = "documents", target_os = "ios")))]
+            #[cfg(not(any(feature = "cpu", target_os = "ios")))]
             "cpu" => Err(
                 "the interpreter backend is not included in this runtime; use gpu, jit, or best"
                     .to_owned(),
@@ -478,15 +497,19 @@ impl Session {
     }
 
     /// The JIT, where the machine or a WebAssembly host runs its code.
-    #[cfg(not(target_os = "ios"))]
-    fn jit() -> Result<Box<dyn Backend>, String> {
+    #[cfg(all(feature = "jit", not(target_os = "ios")))]
+    pub(super) fn jit() -> Result<Box<dyn Backend>, String> {
         entelechy_jit::JitBackend::new().map(|jit| Box::new(jit) as Box<dyn Backend>)
     }
 
-    /// iOS forbids mapping executable pages for runtime-generated code.
-    #[cfg(target_os = "ios")]
-    fn jit() -> Result<Box<dyn Backend>, String> {
-        Err("the JIT is unavailable on iOS: executable memory cannot be mapped".into())
+    /// Unavailable on iOS (no executable pages) or in slim runners built without `jit`.
+    #[cfg(not(all(feature = "jit", not(target_os = "ios"))))]
+    pub(super) fn jit() -> Result<Box<dyn Backend>, String> {
+        if cfg!(target_os = "ios") {
+            Err("the JIT is unavailable on iOS: executable memory cannot be mapped".into())
+        } else {
+            Err("the JIT backend is not included in this runtime; use gpu, cpu, or best".into())
+        }
     }
 
     /// The processor backend kept beside a GPU for small or ordered runs.
@@ -494,11 +517,11 @@ impl Session {
         if let Ok(jit) = Self::jit() {
             return Some(jit);
         }
-        #[cfg(any(feature = "documents", target_os = "ios"))]
+        #[cfg(any(feature = "cpu", target_os = "ios"))]
         {
             Some(Box::new(entelechy_cpu::CpuBackend))
         }
-        #[cfg(not(any(feature = "documents", target_os = "ios")))]
+        #[cfg(not(any(feature = "cpu", target_os = "ios")))]
         None
     }
 

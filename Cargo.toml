@@ -63,3 +63,9 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# Keep the small CPU interpreter fast in size-optimised standalone runners
+# built without Cranelift (`slim-windows`), so small nodes and offloaded audio
+# workers stay responsive at negligible code-size cost.
+[profile.small.package.entelechy-cpu]
+opt-level = 3

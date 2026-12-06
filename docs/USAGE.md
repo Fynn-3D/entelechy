@@ -383,7 +383,12 @@ carried in the bundle and stored automatically by each host:
   writes the `Standalone` envelope on its own). `--window <w>x<h>` fixes the
   initial logical window size; `--app-id` sets a `.app`'s bundle identifier
   (`run.entelechy.<slug>` by default); `entelechy-runner --save-dir <dir>`
-  overrides the user save folder.
+  overrides the user save folder. For a minimal standalone Windows runner
+  (Vulkan GPU + interpreter, without Cranelift JIT, DX12, software blitting,
+  clipboard, or gamepad tables), build `cargo build --profile small -p
+  entelechy-player --bin entelechy-runner --no-default-features --features
+  slim-windows` (or `slim-windows-pad` to keep controller support, and
+  `slim-windows-dx12` for DX12-only targets).
 - `--out <dir>.ios` and `--out <dir>.android` write an Xcode project
   (`bridges/ios`, Metal + `AVAudioEngine`, no runtime JIT) or an Android NDK
   `NativeActivity` project (`bridges/android`, `ANativeWindow` + `AAudio`)

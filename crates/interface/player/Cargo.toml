@@ -14,13 +14,37 @@ doctest = false
 # Live `.ent`/`.esn` documents, the creation protocol server, replays, and the
 # system folder dialog. Disabled when building `entelechy-runner` alone for an
 # exported native application.
-default = ["documents"]
+default = [
+    "documents",
+    "jit",
+    "gpu-all",
+    "gamepad",
+    "software-blit",
+    "clipboard",
+]
 documents = [
     "entelechy-session/documents",
     "dep:entelechy-protocol",
     "dep:serde_json",
     "dep:rfd",
 ]
+jit = ["entelechy-session/jit"]
+cpu = ["entelechy-session/cpu"]
+gpu-all = ["gpu-dx12", "gpu-vulkan", "gpu-metal"]
+gpu-dx12 = ["entelechy-gpu/dx12", "entelechy-session/gpu-dx12"]
+gpu-vulkan = ["entelechy-gpu/vulkan", "entelechy-session/gpu-vulkan"]
+gpu-metal = ["entelechy-gpu/metal", "entelechy-session/gpu-metal"]
+gamepad = ["dep:gilrs"]
+software-blit = ["dep:softbuffer"]
+clipboard = ["dep:arboard"]
+# Ultra-slim Windows standalone runner: Vulkan GPU (instant SPIR-V compile,
+# no legacy FXC stalls, no `dxcompiler.dll`) + fast CPU interpreter, without
+# Cranelift JIT, DX12, softbuffer, clipboard, or gamepad tables.
+slim-windows = ["cpu", "gpu-vulkan"]
+# Ultra-slim Windows standalone runner with full controller support (`gilrs`).
+slim-windows-pad = ["slim-windows", "gamepad"]
+# DX12-only variant when targeting machines without a Vulkan ICD.
+slim-windows-dx12 = ["cpu", "gpu-dx12"]
 
 [[bin]]
 name = "entelechy-player"
@@ -35,18 +59,18 @@ path = "src/runner.rs"
 entelechy-session = { path = "../../interface/session", default-features = false }
 entelechy-protocol = { path = "../../interface/protocol", optional = true }
 entelechy-kernel = { path = "../../core/kernel" }
-entelechy-gpu = { path = "../../backends/gpu" }
-entelechy-graph = { path = "../../core/graph" }
+entelechy-gpu = { path = "../../backends/gpu", default-features = false }
+entelechy-graph = { path = "../../core/graph", default-features = false }
 winit = "0.30.13"
-softbuffer = "0.4"
+softbuffer = { version = "0.4", optional = true }
 cpal = "0.18"
 # The inverted axes in `gamepad.rs` are read from this version's database.
-gilrs = "=0.11.2"
+gilrs = { version = "=0.11.2", optional = true }
 serde_json = { version = "1", optional = true }
 # The system's dialog for choosing a folder (Cmd+O).
 rfd = { version = "0.15", optional = true }
 # The system's clipboard, read and written as the scene is allowed.
-arboard = { version = "3", default-features = false }
+arboard = { version = "3", default-features = false, optional = true }
 
 [lints]
 workspace = true

@@ -1026,9 +1026,8 @@ impl Session {
             ext_data.push((name, data.clone()));
         }
 
-        let backend: Box<dyn entelechy_kernel::Backend> = entelechy_jit::JitBackend::new()
-            .map(|jit| Box::new(jit) as Box<dyn entelechy_kernel::Backend>)
-            .unwrap_or_else(|_| Box::new(entelechy_cpu::CpuBackend));
+        let backend: Box<dyn entelechy_kernel::Backend> =
+            Self::jit().unwrap_or_else(|_| Box::new(entelechy_cpu::CpuBackend));
         let mut temp_rt = Runtime::with_backend(self.runtime.host().budget_words(), backend);
         temp_rt.host_mut().set_work(self.runtime.host().work());
 

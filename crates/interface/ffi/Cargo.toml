@@ -20,7 +20,7 @@ default = ["full"]
 full = ["entelechy-session/documents", "entelechy-graph/specialize", "dep:entelechy-protocol"]
 
 [dependencies]
-entelechy-session = { path = "../../interface/session", default-features = false }
+entelechy-session = { path = "../../interface/session", default-features = false, features = ["jit", "gpu-all"] }
 entelechy-protocol = { path = "../../interface/protocol", optional = true }
 entelechy-abi = { path = "../../core/abi" }
 entelechy-ir = { path = "../../core/ir" }

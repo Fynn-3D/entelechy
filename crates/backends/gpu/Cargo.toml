@@ -10,6 +10,15 @@ rust-version.workspace = true
 # The crate has no doc tests, so `cargo test` skips the rustdoc pass.
 doctest = false
 
+[features]
+# Native GPU driver backends enabled by default. Standalone single-platform
+# runners can select one backend (for example `dx12` on Windows) to trim unused
+# driver HALs and shader translation targets.
+default = ["vulkan", "dx12", "metal"]
+vulkan = ["wgpu/vulkan"]
+dx12 = ["wgpu/dx12"]
+metal = ["wgpu/metal"]
+
 [dependencies]
 entelechy-rules = { path = "../../core/rules" }
 entelechy-abi = { path = "../../core/abi" }
@@ -19,7 +28,7 @@ pollster = "0.4"
 # `std` keeps wgpu error scopes thread-local, so the preparation worker and
 # the executing thread never share one scope stack.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-wgpu = { version = "30", default-features = false, features = ["std", "wgsl", "metal", "vulkan", "dx12"] }
+wgpu = { version = "30", default-features = false, features = ["std", "wgsl"] }
 
 # In a page the device is the browser's WebGPU, reached from one thread;
 # its pipelines are asked of the browser first, to be compiled off the

@@ -12,16 +12,27 @@ doctest = false
 
 [features]
 # Source documents, the `.ent` compiler, the reference interpreter, and
-# replays. Disabled when an exported page plays a compiled `Bundle`.
-default = ["documents"]
+# replays. Disabled when an exported page or standalone runner plays a compiled
+# `Bundle`.
+default = ["documents", "jit", "gpu-all"]
 documents = [
     "dep:entelechy-compiler",
     "dep:entelechy-language",
     "dep:entelechy-scene",
-    "dep:entelechy-cpu",
+    "cpu",
     "entelechy-documents/documents",
     "entelechy-graph/specialize",
 ]
+# Native/WebAssembly Cranelift JIT backend. Omit beside `cpu` for a minimal
+# GPU + interpreter standalone runner without Cranelift codegen.
+jit = ["dep:entelechy-jit"]
+# Reference CPU interpreter backend (`entelechy-cpu`).
+cpu = ["dep:entelechy-cpu"]
+# Native GPU driver backends forwarded to `entelechy-gpu`.
+gpu-all = ["gpu-dx12", "gpu-vulkan", "gpu-metal"]
+gpu-dx12 = ["entelechy-gpu/dx12"]
+gpu-vulkan = ["entelechy-gpu/vulkan"]
+gpu-metal = ["entelechy-gpu/metal"]
 
 [dependencies]
 entelechy-abi = { path = "../../core/abi" }
@@ -33,14 +44,14 @@ entelechy-scene = { path = "../../frontend/scene", optional = true }
 entelechy-kernel = { path = "../../core/kernel" }
 entelechy-rules = { path = "../../core/rules" }
 entelechy-cpu = { path = "../../backends/cpu", optional = true }
-entelechy-gpu = { path = "../../backends/gpu" }
+entelechy-gpu = { path = "../../backends/gpu", default-features = false }
 entelechy-formats = { path = "../../interface/formats" }
 entelechy-documents = { path = "../../interface/documents", default-features = false }
 
 # iOS forbids mapping executable pages for a runtime JIT; bundled iOS apps run
 # on Metal (`entelechy-gpu`) with the interpreter beside it for small work.
 [target.'cfg(not(target_os = "ios"))'.dependencies]
-entelechy-jit = { path = "../../backends/jit" }
+entelechy-jit = { path = "../../backends/jit", optional = true }
 
 [target.'cfg(target_os = "ios")'.dependencies]
 entelechy-cpu = { path = "../../backends/cpu" }

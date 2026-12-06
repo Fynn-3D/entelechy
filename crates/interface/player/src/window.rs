@@ -3,6 +3,7 @@
 //! and standalone exported applications (`entelechy-runner`).
 
 use std::collections::BTreeMap;
+#[cfg(feature = "software-blit")]
 use std::num::NonZeroU32;
 use std::process::ExitCode;
 use std::sync::{Arc, OnceLock};
@@ -13,7 +14,9 @@ use entelechy_graph::{Graph, NodeId};
 use entelechy_session::Session;
 use entelechy_session::audio_slice::AudioSlice;
 pub use entelechy_session::bundle::PointerMode;
-use entelechy_session::play::{self, Frame, Placement, Play, View, hud};
+#[cfg(feature = "software-blit")]
+use entelechy_session::play::hud;
+use entelechy_session::play::{self, Frame, Placement, Play, View};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{
@@ -36,13 +39,28 @@ pub struct SystemClipboard;
 
 impl entelechy_session::Clipboard for SystemClipboard {
     fn text(&mut self) -> Option<String> {
-        arboard::Clipboard::new().ok()?.get_text().ok()
+        #[cfg(feature = "clipboard")]
+        {
+            arboard::Clipboard::new().ok()?.get_text().ok()
+        }
+        #[cfg(not(feature = "clipboard"))]
+        {
+            None
+        }
     }
 
     fn put(&mut self, text: &str) -> Result<(), String> {
-        arboard::Clipboard::new()
-            .and_then(|mut clipboard| clipboard.set_text(text.to_owned()))
-            .map_err(|e| format!("the clipboard: {e}"))
+        #[cfg(feature = "clipboard")]
+        {
+            arboard::Clipboard::new()
+                .and_then(|mut clipboard| clipboard.set_text(text.to_owned()))
+                .map_err(|e| format!("the clipboard: {e}"))
+        }
+        #[cfg(not(feature = "clipboard"))]
+        {
+            let _ = text;
+            Err("the clipboard is not included in this runtime".to_owned())
+        }
     }
 }
 
@@ -131,6 +149,7 @@ pub struct WindowRunner<H> {
     scale: u32,
     requested: Option<(u32, u32)>,
     window: Option<Arc<Window>>,
+    #[cfg(feature = "software-blit")]
     surface: Option<softbuffer::Surface<Arc<Window>, Arc<Window>>>,
     display: Option<Display>,
     presenter: Option<Presenter>,
@@ -173,6 +192,7 @@ impl<H: WindowHooks> WindowRunner<H> {
             scale: config.scale,
             requested: config.requested,
             window: None,
+            #[cfg(feature = "software-blit")]
             surface: None,
             display,
             presenter: None,
@@ -732,6 +752,7 @@ impl<H: WindowHooks> WindowRunner<H> {
         }
     }
 
+    #[cfg(feature = "software-blit")]
     fn blit(&mut self) -> Option<Placement> {
         if self.presenter.is_some() && self.last_frame.is_none() {
             return None;
@@ -768,6 +789,11 @@ impl<H: WindowHooks> WindowRunner<H> {
         }
         let _ = buffer.present();
         Some(placement)
+    }
+
+    #[cfg(not(feature = "software-blit"))]
+    fn blit(&mut self) -> Option<Placement> {
+        None
     }
 
     fn wear(&mut self, event_loop: &ActiveEventLoop) {
@@ -877,16 +903,27 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
             }
         }
         if self.presenter.is_none() {
-            let context = softbuffer::Context::new(window.clone());
-            let surface =
-                context.and_then(|context| softbuffer::Surface::new(&context, window.clone()));
-            match surface {
-                Ok(surface) => self.surface = Some(surface),
-                Err(error) => {
-                    eprintln!("cannot present to the window: {error}");
-                    event_loop.exit();
-                    return;
+            #[cfg(feature = "software-blit")]
+            {
+                let context = softbuffer::Context::new(window.clone());
+                let surface =
+                    context.and_then(|context| softbuffer::Surface::new(&context, window.clone()));
+                match surface {
+                    Ok(surface) => self.surface = Some(surface),
+                    Err(error) => {
+                        eprintln!("cannot present to the window: {error}");
+                        event_loop.exit();
+                        return;
+                    }
                 }
+            }
+            #[cfg(not(feature = "software-blit"))]
+            {
+                eprintln!(
+                    "cannot present to the window: GPU presenter unavailable and software blitting is not included in this runtime"
+                );
+                event_loop.exit();
+                return;
             }
         }
         window.set_ime_allowed(true);
