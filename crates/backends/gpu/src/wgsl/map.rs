@@ -81,12 +81,14 @@ pub fn emit_full_filtered(
 
 /// Whether `module` is a `group N` Kernel that runs its exchanges in a single
 /// hardware subgroup via `subgroupShuffle` (zero workgroup memory, zero
-/// barriers) given `subgroups`.
+/// barriers) given `subgroups`. Accounted (`budget`) groups stay on the
+/// workgroup-barrier path so divergent inner-loop budget checks remain
+/// uniform and portable across Vulkan drivers.
 pub fn uses_subgroup_group(module: &Module, subgroups: SubgroupCaps) -> bool {
     let Mode::Group { size } = module.manifest.mode else {
         return false;
     };
-    if !subgroups.fits_single_wave(size) {
+    if !subgroups.fits_single_wave(size) || module.accounted() {
         return false;
     }
     let mut met = Vec::new();
@@ -198,9 +200,13 @@ pub fn emit_full_with_caps(
     let outline = OutlineInfo::compute(module);
     for (index, function) in module.functions.iter().enumerate() {
         if shader_f16 && function.name == entelechy_ir::QUANTIZE_F16_FN {
+            // Route through `pack2x16float` + `unpack2x16float` with a runtime
+            // zero mask from `ctx[5].z` (always `1.0`) so SPIR-V optimizers
+            // (notably NVIDIA Vulkan) cannot fold the f32->f16->f32 rounding
+            // away inside fused shaders.
             let _ = writeln!(
                 out,
-                "fn {}(a0: f32) -> f32 {{\n    return f32(f16(a0));\n}}\n",
+                "fn {}(a0: f32) -> f32 {{\n    let p = pack2x16float(vec2<f32>(a0, 0.0)) | (bitcast<u32>(ctx[5].z) ^ 0x3F800000u);\n    return unpack2x16float(p).x;\n}}\n",
                 function_name(index)
             );
             continue;
@@ -482,12 +488,22 @@ fn emit_group_main(out: &mut String, module: &Module, size: u32) {
     let mut met: Vec<Type> = Vec::new();
     exchanged(&module.entry.body, &mut met);
     for ty in met {
-        let _ = writeln!(
-            out,
-            "var<workgroup> {}: array<{}, {size}>;",
-            super::emitter::meet_name(ty),
-            wgsl_type(ty)
-        );
+        if super::emitter::meet_uses_words(module, ty) {
+            let words = type_words(module, ty);
+            let _ = writeln!(
+                out,
+                "var<workgroup> {}: array<u32, {}>;",
+                super::emitter::meet_name(ty),
+                words * size as usize
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "var<workgroup> {}: array<{}, {size}>;",
+                super::emitter::meet_name(ty),
+                wgsl_type(ty)
+            );
+        }
     }
     let head = format!(
         "
@@ -567,11 +583,12 @@ fn group_look() -> bool {{
 }
 
 /// A group's entry point when `size` fits inside one hardware subgroup:
-/// every exchange runs register-to-register via `subgroupShuffle`, failures
-/// propagate via `subgroupAny`, and accounted groups gate and settle via
-/// `subgroupBroadcastFirst` and `subgroupAdd` — zero workgroup memory and
-/// zero `workgroupBarrier` calls.
+/// every exchange runs register-to-register via `subgroupShuffle` and failures
+/// propagate via `subgroupAny` — zero workgroup memory and zero
+/// `workgroupBarrier` calls. Accounted (`budget`) groups are routed to
+/// [`emit_group_main`] by [`uses_subgroup_group`].
 fn emit_group_main_subgroup(out: &mut String, module: &Module, size: u32) {
+    debug_assert!(!module.accounted());
     let _ = writeln!(
         out,
         "var<private> group_lane: u32;\nvar<private> group_inside: bool;\nvar<private> group_failed: bool;"
@@ -601,40 +618,13 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(subgroup_invocation_id) 
         }"
     };
     let flush = flush_fail(module);
-    if !module.accounted() {
-        let _ = writeln!(
-            out,
-            "{head}
+    let _ = writeln!(
+        out,
+        "{head}
     begin_work();
     {store}
     {flush}
 }}"
-        );
-        return;
-    }
-    let _ = writeln!(
-        out,
-        "fn group_look() -> bool {{
-    _ = look();
-    return group_failed;
-}}
-{head}
-    var open_u: u32 = 0u;
-    if (sid == 0u) {{
-        open_u = u32(atomicLoad(&failure.blocks) <= failure.limit);
-    }}
-    if (subgroupBroadcastFirst(open_u) != 0u) {{
-        begin_work();
-        {store}
-        {flush}
-        let total_left = subgroupAdd(work & {mask}u);
-        if (sid == 0u) {{
-            owed = total_left;
-            settle_left();
-        }}
-    }}
-}}",
-        mask = entelechy_ir::WORK_BLOCK - 1,
     );
 }
 

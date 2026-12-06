@@ -164,7 +164,9 @@ entelechy run examples/showcase/scene.esn --backend gpu --out showcase.ppm
   the interpreter's results; it is the default.
 - `gpu` runs the IR as WGSL compute through wgpu and keeps Fields on the
   device; small runs and what the device cannot take go to the JIT, said
-  with why.
+  with why. Where the device exposes a pipeline cache, compiled pipelines
+  persist under the platform cache directory (override with
+  `ENTELECHY_PIPELINE_CACHE=<dir>`, or disable with `0`).
 - `best` is the GPU where there is a device, else the JIT; the Player's
   default.
 

@@ -20,6 +20,7 @@ pub(crate) struct WgpuDisplay {
     queue: wgpu::Queue,
     batch: std::sync::Arc<crate::batch::BatchHub>,
     waiter_control: crate::wait::WaiterControl,
+    passes: std::sync::Arc<crate::prepare::PassCache>,
 }
 
 #[derive(Clone)]
@@ -45,6 +46,7 @@ impl WgpuBackend {
             queue: queue.clone(),
             batch: std::sync::Arc::clone(&self.batch),
             waiter_control: self.waiter_control.clone(),
+            passes: std::sync::Arc::clone(&self.passes),
         }
     }
 }
@@ -370,8 +372,9 @@ impl WgpuDisplay {
                 })],
             }),
             multiview_mask: None,
-            cache: None,
+            cache: self.passes.pipeline_cache(),
         });
+        self.passes.note_pipeline_compiled();
         Ok(WgpuPresenter {
             surface,
             config,

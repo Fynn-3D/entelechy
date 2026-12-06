@@ -1001,7 +1001,7 @@ pub(crate) struct LbvhPipelines {
 }
 
 impl LbvhPipelines {
-    pub(crate) fn build(device: &wgpu::Device) -> Self {
+    pub(crate) fn build(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
         let make = |label: &str,
                     body: &str,
                     entries: &[wgpu::BindGroupLayoutEntry],
@@ -1029,7 +1029,7 @@ impl LbvhPipelines {
                         module: &module,
                         entry_point: Some(ep),
                         compilation_options: Default::default(),
-                        cache: None,
+                        cache,
                     })
                 })
                 .collect();
@@ -1263,7 +1263,7 @@ pub(crate) fn encode_setup_slice(
         v_count, t_count, num_blocks, blocks_x, shift, v_offset, t_offset, mesh_count,
     ];
     let mut bytes = [0u8; 32];
-    for (slot, w) in bytes.chunks_exact_mut(4).zip(words) {
+    for (slot, w) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(words) {
         slot.copy_from_slice(&w.to_le_bytes());
     }
     bytes

@@ -295,7 +295,10 @@ pub(crate) struct HizPipelines {
     _empty_alpha_tex: wgpu::Texture,
 }
 
-pub(crate) fn build_hiz_pipelines(device: &wgpu::Device) -> HizPipelines {
+pub(crate) fn build_hiz_pipelines(
+    device: &wgpu::Device,
+    cache: Option<&wgpu::PipelineCache>,
+) -> HizPipelines {
     let c = wgpu::ShaderStages::COMPUTE;
     let uniform = wgpu::BindGroupLayoutEntry {
         binding: 0,
@@ -359,7 +362,7 @@ pub(crate) fn build_hiz_pipelines(device: &wgpu::Device) -> HizPipelines {
         module: &mip0_mod,
         entry_point: Some("mip0"),
         compilation_options: Default::default(),
-        cache: None,
+        cache,
     });
 
     let down_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -394,7 +397,7 @@ pub(crate) fn build_hiz_pipelines(device: &wgpu::Device) -> HizPipelines {
         module: &down_mod,
         entry_point: Some("down"),
         compilation_options: Default::default(),
-        cache: None,
+        cache,
     });
 
     let empty_tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -445,7 +448,7 @@ pub(crate) fn build_hiz_pipelines(device: &wgpu::Device) -> HizPipelines {
         module: &extract_buf_mod,
         entry_point: Some("alpha_extract_buf"),
         compilation_options: Default::default(),
-        cache: None,
+        cache,
     });
 
     let extract_tex_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -480,7 +483,7 @@ pub(crate) fn build_hiz_pipelines(device: &wgpu::Device) -> HizPipelines {
         module: &extract_tex_mod,
         entry_point: Some("alpha_extract_tex"),
         compilation_options: Default::default(),
-        cache: None,
+        cache,
     });
 
     let alpha_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -524,7 +527,7 @@ pub(crate) fn build_hiz_pipelines(device: &wgpu::Device) -> HizPipelines {
         module: &alpha_mip0_mod,
         entry_point: Some("alpha_mip0"),
         compilation_options: Default::default(),
-        cache: None,
+        cache,
     });
     let alpha_down_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("entelechy rasterize alpha down"),
@@ -536,7 +539,7 @@ pub(crate) fn build_hiz_pipelines(device: &wgpu::Device) -> HizPipelines {
         module: &alpha_down_mod,
         entry_point: Some("alpha_down"),
         compilation_options: Default::default(),
-        cache: None,
+        cache,
     });
     let empty_alpha_tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("entelechy alpha minmax empty"),
@@ -592,7 +595,7 @@ pub(crate) fn alpha_level_payloads(mask_w: u32, mask_h: u32) -> Vec<[u8; 16]> {
     for _ in 0..mip_count {
         let words: [u32; 4] = [src_w, src_h, dst_w, dst_h];
         let mut bytes = [0u8; 16];
-        for (slot, word) in bytes.chunks_exact_mut(4).zip(words) {
+        for (slot, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(words) {
             slot.copy_from_slice(&word.to_le_bytes());
         }
         out.push(bytes);
@@ -836,7 +839,7 @@ pub(crate) fn hiz_level_payloads(width: u32, height: u32, has_before: bool) -> V
             0,
         ];
         let mut bytes = [0u8; 32];
-        for (slot, word) in bytes.chunks_exact_mut(4).zip(words) {
+        for (slot, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(words) {
             slot.copy_from_slice(&word.to_le_bytes());
         }
         out.push(bytes);

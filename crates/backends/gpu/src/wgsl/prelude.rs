@@ -255,8 +255,11 @@ fn step_ref{sfx}(e: {ft}, x: {ft}) -> {ft} {{
     return select({f0}, {f1}, (x >= e) {and_op} (max(bitcast<{ut}>(e) & {umask}, bitcast<{ut}>(x) & {umask}) <= {uinf}));
 }}
 fn smoothstep_ref{sfx}(l: {ft}, h: {ft}, x: {ft}) -> {ft} {{
-    let t = saturate_ref{sfx}((x - l) / (h - l));
-    return t * t * (3.0 - 2.0 * t);
+    let d = h - l;
+    let zero = d == {f0};
+    let t = saturate_ref{sfx}((x - l) / select(d, {f1}, zero));
+    let s = t * t * (3.0 - 2.0 * t);
+    return select(s, select({f0}, {f1}, x > l), zero);
 }}"
         );
         if n >= 2 {

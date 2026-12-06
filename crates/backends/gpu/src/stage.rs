@@ -35,7 +35,7 @@ impl WgpuBackend {
         for (k, piece) in words.chunks(WRITE_WORDS).enumerate() {
             let byte_len = piece.len() * 4;
             scratch.upload.resize(byte_len, 0);
-            for (dst, &word) in scratch.upload.chunks_exact_mut(4).zip(piece) {
+            for (dst, &word) in scratch.upload.as_chunks_mut::<4>().0.iter_mut().zip(piece) {
                 dst.copy_from_slice(&word.to_le_bytes());
             }
             self.uploaded

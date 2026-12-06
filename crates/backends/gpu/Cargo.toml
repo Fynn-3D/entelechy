@@ -51,9 +51,10 @@ entelechy-compiler = { path = "../../frontend/compiler" }
 entelechy-conformance = { path = "../../backends/conformance" }
 entelechy-graph = { path = "../../core/graph" }
 
-# Native builds need a single isolated `wgpu::ExperimentalFeatures::enabled()`
-# token to opt into hardware `EXPERIMENTAL_RAY_QUERY` BLAS/TLAS acceleration
-# structures; `src/lib.rs` enforces `#![deny(unsafe_code)]` crate-wide with one
-# surgical `#[allow(unsafe_code)]` on that expression.
+# Native builds allow isolated `unsafe` opt-ins for hardware ray queries
+# (`wgpu::ExperimentalFeatures::enabled()`) and persistent disk pipeline caches
+# (`wgpu::Device::create_pipeline_cache` with `fallback: true`); `src/lib.rs`
+# enforces `#![deny(unsafe_code)]` crate-wide with surgical `#[allow(unsafe_code)]`
+# on those two calls.
 [lints.rust]
 unsafe_code = "allow"

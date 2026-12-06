@@ -282,7 +282,7 @@ impl WgpuBackend {
                                    is_last: bool| {
             let plan: [u32; 4] = [level.count as u32, level.blocks as u32, 0, flags];
             let mut plan_bytes = [0u8; 16];
-            for (slot, word) in plan_bytes.chunks_exact_mut(4).zip(plan) {
+            for (slot, word) in plan_bytes.as_chunks_mut::<4>().0.iter_mut().zip(plan) {
                 slot.copy_from_slice(&word.to_le_bytes());
             }
             let plan_buffer = self.take_uniform(&plan_bytes);

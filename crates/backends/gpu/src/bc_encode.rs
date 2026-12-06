@@ -685,9 +685,10 @@ impl WgpuBackend {
                             module: &shader,
                             entry_point: Some("main"),
                             compilation_options: Default::default(),
-                            cache: None,
+                            cache: self.pipeline_cache(),
                         });
                 scopes.pop(self.wait, source).map_err(|e| e.said())?;
+                self.note_pipeline_compiled();
                 Ok(pipeline)
             };
             let bc4_src = format!("{BC4_BC5_COMMON_WGSL}{BC4_MAIN_WGSL}");

@@ -569,6 +569,7 @@ impl MipGenPipelines {
         wait: crate::Wait,
         view_dim: wgpu::TextureViewDimension,
         format: wgpu::TextureFormat,
+        cache: Option<&wgpu::PipelineCache>,
     ) -> Result<(wgpu::ComputePipeline, wgpu::BindGroupLayout), ExecutionError> {
         let key = (view_dim, format);
         if let Some(cached) = self
@@ -615,7 +616,7 @@ impl MipGenPipelines {
             module: &shader,
             entry_point: Some("main"),
             compilation_options: Default::default(),
-            cache: None,
+            cache,
         });
         scopes
             .pop(wait, &source)
@@ -941,9 +942,10 @@ impl WgpuBackend {
                                 module: &shader,
                                 entry_point: Some("main"),
                                 compilation_options: Default::default(),
-                                cache: None,
+                                cache: self.pipeline_cache(),
                             });
                     scopes.pop(self.wait, source).map_err(|e| e.said())?;
+                    self.note_pipeline_compiled();
                     Ok((pipeline, layout))
                 };
             let (pipe_2d, layout_2d) = make(false)?;
@@ -997,9 +999,10 @@ impl WgpuBackend {
                             module: &shader,
                             entry_point: Some("main"),
                             compilation_options: Default::default(),
-                            cache: None,
+                            cache: self.pipeline_cache(),
                         });
                 scopes.pop(self.wait, &source).map_err(|e| e.said())?;
+                self.note_pipeline_compiled();
                 Ok((pipeline, layout))
             };
             let (pipe_2d, layout_2d) = make(wgpu::TextureViewDimension::D2)?;
@@ -1441,9 +1444,10 @@ impl WgpuBackend {
                     module: &shader,
                     entry_point: Some("main"),
                     compilation_options: Default::default(),
-                    cache: None,
+                    cache: self.pipeline_cache(),
                 });
             scopes.pop(self.wait, ROW_PAD_WGSL).map_err(|e| e.said())?;
+            self.note_pipeline_compiled();
             Ok(RowPadPipeline { pipeline, layout })
         });
         built
@@ -1767,7 +1771,9 @@ impl WgpuBackend {
                     self.wait,
                     copy.view_dim,
                     copy.dst.format(),
+                    self.pipeline_cache(),
                 )?;
+                self.note_pipeline_compiled();
                 let mut bind_groups = Vec::with_capacity(copy.mip_levels.len());
                 for level in &copy.mip_levels {
                     let src_view = copy.dst.create_view(&wgpu::TextureViewDescriptor {

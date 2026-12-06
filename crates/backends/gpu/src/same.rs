@@ -32,7 +32,11 @@ pub(crate) struct SamePipeline {
     back: wgpu::Buffer,
 }
 
-pub(crate) fn build(device: &wgpu::Device, wait: Wait) -> Result<SamePipeline, String> {
+pub(crate) fn build(
+    device: &wgpu::Device,
+    wait: Wait,
+    cache: Option<&wgpu::PipelineCache>,
+) -> Result<SamePipeline, String> {
     let guard = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("entelechy same"),
@@ -68,7 +72,7 @@ pub(crate) fn build(device: &wgpu::Device, wait: Wait) -> Result<SamePipeline, S
         module: &module,
         entry_point: Some("main"),
         compilation_options: Default::default(),
-        cache: None,
+        cache,
     });
     let buffer = |label: &'static str, size: u64, usage: wgpu::BufferUsages| {
         device.create_buffer(&wgpu::BufferDescriptor {
@@ -115,7 +119,13 @@ impl WgpuBackend {
     ) -> Result<bool, String> {
         let same = self
             .same
-            .get_or_init(|| build(&self.device, self.wait))
+            .get_or_init(|| {
+                let res = build(&self.device, self.wait, self.pipeline_cache());
+                if res.is_ok() {
+                    self.note_pipeline_compiled();
+                }
+                res
+            })
             .as_ref()
             .map_err(Clone::clone)?;
         let _guard = self

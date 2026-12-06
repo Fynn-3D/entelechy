@@ -251,6 +251,7 @@ fn build(
     device: &wgpu::Device,
     wait: crate::Wait,
     float32_filterable: bool,
+    cache: Option<&wgpu::PipelineCache>,
 ) -> Result<VeilPipelines, String> {
     let scopes = Scopes::push(device);
     let draw_src = format!(
@@ -377,7 +378,7 @@ fn build(
                 })],
             }),
             multiview_mask: None,
-            cache: None,
+            cache,
         })
     };
     let draw_plain = make_render("entelechy veil plain", &draw_plain_layout, "fs_plain");
@@ -420,7 +421,7 @@ fn build(
         module: &resolve_module,
         entry_point: Some("main"),
         compilation_options: Default::default(),
-        cache: None,
+        cache,
     });
 
     if let Err(error) = scopes.pop(wait, "") {
@@ -450,11 +451,21 @@ pub(crate) fn veil(
         NativeOp::VeilTextured => check_veil_textured(invocation, scope)?,
         _ => return Err(ExecutionError::Device("veil called for non-veil op".into())),
     };
-    let pipelines =
-        match pipelines.get_or_init(|| build(&gpu.device, gpu.wait, gpu.float32_filterable)) {
-            Ok(p) => p,
-            Err(error) => return Err(ExecutionError::Device(error.clone())),
-        };
+    let pipelines = match pipelines.get_or_init(|| {
+        let res = build(
+            &gpu.device,
+            gpu.wait,
+            gpu.float32_filterable,
+            gpu.pipeline_cache(),
+        );
+        if res.is_ok() {
+            gpu.note_pipeline_compiled();
+        }
+        res
+    }) {
+        Ok(p) => p,
+        Err(error) => return Err(ExecutionError::Device(error.clone())),
+    };
     let _guard = gpu
         .lock
         .lock()
@@ -546,12 +557,17 @@ pub(crate) fn veil(
         0,
     ];
     let mut draw_bytes = [0u8; 48];
-    for (slot, word) in draw_bytes.chunks_exact_mut(4).zip(draw_words) {
+    for (slot, word) in draw_bytes.as_chunks_mut::<4>().0.iter_mut().zip(draw_words) {
         slot.copy_from_slice(&word.to_le_bytes());
     }
     let resolve_words: [u32; 4] = [width, height, 0, 0];
     let mut resolve_bytes = [0u8; 16];
-    for (slot, word) in resolve_bytes.chunks_exact_mut(4).zip(resolve_words) {
+    for (slot, word) in resolve_bytes
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(resolve_words)
+    {
         slot.copy_from_slice(&word.to_le_bytes());
     }
 

@@ -62,6 +62,7 @@ pub(crate) struct IndirectScatterPipeline {
 pub(crate) fn build_indirect_scatter_pipeline(
     device: &wgpu::Device,
     wait: crate::Wait,
+    cache: Option<&wgpu::PipelineCache>,
 ) -> Result<IndirectScatterPipeline, String> {
     let guard = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -109,7 +110,7 @@ pub(crate) fn build_indirect_scatter_pipeline(
         module: &module,
         entry_point: Some("main"),
         compilation_options: Default::default(),
-        cache: None,
+        cache,
     });
     if let Some(error) = wait.block_on(guard.pop()) {
         return Err(format!(
@@ -132,7 +133,7 @@ pub(crate) fn spec_bytes(ic: IndirectCount, ctx_words: u32) -> [u8; 32] {
         0,
     ];
     let mut bytes = [0u8; 32];
-    for (slot, word) in bytes.chunks_exact_mut(4).zip(words) {
+    for (slot, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(words) {
         slot.copy_from_slice(&word.to_le_bytes());
     }
     bytes
@@ -333,10 +334,14 @@ impl WgpuBackend {
         if !pipeline.emits && indirect.max_val == 0 {
             return None;
         }
-        let prep = match self
-            .indirect_scatter
-            .get_or_init(|| build_indirect_scatter_pipeline(&self.device, self.wait))
-        {
+        let prep = match self.indirect_scatter.get_or_init(|| {
+            let res =
+                build_indirect_scatter_pipeline(&self.device, self.wait, self.pipeline_cache());
+            if res.is_ok() {
+                self.note_pipeline_compiled();
+            }
+            res
+        }) {
             Ok(p) => p,
             Err(e) => return Some(Err(ExecutionError::Device(e.clone()))),
         };

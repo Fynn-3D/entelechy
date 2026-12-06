@@ -1235,6 +1235,7 @@ fn build(
     here: bool,
     subgroups: crate::wgsl::SubgroupCaps,
     mask_filtered: bool,
+    cache: Option<&wgpu::PipelineCache>,
 ) -> Result<RasterPipelines, String> {
     let guard = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let module = |label: &str, parts: &[&str]| {
@@ -1285,7 +1286,7 @@ fn build(
                 module,
                 entry_point: Some(entry),
                 compilation_options: Default::default(),
-                cache: None,
+                cache,
             })
         };
     let c = wgpu::ShaderStages::COMPUTE;
@@ -1488,12 +1489,12 @@ fn build(
                 targets: &color_targets,
             }),
             multiview_mask: None,
-            cache: None,
+            cache,
         })
     };
     let draw = render("vs", "fs");
     let draw_cut = render("vs_cut", "fs_cut");
-    let hiz = build_hiz_pipelines(device);
+    let hiz = build_hiz_pipelines(device, cache);
 
     let resolve_module = module(
         "entelechy rasterize resolve",
@@ -1660,14 +1661,19 @@ pub(crate) fn rasterize(
         }
     };
     let pipelines = match pipelines.get_or_init(|| {
-        build(
+        let res = build(
             &gpu.device,
             gpu.wait,
             gpu.primitive_index,
             gpu.int64_atomics,
             gpu.subgroups,
             gpu.float32_filterable,
-        )
+            gpu.pipeline_cache(),
+        );
+        if res.is_ok() {
+            gpu.note_pipeline_compiled();
+        }
+        res
     }) {
         Ok(pipelines) => pipelines,
         Err(error) => return Err(ExecutionError::Device(error.clone())),
@@ -1772,7 +1778,7 @@ pub(crate) fn rasterize(
             0,
         ];
         let mut bytes = [0u8; 64];
-        for (slot, word) in bytes.chunks_exact_mut(4).zip(words) {
+        for (slot, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(words) {
             slot.copy_from_slice(&word.to_le_bytes());
         }
         bytes

@@ -113,16 +113,45 @@ pub(crate) struct CachedPass {
 type PassKey = (Arc<str>, Box<[wgpu::BindGroupLayoutEntry]>);
 
 /// Weakly held validated WGSL sources, shared bind group layouts, and live
-/// built compute pipelines on one device.
+/// built compute pipelines on one device, backed by an optional persistent
+/// on-disk [`wgpu::PipelineCache`].
 #[derive(Default)]
 pub(crate) struct PassCache {
     validated: Mutex<std::collections::HashMap<u64, Vec<std::sync::Weak<str>>>>,
     layouts:
         Mutex<std::collections::HashMap<Box<[wgpu::BindGroupLayoutEntry]>, wgpu::BindGroupLayout>>,
     passes: Mutex<std::collections::HashMap<PassKey, std::sync::Weak<CachedPass>>>,
+    disk_cache: Option<Arc<crate::pipeline_cache::DiskPipelineCache>>,
 }
 
 impl PassCache {
+    pub(crate) fn new(disk_cache: Option<Arc<crate::pipeline_cache::DiskPipelineCache>>) -> Self {
+        Self {
+            disk_cache,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn has_disk_cache(&self) -> bool {
+        self.disk_cache.is_some()
+    }
+
+    pub(crate) fn pipeline_cache(&self) -> Option<&wgpu::PipelineCache> {
+        self.disk_cache.as_deref().map(|c| c.handle())
+    }
+
+    pub(crate) fn note_pipeline_compiled(&self) {
+        if let Some(cache) = &self.disk_cache {
+            cache.note_compiled();
+        }
+    }
+
+    pub(crate) fn flush_pipeline_cache(&self) {
+        if let Some(cache) = &self.disk_cache {
+            cache.flush();
+        }
+    }
+
     fn source_hash(source: &str) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -284,9 +313,10 @@ impl Shader {
                     module: &shader,
                     entry_point: Some("main"),
                     compilation_options: Default::default(),
-                    cache: None,
+                    cache: cache.pipeline_cache(),
                 });
                 scopes.pop(wait, &self.source)?;
+                cache.note_pipeline_compiled();
                 Ok((pipeline, self.layout))
             })
             .clone();

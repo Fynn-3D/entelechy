@@ -19,6 +19,7 @@ mod later;
 mod modes;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 mod page;
+mod pipeline_cache;
 mod pool;
 mod prepare;
 pub mod present;
@@ -307,7 +308,9 @@ impl PageQueue {
 /// The little-endian words a mapped readback holds, copied once.
 pub(crate) fn words_of(bytes: &[u8]) -> Vec<u32> {
     bytes
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect()
 }
@@ -519,6 +522,14 @@ impl WgpuBackend {
         if shader_f16 {
             features |= wgpu::Features::SHADER_F16;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        let has_pipeline_cache = adapter.features().contains(wgpu::Features::PIPELINE_CACHE);
+        #[cfg(not(target_arch = "wasm32"))]
+        if has_pipeline_cache {
+            features |= wgpu::Features::PIPELINE_CACHE;
+        }
+        #[cfg(target_arch = "wasm32")]
+        let has_pipeline_cache = false;
         let adapter_info = adapter.get_info();
         let subgroups = if has_subgroups {
             // wgpu-hal hardcodes a conservative 4..64 range for all Metal
@@ -575,7 +586,10 @@ impl WgpuBackend {
                 ..Default::default()
             }))
             .map_err(|error| GpuError(error.to_string()))?;
-        let adapter_name = adapter_info.name;
+        let adapter_name = adapter_info.name.clone();
+        let disk_cache =
+            pipeline_cache::DiskPipelineCache::open(&device, &adapter_info, has_pipeline_cache)
+                .map(Arc::new);
         let heard: Arc<Mutex<Vec<String>>> = Arc::default();
         let keep = |heard: &Arc<Mutex<Vec<String>>>, line: String| {
             if let Ok(mut heard) = heard.lock() {
@@ -696,7 +710,7 @@ impl WgpuBackend {
             last_nanos: std::sync::atomic::AtomicU64::new(u64::MAX),
             clock: std::sync::atomic::AtomicU8::new(clock::UNTRIED),
             frames: timing::Frames::default(),
-            passes: Arc::default(),
+            passes: Arc::new(prepare::PassCache::new(disk_cache)),
             heard,
             device_lost,
             pending_checks,
@@ -801,6 +815,11 @@ impl WgpuBackend {
     pub fn without_texture_compression(mut self) -> Self {
         self.texture_compression_bc = false;
         self
+    }
+
+    /// Whether the open device has an active persistent disk pipeline cache.
+    pub fn pipeline_cache_enabled(&self) -> bool {
+        self.passes.has_disk_cache()
     }
 
     /// Whether the open device has hardware BC1/BC4/BC5/BC7 block compression.
@@ -1956,6 +1975,15 @@ impl GpuBackend {
         }
     }
 
+    /// Whether the open device has an active persistent disk pipeline cache.
+    pub fn pipeline_cache_enabled(&self) -> bool {
+        match &self.0 {
+            Driver::Wgpu(b) => b.pipeline_cache_enabled(),
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            Driver::WebGl(_) => false,
+        }
+    }
+
     /// Whether the device's own clock has answered a measured execution.
     pub fn device_clock_answered(&self) -> bool {
         match &self.0 {
@@ -1963,6 +1991,24 @@ impl GpuBackend {
             #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
             Driver::WebGl(_) => false,
         }
+    }
+}
+
+impl Drop for WgpuBackend {
+    fn drop(&mut self) {
+        self.passes.flush_pipeline_cache();
+    }
+}
+
+impl WgpuBackend {
+    /// Returns the live persistent pipeline cache handle when active.
+    pub(crate) fn pipeline_cache(&self) -> Option<&wgpu::PipelineCache> {
+        self.passes.pipeline_cache()
+    }
+
+    /// Notes that an internal GPU pipeline compiled against the persistent cache.
+    pub(crate) fn note_pipeline_compiled(&self) {
+        self.passes.note_pipeline_compiled();
     }
 }
 

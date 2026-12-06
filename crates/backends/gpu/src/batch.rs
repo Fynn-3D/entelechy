@@ -617,7 +617,9 @@ impl BatchHub {
         let off = state.upload_bytes.len().div_ceil(4) * 4;
         state.upload_bytes.resize(off + byte_len, 0);
         for (dst_chunk, &word) in state.upload_bytes[off..off + byte_len]
-            .chunks_exact_mut(4)
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
             .zip(words)
         {
             dst_chunk.copy_from_slice(&word.to_le_bytes());

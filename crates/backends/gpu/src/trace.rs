@@ -1121,7 +1121,10 @@ fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
-fn make_compact_pipelines(device: &wgpu::Device) -> CompactPipelines {
+fn make_compact_pipelines(
+    device: &wgpu::Device,
+    cache: Option<&wgpu::PipelineCache>,
+) -> CompactPipelines {
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("entelechy trace compact"),
         source: wgpu::ShaderSource::Wgsl(COMPACT_RAYS_WGSL.into()),
@@ -1148,7 +1151,7 @@ fn make_compact_pipelines(device: &wgpu::Device) -> CompactPipelines {
             module: &module,
             entry_point: Some(ep),
             compilation_options: Default::default(),
-            cache: None,
+            cache,
         })
     };
     CompactPipelines {
@@ -1159,7 +1162,10 @@ fn make_compact_pipelines(device: &wgpu::Device) -> CompactPipelines {
     }
 }
 
-fn make_clear_pipeline(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::ComputePipeline) {
+fn make_clear_pipeline(
+    device: &wgpu::Device,
+    cache: Option<&wgpu::PipelineCache>,
+) -> (wgpu::BindGroupLayout, wgpu::ComputePipeline) {
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("entelechy trace clear"),
         source: wgpu::ShaderSource::Wgsl(CLEAR_MISS_WGSL.into()),
@@ -1179,7 +1185,7 @@ fn make_clear_pipeline(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::C
         module: &module,
         entry_point: Some("main"),
         compilation_options: Default::default(),
-        cache: None,
+        cache,
     });
     (layout, pipeline)
 }
@@ -1188,6 +1194,7 @@ fn make_clear_pipeline(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::C
 fn build_hw_pipelines(
     device: &wgpu::Device,
     wait: crate::Wait,
+    cache: Option<&wgpu::PipelineCache>,
 ) -> Result<HwTracePipelines, String> {
     let guard = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let san_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1215,7 +1222,7 @@ fn build_hw_pipelines(
         module: &san_mod,
         entry_point: Some("sanitize_verts"),
         compilation_options: Default::default(),
-        cache: None,
+        cache,
     });
     let sanitize_tris = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
         label: Some("entelechy trace sanitize tris"),
@@ -1223,7 +1230,7 @@ fn build_hw_pipelines(
         module: &san_mod,
         entry_point: Some("sanitize_tris"),
         compilation_options: Default::default(),
-        cache: None,
+        cache,
     });
 
     let trace_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1262,10 +1269,10 @@ fn build_hw_pipelines(
         module: &trace_mod,
         entry_point: Some("main"),
         compilation_options: Default::default(),
-        cache: None,
+        cache,
     });
-    let compact = make_compact_pipelines(device);
-    let (clear_layout, clear) = make_clear_pipeline(device);
+    let compact = make_compact_pipelines(device, cache);
+    let (clear_layout, clear) = make_clear_pipeline(device, cache);
     let empty_buf = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("entelechy trace empty"),
         size: 64,
@@ -1294,10 +1301,11 @@ fn build_hw_pipelines(
 fn build_bvh_pipelines(
     device: &wgpu::Device,
     wait: crate::Wait,
+    cache: Option<&wgpu::PipelineCache>,
 ) -> Result<BvhTracePipelines, String> {
     let guard = device.push_error_scope(wgpu::ErrorFilter::Validation);
-    let lbvh = LbvhPipelines::build(device);
-    let compact = make_compact_pipelines(device);
+    let lbvh = LbvhPipelines::build(device, cache);
+    let compact = make_compact_pipelines(device, cache);
     let trace_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("entelechy trace bvh"),
         source: wgpu::ShaderSource::Wgsl(BVH_TRACE_WGSL.into()),
@@ -1329,7 +1337,7 @@ fn build_bvh_pipelines(
         module: &trace_mod,
         entry_point: Some("main"),
         compilation_options: Default::default(),
-        cache: None,
+        cache,
     });
     let trace_compact = if device.limits().max_storage_buffers_per_shader_stage >= 11 {
         let compact_src = BVH_TRACE_WGSL
@@ -1375,13 +1383,13 @@ fn build_bvh_pipelines(
             module: &c_mod,
             entry_point: Some("main"),
             compilation_options: Default::default(),
-            cache: None,
+            cache,
         });
         Some((c_layout, c_pipe))
     } else {
         None
     };
-    let (clear_layout, clear) = make_clear_pipeline(device);
+    let (clear_layout, clear) = make_clear_pipeline(device, cache);
     let empty_buf = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("entelechy trace bvh empty"),
         size: 64,
@@ -1696,7 +1704,7 @@ fn sanitize_setup_bytes(slice: MeshSlice) -> [u8; 16] {
         slice.triangle_count as u32,
     ];
     let mut bytes = [0u8; 16];
-    for (slot, w) in bytes.chunks_exact_mut(4).zip(setup) {
+    for (slot, w) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(setup) {
         slot.copy_from_slice(&w.to_le_bytes());
     }
     bytes
@@ -1876,7 +1884,13 @@ fn trace_hw(
     scope: &mut Scope<'_>,
     op: NativeOp,
 ) -> Result<Vec<Handle>, ExecutionError> {
-    let pipelines = match pipelines_lock.get_or_init(|| build_hw_pipelines(&gpu.device, gpu.wait)) {
+    let pipelines = match pipelines_lock.get_or_init(|| {
+        let res = build_hw_pipelines(&gpu.device, gpu.wait, gpu.pipeline_cache());
+        if res.is_ok() {
+            gpu.note_pipeline_compiled();
+        }
+        res
+    }) {
         Ok(p) => p,
         Err(err) => return Err(ExecutionError::Device(err.clone())),
     };
@@ -2304,7 +2318,12 @@ fn trace_hw(
         u32::from(use_compact),
     ];
     let mut trace_payload = [0u8; 32];
-    for (slot, w) in trace_payload.chunks_exact_mut(4).zip(trace_setup) {
+    for (slot, w) in trace_payload
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(trace_setup)
+    {
         slot.copy_from_slice(&w.to_le_bytes());
     }
 
@@ -2699,8 +2718,13 @@ fn trace_bvh(
     scope: &mut Scope<'_>,
     op: NativeOp,
 ) -> Result<Vec<Handle>, ExecutionError> {
-    let pipelines = match pipelines_lock.get_or_init(|| build_bvh_pipelines(&gpu.device, gpu.wait))
-    {
+    let pipelines = match pipelines_lock.get_or_init(|| {
+        let res = build_bvh_pipelines(&gpu.device, gpu.wait, gpu.pipeline_cache());
+        if res.is_ok() {
+            gpu.note_pipeline_compiled();
+        }
+        res
+    }) {
         Ok(p) => p,
         Err(err) => return Err(ExecutionError::Device(err.clone())),
     };
@@ -2988,7 +3012,12 @@ fn trace_bvh(
         u32::from(use_compact),
     ];
     let mut trace_payload = [0u8; 32];
-    for (slot, w) in trace_payload.chunks_exact_mut(4).zip(trace_setup) {
+    for (slot, w) in trace_payload
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(trace_setup)
+    {
         slot.copy_from_slice(&w.to_le_bytes());
     }
 

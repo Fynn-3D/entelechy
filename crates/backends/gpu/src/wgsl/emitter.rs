@@ -369,6 +369,42 @@ fn types_and_consts_in(
     }
 }
 
+/// Whether `ty` contains a `Bool` (directly or inside a struct), which SPIR-V
+/// forbids in `Workgroup` storage class and must therefore travel through
+/// `var<workgroup>` as packed `u32` words.
+pub(crate) fn meet_uses_words(module: &Module, ty: Type) -> bool {
+    match ty {
+        Type::Scalar(Scalar::Bool) => true,
+        Type::Struct(index) => module.structs[index as usize]
+            .fields
+            .iter()
+            .any(|field| meet_uses_words(module, field.ty)),
+        _ => false,
+    }
+}
+
+/// Flattens `path` (of type `ty`) into `u32` word expressions in field order.
+fn meet_store_words(module: &Module, ty: Type, path: &str, out: &mut Vec<String>) {
+    match ty {
+        Type::Struct(index) => {
+            let def = &module.structs[index as usize];
+            for (k, field) in def.fields.iter().enumerate() {
+                meet_store_words(
+                    module,
+                    field.ty,
+                    &format!("{path}{}", field_path(module, index, k)),
+                    out,
+                );
+            }
+        }
+        other => {
+            for (expr, kind) in scalar_parts(other, path) {
+                out.extend(stored_words(kind, &expr));
+            }
+        }
+    }
+}
+
 /// The workgroup array a group's lanes meet in for values of `ty`.
 pub(crate) fn meet_name(ty: Type) -> String {
     let spelled: String = wgsl_type(ty)
@@ -592,6 +628,48 @@ impl Emitter<'_> {
                     return;
                 }
                 let meet = meet_name(*ty);
+                if meet_uses_words(self.module, *ty) {
+                    let mut words = Vec::new();
+                    meet_store_words(self.module, *ty, &v(value), &mut words);
+                    let stride = words.len();
+                    for (k, word) in words.iter().enumerate() {
+                        self.line(
+                            depth,
+                            &format!("{meet}[group_lane * {stride}u + {k}u] = {word};"),
+                        );
+                    }
+                    self.line(depth, "if (fail_code != 0u) { group_failed = 1u; }");
+                    self.line(depth, "workgroupBarrier();");
+                    self.line(
+                        depth,
+                        "if (group_failed != 0u) { fail_code = select(fail_code, 4u, fail_code == 0u); }",
+                    );
+                    let lane_var = format!("wg_l_{}", id.0);
+                    self.line(
+                        depth,
+                        &format!(
+                            "let {lane_var}: u32 = u32((({} % {size}) + {size}) % {size});",
+                            v(lane)
+                        ),
+                    );
+                    let read_word = |kind: Scalar, k: usize| {
+                        let w0 = format!("{meet}[{lane_var} * {stride}u + {k}u]");
+                        match kind {
+                            Scalar::Float => format!("bitcast<f32>({w0})"),
+                            Scalar::Int => format!("bitcast<i32>({w0})"),
+                            Scalar::Bool => format!("({w0} != 0u)"),
+                            Scalar::Long => {
+                                let w1 = format!("{meet}[{lane_var} * {stride}u + {}u]", k + 1);
+                                format!("long_of({w0}, {w1})")
+                            }
+                            other => unreachable!("the GPU refuses a module holding a {other:?}"),
+                        }
+                    };
+                    let (loaded, _) = compose(self.module, *ty, 0, &read_word);
+                    self.line(depth, &format!("let v{}: {ty_name} = {loaded};", id.0));
+                    self.line(depth, "workgroupBarrier();");
+                    return;
+                }
                 self.line(depth, &format!("{meet}[group_lane] = {};", v(value)));
                 self.line(depth, "if (fail_code != 0u) { group_failed = 1u; }");
                 self.line(depth, "workgroupBarrier();");
