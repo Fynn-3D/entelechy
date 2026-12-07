@@ -21,6 +21,7 @@ pub mod envelope;
 mod fields;
 pub mod help;
 mod inspect;
+pub mod mcp;
 pub mod ops;
 mod request;
 mod run;
@@ -37,6 +38,7 @@ use crate::request::Request;
 
 pub use answers::{Answers, Served};
 pub use envelope::{envelope, parse_request};
+pub use inspect::{catalog_result_json, parse_catalog_query, versions};
 pub use run::{evaluation_json, measure_asked, step_for_window, steps_asked};
 pub use transport::{Incoming, Reply, listen, serve, stdin_into, stdin_lines};
 pub use wire::{

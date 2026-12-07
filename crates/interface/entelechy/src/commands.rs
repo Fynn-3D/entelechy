@@ -607,6 +607,31 @@ docs/PROTOCOL.md.",
             ),
             passes: false,
         },
+        Command {
+            name: "mcp",
+            args: "[<scene.esn>]",
+            summary: "Serve the native Model Context Protocol (MCP) over stdio.",
+            doc: "\
+Speak Model Context Protocol (JSON-RPC 2.0) over stdin and stdout so any
+MCP client drives Entelechy natively: warm live sessions, hot-swap Kernel
+publishing, scene composition, native PNG frame vision (`frame` / `read`),
+per-element `trace`, static `check`/`inspect`, and live co-creation by
+attaching to a running `entelechy-player --serve --listen` window via
+`--attach <host:port>`. May start without a scene and open or attach on
+demand via the `open` and `attach` tools. See docs/PROTOCOL.md.",
+            flags: with(
+                vec![
+                    valued(
+                        "--attach",
+                        "<host:port>",
+                        "Attach directly to a running `entelechy-player --serve --listen` or `entelechy serve --listen` address.",
+                    ),
+                    window_flag(),
+                ],
+                session_flags(),
+            ),
+            passes: false,
+        },
     ]
 }
 

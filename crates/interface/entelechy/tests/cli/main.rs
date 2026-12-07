@@ -11,6 +11,7 @@ mod commands;
 mod findings;
 mod hostile;
 mod layers;
+mod mcp;
 mod owners;
 mod protocol;
 mod rigs;

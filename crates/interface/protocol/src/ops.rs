@@ -169,6 +169,64 @@ impl Ty {
             Self::Either(tys) => is(tys.iter().any(|ty| ty.check(value, at).is_ok())),
         }
     }
+
+    /// Standard JSON Schema representation of this field type, used by
+    /// MCP tool discovery (`tools/list`) so schemas stay in lockstep with
+    /// [`Ty::check`].
+    pub fn json_schema(&self) -> Json {
+        match self {
+            Self::Str => json!({ "type": "string" }),
+            Self::Int => json!({ "type": "integer" }),
+            Self::Num => json!({ "type": "number" }),
+            Self::Bool => json!({ "type": "boolean" }),
+            Self::Null => json!({ "type": "null" }),
+            Self::Value => json!({}),
+            Self::Object => json!({ "type": "object", "additionalProperties": true }),
+            Self::Words(words) => json!({ "type": "string", "enum": words }),
+            Self::Numbers(names) => json!({
+                "type": "array",
+                "items": { "type": "number" },
+                "minItems": names.len(),
+                "maxItems": names.len(),
+            }),
+            Self::List(item) => json!({
+                "type": "array",
+                "items": item.json_schema(),
+            }),
+            Self::Record(fields) => fields_object_schema(fields),
+            Self::Map(_, inner) => json!({
+                "type": "object",
+                "additionalProperties": inner.json_schema(),
+            }),
+            Self::Either(tys) => json!({
+                "anyOf": tys.iter().map(Ty::json_schema).collect::<Vec<_>>(),
+            }),
+        }
+    }
+}
+
+/// Builds a JSON Schema `object` descriptor for a slice of [`Field`]s.
+pub fn fields_object_schema(fields: &[Field]) -> Json {
+    let mut properties = serde_json::Map::new();
+    let mut required = Vec::new();
+    for field in fields {
+        let mut schema = field.ty.json_schema();
+        if let Some(obj) = schema.as_object_mut() {
+            obj.insert("description".to_owned(), Json::String(field.doc.to_owned()));
+        }
+        properties.insert(field.name.to_owned(), schema);
+        if field.required {
+            required.push(Json::String(field.name.to_owned()));
+        }
+    }
+    let mut out = serde_json::Map::new();
+    out.insert("type".to_owned(), Json::String("object".to_owned()));
+    out.insert("properties".to_owned(), Json::Object(properties));
+    if !required.is_empty() {
+        out.insert("required".to_owned(), Json::Array(required));
+    }
+    out.insert("additionalProperties".to_owned(), Json::Bool(false));
+    Json::Object(out)
 }
 
 /// One of `compose`'s `edits`: a statement by its kind and name, or a
@@ -889,6 +947,12 @@ impl Operation {
             })).collect::<Vec<_>>(),
             "answer": self.answer,
         })
+    }
+
+    /// Standard JSON Schema for this operation's arguments, matching
+    /// [`check`].
+    pub fn input_schema(&self) -> Json {
+        fields_object_schema(&self.fields)
     }
 }
 

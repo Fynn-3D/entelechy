@@ -125,6 +125,16 @@ through:
   release) takes one line and
   returns its answer, beside the C functions that evaluate and read
   Fields in place.
+- **Model Context Protocol (MCP).** `entelechy mcp [<scene.esn>]` (or
+  `entelechy mcp --attach <host:port>` to bridge a running
+  `entelechy-player --serve --listen` window) speaks MCP JSON-RPC 2.0
+  over stdio (`2025-06-18`, `2025-03-26`, `2024-11-05`). Tool schemas
+  are derived directly from the Creation Protocol operations table,
+  `read`/`frame` PNG payloads are promoted to native `image/png` content
+  blocks, and `open`/`attach`/`detach`/`frame`/`check`/`inspect` plus
+  read-only resources (`entelechy://status`, `entelechy://graph`,
+  `entelechy://kernels`, `entelechy://scene`, `entelechy://reference`)
+  and prompts are provided alongside them.
 - A socket request (a line or a WebSocket message) is at most 256 MiB; a
   longer one is answered with an error and its connection closed; the
   session serves the rest. A connection is read no further while 64 of

@@ -15,7 +15,7 @@ const MAX_HEADER_LINE: usize = 8 << 10;
 /// Reads one line, newline included, into `line`; returns the bytes read,
 /// 0 at end of stream. A line over `limit` bytes is refused holding at
 /// most `limit + 1` bytes.
-pub(crate) fn read_line_within(
+pub fn read_line_within(
     reader: &mut impl BufRead,
     limit: usize,
     line: &mut Vec<u8>,

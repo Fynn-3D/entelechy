@@ -409,6 +409,25 @@ WebSocket, from this machine or an origin `--allow-origin` names.
 `entelechy-player --serve` serves the same protocol from the window a
 person is watching. The operations are in [PROTOCOL](PROTOCOL.md).
 
+## Model Context Protocol (`entelechy mcp`)
+
+```sh
+entelechy mcp                                           # idle: open or attach on demand
+entelechy mcp examples/life/scene.esn --backend gpu     # warm local session
+entelechy mcp --attach 127.0.0.1:7788                   # live co-creation with entelechy-player
+```
+
+`entelechy mcp` exposes the Creation Protocol over standard MCP stdio
+(JSON-RPC 2.0, newline-delimited or `Content-Length` framed) so any MCP
+client drives a warm session directly: hot-swap `.ent` Kernels with
+`publish`, edit `.esn` structure with `compose`, evaluate and receive
+native `image/png` frames in one call via `frame` (or `read`), inspect
+asset files with `inspect`, check documents with `check`, read live
+resources (`entelechy://status`, `entelechy://graph`,
+`entelechy://kernels`, `entelechy://scene`, `entelechy://reference`),
+and switch scenes or attach to a running `entelechy-player --serve
+--listen` window via `open`, `attach`, and `detach`.
+
 ## In your own process
 
 ```sh

@@ -1,0 +1,685 @@
+//! Model Context Protocol (MCP) JSON-RPC 2.0 transport over Entelechy's
+//! Creation Protocol.
+//!
+//! This module is a pure interface adapter in the `AI / Interface` layer:
+//! every Creation Protocol operation's tool schema is derived directly from
+//! [`crate::ops::operations`] so MCP clients see the exact contract enforced
+//! by [`crate::handle`], with native multimodal `image/png` results whenever
+//! `read` or `frame` returns a picture.
+//!
+//! Stdio framing accepts both standard MCP newline-delimited JSON messages
+//! and `Content-Length`-framed JSON-RPC messages, replying in the framing the
+//! client spoke.
+
+use std::io::{BufRead, Write};
+
+use serde_json::{Value as Json, json};
+
+use crate::ops;
+
+/// MCP protocol versions supported by this server, newest preferred first.
+pub const SUPPORTED_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
+
+/// MCP server identifier.
+pub const SERVER_NAME: &str = "entelechy";
+
+/// Human-readable MCP server title.
+pub const SERVER_TITLE: &str = "Entelechy Creation Engine";
+
+/// Concise system instructions delivered to MCP clients on `initialize`.
+pub const INSTRUCTIONS: &str = "\
+You are connected to a native Entelechy Engine MCP server (Host is the world; Kernel is the law; Graph is the structure; AI is the creator).\n\
+Lifecycle: If no scene is loaded yet, call `open({ scene: \"/path/to/scene.esn\" })` to open a live warm session (GPU or JIT), or `attach({ address: \"127.0.0.1:7788\" })` to co-create directly inside a running `entelechy-player --serve --listen` window. `help`, `catalog`, `check`, and `inspect` work even when idle.\n\
+Live Iteration Loop: `status` / `graph` / `document` -> `publish` (hot-swap a `.ent` Kernel in place keeping `@1` unchanged so `<~` memory persists!) or `compose` (atomically edit `.esn` structure) -> `frame` (evaluates and returns a native PNG image + timings in one call) -> `read({ node, format: \"summary\" })` & `trace({ node, at })` for exact numeric proprioception and per-element debugging.\n\
+Core Contracts: (1) `Image` outputs are Display-Referred sRGB in [0..1] (no hidden host gamma; apply pow(max(col, vec3(0.0)), vec3(1.0/2.2)) when lighting linearly). (2) Keep `@1` unchanged when hot-swapping via `publish` to increment generation without losing `<~` state. (3) Use `loop n with s = vec3(...)` or structs for multi-variable state; never invent `.ent`/`.esn` syntax—call `help` or `catalog` first. (4) Pass `measure: true` to `evaluate` or `frame` for true per-node GPU execution milliseconds.";
+
+/// One MCP tool descriptor exposed by `tools/list`.
+#[derive(Clone, Debug)]
+pub struct ToolSpec {
+    /// Unique tool name invoked by `tools/call`.
+    pub name: &'static str,
+    /// Human-friendly display title.
+    pub title: &'static str,
+    /// Clear description of what the tool does and returns.
+    pub description: String,
+    /// JSON Schema for tool arguments (`type: "object"`).
+    pub input_schema: Json,
+}
+
+/// One MCP read-only resource exposed by `resources/list` and `resources/read`.
+#[derive(Clone, Debug)]
+pub struct ResourceSpec {
+    /// Resource URI (e.g. `entelechy://status`).
+    pub uri: String,
+    /// Short resource name.
+    pub name: String,
+    /// Human-readable description.
+    pub description: String,
+    /// MIME type (`application/json`, `text/markdown`, `text/plain`).
+    pub mime_type: &'static str,
+}
+
+/// One argument of an MCP prompt template.
+#[derive(Clone, Debug)]
+pub struct PromptArg {
+    /// Argument name.
+    pub name: &'static str,
+    /// Argument meaning.
+    pub description: &'static str,
+    /// Whether the caller must supply it.
+    pub required: bool,
+}
+
+/// One MCP prompt template exposed by `prompts/list` and `prompts/get`.
+#[derive(Clone, Debug)]
+pub struct PromptSpec {
+    /// Prompt identifier.
+    pub name: &'static str,
+    /// What workflow this prompt guides.
+    pub description: &'static str,
+    /// Prompt template arguments.
+    pub arguments: Vec<PromptArg>,
+}
+
+/// Host bridge backing an MCP server: dispatches tool calls, exposes live
+/// resources, and supplies workflow prompts.
+pub trait McpHost {
+    /// Extra tools registered alongside the Creation Protocol operations
+    /// (for example `open`, `attach`, `detach`, `frame`, `check`, `inspect`).
+    fn extra_tools(&self) -> Vec<ToolSpec> {
+        Vec::new()
+    }
+
+    /// Executes one tool call by `name` with JSON object `arguments`.
+    /// Returns `Ok(payload)` on success or `Err(error_payload)` on refusal.
+    fn call_tool(&mut self, name: &str, arguments: &Json) -> Result<Json, Json>;
+
+    /// Lists currently available read-only MCP resources.
+    fn resources(&self) -> Vec<ResourceSpec>;
+
+    /// Reads one resource by `uri`, returning `(text, mime_type)`.
+    fn read_resource(&mut self, uri: &str) -> Result<(String, &'static str), Json>;
+
+    /// Lists workflow prompt templates.
+    fn prompts(&self) -> Vec<PromptSpec> {
+        default_prompts()
+    }
+
+    /// Renders one prompt template by `name` and `arguments`.
+    fn get_prompt(&self, name: &str, arguments: &Json) -> Result<Json, Json> {
+        render_prompt(name, arguments)
+    }
+}
+
+/// Derives MCP [`ToolSpec`] definitions directly from
+/// [`crate::ops::operations`], omitting only `quit` (a line-transport op).
+pub fn protocol_tools() -> Vec<ToolSpec> {
+    ops::operations()
+        .into_iter()
+        .filter(|op| op.name != "quit")
+        .map(|op| ToolSpec {
+            name: op.name,
+            title: op.name,
+            description: format!("{} Returns: {}.", op.summary, op.answer),
+            input_schema: op.input_schema(),
+        })
+        .collect()
+}
+
+/// Default built-in workflow prompts for Entelechy creation, debugging, and
+/// performance analysis.
+pub fn default_prompts() -> Vec<PromptSpec> {
+    vec![
+        PromptSpec {
+            name: "create_scene",
+            description: "Design and live-iterate an Entelechy .ent/.esn scene with visual verification.",
+            arguments: vec![
+                PromptArg {
+                    name: "goal",
+                    description: "What visual, simulation, audio, or interactive scene to build.",
+                    required: true,
+                },
+                PromptArg {
+                    name: "scene",
+                    description: "Optional path to an existing .esn scene to open first.",
+                    required: false,
+                },
+            ],
+        },
+        PromptSpec {
+            name: "debug_kernel",
+            description: "Diagnose a faulty or misbehaving Kernel using summary statistics and per-element trace.",
+            arguments: vec![
+                PromptArg {
+                    name: "node",
+                    description: "Node id in the running graph to inspect.",
+                    required: true,
+                },
+                PromptArg {
+                    name: "symptom",
+                    description: "Observed bug (NaN, black screen, wrong shape, fault, etc.).",
+                    required: false,
+                },
+            ],
+        },
+        PromptSpec {
+            name: "optimize_scene",
+            description: "Measure true per-node GPU timings, fusion refusals, and memory footprint.",
+            arguments: vec![PromptArg {
+                name: "target_ms",
+                description: "Target frame budget in milliseconds (e.g. 16.6 for 60 FPS).",
+                required: false,
+            }],
+        },
+    ]
+}
+
+/// Renders one of [`default_prompts`].
+pub fn render_prompt(name: &str, arguments: &Json) -> Result<Json, Json> {
+    let arg = |key: &str| {
+        arguments
+            .get(key)
+            .and_then(Json::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    match name {
+        "create_scene" => {
+            let goal = arg("goal").ok_or_else(|| json!({ "message": "`goal` is required" }))?;
+            let open_step = match arg("scene") {
+                Some(path) => format!("1. Call `open({{ \"scene\": \"{path}\" }})` to load the live session.\n"),
+                None => "1. Call `status` to see whether a scene is already open (or `open` / `attach` to one).\n".to_owned(),
+            };
+            let text = format!(
+                "Build this Entelechy creation: {goal}\n\n\
+                 Follow the live creation loop:\n\
+                 {open_step}\
+                 2. Call `catalog` to discover reusable Kernels and preset graphs before writing primitives from scratch.\n\
+                 3. Author or hot-swap `.ent` Kernels via `publish` (keep `@1` unchanged so `<~` state persists) and structure via `compose`.\n\
+                 4. Call `frame` to evaluate and visually inspect the rendered PNG directly.\n\
+                 5. Iterate until the visual result, motion, and frame timings are clean."
+            );
+            Ok(json!({
+                "description": "Live Entelechy creation workflow",
+                "messages": [{ "role": "user", "content": { "type": "text", "text": text } }],
+            }))
+        }
+        "debug_kernel" => {
+            let node = arg("node").ok_or_else(|| json!({ "message": "`node` is required" }))?;
+            let symptom = arg("symptom").unwrap_or("unexpected output or fault");
+            let text = format!(
+                "Debug node `{node}` (symptom: {symptom}) using Entelechy's proprioception tools:\n\
+                 1. Call `status` and `graph` to check for compiler/runtime faults, bindings, and extents.\n\
+                 2. Call `read({{ \"node\": \"{node}\", \"format\": \"summary\" }})` to inspect min/max/mean/rms and any `first_nonfinite` coordinate.\n\
+                 3. Call `trace({{ \"node\": \"{node}\", \"at\": <coord> }})` on the suspicious coordinate (or `[0, 0]`) to see every binding and exact fault line.\n\
+                 4. Hot-fix the Kernel with `publish` and confirm with `read` + `frame`."
+            );
+            Ok(json!({
+                "description": "Entelechy Kernel debugging workflow",
+                "messages": [{ "role": "user", "content": { "type": "text", "text": text } }],
+            }))
+        }
+        "optimize_scene" => {
+            let target = arg("target_ms").unwrap_or("16.6");
+            let text = format!(
+                "Profile and optimize the active Entelechy scene toward a {target} ms frame budget:\n\
+                 1. Call `frame({{ \"measure\": true }})` to capture true per-node GPU execution millis.\n\
+                 2. Call `status` and inspect `last_frame.nodes`, `last_frame.refused` (fusion refusals), `last_frame.uploaded_bytes`/`downloaded_bytes`, and `memory.top`.\n\
+                 3. Eliminate unnecessary host-device roundtrips, split/gate idle passes, and verify gains with another `evaluate({{ \"measure\": true }})`."
+            );
+            Ok(json!({
+                "description": "Entelechy GPU & fusion profiling workflow",
+                "messages": [{ "role": "user", "content": { "type": "text", "text": text } }],
+            }))
+        }
+        other => Err(json!({ "message": format!("unknown prompt `{other}`") })),
+    }
+}
+
+/// Converts a protocol/tool `Result<Json, Json>` into an MCP `tools/call`
+/// result object, promoting `format == "png"` base64 payloads into native
+/// MCP `image/png` content blocks so clients render them visually without
+/// flooding text context with raw base64.
+pub fn tool_result(answer: Result<Json, Json>) -> Json {
+    match answer {
+        Err(error) => {
+            let text = serde_json::to_string_pretty(&error).unwrap_or_else(|_| error.to_string());
+            json!({
+                "content": [{ "type": "text", "text": text }],
+                "isError": true,
+            })
+        }
+        Ok(ok) => {
+            let mut content = Vec::new();
+            let mut shown = ok;
+            if let Some(obj) = shown.as_object_mut()
+                && obj.get("format").and_then(Json::as_str) == Some("png")
+                && let Some(data) = obj.get("data").and_then(Json::as_str).map(str::to_owned)
+            {
+                let placeholder = format!("<{} base64 chars, returned as image block>", data.len());
+                obj.insert("data".to_owned(), Json::String(placeholder));
+                content.push(json!({
+                    "type": "image",
+                    "data": data,
+                    "mimeType": "image/png",
+                }));
+            }
+            let text = serde_json::to_string_pretty(&shown).unwrap_or_else(|_| shown.to_string());
+            content.insert(0, json!({ "type": "text", "text": text }));
+            let structured = if shown.is_object() {
+                shown
+            } else {
+                json!({ "value": shown })
+            };
+            json!({
+                "content": content,
+                "structuredContent": structured,
+            })
+        }
+    }
+}
+
+/// Handles one decoded JSON-RPC 2.0 message or batch array.
+/// Returns `None` when the input contained only notifications.
+pub fn handle_message(host: &mut dyn McpHost, message: &Json) -> Option<Json> {
+    if let Some(batch) = message.as_array() {
+        if batch.is_empty() {
+            return Some(jsonrpc_error(&Json::Null, -32600, "Invalid Request"));
+        }
+        let replies: Vec<Json> = batch
+            .iter()
+            .filter_map(|item| handle_single(host, item))
+            .collect();
+        return (!replies.is_empty()).then_some(Json::Array(replies));
+    }
+    handle_single(host, message)
+}
+
+fn handle_single(host: &mut dyn McpHost, message: &Json) -> Option<Json> {
+    let Some(obj) = message.as_object() else {
+        return Some(jsonrpc_error(&Json::Null, -32600, "Invalid Request"));
+    };
+    let id = obj.get("id");
+    let is_notification = id.is_none();
+    let reply_id = id.unwrap_or(&Json::Null);
+    if obj.get("jsonrpc").and_then(Json::as_str) != Some("2.0") {
+        return (!is_notification)
+            .then(|| jsonrpc_error(reply_id, -32600, "Invalid Request: jsonrpc must be \"2.0\""));
+    }
+    let Some(method) = obj.get("method").and_then(Json::as_str) else {
+        return (!is_notification)
+            .then(|| jsonrpc_error(reply_id, -32600, "Invalid Request: missing method"));
+    };
+    let params = obj.get("params").cloned().unwrap_or_else(|| json!({}));
+
+    let result = match method {
+        "initialize" => {
+            let asked = params
+                .get("protocolVersion")
+                .and_then(Json::as_str)
+                .unwrap_or(SUPPORTED_VERSIONS[0]);
+            let negotiated = if SUPPORTED_VERSIONS.contains(&asked) {
+                asked
+            } else {
+                SUPPORTED_VERSIONS[0]
+            };
+            Ok(json!({
+                "protocolVersion": negotiated,
+                "capabilities": {
+                    "tools": { "listChanged": false },
+                    "resources": { "subscribe": false, "listChanged": false },
+                    "prompts": { "listChanged": false },
+                },
+                "serverInfo": {
+                    "name": SERVER_NAME,
+                    "title": SERVER_TITLE,
+                    "version": env!("CARGO_PKG_VERSION"),
+                },
+                "instructions": INSTRUCTIONS,
+            }))
+        }
+        "notifications/initialized"
+        | "notifications/cancelled"
+        | "notifications/roots/list_changed" => return None,
+        "ping" => Ok(json!({})),
+        "tools/list" => {
+            let mut all = host.extra_tools();
+            all.extend(protocol_tools());
+            let tools: Vec<Json> = all
+                .into_iter()
+                .map(|t| {
+                    json!({
+                        "name": t.name,
+                        "title": t.title,
+                        "description": t.description,
+                        "inputSchema": t.input_schema,
+                    })
+                })
+                .collect();
+            Ok(json!({ "tools": tools }))
+        }
+        "tools/call" => {
+            let Some(name) = params.get("name").and_then(Json::as_str) else {
+                return (!is_notification)
+                    .then(|| jsonrpc_error(reply_id, -32602, "tools/call requires string `name`"));
+            };
+            let arguments = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            if !arguments.is_object() {
+                return (!is_notification).then(|| {
+                    jsonrpc_error(reply_id, -32602, "tools/call `arguments` must be an object")
+                });
+            }
+            let known = host.extra_tools().iter().any(|t| t.name == name)
+                || protocol_tools().iter().any(|t| t.name == name);
+            if !known {
+                return (!is_notification)
+                    .then(|| jsonrpc_error(reply_id, -32602, &format!("Unknown tool: {name}")));
+            }
+            Ok(tool_result(host.call_tool(name, &arguments)))
+        }
+        "resources/list" => {
+            let resources: Vec<Json> = host
+                .resources()
+                .into_iter()
+                .map(|r| {
+                    json!({
+                        "uri": r.uri,
+                        "name": r.name,
+                        "description": r.description,
+                        "mimeType": r.mime_type,
+                    })
+                })
+                .collect();
+            Ok(json!({ "resources": resources }))
+        }
+        "resources/read" => {
+            let Some(uri) = params.get("uri").and_then(Json::as_str) else {
+                return (!is_notification).then(|| {
+                    jsonrpc_error(reply_id, -32602, "resources/read requires string `uri`")
+                });
+            };
+            match host.read_resource(uri) {
+                Ok((text, mime)) => Ok(json!({
+                    "contents": [{ "uri": uri, "mimeType": mime, "text": text }],
+                })),
+                Err(err) => {
+                    let msg = err
+                        .get("message")
+                        .and_then(Json::as_str)
+                        .unwrap_or("failed to read resource");
+                    Err((-32602, msg.to_owned()))
+                }
+            }
+        }
+        "prompts/list" => {
+            let prompts: Vec<Json> = host
+                .prompts()
+                .into_iter()
+                .map(|p| {
+                    json!({
+                        "name": p.name,
+                        "description": p.description,
+                        "arguments": p.arguments.into_iter().map(|a| json!({
+                            "name": a.name,
+                            "description": a.description,
+                            "required": a.required,
+                        })).collect::<Vec<_>>(),
+                    })
+                })
+                .collect();
+            Ok(json!({ "prompts": prompts }))
+        }
+        "prompts/get" => {
+            let Some(name) = params.get("name").and_then(Json::as_str) else {
+                return (!is_notification).then(|| {
+                    jsonrpc_error(reply_id, -32602, "prompts/get requires string `name`")
+                });
+            };
+            let arguments = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            match host.get_prompt(name, &arguments) {
+                Ok(rendered) => Ok(rendered),
+                Err(err) => {
+                    let msg = err
+                        .get("message")
+                        .and_then(Json::as_str)
+                        .unwrap_or("unknown prompt");
+                    Err((-32602, msg.to_owned()))
+                }
+            }
+        }
+        other => Err((-32601, format!("Method not found: {other}"))),
+    };
+
+    if is_notification {
+        return None;
+    }
+    Some(match result {
+        Ok(value) => json!({ "jsonrpc": "2.0", "id": reply_id, "result": value }),
+        Err((code, msg)) => jsonrpc_error(reply_id, code, &msg),
+    })
+}
+
+fn jsonrpc_error(id: &Json, code: i64, message: &str) -> Json {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": { "code": code, "message": message },
+    })
+}
+
+/// Wire framing detected from the incoming stdio stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Framing {
+    /// Standard MCP stdio: one JSON-RPC message per newline-terminated line.
+    Line,
+    /// LSP-style `Content-Length: N\r\n\r\n<payload>` framing.
+    ContentLength,
+}
+
+/// Serves MCP JSON-RPC 2.0 requests from `input` until EOF, writing responses
+/// to `output`. Accepts both newline-delimited JSON and `Content-Length`
+/// headers, replying in the same framing.
+pub fn serve_stdio(
+    host: &mut dyn McpHost,
+    mut input: impl BufRead,
+    mut output: impl Write,
+) -> std::io::Result<()> {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = input.read_line(&mut line)?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (framing, payload) = if let Some(len) = parse_content_length(trimmed) {
+            // Drain remaining headers until the blank separator line.
+            loop {
+                line.clear();
+                let hn = input.read_line(&mut line)?;
+                if hn == 0 || line.trim().is_empty() {
+                    break;
+                }
+            }
+            if len > crate::websocket::MAX_MESSAGE {
+                let err = jsonrpc_error(&Json::Null, -32600, "Message exceeds size limit");
+                write_framed(&mut output, Framing::ContentLength, &err)?;
+                break;
+            }
+            let mut buf = vec![0u8; len];
+            input.read_exact(&mut buf)?;
+            let text = String::from_utf8(buf).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "non-UTF-8 MCP message")
+            })?;
+            (Framing::ContentLength, text)
+        } else {
+            (Framing::Line, trimmed.to_owned())
+        };
+
+        let reply = match serde_json::from_str::<Json>(&payload) {
+            Ok(msg) => handle_message(host, &msg),
+            Err(err) => Some(jsonrpc_error(
+                &Json::Null,
+                -32700,
+                &format!("Parse error: {err}"),
+            )),
+        };
+        if let Some(response) = reply {
+            write_framed(&mut output, framing, &response)?;
+        }
+    }
+    Ok(())
+}
+
+fn parse_content_length(header_line: &str) -> Option<usize> {
+    let (name, value) = header_line.split_once(':')?;
+    if !name.eq_ignore_ascii_case("content-length") {
+        return None;
+    }
+    value.trim().parse::<usize>().ok()
+}
+
+fn write_framed(output: &mut impl Write, framing: Framing, message: &Json) -> std::io::Result<()> {
+    let encoded = serde_json::to_string(message).map_err(std::io::Error::other)?;
+    match framing {
+        Framing::Line => {
+            output.write_all(encoded.as_bytes())?;
+            output.write_all(b"\n")?;
+        }
+        Framing::ContentLength => {
+            write!(output, "Content-Length: {}\r\n\r\n", encoded.len())?;
+            output.write_all(encoded.as_bytes())?;
+        }
+    }
+    output.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct DummyHost;
+
+    impl McpHost for DummyHost {
+        fn call_tool(&mut self, name: &str, arguments: &Json) -> Result<Json, Json> {
+            match name {
+                "read" => Ok(json!({
+                    "width": 2,
+                    "height": 2,
+                    "format": "png",
+                    "data": "iVBORw0KGgo=",
+                })),
+                "status" => Ok(json!({ "ok_echo": arguments })),
+                _ => Err(json!({ "message": format!("unhandled {name}") })),
+            }
+        }
+
+        fn resources(&self) -> Vec<ResourceSpec> {
+            vec![ResourceSpec {
+                uri: "entelechy://status".into(),
+                name: "status".into(),
+                description: "Current session status".into(),
+                mime_type: "application/json",
+            }]
+        }
+
+        fn read_resource(&mut self, uri: &str) -> Result<(String, &'static str), Json> {
+            if uri == "entelechy://status" {
+                Ok(("{\"loaded\":false}".into(), "application/json"))
+            } else {
+                Err(json!({ "message": format!("unknown resource `{uri}`") }))
+            }
+        }
+    }
+
+    #[test]
+    fn protocol_tools_derive_valid_object_schemas_for_every_op() {
+        let tools = protocol_tools();
+        assert!(!tools.is_empty());
+        assert!(!tools.iter().any(|t| t.name == "quit"));
+        for tool in &tools {
+            assert_eq!(tool.input_schema["type"], "object", "tool {}", tool.name);
+            assert!(
+                tool.input_schema["properties"].is_object(),
+                "tool {} properties",
+                tool.name
+            );
+        }
+        let publish = tools.iter().find(|t| t.name == "publish").expect("publish");
+        assert!(
+            publish.input_schema["required"]
+                .as_array()
+                .expect("required")
+                .iter()
+                .any(|v| v == "source")
+        );
+    }
+
+    #[test]
+    fn png_results_become_native_mcp_image_blocks_without_raw_base64_in_text() {
+        let mut host = DummyHost;
+        let reply = handle_message(
+            &mut host,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": { "name": "read", "arguments": { "output": "result", "format": "png" } }
+            }),
+        )
+        .expect("reply");
+        let content = reply["result"]["content"].as_array().expect("content");
+        assert_eq!(content.len(), 2);
+        assert_eq!(content[0]["type"], "text");
+        assert!(
+            content[0]["text"]
+                .as_str()
+                .expect("text")
+                .contains("returned as image block")
+        );
+        assert_eq!(content[1]["type"], "image");
+        assert_eq!(content[1]["mimeType"], "image/png");
+        assert_eq!(content[1]["data"], "iVBORw0KGgo=");
+        assert_eq!(reply["result"]["structuredContent"]["width"], 2);
+    }
+
+    #[test]
+    fn stdio_supports_both_newline_and_content_length_framing() {
+        let mut host = DummyHost;
+        let line_in = concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}\n",
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n"
+        );
+        let mut line_out = Vec::new();
+        serve_stdio(&mut host, line_in.as_bytes(), &mut line_out).expect("line serve");
+        let lines: Vec<&str> = std::str::from_utf8(&line_out).unwrap().lines().collect();
+        assert_eq!(lines.len(), 2);
+        let init: Json = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
+        assert_eq!(init["result"]["serverInfo"]["name"], SERVER_NAME);
+
+        let body = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"resources/read\",\"params\":{\"uri\":\"entelechy://status\"}}";
+        let cl_in = format!("Content-Length: {}\r\n\r\n{body}", body.len());
+        let mut cl_out = Vec::new();
+        serve_stdio(&mut host, cl_in.as_bytes(), &mut cl_out).expect("cl serve");
+        let cl_text = std::str::from_utf8(&cl_out).unwrap();
+        assert!(cl_text.starts_with("Content-Length: "));
+        let (_, json_part) = cl_text.split_once("\r\n\r\n").expect("header sep");
+        let parsed: Json = serde_json::from_str(json_part).unwrap();
+        assert_eq!(parsed["id"], 3);
+        assert_eq!(
+            parsed["result"]["contents"][0]["mimeType"],
+            "application/json"
+        );
+    }
+}

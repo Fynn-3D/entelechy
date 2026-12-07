@@ -51,6 +51,7 @@ fn main() -> ExitCode {
         Some("render") => render(&args[1..]),
         Some("replay") => replay(&args[1..]),
         Some("serve") => serve(&args[1..]),
+        Some("mcp") => mcp_cmd(&args[1..]),
         Some("new") => new_scene(&args[1..]),
         Some("bench") => measure(&args[1..]),
         Some("graph") => graph(&args[1..]),
@@ -861,6 +862,29 @@ fn graph(args: &[String]) -> Result<(), String> {
         }
         Err(error) => Err(format!("cannot plan: {error}")),
     }
+}
+
+fn mcp_cmd(args: &[String]) -> Result<(), String> {
+    let mut options = entelechy_session::SessionOptions::from_environment();
+    let mut attach = None;
+    let mut window = None;
+    let mut iter = args.iter().cloned();
+    while let Some(arg) = iter.next() {
+        if options.read(&arg, &mut || iter.next())? {
+            continue;
+        }
+        let mut value = |flag: &str| iter.next().ok_or_else(|| format!("{flag} needs a value"));
+        match arg.as_str() {
+            "--attach" => attach = Some(value("--attach")?),
+            "--window" => window = Some(entelechy_session::parse_window(&value("--window")?)?),
+            other => return Err(format!("unknown flag {other}")),
+        }
+    }
+    entelechy::mcp::run(entelechy::mcp::Config {
+        options,
+        window,
+        attach,
+    })
 }
 
 fn serve(args: &[String]) -> Result<(), String> {

@@ -160,8 +160,14 @@ pub(crate) fn kernels(session: &Session) -> Result<Json, Json> {
 
 /// Searches reachable packages, Kernels, and preset graphs without loading them.
 pub(crate) fn catalog(session: &Session, request: &Request) -> Result<Json, Json> {
+    let filter = parse_catalog_query(request.json())?;
+    Ok(catalog_result_json(&session.catalog(&filter)))
+}
+
+/// Parses a `catalog` request JSON object into a [`entelechy_session::catalog::CatalogQuery`].
+pub fn parse_catalog_query(args: &Json) -> Result<entelechy_session::catalog::CatalogQuery, Json> {
     use entelechy_session::catalog::{CatalogKind, CatalogQuery};
-    let kind = match request.get("kind").and_then(Json::as_str) {
+    let kind = match args.get("kind").and_then(Json::as_str) {
         None => None,
         Some("kernel") => Some(CatalogKind::Kernel),
         Some("graph") => Some(CatalogKind::Graph),
@@ -171,7 +177,7 @@ pub(crate) fn catalog(session: &Session, request: &Request) -> Result<Json, Json
             )));
         }
     };
-    let limit = match request.get("limit") {
+    let limit = match args.get("limit") {
         None => Some(50usize),
         Some(val) => {
             let n = val
@@ -185,36 +191,27 @@ pub(crate) fn catalog(session: &Session, request: &Request) -> Result<Json, Json
             Some(n as usize)
         }
     };
-    let filter = CatalogQuery {
-        query: request
-            .get("query")
-            .and_then(Json::as_str)
-            .map(str::to_owned),
-        package: request
+    Ok(CatalogQuery {
+        query: args.get("query").and_then(Json::as_str).map(str::to_owned),
+        package: args
             .get("package")
             .and_then(Json::as_str)
             .map(str::to_owned),
         kind,
-        mode: request
-            .get("mode")
-            .and_then(Json::as_str)
-            .map(str::to_owned),
-        input: request
-            .get("input")
-            .and_then(Json::as_str)
-            .map(str::to_owned),
-        output: request
-            .get("output")
-            .and_then(Json::as_str)
-            .map(str::to_owned),
-        requires: request
+        mode: args.get("mode").and_then(Json::as_str).map(str::to_owned),
+        input: args.get("input").and_then(Json::as_str).map(str::to_owned),
+        output: args.get("output").and_then(Json::as_str).map(str::to_owned),
+        requires: args
             .get("requires")
             .and_then(Json::as_str)
             .map(str::to_owned),
         limit,
-    };
-    let res = session.catalog(&filter);
-    Ok(json!({
+    })
+}
+
+/// Formats a [`entelechy_session::catalog::CatalogResult`] in the protocol's JSON shape.
+pub fn catalog_result_json(res: &entelechy_session::catalog::CatalogResult) -> Json {
+    json!({
         "packages": res.packages.iter().map(|p| json!({
             "name": p.name,
             "id": p.id,
@@ -238,7 +235,7 @@ pub(crate) fn catalog(session: &Session, request: &Request) -> Result<Json, Json
             "params": e.params.iter().map(|p| json!({ "name": p.name, "type": p.ty, "default": p.default, "doc": p.doc })).collect::<Vec<_>>(),
             "outputs": e.outputs.iter().map(|p| json!({ "name": p.name, "type": p.ty, "doc": p.doc })).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
-    }))
+    })
 }
 
 /// One Kernel's manifest and the source `publish` takes.
@@ -423,7 +420,7 @@ pub(crate) fn document(session: &Session, request: &Request) -> Result<Json, Jso
 }
 
 /// The versions an answer about Entelechy holds for.
-pub(crate) fn versions() -> Json {
+pub fn versions() -> Json {
     json!({
         "entelechy": env!("CARGO_PKG_VERSION"),
         "api": entelechy_kernel::ABI_VERSION,
