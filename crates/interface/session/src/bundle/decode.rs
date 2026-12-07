@@ -18,8 +18,8 @@ use entelechy_ir::{
 use entelechy_kernel::FieldData;
 
 use super::{
-    BINARIES, Bundle, BundledAtlas, BundledFont, BundledSave, MAGIC, MAX_ITEMS, MAX_NESTING,
-    MIN_VERSION, VERSION, clean_save_slot,
+    BINARIES, Bundle, BundledAtlas, BundledFont, BundledSave, MAGIC, MAX_BLOCK_NESTING, MAX_ITEMS,
+    MAX_NESTING, MIN_VERSION, VERSION, clean_save_slot,
 };
 use crate::memory::COPY_LEAST;
 
@@ -590,7 +590,7 @@ impl<'a> Reader<'a> {
     }
 
     fn block(&mut self, next: &mut u32, depth: usize) -> Result<Block, String> {
-        if depth > MAX_NESTING {
+        if depth > MAX_BLOCK_NESTING {
             return Err("bundle block nesting exceeds limit".to_owned());
         }
         let body = self.list(MAX_ITEMS, |r| r.instruction(next, depth + 1))?;

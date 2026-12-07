@@ -24,6 +24,10 @@ pub(super) const MIN_VERSION: u32 = 1;
 pub(super) const VERSION: u32 = 3;
 pub(super) const MAX_ITEMS: usize = 1 << 20;
 pub(super) const MAX_NESTING: usize = MAX_TYPE_DEPTH + 8;
+/// Control-flow block nesting limit in decoded IR: the language front end allows
+/// up to 256 nested syntactic blocks (e.g. long `else if` dispatch chains), and
+/// inlining can add further nesting, so blocks need a higher bound than types.
+pub(super) const MAX_BLOCK_NESTING: usize = 512;
 
 /// A compiled scene ready to open and play without source documents.
 #[derive(Clone, Debug, PartialEq)]

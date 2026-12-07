@@ -716,3 +716,44 @@ fn bundle_pre_specializes_literal_selector_kernels_and_drops_raw_uber_kernel() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn bundle_decodes_deep_else_if_dispatch_chain() {
+    use std::fmt::Write;
+    let dir = std::env::temp_dir().join(format!("entelechy-deep-if-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 140-branch else-if chain exceeds MAX_TYPE_DEPTH + 8 (72) while staying well
+    // inside the language front end's 256-deep syntactic nesting limit.
+    let mut src = String::from(
+        "kernel d.dispatch@1 {\n  requires { field.write; }\n  output result: Rows<Int>;\n  compute {\n    let e = element();\n    if e == 0 { return 100; }",
+    );
+    for i in 1..140 {
+        let _ = write!(src, " else if e == {i} {{ return {}; }}", 100 + i);
+    }
+    src.push_str(
+        " else { return -1; }\n  }\n}\n\nnode out: d.dispatch@1 { domain = 144; }\noutput result <- out.result;\n",
+    );
+    let scene_path = dir.join("scene.esn");
+    std::fs::write(&scene_path, src).unwrap();
+
+    let built = Session::build("cpu", Limits::default(), Wait::blocking()).unwrap();
+    let mut doc_session = Session::open_with(&scene_path, None, built.runtime);
+    doc_session.sync();
+    doc_session.evaluate(&Context::default()).unwrap();
+    let expected = output_words(&mut doc_session, "result");
+
+    let bundle = doc_session
+        .bundle_with_fonts(|_, _, _| unreachable!("no fonts"))
+        .unwrap();
+    let decoded = Bundle::decode(&bundle.encode()).expect("deep else-if bundle must decode");
+    let mut bundled =
+        Session::open_bundle(decoded, "cpu", Limits::default(), Wait::blocking(), false)
+            .unwrap()
+            .session;
+    bundled.evaluate(&Context::default()).unwrap();
+    assert_eq!(output_words(&mut bundled, "result"), expected);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
