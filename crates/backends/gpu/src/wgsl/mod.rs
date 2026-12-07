@@ -12,7 +12,7 @@ use entelechy_ir::{
     UnaryOp, Value, ValueId,
 };
 
-mod emitter;
+pub(crate) mod emitter;
 pub(crate) use emitter::speculable;
 mod map;
 mod outline;
@@ -479,13 +479,25 @@ pub fn brace_depth(module: &Module) -> usize {
             .iter()
             .map(|instruction| match &instruction.op {
                 Op::If {
-                    then, otherwise, ..
+                    condition,
+                    then,
+                    otherwise,
                 } => {
                     if emitter::speculable(then)
                         && emitter::speculable(otherwise)
                         && emitter::selectable(instruction.ty)
                     {
                         0
+                    } else if let Some((steps, final_arm)) =
+                        emitter::collect_if_chain(*condition, then, otherwise)
+                    {
+                        let mut inner = 1 + nest(&final_arm.body);
+                        for step in steps {
+                            inner = inner
+                                .max(1 + nest(step.prelude))
+                                .max(2 + nest(&step.arm.body));
+                        }
+                        inner
                     } else {
                         1 + nest(&then.body).max(nest(&otherwise.body))
                     }

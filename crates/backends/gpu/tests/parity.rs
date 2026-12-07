@@ -2584,8 +2584,60 @@ fn branches_nested_past_what_a_shader_holds_run_off_the_device() {
             );
         }
     }
+    // Linear `if` chains (nested or ladder) are flattened into a single
+    // `loop { if (...) { ...; break; } }` so 150-deep chains stay well below
+    // WGSL's 127-statement nesting limit and execute directly on the GPU.
     for shape in ["nested", "ladder"] {
         let source = source(shape, 150);
+        let module = compile(&source).unwrap_or_else(|error| panic!("{error}"));
+        let emitted = braces(&entelechy_gpu::wgsl::emit(&module));
+        assert!(
+            emitted <= 8,
+            "{shape} 150 should flatten to shallow WGSL, got brace depth {emitted}"
+        );
+        assert!(
+            gpu.declines(&module).is_none(),
+            "{shape} 150 should run on GPU after flattening"
+        );
+        let mut runtime = entelechy_kernel::Runtime::with_backends(
+            1 << 20,
+            Box::new(GpuBackend::new().unwrap()),
+            Some(Box::new(CpuBackend)),
+        );
+        let candidate = runtime.prepare_module(module.clone(), &source).unwrap();
+        let version = runtime
+            .publish(candidate, entelechy_kernel::Expect::Absent)
+            .unwrap();
+        assert!(runtime.placement(&version).routed.is_none(), "{shape}");
+        let outputs = runtime
+            .execute(
+                &version,
+                &Invocation {
+                    inputs: vec![],
+                    params: vec![],
+                    domain: Domain::Rows(200),
+                    context: Context::default(),
+                },
+            )
+            .unwrap();
+        let on_gpu = runtime.host().data(outputs[0]).unwrap().storage().to_vec();
+        let mut host = Host::new(1 << 20);
+        let invocation = Invocation {
+            inputs: vec![],
+            params: vec![],
+            domain: Domain::Rows(200),
+            context: Context::default(),
+        };
+        let mut scope = Scope::new(&mut host, all());
+        let reference = CpuBackend
+            .execute(&module, &invocation, &mut scope)
+            .unwrap()[0];
+        assert_eq!(on_gpu, host.data(reference).unwrap().storage(), "{shape}");
+    }
+    // Non-flattenable control-flow nesting (deeply nested switches) still
+    // declines and routes cleanly off the device.
+    {
+        let source = source("match", 70);
         let module = compile(&source).unwrap_or_else(|error| panic!("{error}"));
         let why = gpu.declines(&module).expect("past the brace limit");
         assert!(why.contains("nest"), "{why}");
@@ -2598,7 +2650,7 @@ fn branches_nested_past_what_a_shader_holds_run_off_the_device() {
         let version = runtime
             .publish(candidate, entelechy_kernel::Expect::Absent)
             .unwrap();
-        assert!(runtime.placement(&version).routed.is_some(), "{shape}");
+        assert!(runtime.placement(&version).routed.is_some(), "match");
         let outputs = runtime
             .execute(
                 &version,
@@ -2622,7 +2674,7 @@ fn branches_nested_past_what_a_shader_holds_run_off_the_device() {
         let reference = CpuBackend
             .execute(&module, &invocation, &mut scope)
             .unwrap()[0];
-        assert_eq!(routed, host.data(reference).unwrap().storage(), "{shape}");
+        assert_eq!(routed, host.data(reference).unwrap().storage(), "match");
     }
 }
 

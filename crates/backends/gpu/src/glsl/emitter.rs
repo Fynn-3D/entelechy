@@ -373,6 +373,28 @@ impl Emitter<'_> {
                 otherwise,
             } => {
                 self.line(depth, &format!("{ty_name} v{};", id.0));
+                if let Some((steps, final_arm)) =
+                    crate::wgsl::emitter::collect_if_chain(*condition, then, otherwise)
+                {
+                    self.line(depth, "do {");
+                    for step in steps {
+                        self.instructions(step.prelude, depth + 1);
+                        let cond = if step.invert {
+                            format!("!(v{})", step.condition.0)
+                        } else {
+                            format!("v{}", step.condition.0)
+                        };
+                        self.line(depth + 1, &format!("if ({cond}) {{"));
+                        let result = self.block(step.arm, depth + 2);
+                        self.line(depth + 2, &format!("v{} = {result};", id.0));
+                        self.line(depth + 2, "break;");
+                        self.line(depth + 1, "}");
+                    }
+                    let result = self.block(final_arm, depth + 1);
+                    self.line(depth + 1, &format!("v{} = {result};", id.0));
+                    self.line(depth, "} while (false);");
+                    return;
+                }
                 self.line(depth, &format!("if ({}) {{", v(condition)));
                 let result = self.block(then, depth + 1);
                 self.line(depth + 1, &format!("v{} = {result};", id.0));

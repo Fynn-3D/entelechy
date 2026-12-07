@@ -551,11 +551,7 @@ impl Emitter<'_> {
                 then,
                 otherwise,
             } => {
-                self.line(depth, &format!("if (v{}) {{", condition.0));
-                self.emit_sunk_block(then, depth + 1, arg_vars);
-                self.line(depth, "} else {");
-                self.emit_sunk_block(otherwise, depth + 1, arg_vars);
-                self.line(depth, "}");
+                self.emit_sunk_if(*condition, then, otherwise, depth, arg_vars);
             }
             Op::Match {
                 scrutinee,
@@ -580,6 +576,40 @@ impl Emitter<'_> {
             }
             _ => unreachable!("tail_call_callee verified every exit is a matching call"),
         }
+    }
+
+    fn emit_sunk_if(
+        &mut self,
+        condition: ValueId,
+        then: &Block,
+        otherwise: &Block,
+        depth: usize,
+        arg_vars: &[String],
+    ) {
+        if let Some((steps, final_arm)) = collect_if_chain(condition, then, otherwise) {
+            self.line(depth, "loop {");
+            for step in steps {
+                self.instructions(step.prelude, depth + 1);
+                let cond = if step.invert {
+                    format!("!(v{})", step.condition.0)
+                } else {
+                    format!("v{}", step.condition.0)
+                };
+                self.line(depth + 1, &format!("if ({cond}) {{"));
+                self.emit_sunk_block(step.arm, depth + 2, arg_vars);
+                self.line(depth + 2, "break;");
+                self.line(depth + 1, "}");
+            }
+            self.emit_sunk_block(final_arm, depth + 1, arg_vars);
+            self.line(depth + 1, "break;");
+            self.line(depth, "}");
+            return;
+        }
+        self.line(depth, &format!("if (v{}) {{", condition.0));
+        self.emit_sunk_block(then, depth + 1, arg_vars);
+        self.line(depth, "} else {");
+        self.emit_sunk_block(otherwise, depth + 1, arg_vars);
+        self.line(depth, "}");
     }
 
     fn instruction(&mut self, Instruction { id, ty, op }: &Instruction, depth: usize) {
@@ -1020,11 +1050,7 @@ impl Emitter<'_> {
                     && a == b
                 {
                     let arg_vars = self.declare_sunk_args(depth, id.0, a);
-                    self.line(depth, &format!("if ({}) {{", v(condition)));
-                    self.emit_sunk_block(then, depth + 1, &arg_vars);
-                    self.line(depth, "} else {");
-                    self.emit_sunk_block(otherwise, depth + 1, &arg_vars);
-                    self.line(depth, "}");
+                    self.emit_sunk_if(*condition, then, otherwise, depth, &arg_vars);
                     self.line(
                         depth,
                         &format!(
@@ -1037,6 +1063,27 @@ impl Emitter<'_> {
                     return;
                 }
                 self.line(depth, &format!("var v{}: {ty_name};", id.0));
+                if let Some((steps, final_arm)) = collect_if_chain(*condition, then, otherwise) {
+                    self.line(depth, "loop {");
+                    for step in steps {
+                        self.instructions(step.prelude, depth + 1);
+                        let cond = if step.invert {
+                            format!("!(v{})", step.condition.0)
+                        } else {
+                            format!("v{}", step.condition.0)
+                        };
+                        self.line(depth + 1, &format!("if ({cond}) {{"));
+                        let result = self.block(step.arm, depth + 2);
+                        self.line(depth + 2, &format!("v{} = {result};", id.0));
+                        self.line(depth + 2, "break;");
+                        self.line(depth + 1, "}");
+                    }
+                    let result = self.block(final_arm, depth + 1);
+                    self.line(depth + 1, &format!("v{} = {result};", id.0));
+                    self.line(depth + 1, "break;");
+                    self.line(depth, "}");
+                    return;
+                }
                 self.line(depth, &format!("if ({}) {{", v(condition)));
                 let result = self.block(then, depth + 1);
                 self.line(depth + 1, &format!("v{} = {result};", id.0));
@@ -1748,4 +1795,83 @@ impl Emitter<'_> {
 /// `min`, `max` and `clamp` applies.
 pub(crate) fn float_lanes(ty: Type) -> bool {
     matches!(ty, Type::Float | Type::Vec2 | Type::Vec3 | Type::Vec4)
+}
+
+pub(crate) struct FlatIfStep<'a> {
+    pub(crate) prelude: &'a [Instruction],
+    pub(crate) condition: ValueId,
+    pub(crate) invert: bool,
+    pub(crate) arm: &'a Block,
+}
+
+const MIN_FLAT_IF_CHAIN: usize = 8;
+
+fn tail_if(block: &Block) -> Option<(&[Instruction], ValueId, &Block, &Block)> {
+    let (last, prefix) = block.body.split_last()?;
+    if block.result != last.id {
+        return None;
+    }
+    match &last.op {
+        Op::If {
+            condition,
+            then,
+            otherwise,
+        } if !(speculable(then) && speculable(otherwise) && selectable(last.ty)) => {
+            Some((prefix, *condition, then, otherwise))
+        }
+        _ => None,
+    }
+}
+
+/// Unrolls a linear chain of nested `Op::If` blocks into flat dispatch steps so
+/// emitted WGSL/GLSL stays at constant nesting depth 2 (`loop { if (...) { ...; break; } }`),
+/// avoiding browser WGSL compiler nesting/chaining limits (e.g. Tint's 127-statement cap).
+pub(crate) fn collect_if_chain<'a>(
+    condition: ValueId,
+    then: &'a Block,
+    otherwise: &'a Block,
+) -> Option<(Vec<FlatIfStep<'a>>, &'a Block)> {
+    let mut steps = Vec::new();
+    let mut cur_prelude: &'a [Instruction] = &[];
+    let mut cur_cond = condition;
+    let mut cur_then = then;
+    let mut cur_else = otherwise;
+    loop {
+        if let Some((prefix, next_cond, next_then, next_else)) = tail_if(cur_else) {
+            steps.push(FlatIfStep {
+                prelude: cur_prelude,
+                condition: cur_cond,
+                invert: false,
+                arm: cur_then,
+            });
+            cur_prelude = prefix;
+            cur_cond = next_cond;
+            cur_then = next_then;
+            cur_else = next_else;
+        } else if let Some((prefix, next_cond, next_then, next_else)) = tail_if(cur_then) {
+            steps.push(FlatIfStep {
+                prelude: cur_prelude,
+                condition: cur_cond,
+                invert: true,
+                arm: cur_else,
+            });
+            cur_prelude = prefix;
+            cur_cond = next_cond;
+            cur_then = next_then;
+            cur_else = next_else;
+        } else {
+            steps.push(FlatIfStep {
+                prelude: cur_prelude,
+                condition: cur_cond,
+                invert: false,
+                arm: cur_then,
+            });
+            break;
+        }
+    }
+    if steps.len() >= MIN_FLAT_IF_CHAIN {
+        Some((steps, cur_else))
+    } else {
+        None
+    }
 }
