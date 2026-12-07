@@ -15,10 +15,11 @@ use std::path::{Path, PathBuf};
 use entelechy_language::LANGUAGE_VERSION;
 
 fn surface() -> PathBuf {
-    if cfg!(target_os = "wasi") {
+    let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/surface");
+    if cfg!(target_os = "wasi") && !manifest_path.exists() {
         PathBuf::from("tests/surface")
     } else {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/surface")
+        manifest_path
     }
 }
 

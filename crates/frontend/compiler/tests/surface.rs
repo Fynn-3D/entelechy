@@ -139,10 +139,11 @@ fn broken(before: &BTreeMap<String, Entry>, now: &BTreeMap<String, Entry>) -> Ve
 
 #[test]
 fn the_surface_a_source_may_use_is_the_one_recorded() {
-    let path = if cfg!(target_os = "wasi") {
+    let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/surface.txt");
+    let path = if cfg!(target_os = "wasi") && !manifest_path.exists() {
         std::path::PathBuf::from("tests/surface.txt")
     } else {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/surface.txt")
+        manifest_path
     };
     let now = current();
     let recorded = std::fs::read_to_string(&path)
