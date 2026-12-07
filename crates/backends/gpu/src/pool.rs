@@ -115,11 +115,21 @@ pub(crate) struct Spare {
 }
 
 /// How many buffers the pile holds, and how many bytes; beyond that they
-/// return to the driver. The byte bound holds a frame of ten million
-/// triangles drawn at 4K.
-pub(crate) const SPARE_BUFFERS: usize = 384;
+/// return to the driver. Native holds a frame of ten million triangles drawn
+/// at 4K; a page stays tighter to respect the browser GPU process working set.
+pub(crate) const SPARE_BUFFERS: usize = if crate::PAGE { 128 } else { 384 };
 
-pub(crate) const SPARE_BYTES: u64 = 1024 * 1024 * 1024;
+pub(crate) const SPARE_BYTES: u64 = if crate::PAGE {
+    256 * 1024 * 1024
+} else {
+    1024 * 1024 * 1024
+};
+
+const SPARE_ZEROED_BYTES: u64 = if crate::PAGE {
+    128 * 1024 * 1024
+} else {
+    SPARE_BYTES
+};
 
 /// The targets a rasterizer draws into, kept by shape between calls. Each
 /// belongs to one call and comes back at its end.
@@ -132,9 +142,13 @@ pub(crate) struct SpareTextures {
 
 /// How many targets the pile holds, and how many bytes: three per shape
 /// (places, depth, and optional mipmapped Hi-Z pyramid), for several shapes.
-pub(crate) const SPARE_TEXTURES: usize = 32;
+pub(crate) const SPARE_TEXTURES: usize = if crate::PAGE { 16 } else { 32 };
 
-pub(crate) const SPARE_TEXTURE_BYTES: u64 = 512 * 1024 * 1024;
+pub(crate) const SPARE_TEXTURE_BYTES: u64 = if crate::PAGE {
+    128 * 1024 * 1024
+} else {
+    512 * 1024 * 1024
+};
 
 impl SpareTextures {
     /// A target of exactly this shape, from the pile or from the device.
@@ -333,7 +347,7 @@ impl Spare {
 
     /// Returns a self-zeroed winner buffer to the dedicated zeroed pool.
     pub(crate) fn keep_zeroed(&self, buffer: wgpu::Buffer) {
-        if buffer.size() > SPARE_BYTES {
+        if buffer.size() > SPARE_ZEROED_BYTES {
             self.let_go(buffer);
             return;
         }
@@ -341,7 +355,7 @@ impl Spare {
         let now = self.evaluations.load(std::sync::atomic::Ordering::Relaxed);
         zeroed.push((buffer, now));
         let mut bytes: u64 = zeroed.iter().map(|(buf, _)| buf.size()).sum();
-        while zeroed.len() > SPARE_BUFFERS || bytes > SPARE_BYTES {
+        while zeroed.len() > SPARE_BUFFERS || bytes > SPARE_ZEROED_BYTES {
             let (gone, _) = zeroed.remove(0);
             bytes -= gone.size();
             lock_gone(&self.gone).push(gone);

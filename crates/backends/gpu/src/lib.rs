@@ -479,8 +479,13 @@ impl WgpuBackend {
         };
         // Timestamps at a pass's edges, when offered: what a profile reads.
         // Every pass carries its own; Metal writes none inside an encoder.
+        // Chrome's WebGPU (Dawn/Metal on Apple GPUs) loses the device with
+        // `kIOGPUCommandBufferCallbackErrorOutOfMemory` (code=8) when compute
+        // passes attach `timestamp-query` writes (e.g. toggling F10), even at
+        // low memory and small batches, so a page leaves `TIMESTAMP_QUERY`
+        // unrequested and keeps pass coalescing and page slicing active.
         let timing = wgpu::Features::TIMESTAMP_QUERY;
-        let timestamps = adapter.features().contains(timing);
+        let timestamps = !PAGE && adapter.features().contains(timing);
         // 64-bit integers, when offered: a `Long` then runs here. Otherwise,
         // and for every `Double`, the module goes to the ordered backend.
         let int64 = adapter.features().contains(wgpu::Features::SHADER_INT64);

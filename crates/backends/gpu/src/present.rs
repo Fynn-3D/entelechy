@@ -160,10 +160,34 @@ struct WgpuPresenter {
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     srgb: bool,
+    /// Persistent 64-byte uniform buffer for frame placement & flags.
+    uniform: wgpu::Buffer,
+    /// Persistent 16-byte dummy image buffer for blank presentations.
+    blank: wgpu::Buffer,
+    /// Grow-only persistent storage buffer holding the latest HUD/card overlay.
+    overlay: wgpu::Buffer,
+    /// Bumped whenever `overlay` is reallocated so cached bind groups invalidate.
+    overlay_gen: u64,
+    /// `(width, height, pixel_hash)` currently resident in `overlay`.
+    overlay_key: Option<(u32, u32, u64)>,
+    /// Reusable CPU byte scratch for converting `u32` overlay words to bytes.
+    overlay_scratch: Vec<u8>,
+    /// Cached bind group for `(image_id, overlay_gen)` (`image_id == 0` is `blank`).
+    bind_group: Option<(u64, u64, wgpu::BindGroup)>,
+}
+
+impl Drop for WgpuPresenter {
+    fn drop(&mut self) {
+        if crate::PAGE {
+            self.uniform.destroy();
+            self.blank.destroy();
+            self.overlay.destroy();
+        }
+    }
 }
 
 enum PresenterDriver {
-    Wgpu(WgpuPresenter),
+    Wgpu(Box<WgpuPresenter>),
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     WebGl(crate::webgl::WebGlPresenter),
 }
@@ -183,6 +207,7 @@ impl Display {
         match &self.0 {
             DisplayDriver::Wgpu(d) => d
                 .presenter(target, width, height)
+                .map(Box::new)
                 .map(PresenterDriver::Wgpu)
                 .map(Presenter),
             #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
@@ -375,12 +400,22 @@ impl WgpuDisplay {
             cache: self.passes.pipeline_cache(),
         });
         self.passes.note_pipeline_compiled();
+        let uniform = self.buffer("blit frame", &[0; 64], wgpu::BufferUsages::UNIFORM);
+        let blank = self.buffer("blit blank", &[0; 16], wgpu::BufferUsages::STORAGE);
+        let overlay = self.buffer("blit overlay", &[0; 16], wgpu::BufferUsages::STORAGE);
         Ok(WgpuPresenter {
             surface,
             config,
             pipeline,
             layout,
             srgb: format.is_srgb(),
+            uniform,
+            blank,
+            overlay,
+            overlay_gen: 1,
+            overlay_key: None,
+            overlay_scratch: Vec::new(),
+            bind_group: None,
         })
     }
 
@@ -406,7 +441,7 @@ impl WgpuDisplay {
         let placement = placement(width, height, window_width, window_height);
         self.present_buffer(
             presenter,
-            Some(buffer),
+            Some((image.id, buffer)),
             enc,
             width,
             height,
@@ -442,7 +477,7 @@ impl WgpuDisplay {
     fn present_buffer(
         &self,
         presenter: &mut WgpuPresenter,
-        image_buffer: Option<&wgpu::Buffer>,
+        image_buffer: Option<(u64, &wgpu::Buffer)>,
         encoding: f32,
         width: u32,
         height: u32,
@@ -491,40 +526,77 @@ impl WgpuDisplay {
             }
             other => return Err(format!("no surface texture: {other:?}")),
         };
-        // Made once the frame has a texture, so each is destroyed.
-        let bytes: Vec<u8> = frame.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let uniform = self.buffer("blit frame", &bytes, wgpu::BufferUsages::UNIFORM);
-        let overlay_bytes: Vec<u8> = overlay
-            .map(|o| o.pixels.iter().flat_map(|p| p.to_le_bytes()).collect())
-            .unwrap_or_else(|| vec![0; 4]);
-        let overlay_buffer =
-            self.buffer("blit overlay", &overlay_bytes, wgpu::BufferUsages::STORAGE);
-        let blank = image_buffer
-            .is_none()
-            .then(|| self.buffer("blit blank", &[0; 16], wgpu::BufferUsages::STORAGE));
-        let image_binding = match (image_buffer, &blank) {
-            (Some(buf), _) => buf.as_entire_binding(),
-            (None, Some(buf)) => buf.as_entire_binding(),
-            (None, None) => unreachable!(),
+        let mut frame_bytes = [0u8; 64];
+        for (chunk, &v) in frame_bytes.chunks_exact_mut(4).zip(&frame) {
+            chunk.copy_from_slice(&v.to_le_bytes());
+        }
+        queue.write_buffer(&presenter.uniform, 0, &frame_bytes);
+        if let Some(o) = overlay
+            && !o.pixels.is_empty()
+        {
+            let byte_len = o.pixels.len() * 4;
+            let needed = (byte_len.max(16) as u64).div_ceil(16) * 16;
+            if needed > presenter.overlay.size() {
+                let grown = needed.next_power_of_two().max(4096);
+                let next = gpu_device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("blit overlay"),
+                    size: grown,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                presenter.bind_group = None;
+                let old = std::mem::replace(&mut presenter.overlay, next);
+                crate::wait::discard(old);
+                presenter.overlay_gen = presenter.overlay_gen.wrapping_add(1);
+                presenter.overlay_key = None;
+            }
+            let key = (o.width, o.height, hash_overlay_pixels(o.pixels));
+            if presenter.overlay_key != Some(key) {
+                presenter.overlay_scratch.clear();
+                presenter.overlay_scratch.reserve(byte_len);
+                for &p in o.pixels {
+                    presenter
+                        .overlay_scratch
+                        .extend_from_slice(&p.to_le_bytes());
+                }
+                queue.write_buffer(&presenter.overlay, 0, &presenter.overlay_scratch);
+                presenter.overlay_key = Some(key);
+            }
+        }
+        let (image_id, image_buf) = match image_buffer {
+            Some((id, buf)) => (id, buf),
+            None => (0, &presenter.blank),
         };
-        let bind_group = gpu_device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("entelechy blit"),
-            layout: &presenter.layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: image_binding,
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: overlay_buffer.as_entire_binding(),
-                },
-            ],
-        });
+        let cache_hit = presenter
+            .bind_group
+            .as_ref()
+            .is_some_and(|(id, ov_gen, _)| *id == image_id && *ov_gen == presenter.overlay_gen);
+        if !cache_hit {
+            let bg = gpu_device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("entelechy blit"),
+                layout: &presenter.layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: presenter.uniform.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: image_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: presenter.overlay.as_entire_binding(),
+                    },
+                ],
+            });
+            presenter.bind_group = Some((image_id, presenter.overlay_gen, bg));
+        }
+        let bind_group = &presenter
+            .bind_group
+            .as_ref()
+            .expect("blit bind group cached")
+            .2;
         let view = texture
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -549,17 +621,11 @@ impl WgpuDisplay {
                 multiview_mask: None,
             });
             pass.set_pipeline(&presenter.pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
+            pass.set_bind_group(0, bind_group, &[]);
             pass.draw(0..3, 0..1);
         }
         queue.submit(Some(encoder.finish()));
         self.waiter_control.note_activity();
-        // Read by this frame's blit alone.
-        crate::wait::discard(uniform);
-        crate::wait::discard(overlay_buffer);
-        if let Some(blank) = blank {
-            crate::wait::discard(blank);
-        }
         queue.present(texture);
         Ok(Some(placement))
     }
@@ -589,6 +655,22 @@ pub(crate) fn encoding_code(encoding: Encoding) -> Result<f32, String> {
             "pixel encoding `{other}` cannot be presented directly on the GPU"
         )),
     }
+}
+
+/// Fast 64-bit content digest over `0x00RRGGBB` overlay words so steady-state
+/// frames with an unchanged F10 HUD skip re-uploading hundreds of kilobytes.
+fn hash_overlay_pixels(pixels: &[u32]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (pixels.len() as u64);
+    let chunks = pixels.chunks_exact(2);
+    let rem = chunks.remainder();
+    for pair in chunks {
+        let word = u64::from(pair[0]) | (u64::from(pair[1]) << 32);
+        h = (h ^ word).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    if let Some(&tail) = rem.first() {
+        h = (h ^ u64::from(tail)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
 }
 
 #[cfg(test)]

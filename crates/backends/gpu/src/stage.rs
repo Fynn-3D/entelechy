@@ -486,7 +486,6 @@ impl WgpuBackend {
         let element_count = domain.count();
         let can_slice = indirect.is_none()
             && slice_limit < usize::MAX
-            && timing.is_none()
             && module.manifest.mode == Mode::Map
             && module.manifest.memories.is_empty()
             && !pipeline.emits;
@@ -501,6 +500,14 @@ impl WgpuBackend {
         };
         let (groups_x, groups_y, groups_z, fold, slice_at) = slices.remove(0);
         let further_slices = slices;
+        // A sliced map spans multiple command encoders and page drains, so it
+        // runs unstamped rather than mismatching the single-run timestamp slot
+        // or losing WebGPU TDR slicing while F10 is active.
+        let timing = if further_slices.is_empty() {
+            timing
+        } else {
+            None
+        };
         let batched = allow_batch && further_slices.is_empty();
         if !batched {
             self.batch.flush()?;

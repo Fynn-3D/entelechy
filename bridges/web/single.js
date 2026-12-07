@@ -583,7 +583,7 @@ class SinglePlayer {
       if (event.code) this.downByCode.set(event.code, key);
       this.startSound().catch(() => {});
       this.hand(() => this.key(key, true));
-      if (!this.running) this.run();
+      if (this.ready && !this.running) this.run();
     });
     window.addEventListener("keyup", (event) => {
       const key = (event.code && this.downByCode.get(event.code)) || codeKey(event);

@@ -410,6 +410,15 @@ struct Stamps {
     state: Arc<std::sync::atomic::AtomicU8>,
 }
 
+impl Drop for Stamps {
+    fn drop(&mut self) {
+        if crate::PAGE {
+            self.resolved.destroy();
+            self.read.destroy();
+        }
+    }
+}
+
 const WAITING: u8 = 0;
 const MAPPED: u8 = 1;
 const FAILED: u8 = 2;

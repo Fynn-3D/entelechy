@@ -173,6 +173,15 @@ wrote), `runtime` (`entelechy_single_bg.wasm`) and `bundle` (`Bundle::encode`).
     const script = document.createElement("script");
     script.textContent = playerSource;
     document.head.appendChild(script);
+    const onfail = (message) => {
+      if (!loading.isConnected) document.body.appendChild(loading);
+      loading.classList.remove("done");
+      loading.classList.add("failed");
+      badgeEl.textContent = "web · stopped";
+      whatEl.textContent = message;
+      actionsEl.textContent = "";
+      addAction("reload", true, () => location.reload());
+    };
     const player = await globalThis.EntelechySingle.start({
       glue,
       wasm,
@@ -184,13 +193,14 @@ wrote), `runtime` (`entelechy_single_bg.wasm`) and `bundle` (`Bundle::encode`).
       shown: document.getElementById("shown"),
       told,
       paint,
+      onfail,
     });
     globalThis.player = player;
     document.getElementById("view").focus();
     told(1, "");
     document.body.classList.add("ready");
     loading.classList.add("done");
-    setTimeout(() => loading.remove(), 350);
+    setTimeout(() => { if (!loading.classList.contains("failed")) loading.remove(); }, 350);
     player.run();
   } catch (error) {
     document.title = `Entelechy: ${error.message}`;

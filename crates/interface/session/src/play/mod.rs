@@ -337,6 +337,9 @@ pub struct Play {
     fault_place: Option<String>,
     stats: hud::Stats,
     panel: Option<hud::Panel>,
+    /// Key `(lines, scale, min_columns)` for the currently rasterized F10 HUD
+    /// `panel`, avoiding per-frame CPU bitmap rasterization between 4 Hz updates.
+    panel_cache: Option<(Vec<String>, u32, usize)>,
     reported: Reporting,
     /// A replay and when its first frame was shown.
     #[cfg(feature = "documents")]
@@ -406,6 +409,7 @@ impl Play {
             fault_place: None,
             stats: hud::Stats::default(),
             panel: None,
+            panel_cache: None,
             reported: Reporting::default(),
             #[cfg(feature = "documents")]
             replaying: None,
@@ -563,6 +567,7 @@ impl Play {
     pub fn set_hud(&mut self, session: &mut Session, on: bool) {
         self.hud = on;
         self.panel = None;
+        self.panel_cache = None;
         self.resting = false;
         session.set_clocked(on);
     }
@@ -612,6 +617,7 @@ impl Play {
                     self.resting = false;
                     self.hud = !self.hud;
                     self.panel = None;
+                    self.panel_cache = None;
                     // Its device time is clocked only while the line shows.
                     session.set_clocked(self.hud);
                 }
@@ -815,6 +821,7 @@ impl Play {
             && let Some(card) = &self.stage_card
         {
             let scale = view.scale.round().max(1.0) as u32;
+            self.panel_cache = None;
             self.panel = Some(hud::stage_card(card, scale));
             self.resting = !self.hud && card.progress.is_none();
             return Frame::Wait;
@@ -837,6 +844,7 @@ impl Play {
         {
             if let Some(card) = &self.stage_card {
                 let scale = view.scale.round().max(1.0) as u32;
+                self.panel_cache = None;
                 self.panel = Some(hud::stage_card(card, scale));
             }
             return Frame::Wait;
@@ -846,6 +854,7 @@ impl Play {
             && let Some(why) = session.why_no_scene()
         {
             self.failed(&format!("scene not loaded: {why}"), || None);
+            self.panel_cache = None;
             self.panel = Some(self.failure_overlay(session, &view));
             self.resting = session.is_quiescent();
             return Frame::Failed;
@@ -909,13 +918,15 @@ impl Play {
                     .unwrap_or_else(|| displayed(session, &report));
                 let sound = sound(session, &report);
                 self.fault_place = None;
-                self.panel = if self.hud {
-                    Some(self.panel_for(session, &report, picture, &context))
+                if self.hud {
+                    self.update_hud_panel(session, &report, picture, &context);
                 } else {
-                    self.stage_card
+                    self.panel_cache = None;
+                    self.panel = self
+                        .stage_card
                         .as_ref()
-                        .map(|card| hud::stage_card(card, view.scale.round().max(1.0) as u32))
-                };
+                        .map(|card| hud::stage_card(card, view.scale.round().max(1.0) as u32));
+                }
                 // The frame's own work on the processor: all of it but its
                 // waits for the device, which are the device's time, not
                 // its. The device's own time is its clock's, read for a
@@ -986,6 +997,7 @@ impl Play {
                 });
                 #[cfg(not(feature = "documents"))]
                 self.failed(&told, || None);
+                self.panel_cache = None;
                 self.panel = Some(self.failure_overlay(session, &view));
                 Frame::Failed
             }
@@ -1313,19 +1325,19 @@ impl Play {
         Replayed::Not
     }
 
-    /// The F10 panel: groups laid left to right as the window has room,
+    /// Updates the F10 panel: groups laid left to right as the window has room,
     /// each number in a fixed width, made again four times a second
-    /// (`hud::Stats::held`), the panel never narrowing: the smoothed
-    /// times; backend, window and the image shown; what ran; the Host's
-    /// memory and what a frame let go to make room; presenting; then the
-    /// nodes that kept the device busiest.
-    fn panel_for(
+    /// (`hud::Stats::held`), the panel never narrowing past its widest line
+    /// within the window: the smoothed times; backend, window and the image
+    /// shown; what ran; the Host's memory and what a frame let go to make room;
+    /// presenting; then the nodes that kept the device busiest.
+    fn update_hud_panel(
         &mut self,
         session: &Session,
         report: &Report,
         shown: Handle,
         context: &Context,
-    ) -> hud::Panel {
+    ) {
         let host = session.runtime().host();
         let (width, height) = host.image_size(shown).unwrap_or((0, 0));
         let fused: usize = report
@@ -1404,9 +1416,11 @@ impl Play {
                 if self.paused() { " paused" } else { "" }
             ),
         ];
-        // As many groups to a line as the window has room for.
+        // As many groups to a line as the physical window width has room for
+        // (`context.window` is already in physical pixels on native and web).
         let scale = context.scale.round().max(1.0) as u32;
-        let columns = ((context.window[0] * context.scale) as u32 / (6 * scale)).max(40) as usize;
+        let columns =
+            ((context.window[0] as u32).saturating_sub(scale) / (6 * scale)).max(40) as usize;
         let said = self.stats.held(|stats| {
             let mut first = vec![stats.times()];
             first.extend(groups);
@@ -1415,7 +1429,19 @@ impl Play {
             said.extend(hud::flow(&stats.busiest(12), columns));
             said
         });
-        hud::lines_at_least(&said, scale, self.stats.widest())
+        let min_cols = self.stats.widest().min(columns);
+        if self.panel.is_some()
+            && self
+                .panel_cache
+                .as_ref()
+                .is_some_and(|(prev, prev_scale, prev_cols)| {
+                    *prev_scale == scale && *prev_cols == min_cols && prev == &said
+                })
+        {
+            return;
+        }
+        self.panel = Some(hud::lines_at_least(&said, scale, min_cols));
+        self.panel_cache = Some((said, scale, min_cols));
     }
 }
 
@@ -1749,5 +1775,39 @@ output sound <- snd.result to sound;
         assert_eq!(words.len(), 8);
         assert_eq!(f32::from_bits(words[0]), 0.25);
         assert_eq!(f32::from_bits(words[1]), -0.25);
+    }
+
+    #[cfg(feature = "documents")]
+    #[test]
+    fn f10_panel_fits_physical_window_on_hidpi() {
+        fn zero_clock() -> f64 {
+            0.0
+        }
+        let store = std::sync::Arc::new(crate::Memory::default());
+        let scene = std::path::Path::new("scene.esn");
+        store.put(
+            scene,
+            b"node k: kernel { requires { field.write; } output result: Image; domain = vec2(4, 4); compute { return vec4(0.0, 0.0, 0.0, 1.0); } }\noutput result <- k.result;\n"
+                .to_vec(),
+        );
+        let runtime = crate::Session::runtime_for("cpu", crate::Limits::default()).unwrap();
+        let mut session = crate::Session::open_in(store, scene, None, runtime);
+        let _ = session.sync();
+        let mut play = Play::new(zero_clock);
+        play.key(&mut session, "F10", true);
+        // 1440x900 @ 2x Retina passes physical pixels [2880, 1800] and scale 2.0.
+        let view = View {
+            window: [2880.0, 1800.0],
+            scale: 2.0,
+            rate: 0.0,
+            queued: 0,
+        };
+        assert!(matches!(play.frame(&mut session, view), Frame::Shown(_)));
+        let panel = play.panel().expect("F10 panel rendered");
+        assert!(
+            panel.width <= 2880,
+            "F10 panel width {} must fit inside physical 2880px Retina window",
+            panel.width
+        );
     }
 }
