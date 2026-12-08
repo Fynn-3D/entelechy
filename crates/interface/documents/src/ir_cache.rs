@@ -155,6 +155,33 @@ pub fn export_pack(digests: &[[u8; 32]]) -> Vec<u8> {
     entelechy_ir::binary::encode_pack(&entries)
 }
 
+/// Encodes every currently memory-cached module whose [`KernelId`] appears in
+/// `ids` (or all memory-cached modules when `ids` is `None`) into one
+/// deterministic pre-linked binary IR pack, returning `(bytes, module_count)`.
+pub fn export_pack_for_ids(ids: Option<&std::collections::BTreeSet<KernelId>>) -> (Vec<u8>, usize) {
+    let map = memory_store()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut entries: Vec<([u8; 32], &Validated)> = map
+        .iter()
+        .filter(|(_, module)| ids.is_none_or(|wanted| wanted.contains(&module.manifest.id)))
+        .map(|(digest, module)| (*digest, module))
+        .collect();
+    entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+    let count = entries.len();
+    let bytes = entelechy_ir::binary::encode_pack(&entries);
+    (bytes, count)
+}
+
+/// Number of validated IR modules currently held in the process-wide L1 memory
+/// cache.
+pub fn memory_len() -> usize {
+    memory_store()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .len()
+}
+
 fn insert_memory(digest: [u8; 32], module: Validated) {
     let mut map = memory_store()
         .write()

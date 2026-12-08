@@ -57,6 +57,7 @@ pub(crate) fn delivery_tools() -> Vec<ToolSpec> {
                     "list": { "type": "boolean", "description": "List available Creation Organs discovered in `ENTELECHY_ORGANS`, `--organs`, and `dirs`." },
                     "mount": { "type": "string", "description": "Organ id from `ENTELECHY_ORGANS`, path to a `.json` organ archive, or path to a local organ directory." },
                     "unmount": { "type": "boolean", "description": "Unmount the active organ and return to idle mode." },
+                    "pack_ir": { "type": "string", "description": "Write a pre-linked binary IR pack (`organ.ir`) for the active local session's compiled Kernels to this path so future mounts skip IR compilation." },
                     "dirs": { "type": "array", "items": { "type": "string" }, "description": "Optional extra directories (or `.json` archive files) to search for this call." },
                     "local": { "type": "boolean", "description": "When attached to a live Player, pass `true` to mount into a local headless session instead of switching the Player window." },
                     "backend": { "type": "string", "enum": ["jit", "gpu", "cpu"], "description": "Execution backend for a local session (defaults to CLI `--backend` or `jit`)." },
@@ -457,11 +458,43 @@ impl LocalMcpHost {
 
         let unmount = args.get("unmount").and_then(Json::as_bool).unwrap_or(false);
         let list = args.get("list").and_then(Json::as_bool).unwrap_or(false);
+        let pack_ir = args
+            .get("pack_ir")
+            .and_then(Json::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let mount = args
             .get("mount")
             .and_then(Json::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty());
+
+        if let Some(pack_path) = pack_ir {
+            if mount.is_some() || unmount {
+                return Err(
+                    json!({ "message": "`pack_ir` cannot be combined with `mount` or `unmount`" }),
+                );
+            }
+            let Target::Local(session) = &self.target else {
+                return Err(json!({
+                    "message": "`pack_ir` requires an active local session; mount the organ with `local: true` first",
+                }));
+            };
+            let (bytes, modules) = session.export_ir_pack();
+            let out_path = PathBuf::from(pack_path);
+            if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| json!({ "message": format!("{}: {e}", parent.display()) }))?;
+            }
+            std::fs::write(&out_path, &bytes)
+                .map_err(|e| json!({ "message": format!("{}: {e}", out_path.display()) }))?;
+            return Ok(json!({
+                "ok": true,
+                "path": out_path.display().to_string(),
+                "modules": modules,
+                "bytes": bytes.len(),
+            }));
+        }
 
         if unmount {
             if mount.is_some() {
@@ -573,6 +606,7 @@ impl LocalMcpHost {
             None => None,
         };
 
+        let cache_before = entelechy_session::ir_cache::stats();
         let prepared = entelechy_protocol::organ::prepare_organ(spec, &search_dirs, opts.store())
             .map_err(|m| json!({ "message": m }))?;
         let organ_info = prepared.info.clone();
@@ -592,6 +626,8 @@ impl LocalMcpHost {
             .restrict_reads()
             .map_err(|m| json!({ "message": m }))?;
         let sync_events = session.sync();
+        let cache_after = entelechy_session::ir_cache::stats();
+        let overlay_files = session.overlay_relative_paths();
         let errors: Vec<String> = sync_events
             .iter()
             .filter(|e| {
@@ -613,12 +649,15 @@ impl LocalMcpHost {
         );
         out.insert(
             "organ".to_owned(),
+            entelechy_protocol::organ::organ_info_json(&organ_info, &overlay_files),
+        );
+        out.insert(
+            "ir_cache".to_owned(),
             json!({
-                "id": organ_info.id,
-                "title": organ_info.title,
-                "source": organ_info.source.display().to_string(),
-                "base_files_count": organ_info.base_files_count,
-                "editable_defaults": organ_info.editable_defaults,
+                "memory_hits": cache_after.memory_hits.saturating_sub(cache_before.memory_hits),
+                "disk_hits": cache_after.disk_hits.saturating_sub(cache_before.disk_hits),
+                "misses": cache_after.misses.saturating_sub(cache_before.misses),
+                "pack_seeded": cache_after.pack_seeded.saturating_sub(cache_before.pack_seeded),
             }),
         );
         if !errors.is_empty() {

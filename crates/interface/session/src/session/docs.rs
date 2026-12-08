@@ -740,6 +740,23 @@ impl Session {
         self.backing.docs().organ.as_ref()
     }
 
+    /// Exports a deterministic pre-linked binary IR pack containing every
+    /// cached validated IR module for this session's published non-native
+    /// Kernels. The returned bytes can be saved as `organ.ir` or embedded in a
+    /// `.json` organ archive's `ir_cache` field for instant zero-compile mounts.
+    pub fn export_ir_pack(&self) -> (Vec<u8>, usize) {
+        let ids: BTreeSet<KernelId> = self
+            .runtime
+            .kernels()
+            .filter(|v| v.native().is_none())
+            .map(|v| v.id().clone())
+            .collect();
+        if ids.is_empty() {
+            return (entelechy_documents::ir_cache::export_pack(&[]), 0);
+        }
+        entelechy_documents::ir_cache::export_pack_for_ids(Some(&ids))
+    }
+
     /// Relative paths (forward slashes) currently written in the topmost
     /// writable [`crate::Kept`] overlay.
     pub fn overlay_relative_paths(&self) -> Vec<String> {

@@ -130,6 +130,12 @@ pub struct OrganInfo {
     pub base_files_count: usize,
     /// Relative paths seeded into the editable overlay by default (e.g. `["recipe.txt"]`).
     pub editable_defaults: Vec<String>,
+    /// Optional creator/AI quick-start guide bundled with the organ (`guide`
+    /// field in manifest/archive or sibling `ORGAN.md` / `GUIDE.md`).
+    pub guide: Option<String>,
+    /// Count of pre-linked validated IR modules seeded into the shared IR cache
+    /// when this organ was mounted.
+    pub seeded_ir_modules: usize,
 }
 
 /// Complete portable snapshot of the active scene project's documents, local

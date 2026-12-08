@@ -826,14 +826,10 @@ impl WindowHooks for DevHooks {
                         });
                         if let Some(organ) = runner.session.organ_info() {
                             answer["title"] = json!(organ.title);
-                            answer["organ"] = json!({
-                                "id": organ.id,
-                                "title": organ.title,
-                                "source": organ.source.display().to_string(),
-                                "base_files_count": organ.base_files_count,
-                                "editable_defaults": organ.editable_defaults,
-                                "overlay_files": runner.session.overlay_relative_paths(),
-                            });
+                            answer["organ"] = entelechy_protocol::organ::organ_info_json(
+                                organ,
+                                &runner.session.overlay_relative_paths(),
+                            );
                         }
                         opened
                             .reply

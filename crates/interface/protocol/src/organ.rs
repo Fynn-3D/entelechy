@@ -23,6 +23,12 @@ use entelechy_session::{Kept, OrganInfo, Store};
 /// (colon-separated on Unix, semicolon-separated on Windows).
 pub const ORGANS_ENV: &str = "ENTELECHY_ORGANS";
 
+/// Maximum UTF-8 byte length retained for an organ's bundled quick-start guide.
+pub const MAX_GUIDE_BYTES: usize = 16 * 1024;
+
+/// Maximum byte size accepted when auto-seeding a sibling `organ.ir` pack.
+const MAX_IR_PACK_BYTES: u64 = 64 * 1024 * 1024;
+
 /// Summary of one Creation Organ discovered in an organ search directory.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiscoveredOrgan {
@@ -42,6 +48,10 @@ pub struct DiscoveredOrgan {
     pub editable_defaults: Vec<String>,
     /// Number of files inside an archive's read-only base (`0` for direct directories).
     pub base_files_count: usize,
+    /// Optional creator/AI quick-start guide bundled with the organ.
+    pub guide: Option<String>,
+    /// Whether this organ carries a pre-linked binary IR pack (`ir_cache` or `organ.ir`).
+    pub has_ir_cache: bool,
 }
 
 impl DiscoveredOrgan {
@@ -54,6 +64,8 @@ impl DiscoveredOrgan {
             "source": self.source.display().to_string(),
             "scene": self.scene,
             "editable_defaults": self.editable_defaults,
+            "has_guide": self.guide.is_some(),
+            "has_ir_cache": self.has_ir_cache,
         });
         if self.base_files_count > 0 {
             out["base_files_count"] = json!(self.base_files_count);
@@ -61,8 +73,32 @@ impl DiscoveredOrgan {
         if let Some((w, h)) = self.window {
             out["window"] = json!([w, h]);
         }
+        if let Some(summary) = self.guide.as_deref().and_then(guide_summary) {
+            out["guide_summary"] = json!(summary);
+        }
         out
     }
+}
+
+/// Consistent wire JSON representation of a mounted [`OrganInfo`] plus active
+/// editable overlay paths, shared across `status`, `document`, `open`, and MCP
+/// `organ({ mount })`.
+pub fn organ_info_json(organ: &OrganInfo, overlay_files: &[String]) -> Json {
+    let mut out = json!({
+        "id": organ.id,
+        "title": organ.title,
+        "source": organ.source.display().to_string(),
+        "base_files_count": organ.base_files_count,
+        "editable_defaults": organ.editable_defaults,
+        "overlay_files": overlay_files,
+    });
+    if let Some(guide) = &organ.guide {
+        out["guide"] = json!(guide);
+    }
+    if organ.seeded_ir_modules > 0 {
+        out["seeded_ir_modules"] = json!(organ.seeded_ir_modules);
+    }
+    out
 }
 
 /// Ready-to-open Creation Organ: a read-only base wrapped in a writable
@@ -215,12 +251,16 @@ pub fn mount_scene_overlay(
         .unwrap_or("scene")
         .to_owned();
     let overlay = Arc::new(Kept::new(base_store));
+    let guide = read_dir_guide(&[dir]);
+    let seeded_ir_modules = seed_dir_ir_pack(dir, dir);
     let info = OrganInfo {
         id: id.clone(),
         title: id,
         source: dir.to_path_buf(),
         base_files_count: 0,
         editable_defaults: Vec::new(),
+        guide,
+        seeded_ir_modules,
     };
     Ok(PreparedOrgan {
         store: overlay,
@@ -275,6 +315,8 @@ fn inspect_archive(path: &Path) -> Result<DiscoveredOrgan, String> {
     let window = parse_window(obj.get("window"));
     let scene_dir = Path::new(scene).parent().unwrap_or_else(|| Path::new(""));
     let editable_defaults = extract_editable_default_keys(obj.get("editable_defaults"), scene_dir);
+    let guide = extract_archive_guide(obj, files, scene_dir);
+    let has_ir_cache = obj.get("ir_cache").is_some() || sibling_archive_ir(path).is_file();
     Ok(DiscoveredOrgan {
         id,
         title,
@@ -284,6 +326,8 @@ fn inspect_archive(path: &Path) -> Result<DiscoveredOrgan, String> {
         window,
         editable_defaults,
         base_files_count: files.len(),
+        guide,
+        has_ir_cache,
     })
 }
 
@@ -330,8 +374,15 @@ fn inspect_directory(dir: &Path) -> Result<DiscoveredOrgan, String> {
             .unwrap_or_else(|| id.clone());
         let window = parse_window(obj.get("window"));
         let scene_dir = Path::new(&scene).parent().unwrap_or_else(|| Path::new(""));
+        let scene_dir_abs = canon_dir.join(scene_dir);
         let editable_defaults =
             extract_editable_default_keys(obj.get("editable_defaults"), scene_dir);
+        let guide = obj
+            .get("guide")
+            .and_then(Json::as_str)
+            .and_then(clamp_guide)
+            .or_else(|| read_dir_guide(&[&canon_dir, &scene_dir_abs]));
+        let has_ir_cache = has_dir_ir_pack(&canon_dir, &scene_dir_abs);
         return Ok(DiscoveredOrgan {
             id,
             title,
@@ -341,6 +392,8 @@ fn inspect_directory(dir: &Path) -> Result<DiscoveredOrgan, String> {
             window,
             editable_defaults,
             base_files_count: 0,
+            guide,
+            has_ir_cache,
         });
     }
     let Some(scene) = default_dir_scene(&canon_dir, &dir_name) else {
@@ -349,6 +402,8 @@ fn inspect_directory(dir: &Path) -> Result<DiscoveredOrgan, String> {
             canon_dir.display()
         ));
     };
+    let guide = read_dir_guide(&[&canon_dir]);
+    let has_ir_cache = has_dir_ir_pack(&canon_dir, &canon_dir);
     Ok(DiscoveredOrgan {
         id: dir_name.clone(),
         title: dir_name,
@@ -358,6 +413,8 @@ fn inspect_directory(dir: &Path) -> Result<DiscoveredOrgan, String> {
         window: None,
         editable_defaults: Vec::new(),
         base_files_count: 0,
+        guide,
+        has_ir_cache,
     })
 }
 
@@ -384,6 +441,7 @@ fn mount_directory(dir: &Path, base_store: Arc<dyn Store>) -> Result<PreparedOrg
     }
     let overlay = Arc::new(Kept::new(base_store));
     let scene_dir = scene_path.parent().unwrap_or(&meta.source);
+    let seeded_ir_modules = seed_dir_ir_pack(&meta.source, scene_dir);
     for rel in &meta.editable_defaults {
         let p = scene_dir.join(rel);
         if let Ok(bytes) = std::fs::read(&p) {
@@ -396,6 +454,8 @@ fn mount_directory(dir: &Path, base_store: Arc<dyn Store>) -> Result<PreparedOrg
         source: meta.source,
         base_files_count: 0,
         editable_defaults: meta.editable_defaults,
+        guide: meta.guide,
+        seeded_ir_modules,
     };
     Ok(PreparedOrgan {
         store: overlay,
@@ -496,12 +556,17 @@ fn mount_archive(path: &Path, base_store: Arc<dyn Store>) -> Result<PreparedOrga
     editable_defaults.sort();
     editable_defaults.dedup();
 
+    let guide = extract_archive_guide(obj, files, scene_dir_rel);
+    let seeded_ir_modules = seed_archive_ir_pack(path, obj);
+
     let info = OrganInfo {
         id,
         title,
         source: std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
         base_files_count: files.len(),
         editable_defaults,
+        guide,
+        seeded_ir_modules,
     };
     Ok(PreparedOrgan {
         store: overlay,
@@ -717,4 +782,139 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
         return Err("truncated base64 input".to_owned());
     }
     Ok(out)
+}
+
+fn clamp_guide(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() <= MAX_GUIDE_BYTES {
+        return Some(trimmed.to_owned());
+    }
+    let mut end = MAX_GUIDE_BYTES;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(trimmed[..end].to_owned())
+}
+
+fn guide_summary(guide: &str) -> Option<String> {
+    let line = guide
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with('#'))
+        .or_else(|| {
+            guide
+                .lines()
+                .map(|l| l.trim().trim_start_matches('#').trim())
+                .find(|l| !l.is_empty())
+        })?;
+    let mut chars = line.chars();
+    let short: String = chars.by_ref().take(160).collect();
+    if chars.next().is_some() {
+        Some(format!("{short}..."))
+    } else {
+        Some(short)
+    }
+}
+
+fn read_dir_guide(dirs: &[&Path]) -> Option<String> {
+    for dir in dirs {
+        for name in ["ORGAN.md", "GUIDE.md"] {
+            let p = dir.join(name);
+            if p.is_file()
+                && let Ok(text) = std::fs::read_to_string(&p)
+                && let Some(guide) = clamp_guide(&text)
+            {
+                return Some(guide);
+            }
+        }
+    }
+    None
+}
+
+fn extract_archive_guide(
+    obj: &serde_json::Map<String, Json>,
+    files: &serde_json::Map<String, Json>,
+    scene_dir_rel: &Path,
+) -> Option<String> {
+    if let Some(guide) = obj
+        .get("guide")
+        .and_then(Json::as_str)
+        .and_then(clamp_guide)
+    {
+        return Some(guide);
+    }
+    let mut candidates = vec!["ORGAN.md".to_owned(), "GUIDE.md".to_owned()];
+    if !scene_dir_rel.as_os_str().is_empty() {
+        let prefix = scene_dir_rel.to_string_lossy().replace('\\', "/");
+        candidates.push(format!("{prefix}/ORGAN.md"));
+        candidates.push(format!("{prefix}/GUIDE.md"));
+    }
+    for key in candidates {
+        if let Some(entry) = files.get(&key)
+            && let Some(text) = entry.as_str()
+            && let Some(guide) = clamp_guide(text)
+        {
+            return Some(guide);
+        }
+    }
+    None
+}
+
+fn sibling_archive_ir(archive_path: &Path) -> PathBuf {
+    archive_path.with_extension("ir")
+}
+
+fn has_dir_ir_pack(organ_dir: &Path, scene_dir: &Path) -> bool {
+    organ_dir.join("organ.ir").is_file()
+        || (scene_dir != organ_dir && scene_dir.join("organ.ir").is_file())
+}
+
+fn seed_ir_pack_file(path: &Path) -> usize {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return 0;
+    };
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_IR_PACK_BYTES {
+        return 0;
+    }
+    let Ok(bytes) = std::fs::read(path) else {
+        return 0;
+    };
+    entelechy_session::ir_cache::seed_pack(&bytes).unwrap_or(0)
+}
+
+fn seed_dir_ir_pack(organ_dir: &Path, scene_dir: &Path) -> usize {
+    let primary = organ_dir.join("organ.ir");
+    if primary.is_file() {
+        return seed_ir_pack_file(&primary);
+    }
+    if scene_dir != organ_dir {
+        let secondary = scene_dir.join("organ.ir");
+        if secondary.is_file() {
+            return seed_ir_pack_file(&secondary);
+        }
+    }
+    0
+}
+
+fn seed_archive_ir_pack(archive_path: &Path, obj: &serde_json::Map<String, Json>) -> usize {
+    if let Some(val) = obj.get("ir_cache") {
+        let b64 = val.as_str().or_else(|| {
+            val.as_object()
+                .and_then(|o| o.get("base64"))
+                .and_then(Json::as_str)
+        });
+        if let Some(b64) = b64
+            && let Ok(bytes) = decode_base64(b64)
+        {
+            return entelechy_session::ir_cache::seed_pack(&bytes).unwrap_or(0);
+        }
+    }
+    let sibling = sibling_archive_ir(archive_path);
+    if sibling.is_file() {
+        return seed_ir_pack_file(&sibling);
+    }
+    0
 }

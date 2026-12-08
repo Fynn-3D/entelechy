@@ -1729,4 +1729,118 @@ output sound <- apu.result to sound;
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn self_describing_organs_expose_guide_and_seed_prelinked_ir_packs() {
+        let dir = std::env::temp_dir().join(format!(
+            "entelechy-protocol-organ-self-describing-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dir_organ = dir.join("forge_lab");
+        std::fs::create_dir_all(&dir_organ).unwrap();
+        let scene_text = concat!(
+            "kernel forge.pulse@1 {\n",
+            "    requires { field.write; }\n",
+            "    output result: Rows<Float>;\n",
+            "    compute { return 42.0; }\n",
+            "}\n",
+            "node p: forge.pulse@1 { domain = 4; }\n",
+            "output result <- p.result;\n",
+        );
+        std::fs::write(dir_organ.join("scene.esn"), scene_text).unwrap();
+        std::fs::write(
+            dir_organ.join("ORGAN.md"),
+            "# Forge Lab\n\nEdit `recipe.txt` or tweak params to sculpt live.\n",
+        )
+        .unwrap();
+
+        // 1) Open once to compile and export a deterministic pre-linked `organ.ir` pack.
+        let runtime = entelechy_session::Warm::open("cpu", entelechy_session::Limits::default())
+            .unwrap()
+            .runtime();
+        let disk: std::sync::Arc<dyn entelechy_session::Store> =
+            std::sync::Arc::new(entelechy_session::Disk::default());
+        let mut seed_session = Session::open_in(disk, &dir_organ.join("scene.esn"), None, runtime);
+        seed_session.sync();
+        let (pack_bytes, pack_count) = seed_session.export_ir_pack();
+        assert_eq!(pack_count, 1);
+        assert!(!pack_bytes.is_empty());
+        std::fs::write(dir_organ.join("organ.ir"), &pack_bytes).unwrap();
+
+        // 2) Also write a portable `.json` organ archive carrying both `guide` and `ir_cache`.
+        let archive_path = dir.join("packed_forge.json");
+        let archive = json!({
+            "id": "packed_forge",
+            "title": "Packed Forge",
+            "scene": "scene.esn",
+            "guide": "Use `compose` on `scene.esn` to sculpt meshes in 60 FPS.",
+            "ir_cache": entelechy_formats::base64::base64(&pack_bytes),
+            "files": {
+                "scene.esn": scene_text
+            }
+        });
+        std::fs::write(
+            &archive_path,
+            serde_json::to_string_pretty(&archive).unwrap(),
+        )
+        .unwrap();
+
+        // 3) Discovery reports `has_guide`, `guide_summary`, and `has_ir_cache` for both.
+        let discovered = crate::organ::discover_organs(std::slice::from_ref(&dir));
+        assert_eq!(discovered.len(), 2);
+        let dir_item = discovered.iter().find(|o| o.id == "forge_lab").unwrap();
+        assert!(dir_item.guide.as_deref().unwrap().contains("Forge Lab"));
+        assert!(dir_item.has_ir_cache);
+        let dir_json = dir_item.to_json();
+        assert_eq!(dir_json["has_guide"], true);
+        assert_eq!(dir_json["has_ir_cache"], true);
+        assert!(
+            dir_json["guide_summary"]
+                .as_str()
+                .unwrap()
+                .contains("Edit `recipe.txt`")
+        );
+
+        let arc_item = discovered.iter().find(|o| o.id == "packed_forge").unwrap();
+        assert!(arc_item.has_ir_cache);
+        assert_eq!(arc_item.to_json()["has_guide"], true);
+
+        // 4) Mounting the packed archive seeds the IR cache and surfaces `guide` + `seeded_ir_modules` in `status`.
+        let base_store: std::sync::Arc<dyn entelechy_session::Store> =
+            std::sync::Arc::new(entelechy_session::Disk::default());
+        let prepared =
+            crate::organ::prepare_organ("packed_forge", std::slice::from_ref(&dir), base_store)
+                .unwrap();
+        assert_eq!(prepared.info.seeded_ir_modules, 1);
+        assert!(prepared.info.guide.as_deref().unwrap().contains("60 FPS"));
+        let rt2 = entelechy_session::Warm::open("cpu", entelechy_session::Limits::default())
+            .unwrap()
+            .runtime();
+        let mut mounted = Session::open_in(prepared.store, &prepared.scene, None, rt2);
+        mounted.set_organ_info(Some(prepared.info));
+        mounted.sync();
+        let st = handle(&mut mounted, &json!({ "op": "status" })).unwrap();
+        assert_eq!(st["organ"]["seeded_ir_modules"], 1);
+        assert!(
+            st["organ"]["guide"]
+                .as_str()
+                .unwrap()
+                .contains("sculpt meshes")
+        );
+        assert!(st["ir_cache"]["entries"].as_u64().unwrap() >= 1);
+        assert!(st["ir_cache"]["pack_seeded"].as_u64().unwrap() >= 1);
+
+        // 5) Corrupt `organ.ir` bytes degrade gracefully (zero seeded modules, scene still mounts).
+        std::fs::write(dir_organ.join("organ.ir"), b"corrupt-ir-bytes").unwrap();
+        let base_store2: std::sync::Arc<dyn entelechy_session::Store> =
+            std::sync::Arc::new(entelechy_session::Disk::default());
+        let prep_dir =
+            crate::organ::prepare_organ("forge_lab", std::slice::from_ref(&dir), base_store2)
+                .unwrap();
+        assert_eq!(prep_dir.info.seeded_ir_modules, 0);
+        assert!(prep_dir.info.guide.is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

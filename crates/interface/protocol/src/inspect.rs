@@ -10,6 +10,7 @@ use crate::wire::{failure, graph_json, manifest_json};
 
 /// The session at a glance, and the versions it speaks.
 pub(crate) fn status(session: &Session) -> Result<Json, Json> {
+    let cache = entelechy_session::ir_cache::stats();
     let mut out = json!({
         "versions": versions(),
         "backend": session.runtime().backend_name(),
@@ -27,16 +28,16 @@ pub(crate) fn status(session: &Session) -> Result<Json, Json> {
         "grants": session.runtime().grants().iter().map(|c| c.name()).collect::<Vec<_>>(),
         "memory": memory_json(session),
         "last_frame": last_frame_json(session),
+        "ir_cache": {
+            "entries": entelechy_session::ir_cache::memory_len(),
+            "memory_hits": cache.memory_hits,
+            "disk_hits": cache.disk_hits,
+            "misses": cache.misses,
+            "pack_seeded": cache.pack_seeded,
+        },
     });
     if let Some(organ) = session.organ_info() {
-        out["organ"] = json!({
-            "id": organ.id,
-            "title": organ.title,
-            "source": organ.source.display().to_string(),
-            "base_files_count": organ.base_files_count,
-            "editable_defaults": organ.editable_defaults,
-            "overlay_files": session.overlay_relative_paths(),
-        });
+        out["organ"] = crate::organ::organ_info_json(organ, &session.overlay_relative_paths());
     }
     Ok(out)
 }
@@ -460,14 +461,7 @@ pub(crate) fn document(session: &Session, request: &Request) -> Result<Json, Jso
             "in_memory_kernels": in_memory,
         });
         if let Some(organ) = &snap.organ {
-            out["organ"] = json!({
-                "id": organ.id,
-                "title": organ.title,
-                "source": organ.source.display().to_string(),
-                "base_files_count": organ.base_files_count,
-                "editable_defaults": organ.editable_defaults,
-                "overlay_files": snap.overlay_files,
-            });
+            out["organ"] = crate::organ::organ_info_json(organ, &snap.overlay_files);
         }
         if all {
             out["folded_kernels"] = json!(snap.folded_kernels);
