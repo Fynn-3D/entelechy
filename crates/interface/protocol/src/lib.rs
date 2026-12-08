@@ -780,6 +780,141 @@ output result <- pic.result;
     }
 
     #[test]
+    fn trial_branches_competes_parallel_worlds_and_promotes_winner_atomically() {
+        let (dir, mut session) = session("trial_branches");
+        let base_scene = "param gain: Float = 1.0;\nnode gradient: kernel { requires { field.write; } param gain: Float = 1.0; output result: Image; domain = vec2(8, 8); compute { return vec4(0.2 * gain, coord().y / 8.0, 0.2, 1.0); } }\noutput result <- gradient.result;\n";
+        std::fs::write(dir.join("scene.esn"), base_scene).unwrap();
+        session.sync();
+        handle(&mut session, &json!({ "op": "evaluate", "time": 0.0 })).unwrap();
+
+        let broken_scene = "param gain: Float = 1.0;\nnode gradient: kernel { requires { field.write; } output result: Image; domain = vec2(8, 8); compute { return missing_var; } }\noutput result <- gradient.result;\n";
+        let nan_scene = "param gain: Float = 1.0;\nnode gradient: kernel { requires { field.write; } param gain: Float = 1.0; output result: Image; domain = vec2(8, 8); compute { let v = if icoord().x == 2 && icoord().y == 1 { 0.0 / 0.0 } else { 0.2 }; return vec4(v, 0.2, 0.2, 1.0); } }\noutput result <- gradient.result;\n";
+        let subtle_scene = "param gain: Float = 1.0;\nnode gradient: kernel { requires { field.write; } param gain: Float = 1.0; output result: Image; domain = vec2(8, 8); compute { return vec4(0.25 * gain, coord().y / 8.0, 0.2, 1.0); } }\noutput result <- gradient.result;\n";
+        let bold_scene = "param gain: Float = 1.0;\nnode gradient: kernel { requires { field.write; } param gain: Float = 1.0; output result: Image; domain = vec2(8, 8); compute { return vec4(0.45 * gain, coord().y / 8.0, 0.8, 1.0); } }\noutput result <- gradient.result;\n";
+
+        // 1) Four competing branches: compile fail + NaN fail + subtle + bold.
+        //    Under `select: "max_diff"` with `commit: true`, `bold` wins and
+        //    promotes both its scene document and its parameter override.
+        let res = handle(
+            &mut session,
+            &json!({
+                "op": "trial",
+                "select": "max_diff",
+                "commit": true,
+                "branches": [
+                    { "name": "broken", "text": broken_scene },
+                    { "name": "nan_boom", "text": nan_scene },
+                    { "name": "subtle", "text": subtle_scene },
+                    { "name": "bold", "text": bold_scene, "params": { "gain": 2.0 } }
+                ]
+            }),
+        )
+        .unwrap();
+        assert_eq!(res["passed"], true);
+        assert_eq!(res["select"], "max_diff");
+        assert_eq!(res["winner"], "bold");
+        assert_eq!(res["passed_count"], 2);
+        assert_eq!(res["failed_count"], 2);
+        assert_eq!(res["committed"], true);
+        assert_eq!(res["written"], true);
+        assert_eq!(res["params"]["gain"], json!(2.0));
+        assert!(res["ir_cache"]["memory_hits"].as_u64().is_some());
+
+        let reports = res["branches"].as_array().unwrap();
+        assert_eq!(reports.len(), 4);
+        assert_eq!(reports[0]["name"], "broken");
+        assert_eq!(reports[0]["passed"], false);
+        assert_eq!(reports[0]["selected"], false);
+        assert_eq!(reports[1]["name"], "nan_boom");
+        assert_eq!(reports[1]["passed"], false);
+        assert_eq!(reports[1]["trace"]["at"], json!([2, 1, 0]));
+        assert_eq!(reports[2]["name"], "subtle");
+        assert_eq!(reports[2]["passed"], true);
+        assert_eq!(reports[2]["selected"], false);
+        assert_eq!(reports[3]["name"], "bold");
+        assert_eq!(reports[3]["passed"], true);
+        assert_eq!(reports[3]["selected"], true);
+
+        // Live disk + param both reflect the winning branch.
+        assert_eq!(
+            std::fs::read_to_string(dir.join("scene.esn")).unwrap(),
+            bold_scene
+        );
+        let graph = handle(&mut session, &json!({ "op": "graph" })).unwrap();
+        assert_eq!(graph["params"][0]["name"], "gain");
+        assert_eq!(graph["params"][0]["value"], json!(2.0));
+
+        // 2) Param-only parallel sweep (no document edits) commits winner param
+        //    without writing disk.
+        let sweep = handle(
+            &mut session,
+            &json!({
+                "op": "trial",
+                "select": "warm",
+                "commit": true,
+                "branches": [
+                    { "name": "cool", "params": { "gain": 0.5 } },
+                    { "name": "warm", "params": { "gain": 1.75 } }
+                ]
+            }),
+        )
+        .unwrap();
+        assert_eq!(sweep["passed"], true);
+        assert_eq!(sweep["winner"], "warm");
+        assert_eq!(sweep["committed"], true);
+        assert_eq!(sweep["written"], false);
+        assert_eq!(sweep["params"]["gain"], json!(1.75));
+        let graph = handle(&mut session, &json!({ "op": "graph" })).unwrap();
+        assert_eq!(graph["params"][0]["value"], json!(1.75));
+
+        // 3) When all branches fail, nothing is committed and live state is untouched.
+        let all_bad = handle(
+            &mut session,
+            &json!({
+                "op": "trial",
+                "commit": true,
+                "branches": [
+                    { "name": "a", "text": broken_scene },
+                    { "name": "b", "text": nan_scene }
+                ]
+            }),
+        )
+        .unwrap();
+        assert_eq!(all_bad["passed"], false);
+        assert!(all_bad["winner"].is_null());
+        assert_eq!(all_bad["committed"], false);
+        assert_eq!(all_bad["written"], false);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("scene.esn")).unwrap(),
+            bold_scene
+        );
+
+        // 4) Validation errors: duplicate names and unknown `select`.
+        let dup = handle(
+            &mut session,
+            &json!({
+                "op": "trial",
+                "branches": [
+                    { "name": "same", "params": { "gain": 1.0 } },
+                    { "name": "same", "params": { "gain": 2.0 } }
+                ]
+            }),
+        );
+        assert!(dup.is_err());
+        let bad_sel = handle(
+            &mut session,
+            &json!({
+                "op": "trial",
+                "select": "nonexistent",
+                "branches": [{ "name": "only", "params": { "gain": 1.0 } }]
+            }),
+        );
+        assert!(bad_sel.is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn status_last_frame_and_catalog_report_objective_facts() {
         let (dir, mut session) = session("status_catalog");
         // Add a local kernel file beside the scene for `catalog`.

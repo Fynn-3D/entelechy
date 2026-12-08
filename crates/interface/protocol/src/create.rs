@@ -118,9 +118,19 @@ pub(crate) fn resolve_changes(
     request: &Request,
     allow_empty: bool,
 ) -> Result<Vec<StagedChange>, Json> {
+    resolve_changes_from_value(session, request.json(), allow_empty)
+}
+
+/// Resolves document changes from any JSON object (top-level request or one
+/// speculative `trial` branch) against `session` without writing to the store.
+pub(crate) fn resolve_changes_from_value(
+    session: &Session,
+    value: &Json,
+    allow_empty: bool,
+) -> Result<Vec<StagedChange>, Json> {
     let has_any = ["text", "edits", "path", "documents", "expect"]
         .iter()
-        .any(|k| request.get(k).is_some());
+        .any(|k| value.get(*k).is_some());
     if !has_any && allow_empty {
         return Ok(Vec::new());
     }
@@ -129,11 +139,11 @@ pub(crate) fn resolve_changes(
         .file_name()
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| session.root().to_path_buf());
-    let items: Vec<&serde_json::Map<String, Json>> = match request.get("documents") {
+    let items: Vec<&serde_json::Map<String, Json>> = match value.get("documents") {
         Some(documents) => {
             if ["path", "text", "edits", "expect"]
                 .iter()
-                .any(|key| request.get(key).is_some())
+                .any(|key| value.get(*key).is_some())
             {
                 return Err(failure(
                     "`documents` carries each document's own `path`, `text` or `edits`, and `expect`; they stand in each, not beside it",
@@ -153,8 +163,7 @@ pub(crate) fn resolve_changes(
                 .collect::<Result<_, _>>()?
         }
         None => vec![
-            request
-                .json()
+            value
                 .as_object()
                 .ok_or_else(|| failure("a request is an object"))?,
         ],
@@ -577,16 +586,12 @@ fn apply_param_entry(
     })
 }
 
-fn param_batch(session: &mut Session, request: &Request) -> Result<Json, Json> {
-    let values = request
-        .field("values")?
-        .as_object()
-        .ok_or_else(|| failure("`values` must be an object mapping param names to values"))?;
-    if values.is_empty() {
-        return Err(failure("`values` must set at least one param"));
-    }
-    // Validate every entry before mutating any param so a partial error
-    // leaves the running scene untouched.
+/// Validates every `{name: value}` entry against `session` before applying any,
+/// returning the applied parameter map serialized as JSON.
+pub(crate) fn apply_param_map(
+    session: &mut Session,
+    values: &serde_json::Map<String, Json>,
+) -> Result<serde_json::Map<String, Json>, Json> {
     let mut validated = Vec::with_capacity(values.len());
     for (name, raw) in values {
         let (ty, given) = validate_param_entry(session, name, raw)?;
@@ -600,6 +605,18 @@ fn param_batch(session: &mut Session, request: &Request) -> Result<Json, Json> {
         let value = session.params().get(name).cloned().expect("just set");
         applied.insert(name.clone(), value_json(&value));
     }
+    Ok(applied)
+}
+
+fn param_batch(session: &mut Session, request: &Request) -> Result<Json, Json> {
+    let values = request
+        .field("values")?
+        .as_object()
+        .ok_or_else(|| failure("`values` must be an object mapping param names to values"))?;
+    if values.is_empty() {
+        return Err(failure("`values` must set at least one param"));
+    }
+    let applied = apply_param_map(session, values)?;
     session.claim_scene();
     let events = session.sync();
     Ok(json!({ "values": applied, "events": events_json(&events) }))

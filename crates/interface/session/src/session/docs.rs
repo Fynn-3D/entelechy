@@ -1649,6 +1649,32 @@ impl Session {
         fresh_state: bool,
         context: &entelechy_kernel::Context,
     ) -> Result<Result<crate::ShadowOpen, crate::Refusal>, String> {
+        let (snapshot, snap_err) = if !fresh_state && self.has_evaluated {
+            match self.snapshot() {
+                Ok(snap) => (Some(snap), None),
+                Err(why) => (None, Some(why)),
+            }
+        } else {
+            (None, None)
+        };
+        let opened = self.shadow_for_with_snapshot(changes, snapshot.as_ref(), context)?;
+        Ok(opened.map(|mut shadow| {
+            if shadow.state_warning.is_none() {
+                shadow.state_warning = snap_err;
+            }
+            shadow
+        }))
+    }
+
+    /// Opens an isolated in-memory shadow session like [`Session::shadow_for`],
+    /// reusing a caller-captured `snapshot` so multi-branch speculative trials
+    /// fork from the exact same live `<~` world state without re-snapshotting.
+    pub fn shadow_for_with_snapshot(
+        &mut self,
+        changes: &[(PathBuf, String)],
+        snapshot: Option<&crate::Snapshot>,
+        context: &entelechy_kernel::Context,
+    ) -> Result<Result<crate::ShadowOpen, crate::Refusal>, String> {
         let landed = if changes.is_empty() {
             Vec::new()
         } else {
@@ -1725,20 +1751,15 @@ impl Session {
         }
 
         let mut state_warning = None;
-        if !fresh_state && self.has_evaluated {
-            match self.snapshot() {
-                Ok(snap) => {
-                    if let Err(why) = shadow.restore(
-                        &snap,
-                        crate::Laws::Current,
-                        crate::Structure::Current,
-                        context,
-                    ) {
-                        state_warning = Some(why);
-                    }
-                }
-                Err(why) => state_warning = Some(why),
-            }
+        if let Some(snap) = snapshot
+            && let Err(why) = shadow.restore(
+                snap,
+                crate::Laws::Current,
+                crate::Structure::Current,
+                context,
+            )
+        {
+            state_warning = Some(why);
         }
 
         Ok(Ok(crate::ShadowOpen {

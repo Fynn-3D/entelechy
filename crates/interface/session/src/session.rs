@@ -1954,6 +1954,12 @@ impl Session {
         self.backing.shared_graph().cloned()
     }
 
+    /// Whether at least one evaluation or warp tick has succeeded since the
+    /// scene opened or state was last reset.
+    pub fn has_evaluated(&self) -> bool {
+        self.has_evaluated
+    }
+
     /// Extracts an audio-exclusive DAG slice for independent real-time sound
     /// evaluation, respecting both session pins and any `extra_pinned` nodes
     /// (such as a live preview node).

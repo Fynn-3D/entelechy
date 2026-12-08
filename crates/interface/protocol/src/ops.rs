@@ -249,6 +249,53 @@ fn document_change() -> Ty {
     ])
 }
 
+fn trial_branch() -> Ty {
+    Ty::Record(vec![
+        needs(
+            "name",
+            Ty::Str,
+            "unique branch label for comparison and selection",
+        ),
+        may(
+            "text",
+            Ty::Str,
+            "whole document text for this branch; or `edits`",
+        ),
+        may(
+            "edits",
+            Ty::List(Box::new(edit())),
+            "edits applied to the document for this branch",
+        ),
+        may("expect", Ty::Str, "expected document version"),
+        may(
+            "path",
+            Ty::Str,
+            "target document path relative to the scene directory",
+        ),
+        may(
+            "documents",
+            Ty::List(Box::new(document_change())),
+            "several documents staged together in this branch",
+        ),
+        may(
+            "params",
+            Ty::Map("param", Box::new(Ty::Value)),
+            "graph parameter overrides tested in this branch",
+        ),
+        may(
+            "steps",
+            Ty::Int,
+            "frames to evaluate for this branch (1 to 60)",
+        ),
+        may("dt", Ty::Num, "seconds per step when `steps` > 1"),
+        may(
+            "fresh_state",
+            Ty::Bool,
+            "start this branch from initial `<~` state instead of the live snapshot",
+        ),
+    ])
+}
+
 fn edit() -> Ty {
     let named = |kind: &'static str, doc: &'static str| may(kind, Ty::Str, doc);
     Ty::Record(vec![
@@ -549,7 +596,7 @@ pub fn operations() -> Vec<Operation> {
         ),
         op(
             "trial",
-            "Tests candidate document changes in an isolated in-memory shadow session against automated gates (compile, runtime, finiteness, frame budget, zero mid-frame downloads), optionally promoting them atomically to the live scene when every gate passes.",
+            "Tests candidate document/param changes — or up to 16 parallel `branches` forked from the same live snapshot — in isolated in-memory shadow sessions against automated gates (compile, runtime, finiteness, frame budget, zero mid-frame downloads), optionally promoting the passing candidate or winning branch atomically to the live scene.",
             with_trial_context(vec![
                 may("text", Ty::Str, "the whole document; or `edits`"),
                 may(
@@ -571,6 +618,21 @@ pub fn operations() -> Vec<Operation> {
                     "documents",
                     Ty::List(Box::new(document_change())),
                     "several documents tested together in shadow",
+                ),
+                may(
+                    "params",
+                    Ty::Map("param", Box::new(Ty::Value)),
+                    "graph parameter overrides tested in shadow (and promoted atomically on `commit: true`)",
+                ),
+                may(
+                    "branches",
+                    Ty::List(Box::new(trial_branch())),
+                    "parallel speculative branches (1 to 16) forked from the same live snapshot, evaluated against every gate, and compared before optional atomic promotion of the winning branch",
+                ),
+                may(
+                    "select",
+                    Ty::Str,
+                    "winner selection policy when `branches` is set: `\"fastest\"` (default), `\"first_passed\"`, `\"max_diff\"`, `\"min_diff\"`, or a specific branch name",
                 ),
                 may(
                     "steps",
@@ -623,7 +685,7 @@ pub fn operations() -> Vec<Operation> {
                     "atomically write and sync the changes into the live session only when every gate passes (false by default)",
                 ),
             ]),
-            "passed, committed, written, steps, gates, frame_ms, wall_ms, device_ms, uploaded_bytes, downloaded_bytes, timings, placements, outputs (summary, baseline diff, optional png), state_warning, fault (on compile/runtime failure), trace (auto-captured on fault or first nonfinite element); when committed, version, events, documents",
+            "passed, committed, written, steps, gates, frame_ms, wall_ms, device_ms, uploaded_bytes, downloaded_bytes, timings, placements, outputs (summary, baseline diff, optional png), state_warning, fault (on compile/runtime failure), trace (auto-captured on fault or first nonfinite element); with `branches`, select, winner, passed_count, failed_count, ir_cache, and per-branch reports; when committed, version, events, documents, params",
         ),
         op(
             "sync",
