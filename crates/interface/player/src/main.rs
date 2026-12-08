@@ -117,6 +117,8 @@ struct Options {
     no_audio: bool,
     show_while_building: bool,
     replay: Option<entelechy_session::replay::Replay>,
+    organ: Option<String>,
+    organs: Vec<PathBuf>,
     pointer_mode: PointerMode,
     folder: Vec<String>,
     folder_allow: Vec<String>,
@@ -125,6 +127,8 @@ struct Options {
 enum Target {
     EmptyStage,
     Scene(PathBuf),
+    OverlayScene(PathBuf),
+    Organ(String),
     Replay(entelechy_session::replay::Replay),
 }
 
@@ -132,7 +136,7 @@ impl Target {
     fn display_title(&self) -> Option<String> {
         match self {
             Self::EmptyStage => None,
-            Self::Scene(path) => {
+            Self::Scene(path) | Self::OverlayScene(path) => {
                 let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("scene");
                 if matches!(stem, "scene" | "main")
                     && let Some(dir) = path.parent().and_then(|p| p.file_name())
@@ -140,6 +144,15 @@ impl Target {
                     return Some(dir.to_string_lossy().into_owned());
                 }
                 Some(stem.to_owned())
+            }
+            Self::Organ(spec) => {
+                let p = Path::new(spec);
+                let label = p
+                    .file_stem()
+                    .or_else(|| p.file_name())
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(spec);
+                Some(label.to_owned())
             }
             Self::Replay(replay) => replay
                 .scene
@@ -202,6 +215,9 @@ fn resolve_path_target(path: &Path) -> Result<Target, String> {
     }
     if ext.eq_ignore_ascii_case("esn") {
         return Ok(Target::Scene(path.to_path_buf()));
+    }
+    if ext.eq_ignore_ascii_case("json") {
+        return Ok(Target::Organ(path.display().to_string()));
     }
     if ext.eq_ignore_ascii_case("ent") {
         let mut dir = path.parent();
@@ -285,6 +301,8 @@ fn parse(args: &[String]) -> Result<Options, String> {
         no_audio: false,
         show_while_building: false,
         replay: None,
+        organ: None,
+        organs: entelechy_protocol::organ::environment_organs(),
         pointer_mode: PointerMode::Free,
         folder: Vec::new(),
         folder_allow: Vec::new(),
@@ -321,6 +339,12 @@ fn parse(args: &[String]) -> Result<Options, String> {
                 let path = PathBuf::from(value("--replay")?);
                 options.replay = Some(load_replay_file(&path)?);
             }
+            "--organ" => {
+                options.organ = Some(value("--organ")?);
+            }
+            "--organs" => {
+                options.organs.push(PathBuf::from(value("--organs")?));
+            }
             "--scale" => {
                 options.scale = value("--scale")?
                     .parse::<u32>()
@@ -336,15 +360,23 @@ fn parse(args: &[String]) -> Result<Options, String> {
         }
     }
     if options.replay.is_none()
+        && options.organ.is_none()
         && let Some(given) = options.session.scene.clone()
         && (given.is_dir()
-            || given
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("replay") || e.eq_ignore_ascii_case("ent")))
+            || given.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                e.eq_ignore_ascii_case("replay")
+                    || e.eq_ignore_ascii_case("ent")
+                    || e.eq_ignore_ascii_case("json")
+            }))
     {
         match resolve_path_target(&given)? {
-            Target::Scene(scene) => options.session.scene = Some(scene),
+            Target::Scene(scene) | Target::OverlayScene(scene) => {
+                options.session.scene = Some(scene)
+            }
+            Target::Organ(spec) => {
+                options.session.scene = None;
+                options.organ = Some(spec);
+            }
             Target::Replay(replay) => {
                 options.session.scene = None;
                 options.replay = Some(replay);
@@ -416,6 +448,7 @@ struct StageEnv {
     warm: Warm,
     backend_name: &'static str,
     base_options: entelechy_session::SessionOptions,
+    organ_dirs: Vec<PathBuf>,
     serve: bool,
     listen_bound: Option<String>,
     show_while_building: bool,
@@ -484,6 +517,7 @@ impl StageEnv {
             session_options.params.clear();
         }
         let mut replay_to_run = None;
+        let mut organ_info = None;
         let store: Arc<dyn Store> = match target {
             Target::EmptyStage => unreachable!("empty stage uses open_empty"),
             Target::Scene(path) => {
@@ -491,6 +525,28 @@ impl StageEnv {
                     discover_packages(&session_options.packages, Some(&path));
                 session_options.scene = Some(path);
                 session_options.store()
+            }
+            Target::OverlayScene(path) => {
+                session_options.packages =
+                    discover_packages(&session_options.packages, Some(&path));
+                let prepared =
+                    entelechy_protocol::organ::mount_scene_overlay(&path, session_options.store())?;
+                session_options.scene = Some(prepared.scene);
+                organ_info = Some(prepared.info);
+                prepared.store
+            }
+            Target::Organ(spec) => {
+                let hint = Path::new(&spec);
+                let hint_path = hint.exists().then_some(hint);
+                session_options.packages = discover_packages(&session_options.packages, hint_path);
+                let prepared = entelechy_protocol::organ::prepare_organ(
+                    &spec,
+                    &self.organ_dirs,
+                    session_options.store(),
+                )?;
+                session_options.scene = Some(prepared.scene);
+                organ_info = Some(prepared.info);
+                prepared.store
             }
             Target::Replay(replay) => {
                 if !from_cli || session_options.scene.is_none() {
@@ -507,6 +563,9 @@ impl StageEnv {
             }
         };
         let mut session = session_options.open_over_in(self.warm.runtime(), store)?;
+        if let Some(info) = organ_info {
+            session.set_organ_info(Some(info));
+        }
         if let Some(replay) = &replay_to_run {
             entelechy_session::replay::allow_on(replay, &mut session)?;
         }
@@ -647,23 +706,24 @@ impl DevHooks {
         }
     }
 
-    fn switch_to_checked(
+    fn switch_target_checked(
         &mut self,
-        path: &Path,
+        target: Target,
+        label: Option<PathBuf>,
         session: &mut Session,
         play: &mut Play,
         view: View,
     ) -> Result<(String, &'static str), String> {
-        let target = resolve_path_target(path)?;
         let kind = match &target {
             Target::Replay(_) => "replay",
+            Target::Organ(_) | Target::OverlayScene(_) => "organ",
             Target::Scene(_) | Target::EmptyStage => "scene",
         };
         let keep_hud = play.hud();
         let _ = play.confirm(session);
-        let pending =
-            self.stage
-                .spawn_load(target, false, keep_hud, view, Some(path.to_path_buf()))?;
+        let pending = self
+            .stage
+            .spawn_load(target, false, keep_hud, view, label)?;
         let title = pending.title.clone();
 
         if let Some(superseded) = self.pending_open.take() {
@@ -682,6 +742,17 @@ impl DevHooks {
         self.empty_stage = false;
         self.loading = Some(pending);
         Ok((title, kind))
+    }
+
+    fn switch_to_checked(
+        &mut self,
+        path: &Path,
+        session: &mut Session,
+        play: &mut Play,
+        view: View,
+    ) -> Result<(String, &'static str), String> {
+        let target = resolve_path_target(path)?;
+        self.switch_target_checked(target, Some(path.to_path_buf()), session, play, view)
     }
 
     fn switch_to(
@@ -724,8 +795,9 @@ impl WindowHooks for DevHooks {
             return format!("Entelechy Player{listen}");
         }
         let name = session
-            .graph()
-            .map(|graph| graph.name.clone())
+            .organ_info()
+            .map(|organ| organ.title.clone())
+            .or_else(|| session.graph().map(|graph| graph.name.clone()))
             .unwrap_or_else(|| "no scene".into());
         let folder = session
             .chosen_folder()
@@ -744,7 +816,7 @@ impl WindowHooks for DevHooks {
                 Ok(Ok(loaded)) => {
                     Self::apply_loaded(runner, loaded);
                     if let Some(opened) = runner.hooks.pending_open.take() {
-                        let answer = json!({
+                        let mut answer = json!({
                             "opened": opened.requested,
                             "scene": runner.session.root().display().to_string(),
                             "title": opened.title,
@@ -752,6 +824,17 @@ impl WindowHooks for DevHooks {
                             "loaded": runner.session.graph().is_some(),
                             "refused": runner.session.why_no_scene(),
                         });
+                        if let Some(organ) = runner.session.organ_info() {
+                            answer["title"] = json!(organ.title);
+                            answer["organ"] = json!({
+                                "id": organ.id,
+                                "title": organ.title,
+                                "source": organ.source.display().to_string(),
+                                "base_files_count": organ.base_files_count,
+                                "editable_defaults": organ.editable_defaults,
+                                "overlay_files": runner.session.overlay_relative_paths(),
+                            });
+                        }
                         opened
                             .reply
                             .send(entelechy_protocol::envelope(&opened.id, Ok(answer)));
@@ -826,29 +909,61 @@ impl WindowHooks for DevHooks {
                         .send(entelechy_protocol::envelope(id, Err(error)));
                     continue;
                 }
-                let scene = request
+                let organ_req = request
+                    .get("organ")
+                    .and_then(Json::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let scene_req = request
                     .get("scene")
                     .and_then(Json::as_str)
                     .map(str::trim)
-                    .unwrap_or("");
-                if scene.is_empty() {
+                    .filter(|s| !s.is_empty());
+                let overlay_req = request
+                    .get("overlay")
+                    .and_then(Json::as_bool)
+                    .unwrap_or(false);
+                let (requested, target_res) = if let Some(organ) = organ_req {
+                    (organ.to_owned(), Ok(Target::Organ(organ.to_owned())))
+                } else if let Some(scene) = scene_req {
+                    let target = if overlay_req {
+                        let p = Path::new(scene);
+                        if p.is_dir()
+                            || p.extension()
+                                .and_then(|e| e.to_str())
+                                .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+                        {
+                            Ok(Target::Organ(scene.to_owned()))
+                        } else {
+                            Ok(Target::OverlayScene(p.to_path_buf()))
+                        }
+                    } else {
+                        resolve_path_target(Path::new(scene))
+                    };
+                    (scene.to_owned(), target)
+                } else {
                     incoming.reply.send(entelechy_protocol::envelope(
                         id,
-                        Err(json!({ "message": "`open` needs a non-empty `scene` path" })),
+                        Err(json!({ "message": "`open` needs `scene` or `organ`" })),
                     ));
                     continue;
-                }
+                };
                 let view = runner.view();
-                match runner.hooks.switch_to_checked(
-                    Path::new(scene),
-                    &mut runner.session,
-                    &mut runner.play,
-                    view,
-                ) {
+                let switched = target_res.and_then(|target| {
+                    let label = Some(PathBuf::from(&requested));
+                    runner.hooks.switch_target_checked(
+                        target,
+                        label,
+                        &mut runner.session,
+                        &mut runner.play,
+                        view,
+                    )
+                });
+                match switched {
                     Ok((title, kind)) => {
                         runner.hooks.pending_open = Some(PendingOpen {
                             id: id.clone(),
-                            requested: scene.to_owned(),
+                            requested,
                             title,
                             kind,
                             reply: incoming.reply,
@@ -1083,14 +1198,18 @@ fn main() -> ExitCode {
         }
     };
     let backend_name = warm.runtime().backend_name();
-    let initial_target = match (&options.replay, &options.session.scene) {
-        (Some(replay), _) => Target::Replay(replay.clone()),
-        (None, Some(scene)) => Target::Scene(scene.clone()),
-        (None, None) => Target::EmptyStage,
+    let initial_target = match (&options.organ, &options.replay, &options.session.scene) {
+        (Some(organ), _, _) => Target::Organ(organ.clone()),
+        (None, Some(replay), _) => Target::Replay(replay.clone()),
+        (None, None, Some(scene)) => Target::Scene(scene.clone()),
+        (None, None, None) => Target::EmptyStage,
     };
     let stage_name = match &initial_target {
         Target::EmptyStage => "empty stage".to_owned(),
-        Target::Scene(path) => entelechy_session::banner::stage_label(path),
+        Target::Scene(path) | Target::OverlayScene(path) => {
+            entelechy_session::banner::stage_label(path)
+        }
+        Target::Organ(spec) => format!("organ · {spec}"),
         Target::Replay(replay) => entelechy_session::banner::stage_label(&replay.scene),
     };
     let listen_label = if options.serve {
@@ -1131,6 +1250,7 @@ fn main() -> ExitCode {
         warm,
         backend_name,
         base_options: options.session,
+        organ_dirs: options.organs,
         serve: options.serve,
         listen_bound,
         show_while_building: options.show_while_building,
@@ -1214,6 +1334,7 @@ mod tests {
             warm,
             backend_name: "jit",
             base_options: entelechy_session::SessionOptions::default(),
+            organ_dirs: Vec::new(),
             serve: true,
             listen_bound: Some("127.0.0.1:7788".into()),
             show_while_building: false,

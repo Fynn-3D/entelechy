@@ -149,6 +149,8 @@ pub(super) struct Docs {
     /// that loaded or published cleanly, so `snapshot` captures the running
     /// world even when an unread or refused edit waits on disk.
     pub(super) accepted: BTreeMap<PathBuf, String>,
+    /// Mounted read-only organ metadata when running over a differential overlay.
+    pub(super) organ: Option<crate::OrganInfo>,
 }
 
 /// A request's claim on the scene it wrote, from asked to landed.

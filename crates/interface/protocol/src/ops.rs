@@ -532,12 +532,17 @@ pub fn operations() -> Vec<Operation> {
                 may(
                     "path",
                     Ty::Str,
-                    "another document of the scene, from its directory: a `.ent` or `.esn` under it that the scene uses or places, or a new one this compose makes it use, or a `.replay` that names a scene there",
+                    "another document of the scene, from its directory: a `.ent` or `.esn` under it that the scene uses or places, a new one this compose makes it use, a `.replay` naming a scene there, or a declared scene-local text data input",
                 ),
                 may(
                     "documents",
                     Ty::List(Box::new(document_change())),
                     "several documents changed as one: all checked together, all written or none",
+                ),
+                may(
+                    "reset",
+                    Ty::Either(vec![Ty::Bool, Ty::Str, Ty::List(Box::new(Ty::Str))]),
+                    "reset `<~` state right after syncing (`true` or `\"*\"` resets all state; a node name or list resets those nodes)",
                 ),
             ],
             "events, version, path (the scene), written; with `path` or `documents`, documents (each written document's path and version)",
@@ -829,13 +834,25 @@ pub fn operations() -> Vec<Operation> {
         ),
         op(
             "open",
-            "Switches the running Player window in place to another `.esn` scene, `.replay`, `.ent` Kernel's scene, or project folder over its warm backend.",
-            vec![needs(
-                "scene",
-                Ty::Str,
-                "path to a `.esn` scene, `.replay`, `.ent`, or project folder",
-            )],
-            "opened, scene, title, kind, loaded, refused (Player only; refused on headless `serve`)",
+            "Switches the running Player window in place to another `.esn` scene, `.replay`, `.ent` Kernel's scene, project folder, or read-only Creation Organ over its warm backend.",
+            vec![
+                may(
+                    "scene",
+                    Ty::Str,
+                    "path to a `.esn` scene, `.replay`, `.ent`, or project folder",
+                ),
+                may(
+                    "organ",
+                    Ty::Str,
+                    "mount a read-only Creation Organ by id (from `ENTELECHY_ORGANS`), `.json` archive, or directory path over a writable in-memory overlay",
+                ),
+                may(
+                    "overlay",
+                    Ty::Bool,
+                    "mount `scene` read-only under a writable in-memory overlay so disk files stay untouched",
+                ),
+            ],
+            "opened, scene, title, kind, loaded, refused, and optional organ metadata (Player only; refused on headless `serve`)",
         ),
         op(
             "reset",

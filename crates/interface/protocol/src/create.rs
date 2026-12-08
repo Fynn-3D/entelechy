@@ -88,12 +88,17 @@ pub(crate) fn compose_with(
     } else {
         session.sync()
     };
-    Ok(json!({
+    let reset_applied = apply_compose_reset(session, request.get("reset"))?;
+    let mut out = json!({
         "events": events_json(&events),
         "version": document_version(&text),
         "path": root.display().to_string(),
         "written": true,
-    }))
+    });
+    if reset_applied {
+        out["reset"] = json!(true);
+    }
+    Ok(out)
 }
 
 /// One resolved document change prepared for `compose` or `trial`.
@@ -201,9 +206,14 @@ pub(crate) fn resolve_changes(
                     "a document takes `text` or `edits`, not both".into(),
                 ));
             }
-            (None, Some(_)) if path.extension().is_some_and(|e| e == "replay") => {
+            (None, Some(_))
+                if !matches!(
+                    path.extension().and_then(|e| e.to_str()),
+                    Some("ent" | "esn")
+                ) =>
+            {
                 return Err(at_fault(
-                    "a replay is written whole, by `text`; `edits` name a scene's or a Kernel document's statements".into(),
+                    "replays and data inputs are written whole, by `text`; `edits` name a scene's or a Kernel document's statements".into(),
                 ));
             }
             (None, Some(edits)) => entelechy_scene::edit::edit(
@@ -257,18 +267,68 @@ fn compose_documents(session: &mut Session, request: &Request, settle: bool) -> 
     } else {
         session.sync()
     };
+    let reset_applied = apply_compose_reset(session, request.get("reset"))?;
     let root = session.root().display().to_string();
     let scene = session
         .scene_text()
         .map(|text| document_version(&text))
         .unwrap_or_default();
-    Ok(json!({
+    let mut out = json!({
         "events": events_json(&events),
         "version": scene,
         "path": root,
         "written": true,
         "documents": changes.iter().map(|c| json!({ "path": c.path.display().to_string(), "version": document_version(&c.text) })).collect::<Vec<_>>(),
-    }))
+    });
+    if reset_applied {
+        out["reset"] = json!(true);
+    }
+    Ok(out)
+}
+
+fn apply_compose_reset(session: &mut Session, reset: Option<&Json>) -> Result<bool, Json> {
+    let Some(val) = reset else {
+        return Ok(false);
+    };
+    match val {
+        Json::Bool(false) | Json::Null => Ok(false),
+        Json::Bool(true) => {
+            session.reset_state();
+            Ok(true)
+        }
+        Json::String(s) if s.trim() == "*" => {
+            session.reset_state();
+            Ok(true)
+        }
+        Json::String(node) => {
+            let id = entelechy_graph::NodeId(node.trim().to_owned().into());
+            session
+                .reset_port(&id, "result")
+                .map_err(|e| failure(e.to_string()))?;
+            Ok(true)
+        }
+        Json::Array(list) => {
+            let mut any = false;
+            for item in list {
+                let Some(name) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                    return Err(failure("`reset` array entries must be node name strings"));
+                };
+                if name == "*" {
+                    session.reset_state();
+                    return Ok(true);
+                }
+                let id = entelechy_graph::NodeId(name.to_owned().into());
+                session
+                    .reset_port(&id, "result")
+                    .map_err(|e| failure(e.to_string()))?;
+                any = true;
+            }
+            Ok(any)
+        }
+        _ => Err(failure(
+            "`reset` takes `true`, `\"*\"`, a node name, or a list of node names",
+        )),
+    }
 }
 
 /// `edits` as the scene takes them: each object names its target by kind

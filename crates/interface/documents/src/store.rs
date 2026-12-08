@@ -309,6 +309,12 @@ pub trait Store: Send + Sync {
     fn stamps_directories(&self) -> bool {
         false
     }
+    /// Paths currently held in this store's topmost writable overlay (e.g.
+    /// [`Kept`]), excluding removed entries and anything read solely from a
+    /// read-only base. `None` when the store is not a differential overlay.
+    fn overlay_paths(&self) -> Option<Vec<PathBuf>> {
+        None
+    }
     /// A sync begins, or another run that walks the same files from every
     /// document (a check): until it ends, the store may answer a path's
     /// kind, stamp and resolved path as it first found them. A file
@@ -992,6 +998,10 @@ fn landed(base: &dyn Store, path: &Path) -> PathBuf {
 /// with the number of the write, or `None` for one removed.
 type KeptFiles = BTreeMap<PathBuf, Option<(Vec<u8>, u64)>>;
 
+/// Process-wide monotonic write counter for [`Kept`] stores so nested
+/// `Kept(Kept(Disk))` overlays never collide stamps across layers.
+static NEXT_KEPT_WRITE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1 << 63);
+
 /// A store whose writes are kept beside `base` and never reach it: each
 /// file written, removed or renamed through it is held here, everything
 /// else read as `base` has it. What a replay that allows writes runs
@@ -1001,7 +1011,6 @@ pub struct Kept {
     base: Arc<dyn Store>,
     /// By where each path lands ([`landed`]).
     held: Mutex<KeptFiles>,
-    writes: std::sync::atomic::AtomicU64,
 }
 
 impl Kept {
@@ -1010,10 +1019,16 @@ impl Kept {
         Self {
             base,
             held: Mutex::default(),
-            // Above every number a store hands out itself, so a file
-            // written here never takes a stamp it had in `base`.
-            writes: std::sync::atomic::AtomicU64::new(1 << 63),
         }
+    }
+
+    /// Landed paths currently written into this [`Kept`] overlay (excluding
+    /// removals and files read untouched from `base`).
+    pub fn written_paths(&self) -> Vec<PathBuf> {
+        self.held()
+            .iter()
+            .filter_map(|(path, held)| held.as_ref().map(|_| path.clone()))
+            .collect()
     }
 
     fn held(&self) -> std::sync::MutexGuard<'_, KeptFiles> {
@@ -1037,9 +1052,7 @@ impl Kept {
     }
 
     fn put(&self, path: &Path, bytes: Option<Vec<u8>>) {
-        let write = self
-            .writes
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let write = NEXT_KEPT_WRITE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let at = self.landed(path);
         self.held().insert(at, bytes.map(|bytes| (bytes, write)));
     }
@@ -1173,6 +1186,10 @@ impl Store for Kept {
     fn stamps_directories(&self) -> bool {
         // A file written here changes no directory's stamp in `base`.
         false
+    }
+
+    fn overlay_paths(&self) -> Option<Vec<PathBuf>> {
+        Some(self.written_paths())
     }
 
     fn sync_begins(&self) {

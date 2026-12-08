@@ -866,6 +866,7 @@ fn graph(args: &[String]) -> Result<(), String> {
 
 fn mcp_cmd(args: &[String]) -> Result<(), String> {
     let mut options = entelechy_session::SessionOptions::from_environment();
+    let mut organ_dirs = entelechy_protocol::organ::environment_organs();
     let mut attach = None;
     let mut window = None;
     let mut iter = args.iter().cloned();
@@ -876,12 +877,14 @@ fn mcp_cmd(args: &[String]) -> Result<(), String> {
         let mut value = |flag: &str| iter.next().ok_or_else(|| format!("{flag} needs a value"));
         match arg.as_str() {
             "--attach" => attach = Some(value("--attach")?),
+            "--organs" => organ_dirs.push(PathBuf::from(value("--organs")?)),
             "--window" => window = Some(entelechy_session::parse_window(&value("--window")?)?),
             other => return Err(format!("unknown flag {other}")),
         }
     }
     entelechy::mcp::run(entelechy::mcp::Config {
         options,
+        organ_dirs,
         window,
         attach,
     })

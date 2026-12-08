@@ -25,6 +25,8 @@ use entelechy_session::{Origin, Session, SessionOptions};
 pub struct Config {
     /// Base session options inherited from CLI flags and `ENTELECHY_PACKAGES`.
     pub options: SessionOptions,
+    /// Directories searched for Creation Organs (from `ENTELECHY_ORGANS` and `--organs`).
+    pub organ_dirs: Vec<PathBuf>,
     /// Optional default window `(size, scale)` passed via `--window`.
     pub window: Option<([f32; 2], f32)>,
     /// Optional remote Creation Protocol TCP address passed via `--attach`.
@@ -42,6 +44,7 @@ pub fn run(config: Config) -> Result<(), String> {
 
     let mut host = LocalMcpHost {
         base_options: config.options.clone(),
+        organ_dirs: config.organ_dirs.clone(),
         default_window: config.window,
         target: Target::Idle,
         #[cfg(not(target_arch = "wasm32"))]
@@ -51,8 +54,9 @@ pub fn run(config: Config) -> Result<(), String> {
     if let Some(address) = config.attach {
         let (client, _) = RemoteClient::connect(&address)?;
         host.target = Target::Attached(client);
-    } else if config.options.scene.is_some() {
-        let session = open_local_session(&config.options, config.window)?;
+    } else if let Some(scene) = &config.options.scene {
+        let session =
+            open_local_session(&config.options, &config.organ_dirs, scene, config.window)?;
         host.target = Target::Local(Box::new(session));
     }
 
@@ -72,10 +76,32 @@ pub(crate) fn validate_backend(backend: &str) -> Result<(), String> {
 
 fn open_local_session(
     options: &SessionOptions,
+    organ_dirs: &[PathBuf],
+    scene: &Path,
     window: Option<([f32; 2], f32)>,
 ) -> Result<Session, String> {
-    let mut session = options.open("jit")?;
-    session.set_window(window);
+    let is_json_organ = scene
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+    let (mut session, resolved_window) = if is_json_organ {
+        let prepared = entelechy_protocol::organ::prepare_organ(
+            &scene.display().to_string(),
+            organ_dirs,
+            options.store(),
+        )?;
+        let mut opts = options.clone();
+        opts.scene = Some(prepared.scene);
+        let backend_name = opts.backend.as_deref().unwrap_or("jit");
+        let runtime = Session::runtime_for(backend_name, opts.limits)?;
+        let mut s = opts.open_over_in(runtime, prepared.store)?;
+        s.set_organ_info(Some(prepared.info));
+        let win = window.or_else(|| prepared.window.map(|(w, h)| ([w as f32, h as f32], 1.0)));
+        (s, win)
+    } else {
+        (options.open("jit")?, window)
+    };
+    session.set_window(resolved_window);
     session.restrict_reads()?;
     let _ = session.sync();
     Ok(session)
@@ -191,7 +217,8 @@ impl RemoteClient {
 /// Stateful MCP host implementing [`McpHost`] for the `entelechy mcp` CLI.
 pub struct LocalMcpHost {
     pub(crate) base_options: SessionOptions,
-    default_window: Option<([f32; 2], f32)>,
+    pub(crate) organ_dirs: Vec<PathBuf>,
+    pub(crate) default_window: Option<([f32; 2], f32)>,
     pub(crate) target: Target,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) launched_player: Option<std::process::Child>,
@@ -202,6 +229,7 @@ impl LocalMcpHost {
     pub fn idle(options: SessionOptions, window: Option<([f32; 2], f32)>) -> Self {
         Self {
             base_options: options,
+            organ_dirs: entelechy_protocol::organ::environment_organs(),
             default_window: window,
             target: Target::Idle,
             #[cfg(not(target_arch = "wasm32"))]
@@ -247,7 +275,12 @@ impl LocalMcpHost {
                     .iter()
                     .map(|p| p.display().to_string())
                     .collect::<Vec<_>>(),
-                "hint": "Call `open` with a `.esn` scene path or `attach` to a running `entelechy-player --serve --listen` address.",
+                "organ_dirs": self
+                    .organ_dirs
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>(),
+                "hint": "Call `open` with a `.esn` scene path, `organ` to discover/mount a Creation Organ, or `attach` to a running `entelechy-player --serve --listen` address.",
             })),
             Target::Local(_) => {
                 let mut ans = self.dispatch_protocol("status", &json!({}))?;
@@ -333,6 +366,9 @@ impl LocalMcpHost {
         if let Some(refused) = status.get("refused").filter(|v| !v.is_null()) {
             summary.insert("refused".to_owned(), refused.clone());
         }
+        if let Some(organ) = status.get("organ").filter(|v| !v.is_null()) {
+            summary.insert("organ".to_owned(), organ.clone());
+        }
         if status.get("failing").and_then(Json::as_bool) == Some(true) {
             summary.insert("failing".to_owned(), json!(true));
         }
@@ -380,6 +416,7 @@ impl LocalMcpHost {
             return Err(json!({ "message": "`open` requires string `scene` path" }));
         };
         let force_local = args.get("local").and_then(Json::as_bool).unwrap_or(false);
+        let overlay = args.get("overlay").and_then(Json::as_bool).unwrap_or(false);
 
         if !force_local && let Target::Attached(remote) = &mut self.target {
             let local_only: Vec<&str> = ["backend", "window", "scale", "library", "fusion"]
@@ -395,7 +432,11 @@ impl LocalMcpHost {
                 }));
             }
             let addr = remote.address.clone();
-            let remote_ans = remote.send("open", &json!({ "scene": scene }))?;
+            let mut open_payload = json!({ "scene": scene });
+            if overlay {
+                open_payload["overlay"] = json!(true);
+            }
+            let remote_ans = remote.send("open", &open_payload)?;
             let summary = self.compact_session_summary(None)?;
             let mut out = serde_json::Map::new();
             out.insert("mode".to_owned(), json!("attached"));
@@ -412,6 +453,9 @@ impl LocalMcpHost {
             }
             if let Some(kind) = remote_ans.get("kind") {
                 out.insert("kind".to_owned(), kind.clone());
+            }
+            if let Some(organ) = remote_ans.get("organ") {
+                out.insert("organ".to_owned(), organ.clone());
             }
             out.insert("summary".to_owned(), summary);
             return Ok(Json::Object(out));
@@ -454,8 +498,31 @@ impl LocalMcpHost {
             None => self.default_window,
         };
 
-        let mut session = opts.open("jit").map_err(|m| json!({ "message": m }))?;
-        session.set_window(window);
+        let is_json_organ = Path::new(scene)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+        let (mut session, resolved_window) = if overlay || is_json_organ {
+            let prepared =
+                entelechy_protocol::organ::prepare_organ(scene, &self.organ_dirs, opts.store())
+                    .map_err(|m| json!({ "message": m }))?;
+            opts.scene = Some(prepared.scene);
+            let backend_name = opts.backend.as_deref().unwrap_or("jit");
+            let runtime = Session::runtime_for(backend_name, opts.limits)
+                .map_err(|m| json!({ "message": m }))?;
+            let mut s = opts
+                .open_over_in(runtime, prepared.store)
+                .map_err(|m| json!({ "message": m }))?;
+            s.set_organ_info(Some(prepared.info));
+            let win = window.or_else(|| prepared.window.map(|(w, h)| ([w as f32, h as f32], 1.0)));
+            (s, win)
+        } else {
+            (
+                opts.open("jit").map_err(|m| json!({ "message": m }))?,
+                window,
+            )
+        };
+        session.set_window(resolved_window);
         session
             .restrict_reads()
             .map_err(|m| json!({ "message": m }))?;
@@ -504,7 +571,7 @@ impl LocalMcpHost {
         }))
     }
 
-    fn call_detach(&mut self, args: &Json) -> Result<Json, Json> {
+    pub(crate) fn call_detach(&mut self, args: &Json) -> Result<Json, Json> {
         let was = match &self.target {
             Target::Idle => "idle",
             Target::Local(_) => "local",
@@ -578,12 +645,80 @@ impl LocalMcpHost {
                     eval_args.insert(key.to_owned(), v.clone());
                 }
             }
-            let raw = self.dispatch_protocol("evaluate", &Json::Object(eval_args))?;
-            Some(if measure {
-                raw
+            let has_until = eval_args.contains_key("until");
+            let requested_steps = eval_args.get("steps").and_then(Json::as_u64);
+            let dt = eval_args
+                .get("dt")
+                .and_then(Json::as_f64)
+                .unwrap_or(1.0 / 60.0);
+
+            if !has_until && let Some(steps) = requested_steps {
+                if steps > 1 {
+                    // Advance the first `steps - 1` frames in fast warp mode
+                    // (skipping unasked visual outputs), then run one full
+                    // `evaluate` for frame `steps` so the rendered picture is
+                    // always materialized for `read` at the exact Nth step.
+                    let mut warp_args = eval_args.clone();
+                    warp_args.insert("steps".to_owned(), json!(steps - 1));
+                    warp_args.remove("measure");
+                    let warp = self.dispatch_protocol("evaluate", &Json::Object(warp_args))?;
+
+                    let mut final_args = eval_args;
+                    final_args.remove("steps");
+                    final_args.remove("dt");
+                    final_args.remove("until");
+                    final_args.remove("text");
+                    final_args.remove("wheel");
+                    if let Some(t) = warp.get("time").and_then(Json::as_f64) {
+                        final_args.insert("time".to_owned(), json!(t + dt));
+                    }
+                    let final_raw =
+                        self.dispatch_protocol("evaluate", &Json::Object(final_args))?;
+                    let mut combined = if measure {
+                        final_raw
+                    } else {
+                        compact_evaluation(&final_raw)
+                    };
+                    if let Some(obj) = combined.as_object_mut() {
+                        obj.insert("steps".to_owned(), json!(steps));
+                        if let Some(t) = warp.get("time").and_then(Json::as_f64) {
+                            obj.insert("time".to_owned(), json!(t + dt));
+                        }
+                    }
+                    Some(combined)
+                } else {
+                    // `steps == 1`: one regular `evaluate` advances one frame
+                    // and materializes the picture output directly.
+                    eval_args.remove("steps");
+                    eval_args.remove("dt");
+                    let raw = self.dispatch_protocol("evaluate", &Json::Object(eval_args))?;
+                    Some(if measure {
+                        raw
+                    } else {
+                        compact_evaluation(&raw)
+                    })
+                }
             } else {
-                compact_evaluation(&raw)
-            })
+                let raw = self.dispatch_protocol("evaluate", &Json::Object(eval_args.clone()))?;
+                if has_until {
+                    // Ensure visual outputs exist after a conditional warp.
+                    let mut render_args = eval_args;
+                    render_args.remove("steps");
+                    render_args.remove("dt");
+                    render_args.remove("until");
+                    render_args.remove("text");
+                    render_args.remove("wheel");
+                    if let Some(t) = raw.get("time").and_then(Json::as_f64) {
+                        render_args.insert("time".to_owned(), json!(t));
+                    }
+                    let _ = self.dispatch_protocol("evaluate", &Json::Object(render_args));
+                }
+                Some(if measure {
+                    raw
+                } else {
+                    compact_evaluation(&raw)
+                })
+            }
         };
 
         let mut read_args = serde_json::Map::new();
@@ -732,7 +867,8 @@ impl McpHost for LocalMcpHost {
                 input_schema: json!({
                     "type": "object",
                     "properties": {
-                        "scene": { "type": "string", "description": "Path to a `.esn` scene file (or `.replay`, `.ent`, or project folder when switching an attached Player)." },
+                        "scene": { "type": "string", "description": "Path to a `.esn` scene file (or `.replay`, `.ent`, `.json` organ, or project folder)." },
+                        "overlay": { "type": "boolean", "description": "Mount the scene read-only under a writable in-memory overlay so disk files stay untouched." },
                         "local": { "type": "boolean", "description": "When attached to a live Player, pass `true` to open a separate local headless session instead of switching the Player window." },
                         "backend": { "type": "string", "enum": ["jit", "gpu", "cpu"], "description": "Execution backend for a local session (defaults to CLI `--backend` or `jit`)." },
                         "window": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2, "description": "Default logical window size [width, height] for a local session." },
@@ -845,6 +981,7 @@ impl McpHost for LocalMcpHost {
             "inspect" => self.call_inspect(arguments),
             "new" => self.call_new(arguments),
             "save" => self.call_save(arguments),
+            "organ" => self.call_organ(arguments),
             "player" => self.call_player(arguments),
             "replay" => self.call_replay(arguments),
             "import" => self.call_import(arguments),

@@ -14,9 +14,9 @@ use entelechy_kernel::{Expect, KernelId, Runtime};
 use super::{BEST, Backing, Claim, Docs, Session, TURN};
 use crate::{Limits, Publishing, SessionError};
 
-/// Resolves `path` (relative to `dir` or whole) as a document a compose may
-/// write under `home` and outside every directory in `package_dirs`.
-pub(super) fn composable_within(
+/// Resolves `path` (relative to `dir` or whole) strictly under `home` and
+/// outside every directory in `package_dirs`.
+pub(super) fn project_path_within(
     store: &dyn Store,
     dir: &Path,
     home: &Path,
@@ -24,15 +24,6 @@ pub(super) fn composable_within(
     path: &Path,
 ) -> Result<PathBuf, String> {
     let wanted = store.whole(&dir.join(path));
-    if !matches!(
-        wanted.extension().and_then(|e| e.to_str()),
-        Some("ent" | "esn" | "replay")
-    ) {
-        return Err(format!(
-            "`{}` is not a document: a compose writes `.ent`, `.esn` and `.replay` files",
-            path.display()
-        ));
-    }
     let mut existing = wanted.clone();
     let mut rest = Vec::new();
     while store.kind(&existing).is_none() {
@@ -63,6 +54,67 @@ pub(super) fn composable_within(
         }
     }
     Ok(landed)
+}
+
+fn is_code_document(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|e| e.to_str()),
+        Some("ent" | "esn" | "replay")
+    )
+}
+
+fn is_binary_asset_extension(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some(
+            "png"
+                | "jpg"
+                | "jpeg"
+                | "ktx2"
+                | "dds"
+                | "ppm"
+                | "pgm"
+                | "field"
+                | "wav"
+                | "mp3"
+                | "ogg"
+                | "flac"
+                | "aac"
+                | "m4a"
+                | "mid"
+                | "midi"
+                | "ttf"
+                | "otf"
+                | "woff"
+                | "woff2"
+                | "glb"
+                | "gltf"
+                | "bin"
+                | "bundle"
+                | "ebnpz"
+        )
+    )
+}
+
+/// Resolves `path` (relative to `dir` or whole) as a document a compose may
+/// write under `home` and outside every directory in `package_dirs`.
+pub(super) fn composable_within(
+    store: &dyn Store,
+    dir: &Path,
+    home: &Path,
+    package_dirs: &[PathBuf],
+    path: &Path,
+) -> Result<PathBuf, String> {
+    if !is_code_document(path) {
+        return Err(format!(
+            "`{}` is not a document: a compose writes `.ent`, `.esn` and `.replay` files",
+            path.display()
+        ));
+    }
+    project_path_within(store, dir, home, package_dirs, path)
 }
 
 impl Session {
@@ -118,6 +170,7 @@ impl Session {
                 bound: BTreeMap::new(),
                 chosen: None,
                 accepted: BTreeMap::new(),
+                organ: None,
             })),
         )
     }
@@ -675,6 +728,73 @@ impl Session {
             .is_some_and(|stamp| stamp.is_in_memory())
     }
 
+    /// Attaches metadata describing the mounted read-only Creation Organ base
+    /// backing this session's editable overlay.
+    pub fn set_organ_info(&mut self, info: Option<crate::OrganInfo>) {
+        self.backing.docs_mut().organ = info;
+    }
+
+    /// Mounted read-only Creation Organ metadata, if this session runs over
+    /// an organ overlay.
+    pub fn organ_info(&self) -> Option<&crate::OrganInfo> {
+        self.backing.docs().organ.as_ref()
+    }
+
+    /// Relative paths (forward slashes) currently written in the topmost
+    /// writable [`crate::Kept`] overlay.
+    pub fn overlay_relative_paths(&self) -> Vec<String> {
+        let store = self.store();
+        let Some(paths) = store.overlay_paths() else {
+            return Vec::new();
+        };
+        let root = self.backing.docs().scene.root();
+        let dir = root.parent().unwrap_or_else(|| Path::new("."));
+        let home = store.canonical(dir).unwrap_or_else(|_| store.whole(dir));
+        let mut out: Vec<String> = paths
+            .into_iter()
+            .filter_map(|p| {
+                let canon = store.canonical(&p).unwrap_or_else(|_| store.whole(&p));
+                let rel = canon.strip_prefix(&home).ok()?;
+                relative_forward(rel)
+            })
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// Whether `landed` is a declared scene-local text data input (e.g.
+    /// `input pasted = bytes "recipe.txt"`, a `.csv`/`.json`/`.cad` input, or
+    /// an organ's `editable_defaults`), never a binary asset.
+    pub fn is_declared_text_input(&self, landed: &Path) -> bool {
+        if is_code_document(landed) || is_binary_asset_extension(landed) {
+            return false;
+        }
+        let docs = self.backing.docs();
+        let store = self.store();
+        let root = docs.scene.root();
+        let dir = root.parent().unwrap_or_else(|| Path::new("."));
+        let home = store.canonical(dir).unwrap_or_else(|_| store.whole(dir));
+        if let Some(organ) = &docs.organ {
+            for rel in &organ.editable_defaults {
+                let cand = store.whole(&home.join(rel));
+                let cand_canon = store.canonical(&cand).unwrap_or(cand);
+                if cand_canon == landed {
+                    return true;
+                }
+            }
+        }
+        for asset in &docs.scene.files().assets {
+            let cand_canon = store
+                .canonical(&asset.path)
+                .unwrap_or_else(|_| store.whole(&asset.path));
+            if cand_canon == landed {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Live non-native Kernels in the runtime whose source differs from (or
     /// has no) owning document — i.e., Kernels live-patched in memory via
     /// [`Session::publish_source`] / `publish`.
@@ -866,6 +986,55 @@ impl Session {
         }
         let assets: Vec<String> = assets_set.into_iter().collect();
 
+        // Collect declared scene-local editable text inputs (e.g. `recipe.txt`,
+        // `data/themes.csv`, organ `editable_defaults`) for inspection & export.
+        let mut editable_paths: BTreeSet<PathBuf> = BTreeSet::new();
+        if let Some(organ) = &docs.organ {
+            for rel in &organ.editable_defaults {
+                let cand = store.whole(&home.join(rel));
+                let canon = store.canonical(&cand).unwrap_or(cand);
+                if canon.starts_with(&home)
+                    && !package_dirs.iter().any(|pkg| canon.starts_with(pkg))
+                    && !is_code_document(&canon)
+                    && !is_binary_asset_extension(&canon)
+                {
+                    editable_paths.insert(canon);
+                }
+            }
+        }
+        for asset in &files.assets {
+            let canon = store
+                .canonical(&asset.path)
+                .unwrap_or_else(|_| store.whole(&asset.path));
+            if canon.starts_with(&home)
+                && !package_dirs.iter().any(|pkg| canon.starts_with(pkg))
+                && !is_code_document(&canon)
+                && !is_binary_asset_extension(&canon)
+            {
+                editable_paths.insert(canon);
+            }
+        }
+        let mut editable_inputs: Vec<crate::ProjectDocument> = Vec::new();
+        for canon in editable_paths {
+            let Ok(rel) = canon.strip_prefix(&home) else {
+                continue;
+            };
+            let Some(relative) = relative_forward(rel) else {
+                continue;
+            };
+            if self.allowed_read(&canon).is_err() {
+                continue;
+            }
+            if let Ok(text) = store.read_text(&canon) {
+                editable_inputs.push(crate::ProjectDocument {
+                    relative,
+                    path: canon,
+                    text,
+                });
+            }
+        }
+        editable_inputs.sort_by(|a, b| a.relative.cmp(&b.relative));
+
         // Detect live in-memory `publish`ed Kernels and optionally fold owned ones.
         let mut folded_kernels = Vec::new();
         let mut in_memory_kernels = Vec::new();
@@ -895,11 +1064,17 @@ impl Session {
             }
         }
 
+        let overlay_files = self.overlay_relative_paths();
+        let organ = docs.organ.clone();
+
         Ok(crate::ProjectSnapshot {
             root: root.to_path_buf(),
             root_relative,
             memory_backed,
+            organ,
+            overlay_files,
             documents,
+            editable_inputs,
             assets,
             folded_kernels,
             in_memory_kernels,
@@ -948,9 +1123,11 @@ impl Session {
     }
 
     /// Where `path`, spelled from the scene's directory or whole, lands as
-    /// a document a compose may write: a `.ent`, `.esn` or `.replay` file
-    /// under the scene's directory, judged where it lands after its links, and in
-    /// no package directory. A package is the person's, kept as found.
+    /// a document a compose may write: a `.ent`, `.esn`, `.replay`, or a
+    /// declared scene-local text input (such as an organ's `recipe.txt` or
+    /// `data/*.csv`) under the scene's directory, judged where it lands after
+    /// its links, and in no package directory. A package is the person's, kept
+    /// as found.
     pub fn composable(&self, path: &Path) -> Result<PathBuf, String> {
         let store = self.store();
         let dir = self
@@ -970,7 +1147,14 @@ impl Session {
                     .unwrap_or_else(|_| store.whole(packages))
             })
             .collect();
-        composable_within(store, dir, &home, &package_dirs, path)
+        let landed = project_path_within(store, dir, &home, &package_dirs, path)?;
+        if is_code_document(&landed) || self.is_declared_text_input(&landed) {
+            return Ok(landed);
+        }
+        Err(format!(
+            "`{}` is not a document: a compose writes `.ent`, `.esn`, `.replay`, or a declared text input of this scene",
+            path.display()
+        ))
     }
 
     /// The document a compose names by `path` ([`Session::composable`]):
@@ -1060,6 +1244,15 @@ impl Session {
             }
             landed.push((at, text.clone()));
         }
+        // Fast path: pure updates to declared scene-local text data inputs
+        // (e.g. `recipe.txt`, `data/themes.csv`) without touching any `.ent`,
+        // `.esn`, or `.replay` document need no full Kernel re-check.
+        if landed
+            .iter()
+            .all(|(path, _)| !is_code_document(path) && self.is_declared_text_input(path))
+        {
+            return Ok(landed);
+        }
         let root = store
             .canonical(self.backing.docs().scene.root())
             .unwrap_or_else(|_| self.backing.docs().scene.root().to_path_buf());
@@ -1111,6 +1304,7 @@ impl Session {
             if let Some(reached) = &reached
                 && *path != root
                 && !is_replay(path)
+                && !self.is_declared_text_input(path)
                 && !reached.contains(path)
             {
                 return Err(refused(

@@ -228,6 +228,9 @@ impl Store for Held {
     fn stamps_directories(&self) -> bool {
         self.inner.stamps_directories()
     }
+    fn overlay_paths(&self) -> Option<Vec<PathBuf>> {
+        self.inner.overlay_paths()
+    }
     fn sync_begins(&self) {
         self.inner.sync_begins();
     }

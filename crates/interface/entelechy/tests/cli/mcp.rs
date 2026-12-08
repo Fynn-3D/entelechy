@@ -791,7 +791,19 @@ fn save_flushes_publish_in_place_and_materializes_memory_stage_with_ram_replay_a
         composed.get("isError").is_none(),
         "compose failed: {composed}"
     );
-    let _ = mcp.call_tool("frame", json!({ "steps": 3, "dt": 0.016 }));
+    let stepped = mcp.call_tool("frame", json!({ "steps": 3, "dt": 0.016 }));
+    assert!(
+        stepped.get("isError").is_none(),
+        "frame with steps failed: {stepped}"
+    );
+    assert!(
+        stepped["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["type"] == "image" && c["mimeType"] == "image/png"),
+        "expected PNG after stepped frame: {stepped}"
+    );
     let st_before = mcp.call_tool("read", json!({ "node": "st", "from": 0, "count": 1 }));
     assert_eq!(st_before["structuredContent"]["values"][0], 3);
 
@@ -987,5 +999,214 @@ fn save_flushes_publish_in_place_and_materializes_memory_stage_with_ram_replay_a
     mcp.finish();
     server_stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = server_thread.join();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn organ_discovery_mount_overlay_compose_save_and_disk_isolation() {
+    let dir = temp_dir("mcp-organ-overlay");
+    let organs_dir = dir.join("organs");
+    std::fs::create_dir_all(&organs_dir).unwrap();
+
+    // 1. Portable `.json` organ archive with a `.cad` declared text input.
+    let archive_path = organs_dir.join("mini_cad.json");
+    let archive = json!({
+        "id": "mini_cad",
+        "title": "Mini CAD Studio",
+        "scene": "work/scene.esn",
+        "window": [32, 32],
+        "editable_defaults": {
+            "work/recipe.cad": "A"
+        },
+        "files": {
+            "work/scene.esn": concat!(
+                "use \"kernels/paint.ent\";\n",
+                "input recipe: Rows<Int> = bytes \"recipe.cad\";\n",
+                "node pic: cad.paint@1 { recipe <- recipe; domain = vec2(8, 8); }\n",
+                "output result <- pic.result;\n",
+            ),
+            "work/kernels/paint.ent": concat!(
+                "kernel cad.paint@1 {\n",
+                "    requires { field.read; field.write; }\n",
+                "    input recipe: Rows<Int>;\n",
+                "    output result: Image;\n",
+                "    compute {\n",
+                "        let c = float(at(recipe, 0)) / 100.0;\n",
+                "        return vec4(c, 0.25, 0.5, 1.0);\n",
+                "    }\n",
+                "}\n",
+            ),
+            "work/recipe.cad": "A"
+        }
+    });
+    let archive_orig = serde_json::to_string_pretty(&archive).unwrap();
+    std::fs::write(&archive_path, &archive_orig).unwrap();
+
+    // 2. Local directory organ with `organ.json` manifest and a `.csv` text input.
+    let dir_organ = organs_dir.join("csv_lab");
+    std::fs::create_dir_all(&dir_organ).unwrap();
+    std::fs::write(
+        dir_organ.join("organ.json"),
+        serde_json::to_string_pretty(&json!({
+            "id": "csv_lab",
+            "title": "CSV Lab",
+            "scene": "scene.esn",
+            "editable_defaults": ["table.csv"]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(dir_organ.join("table.csv"), "10\n").unwrap();
+    std::fs::write(
+        dir_organ.join("scene.esn"),
+        concat!(
+            "input tbl: Rows<Int> = bytes \"table.csv\";\n",
+            "kernel csv.read@1 {\n",
+            "    requires { field.read; field.write; }\n",
+            "    input tbl: Rows<Int>;\n",
+            "    output result: Rows<Int>;\n",
+            "    compute { return at(tbl, 0); }\n",
+            "}\n",
+            "node n: csv.read@1 { tbl <- tbl; domain = 1; }\n",
+            "output result <- n.result;\n",
+        ),
+    )
+    .unwrap();
+
+    let mut mcp = McpProc::spawn(&["--organs", organs_dir.to_str().unwrap()]);
+    let _ = mcp.request("initialize", json!({ "protocolVersion": "2025-06-18" }));
+
+    // Discover both organs cleanly without mounting either.
+    let listed = mcp.call_tool("organ", json!({ "list": true }));
+    assert!(
+        listed.get("isError").is_none(),
+        "organ list failed: {listed}"
+    );
+    assert_eq!(listed["structuredContent"]["count"], 2);
+    let ids: Vec<&str> = listed["structuredContent"]["organs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["id"].as_str().unwrap())
+        .collect();
+    assert!(ids.contains(&"mini_cad"), "missing mini_cad: {listed}");
+    assert!(ids.contains(&"csv_lab"), "missing csv_lab: {listed}");
+
+    // Mount `mini_cad` by id on CPU.
+    let mounted = mcp.call_tool("organ", json!({ "mount": "mini_cad", "backend": "cpu" }));
+    assert!(
+        mounted.get("isError").is_none(),
+        "organ mount failed: {mounted}"
+    );
+    assert_eq!(mounted["structuredContent"]["organ"]["id"], "mini_cad");
+    assert_eq!(
+        mounted["structuredContent"]["summary"]["organ"]["id"],
+        "mini_cad"
+    );
+
+    // `document({ list: true })` keeps base code hidden and lists `recipe.cad` under `editable_inputs`.
+    let docs = mcp.call_tool("document", json!({ "list": true }));
+    assert!(
+        docs.get("isError").is_none(),
+        "document list failed: {docs}"
+    );
+    assert!(
+        docs["structuredContent"]["documents"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        docs["structuredContent"]["editable_inputs"][0]["path"],
+        "recipe.cad"
+    );
+
+    // Edit `recipe.cad` purely in the overlay (`'Z'` = 90) and render a frame.
+    let edited = mcp.call_tool(
+        "compose",
+        json!({ "path": "recipe.cad", "text": "Z", "reset": true }),
+    );
+    assert!(edited.get("isError").is_none(), "compose failed: {edited}");
+    let frame = mcp.call_tool("frame", json!({}));
+    assert!(frame.get("isError").is_none(), "frame failed: {frame}");
+    let content = frame["content"].as_array().unwrap();
+    assert!(
+        content
+            .iter()
+            .any(|c| c["type"] == "image" && c["mimeType"] == "image/png"),
+        "expected PNG image block: {frame}"
+    );
+    let px = mcp.call_tool("read", json!({ "output": "result", "from": 0, "count": 1 }));
+    assert!(px.get("isError").is_none(), "read failed: {px}");
+    let r = px["structuredContent"]["values"][0][0].as_f64().unwrap();
+    assert!(
+        (r - 0.90).abs() < 0.02,
+        "expected r ~= 0.90 from 'Z', got {r}"
+    );
+
+    // `save({})` without `dir` refuses cleanly on a read-only organ overlay.
+    let need_dir = mcp.call_tool("save", json!({}));
+    assert_eq!(need_dir["isError"], true);
+
+    // `save({ dir, open: false })` unpacks base + overlay edits cleanly to disk.
+    let saved_dir = dir.join("saved_cad");
+    let saved = mcp.call_tool(
+        "save",
+        json!({ "dir": saved_dir.to_str().unwrap(), "open": false }),
+    );
+    assert!(saved.get("isError").is_none(), "save failed: {saved}");
+    assert_eq!(
+        saved["structuredContent"]["mode"],
+        "materialized_from_organ"
+    );
+    assert_eq!(
+        std::fs::read_to_string(saved_dir.join("recipe.cad")).unwrap(),
+        "Z"
+    );
+    assert!(saved_dir.join("kernels/paint.ent").is_file());
+    // Original archive stays byte-identical on disk.
+    assert_eq!(
+        std::fs::read_to_string(&archive_path).unwrap(),
+        archive_orig
+    );
+
+    // Mount local directory scene with `open({ scene, overlay: true })` and verify zero disk mutation!
+    let dir_opened = mcp.call_tool(
+        "open",
+        json!({
+            "scene": dir_organ.join("scene.esn").to_str().unwrap(),
+            "overlay": true,
+            "backend": "cpu"
+        }),
+    );
+    assert!(
+        dir_opened.get("isError").is_none(),
+        "open overlay failed: {dir_opened}"
+    );
+    let csv_edit = mcp.call_tool("compose", json!({ "path": "table.csv", "text": "99\n" }));
+    assert!(
+        csv_edit.get("isError").is_none(),
+        "csv compose failed: {csv_edit}"
+    );
+    let _ = mcp.call_tool("evaluate", json!({}));
+    let val = mcp.call_tool("read", json!({ "output": "result", "from": 0, "count": 1 }));
+    // ASCII '9' = 57.
+    assert_eq!(val["structuredContent"]["values"][0], 57);
+    // Original `table.csv` on disk is untouched!
+    assert_eq!(
+        std::fs::read_to_string(dir_organ.join("table.csv")).unwrap(),
+        "10\n"
+    );
+
+    // Unmount cleanly returns to idle.
+    let unmounted = mcp.call_tool("organ", json!({ "unmount": true }));
+    assert!(
+        unmounted.get("isError").is_none(),
+        "unmount failed: {unmounted}"
+    );
+    assert_eq!(unmounted["structuredContent"]["mode"], "idle");
+    assert_eq!(unmounted["structuredContent"]["unmounted"], true);
+
+    mcp.finish();
     let _ = std::fs::remove_dir_all(&dir);
 }

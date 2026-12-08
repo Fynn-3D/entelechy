@@ -113,6 +113,23 @@ pub struct InMemoryKernel {
     pub source: String,
 }
 
+/// Metadata for a mounted read-only Creation Organ base paired with a
+/// differential editable overlay (`Kept`).
+#[cfg(feature = "documents")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OrganInfo {
+    /// Organ identifier (e.g. `"mesh_stage"` or directory stem).
+    pub id: String,
+    /// Human-friendly organ title.
+    pub title: String,
+    /// Path the read-only organ base was loaded from (archive `.json` or directory).
+    pub source: PathBuf,
+    /// Number of files in the read-only organ base (0 when backed directly by a directory).
+    pub base_files_count: usize,
+    /// Relative paths seeded into the editable overlay by default (e.g. `["recipe.txt"]`).
+    pub editable_defaults: Vec<String>,
+}
+
 /// Complete portable snapshot of the active scene project's documents, local
 /// assets, and any live in-memory `publish`ed Kernels
 /// ([`Session::project_documents`]).
@@ -126,8 +143,14 @@ pub struct ProjectSnapshot {
     /// Whether the scene root lives in memory (`Kept` / `Memory`) rather than
     /// directly on disk.
     pub memory_backed: bool,
+    /// Mounted read-only organ metadata, when this session runs over an organ overlay.
+    pub organ: Option<OrganInfo>,
+    /// Relative paths currently written in the topmost writable `Kept` overlay.
+    pub overlay_files: Vec<String>,
     /// All project `.esn`, `.ent`, and `.replay` documents, root scene first.
     pub documents: Vec<ProjectDocument>,
+    /// Declared scene-local editable text inputs (e.g. `recipe.txt`, `themes.csv`).
+    pub editable_inputs: Vec<ProjectDocument>,
     /// Local data asset paths relative to the scene directory referenced by
     /// the scene (files or directories inside the project folder).
     pub assets: Vec<String>,

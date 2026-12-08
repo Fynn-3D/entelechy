@@ -10,7 +10,7 @@ use crate::wire::{failure, graph_json, manifest_json};
 
 /// The session at a glance, and the versions it speaks.
 pub(crate) fn status(session: &Session) -> Result<Json, Json> {
-    Ok(json!({
+    let mut out = json!({
         "versions": versions(),
         "backend": session.runtime().backend_name(),
         "scene": session.root().display().to_string(),
@@ -27,7 +27,18 @@ pub(crate) fn status(session: &Session) -> Result<Json, Json> {
         "grants": session.runtime().grants().iter().map(|c| c.name()).collect::<Vec<_>>(),
         "memory": memory_json(session),
         "last_frame": last_frame_json(session),
-    }))
+    });
+    if let Some(organ) = session.organ_info() {
+        out["organ"] = json!({
+            "id": organ.id,
+            "title": organ.title,
+            "source": organ.source.display().to_string(),
+            "base_files_count": organ.base_files_count,
+            "editable_defaults": organ.editable_defaults,
+            "overlay_files": session.overlay_relative_paths(),
+        });
+    }
+    Ok(out)
 }
 
 /// Pure read-only facts from the most recent evaluated frame (no side effects).
@@ -382,8 +393,30 @@ pub(crate) fn document(session: &Session, request: &Request) -> Result<Json, Jso
         let snap = session
             .project_documents(include_published)
             .map_err(failure)?;
+        let filter_to_overlay = list && !all && snap.organ.is_some();
         let docs: Vec<Json> = snap
             .documents
+            .iter()
+            .filter(|doc| !filter_to_overlay || snap.overlay_files.contains(&doc.relative))
+            .map(|doc| {
+                let version = crate::create::document_version(&doc.text);
+                if all {
+                    json!({
+                        "path": doc.relative,
+                        "text": doc.text,
+                        "version": version,
+                    })
+                } else {
+                    json!({
+                        "path": doc.relative,
+                        "bytes": doc.text.len(),
+                        "version": version,
+                    })
+                }
+            })
+            .collect();
+        let editable_inputs: Vec<Json> = snap
+            .editable_inputs
             .iter()
             .map(|doc| {
                 let version = crate::create::document_version(&doc.text);
@@ -422,9 +455,20 @@ pub(crate) fn document(session: &Session, request: &Request) -> Result<Json, Jso
             "root_relative": snap.root_relative,
             "memory_backed": snap.memory_backed,
             "documents": docs,
+            "editable_inputs": editable_inputs,
             "assets": snap.assets,
             "in_memory_kernels": in_memory,
         });
+        if let Some(organ) = &snap.organ {
+            out["organ"] = json!({
+                "id": organ.id,
+                "title": organ.title,
+                "source": organ.source.display().to_string(),
+                "base_files_count": organ.base_files_count,
+                "editable_defaults": organ.editable_defaults,
+                "overlay_files": snap.overlay_files,
+            });
+        }
         if all {
             out["folded_kernels"] = json!(snap.folded_kernels);
         }

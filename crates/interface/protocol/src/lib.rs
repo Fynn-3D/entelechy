@@ -23,6 +23,7 @@ pub mod help;
 mod inspect;
 pub mod mcp;
 pub mod ops;
+pub mod organ;
 mod request;
 mod run;
 mod transport;
@@ -1422,6 +1423,174 @@ output sound <- apu.result to sound;
             handle(&mut mem_session, &json!({ "op": "document", "list": true })).unwrap();
         assert_eq!(mem_list["memory_backed"], true);
         assert_eq!(mem_list["root_relative"], "scene.esn");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn organ_archive_overlay_composes_declared_text_inputs_and_resets_state() {
+        let dir =
+            std::env::temp_dir().join(format!("entelechy-protocol-organ-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let archive_path = dir.join("sculpt_lab.json");
+        let archive = json!({
+            "id": "sculpt_lab",
+            "title": "Sculpt Lab",
+            "scene": "work/scene.esn",
+            "window": [64, 48],
+            "editable_defaults": {
+                "work/recipe.cad": "A"
+            },
+            "files": {
+                "work/scene.esn": concat!(
+                    "use \"kernels/draw.ent\";\n",
+                    "input recipe: Rows<Int> = bytes \"recipe.cad\";\n",
+                    "input tag: Rows<Int> = bytes \"assets/tag.bin\";\n",
+                    "kernel lab.tick0@1 {\n",
+                    "    requires { field.write; }\n",
+                    "    output result: Rows<Int>;\n",
+                    "    compute { return 0; }\n",
+                    "}\n",
+                    "kernel lab.tick@1 {\n",
+                    "    requires { field.read; field.write; }\n",
+                    "    input prev: Rows<Int>;\n",
+                    "    output result: Rows<Int>;\n",
+                    "    compute { return at(prev, 0) + 1; }\n",
+                    "}\n",
+                    "node t0: lab.tick0@1 { domain = 1; }\n",
+                    "node tick: lab.tick@1 { prev <~ tick.result from t0.result; domain = 1; }\n",
+                    "node out: lab.draw@1 { recipe <- recipe; tag <- tag; tick <- tick.result; domain = 1; }\n",
+                    "output result <- out.result;\n",
+                ),
+                "work/kernels/draw.ent": concat!(
+                    "kernel lab.draw@1 {\n",
+                    "    requires { field.read; field.write; }\n",
+                    "    input recipe: Rows<Int>;\n",
+                    "    input tag: Rows<Int>;\n",
+                    "    input tick: Rows<Int>;\n",
+                    "    output result: Rows<Int>;\n",
+                    "    compute { return at(recipe, 0) + at(tag, 0) + at(tick, 0); }\n",
+                    "}\n",
+                ),
+                "work/recipe.cad": "A",
+                "work/assets/tag.bin": { "base64": "AQID" }
+            }
+        });
+        std::fs::write(
+            &archive_path,
+            serde_json::to_string_pretty(&archive).unwrap(),
+        )
+        .unwrap();
+
+        let discovered = crate::organ::discover_organs(std::slice::from_ref(&dir));
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].id, "sculpt_lab");
+        assert_eq!(discovered[0].title, "Sculpt Lab");
+        assert_eq!(discovered[0].base_files_count, 4);
+        assert_eq!(discovered[0].window, Some((64, 48)));
+        assert_eq!(discovered[0].editable_defaults, vec!["recipe.cad"]);
+
+        let base_store: std::sync::Arc<dyn entelechy_session::Store> =
+            std::sync::Arc::new(entelechy_session::Disk::default());
+        let prepared =
+            crate::organ::prepare_organ("sculpt_lab", std::slice::from_ref(&dir), base_store)
+                .unwrap();
+        let runtime = entelechy_session::Warm::open("cpu", entelechy_session::Limits::default())
+            .unwrap()
+            .runtime();
+        let mut s = Session::open_in(prepared.store, &prepared.scene, None, runtime);
+        s.set_organ_info(Some(prepared.info));
+        s.restrict_reads().unwrap();
+        s.sync();
+
+        let st = handle(&mut s, &json!({ "op": "status" })).unwrap();
+        assert_eq!(st["loaded"], true);
+        assert_eq!(st["organ"]["id"], "sculpt_lab");
+        assert_eq!(st["organ"]["base_files_count"], 4);
+        assert_eq!(st["organ"]["editable_defaults"], json!(["recipe.cad"]));
+        assert_eq!(st["organ"]["overlay_files"], json!(["recipe.cad"]));
+
+        // `document({ list: true })` hides read-only base code docs while surfacing editable inputs.
+        let listed = handle(&mut s, &json!({ "op": "document", "list": true })).unwrap();
+        assert!(
+            listed["documents"].as_array().unwrap().is_empty(),
+            "base code docs should stay out of overlay list: {listed}"
+        );
+        let editable = listed["editable_inputs"].as_array().unwrap();
+        assert_eq!(editable.len(), 1);
+        assert_eq!(editable[0]["path"], "recipe.cad");
+
+        // Read declared data input directly via `document({ path })`.
+        let doc = handle(&mut s, &json!({ "op": "document", "path": "recipe.cad" })).unwrap();
+        assert_eq!(doc["text"], "A");
+
+        // Advance 2 warp steps + 1 full evaluate: 'A' (65) + tag[0] (1) + tick (3) = 69.
+        let _ = handle(
+            &mut s,
+            &json!({ "op": "evaluate", "steps": 2, "dt": 0.016 }),
+        )
+        .unwrap();
+        let _ = handle(&mut s, &json!({ "op": "evaluate" })).unwrap();
+        let before = handle(
+            &mut s,
+            &json!({ "op": "read", "output": "result", "from": 0, "count": 1 }),
+        )
+        .unwrap();
+        assert_eq!(before["values"][0], 69);
+
+        // Compose the declared `.cad` text input in the overlay and atomically reset `<~` state!
+        let composed = handle(
+            &mut s,
+            &json!({ "op": "compose", "path": "recipe.cad", "text": "Z", "reset": true }),
+        )
+        .unwrap();
+        assert_eq!(composed["reset"], true);
+        let _ = handle(&mut s, &json!({ "op": "evaluate" })).unwrap();
+        let after = handle(
+            &mut s,
+            &json!({ "op": "read", "output": "result", "from": 0, "count": 1 }),
+        )
+        .unwrap();
+        // 'Z' (90) + tag[0] (1) + tick (1, reset!) = 92.
+        assert_eq!(after["values"][0], 92);
+
+        // Undeclared text files and binary asset extensions remain refused.
+        assert!(
+            handle(
+                &mut s,
+                &json!({ "op": "compose", "path": "undeclared.txt", "text": "no" })
+            )
+            .is_err()
+        );
+        assert!(
+            handle(
+                &mut s,
+                &json!({ "op": "compose", "path": "assets/tag.bin", "text": "no" })
+            )
+            .is_err()
+        );
+
+        // Verify `decode_archive_files` strips `work/` and decodes binary base64 cleanly.
+        let decoded = crate::organ::decode_archive_files(&archive_path).unwrap();
+        assert!(decoded.scene_subdir.as_os_str().is_empty());
+        assert_eq!(decoded.files.len(), 4);
+        assert!(
+            decoded
+                .files
+                .iter()
+                .any(|(p, _)| p == std::path::Path::new("scene.esn"))
+        );
+        assert_eq!(
+            decoded
+                .files
+                .iter()
+                .find(|(p, _)| p == std::path::Path::new("assets/tag.bin"))
+                .unwrap()
+                .1,
+            vec![1, 2, 3]
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
