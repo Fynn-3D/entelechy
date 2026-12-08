@@ -149,8 +149,9 @@ fn idle_mode_serves_handshake_tools_resources_prompts_check_and_inspect() {
         assert!(seen.insert(name), "duplicate tool `{name}` in tools/list");
     }
     for required in [
-        "open", "attach", "detach", "frame", "check", "inspect", "publish", "compose", "evaluate",
-        "read", "trace", "help", "catalog", "param",
+        "open", "attach", "detach", "frame", "check", "inspect", "new", "player", "replay",
+        "import", "export", "publish", "compose", "evaluate", "read", "trace", "help", "catalog",
+        "param",
     ] {
         assert!(
             tools.iter().any(|t| t["name"] == required),
@@ -615,5 +616,138 @@ fn attached_open_forwards_to_live_player_and_local_flag_switches_headless() {
 
     mcp.finish();
     let _ = mock_thread.join();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pure_mcp_zero_to_delivery_new_compose_audio_wav_replay_and_export() {
+    let dir = temp_dir("pure-mcp-e2e");
+    let proj_dir = dir.join("my_synth");
+
+    let mut mcp = McpProc::spawn(&[]);
+    let _ = mcp.request("initialize", json!({ "protocolVersion": "2025-06-18" }));
+
+    // 1. Scaffold and auto-open a complete sound+visual project from scratch.
+    let created = mcp.call_tool(
+        "new",
+        json!({
+            "dir": proj_dir.to_str().unwrap(),
+            "kind": "sound",
+            "backend": "cpu",
+        }),
+    );
+    assert!(created.get("isError").is_none(), "new failed: {created}");
+    assert_eq!(created["structuredContent"]["kind"], "sound");
+    assert_eq!(
+        created["structuredContent"]["opened"]["summary"]["loaded"],
+        true
+    );
+    assert_eq!(
+        created["structuredContent"]["opened"]["summary"]["params"]["pitch"],
+        220.0
+    );
+
+    // 2. Atomically set `pitch` and render a fresh PNG frame in one call.
+    let frame = mcp.call_tool(
+        "frame",
+        json!({ "params": { "pitch": 440.0 }, "window": [64, 40] }),
+    );
+    assert!(frame.get("isError").is_none(), "frame failed: {frame}");
+    assert_eq!(frame["content"][1]["type"], "image");
+    assert_eq!(frame["content"][1]["mimeType"], "image/png");
+
+    // 3. Hear the generated audio output directly as a native MCP `audio/wav` block.
+    let wav = mcp.call_tool(
+        "read",
+        json!({ "output": "sound", "format": "wav", "rate": 48000 }),
+    );
+    assert!(wav.get("isError").is_none(), "read wav failed: {wav}");
+    let wav_content = wav["content"].as_array().expect("wav content");
+    assert_eq!(wav_content.len(), 2);
+    assert_eq!(wav_content[1]["type"], "audio");
+    assert_eq!(wav_content[1]["mimeType"], "audio/wav");
+    assert!(
+        wav_content[1]["data"]
+            .as_str()
+            .expect("wav base64")
+            .starts_with("UklGR")
+    );
+    assert_eq!(wav["structuredContent"]["frames"], 800);
+    assert_eq!(wav["structuredContent"]["channels"], 1);
+    assert_eq!(wav["structuredContent"]["clipped"], 0);
+    assert!(wav["structuredContent"]["peak"].as_f64().unwrap() > 0.1);
+
+    // 4. Author a second `.replay` test purely via MCP `compose`.
+    let wrote_replay = mcp.call_tool(
+        "compose",
+        json!({
+            "path": "tests/extra.replay",
+            "text": "scene ../scene.esn\nwindow 64 40 1\nparam pitch 440.0\nframe 0.0\nexpect count voice.result = 800\n",
+        }),
+    );
+    assert!(
+        wrote_replay.get("isError").is_none(),
+        "compose replay failed: {wrote_replay}"
+    );
+
+    // 5. Run both `.replay` files together in-process via MCP `replay`.
+    let r1 = proj_dir.join("tests/my_synth.replay");
+    let r2 = proj_dir.join("tests/extra.replay");
+    let replayed = mcp.call_tool(
+        "replay",
+        json!({
+            "paths": [r1.to_str().unwrap(), r2.to_str().unwrap()],
+            "backend": "cpu",
+        }),
+    );
+    assert!(
+        replayed.get("isError").is_none(),
+        "replay failed: {replayed}"
+    );
+    assert_eq!(replayed["structuredContent"]["ok"], true);
+    assert_eq!(replayed["structuredContent"]["passed"], 2);
+    assert_eq!(replayed["structuredContent"]["failed"], 0);
+    assert_eq!(replayed["structuredContent"]["total_checks"], 3);
+
+    // 6. Export standalone `.bundle` defaulting to the active scene when sibling
+    // `entelechy-export` is built beside `entelechy`.
+    let exe_dir = std::path::Path::new(env!("CARGO_BIN_EXE_entelechy"))
+        .parent()
+        .unwrap();
+    let export_bin = exe_dir.join(format!("entelechy-export{}", std::env::consts::EXE_SUFFIX));
+    if export_bin.is_file() {
+        let bundle_out = dir.join("my_synth.bundle");
+        let exported = mcp.call_tool("export", json!({ "out": bundle_out.to_str().unwrap() }));
+        assert!(
+            exported.get("isError").is_none(),
+            "export failed: {exported}"
+        );
+        assert_eq!(exported["structuredContent"]["ok"], true);
+        assert!(exported["structuredContent"]["bytes"].as_u64().unwrap() > 64);
+        assert!(bundle_out.is_file());
+    }
+
+    // 7. Import a tiny WAV file via MCP `import` when sibling `entelechy-import` is built.
+    let import_bin = exe_dir.join(format!("entelechy-import{}", std::env::consts::EXE_SUFFIX));
+    if import_bin.is_file() {
+        let raw_wav = dir.join("beep.wav");
+        let words: Vec<u32> = (0..64)
+            .map(|i| ((i as f32 * 0.2).sin() * 0.5).to_bits())
+            .collect();
+        std::fs::write(&raw_wav, entelechy_formats::wav::encode(&words, 1, 24000)).unwrap();
+        let out_dir = dir.join("imported");
+        let imported = mcp.call_tool(
+            "import",
+            json!({ "source": raw_wav.to_str().unwrap(), "out": out_dir.to_str().unwrap() }),
+        );
+        assert!(
+            imported.get("isError").is_none(),
+            "import failed: {imported}"
+        );
+        assert_eq!(imported["structuredContent"]["ok"], true);
+        assert!(out_dir.join("beep.wav").is_file());
+    }
+
+    mcp.finish();
     let _ = std::fs::remove_dir_all(&dir);
 }

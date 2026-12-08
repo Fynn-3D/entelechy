@@ -44,6 +44,8 @@ pub fn run(config: Config) -> Result<(), String> {
         base_options: config.options.clone(),
         default_window: config.window,
         target: Target::Idle,
+        #[cfg(not(target_arch = "wasm32"))]
+        launched_player: None,
     };
 
     if let Some(address) = config.attach {
@@ -59,7 +61,7 @@ pub fn run(config: Config) -> Result<(), String> {
     serve_stdio(&mut host, stdin.lock(), stdout.lock()).map_err(|e| e.to_string())
 }
 
-fn validate_backend(backend: &str) -> Result<(), String> {
+pub(crate) fn validate_backend(backend: &str) -> Result<(), String> {
     match backend {
         "cpu" | "jit" | "gpu" => Ok(()),
         other => Err(format!(
@@ -80,7 +82,7 @@ fn open_local_session(
 }
 
 /// Active backend target driven by [`LocalMcpHost`].
-enum Target {
+pub(crate) enum Target {
     /// No scene open and no remote session attached.
     Idle,
     /// Warm in-process Entelechy session.
@@ -90,8 +92,8 @@ enum Target {
 }
 
 /// Persistent TCP JSON-lines client connected to a served Creation Protocol door.
-struct RemoteClient {
-    address: String,
+pub(crate) struct RemoteClient {
+    pub(crate) address: String,
     reader: BufReader<TcpStream>,
     writer: TcpStream,
     next_id: u64,
@@ -123,7 +125,7 @@ impl RemoteClient {
         Ok((client, status))
     }
 
-    fn send(&mut self, op: &str, args: &Json) -> Result<Json, Json> {
+    pub(crate) fn send(&mut self, op: &str, args: &Json) -> Result<Json, Json> {
         let id = self.next_id;
         self.next_id += 1;
         let mut req = serde_json::Map::new();
@@ -188,9 +190,11 @@ impl RemoteClient {
 
 /// Stateful MCP host implementing [`McpHost`] for the `entelechy mcp` CLI.
 pub struct LocalMcpHost {
-    base_options: SessionOptions,
+    pub(crate) base_options: SessionOptions,
     default_window: Option<([f32; 2], f32)>,
-    target: Target,
+    pub(crate) target: Target,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) launched_player: Option<std::process::Child>,
 }
 
 impl LocalMcpHost {
@@ -200,10 +204,12 @@ impl LocalMcpHost {
             base_options: options,
             default_window: window,
             target: Target::Idle,
+            #[cfg(not(target_arch = "wasm32"))]
+            launched_player: None,
         }
     }
 
-    fn dispatch_protocol(&mut self, op: &str, args: &Json) -> Result<Json, Json> {
+    pub(crate) fn dispatch_protocol(&mut self, op: &str, args: &Json) -> Result<Json, Json> {
         match &mut self.target {
             Target::Idle => Err(json!({
                 "message": format!(
@@ -288,7 +294,10 @@ impl LocalMcpHost {
     /// immediate orientation (scene, backend, counts, outputs, live params, and
     /// any refusal/fault) without dumping full memory maps or per-node timings.
     /// Call the explicit `status` tool whenever the full census is needed.
-    fn compact_session_summary(&mut self, initial_status: Option<Json>) -> Result<Json, Json> {
+    pub(crate) fn compact_session_summary(
+        &mut self,
+        initial_status: Option<Json>,
+    ) -> Result<Json, Json> {
         let status = match initial_status {
             Some(s) => s,
             None => self.dispatch_protocol("status", &json!({}))?,
@@ -362,7 +371,7 @@ impl LocalMcpHost {
         Ok(Json::Object(summary))
     }
 
-    fn call_open(&mut self, args: &Json) -> Result<Json, Json> {
+    pub(crate) fn call_open(&mut self, args: &Json) -> Result<Json, Json> {
         let Some(scene) = args
             .get("scene")
             .and_then(Json::as_str)
@@ -474,7 +483,7 @@ impl LocalMcpHost {
         Ok(Json::Object(out))
     }
 
-    fn call_attach(&mut self, args: &Json) -> Result<Json, Json> {
+    pub(crate) fn call_attach(&mut self, args: &Json) -> Result<Json, Json> {
         let Some(address) = args
             .get("address")
             .and_then(Json::as_str)
@@ -495,18 +504,36 @@ impl LocalMcpHost {
         }))
     }
 
-    fn call_detach(&mut self) -> Result<Json, Json> {
+    fn call_detach(&mut self, args: &Json) -> Result<Json, Json> {
         let was = match &self.target {
             Target::Idle => "idle",
             Target::Local(_) => "local",
             Target::Attached(_) => "attached",
         };
+        let close_player = args
+            .get("close_player")
+            .and_then(Json::as_bool)
+            .unwrap_or(false);
         self.target = Target::Idle;
-        Ok(json!({
+        #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+        let mut closed_player = false;
+        #[cfg(not(target_arch = "wasm32"))]
+        if close_player && let Some(mut child) = self.launched_player.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+            closed_player = true;
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = close_player;
+        let mut out = json!({
             "mode": "idle",
             "previous": was,
             "detached": true,
-        }))
+        });
+        if closed_player {
+            out["closed_player"] = json!(true);
+        }
+        Ok(out)
     }
 
     fn call_frame(&mut self, args: &Json) -> Result<Json, Json> {
@@ -697,7 +724,7 @@ impl LocalMcpHost {
 
 impl McpHost for LocalMcpHost {
     fn extra_tools(&self) -> Vec<ToolSpec> {
-        vec![
+        let mut tools = vec![
             ToolSpec {
                 name: "open",
                 title: "Open Scene",
@@ -733,10 +760,12 @@ impl McpHost for LocalMcpHost {
             ToolSpec {
                 name: "detach",
                 title: "Detach / Close Session",
-                description: "Detach from an attached Player or close the current local scene, releasing GPU/Host memory and returning to idle mode.".into(),
+                description: "Detach from an attached Player or close the current local scene, releasing GPU/Host memory and returning to idle mode. Pass `close_player: true` to also close a desktop Player window launched by `player`.".into(),
                 input_schema: json!({
                     "type": "object",
-                    "properties": {},
+                    "properties": {
+                        "close_player": { "type": "boolean", "description": "When true, terminate a desktop Player window launched by `player` (default false so the user can keep using it)." }
+                    },
                     "additionalProperties": false
                 }),
             },
@@ -801,17 +830,24 @@ impl McpHost for LocalMcpHost {
                     "additionalProperties": false
                 }),
             },
-        ]
+        ];
+        tools.extend(crate::mcp_tools::delivery_tools());
+        tools
     }
 
     fn call_tool(&mut self, name: &str, arguments: &Json) -> Result<Json, Json> {
         match name {
             "open" => self.call_open(arguments),
             "attach" => self.call_attach(arguments),
-            "detach" => self.call_detach(),
+            "detach" => self.call_detach(arguments),
             "frame" => self.call_frame(arguments),
             "check" => self.call_check(arguments),
             "inspect" => self.call_inspect(arguments),
+            "new" => self.call_new(arguments),
+            "player" => self.call_player(arguments),
+            "replay" => self.call_replay(arguments),
+            "import" => self.call_import(arguments),
+            "export" => self.call_export(arguments),
             "status" => self.call_status(),
             "help" => self.call_help(arguments),
             "catalog" => self.call_catalog(arguments),
@@ -892,7 +928,8 @@ impl McpHost for LocalMcpHost {
 }
 
 fn round_ms(ms: f64) -> f64 {
-    (ms * 1000.0).round() / 1000.0
+    let r = (ms * 1000.0).round() / 1000.0;
+    if r == 0.0 { 0.0 } else { r }
 }
 
 fn compact_evaluation(eval: &Json) -> Json {

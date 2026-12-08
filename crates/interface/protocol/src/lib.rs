@@ -280,10 +280,9 @@ mod tests {
             refused(json!({ "op": "publish", "source": "x", "expect": "anyy" }))
                 .contains("`expect` is \"absent\" | \"any\" | integer")
         );
-        assert!(
-            refused(json!({ "op": "read", "format": "jpeg" }))
-                .contains("\"png\" | \"rgba32f\" | \"ppm\" | \"summary\" | \"words\" | \"field\"")
-        );
+        assert!(refused(json!({ "op": "read", "format": "jpeg" })).contains(
+            "\"png\" | \"rgba32f\" | \"ppm\" | \"wav\" | \"summary\" | \"words\" | \"field\""
+        ));
         assert!(
             refused(json!({ "op": "evaluate", "pointer": [1] })).contains("`pointer` is [x, y]")
         );
@@ -1029,5 +1028,77 @@ output result <- paint.result;
             "{err}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_encodes_sound_fields_as_wav_with_stats_and_refuses_pictures() {
+        let dir = std::env::temp_dir().join(format!(
+            "entelechy-protocol-read-wav-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("scene.esn"),
+            r#"kernel test.tone@1 {
+    requires { field.write; }
+    output result: Rows<Vec2>;
+    compute {
+        let s = sin(float(element()) * 0.25) * 0.5;
+        return vec2(s, -s);
+    }
+}
+node synth: test.tone@1 { domain = 128; }
+output sound <- synth.result to sound;
+"#,
+        )
+        .unwrap();
+        let mut sound_session = Session::open(
+            &dir.join("scene.esn"),
+            None,
+            entelechy_session::DEFAULT_BUDGET_WORDS,
+        );
+        sound_session.sync();
+        let _ = handle(&mut sound_session, &json!({ "op": "evaluate" })).unwrap();
+
+        let wav = handle(
+            &mut sound_session,
+            &json!({ "op": "read", "output": "sound", "format": "wav", "rate": 24000 }),
+        )
+        .unwrap();
+        assert_eq!(wav["format"], "wav");
+        assert_eq!(wav["frames"], 128);
+        assert_eq!(wav["channels"], 2);
+        assert_eq!(wav["rate"], 24000);
+        assert_eq!(wav["clipped"], 0);
+        assert!(wav["peak"].as_f64().unwrap() > 0.45 && wav["peak"].as_f64().unwrap() <= 0.51);
+        assert!(wav["rms"].as_f64().unwrap() > 0.2);
+        let b64 = wav["data"].as_str().unwrap();
+        // RIFF header starts with "UklGR" in base64.
+        assert!(
+            b64.starts_with("UklGR"),
+            "expected RIFF WAV base64, got {b64}"
+        );
+
+        // Invalid sample rate refused cleanly.
+        assert!(
+            handle(
+                &mut sound_session,
+                &json!({ "op": "read", "output": "sound", "format": "wav", "rate": 0 }),
+            )
+            .is_err()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Picture Field refuses `format: "wav"` cleanly.
+        let (pic_dir, mut pic_session) = session("wav-on-pic");
+        pic_session.sync();
+        let _ = handle(&mut pic_session, &json!({ "op": "evaluate" })).unwrap();
+        let err = handle(&mut pic_session, &json!({ "op": "read", "format": "wav" })).unwrap_err();
+        assert!(
+            err["message"].as_str().unwrap().contains("sound Field"),
+            "{err}"
+        );
+        let _ = std::fs::remove_dir_all(&pic_dir);
     }
 }

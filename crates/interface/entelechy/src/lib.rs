@@ -6,6 +6,7 @@ pub mod commands;
 pub mod help;
 pub mod inspect;
 pub mod mcp;
+mod mcp_tools;
 pub mod package;
 pub mod render;
 /// Replays, owned by the session.

@@ -1,11 +1,11 @@
 //! Operations on a node's Fields: read, write committed state, trace one
 //! element, and pin for reading.
 
-use entelechy_kernel::Number;
+use entelechy_kernel::{Domain, Number, Scalar, Schema, Shape};
 use serde_json::{Value as Json, json};
 
 use entelechy_formats::base64::{base64, unbase64};
-use entelechy_formats::ppm;
+use entelechy_formats::{ppm, wav};
 use entelechy_session::Session;
 
 use crate::request::Request;
@@ -276,6 +276,43 @@ pub(crate) fn read(session: &mut Session, request: &Request) -> Result<Json, Jso
                 "data": base64(&bytes),
             }))
         }
+        "wav" => {
+            let Some(channels) = sound_channels(&schema, domain) else {
+                return Err(failure(format!(
+                    "`wav` encodes a sound Field (`Rows<Float>` mono or `Rows<Vec2>` stereo), and this Field is {} {} {}",
+                    domain.shape(),
+                    domain.count(),
+                    schema
+                )));
+            };
+            let rate = match request.get("rate") {
+                None => 48_000u32,
+                Some(v) => v
+                    .as_u64()
+                    .and_then(|r| u32::try_from(r).ok())
+                    .filter(|r| (1..=384_000).contains(r))
+                    .ok_or_else(|| {
+                        failure("`rate` must be a sample rate in Hz between 1 and 384000")
+                    })?,
+            };
+            let data = session.field(handle).map_err(|e| failure(e.to_string()))?;
+            let words = data.values();
+            let frames = words.len() / channels;
+            let (peak, rms, clipped) = audio_stats(&words);
+            let bytes = wav::encode(&words, channels, rate);
+            let duration_s = (frames as f64 / f64::from(rate) * 1000.0).round() / 1000.0;
+            Ok(json!({
+                "frames": frames,
+                "channels": channels,
+                "rate": rate,
+                "duration_s": duration_s,
+                "peak": (peak * 10_000.0).round() / 10_000.0,
+                "rms": (rms * 10_000.0).round() / 10_000.0,
+                "clipped": clipped,
+                "format": "wav",
+                "data": base64(&bytes),
+            }))
+        }
         other => Err(failure(format!(
             "`{other}` is a picture's encoding, and this Field is {} {} {}: read its `summary`, numbers with `from` and `count`, or `words` or `field`",
             domain.shape(),
@@ -283,6 +320,48 @@ pub(crate) fn read(session: &mut Session, request: &Request) -> Result<Json, Jso
             schema
         ))),
     }
+}
+
+fn sound_channels(schema: &Schema, domain: Domain) -> Option<usize> {
+    if domain.shape() != Shape::Rows || domain.count() == 0 {
+        return None;
+    }
+    let scalars = schema.scalars();
+    if matches!(scalars.len(), 1 | 2) && scalars.iter().all(|s| *s == Scalar::Float) {
+        Some(scalars.len())
+    } else {
+        None
+    }
+}
+
+fn audio_stats(words: &[u32]) -> (f64, f64, usize) {
+    if words.is_empty() {
+        return (0.0, 0.0, 0);
+    }
+    let mut peak = 0.0f64;
+    let mut sq_sum = 0.0f64;
+    let mut clipped = 0usize;
+    let mut finite = 0usize;
+    for &w in words {
+        let s = f64::from(f32::from_bits(w));
+        if s.is_finite() {
+            let a = s.abs();
+            if a > peak {
+                peak = a;
+            }
+            if a > 1.0 {
+                clipped += 1;
+            }
+            sq_sum += s * s;
+            finite += 1;
+        }
+    }
+    let rms = if finite > 0 {
+        (sq_sum / finite as f64).sqrt()
+    } else {
+        0.0
+    };
+    (peak, rms, clipped)
 }
 
 /// The most elements one `read` answers as numbers.

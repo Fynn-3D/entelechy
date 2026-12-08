@@ -417,20 +417,26 @@ entelechy mcp examples/life/scene.esn --backend gpu     # warm local session
 entelechy mcp --attach 127.0.0.1:7788                   # live co-creation with entelechy-player
 ```
 
-`entelechy mcp` exposes the Creation Protocol over standard MCP stdio
-(JSON-RPC 2.0, newline-delimited or `Content-Length` framed) so any MCP
-client drives a warm session directly: hot-swap `.ent` Kernels with
-`publish`, edit `.esn` structure with `compose`, set one or several params
-atomically via `param({ values: { ... } })`, apply optional `params` +
-evaluate a guaranteed fresh frame + receive a native `image/png` in one
-call via `frame` (or `read`), inspect asset files with `inspect`, check
-documents with `check`, read live resources (`entelechy://status`,
+`entelechy mcp` exposes the entire creation, verification, and delivery
+lifecycle over standard MCP stdio (JSON-RPC 2.0, newline-delimited or
+`Content-Length` framed) so any MCP client can build and ship projects
+without needing a separate shell: scaffold and open a new project with
+`new`, launch and auto-attach a live 60 FPS desktop window with `player`
+(or connect/switch via `attach`, `open`, and `detach`), bring external
+assets in with `import`, hot-swap `.ent` Kernels with `publish`, atomically
+validate and write `.esn`/`.ent`/`.replay` documents with `compose`, set
+one or several params atomically via `param({ values: { ... } })`, apply
+optional `params` + evaluate a fresh frame + receive a native `image/png`
+block in one call via `frame`, hear sound outputs as native `audio/wav`
+blocks (with peak/RMS/clipping) via `read({ format: "wav" })`, inspect
+asset files with `inspect`, check documents with `check`, run `.replay`
+regression suites in-process with `replay`, export standalone `.html`,
+`.bundle`, `.app`, `.exe`, `.glb`, `.wav`, or `.png` deliverables with
+`export`, and read live resources (`entelechy://status`,
 `entelechy://graph`, `entelechy://kernels`, `entelechy://scene`,
-`entelechy://reference`), and switch scenes or attach to a running
-`entelechy-player --serve --listen` window via `open`, `attach`, and
-`detach` (`open` and `attach` return a compact `summary` with live
-`params` and `outputs`, and calling `open` while attached switches the
-live desktop Player window in place over its warm backend).
+`entelechy://reference`). `open` and `attach` return a compact `summary`
+with live `params` and `outputs`, and calling `open` while attached
+switches the live desktop Player window in place over its warm backend.
 
 ## In your own process
 

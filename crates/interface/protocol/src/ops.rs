@@ -722,8 +722,13 @@ pub fn operations() -> Vec<Operation> {
                 ),
                 may(
                     "format",
-                    Ty::Words(&["png", "rgba32f", "ppm", "summary", "words", "field"]),
-                    "a picture (a Grid of pixels) as `png` (when not given), `rgba32f` or `ppm`; any Field as its `summary` (when not given and not a picture), its `words` or the Host's `field` file",
+                    Ty::Words(&["png", "rgba32f", "ppm", "wav", "summary", "words", "field"]),
+                    "a picture (a Grid of pixels) as `png` (when not given), `rgba32f` or `ppm`; a sound (`Rows<Float>` mono or `Rows<Vec2>` stereo) as `wav`; any Field as its `summary` (when not given and not a picture), its `words` or the Host's `field` file",
+                ),
+                may(
+                    "rate",
+                    Ty::Int,
+                    "sample rate in Hz when encoding a sound Field as `wav`; 48000 when not given",
                 ),
                 may(
                     "from",
@@ -736,7 +741,7 @@ pub fn operations() -> Vec<Operation> {
                     "how many elements from `from` to answer as numbers, at most 4096; 1 when not given",
                 ),
             ],
-            "a picture: width, height, format, data (base64). Any other Field: shape, extent, count, schema, `fields` (each number's name in an element of several, `hp`, `pos.x`), and its summary (each number's min, max, min_at, max_at, sum, mean, rms, how many were not zero, and when any were not finite: nonfinite, nan, inf, first_nonfinite), or `values` from `from` (a number, or a list for an element of several), or format and data (base64)",
+            "a picture: width, height, format, data (base64). A sound (`wav`): frames, channels, rate, duration_s, peak, rms, clipped, format, data (base64). Any other Field: shape, extent, count, schema, `fields` (each number's name in an element of several, `hp`, `pos.x`), and its summary (each number's min, max, min_at, max_at, sum, mean, rms, how many were not zero, and when any were not finite: nonfinite, nan, inf, first_nonfinite), or `values` from `from` (a number, or a list for an element of several), or format and data (base64)",
         ),
         op(
             "write",

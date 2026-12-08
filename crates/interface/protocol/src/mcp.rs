@@ -28,10 +28,10 @@ pub const SERVER_TITLE: &str = "Entelechy Creation Engine";
 
 /// Concise system instructions delivered to MCP clients on `initialize`.
 pub const INSTRUCTIONS: &str = "\
-You are connected to a native Entelechy Engine MCP server (Host is the world; Kernel is the law; Graph is the structure; AI is the creator).\n\
-Lifecycle: Call `open({ scene: \"/path/to/scene.esn\" })` to open a live warm session (GPU or JIT), or `attach({ address: \"127.0.0.1:7788\" })` to co-create inside a running `entelechy-player --serve --listen` window. While attached to a live Player, `open({ scene })` switches that desktop window in place over its warm GPU backend (pass `local: true` to open a separate headless session instead). `open` and `attach` return a compact `summary` (scene, outputs, declared `params`); call `status` whenever you need full memory or per-node timings. `help`, `catalog`, `check`, and `inspect` work even when idle.\n\
-Live Iteration Loop: `graph` / `document` -> `publish` (hot-swap a `.ent` Kernel in place keeping `@1` unchanged so `<~` memory persists) or `compose` (atomically edit `.esn` structure) or `param({ values: { ... } })` (set multiple params atomically) -> `frame({ params: { ... } })` (atomically applies optional `params`, evaluates one fresh frame synchronously on both local sessions and attached live Players so prior edits are guaranteed visible, and returns a native PNG image; pass `skip_evaluate: true` only to peek at the last frame without stepping) -> `read({ node, format: \"summary\" })` & `trace({ node, at })` for exact numeric proprioception and per-element debugging.\n\
-Core Contracts: (1) `Image` outputs are Display-Referred sRGB in [0..1] (no hidden host gamma; apply pow(max(col, vec3(0.0)), vec3(1.0/2.2)) when lighting linearly). (2) Keep `@1` unchanged when hot-swapping via `publish` to increment generation without losing `<~` state. (3) Use `loop n with s = vec3(...)` or structs for multi-variable state; never invent `.ent`/`.esn` syntax—call `help` or `catalog` first. (4) Pass `measure: true` to `evaluate` or `frame` for full per-node GPU execution milliseconds and placement details.";
+You are connected to a self-contained native Entelechy Engine MCP server (Host is the world; Kernel is the law; Graph is the structure; AI is the creator).\n\
+End-to-End Lifecycle (zero terminal needed): Call `new({ dir, kind: \"game\"|\"picture\"|\"sound\" })` to scaffold and open a new project from scratch; `player({ scene? })` to launch and auto-attach a live 60 FPS desktop `entelechy-player` window; `open({ scene })` to open a warm local session or switch an attached live Player in place over its warm GPU backend (pass `local: true` to open a separate headless session); `attach` / `detach` to bridge or release a running Player; `import` to bring external `.glb`/`.png`/`.wav`/`.mp3`/`.mid`/`.svg`/`.ttf` assets in; `replay` to run automated `.replay` regression suites; and `export` to ship standalone `.html`, `.bundle`, `.app`, `.exe`, `.glb`, `.wav`, or `.png` deliverables. `help`, `catalog`, `check`, `inspect`, `new`, `player`, `replay`, `import`, and `export` all work even when idle.\n\
+Live Iteration Loop: `graph` / `document` -> `compose` (atomically validate and write `.esn`/`.ent`/`.replay` files to disk + hot-swap while preserving `<~` state) or `publish` (in-memory Kernel hot-swap keeping `@1` unchanged) or `param({ values: { ... } })` (set multiple params atomically) -> `frame({ params: { ... } })` (atomically applies optional `params`, evaluates one fresh frame synchronously on both local sessions and attached Players, and returns a native `image/png` block) -> `read({ output, format: \"wav\" })` (native `audio/wav` block + peak/rms/clipping for sound Fields) -> `read({ node, format: \"summary\" })` & `trace({ node, at })` for exact numeric proprioception and per-element debugging.\n\
+Core Contracts: (1) `Image` outputs are Display-Referred sRGB in [0..1] (no hidden host gamma; apply pow(max(col, vec3(0.0)), vec3(1.0/2.2)) when lighting linearly). (2) Keep `@1` unchanged when hot-swapping via `publish` to increment generation without losing `<~` state. (3) Never invent `.ent`/`.esn` syntax—call `help` or `catalog` first. (4) Pass `measure: true` to `evaluate` or `frame` for full per-node GPU execution milliseconds and placement details.";
 
 /// One MCP tool descriptor exposed by `tools/list`.
 #[derive(Clone, Debug)]
@@ -237,9 +237,9 @@ pub fn render_prompt(name: &str, arguments: &Json) -> Result<Json, Json> {
 }
 
 /// Converts a protocol/tool `Result<Json, Json>` into an MCP `tools/call`
-/// result object, promoting `format == "png"` base64 payloads into native
-/// MCP `image/png` content blocks so clients render them visually without
-/// flooding text context with raw base64.
+/// result object, promoting `format == "png"` and `format == "wav"` base64
+/// payloads into native MCP `image/png` and `audio/wav` content blocks so
+/// clients inspect them natively without flooding text context with raw base64.
 pub fn tool_result(answer: Result<Json, Json>) -> Json {
     match answer {
         Err(error) => {
@@ -252,17 +252,31 @@ pub fn tool_result(answer: Result<Json, Json>) -> Json {
         Ok(ok) => {
             let mut content = Vec::new();
             let mut shown = ok;
-            if let Some(obj) = shown.as_object_mut()
-                && obj.get("format").and_then(Json::as_str) == Some("png")
-                && let Some(data) = obj.get("data").and_then(Json::as_str).map(str::to_owned)
-            {
-                let placeholder = format!("<{} base64 chars, returned as image block>", data.len());
-                obj.insert("data".to_owned(), Json::String(placeholder));
-                content.push(json!({
-                    "type": "image",
-                    "data": data,
-                    "mimeType": "image/png",
-                }));
+            if let Some(obj) = shown.as_object_mut() {
+                let format = obj.get("format").and_then(Json::as_str).map(str::to_owned);
+                if format.as_deref() == Some("png")
+                    && let Some(data) = obj.get("data").and_then(Json::as_str).map(str::to_owned)
+                {
+                    let placeholder =
+                        format!("<{} base64 chars, returned as image block>", data.len());
+                    obj.insert("data".to_owned(), Json::String(placeholder));
+                    content.push(json!({
+                        "type": "image",
+                        "data": data,
+                        "mimeType": "image/png",
+                    }));
+                } else if format.as_deref() == Some("wav")
+                    && let Some(data) = obj.get("data").and_then(Json::as_str).map(str::to_owned)
+                {
+                    let placeholder =
+                        format!("<{} base64 chars, returned as audio block>", data.len());
+                    obj.insert("data".to_owned(), Json::String(placeholder));
+                    content.push(json!({
+                        "type": "audio",
+                        "data": data,
+                        "mimeType": "audio/wav",
+                    }));
+                }
             }
             let text = serde_json::to_string_pretty(&shown).unwrap_or_else(|_| shown.to_string());
             content.insert(0, json!({ "type": "text", "text": text }));
@@ -731,5 +745,58 @@ mod tests {
         assert_eq!(opens.len(), 1, "open must not be duplicated in tools/list");
         assert_eq!(opens[0]["title"], "Custom Open");
         assert!(opens[0]["inputSchema"]["properties"].get("local").is_some());
+    }
+
+    #[test]
+    fn wav_results_become_native_mcp_audio_blocks_without_raw_base64_in_text() {
+        struct AudioHost;
+
+        impl McpHost for AudioHost {
+            fn call_tool(&mut self, _name: &str, _arguments: &Json) -> Result<Json, Json> {
+                Ok(json!({
+                    "frames": 128,
+                    "channels": 2,
+                    "rate": 48000,
+                    "peak": 0.5,
+                    "rms": 0.35,
+                    "clipped": 0,
+                    "format": "wav",
+                    "data": "UklGRg==",
+                }))
+            }
+
+            fn resources(&self) -> Vec<ResourceSpec> {
+                Vec::new()
+            }
+
+            fn read_resource(&mut self, _uri: &str) -> Result<(String, &'static str), Json> {
+                Err(json!({ "message": "none" }))
+            }
+        }
+
+        let mut host = AudioHost;
+        let reply = handle_message(
+            &mut host,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": { "name": "read", "arguments": { "output": "sound", "format": "wav" } }
+            }),
+        )
+        .expect("reply");
+        let content = reply["result"]["content"].as_array().expect("content");
+        assert_eq!(content.len(), 2);
+        assert_eq!(content[0]["type"], "text");
+        assert!(
+            content[0]["text"]
+                .as_str()
+                .expect("text")
+                .contains("returned as audio block")
+        );
+        assert_eq!(content[1]["type"], "audio");
+        assert_eq!(content[1]["mimeType"], "audio/wav");
+        assert_eq!(content[1]["data"], "UklGRg==");
+        assert_eq!(reply["result"]["structuredContent"]["frames"], 128);
     }
 }
