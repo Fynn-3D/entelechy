@@ -1044,7 +1044,9 @@ pub(crate) fn compiled_in(
 }
 
 /// A Kernel compiled, or the module it compiled to before from the same
-/// document, id, text and declarations. A refusal is not kept.
+/// id, text and declarations (checked first in the store's local table, then
+/// in the path-independent content-addressed [`crate::ir_cache`]). A refusal
+/// is not kept.
 fn compiled(
     store: &dyn Store,
     path: &Path,
@@ -1070,7 +1072,22 @@ fn compiled(
     if let Some(module) = store.parsed().and_then(lookup) {
         return Ok(module);
     }
+    let digest = crate::ir_cache::key(id, text, declarations);
+    if let Some(module) = crate::ir_cache::get(&digest) {
+        if let Some(parsed) = store.parsed() {
+            let mut kept = parsed
+                .compiled
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if kept.len() >= 4096 {
+                kept.clear();
+            }
+            kept.insert(key, module.clone());
+        }
+        return Ok(module);
+    }
     let module = entelechy_compiler::compile_kernel(kernel, Some(id))?;
+    crate::ir_cache::put(digest, &module);
     if let Some(parsed) = store.parsed() {
         let mut kept = parsed
             .compiled

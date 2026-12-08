@@ -8,6 +8,7 @@
 //! a Kernel's capabilities before it runs.
 
 mod account;
+pub mod binary;
 mod display;
 pub use display::{NamedManifest, port_type_name, type_name};
 pub use size::{
@@ -28,8 +29,8 @@ use std::str::FromStr;
 
 pub use account::{Renumbering, account, account_renumbered};
 pub use entelechy_abi::{
-    Capabilities, Capability, Encoding, Number, PortType, Scalar, Schema, Shape, ShapeIndex, Type,
-    Value,
+    ABI_VERSION, Capabilities, Capability, Encoding, Number, PortType, Scalar, Schema, Shape,
+    ShapeIndex, Type, Value,
 };
 pub use fuse::{
     FuseError, InputUse, MAX_STENCIL_RADIUS, QUANTIZE_F16_FN, TILE_FN_PREFIX, counted, counts_only,

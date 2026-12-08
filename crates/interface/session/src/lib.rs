@@ -48,6 +48,8 @@ use entelechy_kernel::{Generation, KernelId, Validated};
 #[cfg(feature = "documents")]
 pub use entelechy_documents::history::{Attempt, Change, Origin, Record};
 #[cfg(feature = "documents")]
+pub use entelechy_documents::ir_cache;
+#[cfg(feature = "documents")]
 pub use entelechy_documents::store::{
     Arrived, Disk, FetchFn, FetchLaterFn, Kept, Later, Memory, Parsed, Store,
 };

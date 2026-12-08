@@ -27,6 +27,8 @@ pub mod ignore;
 #[cfg(feature = "documents")]
 pub mod inputs;
 #[cfg(feature = "documents")]
+pub mod ir_cache;
+#[cfg(feature = "documents")]
 pub mod kernels;
 #[cfg(feature = "documents")]
 pub mod overrides;
