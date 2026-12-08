@@ -443,7 +443,7 @@ fn mount_archive(path: &Path, base_store: Arc<dyn Store>) -> Result<PreparedOrga
         .unwrap_or_else(|| id.clone());
     let window = parse_window(obj.get("window"));
 
-    let mount_root = PathBuf::from(format!("__organ__/{id}"));
+    let mount_root = base_store.whole(Path::new(&format!("__organ__/{id}")));
     let read_only_base = Arc::new(Kept::new(base_store));
     for (rel, entry) in files {
         if !safe_rel(rel) {

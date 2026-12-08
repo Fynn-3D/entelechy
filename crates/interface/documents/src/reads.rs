@@ -5,9 +5,11 @@
 //! graphs, inputs and frames are all read there, so no reader checks
 //! apart from the others.
 
+use std::collections::HashSet;
+use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
 use crate::store::{Kind, Parsed, Stamp, Store};
 
@@ -149,18 +151,52 @@ fn outermost(mut dirs: Vec<PathBuf>) -> Vec<PathBuf> {
 pub struct Held {
     inner: Arc<dyn Store>,
     reads: Arc<Mutex<Reads>>,
+    /// Paths already verified readable during an active sync (`sync_begins`..`sync_ends`).
+    checked_ok: RwLock<Option<HashSet<OsString>>>,
+    runs: std::sync::atomic::AtomicUsize,
 }
 
 impl Held {
     /// `inner`, read where `reads` allows.
     pub fn new(inner: Arc<dyn Store>, reads: Arc<Mutex<Reads>>) -> Self {
-        Self { inner, reads }
+        Self {
+            inner,
+            reads,
+            checked_ok: RwLock::default(),
+            runs: std::sync::atomic::AtomicUsize::new(0),
+        }
     }
 
     fn check(&self, path: &Path) -> io::Result<()> {
-        lock(&self.reads)
-            .check(self.inner.as_ref(), path)
-            .map_err(|why| io::Error::new(io::ErrorKind::PermissionDenied, why))
+        let caching = self.runs.load(std::sync::atomic::Ordering::Acquire) > 0;
+        if caching
+            && self
+                .checked_ok
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+                .is_some_and(|set| set.contains(path.as_os_str()))
+        {
+            return Ok(());
+        }
+        let settled = {
+            let guard = lock(&self.reads);
+            guard
+                .check(self.inner.as_ref(), path)
+                .map_err(|why| io::Error::new(io::ErrorKind::PermissionDenied, why))?;
+            guard.settled
+        };
+        if caching
+            && settled
+            && let Some(set) = self
+                .checked_ok
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_mut()
+        {
+            set.insert(path.as_os_str().to_os_string());
+        }
+        Ok(())
     }
 }
 
@@ -232,9 +268,27 @@ impl Store for Held {
         self.inner.overlay_paths()
     }
     fn sync_begins(&self) {
+        if self.runs.fetch_add(1, std::sync::atomic::Ordering::AcqRel) == 0 {
+            *self
+                .checked_ok
+                .write()
+                .unwrap_or_else(PoisonError::into_inner) = Some(HashSet::new());
+        }
         self.inner.sync_begins();
     }
     fn sync_ends(&self) {
         self.inner.sync_ends();
+        #[allow(deprecated)]
+        let ended = self.runs.fetch_update(
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+            |runs| runs.checked_sub(1),
+        );
+        if ended == Ok(1) {
+            *self
+                .checked_ok
+                .write()
+                .unwrap_or_else(PoisonError::into_inner) = None;
+        }
     }
 }

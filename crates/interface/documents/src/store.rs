@@ -33,7 +33,7 @@ impl Stamp {
     #[cfg(feature = "documents")]
     pub(crate) fn length(&self) -> Option<u64> {
         match self.0 {
-            Seen::Disk(_, length) => Some(length),
+            Seen::Disk(_, length) | Seen::Overlaid(_, length, _) => Some(length),
             Seen::Memory(_) => None,
         }
     }
@@ -45,6 +45,15 @@ enum Seen {
     Disk(Option<std::time::SystemTime>, u64),
     /// A file handed in: the number of the write that made it.
     Memory(u64),
+    /// A disk directory/entry overlaid by a [`Kept`] write generation.
+    Overlaid(Option<std::time::SystemTime>, u64, u64),
+}
+
+fn mix_stamp_write(a: u64, b: u64) -> u64 {
+    let mut x = a ^ b.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^ (x >> 27)
 }
 
 /// The bytes a file read as words is read in at a time
@@ -494,7 +503,8 @@ pub struct Disk {
 struct Found {
     lists: HashMap<OsString, Vec<PathBuf>>,
     meta: HashMap<OsString, Option<(Kind, Stamp)>>,
-    resolved: HashMap<OsString, PathBuf>,
+    resolved: HashMap<OsString, Option<PathBuf>>,
+    cwd: Option<PathBuf>,
 }
 
 impl Disk {
@@ -745,38 +755,76 @@ impl Store for Disk {
             return self.resolved(path);
         }
         let key = path.as_os_str();
-        if let Some(resolved) = self
+        if let Some(cached) = self
             .found
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
             .and_then(|found| found.resolved.get(key).cloned())
         {
-            return Ok(resolved);
+            return cached.ok_or_else(|| io::ErrorKind::NotFound.into());
         }
-        let resolved = self.resolved(path)?;
-        if let Some(found) = self
-            .found
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_mut()
-        {
-            if resolved.as_os_str() != key {
-                found
-                    .resolved
-                    .entry(resolved.as_os_str().to_os_string())
-                    .or_insert_with(|| resolved.clone());
+        match self.resolved(path) {
+            Ok(resolved) => {
+                if let Some(found) = self
+                    .found
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_mut()
+                {
+                    if resolved.as_os_str() != key {
+                        found
+                            .resolved
+                            .entry(resolved.as_os_str().to_os_string())
+                            .or_insert_with(|| Some(resolved.clone()));
+                    }
+                    found
+                        .resolved
+                        .insert(key.to_os_string(), Some(resolved.clone()));
+                }
+                Ok(resolved)
             }
-            found.resolved.insert(key.to_os_string(), resolved.clone());
+            Err(err) => {
+                if err.kind() == io::ErrorKind::NotFound
+                    && let Some(found) = self
+                        .found
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .as_mut()
+                {
+                    found.resolved.insert(key.to_os_string(), None);
+                }
+                Err(err)
+            }
         }
-        Ok(resolved)
     }
 
     fn whole(&self, path: &Path) -> PathBuf {
-        if path.is_relative()
-            && let Ok(dir) = std::env::current_dir()
-        {
-            return folded(&dir.join(path));
+        if path.is_relative() {
+            if self.runs.load(std::sync::atomic::Ordering::Acquire) > 0 {
+                let cached = self
+                    .found
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_ref()
+                    .and_then(|f| f.cwd.clone());
+                if let Some(dir) = cached {
+                    return folded(&dir.join(path));
+                }
+                if let Ok(dir) = std::env::current_dir() {
+                    if let Some(found) = self
+                        .found
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .as_mut()
+                    {
+                        found.cwd = Some(dir.clone());
+                    }
+                    return folded(&dir.join(path));
+                }
+            } else if let Ok(dir) = std::env::current_dir() {
+                return folded(&dir.join(path));
+            }
         }
         folded(path)
     }
@@ -994,9 +1042,22 @@ fn landed(base: &dyn Store, path: &Path) -> PathBuf {
     at
 }
 
-/// What a [`Kept`] store holds, by where each path lands: a file written,
-/// with the number of the write, or `None` for one removed.
-type KeptFiles = BTreeMap<PathBuf, Option<(Vec<u8>, u64)>>;
+/// What a [`Kept`] store holds, indexed by where each path lands:
+/// - `files`: written files as `Arc<[u8]>` (never cloned on metadata checks) or
+///   `None` tombstones for removals,
+/// - `dirs`: live virtual descendant count per ancestor directory (`O(1)` lookup),
+/// - `dir_stamps`: latest write generation touching direct entries of a directory
+///   so [`Store::stamps_directories`] stays exact without re-listing unchanged dirs,
+/// - `removals`: count of `None` tombstones so `list` skips filtering when zero.
+type KeptEntry = Option<(Arc<[u8]>, u64)>;
+
+#[derive(Default)]
+struct KeptState {
+    files: BTreeMap<PathBuf, KeptEntry>,
+    dirs: HashMap<PathBuf, usize>,
+    dir_stamps: HashMap<PathBuf, u64>,
+    removals: usize,
+}
 
 /// Process-wide monotonic write counter for [`Kept`] stores so nested
 /// `Kept(Kept(Disk))` overlays never collide stamps across layers.
@@ -1010,7 +1071,12 @@ static NEXT_KEPT_WRITE: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 pub struct Kept {
     base: Arc<dyn Store>,
     /// By where each path lands ([`landed`]).
-    held: Mutex<KeptFiles>,
+    held: RwLock<KeptState>,
+    /// Per-sync cache of `path -> landed(base, path)` avoiding repeated
+    /// ancestor walks across nested `Kept` layers during `Session::sync`.
+    landed_cache: RwLock<Option<HashMap<OsString, PathBuf>>>,
+    /// Open sync runs ([`Store::sync_begins`]).
+    runs: std::sync::atomic::AtomicUsize,
 }
 
 impl Kept {
@@ -1018,58 +1084,187 @@ impl Kept {
     pub fn new(base: Arc<dyn Store>) -> Self {
         Self {
             base,
-            held: Mutex::default(),
+            held: RwLock::default(),
+            landed_cache: RwLock::default(),
+            runs: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
     /// Landed paths currently written into this [`Kept`] overlay (excluding
     /// removals and files read untouched from `base`).
     pub fn written_paths(&self) -> Vec<PathBuf> {
-        self.held()
+        self.held_read()
+            .files
             .iter()
             .filter_map(|(path, held)| held.as_ref().map(|_| path.clone()))
             .collect()
     }
 
-    fn held(&self) -> std::sync::MutexGuard<'_, KeptFiles> {
+    fn held_read(&self) -> std::sync::RwLockReadGuard<'_, KeptState> {
         self.held
-            .lock()
+            .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn landed(&self, path: &Path) -> PathBuf {
-        landed(self.base.as_ref(), path)
+    fn held_write(&self) -> std::sync::RwLockWriteGuard<'_, KeptState> {
+        self.held
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// What is held for `path`: `Some(Some(..))` a file written here,
-    /// `Some(None)` one removed here, `None` none, read from `base`.
-    fn found(&self, path: &Path) -> Option<Option<(Vec<u8>, u64)>> {
-        // Where the path lands is asked of `base` before what is held is
-        // locked: asked under the lock, every reader of the store waits
-        // for every other's look at the file system.
+    fn forget_landed(&self) {
+        if self.runs.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            return;
+        }
+        if let Some(cache) = self
+            .landed_cache
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+        {
+            cache.clear();
+        }
+    }
+
+    fn landed(&self, path: &Path) -> PathBuf {
+        // Fast zero-syscall hit: if the folded path is already a known landed
+        // file or virtual directory in this overlay, return it directly without
+        // recursing into `base`.
+        let whole = self.base.whole(path);
+        {
+            let held = self.held_read();
+            if held.files.contains_key(&whole) || held.dirs.contains_key(&whole) {
+                return whole;
+            }
+        }
+        let caching = self.runs.load(std::sync::atomic::Ordering::Acquire) > 0;
+        if caching
+            && let Some(cached) = self
+                .landed_cache
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .and_then(|map| map.get(path.as_os_str()).cloned())
+        {
+            return cached;
+        }
+        let at = landed(self.base.as_ref(), path);
+        if caching
+            && let Some(cache) = self
+                .landed_cache
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_mut()
+        {
+            cache
+                .entry(path.as_os_str().to_os_string())
+                .or_insert_with(|| at.clone());
+        }
+        at
+    }
+
+    /// Cheap metadata-only lookup for `at`: `Some(Some(write))` written here,
+    /// `Some(None)` removed here, `None` untouched here. Never clones bytes.
+    fn found_stamp_at(&self, at: &Path) -> Option<Option<u64>> {
+        self.held_read()
+            .files
+            .get(at)
+            .map(|entry| entry.as_ref().map(|(_, write)| *write))
+    }
+
+    /// Shared-buffer lookup for `path`: bumps an `Arc` refcount, never copies
+    /// payload bytes until a caller requires an owned `Vec<u8>`.
+    fn found_bytes(&self, path: &Path) -> Option<Option<Arc<[u8]>>> {
         let at = self.landed(path);
-        self.held().get(&at).cloned()
+        self.held_read()
+            .files
+            .get(&at)
+            .map(|entry| entry.as_ref().map(|(bytes, _)| Arc::clone(bytes)))
     }
 
     fn put(&self, path: &Path, bytes: Option<Vec<u8>>) {
         let write = NEXT_KEPT_WRITE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let at = self.landed(path);
-        self.held().insert(at, bytes.map(|bytes| (bytes, write)));
+        {
+            let mut held = self.held_write();
+            let is_live = bytes.is_some();
+            let prev = held
+                .files
+                .insert(at.clone(), bytes.map(|b| (Arc::<[u8]>::from(b), write)));
+            let was_live = prev.as_ref().is_some_and(Option::is_some);
+            let was_removed = matches!(prev, Some(None));
+            if was_removed && is_live {
+                held.removals = held.removals.saturating_sub(1);
+            } else if !was_removed && !is_live {
+                held.removals += 1;
+            }
+            if !was_live && is_live {
+                let mut cur = at.parent();
+                while let Some(dir) = cur {
+                    if dir.as_os_str().is_empty() {
+                        break;
+                    }
+                    let count = held.dirs.entry(dir.to_path_buf()).or_insert(0);
+                    let created = *count == 0;
+                    *count += 1;
+                    if created {
+                        held.dir_stamps.insert(dir.to_path_buf(), write);
+                        if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+                            held.dir_stamps.insert(parent.to_path_buf(), write);
+                        }
+                    }
+                    cur = dir.parent();
+                }
+            } else if was_live && !is_live {
+                let mut cur = at.parent();
+                while let Some(dir) = cur {
+                    if dir.as_os_str().is_empty() {
+                        break;
+                    }
+                    let removed = if let Some(count) = held.dirs.get_mut(dir) {
+                        *count = count.saturating_sub(1);
+                        *count == 0
+                    } else {
+                        false
+                    };
+                    if removed {
+                        held.dirs.remove(dir);
+                        held.dir_stamps.insert(dir.to_path_buf(), write);
+                        if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+                            held.dir_stamps.insert(parent.to_path_buf(), write);
+                        }
+                    }
+                    cur = dir.parent();
+                }
+            }
+            if let Some(parent) = at.parent().filter(|p| !p.as_os_str().is_empty()) {
+                held.dir_stamps.insert(parent.to_path_buf(), write);
+            }
+        }
+        self.forget_landed();
     }
 }
 
 impl Store for Kept {
     fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
-        match self.found(path) {
-            Some(Some((bytes, _))) => Ok(bytes),
+        match self.found_bytes(path) {
+            Some(Some(bytes)) => Ok(bytes.to_vec()),
             Some(None) => Err(io::ErrorKind::NotFound.into()),
             None => self.base.read(path),
         }
     }
 
+    fn read_start(&self, path: &Path, bytes: usize) -> io::Result<Vec<u8>> {
+        match self.found_bytes(path) {
+            Some(Some(buf)) => Ok(buf[..bytes.min(buf.len())].to_vec()),
+            Some(None) => Err(io::ErrorKind::NotFound.into()),
+            None => self.base.read_start(path, bytes),
+        }
+    }
+
     fn read_words(&self, path: &Path, from: usize) -> io::Result<(Vec<u32>, usize)> {
-        match self.found(path) {
-            Some(Some((bytes, _))) => {
+        match self.found_bytes(path) {
+            Some(Some(bytes)) => {
                 let body = bytes.get(from..).unwrap_or_default();
                 let mut words = Vec::with_capacity(body.len().div_ceil(4));
                 extend_words(&mut words, body);
@@ -1105,69 +1300,102 @@ impl Store for Kept {
     }
 
     fn kind(&self, path: &Path) -> Option<Kind> {
-        match self.found(path) {
-            Some(Some(_)) => return Some(Kind::File),
-            Some(None) => return None,
-            None => {}
+        let at = self.landed(path);
+        {
+            let held = self.held_read();
+            match held.files.get(&at) {
+                Some(Some(_)) => return Some(Kind::File),
+                Some(None) => return None,
+                None => {}
+            }
+            if held.dirs.contains_key(&at) {
+                return Some(Kind::Dir);
+            }
         }
-        self.base.kind(path).or_else(|| {
-            let at = self.landed(path);
-            self.held()
-                .iter()
-                .any(|(file, held)| held.is_some() && file.starts_with(&at))
-                .then_some(Kind::Dir)
-        })
+        self.base.kind(path)
     }
 
     fn list(&self, dir: &Path) -> io::Result<Vec<PathBuf>> {
         let at = self.landed(dir);
         let mut found = self.base.list(dir).unwrap_or_default();
-        found.retain(|entry| !matches!(self.found(entry), Some(None)));
-        for (file, held) in self.held().iter() {
-            if held.is_none() {
-                continue;
-            }
-            if let Ok(rest) = file.strip_prefix(&at)
-                && let Some(first) = rest.components().next()
-            {
-                let entry = dir.join(first);
-                if !found.contains(&entry) {
-                    found.push(entry);
+        let has_removals = self.held_read().removals > 0;
+        if has_removals {
+            found.retain(|entry| {
+                let entry_at = self.landed(entry);
+                !matches!(self.found_stamp_at(&entry_at), Some(None))
+            });
+        }
+        let is_vdir = {
+            let held = self.held_read();
+            for (file, entry) in held.files.range(at.clone()..) {
+                if !file.starts_with(&at) {
+                    break;
+                }
+                if entry.is_none() {
+                    continue;
+                }
+                if let Ok(rest) = file.strip_prefix(&at)
+                    && let Some(first) = rest.components().next()
+                {
+                    let child = dir.join(first);
+                    if !found.contains(&child) {
+                        found.push(child);
+                    }
                 }
             }
-        }
-        if found.is_empty() && self.kind(dir).is_none() {
+            held.dirs.contains_key(&at)
+        };
+        if found.is_empty() && !is_vdir && self.base.kind(dir).is_none() {
             return Err(io::ErrorKind::NotFound.into());
         }
         Ok(found)
     }
 
     fn stamp(&self, path: &Path) -> Option<Stamp> {
-        match self.found(path) {
-            Some(Some((_, write))) => Some(Stamp(Seen::Memory(write))),
-            Some(None) => None,
-            None => self.base.stamp(path),
+        let at = self.landed(path);
+        let (dir_write, is_vdir) = {
+            let held = self.held_read();
+            match held.files.get(&at) {
+                Some(Some((_, write))) => return Some(Stamp(Seen::Memory(*write))),
+                Some(None) => return None,
+                None => {}
+            }
+            (
+                held.dir_stamps.get(&at).copied(),
+                held.dirs.contains_key(&at),
+            )
+        };
+        let base_stamp = self.base.stamp(path);
+        if let Some(write) = dir_write {
+            return Some(match base_stamp {
+                Some(Stamp(Seen::Disk(m, l))) => Stamp(Seen::Overlaid(m, l, write)),
+                Some(Stamp(Seen::Memory(bw))) => Stamp(Seen::Memory(mix_stamp_write(bw, write))),
+                Some(Stamp(Seen::Overlaid(m, l, bw))) => {
+                    Stamp(Seen::Overlaid(m, l, mix_stamp_write(bw, write)))
+                }
+                None => Stamp(Seen::Memory(write)),
+            });
         }
+        if is_vdir {
+            return base_stamp.or(Some(Stamp(Seen::Memory(0))));
+        }
+        base_stamp
     }
 
     fn canonical(&self, path: &Path) -> io::Result<PathBuf> {
-        match self.found(path) {
-            Some(Some(_)) => return Ok(self.landed(path)),
-            Some(None) => return Err(io::ErrorKind::NotFound.into()),
-            None => {}
-        }
-        self.base.canonical(path).or_else(|err| {
-            let at = self.landed(path);
-            if self
-                .held()
-                .iter()
-                .any(|(file, held)| held.is_some() && file.starts_with(&at))
-            {
-                Ok(at)
-            } else {
-                Err(err)
+        let at = self.landed(path);
+        {
+            let held = self.held_read();
+            match held.files.get(&at) {
+                Some(Some(_)) => return Ok(at),
+                Some(None) => return Err(io::ErrorKind::NotFound.into()),
+                None => {}
             }
-        })
+            if held.dirs.contains_key(&at) {
+                return Ok(at);
+            }
+        }
+        self.base.canonical(path)
     }
 
     fn whole(&self, path: &Path) -> PathBuf {
@@ -1184,8 +1412,7 @@ impl Store for Kept {
     }
 
     fn stamps_directories(&self) -> bool {
-        // A file written here changes no directory's stamp in `base`.
-        false
+        self.base.stamps_directories()
     }
 
     fn overlay_paths(&self) -> Option<Vec<PathBuf>> {
@@ -1193,11 +1420,29 @@ impl Store for Kept {
     }
 
     fn sync_begins(&self) {
+        if self.runs.fetch_add(1, std::sync::atomic::Ordering::AcqRel) == 0 {
+            *self
+                .landed_cache
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(HashMap::new());
+        }
         self.base.sync_begins();
     }
 
     fn sync_ends(&self) {
         self.base.sync_ends();
+        #[allow(deprecated)]
+        let ended = self.runs.fetch_update(
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+            |runs| runs.checked_sub(1),
+        );
+        if ended == Ok(1) {
+            *self
+                .landed_cache
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
     }
 }
 
