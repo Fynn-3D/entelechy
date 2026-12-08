@@ -122,6 +122,10 @@ pub fn handle(session: &mut Session, request: &Json) -> Result<Json, Json> {
         "pause" => Err(wire::failure(
             "`pause` holds a window's clock, and here the caller gives the time: `evaluate` with the same `time` holds it, a later one steps it".to_owned(),
         )),
+        // Switching scenes over a warm window belongs to the Player.
+        "open" => Err(wire::failure(
+            "`open` switches the scene of a running `entelechy-player --serve` window; headless `entelechy serve` holds one scene (use `compose` to replace it or `entelechy mcp` with `local: true` to open another)".to_owned(),
+        )),
         "read" => fields::read(session, &request),
         "snapshot" => fields::snapshot(session, &request),
         "restore" => fields::restore(session, &request),
@@ -913,6 +917,117 @@ output result <- pass.result;
             "{conflict}"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batch_param_sets_multiple_atomically_and_rejects_bad_batches_without_partial_writes() {
+        let dir = std::env::temp_dir().join(format!(
+            "entelechy-protocol-batch-param-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("scene.esn"),
+            r#"param r: Float = 0.0;
+param g: Float = 0.0;
+kernel test.paint@1 {
+    requires { field.write; }
+    param r: Float = 0.0;
+    param g: Float = 0.0;
+    output result: Image;
+    compute { return vec4(r, g, 0.0, 1.0); }
+}
+node paint: test.paint@1 {
+    r = r;
+    g = g;
+    domain = vec2(2, 2);
+}
+output result <- paint.result;
+"#,
+        )
+        .unwrap();
+        let mut session = Session::open(
+            &dir.join("scene.esn"),
+            None,
+            entelechy_session::DEFAULT_BUDGET_WORDS,
+        );
+        session.sync();
+
+        // Batch update sets both params in one call.
+        let batch = handle(
+            &mut session,
+            &json!({ "op": "param", "values": { "r": 0.75, "g": 0.25 } }),
+        )
+        .unwrap();
+        assert_eq!(batch["values"]["r"], 0.75);
+        assert_eq!(batch["values"]["g"], 0.25);
+
+        let _ = handle(&mut session, &json!({ "op": "evaluate" })).unwrap();
+        let sum = handle(
+            &mut session,
+            &json!({ "op": "read", "node": "paint", "format": "summary" }),
+        )
+        .unwrap();
+        assert_eq!(sum["summary"][0]["mean"], 0.75);
+        assert_eq!(sum["summary"][1]["mean"], 0.25);
+
+        // Unknown param in batch rejects atomically: `r` stays 0.75.
+        let err = handle(
+            &mut session,
+            &json!({ "op": "param", "values": { "r": 0.1, "missing": 1.0 } }),
+        )
+        .unwrap_err();
+        assert!(
+            err["message"].as_str().unwrap().contains("missing"),
+            "{err}"
+        );
+        assert_eq!(session.params().get("r"), Some(&Value::Float(0.75)));
+
+        // Type mismatch in batch rejects atomically: `r` stays 0.75.
+        let err = handle(
+            &mut session,
+            &json!({ "op": "param", "values": { "r": 0.2, "g": [1.0, 2.0] } }),
+        )
+        .unwrap_err();
+        assert!(err["message"].as_str().unwrap().contains("Float"), "{err}");
+        assert_eq!(session.params().get("r"), Some(&Value::Float(0.75)));
+
+        // Combining `name` and `values`, or empty `values`, is refused.
+        assert!(
+            handle(
+                &mut session,
+                &json!({ "op": "param", "name": "r", "value": 0.5, "values": { "g": 0.5 } })
+            )
+            .is_err()
+        );
+        assert!(handle(&mut session, &json!({ "op": "param", "values": {} })).is_err());
+
+        // Single-param form stays backwards-compatible.
+        let single = handle(
+            &mut session,
+            &json!({ "op": "param", "name": "r", "value": 0.5 }),
+        )
+        .unwrap();
+        assert_eq!(single["name"], "r");
+        assert_eq!(single["value"], 0.5);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_op_is_refused_cleanly_on_headless_serve() {
+        let (dir, mut session) = session("open-refused");
+        session.sync();
+        let err = handle(&mut session, &json!({ "op": "open", "scene": "other.esn" })).unwrap_err();
+        assert!(
+            err["message"]
+                .as_str()
+                .unwrap()
+                .contains("entelechy-player"),
+            "{err}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -2,6 +2,7 @@
 //! session. Frames, key meanings and the frame line are
 //! `entelechy_session::play`'s; the window loop is `entelechy_player::window`.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -17,7 +18,7 @@ use entelechy_player::window::{
 use entelechy_session::play::hud::{StageCard, loading_card};
 use entelechy_session::play::{Play, View};
 use entelechy_session::{Kept, Session, Store, Warm};
-use serde_json::Value as Json;
+use serde_json::{Value as Json, json};
 use winit::event_loop::ActiveEventLoop;
 
 const EMPTY_STAGE: &str = "\
@@ -186,6 +187,9 @@ fn resolve_scene_in_dir(dir: &Path) -> Result<PathBuf, String> {
 }
 
 fn resolve_path_target(path: &Path) -> Result<Target, String> {
+    if !path.exists() {
+        return Err(format!("{}: path does not exist", path.display()));
+    }
     if path.is_dir() {
         return resolve_scene_in_dir(path).map(Target::Scene);
     }
@@ -602,11 +606,21 @@ impl StageEnv {
     }
 }
 
+struct PendingOpen {
+    id: Json,
+    requested: String,
+    title: String,
+    kind: &'static str,
+    reply: entelechy_protocol::Reply,
+}
+
 struct DevHooks {
     stage: StageEnv,
     empty_stage: bool,
     loading: Option<PendingLoad>,
+    pending_open: Option<PendingOpen>,
     requests: Option<Receiver<entelechy_protocol::Incoming>>,
+    deferred: VecDeque<entelechy_protocol::Incoming>,
     answers: entelechy_protocol::Answers,
     folder: Vec<String>,
     folder_allow: Vec<String>,
@@ -633,42 +647,31 @@ impl DevHooks {
         }
     }
 
-    fn switch_to(
+    fn switch_to_checked(
         &mut self,
         path: &Path,
         session: &mut Session,
         play: &mut Play,
         view: View,
-    ) -> bool {
-        let target = match resolve_path_target(path) {
-            Ok(target) => target,
-            Err(why) => {
-                let message = format!("open failed: {why}");
-                if self.empty_stage {
-                    play.set_stage_card(Some(self.stage.empty_card(Some(&message))));
-                }
-                play.say(message);
-                return false;
-            }
+    ) -> Result<(String, &'static str), String> {
+        let target = resolve_path_target(path)?;
+        let kind = match &target {
+            Target::Replay(_) => "replay",
+            Target::Scene(_) | Target::EmptyStage => "scene",
         };
         let keep_hud = play.hud();
         let _ = play.confirm(session);
         let pending =
-            match self
-                .stage
-                .spawn_load(target, false, keep_hud, view, Some(path.to_path_buf()))
-            {
-                Ok(pending) => pending,
-                Err(why) => {
-                    let message = format!("open {}: {why}", path.display());
-                    if self.empty_stage {
-                        play.set_stage_card(Some(self.stage.empty_card(Some(&message))));
-                    }
-                    play.say(message);
-                    return false;
-                }
-            };
+            self.stage
+                .spawn_load(target, false, keep_hud, view, Some(path.to_path_buf()))?;
+        let title = pending.title.clone();
 
+        if let Some(superseded) = self.pending_open.take() {
+            superseded.reply.send(entelechy_protocol::envelope(
+                &superseded.id,
+                Err(json!({ "message": "superseded by another `open`" })),
+            ));
+        }
         if let Ok((stage_session, mut stage_play)) = self.stage.open_empty(keep_hud) {
             let badge = self.stage.badge();
             let card = loading_card(&badge, &pending.title, &pending.progress);
@@ -678,7 +681,27 @@ impl DevHooks {
         }
         self.empty_stage = false;
         self.loading = Some(pending);
-        true
+        Ok((title, kind))
+    }
+
+    fn switch_to(
+        &mut self,
+        path: &Path,
+        session: &mut Session,
+        play: &mut Play,
+        view: View,
+    ) -> bool {
+        match self.switch_to_checked(path, session, play, view) {
+            Ok(_) => true,
+            Err(why) => {
+                let message = format!("open failed: {why}");
+                if self.empty_stage {
+                    play.set_stage_card(Some(self.stage.empty_card(Some(&message))));
+                }
+                play.say(message);
+                false
+            }
+        }
     }
 }
 
@@ -720,8 +743,27 @@ impl WindowHooks for DevHooks {
             match loading.receiver.try_recv() {
                 Ok(Ok(loaded)) => {
                     Self::apply_loaded(runner, loaded);
+                    if let Some(opened) = runner.hooks.pending_open.take() {
+                        let answer = json!({
+                            "opened": opened.requested,
+                            "scene": runner.session.root().display().to_string(),
+                            "title": opened.title,
+                            "kind": opened.kind,
+                            "loaded": runner.session.graph().is_some(),
+                            "refused": runner.session.why_no_scene(),
+                        });
+                        opened
+                            .reply
+                            .send(entelechy_protocol::envelope(&opened.id, Ok(answer)));
+                    }
                 }
                 Ok(Err(why)) => {
+                    if let Some(opened) = runner.hooks.pending_open.take() {
+                        opened.reply.send(entelechy_protocol::envelope(
+                            &opened.id,
+                            Err(json!({ "message": &why })),
+                        ));
+                    }
                     runner.hooks.empty_stage = true;
                     runner.hooks.loading = None;
                     let card = runner.hooks.stage.empty_card(Some(&why));
@@ -749,40 +791,95 @@ impl WindowHooks for DevHooks {
             }
         }
 
-        let Some(requests) = &runner.hooks.requests else {
+        let mut pending = std::mem::take(&mut runner.hooks.deferred);
+        if let Some(requests) = &runner.hooks.requests {
+            while let Ok(incoming) = requests.try_recv() {
+                pending.push_back(incoming);
+            }
+        } else if pending.is_empty() {
             return;
-        };
-        let pending: Vec<entelechy_protocol::Incoming> =
-            std::iter::from_fn(|| requests.try_recv().ok()).collect();
+        }
         if !pending.is_empty() || runner.hooks.answers.is_waiting() {
             runner.confirm();
         }
-        let composed = pending.iter().any(|incoming| {
-            incoming
-                .parsed
-                .as_ref()
-                .ok()
-                .and_then(|(_, req)| req.get("op"))
-                .and_then(Json::as_str)
-                == Some("compose")
-        });
         let had_pending = !pending.is_empty();
+        let mut composed = false;
+        let mut opened_new = false;
         let mut answers = std::mem::take(&mut runner.hooks.answers);
-        let quit = {
+        let mut quit = {
             let mut served = ServedRunner(runner);
-            let mut q = answers.poll(&mut served);
-            for incoming in pending {
-                q |= answers.answer(&mut served, incoming);
-            }
-            q
+            answers.poll(&mut served)
         };
+        while let Some(incoming) = pending.pop_front() {
+            if incoming.op() == Some("open") {
+                if answers.is_waiting() {
+                    pending.push_front(incoming);
+                    runner.hooks.deferred = pending;
+                    break;
+                }
+                let Ok((id, request)) = incoming.parsed.as_ref() else {
+                    continue;
+                };
+                if let Err(error) = entelechy_protocol::ops::check(request) {
+                    incoming
+                        .reply
+                        .send(entelechy_protocol::envelope(id, Err(error)));
+                    continue;
+                }
+                let scene = request
+                    .get("scene")
+                    .and_then(Json::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if scene.is_empty() {
+                    incoming.reply.send(entelechy_protocol::envelope(
+                        id,
+                        Err(json!({ "message": "`open` needs a non-empty `scene` path" })),
+                    ));
+                    continue;
+                }
+                let view = runner.view();
+                match runner.hooks.switch_to_checked(
+                    Path::new(scene),
+                    &mut runner.session,
+                    &mut runner.play,
+                    view,
+                ) {
+                    Ok((title, kind)) => {
+                        runner.hooks.pending_open = Some(PendingOpen {
+                            id: id.clone(),
+                            requested: scene.to_owned(),
+                            title,
+                            kind,
+                            reply: incoming.reply,
+                        });
+                        runner.hooks.deferred = pending;
+                        runner.after_scene_switch();
+                        opened_new = true;
+                        break;
+                    }
+                    Err(why) => {
+                        incoming.reply.send(entelechy_protocol::envelope(
+                            id,
+                            Err(json!({ "message": why })),
+                        ));
+                        continue;
+                    }
+                }
+            }
+            if incoming.op() == Some("compose") {
+                composed = true;
+            }
+            let mut served = ServedRunner(runner);
+            quit |= answers.answer(&mut served, incoming);
+        }
         runner.hooks.answers = answers;
         if composed && runner.hooks.empty_stage && runner.session.graph().is_some() {
             runner.hooks.empty_stage = false;
             runner.play.set_stage_card(None);
             runner.update_title();
         }
-        if had_pending {
+        if had_pending && !opened_new {
             runner.play.wake();
         }
         if quit {
@@ -1062,7 +1159,9 @@ fn main() -> ExitCode {
         stage,
         empty_stage,
         loading,
+        pending_open: None,
         requests,
+        deferred: VecDeque::new(),
         answers: entelechy_protocol::Answers::new(),
         folder: options.folder,
         folder_allow: options.folder_allow,
@@ -1163,5 +1262,15 @@ mod tests {
         if let Some(ent) = kernel {
             assert!(matches!(resolve_path_target(&ent), Ok(Target::Scene(_))));
         }
+    }
+
+    #[test]
+    fn resolve_path_target_refuses_missing_scene_without_side_effects() {
+        let missing = std::env::temp_dir().join("entelechy-player-definitely-missing-scene.esn");
+        let _ = std::fs::remove_file(&missing);
+        let err = resolve_path_target(&missing)
+            .err()
+            .expect("missing path refused");
+        assert!(err.contains("does not exist"), "unexpected error: {err}");
     }
 }

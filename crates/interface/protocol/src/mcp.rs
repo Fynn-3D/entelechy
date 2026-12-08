@@ -29,9 +29,9 @@ pub const SERVER_TITLE: &str = "Entelechy Creation Engine";
 /// Concise system instructions delivered to MCP clients on `initialize`.
 pub const INSTRUCTIONS: &str = "\
 You are connected to a native Entelechy Engine MCP server (Host is the world; Kernel is the law; Graph is the structure; AI is the creator).\n\
-Lifecycle: If no scene is loaded yet, call `open({ scene: \"/path/to/scene.esn\" })` to open a live warm session (GPU or JIT), or `attach({ address: \"127.0.0.1:7788\" })` to co-create directly inside a running `entelechy-player --serve --listen` window. `help`, `catalog`, `check`, and `inspect` work even when idle.\n\
-Live Iteration Loop: `status` / `graph` / `document` -> `publish` (hot-swap a `.ent` Kernel in place keeping `@1` unchanged so `<~` memory persists!) or `compose` (atomically edit `.esn` structure) -> `frame` (evaluates and returns a native PNG image + timings in one call) -> `read({ node, format: \"summary\" })` & `trace({ node, at })` for exact numeric proprioception and per-element debugging.\n\
-Core Contracts: (1) `Image` outputs are Display-Referred sRGB in [0..1] (no hidden host gamma; apply pow(max(col, vec3(0.0)), vec3(1.0/2.2)) when lighting linearly). (2) Keep `@1` unchanged when hot-swapping via `publish` to increment generation without losing `<~` state. (3) Use `loop n with s = vec3(...)` or structs for multi-variable state; never invent `.ent`/`.esn` syntax—call `help` or `catalog` first. (4) Pass `measure: true` to `evaluate` or `frame` for true per-node GPU execution milliseconds.";
+Lifecycle: Call `open({ scene: \"/path/to/scene.esn\" })` to open a live warm session (GPU or JIT), or `attach({ address: \"127.0.0.1:7788\" })` to co-create inside a running `entelechy-player --serve --listen` window. While attached to a live Player, `open({ scene })` switches that desktop window in place over its warm GPU backend (pass `local: true` to open a separate headless session instead). `open` and `attach` return a compact `summary` (scene, outputs, declared `params`); call `status` whenever you need full memory or per-node timings. `help`, `catalog`, `check`, and `inspect` work even when idle.\n\
+Live Iteration Loop: `graph` / `document` -> `publish` (hot-swap a `.ent` Kernel in place keeping `@1` unchanged so `<~` memory persists) or `compose` (atomically edit `.esn` structure) or `param({ values: { ... } })` (set multiple params atomically) -> `frame({ params: { ... } })` (atomically applies optional `params`, evaluates one fresh frame synchronously on both local sessions and attached live Players so prior edits are guaranteed visible, and returns a native PNG image; pass `skip_evaluate: true` only to peek at the last frame without stepping) -> `read({ node, format: \"summary\" })` & `trace({ node, at })` for exact numeric proprioception and per-element debugging.\n\
+Core Contracts: (1) `Image` outputs are Display-Referred sRGB in [0..1] (no hidden host gamma; apply pow(max(col, vec3(0.0)), vec3(1.0/2.2)) when lighting linearly). (2) Keep `@1` unchanged when hot-swapping via `publish` to increment generation without losing `<~` state. (3) Use `loop n with s = vec3(...)` or structs for multi-variable state; never invent `.ent`/`.esn` syntax—call `help` or `catalog` first. (4) Pass `measure: true` to `evaluate` or `frame` for full per-node GPU execution milliseconds and placement details.";
 
 /// One MCP tool descriptor exposed by `tools/list`.
 #[derive(Clone, Debug)]
@@ -344,7 +344,12 @@ fn handle_single(host: &mut dyn McpHost, message: &Json) -> Option<Json> {
         "ping" => Ok(json!({})),
         "tools/list" => {
             let mut all = host.extra_tools();
-            all.extend(protocol_tools());
+            let extra_names: Vec<&'static str> = all.iter().map(|t| t.name).collect();
+            all.extend(
+                protocol_tools()
+                    .into_iter()
+                    .filter(|t| !extra_names.contains(&t.name)),
+            );
             let tools: Vec<Json> = all
                 .into_iter()
                 .map(|t| {
@@ -681,5 +686,50 @@ mod tests {
             parsed["result"]["contents"][0]["mimeType"],
             "application/json"
         );
+    }
+
+    #[test]
+    fn tools_list_deduplicates_extra_tools_against_protocol_ops() {
+        struct OverrideOpenHost;
+
+        impl McpHost for OverrideOpenHost {
+            fn extra_tools(&self) -> Vec<ToolSpec> {
+                vec![ToolSpec {
+                    name: "open",
+                    title: "Custom Open",
+                    description: "Host override for open.".into(),
+                    input_schema: json!({
+                        "type": "object",
+                        "properties": { "scene": { "type": "string" }, "local": { "type": "boolean" } },
+                        "required": ["scene"],
+                        "additionalProperties": false
+                    }),
+                }]
+            }
+
+            fn call_tool(&mut self, _name: &str, _arguments: &Json) -> Result<Json, Json> {
+                Ok(json!({}))
+            }
+
+            fn resources(&self) -> Vec<ResourceSpec> {
+                Vec::new()
+            }
+
+            fn read_resource(&mut self, _uri: &str) -> Result<(String, &'static str), Json> {
+                Err(json!({ "message": "none" }))
+            }
+        }
+
+        let mut host = OverrideOpenHost;
+        let reply = handle_message(
+            &mut host,
+            &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
+        )
+        .expect("reply");
+        let tools = reply["result"]["tools"].as_array().expect("tools");
+        let opens: Vec<&Json> = tools.iter().filter(|t| t["name"] == "open").collect();
+        assert_eq!(opens.len(), 1, "open must not be duplicated in tools/list");
+        assert_eq!(opens[0]["title"], "Custom Open");
+        assert!(opens[0]["inputSchema"]["properties"].get("local").is_some());
     }
 }

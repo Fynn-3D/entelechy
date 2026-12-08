@@ -420,13 +420,17 @@ entelechy mcp --attach 127.0.0.1:7788                   # live co-creation with 
 `entelechy mcp` exposes the Creation Protocol over standard MCP stdio
 (JSON-RPC 2.0, newline-delimited or `Content-Length` framed) so any MCP
 client drives a warm session directly: hot-swap `.ent` Kernels with
-`publish`, edit `.esn` structure with `compose`, evaluate and receive
-native `image/png` frames in one call via `frame` (or `read`), inspect
-asset files with `inspect`, check documents with `check`, read live
-resources (`entelechy://status`, `entelechy://graph`,
-`entelechy://kernels`, `entelechy://scene`, `entelechy://reference`),
-and switch scenes or attach to a running `entelechy-player --serve
---listen` window via `open`, `attach`, and `detach`.
+`publish`, edit `.esn` structure with `compose`, set one or several params
+atomically via `param({ values: { ... } })`, apply optional `params` +
+evaluate a guaranteed fresh frame + receive a native `image/png` in one
+call via `frame` (or `read`), inspect asset files with `inspect`, check
+documents with `check`, read live resources (`entelechy://status`,
+`entelechy://graph`, `entelechy://kernels`, `entelechy://scene`,
+`entelechy://reference`), and switch scenes or attach to a running
+`entelechy-player --serve --listen` window via `open`, `attach`, and
+`detach` (`open` and `attach` return a compact `summary` with live
+`params` and `outputs`, and calling `open` while attached switches the
+live desktop Player window in place over its warm backend).
 
 ## In your own process
 

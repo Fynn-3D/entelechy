@@ -453,30 +453,94 @@ pub(crate) fn retire(session: &mut Session, request: &Request) -> Result<Json, J
     Ok(json!({ "retired": session.retire_kernel(&id) }))
 }
 
-/// Sets a graph parameter.
+/// Sets one graph parameter (`name` + `value`) or several atomically (`values`).
 pub(crate) fn param(session: &mut Session, request: &Request) -> Result<Json, Json> {
+    let has_values = request.get("values").is_some();
+    let has_single = request.get("name").is_some() || request.get("value").is_some();
+    if has_values && has_single {
+        return Err(failure(
+            "`param` takes either `name` and `value`, or `values`, not both",
+        ));
+    }
+    if has_values {
+        return param_batch(session, request);
+    }
     let name = request.text("name")?;
-    // The name is judged before the value, so a value for a param that
-    // lives elsewhere is answered with where it lives.
-    let ty = session.param_type(&name).map_err(failure)?;
-    let given = value_from_json(request.field("value")?).map_err(|mut refused| {
-        if let (Some(ty), Some(message)) = (&ty, refused["message"].as_str()) {
-            refused["message"] = json!(format!("param `{name}` is of type {ty}; {message}"));
-        }
-        refused
-    })?;
-    // A value of another shape is refused as the caller wrote it.
-    session.set_param(&name, given).map_err(|why| match &ty {
-        Some(ty) => failure(format!(
-            "param `{name}` is of type {ty}; {} is not one",
-            request.get("value").cloned().unwrap_or_default()
-        )),
-        None => failure(why),
-    })?;
+    let raw = request.field("value")?;
+    let (ty, given) = validate_param_entry(session, &name, raw)?;
+    apply_param_entry(session, &name, given, &ty, raw)?;
     let value = session.params().get(&name).cloned().expect("just set");
     // A param that sizes the graph lowers the document now, as this
     // request's change.
     session.claim_scene();
     let events = session.sync();
     Ok(json!({ "name": name, "value": value_json(&value), "events": events_json(&events) }))
+}
+
+fn validate_param_entry(
+    session: &mut Session,
+    name: &str,
+    raw: &Json,
+) -> Result<(Option<String>, entelechy_kernel::Value), Json> {
+    // The name is judged before the value, so a value for a param that
+    // lives elsewhere is answered with where it lives.
+    let ty = session.param_type(name).map_err(failure)?;
+    let given = value_from_json(raw).map_err(|mut refused| {
+        if let (Some(ty), Some(message)) = (&ty, refused["message"].as_str()) {
+            refused["message"] = json!(format!("param `{name}` is of type {ty}; {message}"));
+        }
+        refused
+    })?;
+    if let Some(graph) = session.graph()
+        && let Some(declared) = graph.params.iter().find(|p| p.name == name)
+        && given.shaped_like(&declared.default).is_none()
+    {
+        return Err(failure(format!(
+            "param `{name}` is of type {}; {raw} is not one",
+            declared.ty
+        )));
+    }
+    Ok((ty, given))
+}
+
+fn apply_param_entry(
+    session: &mut Session,
+    name: &str,
+    given: entelechy_kernel::Value,
+    ty: &Option<String>,
+    raw: &Json,
+) -> Result<(), Json> {
+    // A value of another shape is refused as the caller wrote it.
+    session.set_param(name, given).map_err(|why| match ty {
+        Some(ty) => failure(format!("param `{name}` is of type {ty}; {raw} is not one")),
+        None => failure(why),
+    })
+}
+
+fn param_batch(session: &mut Session, request: &Request) -> Result<Json, Json> {
+    let values = request
+        .field("values")?
+        .as_object()
+        .ok_or_else(|| failure("`values` must be an object mapping param names to values"))?;
+    if values.is_empty() {
+        return Err(failure("`values` must set at least one param"));
+    }
+    // Validate every entry before mutating any param so a partial error
+    // leaves the running scene untouched.
+    let mut validated = Vec::with_capacity(values.len());
+    for (name, raw) in values {
+        let (ty, given) = validate_param_entry(session, name, raw)?;
+        validated.push((name.clone(), ty, raw, given));
+    }
+    for (name, ty, raw, given) in validated {
+        apply_param_entry(session, &name, given, &ty, raw)?;
+    }
+    let mut applied = serde_json::Map::with_capacity(values.len());
+    for name in values.keys() {
+        let value = session.params().get(name).cloned().expect("just set");
+        applied.insert(name.clone(), value_json(&value));
+    }
+    session.claim_scene();
+    let events = session.sync();
+    Ok(json!({ "values": applied, "events": events_json(&events) }))
 }

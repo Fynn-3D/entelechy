@@ -139,12 +139,18 @@ fn idle_mode_serves_handshake_tools_resources_prompts_check_and_inspect() {
     let ping = mcp.request("ping", json!({}));
     assert!(ping["result"].is_object());
 
-    // tools/list includes both local workflow tools and Creation Protocol ops.
+    // tools/list includes both local workflow tools and Creation Protocol ops,
+    // with no duplicate tool names (e.g. `open` owned once by the MCP host).
     let tools_reply = mcp.request("tools/list", json!({}));
     let tools = tools_reply["result"]["tools"].as_array().expect("tools");
+    let mut seen = std::collections::HashSet::new();
+    for tool in tools {
+        let name = tool["name"].as_str().expect("tool name");
+        assert!(seen.insert(name), "duplicate tool `{name}` in tools/list");
+    }
     for required in [
         "open", "attach", "detach", "frame", "check", "inspect", "publish", "compose", "evaluate",
-        "read", "trace", "help", "catalog",
+        "read", "trace", "help", "catalog", "param",
     ] {
         assert!(
             tools.iter().any(|t| t["name"] == required),
@@ -230,7 +236,14 @@ fn warm_session_open_frame_png_publish_hotswap_trace_and_detach() {
     );
     assert!(opened.get("isError").is_none(), "open failed: {opened}");
     assert_eq!(opened["structuredContent"]["mode"], "local");
-    assert_eq!(opened["structuredContent"]["status"]["loaded"], true);
+    let summary = &opened["structuredContent"]["summary"];
+    assert_eq!(summary["loaded"], true);
+    assert_eq!(summary["backend"], "cpu");
+    assert_eq!(summary["outputs"], json!(["result"]));
+    assert!(
+        summary.get("memory").is_none() && summary.get("watched").is_none(),
+        "open summary must stay compact, got: {summary}"
+    );
 
     // Evaluate + capture native MCP PNG image in one `frame` call.
     let frame1 = mcp.call_tool("frame", json!({}));
@@ -385,4 +398,222 @@ fn cli_refuses_scene_and_attach_together() {
         err.contains("not both"),
         "expected mutual exclusion error, got: {err}"
     );
+}
+
+#[test]
+fn batch_param_and_atomic_frame_params_render_fresh_pixels_in_one_call() {
+    let dir = temp_dir("atomic-frame");
+    let scene_path = dir.join("scene.esn");
+    std::fs::write(
+        &scene_path,
+        r#"param r: Float = 0.0;
+param g: Float = 0.0;
+param b: Float = 0.0;
+kernel demo.rgb@1 {
+    requires { field.write; }
+    param r: Float = 0.0;
+    param g: Float = 0.0;
+    param b: Float = 0.0;
+    output result: Image;
+    compute { return vec4(r, g, b, 1.0); }
+}
+node paint: demo.rgb@1 {
+    r = r;
+    g = g;
+    b = b;
+    domain = vec2(4, 4);
+}
+output result <- paint.result;
+"#,
+    )
+    .unwrap();
+
+    let mut mcp = McpProc::spawn(&[]);
+    let _ = mcp.request("initialize", json!({ "protocolVersion": "2025-06-18" }));
+
+    let opened = mcp.call_tool(
+        "open",
+        json!({ "scene": scene_path.to_str().unwrap(), "backend": "cpu" }),
+    );
+    assert!(opened.get("isError").is_none(), "open failed: {opened}");
+    assert_eq!(
+        opened["structuredContent"]["summary"]["params"],
+        json!({ "r": 0.0, "g": 0.0, "b": 0.0 })
+    );
+
+    // One atomic `frame({ params })` call sets all 3 params, evaluates fresh,
+    // and returns a compact evaluation summary + PNG block.
+    let frame = mcp.call_tool(
+        "frame",
+        json!({ "params": { "r": 0.25, "g": 0.5, "b": 0.75 } }),
+    );
+    assert!(frame.get("isError").is_none(), "frame failed: {frame}");
+    assert_eq!(frame["content"][1]["type"], "image");
+    assert_eq!(frame["content"][1]["mimeType"], "image/png");
+    assert_eq!(
+        frame["structuredContent"]["params"],
+        json!({ "r": 0.25, "g": 0.5, "b": 0.75 })
+    );
+    assert!(
+        frame["structuredContent"]["evaluation"]
+            .get("placements")
+            .is_none(),
+        "default frame evaluation should stay compact without placements"
+    );
+
+    let sum = mcp.call_tool("read", json!({ "node": "paint", "format": "summary" }));
+    assert_eq!(sum["structuredContent"]["summary"][0]["mean"], 0.25);
+    assert_eq!(sum["structuredContent"]["summary"][1]["mean"], 0.5);
+    assert_eq!(sum["structuredContent"]["summary"][2]["mean"], 0.75);
+
+    // `measure: true` returns full evaluation report including timings & placements.
+    let measured = mcp.call_tool("frame", json!({ "measure": true }));
+    assert!(measured.get("isError").is_none());
+    assert!(
+        measured["structuredContent"]["evaluation"]["timings"].is_array()
+            && measured["structuredContent"]["evaluation"]["placements"].is_array()
+    );
+
+    // Contradictory `params` + `skip_evaluate: true` is refused cleanly.
+    let bad = mcp.call_tool(
+        "frame",
+        json!({ "params": { "r": 1.0 }, "skip_evaluate": true }),
+    );
+    assert_eq!(bad["isError"], true);
+
+    // Atomic batch `param` rejects bad entry without mutating `r`.
+    let bad_batch = mcp.call_tool("param", json!({ "values": { "r": 1.0, "nope": 2.0 } }));
+    assert_eq!(bad_batch["isError"], true);
+    let _ = mcp.call_tool("evaluate", json!({}));
+    let sum2 = mcp.call_tool("read", json!({ "node": "paint", "format": "summary" }));
+    assert_eq!(sum2["structuredContent"]["summary"][0]["mean"], 0.25);
+
+    mcp.finish();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn attached_open_forwards_to_live_player_and_local_flag_switches_headless() {
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    let dir = temp_dir("attached-open");
+    std::fs::write(dir.join("paint.ent"), KERNEL_RED).unwrap();
+    let local_scene = dir.join("scene.esn");
+    std::fs::write(&local_scene, SCENE_SRC).unwrap();
+
+    // Minimal mock Player TCP server answering `status`, `graph`, and `open`.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock player");
+    let addr = listener.local_addr().unwrap().to_string();
+    let opened_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let opened_log = Arc::clone(&opened_paths);
+
+    let mock_thread = std::thread::spawn(move || {
+        let Ok((stream, _)) = listener.accept() else {
+            return;
+        };
+        let mut writer = stream.try_clone().unwrap();
+        let reader = BufReader::new(stream);
+        let mut current_scene = "/virtual/initial.esn".to_owned();
+        let mut current_graph = "initial".to_owned();
+        for line in reader.lines().map_while(Result::ok) {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let req: Json = serde_json::from_str(&line).unwrap();
+            let id = req.get("id").cloned().unwrap_or(Json::Null);
+            let op = req.get("op").and_then(Json::as_str).unwrap_or("");
+            let reply = match op {
+                "status" => json!({
+                    "id": id,
+                    "ok": {
+                        "loaded": true,
+                        "scene": current_scene,
+                        "backend": "gpu",
+                        "nodes": 3,
+                        "kernels": 2,
+                        "frame": 12,
+                        "watched": ["a.ent", "b.ent"],
+                        "memory": { "used": 1024, "budget": 4096 },
+                        "last_frame": { "frame_ms": 4.25 },
+                    }
+                }),
+                "graph" => json!({
+                    "id": id,
+                    "ok": {
+                        "name": current_graph,
+                        "outputs": [{ "name": "result", "source": "main.result", "to": null }],
+                        "params": [{ "name": "yaw", "type": "Float", "default": 0.0, "value": 0.5 }],
+                    }
+                }),
+                "open" => {
+                    let scene = req["scene"].as_str().unwrap().to_owned();
+                    opened_log.lock().unwrap().push(scene.clone());
+                    current_scene = scene.clone();
+                    current_graph = "switched_world".to_owned();
+                    json!({
+                        "id": id,
+                        "ok": {
+                            "opened": scene,
+                            "scene": current_scene,
+                            "title": "switched_world",
+                            "kind": "scene",
+                            "loaded": true,
+                            "refused": null,
+                        }
+                    })
+                }
+                other => {
+                    json!({ "id": id, "error": { "message": format!("unexpected op {other}") } })
+                }
+            };
+            writeln!(writer, "{reply}").unwrap();
+            writer.flush().unwrap();
+        }
+    });
+
+    let mut mcp = McpProc::spawn(&[]);
+    let _ = mcp.request("initialize", json!({ "protocolVersion": "2025-06-18" }));
+
+    // Attach returns a concise summary (not the raw memory/watched dump).
+    let attached = mcp.call_tool("attach", json!({ "address": addr }));
+    assert!(
+        attached.get("isError").is_none(),
+        "attach failed: {attached}"
+    );
+    assert_eq!(attached["structuredContent"]["mode"], "attached");
+    let sum0 = &attached["structuredContent"]["summary"];
+    assert_eq!(sum0["graph"], "initial");
+    assert_eq!(sum0["params"], json!({ "yaw": 0.5 }));
+    assert!(sum0.get("memory").is_none() && sum0.get("watched").is_none());
+
+    // `open` while attached forwards to the live Player in place!
+    let switched = mcp.call_tool("open", json!({ "scene": "/virtual/second.esn" }));
+    assert!(
+        switched.get("isError").is_none(),
+        "attached open failed: {switched}"
+    );
+    assert_eq!(switched["structuredContent"]["mode"], "attached");
+    assert_eq!(switched["structuredContent"]["title"], "switched_world");
+    assert_eq!(
+        switched["structuredContent"]["summary"]["graph"],
+        "switched_world"
+    );
+    assert_eq!(
+        opened_paths.lock().unwrap().as_slice(),
+        &["/virtual/second.esn".to_owned()]
+    );
+
+    // Passing `local: true` leaves the attached Player and opens a local session.
+    let local = mcp.call_tool(
+        "open",
+        json!({ "scene": local_scene.to_str().unwrap(), "local": true, "backend": "cpu" }),
+    );
+    assert!(local.get("isError").is_none(), "local open failed: {local}");
+    assert_eq!(local["structuredContent"]["mode"], "local");
+    assert_eq!(local["structuredContent"]["summary"]["backend"], "cpu");
+
+    mcp.finish();
+    let _ = mock_thread.join();
+    let _ = std::fs::remove_dir_all(&dir);
 }

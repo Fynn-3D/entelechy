@@ -47,7 +47,7 @@ pub fn run(config: Config) -> Result<(), String> {
     };
 
     if let Some(address) = config.attach {
-        let client = RemoteClient::connect(&address)?;
+        let (client, _) = RemoteClient::connect(&address)?;
         host.target = Target::Attached(client);
     } else if config.options.scene.is_some() {
         let session = open_local_session(&config.options, config.window)?;
@@ -98,7 +98,7 @@ struct RemoteClient {
 }
 
 impl RemoteClient {
-    fn connect(address: &str) -> Result<Self, String> {
+    fn connect(address: &str) -> Result<(Self, Json), String> {
         let stream = TcpStream::connect(address)
             .map_err(|e| format!("could not attach to `{address}`: {e}"))?;
         let _ = stream.set_nodelay(true);
@@ -111,15 +111,16 @@ impl RemoteClient {
             writer,
             next_id: 1,
         };
-        // Verify the remote endpoint speaks the Creation Protocol.
-        client.send("status", &json!({})).map_err(|err| {
+        // Verify the remote endpoint speaks the Creation Protocol and reuse
+        // the handshake status for the compact attach summary.
+        let status = client.send("status", &json!({})).map_err(|err| {
             let msg = err
                 .get("message")
                 .and_then(Json::as_str)
                 .unwrap_or("unexpected protocol reply");
             format!("attached to `{address}`, but handshake failed: {msg}")
         })?;
-        Ok(client)
+        Ok((client, status))
     }
 
     fn send(&mut self, op: &str, args: &Json) -> Result<Json, Json> {
@@ -283,6 +284,84 @@ impl LocalMcpHost {
         }
     }
 
+    /// Builds a concise session summary for `open` and `attach` so clients get
+    /// immediate orientation (scene, backend, counts, outputs, live params, and
+    /// any refusal/fault) without dumping full memory maps or per-node timings.
+    /// Call the explicit `status` tool whenever the full census is needed.
+    fn compact_session_summary(&mut self, initial_status: Option<Json>) -> Result<Json, Json> {
+        let status = match initial_status {
+            Some(s) => s,
+            None => self.dispatch_protocol("status", &json!({}))?,
+        };
+        let loaded = status
+            .get("loaded")
+            .and_then(Json::as_bool)
+            .unwrap_or(false);
+        let mut summary = serde_json::Map::new();
+        summary.insert("loaded".to_owned(), json!(loaded));
+        if let Some(scene) = status.get("scene").and_then(Json::as_str) {
+            summary.insert("scene".to_owned(), json!(scene));
+        }
+        if let Some(backend) = status.get("backend").and_then(Json::as_str) {
+            summary.insert("backend".to_owned(), json!(backend));
+        }
+        if let Some(nodes) = status.get("nodes").and_then(Json::as_u64) {
+            summary.insert("nodes".to_owned(), json!(nodes));
+        }
+        if let Some(kernels) = status.get("kernels").and_then(Json::as_u64) {
+            summary.insert("kernels".to_owned(), json!(kernels));
+        }
+        if let Some(frame) = status.get("frame").and_then(Json::as_u64) {
+            summary.insert("frame".to_owned(), json!(frame));
+        }
+        if let Some(frame_ms) = status
+            .get("last_frame")
+            .and_then(|lf| lf.get("frame_ms"))
+            .and_then(Json::as_f64)
+        {
+            summary.insert("frame_ms".to_owned(), json!(round_ms(frame_ms)));
+        }
+        if let Some(refused) = status.get("refused").filter(|v| !v.is_null()) {
+            summary.insert("refused".to_owned(), refused.clone());
+        }
+        if status.get("failing").and_then(Json::as_bool) == Some(true) {
+            summary.insert("failing".to_owned(), json!(true));
+        }
+        if loaded && let Ok(graph) = self.dispatch_protocol("graph", &json!({})) {
+            if let Some(name) = graph.get("name").and_then(Json::as_str) {
+                summary.insert("graph".to_owned(), json!(name));
+            }
+            if let Some(outputs) = graph.get("outputs").and_then(Json::as_array) {
+                let list: Vec<Json> = outputs
+                    .iter()
+                    .filter_map(|o| {
+                        let name = o.get("name").and_then(Json::as_str)?;
+                        match o.get("to").and_then(Json::as_str) {
+                            Some(device) => Some(json!(format!("{name} -> {device}"))),
+                            None => Some(json!(name)),
+                        }
+                    })
+                    .collect();
+                summary.insert("outputs".to_owned(), Json::Array(list));
+            }
+            if let Some(params) = graph.get("params").and_then(Json::as_array) {
+                let mut map = serde_json::Map::new();
+                for p in params {
+                    if let Some(name) = p.get("name").and_then(Json::as_str) {
+                        let val = p
+                            .get("value")
+                            .or_else(|| p.get("default"))
+                            .cloned()
+                            .unwrap_or(Json::Null);
+                        map.insert(name.to_owned(), val);
+                    }
+                }
+                summary.insert("params".to_owned(), Json::Object(map));
+            }
+        }
+        Ok(Json::Object(summary))
+    }
+
     fn call_open(&mut self, args: &Json) -> Result<Json, Json> {
         let Some(scene) = args
             .get("scene")
@@ -291,6 +370,44 @@ impl LocalMcpHost {
         else {
             return Err(json!({ "message": "`open` requires string `scene` path" }));
         };
+        let force_local = args.get("local").and_then(Json::as_bool).unwrap_or(false);
+
+        if !force_local && let Target::Attached(remote) = &mut self.target {
+            let local_only: Vec<&str> = ["backend", "window", "scale", "library", "fusion"]
+                .into_iter()
+                .filter(|k| args.get(*k).is_some())
+                .collect();
+            if !local_only.is_empty() {
+                return Err(json!({
+                    "message": format!(
+                        "while attached to a live Player, `open` switches that window in place and does not take {}; pass `local: true` to open a separate local headless session instead",
+                        local_only.join(", ")
+                    ),
+                }));
+            }
+            let addr = remote.address.clone();
+            let remote_ans = remote.send("open", &json!({ "scene": scene }))?;
+            let summary = self.compact_session_summary(None)?;
+            let mut out = serde_json::Map::new();
+            out.insert("mode".to_owned(), json!("attached"));
+            out.insert("address".to_owned(), json!(addr));
+            out.insert(
+                "opened".to_owned(),
+                remote_ans
+                    .get("opened")
+                    .cloned()
+                    .unwrap_or_else(|| json!(scene)),
+            );
+            if let Some(title) = remote_ans.get("title") {
+                out.insert("title".to_owned(), title.clone());
+            }
+            if let Some(kind) = remote_ans.get("kind") {
+                out.insert("kind".to_owned(), kind.clone());
+            }
+            out.insert("summary".to_owned(), summary);
+            return Ok(Json::Object(out));
+        }
+
         let mut opts = self.base_options.clone();
         opts.scene = Some(PathBuf::from(scene));
         if let Some(backend) = args.get("backend").and_then(Json::as_str) {
@@ -334,15 +451,27 @@ impl LocalMcpHost {
             .restrict_reads()
             .map_err(|m| json!({ "message": m }))?;
         let sync_events = session.sync();
-        let event_lines: Vec<String> = sync_events.iter().map(ToString::to_string).collect();
+        let errors: Vec<String> = sync_events
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    entelechy_session::Event::Rejected { .. }
+                        | entelechy_session::Event::SceneRejected(_)
+                )
+            })
+            .map(ToString::to_string)
+            .collect();
         self.target = Target::Local(Box::new(session));
-        let status = self.call_status()?;
-        Ok(json!({
-            "mode": "local",
-            "opened": scene,
-            "events": event_lines,
-            "status": status,
-        }))
+        let summary = self.compact_session_summary(None)?;
+        let mut out = serde_json::Map::new();
+        out.insert("mode".to_owned(), json!("local"));
+        out.insert("opened".to_owned(), json!(scene));
+        if !errors.is_empty() {
+            out.insert("errors".to_owned(), json!(errors));
+        }
+        out.insert("summary".to_owned(), summary);
+        Ok(Json::Object(out))
     }
 
     fn call_attach(&mut self, args: &Json) -> Result<Json, Json> {
@@ -355,13 +484,14 @@ impl LocalMcpHost {
                 json!({ "message": "`attach` requires string `address` (e.g. \"127.0.0.1:7788\")" }),
             );
         };
-        let client = RemoteClient::connect(address).map_err(|m| json!({ "message": m }))?;
+        let (client, initial_status) =
+            RemoteClient::connect(address).map_err(|m| json!({ "message": m }))?;
         self.target = Target::Attached(client);
-        let status = self.call_status()?;
+        let summary = self.compact_session_summary(Some(initial_status))?;
         Ok(json!({
             "mode": "attached",
             "address": address,
-            "status": status,
+            "summary": summary,
         }))
     }
 
@@ -389,6 +519,25 @@ impl LocalMcpHost {
             .get("skip_evaluate")
             .and_then(Json::as_bool)
             .unwrap_or(false);
+        let measure = args.get("measure").and_then(Json::as_bool).unwrap_or(false);
+
+        let mut applied_params = None;
+        if let Some(params_val) = args.get("params") {
+            let Some(map) = params_val.as_object() else {
+                return Err(json!({
+                    "message": "`params` must be an object mapping param names to values",
+                }));
+            };
+            if !map.is_empty() {
+                if skip_eval {
+                    return Err(json!({
+                        "message": "`frame` cannot combine non-empty `params` with `skip_evaluate: true`",
+                    }));
+                }
+                let res = self.dispatch_protocol("param", &json!({ "values": params_val }))?;
+                applied_params = res.get("values").cloned();
+            }
+        }
 
         let evaluation = if skip_eval {
             None
@@ -396,13 +545,18 @@ impl LocalMcpHost {
             let mut eval_args = serde_json::Map::new();
             for key in [
                 "time", "rate", "queued", "window", "scale", "pointer", "down", "buttons", "keys",
-                "typed", "scroll", "steps", "dt", "until", "settle", "measure", "nodes",
+                "text", "wheel", "steps", "dt", "until", "settle", "measure", "nodes",
             ] {
                 if let Some(v) = args.get(key) {
                     eval_args.insert(key.to_owned(), v.clone());
                 }
             }
-            Some(self.dispatch_protocol("evaluate", &Json::Object(eval_args))?)
+            let raw = self.dispatch_protocol("evaluate", &Json::Object(eval_args))?;
+            Some(if measure {
+                raw
+            } else {
+                compact_evaluation(&raw)
+            })
         };
 
         let mut read_args = serde_json::Map::new();
@@ -427,6 +581,9 @@ impl LocalMcpHost {
         let mut pic = self.dispatch_protocol("read", &Json::Object(read_args))?;
         if let Some(obj) = pic.as_object_mut() {
             obj.insert("target".to_owned(), json!(target_label));
+            if let Some(params) = applied_params {
+                obj.insert("params".to_owned(), params);
+            }
             if let Some(eval) = evaluation {
                 obj.insert("evaluation".to_owned(), eval);
             }
@@ -440,8 +597,9 @@ impl LocalMcpHost {
             return Ok("result".to_owned());
         };
         if let Some(pic) = outputs.iter().find(|o| {
+            let unrouted = o.get("to").is_none_or(Json::is_null);
             let ty = o.get("type").and_then(Json::as_str).unwrap_or("");
-            ty == "Image" || ty.starts_with("Grid<Vec4")
+            unrouted || ty == "Image" || ty.starts_with("Grid<Vec4")
         }) && let Some(name) = pic.get("name").and_then(Json::as_str)
         {
             return Ok(name.to_owned());
@@ -543,16 +701,17 @@ impl McpHost for LocalMcpHost {
             ToolSpec {
                 name: "open",
                 title: "Open Scene",
-                description: "Open or hot-switch a local `.esn` scene in a persistent warm session (GPU, JIT, or CPU) so `publish`, `compose`, `frame`, and `trace` run live without cold-start overhead.".into(),
+                description: "Open or switch to a scene. When attached to a live `entelechy-player --serve` window, switches that desktop window in place over its warm GPU backend (accepting `.esn`, `.replay`, `.ent`, or a project folder). When idle/local (or with `local: true`), opens a persistent warm local session. Returns a compact `summary` (scene, outputs, declared `params`).".into(),
                 input_schema: json!({
                     "type": "object",
                     "properties": {
-                        "scene": { "type": "string", "description": "Path to the `.esn` scene file." },
-                        "backend": { "type": "string", "enum": ["jit", "gpu", "cpu"], "description": "Execution backend (defaults to CLI `--backend` or `jit`)." },
-                        "window": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2, "description": "Default logical window size [width, height]." },
-                        "scale": { "type": "number", "description": "Display scale factor (default 1.0)." },
-                        "library": { "type": "string", "description": "Optional extra Kernel directory or `.ent` file." },
-                        "fusion": { "type": "boolean", "description": "Whether pointwise kernel fusion is enabled." }
+                        "scene": { "type": "string", "description": "Path to a `.esn` scene file (or `.replay`, `.ent`, or project folder when switching an attached Player)." },
+                        "local": { "type": "boolean", "description": "When attached to a live Player, pass `true` to open a separate local headless session instead of switching the Player window." },
+                        "backend": { "type": "string", "enum": ["jit", "gpu", "cpu"], "description": "Execution backend for a local session (defaults to CLI `--backend` or `jit`)." },
+                        "window": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2, "description": "Default logical window size [width, height] for a local session." },
+                        "scale": { "type": "number", "description": "Display scale factor for a local session (default 1.0)." },
+                        "library": { "type": "string", "description": "Optional extra Kernel directory or `.ent` file for a local session." },
+                        "fusion": { "type": "boolean", "description": "Whether pointwise kernel fusion is enabled for a local session." }
                     },
                     "required": ["scene"],
                     "additionalProperties": false
@@ -561,7 +720,7 @@ impl McpHost for LocalMcpHost {
             ToolSpec {
                 name: "attach",
                 title: "Attach Live Player",
-                description: "Attach to a running `entelechy-player --serve --listen <host:port>` or `entelechy serve --listen <host:port>` door so all tools live-edit and inspect the desktop viewport.".into(),
+                description: "Attach to a running `entelechy-player --serve --listen <host:port>` or `entelechy serve --listen <host:port>` door so all tools live-edit and inspect the desktop viewport. Returns a compact `summary` (scene, outputs, declared `params`); call `status` for full memory and per-node timings.".into(),
                 input_schema: json!({
                     "type": "object",
                     "properties": {
@@ -584,14 +743,15 @@ impl McpHost for LocalMcpHost {
             ToolSpec {
                 name: "frame",
                 title: "Evaluate & Render Frame",
-                description: "Evaluate one frame (or advance `steps` ticks) and return the rendered picture directly as a native MCP `image/png` block alongside frame timings. Pass `skip_evaluate: true` when attached to a live Player window to grab the current frame without stepping.".into(),
+                description: "Atomically apply optional `params`, evaluate one fresh frame (or advance `steps` ticks), and return the rendered picture directly as a native MCP `image/png` block alongside concise timings. Default (`skip_evaluate: false`) evaluates synchronously on both local sessions and attached live Players so prior `param`/`compose`/`publish` edits are guaranteed visible in the returned PNG. Pass `skip_evaluate: true` only to peek at the last rendered frame without stepping, or `measure: true` for full per-node GPU timings and placements.".into(),
                 input_schema: json!({
                     "type": "object",
                     "properties": {
-                        "output": { "type": "string", "description": "Scene picture output name (auto-detects the first Image output when omitted)." },
+                        "params": { "type": "object", "additionalProperties": {}, "description": "Optional `{param: value}` overrides applied atomically right before evaluating and capturing this frame." },
+                        "output": { "type": "string", "description": "Scene picture output name (auto-detects the first screen picture output when omitted)." },
                         "node": { "type": "string", "description": "Optional node id to capture instead of a scene output." },
                         "port": { "type": "string", "description": "Port of `node` (default `result`)." },
-                        "skip_evaluate": { "type": "boolean", "description": "Read the current picture without calling `evaluate` first." },
+                        "skip_evaluate": { "type": "boolean", "description": "Peek at the last rendered picture without calling `evaluate` first (cannot be combined with non-empty `params`)." },
                         "time": { "type": "number", "description": "Session time in seconds." },
                         "window": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2, "description": "Window size [width, height] in logical pixels." },
                         "scale": { "type": "number", "description": "Display scale factor." },
@@ -599,13 +759,13 @@ impl McpHost for LocalMcpHost {
                         "down": { "type": "boolean", "description": "Whether the primary pointer button is down." },
                         "buttons": { "type": "array", "items": { "type": "integer" }, "description": "Mouse buttons held (0 left, 1 right, 2 middle)." },
                         "keys": { "type": "array", "items": { "type": "integer" }, "description": "Key codes held." },
-                        "typed": { "type": "string", "description": "Characters typed this frame." },
-                        "scroll": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2, "description": "Scroll wheel delta [dx, dy]." },
+                        "text": { "type": "string", "description": "Characters typed this frame." },
+                        "wheel": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2, "description": "Scroll wheel delta [dx, dy]." },
                         "steps": { "type": "integer", "description": "Causal frames to advance before capturing the final picture." },
                         "dt": { "type": "number", "description": "Seconds per tick when `steps` is given (default 1/60)." },
                         "until": { "type": "string", "description": "Stop stepping early once `node` or `node.port` element 0 becomes non-zero or non-finite." },
                         "settle": { "type": "boolean", "description": "Wait for async/background nodes to settle." },
-                        "measure": { "type": "boolean", "description": "Measure true per-node GPU execution milliseconds." },
+                        "measure": { "type": "boolean", "description": "Measure true per-node GPU execution milliseconds and include the full evaluation report." },
                         "nodes": { "type": "array", "items": { "type": "string" }, "description": "Subset of nodes to evaluate or keep materialized." }
                     },
                     "additionalProperties": false
@@ -729,4 +889,56 @@ impl McpHost for LocalMcpHost {
             other => Err(json!({ "message": format!("unknown resource `{other}`") })),
         }
     }
+}
+
+fn round_ms(ms: f64) -> f64 {
+    (ms * 1000.0).round() / 1000.0
+}
+
+fn compact_evaluation(eval: &Json) -> Json {
+    if eval.get("steps").is_some() {
+        return eval.clone();
+    }
+    let mut out = serde_json::Map::new();
+    let executed = eval
+        .get("executed")
+        .and_then(Json::as_array)
+        .map_or(0, Vec::len);
+    let reused = eval
+        .get("reused")
+        .and_then(Json::as_array)
+        .map_or(0, Vec::len);
+    out.insert("executed".to_owned(), json!(executed));
+    out.insert("reused".to_owned(), json!(reused));
+    if let Some(timings) = eval.get("timings").and_then(Json::as_array) {
+        let total: f64 = timings
+            .iter()
+            .filter_map(|row| row.get("millis").and_then(Json::as_f64))
+            .sum();
+        out.insert("total_ms".to_owned(), json!(round_ms(total)));
+    }
+    if let Some(busy) = eval
+        .get("device")
+        .and_then(|d| d.get("busy"))
+        .and_then(Json::as_f64)
+    {
+        out.insert("device_ms".to_owned(), json!(round_ms(busy)));
+    }
+    if let Some(measured) = eval.get("measured").and_then(Json::as_bool) {
+        out.insert("measured".to_owned(), json!(measured));
+    }
+    for key in ["pending", "reset", "migrated"] {
+        if let Some(arr) = eval.get(key).and_then(Json::as_array)
+            && !arr.is_empty()
+        {
+            out.insert(key.to_owned(), Json::Array(arr.clone()));
+        }
+    }
+    if let Some(ignored) = eval.get("ignored") {
+        out.insert("ignored".to_owned(), ignored.clone());
+    }
+    if let Some(note) = eval.get("note") {
+        out.insert("note".to_owned(), note.clone());
+    }
+    Json::Object(out)
 }

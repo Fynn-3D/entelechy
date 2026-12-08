@@ -646,16 +646,21 @@ pub fn operations() -> Vec<Operation> {
         ),
         op(
             "param",
-            "Sets a parameter the scene declares.",
+            "Sets one parameter (`name` and `value`) or several atomically (`values`) that the scene declares.",
             vec![
-                needs("name", Ty::Str, "a param the scene declares"),
-                needs(
+                may("name", Ty::Str, "a param the scene declares (with `value`)"),
+                may(
                     "value",
                     Ty::Value,
-                    "a literal of the param's type: a number, a bool, or an array",
+                    "a literal of the param's type: a number, a bool, or an array (with `name`)",
+                ),
+                may(
+                    "values",
+                    Ty::Map("param", Box::new(Ty::Value)),
+                    "several `{param: value}` pairs set atomically; every entry is checked before any takes effect",
                 ),
             ],
-            "name, value, events; a node's own value is refused, and changes by `compose`",
+            "name, value, events (or `values`, events for a batch); a node's own value is refused, and changes by `compose`",
         ),
         op(
             "evaluate",
@@ -801,6 +806,16 @@ pub fn operations() -> Vec<Operation> {
                 ),
             ],
             "paused, time (the scene's, in seconds); refused where the caller gives the time (`serve`: `evaluate`'s `time`)",
+        ),
+        op(
+            "open",
+            "Switches the running Player window in place to another `.esn` scene, `.replay`, `.ent` Kernel's scene, or project folder over its warm backend.",
+            vec![needs(
+                "scene",
+                Ty::Str,
+                "path to a `.esn` scene, `.replay`, `.ent`, or project folder",
+            )],
+            "opened, scene, title, kind, loaded, refused (Player only; refused on headless `serve`)",
         ),
         op(
             "reset",
