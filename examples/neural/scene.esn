@@ -1,0 +1,24 @@
+// A GPU-resident neuro-symbolic implicit sculpture: a 404-float SIREN weight
+// Field (`3 -> 16 -> 16 -> 4`) drives both organic signed-distance sculpting
+// and iridescent surface coloration in a single real-time ray-march pass.
+use "kernels/";
+
+param morph: Float = 0.0;
+param omega0: Float = 3.8;
+param omega: Float = 2.1;
+param orbit_speed: Float = 0.35;
+
+node weights: neural_demo.weights@1 {
+    morph = morph;
+    domain = 404;
+}
+
+node view: neural_demo.render@1 {
+    weights <- weights.result;
+    omega0 = omega0;
+    omega = omega;
+    orbit_speed = orbit_speed;
+    domain = window();
+}
+
+output result <- view.result;

@@ -166,7 +166,11 @@ entelechy run examples/showcase/scene.esn --backend gpu --out showcase.ppm
   device; small runs and what the device cannot take go to the JIT, said
   with why. Where the device exposes a pipeline cache, compiled pipelines
   persist under the platform cache directory (override with
-  `ENTELECHY_PIPELINE_CACHE=<dir>`, or disable with `0`).
+  `ENTELECHY_PIPELINE_CACHE=<dir>`, or disable with `0`). Validated Kernel
+  IR modules likewise persist content-addressed across runs under the
+  platform cache directory (override with `ENTELECHY_IR_CACHE=<dir>`, or
+  disable with `0`), and Creation Organs may ship a pre-linked `organ.ir`
+  pack or embedded `ir_cache` payload for zero-compile mounts.
 - `best` is the GPU where there is a device, else the JIT; the Player's
   default.
 

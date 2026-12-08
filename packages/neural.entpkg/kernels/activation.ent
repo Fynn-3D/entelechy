@@ -1,0 +1,55 @@
+//! Elementwise neural activation functions, deterministic across backends.
+
+/// Rectified linear unit: `max(x, 0)`.
+fn relu(x: Float) -> Float {
+    return max(x, 0.0);
+}
+
+/// Leaky rectified linear unit: `x` when non-negative, `slope * x` below zero.
+fn leaky_relu(x: Float, slope: Float) -> Float {
+    return if x >= 0.0 { x } else { slope * x };
+}
+
+/// Logistic sigmoid `1 / (1 + exp(-x))`, clamped in input to stay finite.
+fn sigmoid_act(x: Float) -> Float {
+    let c = clamp(x, -40.0, 40.0);
+    return 1.0 / (1.0 + exp(-c));
+}
+
+/// Sigmoid Linear Unit (SiLU / Swish): `x * sigmoid(x)`.
+fn silu(x: Float) -> Float {
+    return x * sigmoid_act(x);
+}
+
+/// Gaussian Error Linear Unit (tanh approximation).
+fn gelu(x: Float) -> Float {
+    let inner = 0.79788456 * (x + 0.044715 * x * x * x);
+    return 0.5 * x * (1.0 + tanh(clamp(inner, -20.0, 20.0)));
+}
+
+/// Numerically stable softplus `log(1 + exp(x))`.
+fn softplus(x: Float) -> Float {
+    let a = abs(x);
+    return max(x, 0.0) + log(1.0 + exp(-min(a, 40.0)));
+}
+
+/// Periodic SIREN activation `sin(omega * x)`.
+fn siren_act(x: Float, omega: Float) -> Float {
+    return sin(omega * x);
+}
+
+/// Selects an activation by integer code:
+/// 0 = identity, 1 = ReLU, 2 = tanh, 3 = sigmoid, 4 = SiLU, 5 = GELU,
+/// 6 = SIREN (`sin(omega * x)`), 7 = softplus.
+fn neural_activate(x: Float, kind: Int, omega: Float) -> Float {
+    return match kind {
+        1 => relu(x),
+        2 => tanh(clamp(x, -20.0, 20.0)),
+        3 => sigmoid_act(x),
+        4 => silu(x),
+        5 => gelu(x),
+        6 => siren_act(x, omega),
+        7 => softplus(x),
+        _ => x,
+    };
+}

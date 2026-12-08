@@ -15,7 +15,14 @@ use std::path::Path;
 pub(crate) const LAYERS: &[(&str, &[&str])] = &[
     (
         "foundation",
-        &["random", "geometry", "parallel", "signal", "navigation"],
+        &[
+            "random",
+            "geometry",
+            "parallel",
+            "signal",
+            "navigation",
+            "neural",
+        ],
     ),
     (
         "graphics",

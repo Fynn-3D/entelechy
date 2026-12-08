@@ -92,6 +92,7 @@ Arithmetic and the algorithms everything else builds on.
 | [`parallel`](parallel.entpkg/README.md) | Sorting, compaction, runs and connected components over rows |
 | [`signal`](signal.entpkg/README.md) | Fast Fourier transforms of rows and cubes, forward and inverse |
 | [`navigation`](navigation.entpkg/README.md) | Ways over a grid of costs |
+| [`neural`](neural.entpkg/README.md) | Activations, Fourier encodings, dense layers, normalization, softmax and SIREN coordinate MLPs over Typed Fields |
 
 ### Graphics
 

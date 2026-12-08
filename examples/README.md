@@ -48,6 +48,7 @@ entelechy run examples/<example>/scene.esn --out output.ppm --watch
 - [fluid](fluid/README.md): smoke by Navier-Stokes, the pressure solve one Jacobi Kernel placed with `times`.
 - [collapse](collapse/README.md): wave function collapse on a `Grid<Int>` of tile bitmasks.
 - [learn](learn/README.md): a 2-16-1 network trained by gradient descent, the gradient a scatter.
+- [neural](neural/README.md): a GPU-resident `3 -> 16 -> 16 -> 4` SIREN neural implicit sculpture ray-marched from a `Rows<Float>` weight Field via the neural package.
 - [cube-puzzle](cube-puzzle/README.md): a playable cube puzzle and a 54-32-1 network trained on its scrambles; `play.esn` reads kept weights.
 
 ## Sound

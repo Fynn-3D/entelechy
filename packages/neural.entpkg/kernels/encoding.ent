@@ -1,0 +1,60 @@
+//! Fourier harmonic positional encodings for coordinate neural fields.
+
+/// Angular frequency `2^band * pi` for harmonic `band >= 0`.
+fn fourier_freq(band: Int) -> Float {
+    return exp2(float(band)) * 3.1415927;
+}
+
+/// Sine harmonic `sin(2^band * pi * x)`.
+fn fourier_sin(x: Float, band: Int) -> Float {
+    return sin(x * fourier_freq(band));
+}
+
+/// Cosine harmonic `cos(2^band * pi * x)`.
+fn fourier_cos(x: Float, band: Int) -> Float {
+    return cos(x * fourier_freq(band));
+}
+
+/// One component of a 3D Fourier encoding for point `p`: band `idx / 6`,
+/// ordered `[sin(fx), cos(fx), sin(fy), cos(fy), sin(fz), cos(fz)]`.
+fn fourier_feature3(p: Vec3, idx: Int) -> Float {
+    let band = idx / 6;
+    let slot = idx % 6;
+    let axis = match slot / 2 {
+        0 => p.x,
+        1 => p.y,
+        _ => p.z,
+    };
+    return if (slot % 2) == 0 {
+        fourier_sin(axis, band)
+    } else {
+        fourier_cos(axis, band)
+    };
+}
+
+/// Encodes `points: Rows<Vec3>` into flat `Rows<Float>` Fourier features.
+/// Each point emits `stride = (include_input ? 3 : 0) + 6 * bands` floats.
+/// Set `domain = count(points) * stride`.
+kernel neural.encode_fourier@1 {
+    requires { field.read; field.write; }
+    input points: Rows<Vec3>;
+    param bands: Int = 4;
+    param include_input: Bool = true;
+    output result: Rows<Float>;
+    compute {
+        let base_dims = if include_input { 3 } else { 0 };
+        let stride = base_dims + 6 * bands;
+        let e = element();
+        let row = e / stride;
+        let col = e % stride;
+        let p = at(points, row);
+        if include_input && col < 3 {
+            return match col {
+                0 => p.x,
+                1 => p.y,
+                _ => p.z,
+            };
+        }
+        return fourier_feature3(p, col - base_dims);
+    }
+}

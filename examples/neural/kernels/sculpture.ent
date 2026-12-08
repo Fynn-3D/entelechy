@@ -1,0 +1,280 @@
+//! Real-time GPU-resident neuro-symbolic implicit sculpture:
+//! synthesizes a 3 -> 16 -> 16 -> 4 SIREN weight Field (`Rows<Float>`, 404
+//! floats) and ray-marches a hybrid symbolic + neural signed distance surface
+//! with neural iridescent albedo using `neural.entpkg`.
+
+use "../../../packages/neural.entpkg";
+
+fn smin(a: Float, b: Float, k: Float) -> Float {
+    let h = clamp(0.5 + 0.5 * (b - a) / k, 0.0, 1.0);
+    return mix(b, a, h) - k * h * (1.0 - h);
+}
+
+fn rot_y(p: Vec3, a: Float) -> Vec3 {
+    let c = cos(a);
+    let s = sin(a);
+    return vec3(c * p.x + s * p.z, p.y, -s * p.x + c * p.z);
+}
+
+fn rot_x(p: Vec3, a: Float) -> Vec3 {
+    let c = cos(a);
+    let s = sin(a);
+    return vec3(p.x, c * p.y - s * p.z, s * p.y + c * p.z);
+}
+
+fn sd_torus(p: Vec3, t: Vec2) -> Float {
+    let q = vec2(length(vec2(p.x, p.z)) - t.x, p.y);
+    return length(q) - t.y;
+}
+
+/// Deterministic golden-ratio unit direction on the sphere for unit index `i`.
+fn golden_dir(i: Int) -> Vec3 {
+    let fi = float(i) + 0.5;
+    let y = 1.0 - 2.0 * (fi / 16.0);
+    let r = sqrt(max(0.0, 1.0 - y * y));
+    let phi = fi * 2.3999632;
+    return vec3(cos(phi) * r, y, sin(phi) * r);
+}
+
+/// Evaluates the hybrid neuro-symbolic surface `(sdf, color_r, color_g, color_b)`
+/// at 3D point `p`.
+fn neural_sculpture_eval(p: Vec3, weights: Rows<Float>, omega0: Float, omega: Float) -> Vec4 {
+    let net = siren_eval3_16_4(p * 0.92, weights, omega0, omega);
+    let neural_wave = tanh(net.x * 1.45);
+    let core = length(p * vec3(1.0, 0.94, 1.0)) - 0.80 + 0.092 * neural_wave;
+    let ring_p = rot_x(rot_y(p, 0.42), 0.68);
+    let halo = sd_torus(ring_p, vec2(1.08, 0.125)) + 0.022 * neural_wave;
+    let sdf = smin(core, halo, 0.22);
+    return vec4(sdf, net.y, net.z, net.w);
+}
+
+/// Tetrahedron finite-difference gradient of the neuro-symbolic SDF (4 evals).
+fn sculpture_normal(p: Vec3, weights: Rows<Float>, omega0: Float, omega: Float) -> Vec3 {
+    let e = 0.0028;
+    let k0 = vec3(1.0, -1.0, -1.0);
+    let k1 = vec3(-1.0, -1.0, 1.0);
+    let k2 = vec3(-1.0, 1.0, -1.0);
+    let k3 = vec3(1.0, 1.0, 1.0);
+    let n = k0 * neural_sculpture_eval(p + k0 * e, weights, omega0, omega).x
+          + k1 * neural_sculpture_eval(p + k1 * e, weights, omega0, omega).x
+          + k2 * neural_sculpture_eval(p + k2 * e, weights, omega0, omega).x
+          + k3 * neural_sculpture_eval(p + k3 * e, weights, omega0, omega).x;
+    return normalize(n);
+}
+
+fn aces_filmic(x: Vec3) -> Vec3 {
+    let a = 2.51;
+    let b = 0.03;
+    let c = 2.43;
+    let d = 0.59;
+    let e = 0.14;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0));
+}
+
+fn studio_backdrop(rd: Vec3) -> Vec3 {
+    let up = clamp(rd.y * 0.5 + 0.5, 0.0, 1.0);
+    let horizon = vec3(0.024, 0.032, 0.048);
+    let zenith = vec3(0.005, 0.007, 0.014);
+    let glow = exp(-abs(rd.y + 0.05) * 6.5) * vec3(0.048, 0.038, 0.026);
+    return mix(horizon, zenith, pow(up, 0.80)) + glow;
+}
+
+/// Synthesizes the 404-float SIREN weight Field (`3 -> 16 -> 16 -> 4`).
+/// Because weights live in an ordinary `Rows<Float>` Field, a trained
+/// checkpoint or live `<~` training loop can replace this node seamlessly.
+kernel neural_demo.weights@1 {
+    requires { field.write; }
+    param morph: Float = 0.0;
+    output result: Rows<Float>;
+    compute {
+        let e = element();
+        // Layer 1 (3 -> 16): indices 0..64, 16 rows of [wx, wy, wz, bias].
+        if e < 64 {
+            let row = e / 4;
+            let col = e % 4;
+            let dir = golden_dir(row);
+            let scale = 1.15 + 0.78 * float(row % 4);
+            let phase = morph * 1.4 + float(row) * 0.618034;
+            return match col {
+                0 => dir.x * scale,
+                1 => dir.y * scale,
+                2 => dir.z * scale,
+                _ => 0.42 * sin(phase),
+            };
+        }
+        // Layer 2 (16 -> 16): indices 64..336, 16 rows of [w0..w15, bias].
+        if e < 336 {
+            let off = e - 64;
+            let row = off / 17;
+            let col = off % 17;
+            if col == 16 {
+                return 0.22 * cos(float(row) * 1.05 + morph);
+            }
+            let a = float(row * 7 + col * 13) * 0.53 + morph * 0.55;
+            let coupling = if (row + col) % 3 == 0 { 0.36 } else { 0.19 };
+            return coupling * sin(a);
+        }
+        // Layer 3 (16 -> 4 linear head): indices 336..404, 4 rows of [w0..w15, bias].
+        let off = e - 336;
+        let head = off / 17;
+        let col = off % 17;
+        if col == 16 {
+            return match head {
+                0 => 0.0,
+                1 => 0.05,
+                2 => -0.05,
+                _ => 0.08,
+            };
+        }
+        let fi = float(col);
+        return match head {
+            // Head 0: SDF residual displacement
+            0 => 0.28 * cos(fi * 0.92 + morph * 0.8),
+            // Head 1..3: neural iridescent color harmonics
+            1 => 0.38 * sin(fi * 1.15 + 0.3),
+            2 => 0.36 * cos(fi * 1.02 - 0.8),
+            _ => 0.38 * sin(fi * 1.42 + 1.6),
+        };
+    }
+}
+
+/// Ray-marches the neural implicit sculpture at interactive rates with
+/// bounding-sphere culling, tetrahedron normals, 3-point PBR studio lighting,
+/// grounded floor reflection, and ACES filmic tone mapping.
+kernel neural_demo.render@1 {
+    requires { field.read; field.write; time.read; input.read; }
+    input weights: Rows<Float>;
+    param omega0: Float = 3.8;
+    param omega: Float = 2.1;
+    param orbit_speed: Float = 0.35;
+    output result: Image;
+    compute {
+        let res = domain();
+        let uv = (coord() + 0.5) / res;
+        let aspect = res.x / max(res.y, 1.0);
+        let ndc = vec2((uv.x * 2.0 - 1.0) * aspect, 1.0 - uv.y * 2.0);
+
+        let ptr = pointer() / max(res, vec2(1.0, 1.0));
+        let yaw = if pointer_down() {
+            (ptr.x - 0.5) * 6.2831853
+        } else {
+            time() * orbit_speed + 0.35
+        };
+        let pitch = if pointer_down() {
+            clamp((0.5 - ptr.y) * 1.5, -0.55, 0.75)
+        } else {
+            0.22
+        };
+
+        let dist_cam = 3.35;
+        let ro = vec3(
+            dist_cam * cos(pitch) * sin(yaw),
+            dist_cam * sin(pitch) + 0.10,
+            dist_cam * cos(pitch) * cos(yaw)
+        );
+        let target = vec3(0.0, -0.04, 0.0);
+        let fwd = normalize(target - ro);
+        let right = normalize(cross(fwd, vec3(0.0, 1.0, 0.0)));
+        let up = cross(right, fwd);
+        let rd = normalize(fwd * 1.85 + right * ndc.x + up * ndc.y);
+
+        // Analytic bounding sphere (center origin, R = 1.58) skips neural evals in empty sky.
+        let b_dot = dot(ro, rd);
+        let c_dot = dot(ro, ro) - 1.58 * 1.58;
+        let disc = b_dot * b_dot - c_dot;
+
+        let floor_y = -1.18;
+        let floor_t = if rd.y < -0.001 { (floor_y - ro.y) / rd.y } else { -1.0 };
+
+        let hit_state = if disc > 0.0 {
+            let root = sqrt(disc);
+            let t_start = max(0.05, -b_dot - root);
+            let t_end = min(8.0, -b_dot + root);
+            loop 72 with st = vec2(t_start, 0.0) {
+                if st.y > 0.5 || st.x > t_end {
+                    st
+                } else {
+                    let p = ro + rd * st.x;
+                    let d = neural_sculpture_eval(p, weights, omega0, omega).x;
+                    if d < 0.0018 {
+                        vec2(st.x, 1.0)
+                    } else {
+                        vec2(st.x + max(d * 0.62, 0.0035), 0.0)
+                    }
+                }
+            }
+        } else {
+            vec2(0.0, 0.0)
+        };
+
+        let key_dir = normalize(vec3(0.62, 0.72, 0.34));
+        let fill_dir = normalize(vec3(-0.75, 0.32, 0.55));
+        let rim_dir = normalize(vec3(-0.25, 0.45, -0.86));
+
+        let color = if hit_state.y > 0.5 {
+            let p = ro + rd * hit_state.x;
+            let eval = neural_sculpture_eval(p, weights, omega0, omega);
+            let n = sculpture_normal(p, weights, omega0, omega);
+            let v = -rd;
+            let nv = clamp(dot(n, v), 0.0, 1.0);
+            let fresnel = pow(1.0 - nv, 4.0);
+
+            // Neural kintsugi obsidian + molten gold veins + teal glaze from SIREN heads 1..3.
+            let m0 = sin(eval.y * 2.4);
+            let m1 = sigmoid_act(eval.z * 2.0);
+            let m2 = sigmoid_act(eval.w * 2.0);
+            let obsidian = vec3(0.030, 0.042, 0.072);
+            let teal_glaze = vec3(0.05, 0.42, 0.52);
+            let gold_vein = vec3(1.0, 0.68, 0.16);
+            let vein_mask = smoothstep(0.24, 0.03, abs(m0));
+            let teal_mask = smoothstep(0.35, 0.85, m1);
+            let base_ceramic = mix(obsidian, teal_glaze, teal_mask * 0.72);
+            let albedo = mix(base_ceramic, gold_vein, vein_mask * 0.94);
+            let irid = mix(vec3(0.14, 0.82, 0.92), vec3(1.0, 0.74, 0.24), m2);
+
+            // Fast 3-tap ambient occlusion along surface normal.
+            let ao1 = clamp(neural_sculpture_eval(p + n * 0.07, weights, omega0, omega).x / 0.07, 0.0, 1.0);
+            let ao2 = clamp(neural_sculpture_eval(p + n * 0.19, weights, omega0, omega).x / 0.19, 0.0, 1.0);
+            let ao3 = clamp(neural_sculpture_eval(p + n * 0.38, weights, omega0, omega).x / 0.38, 0.0, 1.0);
+            let ao = clamp(0.18 + 0.82 * (0.50 * ao1 + 0.30 * ao2 + 0.20 * ao3), 0.12, 1.0);
+
+            let ndl_key = max(dot(n, key_dir), 0.0);
+            let ndl_fill = max(dot(n, fill_dir), 0.0);
+            let ndl_rim = max(dot(n, rim_dir), 0.0);
+
+            let h_key = normalize(key_dir + v);
+            let spec_key = pow(max(dot(n, h_key), 0.0), mix(42.0, 110.0, vein_mask));
+            let h_rim = normalize(rim_dir + v);
+            let spec_rim = pow(max(dot(n, h_rim), 0.0), 24.0);
+
+            let hemi = mix(vec3(0.02, 0.028, 0.045), vec3(0.10, 0.14, 0.20), n.y * 0.5 + 0.5);
+            let diff = albedo * (1.0 - 0.55 * vein_mask) * (
+                vec3(1.85, 1.62, 1.32) * ndl_key +
+                vec3(0.28, 0.46, 0.70) * ndl_fill +
+                vec3(0.30, 0.56, 0.68) * ndl_rim +
+                hemi
+            );
+            let spec_tint = mix(vec3(0.82, 0.92, 1.0), gold_vein, vein_mask * 0.92);
+            let spec = spec_tint * (1.75 * spec_key) + irid * (0.95 * spec_rim + 0.85 * fresnel);
+
+            (diff + spec) * ao
+        } else if floor_t > 0.0 && floor_t < 18.0 {
+            let fp = ro + rd * floor_t;
+            let rad = length(vec2(fp.x, fp.z));
+            let fade = exp(-rad * 0.24);
+            let shadow = smoothstep(0.32, 1.62, rad);
+            let ring_grid = 0.018 * smoothstep(0.965, 1.0, abs(sin(rad * 4.5)));
+            let floor_base = vec3(0.018, 0.022, 0.032) + vec3(0.22, 0.18, 0.10) * ring_grid;
+            let refl = studio_backdrop(reflect(rd, vec3(0.0, 1.0, 0.0))) * 0.45;
+            let shaded = (floor_base * (0.20 + 0.80 * shadow) + refl * shadow);
+            mix(studio_backdrop(rd), shaded, fade)
+        } else {
+            studio_backdrop(rd)
+        };
+
+        let vig = 1.0 - 0.30 * dot(uv - 0.5, uv - 0.5);
+        let mapped = aces_filmic(color * 1.25 * vig);
+        let srgb = pow(mapped, vec3(1.0 / 2.2, 1.0 / 2.2, 1.0 / 2.2));
+        return vec4(srgb, 1.0);
+    }
+}

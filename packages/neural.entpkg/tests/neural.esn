@@ -1,0 +1,190 @@
+// Exercises every function and Kernel in `neural.entpkg`:
+// activations, Fourier encoding, batched linear projection, LayerNorm,
+// RMSNorm, Softmax, and register-resident SIREN evaluation.
+use "../kernels/";
+
+node acts: kernel {
+    requires { field.write; }
+    output result: Rows<Float>;
+    domain = 8;
+    compute {
+        return match element() {
+            0 => relu(-2.5),
+            1 => relu(3.25),
+            2 => leaky_relu(-4.0, 0.25),
+            3 => sigmoid_act(0.0),
+            4 => silu(0.0),
+            5 => gelu(0.0),
+            6 => softplus(0.0),
+            _ => siren_act(0.5, 3.1415927),
+        };
+    }
+}
+
+node pts: kernel {
+    requires { field.write; }
+    output result: Rows<Vec3>;
+    domain = 2;
+    compute {
+        return if element() == 0 {
+            vec3(0.5, 0.0, 1.0)
+        } else {
+            vec3(0.25, 0.5, 0.0)
+        };
+    }
+}
+
+node encoded: neural.encode_fourier@1 {
+    points <- pts.result;
+    bands = 2;
+    include_input = true;
+    domain = 30;
+}
+
+// 2x3 input batch -> 2x2 output with ReLU.
+node lin_x: kernel {
+    requires { field.write; }
+    output result: Rows<Float>;
+    domain = 6;
+    compute {
+        return match element() {
+            0 => 1.0,
+            1 => 2.0,
+            2 => 3.0,
+            3 => -1.0,
+            4 => 0.5,
+            _ => 2.0,
+        };
+    }
+}
+
+node lin_w: kernel {
+    requires { field.write; }
+    output result: Rows<Float>;
+    domain = 6;
+    compute {
+        // Row 0: [1, 0, -1], Row 1: [0, 2, 1]
+        return match element() {
+            0 => 1.0,
+            1 => 0.0,
+            2 => -1.0,
+            3 => 0.0,
+            4 => 2.0,
+            _ => 1.0,
+        };
+    }
+}
+
+node lin_b: kernel {
+    requires { field.write; }
+    output result: Rows<Float>;
+    domain = 2;
+    compute { return if element() == 0 { 0.5 } else { -1.0 }; }
+}
+
+node projected: neural.linear@1 {
+    x <- lin_x.result;
+    weights <- lin_w.result;
+    bias <- lin_b.result;
+    in_dim = 3;
+    out_dim = 2;
+    activation = 1;
+    domain = 4;
+}
+
+// Normalization & Softmax over [2, 4] batch: row 0 = [1, 3, 5, 7], row 1 = [0, 0, 0, 0].
+node norm_x: kernel {
+    requires { field.write; }
+    output result: Rows<Float>;
+    domain = 8;
+    compute {
+        return match element() {
+            0 => 1.0,
+            1 => 3.0,
+            2 => 5.0,
+            3 => 7.0,
+            _ => 0.0,
+        };
+    }
+}
+
+node ones4: kernel {
+    requires { field.write; }
+    output result: Rows<Float>;
+    domain = 4;
+    compute { return 1.0; }
+}
+
+node zeros4: kernel {
+    requires { field.write; }
+    output result: Rows<Float>;
+    domain = 4;
+    compute { return 0.0; }
+}
+
+node ln: neural.layer_norm@1 {
+    x <- norm_x.result;
+    gamma <- ones4.result;
+    beta <- zeros4.result;
+    dim = 4;
+    eps = 0.000001;
+}
+
+node rms: neural.rms_norm@1 {
+    x <- norm_x.result;
+    gamma <- ones4.result;
+    dim = 4;
+    eps = 0.000001;
+}
+
+node probs: neural.softmax@1 {
+    x <- norm_x.result;
+    dim = 4;
+}
+
+// Deterministic analytical SIREN weights (404 floats):
+// Layer 1 unit 0 reads x (`wx=1, wy=0, wz=0, b=0`), all others zero.
+// Layer 2 unit 0 reads a0.x (`w0=1`), all others zero.
+// Layer 3 head 0..3 reads b0.x with bias 0.25 * head.
+node siren_w: kernel {
+    requires { field.write; }
+    output result: Rows<Float>;
+    domain = 404;
+    compute {
+        let e = element();
+        if e == 0 { return 1.0; }
+        if e == 64 { return 1.0; }
+        if e == 336 { return 1.0; }
+        if e == 352 { return 0.5; }
+        if e == 353 { return 1.0; }
+        if e == 369 { return 1.0; }
+        return 0.0;
+    }
+}
+
+node slice: neural.siren_grid@1 {
+    weights <- siren_w.result;
+    slice_z = 0.0;
+    omega0 = 1.0;
+    omega = 1.0;
+    domain = vec2(4, 4);
+}
+
+node probe4: kernel {
+    requires { field.read; field.write; }
+    input weights: Rows<Float> <- siren_w.result;
+    output result: Rows<Vec4>;
+    domain = 1;
+    compute {
+        return siren_eval3_16_4(vec3(0.0, 0.0, 0.0), weights, 1.0, 1.0);
+    }
+}
+
+output acts <- acts.result;
+output encoded <- encoded.result;
+output projected <- projected.result;
+output ln <- ln.result;
+output rms <- rms.result;
+output probs <- probs.result;
+output slice <- slice.result;
+output probe4 <- probe4.result;

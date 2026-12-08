@@ -1,0 +1,7 @@
+//! Neural network primitives over Typed Fields: elementwise activations,
+//! Fourier positional encodings, dense linear layers, LayerNorm, RMSNorm,
+//! softmax, and compact SIREN coordinate MLPs evaluated in place from
+//! `Rows<Float>` weight tables.
+package neural@1 { language = 1; ir = 1; }
+
+use "kernels/";

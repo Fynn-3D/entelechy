@@ -1,0 +1,272 @@
+//! Dense linear layers, normalization, softmax, and register-resident SIREN
+//! coordinate MLPs over `Rows<Float>` Typed Fields.
+
+use "activation.ent";
+
+/// Dot product of slice `input[in_offset..in_offset + len]` against
+/// `weights[w_offset..w_offset + len]`.
+fn dense_dot(
+    input: Rows<Float>,
+    weights: Rows<Float>,
+    in_offset: Int,
+    w_offset: Int,
+    len: Int
+) -> Float {
+    return loop len with acc = 0.0 {
+        acc + at(input, in_offset + index()) * at(weights, w_offset + index())
+    };
+}
+
+/// One row of a 16-wide dense layer (`w[base..base + 16]` plus bias at `base + 16`)
+/// dotted against four `Vec4` register blocks `(h0, h1, h2, h3)`.
+fn siren_dot16(
+    h0: Vec4,
+    h1: Vec4,
+    h2: Vec4,
+    h3: Vec4,
+    weights: Rows<Float>,
+    base: Int
+) -> Float {
+    let w0 = vec4(at(weights, base), at(weights, base + 1), at(weights, base + 2), at(weights, base + 3));
+    let w1 = vec4(at(weights, base + 4), at(weights, base + 5), at(weights, base + 6), at(weights, base + 7));
+    let w2 = vec4(at(weights, base + 8), at(weights, base + 9), at(weights, base + 10), at(weights, base + 11));
+    let w3 = vec4(at(weights, base + 12), at(weights, base + 13), at(weights, base + 14), at(weights, base + 15));
+    return dot(h0, w0) + dot(h1, w1) + dot(h2, w2) + dot(h3, w3) + at(weights, base + 16);
+}
+
+/// One first-layer SIREN unit on 3D coordinate `p`, reading 4 floats
+/// `[wx, wy, wz, bias]` at `row * 4`.
+fn siren_first3(p: Vec3, weights: Rows<Float>, row: Int, omega0: Float) -> Float {
+    let b = row * 4;
+    let lin = at(weights, b) * p.x + at(weights, b + 1) * p.y + at(weights, b + 2) * p.z + at(weights, b + 3);
+    return sin(omega0 * lin);
+}
+
+/// One second-layer SIREN unit (16 -> 1) reading 17 floats at `64 + row * 17`.
+fn siren_hidden16(
+    h0: Vec4,
+    h1: Vec4,
+    h2: Vec4,
+    h3: Vec4,
+    weights: Rows<Float>,
+    row: Int,
+    omega: Float
+) -> Float {
+    return sin(omega * siren_dot16(h0, h1, h2, h3, weights, 64 + row * 17));
+}
+
+/// Evaluates a 3 -> 16 -> 16 -> 1 SIREN coordinate MLP completely in registers.
+///
+/// Weight layout in `weights: Rows<Float>` (353 floats total):
+/// - Layer 1 (3 -> 16): indices `0..64` (16 rows of `[wx, wy, wz, bias]`).
+/// - Layer 2 (16 -> 16): indices `64..336` (16 rows of `[w0..w15, bias]`).
+/// - Layer 3 (16 -> 1): indices `336..353` (1 row of `[w0..w15, bias]`, linear head).
+fn siren_eval3_16_1(p: Vec3, weights: Rows<Float>, omega0: Float, omega: Float) -> Float {
+    let a0 = vec4(
+        siren_first3(p, weights, 0, omega0),
+        siren_first3(p, weights, 1, omega0),
+        siren_first3(p, weights, 2, omega0),
+        siren_first3(p, weights, 3, omega0)
+    );
+    let a1 = vec4(
+        siren_first3(p, weights, 4, omega0),
+        siren_first3(p, weights, 5, omega0),
+        siren_first3(p, weights, 6, omega0),
+        siren_first3(p, weights, 7, omega0)
+    );
+    let a2 = vec4(
+        siren_first3(p, weights, 8, omega0),
+        siren_first3(p, weights, 9, omega0),
+        siren_first3(p, weights, 10, omega0),
+        siren_first3(p, weights, 11, omega0)
+    );
+    let a3 = vec4(
+        siren_first3(p, weights, 12, omega0),
+        siren_first3(p, weights, 13, omega0),
+        siren_first3(p, weights, 14, omega0),
+        siren_first3(p, weights, 15, omega0)
+    );
+    let b0 = vec4(
+        siren_hidden16(a0, a1, a2, a3, weights, 0, omega),
+        siren_hidden16(a0, a1, a2, a3, weights, 1, omega),
+        siren_hidden16(a0, a1, a2, a3, weights, 2, omega),
+        siren_hidden16(a0, a1, a2, a3, weights, 3, omega)
+    );
+    let b1 = vec4(
+        siren_hidden16(a0, a1, a2, a3, weights, 4, omega),
+        siren_hidden16(a0, a1, a2, a3, weights, 5, omega),
+        siren_hidden16(a0, a1, a2, a3, weights, 6, omega),
+        siren_hidden16(a0, a1, a2, a3, weights, 7, omega)
+    );
+    let b2 = vec4(
+        siren_hidden16(a0, a1, a2, a3, weights, 8, omega),
+        siren_hidden16(a0, a1, a2, a3, weights, 9, omega),
+        siren_hidden16(a0, a1, a2, a3, weights, 10, omega),
+        siren_hidden16(a0, a1, a2, a3, weights, 11, omega)
+    );
+    let b3 = vec4(
+        siren_hidden16(a0, a1, a2, a3, weights, 12, omega),
+        siren_hidden16(a0, a1, a2, a3, weights, 13, omega),
+        siren_hidden16(a0, a1, a2, a3, weights, 14, omega),
+        siren_hidden16(a0, a1, a2, a3, weights, 15, omega)
+    );
+    return siren_dot16(b0, b1, b2, b3, weights, 336);
+}
+
+/// Evaluates a 3 -> 16 -> 16 -> 4 SIREN coordinate MLP (for example SDF + RGB)
+/// completely in registers from `weights: Rows<Float>` (404 floats total:
+/// indices `336..404` hold four 17-float linear output rows).
+fn siren_eval3_16_4(p: Vec3, weights: Rows<Float>, omega0: Float, omega: Float) -> Vec4 {
+    let a0 = vec4(
+        siren_first3(p, weights, 0, omega0),
+        siren_first3(p, weights, 1, omega0),
+        siren_first3(p, weights, 2, omega0),
+        siren_first3(p, weights, 3, omega0)
+    );
+    let a1 = vec4(
+        siren_first3(p, weights, 4, omega0),
+        siren_first3(p, weights, 5, omega0),
+        siren_first3(p, weights, 6, omega0),
+        siren_first3(p, weights, 7, omega0)
+    );
+    let a2 = vec4(
+        siren_first3(p, weights, 8, omega0),
+        siren_first3(p, weights, 9, omega0),
+        siren_first3(p, weights, 10, omega0),
+        siren_first3(p, weights, 11, omega0)
+    );
+    let a3 = vec4(
+        siren_first3(p, weights, 12, omega0),
+        siren_first3(p, weights, 13, omega0),
+        siren_first3(p, weights, 14, omega0),
+        siren_first3(p, weights, 15, omega0)
+    );
+    let b0 = vec4(
+        siren_hidden16(a0, a1, a2, a3, weights, 0, omega),
+        siren_hidden16(a0, a1, a2, a3, weights, 1, omega),
+        siren_hidden16(a0, a1, a2, a3, weights, 2, omega),
+        siren_hidden16(a0, a1, a2, a3, weights, 3, omega)
+    );
+    let b1 = vec4(
+        siren_hidden16(a0, a1, a2, a3, weights, 4, omega),
+        siren_hidden16(a0, a1, a2, a3, weights, 5, omega),
+        siren_hidden16(a0, a1, a2, a3, weights, 6, omega),
+        siren_hidden16(a0, a1, a2, a3, weights, 7, omega)
+    );
+    let b2 = vec4(
+        siren_hidden16(a0, a1, a2, a3, weights, 8, omega),
+        siren_hidden16(a0, a1, a2, a3, weights, 9, omega),
+        siren_hidden16(a0, a1, a2, a3, weights, 10, omega),
+        siren_hidden16(a0, a1, a2, a3, weights, 11, omega)
+    );
+    let b3 = vec4(
+        siren_hidden16(a0, a1, a2, a3, weights, 12, omega),
+        siren_hidden16(a0, a1, a2, a3, weights, 13, omega),
+        siren_hidden16(a0, a1, a2, a3, weights, 14, omega),
+        siren_hidden16(a0, a1, a2, a3, weights, 15, omega)
+    );
+    return vec4(
+        siren_dot16(b0, b1, b2, b3, weights, 336),
+        siren_dot16(b0, b1, b2, b3, weights, 353),
+        siren_dot16(b0, b1, b2, b3, weights, 370),
+        siren_dot16(b0, b1, b2, b3, weights, 387)
+    );
+}
+
+/// Batched dense linear layer `Y[b, o] = act(W[o] . X[b] + B[o])` over flat
+/// `Rows<Float>` tensors. Set `domain = batch * out_dim`.
+kernel neural.linear@1 {
+    requires { field.read; field.write; }
+    input x: Rows<Float>;
+    input weights: Rows<Float>;
+    input bias: Rows<Float>;
+    param in_dim: Int = 16;
+    param out_dim: Int = 16;
+    param activation: Int = 0;
+    param omega: Float = 1.0;
+    output result: Rows<Float>;
+    compute {
+        let e = element();
+        let batch_row = e / out_dim;
+        let out_col = e % out_dim;
+        let dot_val = dense_dot(x, weights, batch_row * in_dim, out_col * in_dim, in_dim);
+        return neural_activate(dot_val + at(bias, out_col), activation, omega);
+    }
+}
+
+/// Per-row LayerNorm `(x - mean) / sqrt(var + eps) * gamma + beta` over flat
+/// `Rows<Float>` tensors of shape `[batch, dim]`.
+kernel neural.layer_norm@1 {
+    requires { field.read; field.write; }
+    input x: Rows<Float>;
+    input gamma: Rows<Float>;
+    input beta: Rows<Float>;
+    param dim: Int = 16;
+    param eps: Float = 0.00001;
+    output result: Rows<Float>;
+    compute {
+        let e = element();
+        let base = (e / dim) * dim;
+        let col = e % dim;
+        let mean = loop dim with s = 0.0 { s + at(x, base + index()) } / float(dim);
+        let var = loop dim with s = 0.0 {
+            let d = at(x, base + index()) - mean;
+            s + d * d
+        } / float(dim);
+        let norm = (sample(x) - mean) / sqrt(var + eps);
+        return norm * at(gamma, col) + at(beta, col);
+    }
+}
+
+/// Per-row RMSNorm `x / sqrt(mean(x^2) + eps) * gamma` over flat `Rows<Float>`
+/// tensors of shape `[batch, dim]`.
+kernel neural.rms_norm@1 {
+    requires { field.read; field.write; }
+    input x: Rows<Float>;
+    input gamma: Rows<Float>;
+    param dim: Int = 16;
+    param eps: Float = 0.00001;
+    output result: Rows<Float>;
+    compute {
+        let e = element();
+        let base = (e / dim) * dim;
+        let col = e % dim;
+        let mean_sq = loop dim with s = 0.0 {
+            let v = at(x, base + index());
+            s + v * v
+        } / float(dim);
+        return (sample(x) / sqrt(mean_sq + eps)) * at(gamma, col);
+    }
+}
+
+/// Numerically stable per-row Softmax over flat `Rows<Float>` tensors of shape
+/// `[batch, dim]`.
+kernel neural.softmax@1 {
+    requires { field.read; field.write; }
+    input x: Rows<Float>;
+    param dim: Int = 16;
+    output result: Rows<Float>;
+    compute {
+        let e = element();
+        let base = (e / dim) * dim;
+        let row_max = loop dim with m = at(x, base) { max(m, at(x, base + index())) };
+        let denom = loop dim with s = 0.0 { s + exp(at(x, base + index()) - row_max) };
+        return exp(sample(x) - row_max) / max(denom, 0.0000001);
+    }
+}
+
+/// Evaluates a 3 -> 16 -> 16 -> 1 SIREN neural field across a 2D slice
+/// `[-1, 1]^2` at depth `slice_z`.
+kernel neural.siren_grid@1 {
+    requires { field.read; field.write; }
+    input weights: Rows<Float>;
+    param slice_z: Float = 0.0;
+    param omega0: Float = 1.0;
+    param omega: Float = 1.0;
+    output result: Grid<Float>;
+    compute {
+        let uv = (coord() + 0.5) / domain();
+        let p = vec3(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, slice_z);
+        return siren_eval3_16_1(p, weights, omega0, omega);
+    }
+}

@@ -1,0 +1,15 @@
+scene ../scene.esn
+window 64 48
+
+# Frame 0: center pixel hits the lit neural sculpture; top-left hits dark studio backdrop.
+frame 0.0
+expect view.result[32, 24].r > 0.08
+expect view.result[32, 24].a = 1 0.001
+expect view.result[2, 2].r < 0.2
+expect view.result[2, 2].a = 1 0.001
+
+# Changing `morph` smoothly reshapes the neural weight Field and sculpture surface.
+param morph 1.5
+frame 0.5
+expect view.result[32, 24].a = 1 0.001
+expect weights.result[3] > 0.25
