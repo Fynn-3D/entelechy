@@ -996,15 +996,29 @@ impl entelechy_protocol::Served for ServedRunner<'_> {
         let ignored = entelechy_protocol::context_given(request);
         let result = match frame {
             Some(report) if self.0.confirm() => {
-                let mut answer =
-                    entelechy_protocol::evaluation_json(&self.0.session, &report, measured);
-                if !ignored.is_empty() {
-                    answer["ignored"] = serde_json::json!(ignored);
-                    answer["note"] = serde_json::json!(
-                        "the window's input and clock are the person's: the Player runs each evaluate under them and reads none of the fields named in `ignored`; `entelechy serve` takes them"
-                    );
+                let mut warmed = Ok(());
+                if let Some(nodes) = request.get("nodes").and_then(Json::as_array) {
+                    for name in nodes.iter().filter_map(Json::as_str) {
+                        let node_id = entelechy_graph::NodeId(name.to_owned().into());
+                        if self.0.session.is_offloaded_node(&node_id)
+                            && let Err(error) = self.0.session.warm(&node_id, "result")
+                        {
+                            warmed = Err(serde_json::json!({ "message": error.to_string() }));
+                            break;
+                        }
+                    }
                 }
-                Ok(answer)
+                warmed.map(|()| {
+                    let mut answer =
+                        entelechy_protocol::evaluation_json(&self.0.session, &report, measured);
+                    if !ignored.is_empty() {
+                        answer["ignored"] = serde_json::json!(ignored);
+                        answer["note"] = serde_json::json!(
+                            "the window's input and clock are the person's: the Player runs each evaluate under them and reads none of the fields named in `ignored`; `entelechy serve` takes them"
+                        );
+                    }
+                    answer
+                })
             }
             _ => Err(serde_json::json!({ "message": self.0.play.status() })),
         };

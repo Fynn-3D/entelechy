@@ -177,6 +177,11 @@ pub(crate) fn read(session: &mut Session, request: &Request) -> Result<Json, Jso
                 }
             })?
     } else {
+        if let Some((out_node, out_port)) = session.output_source(output) {
+            session
+                .warm(&out_node, &out_port)
+                .map_err(|e| failure(e.to_string()))?;
+        }
         session.output(output).map_err(failure)?
     };
     let (domain, schema) = {
@@ -286,7 +291,14 @@ pub(crate) fn read(session: &mut Session, request: &Request) -> Result<Json, Jso
                 )));
             };
             let rate = match request.get("rate") {
-                None => 48_000u32,
+                None => {
+                    let ctx_rate = session.last_context().rate;
+                    if (1.0..=384_000.0).contains(&ctx_rate) {
+                        ctx_rate.round() as u32
+                    } else {
+                        48_000u32
+                    }
+                }
                 Some(v) => v
                     .as_u64()
                     .and_then(|r| u32::try_from(r).ok())

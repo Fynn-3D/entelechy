@@ -1085,28 +1085,46 @@ impl Session {
             .unwrap_or_else(|| (node.clone(), port.to_owned()))
     }
 
-    /// Makes again what `node.port` names when its outputs were let go
-    /// cold ([`entelechy_graph::Evaluator::is_cold`]), under the last
-    /// frame's context, committing nothing.
+    /// Makes `node.port` readable when it was let go cold, or when it sits in
+    /// an offloaded audio cone skipped by main frames: runs a pure
+    /// non-committing trial under the last frame's context without disturbing
+    /// committed state or the real-time sound worker.
     pub fn warm(
         &mut self,
         node: &entelechy_graph::NodeId,
         port: &str,
     ) -> Result<(), EvaluateError> {
-        let (node, _) = self.producer(node, port);
-        if !self.evaluator.is_cold(&node) {
-            return Ok(());
+        let (producer, _) = self.producer(node, port);
+        if self.evaluator.is_cold(&producer) {
+            let graph = self.backing.graph().ok_or_else(no_scene)?;
+            let context = self.last_context;
+            return self.evaluator.warm_for_reading(
+                graph,
+                &mut self.runtime,
+                self.backing.handles(),
+                &context,
+                self.backing.params(),
+                &producer,
+            );
         }
-        let graph = self.backing.graph().ok_or_else(no_scene)?;
-        let context = self.last_context;
-        self.evaluator.warm_for_reading(
-            graph,
-            &mut self.runtime,
-            self.backing.handles(),
-            &context,
-            self.backing.params(),
-            &node,
-        )
+        if self.has_evaluated && self.is_offloaded_node(&producer) {
+            let refresh = self.offloaded_nodes();
+            let graph = self.backing.graph().ok_or_else(no_scene)?;
+            let mut context = self.last_context;
+            if context.rate <= 0.0 {
+                context.rate = 48_000.0;
+            }
+            return self.evaluator.materialize_for_reading(
+                graph,
+                &mut self.runtime,
+                self.backing.handles(),
+                &context,
+                self.backing.params(),
+                &producer,
+                &refresh,
+            );
+        }
+        Ok(())
     }
 
     /// The nodes whose outputs were let go cold
@@ -1805,6 +1823,20 @@ impl Session {
         }
     }
 
+    /// The producing `(node, port)` of scene output `name` (or the primary
+    /// output when `name` is `None`), when the output is wired from a node.
+    pub fn output_source(&self, name: Option<&str>) -> Option<(entelechy_graph::NodeId, String)> {
+        let graph = self.graph()?;
+        let (_, source) = match name {
+            Some(name) => graph.outputs.iter().find(|(output, _)| output == name)?,
+            None => graph.primary_output()?,
+        };
+        match source {
+            entelechy_graph::Source::Node { node, port } => Some((node.clone(), port.clone())),
+            entelechy_graph::Source::External(_) => None,
+        }
+    }
+
     /// The Field of the scene output `name` (the first when `None`) as
     /// the last evaluation left it; the one place outputs are read by
     /// name.
@@ -1952,6 +1984,40 @@ impl Session {
             (&self.audio_offload, self.backing.shared_graph()),
             (Some((for_graph, _)), Some(current)) if Arc::ptr_eq(for_graph, current)
         )
+    }
+
+    /// Whether `node` exists in the active scene graph but is currently skipped
+    /// by the offloaded audio-worker `main_graph`.
+    pub fn is_offloaded_node(&self, node: &entelechy_graph::NodeId) -> bool {
+        matches!(
+            (&self.audio_offload, self.backing.shared_graph()),
+            (Some((for_graph, main_graph)), Some(current))
+                if Arc::ptr_eq(for_graph, current)
+                    && current.nodes.iter().any(|n| n.id == *node)
+                    && !main_graph.nodes.iter().any(|n| n.id == *node)
+        )
+    }
+
+    /// The nodes in the active scene graph currently skipped by the offloaded
+    /// audio-worker `main_graph`.
+    pub fn offloaded_nodes(&self) -> BTreeSet<entelechy_graph::NodeId> {
+        let Some((for_graph, main_graph)) = &self.audio_offload else {
+            return BTreeSet::new();
+        };
+        let Some(current) = self.backing.shared_graph() else {
+            return BTreeSet::new();
+        };
+        if !Arc::ptr_eq(for_graph, current) {
+            return BTreeSet::new();
+        }
+        let main_ids: BTreeSet<&entelechy_graph::NodeId> =
+            main_graph.nodes.iter().map(|n| &n.id).collect();
+        current
+            .nodes
+            .iter()
+            .filter(|n| !main_ids.contains(&n.id))
+            .map(|n| n.id.clone())
+            .collect()
     }
 
     /// Collects the validated IR modules, generations, and sources for every

@@ -902,9 +902,15 @@ impl Session {
             .docs()
             .scene
             .check_in(&overlay, &root_text, &readable, &granted)
-            .map_err(|diagnostic| crate::Refusal {
-                path: root.clone(),
-                diagnostic,
+            .map_err(|diagnostic| {
+                if diagnostic.at.is_none() {
+                    placed(&overlay, &diagnostic.message, &root, &landed)
+                } else {
+                    crate::Refusal {
+                        path: root.clone(),
+                        diagnostic,
+                    }
+                }
             })?;
         for (path, _) in landed.iter().filter(|(path, _)| *path != root) {
             if path.extension().and_then(|e| e.to_str()) != Some("ent") {
@@ -1382,25 +1388,55 @@ fn placed(
     root: &Path,
     written: &[(PathBuf, String)],
 ) -> crate::Refusal {
-    let document = |named: &str| {
-        let path = store.whole(Path::new(named));
+    let resolve = |candidate: &str| -> Option<PathBuf> {
+        let trimmed = candidate.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let raw = Path::new(trimmed);
+        let path = store.whole(raw);
         if store.kind(&path) == Some(entelechy_documents::store::Kind::File) {
-            return store.canonical(&path).unwrap_or(path);
+            return Some(store.canonical(&path).unwrap_or(path));
+        }
+        if raw.is_relative()
+            && let Some(base) = root.parent()
+        {
+            let relative = store.whole(&base.join(raw));
+            if store.kind(&relative) == Some(entelechy_documents::store::Kind::File) {
+                return Some(store.canonical(&relative).unwrap_or(relative));
+            }
+        }
+        None
+    };
+    let document = |named: &str| {
+        if let Some(found) = resolve(named) {
+            return found;
+        }
+        // A document that failed while `use`d by another is prefixed as
+        // `user.esn:/path/used.ent` or `user.esn: /path/used.ent`. Scan
+        // right-to-left so Windows drive colons (`C:\...`) inside the used
+        // path are skipped.
+        if let Some(found) = named
+            .rmatch_indices(':')
+            .find_map(|(colon, _)| resolve(&named[colon + 1..]))
+        {
+            return found;
         }
         written
             .iter()
             .map(|(path, _)| path)
             .find(|path| {
                 path.extension().is_some_and(|e| e == "esn")
-                    && path.file_stem().is_some_and(|stem| stem == named)
+                    && path.file_stem().is_some_and(|stem| stem == named.trim())
             })
             .cloned()
             .unwrap_or_else(|| root.to_path_buf())
     };
+    // Scan the whole line for `:line:column:` before peeling `<file>: `
+    // prefixes so chained `scene.esn: used.ent:151:9: msg` resolves `used.ent`.
     let bytes = line.as_bytes();
     let mut at = None;
-    let mut i = 0;
-    while i < bytes.len() {
+    for i in 0..bytes.len() {
         if bytes[i] == b':' {
             let rest = &line[i + 1..];
             let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
@@ -1417,30 +1453,41 @@ fn placed(
                     break;
                 }
             }
-            if rest.starts_with(' ') && at.is_none() && i > 0 {
-                let path = store.whole(Path::new(&line[..i]));
-                if store.kind(&path).is_some() {
-                    return crate::Refusal {
-                        path: store.canonical(&path).unwrap_or(path),
-                        diagnostic: crate::Diagnostic::new(rest.trim()),
-                    };
-                }
-            }
         }
-        i += 1;
     }
-    match at {
-        Some((end, line_no, column, message)) => crate::Refusal {
+    if let Some((end, line_no, column, message)) = at {
+        return crate::Refusal {
             path: document(&line[..end]),
             diagnostic: crate::Diagnostic {
                 message,
                 at: Some((line_no, column)),
                 fix: None,
             },
-        },
-        None => crate::Refusal {
-            path: root.to_path_buf(),
-            diagnostic: crate::Diagnostic::new(line),
-        },
+        };
+    }
+    let mut best: Option<(PathBuf, &str)> = None;
+    for (i, _) in line.match_indices(": ") {
+        if i == 0 {
+            continue;
+        }
+        let prefix = &line[..i];
+        let found = resolve(prefix).or_else(|| {
+            prefix
+                .rmatch_indices(':')
+                .find_map(|(colon, _)| resolve(&prefix[colon + 1..]))
+        });
+        if let Some(path) = found {
+            best = Some((path, line[i + 2..].trim()));
+        }
+    }
+    if let Some((path, message)) = best {
+        return crate::Refusal {
+            path,
+            diagnostic: crate::Diagnostic::new(message),
+        };
+    }
+    crate::Refusal {
+        path: root.to_path_buf(),
+        diagnostic: crate::Diagnostic::new(line),
     }
 }

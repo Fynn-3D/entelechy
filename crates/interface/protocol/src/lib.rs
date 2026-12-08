@@ -1101,4 +1101,226 @@ output sound <- synth.result to sound;
         );
         let _ = std::fs::remove_dir_all(&pic_dir);
     }
+
+    #[test]
+    fn read_wav_materializes_offloaded_audio_output_without_advancing_state() {
+        let dir = std::env::temp_dir().join(format!(
+            "entelechy-protocol-offloaded-wav-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("scene.esn"),
+            r#"kernel test.tick0@1 {
+    requires { field.write; }
+    output result: Rows<Int>;
+    compute { return 0; }
+}
+kernel test.tick@1 {
+    requires { field.read; field.write; }
+    input prev: Rows<Int>;
+    output result: Rows<Int>;
+    compute { return at(prev, 0) + 1; }
+}
+kernel test.pic@1 {
+    requires { field.read; field.write; }
+    input st: Rows<Int>;
+    output result: Image;
+    compute { return vec4(float(at(st, 0)) * 0.1, 0.2, 0.3, 1.0); }
+}
+kernel test.tone@1 {
+    requires { field.read; field.write; time.read; }
+    input st: Rows<Int>;
+    param gain: Float = 1.0;
+    output result: Rows<Float>;
+    compute {
+        let amp = min(float(at(st, 0)) * 0.25 * gain, 0.9);
+        return sin(float(element()) * 0.2 + time() * 10.0) * amp;
+    }
+}
+kernel test.apu@1 {
+    requires { field.read; field.write; }
+    input mono: Rows<Float>;
+    output result: Rows<Vec2>;
+    compute {
+        let s = at(mono, element());
+        return vec2(s, -s);
+    }
+}
+param gain: Float = 1.0;
+node st0: test.tick0@1 { domain = 1; }
+node st: test.tick@1 { prev <~ st.result from st0.result; domain = 1; }
+node pic: test.pic@1 { st <- st.result; domain = vec2(4, 4); }
+node tone: test.tone@1 { st <- st.result; gain = gain; domain = 128; }
+node apu: test.apu@1 { mono <- tone.result; domain = 128; }
+output result <- pic.result;
+output sound <- apu.result to sound;
+"#,
+        )
+        .unwrap();
+        let mut s = Session::open(
+            &dir.join("scene.esn"),
+            None,
+            entelechy_session::DEFAULT_BUDGET_WORDS,
+        );
+        s.sync();
+
+        // Simulate `entelechy-player`'s dedicated audio-worker offload.
+        let slice = s
+            .audio_slice(&[])
+            .expect("scene has offloadable audio cone");
+        s.set_audio_offload(Some(&slice));
+        assert!(s.is_audio_offloaded());
+        assert!(s.is_offloaded_node(&entelechy_graph::NodeId("apu".into())));
+
+        // Main frame skips `apu`, advancing `st` from 0 -> 1.
+        let eval1 = handle(&mut s, &json!({ "op": "evaluate", "time": 0.25 })).unwrap();
+        let executed: Vec<&str> = eval1["executed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Json::as_str)
+            .collect();
+        assert!(
+            !executed.contains(&"apu"),
+            "apu should be offloaded: {executed:?}"
+        );
+
+        // Reading `output: "sound"` materializes `apu` on demand without advancing `st`!
+        let wav1 = handle(
+            &mut s,
+            &json!({ "op": "read", "output": "sound", "format": "wav", "rate": 48000 }),
+        )
+        .unwrap();
+        assert_eq!(wav1["format"], "wav");
+        assert_eq!(wav1["frames"], 128);
+        assert_eq!(wav1["channels"], 2);
+        let peak1 = wav1["peak"].as_f64().unwrap();
+        assert!(
+            (peak1 - 0.25).abs() < 0.03,
+            "expected peak ~0.25 on tick 1, got {peak1}"
+        );
+
+        // Verify `st` stayed at 1 (non-committing trial did not double-tick state!).
+        let st_read = handle(
+            &mut s,
+            &json!({ "op": "read", "node": "st", "from": 0, "count": 1 }),
+        )
+        .unwrap();
+        assert_eq!(st_read["values"][0], 1);
+
+        // Changing a graph param and reading `output: "sound"` again on the SAME tick
+        // refreshes the entire offloaded audio chain (`tone -> apu`) without advancing `st`!
+        let _ = handle(
+            &mut s,
+            &json!({ "op": "param", "name": "gain", "value": 2.0 }),
+        )
+        .unwrap();
+        let wav1_boosted = handle(
+            &mut s,
+            &json!({ "op": "read", "output": "sound", "format": "wav", "rate": 48000 }),
+        )
+        .unwrap();
+        let peak1_boosted = wav1_boosted["peak"].as_f64().unwrap();
+        assert!(
+            (peak1_boosted - 0.50).abs() < 0.03,
+            "expected refreshed peak ~0.50 after param change on tick 1, got {peak1_boosted}"
+        );
+        let st_read_again = handle(
+            &mut s,
+            &json!({ "op": "read", "node": "st", "from": 0, "count": 1 }),
+        )
+        .unwrap();
+        assert_eq!(st_read_again["values"][0], 1);
+        let _ = handle(
+            &mut s,
+            &json!({ "op": "param", "name": "gain", "value": 1.0 }),
+        )
+        .unwrap();
+
+        // Next main frame advances `st` to 2; reading `node: "apu"` must produce fresh peak ~0.50!
+        let _ = handle(&mut s, &json!({ "op": "evaluate", "time": 0.50 })).unwrap();
+        let wav2 = handle(
+            &mut s,
+            &json!({ "op": "read", "node": "apu", "format": "wav", "rate": 48000 }),
+        )
+        .unwrap();
+        let peak2 = wav2["peak"].as_f64().unwrap();
+        assert!(
+            (peak2 - 0.50).abs() < 0.03,
+            "expected fresh peak ~0.50 on tick 2, got {peak2}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_file_compose_reports_used_ent_path_on_parse_and_compile_errors() {
+        let (dir, mut s) = session("compose-error-path");
+        s.sync();
+
+        // Parse error inside a newly composed `use`d `.ent` file must report `broken.ent`, not `scene.esn`.
+        let bad_parse = "kernel demo.bad@1 {\n    requires { field.write; }\n    output result: Rows<Int>;\n    compute {\n        let i = element();\n        if i > 1 {\n            if i == 2 { return 1; }\n        }\n        return 0;\n    }\n}\n";
+        let scene_using =
+            "use \"broken.ent\";\nnode n: demo.bad@1 { domain = 4; }\noutput result <- n.result;\n";
+        let err = handle(
+            &mut s,
+            &json!({
+                "op": "compose",
+                "documents": [
+                    { "path": "broken.ent", "text": bad_parse },
+                    { "text": scene_using }
+                ]
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(err["written"], false);
+        assert_eq!(err["line"], 7, "expected line 7 in broken.ent: {err}");
+        assert!(
+            err["path"].as_str().unwrap().ends_with("broken.ent"),
+            "expected error path to name broken.ent, not scene.esn: {err}"
+        );
+
+        // Compile error inside a used `.ent` file must also report `broken.ent`.
+        let bad_compile = "kernel demo.bad@1 {\n    requires { field.write; }\n    output result: Rows<Int>;\n    compute {\n        return vec2(1.0, 2.0);\n    }\n}\n";
+        let err2 = handle(
+            &mut s,
+            &json!({
+                "op": "compose",
+                "documents": [
+                    { "path": "broken.ent", "text": bad_compile },
+                    { "text": scene_using }
+                ]
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(err2["written"], false);
+        assert!(
+            err2["path"].as_str().unwrap().ends_with("broken.ent"),
+            "expected compile error path to name broken.ent: {err2}"
+        );
+
+        // Nested `use` chain (`scene.esn` -> `sub/leaf.ent`) must also resolve `sub/leaf.ent`.
+        let scene_nested = "use \"sub/leaf.ent\";\nnode n: demo.bad@1 { domain = 4; }\noutput result <- n.result;\n";
+        let err3 = handle(
+            &mut s,
+            &json!({
+                "op": "compose",
+                "documents": [
+                    { "path": "sub/leaf.ent", "text": bad_parse },
+                    { "text": scene_nested }
+                ]
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(err3["written"], false);
+        assert_eq!(err3["line"], 7, "expected line 7 in sub/leaf.ent: {err3}");
+        assert!(
+            err3["path"].as_str().unwrap().ends_with("leaf.ent"),
+            "expected nested use error path to name leaf.ent: {err3}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

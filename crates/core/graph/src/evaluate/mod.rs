@@ -85,6 +85,13 @@ enum Demand<'a> {
     For(&'a BTreeSet<NodeId>),
     /// Only what these read, for a trial reporting no output.
     Read(&'a BTreeSet<NodeId>),
+    /// `target` and any uncached, cold, or explicitly-refreshed upstream
+    /// nodes, for a pure non-committing read trial that preserves every
+    /// already-cached upstream node (including committed state producers).
+    Materialize {
+        target: &'a NodeId,
+        refresh: &'a BTreeSet<NodeId>,
+    },
 }
 
 enum Evaluated {
@@ -761,8 +768,9 @@ impl Evaluator {
         self.ledger.cold_nodes().cloned().collect()
     }
 
-    /// Makes `node`'s outputs again when they were let go cold, for
-    /// reading: a trial of it and what it reads, which commits nothing.
+    /// Makes again what `node` produces when its outputs were let go cold for
+    /// reading: a pure non-committing trial of it and any uncached or cold
+    /// inputs.
     pub fn warm_for_reading(
         &mut self,
         graph: &Graph,
@@ -775,10 +783,29 @@ impl Evaluator {
         if !self.is_cold(node) {
             return Ok(());
         }
+        let refresh = BTreeSet::new();
+        self.materialize_for_reading(graph, runtime, externals, context, params, node, &refresh)
+    }
+
+    /// Materializes `node`'s outputs on demand under `context` (for example
+    /// when a node was let go cold or skipped by an offloaded audio slice):
+    /// runs a pure non-committing trial of `node` and any uncached, cold, or
+    /// `refresh` upstream nodes without re-evaluating already-cached upstream
+    /// nodes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn materialize_for_reading(
+        &mut self,
+        graph: &Graph,
+        runtime: &mut Runtime,
+        externals: &BTreeMap<String, Handle>,
+        context: &Context,
+        params: &BTreeMap<String, Value>,
+        node: &NodeId,
+        refresh: &BTreeSet<NodeId>,
+    ) -> Result<(), EvaluateError> {
         self.recover(runtime);
         self.confirm(runtime)?;
         self.trial = true;
-        let demand = BTreeSet::from([node.clone()]);
         let warmed = self
             .evaluate_with(
                 graph,
@@ -786,7 +813,10 @@ impl Evaluator {
                 externals,
                 context,
                 params,
-                Demand::For(&demand),
+                Demand::Materialize {
+                    target: node,
+                    refresh,
+                },
             )
             .map(|_| ());
         self.trial = false;
@@ -876,6 +906,42 @@ impl Evaluator {
                             Binding::Previous { initial, .. } => initial,
                         };
                         if let Source::Node { node: producer, .. } = read
+                            && needed.insert(producer.clone())
+                        {
+                            frontier.push(producer.clone());
+                        }
+                    }
+                }
+                return Some(Arc::new(needed));
+            }
+            Demand::Materialize { target, refresh } => {
+                let at = graph.index();
+                let mut needed = BTreeSet::from([target.clone()]);
+                let mut frontier = vec![target.clone()];
+                while let Some(id) = frontier.pop() {
+                    let Some(node) = at.get(&id).map(|at| &graph.nodes[*at]) else {
+                        continue;
+                    };
+                    for binding in node.inputs.values() {
+                        let read = match binding {
+                            Binding::Now(source) => Some(source),
+                            Binding::Previous {
+                                source, initial, ..
+                            } => {
+                                let committed = match source {
+                                    Source::Node { node, port } => self
+                                        .ledger
+                                        .committed(&(node.clone(), port.clone()))
+                                        .is_some(),
+                                    Source::External(_) => false,
+                                };
+                                (!committed).then_some(initial)
+                            }
+                        };
+                        if let Some(Source::Node { node: producer, .. }) = read
+                            && (self.ledger.entry(producer).is_none()
+                                || self.is_cold(producer)
+                                || refresh.contains(producer))
                             && needed.insert(producer.clone())
                         {
                             frontier.push(producer.clone());
@@ -1127,6 +1193,7 @@ impl Evaluator {
             // What is asked for by name is made, though let go cold.
             let asked = match demand {
                 Demand::For(demand) | Demand::State(demand) => demand.clone(),
+                Demand::Materialize { target, .. } => BTreeSet::from([target.clone()]),
                 _ => BTreeSet::new(),
             };
             // A frame or state step leans on the last when nothing it was
@@ -1362,7 +1429,7 @@ impl Evaluator {
             } else {
                 std::borrow::Cow::Owned(layout.held.iter().chain(&asked).cloned().collect())
             };
-            if matches!(demand, Demand::Read(_)) {
+            if matches!(demand, Demand::Read(_) | Demand::Materialize { .. }) {
                 self.alike.clear();
                 self.wait_for_checks(checks, runtime)?;
                 return Ok(Evaluated::None);
