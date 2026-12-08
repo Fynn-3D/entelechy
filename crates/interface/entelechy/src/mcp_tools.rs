@@ -1,12 +1,14 @@
 //! Self-contained project lifecycle, verification, and asset/deliverable
-//! pipeline tools for `entelechy mcp`: `new`, `player`, `replay`, `import`,
-//! and `export`.
+//! pipeline tools for `entelechy mcp`: `new`, `save`, `player`, `replay`,
+//! `import`, and `export`.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use serde_json::{Value as Json, json};
 
 use entelechy_protocol::mcp::ToolSpec;
+use entelechy_session::Store;
 
 use crate::mcp::{LocalMcpHost, Target, validate_backend};
 
@@ -27,6 +29,21 @@ pub(crate) fn delivery_tools() -> Vec<ToolSpec> {
                     "backend": { "type": "string", "enum": ["jit", "gpu", "cpu"], "description": "Backend when opening locally (ignored when attached to a live Player)." }
                 },
                 "required": ["dir"],
+                "additionalProperties": false
+            }),
+        },
+        ToolSpec {
+            name: "save",
+            title: "Save Project / Persist Hot-Swaps",
+            description: "Save the active session's project documents (`.esn`, `.ent`, `.replay`) and live in-memory `publish`ed Kernels to disk. Pass `dir` to materialize a pure-memory empty-stage creation (or fork a disk project + local assets) into a folder on disk and optionally switch the live Player onto it (`open: true`, default). Omit `dir` on a disk-backed scene to flush live in-memory `publish`ed Kernels atomically back into their owning `.ent`/`.esn` files while preserving `<~` state.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "dir": { "type": "string", "description": "Destination project directory. Required for pure-memory empty-stage sessions; omit on a disk-backed scene to flush live `publish`ed Kernels in place." },
+                    "overwrite": { "type": "boolean", "description": "Allow overwriting an existing scene in `dir` (default false)." },
+                    "open": { "type": "boolean", "description": "After writing to a new `dir`, switch the active session / attached live Player onto the saved scene (default true)." },
+                    "include_published": { "type": "boolean", "description": "Fold live in-memory `publish`ed Kernels cleanly back into their owning `.ent`/`.esn` documents (default true)." }
+                },
                 "additionalProperties": false
             }),
         },
@@ -176,7 +193,199 @@ impl LocalMcpHost {
         Ok(Json::Object(out))
     }
 
-    pub(crate) fn call_replay(&self, args: &Json) -> Result<Json, Json> {
+    pub(crate) fn call_save(&mut self, args: &Json) -> Result<Json, Json> {
+        if matches!(self.target, Target::Idle) {
+            return Err(json!({
+                "message": "`save` needs an active session; call `open`, `new`, or `player` first",
+            }));
+        }
+        let include_published = args
+            .get("include_published")
+            .and_then(Json::as_bool)
+            .unwrap_or(true);
+        let overwrite = args
+            .get("overwrite")
+            .and_then(Json::as_bool)
+            .unwrap_or(false);
+        let should_open = args.get("open").and_then(Json::as_bool).unwrap_or(true);
+        let dir_arg = args
+            .get("dir")
+            .and_then(Json::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+
+        let snap = self.dispatch_protocol(
+            "document",
+            &json!({ "all": true, "include_published": include_published }),
+        )?;
+        let root_str = snap
+            .get("root")
+            .and_then(Json::as_str)
+            .unwrap_or("scene.esn")
+            .to_owned();
+        let root_relative = snap
+            .get("root_relative")
+            .and_then(Json::as_str)
+            .unwrap_or("scene.esn")
+            .to_owned();
+        let memory_backed = snap
+            .get("memory_backed")
+            .and_then(Json::as_bool)
+            .unwrap_or(false);
+        let docs = extract_snapshot_documents(&snap)?;
+        let assets = extract_string_array(&snap, "assets");
+        let folded_kernels = extract_string_array(&snap, "folded_kernels");
+        let unpublished_kernels = snap
+            .get("in_memory_kernels")
+            .and_then(Json::as_array)
+            .cloned()
+            .unwrap_or_default();
+
+        let source_home = Path::new(&root_str)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+
+        let same_disk_dir = !memory_backed
+            && match &dir_arg {
+                None => true,
+                Some(target) => paths_same_dir(&source_home, target),
+            };
+
+        if same_disk_dir {
+            if folded_kernels.is_empty() {
+                return Ok(json!({
+                    "ok": true,
+                    "mode": "in_place",
+                    "up_to_date": true,
+                    "scene": root_str,
+                    "folded_kernels": folded_kernels,
+                    "unpublished_kernels": unpublished_kernels,
+                }));
+            }
+            let raw_snap = self.dispatch_protocol(
+                "document",
+                &json!({ "all": true, "include_published": false }),
+            )?;
+            let raw_docs = extract_snapshot_documents(&raw_snap)?;
+            let mut changes = Vec::new();
+            let mut updated_paths = Vec::new();
+            for (rel, text) in &docs {
+                let raw = raw_docs
+                    .iter()
+                    .find(|(r, _)| r == rel)
+                    .map(|(_, t)| t.as_str());
+                if raw != Some(text.as_str()) {
+                    if *rel == root_relative {
+                        changes.push(json!({ "text": text }));
+                    } else {
+                        changes.push(json!({ "path": rel, "text": text }));
+                    }
+                    updated_paths.push(rel.clone());
+                }
+            }
+            let composed = self.dispatch_protocol("compose", &json!({ "documents": changes }))?;
+            return Ok(json!({
+                "ok": true,
+                "mode": "in_place",
+                "scene": root_str,
+                "updated": updated_paths,
+                "folded_kernels": folded_kernels,
+                "unpublished_kernels": unpublished_kernels,
+                "compose": composed,
+            }));
+        }
+
+        let Some(target_dir) = dir_arg else {
+            return Err(json!({
+                "message": "this scene lives only in memory (empty stage); pass `dir` to save it as a project on disk",
+            }));
+        };
+        if !safe_relative(&root_relative) {
+            return Err(json!({
+                "message": format!("unsafe root document path `{root_relative}`"),
+            }));
+        }
+        for (rel, _) in &docs {
+            if !safe_relative(rel) {
+                return Err(json!({
+                    "message": format!("unsafe project document path `{rel}`"),
+                }));
+            }
+        }
+        let scene_out = target_dir.join(&root_relative);
+        if !overwrite && scene_out.exists() {
+            return Err(json!({
+                "message": format!(
+                    "{} already exists; pass `overwrite: true` to replace it",
+                    scene_out.display()
+                ),
+            }));
+        }
+        std::fs::create_dir_all(&target_dir)
+            .map_err(|e| json!({ "message": format!("{}: {e}", target_dir.display()) }))?;
+
+        let mut written_files = Vec::with_capacity(docs.len());
+        for (rel, text) in &docs {
+            let dest = target_dir.join(rel);
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| json!({ "message": format!("{}: {e}", parent.display()) }))?;
+            }
+            std::fs::write(&dest, text.as_bytes())
+                .map_err(|e| json!({ "message": format!("{}: {e}", dest.display()) }))?;
+            written_files.push(rel.clone());
+        }
+
+        let mut copied_assets = Vec::new();
+        if !memory_backed {
+            for rel in &assets {
+                if !safe_relative(rel) {
+                    continue;
+                }
+                let src = source_home.join(rel);
+                let dst = target_dir.join(rel);
+                if src.exists() {
+                    copy_path_recursive(&src, &dst)
+                        .map_err(|e| json!({ "message": format!("{}: {e}", src.display()) }))?;
+                    copied_assets.push(rel.clone());
+                }
+            }
+        }
+
+        let scene_str = scene_out.display().to_string();
+        let mut out = serde_json::Map::new();
+        out.insert("ok".to_owned(), json!(true));
+        out.insert(
+            "mode".to_owned(),
+            json!(if memory_backed {
+                "materialized_from_memory"
+            } else {
+                "saved_copy"
+            }),
+        );
+        out.insert("saved".to_owned(), json!(target_dir.display().to_string()));
+        out.insert("scene".to_owned(), json!(scene_str));
+        out.insert("files".to_owned(), json!(written_files));
+        if !copied_assets.is_empty() {
+            out.insert("copied_assets".to_owned(), json!(copied_assets));
+        }
+        if !folded_kernels.is_empty() {
+            out.insert("folded_kernels".to_owned(), json!(folded_kernels));
+        }
+        if !unpublished_kernels.is_empty() {
+            out.insert("unpublished_kernels".to_owned(), json!(unpublished_kernels));
+        }
+        if should_open {
+            let opened = self.call_open(&json!({ "scene": scene_str }))?;
+            out.insert("opened".to_owned(), opened);
+        }
+        Ok(Json::Object(out))
+    }
+
+    pub(crate) fn call_replay(&mut self, args: &Json) -> Result<Json, Json> {
         let Some(paths) = args.get("paths").and_then(Json::as_array) else {
             return Err(json!({ "message": "`replay` requires array of `.replay` file `paths`" }));
         };
@@ -204,30 +413,69 @@ impl LocalMcpHost {
                 .map_err(|e| json!({ "message": format!("{}: {e}", dir.display()) }))?;
         }
 
-        let mut parsed = Vec::with_capacity(paths.len());
+        let mut path_strings = Vec::with_capacity(paths.len());
         for item in paths {
             let Some(path_str) = item.as_str() else {
                 return Err(json!({ "message": "`paths` entries must be strings" }));
             };
-            let path = PathBuf::from(path_str);
-            let text = std::fs::read_to_string(&path)
-                .map_err(|e| json!({ "message": format!("{}: {e}", path.display()) }))?;
-            let base = path.parent().unwrap_or_else(|| Path::new("."));
-            let rep = crate::replay::parse(&text, base)
-                .map_err(|e| json!({ "message": format!("{}: {e}", path.display()) }))?;
-            parsed.push((path_str.to_owned(), rep));
+            path_strings.push(path_str.to_owned());
         }
 
-        let store = std::sync::Arc::new(entelechy_session::Disk::with_packages(
+        let any_missing_on_disk = path_strings.iter().any(|p| !Path::new(p).is_file());
+        let base_disk: Arc<dyn Store> = Arc::new(entelechy_session::Disk::with_packages(
             self.base_options.packages.clone(),
         ));
+        let (store, virtual_root): (Arc<dyn Store>, Option<PathBuf>) =
+            if any_missing_on_disk && !matches!(self.target, Target::Idle) {
+                let snap = self.dispatch_protocol(
+                    "document",
+                    &json!({ "all": true, "include_published": true }),
+                )?;
+                let docs = extract_snapshot_documents(&snap)?;
+                let kept = Arc::new(entelechy_session::Kept::new(base_disk));
+                let vroot = PathBuf::from("__mcp_replay__");
+                for (rel, text) in &docs {
+                    if safe_relative(rel) {
+                        kept.write(&vroot.join(rel), text.as_bytes())
+                            .map_err(|e| json!({ "message": format!("{rel}: {e}") }))?;
+                    }
+                }
+                (kept as Arc<dyn Store>, Some(vroot))
+            } else {
+                (base_disk, None)
+            };
+
+        let mut parsed = Vec::with_capacity(path_strings.len());
+        for path_str in &path_strings {
+            let disk_path = PathBuf::from(path_str);
+            let (read_path, text) = if disk_path.is_file() {
+                let text = std::fs::read_to_string(&disk_path)
+                    .map_err(|e| json!({ "message": format!("{}: {e}", disk_path.display()) }))?;
+                (disk_path, text)
+            } else if let Some(vroot) = &virtual_root {
+                let cleaned = path_str.trim_start_matches("./");
+                if !safe_relative(cleaned) {
+                    return Err(json!({ "message": format!("{path_str}: not found on disk") }));
+                }
+                let candidate = vroot.join(cleaned);
+                let text = store
+                    .read_text(&candidate)
+                    .map_err(|e| json!({ "message": format!("{path_str}: {e}") }))?;
+                (candidate, text)
+            } else {
+                let text = std::fs::read_to_string(&disk_path)
+                    .map_err(|e| json!({ "message": format!("{}: {e}", disk_path.display()) }))?;
+                (disk_path, text)
+            };
+            let base = read_path.parent().unwrap_or_else(|| Path::new("."));
+            let rep = crate::replay::parse(&text, base)
+                .map_err(|e| json!({ "message": format!("{path_str}: {e}") }))?;
+            parsed.push((path_str.clone(), rep));
+        }
+
         let warm = entelechy_session::Warm::open(&backend, self.base_options.limits)
             .map_err(|m| json!({ "message": m }))?;
-        let mut resident = crate::replay::Resident::new(
-            warm,
-            std::sync::Arc::clone(&store) as std::sync::Arc<dyn entelechy_session::Store>,
-            fusion,
-        );
+        let mut resident = crate::replay::Resident::new(warm, store, fusion);
 
         let mut passed = 0usize;
         let mut failed = 0usize;
@@ -572,6 +820,9 @@ impl LocalMcpHost {
             return Err(json!({ "message": "`export` requires string `out` path" }));
         };
 
+        let mut _staging: Option<TempStagingDir> = None;
+        let mut staged_from_memory = false;
+        let mut folded_kernels = Vec::new();
         let inputs: Vec<String> = match args.get("inputs").and_then(Json::as_array) {
             Some(arr) if !arr.is_empty() => {
                 let mut list = Vec::with_capacity(arr.len());
@@ -585,14 +836,74 @@ impl LocalMcpHost {
                 }
                 list
             }
-            _ => match self.active_scene_path()? {
-                Some(scene) => vec![scene],
-                None => {
+            _ => {
+                if matches!(self.target, Target::Idle) {
                     return Err(json!({
                         "message": "`export` needs `inputs` (or an open/attached scene to default from)",
                     }));
                 }
-            },
+                let snap = self.dispatch_protocol(
+                    "document",
+                    &json!({ "all": true, "include_published": true }),
+                )?;
+                let memory_backed = snap
+                    .get("memory_backed")
+                    .and_then(Json::as_bool)
+                    .unwrap_or(false);
+                folded_kernels = extract_string_array(&snap, "folded_kernels");
+                let root_str = snap
+                    .get("root")
+                    .and_then(Json::as_str)
+                    .unwrap_or("scene.esn")
+                    .to_owned();
+                if memory_backed || !folded_kernels.is_empty() {
+                    let root_relative = snap
+                        .get("root_relative")
+                        .and_then(Json::as_str)
+                        .unwrap_or("scene.esn")
+                        .to_owned();
+                    let docs = extract_snapshot_documents(&snap)?;
+                    let assets = extract_string_array(&snap, "assets");
+                    let staging = TempStagingDir::new("export")
+                        .map_err(|e| json!({ "message": format!("temp staging failed: {e}") }))?;
+                    for (rel, text) in &docs {
+                        if safe_relative(rel) {
+                            let dest = staging.path().join(rel);
+                            if let Some(parent) = dest.parent() {
+                                std::fs::create_dir_all(parent).map_err(
+                                    |e| json!({ "message": format!("{}: {e}", parent.display()) }),
+                                )?;
+                            }
+                            std::fs::write(&dest, text.as_bytes()).map_err(
+                                |e| json!({ "message": format!("{}: {e}", dest.display()) }),
+                            )?;
+                        }
+                    }
+                    if !memory_backed {
+                        let source_home = Path::new(&root_str)
+                            .parent()
+                            .filter(|p| !p.as_os_str().is_empty())
+                            .unwrap_or_else(|| Path::new("."));
+                        for rel in &assets {
+                            if safe_relative(rel) {
+                                let src = source_home.join(rel);
+                                let dst = staging.path().join(rel);
+                                if src.exists() {
+                                    copy_path_recursive(&src, &dst).map_err(
+                                        |e| json!({ "message": format!("{}: {e}", src.display()) }),
+                                    )?;
+                                }
+                            }
+                        }
+                    }
+                    let scene_staged = staging.path().join(&root_relative).display().to_string();
+                    staged_from_memory = memory_backed;
+                    _staging = Some(staging);
+                    vec![scene_staged]
+                } else {
+                    vec![root_str]
+                }
+            }
         };
 
         let mut cli: Vec<String> = inputs.clone();
@@ -687,26 +998,106 @@ impl LocalMcpHost {
             "out": out_str,
             "message": lines.join("\n"),
         });
+        if staged_from_memory {
+            resp["staged_from_memory"] = json!(true);
+        }
+        if !folded_kernels.is_empty() {
+            resp["folded_kernels"] = json!(folded_kernels);
+        }
         if let Some(b) = bytes {
             resp["bytes"] = json!(b);
         }
         Ok(resp)
     }
+}
 
-    #[cfg(not(target_arch = "wasm32"))]
-    fn active_scene_path(&mut self) -> Result<Option<String>, Json> {
-        match &mut self.target {
-            Target::Idle => Ok(None),
-            Target::Local(session) => Ok(Some(session.root().display().to_string())),
-            Target::Attached(remote) => {
-                let status = remote.send("status", &json!({}))?;
-                Ok(status
-                    .get("scene")
-                    .and_then(Json::as_str)
-                    .filter(|s| !s.starts_with("__stage__/"))
-                    .map(str::to_owned))
-            }
+fn extract_snapshot_documents(snap: &Json) -> Result<Vec<(String, String)>, Json> {
+    let Some(arr) = snap.get("documents").and_then(Json::as_array) else {
+        return Err(json!({ "message": "project snapshot missing `documents`" }));
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(path) = item.get("path").and_then(Json::as_str) else {
+            continue;
+        };
+        let Some(text) = item.get("text").and_then(Json::as_str) else {
+            continue;
+        };
+        out.push((path.to_owned(), text.to_owned()));
+    }
+    Ok(out)
+}
+
+fn extract_string_array(obj: &Json, key: &str) -> Vec<String> {
+    obj.get(key)
+        .and_then(Json::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Json::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn safe_relative(path: &str) -> bool {
+    let p = Path::new(path);
+    let mut has_normal = false;
+    for component in p.components() {
+        match component {
+            Component::Normal(_) => has_normal = true,
+            Component::CurDir => {}
+            _ => return false,
         }
+    }
+    has_normal
+}
+
+fn paths_same_dir(a: &Path, b: &Path) -> bool {
+    let ca = std::fs::canonicalize(a).unwrap_or_else(|_| a.to_path_buf());
+    let cb = std::fs::canonicalize(b).unwrap_or_else(|_| b.to_path_buf());
+    ca == cb
+}
+
+fn copy_path_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if src.is_dir() {
+        std::fs::create_dir_all(dst)?;
+        for entry in std::fs::read_dir(src)? {
+            let entry = entry?;
+            copy_path_recursive(&entry.path(), &dst.join(entry.file_name()))?;
+        }
+    } else {
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::copy(src, dst)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct TempStagingDir(PathBuf);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl TempStagingDir {
+    fn new(tag: &str) -> std::io::Result<Self> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("entelechy-mcp-{tag}-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        Ok(Self(dir))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for TempStagingDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 

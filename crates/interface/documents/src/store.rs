@@ -22,6 +22,12 @@ pub enum Kind {
 pub struct Stamp(Seen);
 
 impl Stamp {
+    /// Whether this file is held in memory (`Memory` or `Kept` overlay)
+    /// rather than backed directly by disk.
+    pub fn is_in_memory(&self) -> bool {
+        matches!(self.0, Seen::Memory(_))
+    }
+
     /// The file's length in bytes, where the stamp holds it (a file on
     /// disk's does).
     #[cfg(feature = "documents")]

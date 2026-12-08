@@ -83,6 +83,61 @@ pub struct Snapshot {
     pub documents: Vec<(PathBuf, String)>,
 }
 
+/// One source document belonging to the active scene project
+/// ([`Session::project_documents`]).
+#[cfg(feature = "documents")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectDocument {
+    /// Path relative to the scene directory (forward slashes), e.g.
+    /// `"scene.esn"` or `"kernels/foo.ent"`.
+    pub relative: String,
+    /// Canonical path inside the session's store.
+    pub path: PathBuf,
+    /// Document text (with live in-memory `publish`ed Kernels folded when
+    /// requested).
+    pub text: String,
+}
+
+/// A live Kernel in the session runtime whose source differs from (or has no)
+/// owning project document.
+#[cfg(feature = "documents")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InMemoryKernel {
+    /// Kernel identifier (e.g. `"demo.shader@1"`).
+    pub id: String,
+    /// Live runtime generation.
+    pub generation: u64,
+    /// Owning project document's relative path, if inside the project directory.
+    pub owner: Option<String>,
+    /// Live Kernel source text.
+    pub source: String,
+}
+
+/// Complete portable snapshot of the active scene project's documents, local
+/// assets, and any live in-memory `publish`ed Kernels
+/// ([`Session::project_documents`]).
+#[cfg(feature = "documents")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectSnapshot {
+    /// Scene root path as held by the session.
+    pub root: PathBuf,
+    /// Root document path relative to the scene directory (e.g. `"scene.esn"`).
+    pub root_relative: String,
+    /// Whether the scene root lives in memory (`Kept` / `Memory`) rather than
+    /// directly on disk.
+    pub memory_backed: bool,
+    /// All project `.esn`, `.ent`, and `.replay` documents, root scene first.
+    pub documents: Vec<ProjectDocument>,
+    /// Local data asset paths relative to the scene directory referenced by
+    /// the scene (files or directories inside the project folder).
+    pub assets: Vec<String>,
+    /// Kernel ids folded from live in-memory `publish` into their owning
+    /// project documents.
+    pub folded_kernels: Vec<String>,
+    /// Live in-memory `publish`ed Kernels not folded into project documents.
+    pub in_memory_kernels: Vec<InMemoryKernel>,
+}
+
 /// What structure a restored snapshot runs in.
 #[cfg(feature = "documents")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

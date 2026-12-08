@@ -666,6 +666,246 @@ impl Session {
         self.store().read_text(self.backing.docs().scene.root())
     }
 
+    /// Whether the active scene root is held in memory (`Kept` / `Memory`)
+    /// rather than backed directly by disk.
+    pub fn is_memory_backed(&self) -> bool {
+        let root = self.backing.docs().scene.root();
+        self.store()
+            .stamp(root)
+            .is_some_and(|stamp| stamp.is_in_memory())
+    }
+
+    /// Live non-native Kernels in the runtime whose source differs from (or
+    /// has no) owning document — i.e., Kernels live-patched in memory via
+    /// [`Session::publish_source`] / `publish`.
+    pub fn in_memory_kernels(&self) -> Vec<crate::InMemoryKernel> {
+        let docs = self.backing.docs();
+        let store = self.store();
+        let root = docs.scene.root();
+        let dir = root.parent().unwrap_or_else(|| Path::new("."));
+        let home = store.canonical(dir).unwrap_or_else(|_| store.whole(dir));
+        let mut out = Vec::new();
+        for version in self.runtime.kernels() {
+            if version.native().is_some() {
+                continue;
+            }
+            let id = version.id();
+            if docs.kernels.published_source(id).map(str::trim) == Some(version.source().trim()) {
+                continue;
+            }
+            let owner = docs.kernels.owner(id).and_then(|owner_path| {
+                let canon = store
+                    .canonical(owner_path)
+                    .unwrap_or_else(|_| store.whole(owner_path));
+                let rel = canon.strip_prefix(&home).ok()?;
+                relative_forward(rel)
+            });
+            out.push(crate::InMemoryKernel {
+                id: id.to_string(),
+                generation: version.generation().0,
+                owner,
+                source: version.source().to_owned(),
+            });
+        }
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        out
+    }
+
+    /// Complete portable snapshot of all project documents (`.esn`, `.ent`,
+    /// `.replay`) under the scene directory, local asset paths referenced by
+    /// the scene, and any live in-memory `publish`ed Kernels.
+    ///
+    /// When `include_published` is true, any live in-memory `publish`ed Kernel
+    /// whose owner belongs to the project is AST-accurately folded into that
+    /// document's returned text; any Kernel that cannot be folded (e.g.
+    /// unowned) stays in `in_memory_kernels`.
+    pub fn project_documents(
+        &self,
+        include_published: bool,
+    ) -> Result<crate::ProjectSnapshot, String> {
+        let docs = self.backing.docs();
+        let store = self.store();
+        let root = docs.scene.root();
+        let root_canon = store.canonical(root).unwrap_or_else(|_| store.whole(root));
+        let dir = root.parent().unwrap_or_else(|| Path::new("."));
+        let home = store.canonical(dir).unwrap_or_else(|_| store.whole(dir));
+        let root_relative = root_canon
+            .strip_prefix(&home)
+            .ok()
+            .and_then(relative_forward)
+            .unwrap_or_else(|| {
+                root.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "scene.esn".to_owned())
+            });
+        let scene_text = self
+            .scene_text()
+            .map_err(|e| format!("{}: {e}", root.display()))?;
+        let memory_backed = self.is_memory_backed();
+
+        let mut candidates: BTreeSet<PathBuf> = BTreeSet::new();
+        candidates.insert(root_canon.clone());
+        for (path, _) in docs
+            .scene
+            .placed()
+            .chain(docs.kernels.stamps())
+            .chain(docs.scene.depends())
+        {
+            if let Ok(landed) = self.composable(&store.whole(path)) {
+                candidates.insert(landed);
+            }
+        }
+        if let Some(reached) =
+            reached_documents(store, &root_canon, &scene_text, docs.scene.library())
+        {
+            for path in reached {
+                if let Ok(landed) = self.composable(&store.whole(&path)) {
+                    candidates.insert(landed);
+                }
+            }
+        }
+        // Collect `.replay` files in the project root or `tests/` that belong
+        // to this scene (or all replays under an in-memory stage).
+        let mut replay_dirs = vec![home.clone()];
+        let tests_dir = home.join("tests");
+        if store.kind(&tests_dir) == Some(entelechy_documents::store::Kind::Dir) {
+            replay_dirs.push(tests_dir);
+        }
+        for rdir in replay_dirs {
+            let Ok(entries) = store.list(&rdir) else {
+                continue;
+            };
+            for entry in entries {
+                if entry.extension().and_then(|e| e.to_str()) != Some("replay") {
+                    continue;
+                }
+                if store.kind(&entry) != Some(entelechy_documents::store::Kind::File) {
+                    continue;
+                }
+                let Ok(landed) = self.composable(&store.whole(&entry)) else {
+                    continue;
+                };
+                if memory_backed {
+                    candidates.insert(landed);
+                    continue;
+                }
+                if let Ok(text) = store.read_text(&landed) {
+                    let base = landed.parent().unwrap_or(&home);
+                    if let Ok(rep) = crate::replay::parse(&text, base) {
+                        let target = store
+                            .canonical(&rep.scene)
+                            .unwrap_or_else(|_| store.whole(&rep.scene));
+                        if target == root_canon {
+                            candidates.insert(landed);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut documents: Vec<crate::ProjectDocument> = Vec::new();
+        for landed in candidates {
+            let Ok(rel_path) = landed.strip_prefix(&home) else {
+                continue;
+            };
+            let Some(relative) = relative_forward(rel_path) else {
+                continue;
+            };
+            if self.allowed_read(&landed).is_err() {
+                continue;
+            }
+            let Ok(text) = store.read_text(&landed) else {
+                continue;
+            };
+            documents.push(crate::ProjectDocument {
+                relative,
+                path: landed,
+                text,
+            });
+        }
+        // Put the root scene document first, then sort the rest deterministically.
+        documents.sort_by(|a, b| {
+            let a_root = a.relative == root_relative;
+            let b_root = b.relative == root_relative;
+            b_root
+                .cmp(&a_root)
+                .then_with(|| a.relative.cmp(&b.relative))
+        });
+
+        // Collect local data assets (inside `home`, outside package dirs).
+        let package_dirs: Vec<PathBuf> = store
+            .packages()
+            .iter()
+            .map(|p| store.canonical(p).unwrap_or_else(|_| store.whole(p)))
+            .collect();
+        let files = docs.scene.files();
+        let asset_paths = files
+            .assets
+            .iter()
+            .map(|a| &a.path)
+            .chain(files.fonts.iter().map(|f| &f.path))
+            .chain(files.sequences.iter().map(|(_, p, _, _)| p))
+            .chain(files.checks.iter().map(|(_, p)| p))
+            .chain(files.files.iter().map(|(_, p)| p))
+            .chain(files.outlines.iter().map(|(_, p)| p))
+            .chain(files.file_nodes.iter().map(|n| &n.dir))
+            .chain(files.field_nodes.iter().map(|n| &n.dir));
+        let mut assets_set: BTreeSet<String> = BTreeSet::new();
+        for p in asset_paths {
+            let canon = store.canonical(p).unwrap_or_else(|_| store.whole(p));
+            if package_dirs.iter().any(|pkg| canon.starts_with(pkg)) {
+                continue;
+            }
+            if let Ok(rel) = canon.strip_prefix(&home)
+                && let Some(rel_str) = relative_forward(rel)
+                && !rel_str.is_empty()
+                && !documents.iter().any(|d| d.relative == rel_str)
+            {
+                assets_set.insert(rel_str);
+            }
+        }
+        let assets: Vec<String> = assets_set.into_iter().collect();
+
+        // Detect live in-memory `publish`ed Kernels and optionally fold owned ones.
+        let mut folded_kernels = Vec::new();
+        let mut in_memory_kernels = Vec::new();
+        for kernel in self.in_memory_kernels() {
+            let mut folded = false;
+            if include_published
+                && let Some(owner) = &kernel.owner
+                && let Some(doc) = documents.iter_mut().find(|d| d.relative == *owner)
+            {
+                let edit = entelechy_scene::edit::Edit {
+                    target: entelechy_scene::edit::Target::Statement {
+                        kind: entelechy_scene::edit::StatementKind::Kernel,
+                        name: kernel.id.clone(),
+                    },
+                    text: Some(kernel.source.clone()),
+                };
+                if let Ok(updated) = entelechy_scene::edit::edit(&doc.text, &[edit])
+                    && entelechy_language::parse_document(&updated).is_ok()
+                {
+                    doc.text = updated;
+                    folded_kernels.push(kernel.id.clone());
+                    folded = true;
+                }
+            }
+            if !folded {
+                in_memory_kernels.push(kernel);
+            }
+        }
+
+        Ok(crate::ProjectSnapshot {
+            root: root.to_path_buf(),
+            root_relative,
+            memory_backed,
+            documents,
+            assets,
+            folded_kernels,
+            in_memory_kernels,
+        })
+    }
+
     /// Reads `path` where the session may read ([`Session::allowed_read`]).
     pub fn read_file(&self, path: &Path) -> Result<String, String> {
         self.allowed_read(path)?;
@@ -1490,4 +1730,19 @@ fn placed(
         path: root.to_path_buf(),
         diagnostic: crate::Diagnostic::new(line),
     }
+}
+
+fn relative_forward(rel: &Path) -> Option<String> {
+    let mut parts = Vec::new();
+    for component in rel.components() {
+        match component {
+            std::path::Component::Normal(s) => parts.push(s.to_str()?.to_owned()),
+            std::path::Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts.join("/"))
 }

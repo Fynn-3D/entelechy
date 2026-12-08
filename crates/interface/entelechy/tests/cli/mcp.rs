@@ -751,3 +751,241 @@ fn pure_mcp_zero_to_delivery_new_compose_audio_wav_replay_and_export() {
     mcp.finish();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn save_flushes_publish_in_place_and_materializes_memory_stage_with_ram_replay_and_export() {
+    use entelechy_session::Store;
+    use std::sync::Arc;
+
+    let dir = temp_dir("mcp-save-closure");
+    let proj_dir = dir.join("disk_game");
+    let copy_dir = dir.join("disk_copy");
+    let saved_mem_dir = dir.join("from_ram");
+
+    let mut mcp = McpProc::spawn(&[]);
+    let _ = mcp.request("initialize", json!({ "protocolVersion": "2025-06-18" }));
+
+    // 1. Disk project: `new`, run stateful frames, live-patch via `publish`, then flush via `save({})`.
+    let created = mcp.call_tool(
+        "new",
+        json!({ "dir": proj_dir.to_str().unwrap(), "kind": "picture", "backend": "cpu" }),
+    );
+    assert!(created.get("isError").is_none(), "new failed: {created}");
+
+    // Replace with a minimal `<~` stateful scene so we prove `save({})` preserves live state too!
+    let composed = mcp.call_tool(
+        "compose",
+        json!({
+            "documents": [
+                {
+                    "path": "kernels/paint.ent",
+                    "text": "kernel save.paint@1 {\n    requires { field.read; field.write; }\n    input st: Rows<Int>;\n    output result: Image;\n    compute { return vec4(0.1, float(at(st, 0)) * 0.1, 0.2, 1.0); }\n}\n"
+                },
+                {
+                    "text": "use \"kernels/paint.ent\";\nkernel save.st0@1 {\n    requires { field.write; }\n    output result: Rows<Int>;\n    compute { return 0; }\n}\nkernel save.st@1 {\n    requires { field.read; field.write; }\n    input prev: Rows<Int>;\n    output result: Rows<Int>;\n    compute { return at(prev, 0) + 1; }\n}\nnode st0: save.st0@1 { domain = 1; }\nnode st: save.st@1 { prev <~ st.result from st0.result; domain = 1; }\nnode pic: save.paint@1 { st <- st.result; domain = vec2(4, 4); }\noutput result <- pic.result;\n"
+                }
+            ]
+        }),
+    );
+    assert!(
+        composed.get("isError").is_none(),
+        "compose failed: {composed}"
+    );
+    let _ = mcp.call_tool("frame", json!({ "steps": 3, "dt": 0.016 }));
+    let st_before = mcp.call_tool("read", json!({ "node": "st", "from": 0, "count": 1 }));
+    assert_eq!(st_before["structuredContent"]["values"][0], 3);
+
+    // Hot-swap `save.paint@1` purely in memory via `publish` (red = 0.85).
+    let published = mcp.call_tool(
+        "publish",
+        json!({
+            "source": "kernel save.paint@1 {\n    requires { field.read; field.write; }\n    input st: Rows<Int>;\n    output result: Image;\n    compute { return vec4(0.85, float(at(st, 0)) * 0.1, 0.2, 1.0); }\n}"
+        }),
+    );
+    assert!(
+        published.get("isError").is_none(),
+        "publish failed: {published}"
+    );
+
+    // Flush live `publish` edit back into `kernels/paint.ent` in place via `save({})`.
+    let flushed = mcp.call_tool("save", json!({}));
+    assert!(
+        flushed.get("isError").is_none(),
+        "in-place save failed: {flushed}"
+    );
+    assert_eq!(flushed["structuredContent"]["mode"], "in_place");
+    assert_eq!(
+        flushed["structuredContent"]["folded_kernels"],
+        json!(["save.paint@1"])
+    );
+    let on_disk = std::fs::read_to_string(proj_dir.join("kernels/paint.ent")).unwrap();
+    assert!(
+        on_disk.contains("0.85"),
+        "expected persisted publish body: {on_disk}"
+    );
+    // Verify `<~` state stayed at 3!
+    let st_after = mcp.call_tool("read", json!({ "node": "st", "from": 0, "count": 1 }));
+    assert_eq!(st_after["structuredContent"]["values"][0], 3);
+    // Calling `save({})` again reports already up-to-date.
+    let again = mcp.call_tool("save", json!({}));
+    assert_eq!(again["structuredContent"]["up_to_date"], true);
+
+    // Save a copy to `copy_dir`, and verify overwrite guard works.
+    let copied = mcp.call_tool(
+        "save",
+        json!({ "dir": copy_dir.to_str().unwrap(), "open": false }),
+    );
+    assert!(
+        copied.get("isError").is_none(),
+        "save copy failed: {copied}"
+    );
+    assert!(copy_dir.join("scene.esn").is_file());
+    assert!(copy_dir.join("kernels/paint.ent").is_file());
+    let refused = mcp.call_tool(
+        "save",
+        json!({ "dir": copy_dir.to_str().unwrap(), "open": false }),
+    );
+    assert_eq!(refused["isError"], true);
+
+    // 2. Pure-memory (`Kept`) stage over TCP (identical to empty-stage `entelechy-player`):
+    // compose multi-file scene + replay in RAM, hot-swap with `publish`, run `replay` in RAM,
+    // `export` directly from RAM, and materialize onto disk with `save({ dir })`!
+    let (tx, rx) = std::sync::mpsc::channel();
+    let addr = entelechy_protocol::listen(
+        "127.0.0.1:0",
+        tx,
+        entelechy_protocol::websocket::Origins::default(),
+    )
+    .expect("listen kept server");
+    let server_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_flag = Arc::clone(&server_stop);
+    let server_thread = std::thread::spawn(move || {
+        let base = Arc::new(entelechy_session::Disk::default());
+        let kept = Arc::new(entelechy_session::Kept::new(base));
+        let stage = std::path::PathBuf::from("__stage_mcp_test__/scene.esn");
+        kept.write(
+            &stage,
+            b"kernel stage.init@1 {\n requires { field.write; }\n output result: Image;\n compute { return vec4(0.0, 0.0, 0.0, 1.0); }\n}\nnode p: stage.init@1 { domain = vec2(4, 4); }\noutput result <- p.result;\n",
+        )
+        .unwrap();
+        let runtime = entelechy_session::Warm::open("cpu", entelechy_session::Limits::default())
+            .unwrap()
+            .runtime();
+        let mut session = entelechy_session::Session::open_in(kept, &stage, None, runtime);
+        session.sync();
+        while !stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
+            match rx.recv_timeout(std::time::Duration::from_millis(20)) {
+                Ok(incoming) => {
+                    let _ = entelechy_protocol::answer(&mut session, incoming);
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    });
+
+    let attached = mcp.call_tool("attach", json!({ "address": addr.to_string() }));
+    assert!(
+        attached.get("isError").is_none(),
+        "attach failed: {attached}"
+    );
+
+    let ram_compose = mcp.call_tool(
+        "compose",
+        json!({
+            "documents": [
+                {
+                    "path": "lib.ent",
+                    "text": "kernel ram.paint@1 {\n    requires { field.write; }\n    output result: Image;\n    compute { return vec4(0.2, 0.4, 0.6, 1.0); }\n}\n"
+                },
+                {
+                    "text": "use \"lib.ent\";\nnode pic: ram.paint@1 { domain = vec2(8, 8); }\noutput result <- pic.result;\n"
+                },
+                {
+                    "path": "tests/smoke.replay",
+                    "text": "scene ../scene.esn\nframe 0.0\nexpect 0 0 = 0.75 0.25 0.5 0.02\n"
+                }
+            ]
+        }),
+    );
+    assert!(
+        ram_compose.get("isError").is_none(),
+        "ram compose failed: {ram_compose}"
+    );
+
+    // Patch `ram.paint@1` live in memory via `publish` to match the replay assertion!
+    let ram_pub = mcp.call_tool(
+        "publish",
+        json!({
+            "source": "kernel ram.paint@1 {\n    requires { field.write; }\n    output result: Image;\n    compute { return vec4(0.75, 0.25, 0.5, 1.0); }\n}"
+        }),
+    );
+    assert!(
+        ram_pub.get("isError").is_none(),
+        "ram publish failed: {ram_pub}"
+    );
+
+    // Run `replay` directly against the pure-RAM scene (including the live `publish`ed edit)!
+    let ram_replay = mcp.call_tool(
+        "replay",
+        json!({ "paths": ["tests/smoke.replay"], "backend": "cpu" }),
+    );
+    assert!(
+        ram_replay.get("isError").is_none(),
+        "ram replay failed: {ram_replay}"
+    );
+    assert_eq!(ram_replay["structuredContent"]["ok"], true);
+    assert_eq!(ram_replay["structuredContent"]["passed"], 1);
+    assert_eq!(ram_replay["structuredContent"]["total_checks"], 1);
+
+    // Export standalone `.bundle` directly from RAM when `entelechy-export` sits beside `entelechy`.
+    let exe_dir = std::path::Path::new(env!("CARGO_BIN_EXE_entelechy"))
+        .parent()
+        .unwrap();
+    let export_bin = exe_dir.join(format!("entelechy-export{}", std::env::consts::EXE_SUFFIX));
+    if export_bin.is_file() {
+        let ram_bundle = dir.join("from_ram.bundle");
+        let exported = mcp.call_tool("export", json!({ "out": ram_bundle.to_str().unwrap() }));
+        assert!(
+            exported.get("isError").is_none(),
+            "ram export failed: {exported}"
+        );
+        assert_eq!(exported["structuredContent"]["staged_from_memory"], true);
+        assert_eq!(
+            exported["structuredContent"]["folded_kernels"],
+            json!(["ram.paint@1"])
+        );
+        assert!(ram_bundle.is_file());
+    }
+
+    // `save({})` without `dir` on pure-memory scene asks cleanly for `dir`.
+    let need_dir = mcp.call_tool("save", json!({}));
+    assert_eq!(need_dir["isError"], true);
+
+    // `save({ dir, open: false })` materializes all virtual files + folded `publish` edit to disk!
+    let saved = mcp.call_tool(
+        "save",
+        json!({ "dir": saved_mem_dir.to_str().unwrap(), "open": false }),
+    );
+    assert!(saved.get("isError").is_none(), "ram save failed: {saved}");
+    assert_eq!(
+        saved["structuredContent"]["mode"],
+        "materialized_from_memory"
+    );
+    assert_eq!(
+        saved["structuredContent"]["folded_kernels"],
+        json!(["ram.paint@1"])
+    );
+    assert!(saved_mem_dir.join("scene.esn").is_file());
+    assert!(saved_mem_dir.join("tests/smoke.replay").is_file());
+    let saved_lib = std::fs::read_to_string(saved_mem_dir.join("lib.ent")).unwrap();
+    assert!(
+        saved_lib.contains("0.75, 0.25, 0.5"),
+        "expected folded publish edit in saved lib.ent: {saved_lib}"
+    );
+
+    mcp.finish();
+    server_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = server_thread.join();
+    let _ = std::fs::remove_dir_all(&dir);
+}

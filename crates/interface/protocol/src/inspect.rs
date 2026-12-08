@@ -366,8 +366,70 @@ pub(crate) fn graph(session: &Session) -> Result<Json, Json> {
 
 /// The scene document on disk, or with `version`, a version the session
 /// remembers from a change that loaded it; with `path`, the document of
-/// the scene there (from the scene's directory), as a compose names it.
+/// the scene there (from the scene's directory), as a compose names it;
+/// with `list` or `all`, every project document under the scene directory.
 pub(crate) fn document(session: &Session, request: &Request) -> Result<Json, Json> {
+    let list = request.get("list").and_then(Json::as_bool) == Some(true);
+    let all = request.get("all").and_then(Json::as_bool) == Some(true);
+    if list || all {
+        if request.get("path").is_some() || request.get("version").is_some() {
+            return Err(failure(
+                "`list` and `all` cannot be combined with `path` or `version`",
+            ));
+        }
+        let include_published =
+            all && request.get("include_published").and_then(Json::as_bool) == Some(true);
+        let snap = session
+            .project_documents(include_published)
+            .map_err(failure)?;
+        let docs: Vec<Json> = snap
+            .documents
+            .iter()
+            .map(|doc| {
+                let version = crate::create::document_version(&doc.text);
+                if all {
+                    json!({
+                        "path": doc.relative,
+                        "text": doc.text,
+                        "version": version,
+                    })
+                } else {
+                    json!({
+                        "path": doc.relative,
+                        "bytes": doc.text.len(),
+                        "version": version,
+                    })
+                }
+            })
+            .collect();
+        let in_memory: Vec<Json> = snap
+            .in_memory_kernels
+            .iter()
+            .map(|k| {
+                let mut item = json!({
+                    "id": k.id,
+                    "generation": k.generation,
+                    "owner": k.owner,
+                });
+                if all {
+                    item["source"] = json!(k.source);
+                }
+                item
+            })
+            .collect();
+        let mut out = json!({
+            "root": snap.root.display().to_string(),
+            "root_relative": snap.root_relative,
+            "memory_backed": snap.memory_backed,
+            "documents": docs,
+            "assets": snap.assets,
+            "in_memory_kernels": in_memory,
+        });
+        if all {
+            out["folded_kernels"] = json!(snap.folded_kernels);
+        }
+        return Ok(out);
+    }
     if let Some(path) = request.get("path") {
         let path = path
             .as_str()

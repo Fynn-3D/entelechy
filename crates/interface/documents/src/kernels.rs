@@ -123,6 +123,16 @@ impl Kernels {
     pub fn owner(&self, id: &KernelId) -> Option<&Path> {
         self.owners.get(id).map(PathBuf::as_path)
     }
+
+    /// The source text `id`'s owning document last published it from, if any.
+    pub fn published_source(&self, id: &KernelId) -> Option<&str> {
+        let owner = self.owners.get(id)?;
+        self.documents
+            .get(owner)?
+            .kernels
+            .get(id)
+            .map(String::as_str)
+    }
 }
 
 /// What priming reads of the ledger and the runtime

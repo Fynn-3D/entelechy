@@ -1323,4 +1323,106 @@ output sound <- apu.result to sound;
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn document_list_and_all_snapshot_detects_and_folds_in_memory_published_kernels() {
+        let dir = std::env::temp_dir().join(format!(
+            "entelechy-protocol-doc-snapshot-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("kernels")).unwrap();
+        std::fs::create_dir_all(dir.join("tests")).unwrap();
+        std::fs::write(
+            dir.join("kernels/paint.ent"),
+            "kernel demo.paint@1 {\n    requires { field.write; }\n    output result: Image;\n    compute { return vec4(0.2, 0.3, 0.4, 1.0); }\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("scene.esn"),
+            "use \"kernels/paint.ent\";\nnode pic: demo.paint@1 { domain = vec2(4, 4); }\noutput result <- pic.result;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("tests/smoke.replay"),
+            "scene ../scene.esn\nframe 0.0\nexpect 0 0 = 0.2 0.3 0.4 0.02\n",
+        )
+        .unwrap();
+
+        let mut s = Session::open(
+            &dir.join("scene.esn"),
+            None,
+            entelechy_session::DEFAULT_BUDGET_WORDS,
+        );
+        s.sync();
+
+        let listed = handle(&mut s, &json!({ "op": "document", "list": true })).unwrap();
+        assert_eq!(listed["memory_backed"], false);
+        assert_eq!(listed["root_relative"], "scene.esn");
+        let paths: Vec<&str> = listed["documents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            paths,
+            vec!["scene.esn", "kernels/paint.ent", "tests/smoke.replay"]
+        );
+        assert!(listed["in_memory_kernels"].as_array().unwrap().is_empty());
+
+        // Hot-swap `demo.paint@1` purely in memory via `publish`.
+        let patched = "kernel demo.paint@1 {\n    requires { field.write; }\n    output result: Image;\n    compute { return vec4(0.9, 0.1, 0.1, 1.0); }\n}";
+        let _ = handle(&mut s, &json!({ "op": "publish", "source": patched })).unwrap();
+
+        let listed2 = handle(&mut s, &json!({ "op": "document", "list": true })).unwrap();
+        let mem = listed2["in_memory_kernels"].as_array().unwrap();
+        assert_eq!(mem.len(), 1);
+        assert_eq!(mem[0]["id"], "demo.paint@1");
+        assert_eq!(mem[0]["owner"], "kernels/paint.ent");
+
+        // `all: true` + `include_published: true` folds the live kernel into `kernels/paint.ent`.
+        let snap = handle(
+            &mut s,
+            &json!({ "op": "document", "all": true, "include_published": true }),
+        )
+        .unwrap();
+        assert_eq!(snap["folded_kernels"], json!(["demo.paint@1"]));
+        assert!(snap["in_memory_kernels"].as_array().unwrap().is_empty());
+        let paint_doc = snap["documents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["path"] == "kernels/paint.ent")
+            .unwrap();
+        assert!(
+            paint_doc["text"]
+                .as_str()
+                .unwrap()
+                .contains("vec4(0.9, 0.1, 0.1, 1.0)"),
+            "expected folded publish body: {paint_doc}"
+        );
+
+        // Verify a `Kept` in-memory session reports `memory_backed: true`.
+        let base = std::sync::Arc::new(entelechy_session::Disk::default());
+        let kept = std::sync::Arc::new(entelechy_session::Kept::new(base));
+        let stage_scene = std::path::PathBuf::from("__stage_test__/scene.esn");
+        use entelechy_session::Store;
+        kept.write(
+            &stage_scene,
+            b"kernel m.k@1 {\n requires { field.write; }\n output result: Rows<Int>;\n compute { return 7; }\n}\nnode n: m.k@1 { domain = 1; }\noutput result <- n.result;\n",
+        )
+        .unwrap();
+        let runtime = entelechy_session::Warm::open("cpu", entelechy_session::Limits::default())
+            .unwrap()
+            .runtime();
+        let mut mem_session = Session::open_in(kept, &stage_scene, None, runtime);
+        mem_session.sync();
+        let mem_list =
+            handle(&mut mem_session, &json!({ "op": "document", "list": true })).unwrap();
+        assert_eq!(mem_list["memory_backed"], true);
+        assert_eq!(mem_list["root_relative"], "scene.esn");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

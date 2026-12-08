@@ -474,7 +474,7 @@ pub fn operations() -> Vec<Operation> {
         ),
         op(
             "document",
-            "The scene document's text, or another document of the scene's.",
+            "The scene document's text, another document of the scene, or a project listing/snapshot.",
             vec![
                 may(
                     "version",
@@ -486,8 +486,23 @@ pub fn operations() -> Vec<Operation> {
                     Ty::Str,
                     "a document of the scene, from its directory, as `compose` names it; the scene when not given",
                 ),
+                may(
+                    "list",
+                    Ty::Bool,
+                    "list every project document (path, version, bytes), local assets, and in-memory published Kernels without bodies",
+                ),
+                may(
+                    "all",
+                    Ty::Bool,
+                    "return every project document's text, local assets, and in-memory published Kernels",
+                ),
+                may(
+                    "include_published",
+                    Ty::Bool,
+                    "with `all: true`, fold live in-memory `publish`ed Kernels into their owning project documents (default false)",
+                ),
             ],
-            "path, text, and version, which `compose`'s `expect` names",
+            "path, text, and version, which `compose`'s `expect` names; or project `documents` with `list` / `all`",
         ),
         op(
             "history",

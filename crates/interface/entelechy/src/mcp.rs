@@ -844,6 +844,7 @@ impl McpHost for LocalMcpHost {
             "check" => self.call_check(arguments),
             "inspect" => self.call_inspect(arguments),
             "new" => self.call_new(arguments),
+            "save" => self.call_save(arguments),
             "player" => self.call_player(arguments),
             "replay" => self.call_replay(arguments),
             "import" => self.call_import(arguments),
