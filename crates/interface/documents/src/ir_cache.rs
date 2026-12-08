@@ -52,9 +52,6 @@ static DISK_HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 static PACK_SEEDED: AtomicU64 = AtomicU64::new(0);
 
-#[cfg(not(target_arch = "wasm32"))]
-static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
 fn memory_store() -> &'static RwLock<HashMap<[u8; 32], Validated>> {
     static STORE: OnceLock<RwLock<HashMap<[u8; 32], Validated>>> = OnceLock::new();
     STORE.get_or_init(|| RwLock::new(HashMap::new()))
@@ -277,27 +274,15 @@ fn read_disk(digest: &[u8; 32]) -> Option<Validated> {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn write_disk_in(dir: &std::path::Path, digest: &[u8; 32], module: &Validated) {
+    use crate::store::{Disk, Store};
+
     let hex = hex_digest(digest);
     let path = dir.join(&hex[..2]).join(format!("{hex}.entir"));
     if path.exists() {
         return;
     }
-    let Some(parent) = path.parent() else {
-        return;
-    };
-    if std::fs::create_dir_all(parent).is_err() {
-        return;
-    }
     let bytes = entelechy_ir::binary::encode_module(module);
-    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!(".tmp.{}.{seq}", std::process::id()));
-    if std::fs::write(&tmp, &bytes).is_ok() {
-        if std::fs::rename(&tmp, &path).is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
-    } else {
-        let _ = std::fs::remove_file(&tmp);
-    }
+    let _ = Disk::default().write(&path, &bytes);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
