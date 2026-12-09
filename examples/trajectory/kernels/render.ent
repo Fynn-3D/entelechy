@@ -1,0 +1,234 @@
+//! Museum-grade 2.5D architectural renderer for the 60-frame BPTT trajectory
+//! observatory: obsidian launch pedestal, swirling cyan wind vortex, glowing
+//! golden ballistic arc, looping comet probe, floating target beacon platform,
+//! analytical obsidian mirror reflection, and ACES Filmic grading.
+
+use "physics.ent";
+
+/// Signed distance to a rounded box centered at `center` with half-size `half`.
+fn traj_sd_rbox(p: Vec2, center: Vec2, half: Vec2, r: Float) -> Float {
+    let q = abs(p - center) - half + vec2(r, r);
+    return length(max(q, vec2(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - r;
+}
+
+/// Unsigned distance from point `p` to line segment `(a, b)`.
+fn traj_dist_seg(p: Vec2, a: Vec2, b: Vec2) -> Float {
+    let pa = p - a;
+    let ba = b - a;
+    let h = clamp(dot(pa, ba) / max(dot(ba, ba), 1.0e-5), 0.0, 1.0);
+    return length(pa - ba * h);
+}
+
+/// ACES Filmic tone mapping -> Display-Referred sRGB.
+fn traj_aces_srgb(col: Vec3) -> Vec3 {
+    let x = max(col, vec3(0.0, 0.0, 0.0));
+    let mapped = (x * (x * 2.51 + vec3(0.03, 0.03, 0.03)))
+        / (x * (x * 2.43 + vec3(0.59, 0.59, 0.59)) + vec3(0.14, 0.14, 0.14));
+    let clamped = clamp(mapped, vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0));
+    return pow(clamped, vec3(1.0 / 2.2, 1.0 / 2.2, 1.0 / 2.2));
+}
+
+/// Evaluates the glowing scene radiance at world coordinate `w` (used both for
+/// direct view above `floor_y` and analytically mirrored below `floor_y`).
+fn traj_eval_scene(
+    w: Vec2,
+    arc: Rows<Vec4>,
+    t_now: Float,
+    vx: Float,
+    vy: Float,
+    wind_x: Float,
+    target_x: Float,
+    target_y: Float,
+) -> Vec3 {
+    let launch = vec2(-5.2, 0.2);
+    let target = vec2(target_x, target_y);
+    let p_end = at(arc, 60);
+    let end_pos = vec2(p_end.x, p_end.y);
+    let miss_dist = length(end_pos - target);
+    let on_target = smoothstep(0.28, 0.05, miss_dist);
+
+    // 1. Nocturnal sanctuary observatory backdrop + subtle architectural pillars.
+    let grad_y = clamp((w.y + 1.5) / 8.5, 0.0, 1.0);
+    let sky = mix(vec3(0.014, 0.024, 0.048), vec3(0.004, 0.007, 0.018), pow(grad_y, 0.72));
+    let col_wave = 0.5 + 0.5 * cos(w.x * 1.15);
+    let pillars = pow(col_wave, 14.0) * 0.016 * (1.0 - grad_y * 0.5);
+    // Subtle blueprint coordinate grid lines in deep sapphire.
+    let gx = abs(fract(w.x * 0.5 + 0.5) - 0.5) * 2.0;
+    let gy = abs(fract(w.y * 0.5 + 0.5) - 0.5) * 2.0;
+    let grid = (exp(-gx * 160.0) + exp(-gy * 160.0)) * 0.022 * exp(-length(w - vec2(0.0, 2.2)) * 0.14);
+
+    // 2. Mid-canyon swirling thermal wind vortex (visualizing the nonlinear force!).
+    let vc = vec2(0.0, 2.7);
+    let dv = w - vc;
+    let vr = length(dv);
+    let vang = atan2(dv.y, dv.x);
+    let v_env = exp(-vr * vr * 0.22);
+    let spiral1 = 0.5 + 0.5 * sin(vr * 5.2 - vang * 2.0 - t_now * 2.6);
+    let spiral2 = 0.5 + 0.5 * sin(vr * 9.0 - vang * 3.0 - t_now * 3.8);
+    let wind_mag = clamp(abs(wind_x) * 0.65 + 0.45, 0.2, 1.5);
+    let vortex_glow = (pow(spiral1, 5.0) * 0.20 + pow(spiral2, 8.0) * 0.14)
+        * v_env
+        * smoothstep(0.18, 0.75, vr)
+        * wind_mag;
+    let vortex_col = vec3(0.14, 0.68, 1.05) * vortex_glow;
+    let vortex_core = vec3(0.10, 0.48, 0.85) * exp(-vr * vr * 1.8) * 0.14;
+
+    // 3. Machined black-obsidian launch pedestal & brass gimbal emitter at (-5.2, 0.2).
+    let d_base = traj_sd_rbox(w, vec2(-5.2, -0.68), vec2(0.72, 0.82), 0.08);
+    let d_cap = traj_sd_rbox(w, vec2(-5.2, 0.14), vec2(0.86, 0.10), 0.04);
+    let d_ped = min(d_base, d_cap);
+    let ped_mask = smoothstep(0.025, -0.02, d_ped);
+    let ped_edge = exp(-abs(d_ped) * 42.0);
+    let ped_bevel = smoothstep(-0.35, 0.0, d_ped);
+    let ped_rib = exp(-abs(fract((w.y + 1.5) * 2.5) - 0.5) * 28.0) * 0.025;
+    let ped_col = vec3(0.022, 0.032, 0.056) * (0.55 + 0.55 * clamp((w.x + 6.0) * 0.65, 0.0, 1.0))
+        + vec3(0.05, 0.08, 0.14) * ped_bevel
+        + vec3(0.85, 0.62, 0.24) * (ped_edge * 0.65 + ped_rib);
+
+    let l_dir = normalize(vec2(vx, vy));
+    let barrel_d = traj_dist_seg(w, launch, launch + l_dir * 0.72);
+    let barrel_mask = smoothstep(0.072, 0.042, barrel_d);
+    let barrel_glow = exp(-barrel_d * 24.0) * 0.42;
+    let launch_hub = exp(-length(w - launch) * 9.5) * 1.15;
+
+    // 4. Floating beveled obsidian-and-gold target landing platform at (target_x, target_y).
+    let plat_c = vec2(target.x, target.y - 0.17);
+    let d_plat = traj_sd_rbox(w, plat_c, vec2(0.96, 0.11), 0.05);
+    let d_underside = traj_sd_rbox(w, vec2(target.x, target.y - 0.34), vec2(0.58, 0.08), 0.04);
+    let d_target_body = min(d_plat, d_underside);
+    let plat_mask = smoothstep(0.025, -0.02, d_target_body);
+    let plat_edge = exp(-abs(d_target_body) * 42.0);
+
+    let beacon_col = mix(vec3(1.45, 0.42, 0.24), vec3(1.65, 1.12, 0.30), on_target);
+    let plat_col = vec3(0.025, 0.038, 0.068) * (0.7 + 0.4 * smoothstep(-0.18, 0.0, d_target_body))
+        + beacon_col * (plat_edge * 0.85);
+
+    // Target beacon ring & bullseye crosshair floating above the platform.
+    let dt_pt = length(w - target);
+    let ring_r = 0.28 + 0.04 * sin(t_now * 4.0);
+    let target_ring = exp(-abs(dt_pt - ring_r) * 34.0) * 1.15;
+    let target_aura = exp(-dt_pt * 2.2) * (0.28 + 0.38 * on_target);
+    let target_dot = exp(-dt_pt * 18.0) * 1.6;
+
+    // 5. Full 60-frame luminous ballistic trajectory arc (exact polyline SDF!).
+    //    State: vec2(min_dist, closest_step_index).
+    let arc_hit = loop 60 with st = vec2(100.0, 0.0) {
+        let i = index();
+        let a4 = at(arc, i);
+        let b4 = at(arc, i + 1);
+        let d = traj_dist_seg(w, vec2(a4.x, a4.y), vec2(b4.x, b4.y));
+        if d < st.x {
+            vec2(d, float(i))
+        } else {
+            st
+        }
+    };
+    let arc_d = arc_hit.x;
+    let arc_frac = arc_hit.y / 60.0;
+    let arc_core = exp(-arc_d * 34.0) * 1.45;
+    let arc_halo = exp(-arc_d * 8.5) * 0.42;
+    let arc_col_grad = mix(vec3(0.32, 0.88, 1.15), vec3(1.45, 0.98, 0.28), arc_frac);
+
+    // 10-frame milestone diamond ticks along the trajectory (t = 10, 20, 30, 40, 50, 60).
+    let tick_glow = loop 6 with acc = 0.0 {
+        let k = (index() + 1) * 10;
+        let pt = at(arc, k);
+        let d = length(w - vec2(pt.x, pt.y));
+        acc + exp(-d * 18.0) * (if k == 60 { 1.35 } else { 0.55 })
+    };
+
+    // 6. Live animated comet probe looping smoothly along the 60-frame arc!
+    let cycle = fract(t_now / 1.45);
+    let flight = clamp(cycle * 1.35, 0.0, 1.0);
+    let fstep = flight * 60.0;
+    let idx0 = min(int(floor(fstep)), 59);
+    let idx1 = idx0 + 1;
+    let frac = clamp(fstep - float(idx0), 0.0, 1.0);
+    let p0 = at(arc, idx0);
+    let p1 = at(arc, idx1);
+    let probe_pos = mix(vec2(p0.x, p0.y), vec2(p1.x, p1.y), frac);
+
+    // Glowing comet tail over the previous 6 trajectory samples.
+    let tail_glow = loop 6 with acc = 0.0 {
+        let back = index() + 1;
+        let ti = max(idx0 - back, 0);
+        let tp = at(arc, ti);
+        let w_fade = 1.0 - float(back) / 7.0;
+        let d = length(w - vec2(tp.x, tp.y));
+        acc + exp(-d * (14.0 + float(back) * 2.0)) * w_fade * 0.75
+    };
+
+    let dp = length(w - probe_pos);
+    let probe_core = exp(-dp * 16.0) * 2.8;
+    let probe_halo = exp(-dp * 4.2) * 0.85;
+
+    // Victory shockwave ring when the probe touches down on target at cycle end!
+    let impact_phase = clamp((cycle - 0.74) / 0.26, 0.0, 1.0);
+    let impact_r = 0.12 + impact_phase * 1.15;
+    let impact_ring = exp(-abs(length(w - end_pos) - impact_r) * 22.0)
+        * (1.0 - impact_phase)
+        * smoothstep(0.0, 0.06, impact_phase)
+        * (0.6 + 1.2 * on_target);
+
+    // Compose scene layers cleanly.
+    let bg = sky + vec3(0.32, 0.55, 0.92) * (pillars + grid) + vortex_col + vortex_core;
+    let with_ped = mix(bg, ped_col, ped_mask);
+    let with_barrel = mix(with_ped, vec3(0.96, 0.74, 0.30), barrel_mask);
+    let with_plat = mix(with_barrel, plat_col, plat_mask);
+
+    let energy = vec3(1.15, 0.82, 0.32) * (barrel_glow + launch_hub)
+        + beacon_col * (target_ring + target_aura + target_dot + impact_ring)
+        + arc_col_grad * (arc_core + arc_halo)
+        + vec3(1.4, 1.08, 0.45) * (tick_glow * 0.65 + tail_glow)
+        + vec3(1.65, 1.32, 0.62) * probe_core
+        + vec3(0.55, 0.95, 1.25) * probe_halo;
+
+    return with_plat + energy;
+}
+
+/// Renders the 60-frame BPTT trajectory observatory with an analytical dark
+/// obsidian mirror floor at `y = -1.5`.
+kernel traj.render@1 {
+    requires { field.read; field.write; time.read; }
+    input arc: Rows<Vec4>;
+    param vx: Float = 14.396973;
+    param vy: Float = 8.732852;
+    param wind_x: Float = -1.25;
+    param target_x: Float = 5.2;
+    param target_y: Float = 2.4;
+    output image: Image;
+    compute {
+        let res = vec2(float(domain().x), float(domain().y));
+        let px = vec2(float(coord().x) + 0.5, float(coord().y) + 0.5);
+        // Fit canonical 16 x 9 meter observatory span centered at (0.0, 2.1).
+        let world_h = 9.0;
+        let wx = ((px.x - res.x * 0.5) / max(res.y, 1.0)) * world_h;
+        let wy = ((res.y * 0.5 - px.y) / max(res.y, 1.0)) * world_h + 2.1;
+        let w = vec2(wx, wy);
+
+        let t_now = float(time());
+        let floor_y = -1.5;
+
+        let col_lin = if wy >= floor_y {
+            let direct = traj_eval_scene(w, arc, t_now, vx, vy, wind_x, target_x, target_y);
+            // Crisp golden floor horizon rim highlight right along y = -1.5.
+            let horizon_rim = exp(-abs(wy - floor_y) * 28.0) * 0.14;
+            direct + vec3(0.75, 0.58, 0.30) * horizon_rim
+        } else {
+            // Analytical obsidian mirror floor reflecting the glowing arc & beacons!
+            let depth = floor_y - wy;
+            let ripple = 0.03 * sin(wx * 3.8 + t_now * 1.4) * smoothstep(0.0, 1.2, depth);
+            let mirrored = vec2(wx + ripple, floor_y + depth * 1.06);
+            let refl = traj_eval_scene(mirrored, arc, t_now, vx, vy, wind_x, target_x, target_y);
+            let fade = exp(-depth * 0.65) * 0.42;
+            let floor_base = vec3(0.006, 0.010, 0.020);
+            let horizon_rim = exp(-depth * 26.0) * 0.16;
+            floor_base + refl * fade + vec3(0.75, 0.58, 0.30) * horizon_rim
+        };
+
+        let uv_c = (px - res * 0.5) / max(res.y, 1.0);
+        let vig = clamp(1.0 - dot(uv_c, uv_c) * 0.38, 0.65, 1.0);
+        let srgb = traj_aces_srgb(col_lin * vig);
+        return vec4(srgb.x, srgb.y, srgb.z, 1.0);
+    }
+}

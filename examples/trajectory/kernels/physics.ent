@@ -1,0 +1,100 @@
+//! Nonlinear 2D ballistic dynamics through quadratic aerodynamic drag and a
+//! swirling mid-canyon crosswind vortex.
+//!
+//! `traj.init@1` and `traj.step@1` form the pure `<~` state loop differentiated
+//! across 60 frames by Entelechy's $O(\sqrt{T})$ checkpointed BPTT (`op: "grad"`
+//! and `op: "solve"` with `steps: 60, from_initial: true`).
+//! `traj.rollout@1` shares the exact same `traj_advance` law to render the full
+//! 60-frame luminous arc live at 60 FPS.
+
+/// Kinematic state of the launched kinetic probe in world meters.
+struct Body {
+    x: Float;
+    y: Float;
+    vx: Float;
+    vy: Float;
+}
+
+/// Evaluates the swirling thermal wind velocity `(wx, wy)` at world point `(x, y)`.
+fn traj_wind_field(x: Float, y: Float, wind_x: Float) -> Vec2 {
+    let dx = x - 0.0;
+    let dy = y - 2.7;
+    let r2 = dx * dx + dy * dy;
+    let env = exp(-r2 * 0.22);
+    // Counter-clockwise thermal vortex superposed with steady canyon headwind.
+    let wx = wind_x - 2.4 * dy * env;
+    let wy = 2.4 * dx * env;
+    return vec2(wx, wy);
+}
+
+/// Advances `b` by one fixed physics step (`dt = 1/60` s) under gravity,
+/// swirling wind-relative quadratic aerodynamic drag, and semi-implicit Euler.
+fn traj_advance(b: Body, drag: Float, wind_x: Float) -> Body {
+    let dt = 1.0 / 60.0;
+    let wind = traj_wind_field(b.x, b.y, wind_x);
+    let rvx = b.vx - wind.x;
+    let rvy = b.vy - wind.y;
+    let rel_speed = sqrt(rvx * rvx + rvy * rvy + 0.01);
+    let ax = -drag * rel_speed * rvx;
+    let ay = -9.81 - drag * rel_speed * rvy;
+    let nvx = b.vx + ax * dt;
+    let nvy = b.vy + ay * dt;
+    return Body {
+        x: b.x + nvx * dt,
+        y: b.y + nvy * dt,
+        vx: nvx,
+        vy: nvy,
+    };
+}
+
+/// Initializes the kinetic probe on the left obsidian launch pedestal `(-5.2, 0.2)`.
+kernel traj.init@1 {
+    requires { field.write; }
+    param vx: Float = 14.396973;
+    param vy: Float = 8.732852;
+    output state: Rows<Body>;
+    compute {
+        return Body {
+            x: -5.2,
+            y: 0.2,
+            vx: vx,
+            vy: vy,
+        };
+    }
+}
+
+/// Single-frame `<~` physics step differentiated across 60 steps by BPTT.
+kernel traj.step@1 {
+    requires { field.read; field.write; }
+    input prev: Rows<Body>;
+    param drag: Float = 0.045;
+    param wind_x: Float = -1.25;
+    output state: Rows<Body>;
+    compute {
+        return traj_advance(sample(prev), drag, wind_x);
+    }
+}
+
+/// Computes the exact 61-point trajectory (`t = 0..=60`) using `traj_advance`
+/// so the live viewport displays the full arc, milestone ticks, and animated
+/// probe instantaneously whenever launch or wind parameters change.
+kernel traj.rollout@1 {
+    requires { field.write; }
+    param vx: Float = 14.396973;
+    param vy: Float = 8.732852;
+    param drag: Float = 0.045;
+    param wind_x: Float = -1.25;
+    output points: Rows<Vec4>;
+    compute {
+        let stop = element();
+        let b0 = Body { x: -5.2, y: 0.2, vx: vx, vy: vy };
+        let final_b = loop 60 with state = b0 {
+            if index() < stop {
+                traj_advance(state, drag, wind_x)
+            } else {
+                state
+            }
+        };
+        return vec4(final_b.x, final_b.y, final_b.vx, final_b.vy);
+    }
+}

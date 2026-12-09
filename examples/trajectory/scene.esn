@@ -1,0 +1,57 @@
+// Checkpointed 60-Frame BPTT Trajectory Observatory
+//
+// Demonstrates Entelechy's O(sqrt(T)) checkpointed multi-frame reverse-mode
+// automatic differentiation (`op: "grad"` and `op: "solve"` with `steps: 60`)
+// across nonlinear `<~` physics (gravity + quadratic aerodynamic drag +
+// swirling mid-canyon crosswind vortex).
+//
+// Try over Creation Protocol / MCP:
+//   1. Move the floating platform: `param({ values: { target_x: 3.8, target_y: 3.6 } })`
+//   2. Solve exact launch velocity in 1 call via 60-step GPU BPTT:
+//      `solve({ constraints: ["output(probe.x) == 3.8", "output(probe.y) == 3.6"],
+//               free: ["launch_vx", "launch_vy"], steps: 60, from_initial: true, apply: true })`
+//   3. Or click anywhere in `entelechy-player` and combine `attention` + `solve`!
+use "kernels/";
+
+param launch_vx: Float = 14.396973;
+param launch_vy: Float = 8.732852;
+param drag: Float = 0.045;
+param wind_x: Float = -1.25;
+param target_x: Float = 5.2;
+param target_y: Float = 2.4;
+
+// Stateful 60-frame `<~` physics chain differentiated directly by BPTT.
+node body0: traj.init@1 {
+    vx = launch_vx;
+    vy = launch_vy;
+    domain = 1;
+}
+
+node body: traj.step@1 {
+    prev <~ body.state from body0.state;
+    drag = drag;
+    wind_x = wind_x;
+}
+
+// Live 61-point trajectory arc preview using the exact same `traj_advance` law.
+node arc: traj.rollout@1 {
+    vx = launch_vx;
+    vy = launch_vy;
+    drag = drag;
+    wind_x = wind_x;
+    domain = 61;
+}
+
+node view: traj.render@1 {
+    arc <- arc.points;
+    vx = launch_vx;
+    vy = launch_vy;
+    wind_x = wind_x;
+    target_x = target_x;
+    target_y = target_y;
+    domain = window();
+}
+
+output result <- view.image;
+output probe <- body.state;
+output arc <- arc.points;

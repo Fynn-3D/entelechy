@@ -1,0 +1,16 @@
+scene ../scene.esn
+window 128 72
+
+# Roll out 60 physics frames through quadratic drag + swirling wind vortex.
+frame 0.0 to 0.9833333 every 0.0166666667
+
+# Frame-60 stateful `<~` probe lands dead-center on the default target platform (5.2, 2.4).
+expect body.state[0].x = 5.2 0.01
+expect body.state[0].y = 2.4 0.01
+
+# The live 61-point preview arc agrees with the `<~` physics state at frame 60.
+expect arc.points[60].x = 5.2 0.01
+expect arc.points[60].y = 2.4 0.01
+
+# Final rendered frame is opaque and richly lit.
+expect view.image[64, 36].a = 1.0 0.001

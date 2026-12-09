@@ -51,6 +51,7 @@ entelechy run examples/<example>/scene.esn --out output.ppm --watch
 - [neural](neural/README.md): a GPU-resident `3 -> 16 -> 16 -> 4` SIREN neural implicit sculpture ray-marched from a `Rows<Float>` weight Field via the neural package.
 - [neural-live](neural-live/README.md): a living online-learning 3D neural world that trains a 289-parameter Fourier MLP live at 60+ FPS inside `<~` via `neural.adam_step@1` and responds to live 3D pointer sculpting.
 - [differentiable](differentiable/README.md): a living 3D multi-light inverse rendering studio solved live at 60+ FPS on GPU via native `.esn` reverse-mode `node grads: grad` with zero hand-written derivatives.
+- [trajectory](trajectory/README.md): a 60-frame nonlinear ballistic observatory demonstrating $O(\sqrt{T})$ checkpointed multi-frame BPTT (`grad` and `solve` with `steps: 60`) through quadratic aerodynamic drag and a swirling crosswind vortex.
 - [neuro-symbolic](neuro-symbolic/README.md): one `.esn` graph unifying symbolic CSG geometry and compile-time provable conservation laws, a live-trained GPU-resident Instant-NGP spatial hash grid (`grad` + Adam), and depth-occluded 3D Gaussian Splats over shared Typed Field memory.
 - [cube-puzzle](cube-puzzle/README.md): a playable cube puzzle and a 54-32-1 network trained on its scrambles; `play.esn` reads kept weights.
 
