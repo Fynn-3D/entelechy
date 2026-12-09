@@ -1,0 +1,27 @@
+// In-graph reverse-mode differentiation: single-target (`wrt` -> `result`),
+// multi-target (`dw`, `dp`), explicit `cotangent`, and `field` / `weight`.
+node weights: Rows<Float> { domain = 16; value = 0.5; }
+node bias: Rows<Float> { domain = 16; value = 0.1; }
+node seed: Rows<Float> { domain = 1; value = 0.25; }
+
+node loss: ad.loss@1 {
+    w <- weights.result;
+    b <- bias.result;
+}
+
+node d_weights: grad {
+    of <- loss.result;
+    field = sum;
+    weight = 0.5;
+    wrt <- weights.result;
+}
+
+node d_both: grad {
+    of <- loss.result;
+    cotangent <- seed.result;
+    dw <- weights.result;
+    db <- bias.result;
+}
+
+output dw <- d_weights.result;
+output db <- d_both.db;

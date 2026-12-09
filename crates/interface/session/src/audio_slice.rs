@@ -333,6 +333,7 @@ impl AudioSlice {
             fallbacks: Vec::new(),
             placed: Vec::new(),
             repeated: Vec::new(),
+            adjoints: BTreeMap::new(),
         };
 
         // Build `main_graph` by omitting `P` and `sound_output`.
@@ -519,6 +520,7 @@ mod tests {
             fallbacks: Vec::new(),
             placed: Vec::new(),
             repeated: Vec::new(),
+            adjoints: BTreeMap::new(),
         }
     }
 

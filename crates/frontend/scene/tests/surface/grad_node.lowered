@@ -1,0 +1,60 @@
+language 3
+// grad_node
+
+node weights: grad_node.weights@1 {
+    value = 0.5;
+    domain = 16;
+}
+
+node bias: grad_node.bias@1 {
+    value = 0.1;
+    domain = 16;
+}
+
+node seed: grad_node.seed@1 {
+    value = 0.25;
+    domain = 1;
+}
+
+node loss: ad.loss@1 {
+    b <- bias.result;
+    w <- weights.result;
+}
+
+node d_weights: grad {
+    of <- loss.result;
+    field = sum;
+    weight = 0.5;
+    wrt <- weights.result;
+}
+
+node d_both: grad {
+    of <- loss.result;
+    cotangent <- seed.result;
+    dw <- weights.result;
+    db <- bias.result;
+}
+
+output dw <- d_weights.result;
+output db <- d_both.db;
+// inline weights grad_node.weights@1 from grad_node
+//   kernel grad_node.weights@1 {
+//       requires { field.write; }
+//       param value: Float = 0.5;
+//       output result: Rows<Float>;
+//       compute { return value; }
+//   }
+// inline bias grad_node.bias@1 from grad_node
+//   kernel grad_node.bias@1 {
+//       requires { field.write; }
+//       param value: Float = 0.1;
+//       output result: Rows<Float>;
+//       compute { return value; }
+//   }
+// inline seed grad_node.seed@1 from grad_node
+//   kernel grad_node.seed@1 {
+//       requires { field.write; }
+//       param value: Float = 0.25;
+//       output result: Rows<Float>;
+//       compute { return value; }
+//   }

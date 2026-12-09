@@ -417,6 +417,18 @@ pub struct Evaluator {
     /// given none for, and the graph with their fallbacks written in
     /// ([`Evaluator::with_fallbacks`]).
     fallen: Option<Fallen>,
+    /// Reusable cache of prepared VJP, adder, and helper Kernels shared by
+    /// in-graph `grad` nodes and [`crate::adjoint::differentiate_graph`].
+    adjoint_cache: crate::adjoint::AdjointCache,
+    /// Last expanded graph for a graph containing `.esn` `grad` nodes,
+    /// invalidated automatically when the graph identity or any watched
+    /// upstream Kernel generation changes.
+    expanded_adjoint: Option<ExpandedAdjointCache>,
+}
+
+struct ExpandedAdjointCache {
+    source: Option<Arc<Graph>>,
+    expanded: crate::adjoint::ExpandedAdjoints,
 }
 
 /// A shared graph, the names of the externals whose fallbacks are in use,
@@ -625,9 +637,100 @@ impl Evaluator {
     /// The cached image for a node's output port, if it was evaluated and
     /// materialized. Absorbed nodes have none; pin them to observe them.
     pub fn cached(&self, node: &NodeId, port: &str) -> Option<Handle> {
-        let cached = self.ledger.entry(node)?;
-        let index = cached.output_names.iter().position(|name| name == port)?;
-        Some(cached.outputs[index])
+        if let Some(cached) = self.ledger.entry(node) {
+            let index = cached.output_names.iter().position(|name| name == port)?;
+            return Some(cached.outputs[index]);
+        }
+        if let Some(entry) = &self.expanded_adjoint
+            && let Some((aliased_node, aliased_port)) = entry
+                .expanded
+                .port_aliases
+                .get(&(node.clone(), port.to_owned()))
+        {
+            let cached = self.ledger.entry(aliased_node)?;
+            let index = cached
+                .output_names
+                .iter()
+                .position(|name| name == aliased_port)?;
+            return Some(cached.outputs[index]);
+        }
+        None
+    }
+
+    /// Mutable access to the evaluator's reusable VJP pipeline cache.
+    pub fn adjoint_cache_mut(&mut self) -> &mut crate::adjoint::AdjointCache {
+        &mut self.adjoint_cache
+    }
+
+    /// Resolves a multi-port `grad` node's `(node, port)` to its expanded
+    /// concrete `(node, "result")` when active.
+    pub fn resolve_port_alias(&self, node: &NodeId, port: &str) -> Option<(NodeId, String)> {
+        self.expanded_adjoint
+            .as_ref()?
+            .expanded
+            .port_aliases
+            .get(&(node.clone(), port.to_owned()))
+            .cloned()
+    }
+
+    /// Expands any `.esn` `grad` nodes in `graph`, reusing the cached
+    /// expansion while the shared graph pointer and watched upstream Kernel
+    /// generations remain unchanged.
+    pub fn expand_graph(
+        &mut self,
+        graph: &dyn AsGraph,
+        runtime: &mut Runtime,
+        externals: &BTreeMap<String, Handle>,
+    ) -> Result<Option<Arc<Graph>>, EvaluateError> {
+        self.with_adjoints(graph.graph(), graph.shared(), runtime, externals)
+    }
+
+    fn with_adjoints(
+        &mut self,
+        graph: &Graph,
+        shared: Option<&Arc<Graph>>,
+        runtime: &mut Runtime,
+        externals: &BTreeMap<String, Handle>,
+    ) -> Result<Option<Arc<Graph>>, EvaluateError> {
+        if !graph.has_adjoints() {
+            self.expanded_adjoint = None;
+            return Ok(None);
+        }
+        if let Some(cache) = &self.expanded_adjoint
+            && let Some(s) = shared
+            && cache
+                .source
+                .as_ref()
+                .is_some_and(|from| Arc::ptr_eq(from, s))
+            && cache.expanded.watched.iter().all(|(id, generation)| {
+                runtime
+                    .kernel(id)
+                    .is_some_and(|v| v.generation() == *generation)
+            })
+        {
+            return Ok(Some(Arc::clone(&cache.expanded.graph)));
+        }
+        let expanded =
+            crate::adjoint::expand_adjoints(graph, runtime, &mut self.adjoint_cache, externals)
+                .map_err(|err| EvaluateError::Adjoint {
+                    node: graph
+                        .adjoints
+                        .keys()
+                        .next()
+                        .cloned()
+                        .unwrap_or_else(|| NodeId::from("grad")),
+                    message: err.to_string(),
+                })?;
+        let Some(expanded) = expanded else {
+            self.expanded_adjoint = None;
+            return Ok(None);
+        };
+        let out = Arc::clone(&expanded.graph);
+        self.expanded_adjoint = Some(ExpandedAdjointCache {
+            source: shared.cloned(),
+            expanded,
+        });
+        Ok(Some(out))
     }
 
     /// Committed `<~` state handle for `(node, port)`, if any.
@@ -728,7 +831,11 @@ impl Evaluator {
         overrides: &BTreeMap<String, Value>,
         context: &Context,
     ) -> Result<Vec<PlanEntry>, EvaluateError> {
-        let (graph, shared) = (graph.graph(), graph.shared());
+        let expanded = self.with_adjoints(graph.graph(), graph.shared(), runtime, externals)?;
+        let (graph, shared) = match &expanded {
+            Some(exp) => (exp.as_ref(), Some(exp)),
+            None => (graph.graph(), graph.shared()),
+        };
         let order = self.order_of(graph, shared)?;
         let groups = self.plan(graph, &order, runtime, externals, overrides, context)?;
         Ok(groups
@@ -1227,11 +1334,14 @@ impl Evaluator {
         // written into a copy of the graph only when one is in use.
         let substituted = self.with_fallbacks(graph, externals);
         // A graph with fallbacks written in is a new one, not the caller's.
-        let shared = match &substituted {
+        let base_shared = match &substituted {
             Some(substituted) => Some(substituted),
             None => graph.shared(),
         };
-        let graph = substituted.as_deref().unwrap_or(graph.graph());
+        let base_graph = substituted.as_deref().unwrap_or(graph.graph());
+        let expanded_adjoints = self.with_adjoints(base_graph, base_shared, runtime, externals)?;
+        let shared = expanded_adjoints.as_ref().or(base_shared);
+        let graph = expanded_adjoints.as_deref().unwrap_or(base_graph);
         // What the parameters must hold, before anything runs.
         for requirement in &graph.requirements {
             requirement

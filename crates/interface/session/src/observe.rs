@@ -492,10 +492,57 @@ fn locate(
     (node, port): (&NodeId, &str),
     path: &[String],
 ) -> Result<Located, String> {
-    let kernel = graph
+    let found = graph
         .and_then(|graph| graph.nodes.iter().find(|n| &n.id == node))
-        .map(|n| n.kernel.clone())
         .ok_or_else(|| format!("no node `{node}` in the scene"))?;
+    // A `grad` node's output port carries the exact element layout of its target.
+    if let Some(g) = graph
+        && g.adjoint(&found.id).is_some()
+    {
+        let target = Graph::adjoint_target(found, port)
+            .ok_or_else(|| format!("grad node `{node}` has no output `{port}`"))?;
+        return match target {
+            entelechy_graph::Source::Node {
+                node: up,
+                port: up_port,
+            } => locate(graph, runtime, (up, up_port), path),
+            entelechy_graph::Source::External(name) => {
+                // Find any Kernel reading this external for its element type.
+                for reader in &g.nodes {
+                    if g.adjoint(&reader.id).is_some() {
+                        continue;
+                    }
+                    let Some(ver) = runtime.kernel(&reader.kernel) else {
+                        continue;
+                    };
+                    for in_port in &ver.manifest().inputs {
+                        if let Some(entelechy_graph::Binding::Now(
+                            entelechy_graph::Source::External(ext),
+                        )) = reader.inputs.get(&in_port.name)
+                            && ext == name
+                        {
+                            let structs: Vec<entelechy_ir::StructDef> =
+                                match (ver.module(), ver.native()) {
+                                    (Some(m), _) => m.structs.clone(),
+                                    (None, Some(op)) => op.structs(),
+                                    (None, None) => Vec::new(),
+                                };
+                            return locate_in(
+                                in_port.element(),
+                                structs,
+                                path,
+                                &format!("`{node}.{port}` does not name the fields of `{name}`"),
+                            );
+                        }
+                    }
+                }
+                Err(format!(
+                    "cannot determine element layout of external `{name}`"
+                ))
+            }
+        };
+    }
+    let kernel = found.kernel.clone();
     let version = runtime
         .kernel(&kernel)
         .ok_or_else(|| format!("`{kernel}` is not published"))?;

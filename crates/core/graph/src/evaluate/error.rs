@@ -132,6 +132,13 @@ pub enum EvaluateError {
     },
     /// A requirement of the graph does not hold; nothing ran.
     Requirement(String),
+    /// Synthesizing or expanding an in-graph `grad` node failed.
+    Adjoint {
+        /// The `grad` node (or offending upstream node).
+        node: NodeId,
+        /// What went wrong.
+        message: String,
+    },
     /// The Host rejected a resource operation.
     Host(HostError),
 }
@@ -155,7 +162,8 @@ impl EvaluateError {
             | Self::Fusion { node, .. }
             | Self::ReduceDomain(node)
             | Self::PortKind { node, .. }
-            | Self::Migration { node, .. } => Some(node),
+            | Self::Migration { node, .. }
+            | Self::Adjoint { node, .. } => Some(node),
             Self::Graph(_) | Self::Requirement(_) | Self::Host(_) => None,
         }
     }
@@ -253,6 +261,7 @@ impl fmt::Display for EvaluateError {
                 f,
                 "node `{node}` port `{port}`: its state migration `{kernel}` {message}; the state stays as it was"
             ),
+            Self::Adjoint { node, message } => write!(f, "grad node `{node}`: {message}"),
             Self::Host(error) => write!(f, "{error}"),
         }
     }

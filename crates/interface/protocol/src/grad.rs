@@ -376,6 +376,17 @@ fn validate_node_port(
     let Some(node) = graph.nodes.iter().find(|n| n.id.0 == node_name) else {
         return Err(unknown_node(graph, node_name));
     };
+    if let Some(adj) = graph.adjoint(&node.id) {
+        let known: Vec<&str> = adj.targets.iter().map(String::as_str).collect();
+        if known.contains(&port_name) {
+            return Ok(());
+        }
+        let near = entelechy_language::nearest(port_name, known.iter().copied());
+        return Err(failure(format!(
+            "grad node `{node_name}` has no output port `{port_name}`{}",
+            entelechy_language::suggestion(near)
+        )));
+    }
     let Some(version) = session.runtime().kernel(&node.kernel) else {
         return Err(failure(format!(
             "node `{node_name}` references missing kernel `{}`",

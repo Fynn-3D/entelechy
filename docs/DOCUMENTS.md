@@ -1026,6 +1026,20 @@ be keywords.
    GPU-to-GPU without decompression); a fields node takes no domain or
    params. It is how a world larger than memory keeps in it only what its
    frames are near ([why](DECISIONS.md#what-a-scene-reads-of-the-hosts-world-is-an-input-or-a-node)).
+   Reverse-mode automatic differentiation is placed as a node too:
+   `node g: grad { of <- loss.result; wrt <- weights.result; }`. It
+   differentiates `of` across the active single-frame subgraph back to
+   `wrt` (exposed as `g.result`) or any named target ports (`dw <- w.result;
+   dp <- p.result;`, exposed as `g.dw` and `g.dp`), each output inheriting
+   its target's shape, layout and extent. Optional `cotangent <- dloss.result;`
+   supplies an upstream cotangent Field matching `of`'s layout; without it,
+   the seed places `weight` (`1` by default) across `field` (a dotted scalar
+   field or channel name such as `sum`, `r`, or `pos.y`, or every
+   floating-point field when omitted). Expansion synthesizes concrete
+   Entelechy IR VJP Kernels on CPU, JIT and GPU, stops at `<~` state
+   boundaries, recompiles automatically when any upstream Kernel is
+   hot-reloaded, and packs into standalone bundles. A `grad` node takes no
+   `domain` or `async`.
 10. `times = N;` on a Kernel node or placed graph stands for `name/1` to
     `name/N`, each wired as written; `carry port <- output;` feeds the
     port from the previous time's output from the second time on.

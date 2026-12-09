@@ -1,0 +1,340 @@
+// Training, target preset, loss reduction, and full-studio presentation Kernels
+// for `examples/differentiable`. Zero hand-written derivative code anywhere —
+// `scene.esn` synthesizes the entire GPU reverse pass via `node grads: grad`.
+use "../../../packages/neural.entpkg";
+use "shade.ent";
+
+struct TargetState {
+    preset: Int;
+    custom_active: Int;
+    custom_pos: Vec2;
+    reset_pulse: Int;
+}
+
+struct LossStat {
+    sum: Float;
+    count: Int;
+}
+
+struct LightRig {
+    p0: Vec3;
+    c0: Vec3;
+    p1: Vec3;
+    c1: Vec3;
+    p2: Vec3;
+    c2: Vec3;
+}
+
+// 18 scrambled initial parameters (3 lights x [pos.xyz, col.rgb]) intentionally
+// placed at asymmetric wrong sides/colors so symmetry breaks immediately and
+// lights visibly streak across 3D space along exact GPU gradients.
+kernel diff_light.init_params@1 {
+    requires { field.write; }
+    output result: Rows<Float>;
+    compute {
+        let i = element();
+        let vals = [
+            // Light 0: starts wrong right side, dim cool slate
+             0.75, 0.30,  0.40,   -1.1, -0.8, -0.4,
+            // Light 1: starts wrong left side, dim dull olive
+            -0.75, 0.45,  0.30,   -0.9, -0.7, -1.1,
+            // Light 2: starts high center, dim pale blue
+             0.05, 0.70,  0.20,   -1.0, -1.0, -0.6
+        ];
+        return vals[i];
+    }
+}
+
+kernel diff_light.target_init@1 {
+    requires { field.write; }
+    output result: Rows<TargetState>;
+    compute {
+        return TargetState {
+            preset: 0,
+            custom_active: 0,
+            custom_pos: vec2(0.5, 0.4),
+            reset_pulse: 0,
+        };
+    }
+}
+
+// Interactive control:
+//   - Key `1` (49): Golden Hour Studio
+//   - Key `2` (50): Cyber Neon Split
+//   - Key `3` (51): Emerald Gallery
+//   - Drag mouse: steer a custom specular target hotspot live
+//   - Key `R` (82): re-scramble lights back to initial mist
+kernel diff_light.target_step@1 {
+    requires { field.read; field.write; input.read; }
+    input prev: Rows<TargetState>;
+    output result: Rows<TargetState>;
+    compute {
+        let st = sample(prev);
+        let k1 = key(49);
+        let k2 = key(50);
+        let k3 = key(51);
+        let kr = key(82);
+        let down = pointer_down();
+
+        let preset = if k1 {
+            0
+        } else if k2 {
+            1
+        } else if k3 {
+            2
+        } else {
+            st.preset
+        };
+        let reset_pulse = if kr { 1 } else { 0 };
+        let w = max(window(), vec2(1.0, 1.0));
+        let uv = clamp(pointer() / w, vec2(0.05, 0.05), vec2(0.95, 0.95));
+        let custom_active = if down {
+            1
+        } else if k1 || k2 || k3 {
+            0
+        } else {
+            st.custom_active
+        };
+        let custom_pos = if down { uv } else { st.custom_pos };
+        return TargetState {
+            preset: preset,
+            custom_active: custom_active,
+            custom_pos: custom_pos,
+            reset_pulse: reset_pulse,
+        };
+    }
+}
+
+fn target_rig(st: TargetState) -> LightRig {
+    let golden = LightRig {
+        p0: vec3(-1.60, 1.85, 1.25),
+        c0: vec3(1.65, 0.92, 0.32),
+        p1: vec3(1.80, 1.28, 0.22),
+        c1: vec3(0.18, 0.98, 1.65),
+        p2: vec3(0.15, 0.92, 1.85),
+        c2: vec3(1.18, 0.34, 0.68),
+    };
+    let cyber = LightRig {
+        p0: vec3(-1.75, 1.45, 0.85),
+        c0: vec3(1.65, 0.20, 1.32),
+        p1: vec3(1.75, 1.55, 0.85),
+        c1: vec3(0.16, 1.52, 1.62),
+        p2: vec3(0.0, 2.05, 0.10),
+        c2: vec3(0.55, 0.28, 1.55),
+    };
+    let emerald = LightRig {
+        p0: vec3(1.55, 1.95, 1.15),
+        c0: vec3(0.22, 1.52, 0.85),
+        p1: vec3(-1.65, 1.28, 1.05),
+        c1: vec3(1.52, 1.18, 0.52),
+        p2: vec3(-0.25, 1.85, 0.20),
+        c2: vec3(0.32, 0.48, 1.42),
+    };
+    let base = if st.preset == 1 {
+        cyber
+    } else if st.preset == 2 {
+        emerald
+    } else {
+        golden
+    };
+    return if st.custom_active != 0 {
+        let cx = (st.custom_pos.x - 0.5) * 3.6;
+        let cy = 0.65 + (1.0 - st.custom_pos.y) * 1.75;
+        LightRig {
+            p0: vec3(cx, cy, 1.35),
+            c0: vec3(1.60, 1.12, 0.55),
+            p1: vec3(-cx * 0.85, 1.45, -1.05),
+            c1: vec3(0.30, 0.95, 1.55),
+            p2: base.p2,
+            c2: base.c2,
+        }
+    } else {
+        base
+    };
+}
+
+// Renders the 32x32 target linear radiance Field for the current preset/drag.
+kernel diff_light.render_target@1 {
+    requires { field.read; field.write; }
+    input state: Rows<TargetState>;
+    output result: Grid<Vec3>;
+    compute {
+        let st = at(state, 0);
+        let p_uv = (coord() + vec2(0.5, 0.5)) / vec2(32.0, 32.0);
+        let rig = target_rig(st);
+        return studio_radiance_lights(p_uv, rig.p0, rig.c0, rig.p1, rig.c1, rig.p2, rig.c2);
+    }
+}
+
+// Differentiable MSE loss over all 32x32 studio pixels.
+// `node grads: grad` automatically synthesizes the exact reverse-mode GPU VJP
+// through `studio_radiance_lights`, `trace_studio`, `studio_shadow`, and
+// `light_contrib` directly from this forward law!
+kernel diff_light.loss@1 {
+    requires { field.read; field.write; }
+    input target: Grid<Vec3>;
+    input params: Rows<Float>;
+    output result: LossStat;
+    compute over target {
+        let p_uv = (coord() + vec2(0.5, 0.5)) / vec2(32.0, 32.0);
+        let p0 = decode_light_pos(vec3(at(params, 0), at(params, 1), at(params, 2)));
+        let c0 = decode_light_col(vec3(at(params, 3), at(params, 4), at(params, 5)));
+        let p1 = decode_light_pos(vec3(at(params, 6), at(params, 7), at(params, 8)));
+        let c1 = decode_light_col(vec3(at(params, 9), at(params, 10), at(params, 11)));
+        let p2 = decode_light_pos(vec3(at(params, 12), at(params, 13), at(params, 14)));
+        let c2 = decode_light_col(vec3(at(params, 15), at(params, 16), at(params, 17)));
+
+        let pred = studio_radiance_lights(p_uv, p0, c0, p1, c1, p2, c2);
+        let tgt = sample(target);
+        let err = pred - tgt;
+        return LossStat {
+            sum: dot(err, err) / 1024.0,
+            count: 1,
+        };
+    }
+    merge(a, b) {
+        return LossStat {
+            sum: a.sum + b.sum,
+            count: a.count + b.count,
+        };
+    }
+}
+
+// Resets Adam state when the user presses `R`.
+kernel diff_light.maybe_reset@1 {
+    requires { field.read; field.write; }
+    input adam: Rows<NeuralAdam>;
+    input init_adam: Rows<NeuralAdam>;
+    input state: Rows<TargetState>;
+    output result: Rows<NeuralAdam>;
+    compute {
+        let st = at(state, 0);
+        return if st.reset_pulse != 0 {
+            sample(init_adam)
+        } else {
+            sample(adam)
+        };
+    }
+}
+
+kernel diff_light.hist_init@1 {
+    requires { field.write; }
+    output result: Rows<Float>;
+    compute { return 0.0; }
+}
+
+kernel diff_light.hist_step@1 {
+    requires { field.read; field.write; }
+    input prev: Rows<Float>;
+    input loss: Rows<LossStat>;
+    output result: Rows<Float>;
+    compute {
+        let i = element();
+        let n = count(prev);
+        return if i + 1 < n {
+            at(prev, i + 1)
+        } else {
+            at(loss, 0).sum
+        };
+    }
+}
+
+// Glowing studio orb halo for one 3D light along camera ray `(ro, rd)`.
+fn light_orb_glow(ro: Vec3, rd: Vec3, max_t: Float, lpos: Vec3, lcol: Vec3) -> Vec3 {
+    let t_l = dot(lpos - ro, rd);
+    return if t_l > 0.0 && t_l < max_t {
+        let d = length((ro + rd * t_l) - lpos);
+        lcol * (exp(-d * d * 95.0) * 1.4 + exp(-d * d * 14.0) * 0.16)
+    } else {
+        vec3(0.0, 0.0, 0.0)
+    };
+}
+
+// Full-window studio presentation with:
+//   - High-resolution 3D studio lit by the live gradient-solved lights
+//   - Glowing 3D light orbs visibly flying along their gradient trajectories
+//   - Top-right target preview card for direct visual comparison
+//   - Bottom-left 64-frame real-time MSE convergence sparkline
+kernel diff_light.render@1 {
+    requires { field.read; field.write; input.read; }
+    input params: Rows<Float>;
+    input state: Rows<TargetState>;
+    input hist: Rows<Float>;
+    output result: Image;
+    compute {
+        let w = max(window(), vec2(1.0, 1.0));
+        let uv = (coord() + vec2(0.5, 0.5)) / w;
+        let st = at(state, 0);
+
+        let p0 = decode_light_pos(vec3(at(params, 0), at(params, 1), at(params, 2)));
+        let c0 = decode_light_col(vec3(at(params, 3), at(params, 4), at(params, 5)));
+        let p1 = decode_light_pos(vec3(at(params, 6), at(params, 7), at(params, 8)));
+        let c1 = decode_light_col(vec3(at(params, 9), at(params, 10), at(params, 11)));
+        let p2 = decode_light_pos(vec3(at(params, 12), at(params, 13), at(params, 14)));
+        let c2 = decode_light_col(vec3(at(params, 15), at(params, 16), at(params, 17)));
+
+        let ro = vec3(0.0, 1.42, 3.05);
+        let rd = studio_ray(uv);
+        let h = trace_studio(ro, rd);
+        let max_t = if h.hit { h.t } else { 20.0 };
+
+        let lin = studio_radiance_lights(uv, p0, c0, p1, c1, p2, c2)
+            + light_orb_glow(ro, rd, max_t, p0, c0)
+            + light_orb_glow(ro, rd, max_t, p1, c1)
+            + light_orb_glow(ro, rd, max_t, p2, c2);
+
+        let centered = uv - vec2(0.5, 0.5);
+        let vig = 1.0 - 0.35 * dot(centered, centered);
+        let base_col = studio_tonemap(lin * vig);
+
+        // Top-right crisp target preview card (rendered analytically at full sharpness).
+        let card_min = vec2(0.75, 0.04);
+        let card_max = vec2(0.96, 0.27);
+        let in_card = uv.x >= card_min.x && uv.x <= card_max.x && uv.y >= card_min.y && uv.y <= card_max.y;
+        let col_after_card = if in_card {
+            let loc = (uv - card_min) / (card_max - card_min);
+            let border = loc.x < 0.02 || loc.x > 0.98 || loc.y < 0.028 || loc.y > 0.972;
+            if border {
+                vec3(0.75, 0.80, 0.88)
+            } else {
+                let rig = target_rig(st);
+                let t_lin = studio_radiance_lights(loc, rig.p0, rig.c0, rig.p1, rig.c1, rig.p2, rig.c2);
+                studio_tonemap(t_lin)
+            }
+        } else {
+            base_col
+        };
+
+        // Bottom-left 64-frame real-time MSE convergence sparkline.
+        let g_min = vec2(0.04, 0.80);
+        let g_max = vec2(0.32, 0.95);
+        let in_graph = uv.x >= g_min.x && uv.x <= g_max.x && uv.y >= g_min.y && uv.y <= g_max.y;
+        let col = if in_graph {
+            let loc = (uv - g_min) / (g_max - g_min);
+            let border = loc.x < 0.015 || loc.x > 0.985 || loc.y < 0.03 || loc.y > 0.97;
+            if border {
+                mix(col_after_card, vec3(0.45, 0.55, 0.65), 0.75)
+            } else {
+                let bg = mix(col_after_card, vec3(0.04, 0.05, 0.08), 0.78);
+                let idx = clamp(int(loc.x * 63.0), 0, 63);
+                let val = at(hist, idx);
+                let norm_h = clamp(sqrt(max(val, 0.0) * 6.0), 0.0, 0.95);
+                let y_from_bottom = 1.0 - loc.y;
+                let filled = if y_from_bottom < norm_h {
+                    mix(bg, vec3(0.18, 0.85, 0.62), 0.35)
+                } else {
+                    bg
+                };
+                if abs(y_from_bottom - norm_h) < 0.045 {
+                    vec3(0.35, 0.98, 0.75)
+                } else {
+                    filled
+                }
+            }
+        } else {
+            col_after_card
+        };
+
+        return vec4(col.x, col.y, col.z, 1.0);
+    }
+}

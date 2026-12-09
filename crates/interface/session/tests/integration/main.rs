@@ -22,6 +22,7 @@ mod font_node;
 mod fused_built_ahead;
 mod genesis;
 mod gpu;
+mod grad_node;
 mod handed_in;
 mod hot_swap;
 mod in_flight;

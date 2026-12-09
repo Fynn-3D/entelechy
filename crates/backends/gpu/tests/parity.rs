@@ -7207,6 +7207,7 @@ fn gpu_driven_indirect_scatter_zero_readback_matches_cpu() {
             fallbacks: vec![],
             placed: vec![],
             repeated: vec![],
+            adjoints: BTreeMap::new(),
         }
     };
 
@@ -7551,6 +7552,7 @@ fn gpu_instanced_tlas_lbvh_dynamic_zero_readback_parity() {
         fallbacks: vec![],
         placed: vec![],
         repeated: vec![],
+        adjoints: BTreeMap::new(),
     };
 
     let mut cpu_eval = Evaluator::new();
@@ -8327,6 +8329,7 @@ fn hw_trace_instances_dynamic_multi_pass_zero_stall() {
         )],
         placed: Vec::new(),
         repeated: Vec::new(),
+        adjoints: BTreeMap::new(),
     };
 
     // Verify device scheduler hoists `insts` and `meshes` ahead of independent passes

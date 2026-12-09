@@ -618,10 +618,28 @@ fn check_in(
     // What a source is, as far as a check can know it: a node's output by
     // its Kernel's port, an input read from a file by the shape it is
     // declared.
-    let bound = |source: &entelechy_graph::Source| -> Option<entelechy_graph::Bound> {
+    type CheckedKernel = (
+        entelechy_ir::Manifest,
+        Vec<entelechy_ir::StructDef>,
+        bool,
+        Vec<entelechy_ir::PortUsage>,
+    );
+    fn bound_of(
+        lowered: &entelechy_scene::Lowered,
+        by_kernel: &std::collections::HashMap<&entelechy_ir::KernelId, &CheckedKernel>,
+        source: &entelechy_graph::Source,
+        depth: usize,
+    ) -> Option<entelechy_graph::Bound> {
+        if depth > 16 {
+            return None;
+        }
         match source {
             entelechy_graph::Source::Node { node, port } => {
                 let producer = lowered.graph.node(node)?;
+                if lowered.graph.adjoint(&producer.id).is_some() {
+                    let target = entelechy_graph::Graph::adjoint_target(producer, port)?;
+                    return bound_of(lowered, by_kernel, target, depth + 1);
+                }
                 let (manifest, _, _, _) = by_kernel.get(&producer.kernel)?;
                 let output = manifest.outputs.iter().find(|o| o.name == *port)?;
                 Some((output.ty.shape, Some(output.ty.schema.clone())))
@@ -666,8 +684,109 @@ fn check_in(
                 crate::devices::declared(&asset.ty, asset.bytes)
             }
         }
+    }
+    let bound = |source: &entelechy_graph::Source| -> Option<entelechy_graph::Bound> {
+        bound_of(&lowered, &by_kernel, source, 0)
     };
     for node in &lowered.graph.nodes {
+        if let Some(adj) = lowered.graph.adjoint(&node.id) {
+            let at = node.at.clone().unwrap_or_else(|| file.to_owned());
+            match entelechy_graph::Graph::adjoint_of(node) {
+                Some(entelechy_graph::Source::Node { node: prod, port }) => {
+                    if let Some(prod_node) = lowered.graph.node(prod)
+                        && let Some((manifest, structs, _, _)) = by_kernel.get(&prod_node.kernel)
+                    {
+                        if let Some(out) = manifest.outputs.iter().find(|o| o.name == *port) {
+                            if let Some(field) = &adj.field {
+                                let names = entelechy_ir::number_names(out.ty.element, structs)
+                                    .unwrap_or_default();
+                                let is_vec4 = names.len() == 4
+                                    && names[0] == "x"
+                                    && names[1] == "y"
+                                    && names[2] == "z"
+                                    && names[3] == "w";
+                                let is_vec3 = names.len() == 3
+                                    && names[0] == "x"
+                                    && names[1] == "y"
+                                    && names[2] == "z";
+                                let idx = names.iter().position(|n| n == field).or({
+                                    if is_vec4 || is_vec3 {
+                                        match field.as_str() {
+                                            "r" => Some(0),
+                                            "g" => Some(1),
+                                            "b" => Some(2),
+                                            "a" if is_vec4 => Some(3),
+                                            _ => None,
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                });
+                                if let Some(idx) = idx {
+                                    let mut logical = Vec::new();
+                                    let raw = out.ty.schema.scalars();
+                                    let mut w = 0;
+                                    while w < raw.len() {
+                                        logical.push(raw[w]);
+                                        w += raw[w].words();
+                                    }
+                                    if let Some(scalar) = logical.get(idx)
+                                        && !matches!(
+                                            scalar,
+                                            entelechy_ir::Scalar::Float
+                                                | entelechy_ir::Scalar::Double
+                                        )
+                                    {
+                                        say!(
+                                            problem,
+                                            "{at}: grad node `{}`: `field = {field}` on `{prod}.{port}` is `{scalar:?}`, which is discrete and not differentiable",
+                                            node.id
+                                        );
+                                    }
+                                } else {
+                                    say!(
+                                        problem,
+                                        "{at}: grad node `{}`: `{field}` is not a field of `{prod}.{port}`",
+                                        node.id
+                                    );
+                                }
+                            }
+                        } else {
+                            say!(
+                                problem,
+                                "{at}: grad node `{}`: `{prod}` has no output `{port}`",
+                                node.id
+                            );
+                        }
+                    }
+                    if let Some(cot) = entelechy_graph::Graph::adjoint_cotangent(node)
+                        && let (Some((of_shape, of_sch)), Some((cot_shape, cot_sch))) = (
+                            bound(&entelechy_graph::Source::Node {
+                                node: prod.clone(),
+                                port: port.clone(),
+                            }),
+                            bound(cot),
+                        )
+                        && (of_shape != cot_shape || of_sch != cot_sch)
+                    {
+                        say!(
+                            problem,
+                            "{at}: grad node `{}`: `cotangent` layout ({cot_shape}) does not match `of` ({of_shape})",
+                            node.id
+                        );
+                    }
+                }
+                Some(entelechy_graph::Source::External(ext)) => {
+                    say!(
+                        problem,
+                        "{at}: grad node `{}`: `of` must reference a node output, not external input `{ext}`",
+                        node.id
+                    );
+                }
+                None => {}
+            }
+            continue;
+        }
         if unpublished.iter().any(|(id, _, _)| id == &node.id) {
             continue;
         }

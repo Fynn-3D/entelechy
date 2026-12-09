@@ -50,6 +50,7 @@ entelechy run examples/<example>/scene.esn --out output.ppm --watch
 - [learn](learn/README.md): a 2-16-1 network trained by gradient descent, the gradient a scatter.
 - [neural](neural/README.md): a GPU-resident `3 -> 16 -> 16 -> 4` SIREN neural implicit sculpture ray-marched from a `Rows<Float>` weight Field via the neural package.
 - [neural-live](neural-live/README.md): a living online-learning 3D neural world that trains a 289-parameter Fourier MLP live at 60+ FPS inside `<~` via `neural.adam_step@1` and responds to live 3D pointer sculpting.
+- [differentiable](differentiable/README.md): a living 3D multi-light inverse rendering studio solved live at 60+ FPS on GPU via native `.esn` reverse-mode `node grads: grad` with zero hand-written derivatives.
 - [cube-puzzle](cube-puzzle/README.md): a playable cube puzzle and a 54-32-1 network trained on its scrambles; `play.esn` reads kept weights.
 
 ## Sound

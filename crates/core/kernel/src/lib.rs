@@ -61,6 +61,10 @@ pub struct Runtime {
     /// memory; its outputs are Host Fields the main backend uploads.
     ordered: Option<Arc<dyn Backend>>,
     kernels: BTreeMap<KernelId, Arc<KernelVersion>>,
+    /// Internal synthesized Kernels (such as IR-generated adjoint VJPs and
+    /// helpers) reachable by id for graph execution without polluting the
+    /// user-published Kernel registry or revision counter.
+    synthesized: BTreeMap<KernelId, Arc<KernelVersion>>,
     next_generation: u64,
     /// Moved by every change to what is published.
     revision: u64,
@@ -103,6 +107,7 @@ impl Runtime {
             backend: Arc::from(backend),
             ordered: ordered.map(Arc::from),
             kernels: BTreeMap::new(),
+            synthesized: BTreeMap::new(),
             next_generation: 1,
             revision: 0,
             preparer: prepare::Preparer::default(),
@@ -1071,9 +1076,19 @@ impl Runtime {
             .map_err(LoadError::Stale)
     }
 
+    /// Registers a detached synthesized [`KernelVersion`] in the internal
+    /// lookup table so graphs referencing its [`KernelId`] execute it natively
+    /// without altering published [`Runtime::kernels`] or [`Runtime::revision`].
+    pub fn register_synthesized(&mut self, version: Arc<KernelVersion>) {
+        self.synthesized.insert(version.id().clone(), version);
+    }
+
     /// The current version of a Kernel.
     pub fn kernel(&self, id: &KernelId) -> Option<Arc<KernelVersion>> {
-        self.kernels.get(id).cloned()
+        self.kernels
+            .get(id)
+            .or_else(|| self.synthesized.get(id))
+            .cloned()
     }
 
     /// All current versions in id order.

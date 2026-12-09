@@ -173,11 +173,17 @@ pub fn adjoint(module: &Validated, target: AdjointTarget) -> Result<AdjointKerne
     };
 
     // Build VJP input ports: cotangents + original forward inputs (+ optional acc).
+    // Pick a non-colliding `__d_out_*` prefix when differentiating a VJP Kernel
+    // itself (higher-order AD: `grad` of `grad`).
+    let mut cot_prefix = "__d_out_".to_owned();
+    while fwd_inputs.iter().any(|p| p.name.starts_with(&cot_prefix)) {
+        cot_prefix.insert(0, '_');
+    }
     let cotangent_ports: Vec<Port> = fwd_outputs
         .iter()
         .enumerate()
         .map(|(k, p)| Port {
-            name: format!("__d_out_{k}"),
+            name: format!("{cot_prefix}{k}"),
             ty: if cotangents_first {
                 // `Mode::Map`: cotangent matches output shape and element type.
                 PortType {
@@ -515,14 +521,24 @@ fn build_reconstruct_module(
             id,
             mode: Mode::Map,
             requires,
-            inputs: vec![Port {
-                name: "__grad_acc".to_owned(),
-                ty: PortType {
-                    element: Type::IVec4,
-                    shape: Shape::Rows,
-                    schema: Schema::new(vec![Scalar::Int; 4]),
+            inputs: vec![
+                Port {
+                    name: "__grad_acc".to_owned(),
+                    ty: PortType {
+                        element: Type::IVec4,
+                        shape: Shape::Rows,
+                        schema: Schema::new(vec![Scalar::Int; 4]),
+                    },
                 },
-            }],
+                Port {
+                    name: "__grad_like".to_owned(),
+                    ty: PortType {
+                        element: target_port.ty.element,
+                        shape: target_port.ty.shape,
+                        schema: Schema::new(target_port.ty.schema.scalars().to_vec()),
+                    },
+                },
+            ],
             params: Vec::new(),
             outputs: vec![Port {
                 name: "__grad_out".to_owned(),

@@ -31,6 +31,9 @@ use crate::{
     Source,
 };
 
+pub use crate::adjoint_expand::{ExpandedAdjoints, expand_adjoints};
+use crate::adjoint_expand::{flat_type_for_logical, logical_scalars};
+
 /// A quantity in a [`Graph`] to differentiate with respect to.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum GradTarget {
@@ -241,18 +244,20 @@ impl From<HostError> for GraphAdjointError {
 
 /// Prepared, detached VJP Kernels cached per `(KernelId, Generation, Target)`.
 #[derive(Clone)]
-struct CompiledAdjoint {
-    kind: AdjointKind,
-    cotangents_first: bool,
-    vjp: Arc<KernelVersion>,
-    reconstruct: Option<Arc<KernelVersion>>,
+pub(crate) struct CompiledAdjoint {
+    pub(crate) kind: AdjointKind,
+    pub(crate) cotangents_first: bool,
+    pub(crate) vjp: Arc<KernelVersion>,
+    pub(crate) reconstruct: Option<Arc<KernelVersion>>,
 }
 
-/// Reusable cache of prepared VJP Kernels and on-device fan-out add Kernels.
+/// Reusable cache of prepared VJP Kernels, on-device fan-out add Kernels, and
+/// synthesized graph-expansion helper Kernels.
 #[derive(Default)]
 pub struct AdjointCache {
     vjps: HashMap<(KernelId, Generation, AdjointTarget), CompiledAdjoint>,
     adders: HashMap<(Shape, Vec<Scalar>), Arc<KernelVersion>>,
+    pub(crate) helpers: HashMap<u64, Arc<KernelVersion>>,
 }
 
 impl AdjointCache {
@@ -265,9 +270,10 @@ impl AdjointCache {
     pub fn clear(&mut self) {
         self.vjps.clear();
         self.adders.clear();
+        self.helpers.clear();
     }
 
-    fn get_or_prepare_vjp(
+    pub(crate) fn get_or_prepare_vjp(
         &mut self,
         node: &NodeId,
         version: &Arc<KernelVersion>,
@@ -314,7 +320,7 @@ impl AdjointCache {
 
     /// Prepares (or retrieves) a pointwise `Mode::Map` Kernel adding two
     /// identically laid out Fields on-device (for fan-out gradient accumulation).
-    fn get_or_prepare_adder(
+    pub(crate) fn get_or_prepare_adder(
         &mut self,
         shape: Shape,
         schema: &Schema,
@@ -428,7 +434,7 @@ pub fn execute_adjoint_kernel(
 
             let recon_ver = compiled.reconstruct.as_ref().expect("reconstruct module");
             let recon_inv = Invocation {
-                inputs: vec![accumulated],
+                inputs: vec![accumulated, target_handle],
                 params: Vec::new(),
                 domain: target_domain,
                 context: fwd_invocation.context,
@@ -459,6 +465,57 @@ pub fn differentiate_graph(
     seed: GradSeed,
     targets: &[GradTarget],
 ) -> Result<GraphGradients, GraphAdjointError> {
+    // If the graph contains `.esn` `grad` nodes, expand them into concrete IR
+    // VJP nodes first so `op: "grad"` works seamlessly (including 2nd-order AD).
+    if graph.has_adjoints()
+        && let Some(exp) = expand_adjoints(graph, runtime, cache, externals)?
+    {
+        let mut mapped_seed = seed;
+        if let Some((n, p)) = exp
+            .port_aliases
+            .get(&(mapped_seed.node.clone(), mapped_seed.port.clone()))
+        {
+            mapped_seed.node = n.clone();
+            mapped_seed.port = p.clone();
+        }
+        let mapped_targets: Vec<GradTarget> = targets
+            .iter()
+            .map(|t| match t {
+                GradTarget::NodeOutput { node, port } => {
+                    if let Some((n, p)) = exp.port_aliases.get(&(node.clone(), port.clone())) {
+                        GradTarget::NodeOutput {
+                            node: n.clone(),
+                            port: p.clone(),
+                        }
+                    } else {
+                        t.clone()
+                    }
+                }
+                other => other.clone(),
+            })
+            .collect();
+        let mut grads = differentiate_graph(
+            evaluator,
+            &exp.graph,
+            runtime,
+            cache,
+            externals,
+            context,
+            params,
+            mapped_seed,
+            &mapped_targets,
+        )?;
+        // Remap aliased Field gradient keys back to the caller's original targets.
+        let mut remapped_fields = BTreeMap::new();
+        for (orig, mapped) in targets.iter().zip(&mapped_targets) {
+            if let Some(h) = grads.fields.remove(mapped) {
+                remapped_fields.insert(orig.clone(), h);
+            }
+        }
+        grads.fields = remapped_fields;
+        return Ok(grads);
+    }
+
     let order = graph.order()?;
     let by_id = graph.index();
     let Some(&seed_idx) = by_id.get(&seed.node) else {
@@ -1246,28 +1303,9 @@ fn build_field_add_module(
     shape: Shape,
     schema: &Schema,
 ) -> Result<entelechy_ir::Validated, GraphAdjointError> {
-    let scalars = schema.scalars();
-    let (elem_ty, structs) = match scalars {
-        [Scalar::Float] => (Type::Float, Vec::new()),
-        [Scalar::Double] => (Type::Double, Vec::new()),
-        [Scalar::Float, Scalar::Float] => (Type::Vec2, Vec::new()),
-        [Scalar::Float, Scalar::Float, Scalar::Float] => (Type::Vec3, Vec::new()),
-        [Scalar::Float, Scalar::Float, Scalar::Float, Scalar::Float] => (Type::Vec4, Vec::new()),
-        _ => {
-            let fields = scalars
-                .iter()
-                .enumerate()
-                .map(|(k, &s)| entelechy_ir::Field {
-                    name: format!("w{k}"),
-                    ty: Type::Scalar(s),
-                })
-                .collect();
-            (
-                Type::Struct(0),
-                vec![StructDef::record("__grad_flat", fields)],
-            )
-        }
-    };
+    let raw_scalars = schema.scalars();
+    let logical = logical_scalars(raw_scalars);
+    let (elem_ty, structs) = flat_type_for_logical(&logical);
 
     let mut body = Vec::new();
     let mut next = 0u32;
@@ -1282,8 +1320,8 @@ fn build_field_add_module(
     let b = push(elem_ty, Op::Sample(1));
     let res = match elem_ty {
         Type::Struct(_) => {
-            let mut parts = Vec::with_capacity(scalars.len());
-            for (k, &s) in scalars.iter().enumerate() {
+            let mut parts = Vec::with_capacity(logical.len());
+            for (k, &s) in logical.iter().enumerate() {
                 let st = Type::Scalar(s);
                 if matches!(s, Scalar::Float | Scalar::Double) {
                     let fa = push(st, Op::Extract(a, k as u32));
@@ -1303,29 +1341,15 @@ fn build_field_add_module(
         ty: PortType {
             element: elem_ty,
             shape,
-            schema: Schema::new(scalars.to_vec()),
+            schema: Schema::new(raw_scalars.to_vec()),
         },
     };
     let mut requires = Capabilities::none();
     requires.insert(Capability::FieldRead);
     requires.insert(Capability::FieldWrite);
 
-    let sig: String = scalars
-        .iter()
-        .map(|s| match s {
-            Scalar::Float => 'f',
-            Scalar::Int => 'i',
-            Scalar::Bool => 'b',
-            Scalar::Double => 'd',
-            Scalar::Long => 'l',
-        })
-        .collect();
-    let shape_tag = match shape {
-        Shape::Rows => "rows",
-        Shape::Grid => "grid",
-        Shape::Volume => "vol",
-    };
-    let id = KernelId::new(&format!("adjoint.add_{shape_tag}_{sig}"), 1)
+    let hash = crate::adjoint_expand::hash_layout(b"add", shape, raw_scalars, &[]);
+    let id = KernelId::new(&format!("ad_syn.add_{hash:016x}"), 1)
         .map_err(|e| GraphAdjointError::Invalid(e.to_string()))?;
 
     let module = Module {

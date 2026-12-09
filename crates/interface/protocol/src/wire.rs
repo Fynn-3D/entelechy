@@ -387,28 +387,44 @@ pub(crate) fn graph_json(
             "default": value_json(&p.default),
             "value": value_json(overrides.get(&p.name).unwrap_or(&p.default)),
         })).collect::<Vec<_>>(),
-        "nodes": graph.nodes.iter().map(|node| json!({
-            "id": node.id.to_string(),
-            "kernel": node.kernel.to_string(),
-            "backend": placed(&node.id.to_string()).map(|p| p.backend),
-            "routed": placed(&node.id.to_string()).and_then(|p| p.routed.as_deref().map(str::to_owned)),
-            "inputs": node.inputs.iter().map(|(port, binding)| (port.clone(), match binding {
-                Binding::Now(s) => json!({ "kind": "now", "source": source(s) }),
-                Binding::Previous { source: s, initial, migration } => json!({ "kind": "previous", "source": source(s), "initial": source(initial), "migrate": migration.as_ref().map(ToString::to_string) }),
-            })).collect::<serde_json::Map<_, _>>(),
-            "params": node.params.iter().map(|(name, value)| (name.clone(), match value {
-                ParamValue::Literal(v) => value_json(v),
-                ParamValue::Graph(p) => json!({ "param": p }),
-            })).collect::<serde_json::Map<_, _>>(),
-            "domain": node.domain.as_ref().map(|d| match d {
-                entelechy_graph::DomainSpec::Literal(entelechy_kernel::Domain::Rows(n)) => json!([n]),
-                entelechy_graph::DomainSpec::Literal(entelechy_kernel::Domain::Grid(w, h)) => json!([w, h]),
-                entelechy_graph::DomainSpec::Literal(entelechy_kernel::Domain::Volume(w, h, d)) => json!([w, h, d]),
-                entelechy_graph::DomainSpec::Expr(expr) => json!(expr.to_string()),
-            }),
-            "async": node.is_async,
-            "awake": node.awake.iter().map(|a| json!({ "source": source(&a.source), "row": a.row })).collect::<Vec<_>>(),
-        })).collect::<Vec<_>>(),
+        "nodes": graph.nodes.iter().map(|node| {
+            let mut obj = json!({
+                "id": node.id.to_string(),
+                "kernel": if graph.adjoint(&node.id).is_some() {
+                    "grad".to_owned()
+                } else {
+                    node.kernel.to_string()
+                },
+                "backend": placed(&node.id.to_string()).map(|p| p.backend),
+                "routed": placed(&node.id.to_string()).and_then(|p| p.routed.as_deref().map(str::to_owned)),
+                "inputs": node.inputs.iter().map(|(port, binding)| (port.clone(), match binding {
+                    Binding::Now(s) => json!({ "kind": "now", "source": source(s) }),
+                    Binding::Previous { source: s, initial, migration } => json!({ "kind": "previous", "source": source(s), "initial": source(initial), "migrate": migration.as_ref().map(ToString::to_string) }),
+                })).collect::<serde_json::Map<_, _>>(),
+                "params": node.params.iter().map(|(name, value)| (name.clone(), match value {
+                    ParamValue::Literal(v) => value_json(v),
+                    ParamValue::Graph(p) => json!({ "param": p }),
+                })).collect::<serde_json::Map<_, _>>(),
+                "domain": node.domain.as_ref().map(|d| match d {
+                    entelechy_graph::DomainSpec::Literal(entelechy_kernel::Domain::Rows(n)) => json!([n]),
+                    entelechy_graph::DomainSpec::Literal(entelechy_kernel::Domain::Grid(w, h)) => json!([w, h]),
+                    entelechy_graph::DomainSpec::Literal(entelechy_kernel::Domain::Volume(w, h, d)) => json!([w, h, d]),
+                    entelechy_graph::DomainSpec::Expr(expr) => json!(expr.to_string()),
+                }),
+                "async": node.is_async,
+                "awake": node.awake.iter().map(|a| json!({ "source": source(&a.source), "row": a.row })).collect::<Vec<_>>(),
+            });
+            if let Some(adj) = graph.adjoint(&node.id) {
+                obj["adjoint"] = json!({
+                    "of": entelechy_graph::Graph::adjoint_of(node).map(source),
+                    "cotangent": entelechy_graph::Graph::adjoint_cotangent(node).map(source),
+                    "field": adj.field,
+                    "weight": adj.weight,
+                    "targets": adj.targets,
+                });
+            }
+            obj
+        }).collect::<Vec<_>>(),
         "outputs": graph.outputs.iter().map(|(name, s)| {
             let device = devices.iter().find(|d| d.output == *name).map(|d| d.device.as_str());
             json!({ "name": name, "source": source(s), "to": device })

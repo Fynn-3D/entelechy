@@ -9,6 +9,7 @@
 //! The Graph binds nodes by id; it never sees source or Kernel bodies.
 
 pub mod adjoint;
+mod adjoint_expand;
 mod domain;
 mod evaluate;
 mod hash;
@@ -360,6 +361,30 @@ pub struct Reads {
     pub committed: Vec<NodeId>,
 }
 
+/// Synthetic `KernelId` tag carried by in-graph reverse-mode differentiation
+/// nodes (`node g: grad { ... }`) prior to adjoint expansion.
+pub const GRAD_KERNEL: &str = "native.grad@1";
+
+/// Specification of an in-graph reverse-mode automatic differentiation node
+/// (`node g: grad { of <- loss.result; wrt <- weights.result; }`).
+///
+/// The `of`, optional `cotangent`, and differentiation target [`Source`]s live
+/// in [`Node::inputs`] under `"of"`, `"cotangent"`, and `"wrt:<port>"` so
+/// sub-graph aliasing, fallback substitution, topological ordering, and
+/// reachability always stay consistent with normal nodes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AdjointNode {
+    /// Optional scalar field or channel name to seed when `cotangent` is
+    /// omitted (e.g. `"sum"`, `"r"`, `"pos.y"`).
+    pub field: Option<String>,
+    /// Scalar multiplier applied to the seeded cotangent when `cotangent` is
+    /// omitted (`1.0` by default).
+    pub weight: f64,
+    /// Output port names in authored order; each port reads its target
+    /// [`Source`] from `Node::inputs["wrt:<port>"]`.
+    pub targets: Vec<String>,
+}
+
 /// A graph document.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Graph {
@@ -394,6 +419,9 @@ pub struct Graph {
     /// Each node placed `times = N` (N at least one), by its name, to the
     /// node of its last time, `name/N`, which `name.port` means.
     pub repeated: Vec<(String, NodeId)>,
+    /// In-graph reverse-mode differentiation nodes (`node g: grad { ... }`),
+    /// keyed by node id. Empty for graphs without `grad` nodes.
+    pub adjoints: BTreeMap<NodeId, AdjointNode>,
 }
 
 /// Structural problems with a graph.
@@ -481,6 +509,41 @@ impl fmt::Display for GraphError {
 impl std::error::Error for GraphError {}
 
 impl Graph {
+    /// Whether this graph contains any `grad` differentiation nodes.
+    pub fn has_adjoints(&self) -> bool {
+        !self.adjoints.is_empty()
+    }
+
+    /// The [`AdjointNode`] specification for `id`, if `id` is a `grad` node.
+    pub fn adjoint(&self, id: &NodeId) -> Option<&AdjointNode> {
+        self.adjoints.get(id)
+    }
+
+    /// The `of` source differentiated by `grad` node `node`, if present.
+    pub fn adjoint_of(node: &Node) -> Option<&Source> {
+        match node.inputs.get("of") {
+            Some(Binding::Now(src)) => Some(src),
+            _ => None,
+        }
+    }
+
+    /// The optional explicit `cotangent` source of `grad` node `node`.
+    pub fn adjoint_cotangent(node: &Node) -> Option<&Source> {
+        match node.inputs.get("cotangent") {
+            Some(Binding::Now(src)) => Some(src),
+            _ => None,
+        }
+    }
+
+    /// The differentiation target source for output port `port` of `grad` node
+    /// `node`.
+    pub fn adjoint_target<'a>(node: &'a Node, port: &str) -> Option<&'a Source> {
+        let key = format!("wrt:{port}");
+        match node.inputs.get(&key) {
+            Some(Binding::Now(src)) => Some(src),
+            _ => None,
+        }
+    }
     /// The node and port that produce what `node.port` names: a node's
     /// own port; a repeated node's last time's (`grow.result` is
     /// `grow/12.result`); a placed graph's output (`kept.count`), by the

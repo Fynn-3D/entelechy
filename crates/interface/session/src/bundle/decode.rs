@@ -854,6 +854,7 @@ impl<'a> Reader<'a> {
             fallbacks,
             placed,
             repeated,
+            adjoints: BTreeMap::new(),
         })
     }
 

@@ -113,11 +113,14 @@ fn run_adjoint_both(
                 "JIT and CPU fixed-point IVec4 scatter accumulators must be bit-identical"
             );
             let recon = adj.reconstruct.as_ref().unwrap();
-            let acc_in = vec![(
-                Schema::new(vec![Scalar::Int; 4]),
-                Domain::Rows(acc_len as u32),
-                jit_acc,
-            )];
+            let acc_in = vec![
+                (
+                    Schema::new(vec![Scalar::Int; 4]),
+                    Domain::Rows(acc_len as u32),
+                    jit_acc,
+                ),
+                fwd_inputs[in_idx as usize].clone(),
+            ];
             run_on_both(recon, &acc_in, Vec::new(), target_dom)
         }
     }

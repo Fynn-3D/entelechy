@@ -26,8 +26,8 @@ use entelechy_language::{
 };
 
 use entelechy_graph::{
-    Awake, Binding, DomainExpr, DomainSpec, Graph, GraphParam, Node, NodeId, ParamValue,
-    Requirement, Source,
+    AdjointNode, Awake, Binding, DomainExpr, DomainSpec, GRAD_KERNEL, Graph, GraphParam, Node,
+    NodeId, ParamValue, Requirement, Source,
 };
 
 /// The port type an alias stands for, following aliases to the end.
@@ -566,6 +566,7 @@ fn lower(
                 fallbacks: Vec::new(),
                 placed: Vec::new(),
                 repeated: Vec::new(),
+                adjoints: BTreeMap::new(),
             },
             files: Files::default(),
             inline: Vec::new(),
@@ -1764,6 +1765,7 @@ impl Lowering<'_, '_> {
             let mut node_params = BTreeMap::new();
             let mut domain = None;
             let mut is_async = false;
+            let mut grad_field: Option<(String, Span)> = None;
             // What the node is awake by: its placement's, then its own.
             let mut awake: Vec<Awake> = placement.map(|p| p.awake.clone()).unwrap_or_default();
             let mut own_awake: Vec<Awake> = Vec::new();
@@ -1791,6 +1793,14 @@ impl Lowering<'_, '_> {
                     }
                     NodeMember::Set(name, expr) if name.value == "awake" => {
                         own_awake.push(place.awake(expr)?);
+                    }
+                    NodeMember::Set(name, expr)
+                        if matches!(decl.kind, NodeKind::Grad) && name.value == "field" =>
+                    {
+                        let field_name = grad_field_path(expr)?;
+                        if grad_field.replace((field_name, name.span)).is_some() {
+                            return Err(error(name.span, "`field` is set twice"));
+                        }
                     }
                     NodeMember::Set(name, expr) => {
                         if node_params
@@ -2175,6 +2185,152 @@ impl Lowering<'_, '_> {
                         .placed
                         .push((id.0.to_string(), outputs.clone()));
                     aliases.insert(id.0.to_string(), outputs);
+                }
+                NodeKind::Grad => {
+                    if domain.is_some() {
+                        return Err(error(
+                            decl.name.span,
+                            "a `grad` node takes no `domain`; each gradient inherits its target's domain",
+                        ));
+                    }
+                    if is_async {
+                        return Err(error(decl.name.span, "a `grad` node takes no `async`"));
+                    }
+                    let mut weight_value = 1.0f64;
+                    let mut weight_set = false;
+                    for (pname, pval) in &node_params {
+                        if pname != "weight" {
+                            return Err(error(
+                                decl.name.span,
+                                format!(
+                                    "a `grad` node takes only `field` and `weight` settings, not `{pname}`"
+                                ),
+                            ));
+                        }
+                        let ParamValue::Literal(val) = pval else {
+                            return Err(error(
+                                decl.name.span,
+                                "`weight` on a `grad` node must be a finite numeric literal",
+                            ));
+                        };
+                        let w = match *val {
+                            Value::Float(v) => f64::from(v),
+                            Value::Double(v) => v,
+                            Value::Int(n) => f64::from(n),
+                            Value::Long(n) => n as f64,
+                            _ => {
+                                return Err(error(
+                                    decl.name.span,
+                                    "`weight` on a `grad` node must be a number",
+                                ));
+                            }
+                        };
+                        if !w.is_finite() {
+                            return Err(error(
+                                decl.name.span,
+                                "`weight` on a `grad` node must be finite",
+                            ));
+                        }
+                        weight_value = w;
+                        weight_set = true;
+                    }
+                    let Some(of_binding) = inputs.remove("of") else {
+                        return Err(error(
+                            decl.name.span,
+                            "a `grad` node needs `of <- source;`, the output to differentiate",
+                        ));
+                    };
+                    let Binding::Now(of_source) = of_binding else {
+                        return Err(error(
+                            decl.name.span,
+                            "`of` on a `grad` node must use `<-`, not `<~`",
+                        ));
+                    };
+                    let cotangent_source = match inputs.remove("cotangent") {
+                        None => None,
+                        Some(Binding::Now(src)) => Some(src),
+                        Some(Binding::Previous { .. }) => {
+                            return Err(error(
+                                decl.name.span,
+                                "`cotangent` on a `grad` node must use `<-`, not `<~`",
+                            ));
+                        }
+                    };
+                    if cotangent_source.is_some() && (grad_field.is_some() || weight_set) {
+                        return Err(error(
+                            decl.name.span,
+                            "a `grad` node takes either `cotangent <- ...` or `field`/`weight`, not both",
+                        ));
+                    }
+                    let mut grad_inputs = BTreeMap::new();
+                    grad_inputs.insert("of".to_owned(), Binding::Now(of_source));
+                    if let Some(cot) = cotangent_source {
+                        grad_inputs.insert("cotangent".to_owned(), Binding::Now(cot));
+                    }
+                    // Preserve authored order of target bindings so outputs are deterministic.
+                    let mut targets: Vec<String> = Vec::new();
+                    for member in &decl.members {
+                        let port_name = match member {
+                            NodeMember::Bind(p, _) | NodeMember::Previous { port: p, .. } => {
+                                &p.value
+                            }
+                            _ => continue,
+                        };
+                        if port_name == "of" || port_name == "cotangent" {
+                            continue;
+                        }
+                        let Some(binding) = inputs.remove(port_name.as_str()) else {
+                            continue;
+                        };
+                        let Binding::Now(target_src) = binding else {
+                            return Err(error(
+                                decl.name.span,
+                                format!(
+                                    "target `{port_name}` on a `grad` node must use `<-`, not `<~`"
+                                ),
+                            ));
+                        };
+                        let out_port = if port_name == "wrt" {
+                            "result".to_owned()
+                        } else {
+                            port_name.clone()
+                        };
+                        if targets.contains(&out_port) {
+                            return Err(error(
+                                decl.name.span,
+                                format!(
+                                    "output port `{out_port}` is declared twice on `grad` node `{}` (note `wrt` produces `result`)",
+                                    decl.name.value
+                                ),
+                            ));
+                        }
+                        grad_inputs.insert(format!("wrt:{out_port}"), Binding::Now(target_src));
+                        targets.push(out_port);
+                    }
+                    if targets.is_empty() {
+                        return Err(error(
+                            decl.name.span,
+                            "a `grad` node needs at least one target such as `wrt <- node.port;`",
+                        ));
+                    }
+                    self.out.graph.adjoints.insert(
+                        id.clone(),
+                        AdjointNode {
+                            field: grad_field.map(|(name, _)| name),
+                            weight: weight_value,
+                            targets,
+                        },
+                    );
+                    self.out.graph.nodes.push(Node {
+                        at: Some(written_at(path, decl.name.span)),
+                        id,
+                        kernel: GRAD_KERNEL.parse().expect("valid grad kernel id"),
+                        inputs: grad_inputs,
+                        params: BTreeMap::new(),
+                        domain: None,
+                        is_async: false,
+                        awake: awake.clone(),
+                    });
                 }
             }
         }
@@ -3401,6 +3557,40 @@ impl std::fmt::Display for Printed<'_> {
         }
         for node in &self.0.nodes {
             writeln!(f)?;
+            if let Some(adj) = self.0.adjoints.get(&node.id) {
+                writeln!(f, "node {}: grad {{", node.id)?;
+                if let Some(of) = Graph::adjoint_of(node) {
+                    writeln!(f, "    of <- {of};")?;
+                }
+                if let Some(cot) = Graph::adjoint_cotangent(node) {
+                    writeln!(f, "    cotangent <- {cot};")?;
+                }
+                if let Some(field) = &adj.field {
+                    writeln!(f, "    field = {field};")?;
+                }
+                if adj.weight != 1.0 {
+                    writeln!(
+                        f,
+                        "    weight = {};",
+                        literal_text(&Value::Float(adj.weight as f32))
+                    )?;
+                }
+                for port in &adj.targets {
+                    if let Some(src) = Graph::adjoint_target(node, port) {
+                        let label = if port == "result" {
+                            "wrt"
+                        } else {
+                            port.as_str()
+                        };
+                        writeln!(f, "    {label} <- {src};")?;
+                    }
+                }
+                for awake in &node.awake {
+                    writeln!(f, "    awake = value({}, {});", awake.source, awake.row)?;
+                }
+                writeln!(f, "}}")?;
+                continue;
+            }
             writeln!(f, "node {}: {} {{", node.id, node.kernel)?;
             for (port, binding) in &node.inputs {
                 writeln!(f, "    {port} {binding};")?;
@@ -3429,6 +3619,22 @@ impl std::fmt::Display for Printed<'_> {
             writeln!(f, "output {name} <- {source};")?;
         }
         Ok(())
+    }
+}
+
+/// Extracts a dotted scalar field path (such as `sum`, `r`, or `pos.y`) from
+/// a `field = ...;` expression on a `grad` node.
+fn grad_field_path(expr: &Expr) -> Result<String, DocumentError> {
+    match &expr.kind {
+        ExprKind::Name(name) => Ok(name.clone()),
+        ExprKind::Member(base, field) => {
+            let prefix = grad_field_path(base)?;
+            Ok(format!("{prefix}.{field}"))
+        }
+        _ => Err(error(
+            expr.span,
+            "`field` on a `grad` node names a scalar field or channel such as `sum`, `r`, or `pos.y`",
+        )),
     }
 }
 

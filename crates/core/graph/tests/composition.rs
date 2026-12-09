@@ -197,6 +197,7 @@ fn graph(nodes: Vec<Node>, output: &str) -> Graph {
         fallbacks: vec![],
         placed: vec![],
         repeated: vec![],
+        adjoints: BTreeMap::new(),
     }
 }
 

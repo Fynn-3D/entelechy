@@ -671,6 +671,7 @@ kernel ad.mse@1 {
         fallbacks: Vec::new(),
         placed: Vec::new(),
         repeated: Vec::new(),
+        adjoints: BTreeMap::new(),
         nodes: vec![
             Node {
                 id: NodeId::from("a"),

@@ -451,7 +451,8 @@ impl Document {
                 NodeKind::Reference(_)
                 | NodeKind::SubGraph(_)
                 | NodeKind::Font(_)
-                | NodeKind::Files(_) => {}
+                | NodeKind::Files(_)
+                | NodeKind::Grad => {}
             }
             for member in &node.members {
                 if let NodeMember::Set(_, value) = member {

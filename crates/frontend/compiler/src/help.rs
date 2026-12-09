@@ -546,6 +546,12 @@ pub fn forms() -> Vec<Form> {
             "A font file's glyphs as the Host reads them, for the characters `codes` (a `Rows<Int>` of code points) held when last evaluated, so a frame later: `g.glyphs` a row a code in order (`code: Int; advance: Int; first: Int; count: Int; lo: Vec2; hi: Vec2`, the advance in the font's units, the box in ems; a code the font lacks -1), `g.outlines` their outlines' line segments in ems, y up (`Rows<Vec4>`), `g.metrics` one row (`units: Int; ascent: Float; descent: Float; gap: Float`). Read again when `codes` or the file changes.",
         ),
         form(
+            "grad",
+            "graph",
+            "node g: grad { of <- loss.result; wrt <- weights.result; }",
+            "Reverse-mode automatic differentiation inside the Graph: differentiates `of` back across the active single-frame subgraph to `wrt` (exposed as `g.result`) or any named target ports (`dw <- w.result; dp <- p.result;` exposed as `g.dw`, `g.dp`). Optional `cotangent <- dloss.result;` supplies an upstream cotangent Field; otherwise seeds `weight` (default `1`) across `field` (a scalar field/channel name such as `sum`, `r`, or `pos.y`, or all floating-point fields when omitted). Runs natively on CPU, JIT, and GPU, and automatically recompiles VJP Kernels when upstream laws are hot-reloaded.",
+        ),
+        form(
             "previous",
             "graph",
             "port <~ node.output from initial [migrate id@v];",

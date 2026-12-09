@@ -716,6 +716,17 @@ impl Session {
 
         let static_chars = self.static_font_chars(&graph, &files);
 
+        // Expand any `.esn` `grad` nodes into concrete VJP / helper IR nodes so
+        // standalone bundles (web, desktop, mobile) execute them natively.
+        if graph.has_adjoints()
+            && let Some(expanded) = self
+                .evaluator
+                .expand_graph(&graph, &mut self.runtime, self.backing.handles())
+                .map_err(|e| e.to_string())?
+        {
+            graph = (*expanded).clone();
+        }
+
         // Pre-specialize heavy literal-selector nodes into the bundled graph so
         // slim playback runtimes receive pruned Kernels directly without linking
         // or running the IR optimizer at startup.
@@ -1099,6 +1110,7 @@ impl Session {
                 fallbacks: kept_fallbacks,
                 placed: Vec::new(),
                 repeated: Vec::new(),
+                adjoints: BTreeMap::new(),
             };
             let mut eval = entelechy_graph::Evaluator::new();
             let Ok(report) = eval.evaluate(

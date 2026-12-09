@@ -758,6 +758,8 @@ form fn
   fn name(a: Float) -> Float { ... }   fn name<T>(a: T) -> T { ... }
 form font
   node g: font "fonts/x.ttf" { codes <- wanted.result; }
+form grad
+  node g: grad { of <- loss.result; wrt <- weights.result; }
 form graph
   node name: graph "other.esn" { source <- src; param = 2; }
 form group

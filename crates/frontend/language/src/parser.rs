@@ -1094,6 +1094,15 @@ impl Parser {
                 members,
             });
         }
+        if self.is_keyword("grad") && !dotted {
+            self.next();
+            let members = self.node_members()?;
+            return Ok(NodeDecl {
+                name,
+                kind: NodeKind::Grad,
+                members,
+            });
+        }
         let mut kernel = self.dotted_name("a kernel id")?;
         self.expect_punct("@")?;
         match self.next() {

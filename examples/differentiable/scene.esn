@@ -1,0 +1,84 @@
+// Living Inverse Light Studio: 3D multi-light inverse rendering solved live
+// at 60+ FPS on GPU via Entelechy's native `.esn` reverse-mode `grad` node.
+//
+// Zero hand-written derivatives: `node grads: grad` automatically synthesizes
+// the reverse-mode GPU VJP through ray-sphere/floor intersections, soft shadows,
+// specular lobes, Fresnel rim lighting, and RGB light decoding, feeding
+// `neural.adam_step@1` directly inside `<~`.
+//
+// Controls:
+//   - Keys `1`, `2`, `3`: switch target studio lighting moods
+//   - Drag mouse: steer a custom specular target hotspot live
+//   - Key `R`: scramble lights back to initial mist
+use "../../packages/neural.entpkg";
+use "kernels/";
+
+param lr: Float = 0.14;
+
+node init_params: diff_light.init_params@1 { domain = 18; }
+node adam0: neural.adam_init@1 { weights <- init_params.result; }
+node target0: diff_light.target_init@1 { domain = 1; }
+node hist0: diff_light.hist_init@1 { domain = 64; }
+
+node target_state: diff_light.target_step@1 {
+    prev <~ target_state.result from target0.result;
+}
+
+node target: diff_light.render_target@1 {
+    state <- target_state.result;
+    domain = vec2(32, 32);
+}
+
+node params_prev: neural.adam_weights@1 {
+    state <~ adam_out.result from adam0.result;
+}
+
+node loss_prev: diff_light.loss@1 {
+    target <- target.result;
+    params <- params_prev.result;
+}
+
+node grads: grad {
+    of <- loss_prev.result;
+    wrt <- params_prev.result;
+}
+
+node adam: neural.adam_step@1 {
+    state <~ adam_out.result from adam0.result;
+    grads <- grads.result;
+    lr = lr;
+    beta1 = 0.85;
+    beta2 = 0.98;
+    grad_clip = 4.0;
+    scale = 1.0;
+}
+
+node adam_out: diff_light.maybe_reset@1 {
+    adam <- adam.result;
+    init_adam <- adam0.result;
+    state <- target_state.result;
+}
+
+node params: neural.adam_weights@1 {
+    state <- adam_out.result;
+}
+
+node loss: diff_light.loss@1 {
+    target <- target.result;
+    params <- params.result;
+}
+
+node hist: diff_light.hist_step@1 {
+    prev <~ hist.result from hist0.result;
+    loss <- loss.result;
+}
+
+node view: diff_light.render@1 {
+    params <- params.result;
+    state <- target_state.result;
+    hist <- hist.result;
+    domain = window();
+}
+
+output result <- view.result;
+output loss <- loss.result;

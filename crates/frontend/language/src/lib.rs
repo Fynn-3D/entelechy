@@ -431,6 +431,9 @@ pub enum NodeKind {
         /// The directory.
         dir: Spanned<String>,
     },
+    /// Reverse-mode automatic differentiation over the active single-frame
+    /// subgraph: `node g: grad { of <- loss.result; wrt <- weights.result; }`.
+    Grad,
 }
 
 /// One line inside a reference node's block.
@@ -1143,6 +1146,7 @@ pub fn definitions(document: &Document) -> Vec<Definition> {
             NodeKind::Files(path) => format!("files \"{}\"", path.value),
             NodeKind::Fields { ty, dir } => format!("{} fields \"{}\"", ty.value, dir.value),
             NodeKind::Fill(ty) => ty.value.clone(),
+            NodeKind::Grad => "grad".to_owned(),
         };
         found.push(Definition {
             span: node.name.span,

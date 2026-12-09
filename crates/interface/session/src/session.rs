@@ -1102,7 +1102,12 @@ impl Session {
         node: &entelechy_graph::NodeId,
         port: &str,
     ) -> Result<(), EvaluateError> {
-        let (producer, _) = self.producer(node, port);
+        let (producer, port_name) = self.producer(node, port);
+        let producer = self
+            .evaluator
+            .resolve_port_alias(&producer, &port_name)
+            .map(|(n, _)| n)
+            .unwrap_or(producer);
         if self.evaluator.is_cold(&producer) {
             let graph = self.backing.graph().ok_or_else(no_scene)?;
             let context = self.last_context;
