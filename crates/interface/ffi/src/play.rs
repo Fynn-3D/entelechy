@@ -308,6 +308,7 @@ pub unsafe extern "C" fn entelechy_play_present(
             height: panel.height,
             centered: panel.centered,
             origin: panel.origin,
+            keyed: false,
             reticle: None,
         });
         match s.present_on(&canvas, picture, overlay) {

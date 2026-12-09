@@ -155,6 +155,11 @@ const COMMANDS: &[CommandSpec] = &[
         summary: "toggle F10 timing telemetry HUD",
     },
     CommandSpec {
+        name: "pen",
+        usage: "pen [on|off|undo|clear|all|color]",
+        summary: "toggle native Atom Pen viewport annotations (f4)",
+    },
+    CommandSpec {
         name: "help",
         usage: "help [command]",
         summary: "show command palette reference",
@@ -808,6 +813,27 @@ impl CommandPalette {
                 }
                 out
             }
+            "pen" => [
+                ("on", "arm Atom Pen mode (f4)"),
+                ("off", "disarm Atom Pen, keep strokes"),
+                ("undo", "remove latest stroke on active universe"),
+                ("clear", "clear strokes on active universe (shift+f4)"),
+                ("all", "clear strokes across all universes"),
+                ("crimson", "crimson ink (#ff3b30) and arm pen"),
+                ("gold", "solar-gold ink (#ffb000) and arm pen"),
+                ("cyan", "cyan ink (#38bdf8) and arm pen"),
+                ("emerald", "emerald ink (#34d399) and arm pen"),
+            ]
+            .into_iter()
+            .filter(|(opt, _)| opt.starts_with(&needle))
+            .map(|(opt, detail)| PaletteRow {
+                primary: format!("pen {opt}"),
+                detail: detail.to_owned(),
+                completion: Some(format!("pen {opt}")),
+                quick_exec: Some(format!("pen {opt}")),
+                active: false,
+            })
+            .collect(),
             "layout" | "pagesize" => ["1", "2", "4", "6", "9", "auto"]
                 .into_iter()
                 .filter(|opt| opt.starts_with(&needle))
@@ -962,6 +988,7 @@ impl CommandPalette {
                     | "f2"
                     | "hold"
                     | "f3"
+                    | "f4"
                     | "status"
                     | "memory"
                     | "pagesize"
@@ -1076,6 +1103,7 @@ impl CommandPalette {
                     "telemetry hud off".into()
                 }))
             }
+            "pen" | "f4" => self.cmd_pen(args, session, play),
             "help" | "?" => self.cmd_help(args),
             "quit" | "q" => Ok(DispatchResult::Quit),
             other => Err(format!("unknown command `{other}` (try `help`)")),
@@ -1719,6 +1747,79 @@ impl CommandPalette {
         })
     }
 
+    fn cmd_pen(
+        &self,
+        args: &[String],
+        session: &Session,
+        play: &mut Play,
+    ) -> Result<DispatchResult, String> {
+        let active_u = session.stage_status().focused_branch.or_else(|| {
+            session
+                .multiverse_head()
+                .and_then(|(b, ..)| b.map(str::to_owned))
+        });
+        let Some(sub) = args.first().map(|s| s.to_ascii_lowercase()) else {
+            let on = play.toggle_pen();
+            return Ok(DispatchResult::Done(if on {
+                format!("pen on · {} · drag to circle", play.pen_color().as_str())
+            } else {
+                format!(
+                    "pen off · {} stroke(s) kept",
+                    play.attention().strokes().len()
+                )
+            }));
+        };
+        match sub.as_str() {
+            "on" => {
+                play.set_pen_active(true);
+                Ok(DispatchResult::Done(format!(
+                    "pen on · {}",
+                    play.pen_color().as_str()
+                )))
+            }
+            "off" => {
+                play.set_pen_active(false);
+                Ok(DispatchResult::Done(format!(
+                    "pen off · {} stroke(s) kept",
+                    play.attention().strokes().len()
+                )))
+            }
+            "undo" => {
+                if play.pen_undo(active_u.as_deref()) {
+                    Ok(DispatchResult::Done("pen: undone latest stroke".into()))
+                } else {
+                    Ok(DispatchResult::Done("pen: no strokes to undo".into()))
+                }
+            }
+            "clear" => {
+                let all = args.get(1).is_some_and(|a| a.eq_ignore_ascii_case("all"));
+                let target = if all { None } else { active_u.as_deref() };
+                let n = play.pen_clear(target);
+                Ok(DispatchResult::Done(format!("pen: cleared {n} stroke(s)")))
+            }
+            "all" => {
+                let n = play.pen_clear(None);
+                Ok(DispatchResult::Done(format!(
+                    "pen: cleared {n} stroke(s) across all universes"
+                )))
+            }
+            other => {
+                if let Some(color) = entelechy_session::play::attention::PenColor::parse(other) {
+                    play.set_pen_color(color);
+                    play.set_pen_active(true);
+                    Ok(DispatchResult::Done(format!(
+                        "pen on · {} ink",
+                        color.as_str()
+                    )))
+                } else {
+                    Err(format!(
+                        "unknown pen action `{other}` (use on, off, undo, clear, all, crimson, gold, cyan, emerald)"
+                    ))
+                }
+            }
+        }
+    }
+
     fn cmd_help(&self, args: &[String]) -> Result<DispatchResult, String> {
         let filter = args.first().map(|s| s.to_ascii_lowercase());
         let rows: Vec<PaletteRow> = COMMANDS
@@ -1737,7 +1838,8 @@ impl CommandPalette {
             })
             .collect();
         Ok(DispatchResult::Inspect {
-            banner: "commands · f1/cmd+k palette · cmd+[/] page · f2 grid · f3 live/hold".into(),
+            banner: "commands · f1/cmd+k palette · f4 pen · cmd+[/] page · f2 grid · f3 live/hold"
+                .into(),
             rows,
         })
     }
@@ -2026,6 +2128,23 @@ output result <- pic.result;
             pal.execute_line("open examples/voxel".into(), &mut session, &mut play),
             CommandOutcome::OpenPath(PathBuf::from("examples/voxel"))
         );
+
+        // Atom Pen command palette controls (`:pen`).
+        pal.execute_line("pen gold".into(), &mut session, &mut play);
+        assert!(play.pen_active());
+        assert_eq!(
+            play.pen_color(),
+            entelechy_session::play::attention::PenColor::Gold
+        );
+        let pt =
+            entelechy_session::play::attention::AttentionPoint::from_output(4.0, 4.0, (8, 8), true);
+        play.pen_begin_at(pt, Some("dig/e".into()));
+        let _ = play.pen_end();
+        assert_eq!(play.attention().strokes().len(), 1);
+        pal.execute_line("pen undo".into(), &mut session, &mut play);
+        assert!(play.attention().strokes().is_empty());
+        pal.execute_line("pen off".into(), &mut session, &mut play);
+        assert!(!play.pen_active());
 
         // Merge + drop + quit.
         pal.execute_line("merge dig/a main".into(), &mut session, &mut play);

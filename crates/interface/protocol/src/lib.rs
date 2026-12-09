@@ -3317,6 +3317,54 @@ output cam <- cam.result;
         assert!(cleared.get("mark").is_none());
         assert!(play.active_reticle().is_none());
 
+        // Native Atom Pen stroke: circle around (32, 16), verify auto-probe,
+        // PNG stroke burn-in, summary reporting, and `clear_strokes`.
+        play.set_pen_active(true);
+        for i in 0..12 {
+            let a = (i as f32 / 12.0) * std::f32::consts::TAU * 0.92;
+            let pt = entelechy_session::play::attention::AttentionPoint::from_output(
+                32.0 + 10.0 * a.cos(),
+                16.0 + 10.0 * a.sin(),
+                (64, 64),
+                true,
+            );
+            if i == 0 {
+                play.pen_begin_at(pt, None);
+            } else {
+                play.pen_move_at(pt);
+            }
+        }
+        let committed = play.pen_end().expect("stroke committed");
+        assert!(committed.closed);
+        let pen_summary = crate::attention::summary_json(&play);
+        assert_eq!(pen_summary["pen_active"], true);
+        assert_eq!(pen_summary["stroke_count"], 1);
+        assert_eq!(pen_summary["last_stroke"]["id"], 1);
+
+        let pen_req = json!({
+            "op": "attention",
+            "probe": true,
+            "crop": 32,
+            "clear_strokes": true,
+        });
+        assert!(ops::check(&pen_req).is_ok());
+        let pen_ans = crate::attention::handle_window(
+            &mut session,
+            &mut play,
+            view,
+            Some(shown.picture),
+            &pen_req,
+        )
+        .expect("atom pen attention op succeeds");
+        assert_eq!(pen_ans["pen_active"], true);
+        assert_eq!(pen_ans["probe"]["source"], "stroke");
+        assert_eq!(pen_ans["probe"]["stroke_id"], 1);
+        assert_eq!(pen_ans["crop"]["strokes_drawn"], 1);
+        assert_eq!(pen_ans["strokes_cleared"], 1);
+        assert_eq!(pen_ans["strokes"], json!([]));
+        assert!(play.attention().strokes().is_empty());
+        play.set_pen_active(false);
+
         // Verify MCP tool schema exposes `attention` AND promotes `crop.data` to native `image/png`.
         struct LocalAttentionHost(Session);
         impl crate::mcp::McpHost for LocalAttentionHost {

@@ -13,6 +13,16 @@ use entelechy_rules::placement::Placement;
 /// Maximum number of recent semantic interaction events retained in memory.
 pub const MAX_ATTENTION_EVENTS: usize = 16;
 
+/// Maximum number of points stored in one Atom Pen stroke.
+pub const MAX_STROKE_POINTS: usize = 128;
+
+/// Maximum number of committed Atom Pen strokes retained simultaneously.
+pub const MAX_STROKES: usize = 16;
+
+/// Minimum squared distance (in output pixels) between consecutive Atom Pen
+/// samples so freehand loops stay smooth and compact.
+const STROKE_SAMPLE_DIST_SQ: f32 = 6.25;
+
 /// Squared distance (in output pixels) past which a pointer press + move
 /// graduates from a point-click to a drag gesture.
 const DRAG_THRESHOLD_SQ: f32 = 16.0;
@@ -69,6 +79,130 @@ impl AttentionPoint {
             u,
             v,
             inside: true,
+        }
+    }
+
+    /// Reprojects this point into physical window coordinates inside `place`.
+    pub fn to_window(self, place: &Placement) -> (f32, f32) {
+        (
+            place.x as f32 + self.u * place.width as f32,
+            place.y as f32 + self.v * place.height as f32,
+        )
+    }
+}
+
+/// Ink color palette for the native viewport Atom Pen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PenColor {
+    /// High-contrast crimson ink (`#FF3B30`, default).
+    #[default]
+    Crimson,
+    /// Solar-Gold ink (`#FFB000`).
+    Gold,
+    /// Electric cyan ink (`#38BDF8`).
+    Cyan,
+    /// Vivid emerald ink (`#34D399`).
+    Emerald,
+}
+
+impl PenColor {
+    /// Canonical lowercase color name used in protocol JSON and `:pen`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Crimson => "crimson",
+            Self::Gold => "gold",
+            Self::Cyan => "cyan",
+            Self::Emerald => "emerald",
+        }
+    }
+
+    /// Parses a color name or common alias (`red`, `yellow`, `blue`, `green`).
+    pub fn parse(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "crimson" | "red" => Some(Self::Crimson),
+            "gold" | "yellow" | "amber" => Some(Self::Gold),
+            "cyan" | "blue" | "sky" => Some(Self::Cyan),
+            "emerald" | "green" | "mint" => Some(Self::Emerald),
+            _ => None,
+        }
+    }
+
+    /// Cycles to the next Atom Pen ink color.
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Crimson => Self::Gold,
+            Self::Gold => Self::Cyan,
+            Self::Cyan => Self::Emerald,
+            Self::Emerald => Self::Crimson,
+        }
+    }
+
+    /// Packed `0x00RRGGBB` sRGB color for presenter HUD overlays.
+    pub const fn rgb24(self) -> u32 {
+        match self {
+            Self::Crimson => 0x00FF_3B30,
+            Self::Gold => 0x00FF_B000,
+            Self::Cyan => 0x0038_BDF8,
+            Self::Emerald => 0x0034_D399,
+        }
+    }
+
+    /// Linear-ish RGBA color used when burning strokes onto PNG crops.
+    pub const fn rgba_f32(self) -> [f32; 4] {
+        match self {
+            Self::Crimson => [1.0, 0.231, 0.188, 1.0],
+            Self::Gold => [1.0, 0.690, 0.0, 1.0],
+            Self::Cyan => [0.220, 0.741, 0.973, 1.0],
+            Self::Emerald => [0.204, 0.827, 0.600, 1.0],
+        }
+    }
+}
+
+/// Live in-progress Atom Pen stroke while the human drags in Pen mode.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActiveStroke {
+    /// Active universe branch name when the stroke started, if any.
+    pub universe: Option<String>,
+    /// Selected ink color.
+    pub color: PenColor,
+    /// Sampled stroke polyline in output pixel + normalized UV coordinates.
+    pub points: Vec<AttentionPoint>,
+    /// Host clock timestamp when the stroke began.
+    pub started_at: f64,
+}
+
+/// Committed non-invasive viewport annotation stroke drawn by a human with the
+/// native Atom Pen (`F4`), preserved across window resizes and layout flips.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StrokeRecord {
+    /// Monotonic stroke identifier (`1`, `2`, ...), rendered on its badge.
+    pub id: u64,
+    /// Universe branch name where the stroke was drawn, if any.
+    pub universe: Option<String>,
+    /// Ink color of the stroke.
+    pub color: PenColor,
+    /// Sampled polyline points in output pixels and normalized `[0..1]` UV.
+    pub points: Vec<AttentionPoint>,
+    /// Bounding-box minimum corner `(min_x, min_y)` / `(min_u, min_v)`.
+    pub lo: AttentionPoint,
+    /// Bounding-box maximum corner `(max_x, max_y)` / `(max_u, max_v)`.
+    pub hi: AttentionPoint,
+    /// Bounding-box center used as the default probe/crop anchor.
+    pub center: AttentionPoint,
+    /// Whether the stroke formed a closed loop/lasso (or single-tap pin).
+    pub closed: bool,
+    /// Session frame index when committed.
+    pub frame: u64,
+    /// Host clock timestamp (seconds) when committed.
+    pub at: f64,
+}
+
+impl StrokeRecord {
+    /// Whether this stroke belongs to `universe` (or is universe-agnostic).
+    pub fn matches_universe(&self, universe: Option<&str>) -> bool {
+        match (self.universe.as_deref(), universe) {
+            (Some(mine), Some(active)) => mine == active,
+            _ => true,
         }
     }
 }
@@ -196,6 +330,25 @@ pub enum AttentionEventKind {
         /// Whether the window is focused.
         focused: bool,
     },
+    /// Committed Atom Pen viewport annotation stroke.
+    Stroke {
+        /// Monotonic stroke identifier.
+        id: u64,
+        /// Active universe branch name when drawn, if any.
+        universe: Option<String>,
+        /// Stroke ink color.
+        color: PenColor,
+        /// Number of recorded polyline points.
+        point_count: usize,
+        /// Bounding-box center.
+        center: AttentionPoint,
+        /// Bounding-box top-left corner.
+        lo: AttentionPoint,
+        /// Bounding-box bottom-right corner.
+        hi: AttentionPoint,
+        /// Whether the stroke formed a closed loop or pin.
+        closed: bool,
+    },
 }
 
 /// One timestamped, sequence-numbered human interaction event.
@@ -257,6 +410,12 @@ pub struct Attention {
     seq: u64,
     events: VecDeque<AttentionEvent>,
     mark: Option<AiMark>,
+    pen_active: bool,
+    pen_color: PenColor,
+    active_stroke: Option<ActiveStroke>,
+    strokes: Vec<StrokeRecord>,
+    next_stroke_id: u64,
+    pen_revision: u64,
     frame: u64,
 }
 
@@ -286,6 +445,12 @@ impl Attention {
             seq: 0,
             events: VecDeque::with_capacity(MAX_ATTENTION_EVENTS),
             mark: None,
+            pen_active: false,
+            pen_color: PenColor::Crimson,
+            active_stroke: None,
+            strokes: Vec::new(),
+            next_stroke_id: 1,
+            pen_revision: 0,
             frame: 0,
         }
     }
@@ -488,6 +653,258 @@ impl Attention {
     /// Removes any active AI attention mark.
     pub fn clear_mark(&mut self) {
         self.mark = None;
+    }
+
+    /// Whether the native Atom Pen annotation mode (`F4`) is armed.
+    pub fn pen_active(&self) -> bool {
+        self.pen_active
+    }
+
+    /// Arms or disarms the native Atom Pen mode. Disarming while a stroke is
+    /// in flight commits that stroke cleanly at `now`.
+    pub fn set_pen_active(&mut self, active: bool, now: f64) {
+        if self.pen_active == active {
+            return;
+        }
+        if !active && self.active_stroke.is_some() {
+            let _ = self.pen_end(now);
+        }
+        self.pen_active = active;
+        self.pen_revision = self.pen_revision.wrapping_add(1);
+    }
+
+    /// Selected Atom Pen ink color.
+    pub fn pen_color(&self) -> PenColor {
+        self.pen_color
+    }
+
+    /// Sets the Atom Pen ink color.
+    pub fn set_pen_color(&mut self, color: PenColor) {
+        if self.pen_color != color {
+            self.pen_color = color;
+            self.pen_revision = self.pen_revision.wrapping_add(1);
+        }
+    }
+
+    /// Cycles to the next Atom Pen ink color and returns it.
+    pub fn cycle_pen_color(&mut self) -> PenColor {
+        self.pen_color = self.pen_color.next();
+        self.pen_revision = self.pen_revision.wrapping_add(1);
+        self.pen_color
+    }
+
+    /// Monotonic revision bumped whenever Atom Pen state or strokes change.
+    pub fn pen_revision(&self) -> u64 {
+        self.pen_revision
+    }
+
+    /// Starts a new live Atom Pen stroke at `point` on `universe`.
+    pub fn pen_begin(&mut self, point: AttentionPoint, universe: Option<String>, now: f64) {
+        self.pointer = point;
+        self.last_activity_at = Some(now);
+        self.active_stroke = Some(ActiveStroke {
+            universe,
+            color: self.pen_color,
+            points: vec![point],
+            started_at: now,
+        });
+        self.pen_revision = self.pen_revision.wrapping_add(1);
+    }
+
+    /// Appends a sample to the live Atom Pen stroke when past the sample distance.
+    pub fn pen_move(&mut self, point: AttentionPoint, now: f64) {
+        self.pointer = point;
+        self.last_activity_at = Some(now);
+        let Some(stroke) = &mut self.active_stroke else {
+            return;
+        };
+        if stroke.points.len() >= MAX_STROKE_POINTS {
+            return;
+        }
+        let far_enough = match stroke.points.last() {
+            None => true,
+            Some(prev) => {
+                let dx = point.x - prev.x;
+                let dy = point.y - prev.y;
+                let du = point.u - prev.u;
+                let dv = point.v - prev.v;
+                dx * dx + dy * dy >= STROKE_SAMPLE_DIST_SQ || du * du + dv * dv >= 1.5e-5
+            }
+        };
+        if far_enough {
+            stroke.points.push(point);
+            self.pen_revision = self.pen_revision.wrapping_add(1);
+        }
+    }
+
+    /// Commits the live Atom Pen stroke, computing its bounding box, center,
+    /// and automatic loop-closure flag, and emits an `AttentionEventKind::Stroke`.
+    pub fn pen_end(&mut self, now: f64) -> Option<&StrokeRecord> {
+        let active = self.active_stroke.take()?;
+        if active.points.is_empty() {
+            self.pen_revision = self.pen_revision.wrapping_add(1);
+            return None;
+        }
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        let mut min_u = f32::INFINITY;
+        let mut min_v = f32::INFINITY;
+        let mut max_u = f32::NEG_INFINITY;
+        let mut max_v = f32::NEG_INFINITY;
+        for pt in &active.points {
+            min_x = min_x.min(pt.x);
+            min_y = min_y.min(pt.y);
+            max_x = max_x.max(pt.x);
+            max_y = max_y.max(pt.y);
+            min_u = min_u.min(pt.u);
+            min_v = min_v.min(pt.v);
+            max_u = max_u.max(pt.u);
+            max_v = max_v.max(pt.v);
+        }
+        let lo = AttentionPoint {
+            x: min_x,
+            y: min_y,
+            u: min_u,
+            v: min_v,
+            inside: true,
+        };
+        let hi = AttentionPoint {
+            x: max_x,
+            y: max_y,
+            u: max_u,
+            v: max_v,
+            inside: true,
+        };
+        let center = AttentionPoint {
+            x: (min_x + max_x) * 0.5,
+            y: (min_y + max_y) * 0.5,
+            u: ((min_u + max_u) * 0.5).clamp(0.0, 1.0),
+            v: ((min_v + max_v) * 0.5).clamp(0.0, 1.0),
+            inside: true,
+        };
+        let closed = if active.points.len() == 1 {
+            true
+        } else if active.points.len() >= 6 {
+            let mut perimeter = 0.0f32;
+            for w in active.points.windows(2) {
+                perimeter += (w[1].x - w[0].x).hypot(w[1].y - w[0].y);
+            }
+            let first = active.points[0];
+            let last = *active.points.last().unwrap_or(&first);
+            let gap = (last.x - first.x).hypot(last.y - first.y);
+            let diag = (max_x - min_x).hypot(max_y - min_y);
+            diag >= 12.0 && (gap <= (perimeter * 0.24).max(20.0) || gap <= diag * 0.42)
+        } else {
+            false
+        };
+        let id = self.next_stroke_id;
+        self.next_stroke_id += 1;
+        let record = StrokeRecord {
+            id,
+            universe: active.universe.clone(),
+            color: active.color,
+            points: active.points,
+            lo,
+            hi,
+            center,
+            closed,
+            frame: self.frame,
+            at: now,
+        };
+        if self.strokes.len() == MAX_STROKES {
+            self.strokes.remove(0);
+        }
+        self.strokes.push(record);
+        self.last_activity_at = Some(now);
+        self.pen_revision = self.pen_revision.wrapping_add(1);
+        let pushed = self.strokes.last()?;
+        let kind = AttentionEventKind::Stroke {
+            id: pushed.id,
+            universe: pushed.universe.clone(),
+            color: pushed.color,
+            point_count: pushed.points.len(),
+            center: pushed.center,
+            lo: pushed.lo,
+            hi: pushed.hi,
+            closed: pushed.closed,
+        };
+        self.push_event(now, kind);
+        self.strokes.last()
+    }
+
+    /// Removes the most recent committed stroke on `universe` (or overall when
+    /// `universe` is `None`). Returns whether a stroke was removed.
+    pub fn pen_undo(&mut self, universe: Option<&str>) -> bool {
+        let idx = match universe {
+            Some(u) => self
+                .strokes
+                .iter()
+                .rposition(|s| s.matches_universe(Some(u))),
+            None => self.strokes.len().checked_sub(1),
+        };
+        if let Some(i) = idx {
+            self.strokes.remove(i);
+            self.pen_revision = self.pen_revision.wrapping_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Clears committed strokes on `universe` (or all universes when `None`),
+    /// returning the number of strokes removed.
+    pub fn pen_clear(&mut self, universe: Option<&str>) -> usize {
+        let before = self.strokes.len();
+        match universe {
+            Some(u) => self.strokes.retain(|s| !s.matches_universe(Some(u))),
+            None => self.strokes.clear(),
+        }
+        let had_active = match (&self.active_stroke, universe) {
+            (Some(a), Some(u)) => a.universe.as_deref() == Some(u) || a.universe.is_none(),
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if had_active {
+            self.active_stroke = None;
+        }
+        let removed = before.saturating_sub(self.strokes.len());
+        if removed > 0 || had_active {
+            self.pen_revision = self.pen_revision.wrapping_add(1);
+        }
+        removed
+    }
+
+    /// Live in-progress stroke while the human is dragging, if any.
+    pub fn active_stroke(&self) -> Option<&ActiveStroke> {
+        self.active_stroke.as_ref()
+    }
+
+    /// All committed Atom Pen strokes in chronological order.
+    pub fn strokes(&self) -> &[StrokeRecord] {
+        &self.strokes
+    }
+
+    /// Most recent committed Atom Pen stroke matching `universe` (or overall
+    /// when `universe` is `None`).
+    pub fn latest_stroke(&self, universe: Option<&str>) -> Option<&StrokeRecord> {
+        self.strokes
+            .iter()
+            .rev()
+            .find(|s| s.matches_universe(universe))
+    }
+
+    /// Whether there are any committed or in-progress strokes for `universe`.
+    pub fn has_strokes_for(&self, universe: Option<&str>) -> bool {
+        if self.strokes.iter().any(|s| s.matches_universe(universe)) {
+            return true;
+        }
+        match (&self.active_stroke, universe) {
+            (Some(a), Some(u)) => a.universe.as_deref() == Some(u) || a.universe.is_none(),
+            (Some(_), None) => true,
+            (None, _) => false,
+        }
     }
 
     /// Drops an expired mark at host clock `now`; returns whether a mark
@@ -698,5 +1115,74 @@ mod tests {
         assert!(active.alpha > 0.7);
         assert!(att.active_mark(&place, (640, 360), 3.1).is_none());
         assert!(!att.expire_mark(3.1));
+    }
+
+    #[test]
+    fn atom_pen_records_closed_loop_open_line_undo_and_per_universe_clear() {
+        let mut att = Attention::new(1.0);
+        att.sync_frame(10, [1280.0, 720.0], 2.0, (640, 360));
+        att.set_pen_active(true, 1.0);
+        assert!(att.pen_active());
+        assert_eq!(att.pen_color(), PenColor::Crimson);
+
+        // Draw a rough circle on universe "voxel" around (200, 150) radius 40.
+        let steps = 16usize;
+        for i in 0..steps {
+            let a = (i as f32 / steps as f32) * std::f32::consts::TAU * 0.92;
+            let pt = AttentionPoint::from_output(
+                200.0 + 40.0 * a.cos(),
+                150.0 + 40.0 * a.sin(),
+                (640, 360),
+                true,
+            );
+            if i == 0 {
+                att.pen_begin(pt, Some("voxel".into()), 2.0);
+            } else {
+                att.pen_move(pt, 2.0 + i as f64 * 0.01);
+            }
+        }
+        let s1 = att.pen_end(2.3).expect("stroke committed").clone();
+        assert_eq!(s1.id, 1);
+        assert_eq!(s1.universe.as_deref(), Some("voxel"));
+        assert!(s1.closed, "circular gesture should auto-close");
+        assert!((s1.center.x - 200.0).abs() < 6.0);
+        assert!((s1.center.y - 150.0).abs() < 6.0);
+
+        // Draw a straight underline on universe "nebula" in Cyan.
+        assert_eq!(att.cycle_pen_color(), PenColor::Gold);
+        att.set_pen_color(PenColor::Cyan);
+        att.pen_begin(
+            AttentionPoint::from_output(100.0, 200.0, (640, 360), true),
+            Some("nebula".into()),
+            3.0,
+        );
+        for step in 1..=8 {
+            att.pen_move(
+                AttentionPoint::from_output(100.0 + step as f32 * 18.0, 200.0, (640, 360), true),
+                3.0 + step as f64 * 0.01,
+            );
+        }
+        let s2 = att.pen_end(3.2).expect("line committed").clone();
+        assert_eq!(s2.id, 2);
+        assert_eq!(s2.color, PenColor::Cyan);
+        assert!(!s2.closed, "straight line should remain open");
+        assert_eq!(att.latest_stroke(Some("voxel")).unwrap().id, 1);
+        assert_eq!(att.latest_stroke(Some("nebula")).unwrap().id, 2);
+
+        // Clearing "voxel" leaves "nebula" untouched.
+        assert_eq!(att.pen_clear(Some("voxel")), 1);
+        assert!(att.latest_stroke(Some("voxel")).is_none());
+        assert_eq!(att.latest_stroke(Some("nebula")).unwrap().id, 2);
+
+        // Undo removes remaining stroke on "nebula".
+        assert!(att.pen_undo(Some("nebula")));
+        assert!(att.strokes().is_empty());
+        assert!(
+            att.events_since(0)
+                .iter()
+                .filter(|e| matches!(e.kind, AttentionEventKind::Stroke { .. }))
+                .count()
+                == 2
+        );
     }
 }

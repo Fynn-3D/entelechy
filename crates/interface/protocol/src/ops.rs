@@ -474,7 +474,7 @@ pub fn operations() -> Vec<Operation> {
             "status",
             "The session at a glance.",
             vec![],
-            "backend, scene, watched, kernels (published Kernels), natives (the backend's native operations), nodes, loaded (whether a scene is), refused (why not, when not), failing (why the last frame failed, or null), revision (moved by every change but running), frame (the frames committed since that revision), fusion, grants, memory (`used` and `budget`, the Host's bytes; `cold`, the nodes whose outputs are let go, made again when read; where the bytes are: `host`, `device`, `kept` (resident Fields' Host copies), `spare`, `loose` (Fields nothing holds), `backends` (what each keeps of its own) and `top`, the largest Fields with what holds each), last_frame (read-only facts from the latest frame: `frame_ms`, `nodes_ms`, `device_ms`, `uploaded_bytes`, `downloaded_bytes`, `fused_groups`, `refused`, and per-node `nodes` sorted slowest-first; null before the first frame), ir_cache (process-wide validated IR cache counters: `entries`, `memory_hits`, `disk_hits`, `misses`, `pack_seeded`), prepared_cache (semantic `IrHash` backend pipeline dedup counters: `hits`, `misses`, `main_entries`, `ordered_entries`), universe (when multiverse is active: `head_branch`, `head_node`, `world_hash`, `branches`, `nodes`, optional `stage`), organ (when mounted over an organ overlay: `id`, `title`, `source`, `base_files_count`, `editable_defaults`, `overlay_files`, optional `guide`, and optional `seeded_ir_modules`), attention (when served from a live Player window: `window`, `output`, `scale`, `focused`, `paused`, `hud`, `preview`, `pointer`, `pointer_uv`, `last_click`, `last_drag`, `active_age_s`, `seq`, `mark`), versions (`entelechy`, `api`, `language`, `ir`, `package`)",
+            "backend, scene, watched, kernels (published Kernels), natives (the backend's native operations), nodes, loaded (whether a scene is), refused (why not, when not), failing (why the last frame failed, or null), revision (moved by every change but running), frame (the frames committed since that revision), fusion, grants, memory (`used` and `budget`, the Host's bytes; `cold`, the nodes whose outputs are let go, made again when read; where the bytes are: `host`, `device`, `kept` (resident Fields' Host copies), `spare`, `loose` (Fields nothing holds), `backends` (what each keeps of its own) and `top`, the largest Fields with what holds each), last_frame (read-only facts from the latest frame: `frame_ms`, `nodes_ms`, `device_ms`, `uploaded_bytes`, `downloaded_bytes`, `fused_groups`, `refused`, and per-node `nodes` sorted slowest-first; null before the first frame), ir_cache (process-wide validated IR cache counters: `entries`, `memory_hits`, `disk_hits`, `misses`, `pack_seeded`), prepared_cache (semantic `IrHash` backend pipeline dedup counters: `hits`, `misses`, `main_entries`, `ordered_entries`), universe (when multiverse is active: `head_branch`, `head_node`, `world_hash`, `branches`, `nodes`, optional `stage`), organ (when mounted over an organ overlay: `id`, `title`, `source`, `base_files_count`, `editable_defaults`, `overlay_files`, optional `guide`, and optional `seeded_ir_modules`), attention (when served from a live Player window: `window`, `output`, `scale`, `focused`, `paused`, `hud`, `preview`, `pointer`, `pointer_uv`, `last_click`, `last_drag`, `active_age_s`, `pen_active`, `pen_color`, `stroke_count`, `last_stroke`, `seq`, `mark`), versions (`entelechy`, `api`, `language`, `ir`, `package`)",
         ),
         op(
             "kernels",
@@ -1397,7 +1397,7 @@ pub fn operations() -> Vec<Operation> {
         ),
         op(
             "attention",
-            "Inspects shared human-AI viewport focus (live pointer, clicks, drags, scroll, keys, preview, pause, recent events), probes exact pixel colors and node Fields at the focus spot with an optional magnified PNG crop, and places or clears a live Solar-Gold visual reticle on the Player overlay without modifying the scene.",
+            "Inspects shared human-AI viewport focus (live pointer, clicks, drags, scroll, keys, preview, pause, Atom Pen strokes, and recent events), probes exact pixel colors and node Fields at the focus spot with an optional magnified PNG crop (with Atom Pen strokes burned in), and places or clears a live Solar-Gold visual reticle on the Player overlay without modifying the scene.",
             vec![
                 may(
                     "since",
@@ -1411,8 +1411,8 @@ pub fn operations() -> Vec<Operation> {
                 ),
                 may(
                     "target",
-                    Ty::Words(&["click", "pointer", "mark"]),
-                    "which live focus point to probe or crop (`click`, `pointer`, or `mark`; defaults to most recent click, else active mark, else pointer)",
+                    Ty::Words(&["stroke", "click", "pointer", "mark"]),
+                    "which live focus point to probe or crop (`stroke`, `click`, `pointer`, or `mark`; defaults to the newest Atom Pen stroke or click, else active mark, else pointer)",
                 ),
                 may(
                     "at",
@@ -1432,7 +1432,12 @@ pub fn operations() -> Vec<Operation> {
                 may(
                     "crop",
                     Ty::Int,
-                    "square magnified crop size in output pixels (32..=512) centered on the focus point with targeting ticks, returned as PNG",
+                    "square magnified crop size in output pixels (32..=512) centered on the focus point with targeting ticks and active Atom Pen strokes burned in, returned as PNG",
+                ),
+                may(
+                    "clear_strokes",
+                    Ty::Bool,
+                    "clear committed Atom Pen strokes on the active universe after probing/cropping (default false)",
                 ),
                 may(
                     "mark",
@@ -1451,8 +1456,8 @@ pub fn operations() -> Vec<Operation> {
                             ),
                             may(
                                 "target",
-                                Ty::Words(&["click", "pointer"]),
-                                "snap reticle to the human's latest `click` or current `pointer`",
+                                Ty::Words(&["stroke", "click", "pointer"]),
+                                "snap reticle to the human's latest Atom Pen `stroke`, `click`, or current `pointer`",
                             ),
                             may(
                                 "label",
@@ -1469,7 +1474,7 @@ pub fn operations() -> Vec<Operation> {
                     "place a live Solar-Gold visual reticle on the Player overlay, or `null` to clear it",
                 ),
             ],
-            "window (bool), window_size, output_size, scale, focused, paused, time, hud, preview, pointer_mode, pointer, dwell_s, buttons, keys, dragging, last_click, last_drag, last_wheel, last_key, active_age_s, seq, recent, mark, optional `universe` / `universe_node` / `world_hash_short` / `stage`, optional `probe` (`pixel`, `rgba`, `srgb8`, `hex`, `nodes`), and optional `crop` (`width`, `height`, `origin`, `center`, `format`: \"png\", `data`)",
+            "window (bool), window_size, output_size, scale, focused, paused, time, hud, preview, pointer_mode, pointer, dwell_s, buttons, keys, dragging, last_click, last_drag, last_wheel, last_key, active_age_s, pen_active, pen_color, strokes, optional `strokes_cleared`, seq, recent, mark, optional `universe` / `universe_node` / `world_hash_short` / `stage`, optional `probe` (`pixel`, `rgba`, `srgb8`, `hex`, `stroke_id`, `nodes`), and optional `crop` (`width`, `height`, `origin`, `center`, `strokes_drawn`, `format`: \"png\", `data`)",
         ),
         op(
             "quit",

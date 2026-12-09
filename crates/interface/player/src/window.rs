@@ -184,12 +184,12 @@ pub struct WindowRunner<H> {
     swallowed_button: Option<MouseButton>,
     modifiers: ModifiersState,
     composing: bool,
-    /// Active Multiverse Stage tile rectangles `(cell, letterboxed_image)`.
-    stage_cells: Vec<(Placement, Placement)>,
+    /// Active Multiverse Stage tile geometry `(cell, letterboxed_image, branch, output_size)`.
+    stage_cells: Vec<(Placement, Placement, String, (u32, u32))>,
     /// Last tile click `(tile_index, when)` for double-click fullscreen toggle.
     last_stage_click: Option<(usize, Instant)>,
     /// Cached alpha-keyed Multiverse Stage HUD overlay (rebuilt on layout/focus
-    /// changes and at 4 Hz for smooth ms readouts — zero alloc/upload otherwise).
+    /// changes, Atom Pen strokes, and at 4 Hz for smooth ms readouts).
     stage_overlay: Option<(StageOverlayKey, hud::Panel)>,
     /// Last time stage badge milliseconds were refreshed (4 Hz cadence).
     stage_badge_tick: Option<Instant>,
@@ -199,6 +199,14 @@ pub struct WindowRunner<H> {
     cmd: crate::cmd::CommandPalette,
     /// Cached single-universe command bar / toast overlay panel.
     cmd_overlay: Option<(CmdOverlayKey, hud::Panel)>,
+    /// Cached fullscreen alpha-keyed Atom Pen + HUD composite overlay for
+    /// single-universe mode (allocated only while Atom Pen is active or strokes exist).
+    pen_overlay: Option<(PenOverlayKey, hud::Panel)>,
+    /// Locked `(image_placement, output_size)` while actively dragging an Atom
+    /// Pen stroke so strokes never jump across Multiverse tile boundaries.
+    pen_drag: Option<(Placement, (u32, u32))>,
+    /// Whether the OS crosshair cursor is currently applied for Atom Pen mode.
+    pen_cursor_applied: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -206,9 +214,10 @@ struct StageOverlayKey {
     width: u32,
     height: u32,
     scale: u32,
-    tiles: Vec<(Placement, String, bool, bool)>,
+    tiles: Vec<(Placement, Placement, String, bool, bool)>,
     footer: Option<String>,
     cmd_rev: u64,
+    pen_rev: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -220,6 +229,29 @@ struct CmdOverlayKey {
     focused_branch: Option<String>,
     stage_page: usize,
     total_branches: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PenOverlayKey {
+    width: u32,
+    height: u32,
+    scale: u32,
+    place: Placement,
+    pen_rev: u64,
+    universe: Option<String>,
+    cmd_rev: u64,
+    has_cmd: bool,
+    hud_sig: Option<(u32, u32, u64)>,
+}
+
+fn panel_sig(pixels: &[u32]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ (pixels.len() as u64);
+    let step = (pixels.len() / 64).max(1);
+    for &p in pixels.iter().step_by(step) {
+        h ^= u64::from(p);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
 }
 
 impl<H: WindowHooks> WindowRunner<H> {
@@ -273,6 +305,9 @@ impl<H: WindowHooks> WindowRunner<H> {
             stage_badge_labels: Vec::new(),
             cmd: crate::cmd::CommandPalette::default(),
             cmd_overlay: None,
+            pen_overlay: None,
+            pen_drag: None,
+            pen_cursor_applied: false,
         }
     }
 
@@ -766,6 +801,23 @@ impl<H: WindowHooks> WindowRunner<H> {
         };
         let scale_px = view.scale.round().max(1.0) as u32;
         let cmd_rev = self.cmd.revision();
+        let pen_rev = self.play.pen_revision();
+        let tile_img_info: Vec<(Placement, (u32, u32))> = stage_frame
+            .tiles
+            .iter()
+            .map(|t| {
+                let sz = t
+                    .picture
+                    .and_then(|h| self.session.runtime().host().image_size(h).ok())
+                    .unwrap_or((0, 0));
+                let img_place = if sz.0 > 0 && sz.1 > 0 {
+                    entelechy_gpu::present::placement_in(sz.0, sz.1, t.cell)
+                } else {
+                    t.cell
+                };
+                (img_place, sz)
+            })
+            .collect();
         let overlay_key = StageOverlayKey {
             width: win_w,
             height: win_h,
@@ -777,6 +829,7 @@ impl<H: WindowHooks> WindowRunner<H> {
                 .map(|(i, t)| {
                     (
                         t.cell,
+                        tile_img_info[i].0,
                         self.stage_badge_labels.get(i).cloned().unwrap_or_default(),
                         t.focused,
                         t.error.is_some(),
@@ -785,6 +838,7 @@ impl<H: WindowHooks> WindowRunner<H> {
                 .collect(),
             footer: Some(footer.clone()),
             cmd_rev,
+            pen_rev,
         };
         let needs_rebuild = self
             .stage_overlay
@@ -808,6 +862,70 @@ impl<H: WindowHooks> WindowRunner<H> {
                 .collect();
             let mut panel =
                 hud::multiverse_overlay_with_footer(&badges, Some(&footer), win_w, win_h, scale_px);
+            if !self.play.is_standalone() {
+                let att = self.play.attention();
+                for (i, t) in stage_frame.tiles.iter().enumerate() {
+                    let img_place = tile_img_info[i].0;
+                    for stroke in att.strokes() {
+                        let on_tile = stroke.universe.as_deref() == Some(t.branch.as_str())
+                            || (stroke.universe.is_none() && t.focused);
+                        if !on_tile {
+                            continue;
+                        }
+                        let pts: Vec<(f32, f32)> = stroke
+                            .points
+                            .iter()
+                            .map(|pt| pt.to_window(&img_place))
+                            .collect();
+                        hud::draw_stroke_keyed(
+                            &mut panel,
+                            &pts,
+                            stroke.closed,
+                            stroke.color.rgb24(),
+                            scale_px,
+                            Some(stroke.id),
+                            Some(t.cell),
+                        );
+                    }
+                    if let Some(active) = att.active_stroke() {
+                        let on_tile = active.universe.as_deref() == Some(t.branch.as_str())
+                            || (active.universe.is_none() && t.focused);
+                        if on_tile {
+                            let pts: Vec<(f32, f32)> = active
+                                .points
+                                .iter()
+                                .map(|pt| pt.to_window(&img_place))
+                                .collect();
+                            hud::draw_stroke_keyed(
+                                &mut panel,
+                                &pts,
+                                false,
+                                active.color.rgb24(),
+                                scale_px,
+                                None,
+                                Some(t.cell),
+                            );
+                        }
+                    }
+                }
+                if self.play.pen_active() {
+                    let focused_u = stage_st.focused_branch.as_deref();
+                    let count = att
+                        .strokes()
+                        .iter()
+                        .filter(|s| s.matches_universe(focused_u))
+                        .count();
+                    let pill = hud::pen_status_pill(
+                        self.play.pen_color().as_str(),
+                        self.play.pen_color().rgb24(),
+                        count,
+                        win_w,
+                        win_h,
+                        scale_px,
+                    );
+                    hud::stamp_panel_keyed(&mut panel, &pill);
+                }
+            }
             if let Some(cmd_panel) = self.cmd.render_panel(&self.session, win_w, win_h, scale_px) {
                 hud::stamp_panel_keyed(&mut panel, &cmd_panel);
             }
@@ -859,6 +977,7 @@ impl<H: WindowHooks> WindowRunner<H> {
                 height: p.height,
                 centered: false,
                 origin: Some((0, 0)),
+                keyed: true,
                 reticle: None,
             });
             window.pre_present_notify();
@@ -923,8 +1042,16 @@ impl<H: WindowHooks> WindowRunner<H> {
         self.stage_cells = stage_frame
             .tiles
             .iter()
-            .zip(placements.iter().copied())
-            .map(|(t, img_place)| (t.cell, img_place))
+            .enumerate()
+            .map(|(i, t)| {
+                let img_place = placements.get(i).copied().unwrap_or(t.cell);
+                let sz = if presented_sizes[i] != (0, 0) {
+                    presented_sizes[i]
+                } else {
+                    tile_img_info[i].1
+                };
+                (t.cell, img_place, t.branch.clone(), sz)
+            })
             .collect();
 
         // Update Play's landed placement & size to the focused tile so pointer
@@ -969,6 +1096,8 @@ impl<H: WindowHooks> WindowRunner<H> {
         self.stage_badge_tick = None;
         self.stage_badge_labels.clear();
         self.cmd_overlay = None;
+        self.pen_overlay = None;
+        self.pen_drag = None;
         self.audio = None;
         self.audio_failed = false;
         self.pointer_look = Some(play::PointerLook::System);
@@ -1029,13 +1158,137 @@ impl<H: WindowHooks> WindowRunner<H> {
         }
     }
 
-    fn overlay<'a>(play: &'a Play, cmd_panel: Option<&'a hud::Panel>) -> Option<Overlay<'a>> {
+    fn active_universe_name(&self) -> Option<String> {
+        self.session.stage_status().focused_branch.or_else(|| {
+            self.session
+                .multiverse_head()
+                .and_then(|(b, ..)| b.map(str::to_owned))
+        })
+    }
+
+    fn refresh_pen_overlay(&mut self, win_w: u32, win_h: u32, scale_px: u32, place: Placement) {
+        if self.play.is_standalone() || win_w == 0 || win_h == 0 {
+            self.pen_overlay = None;
+            return;
+        }
+        let active_u = self.active_universe_name();
+        let need_pen =
+            self.play.pen_active() || self.play.attention().has_strokes_for(active_u.as_deref());
+        if !need_pen {
+            self.pen_overlay = None;
+            return;
+        }
+        let hud_sig = self
+            .play
+            .panel()
+            .map(|p| (p.width, p.height, panel_sig(&p.pixels)));
+        let key = PenOverlayKey {
+            width: win_w,
+            height: win_h,
+            scale: scale_px,
+            place,
+            pen_rev: self.play.pen_revision(),
+            universe: active_u.clone(),
+            cmd_rev: self.cmd.revision(),
+            has_cmd: self.cmd_overlay.is_some(),
+            hud_sig,
+        };
+        if self.pen_overlay.as_ref().is_some_and(|(k, _)| *k == key) {
+            return;
+        }
+        let mut panel = hud::Panel {
+            width: win_w,
+            height: win_h,
+            pixels: vec![0u32; (win_w as usize).saturating_mul(win_h as usize)],
+            centered: false,
+            origin: Some((0, 0)),
+        };
+        let att = self.play.attention();
+        let mut count = 0usize;
+        for stroke in att.strokes() {
+            if !stroke.matches_universe(active_u.as_deref()) {
+                continue;
+            }
+            count += 1;
+            let pts: Vec<(f32, f32)> = stroke
+                .points
+                .iter()
+                .map(|pt| pt.to_window(&place))
+                .collect();
+            hud::draw_stroke_keyed(
+                &mut panel,
+                &pts,
+                stroke.closed,
+                stroke.color.rgb24(),
+                scale_px,
+                Some(stroke.id),
+                None,
+            );
+        }
+        if let Some(active) = att.active_stroke() {
+            let matches = match (active.universe.as_deref(), active_u.as_deref()) {
+                (Some(mine), Some(u)) => mine == u,
+                _ => true,
+            };
+            if matches {
+                let pts: Vec<(f32, f32)> = active
+                    .points
+                    .iter()
+                    .map(|pt| pt.to_window(&place))
+                    .collect();
+                hud::draw_stroke_keyed(
+                    &mut panel,
+                    &pts,
+                    false,
+                    active.color.rgb24(),
+                    scale_px,
+                    None,
+                    None,
+                );
+            }
+        }
+        if self.play.pen_active() {
+            let pill = hud::pen_status_pill(
+                self.play.pen_color().as_str(),
+                self.play.pen_color().rgb24(),
+                count,
+                win_w,
+                win_h,
+                scale_px,
+            );
+            hud::stamp_panel_keyed(&mut panel, &pill);
+        }
+        if let Some(hud_panel) = self.play.panel() {
+            hud::stamp_panel_keyed(&mut panel, hud_panel);
+        }
+        if let Some((_, cmd_panel)) = &self.cmd_overlay {
+            hud::stamp_panel_keyed(&mut panel, cmd_panel);
+        }
+        self.pen_overlay = Some((key, panel));
+    }
+
+    fn overlay<'a>(
+        play: &'a Play,
+        cmd_panel: Option<&'a hud::Panel>,
+        pen_panel: Option<&'a hud::Panel>,
+    ) -> Option<Overlay<'a>> {
         let reticle = play.active_reticle().map(|m| Reticle {
             x: m.x,
             y: m.y,
             radius: m.radius,
             alpha: m.alpha,
         });
+        if let Some(panel) = pen_panel {
+            return Some(Overlay {
+                pixels: &panel.pixels,
+                width: panel.width,
+                height: panel.height,
+                centered: false,
+                origin: Some((0, 0)),
+                keyed: true,
+                reticle,
+            });
+        }
         let panel = cmd_panel.or_else(|| play.panel());
         match (panel, reticle) {
             (Some(panel), reticle) => Some(Overlay {
@@ -1044,6 +1297,7 @@ impl<H: WindowHooks> WindowRunner<H> {
                 height: panel.height,
                 centered: panel.centered,
                 origin: panel.origin,
+                keyed: false,
                 reticle,
             }),
             (None, Some(reticle)) => Some(Overlay {
@@ -1052,6 +1306,7 @@ impl<H: WindowHooks> WindowRunner<H> {
                 height: 0,
                 centered: false,
                 origin: None,
+                keyed: false,
                 reticle: Some(reticle),
             }),
             (None, None) => None,
@@ -1059,11 +1314,23 @@ impl<H: WindowHooks> WindowRunner<H> {
     }
 
     fn show_blank_overlay(&mut self) -> bool {
+        let win_info = self
+            .window
+            .as_ref()
+            .map(|w| (w.inner_size(), w.scale_factor().round().max(1.0) as u32));
+        if let Some((size, scale_px)) = win_info {
+            let place = self.play.placement();
+            self.refresh_pen_overlay(size.width, size.height, scale_px, place);
+        }
         if let (Some(window), Some(presenter), Some(display)) =
             (&self.window, &mut self.presenter, &self.display)
         {
             let size = window.inner_size();
-            let overlay = Self::overlay(&self.play, self.cmd_overlay.as_ref().map(|(_, p)| p));
+            let overlay = Self::overlay(
+                &self.play,
+                self.cmd_overlay.as_ref().map(|(_, p)| p),
+                self.pen_overlay.as_ref().map(|(_, p)| p),
+            );
             window.pre_present_notify();
             return display
                 .present_blank(presenter, size.width, size.height, overlay)
@@ -1073,11 +1340,23 @@ impl<H: WindowHooks> WindowRunner<H> {
     }
 
     fn show_failed(&mut self) -> Option<Placement> {
+        let win_info = self
+            .window
+            .as_ref()
+            .map(|w| (w.inner_size(), w.scale_factor().round().max(1.0) as u32));
+        if let Some((size, scale_px)) = win_info {
+            let place = self.play.placement();
+            self.refresh_pen_overlay(size.width, size.height, scale_px, place);
+        }
         if let (Some(window), Some(presenter), Some(display)) =
             (&self.window, &mut self.presenter, &self.display)
         {
             let size = window.inner_size();
-            let overlay = Self::overlay(&self.play, self.cmd_overlay.as_ref().map(|(_, p)| p));
+            let overlay = Self::overlay(
+                &self.play,
+                self.cmd_overlay.as_ref().map(|(_, p)| p),
+                self.pen_overlay.as_ref().map(|(_, p)| p),
+            );
             if let Some(output) = self.last_output
                 && let Some((device, width, height, encoding)) = self.session.on_device(output)
             {
@@ -1106,12 +1385,29 @@ impl<H: WindowHooks> WindowRunner<H> {
         &mut self,
         output: entelechy_kernel::Handle,
     ) -> (Option<Placement>, &'static str, bool) {
+        let dev_dims = self
+            .window
+            .as_ref()
+            .zip(self.session.on_device(output))
+            .map(|(w, (_, width, height, _))| {
+                let size = w.inner_size();
+                let scale_px = w.scale_factor().round().max(1.0) as u32;
+                let place = play::placement(width, height, size.width, size.height);
+                (size, scale_px, place)
+            });
+        if let Some((size, scale_px, place)) = dev_dims {
+            self.refresh_pen_overlay(size.width, size.height, scale_px, place);
+        }
         if let (Some(window), Some(presenter)) = (&self.window, &mut self.presenter)
             && let Some((device, width, height, encoding)) = self.session.on_device(output)
         {
             let size = window.inner_size();
             if let Some(display) = &self.display {
-                let overlay = Self::overlay(&self.play, self.cmd_overlay.as_ref().map(|(_, p)| p));
+                let overlay = Self::overlay(
+                    &self.play,
+                    self.cmd_overlay.as_ref().map(|(_, p)| p),
+                    self.pen_overlay.as_ref().map(|(_, p)| p),
+                );
                 window.pre_present_notify();
                 match display.present(
                     presenter,
@@ -1187,6 +1483,22 @@ impl<H: WindowHooks> WindowRunner<H> {
         if self.presenter.is_some() && self.last_frame.is_none() {
             return None;
         }
+        let (win_size, scale_px) = {
+            let Some(window) = &self.window else {
+                return None;
+            };
+            (
+                window.inner_size(),
+                window.scale_factor().round().max(1.0) as u32,
+            )
+        };
+        let planned_place = play::placement(
+            self.last_size.0,
+            self.last_size.1,
+            win_size.width,
+            win_size.height,
+        );
+        self.refresh_pen_overlay(win_size.width, win_size.height, scale_px, planned_place);
         let (Some(window), Some(surface)) = (&self.window, &mut self.surface) else {
             return None;
         };
@@ -1217,7 +1529,9 @@ impl<H: WindowHooks> WindowRunner<H> {
         if let Some(mark) = self.play.active_reticle() {
             hud::stamp_reticle(mark, &mut buffer, size.width, size.height);
         }
-        if let Some(panel) = self
+        if let Some((_, pen_panel)) = &self.pen_overlay {
+            hud::stamp_keyed(pen_panel, &mut buffer, size.width, size.height);
+        } else if let Some(panel) = self
             .cmd_overlay
             .as_ref()
             .map(|(_, p)| p)
@@ -1235,6 +1549,23 @@ impl<H: WindowHooks> WindowRunner<H> {
     }
 
     fn wear(&mut self, event_loop: &ActiveEventLoop) {
+        if !self.play.is_standalone() && self.play.pen_active() {
+            if !self.pen_cursor_applied
+                && let Some(window) = &self.window
+            {
+                window.set_cursor(CursorIcon::Crosshair);
+                self.pen_cursor_applied = true;
+            }
+            return;
+        }
+        if self.pen_cursor_applied {
+            self.pen_cursor_applied = false;
+            if self.pointer_look.is_none()
+                && let Some(window) = &self.window
+            {
+                window.set_cursor(CursorIcon::Default);
+            }
+        }
         let (Some(window), Some(look)) = (&self.window, self.pointer_look.take()) else {
             return;
         };
@@ -1378,6 +1709,24 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor = (position.x, position.y);
+                if let Some((place, out_size)) = self.pen_drag {
+                    let [ox, oy] = play::to_output(
+                        &place,
+                        position.x as f32,
+                        position.y as f32,
+                        out_size.0,
+                        out_size.1,
+                    );
+                    let inside = place.width > 0
+                        && place.height > 0
+                        && position.x as f32 >= place.x as f32
+                        && position.y as f32 >= place.y as f32
+                        && (position.x as f32) < (place.x + place.width) as f32
+                        && (position.y as f32) < (place.y + place.height) as f32;
+                    let pt = play::attention::AttentionPoint::from_output(ox, oy, out_size, inside);
+                    self.play.pen_move_at(pt);
+                    return;
+                }
                 if self.held.is_none() && self.pointer_mode != PointerMode::Lock {
                     self.play.pointer(position.x as f32, position.y as f32);
                 }
@@ -1385,6 +1734,9 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
             WindowEvent::Focused(focused) => {
                 self.play.focused(focused);
                 if !focused {
+                    if self.pen_drag.take().is_some() {
+                        let _ = self.play.pen_end();
+                    }
                     self.swallowed_button = None;
                     self.let_go();
                     self.play.release_all();
@@ -1397,6 +1749,73 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                     self.play.wake();
                     return;
                 }
+                if !held && button == MouseButton::Left && self.pen_drag.take().is_some() {
+                    let _ = self.play.pen_end();
+                    return;
+                }
+                if !self.play.is_standalone() && self.play.pen_active() {
+                    match (button, held) {
+                        (MouseButton::Left, true) => {
+                            let cx = self.cursor.0 as f32;
+                            let cy = self.cursor.1 as f32;
+                            let target =
+                                if self.session.stage_is_active() && !self.stage_cells.is_empty() {
+                                    let ux = self.cursor.0.max(0.0) as u32;
+                                    let uy = self.cursor.1.max(0.0) as u32;
+                                    self.stage_cells
+                                        .iter()
+                                        .position(|(cell, _, _, _)| {
+                                            ux >= cell.x
+                                                && uy >= cell.y
+                                                && ux < cell.x.saturating_add(cell.width)
+                                                && uy < cell.y.saturating_add(cell.height)
+                                        })
+                                        .map(|hit_idx| {
+                                            if hit_idx != self.session.stage_focused_index() {
+                                                let _ = self.session.stage_focus_index(hit_idx);
+                                                self.stop_sound_worker();
+                                                self.update_title();
+                                            }
+                                            let (_, img_place, ref branch, out_size) =
+                                                self.stage_cells[hit_idx];
+                                            let sz = if out_size != (0, 0) {
+                                                out_size
+                                            } else {
+                                                self.last_size
+                                            };
+                                            (img_place, sz, Some(branch.clone()))
+                                        })
+                                } else {
+                                    let sz = if self.last_size != (0, 0) {
+                                        self.last_size
+                                    } else {
+                                        self.play.output_size()
+                                    };
+                                    Some((self.play.placement(), sz, self.active_universe_name()))
+                                };
+                            if let Some((place, out_size, universe)) = target
+                                && place.width > 0
+                                && place.height > 0
+                            {
+                                let [ox, oy] =
+                                    play::to_output(&place, cx, cy, out_size.0, out_size.1);
+                                let pt = play::attention::AttentionPoint::from_output(
+                                    ox, oy, out_size, true,
+                                );
+                                self.pen_drag = Some((place, out_size));
+                                self.play.pen_begin_at(pt, universe);
+                            }
+                        }
+                        (MouseButton::Right, true) => {
+                            let u = self.active_universe_name();
+                            if self.play.pen_undo(u.as_deref()) {
+                                self.cmd.show_toast("pen: undone latest stroke", false);
+                            }
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
                 if held
                     && button == MouseButton::Left
                     && self.session.stage_is_active()
@@ -1404,7 +1823,7 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                 {
                     let cx = self.cursor.0.max(0.0) as u32;
                     let cy = self.cursor.1.max(0.0) as u32;
-                    if let Some(hit_idx) = self.stage_cells.iter().position(|(cell, _)| {
+                    if let Some(hit_idx) = self.stage_cells.iter().position(|(cell, _, _, _)| {
                         cx >= cell.x
                             && cy >= cell.y
                             && cx < cell.x.saturating_add(cell.width)
@@ -1484,7 +1903,7 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                 if self.cmd.is_open() {
                     self.cmd.insert_text(&text);
                     self.play.wake();
-                } else {
+                } else if !self.play.pen_active() {
                     self.play.typed(&text);
                 }
             }
@@ -1620,6 +2039,133 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                         _ => {}
                     }
                     return;
+                }
+
+                // Native Atom Pen (`F4` toggle, `Shift+F4` quick clear).
+                if !self.play.is_standalone()
+                    && down
+                    && !repeat
+                    && key_name.as_deref() == Some("F4")
+                {
+                    if self.modifiers.shift_key() {
+                        let u = self.active_universe_name();
+                        let mut cleared = self.play.pen_clear(u.as_deref());
+                        if cleared == 0 {
+                            cleared = self.play.pen_clear(None);
+                        }
+                        self.pen_drag = None;
+                        let msg = if cleared == 0 {
+                            "pen: no strokes to clear".to_owned()
+                        } else {
+                            format!("pen: cleared {cleared} stroke(s)")
+                        };
+                        self.cmd.show_toast(msg, false);
+                    } else {
+                        let on = self.play.toggle_pen();
+                        self.pen_drag = None;
+                        if on {
+                            self.swallowed_button = None;
+                            self.let_go();
+                            self.play.release_all();
+                            self.cmd.show_toast(
+                                format!(
+                                    "pen on · {} · drag circle · c color · z undo · x clear · f4/esc exit",
+                                    self.play.pen_color().as_str()
+                                ),
+                                false,
+                            );
+                        } else {
+                            let count = self.play.attention().strokes().len();
+                            let msg = if count > 0 {
+                                format!("pen off · {count} stroke(s) kept · shift+f4 clear")
+                            } else {
+                                "pen off".to_owned()
+                            };
+                            self.cmd.show_toast(msg, false);
+                        }
+                    }
+                    self.play.wake();
+                    return;
+                }
+
+                // While Atom Pen mode is armed, handle pen hotkeys without leaking
+                // keystrokes into the running scene (while keeping F2/F3/F7-F10/Cmd live).
+                if !self.play.is_standalone() && self.play.pen_active() {
+                    let name = key_name.as_deref().unwrap_or("");
+                    let allow_through = matches!(
+                        name,
+                        "F2" | "F3"
+                            | "F5"
+                            | "F6"
+                            | "F7"
+                            | "F8"
+                            | "F9"
+                            | "F10"
+                            | "PageUp"
+                            | "PageDown"
+                    ) || (shortcut && !name.eq_ignore_ascii_case("z"));
+                    if !allow_through {
+                        if down && !repeat {
+                            match name {
+                                "Escape" => {
+                                    self.pen_drag = None;
+                                    self.play.set_pen_active(false);
+                                    let count = self.play.attention().strokes().len();
+                                    let msg = if count > 0 {
+                                        format!("pen off · {count} stroke(s) kept · shift+f4 clear")
+                                    } else {
+                                        "pen off".to_owned()
+                                    };
+                                    self.cmd.show_toast(msg, false);
+                                    self.play.wake();
+                                }
+                                "Backspace" | "Delete" => {
+                                    let u = self.active_universe_name();
+                                    let n = self.play.pen_clear(u.as_deref());
+                                    self.pen_drag = None;
+                                    self.cmd
+                                        .show_toast(format!("pen: cleared {n} stroke(s)"), false);
+                                    self.play.wake();
+                                }
+                                _ if name.eq_ignore_ascii_case("z") => {
+                                    let u = self.active_universe_name();
+                                    if self.play.pen_undo(u.as_deref()) {
+                                        self.cmd.show_toast("pen: undone latest stroke", false);
+                                        self.play.wake();
+                                    }
+                                }
+                                _ if name.eq_ignore_ascii_case("x") => {
+                                    let u = self.active_universe_name();
+                                    let n = self.play.pen_clear(u.as_deref());
+                                    self.pen_drag = None;
+                                    self.cmd
+                                        .show_toast(format!("pen: cleared {n} stroke(s)"), false);
+                                    self.play.wake();
+                                }
+                                _ if name.eq_ignore_ascii_case("c") => {
+                                    let col = self.play.cycle_pen_color();
+                                    self.cmd
+                                        .show_toast(format!("pen color: {}", col.as_str()), false);
+                                    self.play.wake();
+                                }
+                                "1" | "2" | "3" | "4" => {
+                                    use play::attention::PenColor;
+                                    let col = match name {
+                                        "1" => PenColor::Crimson,
+                                        "2" => PenColor::Gold,
+                                        "3" => PenColor::Cyan,
+                                        _ => PenColor::Emerald,
+                                    };
+                                    self.play.set_pen_color(col);
+                                    self.cmd
+                                        .show_toast(format!("pen color: {}", col.as_str()), false);
+                                    self.play.wake();
+                                }
+                                _ => {}
+                            }
+                        }
+                        return;
+                    }
                 }
 
                 if (self.hooks.wants_folder() || self.hooks.wants_open_shortcut())

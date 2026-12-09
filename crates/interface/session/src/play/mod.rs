@@ -836,6 +836,85 @@ impl Play {
         self.resting = false;
     }
 
+    /// Whether the native Atom Pen annotation mode (`F4`) is armed.
+    pub fn pen_active(&self) -> bool {
+        self.attention.pen_active()
+    }
+
+    /// Arms or disarms the native Atom Pen annotation mode.
+    pub fn set_pen_active(&mut self, active: bool) {
+        self.attention.set_pen_active(active, (self.clock)());
+        self.resting = false;
+    }
+
+    /// Toggles the native Atom Pen annotation mode and returns the new state.
+    pub fn toggle_pen(&mut self) -> bool {
+        let next = !self.attention.pen_active();
+        self.set_pen_active(next);
+        next
+    }
+
+    /// Active Atom Pen ink color.
+    pub fn pen_color(&self) -> attention::PenColor {
+        self.attention.pen_color()
+    }
+
+    /// Sets the Atom Pen ink color.
+    pub fn set_pen_color(&mut self, color: attention::PenColor) {
+        self.attention.set_pen_color(color);
+        self.resting = false;
+    }
+
+    /// Cycles to the next Atom Pen ink color and returns it.
+    pub fn cycle_pen_color(&mut self) -> attention::PenColor {
+        let next = self.attention.cycle_pen_color();
+        self.resting = false;
+        next
+    }
+
+    /// Monotonic revision bumped whenever Atom Pen state or strokes change.
+    pub fn pen_revision(&self) -> u64 {
+        self.attention.pen_revision()
+    }
+
+    /// Begins a new live Atom Pen stroke at `point` on `universe`.
+    pub fn pen_begin_at(&mut self, point: attention::AttentionPoint, universe: Option<String>) {
+        self.attention.pen_begin(point, universe, (self.clock)());
+        self.resting = false;
+    }
+
+    /// Appends a sample to the active Atom Pen stroke.
+    pub fn pen_move_at(&mut self, point: attention::AttentionPoint) {
+        self.attention.pen_move(point, (self.clock)());
+        self.resting = false;
+    }
+
+    /// Commits the active Atom Pen stroke, if any.
+    pub fn pen_end(&mut self) -> Option<&attention::StrokeRecord> {
+        self.resting = false;
+        self.attention.pen_end((self.clock)())
+    }
+
+    /// Removes the latest committed Atom Pen stroke on `universe` (or overall
+    /// when `None`).
+    pub fn pen_undo(&mut self, universe: Option<&str>) -> bool {
+        let removed = self.attention.pen_undo(universe);
+        if removed {
+            self.resting = false;
+        }
+        removed
+    }
+
+    /// Clears committed Atom Pen strokes on `universe` (or across all universes
+    /// when `None`), returning how many were removed.
+    pub fn pen_clear(&mut self, universe: Option<&str>) -> usize {
+        let removed = self.attention.pen_clear(universe);
+        if removed > 0 {
+            self.resting = false;
+        }
+        removed
+    }
+
     /// Currently held pointer button indices (`0` left, `1` right, `2` middle).
     pub fn held_buttons(&self) -> Vec<u8> {
         let mut out = Vec::new();
