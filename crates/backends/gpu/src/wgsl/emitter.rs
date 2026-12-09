@@ -1527,6 +1527,9 @@ impl Emitter<'_> {
         ty: Type,
     ) -> String {
         let v = |id: &ValueId| format!("v{}", id.0);
+        if intrinsic == Intrinsic::StopGrad {
+            return v(&args[0]);
+        }
         let list = args.iter().map(v).collect::<Vec<_>>().join(", ");
         let splat = |id: &ValueId, target: Type| {
             if target.lanes().is_some()
@@ -1707,6 +1710,7 @@ impl Emitter<'_> {
             Intrinsic::Clz => format!("countLeadingZeros({list})"),
             Intrinsic::Bits => format!("bitcast<i32>({list})"),
             Intrinsic::FromBits => format!("bitcast<f32>({list})"),
+            Intrinsic::StopGrad => v(&args[0]),
             Intrinsic::Ctz => format!("countTrailingZeros({list})"),
             Intrinsic::Rotl => format!("rotl_i32({list})"),
             Intrinsic::Rotr => format!("rotr_i32({list})"),

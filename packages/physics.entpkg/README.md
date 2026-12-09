@@ -25,6 +25,12 @@ use "physics.entpkg";
 - `kernels/solve.ent` — Solving. Kernels: `physics.warm@1`,
   `physics.solve@1`, `physics.bounce@1`, `physics.pushes@1`,
   `physics.push@1`, `physics.fall@1`, `physics.move@1`.
+- `kernels/differentiable.ent` — Continuous-time TOI plane bounces
+  (`toi_plane2`, `toi_plane3`, `reflect_contact2`, `reflect_contact3`,
+  `step_plane_toi2`, `step_plane_toi3`) and smooth barrier / IPC /
+  regularized Coulomb contact atoms (`barrier_contact`, `ipc_barrier`,
+  `coulomb_friction2`, `coulomb_friction3`). Kernels:
+  `physics.step_plane_toi2@1`, `physics.step_plane_toi3@1`.
 
 ## Graph presets
 
@@ -34,8 +40,8 @@ use "physics.entpkg";
 ## Tests
 
 `tests/` holds scenes and their replays, run on every backend:
-`many.replay`, `motion.replay`, `pile.replay`, `rest.replay`,
-`roll.replay`, `wide.replay`. Every Kernel of the package is reached by
-one of them.
+`differentiable.replay`, `many.replay`, `motion.replay`, `pile.replay`,
+`rest.replay`, `roll.replay`, `wide.replay`. Every Kernel of the package is
+reached by one of them.
 
 Used by the [physics](../../examples/physics/README.md) example.

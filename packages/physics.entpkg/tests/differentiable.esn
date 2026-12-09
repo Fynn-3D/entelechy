@@ -1,0 +1,68 @@
+// Continuous-time TOI plane bounces (2D and 3D) and smooth barrier / IPC /
+// regularized Coulomb contact forces.
+use "../kernels/";
+
+node start2: kernel {
+    requires { field.read; field.write; }
+    output result: Rows<Kinematic2D>;
+    compute {
+        return Kinematic2D {
+            position: vec2(0.0, 1.05),
+            velocity: vec2(2.0, 0.0),
+        };
+    }
+    domain = 1;
+}
+
+node step2: physics.step_plane_toi2@1 {
+    accel = vec2(0.0, -8.0);
+    plane_point = vec2(0.0, 0.0);
+    plane_normal = vec2(0.0, 1.0);
+    radius = 0.25;
+    restitution = 0.75;
+    friction = 0.0;
+    dt = 0.1;
+    states <~ step2.result from start2.result;
+}
+
+node start3: kernel {
+    requires { field.read; field.write; }
+    output result: Rows<Kinematic3D>;
+    compute {
+        return Kinematic3D {
+            position: vec3(0.0, 1.05, 0.0),
+            velocity: vec3(1.5, 0.0, -1.0),
+        };
+    }
+    domain = 1;
+}
+
+node step3: physics.step_plane_toi3@1 {
+    accel = vec3(0.0, -8.0, 0.0);
+    plane_point = vec3(0.0, 0.0, 0.0);
+    plane_normal = vec3(0.0, 1.0, 0.0);
+    radius = 0.25;
+    restitution = 0.75;
+    friction = 0.1;
+    dt = 0.1;
+    states <~ step3.result from start3.result;
+}
+
+node probe: kernel {
+    requires { field.read; field.write; }
+    output result: Rows<Float>;
+    compute {
+        let i = element();
+        if i == 0 { return barrier_contact(0.0, 100.0, 0.05); }
+        if i == 1 { return barrier_contact(-0.2, 100.0, 0.05); }
+        if i == 2 { return ipc_barrier(0.05, 0.1, 10.0); }
+        if i == 3 { return ipc_barrier(0.15, 0.1, 10.0); }
+        if i == 4 { return coulomb_friction2(vec2(3.0, 4.0), 10.0, 0.5, 1.0e-4).x; }
+        return coulomb_friction3(vec3(0.0, 0.0, 2.0), 10.0, 0.4, 1.0e-4).z;
+    }
+    domain = 6;
+}
+
+output body2 <- step2.result;
+output body3 <- step3.result;
+output forces <- probe.result;

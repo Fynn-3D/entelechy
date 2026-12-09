@@ -1113,6 +1113,7 @@ impl<'a> IntervalInterp<'a> {
         args: &[AbsVal],
     ) -> AbsVal {
         match (intr, args) {
+            (Intrinsic::StopGrad, [x]) => x.clone(),
             (Intrinsic::Abs, [x]) => x.map_scalars(&mut |iv| iv.abs()),
             (Intrinsic::Sin | Intrinsic::Cos, [x]) => x.map_scalars(&mut |iv| {
                 if iv.is_finite() {

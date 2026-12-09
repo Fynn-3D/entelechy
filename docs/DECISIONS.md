@@ -800,3 +800,37 @@ WASI.
 [Mach-O sealing](../crates/interface/export/src/codesign.rs),
 [the runner](../crates/interface/player/src/runner.rs),
 [the web template](../bridges/web/single.html), [USAGE](USAGE.md#import-and-export).
+
+## Gradient control lives in IR (`stop_grad`); differentiable physics stays in packages
+
+Non-smooth and iterative differentiation is split strictly along Entelechy's
+layer boundary:
+
+- **IR primitive (`stop_grad`).** `stop_grad(x: T) -> T` (`Intrinsic::StopGrad`)
+  is a single polymorphic zero-overhead identity in forward execution on every
+  backend (`cpu`, Cranelift `jit`, WASM `jit`, `wgsl`, `glsl`) and a strict
+  gradient barrier (`d/dx = 0`) in reverse-mode AD. Forward loops isolated
+  behind `stop_grad` are excluded from reverse-pass activity analysis so the
+  adjoint emits no loop tape and no reverse loop, enabling zero-tape implicit
+  differentiation (e.g., sphere-traced raymarching + 1-step Newton surface
+  refinement) and straight-through estimators (`soft + stop_grad(hard - soft)`).
+- **Package atoms (`physics.entpkg`).** Continuous-time time-of-impact plane
+  bounces (`toi_plane2`, `toi_plane3`, `reflect_contact2`, `reflect_contact3`,
+  `step_plane_toi2`, `step_plane_toi3`) and smooth barrier / IPC / regularized
+  Coulomb contact laws (`barrier_contact`, `ipc_barrier`, `coulomb_friction2`,
+  `coulomb_friction3`) live as ordinary `.ent` functions and Kernels in
+  `packages/physics.entpkg`, never in the Host. Differentiating through
+  continuous-time TOI splitting yields exact Saltation gradients across hard
+  bounces automatically under the standard IR adjoint and checkpointed BPTT.
+
+**Why.** Randomized smoothing or special-cased contact solvers in the Host
+would couple product physics to the runtime and break determinism. One
+backend-neutral IR gradient-barrier primitive plus pure `.ent` contact laws
+unlocks implicit differentiation, straight-through estimators, and exact
+multi-bounce inverse physics while keeping the Host boring, stable, and small.
+
+**Where.** `Intrinsic::StopGrad` in [IR](../crates/core/ir/src/lib.rs),
+activity pruning in [reverse AD](../crates/core/ir/src/adjoint/reverse.rs),
+[differentiable physics atoms](../packages/physics.entpkg/kernels/differentiable.ent),
+[GPU/CPU adjoint tests](../crates/backends/gpu/tests/adjoint.rs), and
+[protocol BPTT solve tests](../crates/interface/protocol/src/lib.rs).

@@ -2323,6 +2323,7 @@ impl<'a> Fx<'a> {
             }
             Intrinsic::Bits => vec![self.un(w[0][0], I32_REINTERPRET_F32, Val::I32)],
             Intrinsic::FromBits => vec![self.un(w[0][0], F32_REINTERPRET_I32, Val::F32)],
+            Intrinsic::StopGrad => w[0].clone(),
             Intrinsic::Sin
             | Intrinsic::Cos
             | Intrinsic::Tan

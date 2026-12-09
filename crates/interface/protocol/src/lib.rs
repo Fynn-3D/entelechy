@@ -3495,4 +3495,191 @@ output pos <- body.state;
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn bptt_60_step_double_bounce_bank_shot_solve_with_physics_package_and_stop_grad() {
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let packages_dir = repo_root.join("packages");
+        let dir = std::env::temp_dir().join(format!(
+            "entelechy-protocol-bptt-bank-shot-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("scene.esn"),
+            r#"
+use "physics.entpkg";
+
+param launch_vx: Float = 7.5;
+param launch_vy: Float = 2.0;
+param restitution: Float = 0.85;
+
+kernel bank.init@1 {
+    requires { field.write; }
+    param vx: Float = 7.5;
+    param vy: Float = 2.0;
+    output state: Rows<Kinematic2D>;
+    compute {
+        return Kinematic2D {
+            position: vec2(0.0, 2.0),
+            velocity: vec2(vx, vy),
+        };
+    }
+}
+
+kernel bank.step@1 {
+    requires { field.read; field.write; }
+    input prev: Rows<Kinematic2D>;
+    param restitution: Float = 0.85;
+    output state: Rows<Kinematic2D>;
+    compute {
+        let s = sample(prev);
+        let dt = 1.0 / 60.0;
+        let r = 0.2;
+        let speed = sqrt(dot(s.velocity, s.velocity) + 0.01);
+        let accel = vec2(-0.02 * speed * s.velocity.x, -9.81 - 0.02 * speed * s.velocity.y);
+        let tw = toi_plane2(s.position, s.velocity, accel, vec2(4.0, 0.0), vec2(-1.0, 0.0), r, dt);
+        let tf = toi_plane2(s.position, s.velocity, accel, vec2(0.0, 0.0), vec2(0.0, 1.0), r, dt);
+        let hit_wall = tw >= 0.0 && (tf < 0.0 || tw <= tf);
+        let hit_floor = tf >= 0.0 && !hit_wall;
+        if hit_wall {
+            return step_plane_toi2(s, accel, vec2(4.0, 0.0), vec2(-1.0, 0.0), r, restitution, 0.0, dt);
+        }
+        if hit_floor {
+            return step_plane_toi2(s, accel, vec2(0.0, 0.0), vec2(0.0, 1.0), r, restitution, 0.0, dt);
+        }
+        return advance_kinematic2(s, accel, dt);
+    }
+}
+
+kernel bank.unpack@1 {
+    requires { field.read; field.write; }
+    input state: Rows<Kinematic2D>;
+    output pos: Rows<Vec2>;
+    compute {
+        let s = sample(state);
+        // Combine active position with a zero-weight `stop_grad` probe to
+        // prove `stop_grad` works cleanly end-to-end inside protocol scenes.
+        let frozen_v = stop_grad(s.velocity);
+        return s.position + frozen_v * 0.0;
+    }
+}
+
+node start: bank.init@1 {
+    vx = launch_vx;
+    vy = launch_vy;
+    domain = 1;
+}
+
+node ball: bank.step@1 {
+    prev <~ ball.state from start.state;
+    restitution = restitution;
+}
+
+node probe: bank.unpack@1 {
+    state <- ball.state;
+}
+
+output pos <- probe.pos;
+"#,
+        )
+        .unwrap();
+
+        let options = entelechy_session::SessionOptions {
+            scene: Some(dir.join("scene.esn")),
+            packages: vec![packages_dir],
+            ..entelechy_session::SessionOptions::default()
+        };
+        let mut session = options.open("jit").expect("open bank shot session on jit");
+        session.sync();
+        assert!(
+            session.graph().is_some(),
+            "bank shot scene must sync cleanly"
+        );
+
+        // 1. Verify exact negative Saltation derivative d(x_60)/d(launch_vx) < 0
+        //    after rebounding off the right wall x = 4.0!
+        let grad_ans = handle(
+            &mut session,
+            &json!({
+                "op": "grad",
+                "output": "pos",
+                "field": "x",
+                "steps": 60,
+                "dt": 1.0 / 60.0,
+                "from_initial": true,
+                "wrt": ["launch_vx", "launch_vy"]
+            }),
+        )
+        .expect("double-bounce Saltation grad");
+        let dx_dvx = grad_ans["params"]["launch_vx"].as_f64().unwrap();
+        assert!(
+            dx_dvx < -0.2,
+            "after banking off right wall x=4.0, faster launch_vx must land further LEFT (d x_60 / d launch_vx < 0), got {dx_dvx}"
+        );
+
+        // 2. Inverse double-bounce trick-shot solve: discover `(launch_vx, launch_vy)`
+        //    so the ball banks off the right wall x = 4.0 AND bounces off the floor y = 0.0
+        //    to sink dead-center into the left pocket `(-0.5, 1.4)` at frame 60!
+        let solve_ans = handle(
+            &mut session,
+            &json!({
+                "op": "solve",
+                "constraints": [
+                    "output(pos.x) == -0.5",
+                    "output(pos.y) == 1.4"
+                ],
+                "free": ["launch_vx", "launch_vy"],
+                "steps": 60,
+                "dt": 1.0 / 60.0,
+                "from_initial": true,
+                "apply": true,
+                "tolerance": 1e-4
+            }),
+        )
+        .expect("double-bounce trick-shot solve");
+        assert_eq!(solve_ans["status"], "solved", "{solve_ans}");
+        assert_eq!(solve_ans["used_adjoint"], true);
+
+        // 3. Roll out 60 real forward frames and confirm BOTH bounces occurred
+        //    AND the ball landed dead-center in `(-0.5, 1.4)`!
+        let mut max_x = f64::NEG_INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut final_xy = (0.0f64, 0.0f64);
+        for t in 0..60 {
+            handle(
+                &mut session,
+                &json!({ "op": "evaluate", "time": (t as f64) / 60.0 }),
+            )
+            .expect("forward frame");
+            let read = handle(
+                &mut session,
+                &json!({ "op": "read", "output": "pos", "from": 0, "count": 1 }),
+            )
+            .expect("read pos");
+            let xy = &read["values"][0];
+            let x = xy[0].as_f64().unwrap();
+            let y = xy[1].as_f64().unwrap();
+            max_x = max_x.max(x);
+            min_y = min_y.min(y);
+            final_xy = (x, y);
+        }
+        assert!(
+            max_x >= 3.5 && min_y <= 0.45,
+            "solved trick shot must bounce off BOTH right wall and floor (max_x={max_x}, min_y={min_y})"
+        );
+        assert!(
+            (final_xy.0 - (-0.5)).abs() < 1e-3 && (final_xy.1 - 1.4).abs() < 1e-3,
+            "60-frame double-bounce forward rollout must land in (-0.5, 1.4), got {final_xy:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

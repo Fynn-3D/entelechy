@@ -1,0 +1,337 @@
+// Differentiable contact and ballistic impact atoms for 2D and 3D points
+// and spheres.
+//
+// Two complementary regimes are provided:
+//
+// - Continuous-time time-of-impact (TOI) plane bounces (`toi_plane2`,
+//   `toi_plane3`, `reflect_contact2`, `reflect_contact3`, `step_plane_toi2`,
+//   `step_plane_toi3`). Because impact time `tau` is solved analytically from
+//   the ballistic arc and used to split the step into pre- and post-impact
+//   sub-arcs, reverse-mode differentiation through these functions yields the
+//   exact continuous-time Saltation gradients across hard bounces without any
+//   smoothing bias.
+// - Smooth contact barriers and regularized Coulomb friction
+//   (`barrier_contact`, `ipc_barrier`, `coulomb_friction2`,
+//   `coulomb_friction3`), providing C-infinity / C2 normal and tangential
+//   forces for compliant resting contact, pushing, and manipulation.
+
+/// Position and velocity of a point mass or sphere in the plane.
+struct Kinematic2D {
+    position: Vec2;
+    velocity: Vec2;
+}
+
+/// Position and velocity of a point mass or sphere in 3D space.
+struct Kinematic3D {
+    position: Vec3;
+    velocity: Vec3;
+}
+
+/// Exact constant-acceleration ballistic step in 2D over `dt`.
+fn advance_kinematic2(state: Kinematic2D, accel: Vec2, dt: Float) -> Kinematic2D {
+    return Kinematic2D {
+        position: state.position + state.velocity * dt + accel * (0.5 * dt * dt),
+        velocity: state.velocity + accel * dt,
+    };
+}
+
+/// Exact constant-acceleration ballistic step in 3D over `dt`.
+fn advance_kinematic3(state: Kinematic3D, accel: Vec3, dt: Float) -> Kinematic3D {
+    return Kinematic3D {
+        position: state.position + state.velocity * dt + accel * (0.5 * dt * dt),
+        velocity: state.velocity + accel * dt,
+    };
+}
+
+/// Exact time of impact in `[0, dt]` for a 1D signed clearance trajectory
+/// `d(t) = d0 + vn * t + 0.5 * an * t^2`, or `-1.0` when `d(t)` stays
+/// non-negative throughout `[0, dt]`.
+fn toi_clearance(d0: Float, vn: Float, an: Float, dt: Float) -> Float {
+    if d0 < 0.0 {
+        return 0.0;
+    }
+    let d1 = d0 + vn * dt + 0.5 * an * dt * dt;
+    let disc = vn * vn - 2.0 * an * d0;
+    if d1 < 0.0 {
+        let root = sqrt(max(disc, 0.0));
+        let raw = if vn <= 0.0 {
+            (2.0 * d0) / max(-vn + root, 1.0e-9)
+        } else {
+            (vn + root) / max(-an, 1.0e-9)
+        };
+        return clamp(raw, 0.0, dt);
+    }
+    // Moving toward the plane while accelerating away: check whether the arc
+    // dips below the plane before turning around inside `[0, dt]`.
+    if an > 0.0 && vn < 0.0 && disc > 0.0 {
+        let root = sqrt(disc);
+        let tau = (2.0 * d0) / max(-vn + root, 1.0e-9);
+        return if tau <= dt { clamp(tau, 0.0, dt) } else { -1.0 };
+    }
+    return -1.0;
+}
+
+/// Exact continuous-time impact offset in `[0, dt]` against a 2D half-space
+/// plane with outward unit normal `plane_normal`, or `-1.0` if no contact
+/// occurs during `[0, dt]`.
+fn toi_plane2(
+    pos: Vec2,
+    vel: Vec2,
+    accel: Vec2,
+    plane_point: Vec2,
+    plane_normal: Vec2,
+    radius: Float,
+    dt: Float,
+) -> Float {
+    let d0 = dot(pos - plane_point, plane_normal) - radius;
+    let vn = dot(vel, plane_normal);
+    let an = dot(accel, plane_normal);
+    return toi_clearance(d0, vn, an, dt);
+}
+
+/// Exact continuous-time impact offset in `[0, dt]` against a 3D half-space
+/// plane with outward unit normal `plane_normal`, or `-1.0` if no contact
+/// occurs during `[0, dt]`.
+fn toi_plane3(
+    pos: Vec3,
+    vel: Vec3,
+    accel: Vec3,
+    plane_point: Vec3,
+    plane_normal: Vec3,
+    radius: Float,
+    dt: Float,
+) -> Float {
+    let d0 = dot(pos - plane_point, plane_normal) - radius;
+    let vn = dot(vel, plane_normal);
+    let an = dot(accel, plane_normal);
+    return toi_clearance(d0, vn, an, dt);
+}
+
+/// Reflects a 2D velocity off a plane with unit normal `normal`, restitution
+/// coefficient `restitution`, and Coulomb impact friction `friction`.
+fn reflect_contact2(vel: Vec2, normal: Vec2, restitution: Float, friction: Float) -> Vec2 {
+    let vn = dot(vel, normal);
+    if vn >= 0.0 {
+        return vel;
+    }
+    let vt = vel - normal * vn;
+    let jn = -(1.0 + restitution) * vn;
+    let speed_t = sqrt(dot(vt, vt) + 1.0e-8);
+    let scale_t = max(0.0, 1.0 - (friction * jn) / speed_t);
+    return vt * scale_t - normal * (restitution * vn);
+}
+
+/// Reflects a 3D velocity off a plane with unit normal `normal`, restitution
+/// coefficient `restitution`, and Coulomb impact friction `friction`.
+fn reflect_contact3(vel: Vec3, normal: Vec3, restitution: Float, friction: Float) -> Vec3 {
+    let vn = dot(vel, normal);
+    if vn >= 0.0 {
+        return vel;
+    }
+    let vt = vel - normal * vn;
+    let jn = -(1.0 + restitution) * vn;
+    let speed_t = sqrt(dot(vt, vt) + 1.0e-8);
+    let scale_t = max(0.0, 1.0 - (friction * jn) / speed_t);
+    return vt * scale_t - normal * (restitution * vn);
+}
+
+/// Advances a 2D sphere under constant acceleration `accel` for `dt` against a
+/// single half-space plane `(plane_point, plane_normal)` with exact
+/// continuous-time TOI bounce and resting-contact projection.
+fn step_plane_toi2(
+    state: Kinematic2D,
+    accel: Vec2,
+    plane_point: Vec2,
+    plane_normal: Vec2,
+    radius: Float,
+    restitution: Float,
+    friction: Float,
+    dt: Float,
+) -> Kinematic2D {
+    let d0 = dot(state.position - plane_point, plane_normal) - radius;
+    let tau = toi_plane2(
+        state.position,
+        state.velocity,
+        accel,
+        plane_point,
+        plane_normal,
+        radius,
+        dt,
+    );
+    if tau < 0.0 {
+        return advance_kinematic2(state, accel, dt);
+    }
+    let hit = advance_kinematic2(state, accel, tau);
+    let hit_pos = if d0 < 0.0 { hit.position - plane_normal * d0 } else { hit.position };
+    let post_vel = reflect_contact2(hit.velocity, plane_normal, restitution, friction);
+    let rem = max(dt - tau, 0.0);
+    let end = advance_kinematic2(
+        Kinematic2D { position: hit_pos, velocity: post_vel },
+        accel,
+        rem,
+    );
+    let d_end = dot(end.position - plane_point, plane_normal) - radius;
+    if d_end < 0.0 {
+        let vn_end = dot(end.velocity, plane_normal);
+        let v_clamped = if vn_end < 0.0 {
+            end.velocity - plane_normal * vn_end
+        } else {
+            end.velocity
+        };
+        return Kinematic2D {
+            position: end.position - plane_normal * d_end,
+            velocity: v_clamped,
+        };
+    }
+    return end;
+}
+
+/// Advances a 3D sphere under constant acceleration `accel` for `dt` against a
+/// single half-space plane `(plane_point, plane_normal)` with exact
+/// continuous-time TOI bounce and resting-contact projection.
+fn step_plane_toi3(
+    state: Kinematic3D,
+    accel: Vec3,
+    plane_point: Vec3,
+    plane_normal: Vec3,
+    radius: Float,
+    restitution: Float,
+    friction: Float,
+    dt: Float,
+) -> Kinematic3D {
+    let d0 = dot(state.position - plane_point, plane_normal) - radius;
+    let tau = toi_plane3(
+        state.position,
+        state.velocity,
+        accel,
+        plane_point,
+        plane_normal,
+        radius,
+        dt,
+    );
+    if tau < 0.0 {
+        return advance_kinematic3(state, accel, dt);
+    }
+    let hit = advance_kinematic3(state, accel, tau);
+    let hit_pos = if d0 < 0.0 { hit.position - plane_normal * d0 } else { hit.position };
+    let post_vel = reflect_contact3(hit.velocity, plane_normal, restitution, friction);
+    let rem = max(dt - tau, 0.0);
+    let end = advance_kinematic3(
+        Kinematic3D { position: hit_pos, velocity: post_vel },
+        accel,
+        rem,
+    );
+    let d_end = dot(end.position - plane_point, plane_normal) - radius;
+    if d_end < 0.0 {
+        let vn_end = dot(end.velocity, plane_normal);
+        let v_clamped = if vn_end < 0.0 {
+            end.velocity - plane_normal * vn_end
+        } else {
+            end.velocity
+        };
+        return Kinematic3D {
+            position: end.position - plane_normal * d_end,
+            velocity: v_clamped,
+        };
+    }
+    return end;
+}
+
+/// Smooth C-infinity repulsive contact force magnitude for signed clearance
+/// `distance`, stiffness `stiffness`, and transition width `softness`.
+/// Approaches `-stiffness * distance` for deep penetration and `0` smoothly
+/// for positive separation.
+fn barrier_contact(distance: Float, stiffness: Float, softness: Float) -> Float {
+    let s = max(softness, 1.0e-6);
+    let u = -distance / s;
+    let pen = s * (max(u, 0.0) + log(1.0 + exp(-min(abs(u), 40.0))));
+    return max(stiffness, 0.0) * pen;
+}
+
+/// Incremental Potential Contact (IPC) C2 log-barrier normal force magnitude
+/// active for `distance < d_hat`, vanishing smoothly with zero slope at
+/// `distance = d_hat`.
+fn ipc_barrier(distance: Float, d_hat: Float, stiffness: Float) -> Float {
+    let h = max(d_hat, 1.0e-6);
+    if distance >= h {
+        return 0.0;
+    }
+    let d = max(distance, 1.0e-4 * h);
+    let gap = h - d;
+    let force = gap * (-2.0 * log(d / h) + gap / d);
+    return max(stiffness, 0.0) * force;
+}
+
+/// Regularized C-infinity 2D Coulomb friction force opposing tangential
+/// velocity `tangent_vel` under normal force `normal_force` and friction
+/// coefficient `mu`, with smooth stiction velocity scale `eps`.
+fn coulomb_friction2(tangent_vel: Vec2, normal_force: Float, mu: Float, eps: Float) -> Vec2 {
+    let fn_pos = max(normal_force, 0.0);
+    let e = max(eps, 1.0e-6);
+    let denom = sqrt(dot(tangent_vel, tangent_vel) + e * e);
+    return tangent_vel * (-(mu * fn_pos) / denom);
+}
+
+/// Regularized C-infinity 3D Coulomb friction force opposing tangential
+/// velocity `tangent_vel` under normal force `normal_force` and friction
+/// coefficient `mu`, with smooth stiction velocity scale `eps`.
+fn coulomb_friction3(tangent_vel: Vec3, normal_force: Float, mu: Float, eps: Float) -> Vec3 {
+    let fn_pos = max(normal_force, 0.0);
+    let e = max(eps, 1.0e-6);
+    let denom = sqrt(dot(tangent_vel, tangent_vel) + e * e);
+    return tangent_vel * (-(mu * fn_pos) / denom);
+}
+
+/// Steps a row of 2D spheres against a half-space plane using exact
+/// continuous-time TOI bounce.
+kernel physics.step_plane_toi2@1 {
+    requires { field.read; field.write; }
+    input states: Rows<Kinematic2D>;
+    param accel: Vec2 = vec2(0.0, -9.81);
+    param plane_point: Vec2 = vec2(0.0, 0.0);
+    param plane_normal: Vec2 = vec2(0.0, 1.0);
+    param radius: Float = 0.25;
+    param restitution: Float = 0.8;
+    param friction: Float = 0.0;
+    param dt: Float = 0.016666668;
+    output result: Rows<Kinematic2D>;
+    compute {
+        return step_plane_toi2(
+            sample(states),
+            accel,
+            plane_point,
+            plane_normal,
+            radius,
+            restitution,
+            friction,
+            dt,
+        );
+    }
+}
+
+/// Steps a row of 3D spheres against a half-space plane using exact
+/// continuous-time TOI bounce.
+kernel physics.step_plane_toi3@1 {
+    requires { field.read; field.write; }
+    input states: Rows<Kinematic3D>;
+    param accel: Vec3 = vec3(0.0, -9.81, 0.0);
+    param plane_point: Vec3 = vec3(0.0, 0.0, 0.0);
+    param plane_normal: Vec3 = vec3(0.0, 1.0, 0.0);
+    param radius: Float = 0.25;
+    param restitution: Float = 0.8;
+    param friction: Float = 0.0;
+    param dt: Float = 0.016666668;
+    output result: Rows<Kinematic3D>;
+    compute {
+        return step_plane_toi3(
+            sample(states),
+            accel,
+            plane_point,
+            plane_normal,
+            radius,
+            restitution,
+            friction,
+            dt,
+        );
+    }
+}

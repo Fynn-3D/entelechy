@@ -2016,3 +2016,547 @@ kernel bptt.loss@1 {
         assert_eq!(rt.host().used_words(), used_before);
     }
 }
+
+fn count_loops(body: &[entelechy_ir::Instruction]) -> usize {
+    let mut n = 0usize;
+    for inst in body {
+        if matches!(inst.op, entelechy_ir::Op::Loop { .. }) {
+            n += 1;
+        }
+        inst.op.for_each_block(|blk| n += count_loops(&blk.body));
+    }
+    n
+}
+
+#[test]
+fn stop_grad_implicit_raymarch_ste_and_polymorphic_match_exact_gradients_on_cpu_and_gpu() {
+    // 1. Implicit Raymarch Differentiation: 48-step sphere trace wrapped in
+    //    `stop_grad(...)` + 1-step implicit Newton surface refinement!
+    //    Must emit ZERO reverse loop (loop count == 1) and match exact
+    //    analytical / finite-difference ray-hit derivatives on CPU and GPU!
+    let ray_src = r#"
+kernel ad.implicit_ray@1 {
+    requires { field.read; field.write; }
+    input dirs: Rows<Vec3>;
+    param radius: Float = 1.0;
+    param center_y: Float = 0.25;
+    output depth: Rows<Float>;
+    fn sd_sphere(p: Vec3, cy: Float, radius: Float) -> Float {
+        return length(p - vec3(0.0, cy, 3.0)) - radius;
+    }
+    compute {
+        let rd = normalize(sample(dirs));
+        let ro = vec3(0.0, 0.0, 0.0);
+        let t_star = stop_grad(loop 48 with t = 0.0 until t > 10.0 {
+            let d = sd_sphere(ro + rd * t, center_y, radius);
+            if d < 1.0e-5 { t } else { t + d }
+        });
+        let hit = ro + rd * t_star;
+        let f_val = sd_sphere(hit, center_y, radius);
+        let n = normalize(hit - vec3(0.0, center_y, 3.0));
+        let denom = dot(n, rd);
+        let t_diff = t_star - f_val / (if abs(denom) > 1.0e-4 { denom } else { -1.0 });
+        return t_diff;
+    }
+}
+"#;
+    let ray_mod = compile(ray_src).expect("compile implicit_ray");
+    for target in [AdjointTarget::Param(0), AdjointTarget::Param(1)] {
+        let vjp = entelechy_ir::adjoint::adjoint(&ray_mod, target).expect("vjp implicit_ray");
+        let loops = count_loops(&vjp.vjp.into_module().entry.body);
+        assert_eq!(
+            loops, 1,
+            "stop_grad must eliminate the reverse loop and tape completely (expected 1 forward loop only, got {loops})"
+        );
+    }
+
+    let dirs: Vec<[f32; 3]> = vec![
+        [0.0, 0.0, 1.0],
+        [0.12, 0.05, 1.0],
+        [-0.15, 0.14, 1.0],
+        [0.08, -0.04, 1.0],
+    ];
+    let cots = [1.0f32, 0.6, -0.8, 1.25];
+    let radius = 1.0f32;
+    let center_y = 0.22f32;
+    let eps = 1.0e-3f32;
+
+    let mut ref_rt = Runtime::with_backend(BUDGET_WORDS, Box::new(CpuBackend));
+    let ref_ver = publish_source(&mut ref_rt, ray_src);
+    let eval_ray_dot = |rt: &mut Runtime, r: f32, cy: f32| -> f32 {
+        let hd = alloc_vec3_rows(rt, &dirs);
+        let inv = Invocation {
+            inputs: vec![hd],
+            params: vec![Value::Float(r), Value::Float(cy)],
+            domain: Domain::Rows(dirs.len() as u32),
+            context: Context::default(),
+        };
+        let outs = rt.execute(&ref_ver, &inv).unwrap();
+        let ys = read_f32s(rt, outs[0]);
+        let _ = rt.release(hd);
+        let _ = rt.release(outs[0]);
+        ys.iter().zip(&cots).map(|(y, c)| y * c).sum()
+    };
+    let fd_r = (eval_ray_dot(&mut ref_rt, radius + eps, center_y)
+        - eval_ray_dot(&mut ref_rt, radius - eps, center_y))
+        / (2.0 * eps);
+    let fd_cy = (eval_ray_dot(&mut ref_rt, radius, center_y + eps)
+        - eval_ray_dot(&mut ref_rt, radius, center_y - eps))
+        / (2.0 * eps);
+
+    let mut cpu_ray_grads = [0.0f32; 2];
+    for (name, mut rt) in make_runtimes() {
+        let ver = publish_source(&mut rt, ray_src);
+        let hd = alloc_vec3_rows(&mut rt, &dirs);
+        let hcot = alloc_f32_rows(&mut rt, &cots);
+        let inv = Invocation {
+            inputs: vec![hd],
+            params: vec![Value::Float(radius), Value::Float(center_y)],
+            domain: Domain::Rows(dirs.len() as u32),
+            context: Context::default(),
+        };
+        let mut cache = AdjointCache::new();
+        let nid = NodeId::from("ray");
+        let dr_h = execute_adjoint_kernel(
+            &nid,
+            &ver,
+            AdjointTarget::Param(0),
+            &inv,
+            &[hcot],
+            &mut cache,
+            &mut rt,
+        )
+        .unwrap();
+        let dcy_h = execute_adjoint_kernel(
+            &nid,
+            &ver,
+            AdjointTarget::Param(1),
+            &inv,
+            &[hcot],
+            &mut cache,
+            &mut rt,
+        )
+        .unwrap();
+        let dr = read_f32s(&mut rt, dr_h)[0];
+        let dcy = read_f32s(&mut rt, dcy_h)[0];
+        assert!(
+            (dr - fd_r).abs() < 2e-4,
+            "{name} implicit raymarch d/dradius: ad={dr}, fd={fd_r}"
+        );
+        assert!(
+            (dcy - fd_cy).abs() < 2e-4,
+            "{name} implicit raymarch d/dcenter_y: ad={dcy}, fd={fd_cy}"
+        );
+        if name == "cpu" {
+            cpu_ray_grads = [dr, dcy];
+        } else {
+            assert!(
+                (dr - cpu_ray_grads[0]).abs() < 2e-5 && (dcy - cpu_ray_grads[1]).abs() < 2e-5,
+                "gpu vs cpu implicit raymarch mismatch: [{dr}, {dcy}] vs {cpu_ray_grads:?}"
+            );
+        }
+    }
+
+    // 2. Straight-Through Estimator (STE) + Polymorphic `stop_grad` on Vec3 &
+    //    Struct + Chained Active Loops (`init` regression check).
+    let ste_src = r#"
+kernel ad.ste_and_poly@1 {
+    struct Pair {
+        a: Float;
+        v: Vec3;
+    }
+    requires { field.read; field.write; }
+    input xs: Rows<Float>;
+    param k: Float = 2.0;
+    output out: Rows<Float>;
+    compute {
+        let x = sample(xs);
+        let hard = step(0.0, x);
+        let soft = 1.0 / (1.0 + exp(-4.0 * x));
+        let ste = soft + stop_grad(hard - soft);
+        let frozen = stop_grad(Pair { a: x * k, v: vec3(x, k, x * k) });
+        let l1 = loop 3 with s = x * 0.5 { s + 0.1 * s };
+        let l2 = loop 2 with s = l1 { s * 1.1 };
+        return ste + 0.0 * frozen.a + 0.0 * frozen.v.y + l2;
+    }
+}
+"#;
+    let xs = [-0.7f32, -0.15, 0.2, 0.85];
+    let ones = [1.0f32; 4];
+    let chain_scale = 0.5f32 * 1.1f32.powi(3) * 1.1f32.powi(2);
+    for (name, mut rt) in make_runtimes() {
+        let ver = publish_source(&mut rt, ste_src);
+        let hx = alloc_f32_rows(&mut rt, &xs);
+        let hcot = alloc_f32_rows(&mut rt, &ones);
+        let inv = Invocation {
+            inputs: vec![hx],
+            params: vec![Value::Float(2.0)],
+            domain: Domain::Rows(xs.len() as u32),
+            context: Context::default(),
+        };
+        // Forward check: STE produces exact hard step (0.0 or 1.0) + l2.
+        let outs = rt.execute(&ver, &inv).unwrap();
+        let fwd = read_f32s(&mut rt, outs[0]);
+        for (i, &x) in xs.iter().enumerate() {
+            let expected_fwd = (if x >= 0.0 { 1.0 } else { 0.0 }) + x * chain_scale;
+            assert!(
+                (fwd[i] - expected_fwd).abs() < 1e-5,
+                "{name} STE forward[{i}]: got {}, expected {expected_fwd}",
+                fwd[i]
+            );
+        }
+        // Backward check: dx = 4*soft*(1-soft) + chain_scale; dk = 0.0 exactly!
+        let mut cache = AdjointCache::new();
+        let nid = NodeId::from("ste");
+        let dx_h = execute_adjoint_kernel(
+            &nid,
+            &ver,
+            AdjointTarget::Input(0),
+            &inv,
+            &[hcot],
+            &mut cache,
+            &mut rt,
+        )
+        .unwrap();
+        let dk_h = execute_adjoint_kernel(
+            &nid,
+            &ver,
+            AdjointTarget::Param(0),
+            &inv,
+            &[hcot],
+            &mut cache,
+            &mut rt,
+        )
+        .unwrap();
+        let dx = read_f32s(&mut rt, dx_h);
+        let dk = read_f32s(&mut rt, dk_h)[0];
+        for (i, &x) in xs.iter().enumerate() {
+            let soft = 1.0f32 / (1.0 + (-4.0 * x).exp());
+            let expected_dx = 4.0 * soft * (1.0 - soft) + chain_scale;
+            assert!(
+                (dx[i] - expected_dx).abs() < 2e-5,
+                "{name} STE backward dx[{i}]: got {}, expected {expected_dx}",
+                dx[i]
+            );
+        }
+        assert!(
+            dk.abs() < 1e-6,
+            "{name} polymorphic stop_grad(Struct) must yield dk == 0.0, got {dk}"
+        );
+    }
+}
+
+#[test]
+fn toi_double_bounce_60_step_bptt_matches_finite_differences_on_cpu_and_gpu() {
+    use entelechy_graph::adjoint::{BpttConfig, SeedSpec, differentiate_trajectory};
+
+    // Load the real differentiable contact atoms from `packages/physics.entpkg`!
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let diff_atoms =
+        std::fs::read_to_string(repo.join("packages/physics.entpkg/kernels/differentiable.ent"))
+            .expect("read differentiable.ent");
+    // Strip the two packaged kernels so we can inline the pure atom functions
+    // directly alongside our 2-plane double-bounce step kernel.
+    let helper_src = diff_atoms
+        .split("/// Steps a row of 2D spheres")
+        .next()
+        .expect("helper functions prefix");
+
+    let init_src = format!(
+        r#"
+kernel bounce.init@1 {{
+    {helper_src}
+    requires {{ field.write; }}
+    param launch_vx: Float = 7.5;
+    param launch_vy: Float = 2.0;
+    output state: Rows<Kinematic2D>;
+    compute {{
+        return Kinematic2D {{
+            position: vec2(0.0, 2.0),
+            velocity: vec2(launch_vx, launch_vy),
+        }};
+    }}
+}}
+"#
+    );
+
+    let step_src = format!(
+        r#"
+kernel bounce.step@1 {{
+    {helper_src}
+    requires {{ field.read; field.write; }}
+    input prev: Rows<Kinematic2D>;
+    param restitution: Float = 0.85;
+    param drag: Float = 0.02;
+    output state: Rows<Kinematic2D>;
+    compute {{
+        let s = sample(prev);
+        let dt = 1.0 / 60.0;
+        let r = 0.2;
+        let speed = sqrt(dot(s.velocity, s.velocity) + 0.01);
+        let accel = vec2(-drag * speed * s.velocity.x, -9.81 - drag * speed * s.velocity.y);
+        let tw = toi_plane2(s.position, s.velocity, accel, vec2(4.0, 0.0), vec2(-1.0, 0.0), r, dt);
+        let tf = toi_plane2(s.position, s.velocity, accel, vec2(0.0, 0.0), vec2(0.0, 1.0), r, dt);
+        let hit_wall = tw >= 0.0 && (tf < 0.0 || tw <= tf);
+        let hit_floor = tf >= 0.0 && !hit_wall;
+        if hit_wall {{
+            return step_plane_toi2(s, accel, vec2(4.0, 0.0), vec2(-1.0, 0.0), r, restitution, 0.0, dt);
+        }}
+        if hit_floor {{
+            return step_plane_toi2(s, accel, vec2(0.0, 0.0), vec2(0.0, 1.0), r, restitution, 0.0, dt);
+        }}
+        return advance_kinematic2(s, accel, dt);
+    }}
+}}
+"#
+    );
+
+    let loss_src = format!(
+        r#"
+kernel bounce.loss@1 {{
+    {helper_src}
+    requires {{ field.read; field.write; }}
+    input state: Rows<Kinematic2D>;
+    param target_x: Float = -0.5;
+    param target_y: Float = 1.4;
+    output mse: Rows<Float>;
+    compute {{
+        let s = sample(state);
+        let dx = s.position.x - target_x;
+        let dy = s.position.y - target_y;
+        return 0.5 * (dx * dx + dy * dy);
+    }}
+}}
+"#
+    );
+
+    let graph = Graph {
+        name: "bptt_double_bounce".into(),
+        externals: Vec::new(),
+        texts: Vec::new(),
+        fallbacks: Vec::new(),
+        placed: Vec::new(),
+        repeated: Vec::new(),
+        times_params: Vec::new(),
+        times_rows: Vec::new(),
+        params: vec![
+            GraphParam {
+                name: "launch_vx".into(),
+                ty: "Float".into(),
+                default: Value::Float(7.5),
+            },
+            GraphParam {
+                name: "launch_vy".into(),
+                ty: "Float".into(),
+                default: Value::Float(2.0),
+            },
+            GraphParam {
+                name: "restitution".into(),
+                ty: "Float".into(),
+                default: Value::Float(0.85),
+            },
+        ],
+        requirements: Vec::new(),
+        adjoints: BTreeMap::new(),
+        nodes: vec![
+            Node {
+                id: NodeId::from("init"),
+                kernel: "bounce.init@1".parse().unwrap(),
+                inputs: BTreeMap::new(),
+                params: BTreeMap::from([
+                    ("launch_vx".into(), ParamValue::Graph("launch_vx".into())),
+                    ("launch_vy".into(), ParamValue::Graph("launch_vy".into())),
+                ]),
+                domain: Some(entelechy_graph::DomainSpec::Literal(Domain::Rows(1))),
+                is_async: false,
+                awake: Vec::new(),
+                at: None,
+            },
+            Node {
+                id: NodeId::from("sim"),
+                kernel: "bounce.step@1".parse().unwrap(),
+                inputs: BTreeMap::from([(
+                    "prev".into(),
+                    Binding::Previous {
+                        source: Source::Node {
+                            node: NodeId::from("sim"),
+                            port: "state".into(),
+                        },
+                        initial: Source::Node {
+                            node: NodeId::from("init"),
+                            port: "state".into(),
+                        },
+                        migration: None,
+                    },
+                )]),
+                params: BTreeMap::from([(
+                    "restitution".into(),
+                    ParamValue::Graph("restitution".into()),
+                )]),
+                domain: Some(entelechy_graph::DomainSpec::Literal(Domain::Rows(1))),
+                is_async: false,
+                awake: Vec::new(),
+                at: None,
+            },
+            Node {
+                id: NodeId::from("loss"),
+                kernel: "bounce.loss@1".parse().unwrap(),
+                inputs: BTreeMap::from([(
+                    "state".into(),
+                    Binding::Now(Source::Node {
+                        node: NodeId::from("sim"),
+                        port: "state".into(),
+                    }),
+                )]),
+                params: BTreeMap::new(),
+                domain: Some(entelechy_graph::DomainSpec::Literal(Domain::Rows(1))),
+                is_async: false,
+                awake: Vec::new(),
+                at: None,
+            },
+        ],
+        outputs: vec![
+            (
+                "loss".into(),
+                Source::Node {
+                    node: NodeId::from("loss"),
+                    port: "mse".into(),
+                },
+            ),
+            (
+                "state".into(),
+                Source::Node {
+                    node: NodeId::from("sim"),
+                    port: "state".into(),
+                },
+            ),
+        ],
+    };
+
+    let base_params: BTreeMap<String, Value> = [
+        ("launch_vx".into(), Value::Float(7.5)),
+        ("launch_vy".into(), Value::Float(2.0)),
+        ("restitution".into(), Value::Float(0.85)),
+    ]
+    .into_iter()
+    .collect();
+
+    // Reference CPU finite differences over 60 frames through BOTH hard bounces!
+    let mut ref_rt = Runtime::with_backend(BUDGET_WORDS, Box::new(CpuBackend));
+    for s in [&init_src, &step_src, &loss_src] {
+        publish_source(&mut ref_rt, s);
+    }
+    let eval_60 = |rt: &mut Runtime, params: &BTreeMap<String, Value>| -> (f64, f32, f32) {
+        let mut ev = Evaluator::new();
+        let exts = BTreeMap::new();
+        let mut last_loss = 0.0f64;
+        let mut max_x = -1e9f32;
+        let mut min_y = 1e9f32;
+        for t in 0..60 {
+            let ctx = Context {
+                time: (t as f64) / 60.0,
+                ..Context::default()
+            };
+            let res = ev.evaluate(&graph, rt, &exts, &ctx, params).unwrap();
+            let loss_h = res.outputs[0].1;
+            let state_h = res.outputs[1].1;
+            let st = read_f32s(rt, state_h);
+            max_x = max_x.max(st[0]);
+            min_y = min_y.min(st[1]);
+            if t == 59 {
+                last_loss = read_f32s(rt, loss_h)[0] as f64;
+            }
+        }
+        (last_loss, max_x, min_y)
+    };
+
+    // Confirm the nominal trajectory genuinely hits BOTH the right wall and the floor!
+    let (_base_loss, max_x, min_y) = eval_60(&mut ref_rt, &base_params);
+    assert!(
+        max_x >= 3.5 && min_y <= 0.45,
+        "nominal trajectory must hit both right wall and floor (got max_x={max_x}, min_y={min_y})"
+    );
+
+    let mut fd_grads = BTreeMap::new();
+    for (name, base_v, eps) in [
+        ("launch_vx", 7.5f32, 2.0e-3f32),
+        ("launch_vy", 2.0f32, 2.0e-3f32),
+        ("restitution", 0.85f32, 1.0e-3f32),
+    ] {
+        let mut p_hi = base_params.clone();
+        p_hi.insert(name.into(), Value::Float(base_v + eps));
+        let mut p_lo = base_params.clone();
+        p_lo.insert(name.into(), Value::Float(base_v - eps));
+        let fd =
+            (eval_60(&mut ref_rt, &p_hi).0 - eval_60(&mut ref_rt, &p_lo).0) / (2.0 * eps as f64);
+        fd_grads.insert(name, fd);
+    }
+
+    let targets = vec![
+        GradTarget::GraphParam("launch_vx".into()),
+        GradTarget::GraphParam("launch_vy".into()),
+        GradTarget::GraphParam("restitution".into()),
+    ];
+    for (bname, mut rt) in make_runtimes() {
+        for s in [&init_src, &step_src, &loss_src] {
+            publish_source(&mut rt, s);
+        }
+        let mut ev = Evaluator::new();
+        let mut cache = AdjointCache::new();
+        let exts = BTreeMap::new();
+        let ctx = Context::default();
+        let live_before = rt.host().live();
+        let used_before = rt.host().used_words();
+
+        let seed = GradSeed::from_spec(
+            NodeId::from("loss"),
+            "mse",
+            SeedSpec::Construct {
+                at: Some([0, 0, 0]),
+                scalar_index: Some(0),
+                scale: 1.0,
+            },
+        );
+        let mut grads = differentiate_trajectory(
+            &mut ev,
+            &graph,
+            &mut rt,
+            &mut cache,
+            &exts,
+            &ctx,
+            &base_params,
+            seed,
+            &targets,
+            BpttConfig {
+                steps: 60,
+                dt: 1.0 / 60.0,
+                checkpoint_every: None,
+                from_initial: true,
+            },
+        )
+        .unwrap();
+
+        for name in ["launch_vx", "launch_vy", "restitution"] {
+            let Value::Float(g) = grads.params[&GradTarget::GraphParam(name.into())] else {
+                panic!("expected float grad for {name}");
+            };
+            let fd = fd_grads[name];
+            let tol = 3.0e-3 * fd.abs().max(1.0);
+            assert!(
+                ((g as f64) - fd).abs() < tol,
+                "{bname} double-bounce TOI Saltation grad `{name}`: bptt={g}, fd={fd}, diff={}",
+                ((g as f64) - fd).abs()
+            );
+        }
+
+        grads.release_all(&mut rt);
+        assert_eq!(rt.host().live(), live_before, "{bname} leaked handles");
+        assert_eq!(rt.host().used_words(), used_before, "{bname} leaked words");
+    }
+}

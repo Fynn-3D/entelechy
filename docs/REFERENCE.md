@@ -84,6 +84,7 @@ Kernels (`.ent`) compute; scenes (`.esn`) compose them into a running world. Who
 - **umulhi**: `umulhi(a: Int, b: Int) -> Int` The high 32 bits of the unsigned 64-bit product of a and b.
 - **bits**: `bits(x: Float) -> Int` x's 32 bits as an Int, unchanged: for a Float of no sign, the Ints order as the Floats do.
 - **from_bits**: `from_bits(x: Int) -> Float` x's 32 bits as a Float, unchanged; bits(from_bits(x)) is x.
+- **stop_grad**: `stop_grad(x: T) -> T` Returns x unchanged in forward execution while blocking reverse-mode gradient flow (d/dx = 0).
 - **saturate**: `saturate(x: Float) -> Float`; `saturate(x: Vec2) -> Vec2`; `saturate(x: Vec3) -> Vec3`; `saturate(x: Vec4) -> Vec4` x held between 0 and 1, componentwise: clamp(x, 0.0, 1.0).
 - **dot**: `dot(a: Vec2, b: Vec2) -> Float`; `dot(a: Vec3, b: Vec3) -> Float`; `dot(a: Vec4, b: Vec4) -> Float`; `dot(a: DVec3, b: DVec3) -> Double` The dot product of two vectors of one size: the componentwise product, summed first to last.
 - **cross**: `cross(a: Vec3, b: Vec3) -> Vec3`; `cross(a: DVec3, b: DVec3) -> DVec3` The cross product of two three-component vectors.

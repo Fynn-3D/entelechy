@@ -170,6 +170,10 @@ pub(crate) struct RevEnv<'a> {
     pub target_float_words: u32,
     /// Types of every forward instruction in the flattened entry (`fwd_id -> Type`).
     pub fwd_types: HashMap<u32, Type>,
+    /// Forward instruction ids reachable backward from entry outputs without
+    /// crossing `Intrinsic::StopGrad`; loops outside this set skip tape
+    /// recording completely (unlocking zero-tape implicit differentiation!).
+    pub grad_active: std::collections::HashSet<u32>,
 }
 
 /// `(live_map, loop_tapes)` returned by [`RevEnv::replay_instructions`].
@@ -183,6 +187,57 @@ impl<'a> RevEnv<'a> {
             inst.op
                 .for_each_block(|blk| Self::index_types(&blk.body, out));
         }
+    }
+
+    /// Computes all forward `ValueId`s reachable backward from `entry.results`
+    /// without crossing `Intrinsic::StopGrad`.
+    pub(crate) fn compute_grad_active(entry: &crate::Function) -> std::collections::HashSet<u32> {
+        fn index_defs<'b>(body: &'b [Instruction], out: &mut HashMap<u32, &'b Instruction>) {
+            for inst in body {
+                out.insert(inst.id.0, inst);
+                inst.op.for_each_block(|blk| index_defs(&blk.body, out));
+            }
+        }
+        let mut defs: HashMap<u32, &Instruction> = HashMap::new();
+        index_defs(&entry.body, &mut defs);
+
+        let mut active = std::collections::HashSet::new();
+        let mut stack: Vec<u32> = entry.results.iter().map(|v| v.0).collect();
+        while let Some(id) = stack.pop() {
+            if !active.insert(id) {
+                continue;
+            }
+            let Some(inst) = defs.get(&id) else {
+                continue;
+            };
+            if matches!(inst.op, Op::Intrinsic(Intrinsic::StopGrad, _)) {
+                continue;
+            }
+            inst.op.for_each_operand(|v| stack.push(v.0));
+            match &inst.op {
+                Op::Loop { init, body, .. } => {
+                    stack.push(init.0);
+                    stack.push(body.result.0);
+                }
+                Op::If {
+                    then, otherwise, ..
+                } => {
+                    stack.push(then.result.0);
+                    stack.push(otherwise.result.0);
+                }
+                Op::Match {
+                    arms, otherwise, ..
+                } => {
+                    for (_, blk) in arms {
+                        stack.push(blk.result.0);
+                    }
+                    stack.push(otherwise.result.0);
+                }
+                Op::Each { body, .. } => stack.push(body.result.0),
+                _ => {}
+            }
+        }
+        active
     }
 
     /// Replays a forward instruction slice into `out`, returning:
@@ -437,9 +492,9 @@ impl<'a> RevEnv<'a> {
         let init_live = map(init);
         let bound_live = bound.map(map);
 
-        // If the loop state is non-differentiable and nothing inside references
-        // differentiable values, replay verbatim without any tape.
-        let need_diff = is_diff(&self.b.structs, state_ty);
+        // If the loop state is non-differentiable or isolated behind
+        // `stop_grad`, replay verbatim with zero tape or reverse loop!
+        let need_diff = is_diff(&self.b.structs, state_ty) && self.grad_active.contains(&fwd_id);
 
         // Tier 1: pure additive accumulation `Carried +/- delta` with no `until`
         // and no other uses of `Carried`.
@@ -1609,7 +1664,8 @@ impl<'a> RevEnv<'a> {
             | Intrinsic::Mulhi
             | Intrinsic::Umulhi
             | Intrinsic::Bits
-            | Intrinsic::FromBits => {}
+            | Intrinsic::FromBits
+            | Intrinsic::StopGrad => {}
         }
     }
 

@@ -243,6 +243,7 @@ pub fn adjoint(module: &Validated, target: AdjointTarget) -> Result<AdjointKerne
 
     let mut fwd_types = HashMap::new();
     RevEnv::index_types(&flat.entry.body, &mut fwd_types);
+    let grad_active = RevEnv::compute_grad_active(&flat.entry);
 
     let mut entry_body = Vec::new();
     let mut rev = RevEnv {
@@ -254,6 +255,7 @@ pub fn adjoint(module: &Validated, target: AdjointTarget) -> Result<AdjointKerne
         scatter_pair_ty,
         target_float_words,
         fwd_types,
+        grad_active,
     };
 
     // 1. Forward pass replay (capturing live values and loop tapes).

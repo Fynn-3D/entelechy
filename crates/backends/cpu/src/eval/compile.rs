@@ -1160,6 +1160,13 @@ impl FunctionCompiler<'_> {
     }
 
     fn intrinsic(&self, intrinsic: Intrinsic, args: &[ValueId], dst: Loc, ty: Type) -> Instr {
+        if intrinsic == Intrinsic::StopGrad {
+            return Instr::Move {
+                dst: dst.at,
+                src: self.loc(&args[0]).at,
+                n: dst.n,
+            };
+        }
         let wide = args.iter().any(|arg| self.ty(arg).is_64bit());
         let conversion = matches!(
             intrinsic,
@@ -1346,6 +1353,7 @@ impl FunctionCompiler<'_> {
             Intrinsic::Umulhi => imap2(|a, b| ((a as u32 as u64 * b as u32 as u64) >> 32) as i32),
             // The bits pass unchanged.
             Intrinsic::Bits | Intrinsic::FromBits => imap1(|x| x),
+            Intrinsic::StopGrad => unreachable!("stop_grad handled above"),
         }
     }
 }

@@ -814,6 +814,7 @@ fn hash_intrinsic(h: &mut Sha256, intrinsic: Intrinsic) {
         Intrinsic::Umulhi => 46,
         Intrinsic::Bits => 47,
         Intrinsic::FromBits => 48,
+        Intrinsic::StopGrad => 49,
     });
 }
 

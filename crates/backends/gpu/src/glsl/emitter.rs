@@ -620,6 +620,9 @@ impl Emitter<'_> {
 
     fn intrinsic(&self, intrinsic: Intrinsic, args: &[ValueId], ty: Type) -> String {
         let v = |id: &ValueId| format!("v{}", id.0);
+        if intrinsic == Intrinsic::StopGrad {
+            return v(&args[0]);
+        }
         let list = args.iter().map(v).collect::<Vec<_>>().join(", ");
         let splat = |id: &ValueId, target: Type| {
             if target.lanes().is_some()
@@ -719,6 +722,7 @@ impl Emitter<'_> {
             Intrinsic::Ctz => format!("int(ctz_u32(uint({list})))"),
             Intrinsic::Bits => format!("floatBitsToInt({list})"),
             Intrinsic::FromBits => format!("intBitsToFloat({list})"),
+            Intrinsic::StopGrad => v(&args[0]),
             Intrinsic::Rotl => format!("rotl_i32({list})"),
             Intrinsic::Rotr => format!("rotr_i32({list})"),
             Intrinsic::Ult => format!("(uint({}) < uint({}))", v(&args[0]), v(&args[1])),

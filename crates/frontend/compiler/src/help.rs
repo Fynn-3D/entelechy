@@ -33,6 +33,9 @@ fn plain() -> impl Iterator<Item = Type> + Clone {
 /// An intrinsic's signatures: its typing rule asked about every
 /// combination of the plain types.
 fn intrinsic_signatures(intrinsic: Intrinsic, name: &str) -> Vec<String> {
+    if intrinsic == Intrinsic::StopGrad {
+        return vec![format!("{name}(x: T) -> T")];
+    }
     let args = intrinsic.argument_names();
     let mut out = Vec::new();
     let mut combos: Vec<Vec<Type>> = vec![Vec::new()];

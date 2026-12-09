@@ -158,6 +158,7 @@ fn encode_intrinsic(intr: Intrinsic) -> u8 {
         Intrinsic::Umulhi => 46,
         Intrinsic::Bits => 47,
         Intrinsic::FromBits => 48,
+        Intrinsic::StopGrad => 49,
     }
 }
 
@@ -212,6 +213,7 @@ fn decode_intrinsic(tag: u8) -> Result<Intrinsic, String> {
         46 => Intrinsic::Umulhi,
         47 => Intrinsic::Bits,
         48 => Intrinsic::FromBits,
+        49 => Intrinsic::StopGrad,
         other => return Err(format!("invalid intrinsic tag {other}")),
     })
 }

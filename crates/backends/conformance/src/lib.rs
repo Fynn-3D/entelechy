@@ -283,6 +283,11 @@ pub fn features() -> Vec<(&'static str, &'static str, &'static str)> {
             "let h = (0xFF & i) | 0x80000000; let neg = -i * -1 - -3;",
             "Out { f: -x, i: (h >>> 24) + neg, b: h < 0, v: vec3(-1.0, 0x10, -0.5) }",
         ),
+        (
+            "stop_grad",
+            "let sf = stop_grad(x * 1.25 + 0.5); let si = stop_grad(i + 7); let sb = stop_grad(i % 2 == 0); let sv = stop_grad(v + vec3(0.25, -0.5, 1.0)); let sc = stop_grad(Cell { a: sf, b: si, on: sb });",
+            "Out { f: sc.a + sv.x, i: sc.b, b: sc.on, v: sv }",
+        ),
     ]
 }
 

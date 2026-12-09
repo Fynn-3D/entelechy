@@ -691,11 +691,13 @@ pub enum Intrinsic {
     Bits,
     /// `from_bits(x)`: an Int's 32 bits as a Float, unchanged.
     FromBits,
+    /// `stop_grad(x)`: identity in forward execution with zero reverse-mode gradient.
+    StopGrad,
 }
 
 impl Intrinsic {
     /// All intrinsics with their source names.
-    pub const ALL: [(Intrinsic, &'static str); 49] = [
+    pub const ALL: [(Intrinsic, &'static str); 50] = [
         (Intrinsic::Floor, "floor"),
         (Intrinsic::Ceil, "ceil"),
         (Intrinsic::Round, "round"),
@@ -745,6 +747,7 @@ impl Intrinsic {
         (Intrinsic::Umulhi, "umulhi"),
         (Intrinsic::Bits, "bits"),
         (Intrinsic::FromBits, "from_bits"),
+        (Intrinsic::StopGrad, "stop_grad"),
     ];
 
     /// Source spelling.
@@ -828,6 +831,9 @@ impl Intrinsic {
                 "x's 32 bits as an Int, unchanged: for a Float of no sign, the Ints order as the Floats do."
             }
             Self::FromBits => "x's 32 bits as a Float, unchanged; bits(from_bits(x)) is x.",
+            Self::StopGrad => {
+                "Returns x unchanged in forward execution while blocking reverse-mode gradient flow (d/dx = 0)."
+            }
         }
     }
 
@@ -940,6 +946,7 @@ impl Intrinsic {
             (Self::Ult, [Type::Int, Type::Int]) => Some(Type::Bool),
             (Self::Bits, [Type::Float]) => Some(Type::Int),
             (Self::FromBits, [Type::Int]) => Some(Type::Float),
+            (Self::StopGrad, [a]) => Some(*a),
             _ => None,
         }
     }

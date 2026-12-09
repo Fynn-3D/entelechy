@@ -673,6 +673,7 @@ fn fold_intrinsic(intrinsic: Intrinsic, args: &[Value]) -> Option<Value> {
         }
     };
     match (intrinsic, args) {
+        (StopGrad, [a]) => Some(a.clone()),
         (Floor, [a]) => map(a.clone(), f32::floor),
         (Ceil, [a]) => map(a.clone(), f32::ceil),
         (Round, [a]) => map(a.clone(), f32::round_ties_even),

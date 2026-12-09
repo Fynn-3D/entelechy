@@ -1,0 +1,25 @@
+scene differentiable.esn
+
+# Eight steps of dt = 0.1 s (total 0.8 s): the sphere falls 0.80 m under
+# gravity -8.0 m/s^2, strikes y = 0.25 at exact t* = sqrt(0.20) = 0.4472136 s
+# mid-step during frame 5, rebounds with e = 0.75, and reaches the exact
+# continuous-time position y(0.8) = 0.6987923 m and velocity vy = -0.139010 m/s.
+frame 1
+expect probe.result[0] = 3.4657 0.001
+expect probe.result[1] = 20.0908 0.002
+expect probe.result[2] = 1.1931 0.001
+expect probe.result[3] = 0.0 0.0001
+expect probe.result[4] = -3.0 0.001
+expect probe.result[5] = -4.0 0.001
+
+frame 2
+frame 3
+frame 4
+frame 5
+frame 6
+frame 7
+frame 8
+expect step2.result[0].position = 1.6 0.6988 0.001
+expect step2.result[0].velocity = 2.0 -0.1390 0.001
+expect step3.result[0].position.y = 0.6988 0.001
+expect step3.result[0].velocity = 0.9791 -0.1390 -0.6527 0.002

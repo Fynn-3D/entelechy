@@ -616,6 +616,8 @@ builtin step
   step(edge: Vec4, x: Vec4) -> Vec4
 builtin stick requires input.read
   stick(n: Int) -> Vec2
+builtin stop_grad
+  stop_grad(x: T) -> T
 builtin sub_wrap
   sub_wrap(a: Int, b: Int) -> Int
   sub_wrap(a: Long, b: Long) -> Long

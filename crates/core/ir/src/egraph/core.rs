@@ -242,6 +242,7 @@ impl ENode {
                 | Intrinsic::MulWrap
                 | Intrinsic::Bits
                 | Intrinsic::FromBits
+                | Intrinsic::StopGrad
                 | Intrinsic::Popcount
                 | Intrinsic::Clz
                 | Intrinsic::Ctz
@@ -886,6 +887,7 @@ fn eval_binary_const(ty: Type, op: BinaryOp, a: ConstVal, b: ConstVal) -> Option
 
 fn eval_intrinsic_const(intr: Intrinsic, args: &[ConstVal]) -> Option<ConstVal> {
     match (intr, args) {
+        (Intrinsic::StopGrad, [x]) => Some(*x),
         (Intrinsic::Abs, [ConstVal::Float(b)]) => finite_f32(f32::from_bits(*b).abs()),
         (Intrinsic::Abs, [ConstVal::Int(x)]) => x.checked_abs().map(ConstVal::Int),
         (Intrinsic::Floor, [ConstVal::Float(b)]) => finite_f32(f32::from_bits(*b).floor()),
