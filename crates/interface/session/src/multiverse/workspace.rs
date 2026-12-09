@@ -1,0 +1,796 @@
+//! Full-topology per-branch workspaces: isolated CoW `Kept` document overlays,
+//! O(1) `(Backing, Evaluator)` swapping, multi-project `spawn`, scoped
+//! `"universe"` routing (`with_universe`), cross-workspace atomic `merge`, and
+//! Store-backed `save`.
+
+use std::collections::BTreeMap;
+#[cfg(feature = "documents")]
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+#[cfg(feature = "documents")]
+use entelechy_documents::store::Store;
+use entelechy_graph::NodeId;
+use entelechy_kernel::Handle;
+#[cfg(feature = "documents")]
+use entelechy_kernel::{Context, KernelId, KernelVersion};
+
+use crate::Session;
+use crate::session::Backing;
+
+#[cfg(feature = "documents")]
+use super::diff::validate_branch_name;
+#[cfg(feature = "documents")]
+use super::stage::StageConfig;
+#[cfg(feature = "documents")]
+use super::{BranchWorkspace, UniverseId, UniverseSaveResult, UniverseSpawnRequest};
+use super::{DEFAULT_BRANCH, UniverseNode, UniverseSummary};
+
+impl Session {
+    /// Spawns a new full-topology universe branch (`op: "universe", action: "spawn"`)
+    /// with its own `.esn` graph, document store (either an independent project
+    /// directory on disk or a zero-disk RAM `Kept` overlay), and warm
+    /// [`entelechy_graph::Evaluator`], sharing the active `Session`'s GPU device,
+    /// Host memory, and `IrHash` pipeline cache.
+    #[cfg(feature = "documents")]
+    pub fn universe_spawn(&mut self, req: UniverseSpawnRequest) -> Result<UniverseSummary, String> {
+        validate_branch_name(&req.name)?;
+        self.ensure_multiverse()?;
+        if self.multiverse.branches.contains_key(&req.name) {
+            return Err(format!("branch `{}` already exists", req.name));
+        }
+        self.sync_head_if_dirty()?;
+
+        let prev_branch = self.multiverse.head_branch.clone();
+        let prev_node = self
+            .multiverse
+            .head_node
+            .ok_or_else(|| "multiverse has no active HEAD".to_owned())?;
+
+        // Collect package search directories from the active session or env so
+        // spawned universes can immediately `use` all standard `.entpkg` packages.
+        let mut packages = match &self.backing {
+            Backing::Documents(docs) => docs.scene.store().packages().to_vec(),
+            Backing::Bundled(_) => Vec::new(),
+        };
+        if packages.is_empty() {
+            packages = crate::environment_packages();
+        }
+
+        let (store, overlay, root): (
+            Arc<dyn Store>,
+            Option<Arc<entelechy_documents::store::Kept>>,
+            PathBuf,
+        ) = if let Some(scene_path) = &req.scene {
+            let resolved = if scene_path.is_dir() {
+                scene_path.join("scene.esn")
+            } else {
+                scene_path.clone()
+            };
+            let disk = Arc::new(entelechy_documents::store::Disk::with_packages(packages));
+            let base: Arc<dyn Store> = disk;
+            if req.overlay {
+                let kept = Arc::new(entelechy_documents::store::Kept::new(base));
+                let s: Arc<dyn Store> = kept.clone();
+                (s, Some(kept), resolved)
+            } else {
+                (base, None, resolved)
+            }
+        } else if let Some(dir_path) = &req.dir {
+            let root = dir_path.join("scene.esn");
+            let disk = Arc::new(entelechy_documents::store::Disk::with_packages(packages));
+            let base: Arc<dyn Store> = disk;
+            if req.overlay {
+                let kept = Arc::new(entelechy_documents::store::Kept::new(base));
+                let s: Arc<dyn Store> = kept.clone();
+                (s, Some(kept), root)
+            } else {
+                (base, None, root)
+            }
+        } else {
+            let virtual_dir = std::env::temp_dir()
+                .join("entelechy-universe")
+                .join(format!(
+                    "{}-{}",
+                    std::process::id(),
+                    req.name.replace('/', "_")
+                ));
+            let root = virtual_dir.join("scene.esn");
+            let disk = Arc::new(entelechy_documents::store::Disk::with_packages(packages));
+            let kept = Arc::new(entelechy_documents::store::Kept::new(disk));
+            let s: Arc<dyn Store> = kept.clone();
+            (s, Some(kept), root)
+        };
+
+        // Write optional sibling documents and root scene text into the new store.
+        let home = root.parent().unwrap_or(Path::new("."));
+        for (rel, text) in &req.documents {
+            let target = if rel.is_absolute() {
+                rel.clone()
+            } else {
+                home.join(rel)
+            };
+            store
+                .write(&target, text.as_bytes())
+                .map_err(|e| format!("{}: {e}", target.display()))?;
+        }
+        if let Some(scene_text) = &req.text {
+            store
+                .write(&root, scene_text.as_bytes())
+                .map_err(|e| format!("{}: {e}", root.display()))?;
+        } else if store.kind(&root).is_none() {
+            const BLANK_UNIVERSE_SCENE: &str = "\
+node void: kernel {\n\
+    requires { field.write; }\n\
+    output result: Image;\n\
+    domain = vec2(64, 64);\n\
+    compute { return vec4(0.03, 0.035, 0.045, 1.0); }\n\
+}\n\
+output result <- void.result;\n";
+            store
+                .write(&root, BLANK_UNIVERSE_SCENE.as_bytes())
+                .map_err(|e| format!("{}: {e}", root.display()))?;
+        }
+
+        let new_backing = Self::make_docs_backing(store, &root, None);
+        let ws_key = req.name.clone();
+        self.multiverse.workspaces.insert(
+            ws_key.clone(),
+            BranchWorkspace {
+                backing: Some(new_backing),
+                evaluator: Some(entelechy_graph::Evaluator::new()),
+                overlay,
+            },
+        );
+
+        let spawned = (|| -> Result<UniverseId, String> {
+            self.switch_workspace_to(&ws_key)?;
+            // Retire non-native Kernels from previous workspace before syncing so
+            // the spawned universe captures only its own Kernel laws cleanly.
+            let clear_diff: Vec<(KernelId, Option<Arc<KernelVersion>>)> = self
+                .runtime
+                .kernels()
+                .filter(|v| v.native().is_none())
+                .map(|v| (v.id().clone(), None))
+                .collect();
+            if !clear_diff.is_empty() {
+                self.runtime.reinstate(clear_diff);
+            }
+            self.eval_frames = 0;
+            self.last_context = Context::default();
+            self.has_evaluated = false;
+            self.last_report = None;
+            self.failing = None;
+            let events = self.sync_settled();
+            if self.graph().is_none() {
+                let why = events
+                    .iter()
+                    .find_map(|e| match e {
+                        crate::Event::SceneRejected(d) => Some(d.to_string()),
+                        crate::Event::Rejected { path, error } => {
+                            Some(format!("{}: {error}", path.display()))
+                        }
+                        _ => None,
+                    })
+                    .or_else(|| self.why_no_scene())
+                    .unwrap_or_else(|| format!("spawned universe `{}` failed to load", req.name));
+                return Err(why);
+            }
+            let label = req
+                .label
+                .clone()
+                .or_else(|| Some(format!("spawn {}", req.name)));
+            self.capture_live_as_node(None, None, label)
+        })();
+
+        match spawned {
+            Ok(node_id) => {
+                self.multiverse.branches.insert(req.name.clone(), node_id);
+                if req.checkout {
+                    self.multiverse.head_branch = Some(req.name.clone());
+                    self.multiverse.head_node = Some(node_id);
+                } else {
+                    self.install_universe_node(prev_node)?;
+                    self.multiverse.head_branch = prev_branch;
+                    self.multiverse.head_node = Some(prev_node);
+                }
+                if req.stage {
+                    let _ = self.universe_stage(StageConfig {
+                        add: Some(req.name.clone()),
+                        ..StageConfig::default()
+                    });
+                }
+                Ok(self.multiverse.summary(&self.multiverse.nodes[&node_id]))
+            }
+            Err(err) => {
+                let _ = self.install_universe_node(prev_node);
+                self.multiverse.head_branch = prev_branch;
+                self.multiverse.head_node = Some(prev_node);
+                if let Some(mut ws) = self.multiverse.workspaces.remove(&ws_key)
+                    && let Some(mut ev) = ws.evaluator.take()
+                {
+                    ev.clear(&mut self.runtime);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Ensures `branch` owns its own isolated CoW `Kept` document workspace so
+    /// subsequent `.esn`/`.ent` `compose` edits never mutate disk or sibling
+    /// branches sharing `"main"`'s workspace.
+    #[cfg(feature = "documents")]
+    pub fn ensure_branch_isolated(&mut self, branch: &str) -> Result<(), String> {
+        self.ensure_multiverse()?;
+        if !self.multiverse.branches.contains_key(branch) {
+            return Err(format!("unknown universe branch `{branch}`"));
+        }
+        self.flush_branch_live_to_dag(branch)?;
+        let tip_id = self.multiverse.branches[branch];
+        let ws_key = self.multiverse.nodes[&tip_id].workspace.clone();
+        let shared_with_other = self
+            .multiverse
+            .branches
+            .iter()
+            .any(|(other_name, &other_tip)| {
+                other_name != branch && self.multiverse.nodes[&other_tip].workspace == ws_key
+            });
+        if branch == DEFAULT_BRANCH {
+            return Ok(());
+        }
+        if ws_key == branch && !shared_with_other {
+            return Ok(());
+        }
+        self.isolate_branch_workspace(branch)
+    }
+
+    /// Ensures `branch` owns its own isolated workspace (no-op on bundled sessions).
+    #[cfg(not(feature = "documents"))]
+    pub fn ensure_branch_isolated(&mut self, _branch: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Executes `f(self)` scoped to universe branch `branch` without stealing
+    /// the human's active `HEAD` branch (unless `branch` is already `HEAD`).
+    ///
+    /// - When `isolate_for_compose` is `true`, auto-isolates shared forked
+    ///   branches into a private CoW `Kept` overlay before running `f` and
+    ///   commits the composed topology onto `branch`.
+    /// - When `isolate_for_compose` is `false` (e.g., AI `frame` / `evaluate` /
+    ///   `read` / `status` / `graph` queries), switches via ephemeral
+    ///   `live_states` so high-frequency agent inspection never bloats the
+    ///   persistent DAG.
+    pub fn with_universe<T>(
+        &mut self,
+        branch: &str,
+        isolate_for_compose: bool,
+        f: impl FnOnce(&mut Session) -> T,
+    ) -> Result<T, String> {
+        self.ensure_multiverse()?;
+        if !self.multiverse.branches.contains_key(branch) {
+            let known = self.multiverse.branch_names();
+            return Err(format!(
+                "unknown universe `{branch}`; live branches are [{}]",
+                known.join(", ")
+            ));
+        }
+
+        if isolate_for_compose {
+            self.ensure_branch_isolated(branch)?;
+        }
+
+        let same_as_head = self.multiverse.head_branch.as_deref() == Some(branch);
+        if same_as_head {
+            let result = f(self);
+            if isolate_for_compose {
+                let _ = self.sync_head_if_dirty();
+            }
+            self.multiverse_invalidate_tile_output(branch);
+            return Ok(result);
+        }
+
+        let prev_branch = self.multiverse.head_branch.clone();
+        let prev_node = self
+            .multiverse
+            .head_node
+            .ok_or_else(|| "multiverse has no active HEAD".to_owned())?;
+
+        if let Some(prev_b) = prev_branch {
+            self.switch_branch_live(branch)?;
+            let result = f(self);
+            if isolate_for_compose {
+                let _ = self.sync_head_if_dirty();
+            }
+            self.multiverse_invalidate_tile_output(branch);
+            self.switch_branch_live(&prev_b)?;
+            Ok(result)
+        } else {
+            // Detached HEAD fallback.
+            self.sync_head_if_dirty()?;
+            self.flush_branch_live_to_dag(branch)?;
+            let target_tip = self.multiverse.branches[branch];
+            self.install_universe_node(target_tip)?;
+            self.multiverse.head_branch = Some(branch.to_owned());
+            self.multiverse.head_node = Some(target_tip);
+
+            let result = f(self);
+
+            if isolate_for_compose {
+                let _ = self.sync_head_if_dirty();
+            } else {
+                let _ = self.park_live_head_ephemeral(branch);
+            }
+            self.multiverse_invalidate_tile_output(branch);
+
+            self.install_universe_node(prev_node)?;
+            self.multiverse.head_branch = None;
+            self.multiverse.head_node = Some(prev_node);
+            Ok(result)
+        }
+    }
+
+    /// Materializes a universe branch's documents (including CoW overlay edits
+    /// and in-memory `publish`ed Kernel sources) onto disk in `dir` (or the
+    /// branch's own root directory when `dir` is `None`), writing atomically
+    /// through the [`entelechy_documents::store::Disk`] Store boundary.
+    #[cfg(feature = "documents")]
+    pub fn universe_save(
+        &mut self,
+        target: Option<&str>,
+        dir: Option<&Path>,
+    ) -> Result<UniverseSaveResult, String> {
+        self.ensure_multiverse()?;
+        let branch = match target {
+            Some(name) => name.to_owned(),
+            None => self
+                .multiverse
+                .head_branch
+                .clone()
+                .ok_or_else(|| "detached HEAD: specify `target` branch to save".to_owned())?,
+        };
+        self.with_universe(&branch, false, |session| {
+            let Backing::Documents(docs) = &session.backing else {
+                return Err("cannot save documents from a bundled session".into());
+            };
+            let root = docs.scene.root().to_path_buf();
+            let base_dir = root.parent().unwrap_or(Path::new(".")).to_path_buf();
+            let dest_dir = dir
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| base_dir.clone());
+
+            let mut to_write: BTreeMap<String, String> = BTreeMap::new();
+            if let Ok(snap) = session.project_documents(true) {
+                for doc in snap.documents {
+                    to_write.insert(doc.relative, doc.text);
+                }
+            }
+            if let Some(root_text) = docs.scene.text() {
+                let rel = root
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "scene.esn".to_owned());
+                to_write.entry(rel).or_insert_with(|| root_text.to_owned());
+            }
+            // Include any overlay files written into this branch's `Kept` store.
+            let ws_key = session.multiverse.active_workspace.clone();
+            if let Some(kept) = session
+                .multiverse
+                .workspaces
+                .get(&ws_key)
+                .and_then(|ws| ws.overlay.as_ref())
+            {
+                let canon_base = session
+                    .store()
+                    .canonical(&base_dir)
+                    .unwrap_or_else(|_| base_dir.clone());
+                for p in kept.written_paths() {
+                    if let Ok(bytes) = kept.read(&p)
+                        && let Ok(text) = String::from_utf8(bytes)
+                    {
+                        let rel = p
+                            .strip_prefix(&canon_base)
+                            .or_else(|_| p.strip_prefix(&base_dir))
+                            .unwrap_or(&p)
+                            .to_string_lossy()
+                            .replace('\\', "/");
+                        to_write.insert(rel, text);
+                    }
+                }
+            }
+
+            let disk = entelechy_documents::store::Disk::default();
+            let mut written = Vec::with_capacity(to_write.len());
+            for (rel, text) in &to_write {
+                let out_path = dest_dir.join(rel);
+                disk.write(&out_path, text.as_bytes())
+                    .map_err(|e| format!("{}: {e}", out_path.display()))?;
+                written.push(rel.clone());
+            }
+            Ok(UniverseSaveResult {
+                branch: branch.clone(),
+                directory: dest_dir,
+                written,
+            })
+        })?
+    }
+
+    /// Atomically merges `from` (branch name or `uN` node id) into `into`
+    /// (branch name; defaults to active `HEAD` branch, or `"main"` if on
+    /// another branch / detached), propagating full-topology overlay documents
+    /// across workspaces and retaining `from`'s winning laws, params, and
+    /// GPU-resident state handles with zero copies.
+    pub fn universe_merge(
+        &mut self,
+        from: &str,
+        into: Option<&str>,
+        label: Option<String>,
+        checkout: bool,
+    ) -> Result<UniverseSummary, String> {
+        self.ensure_multiverse()?;
+        self.sync_head_if_dirty()?;
+        if self.multiverse.branches.contains_key(from) {
+            self.flush_branch_live_to_dag(from)?;
+        }
+
+        let (_, from_id) = self.multiverse.resolve_target(from)?;
+        let into_branch = match into {
+            Some(name) => {
+                if !self.multiverse.branches.contains_key(name) {
+                    return Err(format!("target merge branch `{name}` does not exist"));
+                }
+                name.to_owned()
+            }
+            None => self
+                .multiverse
+                .head_branch
+                .clone()
+                .filter(|b| self.multiverse.branches.get(b) != Some(&from_id))
+                .or_else(|| {
+                    self.multiverse
+                        .branches
+                        .contains_key(DEFAULT_BRANCH)
+                        .then(|| DEFAULT_BRANCH.to_owned())
+                })
+                .ok_or_else(|| "specify `into` branch for merge".to_owned())?,
+        };
+        self.flush_branch_live_to_dag(&into_branch)?;
+        let into_tip = self.multiverse.branches[&into_branch];
+        if into_tip == from_id {
+            return Ok(self.multiverse.summary(&self.multiverse.nodes[&into_tip]));
+        }
+
+        let src = &self.multiverse.nodes[&from_id];
+        let src_workspace = src.workspace.clone();
+        let src_graph_hash = src.graph_hash;
+        let src_scene_root = src.scene_root.clone();
+        let src_overlay_docs = src.overlay_docs.clone();
+        let kernels = src.kernels.clone();
+        let params = src.params.clone();
+        let frame = src.frame;
+        let context = src.context;
+        let world_hash = src.world_hash;
+        let src_states: Vec<((NodeId, String), Handle)> =
+            src.states.iter().map(|(k, &h)| (k.clone(), h)).collect();
+
+        let into_workspace = self.multiverse.nodes[&into_tip].workspace.clone();
+        let into_scene_root = self.multiverse.nodes[&into_tip].scene_root.clone();
+        let cross_workspace = src_workspace != into_workspace;
+
+        let mut retained = Vec::with_capacity(src_states.len());
+        let mut states = BTreeMap::new();
+        for (key, handle) in src_states {
+            if let Err(err) = self.runtime.retain(handle) {
+                for h in retained {
+                    let _ = self.runtime.release(h);
+                }
+                return Err(format!("failed to retain merged state handle: {err}"));
+            }
+            retained.push(handle);
+            states.insert(key, handle);
+        }
+
+        #[cfg(feature = "documents")]
+        let (final_workspace, final_scene_root, final_graph_hash, final_overlay_docs) =
+            if cross_workspace {
+                if let Some(docs_map) = &src_overlay_docs
+                    && !docs_map.is_empty()
+                {
+                    let prev_head_branch = self.multiverse.head_branch.clone();
+                    let prev_head_node = self.multiverse.head_node;
+                    self.switch_workspace_to(&into_workspace)?;
+                    if let Backing::Documents(into_docs) = &self.backing {
+                        let into_root = into_docs.scene.root().to_path_buf();
+                        let into_dir = into_root.parent().unwrap_or(Path::new(".")).to_path_buf();
+                        let src_dir = src_scene_root
+                            .as_ref()
+                            .and_then(|p| p.parent())
+                            .map(Path::to_path_buf);
+                        let store = Arc::clone(into_docs.scene.store());
+                        for (src_path, text) in docs_map {
+                            let dest = if let Some(ref sd) = src_dir
+                                && let Ok(rel) = src_path.strip_prefix(sd)
+                            {
+                                into_dir.join(rel)
+                            } else if let Some(name) = src_path.file_name() {
+                                into_dir.join(name)
+                            } else {
+                                src_path.clone()
+                            };
+                            store
+                                .write(&dest, text.as_bytes())
+                                .map_err(|e| format!("{}: {e}", dest.display()))?;
+                        }
+                    }
+                    let _ = self.sync_settled();
+                    let next_graph_hash = self.current_graph_hash();
+                    let next_overlay = self.capture_active_overlay_docs();
+                    if !checkout
+                        && prev_head_branch.as_deref() != Some(into_branch.as_str())
+                        && let Some(prev_id) = prev_head_node
+                    {
+                        let _ = self.install_universe_node(prev_id);
+                    }
+                    (
+                        into_workspace,
+                        into_scene_root,
+                        next_graph_hash,
+                        next_overlay,
+                    )
+                } else {
+                    (
+                        src_workspace,
+                        src_scene_root,
+                        src_graph_hash,
+                        src_overlay_docs,
+                    )
+                }
+            } else {
+                (
+                    into_workspace,
+                    into_scene_root,
+                    src_graph_hash,
+                    src_overlay_docs,
+                )
+            };
+
+        #[cfg(not(feature = "documents"))]
+        let (final_workspace, final_scene_root, final_graph_hash, final_overlay_docs) = {
+            let _ = (cross_workspace, src_workspace, into_scene_root);
+            (
+                into_workspace,
+                src_scene_root,
+                src_graph_hash,
+                src_overlay_docs,
+            )
+        };
+
+        let merge_id = self.multiverse.alloc_id();
+        self.multiverse.nodes.insert(
+            merge_id,
+            UniverseNode {
+                id: merge_id,
+                parent: Some(into_tip),
+                merged_from: Some(from_id),
+                label: label.or_else(|| Some(format!("merge {from} into {into_branch}"))),
+                world_hash,
+                frame,
+                context,
+                kernels,
+                params,
+                states,
+                workspace: final_workspace,
+                graph_hash: final_graph_hash,
+                scene_root: final_scene_root,
+                overlay_docs: final_overlay_docs,
+            },
+        );
+        self.drop_branch_live_state(&into_branch);
+        self.multiverse
+            .branches
+            .insert(into_branch.clone(), merge_id);
+        self.multiverse_invalidate_tile_output(&into_branch);
+
+        if checkout || self.multiverse.head_branch.as_deref() == Some(into_branch.as_str()) {
+            self.install_universe_node(merge_id)?;
+            self.multiverse.head_branch = Some(into_branch);
+            self.multiverse.head_node = Some(merge_id);
+        }
+        Ok(self.multiverse.summary(&self.multiverse.nodes[&merge_id]))
+    }
+
+    #[cfg(feature = "documents")]
+    pub(super) fn isolate_branch_workspace(&mut self, branch: &str) -> Result<(), String> {
+        let prev_branch = self.multiverse.head_branch.clone();
+        let prev_node = self
+            .multiverse
+            .head_node
+            .ok_or_else(|| "multiverse has no active HEAD".to_owned())?;
+        let tip_id = self.multiverse.branches[branch];
+        let src_ws_key = self.multiverse.nodes[&tip_id].workspace.clone();
+
+        let switched_for_read = self.multiverse.active_workspace != src_ws_key;
+        if switched_for_read {
+            self.switch_workspace_to(&src_ws_key)?;
+        }
+
+        let (base_store, root, library, overrides, params, accepted) = match &self.backing {
+            Backing::Documents(docs) => (
+                Arc::clone(docs.scene.store()),
+                docs.scene.root().to_path_buf(),
+                docs.scene.library().map(Path::to_path_buf),
+                docs.scene.overrides().clone(),
+                docs.scene.params().clone(),
+                docs.accepted.clone(),
+            ),
+            Backing::Bundled(_) => {
+                if switched_for_read {
+                    let _ = self.install_universe_node(prev_node);
+                }
+                return Err("bundled sessions do not support isolated document workspaces".into());
+            }
+        };
+
+        let kept = Arc::new(entelechy_documents::store::Kept::new(base_store));
+        let store: Arc<dyn Store> = kept.clone();
+        let mut new_backing = Self::make_docs_backing(store, &root, library.as_deref());
+        if let Backing::Documents(docs) = &mut new_backing {
+            docs.accepted = accepted;
+            if !overrides.inputs.is_empty() || !overrides.outputs.is_empty() {
+                let _ = docs.scene.place(overrides);
+            }
+            for (k, v) in params {
+                let _ = docs.scene.set_param(&k, v);
+            }
+        }
+
+        let mut ws_key = branch.to_owned();
+        if self.multiverse.workspaces.contains_key(&ws_key) {
+            let mut n = 2usize;
+            while self
+                .multiverse
+                .workspaces
+                .contains_key(&format!("{branch}#{n}"))
+            {
+                n += 1;
+            }
+            ws_key = format!("{branch}#{n}");
+        }
+
+        self.multiverse.workspaces.insert(
+            ws_key.clone(),
+            BranchWorkspace {
+                backing: Some(new_backing),
+                evaluator: Some(entelechy_graph::Evaluator::new()),
+                overlay: Some(kept),
+            },
+        );
+
+        let isolated_node = (|| -> Result<UniverseId, String> {
+            self.switch_workspace_to(&ws_key)?;
+            let _ = self.sync_settled();
+            let (kernels, node_params, states, frame, context) = {
+                let n = &self.multiverse.nodes[&tip_id];
+                (
+                    n.kernels.clone(),
+                    n.params.clone(),
+                    n.states.clone(),
+                    n.frame,
+                    n.context,
+                )
+            };
+            self.evaluator
+                .install_committed_handles(&states, &mut self.runtime)
+                .map_err(|e| e.to_string())?;
+            let reinstate_diff: Vec<(KernelId, Option<Arc<KernelVersion>>)> = kernels
+                .iter()
+                .map(|(id, v)| (id.clone(), Some(Arc::clone(v))))
+                .collect();
+            if !reinstate_diff.is_empty() {
+                self.runtime.reinstate(reinstate_diff);
+            }
+            self.replace_params_direct(&node_params)?;
+            self.eval_frames = frame;
+            self.last_context = context;
+            self.has_evaluated = frame > 0 || !states.is_empty();
+            self.capture_live_as_node(Some(tip_id), None, Some(format!("isolate {branch}")))
+        })();
+
+        match isolated_node {
+            Ok(new_id) => {
+                self.multiverse.branches.insert(branch.to_owned(), new_id);
+                if prev_branch.as_deref() == Some(branch) {
+                    self.multiverse.head_node = Some(new_id);
+                } else {
+                    self.install_universe_node(prev_node)?;
+                    self.multiverse.head_branch = prev_branch;
+                    self.multiverse.head_node = Some(prev_node);
+                }
+                Ok(())
+            }
+            Err(err) => {
+                let _ = self.install_universe_node(prev_node);
+                self.multiverse.head_branch = prev_branch;
+                self.multiverse.head_node = Some(prev_node);
+                if let Some(mut ws) = self.multiverse.workspaces.remove(&ws_key)
+                    && let Some(mut ev) = ws.evaluator.take()
+                {
+                    ev.clear(&mut self.runtime);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    #[cfg(not(feature = "documents"))]
+    pub(super) fn isolate_branch_workspace(&mut self, _branch: &str) -> Result<(), String> {
+        Err("isolated document workspaces require the `documents` feature".into())
+    }
+
+    pub(super) fn current_scene_root(&self) -> Option<PathBuf> {
+        match &self.backing {
+            #[cfg(feature = "documents")]
+            Backing::Documents(docs) => Some(docs.scene.root().to_path_buf()),
+            Backing::Bundled(_) => None,
+        }
+    }
+
+    #[cfg(feature = "documents")]
+    pub(super) fn capture_active_overlay_docs(&self) -> Option<BTreeMap<PathBuf, Arc<String>>> {
+        let ws = self
+            .multiverse
+            .workspaces
+            .get(&self.multiverse.active_workspace)?;
+        let kept = ws.overlay.as_ref()?;
+        let mut docs = BTreeMap::new();
+        for p in kept.written_paths() {
+            if let Ok(bytes) = kept.read(&p)
+                && let Ok(text) = String::from_utf8(bytes)
+            {
+                docs.insert(p, Arc::new(text));
+            }
+        }
+        Some(docs)
+    }
+
+    #[cfg(not(feature = "documents"))]
+    pub(super) fn capture_active_overlay_docs(&self) -> Option<BTreeMap<PathBuf, Arc<String>>> {
+        None
+    }
+
+    /// Swaps `(self.backing, self.evaluator)` with the workspace named
+    /// `target_ws` in O(1), keeping every inactive branch's compiled `Graph`
+    /// and warm `Evaluator` caches intact.
+    pub(super) fn switch_workspace_to(&mut self, target_ws: &str) -> Result<(), String> {
+        if self.multiverse.active_workspace == target_ws {
+            return Ok(());
+        }
+        let next_ws = self
+            .multiverse
+            .workspaces
+            .get_mut(target_ws)
+            .ok_or_else(|| format!("universe workspace `{target_ws}` does not exist"))?;
+        let next_backing = next_ws
+            .backing
+            .take()
+            .ok_or_else(|| format!("workspace `{target_ws}` backing is not parked"))?;
+        let next_evaluator = next_ws
+            .evaluator
+            .take()
+            .ok_or_else(|| format!("workspace `{target_ws}` evaluator is not parked"))?;
+
+        let prev_key =
+            std::mem::replace(&mut self.multiverse.active_workspace, target_ws.to_owned());
+        let prev_backing = std::mem::replace(&mut self.backing, next_backing);
+        let prev_evaluator = std::mem::replace(&mut self.evaluator, next_evaluator);
+
+        let prev_slot = self.multiverse.workspaces.entry(prev_key).or_default();
+        prev_slot.backing = Some(prev_backing);
+        prev_slot.evaluator = Some(prev_evaluator);
+
+        self.repin_at = None;
+        self.clear_finish_used_key();
+        self.set_audio_offload(None);
+        Ok(())
+    }
+}

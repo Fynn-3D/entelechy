@@ -1,5 +1,6 @@
-//! Live Multiverse Stage: multi-universe split-screen layout, per-tile frame
-//! evaluation, and focus routing inside one shared [`Session`] and GPU device.
+//! Live Multiverse Stage: multi-universe split-screen layout, ephemeral 60 FPS
+//! per-tile frame evaluation (zero DAG growth, zero GPU handle leaks), and
+//! focus routing inside one shared [`Session`] and GPU device.
 
 use std::time::Instant;
 
@@ -7,7 +8,8 @@ use entelechy_kernel::{Context, Handle};
 use entelechy_rules::placement::Placement;
 
 use crate::Session;
-use crate::multiverse::DEFAULT_BRANCH;
+
+use super::DEFAULT_BRANCH;
 
 /// Maximum number of universes rendered simultaneously on the split-screen stage
 /// (3×3 grid).
@@ -34,7 +36,7 @@ impl StageBackground {
     }
 }
 
-/// Live split-screen stage state stored inside [`crate::multiverse::Multiverse`].
+/// Live split-screen stage state stored inside [`super::Multiverse`].
 #[derive(Clone, Debug, Default)]
 pub(crate) struct MultiverseStage {
     pub(crate) enabled: bool,
@@ -246,7 +248,7 @@ impl Session {
                     .multiverse
                     .branch_tip_summary(branch)
                     .unwrap_or_else(|| ("00000000".to_owned(), None));
-                let (frame_ms, error) = self.multiverse.workspace_telemetry(branch);
+                let (frame_ms, error) = self.multiverse.tile_telemetry(branch);
                 StageTileSummary {
                     index,
                     branch: branch.clone(),
@@ -313,7 +315,6 @@ impl Session {
                 return Err(format!("unknown branch `{name}` to add to stage"));
             }
             if !self.multiverse.stage.branches.contains(&name) {
-                // Seed the current HEAD branch as tile 0 when first building a stage.
                 if self.multiverse.stage.branches.is_empty()
                     && let Some(head) = self.multiverse.current_head_branch()
                     && head != name
@@ -357,13 +358,11 @@ impl Session {
                 self.multiverse.stage.branches.push(name.clone());
                 self.multiverse.stage.focused = self.multiverse.stage.branches.len() - 1;
             }
-            self.universe_checkout(&name, false)?;
+            self.switch_branch_live(&name)?;
         }
 
         if let Some(en) = cfg.enabled {
             if en && self.multiverse.stage.branches.len() < 2 {
-                // Auto-populate up to MAX_STAGE_TILES live branches when enabling
-                // the grid with fewer than 2 explicitly staged branches.
                 let mut auto = Vec::new();
                 if let Some(head) = self.multiverse.current_head_branch() {
                     auto.push(head.to_owned());
@@ -381,26 +380,27 @@ impl Session {
             self.multiverse.stage.enabled = en && self.multiverse.stage.branches.len() >= 2;
         }
 
-        // Keep HEAD aligned with the focused tile whenever the stage is active.
+        // Keep active HEAD aligned with the focused tile without appending DAG history.
         if self.multiverse.stage.is_grid_active()
             && let Some(focused) = self.multiverse.stage.focused_branch().map(str::to_owned)
             && self.multiverse.current_head_branch() != Some(focused.as_str())
         {
-            self.universe_checkout(&focused, false)?;
+            self.switch_branch_live(&focused)?;
         }
 
         Ok(self.stage_status())
     }
 
-    /// Focuses tile `index` on the Multiverse Stage and switches `HEAD` to its
-    /// branch cleanly so keyboard, mouse, gamepad, and audio follow immediately.
+    /// Focuses tile `index` on the Multiverse Stage and switches live `HEAD` to
+    /// its branch ephemerally (zero DAG growth) so keyboard, mouse, gamepad,
+    /// and audio follow immediately.
     pub fn stage_focus_index(&mut self, index: usize) -> Result<StageStatus, String> {
         let Some(branch) = self.multiverse.stage.branches.get(index).cloned() else {
             return Err(format!("stage tile index {index} out of range"));
         };
         self.multiverse.stage.focused = index;
         if self.multiverse.current_head_branch() != Some(branch.as_str()) {
-            self.universe_checkout(&branch, false)?;
+            self.switch_branch_live(&branch)?;
         }
         Ok(self.stage_status())
     }
@@ -427,11 +427,9 @@ impl Session {
     /// Evaluates one frame across every universe mounted on the Multiverse Stage
     /// inside this single [`Session`] (sharing one GPU device & Host memory).
     ///
-    /// - `focused_ctx` carries full live keyboard, pointer (already mapped to the
-    ///   focused tile's output space), gamepad, and audio queue state.
-    /// - `base_ctx` carries only clock/window metadata with neutral input so
-    ///   unfocused tiles advance autonomously without hijacking player controls.
-    /// - Leaves the focused branch installed as `HEAD` on return.
+    /// Switches between tiles purely via ephemeral `live_states` so 60 FPS
+    /// multi-universe playback appends **zero** nodes to the persistent DAG and
+    /// releases superseded frame Handles immediately.
     pub fn evaluate_stage_frame(
         &mut self,
         focused_ctx: &Context,
@@ -455,8 +453,6 @@ impl Session {
         scale: f32,
         sync_due: bool,
     ) -> StageFrame {
-        // Confirm any overlapping single-scene frame before swapping workspaces
-        // across parallel universes in the same tick.
         if self.overlaps() {
             let _ = self.confirm();
             let _ = self.set_overlap(false);
@@ -490,8 +486,6 @@ impl Session {
             let cell = cells[idx];
             let is_focused = idx == focused_index;
 
-            // Fast path for frozen unfocused tiles that already have a fresh
-            // GPU-resident output Handle.
             if !is_focused
                 && background == StageBackground::Frozen
                 && !sync_due
@@ -509,12 +503,13 @@ impl Session {
                 continue;
             }
 
-            // Switch to this branch cleanly (O(1) workspace + CoW handle swap).
+            // Ephemeral live switch: zero DAG history nodes, immediate release
+            // of the previous tick's superseded `<~` Handles.
             if self.multiverse.current_head_branch() != Some(branch.as_str())
-                && let Err(err) = self.universe_checkout(branch, false)
+                && let Err(err) = self.switch_branch_live(branch)
             {
                 self.multiverse
-                    .record_workspace_telemetry(branch, 0.0, Some(err.clone()));
+                    .record_tile_telemetry(branch, 0.0, Some(err.clone()));
                 results[idx] = Some(StageTileFrame {
                     index: idx,
                     branch: branch.clone(),
@@ -568,7 +563,7 @@ impl Session {
                         self.multiverse_cache_tile_output(branch, h);
                     }
                     self.multiverse
-                        .record_workspace_telemetry(branch, frame_ms, None);
+                        .record_tile_telemetry(branch, frame_ms, None);
                     if is_focused {
                         focused_sound = primary_sound_output(self, &report);
                         focused_report = Some(report);
@@ -587,7 +582,7 @@ impl Session {
                     let frame_ms = started.elapsed().as_secs_f64() * 1000.0;
                     let msg = err.to_string();
                     self.multiverse
-                        .record_workspace_telemetry(branch, frame_ms, Some(msg.clone()));
+                        .record_tile_telemetry(branch, frame_ms, Some(msg.clone()));
                     let cached = self
                         .multiverse
                         .cached_tile_output(branch)

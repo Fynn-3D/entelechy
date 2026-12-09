@@ -413,3 +413,192 @@ output result <- drill.result;
         session.multiverse_clear();
     }
 }
+
+#[test]
+fn stage_120_frames_of_four_stateful_worlds_has_zero_dag_and_memory_growth() {
+    // Four stateful (`<~`) worlds with distinct topologies running 120 live
+    // split-screen frames on CPU, JIT, and Metal GPU:
+    // - Persistent DAG `node_count` must stay STRICTLY constant (zero history
+    //   bloat from 60 FPS live frames or tile focus clicks!).
+    // - Host/GPU `used_words` and `live` handle count must stay STRICTLY flat
+    //   after steady-state warmup (zero per-frame leaked Handles!), with zero
+    //   loose memory in `memory_map()`.
+    // - Each world's `<~` counter must still advance independently across all
+    //   120 ticks, and an explicit `fork` / `merge` afterwards must seamlessly
+    //   capture the live 120-frame state!
+    let make_world = |step_delta: f32, r: f32, g: f32| {
+        format!(
+            r#"
+kernel sim.init@1 {{
+    requires {{ field.write; }}
+    output result: Grid<Float>;
+    compute {{ return 0.0; }}
+}}
+kernel sim.step@1 {{
+    requires {{ field.read; field.write; }}
+    input prev: Grid<Float>;
+    output result: Grid<Float>;
+    compute {{ return sample(prev) + {step_delta}; }}
+}}
+kernel sim.view@1 {{
+    requires {{ field.read; field.write; }}
+    input state: Grid<Float>;
+    output result: Image;
+    compute {{
+        let v = sample(state) * 0.001;
+        return vec4({r}, {g}, v, 1.0);
+    }}
+}}
+node init: sim.init@1 {{ domain = vec2(16, 16); }}
+node state: sim.step@1 {{
+    prev <~ state.result from init.result;
+    domain = vec2(16, 16);
+}}
+node view: sim.view@1 {{
+    state <- state.result;
+    domain = vec2(16, 16);
+}}
+output result <- view.result;
+output state <- state.result;
+"#
+        )
+    };
+
+    for (backend_name, runtime) in three_backend_runtimes() {
+        let store = Arc::new(Memory::default());
+        let root = PathBuf::from("/steady/main/scene.esn");
+        store
+            .write(&root, make_world(1.0, 0.9, 0.2).as_bytes())
+            .unwrap();
+        let mut session = Session::open_in(store, &root, None, runtime);
+        session.sync();
+
+        for (name, delta, r, g) in [
+            ("w_sand", 2.0, 0.1, 0.8),
+            ("w_sdf", 3.0, 0.2, 0.9),
+            ("w_mech", 4.0, 0.7, 0.3),
+        ] {
+            session
+                .universe_spawn(entelechy_session::UniverseSpawnRequest {
+                    name: name.to_owned(),
+                    text: Some(make_world(delta, r, g)),
+                    stage: true,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+
+        let initial_nodes = session.universe_status().unwrap().node_count;
+        assert_eq!(initial_nodes, 4, "{backend_name}: 4 initial world roots");
+
+        // Warm up 4 ticks so every tile has allocated its steady-state `<~`
+        // buffer and cached output handle.
+        for t in 0..4u32 {
+            let ctx = Context {
+                time: (t as f64) / 60.0,
+                ..Context::default()
+            };
+            session.evaluate_stage_frame(&ctx, &ctx, 640, 360, 1.0);
+        }
+        let steady_nodes = session.universe_status().unwrap().node_count;
+        let steady_words = session.runtime().host().used_words();
+        let steady_live = session.runtime().host().live();
+        assert_eq!(
+            steady_nodes, initial_nodes,
+            "{backend_name}: live stage frames must create ZERO DAG history nodes"
+        );
+
+        // Run 116 more frames (120 frames total!), clicking focus across all 4
+        // tiles every 15 frames and running scoped `with_universe` reads too!
+        for t in 4..120u32 {
+            if t % 15 == 0 {
+                session.stage_focus_index(((t / 15) as usize) % 4).unwrap();
+            }
+            let ctx = Context {
+                time: (t as f64) / 60.0,
+                ..Context::default()
+            };
+            let frame = session.evaluate_stage_frame(&ctx, &ctx, 640, 360, 1.0);
+            assert_eq!(frame.tiles.len(), 4);
+            for tile in &frame.tiles {
+                assert!(tile.error.is_none(), "{backend_name}: {:?}", tile.error);
+            }
+        }
+
+        let after_nodes = session.universe_status().unwrap().node_count;
+        let after_words = session.runtime().host().used_words();
+        let after_live = session.runtime().host().live();
+        assert_eq!(
+            after_nodes, initial_nodes,
+            "{backend_name}: 120 live frames + 8 focus clicks must create ZERO DAG nodes (was {initial_nodes}, got {after_nodes})"
+        );
+        assert_eq!(
+            after_words, steady_words,
+            "{backend_name}: 120 live frames must keep Host/GPU memory strictly flat (steady={steady_words}, after={after_words})"
+        );
+        assert_eq!(
+            after_live, steady_live,
+            "{backend_name}: 120 live frames must leak ZERO Handles (steady={steady_live}, after={after_live})"
+        );
+        let mmap = session.memory_map();
+        assert_eq!(
+            mmap.loose.host + mmap.loose.device,
+            0,
+            "{backend_name}: ephemeral live_states and tile_cache handles must never appear as loose memory"
+        );
+
+        // Verify all 4 worlds independently progressed to exact frame-120 `<~`
+        // values (`120*1`, `120*2`, `120*3`, `120*4`) and that an explicit
+        // `fork` captures the parked 120-frame live state seamlessly!
+        for (branch, expected) in [
+            ("main", 120.0f32),
+            ("w_sand", 240.0),
+            ("w_sdf", 360.0),
+            ("w_mech", 480.0),
+        ] {
+            let val = session
+                .with_universe(branch, false, |s| {
+                    let h = s
+                        .cached(&entelechy_graph::NodeId("state".into()), "result")
+                        .unwrap();
+                    f32::from_bits(s.field(h).unwrap().values()[0])
+                })
+                .unwrap();
+            assert!(
+                (val - expected).abs() < 1e-3,
+                "{backend_name}: `{branch}` expected 120-frame state {expected}, got {val}"
+            );
+        }
+        // Scoped read-only `with_universe` calls ALSO created ZERO DAG nodes!
+        assert_eq!(
+            session.universe_status().unwrap().node_count,
+            initial_nodes,
+            "{backend_name}: scoped reads must not bloat the DAG"
+        );
+
+        // Now explicitly fork from `w_sdf` (which sits parked at 360.0) —
+        // flushing its ephemeral live state into a clean persistent DAG commit!
+        let forked = session
+            .universe_fork(
+                "w_sdf_snap",
+                Some("w_sdf"),
+                Some("frame 120".into()),
+                None,
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            forked.frame, 120,
+            "{backend_name}: fork must capture live frame 120"
+        );
+        let rep = session.evaluate(&Context::default()).unwrap();
+        let state_h = rep.outputs.iter().find(|(n, _)| n == "state").unwrap().1;
+        let next_val = f32::from_bits(session.field(state_h).unwrap().values()[0]);
+        assert!(
+            (next_val - 363.0).abs() < 1e-3,
+            "{backend_name}: forked w_sdf_snap step 121 expected 363.0, got {next_val}"
+        );
+
+        session.multiverse_clear();
+    }
+}
