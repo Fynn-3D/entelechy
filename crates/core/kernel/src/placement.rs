@@ -55,6 +55,11 @@ pub const HOST_BOUND_ELEMENTS: u64 = 4_096;
 /// the Host.
 pub const HOST_BOUND_WORK: u64 = 16_000_000;
 
+/// Maximum multiple of `small` that downstream readers may spare onto any
+/// single upstream run. Prevents wide fan-out or deep graphs from pulling
+/// heavy GPU compute onto the ordered CPU/JIT backend.
+pub const MAX_SPARED_MULTIPLE: u64 = 8;
+
 /// The runs placement remembers what their readers spared, past which
 /// it forgets them all ([`crate::Runtime::begin_evaluation`]).
 const MAX_SPARED: usize = 1 << 14;
@@ -179,6 +184,8 @@ pub(crate) struct Placer {
     made_scratch: hash::QuickMap<RunKey, bool>,
     /// Reusable scratch words for building placement keys.
     param_scratch: Vec<u32>,
+    /// Reusable scratch list of distinct upstream producers read by one run.
+    spare_targets: Vec<RunKey>,
     /// What the readers of each run in this evaluation would spare it, summed.
     sparing: hash::QuickMap<RunKey, u64>,
     /// What its readers spared each run the last evaluation that made it
@@ -201,6 +208,7 @@ impl Default for Placer {
             made: hash::QuickMap::default(),
             made_scratch: hash::QuickMap::default(),
             param_scratch: Vec::new(),
+            spare_targets: Vec::new(),
             sparing: hash::QuickMap::default(),
             spared: hash::QuickMap::default(),
             last_placement: None,
@@ -254,10 +262,11 @@ impl Placer {
         for (_, (key, read)) in self.made.drain() {
             *self.made_scratch.entry(key).or_default() |= read;
         }
+        let max_spared = self.small.saturating_mul(MAX_SPARED_MULTIPLE);
         for (key, read) in self.made_scratch.drain() {
             match self.sparing.remove(&key) {
                 Some(spare) => {
-                    self.spared.insert(key, spare);
+                    self.spared.insert(key, spare.min(max_spared));
                 }
                 // Read by runs that spared it nothing: spared nothing.
                 None if read => {
@@ -493,27 +502,43 @@ impl Placer {
         }
     }
 
-    /// Counts what a run that executes spares each other run that made what
-    /// it reads. A reader that spares nothing is noted too: the run it reads
-    /// was read in this evaluation, and is spared what its readers of this
-    /// evaluation spare it, not what others did before.
+    /// Counts what a run that executes spares each distinct upstream run that
+    /// made what it reads. A reader that spares nothing is noted too: the run
+    /// it reads was read in this evaluation, and is spared what its readers of
+    /// this evaluation spare it, not what others did before.
+    ///
+    /// Spare budget is deduplicated per distinct upstream producer (reading
+    /// multiple output ports of one run never multiplies its spare) and split
+    /// evenly across distinct upstream producers (`spare / D`) so diamond DAGs
+    /// conserve budget instead of compounding exponentially (`2^depth`), and
+    /// capped at `small * MAX_SPARED_MULTIPLE` per upstream run.
     pub(crate) fn spare(&mut self, own: &RunKey, invocation: &Invocation, spare: Option<u64>) {
-        let Some(spare) = spare else {
-            for input in &invocation.inputs {
-                if let Some((_, read)) = self.made.get_mut(input) {
-                    *read = true;
-                }
-            }
-            return;
-        };
+        self.spare_targets.clear();
         for input in &invocation.inputs {
             if let Some((key, read)) = self.made.get_mut(input)
                 && key != own
             {
                 *read = true;
-                let sum = self.sparing.entry(key.clone()).or_default();
-                *sum = sum.saturating_add(spare);
+                if spare.is_some() && !self.spare_targets.contains(key) {
+                    self.spare_targets.push(key.clone());
+                }
             }
+        }
+        let Some(spare) = spare else {
+            return;
+        };
+        if self.spare_targets.is_empty() {
+            return;
+        }
+        let share = spare / (self.spare_targets.len() as u64);
+        if share == 0 {
+            self.spare_targets.clear();
+            return;
+        }
+        let max_spared = self.small.saturating_mul(MAX_SPARED_MULTIPLE);
+        for key in self.spare_targets.drain(..) {
+            let sum = self.sparing.entry(key).or_default();
+            *sum = sum.saturating_add(share).min(max_spared);
         }
     }
 

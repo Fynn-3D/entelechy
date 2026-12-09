@@ -43,7 +43,7 @@ pub use cache::PreparedCacheStats;
 pub use later::Run;
 pub use placement::{
     DEFAULT_SMALL, FEW_ELEMENTS, FEW_FRESH_BYTES, FEW_LONG_WORK, HOST_BOUND_ELEMENTS,
-    HOST_BOUND_WORK, Placement, Routed, STATIC_PROMOTE_BYTES,
+    HOST_BOUND_WORK, MAX_SPARED_MULTIPLE, Placement, Routed, STATIC_PROMOTE_BYTES,
 };
 pub use progress::{Preparing, Progress, Seed, Stage};
 pub use types::{

@@ -856,3 +856,110 @@ fn prefers_prefetch_and_cross_residency_same_words() {
     assert!(!runtime.same_words(host_diff, dev));
     assert!(!runtime.same_words(host_same, compressed));
 }
+
+#[test]
+fn diamond_dag_sparing_does_not_compound_exponentially() {
+    // Reproduces the 10-stage diamond DAG shape of `parallel.entpkg/graphs/sort.esn`:
+    // each stage has `zeros(order, keys)` and `placed(order, zeros, keys)`. Without
+    // budget conservation (`spare / distinct_producers`), `spared` doubles per stage
+    // across frames (`> 2^12 * small`) and pulls a heavy upstream GPU producer onto
+    // the CPU/JIT processor.
+    let mut runtime = runtime();
+    let heavy = runtime.load(constant("test.heavy@1", 0), "").unwrap();
+    let keys = runtime.load(constant("test.keys@1", 1), "").unwrap();
+    let zeros = runtime.load(constant("test.zeros@1", 2), "").unwrap();
+    let placed_k = runtime.load(constant("test.placed@1", 3), "").unwrap();
+
+    // `small` is 100 elements; `heavy` is 2_000 elements (20x `small`).
+    for eval in 0..25 {
+        runtime.begin_evaluation();
+        let h_heavy = runtime
+            .execute(&heavy, &invocation(vec![], 2_000, 0))
+            .unwrap()[0];
+        assert_eq!(
+            runtime.last_placement().unwrap().backend,
+            "device",
+            "heavy upstream producer must stay on device on evaluation {eval}"
+        );
+        let h_keys = runtime
+            .execute(&keys, &invocation(vec![h_heavy], 80, 0))
+            .unwrap()[0];
+        let mut order = h_keys;
+        let mut intermediates = Vec::new();
+        for stage in 0..10 {
+            let h_zeros = runtime
+                .execute(&zeros, &invocation(vec![order, h_keys], 70, stage))
+                .unwrap()[0];
+            let h_placed = runtime
+                .execute(
+                    &placed_k,
+                    &invocation(vec![order, h_zeros, h_keys], 75, stage),
+                )
+                .unwrap()[0];
+            intermediates.push(h_zeros);
+            intermediates.push(h_placed);
+            order = h_placed;
+        }
+        for h in intermediates {
+            runtime.host_mut().release(h).unwrap();
+        }
+        runtime.host_mut().release(h_keys).unwrap();
+        runtime.host_mut().release(h_heavy).unwrap();
+    }
+}
+
+#[test]
+fn multi_port_reader_does_not_multiply_spared_budget() {
+    // A producer of 150 elements (`small = 100`, needs 50 spared) read three times
+    // by a single 80-element reader (which can spare at most 20) must receive 20,
+    // not 3 * 20 = 60, and therefore stay on the device.
+    let mut runtime = runtime();
+    let producer = runtime.load(constant("test.prod@1", 0), "").unwrap();
+    let reader3 = runtime.load(constant("test.read3@1", 3), "").unwrap();
+
+    for eval in 0..5 {
+        runtime.begin_evaluation();
+        let made = runtime
+            .execute(&producer, &invocation(vec![], 150, 0))
+            .unwrap()[0];
+        assert_eq!(
+            runtime.last_placement().unwrap().backend,
+            "device",
+            "single reader reading multiple ports must not multiply spared budget (eval {eval})"
+        );
+        let out = runtime
+            .execute(&reader3, &invocation(vec![made, made, made], 80, 0))
+            .unwrap()[0];
+        runtime.host_mut().release(out).unwrap();
+        runtime.host_mut().release(made).unwrap();
+    }
+}
+
+#[test]
+fn wide_fanout_sparing_is_capped_by_max_spared_multiple() {
+    // Even 32 small readers (each sparing 80, raw sum 2_560) must not pull a heavy
+    // producer beyond `small * (1 + MAX_SPARED_MULTIPLE)` onto the processor.
+    let mut runtime = runtime();
+    let producer = runtime.load(constant("test.wide_prod@1", 0), "").unwrap();
+    let reader = runtime.load(constant("test.wide_read@1", 1), "").unwrap();
+    let heavy_elems = (entelechy_kernel::MAX_SPARED_MULTIPLE as u32 + 3) * 100;
+
+    for eval in 0..5 {
+        runtime.begin_evaluation();
+        let made = runtime
+            .execute(&producer, &invocation(vec![], heavy_elems, 0))
+            .unwrap()[0];
+        assert_eq!(
+            runtime.last_placement().unwrap().backend,
+            "device",
+            "wide fan-out sparing must stay capped on eval {eval}"
+        );
+        for _ in 0..32 {
+            let out = runtime
+                .execute(&reader, &invocation(vec![made], 20, 0))
+                .unwrap()[0];
+            runtime.host_mut().release(out).unwrap();
+        }
+        runtime.host_mut().release(made).unwrap();
+    }
+}
