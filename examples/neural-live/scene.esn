@@ -1,0 +1,72 @@
+// A living online-learning 3D neural world: a 289-parameter Fourier MLP
+// (`10 -> 24 -> 1`) starts untrained as primordial mist and trains live at
+// 60+ FPS inside `<~` via `neural.adam_step@1` (from `packages/neural.entpkg`).
+// Drag left mouse on the 3D island to grow golden peaks; right-drag (or hold
+// `2`) to carve luminous abysses; press `R` to reset or `C` to clear.
+use "../../packages/neural.entpkg";
+use "kernels/";
+
+param lr: Float = 0.045;
+param brush_radius: Float = 0.30;
+
+node init_w: neural_live.init_weights@1 { domain = 289; }
+node adam0: neural.adam_init@1 { weights <- init_w.result; }
+node init_anchors: neural_live.init_anchors@1 { domain = 256; }
+node zeros: neural_live.zeros@1 { domain = 289; }
+node hist0: neural_live.loss_hist_init@1 { domain = 64; }
+
+node anchors: neural_live.update_anchors@1 {
+    prev <~ anchors.result from init_anchors.result;
+    brush_radius = brush_radius;
+}
+
+node weights_prev: neural.adam_weights@1 {
+    state <~ adam.result from adam0.result;
+}
+
+node grads: neural_live.grads@1 {
+    anchors <- anchors.result;
+    weights <- weights_prev.result;
+    zeros <- zeros.result;
+    domain = 73984;
+}
+
+node adam: neural.adam_step@1 {
+    state <~ adam.result from adam0.result;
+    grads <- grads.result;
+    lr = lr;
+    beta1 = 0.85;
+    beta2 = 0.98;
+    grad_clip = 4.0;
+    scale = 256.0;
+    step = 10.0;
+}
+
+node weights: neural.adam_weights@1 {
+    state <- adam.result;
+}
+
+node loss: neural_live.loss@1 {
+    anchors <- anchors.result;
+    weights <- weights.result;
+}
+
+node loss_hist: neural_live.loss_hist_step@1 {
+    prev <~ loss_hist.result from hist0.result;
+    loss <- loss.result;
+}
+
+node heightmap: neural_live.bake_heightmap@1 {
+    weights <- weights.result;
+    domain = vec2(128, 128);
+}
+
+node view: neural_live.render@1 {
+    heightmap <- heightmap.result;
+    loss_hist <- loss_hist.result;
+    brush_radius = brush_radius;
+    domain = window();
+}
+
+output result <- view.result;
+output loss <- loss.result;

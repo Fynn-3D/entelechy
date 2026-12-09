@@ -1,0 +1,323 @@
+//! 3D studio diorama ray-marcher for the live-learning neural terrain Field,
+//! complete with cut-away geological cross-section sides, real-time soft sun
+//! shadows, hypsometric elevation palette, topographic contour isolines,
+//! interactive 3D sculpting reticle, and a live MSE loss sparkline HUD.
+
+use "network.ent";
+
+/// Materializes the live-learned neural heightfield onto a `Grid<Float>` so the
+/// 3D diorama ray-marcher samples hardware bilinear `at_linear` at 300+ FPS.
+kernel neural_live.bake_heightmap@1 {
+    requires { field.read; field.write; }
+    input weights: Rows<Float>;
+    output result: Grid<Float>;
+    compute {
+        let uv = (coord() + 0.5) / domain();
+        let xz = uv * 2.0 - 1.0;
+        return clamp(terrain_mlp_eval(weights, xz), -0.55, 1.05) * 0.48;
+    }
+}
+
+fn neural_terrain_y(heightmap: Grid<Float>, xz: Vec2) -> Float {
+    let uv = clamp(xz * 0.5 + 0.5, vec2(0.0, 0.0), vec2(1.0, 1.0));
+    return at_linear(heightmap, uv * size(heightmap));
+}
+
+fn terrain_normal(heightmap: Grid<Float>, xz: Vec2) -> Vec3 {
+    let e = 0.015;
+    let hx = neural_terrain_y(heightmap, xz + vec2(e, 0.0)) - neural_terrain_y(heightmap, xz - vec2(e, 0.0));
+    let hz = neural_terrain_y(heightmap, xz + vec2(0.0, e)) - neural_terrain_y(heightmap, xz - vec2(0.0, e));
+    return normalize(vec3(-hx, 2.0 * e, -hz));
+}
+
+fn soft_sun_shadow(heightmap: Grid<Float>, p: Vec3, ldir: Vec3) -> Float {
+    let st = loop 12 with res = vec2(1.0, 0.03) {
+        let q = p + ldir * res.y;
+        if abs(q.x) > 1.0 || abs(q.z) > 1.0 || q.y > 0.56 {
+            res
+        } else {
+            let h = q.y - neural_terrain_y(heightmap, vec2(q.x, q.z));
+            let s = clamp(6.0 * h / res.y, 0.0, 1.0);
+            vec2(min(res.x, s), res.y + 0.065)
+        }
+    };
+    return clamp(st.x, 0.14, 1.0);
+}
+
+fn live_aces(x: Vec3) -> Vec3 {
+    let a = 2.51;
+    let b = 0.03;
+    let c = 2.43;
+    let d = 0.59;
+    let e = 0.14;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0));
+}
+
+fn gallery_sky(rd: Vec3) -> Vec3 {
+    let up = clamp(rd.y * 0.5 + 0.5, 0.0, 1.0);
+    let horiz = vec3(0.026, 0.036, 0.056);
+    let top = vec3(0.005, 0.008, 0.016);
+    let warm = exp(-abs(rd.y + 0.08) * 5.0) * vec3(0.045, 0.034, 0.022);
+    return mix(horiz, top, pow(up, 0.78)) + warm;
+}
+
+/// Ray-AABB intersection against `[-1, 1] x [ymin, ymax] x [-1, 1]`.
+/// Returns `vec2(t_enter, t_exit)` (`t_enter > t_exit` on miss).
+fn box_intersect(ro: Vec3, rd: Vec3, ymin: Float, ymax: Float) -> Vec2 {
+    let inv = vec3(
+        1.0 / (if abs(rd.x) < 0.00001 { 0.00001 } else { rd.x }),
+        1.0 / (if abs(rd.y) < 0.00001 { 0.00001 } else { rd.y }),
+        1.0 / (if abs(rd.z) < 0.00001 { 0.00001 } else { rd.z })
+    );
+    let bmin = vec3(-1.0, ymin, -1.0);
+    let bmax = vec3(1.0, ymax, 1.0);
+    let t0 = (bmin - ro) * inv;
+    let t1 = (bmax - ro) * inv;
+    let tmin = min(t0, t1);
+    let tmax = max(t0, t1);
+    let enter = max(max(tmin.x, tmin.y), tmin.z);
+    let exit = min(min(tmax.x, tmax.y), tmax.z);
+    return vec2(enter, exit);
+}
+
+/// Hypsometric museum relief palette with crisp elevation contour isolines.
+fn terrain_albedo(h: Float, n: Vec3) -> Vec3 {
+    let deep_shore = vec3(0.035, 0.062, 0.088);
+    let emerald = vec3(0.045, 0.22, 0.24);
+    let terracotta = vec3(0.36, 0.24, 0.14);
+    let gold_crest = vec3(0.84, 0.62, 0.28);
+    let c0 = mix(deep_shore, emerald, smoothstep(0.0, 0.11, h));
+    let c1 = mix(c0, terracotta, smoothstep(0.11, 0.25, h));
+    let c2 = mix(c1, gold_crest, smoothstep(0.24, 0.42, h));
+    // Steep cliffs expose dark basalt strata.
+    let cliff = smoothstep(0.75, 0.45, n.y);
+    let body = mix(c2, vec3(0.045, 0.058, 0.082), cliff * 0.68);
+    // Topographic contour isolines every 0.045 world units.
+    let bands = abs(fract(h * 22.0 + 0.5) - 0.5);
+    let line = smoothstep(0.075, 0.015, bands);
+    let contour_tint = mix(vec3(0.18, 0.78, 0.84), vec3(1.0, 0.78, 0.30), smoothstep(0.06, 0.34, h));
+    return mix(body, contour_tint, line * 0.42);
+}
+
+/// Renders the live-learning 3D neural topographic diorama and bottom-left
+/// real-time Adam loss convergence sparkline HUD.
+kernel neural_live.render@1 {
+    requires { field.read; field.write; time.read; input.read; }
+    input heightmap: Grid<Float>;
+    input loss_hist: Rows<Float>;
+    param brush_radius: Float = 0.30;
+    output result: Image;
+    compute {
+        let res = domain();
+        let px = coord();
+        let uv = (px + 0.5) / res;
+        let aspect = res.x / max(res.y, 1.0);
+        let ro = diorama_cam_pos();
+        let rd = diorama_cam_ray(uv, aspect);
+
+        let win = max(window(), vec2(1.0, 1.0));
+        let ptr_uv = pointer() / win;
+        let pick = diorama_pick_plane(ptr_uv, aspect);
+
+        let slab_bottom = -0.34;
+        let slab_top = 0.56;
+        let hit_box = box_intersect(ro, rd, slab_bottom, slab_top);
+        let floor_t = if rd.y < -0.001 { (slab_bottom - 0.01 - ro.y) / rd.y } else { -1.0 };
+
+        let sun_dir = normalize(vec3(0.58, 0.76, -0.30));
+        let fill_dir = normalize(vec3(-0.70, 0.36, 0.62));
+        let rim_dir = normalize(vec3(-0.35, 0.42, -0.84));
+
+        // Ray-march the neural terrain slab if the ray enters its bounding box.
+        // State `vec3(t, hit_kind, 0)`: hit_kind 0=miss, 1=terrain, 2=water, 3=cutaway_side.
+        let march = if hit_box.y > max(hit_box.x, 0.0) {
+            let t_enter = max(hit_box.x, 0.01);
+            let t_exit = hit_box.y;
+            let p_enter = ro + rd * t_enter;
+            let h_enter = neural_terrain_y(heightmap, vec2(p_enter.x, p_enter.z));
+            let side_enter = abs(p_enter.x) > 0.994 || abs(p_enter.z) > 0.994;
+            if side_enter && p_enter.y <= max(h_enter, 0.0) {
+                vec3(t_enter, 3.0, h_enter)
+            } else {
+                let dt = (t_exit - t_enter) / 56.0;
+                let scanned = loop 56 with st = vec3(t_enter, 0.0, 0.0) {
+                    if st.y > 0.5 {
+                        st
+                    } else {
+                        let t_next = st.x + dt;
+                        let p_prev = ro + rd * st.x;
+                        let q = ro + rd * t_next;
+                        let h = neural_terrain_y(heightmap, vec2(q.x, q.z));
+                        let crossed_water = p_prev.y >= 0.0 && q.y <= 0.0;
+                        if crossed_water {
+                            let tw = -ro.y / min(rd.y, -0.0001);
+                            let pw = ro + rd * tw;
+                            let hw = neural_terrain_y(heightmap, vec2(pw.x, pw.z));
+                            if hw < 0.0 && abs(pw.x) <= 1.0 && abs(pw.z) <= 1.0 {
+                                vec3(tw, 2.0, hw)
+                            } else if q.y <= h {
+                                vec3(st.x, 1.0, t_next)
+                            } else {
+                                vec3(t_next, 0.0, h)
+                            }
+                        } else if q.y <= h {
+                            vec3(st.x, 1.0, t_next)
+                        } else {
+                            vec3(t_next, 0.0, h)
+                        }
+                    }
+                };
+                if scanned.y > 0.5 && scanned.y < 1.5 {
+                    // 4-step bisection for crisp silhouette & shadow precision.
+                    let refined = loop 4 with ab = vec2(scanned.x, scanned.z) {
+                        let mid = 0.5 * (ab.x + ab.y);
+                        let q = ro + rd * mid;
+                        let h = neural_terrain_y(heightmap, vec2(q.x, q.z));
+                        if q.y <= h { vec2(ab.x, mid) } else { vec2(mid, ab.y) }
+                    };
+                    vec3(0.5 * (refined.x + refined.y), 1.0, 0.0)
+                } else {
+                    scanned
+                }
+            }
+        } else {
+            vec3(0.0, 0.0, 0.0)
+        };
+
+        let color = if march.y > 2.5 {
+            // Geological cut-away diorama side wall showing bedrock, water table, and golden crust.
+            let p = ro + rd * march.x;
+            let h_col = march.z;
+            let n = if abs(p.x) > abs(p.z) {
+                vec3(if p.x > 0.0 { 1.0 } else { -1.0 }, 0.0, 0.0)
+            } else {
+                vec3(0.0, 0.0, if p.z > 0.0 { 1.0 } else { -1.0 })
+            };
+            let is_water_wall = p.y > h_col && p.y <= 0.0;
+            let crust = smoothstep(0.032, 0.0, abs(p.y - h_col));
+            let strata = 0.5 + 0.5 * sin(p.y * 55.0 + p.x * 4.0);
+            let wall_col = if is_water_wall {
+                mix(vec3(0.03, 0.24, 0.34), vec3(0.14, 0.66, 0.78), smoothstep(-0.22, 0.0, p.y))
+            } else {
+                mix(vec3(0.042, 0.050, 0.070), vec3(0.075, 0.088, 0.115), strata * 0.5)
+                    + vec3(0.95, 0.68, 0.22) * crust * 0.9
+            };
+            let shade = 0.45 + 0.55 * max(dot(n, sun_dir), 0.0) + 0.22 * max(dot(n, fill_dir), 0.0);
+            wall_col * shade
+        } else if march.y > 1.5 {
+            // Translucent bioluminescent neural lagoon water plane at y = 0.
+            let p = ro + rd * march.x;
+            let h_bed = neural_terrain_y(heightmap, vec2(p.x, p.z));
+            let depth = max(-h_bed, 0.0);
+            let shallow = exp(-depth * 14.0);
+            let foam = smoothstep(0.026, 0.004, depth) * (0.75 + 0.25 * sin(time() * 2.8 + p.x * 14.0 + p.z * 11.0));
+            let water_tint = mix(vec3(0.015, 0.068, 0.125), vec3(0.075, 0.46, 0.56), shallow);
+            let n_w = normalize(vec3(
+                0.016 * sin(p.x * 16.0 + time() * 1.8),
+                1.0,
+                0.016 * cos(p.z * 16.0 - time() * 1.4)
+            ));
+            let v = -rd;
+            let fres = pow(1.0 - max(dot(n_w, v), 0.0), 4.0);
+            let sh = soft_sun_shadow(heightmap, p + vec3(0.0, 0.01, 0.0), sun_dir);
+            let hvec = normalize(sun_dir + v);
+            let spec = pow(max(dot(n_w, hvec), 0.0), 72.0) * sh;
+            let refl = gallery_sky(reflect(rd, n_w));
+            let reticle = if pick.z > 0.5 {
+                let d_cur = length(vec2(p.x, p.z) - vec2(pick.x, pick.y));
+                smoothstep(0.022, 0.004, abs(d_cur - brush_radius * 0.52))
+            } else {
+                0.0
+            };
+            let lit = water_tint * (0.42 + 0.58 * sh) + refl * (0.28 + 0.45 * fres) + vec3(1.0, 0.88, 0.65) * spec * 1.2 + vec3(0.75, 0.96, 1.0) * foam * 0.68;
+            lit + vec3(1.0, 0.72, 0.22) * reticle * 0.9
+        } else if march.y > 0.5 {
+            // Live-learned 3D neural terrain surface.
+            let p = ro + rd * march.x;
+            let n = terrain_normal(heightmap, vec2(p.x, p.z));
+            let v = -rd;
+            let albedo = terrain_albedo(p.y, n);
+            let sh = soft_sun_shadow(heightmap, p + n * 0.015, sun_dir);
+            let ndl_sun = max(dot(n, sun_dir), 0.0) * sh;
+            let ndl_fill = max(dot(n, fill_dir), 0.0);
+            let ndl_rim = max(dot(n, rim_dir), 0.0);
+            let hvec = normalize(sun_dir + v);
+            let spec = pow(max(dot(n, hvec), 0.0), 36.0) * sh;
+            let fres = pow(1.0 - clamp(dot(n, v), 0.0, 1.0), 3.5);
+            let hemi = mix(vec3(0.03, 0.045, 0.07), vec3(0.16, 0.21, 0.28), n.y * 0.5 + 0.5);
+            let lit = albedo * (
+                vec3(1.78, 1.54, 1.22) * ndl_sun +
+                vec3(0.28, 0.44, 0.66) * ndl_fill +
+                vec3(0.26, 0.48, 0.58) * ndl_rim +
+                hemi
+            ) + vec3(1.0, 0.86, 0.58) * (0.45 * spec) + vec3(0.25, 0.72, 0.85) * (0.25 * fres);
+            let reticle = if pick.z > 0.5 {
+                let d_cur = length(vec2(p.x, p.z) - vec2(pick.x, pick.y));
+                let ring = smoothstep(0.022, 0.004, abs(d_cur - brush_radius * 0.52));
+                let glow = if pointer_down() { exp(-d_cur * d_cur * 28.0) * 0.55 } else { 0.0 };
+                ring + glow
+            } else {
+                0.0
+            };
+            lit + vec3(1.0, 0.72, 0.22) * reticle * 0.85
+        } else if floor_t > 0.0 && floor_t < 18.0 {
+            // Gallery obsidian table beneath the floating neural diorama slab.
+            let fp = ro + rd * floor_t;
+            let box_d = length(max(abs(vec2(fp.x, fp.z)) - vec2(1.0, 1.0), vec2(0.0, 0.0)));
+            let shadow = smoothstep(0.0, 0.65, box_d);
+            let rad = length(vec2(fp.x, fp.z));
+            let fade = exp(-rad * 0.22);
+            let grid = 0.015 * smoothstep(0.97, 1.0, max(abs(sin(fp.x * 3.14159)), abs(sin(fp.z * 3.14159))));
+            let base = vec3(0.018, 0.023, 0.034) + vec3(0.20, 0.16, 0.10) * grid;
+            let refl = gallery_sky(reflect(rd, vec3(0.0, 1.0, 0.0))) * 0.4;
+            mix(gallery_sky(rd), base * (0.18 + 0.82 * shadow) + refl * shadow, fade)
+        } else {
+            gallery_sky(rd)
+        };
+
+        let vig = 1.0 - 0.24 * dot(uv - 0.5, uv - 0.5);
+        let mapped = live_aces(color * 1.02 * vig);
+        let scene_srgb = pow(mapped, vec3(1.0 / 2.2, 1.0 / 2.2, 1.0 / 2.2));
+
+        // Translucent bottom-left live Adam MSE loss convergence sparkline HUD.
+        let hud_w = max(res.x * 0.21, 96.0);
+        let hud_h = max(res.y * 0.12, 34.0);
+        let margin = max(res.y * 0.035, 8.0);
+        let hx = px.x - margin;
+        let hy = (res.y - 1.0 - px.y) - margin;
+        let in_hud = res.x >= 160.0 && hx >= 0.0 && hx <= hud_w && hy >= 0.0 && hy <= hud_h;
+        let final_rgb = if in_hud {
+            let hu = hx / hud_w;
+            let hv = hy / hud_h;
+            let border = hx < 1.2 || hx > hud_w - 1.2 || hy < 1.2 || hy > hud_h - 1.2;
+            let slot = clamp(int(hu * 63.0), 0, 63);
+            let lv = at(loss_hist, slot);
+            // Log-compressed MSE scale so initial drop and fine convergence are both visible.
+            let norm_y = if lv >= 0.0 {
+                clamp(log(1.0 + lv * 35.0) / log(1.0 + 0.25 * 35.0), 0.04, 0.92)
+            } else {
+                -1.0
+            };
+            let bg = mix(scene_srgb, vec3(0.04, 0.055, 0.085), 0.78);
+            let grid_y = smoothstep(0.025, 0.005, abs(fract(hv * 4.0) - 0.5));
+            let with_grid = bg + vec3(0.06, 0.09, 0.13) * grid_y * 0.45;
+            let under = if norm_y >= 0.0 && hv <= norm_y {
+                smoothstep(0.0, norm_y, hv) * 0.28
+            } else {
+                0.0
+            };
+            let curve = if norm_y >= 0.0 {
+                smoothstep(0.055, 0.012, abs(hv - norm_y))
+            } else {
+                0.0
+            };
+            let curve_col = mix(vec3(0.18, 0.88, 0.86), vec3(1.0, 0.72, 0.22), norm_y);
+            let plotted = with_grid + curve_col * (under + curve * 0.95);
+            if border { mix(plotted, vec3(0.32, 0.45, 0.58), 0.65) } else { plotted }
+        } else {
+            scene_srgb
+        };
+
+        return vec4(final_rgb, 1.0);
+    }
+}

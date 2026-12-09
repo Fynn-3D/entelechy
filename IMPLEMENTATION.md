@@ -72,7 +72,7 @@ Packages built from existing modes, with no engine feature of their own.
 | [Camera finish](examples/nebula/graphs/finish.esn) | maps over grids, `size(port)` domains, the math package | [nebula replay](examples/nebula/tests/nebula.replay) on three backends |
 | [Ways over a grid](packages/navigation.entpkg/kernels/grid_path.ent) | `times` with a carried pass over a cost grid | [skirmish replay](examples/slg/tests/skirmish.replay) on three backends |
 | [Synthesis](packages/audio.entpkg/kernels/clock.ent) | a clock carried by `<~`, `rate()`, functions of time | [skirmish replay](examples/slg/tests/skirmish.replay) on three backends |
-| [Neural fields](packages/neural.entpkg/README.md) | activations, Fourier encodings, dense linear, LayerNorm, RMSNorm, softmax, and register-resident SIREN MLPs over `Rows<Float>` | [neural package replay](packages/neural.entpkg/tests/neural.replay) and [neural sculpture replay](examples/neural/tests/neural.replay) on three backends |
+| [Neural fields](packages/neural.entpkg/README.md) | activations, Fourier encodings, vectorized/128-bit `Vec4`/workgroup-tiled linear layers, LayerNorm, RMSNorm, softmax, online `NeuralAdam` optimizer, and register-resident SIREN MLPs over `Rows<Float>` | [neural package replay](packages/neural.entpkg/tests/neural.replay), [neural sculpture replay](examples/neural/tests/neural.replay), and [live online-learning neural world replay](examples/neural-live/tests/neural_live.replay) on three backends |
 
 ## Where each contract is enforced
 

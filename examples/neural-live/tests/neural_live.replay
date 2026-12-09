@@ -1,0 +1,22 @@
+scene ../scene.esn
+window 32 24
+
+# Frame 0: network starts from untrained primordial mist (high initial MSE).
+frame 0.0
+expect loss.result[0].sum > 18.0
+expect view.result[16, 12].a = 1 0.001
+
+# Train live inside `<~` via GPU Adam for 24 frames: MSE plummets by >80% as
+# the 3D crescent archipelago self-organizes from scratch.
+frame 0.016 to 0.40 every 0.016
+expect loss.result[0].sum < 4.0
+expect view.result[16, 12].a = 1 0.001
+
+# Interactive live sculpting: press and drag at center of the 3D diorama
+# to raise the neural terrain live while Adam converges onto the new target.
+pointer 16 12 down
+frame 0.416 to 0.52 every 0.016
+pointer up
+frame 0.536
+expect view.result[16, 12].a = 1 0.001
+expect loss.result[0].sum < 6.0

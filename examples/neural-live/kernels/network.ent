@@ -1,0 +1,253 @@
+//! Online GPU-resident Fourier-MLP (10 -> 24 -> 1, 289 trainable parameters)
+//! trained live inside `<~` via `neural.adam_step@1` from `packages/neural.entpkg`.
+
+use "../../../packages/neural.entpkg";
+
+/// One spatial elevation anchor on the neural diorama `[-1, 1]^2`.
+struct Anchor {
+    pos: Vec2;
+    target: Float;
+    paint: Float;
+}
+
+/// Reduction accumulator for per-frame mean squared error.
+struct LiveLoss {
+    sum: Float;
+    count: Int;
+}
+
+/// Deterministic hash in `[0, 1)`.
+fn live_hash(n: Float) -> Float {
+    let q = fract(n * 0.1031);
+    let r = q * (q + 33.33);
+    return fract((r + r) * q);
+}
+
+/// Shared studio camera origin for the 3/4 topographic neural diorama.
+fn diorama_cam_pos() -> Vec3 {
+    return vec3(1.46, 1.70, 1.86);
+}
+
+/// Shared studio camera ray for normalized viewport coordinates `uv in [0, 1]^2`
+/// and aspect ratio `aspect = width / height`.
+fn diorama_cam_ray(uv: Vec2, aspect: Float) -> Vec3 {
+    let ro = diorama_cam_pos();
+    let target = vec3(0.0, 0.04, 0.0);
+    let fwd = normalize(target - ro);
+    let right = normalize(cross(fwd, vec3(0.0, 1.0, 0.0)));
+    let up = cross(right, fwd);
+    let ndc = vec2((uv.x * 2.0 - 1.0) * aspect, 1.0 - uv.y * 2.0);
+    return normalize(fwd * 2.15 + right * ndc.x + up * ndc.y);
+}
+
+/// Intersects the studio camera ray at viewport `uv` with the diorama's `y = 0`
+/// plane, returning `vec3(hit_x, hit_z, valid_0_or_1)`.
+fn diorama_pick_plane(uv: Vec2, aspect: Float) -> Vec3 {
+    let ro = diorama_cam_pos();
+    let rd = diorama_cam_ray(uv, aspect);
+    if rd.y >= -0.001 {
+        return vec3(0.0, 0.0, 0.0);
+    }
+    let t = -ro.y / rd.y;
+    let hit = ro + rd * t;
+    let inside = abs(hit.x) <= 1.08 && abs(hit.z) <= 1.08;
+    return vec3(hit.x, hit.z, if inside { 1.0 } else { 0.0 });
+}
+
+/// 10-channel Fourier positional encoding for 2D terrain coordinate `p in [-1, 1]^2`:
+/// `[x, y, sin(pi x), cos(pi x), sin(pi y), cos(pi y), sin(2 pi x), cos(2 pi x), sin(2 pi y), cos(2 pi y)]`.
+fn terrain_feature(p: Vec2, k: Int) -> Float {
+    return match k {
+        0 => p.x,
+        1 => p.y,
+        2 => fourier_sin(p.x, 0),
+        3 => fourier_cos(p.x, 0),
+        4 => fourier_sin(p.y, 0),
+        5 => fourier_cos(p.y, 0),
+        6 => fourier_sin(p.x, 1),
+        7 => fourier_cos(p.x, 1),
+        8 => fourier_sin(p.y, 1),
+        _ => fourier_cos(p.y, 1),
+    };
+}
+
+/// Evaluates hidden unit `j in 0..24` (`tanh` over 10 Fourier features + bias).
+/// Weights for unit `j` occupy `weights[11 * j .. 11 * j + 11]`.
+fn terrain_hidden(weights: Rows<Float>, p: Vec2, j: Int) -> Float {
+    let base = j * 11;
+    let pre = loop 10 with s = at(weights, base + 10) {
+        s + at(weights, base + index()) * terrain_feature(p, index())
+    };
+    return tanh(clamp(pre, -12.0, 12.0));
+}
+
+/// Evaluates the live-learned neural terrain height at 2D coordinate `p in [-1, 1]^2`.
+/// Output layer weights occupy `weights[264..288]` and output bias at `weights[288]`.
+fn terrain_mlp_eval(weights: Rows<Float>, p: Vec2) -> Float {
+    return loop 24 with s = at(weights, 288) {
+        s + at(weights, 264 + index()) * terrain_hidden(weights, p, index())
+    };
+}
+
+/// Initial iconic target topography: a volcanic crescent archipelago with twin
+/// central spires, an outer sweeping ridge, and a deep turquoise central caldera.
+fn archetype_target(p: Vec2) -> Float {
+    let r = length(p);
+    let peak_main = 0.88 * exp(-dot(p - vec2(-0.18, -0.14), p - vec2(-0.18, -0.14)) * 5.8);
+    let peak_twin = 0.68 * exp(-dot(p - vec2(0.32, -0.22), p - vec2(0.32, -0.22)) * 8.5);
+    let angle = atan2(p.y, p.x);
+    let crescent_arc = smoothstep(-0.3, 0.7, sin(angle + 0.65));
+    let ridge_ring = 0.56 * crescent_arc * exp(-pow(r - 0.58, 2.0) * 18.0);
+    let caldera = -0.34 * exp(-dot(p - vec2(0.06, 0.14), p - vec2(0.06, 0.14)) * 12.0);
+    let shelf = -0.22 * smoothstep(0.68, 1.15, r) - 0.08;
+    return clamp(peak_main + peak_twin + ridge_ring + caldera + shelf, -0.45, 0.95);
+}
+
+/// Small deterministic Xavier-scaled initial weights (`289` floats): starts as
+/// a flat primordial mist so you watch the neural world self-organize live.
+kernel neural_live.init_weights@1 {
+    requires { field.write; }
+    output result: Rows<Float>;
+    compute {
+        let e = element();
+        let u = live_hash(float(e) + 11.37) * 2.0 - 1.0;
+        return if e < 264 { u * 0.22 } else { u * 0.05 };
+    }
+}
+
+/// Stratified `16 x 16` grid of spatial target anchors across `[-0.94, 0.94]^2`.
+kernel neural_live.init_anchors@1 {
+    requires { field.write; }
+    output result: Rows<Anchor>;
+    compute {
+        let e = element();
+        let gx = e % 16;
+        let gy = e / 16;
+        let p = vec2(
+            ((float(gx) + 0.5) / 16.0) * 1.88 - 0.94,
+            ((float(gy) + 0.5) / 16.0) * 1.88 - 0.94
+        );
+        return Anchor {
+            pos: p,
+            target: archetype_target(p),
+            paint: 0.0,
+        };
+    }
+}
+
+/// Updates the `<~` spatial anchors from live pointer sculpting.
+/// Left-drag raises golden peaks; right-drag (button 2) or key `2` carves abysses;
+/// pressing `R` (82) resets to the archipelago; `C` (67) flattens to a blank sea.
+kernel neural_live.update_anchors@1 {
+    requires { field.read; field.write; input.read; }
+    input prev: Rows<Anchor>;
+    param brush_radius: Float = 0.30;
+    output result: Rows<Anchor>;
+    compute {
+        let a = sample(prev);
+        if key(82) {
+            return Anchor { pos: a.pos, target: archetype_target(a.pos), paint: 0.4 };
+        }
+        if key(67) {
+            return Anchor { pos: a.pos, target: -0.18, paint: 0.4 };
+        }
+        let win = max(window(), vec2(1.0, 1.0));
+        let uv = pointer() / win;
+        let aspect = win.x / win.y;
+        let pick = diorama_pick_plane(uv, aspect);
+        let decayed = max(a.paint * 0.94, 0.0);
+        if !pointer_down() || pick.z < 0.5 {
+            return Anchor { pos: a.pos, target: a.target, paint: decayed };
+        }
+        let d = length(a.pos - vec2(pick.x, pick.y));
+        let falloff = exp(-(d * d) / max(brush_radius * brush_radius * 0.35, 0.002));
+        if falloff < 0.02 {
+            return Anchor { pos: a.pos, target: a.target, paint: decayed };
+        }
+        let carve = button(2) || key(50);
+        let goal = if carve { -0.45 } else { 0.92 };
+        let next_t = clamp(mix(a.target, goal, 0.42 * falloff), -0.48, 0.96);
+        let next_paint = clamp(max(decayed, falloff), 0.0, 1.0);
+        return Anchor { pos: a.pos, target: next_t, paint: next_paint };
+    }
+}
+
+/// Zero buffer of length 289 for gradient scatter accumulation.
+kernel neural_live.zeros@1 {
+    requires { field.write; }
+    output result: Rows<Float>;
+    compute { return 0.0; }
+}
+
+/// Exact analytic backpropagation gradient scatter over `(anchor, weight)` pairs:
+/// `domain = 256 * 289 = 73984`. Each element evaluates one chain-rule term of
+/// MSE loss `0.5 * (y_hat - target)^2` and scatters `with sum` into `zeros`.
+kernel neural_live.grads@1 {
+    requires { field.read; field.write; }
+    input anchors: Rows<Anchor>;
+    input weights: Rows<Float>;
+    input zeros: Rows<Float>;
+    output result: Rows<Float>;
+    struct GradTerm { at: Int; value: Float; }
+    scatter over anchors into zeros with sum {
+        let e = element();
+        let k = e % 289;
+        let a = at(anchors, e / 289);
+        let p = a.pos;
+        let err = terrain_mlp_eval(weights, p) - a.target;
+        // Weight freshly sculpted anchors slightly higher for snappy live feel.
+        let focus = 1.0 + 1.8 * a.paint;
+        let de = err * focus;
+        let g = if k == 288 {
+            de
+        } else if k >= 264 {
+            de * terrain_hidden(weights, p, k - 264)
+        } else {
+            let j = k / 11;
+            let slot = k % 11;
+            let h = terrain_hidden(weights, p, j);
+            let dh = de * at(weights, 264 + j) * (1.0 - h * h);
+            if slot == 10 { dh } else { dh * terrain_feature(p, slot) }
+        };
+        return GradTerm { at: k, value: g };
+    }
+}
+
+/// Mean squared error across all 256 anchors, reduced in parallel via `merge`.
+kernel neural_live.loss@1 {
+    requires { field.read; field.write; }
+    input anchors: Rows<Anchor>;
+    input weights: Rows<Float>;
+    output result: LiveLoss;
+    compute over anchors {
+        let a = sample(anchors);
+        let err = terrain_mlp_eval(weights, a.pos) - a.target;
+        return LiveLoss { sum: err * err, count: 1 };
+    }
+    merge(a, b) {
+        return LiveLoss { sum: a.sum + b.sum, count: a.count + b.count };
+    }
+}
+
+/// Initial 64-slot loss history for the on-canvas convergence sparkline.
+kernel neural_live.loss_hist_init@1 {
+    requires { field.write; }
+    output result: Rows<Float>;
+    compute { return -1.0; }
+}
+
+/// Shifts the 64-slot `<~` loss sparkline buffer left and appends the live MSE.
+kernel neural_live.loss_hist_step@1 {
+    requires { field.read; field.write; }
+    input prev: Rows<Float>;
+    input loss: Rows<LiveLoss>;
+    output result: Rows<Float>;
+    compute {
+        let e = element();
+        if e < 63 {
+            return at(prev, e + 1);
+        }
+        let l = at(loss, 0);
+        return l.sum / max(float(l.count), 1.0);
+    }
+}
