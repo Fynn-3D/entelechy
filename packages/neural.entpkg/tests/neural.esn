@@ -272,7 +272,8 @@ node small_tiled: neural.linear_tiled@1 {
     domain = 4;
 }
 
-// Live Adam optimizer primitives check: w0 = [0.0, 2.0], grad = [-1.0, 2.0], lr = 0.1, step = 1.
+// Live Adam optimizer primitives check: w0 = [0.0, 2.0], g1 = [-1.0, 2.0], g2 = [1.0, 2.0], lr = 0.1.
+// Default `step = 0.0` automatically advances per-state `step` (0 -> 1 -> 2) with exact bias correction.
 node adam_w0: kernel {
     requires { field.write; }
     output result: Rows<Float>;
@@ -287,6 +288,13 @@ node adam_g: kernel {
     compute { return if element() == 0 { -1.0 } else { 2.0 }; }
 }
 
+node adam_g2: kernel {
+    requires { field.write; }
+    output result: Rows<Float>;
+    domain = 2;
+    compute { return if element() == 0 { 1.0 } else { 2.0 }; }
+}
+
 node adam_s0: neural.adam_init@1 {
     weights <- adam_w0.result;
 }
@@ -295,11 +303,20 @@ node adam_s1: neural.adam_step@1 {
     state <- adam_s0.result;
     grads <- adam_g.result;
     lr = 0.1;
-    step = 1.0;
 }
 
 node adam_w1: neural.adam_weights@1 {
     state <- adam_s1.result;
+}
+
+node adam_s2: neural.adam_step@1 {
+    state <- adam_s1.result;
+    grads <- adam_g2.result;
+    lr = 0.1;
+}
+
+node adam_w2: neural.adam_weights@1 {
+    state <- adam_s2.result;
 }
 
 output acts <- acts.result;
@@ -314,3 +331,5 @@ output wide_diff <- wide_diff.result;
 output wide_vec4_diff <- wide_vec4_diff.result;
 output small_tiled <- small_tiled.result;
 output adam_w1 <- adam_w1.result;
+output adam_s2 <- adam_s2.result;
+output adam_w2 <- adam_w2.result;

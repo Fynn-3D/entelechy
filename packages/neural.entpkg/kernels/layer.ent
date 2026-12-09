@@ -231,10 +231,12 @@ fn load_vec4_clamped(buf: Rows<Float>, base: Int, k: Int, dim: Int, limit: Int) 
 
 /// Workgroup-tiled batched dense linear layer (`group 256`, drop-in compatible
 /// with `neural.linear@1`) for wide hidden layers (`in_dim` / `out_dim` up to
-/// 512+). Each 16-lane sub-group cooperatively loads 64-channel `Vec4` input
-/// tiles into workgroup shared memory via `exchange` and evaluates native
-/// `dot(Vec4, Vec4)` FMA accumulations, reducing global input reads 16x and
-/// workgroup barriers 4x while staying bit-identical across CPU, JIT, and GPU.
+/// 512+). Each 16-lane sub-group cooperatively loads one 64-channel tile
+/// (16 `Vec4` vectors) per outer step and broadcasts each `Vec4` via `exchange`
+/// (16 workgroup exchanges per 64-channel tile: 4x fewer barriers than scalar
+/// `exchange` and up to 16x fewer global input reads when all 16 lanes share a
+/// batch row) with native `dot(Vec4, Vec4)` FMA accumulations, staying
+/// bit-identical across CPU, JIT, and GPU.
 kernel neural.linear_tiled@1 {
     requires { field.read; field.write; }
     input x: Rows<Float>;

@@ -1,15 +1,23 @@
 //! Online GPU-resident optimization primitives (`NeuralAdam`) over Typed Fields,
 //! allowing any Entelechy world to train or adapt neural weights live inside `<~`.
 
-/// One trainable scalar parameter paired with its Adam first and second moments.
+/// One trainable scalar parameter paired with its Adam first moment (`m`),
+/// second moment (`v`), and 1-based step counter (`step`) — 4 floats (16-byte
+/// aligned) per parameter.
 struct NeuralAdam {
     weight: Float;
     m: Float;
     v: Float;
+    step: Float;
 }
 
-/// Pure function advancing one `NeuralAdam` parameter by one bias-corrected Adam
-/// step with optional gradient clamping and decoupled weight decay.
+/// Pure function advancing one `NeuralAdam` parameter by one bias-corrected
+/// AdamW step with optional gradient clamping and decoupled weight decay.
+///
+/// When `step <= 0.0` (default for `<~` online training loops), the stored
+/// `s.step` counter automatically increments (`1, 2, 3, ...`) so Kingma & Ba
+/// bias correction decays smoothly toward steady state. Passing `step > 0.0`
+/// overrides the effective 1-based step count explicitly.
 fn adam_update(
     s: NeuralAdam,
     raw_grad: Float,
@@ -26,33 +34,35 @@ fn adam_update(
     } else {
         raw_grad
     };
+    let next_step = if step > 0.0 { step } else { s.step + 1.0 };
     let m = beta1 * s.m + (1.0 - beta1) * g;
     let v = beta2 * s.v + (1.0 - beta2) * g * g;
-    let t = max(step, 1.0);
+    let t = clamp(next_step, 1.0, 100000.0);
     let bc1 = max(1.0 - pow(beta1, t), 0.0001);
     let bc2 = max(1.0 - pow(beta2, t), 0.0001);
     let m_hat = m / bc1;
     let v_hat = v / bc2;
     let decayed = s.weight * (1.0 - lr * decay);
     let next_w = decayed - lr * m_hat / (sqrt(max(v_hat, 0.0)) + eps);
-    return NeuralAdam { weight: next_w, m: m, v: v };
+    return NeuralAdam { weight: next_w, m: m, v: v, step: next_step };
 }
 
 /// Wraps an initial `Rows<Float>` weight Field into zero-moment `Rows<NeuralAdam>`
-/// state suitable for `<~` online training loops.
+/// state (`step = 0`) suitable for `<~` online training loops.
 kernel neural.adam_init@1 {
     requires { field.read; field.write; }
     input weights: Rows<Float>;
     output result: Rows<NeuralAdam>;
     compute {
-        return NeuralAdam { weight: sample(weights), m: 0.0, v: 0.0 };
+        return NeuralAdam { weight: sample(weights), m: 0.0, v: 0.0, step: 0.0 };
     }
 }
 
-/// Advances `state: Rows<NeuralAdam>` by one bias-corrected Adam step using
+/// Advances `state: Rows<NeuralAdam>` by one bias-corrected AdamW step using
 /// accumulated gradients `grads: Rows<Float>` divided by `scale` (for example
-/// batch size). Pass `step` as the 1-based step count (or `1.0` for steady-state
-/// exponential moving average updates).
+/// batch size). Leave `step = 0.0` (default) to automatically advance the
+/// per-state `step` counter inside `<~` loops, or set `step > 0.0` to override
+/// the 1-based bias-correction step explicitly.
 kernel neural.adam_step@1 {
     requires { field.read; field.write; }
     input state: Rows<NeuralAdam>;
@@ -64,7 +74,7 @@ kernel neural.adam_step@1 {
     param decay: Float = 0.0;
     param grad_clip: Float = 5.0;
     param scale: Float = 1.0;
-    param step: Float = 1.0;
+    param step: Float = 0.0;
     output result: Rows<NeuralAdam>;
     compute {
         let s = sample(state);

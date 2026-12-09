@@ -1,9 +1,9 @@
 scene ../scene.esn
 window 32 24
 
-# Frame 0: network starts from untrained primordial mist (high initial MSE).
+# Frame 0 (after 1st live Adam step from untrained primordial mist): high initial MSE.
 frame 0.0
-expect loss.result[0].sum > 18.0
+expect loss.result[0].sum > 14.0
 expect view.result[16, 12].a = 1 0.001
 
 # Train live inside `<~` via GPU Adam for 24 frames: MSE plummets by >80% as

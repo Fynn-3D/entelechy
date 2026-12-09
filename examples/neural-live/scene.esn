@@ -39,7 +39,6 @@ node adam: neural.adam_step@1 {
     beta2 = 0.98;
     grad_clip = 4.0;
     scale = 256.0;
-    step = 10.0;
 }
 
 node weights: neural.adam_weights@1 {
