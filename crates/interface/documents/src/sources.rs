@@ -1100,21 +1100,48 @@ pub(crate) fn trim_and_key(store: &dyn Store, kernel: &Kernel) -> (Kernel, Strin
 
 /// Path-independent hash of the declarations `kernel` reaches (omitting
 /// filesystem `Origin` paths) so persistent IR caches and pre-linked `organ.ir`
-/// packs stay 100% portable across working directories and machines.
+/// packs stay portable across working directories and machines.
 pub(crate) fn portable_declarations_key(store: &dyn Store, kernel: &Kernel) -> String {
     use std::fmt::Write;
-    let trimmed = kernel.trimmed();
+    let reached = kernel.reached();
     let mut key = Twice::default();
-    for s in &trimmed.structs {
-        let _ = write!(key, "struct{}:", s.name.value);
+    let _ = write!(
+        key,
+        "S{}:T{}:F{}:",
+        reached.structs.len(),
+        reached.types.len(),
+        reached.functions.len()
+    );
+    for s in &reached.structs {
+        let _ = write!(
+            key,
+            "s{}:{}:{}:",
+            s.name.value.len(),
+            s.name.value,
+            s.fields.len()
+        );
         for (fname, fty) in &s.fields {
-            let _ = write!(key, "{}:{},", fname.value, fty.value);
+            let _ = write!(
+                key,
+                "{}:{}:{}:{},",
+                fname.value.len(),
+                fname.value,
+                fty.value.len(),
+                fty.value
+            );
         }
     }
-    for t in &trimmed.types {
-        let _ = write!(key, "type{}={};", t.name.value, t.target.value);
+    for t in &reached.types {
+        let _ = write!(
+            key,
+            "t{}:{}={}:{};",
+            t.name.value.len(),
+            t.name.value,
+            t.target.value.len(),
+            t.target.value
+        );
     }
-    for function in &trimmed.functions {
+    for function in &reached.functions {
         let entelechy_language::FnDecl {
             name,
             generics,
@@ -1123,15 +1150,34 @@ pub(crate) fn portable_declarations_key(store: &dyn Store, kernel: &Kernel) -> S
             body,
             origin: _,
         } = function;
-        let _ = write!(key, "fn{}", name.value);
+        let _ = write!(
+            key,
+            "f{}:{}:g{}:",
+            name.value.len(),
+            name.value,
+            generics.len()
+        );
         for g in generics {
-            let _ = write!(key, "<{}>", g.value);
+            let _ = write!(key, "{}:{},", g.value.len(), g.value);
         }
-        let _ = write!(key, "(");
+        let _ = write!(key, "a{}:", args.len());
         for (aname, aty) in args {
-            let _ = write!(key, "{}:{},", aname.value, aty.value);
+            let _ = write!(
+                key,
+                "{}:{}:{}:{},",
+                aname.value.len(),
+                aname.value,
+                aty.value.len(),
+                aty.value
+            );
         }
-        let _ = write!(key, ")->{}:{:032x};", ret.value, body_hash(store, body));
+        let _ = write!(
+            key,
+            "r{}:{}:{:032x};",
+            ret.value.len(),
+            ret.value,
+            body_hash(store, body)
+        );
     }
     format!("{:032x}", key.finish())
 }

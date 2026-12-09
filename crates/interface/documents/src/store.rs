@@ -653,6 +653,8 @@ impl Store for Disk {
     }
 
     fn write(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        static WRITE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
         let parent = path
             .parent()
             .filter(|dir| !dir.as_os_str().is_empty())
@@ -662,21 +664,27 @@ impl Store for Disk {
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let beside = parent.join(format!(".{name}.writing"));
-        // Whatever lies at the working name, a link included, is removed,
-        // and the file is made new there, never written through a link.
-        match std::fs::remove_file(&beside) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-            _ => {}
-        }
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&beside)
-            .and_then(|mut file| std::io::Write::write_all(&mut file, bytes))
-            .inspect_err(|_| {
-                let _ = std::fs::remove_file(&beside);
-            })?;
+        let pid = std::process::id();
+        // Each write uses a private working name created with `create_new`,
+        // so concurrent threads/processes never unlink each other's in-flight
+        // file and no pre-existing symlink can be written through.
+        let (beside, mut file) = loop {
+            let seq = WRITE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let candidate = parent.join(format!(".{name}.{pid}.{seq}.writing"));
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(file) => break (candidate, file),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        };
+        std::io::Write::write_all(&mut file, bytes).inspect_err(|_| {
+            let _ = std::fs::remove_file(&beside);
+        })?;
+        drop(file);
         self.forget_found();
         std::fs::rename(&beside, path).inspect_err(|_| {
             let _ = std::fs::remove_file(&beside);
@@ -1865,6 +1873,39 @@ mod tests {
             std::fs::read_to_string(dir.join("out.txt")).unwrap(),
             "written"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_writes_to_the_same_path_never_collide() {
+        let dir =
+            std::env::temp_dir().join(format!("entelechy-store-concurrent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("shared.bin");
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let target = target.clone();
+                std::thread::spawn(move || {
+                    let payload = vec![b'A' + i; 4096];
+                    for _ in 0..16 {
+                        Disk::default().write(&target, &payload).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let final_bytes = std::fs::read(&target).unwrap();
+        assert_eq!(final_bytes.len(), 4096);
+        assert!(final_bytes.iter().all(|&b| b == final_bytes[0]));
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".writing"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -18,32 +18,203 @@ use crate::{
 
 const MAGIC: &[u8; 12] = b"ENTELECHYIR\0";
 const PACK_MAGIC: &[u8; 12] = b"ENTELECHYPK\0";
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = 2;
 const MAX_ITEMS: usize = 1 << 20;
 const MAX_NESTING: usize = MAX_TYPE_DEPTH + 8;
 const MAX_BLOCK_NESTING: usize = 512;
 
-const BINARIES: [BinaryOp; 19] = [
-    BinaryOp::Add,
-    BinaryOp::Sub,
-    BinaryOp::Mul,
-    BinaryOp::Div,
-    BinaryOp::Rem,
-    BinaryOp::Less,
-    BinaryOp::LessEqual,
-    BinaryOp::Greater,
-    BinaryOp::GreaterEqual,
-    BinaryOp::Equal,
-    BinaryOp::NotEqual,
-    BinaryOp::And,
-    BinaryOp::Or,
-    BinaryOp::BitAnd,
-    BinaryOp::BitOr,
-    BinaryOp::BitXor,
-    BinaryOp::Shl,
-    BinaryOp::Shr,
-    BinaryOp::Ushr,
-];
+fn encode_capability_bit(cap: Capability) -> u32 {
+    match cap {
+        Capability::FieldRead => 0,
+        Capability::FieldWrite => 1,
+        Capability::TimeRead => 2,
+        Capability::InputRead => 3,
+    }
+}
+
+fn encode_capabilities(caps: Capabilities) -> u32 {
+    let mut mask = 0u32;
+    for cap in Capability::ALL {
+        if caps.contains(cap) {
+            mask |= 1u32 << encode_capability_bit(cap);
+        }
+    }
+    mask
+}
+
+fn decode_capabilities(mask: u32) -> Result<Capabilities, String> {
+    let mut requires = Capabilities::none();
+    let mut known = 0u32;
+    for cap in Capability::ALL {
+        let bit = 1u32 << encode_capability_bit(cap);
+        known |= bit;
+        if mask & bit != 0 {
+            requires.insert(cap);
+        }
+    }
+    if mask & !known != 0 {
+        return Err(format!("invalid capability mask 0x{mask:x}"));
+    }
+    Ok(requires)
+}
+
+fn encode_binary(op: BinaryOp) -> u8 {
+    match op {
+        BinaryOp::Add => 0,
+        BinaryOp::Sub => 1,
+        BinaryOp::Mul => 2,
+        BinaryOp::Div => 3,
+        BinaryOp::Rem => 4,
+        BinaryOp::Less => 5,
+        BinaryOp::LessEqual => 6,
+        BinaryOp::Greater => 7,
+        BinaryOp::GreaterEqual => 8,
+        BinaryOp::Equal => 9,
+        BinaryOp::NotEqual => 10,
+        BinaryOp::And => 11,
+        BinaryOp::Or => 12,
+        BinaryOp::BitAnd => 13,
+        BinaryOp::BitOr => 14,
+        BinaryOp::BitXor => 15,
+        BinaryOp::Shl => 16,
+        BinaryOp::Shr => 17,
+        BinaryOp::Ushr => 18,
+    }
+}
+
+fn decode_binary(tag: u8) -> Result<BinaryOp, String> {
+    Ok(match tag {
+        0 => BinaryOp::Add,
+        1 => BinaryOp::Sub,
+        2 => BinaryOp::Mul,
+        3 => BinaryOp::Div,
+        4 => BinaryOp::Rem,
+        5 => BinaryOp::Less,
+        6 => BinaryOp::LessEqual,
+        7 => BinaryOp::Greater,
+        8 => BinaryOp::GreaterEqual,
+        9 => BinaryOp::Equal,
+        10 => BinaryOp::NotEqual,
+        11 => BinaryOp::And,
+        12 => BinaryOp::Or,
+        13 => BinaryOp::BitAnd,
+        14 => BinaryOp::BitOr,
+        15 => BinaryOp::BitXor,
+        16 => BinaryOp::Shl,
+        17 => BinaryOp::Shr,
+        18 => BinaryOp::Ushr,
+        other => return Err(format!("invalid binary op tag {other}")),
+    })
+}
+
+fn encode_intrinsic(intr: Intrinsic) -> u8 {
+    match intr {
+        Intrinsic::Floor => 0,
+        Intrinsic::Ceil => 1,
+        Intrinsic::Round => 2,
+        Intrinsic::Sign => 3,
+        Intrinsic::Log => 4,
+        Intrinsic::Tan => 5,
+        Intrinsic::Asin => 6,
+        Intrinsic::Acos => 7,
+        Intrinsic::Atan => 8,
+        Intrinsic::Fract => 9,
+        Intrinsic::Abs => 10,
+        Intrinsic::Sqrt => 11,
+        Intrinsic::Sin => 12,
+        Intrinsic::Cos => 13,
+        Intrinsic::Min => 14,
+        Intrinsic::Max => 15,
+        Intrinsic::Clamp => 16,
+        Intrinsic::Mix => 17,
+        Intrinsic::AddWrap => 18,
+        Intrinsic::SubWrap => 19,
+        Intrinsic::MulWrap => 20,
+        Intrinsic::ToFloat => 21,
+        Intrinsic::ToInt => 22,
+        Intrinsic::ToDouble => 23,
+        Intrinsic::ToLong => 24,
+        Intrinsic::Pow => 25,
+        Intrinsic::Exp => 26,
+        Intrinsic::Step => 27,
+        Intrinsic::Smoothstep => 28,
+        Intrinsic::Atan2 => 29,
+        Intrinsic::Trunc => 30,
+        Intrinsic::Exp2 => 31,
+        Intrinsic::Log2 => 32,
+        Intrinsic::Sinh => 33,
+        Intrinsic::Cosh => 34,
+        Intrinsic::Tanh => 35,
+        Intrinsic::Fma => 36,
+        Intrinsic::Popcount => 37,
+        Intrinsic::Clz => 38,
+        Intrinsic::Ctz => 39,
+        Intrinsic::Rotl => 40,
+        Intrinsic::Rotr => 41,
+        Intrinsic::Ult => 42,
+        Intrinsic::Udiv => 43,
+        Intrinsic::Urem => 44,
+        Intrinsic::Mulhi => 45,
+        Intrinsic::Umulhi => 46,
+        Intrinsic::Bits => 47,
+        Intrinsic::FromBits => 48,
+    }
+}
+
+fn decode_intrinsic(tag: u8) -> Result<Intrinsic, String> {
+    Ok(match tag {
+        0 => Intrinsic::Floor,
+        1 => Intrinsic::Ceil,
+        2 => Intrinsic::Round,
+        3 => Intrinsic::Sign,
+        4 => Intrinsic::Log,
+        5 => Intrinsic::Tan,
+        6 => Intrinsic::Asin,
+        7 => Intrinsic::Acos,
+        8 => Intrinsic::Atan,
+        9 => Intrinsic::Fract,
+        10 => Intrinsic::Abs,
+        11 => Intrinsic::Sqrt,
+        12 => Intrinsic::Sin,
+        13 => Intrinsic::Cos,
+        14 => Intrinsic::Min,
+        15 => Intrinsic::Max,
+        16 => Intrinsic::Clamp,
+        17 => Intrinsic::Mix,
+        18 => Intrinsic::AddWrap,
+        19 => Intrinsic::SubWrap,
+        20 => Intrinsic::MulWrap,
+        21 => Intrinsic::ToFloat,
+        22 => Intrinsic::ToInt,
+        23 => Intrinsic::ToDouble,
+        24 => Intrinsic::ToLong,
+        25 => Intrinsic::Pow,
+        26 => Intrinsic::Exp,
+        27 => Intrinsic::Step,
+        28 => Intrinsic::Smoothstep,
+        29 => Intrinsic::Atan2,
+        30 => Intrinsic::Trunc,
+        31 => Intrinsic::Exp2,
+        32 => Intrinsic::Log2,
+        33 => Intrinsic::Sinh,
+        34 => Intrinsic::Cosh,
+        35 => Intrinsic::Tanh,
+        36 => Intrinsic::Fma,
+        37 => Intrinsic::Popcount,
+        38 => Intrinsic::Clz,
+        39 => Intrinsic::Ctz,
+        40 => Intrinsic::Rotl,
+        41 => Intrinsic::Rotr,
+        42 => Intrinsic::Ult,
+        43 => Intrinsic::Udiv,
+        44 => Intrinsic::Urem,
+        45 => Intrinsic::Mulhi,
+        46 => Intrinsic::Umulhi,
+        47 => Intrinsic::Bits,
+        48 => Intrinsic::FromBits,
+        other => return Err(format!("invalid intrinsic tag {other}")),
+    })
+}
 
 /// Encodes one validated IR [`Module`] into a standalone versioned binary blob.
 pub fn encode_module(module: &Validated) -> Vec<u8> {
@@ -323,13 +494,7 @@ impl Writer {
             }
             Mode::Group { size } => self.tag_u32(5, size),
         }
-        let mut caps = 0u8;
-        for (bit, cap) in Capability::ALL.into_iter().enumerate() {
-            if m.manifest.requires.contains(cap) {
-                caps |= 1 << bit;
-            }
-        }
-        self.byte(caps);
+        self.u32(encode_capabilities(m.manifest.requires));
         self.list(&m.manifest.inputs, Self::port);
         self.list(&m.manifest.params, |w, p| {
             w.str(&p.name);
@@ -366,6 +531,10 @@ impl Writer {
         self.list(&f.args, |w, &ty| w.ty(ty));
         self.list(&f.body, Self::instruction);
         self.list(&f.results, |w, id| w.u32(id.0));
+        self.list(&f.bindings, |w, (id, name)| {
+            w.u32(id.0);
+            w.str(name);
+        });
     }
 
     fn block(&mut self, b: &Block) {
@@ -392,7 +561,7 @@ impl Writer {
             }
             Op::Binary(op, a, b) => {
                 self.byte(4);
-                self.byte(BINARIES.iter().position(|x| x == op).unwrap_or(0) as u8);
+                self.byte(encode_binary(*op));
                 self.u32(a.0);
                 self.u32(b.0);
             }
@@ -414,11 +583,7 @@ impl Writer {
             }
             Op::Intrinsic(intr, args) => {
                 self.byte(9);
-                let idx = Intrinsic::ALL
-                    .iter()
-                    .position(|(k, _)| k == intr)
-                    .unwrap_or(0);
-                self.byte(idx as u8);
+                self.byte(encode_intrinsic(*intr));
                 self.list(args, |w, v| w.u32(v.0));
             }
             Op::If {
@@ -527,7 +692,7 @@ impl Writer {
             } => {
                 self.tag_u32(47, *input);
                 self.u32(at.0);
-                self.byte(u8::from(*repeat));
+                self.bool(*repeat);
                 self.opt(lod.as_ref(), |w, id| w.u32(id.0));
                 self.opt(grad.as_ref(), |w, (dx, dy)| {
                     w.u32(dx.0);
@@ -805,13 +970,8 @@ impl<'a> Reader<'a> {
             5 => Mode::Group { size: self.u32()? },
             other => return Err(format!("invalid mode tag {other}")),
         };
-        let mask = self.byte()?;
-        let mut requires = Capabilities::none();
-        for (bit, cap) in Capability::ALL.into_iter().enumerate() {
-            if mask & (1 << bit) != 0 {
-                requires.insert(cap);
-            }
-        }
+        let mask = self.u32()?;
+        let requires = decode_capabilities(mask)?;
         let inputs = self.list(MAX_ITEMS, Self::port)?;
         let params = self.list(MAX_ITEMS, |r| {
             Ok(Param {
@@ -884,12 +1044,19 @@ impl<'a> Reader<'a> {
         let mut next = 0u32;
         let body = self.list(MAX_ITEMS, |r| r.instruction(&mut next, 0))?;
         let results = self.list(MAX_ITEMS, |r| Ok(ValueId(r.u32()?)))?;
+        let bindings = self.list(MAX_ITEMS, |r| {
+            let id = ValueId(r.u32()?);
+            if id.0 >= next {
+                return Err(format!("IR cache binding value {} out of bounds", id.0));
+            }
+            Ok((id, r.str()?))
+        })?;
         Ok(Function {
             name,
             args,
             body,
             results,
-            bindings: Vec::new(),
+            bindings,
         })
     }
 
@@ -922,10 +1089,7 @@ impl<'a> Reader<'a> {
                 vid(self)?,
             ),
             4 => {
-                let tag = self.byte()?;
-                let bin = *BINARIES
-                    .get(tag as usize)
-                    .ok_or_else(|| format!("invalid binary op tag {tag}"))?;
+                let bin = decode_binary(self.byte()?)?;
                 Op::Binary(bin, vid(self)?, vid(self)?)
             }
             5 => Op::Construct(self.list(MAX_ITEMS, vid)?),
@@ -933,10 +1097,7 @@ impl<'a> Reader<'a> {
             7 => Op::Subscript(vid(self)?, vid(self)?),
             8 => Op::Call(self.u32()?, self.list(MAX_ITEMS, vid)?),
             9 => {
-                let idx = self.byte()? as usize;
-                let (intr, _) = *Intrinsic::ALL
-                    .get(idx)
-                    .ok_or_else(|| format!("invalid intrinsic tag {idx}"))?;
+                let intr = decode_intrinsic(self.byte()?)?;
                 Op::Intrinsic(intr, self.list(MAX_ITEMS, vid)?)
             }
             10 => Op::If {
@@ -1008,7 +1169,7 @@ impl<'a> Reader<'a> {
             47 => Op::AtFiltered {
                 input: self.u32()?,
                 at: vid(self)?,
-                repeat: self.byte()? != 0,
+                repeat: self.bool()?,
                 lod: self.opt(vid)?,
                 grad: self.opt(|r| Ok((vid(r)?, vid(r)?)))?,
             },
@@ -1070,7 +1231,10 @@ mod tests {
                     },
                 ],
                 results: vec![ValueId(2)],
-                bindings: Vec::new(),
+                bindings: vec![
+                    (ValueId(0), "g".to_owned()),
+                    (ValueId(2), "scaled".to_owned()),
+                ],
             },
             merge: None,
             init: None,
@@ -1084,6 +1248,7 @@ mod tests {
         let bytes = encode_module(&m);
         let decoded = decode_module(&bytes).unwrap();
         assert_eq!(*decoded, *m);
+        assert_eq!(decoded.entry.bindings, m.entry.bindings);
 
         let digest = [0x42u8; 32];
         let pack = encode_pack(&[(digest, &m)]);
@@ -1094,11 +1259,513 @@ mod tests {
     }
 
     #[test]
-    fn rejects_truncated_or_tampered_bytes() {
+    fn wire_tags_cover_every_binary_intrinsic_and_capability() {
+        let all_binaries = [
+            BinaryOp::Add,
+            BinaryOp::Sub,
+            BinaryOp::Mul,
+            BinaryOp::Div,
+            BinaryOp::Rem,
+            BinaryOp::Less,
+            BinaryOp::LessEqual,
+            BinaryOp::Greater,
+            BinaryOp::GreaterEqual,
+            BinaryOp::Equal,
+            BinaryOp::NotEqual,
+            BinaryOp::And,
+            BinaryOp::Or,
+            BinaryOp::BitAnd,
+            BinaryOp::BitOr,
+            BinaryOp::BitXor,
+            BinaryOp::Shl,
+            BinaryOp::Shr,
+            BinaryOp::Ushr,
+        ];
+        let mut seen_bin = std::collections::HashSet::new();
+        for op in all_binaries {
+            let tag = encode_binary(op);
+            assert!(seen_bin.insert(tag), "duplicate binary tag {tag}");
+            assert_eq!(decode_binary(tag).unwrap(), op);
+        }
+        assert!(decode_binary(all_binaries.len() as u8).is_err());
+
+        let mut seen_intr = std::collections::HashSet::new();
+        for (intr, _) in Intrinsic::ALL {
+            let tag = encode_intrinsic(intr);
+            assert!(seen_intr.insert(tag), "duplicate intrinsic tag {tag}");
+            assert_eq!(decode_intrinsic(tag).unwrap(), intr);
+        }
+        assert!(decode_intrinsic(Intrinsic::ALL.len() as u8).is_err());
+
+        let mut all_caps = Capabilities::none();
+        let mut seen_bits = std::collections::HashSet::new();
+        for cap in Capability::ALL {
+            let bit = encode_capability_bit(cap);
+            assert!(seen_bits.insert(bit), "duplicate capability bit {bit}");
+            all_caps.insert(cap);
+            let mut single = Capabilities::none();
+            single.insert(cap);
+            assert_eq!(
+                decode_capabilities(encode_capabilities(single)).unwrap(),
+                single
+            );
+        }
+        assert_eq!(
+            decode_capabilities(encode_capabilities(all_caps)).unwrap(),
+            all_caps
+        );
+        assert!(decode_capabilities(1u32 << 31).is_err());
+    }
+
+    #[test]
+    fn complex_control_flow_structs_and_group_round_trip() {
+        let mut requires = Capabilities::none();
+        requires.insert(Capability::FieldRead);
+        requires.insert(Capability::FieldWrite);
+        let arr_ty = Type::Struct(0);
+        let pair_ty = Type::Struct(1);
+        let pair_schema = Schema::new(vec![Scalar::Float, Scalar::Float, Scalar::Float]);
+        let module = Module {
+            manifest: Manifest {
+                id: KernelId::new("test.complex", 2).unwrap(),
+                mode: Mode::Group { size: 16 },
+                requires,
+                inputs: vec![Port {
+                    name: "src".to_owned(),
+                    ty: PortType {
+                        element: pair_ty,
+                        shape: Shape::Rows,
+                        schema: pair_schema.clone(),
+                    },
+                }],
+                params: vec![Param {
+                    name: "cfg".to_owned(),
+                    ty: pair_ty,
+                    default: Value::Record(vec![
+                        Value::Float(1.0),
+                        Value::Record(vec![Value::Float(2.0), Value::Float(3.0)]),
+                    ]),
+                }],
+                outputs: vec![Port {
+                    name: "out".to_owned(),
+                    ty: PortType {
+                        element: Type::Float,
+                        shape: Shape::Rows,
+                        schema: Schema::new(vec![Scalar::Float]),
+                    },
+                }],
+                memories: Vec::new(),
+                budget: crate::DEFAULT_BUDGET,
+            },
+            structs: vec![
+                StructDef {
+                    name: "Float2".to_owned(),
+                    fields: vec![
+                        Field {
+                            name: "0".to_owned(),
+                            ty: Type::Float,
+                        },
+                        Field {
+                            name: "1".to_owned(),
+                            ty: Type::Float,
+                        },
+                    ],
+                    element: Some(Type::Float),
+                },
+                StructDef {
+                    name: "Pair".to_owned(),
+                    fields: vec![
+                        Field {
+                            name: "a".to_owned(),
+                            ty: Type::Float,
+                        },
+                        Field {
+                            name: "arr".to_owned(),
+                            ty: arr_ty,
+                        },
+                    ],
+                    element: None,
+                },
+            ],
+            functions: vec![Function {
+                name: "helper".to_owned(),
+                args: vec![Type::Float],
+                body: vec![
+                    Instruction {
+                        id: ValueId(0),
+                        ty: Type::Float,
+                        op: Op::Arg(0),
+                    },
+                    Instruction {
+                        id: ValueId(1),
+                        ty: Type::Float,
+                        op: Op::Intrinsic(Intrinsic::Sin, vec![ValueId(0)]),
+                    },
+                ],
+                results: vec![ValueId(1)],
+                bindings: vec![(ValueId(1), "s".to_owned())],
+            }],
+            entry: Function {
+                name: "entry".to_owned(),
+                args: Vec::new(),
+                body: vec![
+                    Instruction {
+                        id: ValueId(0),
+                        ty: Type::Int,
+                        op: Op::Lane,
+                    },
+                    Instruction {
+                        id: ValueId(1),
+                        ty: Type::Int,
+                        op: Op::Const(Value::Int(0)),
+                    },
+                    Instruction {
+                        id: ValueId(2),
+                        ty: Type::Float,
+                        op: Op::Part {
+                            input: 0,
+                            at: Some(ValueId(0)),
+                            path: vec![Step::Field(1), Step::Index(ValueId(1))],
+                        },
+                    },
+                    Instruction {
+                        id: ValueId(3),
+                        ty: Type::Float,
+                        op: Op::Exchange(ValueId(2), ValueId(0)),
+                    },
+                    Instruction {
+                        id: ValueId(4),
+                        ty: Type::Bool,
+                        op: Op::Binary(BinaryOp::Greater, ValueId(0), ValueId(1)),
+                    },
+                    Instruction {
+                        id: ValueId(5),
+                        ty: Type::Float,
+                        op: Op::If {
+                            condition: ValueId(4),
+                            then: Block {
+                                body: vec![Instruction {
+                                    id: ValueId(6),
+                                    ty: Type::Float,
+                                    op: Op::Call(0, vec![ValueId(3)]),
+                                }],
+                                result: ValueId(6),
+                            },
+                            otherwise: Block {
+                                body: vec![Instruction {
+                                    id: ValueId(7),
+                                    ty: Type::Float,
+                                    op: Op::Unary(UnaryOp::Neg, ValueId(3)),
+                                }],
+                                result: ValueId(7),
+                            },
+                        },
+                    },
+                    Instruction {
+                        id: ValueId(8),
+                        ty: Type::Float,
+                        op: Op::Loop {
+                            count: 4,
+                            bound: Some(ValueId(1)),
+                            init: ValueId(5),
+                            until: Some(Block {
+                                body: vec![Instruction {
+                                    id: ValueId(9),
+                                    ty: Type::Bool,
+                                    op: Op::Const(Value::Bool(false)),
+                                }],
+                                result: ValueId(9),
+                            }),
+                            body: Block {
+                                body: vec![
+                                    Instruction {
+                                        id: ValueId(10),
+                                        ty: Type::Float,
+                                        op: Op::Carried,
+                                    },
+                                    Instruction {
+                                        id: ValueId(11),
+                                        ty: Type::Int,
+                                        op: Op::Index,
+                                    },
+                                    Instruction {
+                                        id: ValueId(12),
+                                        ty: Type::Float,
+                                        op: Op::Intrinsic(Intrinsic::ToFloat, vec![ValueId(11)]),
+                                    },
+                                    Instruction {
+                                        id: ValueId(13),
+                                        ty: Type::Float,
+                                        op: Op::Binary(BinaryOp::Add, ValueId(10), ValueId(12)),
+                                    },
+                                ],
+                                result: ValueId(13),
+                            },
+                        },
+                    },
+                ],
+                results: vec![ValueId(8)],
+                bindings: vec![
+                    (ValueId(2), "elem".to_owned()),
+                    (ValueId(8), "total".to_owned()),
+                ],
+            },
+            merge: None,
+            init: None,
+        };
+        let validated = validate(module).unwrap();
+        let bytes = encode_module(&validated);
+        let decoded = decode_module(&bytes).unwrap();
+        assert_eq!(*decoded, *validated);
+
+        // Also verify `Mode::Reduce` with `merge`, `init`, `Match`, and `AtFiltered`.
+        let mut red_caps = Capabilities::none();
+        red_caps.insert(Capability::FieldRead);
+        red_caps.insert(Capability::FieldWrite);
+        let reduce_mod = Module {
+            manifest: Manifest {
+                id: KernelId::new("test.reduce_match", 1).unwrap(),
+                mode: Mode::Reduce,
+                requires: red_caps,
+                inputs: vec![Port {
+                    name: "img".to_owned(),
+                    ty: PortType {
+                        element: Type::Vec4,
+                        shape: Shape::Grid,
+                        schema: Schema::new(vec![
+                            Scalar::Float,
+                            Scalar::Float,
+                            Scalar::Float,
+                            Scalar::Float,
+                        ]),
+                    },
+                }],
+                params: Vec::new(),
+                outputs: vec![Port {
+                    name: "out".to_owned(),
+                    ty: PortType {
+                        element: Type::Float,
+                        shape: Shape::Rows,
+                        schema: Schema::new(vec![Scalar::Float]),
+                    },
+                }],
+                memories: Vec::new(),
+                budget: crate::DEFAULT_BUDGET,
+            },
+            structs: Vec::new(),
+            functions: Vec::new(),
+            entry: Function {
+                name: "entry".to_owned(),
+                args: Vec::new(),
+                body: vec![
+                    Instruction {
+                        id: ValueId(0),
+                        ty: Type::Vec2,
+                        op: Op::Const(Value::Vec2([0.5, 0.5])),
+                    },
+                    Instruction {
+                        id: ValueId(1),
+                        ty: Type::Float,
+                        op: Op::Const(Value::Float(0.0)),
+                    },
+                    Instruction {
+                        id: ValueId(2),
+                        ty: Type::Vec4,
+                        op: Op::AtFiltered {
+                            input: 0,
+                            at: ValueId(0),
+                            repeat: true,
+                            lod: Some(ValueId(1)),
+                            grad: None,
+                        },
+                    },
+                    Instruction {
+                        id: ValueId(3),
+                        ty: Type::Float,
+                        op: Op::Extract(ValueId(2), 0),
+                    },
+                    Instruction {
+                        id: ValueId(4),
+                        ty: Type::Int,
+                        op: Op::Const(Value::Int(1)),
+                    },
+                    Instruction {
+                        id: ValueId(5),
+                        ty: Type::Float,
+                        op: Op::Match {
+                            scrutinee: ValueId(4),
+                            arms: vec![(
+                                vec![0, 1],
+                                Block {
+                                    body: vec![Instruction {
+                                        id: ValueId(6),
+                                        ty: Type::Float,
+                                        op: Op::Binary(BinaryOp::Add, ValueId(3), ValueId(1)),
+                                    }],
+                                    result: ValueId(6),
+                                },
+                            )],
+                            otherwise: Block {
+                                body: vec![Instruction {
+                                    id: ValueId(7),
+                                    ty: Type::Float,
+                                    op: Op::Const(Value::Float(0.0)),
+                                }],
+                                result: ValueId(7),
+                            },
+                        },
+                    },
+                ],
+                results: vec![ValueId(5)],
+                bindings: vec![(ValueId(3), "r".to_owned())],
+            },
+            merge: Some(Function {
+                name: "merge".to_owned(),
+                args: vec![Type::Float, Type::Float],
+                body: vec![
+                    Instruction {
+                        id: ValueId(0),
+                        ty: Type::Float,
+                        op: Op::Arg(0),
+                    },
+                    Instruction {
+                        id: ValueId(1),
+                        ty: Type::Float,
+                        op: Op::Arg(1),
+                    },
+                    Instruction {
+                        id: ValueId(2),
+                        ty: Type::Float,
+                        op: Op::Binary(BinaryOp::Add, ValueId(0), ValueId(1)),
+                    },
+                ],
+                results: vec![ValueId(2)],
+                bindings: vec![(ValueId(2), "sum".to_owned())],
+            }),
+            init: None,
+        };
+        let validated_red = validate(reduce_mod).unwrap();
+        let red_bytes = encode_module(&validated_red);
+        let decoded_red = decode_module(&red_bytes).unwrap();
+        assert_eq!(*decoded_red, *validated_red);
+
+        // Also verify `Mode::Scan` with `memories` and `init`.
+        let scan_mod = Module {
+            manifest: Manifest {
+                id: KernelId::new("test.scan_init", 1).unwrap(),
+                mode: Mode::Scan,
+                requires: red_caps,
+                inputs: vec![
+                    Port {
+                        name: "src".to_owned(),
+                        ty: PortType {
+                            element: Type::Float,
+                            shape: Shape::Rows,
+                            schema: Schema::new(vec![Scalar::Float]),
+                        },
+                    },
+                    Port {
+                        name: "mem".to_owned(),
+                        ty: PortType {
+                            element: Type::Float,
+                            shape: Shape::Rows,
+                            schema: Schema::new(vec![Scalar::Float]),
+                        },
+                    },
+                ],
+                params: Vec::new(),
+                outputs: vec![
+                    Port {
+                        name: "out".to_owned(),
+                        ty: PortType {
+                            element: Type::Float,
+                            shape: Shape::Rows,
+                            schema: Schema::new(vec![Scalar::Float]),
+                        },
+                    },
+                    Port {
+                        name: "mem".to_owned(),
+                        ty: PortType {
+                            element: Type::Float,
+                            shape: Shape::Rows,
+                            schema: Schema::new(vec![Scalar::Float]),
+                        },
+                    },
+                ],
+                memories: vec!["mem".to_owned()],
+                budget: crate::DEFAULT_BUDGET,
+            },
+            structs: Vec::new(),
+            functions: Vec::new(),
+            entry: Function {
+                name: "entry".to_owned(),
+                args: Vec::new(),
+                body: vec![
+                    Instruction {
+                        id: ValueId(0),
+                        ty: Type::Float,
+                        op: Op::Sample(0),
+                    },
+                    Instruction {
+                        id: ValueId(1),
+                        ty: Type::Float,
+                        op: Op::Const(Value::Float(1.0)),
+                    },
+                    Instruction {
+                        id: ValueId(2),
+                        ty: Type::Float,
+                        op: Op::Binary(BinaryOp::Add, ValueId(0), ValueId(1)),
+                    },
+                    Instruction {
+                        id: ValueId(3),
+                        ty: Type::Int,
+                        op: Op::Const(Value::Int(0)),
+                    },
+                    Instruction {
+                        id: ValueId(4),
+                        ty: Type::Float,
+                        op: Op::Put(1, ValueId(3), ValueId(2)),
+                    },
+                ],
+                results: vec![ValueId(4)],
+                bindings: vec![(ValueId(2), "next".to_owned())],
+            },
+            merge: None,
+            init: Some(Function {
+                name: "init".to_owned(),
+                args: Vec::new(),
+                body: vec![Instruction {
+                    id: ValueId(0),
+                    ty: Type::Float,
+                    op: Op::Const(Value::Float(0.0)),
+                }],
+                results: vec![ValueId(0)],
+                bindings: vec![(ValueId(0), "zero".to_owned())],
+            }),
+        };
+        let validated_scan = validate(scan_mod).unwrap();
+        let scan_bytes = encode_module(&validated_scan);
+        let decoded_scan = decode_module(&scan_bytes).unwrap();
+        assert_eq!(*decoded_scan, *validated_scan);
+    }
+
+    #[test]
+    fn rejects_truncated_tampered_and_stale_format_bytes() {
         let m = sample_module();
-        let mut bytes = encode_module(&m);
-        bytes.pop();
-        assert!(decode_module(&bytes).is_err());
+        let bytes = encode_module(&m);
+
+        let mut truncated = bytes.clone();
+        truncated.pop();
+        assert!(decode_module(&truncated).is_err());
+
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert!(decode_module(&trailing).is_err());
+
+        let mut old_ver = bytes;
+        old_ver[MAGIC.len()] = 1;
+        assert!(decode_module(&old_ver).is_err());
+
         assert!(decode_module(b"NOTENTELECHY").is_err());
     }
 }

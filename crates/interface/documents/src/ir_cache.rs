@@ -25,7 +25,7 @@ pub const IR_CACHE_ENV: &str = "ENTELECHY_IR_CACHE";
 
 /// Bump whenever compiler lowering or optimizer output semantics change without
 /// raising `IR_VERSION` or `ABI_VERSION`.
-const CACHE_SALT: &[u8] = b"entelechy-ir-cache-v1";
+const CACHE_SALT: &[u8] = b"entelechy-ir-cache-v2";
 
 /// Maximum in-process cached modules before eviction keeps RAM bounded.
 const MAX_MEMORY_ENTRIES: usize = 8192;
@@ -278,9 +278,6 @@ fn write_disk_in(dir: &std::path::Path, digest: &[u8; 32], module: &Validated) {
 
     let hex = hex_digest(digest);
     let path = dir.join(&hex[..2]).join(format!("{hex}.entir"));
-    if path.exists() {
-        return;
-    }
     let bytes = entelechy_ir::binary::encode_module(module);
     let _ = Disk::default().write(&path, &bytes);
 }
@@ -501,11 +498,15 @@ mod tests {
 
     #[test]
     fn disk_round_trip_pack_seed_and_corrupt_recovery() {
-        let src = "kernel cache.demo@1 {\n  requires { field.write; }\n  output result: Image;\n  compute { return vec4(1.0, 0.5, 0.25, 1.0); }\n}\n";
+        let src = "kernel cache.demo@1 {\n  requires { field.write; }\n  output result: Image;\n  compute {\n    let tint = vec4(1.0, 0.5, 0.25, 1.0);\n    return tint;\n  }\n}\n";
         let doc = entelechy_language::parse_document(src).unwrap();
         let k = &doc.kernels[0];
         let id = KernelId::new("cache.demo", 1).unwrap();
         let module = entelechy_compiler::compile_kernel(k, Some(&id)).unwrap();
+        assert!(
+            !module.entry.bindings.is_empty(),
+            "compiled kernel must retain `let` bindings for trace diagnostics"
+        );
         let digest = key(&id, src, "");
 
         let dir =
@@ -514,12 +515,42 @@ mod tests {
         write_disk_in(&dir, &digest, &module);
         let loaded = read_disk_in(&dir, &digest).expect("cached module loads from disk");
         assert_eq!(*loaded, *module);
+        assert_eq!(loaded.entry.bindings, module.entry.bindings);
 
-        // Corrupt the on-disk entry and confirm graceful miss (never panics or returns bad IR).
+        // Corrupt the on-disk entry, confirm graceful miss, then verify atomic
+        // self-healing when the freshly compiled module is persisted again.
         let hex = hex_digest(&digest);
-        let entry_path = dir.join(&hex[..2]).join(format!("{hex}.entir"));
+        let shard_dir = dir.join(&hex[..2]);
+        let entry_path = shard_dir.join(format!("{hex}.entir"));
         std::fs::write(&entry_path, b"CORRUPTED_BYTES").unwrap();
         assert!(read_disk_in(&dir, &digest).is_none());
+        write_disk_in(&dir, &digest, &module);
+        let healed = read_disk_in(&dir, &digest).expect("corrupt entry must self-heal on put");
+        assert_eq!(*healed, *module);
+
+        // Concurrent writes for the same digest never collide or leave temp files.
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let dir = dir.clone();
+                let module = module.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..8 {
+                        write_disk_in(&dir, &digest, &module);
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let after_race = read_disk_in(&dir, &digest).expect("valid module after concurrent writes");
+        assert_eq!(*after_race, *module);
+        let leftovers: Vec<_> = std::fs::read_dir(&shard_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".writing"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
         let _ = std::fs::remove_dir_all(&dir);
 
         // Pre-linked pack round-trip seeds L1 memory directly.
