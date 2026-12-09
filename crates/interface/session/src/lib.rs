@@ -60,6 +60,9 @@ pub use entelechy_documents::{
 };
 /// How a device is waited for: blocking, or giving a page turns.
 pub use entelechy_gpu::Wait;
+pub use entelechy_graph::adjoint::{
+    GradSeed, GradTarget, GraphAdjointError, GraphGradients, SeedSpec,
+};
 #[cfg(feature = "documents")]
 pub use options::{SessionOptions, environment_packages};
 

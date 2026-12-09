@@ -19,6 +19,7 @@ mod answers;
 mod create;
 pub mod envelope;
 mod fields;
+mod grad;
 pub mod help;
 mod inspect;
 pub mod mcp;
@@ -84,7 +85,7 @@ fn respond_parsed(session: &mut Session, parsed: &Result<(Json, Json), Json>) ->
 }
 
 /// The operations that run or read the scene.
-const RUNS_THE_SCENE: [&str; 4] = ["evaluate", "read", "write", "trace"];
+const RUNS_THE_SCENE: [&str; 5] = ["evaluate", "read", "write", "trace", "grad"];
 
 /// Handles one request by the function for the operation it names.
 pub fn handle(session: &mut Session, request: &Json) -> Result<Json, Json> {
@@ -132,6 +133,7 @@ pub fn handle(session: &mut Session, request: &Json) -> Result<Json, Json> {
         "restore" => fields::restore(session, &request),
         "write" => fields::write(session, &request),
         "trace" => fields::trace(session, &request),
+        "grad" => grad::grad(session, &request),
         "pin" => fields::pin(session, &request),
         "unpin" => fields::unpin(session, &request),
         "quit" => Ok(json!({ "bye": true })),
@@ -1934,5 +1936,464 @@ output sound <- apu.result to sound;
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn grad_computes_exact_param_field_and_pixel_gradients_over_protocol() {
+        let dir = std::env::temp_dir().join(format!(
+            "entelechy-protocol-grad-exact-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let scene_src = r#"
+struct Loss { sum: Float; count: Int; }
+
+param gain: Float = 2.0;
+param tint: Vec3 = vec3(0.5, 1.0, 0.25);
+param mode: Int = 1;
+
+kernel grad_test.base@1 {
+    requires { field.write; }
+    output result: Image;
+    compute {
+        let c = coord();
+        return vec4((c.x + 1.0) / 8.0, (c.y + 1.0) / 8.0, 0.25, 1.0);
+    }
+}
+
+kernel grad_test.shade@1 {
+    requires { field.read; field.write; time.read; }
+    input base: Image;
+    param gain: Float = 1.0;
+    param tint: Vec3 = vec3(1.0, 1.0, 1.0);
+    param bias: Float = 0.25;
+    param mode: Int = 0;
+    output result: Image;
+    compute {
+        let b = sample(base);
+        let t = time();
+        let r = b.x * gain * tint.x + bias + 0.1 * t;
+        let g = b.y * gain * tint.y;
+        let bl = b.z * gain * tint.z;
+        return vec4(r, g, bl, 1.0);
+    }
+}
+
+kernel grad_test.loss@1 {
+    requires { field.read; field.write; }
+    input img: Image;
+    output result: Loss;
+    compute over img {
+        let p = sample(img);
+        let err = p.x - 0.5;
+        return Loss { sum: err * err, count: 1 };
+    }
+    merge(a, b) {
+        return Loss { sum: a.sum + b.sum, count: a.count + b.count };
+    }
+}
+
+node base: grad_test.base@1 { domain = vec2(8, 8); }
+node shaded: grad_test.shade@1 {
+    base <- base.result;
+    gain = gain;
+    tint = tint;
+    mode = mode;
+}
+node loss: grad_test.loss@1 { img <- shaded.result; }
+
+output loss <- loss.result;
+output shaded <- shaded.result;
+"#;
+        let path = dir.join("scene.esn");
+        std::fs::write(&path, scene_src).unwrap();
+        let mut session = Session::open(&path, None, entelechy_session::DEFAULT_BUDGET_WORDS);
+        session.sync();
+
+        // 1. Fresh scene before any `evaluate`: omitted `wrt` differentiates all
+        //    float graph params (`gain`, `tint`, skipping discrete `mode`), and
+        //    omitted `field` automatically seeds `sum` (skipping discrete `count`).
+        let g_loss = handle(&mut session, &json!({ "op": "grad", "output": "loss" }))
+            .expect("grad on fresh scene");
+        assert!(g_loss["params"].get("mode").is_none());
+        let expected_loss_val: f64 = (0..8)
+            .flat_map(|y| (0..8).map(move |x| (x, y)))
+            .map(|(x, _y)| {
+                let bx = (x as f64 + 1.0) / 8.0;
+                let r = bx * 2.0 * 0.5 + 0.25;
+                (r - 0.5) * (r - 0.5)
+            })
+            .sum();
+        let expected_dgain: f64 = (0..8)
+            .flat_map(|y| (0..8).map(move |x| (x, y)))
+            .map(|(x, _y)| {
+                let bx = (x as f64 + 1.0) / 8.0;
+                let r = bx * 2.0 * 0.5 + 0.25;
+                2.0 * (r - 0.5) * bx * 0.5
+            })
+            .sum();
+        let expected_dtint_x: f64 = (0..8)
+            .flat_map(|y| (0..8).map(move |x| (x, y)))
+            .map(|(x, _y)| {
+                let bx = (x as f64 + 1.0) / 8.0;
+                let r = bx * 2.0 * 0.5 + 0.25;
+                2.0 * (r - 0.5) * bx * 2.0
+            })
+            .sum();
+        assert!(
+            (g_loss["value"].as_f64().unwrap() - expected_loss_val).abs() < 1e-4,
+            "loss value mismatch: {g_loss}"
+        );
+        assert!(
+            (g_loss["params"]["gain"].as_f64().unwrap() - expected_dgain).abs() < 1e-3,
+            "dloss/dgain mismatch: {g_loss}"
+        );
+        let dtint = g_loss["params"]["tint"].as_array().unwrap();
+        assert!((dtint[0].as_f64().unwrap() - expected_dtint_x).abs() < 1e-3);
+        assert!(dtint[1].as_f64().unwrap().abs() < 1e-5);
+        assert!(dtint[2].as_f64().unwrap().abs() < 1e-5);
+
+        // 2. Single-pixel channel gradient (`at: [3, 5], field: "r", weight: 0.5`)
+        //    including `node_param` and upstream Field gradient (`node:base`).
+        let bx = 4.0 / 8.0; // (3 + 1) / 8
+        let g_pix = handle(
+            &mut session,
+            &json!({
+                "op": "grad",
+                "output": "shaded",
+                "at": [3, 5],
+                "field": "r",
+                "weight": 0.5,
+                "wrt": ["gain", "tint", "node_param:shaded.bias", "node:base"],
+                "from": 5 * 8 + 3,
+                "count": 1
+            }),
+        )
+        .expect("single pixel grad");
+        let expected_val = 0.5 * (bx * 2.0 * 0.5 + 0.25);
+        assert!(
+            (g_pix["value"].as_f64().unwrap() - expected_val).abs() < 1e-5,
+            "pixel value mismatch: {g_pix}"
+        );
+        assert!((g_pix["params"]["gain"].as_f64().unwrap() - 0.5 * bx * 0.5).abs() < 1e-5);
+        assert!((g_pix["params"]["tint"][0].as_f64().unwrap() - 0.5 * bx * 2.0).abs() < 1e-5);
+        assert!((g_pix["params"]["shaded.bias"].as_f64().unwrap() - 0.5).abs() < 1e-5);
+        // Upstream `base` gradient at pixel (3, 5): d(0.5 * r) / d(base.x) = 0.5 * gain * tint.x = 0.5.
+        let base_grad = &g_pix["fields"]["node:base.result"];
+        assert_eq!(base_grad["from"], 5 * 8 + 3);
+        let base_elem = base_grad["values"][0].as_array().unwrap();
+        assert!((base_elem[0].as_f64().unwrap() - 0.5).abs() < 1e-5);
+        assert!(base_elem[1].as_f64().unwrap().abs() < 1e-5);
+
+        // 3. Evaluate at `time = 0.0`, then call `grad` at `time = 3.0`: must NOT
+        //    reuse stale `time = 0.0` cached primals!
+        handle(&mut session, &json!({ "op": "evaluate", "time": 0.0 })).unwrap();
+        let st_before = handle(&mut session, &json!({ "op": "status" })).unwrap();
+        let mem_before = st_before["memory"]["used"].as_u64().unwrap();
+        let fields_before = st_before["memory"]["fields"].as_u64().unwrap();
+        let g_t3 = handle(
+            &mut session,
+            &json!({
+                "op": "grad",
+                "output": "shaded",
+                "at": [3, 5],
+                "field": "r",
+                "time": 3.0,
+                "wrt": ["gain", "node:base"],
+                "format": "words"
+            }),
+        )
+        .expect("grad at time=3.0");
+        let expected_r_t3 = bx * 2.0 * 0.5 + 0.25 + 0.3;
+        assert!(
+            (g_t3["value"].as_f64().unwrap() - expected_r_t3).abs() < 1e-5,
+            "grad must reflect new context time: {g_t3}"
+        );
+        assert_eq!(g_t3["fields"]["node:base.result"]["format"], "words");
+        assert!(g_t3["fields"]["node:base.result"]["data"].is_string());
+
+        // Memory and handle count must not leak across repeated `grad` calls.
+        let st_after = handle(&mut session, &json!({ "op": "status" })).unwrap();
+        let mem_after = st_after["memory"]["used"].as_u64().unwrap();
+        let fields_after = st_after["memory"]["fields"].as_u64().unwrap();
+        assert_eq!(
+            mem_before, mem_after,
+            "grad must release every temporary and gradient Field handle"
+        );
+        assert_eq!(
+            fields_before, fields_after,
+            "grad must not leak Field handle count"
+        );
+
+        // 4. Hot-reload `grad_test.shade@1` via `publish` and immediately call
+        //    `grad` without calling `evaluate`: VJP cache must recompile for the
+        //    new generation!
+        let new_shade = r#"
+kernel grad_test.shade@1 {
+    requires { field.read; field.write; time.read; }
+    input base: Image;
+    param gain: Float = 1.0;
+    param tint: Vec3 = vec3(1.0, 1.0, 1.0);
+    param bias: Float = 0.25;
+    param mode: Int = 0;
+    output result: Image;
+    compute {
+        let b = sample(base);
+        let t = time();
+        let r = 3.0 * b.x * gain * tint.x + bias + 0.1 * t;
+        let g = b.y * gain * tint.y;
+        let bl = b.z * gain * tint.z;
+        return vec4(r, g, bl, 1.0);
+    }
+}
+"#;
+        handle(
+            &mut session,
+            &json!({ "op": "publish", "source": new_shade }),
+        )
+        .unwrap();
+        let g_hot = handle(
+            &mut session,
+            &json!({
+                "op": "grad",
+                "output": "shaded",
+                "at": [3, 5],
+                "field": "r",
+                "time": 0.0,
+                "wrt": ["gain"]
+            }),
+        )
+        .expect("grad after hot-reload");
+        assert!(
+            (g_hot["params"]["gain"].as_f64().unwrap() - 3.0 * bx * 0.5).abs() < 1e-5,
+            "hot-reloaded kernel must produce updated derivative immediately: {g_hot}"
+        );
+
+        // 5. Crisp refusal diagnostics.
+        assert!(
+            handle(
+                &mut session,
+                &json!({ "op": "grad", "output": "loss", "field": "count" })
+            )
+            .unwrap_err()["message"]
+                .as_str()
+                .unwrap()
+                .contains("discrete")
+        );
+        assert!(
+            handle(
+                &mut session,
+                &json!({ "op": "grad", "output": "shaded", "at": [99, 0] })
+            )
+            .unwrap_err()["message"]
+                .as_str()
+                .unwrap()
+                .contains("outside")
+        );
+        assert!(
+            handle(
+                &mut session,
+                &json!({ "op": "grad", "output": "loss", "wrt": ["base"] })
+            )
+            .unwrap_err()["message"]
+                .as_str()
+                .unwrap()
+                .contains("node:base")
+        );
+        assert!(
+            handle(
+                &mut session,
+                &json!({ "op": "grad", "output": "loss", "wrt": [] })
+            )
+            .unwrap_err()["message"]
+                .as_str()
+                .unwrap()
+                .contains("at least one")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn grad_drives_end_to_end_inverse_solving_loop_over_protocol() {
+        let dir = std::env::temp_dir().join(format!(
+            "entelechy-protocol-grad-inverse-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Inverse-rendering scene: optimize `(light_pos, intensity)` through the
+        // Creation Protocol alone (`grad` -> `param`) so a rendered 8x8 spotlight
+        // matches a hidden target spotlight `(0.72, 0.28), intensity = 0.85`,
+        // while verifying committed `<~` state is never mutated by `grad`.
+        let scene_src = r#"
+param light_pos: Vec2 = vec2(0.20, 0.80);
+param intensity: Float = 0.20;
+
+kernel inv.init_tick@1 {
+    requires { field.write; }
+    output result: Rows<Float>;
+    compute { return 0.0; }
+}
+
+kernel inv.tick@1 {
+    requires { field.read; field.write; }
+    input prev: Rows<Float>;
+    output result: Rows<Float>;
+    compute { return sample(prev) + 1.0; }
+}
+
+kernel inv.render@1 {
+    requires { field.write; }
+    param light_pos: Vec2 = vec2(0.5, 0.5);
+    param intensity: Float = 1.0;
+    output result: Grid<Float>;
+    compute {
+        let uv = (coord() + vec2(0.5, 0.5)) / 8.0;
+        let d = uv - light_pos;
+        let d2 = d.x * d.x + d.y * d.y;
+        return intensity * exp(-4.0 * d2);
+    }
+}
+
+kernel inv.target@1 {
+    requires { field.write; }
+    output result: Grid<Float>;
+    compute {
+        let uv = (coord() + vec2(0.5, 0.5)) / 8.0;
+        let d = uv - vec2(0.72, 0.28);
+        let d2 = d.x * d.x + d.y * d.y;
+        return 0.85 * exp(-4.0 * d2);
+    }
+}
+
+kernel inv.mse@1 {
+    requires { field.read; field.write; }
+    input pred: Grid<Float>;
+    input target: Grid<Float>;
+    output result: Float;
+    compute over pred {
+        let diff = sample(pred) - sample(target);
+        return diff * diff / 64.0;
+    }
+    merge(a, b) { return a + b; }
+}
+
+node tick_init: inv.init_tick@1 { domain = 1; }
+node ticks: inv.tick@1 { prev <~ ticks.result from tick_init.result; }
+node rendered: inv.render@1 {
+    domain = vec2(8, 8);
+    light_pos = light_pos;
+    intensity = intensity;
+}
+node target: inv.target@1 { domain = vec2(8, 8); }
+node loss: inv.mse@1 {
+    pred <- rendered.result;
+    target <- target.result;
+}
+
+output loss <- loss.result;
+output ticks <- ticks.result;
+"#;
+        let path = dir.join("scene.esn");
+        std::fs::write(&path, scene_src).unwrap();
+        let mut session = Session::open(&path, None, entelechy_session::DEFAULT_BUDGET_WORDS);
+        session.sync();
+
+        // Commit 1 frame so `ticks` holds committed state `1.0`.
+        handle(&mut session, &json!({ "op": "evaluate" })).unwrap();
+        let tick_before = handle(
+            &mut session,
+            &json!({ "op": "read", "output": "ticks", "from": 0, "count": 1 }),
+        )
+        .unwrap()["values"][0]
+            .as_f64()
+            .unwrap();
+        assert_eq!(tick_before, 1.0);
+
+        // Pure client-side Adam loop driven ONLY by `{ "op": "grad" }` and `{ "op": "param" }`.
+        let mut lp = [0.20f64, 0.80f64];
+        let mut intensity = 0.20f64;
+        let mut m = [0.0f64; 3];
+        let mut v = [0.0f64; 3];
+        let lr = 0.05f64;
+        let b1 = 0.9f64;
+        let b2 = 0.999f64;
+        let eps = 1e-8f64;
+
+        let mut initial_loss = None;
+        let mut final_loss = f64::INFINITY;
+
+        for step in 1..=90 {
+            let reply = handle(&mut session, &json!({ "op": "grad", "output": "loss" }))
+                .expect("grad step");
+            let loss_val = reply["value"].as_f64().unwrap();
+            if initial_loss.is_none() {
+                initial_loss = Some(loss_val);
+            }
+            final_loss = loss_val;
+
+            let g_lp = reply["params"]["light_pos"].as_array().unwrap();
+            let g_int = reply["params"]["intensity"].as_f64().unwrap();
+            let g = [g_lp[0].as_f64().unwrap(), g_lp[1].as_f64().unwrap(), g_int];
+            let mut theta = [lp[0], lp[1], intensity];
+
+            let b1_t = 1.0 - b1.powi(step);
+            let b2_t = 1.0 - b2.powi(step);
+            for i in 0..3 {
+                m[i] = b1 * m[i] + (1.0 - b1) * g[i];
+                v[i] = b2 * v[i] + (1.0 - b2) * g[i] * g[i];
+                let m_hat = m[i] / b1_t;
+                let v_hat = v[i] / b2_t;
+                theta[i] -= lr * m_hat / (v_hat.sqrt() + eps);
+            }
+            lp = [theta[0], theta[1]];
+            intensity = theta[2];
+
+            handle(
+                &mut session,
+                &json!({
+                    "op": "param",
+                    "values": {
+                        "light_pos": [lp[0], lp[1]],
+                        "intensity": intensity
+                    }
+                }),
+            )
+            .expect("param update");
+        }
+
+        let start = initial_loss.unwrap();
+        assert!(start > 0.05, "expected nontrivial initial MSE, got {start}");
+        assert!(
+            final_loss < start * 1e-3,
+            "protocol grad inverse-solving must drop MSE by >99.9%: start={start}, final={final_loss}, lp={lp:?}, intensity={intensity}"
+        );
+        assert!(
+            (lp[0] - 0.72).abs() < 0.01 && (lp[1] - 0.28).abs() < 0.01,
+            "recovered light_pos must match (0.72, 0.28), got {lp:?}"
+        );
+        assert!(
+            (intensity - 0.85).abs() < 0.01,
+            "recovered intensity must match 0.85, got {intensity}"
+        );
+
+        // Committed `<~` state must be untouched after 60 `grad` calls!
+        let tick_after = handle(
+            &mut session,
+            &json!({ "op": "read", "output": "ticks", "from": 0, "count": 1 }),
+        )
+        .unwrap()["values"][0]
+            .as_f64()
+            .unwrap();
+        assert_eq!(
+            tick_after, 1.0,
+            "`grad` must never mutate committed `<~` state"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

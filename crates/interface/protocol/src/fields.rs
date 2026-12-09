@@ -13,7 +13,7 @@ use crate::wire::{context_given, context_of, failure, trace_json};
 
 /// Refuses a name that is not a node of the loaded scene, naming the near
 /// miss where there is one.
-fn known_node(session: &Session, node: &str) -> Result<(), Json> {
+pub(crate) fn known_node(session: &Session, node: &str) -> Result<(), Json> {
     let Some(graph) = session.graph() else {
         return Err(failure("no scene is loaded"));
     };
@@ -24,7 +24,7 @@ fn known_node(session: &Session, node: &str) -> Result<(), Json> {
 }
 
 /// `node` is not a node of `graph`: the near miss named.
-fn unknown_node(graph: &entelechy_graph::Graph, node: &str) -> Json {
+pub(crate) fn unknown_node(graph: &entelechy_graph::Graph, node: &str) -> Json {
     let known: Vec<&str> = graph.nodes.iter().map(|n| n.id.0.as_str()).collect();
     let near = entelechy_language::nearest(node, known.iter().copied());
     failure(format!(
@@ -392,7 +392,7 @@ fn number_json(number: Number) -> Json {
 
 /// Elements `from` onward, `count` of them, as numbers: one element a
 /// number, or a list of its numbers in order.
-fn values(
+pub(crate) fn values(
     session: &mut Session,
     handle: entelechy_kernel::Handle,
     described: Json,
@@ -591,7 +591,7 @@ pub(crate) fn diff_fields(
 /// root-mean-square (`rms`, a truth value counted as 0 or 1), how many were
 /// not zero, and when any were not finite: `nonfinite`, `nan`, `inf`, and
 /// `first_nonfinite`.
-fn summary(
+pub(crate) fn summary(
     session: &mut Session,
     handle: entelechy_kernel::Handle,
     described: Json,

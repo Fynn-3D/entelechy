@@ -635,6 +635,88 @@ impl Evaluator {
         self.ledger.committed(&(node.clone(), port.to_owned()))
     }
 
+    /// Whether `node`'s cached unfused outputs match the exact `version`,
+    /// resolved `inv`, and unchanged upstream handles (none in `recomputed`).
+    pub(crate) fn cache_matches_unfused(
+        &self,
+        node: &Node,
+        version: &KernelVersion,
+        inv: &Invocation,
+        recomputed: &BTreeSet<Handle>,
+    ) -> bool {
+        if self.fused_into(&node.id).is_some() {
+            return false;
+        }
+        let Some(cached) = self.ledger.entry(&node.id) else {
+            return false;
+        };
+        let manifest = version.manifest();
+        if cached.key.generation != version.generation()
+            || cached.key.domain != inv.domain
+            || cached.key.params != inv.params
+            || cached.outputs.len() != manifest.outputs.len()
+        {
+            return false;
+        }
+        let reads_clock = manifest.requires.contains(Capability::TimeRead);
+        let time = reads_clock.then_some(
+            inv.context.time.to_bits()
+                ^ u64::from(inv.context.rate.to_bits()).rotate_left(7)
+                ^ u64::from(inv.context.queued).rotate_left(39),
+        );
+        let input = manifest
+            .requires
+            .contains(Capability::InputRead)
+            .then_some(inv.context.input_fingerprint());
+        if cached.key.time != time || cached.key.input != input {
+            return false;
+        }
+        if cached.key.inputs.len() != inv.inputs.len() {
+            return false;
+        }
+        for ((port, &handle), key) in manifest
+            .inputs
+            .iter()
+            .zip(&inv.inputs)
+            .zip(&cached.key.inputs)
+        {
+            if recomputed.contains(&handle) {
+                return false;
+            }
+            match (node.inputs.get(&port.name), key) {
+                (Some(Binding::Now(Source::External(_))), InputKey::External(h))
+                | (Some(Binding::Previous { .. }), InputKey::State(h)) => {
+                    if *h != handle {
+                        return false;
+                    }
+                }
+                (
+                    Some(Binding::Now(Source::Node {
+                        node: up,
+                        port: up_port,
+                    })),
+                    InputKey::Node(k_node, k_out, k_epoch),
+                ) => {
+                    if k_node != up {
+                        return false;
+                    }
+                    let Some(up_cached) = self.ledger.entry(up) else {
+                        return false;
+                    };
+                    if up_cached.epoch != *k_epoch
+                        || up_cached.output_names.get(*k_out).map(String::as_str)
+                            != Some(up_port.as_str())
+                        || up_cached.outputs.get(*k_out).copied() != Some(handle)
+                    {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+
     /// What would execute for `graph` now under `context` (its window and
     /// scale size what reads them), in evaluation order. Prepares fused
     /// versions; executes nothing.

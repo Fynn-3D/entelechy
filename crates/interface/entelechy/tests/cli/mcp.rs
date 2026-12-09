@@ -150,8 +150,8 @@ fn idle_mode_serves_handshake_tools_resources_prompts_check_and_inspect() {
     }
     for required in [
         "open", "attach", "detach", "frame", "check", "inspect", "new", "player", "replay",
-        "import", "export", "publish", "compose", "evaluate", "read", "trace", "help", "catalog",
-        "param",
+        "import", "export", "publish", "compose", "evaluate", "read", "trace", "grad", "help",
+        "catalog", "param",
     ] {
         assert!(
             tools.iter().any(|t| t["name"] == required),
@@ -285,6 +285,14 @@ fn warm_session_open_frame_png_publish_hotswap_trace_and_detach() {
     let traced = mcp.call_tool("trace", json!({ "node": "paint", "at": [0, 0] }));
     assert!(traced.get("isError").is_none(), "trace failed: {traced}");
     assert_eq!(traced["structuredContent"]["node"], "paint");
+
+    // Reverse-mode grad over MCP tool schema on one pixel.
+    let graded = mcp.call_tool(
+        "grad",
+        json!({ "node": "paint", "at": [0, 0], "field": "g", "wrt": ["node:paint"] }),
+    );
+    assert!(graded.get("isError").is_none(), "grad failed: {graded}");
+    assert_eq!(graded["structuredContent"]["value"], 1.0);
 
     // Active session resources are exposed and readable.
     let scene_res = mcp.request("resources/read", json!({ "uri": "entelechy://scene" }));

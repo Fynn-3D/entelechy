@@ -954,6 +954,60 @@ pub fn operations() -> Vec<Operation> {
             "kernel, at, bindings, results, calls, and when the element failed, fault: its message, the function it failed in with that function's bindings, and the operation's path, line and column",
         ),
         op(
+            "grad",
+            "Differentiates a scene output or node port in reverse mode across the active single-frame Graph without mutating `<~` state; with no context fields, under the last frame's context.",
+            with_context(vec![
+                may(
+                    "output",
+                    Ty::Str,
+                    "a scene output to differentiate; the primary output when neither `output` nor `node` is given",
+                ),
+                may("node", Ty::Str, "a node to differentiate, with `port`"),
+                may(
+                    "port",
+                    Ty::Str,
+                    "the node's output port; `result` when not given",
+                ),
+                may(
+                    "at",
+                    Ty::Either(vec![
+                        Ty::Numbers(&["x"]),
+                        Ty::Numbers(&["x", "y"]),
+                        Ty::Numbers(&["x", "y", "z"]),
+                    ]),
+                    "one element to seed; all elements uniformly when neither `at` nor `element` is given",
+                ),
+                may("element", Ty::Int, "one element index in rows to seed"),
+                may(
+                    "field",
+                    Ty::Str,
+                    "scalar field or channel name within an element to seed (`sum`, `r`, `x`, `pos.y`); all floating-point fields when not given",
+                ),
+                may("weight", Ty::Num, "cotangent multiplier; 1 when not given"),
+                may(
+                    "wrt",
+                    Ty::List(Box::new(Ty::Str)),
+                    "targets to differentiate with respect to: a graph param (`exposure` or `param:exposure`), `node_param:<node>.<param>`, `node:<node>[.<port>]`, or `input:<name>`; all differentiable scene params when not given",
+                ),
+                may(
+                    "format",
+                    Ty::Words(&["summary", "words", "field"]),
+                    "how Field gradients in `fields` are returned; `summary` when not given",
+                ),
+                may(
+                    "from",
+                    Ty::Int,
+                    "first element of each Field gradient to return as `values`; 0 when not given",
+                ),
+                may(
+                    "count",
+                    Ty::Int,
+                    "how many elements from `from` of each Field gradient to return as `values`, at most 4096; 1 when not given",
+                ),
+            ]),
+            "value (the exact scalar objective differentiated), seed, nodes_differentiated, params (`{name: gradient}`), and fields (`{target: summary | values | data}`)",
+        ),
+        op(
             "pin",
             "Keeps a node materialized so `read` can see it.",
             vec![needs("node", Ty::Str, "the node")],

@@ -96,6 +96,7 @@ through:
 | `reset` | `node`?: string, `port`?: string | what was reset |
 | `help` | `name`?: string | `reference`, the whole of it as one Markdown text, and `versions`; or with `name`, every item of that name in full. An unknown name is an error with `similar` |
 | `trace` | `node`: string, `at`?: [x] \| [x, y] \| [x, y, z], `element`?: integer, `time`?: number, `rate`?: number, `queued`?: number, `pointer`?: [x, y], `down`?: bool, `buttons`?: [integer], `wheel`?: [x, y], `sticks`?: [[x, y]], `pads`?: integer, `keys`?: [integer], `text`?: string, `window`?: [w, h], `scale`?: number | kernel, at, bindings, results, calls, and when the element failed, fault: its message, the function it failed in with that function's bindings, and the operation's path, line and column |
+| `grad` | `output`?: string, `node`?: string, `port`?: string, `at`?: [x] \| [x, y] \| [x, y, z], `element`?: integer, `field`?: string, `weight`?: number, `wrt`?: [string], `format`?: "summary" \| "words" \| "field", `from`?: integer, `count`?: integer, `time`?: number, `rate`?: number, `queued`?: number, `pointer`?: [x, y], `down`?: bool, `buttons`?: [integer], `wheel`?: [x, y], `sticks`?: [[x, y]], `pads`?: integer, `keys`?: [integer], `text`?: string, `window`?: [w, h], `scale`?: number | value (the exact scalar objective differentiated), seed, nodes_differentiated, params (`{name: gradient}`), and fields (`{target: summary \| values \| data}`) |
 | `pin` | `node`: string | pinned |
 | `unpin` | `node`: string | unpinned |
 | `quit` |  | bye |
@@ -340,6 +341,23 @@ list of `{name, type, value, ran}`, a struct as an object by field,
 it is there, the rest `ran` false, and `fault` says why (`message`), the
 `function` it failed in with that function's `bindings` as it failed,
 and where the operation is written (`path`, `line`, `column`).
+
+`grad` differentiates a scene output (`output`, or the primary output when
+omitted) or a node port (`node`, with optional `port`, `result` by default) in
+reverse mode across the active single-frame Graph without mutating committed
+`<~` state. It seeds `weight` (`1` by default) at one element (`at` or
+`element`) or uniformly across every element, and at one scalar field/channel
+(`field`, such as `sum`, `r`, `x`, or `pos.y`) or every floating-point field
+when omitted, under `evaluate`'s context fields (or the last frame's context
+when none are given). `wrt` lists what to differentiate with respect to:
+a graph `param` by name (`exposure` or `param:exposure`), a node parameter
+(`node_param:<node>.<param>`), an upstream node output
+(`node:<node>[.<port>]`), or a scene input (`input:<name>`); when omitted, it
+differentiates with respect to every floating-point `param` declared by the
+scene. The answer carries `value` (the exact scalar objective differentiated),
+`seed`, `nodes_differentiated` in reverse-sweep order, `params`
+(`{name: gradient}`), and `fields` (`{target: summary | values | data}`, shaped
+by `format`, `from`, and `count` just as `read` is).
 
 A `graph` answer shows a `<~` binding's migration as `migrate`, a node's
 `async`, and each node's `backend` and `routed` (why not the main

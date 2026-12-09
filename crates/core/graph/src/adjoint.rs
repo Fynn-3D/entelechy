@@ -56,6 +56,30 @@ pub enum GradTarget {
     External(String),
 }
 
+/// How the output cotangent (`∂L / ∂(node.port)`) is supplied to
+/// [`differentiate_graph`].
+#[derive(Clone, Debug)]
+pub enum SeedSpec {
+    /// An explicit caller-owned cotangent Field [`Handle`] matching
+    /// `(node, port)`'s shape and schema. Never released by
+    /// [`differentiate_graph`].
+    Handle(Handle),
+    /// Construct the cotangent Field directly against the forward primal's
+    /// `(Schema, Domain)`, seeding `scale` at `at` (or uniformly across all
+    /// elements when `at` is `None`) and logical scalar lane `scalar_index`
+    /// (or every floating-point scalar lane when `scalar_index` is `None`).
+    Construct {
+        /// Element coordinate `[x, y, z]` (`None` = all elements uniformly).
+        at: Option<[u32; 3]>,
+        /// Logical scalar index within an element (matching
+        /// [`entelechy_ir::number_names`] order; `None` = every floating-point
+        /// scalar lane).
+        scalar_index: Option<usize>,
+        /// Scalar multiplier (`1.0` for standard `∂out / ∂wrt`).
+        scale: f64,
+    },
+}
+
 /// Output cotangent seeding the reverse-mode pass (`∂L / ∂(node.port)`).
 #[derive(Clone, Debug)]
 pub struct GradSeed {
@@ -63,18 +87,26 @@ pub struct GradSeed {
     pub node: NodeId,
     /// Output port name on `node`.
     pub port: String,
-    /// Cotangent Field handle matching `(node, port)`'s shape and schema.
-    /// Owned by the caller (never released by [`differentiate_graph`]).
-    pub cotangent: Handle,
+    /// How the cotangent Field is supplied or constructed.
+    pub spec: SeedSpec,
 }
 
 impl GradSeed {
-    /// Creates a [`GradSeed`] from an existing cotangent [`Handle`].
+    /// Creates a [`GradSeed`] from an existing caller-owned cotangent [`Handle`].
     pub fn new(node: impl Into<NodeId>, port: impl Into<String>, cotangent: Handle) -> Self {
         Self {
             node: node.into(),
             port: port.into(),
-            cotangent,
+            spec: SeedSpec::Handle(cotangent),
+        }
+    }
+
+    /// Creates a [`GradSeed`] from a declarative [`SeedSpec`].
+    pub fn from_spec(node: impl Into<NodeId>, port: impl Into<String>, spec: SeedSpec) -> Self {
+        Self {
+            node: node.into(),
+            port: port.into(),
+            spec,
         }
     }
 
@@ -109,6 +141,9 @@ impl GradSeed {
 /// Gradients produced by [`differentiate_graph`].
 #[derive(Clone, Debug, Default)]
 pub struct GraphGradients {
+    /// Scalar objective value `L = ⟨cotangent, Y⟩` evaluated at the seeded
+    /// output when seeded via [`SeedSpec::Construct`].
+    pub value: Option<f64>,
     /// Field gradients (`NodeOutput` and `External` targets). The caller owns
     /// these handles and should release them via [`GraphGradients::release_all`]
     /// when finished.
@@ -433,7 +468,9 @@ pub fn differentiate_graph(
         )));
     };
 
-    // 1. Collect backward-reachable nodes from `seed.node` through `Binding::Now`.
+    // 1. Collect backward-reachable nodes from `seed.node` through `Binding::Now`
+    //    (plus uninitialized `<~` initial sources so scenes with feedback state
+    //    can be differentiated even before frame 1 commits state).
     let mut ancestors: BTreeSet<NodeId> = BTreeSet::new();
     let mut stack = vec![seed_idx];
     while let Some(idx) = stack.pop() {
@@ -442,10 +479,29 @@ pub fn differentiate_graph(
             continue;
         }
         for binding in node.inputs.values() {
-            if let Binding::Now(Source::Node { node: up, .. }) = binding
-                && let Some(&up_idx) = by_id.get(up)
-            {
-                stack.push(up_idx);
+            match binding {
+                Binding::Now(Source::Node { node: up, .. }) => {
+                    if let Some(&up_idx) = by_id.get(up) {
+                        stack.push(up_idx);
+                    }
+                }
+                Binding::Previous {
+                    source, initial, ..
+                } => {
+                    let has_state = match source {
+                        Source::Node { node: sn, port: sp } => {
+                            evaluator.committed_state(sn, sp).is_some()
+                        }
+                        Source::External(name) => externals.contains_key(name),
+                    };
+                    if !has_state
+                        && let Source::Node { node: init_up, .. } = initial
+                        && let Some(&up_idx) = by_id.get(init_up)
+                    {
+                        stack.push(up_idx);
+                    }
+                }
+                Binding::Now(Source::External(_)) => {}
             }
         }
     }
@@ -526,9 +582,11 @@ pub fn differentiate_graph(
                 graph, node, &version, evaluator, &primals, externals, context, params, runtime,
             )?;
 
-            // Reuse cached outputs if the node was NOT fused away and all outputs are cached.
-            let unfused = evaluator.fused_into(&node.id).is_none();
-            let mut all_cached = unfused;
+            // Reuse cached outputs only when the node is unfused AND its exact
+            // CacheKey (generation, domain, params, clock/input, upstream handles)
+            // matches this invocation. Otherwise execute fresh into `temp_handles`.
+            let mut all_cached =
+                evaluator.cache_matches_unfused(node, &version, &inv, &temp_handles);
             if all_cached {
                 for out_port in &version.manifest().outputs {
                     if let Some(h) = evaluator.cached(&node.id, &out_port.name) {
@@ -557,13 +615,56 @@ pub fn differentiate_graph(
             }
         }
 
+        // 3b. Resolve (or construct) the seed cotangent Handle against the
+        //     seed primal's `(Schema, Domain)` and compute exact objective value.
+        let primal_seed_h = *primals
+            .get(&(seed.node.clone(), seed.port.clone()))
+            .ok_or_else(|| {
+                GraphAdjointError::Invalid(format!(
+                    "node `{}` has no output port `{}`",
+                    seed.node, seed.port
+                ))
+            })?;
+        let (seed_cotangent, caller_seed_handle, seed_value) = match &seed.spec {
+            SeedSpec::Handle(h) => {
+                let expected_dom = runtime.host().domain(primal_seed_h)?;
+                let expected_sch = runtime.host().schema(primal_seed_h)?.clone();
+                let got_dom = runtime.host().domain(*h)?;
+                let got_sch = runtime.host().schema(*h)?.clone();
+                if got_dom != expected_dom || got_sch != expected_sch {
+                    return Err(GraphAdjointError::Invalid(format!(
+                        "seed cotangent layout ({:?}, {}) does not match `{}.{}` ({:?}, {})",
+                        got_dom, got_sch, seed.node, seed.port, expected_dom, expected_sch
+                    )));
+                }
+                (*h, Some(*h), None)
+            }
+            SeedSpec::Construct {
+                at,
+                scalar_index,
+                scale,
+            } => {
+                let (cot_h, value) = construct_seed_and_value(
+                    &seed.node,
+                    &seed.port,
+                    primal_seed_h,
+                    *at,
+                    *scalar_index,
+                    *scale,
+                    runtime,
+                )?;
+                temp_handles.insert(cot_h);
+                (cot_h, None, Some(value))
+            }
+        };
+
         // 4. Reverse topological sweep accumulating cotangents.
         let mut node_cots: BTreeMap<(NodeId, String), Handle> = BTreeMap::new();
         let mut ext_cots: BTreeMap<String, Handle> = BTreeMap::new();
         let mut param_grads: BTreeMap<GradTarget, Value> = BTreeMap::new();
         let mut nodes_differentiated: Vec<NodeId> = Vec::new();
 
-        node_cots.insert((seed.node.clone(), seed.port.clone()), seed.cotangent);
+        node_cots.insert((seed.node.clone(), seed.port.clone()), seed_cotangent);
 
         for &idx in order.iter().rev() {
             let node = &graph.nodes[idx];
@@ -626,7 +727,7 @@ pub fn differentiate_graph(
                             (up.clone(), port.clone()),
                             grad_h,
                             &mut temp_handles,
-                            seed.cotangent,
+                            seed_cotangent,
                             cache,
                             runtime,
                         )?;
@@ -650,7 +751,7 @@ pub fn differentiate_graph(
                             ext_name.clone(),
                             grad_h,
                             &mut temp_handles,
-                            seed.cotangent,
+                            seed_cotangent,
                             cache,
                             runtime,
                         )?;
@@ -721,8 +822,8 @@ pub fn differentiate_graph(
             match t {
                 GradTarget::NodeOutput { node, port } => {
                     if let Some(&h) = node_cots.get(&(node.clone(), port.clone())) {
-                        // Never transfer the caller's own `seed.cotangent` handle; clone if identical.
-                        let out_h = if h == seed.cotangent {
+                        // Never transfer a caller-owned `SeedSpec::Handle`; clone if identical.
+                        let out_h = if caller_seed_handle == Some(h) {
                             clone_field_handle(runtime, h)?
                         } else {
                             temp_handles.remove(&h);
@@ -798,6 +899,7 @@ pub fn differentiate_graph(
         }
 
         Ok(GraphGradients {
+            value: seed_value,
             fields,
             params: final_params,
             nodes_differentiated,
@@ -808,6 +910,141 @@ pub fn differentiate_graph(
         let _ = runtime.release(h);
     }
     result
+}
+
+/// Builds a cotangent Field handle for [`SeedSpec::Construct`] matching
+/// `primal_h`'s `(Schema, Domain)` and evaluates the exact scalar objective
+/// `L = ⟨cotangent, Y⟩` over the seeded elements and scalar lanes.
+fn construct_seed_and_value(
+    node: &NodeId,
+    port: &str,
+    primal_h: Handle,
+    at: Option<[u32; 3]>,
+    scalar_index: Option<usize>,
+    scale: f64,
+    runtime: &mut Runtime,
+) -> Result<(Handle, f64), GraphAdjointError> {
+    if !scale.is_finite() {
+        return Err(GraphAdjointError::Invalid(format!(
+            "`scale` must be finite, got {scale}"
+        )));
+    }
+    runtime
+        .materialize(primal_h)
+        .map_err(|error| GraphAdjointError::Execution {
+            node: node.clone(),
+            error,
+        })?;
+    let (domain, schema, primal_words) = {
+        let data = runtime.host().data(primal_h)?;
+        (
+            data.domain(),
+            data.schema().clone(),
+            data.values().into_owned(),
+        )
+    };
+    let count = domain.count();
+    if count == 0 {
+        return Err(GraphAdjointError::Invalid(format!(
+            "`{node}.{port}` has zero elements"
+        )));
+    }
+
+    // Collect logical scalar slots `(word_offset, Scalar)` matching
+    // `entelechy_ir::number_names` ordering (`Double`/`Long` take 2 words).
+    let mut logical_slots: Vec<(usize, Scalar)> = Vec::new();
+    let mut w = 0usize;
+    let scalars = schema.scalars();
+    while w < scalars.len() {
+        let s = scalars[w];
+        logical_slots.push((w, s));
+        w += s.words();
+    }
+
+    let seeded_slots: Vec<(usize, Scalar)> = match scalar_index {
+        Some(idx) => {
+            let &(word_off, scalar) = logical_slots.get(idx).ok_or_else(|| {
+                GraphAdjointError::Invalid(format!(
+                    "scalar index {idx} is out of range for `{node}.{port}` ({} fields)",
+                    logical_slots.len()
+                ))
+            })?;
+            if !matches!(scalar, Scalar::Float | Scalar::Double) {
+                return Err(GraphAdjointError::Invalid(format!(
+                    "field {idx} of `{node}.{port}` is `{scalar:?}`, which is discrete and not differentiable"
+                )));
+            }
+            vec![(word_off, scalar)]
+        }
+        None => {
+            let floats: Vec<_> = logical_slots
+                .into_iter()
+                .filter(|(_, s)| matches!(s, Scalar::Float | Scalar::Double))
+                .collect();
+            if floats.is_empty() {
+                return Err(GraphAdjointError::Invalid(format!(
+                    "`{node}.{port}` has no floating-point fields to differentiate (schema: {schema})"
+                )));
+            }
+            floats
+        }
+    };
+
+    let elem_range: std::ops::Range<usize> = match at {
+        Some([x, y, z]) => {
+            let flat = match domain {
+                Domain::Rows(n) if x < n && y == 0 && z == 0 => x as usize,
+                Domain::Grid(gw, gh) if x < gw && y < gh && z == 0 => {
+                    (y as usize) * (gw as usize) + (x as usize)
+                }
+                Domain::Volume(vw, vh, vd) if x < vw && y < vh && z < vd => {
+                    ((z as usize) * (vh as usize) + (y as usize)) * (vw as usize) + (x as usize)
+                }
+                _ => {
+                    return Err(GraphAdjointError::Invalid(format!(
+                        "coordinate [{x}, {y}, {z}] is outside `{node}.{port}` ({:?})",
+                        domain
+                    )));
+                }
+            };
+            flat..(flat + 1)
+        }
+        None => 0..count,
+    };
+
+    let per = schema.value_words().max(1);
+    let mut words = vec![0u32; count * per];
+    let mut objective = 0.0f64;
+    let scale_f32 = scale as f32;
+    let scale_f32_bits = scale_f32.to_bits();
+    let scale_f64_bits = scale.to_bits();
+
+    for elem in elem_range {
+        let base = elem * per;
+        for &(word_off, scalar) in &seeded_slots {
+            let idx = base + word_off;
+            match scalar {
+                Scalar::Float => {
+                    words[idx] = scale_f32_bits;
+                    let primal_v = f64::from(f32::from_bits(primal_words[idx]));
+                    objective += f64::from(scale_f32) * primal_v;
+                }
+                Scalar::Double => {
+                    words[idx] = scale_f64_bits as u32;
+                    words[idx + 1] = (scale_f64_bits >> 32) as u32;
+                    let lo = u64::from(primal_words[idx]);
+                    let hi = u64::from(primal_words[idx + 1]);
+                    let primal_v = f64::from_bits(lo | (hi << 32));
+                    objective += scale * primal_v;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let data = FieldData::from_values(schema, domain, &words)?;
+    let handle = runtime.host_mut().adopt(data)?;
+    Ok((handle, objective))
 }
 
 /// Resolves a node's unfused forward [`Invocation`] using `primals` (for

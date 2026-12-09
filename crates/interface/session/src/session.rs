@@ -17,6 +17,7 @@ use crate::{Limits, SessionError};
 mod bundled;
 #[cfg(feature = "documents")]
 mod docs;
+mod grad;
 #[cfg(feature = "documents")]
 mod inspect;
 mod saves;
@@ -55,6 +56,10 @@ pub struct Session {
     pub(crate) copies_let_go: BTreeSet<Handle>,
     pub(super) runtime: Runtime,
     pub(super) evaluator: Evaluator,
+    /// Compiled VJP and fan-out accumulator Kernels cached across `grad` calls,
+    /// keyed by `(KernelId, Generation, AdjointTarget)` so hot-reloads
+    /// automatically invalidate stale VJP pipelines.
+    pub(super) adjoint_cache: entelechy_graph::adjoint::AdjointCache,
     /// The Kernels the graph's nodes use on the main backend, by the version
     /// last seen ([`Session::finish_used`]).
     used: BTreeMap<KernelId, entelechy_kernel::Generation>,
@@ -394,6 +399,7 @@ impl Session {
             copies_let_go: BTreeSet::new(),
             runtime,
             evaluator: Evaluator::new(),
+            adjoint_cache: entelechy_graph::adjoint::AdjointCache::new(),
             used: BTreeMap::new(),
             used_ordered: BTreeMap::new(),
             finish_used_key: None,
