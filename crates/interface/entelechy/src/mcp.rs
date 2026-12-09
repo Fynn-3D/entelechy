@@ -1029,6 +1029,12 @@ impl McpHost for LocalMcpHost {
                 description: "Source text of the currently loaded `.esn` scene document.".into(),
                 mime_type: "text/plain",
             });
+            list.push(ResourceSpec {
+                uri: "entelechy://attention".into(),
+                name: "Shared Viewport Attention".into(),
+                description: "Live human viewport focus (pointer, clicks, drags, scroll, keys, preview, pause, recent gestures, and active AI reticle).".into(),
+                mime_type: "application/json",
+            });
         }
         list
     }
@@ -1059,6 +1065,11 @@ impl McpHost for LocalMcpHost {
                     .unwrap_or("")
                     .to_owned();
                 Ok((text, "text/plain"))
+            }
+            "entelechy://attention" => {
+                let data = self.dispatch_protocol("attention", &json!({}))?;
+                let text = serde_json::to_string_pretty(&data).unwrap_or_else(|_| data.to_string());
+                Ok((text, "application/json"))
             }
             other => Err(json!({ "message": format!("unknown resource `{other}`") })),
         }

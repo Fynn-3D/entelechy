@@ -159,7 +159,20 @@ impl Evaluator {
                 release(runtime, handle);
             }
         }
-        self.pinned.retain(|node| graph.node(node).is_some());
+        let aliased_grads: BTreeSet<NodeId> = self
+            .expanded_adjoint
+            .as_ref()
+            .map(|entry| {
+                entry
+                    .expanded
+                    .port_aliases
+                    .keys()
+                    .map(|(orig, _)| orig.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.pinned
+            .retain(|node| graph.node(node).is_some() || aliased_grads.contains(node));
     }
 }
 

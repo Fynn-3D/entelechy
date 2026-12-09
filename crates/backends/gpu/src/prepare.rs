@@ -27,6 +27,11 @@ pub(crate) struct Pipeline<P = Pass> {
     /// Whether a scatter's entry emits pairs, combining them into the
     /// target as it runs: the target is then ready before the entry.
     pub(crate) emits: bool,
+    /// Whether a scatter's entry (or any helper it calls) reads elements of
+    /// its `base` input storage buffer (`sample`/`at`/`at_linear`/`at_filtered`/`part`/`put`).
+    /// When false, an emitting scatter may safely consume a unique sole-consumer
+    /// `base` buffer in place without allocating or copying a second target.
+    pub(crate) reads_scatter_base: bool,
     /// The input groups its passes read from packed storage buffers, copied
     /// there before they run, where binding each would exceed the device's
     /// limit; see [`wgsl::packed_input_groups`].
@@ -390,6 +395,7 @@ impl<P> Pipeline<P> {
             prefix: self.prefix.map(|p| p.made(make)).transpose()?,
             fails: self.fails,
             emits: self.emits,
+            reads_scatter_base: self.reads_scatter_base,
             packed: self.packed,
             textured: self.textured,
             mipmapped: self.mipmapped,
@@ -1559,6 +1565,10 @@ fn emit_shaders(
     } else {
         None
     };
+    let reads_scatter_base = match module.manifest.mode {
+        entelechy_ir::Mode::Scatter { base, .. } => module_accesses_input_storage(module, base),
+        _ => false,
+    };
     Pipeline {
         id: NEXT_PIPELINE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         main,
@@ -1568,10 +1578,39 @@ fn emit_shaders(
         prefix,
         fails,
         emits,
+        reads_scatter_base,
         packed,
         textured,
         mipmapped: filtered.mipmapped,
         grad_volumes: filtered.grad_volumes,
         samplers,
     }
+}
+
+/// Returns true if any instruction in `module`'s entry or helper functions
+/// reads or writes element storage of input port `input` (ignoring metadata-only
+/// `Op::Count` and `Op::Size`, which read only the uniform context).
+fn module_accesses_input_storage(module: &entelechy_ir::Module, input: u32) -> bool {
+    fn body_accesses(body: &[entelechy_ir::Instruction], input: u32) -> bool {
+        body.iter().any(|inst| {
+            let direct = match &inst.op {
+                entelechy_ir::Op::Sample(i)
+                | entelechy_ir::Op::At(i, _)
+                | entelechy_ir::Op::AtLinear(i, _)
+                | entelechy_ir::Op::AtFiltered { input: i, .. }
+                | entelechy_ir::Op::Part { input: i, .. }
+                | entelechy_ir::Op::Put(i, _, _) => *i == input,
+                _ => false,
+            };
+            direct
+                || inst
+                    .op
+                    .blocks()
+                    .iter()
+                    .any(|block| body_accesses(&block.body, input))
+        })
+    }
+    std::iter::once(&module.entry)
+        .chain(&module.functions)
+        .any(|func| body_accesses(&func.body, input))
 }

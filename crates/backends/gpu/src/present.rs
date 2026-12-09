@@ -77,10 +77,16 @@ struct Frame {
     place: vec4<f32>,
     // x: 1 when the surface encodes sRGB itself (values are written linear);
     // y, z: the overlay's width and height, zero for none;
-    // w: 1 when the overlay is centered in the window, 0 for top-left
+    // w: 1 when the overlay is centered in the window, 0 for anchored
     flags: vec4<f32>,
-    // x: pixel encoding (0 = wide vec4<f32>, 1 = f16, 2 = unorm8)
+    // x: pixel encoding (0 = wide vec4<f32>, 1 = f16, 2 = unorm8);
+    // y, z: explicit overlay top-left origin in window pixels when flags.w < 0.5;
+    // w: reserved
     extra: vec4<f32>,
+    // x, y: AI co-creation attention reticle center in physical window pixels;
+    // z: outer ring radius in physical window pixels;
+    // w: opacity in [0, 1] (0 = off)
+    mark: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> frame: Frame;
 @group(0) @binding(1) var<storage, read> image: array<u32>;
@@ -102,10 +108,39 @@ fn encode(c: vec3<f32>) -> vec4<f32> {
     return vec4<f32>(c, 1.0);
 }
 
+fn blend_reticle(base: vec3<f32>, pos: vec2<f32>) -> vec3<f32> {
+    if (frame.mark.w <= 0.001 || frame.mark.z <= 1.0) {
+        return base;
+    }
+    let dvec = pos - frame.mark.xy;
+    let d = length(dvec);
+    let r = frame.mark.z;
+    let px = max(r / 18.0, 1.0);
+    if (d > r * 1.55) {
+        return base;
+    }
+    let outer = 1.0 - smoothstep(0.95 * px, 2.05 * px, abs(d - r));
+    let inner = (1.0 - smoothstep(0.65 * px, 1.65 * px, abs(d - r * 0.50))) * 0.65;
+    let dot_c = 1.0 - smoothstep(1.35 * px, 2.35 * px, d);
+    let ax = abs(dvec.x);
+    let ay = abs(dvec.y);
+    let on_axis = max(
+        1.0 - smoothstep(0.70 * px, 1.60 * px, ax),
+        1.0 - smoothstep(0.70 * px, 1.60 * px, ay)
+    );
+    let tick_band = step(r * 0.72, d) * (1.0 - step(r * 1.32, d));
+    let ticks = on_axis * tick_band * 0.90;
+    let ink = clamp(max(max(outer, inner), max(dot_c, ticks)), 0.0, 1.0) * frame.mark.w;
+    let halo = exp(-pow((d - r) / (3.4 * px), 2.0)) * 0.36 * frame.mark.w;
+    let shadowed = base * (1.0 - halo);
+    let gold = vec3<f32>(1.0, 0.70, 0.06);
+    return mix(shadowed, gold, ink);
+}
+
 @fragment
 fn fs(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let ox = select(0.0, floor((frame.sizes.x - frame.flags.y) * 0.5), frame.flags.w > 0.5);
-    let oy = select(0.0, floor((frame.sizes.y - frame.flags.z) * 0.5), frame.flags.w > 0.5);
+    let ox = select(frame.extra.y, floor((frame.sizes.x - frame.flags.y) * 0.5), frame.flags.w > 0.5);
+    let oy = select(frame.extra.z, floor((frame.sizes.y - frame.flags.z) * 0.5), frame.flags.w > 0.5);
     let op = position.xy - vec2<f32>(ox, oy);
     if (op.x >= 0.0 && op.y >= 0.0 && op.x < frame.flags.y && op.y < frame.flags.z) {
         let o = overlay[u32(op.y) * u32(frame.flags.y) + u32(op.x)];
@@ -114,7 +149,7 @@ fn fs(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     }
     let p = position.xy - frame.place.xy;
     if (p.x < 0.0 || p.y < 0.0 || p.x >= frame.place.z || p.y >= frame.place.w) {
-        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+        return encode(blend_reticle(vec3<f32>(0.0, 0.0, 0.0), position.xy));
     }
     let w = u32(frame.sizes.z);
     let h = u32(frame.sizes.w);
@@ -136,12 +171,27 @@ fn fs(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     }
     let nan = (bitcast<vec3<u32>>(raw) & vec3<u32>(0x7FFFFFFFu)) > vec3<u32>(0x7F800000u);
     let c = clamp(select(raw, vec3<f32>(0.0), nan), vec3<f32>(0.0), vec3<f32>(1.0));
-    return encode(c);
+    return encode(blend_reticle(c, position.xy));
 }
 ";
 
+/// Anti-aliased Solar-Gold co-creation targeting reticle drawn directly by
+/// the presenter over the window without modifying the scene's rendered Field.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Reticle {
+    /// Center X in physical window pixels.
+    pub x: f32,
+    /// Center Y in physical window pixels.
+    pub y: f32,
+    /// Outer ring radius in physical window pixels.
+    pub radius: f32,
+    /// Opacity in `0.0..=1.0`.
+    pub alpha: f32,
+}
+
 /// Pixels drawn over the window's top-left corner (or centered when
-/// `centered` is true): `0x00RRGGBB`, `width` per row.
+/// `centered` is true, or anchored at `origin` when provided): `0x00RRGGBB`,
+/// `width` per row, plus an optional presenter-level [`Reticle`].
 #[derive(Clone, Copy, Debug)]
 pub struct Overlay<'a> {
     /// The pixels, row by row.
@@ -150,8 +200,12 @@ pub struct Overlay<'a> {
     pub width: u32,
     /// Height in window pixels.
     pub height: u32,
-    /// Whether the overlay is centered in the window instead of anchored at `(0, 0)`.
+    /// Whether the overlay is centered in the window instead of anchored at `(0, 0)` / `origin`.
     pub centered: bool,
+    /// Explicit top-left anchor in physical window pixels when `centered` is false.
+    pub origin: Option<(u32, u32)>,
+    /// Optional anti-aliased co-creation attention reticle.
+    pub reticle: Option<Reticle>,
 }
 
 struct WgpuPresenter {
@@ -160,7 +214,7 @@ struct WgpuPresenter {
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     srgb: bool,
-    /// Persistent 64-byte uniform buffer for frame placement & flags.
+    /// Persistent 80-byte uniform buffer for frame placement, overlay, and reticle.
     uniform: wgpu::Buffer,
     /// Persistent 16-byte dummy image buffer for blank presentations.
     blank: wgpu::Buffer,
@@ -400,7 +454,7 @@ impl WgpuDisplay {
             cache: self.passes.pipeline_cache(),
         });
         self.passes.note_pipeline_compiled();
-        let uniform = self.buffer("blit frame", &[0; 64], wgpu::BufferUsages::UNIFORM);
+        let uniform = self.buffer("blit frame", &[0; 80], wgpu::BufferUsages::UNIFORM);
         let blank = self.buffer("blit blank", &[0; 16], wgpu::BufferUsages::STORAGE);
         let overlay = self.buffer("blit overlay", &[0; 16], wgpu::BufferUsages::STORAGE);
         Ok(WgpuPresenter {
@@ -496,7 +550,13 @@ impl WgpuDisplay {
             presenter.config.height = window_height;
             presenter.surface.configure(gpu_device, &presenter.config);
         }
-        let frame: [f32; 16] = [
+        let (ox, oy) = overlay
+            .and_then(|o| o.origin)
+            .map_or((0.0, 0.0), |(x, y)| (x as f32, y as f32));
+        let mark = overlay
+            .and_then(|o| o.reticle)
+            .map_or([0.0; 4], |r| [r.x, r.y, r.radius, r.alpha]);
+        let frame: [f32; 20] = [
             window_width as f32,
             window_height as f32,
             width as f32,
@@ -510,9 +570,13 @@ impl WgpuDisplay {
             overlay.map_or(0.0, |o| o.height as f32),
             overlay.map_or(0.0, |o| f32::from(u8::from(o.centered))),
             encoding,
+            ox,
+            oy,
             0.0,
-            0.0,
-            0.0,
+            mark[0],
+            mark[1],
+            mark[2],
+            mark[3],
         ];
         let texture = match presenter.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(texture)
@@ -526,7 +590,7 @@ impl WgpuDisplay {
             }
             other => return Err(format!("no surface texture: {other:?}")),
         };
-        let mut frame_bytes = [0u8; 64];
+        let mut frame_bytes = [0u8; 80];
         for (chunk, &v) in frame_bytes.chunks_exact_mut(4).zip(&frame) {
             chunk.copy_from_slice(&v.to_le_bytes());
         }
@@ -852,8 +916,9 @@ mod tests {
             (Encoding::Unorm8, &unorm8_words),
         ] {
             let code = encoding_code(enc).unwrap();
-            let frame: [f32; 16] = [
+            let frame: [f32; 20] = [
                 2.0, 1.0, 2.0, 1.0, 0.0, 0.0, 2.0, 1.0, 0.0, 0.0, 0.0, 0.0, code, 0.0, 0.0, 0.0,
+                0.0, 0.0, 0.0, 0.0,
             ];
             let frame_bytes: Vec<u8> = frame.iter().flat_map(|v| v.to_le_bytes()).collect();
             let uniform = device.create_buffer(&wgpu::BufferDescriptor {

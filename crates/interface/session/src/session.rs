@@ -119,6 +119,13 @@ pub struct Session {
     /// evaluation runs `main_graph` and skips the audio-private cone owned by
     /// an external real-time sound worker.
     audio_offload: Option<(Arc<Graph>, Arc<Graph>)>,
+    /// One-frame-behind async GPU->Host fetches for device-resident audio
+    /// boundary Fields (such as GPU-computed neural `loss`), avoiding
+    /// synchronous pipeline stalls while keeping the 120 Hz SoundWorker live.
+    audio_boundary_fetches:
+        BTreeMap<(entelechy_graph::NodeId, String), (Handle, entelechy_kernel::Fetch)>,
+    /// Most recently landed Host copy of each device-resident audio boundary.
+    audio_boundary_cache: BTreeMap<(entelechy_graph::NodeId, String), entelechy_kernel::FieldData>,
     /// Monotonic counter incremented by [`Session::reset_state`] so an
     /// offloaded real-time sound worker resets its own state in lockstep.
     pub(super) state_epoch: u64,
@@ -433,6 +440,8 @@ impl Session {
             finishing_ordered: VecDeque::new(),
             warmed: 0,
             audio_offload: None,
+            audio_boundary_fetches: BTreeMap::new(),
+            audio_boundary_cache: BTreeMap::new(),
             state_epoch: 0,
             eval_frames: 0,
             multiverse: crate::multiverse::Multiverse::default(),
@@ -1568,6 +1577,8 @@ impl Session {
         self.has_evaluated = false;
         self.eval_frames = 0;
         self.last_report = None;
+        self.audio_boundary_fetches.clear();
+        self.audio_boundary_cache.clear();
         self.state_epoch = self.state_epoch.wrapping_add(1);
         #[cfg(feature = "documents")]
         if let Backing::Documents(docs) = &mut self.backing {
@@ -2023,6 +2034,10 @@ impl Session {
             let current = self.backing.shared_graph()?.clone();
             Some((current, Arc::clone(&slice.main_graph)))
         });
+        if self.audio_offload.is_none() {
+            self.audio_boundary_fetches.clear();
+            self.audio_boundary_cache.clear();
+        }
         self.repin_at = None;
     }
 
@@ -2112,6 +2127,97 @@ impl Session {
         }
 
         let handles = self.backing.handles();
+        let mut changed_externals = Vec::new();
+        let mut ext_bytes = 0usize;
+        for name in &slice.externals {
+            let Some(&handle) = handles.get(name) else {
+                continue;
+            };
+            if known_externals.get(name) == Some(&handle) {
+                continue;
+            }
+            let data = host.data(handle).ok()?;
+            ext_bytes = ext_bytes.saturating_add(data.values().len() * 4);
+            if ext_bytes > crate::audio_slice::MAX_EXTERNAL_BYTES {
+                return None;
+            }
+            changed_externals.push((name.clone(), handle, data.clone()));
+        }
+
+        Some(crate::audio_slice::AudioSnapshot {
+            boundaries,
+            changed_externals,
+            params: self.backing.params().clone(),
+        })
+    }
+
+    /// Captures an [`crate::audio_slice::AudioSnapshot`] for a live sound
+    /// worker, transparently pipelining device-resident boundary Fields (such
+    /// as GPU-computed neural loss scalars) across frames via non-blocking
+    /// [`entelechy_kernel::Fetch`] readbacks so GPU-only training loops keep
+    /// the dedicated real-time sound worker alive without pipeline stalls.
+    pub fn capture_audio_snapshot_live(
+        &mut self,
+        slice: &crate::audio_slice::AudioSlice,
+        known_externals: &BTreeMap<String, Handle>,
+        block_first: bool,
+    ) -> Option<crate::audio_slice::AudioSnapshot> {
+        let mut boundaries = Vec::with_capacity(slice.boundaries.len());
+        let mut boundary_bytes = 0usize;
+        for boundary in &slice.boundaries {
+            let key = (boundary.node.clone(), boundary.port.clone());
+            let handle = self.cached(&boundary.node, &boundary.port)?;
+            let data = if let Ok(data) = self.runtime.host().data(handle) {
+                self.audio_boundary_fetches.remove(&key);
+                let cloned = data.clone();
+                // Keep the latest Host value cached so if this producer
+                // promotes onto the GPU on a later frame, the audio worker
+                // transitions seamlessly into 1-frame overlapped async fetches
+                // with zero stall and never drops out of dedicated audio mode.
+                self.audio_boundary_cache.insert(key, cloned.clone());
+                cloned
+            } else {
+                let bytes = {
+                    let host = self.runtime.host();
+                    let schema = host.schema(handle).ok()?;
+                    let domain = host.domain(handle).ok()?;
+                    schema.storage_words(domain.count()).saturating_mul(4)
+                };
+                if boundary_bytes.saturating_add(bytes) > crate::audio_slice::MAX_BOUNDARY_BYTES {
+                    return None;
+                }
+                // Redeem the previous frame's overlapped async fetch (already
+                // completed behind the frame in flight) before queuing this
+                // frame's handle.
+                if let Some((_, pending)) = self.audio_boundary_fetches.remove(&key)
+                    && let Ok(landed) = pending.take()
+                {
+                    self.audio_boundary_cache.insert(key.clone(), landed);
+                }
+                if let Some(cached) = self.audio_boundary_cache.get(&key).cloned() {
+                    if let Ok(next) = self.fetch(handle) {
+                        self.audio_boundary_fetches.insert(key, (handle, next));
+                    }
+                    cached
+                } else {
+                    // First observation of a device-resident boundary (startup
+                    // or hot-reload): seed once so subsequent frames stay
+                    // 1-frame overlapped without stalling or dropping offload.
+                    let _ = block_first;
+                    let landed = self.fetch(handle).ok()?.take().ok()?;
+                    self.audio_boundary_cache.insert(key, landed.clone());
+                    landed
+                }
+            };
+            boundary_bytes = boundary_bytes.saturating_add(data.values().len() * 4);
+            if boundary_bytes > crate::audio_slice::MAX_BOUNDARY_BYTES {
+                return None;
+            }
+            boundaries.push((boundary.external.clone(), data));
+        }
+
+        let handles = self.backing.handles();
+        let host = self.runtime.host();
         let mut changed_externals = Vec::new();
         let mut ext_bytes = 0usize;
         for name in &slice.externals {

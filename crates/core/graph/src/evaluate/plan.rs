@@ -702,7 +702,7 @@ impl Evaluator {
                 // as; said once this group is found its only reader.
                 let consumer_id = groups[position].node.id.clone();
                 let producer_node = nodes.get(&producer_id).map(|at| &graph.nodes[*at]);
-                let held = if self.pinned.contains(&producer_id) {
+                let held = if self.is_effectively_pinned(&producer_id) {
                     Some("it is pinned".to_owned())
                 } else if groups[position].node.is_async {
                     Some(format!("`{consumer_id}` runs async"))
@@ -1506,7 +1506,7 @@ impl Evaluator {
             || previous.node.awake != next.node.awake
             || previous.node.params != next.node.params
             || previous.node.domain != next.node.domain
-            || self.pinned.contains(&previous.node.id)
+            || self.is_effectively_pinned(&previous.node.id)
         {
             return None;
         }

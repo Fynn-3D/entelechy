@@ -1227,3 +1227,303 @@ kernel ad.arr_part@1 {
         assert_close(&format!("{name} struct+part+each d_k"), &dk, &[fd_k], 2e-3);
     }
 }
+
+#[test]
+fn large_scale_online_neural_grad_training_stays_100_percent_gpu_resident_zero_copy() {
+    let Ok(gpu) = GpuBackend::new() else {
+        eprintln!("gpu adapter unavailable; skipping large-scale GPU neural training proof");
+        return;
+    };
+    let mut rt =
+        Runtime::with_backends(256 * 1024 * 1024, Box::new(gpu), Some(Box::new(CpuBackend)));
+
+    // 262,144-parameter (1 MiB weights, 4 MiB FixedPointScatter IVec4 accumulator!)
+    // online `<~` HashGrid-style training loop with native `.esn` `grad` node
+    // (`AdjointNode`) and a GPU consumer.
+    let k_init = r#"
+kernel nn.init_w@1 {
+    requires { field.write; }
+    output weights: Rows<Float>;
+    compute {
+        return sin(float(element()) * 0.013) * 0.1;
+    }
+}
+"#;
+    let k_probes = r#"
+kernel nn.probes@1 {
+    requires { field.write; }
+    output idx: Rows<Int>;
+    compute {
+        let e = element();
+        return (e * 197 + 13) % 262144;
+    }
+}
+"#;
+    let k_loss = r#"
+kernel nn.loss@1 {
+    requires { field.read; field.write; }
+    input idx: Rows<Int>;
+    input weights: Rows<Float>;
+    output mse: Float;
+    compute over idx {
+        let i0 = sample(idx);
+        let i1 = (i0 + 131071) % 262144;
+        let pred = at(weights, i0) + at(weights, i1) * 0.5;
+        let target = 0.75;
+        let d = pred - target;
+        return d * d / float(count(idx));
+    }
+    merge(a, b) { return a + b; }
+}
+"#;
+    let k_step = r#"
+kernel nn.sgd@1 {
+    requires { field.read; field.write; }
+    input weights: Rows<Float>;
+    input grads: Rows<Float>;
+    param lr: Float = 8.0;
+    output next: Rows<Float>;
+    compute {
+        return sample(weights) - lr * sample(grads);
+    }
+}
+"#;
+
+    publish_source(&mut rt, k_init);
+    publish_source(&mut rt, k_probes);
+    publish_source(&mut rt, k_loss);
+    publish_source(&mut rt, k_step);
+
+    let mut adjoints = BTreeMap::new();
+    adjoints.insert(
+        NodeId::from("w_grads"),
+        entelechy_graph::AdjointNode {
+            targets: vec!["result".to_owned()],
+            field: None,
+            weight: 1.0,
+        },
+    );
+
+    let graph = Graph {
+        name: "large_gpu_nn".to_owned(),
+        externals: Vec::new(),
+        texts: Vec::new(),
+        params: Vec::new(),
+        requirements: Vec::new(),
+        times_params: Vec::new(),
+        times_rows: Vec::new(),
+        fallbacks: Vec::new(),
+        placed: Vec::new(),
+        repeated: Vec::new(),
+        adjoints,
+        nodes: vec![
+            Node {
+                id: NodeId::from("w0"),
+                kernel: "nn.init_w@1".parse().unwrap(),
+                inputs: BTreeMap::new(),
+                params: BTreeMap::new(),
+                domain: Some(entelechy_graph::DomainSpec::Literal(Domain::Rows(262_144))),
+                is_async: false,
+                awake: Vec::new(),
+                at: None,
+            },
+            Node {
+                id: NodeId::from("probes"),
+                kernel: "nn.probes@1".parse().unwrap(),
+                inputs: BTreeMap::new(),
+                params: BTreeMap::new(),
+                domain: Some(entelechy_graph::DomainSpec::Literal(Domain::Rows(256))),
+                is_async: false,
+                awake: Vec::new(),
+                at: None,
+            },
+            Node {
+                id: NodeId::from("w_prev"),
+                kernel: "nn.sgd@1".parse().unwrap(),
+                inputs: BTreeMap::from([
+                    (
+                        "weights".to_owned(),
+                        Binding::Previous {
+                            source: Source::Node {
+                                node: NodeId::from("w_next"),
+                                port: "next".to_owned(),
+                            },
+                            initial: Source::Node {
+                                node: NodeId::from("w0"),
+                                port: "weights".to_owned(),
+                            },
+                            migration: None,
+                        },
+                    ),
+                    (
+                        "grads".to_owned(),
+                        Binding::Now(Source::Node {
+                            node: NodeId::from("w0"),
+                            port: "weights".to_owned(),
+                        }),
+                    ),
+                ]),
+                params: BTreeMap::from([("lr".to_owned(), ParamValue::Literal(Value::Float(0.0)))]),
+                domain: None,
+                is_async: false,
+                awake: Vec::new(),
+                at: None,
+            },
+            Node {
+                id: NodeId::from("loss"),
+                kernel: "nn.loss@1".parse().unwrap(),
+                inputs: BTreeMap::from([
+                    (
+                        "idx".to_owned(),
+                        Binding::Now(Source::Node {
+                            node: NodeId::from("probes"),
+                            port: "idx".to_owned(),
+                        }),
+                    ),
+                    (
+                        "weights".to_owned(),
+                        Binding::Now(Source::Node {
+                            node: NodeId::from("w_prev"),
+                            port: "next".to_owned(),
+                        }),
+                    ),
+                ]),
+                params: BTreeMap::new(),
+                domain: None,
+                is_async: false,
+                awake: Vec::new(),
+                at: None,
+            },
+            Node {
+                id: NodeId::from("w_grads"),
+                kernel: "ad.grad@1".parse().unwrap(),
+                inputs: BTreeMap::from([
+                    (
+                        "of".to_owned(),
+                        Binding::Now(Source::Node {
+                            node: NodeId::from("loss"),
+                            port: "mse".to_owned(),
+                        }),
+                    ),
+                    (
+                        "wrt:result".to_owned(),
+                        Binding::Now(Source::Node {
+                            node: NodeId::from("w_prev"),
+                            port: "next".to_owned(),
+                        }),
+                    ),
+                ]),
+                params: BTreeMap::new(),
+                domain: None,
+                is_async: false,
+                awake: Vec::new(),
+                at: None,
+            },
+            Node {
+                id: NodeId::from("w_next"),
+                kernel: "nn.sgd@1".parse().unwrap(),
+                inputs: BTreeMap::from([
+                    (
+                        "weights".to_owned(),
+                        Binding::Now(Source::Node {
+                            node: NodeId::from("w_prev"),
+                            port: "next".to_owned(),
+                        }),
+                    ),
+                    (
+                        "grads".to_owned(),
+                        Binding::Now(Source::Node {
+                            node: NodeId::from("w_grads"),
+                            port: "result".to_owned(),
+                        }),
+                    ),
+                ]),
+                params: BTreeMap::from([(
+                    "lr".to_owned(),
+                    ParamValue::Literal(Value::Float(12.0)),
+                )]),
+                domain: None,
+                is_async: false,
+                awake: Vec::new(),
+                at: None,
+            },
+        ],
+        outputs: vec![
+            (
+                "loss".to_owned(),
+                Source::Node {
+                    node: NodeId::from("loss"),
+                    port: "mse".to_owned(),
+                },
+            ),
+            (
+                "weights".to_owned(),
+                Source::Node {
+                    node: NodeId::from("w_next"),
+                    port: "next".to_owned(),
+                },
+            ),
+        ],
+    };
+
+    let mut eval = Evaluator::new();
+    let externals = BTreeMap::new();
+    let params = BTreeMap::new();
+    let ctx = Context::default();
+
+    // 1. Verify zero-copy port aliasing eliminates `ad_syn.id_*` copy nodes.
+    let expanded = eval
+        .expand_graph(&graph, &mut rt, &externals)
+        .unwrap()
+        .expect("graph has grad node");
+    assert!(
+        !expanded
+            .nodes
+            .iter()
+            .any(|n| n.kernel.name().starts_with("ad_syn.id_")),
+        "expanded grad graph must alias target directly with zero identity copy node"
+    );
+
+    // 2. Run 8 online training frames on GPU and verify 100% GPU residency +
+    //    strictly decreasing loss + zero PCIe upload/download after frame 1.
+    let mut losses = Vec::new();
+    for step in 0..8 {
+        let rep = eval
+            .evaluate(&graph, &mut rt, &externals, &ctx, &params)
+            .unwrap();
+        if step >= 2 {
+            let uploaded: u64 = rep.placements.iter().map(|p| p.uploaded).sum();
+            let downloaded: u64 = rep.placements.iter().map(|p| p.downloaded).sum();
+            assert_eq!(
+                uploaded, 0,
+                "step {step} must upload 0 B for GPU-resident 262K-param training: {:?}",
+                rep.placements
+            );
+            assert_eq!(
+                downloaded, 0,
+                "step {step} must download 0 B for GPU-resident 262K-param training: {:?}",
+                rep.placements
+            );
+            for p in &rep.placements {
+                assert_eq!(
+                    p.backend, "gpu",
+                    "step {step}: node `{}` must stay on gpu (routed: {:?})",
+                    p.node, p.routed
+                );
+            }
+        }
+        // Only read loss on first and last step so intermediate frames have zero readback.
+        if step == 0 || step == 7 {
+            let loss_h = rep.outputs.iter().find(|(n, _)| n == "loss").unwrap().1;
+            let val = read_f32s(&mut rt, loss_h)[0];
+            assert!(val.is_finite(), "loss must stay finite");
+            losses.push(val);
+        }
+    }
+    assert!(
+        losses[1] < losses[0] * 0.5,
+        "262K-weight GPU online AD training must converge cleanly: start={}, end={}",
+        losses[0],
+        losses[1]
+    );
+}

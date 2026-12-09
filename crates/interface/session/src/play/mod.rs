@@ -6,6 +6,7 @@
 //! mapping, the picture and sound choice, replay driving and the
 //! frame-data line.
 
+pub mod attention;
 pub mod hud;
 pub mod pad;
 
@@ -371,6 +372,8 @@ pub struct Play {
     /// cannot be one, said once.
     pointer_shown: PointerLook,
     pointer_refused: Option<String>,
+    /// Passive human interaction state and active AI co-creation reticle.
+    attention: attention::Attention,
 }
 
 /// How long a pad button's release waits, in seconds: a press within it
@@ -388,9 +391,10 @@ pub const STEP: f64 = 1.0 / 60.0;
 impl Play {
     /// A play timed by `clock`, the host's clock in seconds.
     pub fn new(clock: fn() -> f64) -> Self {
+        let now = clock();
         Self {
             clock,
-            began: clock(),
+            began: now,
             held: None,
             input: InputState::default(),
             pad: Pad::default(),
@@ -426,6 +430,7 @@ impl Play {
             pointer_behind: None,
             pointer_shown: PointerLook::System,
             pointer_refused: None,
+            attention: attention::Attention::new(now),
         }
     }
 
@@ -494,16 +499,19 @@ impl Play {
     /// that steps every frame without reading its time steps on.
     pub fn pause(&mut self, paused: bool) {
         self.resting = false;
+        let now = (self.clock)();
         match (paused, self.held) {
             (true, None) => {
                 let at = self.time();
                 self.held = Some(at);
                 self.said.push(format!("paused at {at:.3} s"));
+                self.attention.on_pause(true, now);
             }
             (false, Some(at)) => {
-                self.began = (self.clock)() - at;
+                self.began = now - at;
                 self.held = None;
                 self.said.push(format!("playing on from {at:.3} s"));
+                self.attention.on_pause(false, now);
             }
             _ => {}
         }
@@ -623,7 +631,11 @@ impl Play {
                 }
             }
             _ => {
-                if let Some(code) = key_code(name) {
+                let code = key_code(name);
+                if down {
+                    self.attention.on_key(name, code, (self.clock)());
+                }
+                if let Some(code) = code {
                     self.hold(Held::Key(code), down);
                 }
             }
@@ -711,6 +723,8 @@ impl Play {
         self.cursor = (x, y);
         self.pointer_roaming = false;
         self.update_pointer();
+        let pt = self.attention_point();
+        self.attention.on_pointer(pt, (self.clock)());
     }
 
     /// Moves the pointer by `(dx, dy)` window pixels without clamping to
@@ -722,6 +736,8 @@ impl Play {
         self.cursor = (self.cursor.0 + dx, self.cursor.1 + dy);
         self.pointer_roaming = true;
         self.update_pointer();
+        let pt = self.attention_point();
+        self.attention.on_pointer(pt, (self.clock)());
     }
 
     /// A pointer button, 0 left, 1 right, 2 middle.
@@ -729,6 +745,99 @@ impl Play {
         self.resting = false;
         self.hold(Held::Button(which), down);
         self.update_pointer();
+        let pt = self.attention_point();
+        self.attention.on_button(which, down, pt, (self.clock)());
+    }
+
+    /// Records a window focus change for shared human-AI attention.
+    pub fn focused(&mut self, focused: bool) {
+        self.attention.on_focus(focused, (self.clock)());
+    }
+
+    /// Records the active pointer capture mode (`"free"`, `"hold"`, `"lock"`).
+    pub fn set_pointer_mode(&mut self, mode: &'static str) {
+        self.attention.set_pointer_mode(mode);
+    }
+
+    /// Current host clock reading in seconds.
+    pub fn now(&self) -> f64 {
+        (self.clock)()
+    }
+
+    /// Passive human interaction state and active AI reticle.
+    pub fn attention(&self) -> &attention::Attention {
+        &self.attention
+    }
+
+    /// Active AI reticle geometry mapped to physical window pixels, if any.
+    pub fn active_reticle(&self) -> Option<attention::ActiveMark> {
+        self.attention
+            .active_mark(&self.placement, self.shown_size, (self.clock)())
+    }
+
+    /// Places a live visual AI attention reticle (with optional short label and
+    /// lifetime in seconds) onto the viewport overlay without mutating the scene.
+    pub fn set_attention_mark(
+        &mut self,
+        point: attention::AttentionPoint,
+        label: Option<String>,
+        ttl_s: Option<f64>,
+    ) {
+        self.attention.set_mark(point, label, ttl_s, (self.clock)());
+        self.resting = false;
+    }
+
+    /// Clears any active visual AI attention reticle.
+    pub fn clear_attention_mark(&mut self) {
+        self.attention.clear_mark();
+        self.resting = false;
+    }
+
+    /// Currently held pointer button indices (`0` left, `1` right, `2` middle).
+    pub fn held_buttons(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        if self.input.pointer_down {
+            out.push(0);
+        }
+        if self.input.pointer_right {
+            out.push(1);
+        }
+        if self.input.pointer_middle {
+            out.push(2);
+        }
+        out
+    }
+
+    /// Currently held keyboard key codes.
+    pub fn held_keys(&self) -> Vec<i32> {
+        (0..256).filter(|&code| self.input.key(code)).collect()
+    }
+
+    /// Last shown picture dimensions `(width, height)` in pixels.
+    pub fn output_size(&self) -> (u32, u32) {
+        self.shown_size
+    }
+
+    /// Last presented picture placement in physical window pixels.
+    pub fn placement(&self) -> Placement {
+        self.placement
+    }
+
+    fn attention_point(&self) -> attention::AttentionPoint {
+        let p = self.placement;
+        let inside = !self.pointer_roaming
+            && p.width > 0
+            && p.height > 0
+            && self.cursor.0 >= p.x as f32
+            && self.cursor.1 >= p.y as f32
+            && self.cursor.0 < (p.x + p.width) as f32
+            && self.cursor.1 < (p.y + p.height) as f32;
+        attention::AttentionPoint::from_output(
+            self.input.pointer[0],
+            self.input.pointer[1],
+            self.shown_size,
+            inside,
+        )
     }
 
     /// Characters typed (a key's text, or what an input method commits),
@@ -752,6 +861,7 @@ impl Play {
     pub fn wheel(&mut self, x: f32, y: f32) {
         if x != 0.0 || y != 0.0 {
             self.resting = false;
+            self.attention.on_wheel(x, y, (self.clock)());
         }
         self.input.wheel[0] += x;
         self.input.wheel[1] += y;
@@ -918,14 +1028,44 @@ impl Play {
                     .unwrap_or_else(|| displayed(session, &report));
                 let sound = sound(session, &report);
                 self.fault_place = None;
+                let frame_index = session.eval_frames;
+                self.attention
+                    .sync_frame(frame_index, view.window, view.scale, self.shown_size);
+                let mark_alive = self.attention.expire_mark(begun);
                 if self.hud {
                     self.update_hud_panel(session, &report, picture, &context);
+                } else if let Some(card) = &self.stage_card {
+                    self.panel_cache = None;
+                    self.panel = Some(hud::stage_card(card, view.scale.round().max(1.0) as u32));
+                } else if mark_alive
+                    && let Some(active) =
+                        self.attention
+                            .active_mark(&self.placement, self.shown_size, begun)
+                    && let Some(label) = self.attention.mark(begun).and_then(|m| m.label.as_deref())
+                {
+                    let scale = view.scale.round().max(1.0) as u32;
+                    let pill = hud::attention_pill(label, scale, (0, 0));
+                    let win_w = view.window[0].max(1.0) as u32;
+                    let win_h = view.window[1].max(1.0) as u32;
+                    let gap = (active.radius + 8.0 * scale as f32).round() as i32;
+                    let right_x = active.x.round() as i32 + gap;
+                    let px = if right_x + pill.width as i32 <= win_w as i32 {
+                        right_x.max(0) as u32
+                    } else {
+                        (active.x.round() as i32 - gap - pill.width as i32)
+                            .clamp(0, win_w.saturating_sub(pill.width) as i32)
+                            as u32
+                    };
+                    let py = (active.y.round() as i32 - (pill.height as i32) / 2)
+                        .clamp(0, win_h.saturating_sub(pill.height) as i32)
+                        as u32;
+                    let mut pill = pill;
+                    pill.origin = Some((px, py));
+                    self.panel_cache = None;
+                    self.panel = Some(pill);
                 } else {
                     self.panel_cache = None;
-                    self.panel = self
-                        .stage_card
-                        .as_ref()
-                        .map(|card| hud::stage_card(card, view.scale.round().max(1.0) as u32));
+                    self.panel = None;
                 }
                 // The frame's own work on the processor: all of it but its
                 // waits for the device, which are the device's time, not
@@ -965,6 +1105,7 @@ impl Play {
                     && self.input.wheel == [0.0, 0.0];
                 let clock_settled = self.paused() || !session.reads_clock_for(None);
                 self.resting = !self.hud
+                    && !mark_alive
                     && !self.replaying()
                     && self
                         .stage_card
@@ -1269,6 +1410,10 @@ impl Play {
             .preview
             .as_ref()
             .map_or("output".to_string(), ToString::to_string);
+        self.attention.on_preview(
+            self.preview.as_ref().map(ToString::to_string),
+            (self.clock)(),
+        );
         self.said.push(format!("previewing {view}"));
     }
 

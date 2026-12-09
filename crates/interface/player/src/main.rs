@@ -1066,7 +1066,39 @@ impl entelechy_protocol::Served for ServedRunner<'_> {
 
     fn own(&mut self, incoming: &entelechy_protocol::Incoming) -> Option<(String, bool)> {
         let (id, request) = incoming.parsed.as_ref().ok()?;
-        if request.get("op").and_then(Json::as_str) == Some("pause") {
+        let op = request.get("op").and_then(Json::as_str)?;
+        if op == "status" {
+            if let Err(error) = entelechy_protocol::ops::check(request) {
+                return Some((entelechy_protocol::envelope(id, Err(error)), false));
+            }
+            let view = self.0.view();
+            self.0.session.set_window(Some((view.window, view.scale)));
+            let result = entelechy_protocol::handle(&mut self.0.session, request).map(|mut ans| {
+                ans["attention"] = entelechy_protocol::attention::summary_json(&self.0.play);
+                ans
+            });
+            return Some((entelechy_protocol::envelope(id, result), false));
+        }
+        if op == "attention" {
+            if let Err(error) = entelechy_protocol::ops::check(request) {
+                return Some((entelechy_protocol::envelope(id, Err(error)), false));
+            }
+            let view = self.0.view();
+            self.0.session.set_window(Some((view.window, view.scale)));
+            let displayed = self.0.last_output();
+            let result = entelechy_protocol::attention::handle_window(
+                &mut self.0.session,
+                &mut self.0.play,
+                view,
+                displayed,
+                request,
+            );
+            if request.get("mark").is_some() && result.is_ok() {
+                self.0.play.wake();
+            }
+            return Some((entelechy_protocol::envelope(id, result), false));
+        }
+        if op == "pause" {
             if let Err(error) = entelechy_protocol::ops::check(request) {
                 return Some((entelechy_protocol::envelope(id, Err(error)), false));
             }

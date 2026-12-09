@@ -42,8 +42,9 @@ mod types;
 pub use cache::PreparedCacheStats;
 pub use later::Run;
 pub use placement::{
-    DEFAULT_SMALL, FEW_ELEMENTS, FEW_FRESH_BYTES, FEW_LONG_WORK, HOST_BOUND_ELEMENTS,
-    HOST_BOUND_WORK, MAX_SPARED_MULTIPLE, Placement, Routed, STATIC_PROMOTE_BYTES,
+    DEFAULT_SMALL, DEVICE_PROMOTE_BYTES, FEW_ELEMENTS, FEW_FRESH_BYTES, FEW_LONG_WORK,
+    GPU_BATCH_FRESH_BYTES, GPU_BATCH_MIN_ELEMENTS, HOST_BOUND_ELEMENTS, HOST_BOUND_WORK,
+    MAX_SPARED_MULTIPLE, Placement, Routed, STATIC_PROMOTE_BYTES,
 };
 pub use progress::{Preparing, Progress, Seed, Stage};
 pub use types::{
@@ -1229,6 +1230,7 @@ impl Runtime {
                         routed: None,
                     });
                     let outputs = held_to(version.manifest(), &mut self.host, outputs)?;
+                    self.placer.note_device_reads(&key, invocation);
                     self.placer.record_fresh(&outputs);
                     self.placer.made_by(key, &outputs);
                     return Ok(outputs);
@@ -1355,6 +1357,7 @@ impl Runtime {
         let key = self.placer.run_key(version, invocation);
         let result = held_to(version.manifest(), &mut self.host, outputs);
         if let Ok(ref handles) = result {
+            self.placer.note_device_reads(&key, invocation);
             self.placer.record_fresh(handles);
             self.placer.made_by(key, handles);
         }
@@ -1459,6 +1462,11 @@ impl Runtime {
                 if off.is_none() {
                     self.telemetry.held_on_device = held_on_device;
                 }
+                let host_forced = prefer_host
+                    || matches!(
+                        off.as_ref().map(|(_, _, why)| why),
+                        Some(Why::Declined { .. } | Why::Building { .. })
+                    );
                 if off.is_some() {
                     // The ordered backend reads Host memory, so resident
                     // Fields come back first.
@@ -1520,7 +1528,14 @@ impl Runtime {
                 self.placer.set_last_placement(placement);
                 let outputs = held_to(version.manifest(), &mut self.host, outputs)?;
                 if main {
+                    self.placer.note_device_reads(&key, invocation);
                     self.placer.record_fresh(&outputs);
+                } else {
+                    if host_forced {
+                        self.placer.note_host_needs(&key, invocation);
+                    }
+                    self.placer
+                        .record_ordered(&key, invocation, &outputs, &self.host);
                 }
                 self.placer.made_by(key, &outputs);
                 Ok(outputs)

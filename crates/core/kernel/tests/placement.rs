@@ -963,3 +963,349 @@ fn wide_fanout_sparing_is_capped_by_max_spared_multiple() {
         runtime.host_mut().release(made).unwrap();
     }
 }
+
+#[test]
+fn gpu_consumed_ordered_producer_promotes_to_device_and_chains_upstream() {
+    // Two `> FEW_ELEMENTS` producers (`512` Vec4 elements = 8 KiB >= DEVICE_PROMOTE_BYTES)
+    // sized under `small = 1_000 * typical` start on `"processor"`, while a heavy
+    // `5_000`-element GPU consumer reads the second producer. Single-frame
+    // transitive device affinity promotes both upstream producers onto `"device"`
+    // together on the very next evaluation, eliminating repeated Host->GPU uploads.
+    let mut runtime = Runtime::with_backends(
+        1 << 20,
+        Box::new(ResidentDevice),
+        Some(Box::new(Stub {
+            name: "processor",
+            device: false,
+        })),
+    );
+    let typical = constant("test.aff_a@1", 0).typical_work().max(1);
+    runtime.set_small(1_000 * typical);
+    let prod_a = runtime.load(constant("test.aff_a@1", 0), "").unwrap();
+    let prod_b = runtime.load(constant("test.aff_b@1", 1), "").unwrap();
+    let gpu_view = runtime.load(constant("test.aff_view@1", 1), "").unwrap();
+
+    let mut placements = Vec::new();
+    for _ in 0..4 {
+        runtime.begin_evaluation();
+        let a = runtime
+            .execute(&prod_a, &invocation(vec![], 512, 0))
+            .unwrap()[0];
+        let a_on = runtime.last_placement().unwrap().backend;
+        let b = runtime
+            .execute(&prod_b, &invocation(vec![a], 512, 0))
+            .unwrap()[0];
+        let b_on = runtime.last_placement().unwrap().backend;
+        let v = runtime
+            .execute(&gpu_view, &invocation(vec![b], 5_000, 0))
+            .unwrap()[0];
+        let v_on = runtime.last_placement().unwrap().backend;
+        placements.push((a_on, b_on, v_on));
+        runtime.host_mut().release(v).unwrap();
+        runtime.host_mut().release(b).unwrap();
+        runtime.host_mut().release(a).unwrap();
+    }
+
+    assert_eq!(placements[0], ("processor", "processor", "device"));
+    assert_eq!(placements[1], ("device", "device", "device"));
+    assert_eq!(placements[2], ("device", "device", "device"));
+    assert_eq!(placements[3], ("device", "device", "device"));
+}
+
+#[test]
+fn tiny_few_element_control_producer_stays_on_processor_when_read_by_device() {
+    // A 1-element control struct (`<= FEW_ELEMENTS`, 16 bytes) read by a heavy
+    // GPU consumer must stay on `"processor"` forever.
+    let mut runtime = Runtime::with_backends(
+        1 << 20,
+        Box::new(ResidentDevice),
+        Some(Box::new(Stub {
+            name: "processor",
+            device: false,
+        })),
+    );
+    let typical = constant("test.ctrl@1", 0).typical_work().max(1);
+    runtime.set_small(1_000 * typical);
+    let ctrl = runtime.load(constant("test.ctrl@1", 0), "").unwrap();
+    let gpu_view = runtime.load(constant("test.ctrl_view@1", 1), "").unwrap();
+
+    for eval in 0..5 {
+        runtime.begin_evaluation();
+        let c = runtime.execute(&ctrl, &invocation(vec![], 1, 0)).unwrap()[0];
+        assert_eq!(
+            runtime.last_placement().unwrap().backend,
+            "processor",
+            "1-element control node must stay on processor (eval {eval})"
+        );
+        let v = runtime
+            .execute(&gpu_view, &invocation(vec![c], 5_000, 0))
+            .unwrap()[0];
+        assert_eq!(runtime.last_placement().unwrap().backend, "device");
+        runtime.host_mut().release(v).unwrap();
+        runtime.host_mut().release(c).unwrap();
+    }
+}
+
+#[test]
+fn host_forced_reader_vetoes_device_promotion() {
+    // When a `512`-element (`8 KiB`) producer feeds both a GPU consumer and a
+    // `prefer_host` (`execute_for_host`) consumer, Host demand vetoes GPU
+    // promotion so the Field never bounces across PCIe.
+    let mut runtime = Runtime::with_backends(
+        1 << 20,
+        Box::new(ResidentDevice),
+        Some(Box::new(Stub {
+            name: "processor",
+            device: false,
+        })),
+    );
+    let typical = constant("test.veto_p@1", 0).typical_work().max(1);
+    runtime.set_small(1_000 * typical);
+    let prod = runtime.load(constant("test.veto_p@1", 0), "").unwrap();
+    let gpu_view = runtime.load(constant("test.veto_gpu@1", 1), "").unwrap();
+    let host_reader = runtime.load(constant("test.veto_host@1", 1), "").unwrap();
+
+    for eval in 0..5 {
+        runtime.begin_evaluation();
+        let p = runtime.execute(&prod, &invocation(vec![], 512, 0)).unwrap()[0];
+        assert_eq!(
+            runtime.last_placement().unwrap().backend,
+            "processor",
+            "host-forced consumer must veto device promotion (eval {eval})"
+        );
+        let v = runtime
+            .execute(&gpu_view, &invocation(vec![p], 5_000, 0))
+            .unwrap()[0];
+        assert_eq!(runtime.last_placement().unwrap().backend, "device");
+        let h = runtime
+            .execute_for_host(&host_reader, &invocation(vec![p], 32, 0))
+            .unwrap()[0];
+        assert_eq!(runtime.last_placement().unwrap().backend, "processor");
+        runtime.host_mut().release(h).unwrap();
+        runtime.host_mut().release(v).unwrap();
+        runtime.host_mut().release(p).unwrap();
+    }
+}
+
+#[test]
+fn gpu_batch_few_run_reading_large_inflight_weights_stays_on_device() {
+    // A 32-element (`>= GPU_BATCH_MIN_ELEMENTS`) long compute run (`work > FEW_LONG_WORK`)
+    // reading a 256 KiB (`> GPU_BATCH_FRESH_BYTES`) in-flight GPU weight buffer
+    // must stay on `"device"` rather than stalling and downloading 256 KiB.
+    let long_batch = entelechy_ir::validate(Module {
+        manifest: Manifest {
+            id: "test.long_batch@1".parse().unwrap(),
+            mode: Mode::Map,
+            requires: [Capability::FieldRead, Capability::FieldWrite]
+                .into_iter()
+                .collect(),
+            inputs: vec![Port {
+                name: "weights".into(),
+                ty: PortType::image(),
+            }],
+            params: vec![entelechy_ir::Param {
+                name: "which".into(),
+                ty: Type::Int,
+                default: Value::Int(0),
+            }],
+            outputs: vec![Port {
+                name: "out".into(),
+                ty: PortType::image(),
+            }],
+            memories: vec![],
+            budget: entelechy_ir::DEFAULT_BUDGET,
+        },
+        structs: vec![],
+        functions: vec![],
+        entry: Function {
+            name: "compute".into(),
+            args: vec![],
+            body: vec![
+                Instruction {
+                    id: ValueId(0),
+                    ty: Type::Vec4,
+                    op: Op::Const(Value::Vec4([1.0, 0.0, 0.0, 1.0])),
+                },
+                Instruction {
+                    id: ValueId(1),
+                    ty: Type::Vec4,
+                    op: Op::Loop {
+                        count: 4_000,
+                        bound: None,
+                        init: ValueId(0),
+                        until: None,
+                        body: entelechy_ir::Block {
+                            body: vec![Instruction {
+                                id: ValueId(2),
+                                ty: Type::Vec4,
+                                op: Op::Carried,
+                            }],
+                            result: ValueId(2),
+                        },
+                    },
+                },
+            ],
+            results: vec![ValueId(1)],
+            bindings: vec![],
+        },
+        merge: None,
+        init: None,
+    })
+    .unwrap();
+
+    struct BatchDevice;
+    impl Backend for BatchDevice {
+        fn name(&self) -> &'static str {
+            "device"
+        }
+        fn has_device(&self) -> bool {
+            true
+        }
+        fn prepare(&self, _: &Validated) -> Result<Box<dyn Prepared>, String> {
+            Ok(Box::new(Given([1.0, 0.0, 0.0, 1.0])))
+        }
+        fn execute(
+            &self,
+            _: &dyn Prepared,
+            module: &Validated,
+            invocation: &Invocation,
+            scope: &mut Scope<'_>,
+        ) -> Result<Vec<Handle>, ExecutionError> {
+            let port = &module.manifest.outputs[0];
+            let words = vec![0u32; invocation.domain.count() * port.ty.schema.value_words()];
+            Ok(vec![scope.adopt_resident(
+                port.ty.schema.clone(),
+                invocation.domain,
+                Box::new(words),
+            )?])
+        }
+        fn download(
+            &self,
+            device: &(dyn Any + Send + Sync),
+            byte_len: usize,
+        ) -> Result<Vec<u32>, String> {
+            let words = device.downcast_ref::<Vec<u32>>().unwrap();
+            Ok(words[..byte_len / 4].to_vec())
+        }
+    }
+
+    struct AnyBatchProcessor;
+    impl Backend for AnyBatchProcessor {
+        fn name(&self) -> &'static str {
+            "processor"
+        }
+        fn prepare(&self, _: &Validated) -> Result<Box<dyn Prepared>, String> {
+            Ok(Box::new(Given([0.0; 4])))
+        }
+        fn execute(
+            &self,
+            _: &dyn Prepared,
+            module: &Validated,
+            invocation: &Invocation,
+            scope: &mut Scope<'_>,
+        ) -> Result<Vec<Handle>, ExecutionError> {
+            let port = &module.manifest.outputs[0];
+            let words = vec![0u32; invocation.domain.count() * port.ty.schema.value_words()];
+            Ok(vec![scope.adopt_storage(
+                port.ty.schema.clone(),
+                invocation.domain,
+                words,
+            )?])
+        }
+    }
+
+    let mut runtime = Runtime::with_backends(
+        8 << 20,
+        Box::new(BatchDevice),
+        Some(Box::new(AnyBatchProcessor)),
+    );
+    let typical = constant("test.weights@1", 0).typical_work().max(1);
+    runtime.set_small(1_000 * typical);
+    let weights_k = runtime.load(constant("test.weights@1", 0), "").unwrap();
+    let batch_k = runtime.load(long_batch, "").unwrap();
+
+    runtime.begin_evaluation();
+    // 16,384 Vec4 elements = 256 KiB in-flight on device.
+    let w = runtime
+        .execute(&weights_k, &invocation(vec![], 16_384, 0))
+        .unwrap()[0];
+    assert_eq!(runtime.last_placement().unwrap().backend, "device");
+
+    // 32-element batch (`>= GPU_BATCH_MIN_ELEMENTS`) with work > FEW_LONG_WORK
+    // reading 256 KiB in-flight GPU weights must stay on device (zero download).
+    let out = runtime
+        .execute(&batch_k, &invocation(vec![w], 32, 0))
+        .unwrap()[0];
+    assert_eq!(
+        runtime.last_placement().unwrap().backend,
+        "device",
+        "32-element batch reading 256 KiB GPU weights must not stall/download to CPU"
+    );
+    assert!(
+        runtime.host().data(w).is_err(),
+        "GPU weights must remain device-only without download"
+    );
+    runtime.host_mut().release(out).unwrap();
+    runtime.host_mut().release(w).unwrap();
+}
+
+#[test]
+fn device_consumed_multi_hop_chain_promotes_all_hops_in_one_frame() {
+    let mut runtime = Runtime::with_backends(
+        1 << 20,
+        Box::new(ResidentDevice),
+        Some(Box::new(Stub {
+            name: "processor",
+            device: false,
+        })),
+    );
+    let typical = constant("test.hop_a@1", 0).typical_work().max(1);
+    runtime.set_small(4_096 * typical);
+    let hop_a = runtime.load(constant("test.hop_a@1", 0), "").unwrap();
+    let hop_b = runtime.load(constant("test.hop_b@1", 1), "").unwrap();
+    let hop_c = runtime.load(constant("test.hop_c@1", 1), "").unwrap();
+    let render = runtime.load(constant("test.hop_render@1", 1), "").unwrap();
+
+    // Frame 1: a -> b -> c all run on processor (each 512 * 16 B = 8 KiB),
+    // then large GPU render reads c. All three hops must promote at once.
+    runtime.begin_evaluation();
+    let a1 = runtime
+        .execute(&hop_a, &invocation(vec![], 512, 0))
+        .unwrap()[0];
+    assert_eq!(runtime.last_placement().unwrap().backend, "processor");
+    let b1 = runtime
+        .execute(&hop_b, &invocation(vec![a1], 512, 0))
+        .unwrap()[0];
+    assert_eq!(runtime.last_placement().unwrap().backend, "processor");
+    let c1 = runtime
+        .execute(&hop_c, &invocation(vec![b1], 512, 0))
+        .unwrap()[0];
+    assert_eq!(runtime.last_placement().unwrap().backend, "processor");
+    let r1 = runtime
+        .execute(&render, &invocation(vec![c1], 10_000, 0))
+        .unwrap()[0];
+    assert_eq!(runtime.last_placement().unwrap().backend, "device");
+
+    // Frame 2: ALL THREE hops (a, b, c) land on device immediately in one frame!
+    runtime.begin_evaluation();
+    let a2 = runtime
+        .execute(&hop_a, &invocation(vec![], 512, 0))
+        .unwrap()[0];
+    assert_eq!(runtime.last_placement().unwrap().backend, "device");
+    let b2 = runtime
+        .execute(&hop_b, &invocation(vec![a2], 512, 0))
+        .unwrap()[0];
+    assert_eq!(runtime.last_placement().unwrap().backend, "device");
+    let c2 = runtime
+        .execute(&hop_c, &invocation(vec![b2], 512, 0))
+        .unwrap()[0];
+    assert_eq!(runtime.last_placement().unwrap().backend, "device");
+    let r2 = runtime
+        .execute(&render, &invocation(vec![c2], 10_000, 0))
+        .unwrap()[0];
+    assert_eq!(runtime.last_placement().unwrap().backend, "device");
+
+    for h in [a1, b1, c1, r1, a2, b2, c2, r2] {
+        runtime.host_mut().release(h).unwrap();
+    }
+}

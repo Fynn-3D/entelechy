@@ -9,7 +9,7 @@ use std::process::ExitCode;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use entelechy_gpu::present::{Display, Overlay, Presenter};
+use entelechy_gpu::present::{Display, Overlay, Presenter, Reticle};
 use entelechy_graph::{Graph, NodeId};
 use entelechy_session::Session;
 use entelechy_session::audio_slice::AudioSlice;
@@ -179,12 +179,17 @@ impl<H: WindowHooks> WindowRunner<H> {
     /// Creates a new window runner around `session`, `play`, and `hooks`.
     pub fn new(
         session: Session,
-        play: Play,
+        mut play: Play,
         display: Option<Display>,
         gamepad: Option<Gamepad>,
         config: WindowConfig,
         hooks: H,
     ) -> Self {
+        play.set_pointer_mode(match config.pointer_mode {
+            PointerMode::Free => "free",
+            PointerMode::Hold => "hold",
+            PointerMode::Lock => "lock",
+        });
         Self {
             session,
             play,
@@ -215,6 +220,11 @@ impl<H: WindowHooks> WindowRunner<H> {
             modifiers: ModifiersState::empty(),
             composing: false,
         }
+    }
+
+    /// Last presented output Field Handle, if any.
+    pub fn last_output(&self) -> Option<entelechy_kernel::Handle> {
+        self.last_output
     }
 
     /// Current physical window dimensions, scale factor, and audio queue state.
@@ -385,7 +395,10 @@ impl<H: WindowHooks> WindowRunner<H> {
             return false;
         };
         let empty = BTreeMap::new();
-        let Some(snapshot) = self.session.capture_audio_snapshot(&slice, &empty) else {
+        let Some(snapshot) = self
+            .session
+            .capture_audio_snapshot_live(&slice, &empty, true)
+        else {
             return false;
         };
         let mut known_externals = BTreeMap::new();
@@ -490,8 +503,11 @@ impl<H: WindowHooks> WindowRunner<H> {
         }
 
         let snapshot = self.sound_worker.as_ref().and_then(|worker| {
-            self.session
-                .capture_audio_snapshot(worker.slice(), worker.known_externals())
+            self.session.capture_audio_snapshot_live(
+                worker.slice(),
+                worker.known_externals(),
+                false,
+            )
         });
         let Some(snapshot) = snapshot else {
             self.stop_sound_worker();
@@ -613,17 +629,40 @@ impl<H: WindowHooks> WindowRunner<H> {
         }
     }
 
+    fn overlay(play: &Play) -> Option<Overlay<'_>> {
+        let reticle = play.active_reticle().map(|m| Reticle {
+            x: m.x,
+            y: m.y,
+            radius: m.radius,
+            alpha: m.alpha,
+        });
+        match (play.panel(), reticle) {
+            (Some(panel), reticle) => Some(Overlay {
+                pixels: &panel.pixels,
+                width: panel.width,
+                height: panel.height,
+                centered: panel.centered,
+                origin: panel.origin,
+                reticle,
+            }),
+            (None, Some(reticle)) => Some(Overlay {
+                pixels: &[],
+                width: 0,
+                height: 0,
+                centered: false,
+                origin: None,
+                reticle: Some(reticle),
+            }),
+            (None, None) => None,
+        }
+    }
+
     fn show_blank_overlay(&mut self) -> bool {
         if let (Some(window), Some(presenter), Some(display)) =
             (&self.window, &mut self.presenter, &self.display)
         {
             let size = window.inner_size();
-            let overlay = self.play.panel().map(|panel| Overlay {
-                pixels: &panel.pixels,
-                width: panel.width,
-                height: panel.height,
-                centered: panel.centered,
-            });
+            let overlay = Self::overlay(&self.play);
             window.pre_present_notify();
             return display
                 .present_blank(presenter, size.width, size.height, overlay)
@@ -637,12 +676,7 @@ impl<H: WindowHooks> WindowRunner<H> {
             (&self.window, &mut self.presenter, &self.display)
         {
             let size = window.inner_size();
-            let overlay = self.play.panel().map(|panel| Overlay {
-                pixels: &panel.pixels,
-                width: panel.width,
-                height: panel.height,
-                centered: panel.centered,
-            });
+            let overlay = Self::overlay(&self.play);
             if let Some(output) = self.last_output
                 && let Some((device, width, height, encoding)) = self.session.on_device(output)
             {
@@ -676,12 +710,7 @@ impl<H: WindowHooks> WindowRunner<H> {
         {
             let size = window.inner_size();
             if let Some(display) = &self.display {
-                let overlay = self.play.panel().map(|panel| Overlay {
-                    pixels: &panel.pixels,
-                    width: panel.width,
-                    height: panel.height,
-                    centered: panel.centered,
-                });
+                let overlay = Self::overlay(&self.play);
                 window.pre_present_notify();
                 match display.present(
                     presenter,
@@ -784,6 +813,9 @@ impl<H: WindowHooks> WindowRunner<H> {
             size.height,
             &mut buffer,
         );
+        if let Some(mark) = self.play.active_reticle() {
+            hud::stamp_reticle(mark, &mut buffer, size.width, size.height);
+        }
         if let Some(panel) = self.play.panel() {
             hud::stamp(panel, &mut buffer, size.width, size.height);
         }
@@ -944,10 +976,13 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                     self.play.pointer(position.x as f32, position.y as f32);
                 }
             }
-            WindowEvent::Focused(false) => {
-                self.swallowed_button = None;
-                self.let_go();
-                self.play.release_all();
+            WindowEvent::Focused(focused) => {
+                self.play.focused(focused);
+                if !focused {
+                    self.swallowed_button = None;
+                    self.let_go();
+                    self.play.release_all();
+                }
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 let held = state == ElementState::Pressed;

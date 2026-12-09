@@ -1083,12 +1083,55 @@ impl WgpuBackend {
                 )
             })
             .collect();
-        // A scatter that emits combines into its target as the entry
-        // runs, so the target is made, and bound, here.
+        // A scatter that emits combines into its target as the entry runs, so
+        // the target is made (or stolen in place from a unique unread base)
+        // and bound here.
+        let mut target_in_place = false;
         let target = match module.manifest.mode {
             Mode::Scatter { base, .. } if pipeline.emits => {
                 let count = scope.size(invocation.inputs[base as usize])?.count();
-                Some((base, count, self.target_buffer(count, output_words)))
+                let base_idx = base as usize;
+                let base_direct = !pipeline.packed.iter().any(|g| g.contains(&base_idx))
+                    && !pipeline.textured.contains(&base_idx);
+                let stolen = if base_direct
+                    && !pipeline.reads_scatter_base
+                    && let (Some(scatter), Some(base_buffer)) =
+                        (pipeline.scatter.as_ref(), input_buffers[base_idx].as_ref())
+                {
+                    self.try_consume_scatter_base(
+                        scope,
+                        invocation.inputs[base_idx],
+                        base_buffer,
+                        scatter,
+                        true,
+                        false,
+                        count,
+                        output_words,
+                    )
+                } else {
+                    None
+                };
+                if let Some(stolen) = stolen {
+                    target_in_place = true;
+                    // WebGPU forbids binding the same buffer as both read-only
+                    // (`INPUT_BINDING + base`) and read-write (`EMIT_BINDING`)
+                    // in the same compute pass. Because `!reads_scatter_base`
+                    // proves the shader never reads `in{base}`, substitute a
+                    // tiny 16-byte placeholder at the unused read slot.
+                    let dummy = self
+                        .spare
+                        .take(&self.device, 16, wgpu::BufferUsages::STORAGE);
+                    let base_binding = wgsl::INPUT_BINDING + base;
+                    for (binding, buf) in &mut bound_inputs {
+                        if *binding == base_binding {
+                            *buf = dummy.clone();
+                        }
+                    }
+                    temp_buffers.push(dummy);
+                    Some((base, count, stolen))
+                } else {
+                    Some((base, count, self.target_buffer(count, output_words)))
+                }
             }
             _ => None,
         };
@@ -1343,12 +1386,17 @@ impl WgpuBackend {
                     scatter,
                     buffer,
                     highs.as_ref(),
-                    input_buffers[*base as usize]
-                        .as_ref()
-                        .expect("scatter base holds a storage buffer"),
+                    if target_in_place {
+                        buffer
+                    } else {
+                        input_buffers[*base as usize]
+                            .as_ref()
+                            .expect("scatter base holds a storage buffer")
+                    },
                     &context_slice,
                     *count,
                     output_words,
+                    target_in_place,
                 );
             }
             // A narrow output whose elements share words is stored by atomic

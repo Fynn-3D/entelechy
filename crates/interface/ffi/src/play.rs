@@ -307,6 +307,8 @@ pub unsafe extern "C" fn entelechy_play_present(
             width: panel.width,
             height: panel.height,
             centered: panel.centered,
+            origin: panel.origin,
+            reticle: None,
         });
         match s.present_on(&canvas, picture, overlay) {
             Ok(Some((placement, size))) => {

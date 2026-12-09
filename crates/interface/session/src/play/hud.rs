@@ -150,8 +150,10 @@ pub struct Panel {
     pub height: u32,
     /// The pixels, row by row.
     pub pixels: Vec<u32>,
-    /// Whether the panel is centered in the window instead of placed at `(0, 0)`.
+    /// Whether the panel is centered in the window instead of placed at `(0, 0)` / `origin`.
     pub centered: bool,
+    /// Optional top-left anchor `(x, y)` in physical window pixels when `centered` is false.
+    pub origin: Option<(u32, u32)>,
 }
 
 /// Content of the centered Entelechy boot and empty-stage card, matching the
@@ -269,6 +271,7 @@ pub fn lines_at_least(texts: &[String], scale: u32, columns: usize) -> Panel {
         height,
         pixels,
         centered: false,
+        origin: None,
     }
 }
 
@@ -653,21 +656,129 @@ pub fn stage_card(card: &StageCard, scale: u32) -> Panel {
         height: card_h,
         pixels,
         centered: true,
+        origin: None,
     }
 }
 
-/// Stamps the panel into the top-left (or center when `panel.centered`) of a
-/// `0x00RRGGBB` frame, clipped.
-pub fn stamp(panel: &Panel, frame: &mut [u32], frame_width: u32, frame_height: u32) {
-    let ox = if panel.centered {
-        frame_width.saturating_sub(panel.width) / 2
-    } else {
+/// Renders a crisp obsidian + Solar-Gold co-creation attention label pill
+/// anchored at `origin` beside an active AI reticle.
+pub fn attention_pill(label: &str, scale: u32, origin: (u32, u32)) -> Panel {
+    let s = scale.max(1);
+    let chars: Vec<char> = label
+        .trim()
+        .chars()
+        .take(40)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    let pad_x = 5 * s;
+    let pad_y = 3 * s;
+    let text_w = if chars.is_empty() {
         0
+    } else {
+        (chars.len() as u32 * CELL.0 - 1) * s
     };
-    let oy = if panel.centered {
-        frame_height.saturating_sub(panel.height) / 2
+    let width = text_w + pad_x * 2;
+    let height = 7 * s + pad_y * 2;
+    const BG: u32 = 0x0010_141C;
+    const BORDER: u32 = 0x00FF_B000;
+    const TEXT: u32 = 0x00FF_F4D6;
+    let mut pixels = vec![BG; (width * height) as usize];
+    for x in 0..width {
+        for b in 0..s {
+            pixels[(b * width + x) as usize] = BORDER;
+            pixels[((height - 1 - b) * width + x) as usize] = BORDER;
+        }
+    }
+    for y in 0..height {
+        for b in 0..s {
+            pixels[(y * width + b) as usize] = BORDER;
+            pixels[(y * width + width - 1 - b) as usize] = BORDER;
+        }
+    }
+    draw_at(&chars, &mut pixels, width, pad_x, pad_y, s, TEXT);
+    Panel {
+        width,
+        height,
+        pixels,
+        centered: false,
+        origin: Some(origin),
+    }
+}
+
+/// Stamps an anti-aliased Solar-Gold co-creation attention reticle into a
+/// CPU-blitted `0x00RRGGBB` frame buffer.
+pub fn stamp_reticle(
+    mark: super::attention::ActiveMark,
+    frame: &mut [u32],
+    frame_width: u32,
+    frame_height: u32,
+) {
+    if mark.alpha <= 0.001 || mark.radius <= 1.0 || frame_width == 0 || frame_height == 0 {
+        return;
+    }
+    let r = mark.radius;
+    let px = (r / 18.0).max(1.0);
+    let reach = (r * 1.55).ceil() as i32;
+    let cx = mark.x;
+    let cy = mark.y;
+    let x0 = ((cx.floor() as i32) - reach).max(0) as u32;
+    let y0 = ((cy.floor() as i32) - reach).max(0) as u32;
+    let x1 = ((cx.ceil() as i32) + reach)
+        .min(frame_width as i32 - 1)
+        .max(0) as u32;
+    let y1 = ((cy.ceil() as i32) + reach)
+        .min(frame_height as i32 - 1)
+        .max(0) as u32;
+    let smoothstep = |e0: f32, e1: f32, x: f32| {
+        let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    for y in y0..=y1 {
+        let dy = y as f32 + 0.5 - cy;
+        let row = y as usize * frame_width as usize;
+        for x in x0..=x1 {
+            let dx = x as f32 + 0.5 - cx;
+            let d = dx.hypot(dy);
+            if d > r * 1.55 {
+                continue;
+            }
+            let outer = 1.0 - smoothstep(0.95 * px, 2.05 * px, (d - r).abs());
+            let inner = (1.0 - smoothstep(0.65 * px, 1.65 * px, (d - r * 0.50).abs())) * 0.65;
+            let dot_c = 1.0 - smoothstep(1.35 * px, 2.35 * px, d);
+            let on_axis = (1.0 - smoothstep(0.70 * px, 1.60 * px, dx.abs()))
+                .max(1.0 - smoothstep(0.70 * px, 1.60 * px, dy.abs()));
+            let ticks = if d >= r * 0.72 && d <= r * 1.32 {
+                on_axis * 0.90
+            } else {
+                0.0
+            };
+            let ink = outer.max(inner).max(dot_c).max(ticks).clamp(0.0, 1.0) * mark.alpha;
+            let halo = (-((d - r) / (3.4 * px)).powi(2)).exp() * 0.36 * mark.alpha;
+            if ink <= 0.001 && halo <= 0.001 {
+                continue;
+            }
+            let p = frame[row + x as usize];
+            let br = ((p >> 16) & 0xFF) as f32 / 255.0 * (1.0 - halo);
+            let bg = ((p >> 8) & 0xFF) as f32 / 255.0 * (1.0 - halo);
+            let bb = (p & 0xFF) as f32 / 255.0 * (1.0 - halo);
+            let mix = |a: f32, b: f32| ((a + (b - a) * ink).clamp(0.0, 1.0) * 255.0).round() as u32;
+            frame[row + x as usize] = (mix(br, 1.0) << 16) | (mix(bg, 0.70) << 8) | mix(bb, 0.06);
+        }
+    }
+}
+
+/// Stamps the panel into the top-left (or center when `panel.centered`, or
+/// `panel.origin` when given) of a `0x00RRGGBB` frame, clipped.
+pub fn stamp(panel: &Panel, frame: &mut [u32], frame_width: u32, frame_height: u32) {
+    let (ox, oy) = if panel.centered {
+        (
+            frame_width.saturating_sub(panel.width) / 2,
+            frame_height.saturating_sub(panel.height) / 2,
+        )
+    } else if let Some((x, y)) = panel.origin {
+        (x.min(frame_width), y.min(frame_height))
     } else {
-        0
+        (0, 0)
     };
     let width = panel.width.min(frame_width.saturating_sub(ox)) as usize;
     let height = panel.height.min(frame_height.saturating_sub(oy)) as usize;

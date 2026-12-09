@@ -16,6 +16,7 @@
 #![warn(missing_docs)]
 
 mod answers;
+pub mod attention;
 mod create;
 pub mod envelope;
 mod fields;
@@ -142,6 +143,7 @@ pub fn handle(session: &mut Session, request: &Json) -> Result<Json, Json> {
         "solve" => solve::solve(session, &request),
         "pin" => fields::pin(session, &request),
         "unpin" => fields::unpin(session, &request),
+        "attention" => attention::handle_headless(session, &request),
         "quit" => Ok(json!({ "bye": true })),
         other => {
             let near = entelechy_language::nearest(other, ops::names());
@@ -3157,6 +3159,175 @@ output energy <- e.e;
             .expect("MCP protocol_tools must expose `solve`");
         assert!(solve_tool.input_schema["properties"]["constraints"].is_object());
         assert!(solve_tool.input_schema["properties"]["pins"].is_object());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_attention_tracks_human_focus_probes_fields_crops_png_and_marks_reticle() {
+        let dir = std::env::temp_dir().join(format!(
+            "entelechy-protocol-attention-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("scene.esn"),
+            r#"
+node cam: kernel {
+    requires { field.write; }
+    output result: Rows<Vec3>;
+    domain = 1;
+    compute { return vec3(1.5, 2.25, -6.75); }
+}
+node view: kernel {
+    requires { field.write; }
+    output color: Image;
+    output depth: Grid<Float>;
+    domain = vec2(64, 64);
+    compute {
+        let u = coord().x / 64.0;
+        let v = coord().y / 64.0;
+        return { color: vec4(u, v, 0.25, 1.0), depth: 1.0 + u * 10.0 + v * 20.0 };
+    }
+}
+output result <- view.color;
+output depth <- view.depth;
+output cam <- cam.result;
+"#,
+        )
+        .unwrap();
+        let mut session = Session::open(
+            &dir.join("scene.esn"),
+            None,
+            entelechy_session::DEFAULT_BUDGET_WORDS,
+        );
+        let mut play = entelechy_session::play::Play::new(|| 10.0);
+        let view = entelechy_session::play::View {
+            window: [640.0, 640.0],
+            scale: 2.0,
+            rate: 0.0,
+            queued: 0,
+        };
+        let shown = match play.frame(&mut session, view) {
+            entelechy_session::play::Frame::Shown(shown) => shown,
+            _ => panic!("expected shown frame"),
+        };
+        assert!(play.confirm(&mut session));
+        play.landed(
+            Some(entelechy_session::play::Placement {
+                x: 0,
+                y: 0,
+                width: 640,
+                height: 640,
+            }),
+            (64, 64),
+        );
+
+        // Simulate human hover, clean click at (320, 160) -> output (32, 16), then focus loss.
+        play.pointer(320.0, 160.0);
+        play.button(0, true);
+        play.button(0, false);
+        play.wheel(0.0, 1.5);
+        play.focused(false);
+
+        let summary = crate::attention::summary_json(&play);
+        assert_eq!(summary["focused"], false);
+        assert_eq!(summary["last_click"]["at"], json!([32.0, 16.0]));
+        assert!(summary["seq"].as_u64().unwrap() >= 3);
+
+        // Full two-way attention op: probe click + extra nodes + 32x32 PNG crop + live reticle mark.
+        let req = json!({
+            "op": "attention",
+            "probe": true,
+            "crop": 32,
+            "nodes": ["view.depth", "cam"],
+            "mark": { "target": "click", "label": "Gem Highlight", "ttl_s": 5.0 },
+        });
+        assert!(ops::check(&req).is_ok());
+        let ans = crate::attention::handle_window(
+            &mut session,
+            &mut play,
+            view,
+            Some(shown.picture),
+            &req,
+        )
+        .expect("window attention op succeeds");
+        assert_eq!(ans["window"], true);
+        assert_eq!(ans["probe"]["source"], "click");
+        assert_eq!(ans["probe"]["pixel"], json!([32, 16]));
+        assert_eq!(ans["probe"]["rgba"][0], json!(0.5));
+        assert_eq!(ans["probe"]["rgba"][1], json!(0.25));
+        assert_eq!(ans["probe"]["nodes"]["view.depth"]["at"], json!([32, 16]));
+        assert_eq!(ans["probe"]["nodes"]["view.depth"]["value"], json!(11.0));
+        assert_eq!(
+            ans["probe"]["nodes"]["cam"]["value"],
+            json!({ "x": 1.5, "y": 2.25, "z": -6.75 })
+        );
+        assert_eq!(ans["crop"]["width"], 32);
+        assert_eq!(ans["crop"]["height"], 32);
+        assert_eq!(ans["crop"]["format"], "png");
+        let crop_b64 = ans["crop"]["data"].as_str().unwrap();
+        let crop_bytes = entelechy_formats::base64::unbase64(crop_b64).unwrap();
+        assert_eq!(&crop_bytes[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(ans["mark"]["label"], "Gem Highlight");
+        assert!(play.active_reticle().is_some());
+
+        // Clear the AI reticle cleanly.
+        let cleared = crate::attention::handle_window(
+            &mut session,
+            &mut play,
+            view,
+            Some(shown.picture),
+            &json!({ "op": "attention", "mark": null }),
+        )
+        .unwrap();
+        assert!(cleared.get("mark").is_none());
+        assert!(play.active_reticle().is_none());
+
+        // Verify MCP tool schema exposes `attention` AND promotes `crop.data` to native `image/png`.
+        struct LocalAttentionHost(Session);
+        impl crate::mcp::McpHost for LocalAttentionHost {
+            fn call_tool(&mut self, name: &str, arguments: &Json) -> Result<Json, Json> {
+                let mut req = serde_json::Map::new();
+                req.insert("op".to_owned(), json!(name));
+                if let Some(obj) = arguments.as_object() {
+                    for (k, v) in obj {
+                        req.insert(k.clone(), v.clone());
+                    }
+                }
+                handle(&mut self.0, &Json::Object(req))
+            }
+
+            fn resources(&self) -> Vec<crate::mcp::ResourceSpec> {
+                Vec::new()
+            }
+
+            fn read_resource(&mut self, _uri: &str) -> Result<(String, &'static str), Json> {
+                Err(json!({ "message": "unused" }))
+            }
+        }
+        let mut host = LocalAttentionHost(session);
+        let reply = crate::mcp::handle_message(
+            &mut host,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": {
+                    "name": "attention",
+                    "arguments": { "at": [32, 16], "probe": true, "crop": 32 }
+                }
+            }),
+        )
+        .expect("mcp reply");
+        let content = reply["result"]["content"].as_array().unwrap();
+        assert!(
+            content
+                .iter()
+                .any(|c| c["type"] == "image" && c["mimeType"] == "image/png"),
+            "attention crop must be promoted to native MCP image/png block: {reply}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

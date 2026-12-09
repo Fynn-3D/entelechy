@@ -441,7 +441,7 @@ pub fn operations() -> Vec<Operation> {
             "status",
             "The session at a glance.",
             vec![],
-            "backend, scene, watched, kernels (published Kernels), natives (the backend's native operations), nodes, loaded (whether a scene is), refused (why not, when not), failing (why the last frame failed, or null), revision (moved by every change but running), frame (the frames committed since that revision), fusion, grants, memory (`used` and `budget`, the Host's bytes; `cold`, the nodes whose outputs are let go, made again when read; where the bytes are: `host`, `device`, `kept` (resident Fields' Host copies), `spare`, `loose` (Fields nothing holds), `backends` (what each keeps of its own) and `top`, the largest Fields with what holds each), last_frame (read-only facts from the latest frame: `frame_ms`, `nodes_ms`, `device_ms`, `uploaded_bytes`, `downloaded_bytes`, `fused_groups`, `refused`, and per-node `nodes` sorted slowest-first; null before the first frame), ir_cache (process-wide validated IR cache counters: `entries`, `memory_hits`, `disk_hits`, `misses`, `pack_seeded`), prepared_cache (semantic `IrHash` backend pipeline dedup counters: `hits`, `misses`, `main_entries`, `ordered_entries`), universe (when multiverse is active: `head_branch`, `head_node`, `world_hash`, `branches`, `nodes`), organ (when mounted over an organ overlay: `id`, `title`, `source`, `base_files_count`, `editable_defaults`, `overlay_files`, optional `guide`, and optional `seeded_ir_modules`), versions (`entelechy`, `api`, `language`, `ir`, `package`)",
+            "backend, scene, watched, kernels (published Kernels), natives (the backend's native operations), nodes, loaded (whether a scene is), refused (why not, when not), failing (why the last frame failed, or null), revision (moved by every change but running), frame (the frames committed since that revision), fusion, grants, memory (`used` and `budget`, the Host's bytes; `cold`, the nodes whose outputs are let go, made again when read; where the bytes are: `host`, `device`, `kept` (resident Fields' Host copies), `spare`, `loose` (Fields nothing holds), `backends` (what each keeps of its own) and `top`, the largest Fields with what holds each), last_frame (read-only facts from the latest frame: `frame_ms`, `nodes_ms`, `device_ms`, `uploaded_bytes`, `downloaded_bytes`, `fused_groups`, `refused`, and per-node `nodes` sorted slowest-first; null before the first frame), ir_cache (process-wide validated IR cache counters: `entries`, `memory_hits`, `disk_hits`, `misses`, `pack_seeded`), prepared_cache (semantic `IrHash` backend pipeline dedup counters: `hits`, `misses`, `main_entries`, `ordered_entries`), universe (when multiverse is active: `head_branch`, `head_node`, `world_hash`, `branches`, `nodes`), organ (when mounted over an organ overlay: `id`, `title`, `source`, `base_files_count`, `editable_defaults`, `overlay_files`, optional `guide`, and optional `seeded_ir_modules`), attention (when served from a live Player window: `window`, `output`, `scale`, `focused`, `paused`, `hud`, `preview`, `pointer`, `pointer_uv`, `last_click`, `last_drag`, `active_age_s`, `seq`, `mark`), versions (`entelechy`, `api`, `language`, `ir`, `package`)",
         ),
         op(
             "kernels",
@@ -1184,6 +1184,82 @@ pub fn operations() -> Vec<Operation> {
             "Lets fusion have a pinned node back.",
             vec![needs("node", Ty::Str, "the node")],
             "unpinned",
+        ),
+        op(
+            "attention",
+            "Inspects shared human-AI viewport focus (live pointer, clicks, drags, scroll, keys, preview, pause, recent events), probes exact pixel colors and node Fields at the focus spot with an optional magnified PNG crop, and places or clears a live Solar-Gold visual reticle on the Player overlay without modifying the scene.",
+            vec![
+                may(
+                    "since",
+                    Ty::Int,
+                    "only return `recent` interaction events with sequence number greater than `since`",
+                ),
+                may(
+                    "probe",
+                    Ty::Bool,
+                    "sample exact RGBA/sRGB/hex pixel color at the resolved focus point (default false)",
+                ),
+                may(
+                    "target",
+                    Ty::Words(&["click", "pointer", "mark"]),
+                    "which live focus point to probe or crop (`click`, `pointer`, or `mark`; defaults to most recent click, else active mark, else pointer)",
+                ),
+                may(
+                    "at",
+                    Ty::Numbers(&["x", "y"]),
+                    "explicit output pixel coordinate `[x, y]` to probe or crop",
+                ),
+                may(
+                    "uv",
+                    Ty::Numbers(&["u", "v"]),
+                    "explicit normalized viewport coordinate `[u, v]` in `[0, 1]` to probe or crop",
+                ),
+                may(
+                    "nodes",
+                    Ty::List(Box::new(Ty::Str)),
+                    "additional scene `node` or `node.port` Fields to sample at the focus coordinate (e.g. `[\"view.depth\", \"cam\"]`)",
+                ),
+                may(
+                    "crop",
+                    Ty::Int,
+                    "square magnified crop size in output pixels (32..=512) centered on the focus point with targeting ticks, returned as PNG",
+                ),
+                may(
+                    "mark",
+                    Ty::Either(vec![
+                        Ty::Null,
+                        Ty::Record(vec![
+                            may(
+                                "at",
+                                Ty::Numbers(&["x", "y"]),
+                                "output pixel coordinate `[x, y]` for the reticle",
+                            ),
+                            may(
+                                "uv",
+                                Ty::Numbers(&["u", "v"]),
+                                "normalized coordinate `[u, v]` in `[0, 1]` for the reticle",
+                            ),
+                            may(
+                                "target",
+                                Ty::Words(&["click", "pointer"]),
+                                "snap reticle to the human's latest `click` or current `pointer`",
+                            ),
+                            may(
+                                "label",
+                                Ty::Str,
+                                "short text label (up to 40 chars) displayed beside the reticle",
+                            ),
+                            may(
+                                "ttl_s",
+                                Ty::Num,
+                                "reticle lifetime in seconds (0.5..=60.0, default 6.0; 0 keeps it visible until cleared)",
+                            ),
+                        ]),
+                    ]),
+                    "place a live Solar-Gold visual reticle on the Player overlay, or `null` to clear it",
+                ),
+            ],
+            "window (bool), window_size, output_size, scale, focused, paused, time, hud, preview, pointer_mode, pointer, dwell_s, buttons, keys, dragging, last_click, last_drag, last_wheel, last_key, active_age_s, seq, recent, mark, optional `probe` (`pixel`, `rgba`, `srgb8`, `hex`, `nodes`), and optional `crop` (`width`, `height`, `origin`, `center`, `format`: \"png\", `data`)",
         ),
         op(
             "quit",

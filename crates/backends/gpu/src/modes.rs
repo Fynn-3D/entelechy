@@ -513,7 +513,8 @@ impl WgpuBackend {
         current
     }
 
-    /// The target made ready for pairs: the base copied into it, or,
+    /// The target made ready for pairs: the base copied into it (unless
+    /// `in_place` already stole the base buffer directly as `target`), or,
     /// where the plan compares its words with atomics, the base's words
     /// turned into ordered keys as they are written into it.
     #[allow(clippy::too_many_arguments)]
@@ -527,6 +528,7 @@ impl WgpuBackend {
         context_slice: &crate::batch::UniformSlice,
         count: usize,
         words: usize,
+        in_place: bool,
     ) {
         // A whole sum's high words start as the base's signs.
         if let (
@@ -568,7 +570,15 @@ impl WgpuBackend {
             keys: Some(keys), ..
         } = scatter
         else {
-            encoder.copy_buffer_to_buffer(base_buffer, 0, target, 0, (count * words * 4) as u64);
+            if !in_place {
+                encoder.copy_buffer_to_buffer(
+                    base_buffer,
+                    0,
+                    target,
+                    0,
+                    (count * words * 4) as u64,
+                );
+            }
             return;
         };
         let keys = &keys.from_base;
@@ -641,10 +651,11 @@ impl WgpuBackend {
     }
 
     /// Takes ownership of a sole-consumer scatter base's resident storage
-    /// buffer in place when the evaluator authorized moving it and the scatter
-    /// plan only writes the target after the map pass has finished reading all
-    /// inputs. Marks the source [`DeviceImage`] moved so dropping it does not
-    /// return the live buffer to [`Spare`].
+    /// buffer in place when the evaluator authorized moving it and either the
+    /// scatter plan writes the target only after the map pass finishes or an
+    /// emitting scatter never reads elements of `base`. Marks the source
+    /// [`DeviceImage`] moved so dropping it does not return the live buffer
+    /// to [`Spare`].
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn try_consume_scatter_base(
         &self,
@@ -653,10 +664,11 @@ impl WgpuBackend {
         base_buffer: &wgpu::Buffer,
         scatter: &Scatter,
         emits: bool,
+        reads_scatter_base: bool,
         target_count: usize,
         output_words: usize,
     ) -> Option<wgpu::Buffer> {
-        if emits {
+        if emits && reads_scatter_base {
             return None;
         }
         let in_place_safe = matches!(
@@ -664,7 +676,6 @@ impl WgpuBackend {
             Scatter::Sorted { .. }
                 | Scatter::Parallel {
                     keys: None,
-                    totals: None,
                     halves: None,
                     ..
                 }
@@ -747,7 +758,23 @@ impl WgpuBackend {
         );
         let (target, highs) = match (target, in_place_target) {
             (Some(target), _) => (target, highs),
-            (None, Some(stolen)) => (stolen, None),
+            (None, Some(stolen)) => {
+                let highs = whole.then(|| self.target_buffer(target_count, output_words));
+                if highs.is_some() {
+                    self.prepare_target(
+                        encoder,
+                        scatter,
+                        &stolen,
+                        highs.as_ref(),
+                        &stolen,
+                        context_slice,
+                        target_count,
+                        output_words,
+                        true,
+                    );
+                }
+                (stolen, highs)
+            }
             (None, None) => {
                 let target = self.target_buffer(target_count, output_words);
                 let highs = whole.then(|| self.target_buffer(target_count, output_words));
@@ -760,6 +787,7 @@ impl WgpuBackend {
                     context_slice,
                     target_count,
                     output_words,
+                    false,
                 );
                 (target, highs)
             }

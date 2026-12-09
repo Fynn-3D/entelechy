@@ -573,7 +573,11 @@ fn expand_one_grad(
         }
     }
 
-    // 5. Emit output node(s) for each requested target port.
+    // 5. Alias or emit output node(s) for each requested target port.
+    //    When the target cotangent already comes from a graph node (the normal
+    //    case), record a zero-copy port alias instead of synthesizing a
+    //    full-field identity copy Kernel. Only fall back to an identity node if
+    //    the cotangent is directly an External input.
     let single_result = targets.len() == 1 && targets[0].0 == "result";
     for (out_port_name, target_src) in &targets {
         let (cot_source, shape, schema) = match target_src {
@@ -647,6 +651,18 @@ fn expand_one_grad(
                 }
             }
         };
+
+        if let Source::Node {
+            node: src_node,
+            port: src_port,
+        } = cot_source
+        {
+            port_aliases.insert(
+                (grad_node.id.clone(), out_port_name.clone()),
+                (src_node, src_port),
+            );
+            continue;
+        }
 
         let id_ver = get_or_prepare_identity(cache, runtime, shape, &schema)?;
         let out_node_id = if single_result {

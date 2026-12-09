@@ -60,6 +60,22 @@ pub const HOST_BOUND_WORK: u64 = 16_000_000;
 /// heavy GPU compute onto the ordered CPU/JIT backend.
 pub const MAX_SPARED_MULTIPLE: u64 = 8;
 
+/// Minimum byte size of a Field produced on the ordered (CPU/JIT) backend
+/// whose consumption by a main-backend (GPU) run promotes its `> FEW_ELEMENTS`
+/// producer onto the GPU on subsequent evaluations, eliminating per-frame
+/// Host->GPU upload churn across neural training, AD, and rendering chains.
+pub const DEVICE_PROMOTE_BYTES: u64 = 4_096;
+
+/// Minimum element count for a `<= FEW_ELEMENTS` batch run (such as a compact
+/// 16–64 probe neural loss evaluation) to stay on the GPU rather than flushing
+/// and downloading large (`> GPU_BATCH_FRESH_BYTES`) in-flight GPU inputs.
+pub const GPU_BATCH_MIN_ELEMENTS: u64 = 16;
+
+/// Maximum in-flight GPU input bytes a `GPU_BATCH_MIN_ELEMENTS..=FEW_ELEMENTS`
+/// long run may pull back to the ordered backend; larger GPU-resident inputs
+/// (such as neural weight tables) stay on the GPU with zero download stall.
+pub const GPU_BATCH_FRESH_BYTES: u64 = 64 * 1024;
+
 /// The runs placement remembers what their readers spared, past which
 /// it forgets them all ([`crate::Runtime::begin_evaluation`]).
 const MAX_SPARED: usize = 1 << 14;
@@ -192,6 +208,27 @@ pub(crate) struct Placer {
     /// and ran any of them: beside `small`, the operations it may take and
     /// go to the ordered backend.
     spared: hash::QuickMap<RunKey, u64>,
+    /// Fields made on the ordered (CPU/JIT) backend in this evaluation, with
+    /// their producing run key and byte size.
+    made_on_ordered: hash::QuickMap<Handle, (RunKey, u64)>,
+    /// Fields made on the ordered backend in the previous evaluation (so `<~`
+    /// feedback edges read on the GPU also promote their ordered producer).
+    prev_made_on_ordered: hash::QuickMap<Handle, (RunKey, u64)>,
+    /// Upstream `>= DEVICE_PROMOTE_BYTES` ordered producers read by each
+    /// ordered run in this evaluation, enabling single-frame transitive
+    /// promotion of an entire GPU-consumed chain without hop-by-hop stutter.
+    ordered_deps: hash::QuickMap<RunKey, Vec<RunKey>>,
+    /// Same ordered dependency edges from the previous evaluation (`<~`).
+    prev_ordered_deps: hash::QuickMap<RunKey, Vec<RunKey>>,
+    /// Ordered producers whose `>= DEVICE_PROMOTE_BYTES` outputs were read by
+    /// a main-backend (GPU) run in this evaluation.
+    device_wants: hash::QuickSet<RunKey>,
+    /// Producers whose outputs were required on the Host (`prefer_host`,
+    /// declined, or building) in this evaluation; vetoes device promotion.
+    host_needs: hash::QuickSet<RunKey>,
+    /// Settled set of `> FEW_ELEMENTS` runs promoted onto the GPU because a
+    /// GPU consumer reads their outputs directly (avoiding per-frame uploads).
+    device_wanted: hash::QuickSet<RunKey>,
     /// Where the last execution ran, and why when off the main backend.
     last_placement: Option<Placement>,
     /// The Kernels whose runs go to the ordered backend while the main one
@@ -211,6 +248,13 @@ impl Default for Placer {
             spare_targets: Vec::new(),
             sparing: hash::QuickMap::default(),
             spared: hash::QuickMap::default(),
+            made_on_ordered: hash::QuickMap::default(),
+            prev_made_on_ordered: hash::QuickMap::default(),
+            ordered_deps: hash::QuickMap::default(),
+            prev_ordered_deps: hash::QuickMap::default(),
+            device_wants: hash::QuickSet::default(),
+            host_needs: hash::QuickSet::default(),
+            device_wanted: hash::QuickSet::default(),
             last_placement: None,
             shown_while_building: BTreeSet::new(),
         }
@@ -247,11 +291,26 @@ impl Placer {
         self.prev_fresh.remove(&handle);
     }
 
-    /// Starts an evaluation: rotates `fresh` into `prev_fresh` and settles
-    /// per-run spared budgets from the previous evaluation.
+    /// Starts an evaluation: rotates `fresh` into `prev_fresh`, settles
+    /// per-run spared budgets, and promotes GPU-consumed ordered producers.
     pub(crate) fn begin_evaluation(&mut self) {
         std::mem::swap(&mut self.prev_fresh, &mut self.fresh);
         self.fresh.clear();
+        std::mem::swap(&mut self.prev_made_on_ordered, &mut self.made_on_ordered);
+        self.made_on_ordered.clear();
+        std::mem::swap(&mut self.prev_ordered_deps, &mut self.ordered_deps);
+        self.ordered_deps.clear();
+        for key in self.device_wants.drain() {
+            if !self.host_needs.contains(&key) {
+                self.device_wanted.insert(key);
+            }
+        }
+        for key in self.host_needs.drain() {
+            self.device_wanted.remove(&key);
+        }
+        if self.device_wanted.len() > MAX_SPARED {
+            self.device_wanted.clear();
+        }
         // What the last evaluation's readers spared each run it made. A
         // run none of whose readers ran keeps what they spared it before:
         // readers passed by, their inputs found unchanged, have not
@@ -464,8 +523,12 @@ impl Placer {
         let budget = self.small.saturating_add(spared);
         let alone = is_few_domain || work <= budget;
         let spare = alone.then(|| budget.saturating_sub(work));
-        let few =
-            is_few_domain && (fresh == 0 || (work > FEW_LONG_WORK && fresh <= FEW_FRESH_BYTES));
+        let max_few_fresh = if elements >= GPU_BATCH_MIN_ELEMENTS {
+            GPU_BATCH_FRESH_BYTES
+        } else {
+            FEW_FRESH_BYTES
+        };
+        let few = is_few_domain && (fresh == 0 || (work > FEW_LONG_WORK && fresh <= max_few_fresh));
         if few {
             return SizedOff {
                 why: Some(Why::Few {
@@ -491,6 +554,17 @@ impl Placer {
             return SizedOff {
                 why: Some(Why::Small { elements, work }),
                 spare,
+                held_on_device: 0,
+            };
+        }
+        // If a GPU consumer repeatedly reads this `> FEW_ELEMENTS` producer's
+        // output (`>= DEVICE_PROMOTE_BYTES`), run it directly on the GPU so
+        // dynamic neural weights, gradients, and intermediate Fields never
+        // bounce across PCIe every frame.
+        if !prefer_host && self.device_wanted.contains(key) {
+            return SizedOff {
+                why: None,
+                spare: None,
                 held_on_device: 0,
             };
         }
@@ -552,6 +626,113 @@ impl Placer {
             self.made.insert(output, (key.clone(), false));
         }
         self.made.insert(first, (key, false));
+    }
+
+    /// Records `outputs` made on the ordered (CPU/JIT) backend together with
+    /// their byte size and upstream ordered dependencies so a GPU consumer
+    /// reading them promotes the whole upstream chain in one evaluation.
+    pub(crate) fn record_ordered(
+        &mut self,
+        key: &RunKey,
+        invocation: &Invocation,
+        outputs: &[Handle],
+        host: &Host,
+    ) {
+        let mut recorded_large = false;
+        for &output in outputs {
+            let bytes = match (host.schema(output), host.domain(output)) {
+                (Ok(schema), Ok(domain)) => schema.storage_words(domain.count()) as u64 * 4,
+                _ => 0,
+            };
+            if bytes >= DEVICE_PROMOTE_BYTES {
+                self.made_on_ordered.insert(output, (key.clone(), bytes));
+                recorded_large = true;
+            }
+        }
+        if recorded_large {
+            let mut deps: Vec<RunKey> = Vec::new();
+            for input in &invocation.inputs {
+                let producer = self
+                    .made_on_ordered
+                    .get(input)
+                    .or_else(|| self.prev_made_on_ordered.get(input));
+                if let Some((up, bytes)) = producer
+                    && *bytes >= DEVICE_PROMOTE_BYTES
+                    && up != key
+                    && !deps.contains(up)
+                {
+                    deps.push(up.clone());
+                }
+            }
+            if !deps.is_empty() {
+                let entry = self.ordered_deps.entry(key.clone()).or_default();
+                for up in deps {
+                    if !entry.contains(&up) {
+                        entry.push(up);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Notes that a main-backend (GPU) run read `invocation.inputs`; any
+    /// `>= DEVICE_PROMOTE_BYTES` input produced on the ordered backend in this
+    /// or the previous evaluation marks its producer and transitively upstream
+    /// ordered `>= DEVICE_PROMOTE_BYTES` producers for GPU residency at once.
+    pub(crate) fn note_device_reads(&mut self, own: &RunKey, invocation: &Invocation) {
+        let mut worklist: Vec<RunKey> = Vec::new();
+        for input in &invocation.inputs {
+            let producer = self
+                .made_on_ordered
+                .get(input)
+                .or_else(|| self.prev_made_on_ordered.get(input));
+            if let Some((key, bytes)) = producer
+                && *bytes >= DEVICE_PROMOTE_BYTES
+                && key != own
+                && !self.host_needs.contains(key)
+            {
+                worklist.push(key.clone());
+            }
+        }
+        while let Some(cur) = worklist.pop() {
+            if self.host_needs.contains(&cur) || !self.device_wants.insert(cur.clone()) {
+                continue;
+            }
+            for deps in [
+                self.ordered_deps.get(&cur),
+                self.prev_ordered_deps.get(&cur),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                for up in deps {
+                    if up != own && !self.host_needs.contains(up) && !self.device_wants.contains(up)
+                    {
+                        worklist.push(up.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    /// Notes that a Host-bound run (`prefer_host`, declined, or building)
+    /// requires `invocation.inputs` in Host memory, vetoing GPU promotion of
+    /// their producers.
+    pub(crate) fn note_host_needs(&mut self, own: &RunKey, invocation: &Invocation) {
+        for input in &invocation.inputs {
+            let key = self
+                .made
+                .get(input)
+                .map(|(k, _)| k)
+                .or_else(|| self.made_on_ordered.get(input).map(|(k, _)| k))
+                .or_else(|| self.prev_made_on_ordered.get(input).map(|(k, _)| k));
+            if let Some(key) = key
+                && key != own
+            {
+                self.host_needs.insert(key.clone());
+                self.device_wants.remove(key);
+            }
+        }
     }
 }
 

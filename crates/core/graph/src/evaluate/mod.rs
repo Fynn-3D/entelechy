@@ -662,8 +662,8 @@ impl Evaluator {
         &mut self.adjoint_cache
     }
 
-    /// Resolves a multi-port `grad` node's `(node, port)` to its expanded
-    /// concrete `(node, "result")` when active.
+    /// Resolves a `grad` node's `(node, port)` to its expanded concrete
+    /// `(node, port)` when active.
     pub fn resolve_port_alias(&self, node: &NodeId, port: &str) -> Option<(NodeId, String)> {
         self.expanded_adjoint
             .as_ref()?
@@ -671,6 +671,45 @@ impl Evaluator {
             .port_aliases
             .get(&(node.clone(), port.to_owned()))
             .cloned()
+    }
+
+    /// Expands any aliased `grad` node ids in `ids` to also include their
+    /// concrete backing nodes in the active expanded graph.
+    pub(super) fn expand_aliased_nodes(
+        &self,
+        ids: impl IntoIterator<Item = NodeId>,
+    ) -> BTreeSet<NodeId> {
+        let mut out: BTreeSet<NodeId> = ids.into_iter().collect();
+        if let Some(entry) = &self.expanded_adjoint {
+            let mut extra = Vec::new();
+            for ((orig, _), (target, _)) in &entry.expanded.port_aliases {
+                if out.contains(orig) {
+                    extra.push(target.clone());
+                }
+            }
+            out.extend(extra);
+        }
+        out
+    }
+
+    /// Effective pinned set over the active expanded graph (including concrete
+    /// backing nodes of pinned `grad` nodes).
+    pub(super) fn effective_pinned(&self) -> BTreeSet<NodeId> {
+        self.expand_aliased_nodes(self.pinned.iter().cloned())
+    }
+
+    /// Whether `id` is directly pinned or backs a pinned `grad` node.
+    pub(super) fn is_effectively_pinned(&self, id: &NodeId) -> bool {
+        if self.pinned.contains(id) {
+            return true;
+        }
+        self.expanded_adjoint.as_ref().is_some_and(|entry| {
+            entry
+                .expanded
+                .port_aliases
+                .iter()
+                .any(|((orig, _), (target, _))| target == id && self.pinned.contains(orig))
+        })
     }
 
     /// Expands any `.esn` `grad` nodes in `graph`, reusing the cached
@@ -1056,40 +1095,45 @@ impl Evaluator {
             // through what is awake: found once for the graph in `shape`,
             // its pins and the nodes asleep.
             Demand::Frame => {
+                let eff_pins = self.effective_pinned();
                 if let Some(known) = &self.frame_needed
-                    && known.pins == self.pinned
+                    && known.pins == eff_pins
                     && known.asleep == *asleep
                 {
                     return Some(Arc::clone(&known.read));
                 }
-                let read = Arc::new(graph.read_awake(self.pinned.iter().cloned(), asleep));
+                let read = Arc::new(graph.read_awake(eff_pins.iter().cloned(), asleep));
                 self.frame_needed = Some(FrameReach {
-                    pins: self.pinned.clone(),
+                    pins: eff_pins,
                     asleep: asleep.clone(),
                     read: Arc::clone(&read),
                 });
                 return Some(read);
             }
             Demand::State(demand) => {
+                let eff_demand = self.expand_aliased_nodes(demand.iter().cloned());
                 if let Some(known) = &self.state_needed
-                    && known.demand == *demand
+                    && known.demand == eff_demand
                     && known.asleep == *asleep
                 {
                     return Some(Arc::clone(&known.read));
                 }
-                let read = Arc::new(graph.read_state_awake(demand.iter().cloned(), asleep));
+                let read = Arc::new(graph.read_state_awake(eff_demand.iter().cloned(), asleep));
                 self.state_needed = Some(StateReach {
-                    demand: demand.clone(),
+                    demand: eff_demand,
                     asleep: asleep.clone(),
                     read: Arc::clone(&read),
                 });
                 return Some(read);
             }
-            Demand::For(demand) => demand,
+            Demand::For(demand) => self.expand_aliased_nodes(demand.iter().cloned()),
             Demand::Read(readers) => {
                 let at = graph.index();
                 let mut needed = BTreeSet::new();
-                let mut frontier: Vec<NodeId> = readers.iter().cloned().collect();
+                let mut frontier: Vec<NodeId> = self
+                    .expand_aliased_nodes(readers.iter().cloned())
+                    .into_iter()
+                    .collect();
                 while let Some(id) = frontier.pop() {
                     let Some(node) = at.get(&id).map(|at| &graph.nodes[*at]) else {
                         continue;
@@ -1110,8 +1154,8 @@ impl Evaluator {
             }
             Demand::Materialize { target, refresh } => {
                 let at = graph.index();
-                let mut needed = BTreeSet::from([target.clone()]);
-                let mut frontier = vec![target.clone()];
+                let mut needed = self.expand_aliased_nodes(std::iter::once(target.clone()));
+                let mut frontier: Vec<NodeId> = needed.iter().cloned().collect();
                 while let Some(id) = frontier.pop() {
                     let Some(node) = at.get(&id).map(|at| &graph.nodes[*at]) else {
                         continue;
@@ -1146,7 +1190,7 @@ impl Evaluator {
             }
         };
         let at = graph.index();
-        let mut needed: BTreeSet<NodeId> = demand.clone();
+        let mut needed: BTreeSet<NodeId> = demand;
         // State: its producer must run, and its initial source is read
         // until the first commit.
         for node in &graph.nodes {
@@ -1389,8 +1433,12 @@ impl Evaluator {
             let mut pending = Vec::new();
             // What is asked for by name is made, though let go cold.
             let asked = match demand {
-                Demand::For(demand) | Demand::State(demand) => demand.clone(),
-                Demand::Materialize { target, .. } => BTreeSet::from([target.clone()]),
+                Demand::For(demand) | Demand::State(demand) => {
+                    self.expand_aliased_nodes(demand.iter().cloned())
+                }
+                Demand::Materialize { target, .. } => {
+                    self.expand_aliased_nodes(std::iter::once(target.clone()))
+                }
                 _ => BTreeSet::new(),
             };
             // A frame or state step leans on the last when nothing it was

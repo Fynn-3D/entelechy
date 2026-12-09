@@ -1347,15 +1347,20 @@ impl Backend for WgpuBackend {
                 let base_buffer = input_buffers[base as usize]
                     .as_ref()
                     .expect("scatter base holds a storage buffer");
-                let in_place = self.try_consume_scatter_base(
-                    scope,
-                    invocation.inputs[base as usize],
-                    base_buffer,
-                    scatter,
-                    pipeline.emits,
-                    output_domain.count(),
-                    output_words,
-                );
+                let in_place = if target.is_some() {
+                    None
+                } else {
+                    self.try_consume_scatter_base(
+                        scope,
+                        invocation.inputs[base as usize],
+                        base_buffer,
+                        scatter,
+                        pipeline.emits,
+                        pipeline.reads_scatter_base,
+                        output_domain.count(),
+                        output_words,
+                    )
+                };
                 self.combine(
                     encoder.as_mut().expect("scatter holds encoder"),
                     scatter,

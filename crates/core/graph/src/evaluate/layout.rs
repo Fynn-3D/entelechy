@@ -568,10 +568,11 @@ impl Evaluator {
         {
             return Arc::clone(&known.layout);
         }
+        let eff_pinned = self.effective_pinned();
         let layout = Arc::new(Layout::new(
             graph,
             groups,
-            &self.pinned,
+            &eff_pinned,
             needed.map(|needed| needed.as_ref()),
             runtime,
         ));
