@@ -457,3 +457,103 @@ kernel refac.buggy@3 {
     let bad_eq = prove_equivalent(&m_naive, &m_buggy, SaturateLimits::default());
     assert!(bad_eq.verdict.is_disproved(), "{bad_eq:?}");
 }
+
+#[test]
+fn three_backends_hybrid_constraint_solve_with_gpu_grad_and_egraph_hotswap() {
+    use entelechy_session::{Limits, Session, SessionSolveRequest, SolveStatus};
+
+    let dir = std::env::temp_dir().join(format!("entelechy-3backend-peak3-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let scene_path = dir.join("scene.esn");
+    std::fs::write(
+        &scene_path,
+        r#"
+param k1: Float = 2.0;
+param k2: Float = 8.0;
+
+kernel p3.energy@1 {
+    requires { field.write; }
+    param a: Float = 2.0;
+    param b: Float = 8.0;
+    output e: Rows<Float>;
+    compute {
+        let unit = sin(a) * sin(a) + cos(a) * cos(a);
+        return a * a + 3.0 * b + (unit - 1.0);
+    }
+}
+
+node e: p3.energy@1 {
+    domain = 1;
+    a = k1;
+    b = k2;
+}
+
+output energy <- e.e;
+"#,
+    )
+    .unwrap();
+
+    for backend in ["cpu", "jit", "gpu"] {
+        let Ok(runtime) = Session::runtime_for(backend, Limits::default()) else {
+            continue;
+        };
+        let mut session = Session::open_with(&scene_path, None, runtime);
+        session.sync();
+        assert!(session.graph().is_some(), "{backend}: scene must load");
+
+        // 1. E-Graph algebraic optimization + formal equivalence proof + live hot-swap!
+        let kid: entelechy_ir::KernelId = "p3.energy@1".parse().unwrap();
+        let opt = session
+            .optimize_kernel_egraph(
+                &kid,
+                RewriteMode::Algebraic,
+                SaturateLimits::default(),
+                true,
+            )
+            .unwrap();
+        assert!(opt.applied, "{backend}: expected live hot-swap: {opt:?}");
+        assert!(
+            opt.instructions_after < opt.instructions_before,
+            "{backend}: expected fewer instructions after E-Graph collapse"
+        );
+        assert!(opt.equivalence.verdict.is_proved());
+
+        // 2. Hybrid symbolic conservation (`k1 + k2 == 10`) + live GPU/JIT/CPU `output(energy) == 42`
+        //    solved using Peak 1 reverse-mode AD `Session::grad`!
+        let solved = session
+            .solve_constraints(
+                &Context::default(),
+                &SessionSolveRequest {
+                    constraints: vec![
+                        "k1 + k2 == 10.0".into(),
+                        "output(energy) == 42.0".into(),
+                        "k1 >= 0.0".into(),
+                    ],
+                    apply: true,
+                    tolerance: 1e-4,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            solved.result.status,
+            SolveStatus::Solved,
+            "{backend}: hybrid solve must converge: {solved:?}"
+        );
+        assert!(
+            solved.used_adjoint,
+            "{backend}: hybrid solve must use Peak 1 AD grad"
+        );
+
+        session.evaluate(&Context::default()).unwrap();
+        let h = session.output(Some("energy")).unwrap();
+        let val = f32::from_bits(session.field(h).unwrap().values()[0]);
+        assert!(
+            (val - 42.0).abs() < 1e-3,
+            "{backend}: live output after apply must be 42.0, got {val}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

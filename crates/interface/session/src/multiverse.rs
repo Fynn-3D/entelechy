@@ -1231,7 +1231,7 @@ impl Session {
         Ok(out)
     }
 
-    fn apply_param_direct(&mut self, name: &str, value: Value) -> Result<(), String> {
+    pub(super) fn apply_param_direct(&mut self, name: &str, value: Value) -> Result<(), String> {
         match &mut self.backing {
             #[cfg(feature = "documents")]
             Backing::Documents(_) => {
@@ -1246,7 +1246,10 @@ impl Session {
         }
     }
 
-    fn replace_params_direct(&mut self, params: &BTreeMap<String, Value>) -> Result<(), String> {
+    pub(super) fn replace_params_direct(
+        &mut self,
+        params: &BTreeMap<String, Value>,
+    ) -> Result<(), String> {
         match &mut self.backing {
             #[cfg(feature = "documents")]
             Backing::Documents(_) => {

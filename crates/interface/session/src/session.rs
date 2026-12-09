@@ -20,7 +20,9 @@ mod docs;
 mod grad;
 #[cfg(feature = "documents")]
 mod inspect;
+pub(crate) mod prove;
 mod saves;
+pub(crate) mod solve;
 #[cfg(feature = "documents")]
 mod time;
 

@@ -1075,6 +1075,105 @@ pub fn operations() -> Vec<Operation> {
             "action-specific payload: `status` (head, branches, sharing, prepared_cache), `tree` (DAG nodes and branches), `commit`/`fork`/`checkout`/`merge` (universe summary), `step` (branch, universe, steps_ran, sharing), `diff` (semantic IrHash kernel diffs, param diffs, and CoW shared vs diverged state ports), or `drop` (freed_nodes, released_handles, sharing)",
         ),
         op(
+            "prove",
+            "Proves compile-time safety and symbolic conservation laws on a Kernel, checks E-Graph equivalence against another Kernel or candidate source, or runs cost-guided E-Graph optimization with optional atomic hot-swap.",
+            vec![
+                may(
+                    "action",
+                    Ty::Words(&["kernel", "equivalent", "optimize"]),
+                    "what to prove: `kernel` (default, safety/bounds/conservation certificate), `equivalent` (compare `kernel` with `other` or `source`), or `optimize` (E-Graph rewrite + equivalence proof)",
+                ),
+                needs(
+                    "kernel",
+                    Ty::Str,
+                    "published Kernel id (e.g. `econ.transfer@1`)",
+                ),
+                may(
+                    "other",
+                    Ty::Str,
+                    "second published Kernel id for `action: \"equivalent\"`",
+                ),
+                may(
+                    "source",
+                    Ty::Str,
+                    "candidate `.ent` Kernel source for `action: \"equivalent\"` (compiled without publishing)",
+                ),
+                may(
+                    "invariants",
+                    Ty::List(Box::new(Ty::Str)),
+                    "conservation or inequality invariants to prove (e.g. `next.alice + next.bob == ledger.alice + ledger.bob`, `out >= 0.0`)",
+                ),
+                may(
+                    "assumptions",
+                    Ty::Map("name", Box::new(Ty::Numbers(&["min", "max"]))),
+                    "optional `[min, max]` range assumptions for named inputs or params",
+                ),
+                may(
+                    "mode",
+                    Ty::Words(&["exact", "algebraic"]),
+                    "rewrite regime for `action: \"optimize\"`: `exact` (bit-identical) or `algebraic` (default)",
+                ),
+                may(
+                    "apply",
+                    Ty::Bool,
+                    "for `action: \"optimize\"`: atomically hot-swap the proven-equivalent optimized IR into the live runtime",
+                ),
+                may(
+                    "max_iters",
+                    Ty::Int,
+                    "E-Graph saturation iteration cap (1..=64)",
+                ),
+                may(
+                    "max_nodes",
+                    Ty::Int,
+                    "E-Graph e-node budget cap (64..=200000)",
+                ),
+            ],
+            "action-specific proof certificate: `kernel` (semantic_hash, no_div_zero, finite_output, output_bounds, reduce_laws, invariants), `equivalent` (verdict, alpha_identical, per_output), or `optimize` (changed, applied, instructions_before/after, rules_fired, equivalence)",
+        ),
+        op(
+            "solve",
+            "Synthesizes a directed causal DAG from declarative bidirectional constraints (`==`, `<=`, `>=`) and solves all free variables, using reverse-mode GPU `grad` for live `output(...)` probes.",
+            vec![
+                needs(
+                    "constraints",
+                    Ty::List(Box::new(Ty::Str)),
+                    "bidirectional equations/inequalities over params and optional `output(name[.field][@idx])` probes",
+                ),
+                may(
+                    "pins",
+                    Ty::Map("var", Box::new(Ty::Num)),
+                    "pinned variable values held fixed (causal direction reverses automatically when pins change)",
+                ),
+                may(
+                    "free",
+                    Ty::List(Box::new(Ty::Str)),
+                    "explicit free variables to solve (defaults to every unpinned variable in `constraints`)",
+                ),
+                may(
+                    "apply",
+                    Ty::Bool,
+                    "atomically apply solved scene parameters to the live session when converged",
+                ),
+                may(
+                    "max_iters",
+                    Ty::Int,
+                    "maximum nonlinear iterations per coupled stage (default 120)",
+                ),
+                may(
+                    "tolerance",
+                    Ty::Num,
+                    "maximum acceptable constraint violation (default 1e-5)",
+                ),
+                may(
+                    "time",
+                    Ty::Num,
+                    "optional session time for live `output(...)` probes",
+                ),
+            ],
+            "status (`solved` | `infeasible` | `max_iterations`), values, applied_params, used_adjoint, oracle_evals, max_violation, iterations, causal_plan (synthesized DAG stages), and per_constraint residuals",
+        ),
+        op(
             "pin",
             "Keeps a node materialized so `read` can see it.",
             vec![needs("node", Ty::Str, "the node")],

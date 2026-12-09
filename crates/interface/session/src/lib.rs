@@ -64,6 +64,16 @@ pub use entelechy_gpu::Wait;
 pub use entelechy_graph::adjoint::{
     GradSeed, GradTarget, GraphAdjointError, GraphGradients, SeedSpec,
 };
+pub use entelechy_graph::constraint::{
+    CausalStage, Constraint, ConstraintOp, ConstraintResidual, OutputRef, SolveResult, SolveStatus,
+    StageKind,
+};
+pub use entelechy_ir::egraph::{
+    EquivalenceResult, ProofVerdict, ReduceLawsProof, RewriteMode, SaturateLimits,
+};
+pub use entelechy_ir::proof::{
+    Interval, InvariantProof, OutputBound, ProofAssumptions, ProofCertificate, ScalarBound,
+};
 pub use multiverse::{
     DEFAULT_BRANCH, KernelAlphaEquiv, KernelDiff, MultiverseSharing, MultiverseStatus,
     MultiverseTree, StateDivergence, UniverseDiff, UniverseDropResult, UniverseId, UniverseNode,
@@ -71,6 +81,8 @@ pub use multiverse::{
 };
 #[cfg(feature = "documents")]
 pub use options::{SessionOptions, environment_packages};
+pub use session::prove::EGraphOptimizeOutcome;
+pub use session::solve::{SessionSolveRequest, SessionSolveResult};
 
 /// The world at one moment, taken for its caller to keep
 /// ([`Session::snapshot`]).

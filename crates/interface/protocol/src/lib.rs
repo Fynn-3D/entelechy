@@ -25,8 +25,10 @@ mod inspect;
 pub mod mcp;
 pub mod ops;
 pub mod organ;
+mod prove;
 mod request;
 mod run;
+mod solve;
 mod transport;
 mod trial;
 mod universe;
@@ -136,6 +138,8 @@ pub fn handle(session: &mut Session, request: &Json) -> Result<Json, Json> {
         "trace" => fields::trace(session, &request),
         "grad" => grad::grad(session, &request),
         "universe" => universe::universe(session, &request),
+        "prove" => prove::prove(session, &request),
+        "solve" => solve::solve(session, &request),
         "pin" => fields::pin(session, &request),
         "unpin" => fields::unpin(session, &request),
         "quit" => Ok(json!({ "bye": true })),
@@ -2756,6 +2760,403 @@ kernel law.f@1 {
             .expect("MCP protocol_tools must expose `universe`");
         assert!(uni_tool.input_schema["properties"]["action"].is_object());
         assert!(uni_tool.input_schema["properties"]["params"].is_object());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof_carrying_economy_equivalence_and_egraph_hotswap_over_protocol() {
+        let dir =
+            std::env::temp_dir().join(format!("entelechy-protocol-prove-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let scene_path = dir.join("scene.esn");
+        std::fs::write(
+            &scene_path,
+            r#"
+struct Ledger { alice: Float; bob: Float; }
+
+kernel econ.init@1 {
+    requires { field.write; }
+    output out: Rows<Ledger>;
+    compute {
+        return Ledger { alice: 100.0 + float(element()), bob: 50.0 };
+    }
+}
+
+kernel econ.transfer@1 {
+    requires { field.read; field.write; }
+    input ledger: Rows<Ledger>;
+    param amt: Float = 10.0;
+    output next: Rows<Ledger>;
+    compute {
+        let l = sample(ledger);
+        return Ledger { alice: l.alice - amt, bob: l.bob + amt };
+    }
+}
+
+kernel opt.heavy@1 {
+    requires { field.write; }
+    param k: Float = 2.5;
+    param b: Float = 1.5;
+    output out: Rows<Float>;
+    compute {
+        let x = 0.25 + float(element()) * 0.15;
+        let trig = sin(x) * sin(x) + cos(x) * cos(x);
+        let prod = k * x + k * b;
+        return trig + prod + (x / 4.0);
+    }
+}
+
+node init: econ.init@1 { domain = 8; }
+node xfer: econ.transfer@1 { ledger <- init.out; }
+node heavy: opt.heavy@1 { domain = 8; }
+
+output ledger <- xfer.next;
+output heavy_out <- heavy.out;
+"#,
+        )
+        .unwrap();
+
+        let runtime = Session::runtime_for("cpu", entelechy_session::Limits::default()).unwrap();
+        let mut session = Session::open_with(&scene_path, None, runtime);
+        session.sync();
+
+        // 1. Prove exact currency conservation on `econ.transfer@1`.
+        let cert = handle(
+            &mut session,
+            &json!({
+                "op": "prove",
+                "action": "kernel",
+                "kernel": "econ.transfer@1",
+                "invariants": ["next.alice + next.bob == ledger.alice + ledger.bob"]
+            }),
+        )
+        .unwrap();
+        assert_eq!(cert["no_div_zero"]["status"], "proved");
+        assert_eq!(cert["finite_output"]["status"], "proved");
+        assert_eq!(
+            cert["invariants"][0]["verdict"]["status"], "proved",
+            "clean ledger must prove conservation: {cert}"
+        );
+
+        // 2. Catch money-duplication exploit via `action: "equivalent"` BEFORE publishing!
+        let exploit_check = handle(
+            &mut session,
+            &json!({
+                "op": "prove",
+                "action": "equivalent",
+                "kernel": "econ.transfer@1",
+                "source": r#"
+kernel econ.transfer@1 {
+    struct Ledger { alice: Float; bob: Float; }
+    requires { field.read; field.write; }
+    input ledger: Rows<Ledger>;
+    param amt: Float = 10.0;
+    output next: Rows<Ledger>;
+    compute {
+        let l = sample(ledger);
+        return Ledger { alice: l.alice - amt, bob: l.bob + amt + 1.0 };
+    }
+}
+"#
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            exploit_check["equivalence"]["verdict"]["status"], "disproved",
+            "exploit candidate must be disproved with counterexample: {exploit_check}"
+        );
+
+        // 3. Prove mathematical equivalence of a simplified refactor of `opt.heavy@1`.
+        let refac_check = handle(
+            &mut session,
+            &json!({
+                "op": "prove",
+                "action": "equivalent",
+                "kernel": "opt.heavy@1",
+                "source": r#"
+kernel opt.heavy@1 {
+    requires { field.write; }
+    param k: Float = 2.5;
+    param b: Float = 1.5;
+    output out: Rows<Float>;
+    compute {
+        let x = 0.25 + float(element()) * 0.15;
+        return 1.0 + k * (x + b) + x * 0.25;
+    }
+}
+"#
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            refac_check["equivalence"]["verdict"]["status"], "proved",
+            "refactored heavy kernel must prove equivalent: {refac_check}"
+        );
+
+        // 4. Evaluate before E-Graph optimization, run `action: "optimize"` with `apply: true`,
+        //    and verify instruction reduction + live hot-swap + identical numerical output!
+        handle(&mut session, &json!({ "op": "evaluate" })).unwrap();
+        let before_vals: Vec<f64> = handle(
+            &mut session,
+            &json!({ "op": "read", "output": "heavy_out", "from": 0, "count": 8 }),
+        )
+        .unwrap()["values"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_f64().unwrap())
+            .collect();
+
+        let opt = handle(
+            &mut session,
+            &json!({
+                "op": "prove",
+                "action": "optimize",
+                "kernel": "opt.heavy@1",
+                "mode": "algebraic",
+                "apply": true
+            }),
+        )
+        .unwrap();
+        assert_eq!(opt["applied"], true, "{opt}");
+        assert_eq!(opt["changed"], true, "{opt}");
+        assert!(
+            opt["instructions_after"].as_u64().unwrap()
+                < opt["instructions_before"].as_u64().unwrap(),
+            "E-Graph optimization must strictly reduce instructions: {opt}"
+        );
+        assert!(
+            opt["generation_after"].as_u64().unwrap() > opt["generation_before"].as_u64().unwrap(),
+            "apply: true must atomically advance Kernel generation: {opt}"
+        );
+        assert_eq!(opt["equivalence"]["verdict"]["status"], "proved");
+
+        handle(&mut session, &json!({ "op": "evaluate" })).unwrap();
+        let after_vals: Vec<f64> = handle(
+            &mut session,
+            &json!({ "op": "read", "output": "heavy_out", "from": 0, "count": 8 }),
+        )
+        .unwrap()["values"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_f64().unwrap())
+            .collect();
+        for (i, (a, b)) in before_vals.iter().zip(&after_vals).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-4,
+                "lane {i} diverged after live E-Graph hot-swap: before={a}, after={b}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// All Three Peaks working in concert:
+    /// - Peak 3 (`op: "solve"`): declarative bidirectional constraints + automatic
+    ///   causal DAG reversal,
+    /// - Peak 1 (`Session::grad`): exact reverse-mode AD Jacobian for live `output(...)`,
+    /// - Peak 2 (`op: "universe"`): zero-copy parallel universe branches solving
+    ///   different targets simultaneously without clobbering each other!
+    #[test]
+    fn peak3_bidirectional_causal_dag_and_three_peak_ad_multiverse_synergy() {
+        let dir = std::env::temp_dir().join(format!(
+            "entelechy-protocol-solve-3peaks-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let scene_path = dir.join("scene.esn");
+        std::fs::write(
+            &scene_path,
+            r#"
+param k1: Float = 2.0;
+param k2: Float = 8.0;
+
+kernel phys.energy@1 {
+    requires { field.write; }
+    param a: Float = 2.0;
+    param b: Float = 8.0;
+    output e: Rows<Float>;
+    compute {
+        return a * a + 3.0 * b;
+    }
+}
+
+node e: phys.energy@1 {
+    domain = 1;
+    a = k1;
+    b = k2;
+}
+
+output energy <- e.e;
+"#,
+        )
+        .unwrap();
+
+        let runtime = Session::runtime_for("cpu", entelechy_session::Limits::default()).unwrap();
+        let mut session = Session::open_with(&scene_path, None, runtime);
+        session.sync();
+        handle(&mut session, &json!({ "op": "evaluate" })).unwrap();
+
+        // Part A: Bidirectional 3-gear train — causal DAG reverses automatically based on pins!
+        let fwd = handle(
+            &mut session,
+            &json!({
+                "op": "solve",
+                "constraints": ["r1 * w1 + r2 * w2 == 0", "r2 * w2 + r3 * w3 == 0"],
+                "pins": { "r1": 2.0, "r2": 4.0, "r3": 1.0, "w1": 10.0 }
+            }),
+        )
+        .unwrap();
+        assert_eq!(fwd["status"], "solved", "{fwd}");
+        assert!((fwd["values"]["w3"].as_f64().unwrap() - 20.0).abs() < 1e-9);
+        assert_eq!(fwd["causal_plan"][0]["kind"], "closed_form");
+        assert_eq!(fwd["causal_plan"][0]["solved_vars"], json!(["w2"]));
+        assert_eq!(fwd["causal_plan"][1]["solved_vars"], json!(["w3"]));
+
+        let rev = handle(
+            &mut session,
+            &json!({
+                "op": "solve",
+                "constraints": ["r1 * w1 + r2 * w2 == 0", "r2 * w2 + r3 * w3 == 0"],
+                "pins": { "r1": 2.0, "r2": 4.0, "r3": 1.0, "w3": 20.0 }
+            }),
+        )
+        .unwrap();
+        assert_eq!(rev["status"], "solved", "{rev}");
+        assert!((rev["values"]["w1"].as_f64().unwrap() - 10.0).abs() < 1e-9);
+        assert_eq!(rev["causal_plan"][0]["solved_vars"], json!(["w2"]));
+        assert_eq!(rev["causal_plan"][1]["solved_vars"], json!(["w1"]));
+
+        // Part B: Peak 1 (AD `grad`) × Peak 2 (`universe`) × Peak 3 (`solve`)!
+        // Fork two parallel universes solving different target energies under `k1 + k2 == 10`!
+        handle(
+            &mut session,
+            &json!({ "op": "universe", "action": "commit", "label": "root" }),
+        )
+        .unwrap();
+        handle(
+            &mut session,
+            &json!({ "op": "universe", "action": "fork", "name": "low_energy", "checkout": true }),
+        )
+        .unwrap();
+        let low = handle(
+            &mut session,
+            &json!({
+                "op": "solve",
+                "constraints": ["k1 + k2 == 10.0", "output(energy) == 34.0", "k1 >= 0.0"],
+                "apply": true,
+                "tolerance": 1e-5
+            }),
+        )
+        .unwrap();
+        assert_eq!(low["status"], "solved", "{low}");
+        assert_eq!(low["used_adjoint"], true, "must use Peak 1 AD grad: {low}");
+        handle(&mut session, &json!({ "op": "evaluate" })).unwrap();
+        let e_low = handle(
+            &mut session,
+            &json!({ "op": "read", "output": "energy", "from": 0, "count": 1 }),
+        )
+        .unwrap()["values"][0]
+            .as_f64()
+            .unwrap();
+        assert!(
+            (e_low - 34.0).abs() < 1e-4,
+            "low_energy == 34.0, got {e_low}"
+        );
+        let k1_low = low["values"]["k1"].as_f64().unwrap();
+        let k2_low = low["values"]["k2"].as_f64().unwrap();
+        assert!((k1_low + k2_low - 10.0).abs() < 1e-4);
+        handle(
+            &mut session,
+            &json!({ "op": "universe", "action": "commit", "label": "solved_low" }),
+        )
+        .unwrap();
+
+        // Fork `high_energy` from `main` and solve for `energy == 42.0`!
+        handle(
+            &mut session,
+            &json!({ "op": "universe", "action": "fork", "name": "high_energy", "from": "main", "checkout": true }),
+        )
+        .unwrap();
+        let high = handle(
+            &mut session,
+            &json!({
+                "op": "solve",
+                "constraints": ["k1 + k2 == 10.0", "output(energy) == 42.0", "k1 >= 0.0"],
+                "apply": true,
+                "tolerance": 1e-5
+            }),
+        )
+        .unwrap();
+        assert_eq!(high["status"], "solved", "{high}");
+        assert_eq!(
+            high["used_adjoint"], true,
+            "must use Peak 1 AD grad: {high}"
+        );
+        handle(&mut session, &json!({ "op": "evaluate" })).unwrap();
+        let e_high = handle(
+            &mut session,
+            &json!({ "op": "read", "output": "energy", "from": 0, "count": 1 }),
+        )
+        .unwrap()["values"][0]
+            .as_f64()
+            .unwrap();
+        assert!(
+            (e_high - 42.0).abs() < 1e-4,
+            "high_energy == 42.0, got {e_high}"
+        );
+        handle(
+            &mut session,
+            &json!({ "op": "universe", "action": "commit", "label": "solved_high" }),
+        )
+        .unwrap();
+
+        // Diff the two solved parallel universes, then merge `high_energy` into `main`!
+        let diff = handle(
+            &mut session,
+            &json!({ "op": "universe", "action": "diff", "from": "low_energy", "to": "high_energy" }),
+        )
+        .unwrap();
+        assert!(
+            diff["params"]["changed"].as_array().unwrap().len() >= 2,
+            "both k1 and k2 differ between solved universes: {diff}"
+        );
+        handle(
+            &mut session,
+            &json!({ "op": "universe", "action": "merge", "from": "high_energy", "into": "main", "checkout": true }),
+        )
+        .unwrap();
+        handle(&mut session, &json!({ "op": "evaluate" })).unwrap();
+        let e_main = handle(
+            &mut session,
+            &json!({ "op": "read", "output": "energy", "from": 0, "count": 1 }),
+        )
+        .unwrap()["values"][0]
+            .as_f64()
+            .unwrap();
+        assert!(
+            (e_main - 42.0).abs() < 1e-4,
+            "merged main energy == 42.0, got {e_main}"
+        );
+
+        // Verify MCP tool auto-derivation includes BOTH `prove` and `solve`!
+        let mcp_tools = crate::mcp::protocol_tools();
+        let prove_tool = mcp_tools
+            .iter()
+            .find(|t| t.name == "prove")
+            .expect("MCP protocol_tools must expose `prove`");
+        assert!(prove_tool.input_schema["properties"]["kernel"].is_object());
+        assert!(prove_tool.input_schema["properties"]["invariants"].is_object());
+        let solve_tool = mcp_tools
+            .iter()
+            .find(|t| t.name == "solve")
+            .expect("MCP protocol_tools must expose `solve`");
+        assert!(solve_tool.input_schema["properties"]["constraints"].is_object());
+        assert!(solve_tool.input_schema["properties"]["pins"].is_object());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

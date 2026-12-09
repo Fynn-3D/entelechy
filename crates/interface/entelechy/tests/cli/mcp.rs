@@ -150,8 +150,8 @@ fn idle_mode_serves_handshake_tools_resources_prompts_check_and_inspect() {
     }
     for required in [
         "open", "attach", "detach", "frame", "check", "inspect", "new", "player", "replay",
-        "import", "export", "publish", "compose", "evaluate", "read", "trace", "grad", "help",
-        "catalog", "param",
+        "import", "export", "publish", "compose", "evaluate", "read", "trace", "grad", "universe",
+        "prove", "solve", "help", "catalog", "param",
     ] {
         assert!(
             tools.iter().any(|t| t["name"] == required),
@@ -293,6 +293,33 @@ fn warm_session_open_frame_png_publish_hotswap_trace_and_detach() {
     );
     assert!(graded.get("isError").is_none(), "grad failed: {graded}");
     assert_eq!(graded["structuredContent"]["value"], 1.0);
+
+    // Proof-carrying safety check and bidirectional constraint solve over MCP!
+    let proved = mcp.call_tool(
+        "prove",
+        json!({ "action": "kernel", "kernel": "demo.paint@1" }),
+    );
+    assert!(proved.get("isError").is_none(), "prove failed: {proved}");
+    assert_eq!(
+        proved["structuredContent"]["no_div_zero"]["status"],
+        "proved"
+    );
+    assert_eq!(
+        proved["structuredContent"]["finite_output"]["status"],
+        "proved"
+    );
+
+    let solved = mcp.call_tool(
+        "solve",
+        json!({
+            "constraints": ["2 * a + b == 10", "a - b == 2"],
+            "pins": {}
+        }),
+    );
+    assert!(solved.get("isError").is_none(), "solve failed: {solved}");
+    assert_eq!(solved["structuredContent"]["status"], "solved");
+    assert!((solved["structuredContent"]["values"]["a"].as_f64().unwrap() - 4.0).abs() < 1e-9);
+    assert!((solved["structuredContent"]["values"]["b"].as_f64().unwrap() - 2.0).abs() < 1e-9);
 
     // Active session resources are exposed and readable.
     let scene_res = mcp.request("resources/read", json!({ "uri": "entelechy://scene" }));
