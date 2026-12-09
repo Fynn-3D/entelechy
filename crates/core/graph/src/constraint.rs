@@ -341,6 +341,9 @@ pub struct SolveRequest {
     /// Optional explicit allow-list of free variables. When `None`, every
     /// variable appearing in `constraints` that is not in `pins` is free.
     pub free: Option<Vec<String>>,
+    /// Optional box bounds `(min, max)` on free variables enforced via
+    /// projected steps during nonlinear solving and checked at final audit.
+    pub bounds: BTreeMap<String, (f64, f64)>,
     /// Maximum nonlinear solver iterations per coupled block.
     pub max_iters: usize,
     /// Maximum acceptable constraint violation (`|r|` for `==`, `max(0, r)` for
@@ -355,6 +358,7 @@ impl Default for SolveRequest {
             pins: BTreeMap::new(),
             initial: BTreeMap::new(),
             free: None,
+            bounds: BTreeMap::new(),
             max_iters: 120,
             tolerance: 1.0e-5,
         }
@@ -455,6 +459,123 @@ pub struct SolveResult {
     pub per_constraint: Vec<ConstraintResidual>,
 }
 
+/// Parses a standalone scalar expression (such as a `minimize` objective)
+/// using the same syntax as constraint sides (`+ - * / ^`, math functions,
+/// variables, and `output(name[.field][@idx])`).
+pub fn parse_expr(source: &str) -> Result<CExpr, String> {
+    let toks = tokenize(source)?;
+    let mut parser = Parser { toks, pos: 0 };
+    let expr = parser.parse_expr()?;
+    if let Some(extra) = parser.peek() {
+        return Err(format!(
+            "unexpected trailing token `{extra:?}` in expression `{source}`"
+        ));
+    }
+    Ok(expr)
+}
+
+/// Evaluates a parsed [`CExpr`] at concrete variable values and live output
+/// samples without computing gradients.
+pub fn eval_expr(
+    expr: &CExpr,
+    vars: &BTreeMap<String, f64>,
+    outputs: &BTreeMap<OutputRef, f64>,
+) -> Result<f64, String> {
+    let empty_g = BTreeMap::new();
+    let (v, _) = eval_with_grad(expr, vars, outputs, &empty_g)?;
+    Ok(v)
+}
+
+/// Evaluates the maximum constraint + box-bound violation at a candidate point
+/// using primal output samples alone (used for fast Stage-1 multiverse screening).
+pub fn evaluate_max_violation(
+    constraints: &[Constraint],
+    vars: &BTreeMap<String, f64>,
+    outputs: &BTreeMap<OutputRef, f64>,
+    bounds: &BTreeMap<String, (f64, f64)>,
+) -> Result<f64, String> {
+    let empty_g = BTreeMap::new();
+    let mut max_v = 0.0_f64;
+    for c in constraints {
+        let (r, _) = eval_with_grad(&c.residual_expr(), vars, outputs, &empty_g)?;
+        let viol = match c.op {
+            ConstraintOp::Eq => r.abs(),
+            ConstraintOp::Le | ConstraintOp::Ge => r.max(0.0),
+        };
+        if !viol.is_finite() {
+            return Ok(f64::INFINITY);
+        }
+        max_v = max_v.max(viol);
+    }
+    for (v, &(lo, hi)) in bounds {
+        if let Some(&val) = vars.get(v) {
+            if !val.is_finite() {
+                return Ok(f64::INFINITY);
+            }
+            if val < lo {
+                max_v = max_v.max(lo - val);
+            }
+            if val > hi {
+                max_v = max_v.max(val - hi);
+            }
+        }
+    }
+    Ok(max_v)
+}
+
+/// Extracts simple constant box bounds (`var >= c`, `var <= c`, `c <= var`,
+/// `c >= var`) declared directly in `constraints` so multi-start exploration
+/// can infer search boxes automatically.
+pub fn extract_simple_bounds(
+    constraints: &[Constraint],
+) -> BTreeMap<String, (Option<f64>, Option<f64>)> {
+    fn const_val(expr: &CExpr) -> Option<f64> {
+        match expr {
+            CExpr::Num(n) if n.is_finite() => Some(*n),
+            CExpr::Neg(inner) => const_val(inner).map(|n| -n),
+            _ => None,
+        }
+    }
+    let mut out: BTreeMap<String, (Option<f64>, Option<f64>)> = BTreeMap::new();
+    for c in constraints {
+        let update = |out: &mut BTreeMap<String, (Option<f64>, Option<f64>)>,
+                      var: &str,
+                      is_lower: bool,
+                      val: f64| {
+            let entry = out.entry(var.to_owned()).or_insert((None, None));
+            if is_lower {
+                entry.0 = Some(entry.0.map_or(val, |prev| prev.max(val)));
+            } else {
+                entry.1 = Some(entry.1.map_or(val, |prev| prev.min(val)));
+            }
+        };
+        match (&c.lhs, c.op, &c.rhs) {
+            (CExpr::Var(v), ConstraintOp::Ge, rhs) => {
+                if let Some(n) = const_val(rhs) {
+                    update(&mut out, v, true, n);
+                }
+            }
+            (CExpr::Var(v), ConstraintOp::Le, rhs) => {
+                if let Some(n) = const_val(rhs) {
+                    update(&mut out, v, false, n);
+                }
+            }
+            (lhs, ConstraintOp::Le, CExpr::Var(v)) => {
+                if let Some(n) = const_val(lhs) {
+                    update(&mut out, v, true, n);
+                }
+            }
+            (lhs, ConstraintOp::Ge, CExpr::Var(v)) => {
+                if let Some(n) = const_val(lhs) {
+                    update(&mut out, v, false, n);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Parses a declarative bidirectional constraint (`lhs == rhs`, `lhs <= rhs`,
 /// or `lhs >= rhs`).
 pub fn parse_constraint(source: &str) -> Result<Constraint, String> {
@@ -508,14 +629,25 @@ pub fn solve_system(
         }
     }
 
+    for (v, &(lo, hi)) in &request.bounds {
+        if !lo.is_finite() || !hi.is_finite() || lo > hi {
+            return Err(format!("invalid bounds for `{v}`: [{lo}, {hi}]"));
+        }
+    }
+
     let mut values: BTreeMap<String, f64> = BTreeMap::new();
     for v in &all_vars {
-        let start = request
+        let mut start = request
             .pins
             .get(v)
             .copied()
             .or_else(|| request.initial.get(v).copied())
             .unwrap_or(0.0);
+        if !request.pins.contains_key(v)
+            && let Some(&(lo, hi)) = request.bounds.get(v)
+        {
+            start = start.clamp(lo, hi);
+        }
         values.insert(v.clone(), start);
     }
     let initial_snapshot = values.clone();
@@ -688,6 +820,7 @@ pub fn solve_system(
                 &residuals[stage_eqs[0]],
                 &stage_vars[0],
                 &mut values,
+                request.bounds.get(&stage_vars[0]).copied(),
                 request.max_iters,
                 request.tolerance,
             )?;
@@ -700,6 +833,7 @@ pub fn solve_system(
                 &residuals,
                 &stage_vars,
                 &initial_snapshot,
+                &request.bounds,
                 &mut values,
                 oracle,
                 request.max_iters,
@@ -747,6 +881,7 @@ pub fn solve_system(
             &residuals,
             &remaining_vars,
             &initial_snapshot,
+            &request.bounds,
             &mut values,
             oracle,
             request.max_iters,
@@ -800,6 +935,18 @@ pub fn solve_system(
             violation,
             satisfied: violation.is_finite() && violation <= request.tolerance,
         });
+    }
+
+    for (v, &(lo, hi)) in &request.bounds {
+        if let Some(&val) = values.get(v) {
+            if !val.is_finite() {
+                max_violation = f64::INFINITY;
+            } else if val < lo {
+                max_violation = max_violation.max(lo - val);
+            } else if val > hi {
+                max_violation = max_violation.max(val - hi);
+            }
+        }
     }
 
     let status = if max_violation.is_finite() && max_violation <= request.tolerance {
@@ -877,12 +1024,17 @@ fn solve_1d_newton(
     residual: &CExpr,
     var: &str,
     values: &mut BTreeMap<String, f64>,
+    bound: Option<(f64, f64)>,
     max_iters: usize,
     tol: f64,
 ) -> Result<usize, String> {
     let empty_o = BTreeMap::new();
     let empty_g = BTreeMap::new();
-    let mut x = values.get(var).copied().unwrap_or(0.0);
+    let clamp_x = |v: f64| match bound {
+        Some((lo, hi)) => v.clamp(lo, hi),
+        None => v,
+    };
+    let mut x = clamp_x(values.get(var).copied().unwrap_or(0.0));
     let mut iters = 0;
 
     for _ in 0..max_iters {
@@ -895,7 +1047,10 @@ fn solve_1d_newton(
         let dr = grad.get(var).copied().unwrap_or(0.0);
         if !dr.is_finite() || dr.abs() < 1.0e-14 {
             // Nudge slightly off stationary point (e.g. x = 0 for x^2 == 4).
-            let nudged = x + 0.125;
+            let mut nudged = clamp_x(x + 0.125);
+            if (nudged - x).abs() < 1.0e-12 {
+                nudged = clamp_x(x - 0.125);
+            }
             values.insert(var.to_owned(), nudged);
             let (rn, gn) = eval_with_grad(residual, values, &empty_o, &empty_g)?;
             let drn = gn.get(var).copied().unwrap_or(0.0);
@@ -910,7 +1065,7 @@ fn solve_1d_newton(
         let mut alpha = 1.0;
         let mut accepted = false;
         for _ in 0..12 {
-            let cand = x + alpha * step;
+            let cand = clamp_x(x + alpha * step);
             values.insert(var.to_owned(), cand);
             if let Ok((rc, _)) = eval_with_grad(residual, values, &empty_o, &empty_g)
                 && rc.is_finite()
@@ -940,6 +1095,7 @@ fn solve_coupled_block(
     residuals: &[CExpr],
     vars: &[String],
     initial_snapshot: &BTreeMap<String, f64>,
+    bounds: &BTreeMap<String, (f64, f64)>,
     values: &mut BTreeMap<String, f64>,
     oracle: &mut impl OutputOracle,
     max_iters: usize,
@@ -1133,7 +1289,14 @@ fn solve_coupled_block(
         let cand: Vec<f64> = x
             .iter()
             .zip(&dx)
-            .map(|(&xi, &di)| xi + scale * di)
+            .enumerate()
+            .map(|(idx, (&xi, &di))| {
+                let next = xi + scale * di;
+                match bounds.get(&vars[idx]) {
+                    Some(&(lo, hi)) => next.clamp(lo, hi),
+                    None => next,
+                }
+            })
             .collect();
 
         let (cand_r, cand_j, cand_viol) = match eval_state(&cand, values, oracle) {

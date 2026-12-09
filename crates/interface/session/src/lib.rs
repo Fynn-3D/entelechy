@@ -82,7 +82,9 @@ pub use multiverse::{
 #[cfg(feature = "documents")]
 pub use options::{SessionOptions, environment_packages};
 pub use session::prove::EGraphOptimizeOutcome;
-pub use session::solve::{SessionSolveRequest, SessionSolveResult};
+pub use session::solve::{
+    MultiverseSolveReport, SessionSolveRequest, SessionSolveResult, SolveCandidate,
+};
 
 /// The world at one moment, taken for its caller to keep
 /// ([`Session::snapshot`]).

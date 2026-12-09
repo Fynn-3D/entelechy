@@ -834,3 +834,34 @@ activity pruning in [reverse AD](../crates/core/ir/src/adjoint/reverse.rs),
 [differentiable physics atoms](../packages/physics.entpkg/kernels/differentiable.ent),
 [GPU/CPU adjoint tests](../crates/backends/gpu/tests/adjoint.rs), and
 [protocol BPTT solve tests](../crates/interface/protocol/src/lib.rs).
+
+## Global-local solving couples Multiverse exploration with Adjoint refinement
+
+Local reverse-mode AD and multi-frame BPTT (`op: "solve"`) converge rapidly
+inside a smooth basin, but non-smooth contact topologies, flat/zero-gradient
+zones, and multi-modal constraint manifolds can trap any single-start gradient
+solver in a local or infeasible minimum. Instead of replacing local AD with a
+black-box heuristic or adding a separate search engine to the Host, `solve`
+composes Entelechy's existing Multiverse Runtime and Adjoint engine directly:
+
+- **Stage 1 (Deterministic Multiverse Screening).** `universes`, `seeds`,
+  `bounds`, and `branches` generate a deterministic set of candidate worlds
+  (current assignment first for strict monotonicity, explicit hypotheses, and
+  Halton low-discrepancy points across explicit or constraint-inferred boxes,
+  or existing Multiverse branches with distinct Kernel laws and CoW `<~` GPU
+  states). When `screened > refine`, cheap primal-only probes screen every
+  candidate and pick `refine` survivors balancing lowest violation with
+  farthest-point basin diversity.
+- **Stage 2 (Exact AD / BPTT Polish & CoW Merge).** Each survivor runs the full
+  Dulmage–Mendelsohn + projected Levenberg–Marquardt solver backed by exact
+  reverse-mode AD / checkpointed BPTT, ranks feasible universes by optional
+  `minimize` objective (supporting live `output(...)` probes), optionally
+  commits every distinct basin as a zero-copy CoW branch (`keep_branches: true`),
+  and atomically CoW-merges the winning universe into `HEAD` on `apply: true`.
+
+**Where.** Projected box bounds and objective evaluation in
+[constraint solver](../crates/core/graph/src/constraint.rs),
+two-stage Multiverse × Adjoint orchestration in
+[session solve](../crates/interface/session/src/session/solve.rs),
+zero-copy CoW helpers in [multiverse](../crates/interface/session/src/multiverse.rs),
+and protocol wiring in [protocol solve](../crates/interface/protocol/src/solve.rs).

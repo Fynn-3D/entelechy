@@ -3682,4 +3682,533 @@ output pos <- probe.pos;
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn multiverse_solve_escapes_wrong_topology_trap_in_60_frame_double_bounce_bptt() {
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let packages_dir = repo_root.join("packages");
+        let dir = std::env::temp_dir().join(format!(
+            "entelechy-protocol-mv-escape-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Start with `launch_vx = 1.5, launch_vy = 1.0`: the ball never reaches
+        // the right bounce wall x = 4.0 in 60 frames, so local gradient pushes
+        // launch_vx DOWN toward 0.0 (trapped infeasible against launch_vx >= 0).
+        std::fs::write(
+            dir.join("scene.esn"),
+            r#"
+use "physics.entpkg";
+
+param launch_vx: Float = 1.5;
+param launch_vy: Float = 1.0;
+
+kernel trap.init@1 {
+    requires { field.write; }
+    param vx: Float = 1.5;
+    param vy: Float = 1.0;
+    output state: Rows<Kinematic2D>;
+    compute {
+        return Kinematic2D {
+            position: vec2(0.0, 2.0),
+            velocity: vec2(vx, vy),
+        };
+    }
+}
+
+kernel trap.step@1 {
+    requires { field.read; field.write; }
+    input prev: Rows<Kinematic2D>;
+    output state: Rows<Kinematic2D>;
+    compute {
+        let s = sample(prev);
+        let dt = 1.0 / 60.0;
+        let r = 0.2;
+        let speed = sqrt(dot(s.velocity, s.velocity) + 0.01);
+        let accel = vec2(-0.02 * speed * s.velocity.x, -9.81 - 0.02 * speed * s.velocity.y);
+        let tw = toi_plane2(s.position, s.velocity, accel, vec2(4.0, 0.0), vec2(-1.0, 0.0), r, dt);
+        let tf = toi_plane2(s.position, s.velocity, accel, vec2(0.0, 0.0), vec2(0.0, 1.0), r, dt);
+        let hit_wall = tw >= 0.0 && (tf < 0.0 || tw <= tf);
+        let hit_floor = tf >= 0.0 && !hit_wall;
+        if hit_wall {
+            return step_plane_toi2(s, accel, vec2(4.0, 0.0), vec2(-1.0, 0.0), r, 0.85, 0.0, dt);
+        }
+        if hit_floor {
+            return step_plane_toi2(s, accel, vec2(0.0, 0.0), vec2(0.0, 1.0), r, 0.85, 0.0, dt);
+        }
+        return advance_kinematic2(s, accel, dt);
+    }
+}
+
+kernel trap.pos@1 {
+    requires { field.read; field.write; }
+    input state: Rows<Kinematic2D>;
+    output pos: Rows<Vec2>;
+    compute {
+        return sample(state).position;
+    }
+}
+
+node start: trap.init@1 {
+    vx = launch_vx;
+    vy = launch_vy;
+    domain = 1;
+}
+
+node ball: trap.step@1 {
+    prev <~ ball.state from start.state;
+}
+
+node probe: trap.pos@1 {
+    state <- ball.state;
+}
+
+output pos <- probe.pos;
+"#,
+        )
+        .unwrap();
+
+        let options = entelechy_session::SessionOptions {
+            scene: Some(dir.join("scene.esn")),
+            packages: vec![packages_dir],
+            ..entelechy_session::SessionOptions::default()
+        };
+        let mut session = options.open("jit").expect("open trap scene on jit");
+        session.sync();
+        assert!(session.graph().is_some());
+
+        // 1. Confirm single-start local BPTT solve gets TRAPPED in the non-bouncing
+        //    topology when shooting rightward (`launch_vx >= 0`) under a low
+        //    launch ceiling (`launch_vy <= 2.5`) toward a leftward pocket!
+        let local_ans = handle(
+            &mut session,
+            &json!({
+                "op": "solve",
+                "constraints": [
+                    "output(pos.x) == -0.5",
+                    "output(pos.y) == 1.4"
+                ],
+                "free": ["launch_vx", "launch_vy"],
+                "bounds": { "launch_vx": [0.0, 12.0], "launch_vy": [-4.0, 2.5] },
+                "steps": 60,
+                "dt": 1.0 / 60.0,
+                "from_initial": true,
+                "tolerance": 1e-4
+            }),
+        )
+        .expect("local solve attempt");
+        assert_ne!(
+            local_ans["status"], "solved",
+            "single-start local solve should be trapped in non-bouncing basin: {local_ans}"
+        );
+
+        // 2. Now unleash ONE Multiverse x Adjoint hybrid solve call: screens 16
+        //    deterministic Halton universes, refines 5 diverse survivors via 60-step
+        //    BPTT, discovers the right-wall + floor double-bounce bank shot, keeps
+        //    distinct CoW branches, and atomically merges the winner into `main`!
+        let mv_ans = handle(
+            &mut session,
+            &json!({
+                "op": "solve",
+                "constraints": [
+                    "output(pos.x) == -0.5",
+                    "output(pos.y) == 1.4"
+                ],
+                "free": ["launch_vx", "launch_vy"],
+                "bounds": { "launch_vx": [0.0, 12.0], "launch_vy": [-4.0, 2.5] },
+                "minimize": "launch_vx * launch_vx + launch_vy * launch_vy",
+                "universes": 16,
+                "refine": 5,
+                "steps": 60,
+                "dt": 1.0 / 60.0,
+                "from_initial": true,
+                "keep_branches": true,
+                "apply": true,
+                "tolerance": 1e-4
+            }),
+        )
+        .expect("multiverse hybrid solve");
+        assert_eq!(mv_ans["status"], "solved", "{mv_ans}");
+        assert_eq!(mv_ans["used_adjoint"], true);
+        assert_eq!(mv_ans["multiverse"]["screened"], 16);
+        assert_eq!(mv_ans["multiverse"]["refined"], 5);
+        assert_eq!(mv_ans["multiverse"]["merged_into"], "main");
+        assert!(
+            mv_ans["multiverse"]["distinct_solutions"]
+                .as_u64()
+                .unwrap_or(0)
+                >= 1
+        );
+        assert!(mv_ans["objective"].as_f64().unwrap().is_finite());
+
+        // 3. Verify Multiverse DAG recorded real CoW branches and merge provenance.
+        let tree = handle(&mut session, &json!({ "op": "universe", "action": "tree" }))
+            .expect("universe tree");
+        assert_eq!(tree["head_branch"], "main");
+        let branches = tree["branches"].as_object().unwrap();
+        assert!(
+            branches.keys().any(|k| k.starts_with("solve/1/")),
+            "keep_branches must materialize solve branches in multiverse: {tree}"
+        );
+
+        // 4. Roll out 60 real forward frames on live `main` and prove the ball
+        //    actually banked off BOTH the right wall AND the floor into (-0.5, 1.4)!
+        let mut max_x = f64::NEG_INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut final_xy = (0.0f64, 0.0f64);
+        for t in 0..60 {
+            handle(
+                &mut session,
+                &json!({ "op": "evaluate", "time": (t as f64) / 60.0 }),
+            )
+            .expect("forward frame");
+            let read = handle(
+                &mut session,
+                &json!({ "op": "read", "output": "pos", "from": 0, "count": 1 }),
+            )
+            .expect("read pos");
+            let xy = &read["values"][0];
+            let x = xy[0].as_f64().unwrap();
+            let y = xy[1].as_f64().unwrap();
+            max_x = max_x.max(x);
+            min_y = min_y.min(y);
+            final_xy = (x, y);
+        }
+        assert!(
+            max_x >= 3.5 && min_y <= 0.45,
+            "escaped solution must hit both wall and floor (max_x={max_x}, min_y={min_y})"
+        );
+        assert!(
+            (final_xy.0 - (-0.5)).abs() < 1e-3 && (final_xy.1 - 1.4).abs() < 1e-3,
+            "60-frame rollout must land in (-0.5, 1.4), got {final_xy:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multiverse_solve_discovers_multiple_distinct_basins_and_minimizes_output_objective() {
+        let dir = std::env::temp_dir().join(format!(
+            "entelechy-protocol-mv-basins-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Two exact feasible basins for `output(out.x) == 0 && a + b == 2.5`:
+        //   Basin 1: a = -1.5, b = 4.0  -> cost = (-1.5)^2 + 0.5*4.0^2 = 10.25
+        //   Basin 2: a =  3.0, b = -0.5 -> cost = 3.0^2 + 0.5*(-0.5)^2 = 9.125 (global min!)
+        // Initial guess `(a = -2.5, b = 5.0)` sits squarely inside Basin 1!
+        std::fs::write(
+            dir.join("scene.esn"),
+            r#"
+param a: Float = -2.5;
+param b: Float = 5.0;
+
+kernel bimodal.eval@1 {
+    requires { field.write; }
+    param a: Float = -2.5;
+    param b: Float = 5.0;
+    output out: Rows<Vec2>;
+    compute {
+        let residual = (a - 3.0) * (a + 1.5);
+        let cost = a * a + 0.5 * b * b;
+        return vec2(residual, cost);
+    }
+}
+
+node eval: bimodal.eval@1 {
+    a = a;
+    b = b;
+    domain = 1;
+}
+
+output out <- eval.out;
+"#,
+        )
+        .unwrap();
+
+        let mut session = Session::open(
+            &dir.join("scene.esn"),
+            None,
+            entelechy_session::DEFAULT_BUDGET_WORDS,
+        );
+        session.sync();
+
+        let ans = handle(
+            &mut session,
+            &json!({
+                "op": "solve",
+                "constraints": [
+                    "output(out.x) == 0.0",
+                    "a + b == 2.5"
+                ],
+                "free": ["a", "b"],
+                "bounds": { "a": [-4.0, 5.0], "b": [-4.0, 6.0] },
+                "minimize": "output(out.y)",
+                "universes": 12,
+                "refine": 6,
+                "keep_branches": true,
+                "apply": false,
+                "tolerance": 1e-4
+            }),
+        )
+        .expect("bimodal multiverse solve");
+
+        assert_eq!(ans["status"], "solved", "{ans}");
+        assert_eq!(ans["used_adjoint"], true);
+        assert!(
+            ans["multiverse"]["distinct_solutions"]
+                .as_u64()
+                .unwrap_or(0)
+                >= 2,
+            "must discover BOTH feasible basins: {ans}"
+        );
+        let solved_a = ans["values"]["a"].as_f64().unwrap();
+        let solved_b = ans["values"]["b"].as_f64().unwrap();
+        let obj = ans["objective"].as_f64().unwrap();
+        assert!(
+            (solved_a - 3.0).abs() < 1e-3
+                && (solved_b - (-0.5)).abs() < 1e-3
+                && (obj - 9.125).abs() < 1e-2,
+            "minimize `output(out.y)` must pick global min Basin 2 (3.0, -0.5, obj=9.125), got a={solved_a}, b={solved_b}, obj={obj}"
+        );
+        // Because `apply: false`, live session params must stay completely untouched!
+        assert_eq!(ans["applied_params"].as_array().unwrap().len(), 0);
+        let live_a = session.params().get("a");
+        assert!(
+            live_a.is_none(),
+            "apply=false must not mutate live parameter overrides, got {live_a:?}"
+        );
+
+        // Both distinct basins must exist as inspectable CoW branches in the Multiverse DAG!
+        let tree = handle(&mut session, &json!({ "op": "universe", "action": "tree" })).unwrap();
+        let solve_branches: Vec<&String> = tree["branches"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .filter(|k| k.starts_with("solve/1/"))
+            .collect();
+        assert!(
+            solve_branches.len() >= 2,
+            "expected >= 2 distinct basin branches in multiverse tree, got {solve_branches:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multiverse_solve_races_parallel_law_branches_and_atomically_merges_winning_law() {
+        let dir =
+            std::env::temp_dir().join(format!("entelechy-protocol-mv-laws-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("scene.esn"),
+            r#"
+param launch_vx: Float = 2.0;
+
+kernel race.init@1 {
+    requires { field.write; }
+    param vx: Float = 2.0;
+    output state: Rows<Vec2>;
+    compute {
+        return vec2(0.0, vx);
+    }
+}
+
+kernel race.step@1 {
+    requires { field.read; field.write; }
+    input prev: Rows<Vec2>;
+    output state: Rows<Vec2>;
+    compute {
+        let s = sample(prev);
+        let dt = 1.0 / 60.0;
+        let nv = s.y * 0.90;
+        return vec2(s.x + nv * dt, nv);
+    }
+}
+
+node start: race.init@1 {
+    vx = launch_vx;
+    domain = 1;
+}
+
+node body: race.step@1 {
+    prev <~ body.state from start.state;
+}
+
+output state <- body.state;
+"#,
+        )
+        .unwrap();
+
+        let mut session = Session::open(
+            &dir.join("scene.esn"),
+            None,
+            entelechy_session::DEFAULT_BUDGET_WORDS,
+        );
+        session.sync();
+
+        // Commit baseline on `main`, then fork TWO parallel law universes with
+        // DIFFERENT `.ent` Kernels (different semantic `IrHash`es)!
+        handle(
+            &mut session,
+            &json!({ "op": "universe", "action": "commit", "label": "baseline" }),
+        )
+        .unwrap();
+
+        // Branch 1: `law_damped` — heavy drag (0.80/frame), max distance at vx=8 is < 0.6 m (INFEASIBLE for target x = 3.0!).
+        handle(
+            &mut session,
+            &json!({ "op": "universe", "action": "fork", "name": "law_damped", "checkout": true }),
+        )
+        .unwrap();
+        handle(
+            &mut session,
+            &json!({
+                "op": "publish",
+                "source": r#"
+kernel race.step@1 {
+    requires { field.read; field.write; }
+    input prev: Rows<Vec2>;
+    output state: Rows<Vec2>;
+    compute {
+        let s = sample(prev);
+        let dt = 1.0 / 60.0;
+        let nv = s.y * 0.80;
+        return vec2(s.x + nv * dt, nv);
+    }
+}
+"#
+            }),
+        )
+        .expect("publish law_damped");
+        handle(
+            &mut session,
+            &json!({ "op": "universe", "action": "commit", "label": "damped" }),
+        )
+        .unwrap();
+
+        // Branch 2: `law_glider` — sleek glide (0.995/frame), easily reaches x = 3.0 within vx in [0, 8]!
+        handle(
+            &mut session,
+            &json!({
+                "op": "universe",
+                "action": "fork",
+                "name": "law_glider",
+                "from": "main",
+                "checkout": true
+            }),
+        )
+        .unwrap();
+        handle(
+            &mut session,
+            &json!({
+                "op": "publish",
+                "source": r#"
+kernel race.step@1 {
+    requires { field.read; field.write; }
+    input prev: Rows<Vec2>;
+    output state: Rows<Vec2>;
+    compute {
+        let s = sample(prev);
+        let dt = 1.0 / 60.0;
+        let nv = s.y * 0.995;
+        return vec2(s.x + nv * dt, nv);
+    }
+}
+"#
+            }),
+        )
+        .expect("publish law_glider");
+        handle(
+            &mut session,
+            &json!({ "op": "universe", "action": "commit", "label": "glider" }),
+        )
+        .unwrap();
+
+        // Return to `main` (still holding the baseline 0.90 law!).
+        handle(
+            &mut session,
+            &json!({ "op": "universe", "action": "checkout", "target": "main" }),
+        )
+        .unwrap();
+
+        // Race BOTH parallel law branches in ONE `op: "solve"` call with 30-frame BPTT!
+        let race_ans = handle(
+            &mut session,
+            &json!({
+                "op": "solve",
+                "constraints": ["output(state.x) == 3.0"],
+                "free": ["launch_vx"],
+                "bounds": { "launch_vx": [0.0, 8.0] },
+                "branches": ["law_damped", "law_glider"],
+                "steps": 30,
+                "dt": 1.0 / 60.0,
+                "from_initial": true,
+                "apply": true,
+                "tolerance": 1e-4
+            }),
+        )
+        .expect("parallel law branch race solve");
+
+        assert_eq!(race_ans["status"], "solved", "{race_ans}");
+        assert_eq!(race_ans["used_adjoint"], true);
+        assert_eq!(race_ans["multiverse"]["winning_branch"], "law_glider");
+        assert_eq!(race_ans["multiverse"]["merged_into"], "main");
+        let cands = race_ans["multiverse"]["candidates"].as_array().unwrap();
+        assert_eq!(cands.len(), 2);
+        assert_eq!(cands[0]["source_branch"], "law_glider");
+        assert_eq!(cands[0]["status"], "solved");
+        assert_eq!(cands[1]["source_branch"], "law_damped");
+        assert_ne!(cands[1]["status"], "solved");
+
+        // Roll out 30 real forward frames on live `main` — proves `main` atomically
+        // inherited BOTH `law_glider`'s winning Kernel law AND solved `launch_vx`!
+        for t in 0..30 {
+            handle(
+                &mut session,
+                &json!({ "op": "evaluate", "time": (t as f64) / 60.0 }),
+            )
+            .expect("evaluate merged main");
+        }
+        let landed = handle(
+            &mut session,
+            &json!({ "op": "read", "output": "state", "from": 0, "count": 1 }),
+        )
+        .unwrap();
+        let x = landed["values"][0][0].as_f64().unwrap();
+        assert!(
+            (x - 3.0).abs() < 1e-3,
+            "merged main with winning law_glider must land on x=3.0 after 30 frames, got {x}"
+        );
+
+        // Verify MCP `solve` tool schema exposes all new Multiverse x Adjoint controls.
+        let solve_tool = crate::mcp::protocol_tools()
+            .into_iter()
+            .find(|t| t.name == "solve")
+            .expect("solve MCP tool");
+        let props = solve_tool.input_schema["properties"].as_object().unwrap();
+        for key in [
+            "bounds",
+            "minimize",
+            "universes",
+            "refine",
+            "seeds",
+            "branches",
+            "seed",
+            "keep_branches",
+        ] {
+            assert!(props.contains_key(key), "MCP solve schema missing `{key}`");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

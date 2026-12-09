@@ -1013,6 +1013,144 @@ impl Session {
         })
     }
 
+    /// Bootstraps the multiverse if needed, commits any dirty live HEAD state,
+    /// and returns `(head_branch, head_node)` for hybrid multiverse solving.
+    pub(crate) fn multiverse_ensure_and_sync(
+        &mut self,
+    ) -> Result<(Option<String>, UniverseId), String> {
+        self.ensure_multiverse()?;
+        let head_node = self.sync_head_if_dirty()?;
+        Ok((self.multiverse.head_branch.clone(), head_node))
+    }
+
+    /// Resolves a branch name or `uN` universe id inside the active multiverse.
+    pub(crate) fn multiverse_resolve_target(
+        &self,
+        target: &str,
+    ) -> Result<(Option<String>, UniverseId), String> {
+        self.multiverse.resolve_target(target)
+    }
+
+    /// Returns a clone of the parameter overrides stored on universe node `id`.
+    pub(crate) fn multiverse_node_params(&self, id: UniverseId) -> Option<BTreeMap<String, Value>> {
+        self.multiverse.nodes.get(&id).map(|n| n.params.clone())
+    }
+
+    /// Installs `id`'s laws, params, and committed `<~` handles into the live
+    /// session zero-copy without moving `HEAD` pointers.
+    pub(crate) fn multiverse_install_node(&mut self, id: UniverseId) -> Result<(), String> {
+        self.install_universe_node(id)
+    }
+
+    /// Restores the live session and multiverse `HEAD` pointers back to
+    /// `(branch, node)` cleanly.
+    pub(crate) fn multiverse_restore_head(
+        &mut self,
+        branch: Option<String>,
+        node: UniverseId,
+    ) -> Result<(), String> {
+        self.install_universe_node(node)?;
+        self.multiverse.head_branch = branch;
+        self.multiverse.head_node = Some(node);
+        Ok(())
+    }
+
+    /// Returns the next unused `solve/N` branch prefix so repeated
+    /// `keep_branches: true` solves never collide with earlier branches.
+    pub(crate) fn multiverse_next_solve_prefix(&self) -> String {
+        let mut run = 1u64;
+        loop {
+            let prefix = format!("solve/{run}/");
+            if !self
+                .multiverse
+                .branches
+                .keys()
+                .any(|k| k.starts_with(&prefix))
+            {
+                return format!("solve/{run}");
+            }
+            run += 1;
+        }
+    }
+
+    /// Current CoW structural-sharing telemetry across the multiverse DAG.
+    pub(crate) fn multiverse_sharing(&self) -> MultiverseSharing {
+        self.compute_sharing()
+    }
+
+    /// Creates an immutable zero-copy CoW child node of `base_id` with
+    /// `overrides` overlaid on `base_id`'s parameters, optionally attaching
+    /// branch name `branch_name` to the new node.
+    pub(crate) fn multiverse_commit_solution_child(
+        &mut self,
+        base_id: UniverseId,
+        branch_name: Option<&str>,
+        label: String,
+        overrides: &BTreeMap<String, Value>,
+    ) -> Result<UniverseSummary, String> {
+        if let Some(name) = branch_name {
+            validate_branch_name(name)?;
+            if self.multiverse.branches.contains_key(name) {
+                return Err(format!("branch `{name}` already exists"));
+            }
+        }
+        let validated = if overrides.is_empty() {
+            BTreeMap::new()
+        } else {
+            self.validate_param_overrides(overrides)?
+        };
+        let base = self
+            .multiverse
+            .nodes
+            .get(&base_id)
+            .ok_or_else(|| format!("universe `{base_id}` does not exist"))?;
+        let mut next_params = base.params.clone();
+        for (k, v) in validated {
+            next_params.insert(k, v);
+        }
+        let next_kernels = base.kernels.clone();
+        let frame = base.frame;
+        let context = base.context;
+        let base_states: Vec<((NodeId, String), Handle)> =
+            base.states.iter().map(|(k, &h)| (k.clone(), h)).collect();
+
+        let mut retained = Vec::with_capacity(base_states.len());
+        let mut next_states = BTreeMap::new();
+        for (key, handle) in base_states {
+            if let Err(err) = self.runtime.retain(handle) {
+                for h in retained {
+                    let _ = self.runtime.release(h);
+                }
+                return Err(format!("failed to retain state handle: {err}"));
+            }
+            retained.push(handle);
+            next_states.insert(key, handle);
+        }
+
+        let world_hash =
+            self.compute_world_hash(frame, context, &next_kernels, &next_params, &next_states);
+        let new_id = self.multiverse.alloc_id();
+        self.multiverse.nodes.insert(
+            new_id,
+            UniverseNode {
+                id: new_id,
+                parent: Some(base_id),
+                merged_from: None,
+                label: Some(label),
+                world_hash,
+                frame,
+                context,
+                kernels: next_kernels,
+                params: next_params,
+                states: next_states,
+            },
+        );
+        if let Some(name) = branch_name {
+            self.multiverse.branches.insert(name.to_owned(), new_id);
+        }
+        Ok(self.multiverse.summary(&self.multiverse.nodes[&new_id]))
+    }
+
     /// Bootstraps the multiverse DAG with root node `u0` on branch `"main"` if
     /// not yet active.
     fn ensure_multiverse(&mut self) -> Result<(), String> {

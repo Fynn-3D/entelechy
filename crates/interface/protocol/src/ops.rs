@@ -1153,7 +1153,7 @@ pub fn operations() -> Vec<Operation> {
         ),
         op(
             "solve",
-            "Synthesizes a directed causal DAG from declarative bidirectional constraints (`==`, `<=`, `>=`) and solves all free variables, using reverse-mode GPU `grad` for live `output(...)` probes.",
+            "Synthesizes a directed causal DAG from declarative bidirectional constraints (`==`, `<=`, `>=`) and solves all free variables, coupling reverse-mode GPU `grad` / BPTT with optional Multiverse global-local exploration, objective minimization, and CoW branch merging.",
             vec![
                 needs(
                     "constraints",
@@ -1171,9 +1171,49 @@ pub fn operations() -> Vec<Operation> {
                     "explicit free variables to solve (defaults to every unpinned variable in `constraints`)",
                 ),
                 may(
+                    "bounds",
+                    Ty::Map("var", Box::new(Ty::Numbers(&["min", "max"]))),
+                    "optional `[min, max]` box bounds per free variable used for projected steps and Halton exploration",
+                ),
+                may(
+                    "minimize",
+                    Ty::Str,
+                    "optional scalar objective expression to minimize among feasible solutions (supports params and `output(...)`)",
+                ),
+                may(
+                    "universes",
+                    Ty::Int,
+                    "parallel starting universes to explore deterministically per branch (1..=64; default 1)",
+                ),
+                may(
+                    "refine",
+                    Ty::Int,
+                    "number of Stage-1 screened universes polished with exact AD/BPTT in Stage 2 (1..=64; default min(total, 6))",
+                ),
+                may(
+                    "seeds",
+                    Ty::List(Box::new(Ty::Map("var", Box::new(Ty::Num)))),
+                    "optional explicit starting parameter hypotheses tested alongside Halton candidates",
+                ),
+                may(
+                    "branches",
+                    Ty::List(Box::new(Ty::Str)),
+                    "optional existing Multiverse branch names or `uN` ids to race in parallel (each keeping its own laws and CoW `<~` states)",
+                ),
+                may(
+                    "seed",
+                    Ty::Int,
+                    "deterministic integer offset into the Halton quasi-random exploration sequence (default 0)",
+                ),
+                may(
+                    "keep_branches",
+                    Ty::Bool,
+                    "commit each distinct refined solution basin into the live CoW Multiverse DAG as inspectable branches (default false)",
+                ),
+                may(
                     "apply",
                     Ty::Bool,
-                    "atomically apply solved scene parameters to the live session when converged",
+                    "atomically apply solved scene parameters (and CoW-merge the winning universe when racing/keeping branches) when converged",
                 ),
                 may(
                     "max_iters",
@@ -1211,7 +1251,7 @@ pub fn operations() -> Vec<Operation> {
                     "start step 0 from `<~` initial sources rather than committed state when probing `output(...)`",
                 ),
             ],
-            "status (`solved` | `infeasible` | `max_iterations`), values, applied_params, used_adjoint, oracle_evals, max_violation, iterations, causal_plan (synthesized DAG stages), and per_constraint residuals",
+            "status (`solved` | `infeasible` | `max_iterations`), values, optional objective, applied_params, used_adjoint, oracle_evals, max_violation, iterations, causal_plan, per_constraint residuals, and optional multiverse report (screened, refined, distinct_solutions, winning_branch, winning_universe, merged_into, sharing, candidates)",
         ),
         op(
             "pin",
