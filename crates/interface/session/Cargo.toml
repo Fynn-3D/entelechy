@@ -57,7 +57,7 @@ entelechy-jit = { path = "../../backends/jit", optional = true }
 entelechy-cpu = { path = "../../backends/cpu" }
 
 [dev-dependencies]
-entelechy-import = { path = "../../interface/import", default-features = false }
+entelechy-import = { path = "../../interface/import", default-features = false, features = ["models"] }
 entelechy-conformance = { path = "../../backends/conformance" }
 
 [lints]

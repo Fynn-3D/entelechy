@@ -1,0 +1,179 @@
+//! GPU-resident Instant-NGP HashGrid neural material & relief field, trained
+//! live inside `<~` via native `.esn` reverse-mode `grad` and rendered together
+//! with the symbolic skeleton into color + exact depth for 3DGS compositing.
+
+use "../../../packages/neural.entpkg";
+use "symbolic.ent";
+
+/// Unpacks 512 flat `Rows<Float>` Adam parameters into 256 `Rows<Vec2>`
+/// Instant-NGP hash table entries (4 multi-resolution levels x 64 entries).
+kernel ns.unpack_hashgrid@1 {
+    requires { field.read; field.write; }
+    input weights: Rows<Float>;
+    output table: Rows<Vec2>;
+    compute {
+        let i = element();
+        return vec2(at(weights, i * 2), at(weights, i * 2 + 1));
+    }
+}
+
+/// Initializes the 512 flat hashgrid weights near neutral `0.25` with small
+/// deterministic symmetry-breaking offsets.
+kernel ns.init_weights@1 {
+    requires { field.write; }
+    output weights: Rows<Float>;
+    compute {
+        let i = element();
+        return 0.25 + 0.05 * sin(float(i) * 1.618034);
+    }
+}
+
+/// Fixed 3D training probe points sampled over the central orb's surface
+/// (`domain = 64`).
+kernel ns.train_points@1 {
+    requires { field.write; }
+    output points: Rows<Vec3>;
+    compute {
+        let i = element();
+        let fi = float(i);
+        // Fibonacci sphere over the central orb surface (radius 0.58 around y = 0.12).
+        let y_unit = 1.0 - (fi + 0.5) * (2.0 / 64.0);
+        let r_xz = sqrt(max(1.0 - y_unit * y_unit, 0.0));
+        let phi = fi * 2.3999632;
+        return vec3(cos(phi) * r_xz * 0.58, 0.12 + y_unit * 0.58, sin(phi) * r_xz * 0.58);
+    }
+}
+
+/// Maps world point `p` into normalized `[0, 1]^3` Instant-NGP hash coordinates.
+fn ns_norm_coord(p: Vec3) -> Vec3 {
+    return clamp(p * 0.45 + vec3(0.5, 0.5, 0.5), vec3(0.0, 0.0, 0.0), vec3(0.999, 0.999, 0.999));
+}
+
+/// Decodes 8 Instant-NGP multi-resolution features into 2 learned surface
+/// channels `(relief, iridescence)` via an exact differentiable linear projection.
+fn ns_decode_surface(f: HashFeat8) -> Vec2 {
+    let relief = 0.25 * (f.lo.x + f.lo.z + f.hi.x + f.hi.z);
+    let sheen = 0.25 * (f.lo.y + f.lo.w + f.hi.y + f.hi.w);
+    return vec2(relief, sheen);
+}
+
+/// Mean-squared error between the live Instant-NGP HashGrid predictions and
+/// the analytical target surface field across all 64 probe points.
+///
+/// Differentiated directly by `node hg_grads: grad { of <- loss_prev.mse; wrt <- weights_prev.result; }`
+/// — zero hand-written backprop!
+kernel ns.field_loss@1 {
+    requires { field.read; field.write; }
+    input points: Rows<Vec3>;
+    input table: Rows<Vec2>;
+    param mood: Int = 0;
+    output mse: Float;
+    compute over points {
+        let p = sample(points);
+        let feats = hashgrid_eval4(ns_norm_coord(p), table, 256, 2.0, 2.0);
+        let pred = ns_decode_surface(feats);
+        let tgt = ns_target_signal(p, mood, 0.0);
+        let d = pred - tgt;
+        return dot(d, d) / 64.0;
+    }
+    merge(a, b) {
+        return a + b;
+    }
+}
+
+/// Ray-marches the unified symbolic CSG skeleton shaded by the live GPU-resident
+/// Instant-NGP neural surface field, outputting BOTH display sRGB `color` and
+/// view-space `depth` for interpenetrating 3D Gaussian Splatting compositing.
+kernel ns.render_base@1 {
+    requires { field.read; field.write; }
+    input table: Rows<Vec2>;
+    param cam_pos: Vec3 = vec3(0.0, 0.45, 3.0);
+    param focal_scale: Float = 1.25;
+    output color: Grid<Vec4>;
+    output depth: Grid<Float>;
+    compute {
+        let res = vec2(float(domain().x), float(domain().y));
+        let px = vec2(float(coord().x) + 0.5, float(coord().y) + 0.5);
+        let uv = vec2(
+            (px.x - res.x * 0.5) / (res.y * focal_scale),
+            (res.y * 0.5 - px.y) / (res.y * focal_scale)
+        );
+
+        let cam_fwd = normalize(vec3(0.0, 0.0, 0.0) - cam_pos);
+        let cam_right = normalize(cross(cam_fwd, vec3(0.0, 1.0, 0.0)));
+        let cam_up = cross(cam_right, cam_fwd);
+        let rd = normalize(cam_right * uv.x + cam_up * uv.y + cam_fwd);
+
+        // Fixed-step sphere tracing over the symbolic SDF skeleton.
+        let hit = loop 44 with state = vec2(0.0, 0.0) {
+            let t = state.x;
+            if state.y > 0.5 || t > 12.0 {
+                state
+            } else {
+                let d = ns_symbolic_sdf(cam_pos + rd * t);
+                if d < 0.0025 {
+                    vec2(t, 1.0)
+                } else {
+                    vec2(t + d, 0.0)
+                }
+            }
+        };
+
+        let bg_t = clamp(rd.y * 0.5 + 0.5, 0.0, 1.0);
+        let sky = mix(vec3(0.04, 0.06, 0.11), vec3(0.11, 0.17, 0.28), bg_t);
+
+        if hit.y < 0.5 {
+            return {
+                color: vec4(sky.x, sky.y, sky.z, 1.0),
+                depth: 100.0,
+            };
+        }
+
+        let t = hit.x;
+        let p = cam_pos + rd * t;
+        let e = 0.002;
+        let n = normalize(vec3(
+            ns_symbolic_sdf(p + vec3(e, 0.0, 0.0)) - ns_symbolic_sdf(p - vec3(e, 0.0, 0.0)),
+            ns_symbolic_sdf(p + vec3(0.0, e, 0.0)) - ns_symbolic_sdf(p - vec3(0.0, e, 0.0)),
+            ns_symbolic_sdf(p + vec3(0.0, 0.0, e)) - ns_symbolic_sdf(p - vec3(0.0, 0.0, e))
+        ));
+
+        let light_dir = normalize(vec3(0.6, 0.85, 0.5));
+        let ndl = max(dot(n, light_dir), 0.0);
+        let half_v = normalize(light_dir - rd);
+        let spec = pow(max(dot(n, half_v), 0.0), 36.0);
+        let fresnel = pow(1.0 - max(dot(n, -rd), 0.0), 3.0);
+
+        let is_floor = p.y < -0.82;
+        let col_lin = if is_floor {
+            let check_x = floor(p.x * 2.0);
+            let check_z = floor(p.z * 2.0);
+            let tile = fract((check_x + check_z) * 0.5) * 2.0;
+            let base = mix(vec3(0.08, 0.10, 0.14), vec3(0.14, 0.17, 0.23), tile);
+            let ao = clamp(length(vec2(p.x, p.z)) * 0.55, 0.2, 1.0);
+            base * (0.28 + 0.72 * ndl) * ao + vec3(0.10, 0.16, 0.24) * fresnel * 0.25
+        } else {
+            // Query live-trained Instant-NGP HashGrid neural field on the surface!
+            let nf = hashgrid_eval4(ns_norm_coord(p), table, 256, 2.0, 2.0);
+            let surf = ns_decode_surface(nf);
+            let relief = clamp(surf.x, 0.0, 1.0);
+            let sheen = clamp(surf.y, 0.0, 1.0);
+            let warm = vec3(0.95, 0.68, 0.24);
+            let cool = vec3(0.16, 0.76, 0.96);
+            let albedo = mix(cool, warm, sheen) * (0.55 + 0.65 * relief);
+            let diffuse = albedo * (0.22 + 0.85 * ndl);
+            let rim = mix(cool, warm, 1.0 - sheen) * fresnel * 0.65;
+            diffuse + vec3(0.95, 0.96, 1.0) * spec * 0.65 + rim
+        };
+
+        // Tone-map & encode to display-referred sRGB.
+        let mapped = col_lin / (col_lin + vec3(1.0, 1.0, 1.0));
+        let srgb = pow(max(mapped, vec3(0.0, 0.0, 0.0)), vec3(1.0 / 2.2, 1.0 / 2.2, 1.0 / 2.2));
+        // View-space Z depth along camera forward axis for exact 3DGS depth test!
+        let view_z = dot(p - cam_pos, cam_fwd);
+        return {
+            color: vec4(srgb.x, srgb.y, srgb.z, 1.0),
+            depth: view_z,
+        };
+    }
+}

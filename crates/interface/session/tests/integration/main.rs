@@ -21,6 +21,7 @@ mod fields_node;
 mod files;
 mod files_node;
 mod font_node;
+mod four_peaks;
 mod fused_built_ahead;
 mod genesis;
 mod gpu;

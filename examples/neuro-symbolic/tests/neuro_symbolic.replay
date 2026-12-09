@@ -1,0 +1,24 @@
+scene ../scene.esn
+window 64 36
+
+# Frame 0: initial Instant-NGP neural surface loss before online adaptation.
+frame 0.0
+expect loss_now.mse[0] > 0.04
+expect energy.next[0].core = 6.25 0.0001
+expect energy.next[0].halo = 3.75 0.0001
+
+# Train 30 live frames via native `.esn` reverse-mode `grad` + Adam!
+frame 0.016 to 0.48 every 0.016
+expect loss_now.mse[0] < 0.004
+
+# Final composited neuro-symbolic + 3DGS frame is finite and richly shaded.
+expect composited.image[32, 18].r > 0.2
+expect composited.image[32, 18].a = 1.0 0.001
+
+# Switch target mood live: MSE spikes, then Instant-NGP re-adapts live!
+param mood 1
+frame 0.50
+expect loss_now.mse[0] > 0.015
+frame 0.516 to 1.0 every 0.016
+expect loss_now.mse[0] < 0.004
+expect composited.image[32, 18].a = 1.0 0.001

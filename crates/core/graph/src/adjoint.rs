@@ -1184,10 +1184,10 @@ fn resolve_node_invocation(
     }
     for p in &version.manifest().params {
         let val = match node.params.get(&p.name) {
-            Some(ParamValue::Literal(v)) => v.clone(),
+            Some(ParamValue::Literal(v)) => v.shaped_like(&p.default).unwrap_or_else(|| v.clone()),
             Some(ParamValue::Graph(gp_name)) => param_map
                 .get(gp_name)
-                .cloned()
+                .map(|v| v.shaped_like(&p.default).unwrap_or_else(|| v.clone()))
                 .unwrap_or_else(|| p.default.clone()),
             None => p.default.clone(),
         };

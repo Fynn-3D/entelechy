@@ -1,0 +1,103 @@
+// Unified Neuro-Symbolic World (All Four 5th-Dimension Peaks in One Scene):
+// - Symbolic Skeleton: exact analytical CSG pedestal/sculpture + energy-conserving
+//   ledger kernel (`ns.energy_transfer@1`, provable via `op: "prove"`).
+// - Neural Flesh: GPU-resident 4-level Instant-NGP spatial hash grid (`Rows<Vec2>`)
+//   live-trained every frame inside `<~` via native `.esn` reverse-mode `grad` +
+//   `neural.adam_step@1` with zero hand-written backprop.
+// - 3D Gaussian Splatting Aura: 32 orbiting luminous anisotropic `Gaussian3D`
+//   splats projected via `neural.splat_project@1` and depth-composited via
+//   `neural.splat_composite@1` against the ray-marched symbolic depth buffer.
+//
+// Zero Python. Zero PCIe readback. Deterministic across CPU, JIT, and GPU.
+use "../../packages/neural.entpkg";
+use "kernels/";
+
+param lr: Float = 0.14;
+param mood: Int = 0;
+param orbit_radius: Float = 1.15;
+
+node energy0: ns.energy_init@1 { domain = 1; }
+node energy: ns.energy_transfer@1 {
+    prev <- energy0.out;
+    transfer = 0.25;
+}
+
+node weights0: ns.init_weights@1 { domain = 2048; }
+node adam0: neural.adam_init@1 { weights <- weights0.weights; }
+node probes: ns.train_points@1 { domain = 64; }
+
+// Unpack current live weights into 4-level Instant-NGP hash table.
+node weights_prev: neural.adam_weights@1 {
+    state <~ adam.result from adam0.result;
+}
+node table_prev: ns.unpack_hashgrid@1 {
+    weights <- weights_prev.result;
+    domain = 1024;
+}
+
+// Compute MSE loss and differentiate straight through Instant-NGP trilinear
+// hash interpolation back into all 512 GPU weights via native `grad`!
+node loss_prev: ns.field_loss@1 {
+    points <- probes.points;
+    table <- table_prev.table;
+    mood = mood;
+}
+
+node hg_grads: grad {
+    of <- loss_prev.mse;
+    wrt <- weights_prev.result;
+}
+
+node adam: neural.adam_step@1 {
+    state <~ adam.result from adam0.result;
+    grads <- hg_grads.result;
+    lr = lr;
+    beta1 = 0.85;
+    beta2 = 0.98;
+    grad_clip = 4.0;
+}
+
+node weights_now: neural.adam_weights@1 {
+    state <- adam.result;
+}
+node table_now: ns.unpack_hashgrid@1 {
+    weights <- weights_now.result;
+    domain = 1024;
+}
+node loss_now: ns.field_loss@1 {
+    points <- probes.points;
+    table <- table_now.table;
+    mood = mood;
+}
+
+// Ray-march symbolic CSG + live-trained Instant-NGP neural surface -> color + exact depth.
+node base_render: ns.render_base@1 {
+    table <- table_now.table;
+    cam_pos = vec3(0.0, 0.45, 3.0);
+    focal_scale = 1.25;
+    domain = window();
+}
+
+// Generate, project, and depth-composite orbiting 3D Gaussian Splats in the same frame!
+node splats: ns.make_splats@1 {
+    energy <- energy.next;
+    orbit_radius = orbit_radius;
+    domain = 32;
+}
+
+node projected: ns.project_splats@1 {
+    splats <- splats.splats;
+    cam_pos = vec3(0.0, 0.45, 3.0);
+    focal_scale = 1.25;
+}
+
+node composited: neural.splat_composite@1 {
+    background <- base_render.color;
+    scene_depth <- base_render.depth;
+    projected <- projected.projected;
+    max_splats = 32;
+}
+
+output result <- composited.image;
+output loss <- loss_now.mse;
+output energy <- energy.next;
