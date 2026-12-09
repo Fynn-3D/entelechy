@@ -833,8 +833,11 @@ fn promote_candidate(
         session.claim_scene();
         let events = session.sync_settled();
         answer["params"] = Json::Object(applied);
-        if !has_docs {
-            answer["events"] = json!(events_json(&events));
+        let mut param_events = events_json(&events);
+        if has_docs && let Some(existing) = answer.get_mut("events").and_then(Json::as_array_mut) {
+            existing.append(&mut param_events);
+        } else {
+            answer["events"] = Json::Array(param_events);
         }
     }
 

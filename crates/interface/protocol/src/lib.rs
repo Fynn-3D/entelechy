@@ -1889,4 +1889,50 @@ output sound <- apu.result to sound;
 
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn organ_rejects_unsafe_id_and_scene_paths() {
+        let root = std::env::temp_dir().join(format!(
+            "entelechy-protocol-organ-safety-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        // Archive with path-traversal `id` must be refused before mounting.
+        let bad_archive = root.join("bad.json");
+        std::fs::write(
+            &bad_archive,
+            r#"{"id":"../../escape","scene":"scene.esn","files":{"scene.esn":"output r <- a.r;"}}"#,
+        )
+        .unwrap();
+        let base: std::sync::Arc<dyn entelechy_session::Store> =
+            std::sync::Arc::new(entelechy_session::Disk::default());
+        let err = organ::prepare_organ(
+            bad_archive.to_str().unwrap(),
+            &[],
+            std::sync::Arc::clone(&base),
+        )
+        .err()
+        .expect("traversal id must fail");
+        assert!(err.contains("unsafe organ id"), "unexpected error: {err}");
+
+        // Directory manifest with path-traversal `scene` must also be refused.
+        let bad_dir = root.join("bad_dir");
+        std::fs::create_dir_all(&bad_dir).unwrap();
+        std::fs::write(
+            bad_dir.join("organ.json"),
+            r#"{"id":"ok_id","scene":"../../outside.esn"}"#,
+        )
+        .unwrap();
+        let err = organ::prepare_organ(bad_dir.to_str().unwrap(), &[], base)
+            .err()
+            .expect("traversal scene must fail");
+        assert!(
+            err.contains("unsafe organ scene path"),
+            "unexpected error: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

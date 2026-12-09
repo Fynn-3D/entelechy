@@ -289,13 +289,18 @@ fn inspect_archive(path: &Path) -> Result<DiscoveredOrgan, String> {
     let Some(scene) = obj
         .get("scene")
         .and_then(Json::as_str)
-        .filter(|s| !s.trim().is_empty())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && safe_rel(s))
     else {
-        return Err(format!("{}: organ archive missing `scene`", path.display()));
+        return Err(format!(
+            "{}: organ archive missing valid `scene`",
+            path.display()
+        ));
     };
     let stem = path
         .file_stem()
         .and_then(|s| s.to_str())
+        .filter(|s| safe_organ_id(s))
         .unwrap_or("organ")
         .to_owned();
     let id = obj
@@ -305,6 +310,9 @@ fn inspect_archive(path: &Path) -> Result<DiscoveredOrgan, String> {
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .unwrap_or(stem);
+    if !safe_organ_id(&id) {
+        return Err(format!("{}: unsafe organ id `{id}`", path.display()));
+    }
     let title = obj
         .get("title")
         .and_then(Json::as_str)
@@ -350,14 +358,19 @@ fn inspect_directory(dir: &Path) -> Result<DiscoveredOrgan, String> {
                 manifest_path.display()
             )
         })?;
-        let scene = obj
-            .get("scene")
-            .and_then(Json::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .or_else(|| default_dir_scene(&canon_dir, &dir_name))
-            .ok_or_else(|| format!("{}: no `.esn` scene entry found", canon_dir.display()))?;
+        let scene = match obj.get("scene").and_then(Json::as_str).map(str::trim) {
+            Some(s) if !s.is_empty() => {
+                if !safe_rel(s) {
+                    return Err(format!(
+                        "{}: unsafe organ scene path `{s}`",
+                        manifest_path.display()
+                    ));
+                }
+                s.to_owned()
+            }
+            _ => default_dir_scene(&canon_dir, &dir_name)
+                .ok_or_else(|| format!("{}: no `.esn` scene entry found", canon_dir.display()))?,
+        };
         let id = obj
             .get("id")
             .and_then(Json::as_str)
@@ -365,6 +378,12 @@ fn inspect_directory(dir: &Path) -> Result<DiscoveredOrgan, String> {
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
             .unwrap_or(dir_name);
+        if !safe_organ_id(&id) {
+            return Err(format!(
+                "{}: unsafe organ id `{id}`",
+                manifest_path.display()
+            ));
+        }
         let title = obj
             .get("title")
             .and_then(Json::as_str)
@@ -485,6 +504,7 @@ fn mount_archive(path: &Path, base_store: Arc<dyn Store>) -> Result<PreparedOrga
     let stem = path
         .file_stem()
         .and_then(|s| s.to_str())
+        .filter(|s| safe_organ_id(s))
         .unwrap_or("organ")
         .to_owned();
     let id = obj
@@ -494,6 +514,9 @@ fn mount_archive(path: &Path, base_store: Arc<dyn Store>) -> Result<PreparedOrga
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .unwrap_or(stem);
+    if !safe_organ_id(&id) {
+        return Err(format!("{}: unsafe organ id `{id}`", path.display()));
+    }
     let title = obj
         .get("title")
         .and_then(Json::as_str)
@@ -740,6 +763,20 @@ fn safe_rel(path: &str) -> bool {
         }
     }
     has_normal
+}
+
+fn safe_organ_id(id: &str) -> bool {
+    if id.is_empty()
+        || id.contains('/')
+        || id.contains('\\')
+        || id.contains('\0')
+        || id == "."
+        || id == ".."
+    {
+        return false;
+    }
+    let mut components = Path::new(id).components();
+    matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
 }
 
 fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
