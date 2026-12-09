@@ -668,7 +668,7 @@ impl Store for Disk {
         // Each write uses a private working name created with `create_new`,
         // so concurrent threads/processes never unlink each other's in-flight
         // file and no pre-existing symlink can be written through.
-        let (beside, mut file) = loop {
+        let beside = loop {
             let seq = WRITE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let candidate = parent.join(format!(".{name}.{pid}.{seq}.writing"));
             match std::fs::OpenOptions::new()
@@ -676,15 +676,16 @@ impl Store for Disk {
                 .create_new(true)
                 .open(&candidate)
             {
-                Ok(file) => break (candidate, file),
+                Ok(mut file) => {
+                    std::io::Write::write_all(&mut file, bytes).inspect_err(|_| {
+                        let _ = std::fs::remove_file(&candidate);
+                    })?;
+                    break candidate;
+                }
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(error) => return Err(error),
             }
         };
-        std::io::Write::write_all(&mut file, bytes).inspect_err(|_| {
-            let _ = std::fs::remove_file(&beside);
-        })?;
-        drop(file);
         self.forget_found();
         std::fs::rename(&beside, path).inspect_err(|_| {
             let _ = std::fs::remove_file(&beside);
