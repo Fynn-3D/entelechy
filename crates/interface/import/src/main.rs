@@ -6,19 +6,24 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use entelechy_import::{audio, font, gltf, midi, svg, texture};
+use entelechy_import::{audio, font, gltf, midi, ply, safetensors, svg, texture};
 
 const USAGE: &str = "\
 usage:
   entelechy-import <file> [--out <dir>] [--rate <fps>] [--chars <text>]
                    [--format bc7|bc5|bc4|bc1] [--container ktx2|dds|field]
                    [--quality <1..100>] [--max-size <px>] [--channel r|g|b|a]
-                   [--no-mips] [--normal]
+                   [--no-mips] [--normal] [--f16] [--split] [--raw-scale] [--raw-opacity]
       A model (.gltf, .glb) becomes <stem>.vertices.field, <stem>.triangles.field
       and, when it has one in PNG, <stem>.albedo.png. A model with a skin also
       becomes <stem>.weights.field and <stem>.skeleton.field, and one
       <stem>.<name>.clip.field per animation, sampled at --rate frames a second
-      (30 by default), which the `animation` package poses a mesh from; an image
+      (30 by default), which the `animation` package poses a mesh from; neural
+      weights (.safetensors) become <stem>.weights.field (Rows<Float>, or
+      Rows<Float as f16> with --f16) and <stem>.tensors.json (plus one
+      <stem>.<tensor>.field per tensor with --split); a 3D Gaussian Splatting
+      point cloud (.ply) becomes <stem>.splats.field (Rows<Gaussian3D>, pass
+      --raw-scale / --raw-opacity if already linear) for the `neural` package; an image
       (.png, .ppm, .pgm, .field, .ktx2, .dds) becomes a mipmapped hardware block-compressed texture
       <stem>.ktx2 (or --container dds, or --container field for a compact dct+zlib
       .field that promotes to hardware BC on GPU load) in --format (bc7/bc5/bc4/bc1,
@@ -63,6 +68,10 @@ fn import(args: &[String]) -> Result<(), String> {
     let mut quality = 88u8;
     let mut max_size = None;
     let mut channel = None;
+    let mut f16_storage = false;
+    let mut split_tensors = false;
+    let mut raw_scale = false;
+    let mut raw_opacity = false;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -118,6 +127,10 @@ fn import(args: &[String]) -> Result<(), String> {
             }
             "--no-mips" => generate_mips = false,
             "--normal" => normal_map = true,
+            "--f16" => f16_storage = true,
+            "--split" => split_tensors = true,
+            "--raw-scale" => raw_scale = true,
+            "--raw-opacity" => raw_opacity = true,
             other if other.starts_with("--") => return Err(format!("unknown flag {other}")),
             other => {
                 if source.replace(PathBuf::from(other)).is_some() {
@@ -287,9 +300,62 @@ fn import(args: &[String]) -> Result<(), String> {
                 imported.bytes
             );
         }
+        "safetensors" => {
+            let imported = safetensors::import(
+                &source,
+                &out,
+                safetensors::SafeTensorsOptions {
+                    f16_storage,
+                    split: split_tensors,
+                },
+            )?;
+            println!("wrote {}", imported.weights_file.display());
+            println!("wrote {}", imported.manifest_file.display());
+            for f in &imported.split_files {
+                println!("wrote {}", f.display());
+            }
+            println!(
+                "{} tensor(s), {} total scalar(s) ({})",
+                imported.tensors.len(),
+                imported.total_elements,
+                if imported.f16_storage { "f16" } else { "f32" }
+            );
+        }
+        "ply" => {
+            let imported = ply::import(
+                &source,
+                &out,
+                ply::PlyOptions {
+                    raw_scale,
+                    raw_opacity,
+                },
+            )?;
+            println!("wrote {}", imported.file.display());
+            let (lo, hi) = imported.bounds;
+            println!(
+                "{} Gaussian splat(s), bounds ({:.3}, {:.3}, {:.3}) to ({:.3}, {:.3}, {:.3}){}{}",
+                imported.count,
+                lo[0],
+                lo[1],
+                lo[2],
+                hi[0],
+                hi[1],
+                hi[2],
+                if imported.has_sh_dc {
+                    ", SH-DC color"
+                } else {
+                    ""
+                },
+                if imported.has_rot_scale {
+                    ", anisotropic covariance"
+                } else {
+                    ""
+                }
+            );
+        }
         other => {
             return Err(format!(
-                "`.{other}` is not a format import knows; models are .gltf/.glb, images .png/.ppm/.pgm, sounds .mp3/.ogg/.flac/.m4a/.aac/.mka/.wav, scores .mid, drawings .svg, fonts .ttf/.otf"
+                "`.{other}` is not a format import knows; models are .gltf/.glb, neural weights .safetensors, 3D Gaussian splats .ply, images .png/.ppm/.pgm, sounds .mp3/.ogg/.flac/.m4a/.aac/.mka/.wav, scores .mid, drawings .svg, fonts .ttf/.otf"
             ));
         }
     }

@@ -319,6 +319,13 @@ entelechy export examples/voxel/scene.esn --out voxel.html   # one page that pla
   primitive it came from, is a row of `<stem>.parts.field` (one `Int`),
   and `<stem>.parts.json` names each part by its node, mesh and material,
   so a scene can tell a model's skin from its hair.
+- SafeTensors (`.safetensors`): packs neural network weights (`F32`/`F16`/`BF16`/`I32`…)
+  into `<stem>.weights.field` (`Rows<Float>`, or `Rows<Float as f16>` with `--f16`)
+  and `<stem>.tensors.json` (plus one `<stem>.<tensor>.field` per tensor with `--split`).
+- 3D Gaussian Splatting (`.ply`, binary or ASCII): decodes position, scale
+  (`--raw-scale` if linear), unit quaternion rotation, opacity (`--raw-opacity`
+  if linear), and SH-DC / RGB color into `<stem>.splats.field` (`Rows<Gaussian3D>`),
+  matching the [`neural` package](../packages/neural.entpkg).
 - MP3, OGG Vorbis, FLAC, AAC, Matroska audio: a WAV.
 - MIDI: a row a note (start, length, key, velocity, channel).
 - SVG: the segments, shapes, stops and view the

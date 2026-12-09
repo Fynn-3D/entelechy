@@ -64,3 +64,35 @@ expect adam_w1.result[1] = 1.9 0.0005
 expect adam_s2.result[0].step = 2.0 0.0001
 expect adam_w2.result[0] = 0.09474 0.0005
 expect adam_w2.result[1] = 1.8 0.0005
+
+# Instant-NGP 4-level multi-resolution hashgrid encoding + exact `grad` partition of unity (4 levels * 2 channels = 8.0)!
+expect hg_enc.features[0].lo.x = 0.5 0.0005
+expect hg_enc.features[0].lo.y = -0.25 0.0005
+expect hg_enc.features[0].lo.z = 0.25 0.0005
+expect hg_enc.features[0].lo.w = 0.75 0.0005
+expect hg_enc.features[0].hi.x = 1.0 0.0005
+expect hg_enc.features[0].hi.y = 0.0 0.0005
+expect hg_enc.features[0].hi.z = -0.5 0.0005
+expect hg_enc.features[0].hi.w = 0.5 0.0005
+expect hg_grad_sum.total[0] = 8.0 0.001
+
+# 3D Gaussian Splatting: splat 0 projects to center (16, 16) at z=3; center pixel shows red splat while z=6 blue splat is depth-occluded!
+expect splat_proj.projected[0].screen_depth.x = 16.0 0.01
+expect splat_proj.projected[0].screen_depth.y = 16.0 0.01
+expect splat_proj.projected[0].screen_depth.z = 3.0 0.01
+expect splat_proj.projected[0].screen_depth.w = 1.0 0.01
+expect splat_img.image[16, 16].r > 0.75
+expect splat_img.image[16, 16].b < 0.15
+
+# LoRA residual adapter: [1, 2] + (2/1) * [0.5, -0.5] * (2 + 3) = [6.0, -3.0]
+expect lora_out.result[0] = 6.0 0.0005
+expect lora_out.result[1] = -3.0 0.0005
+
+# Scaled dot-product self-attention with sharp diagonal matches V = [1, 2, 3, 4]
+expect attn_out.result[0] = 1.0 0.001
+expect attn_out.result[1] = 2.0 0.001
+expect attn_out.result[2] = 3.0 0.001
+expect attn_out.result[3] = 4.0 0.001
+
+# Real-time 4->16->16->2 tanh policy MLP: a0 = tanh(tanh(tanh(1.0))) = 0.56665, a1 = tanh(0.5) = 0.46212
+expect policy_act.actions[0] = 0.56665 0.46212 0.001

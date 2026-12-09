@@ -106,7 +106,7 @@ pub(crate) fn delivery_tools() -> Vec<ToolSpec> {
         ToolSpec {
             name: "import",
             title: "Import External Asset",
-            description: "Convert external assets into Host files via `entelechy-import`: glTF/GLB meshes & rigged animations, PNG/PPM/PGM/KTX2/DDS textures (into hardware BC7/BC5/BC4/BC1 `.ktx2`/`.dds` or compact `dct+zlib` `.field`), MP3/OGG/FLAC/AAC/M4A/WAV audio, MIDI scores, SVG vectors, and TTF/OTF fonts.".into(),
+            description: "Convert external assets into Host files via `entelechy-import`: glTF/GLB meshes & rigged animations, `.safetensors` neural weights (`Rows<Float>` or compact `f16` + tensor manifest), `.ply` 3D Gaussian Splats (`Rows<Gaussian3D>`), PNG/PPM/PGM/KTX2/DDS textures (into hardware BC7/BC5/BC4/BC1 `.ktx2`/`.dds` or compact `dct+zlib` `.field`), MP3/OGG/FLAC/AAC/M4A/WAV audio, MIDI scores, SVG vectors, and TTF/OTF fonts.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -120,7 +120,11 @@ pub(crate) fn delivery_tools() -> Vec<ToolSpec> {
                     "max_size": { "type": "integer", "description": "Maximum edge length in pixels when downscaling imported textures." },
                     "channel": { "type": "string", "enum": ["r", "g", "b", "a"], "description": "Single channel to extract when importing grayscale masks." },
                     "no_mips": { "type": "boolean", "description": "Write mip level 0 only (skip mipmap chain generation)." },
-                    "normal": { "type": "boolean", "description": "Renormalize tangent-space normals at each mip level." }
+                    "normal": { "type": "boolean", "description": "Renormalize tangent-space normals at each mip level." },
+                    "f16": { "type": "boolean", "description": "Pack `.safetensors` weights into narrow `Float as f16` GPU storage." },
+                    "split": { "type": "boolean", "description": "Also emit one individual `.field` per tensor when importing `.safetensors`." },
+                    "raw_scale": { "type": "boolean", "description": "Treat `.ply` `scale_0..2` as linear scales instead of 3DGS log-scales." },
+                    "raw_opacity": { "type": "boolean", "description": "Treat `.ply` `opacity` as linear `[0,1]` instead of 3DGS logit-opacity." }
                 },
                 "required": ["source"],
                 "additionalProperties": false
@@ -1086,6 +1090,26 @@ impl LocalMcpHost {
         }
         if args.get("normal").and_then(Json::as_bool).unwrap_or(false) {
             cli.push("--normal".to_owned());
+        }
+        if args.get("f16").and_then(Json::as_bool).unwrap_or(false) {
+            cli.push("--f16".to_owned());
+        }
+        if args.get("split").and_then(Json::as_bool).unwrap_or(false) {
+            cli.push("--split".to_owned());
+        }
+        if args
+            .get("raw_scale")
+            .and_then(Json::as_bool)
+            .unwrap_or(false)
+        {
+            cli.push("--raw-scale".to_owned());
+        }
+        if args
+            .get("raw_opacity")
+            .and_then(Json::as_bool)
+            .unwrap_or(false)
+        {
+            cli.push("--raw-opacity".to_owned());
         }
 
         let output = run_beside("import", &cli, &self.base_options.packages)?;

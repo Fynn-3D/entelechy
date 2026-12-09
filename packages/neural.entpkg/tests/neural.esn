@@ -319,6 +319,213 @@ node adam_w2: neural.adam_weights@1 {
     state <- adam_s2.result;
 }
 
+// 1. Multi-resolution Instant-NGP HashGrid + native `grad` back into table entries!
+node hg_table: kernel {
+    requires { field.write; }
+    output result: Rows<Vec2>;
+    domain = 256;
+    compute {
+        let level = element() / 64;
+        return match level {
+            0 => vec2(0.5, -0.25),
+            1 => vec2(0.25, 0.75),
+            2 => vec2(1.0, 0.0),
+            _ => vec2(-0.5, 0.5),
+        };
+    }
+}
+
+node hg_pts: kernel {
+    requires { field.write; }
+    output result: Rows<Vec3>;
+    domain = 1;
+    compute { return vec3(0.37, 0.61, 0.19); }
+}
+
+node hg_enc: neural.hashgrid_encode@1 {
+    points <- hg_pts.result;
+    table <- hg_table.result;
+    table_size = 64;
+    base_res = 4.0;
+    growth = 2.0;
+}
+
+node hg_loss: kernel {
+    requires { field.read; field.write; }
+    input feats: Rows<HashFeat8> <- hg_enc.features;
+    output sum: Float;
+    compute over feats {
+        let f = sample(feats);
+        return f.lo.x + f.lo.y + f.lo.z + f.lo.w + f.hi.x + f.hi.y + f.hi.z + f.hi.w;
+    }
+    merge(a, b) { return a + b; }
+}
+
+node hg_grad_table: grad {
+    of <- hg_loss.sum;
+    wrt <- hg_table.result;
+}
+
+node hg_grad_sum: kernel {
+    requires { field.read; field.write; }
+    input g: Rows<Vec2> <- hg_grad_table.result;
+    output total: Float;
+    compute over g {
+        let v = sample(g);
+        return v.x + v.y;
+    }
+    merge(a, b) { return a + b; }
+}
+
+// 2. 3D Gaussian Splatting projection + depth-aware symbolic occlusion compositing!
+node test_splats: kernel {
+    requires { field.write; }
+    output result: Rows<Gaussian3D>;
+    domain = 2;
+    compute {
+        return if element() == 0 {
+            // Visible red splat in front of symbolic wall (z = 3.0 < 4.0).
+            Gaussian3D {
+                pos_opacity: vec4(0.0, 0.0, 0.0, 0.85),
+                scale_pad: vec4(0.25, 0.25, 0.25, 0.0),
+                rot: vec4(0.0, 0.0, 0.0, 1.0),
+                color_sh: vec4(1.0, 0.1, 0.05, 1.0),
+            }
+        } else {
+            // Occluded blue splat behind symbolic wall (z = 6.0 > 4.0).
+            Gaussian3D {
+                pos_opacity: vec4(0.0, 0.0, -3.0, 0.95),
+                scale_pad: vec4(0.5, 0.5, 0.5, 0.0),
+                rot: vec4(0.0, 0.0, 0.0, 1.0),
+                color_sh: vec4(0.0, 0.2, 1.0, 1.0),
+            }
+        };
+    }
+}
+
+node splat_proj: neural.splat_project@1 {
+    splats <- test_splats.result;
+    cam_pos = vec3(0.0, 0.0, 3.0);
+    focal = vec2(32.0, 32.0);
+    viewport = vec2(32.0, 32.0);
+}
+
+node sym_bg: kernel {
+    requires { field.write; }
+    output color: Grid<Vec4>;
+    output depth: Grid<Float>;
+    domain = vec2(32, 32);
+    compute {
+        return {
+            color: vec4(0.0, 0.0, 0.0, 1.0),
+            depth: 4.0,
+        };
+    }
+}
+
+node splat_img: neural.splat_composite@1 {
+    projected <- splat_proj.projected;
+    background <- sym_bg.color;
+    scene_depth <- sym_bg.depth;
+    max_splats = 4;
+}
+
+// 3. LoRA adapter, scaled dot-product self-attention, and policy MLP!
+node lora_base: kernel {
+    requires { field.write; }
+    output result: Rows<Float>;
+    domain = 2;
+    compute { return if element() == 0 { 1.0 } else { 2.0 }; }
+}
+
+node lora_x: kernel {
+    requires { field.write; }
+    output result: Rows<Float>;
+    domain = 2;
+    compute { return if element() == 0 { 2.0 } else { 3.0 }; }
+}
+
+node lora_a: kernel {
+    requires { field.write; }
+    output result: Rows<Float>;
+    domain = 2;
+    compute { return 1.0; }
+}
+
+node lora_b: kernel {
+    requires { field.write; }
+    output result: Rows<Float>;
+    domain = 2;
+    compute { return if element() == 0 { 0.5 } else { -0.5 }; }
+}
+
+node lora_out: neural.lora_apply@1 {
+    base_out <- lora_base.result;
+    x <- lora_x.result;
+    lora_a <- lora_a.result;
+    lora_b <- lora_b.result;
+    in_dim = 2;
+    out_dim = 2;
+    rank = 1;
+    alpha = 2.0;
+    domain = 2;
+}
+
+node attn_qk: kernel {
+    requires { field.write; }
+    output result: Rows<Float>;
+    domain = 4;
+    compute {
+        return match element() {
+            0 => 10.0,
+            3 => 10.0,
+            _ => 0.0,
+        };
+    }
+}
+
+node attn_v: kernel {
+    requires { field.write; }
+    output result: Rows<Float>;
+    domain = 4;
+    compute { return float(element() + 1); }
+}
+
+node attn_out: neural.attention@1 {
+    q <- attn_qk.result;
+    k <- attn_qk.result;
+    v <- attn_v.result;
+    seq_len = 2;
+    head_dim = 2;
+    domain = 4;
+}
+
+node policy_obs: kernel {
+    requires { field.write; }
+    output result: Rows<Vec4>;
+    domain = 1;
+    compute { return vec4(1.0, 0.0, 0.0, 0.0); }
+}
+
+node policy_w: kernel {
+    requires { field.write; }
+    output result: Rows<Float>;
+    domain = 386;
+    compute {
+        let e = element();
+        if e == 0 { return 1.0; }
+        if e == 80 { return 1.0; }
+        if e == 352 { return 1.0; }
+        if e == 385 { return 0.5; }
+        return 0.0;
+    }
+}
+
+node policy_act: neural.policy_eval4_2@1 {
+    observations <- policy_obs.result;
+    weights <- policy_w.result;
+}
+
 output acts <- acts.result;
 output encoded <- encoded.result;
 output projected <- projected.result;
@@ -333,3 +540,10 @@ output small_tiled <- small_tiled.result;
 output adam_w1 <- adam_w1.result;
 output adam_s2 <- adam_s2.result;
 output adam_w2 <- adam_w2.result;
+output hg_enc <- hg_enc.features;
+output hg_grad_sum <- hg_grad_sum.total;
+output splat_proj <- splat_proj.projected;
+output splat_img <- splat_img.image;
+output lora_out <- lora_out.result;
+output attn_out <- attn_out.result;
+output policy_act <- policy_act.actions;

@@ -1,0 +1,213 @@
+//! 3D Gaussian Splatting (3DGS) primitives over GPU-resident Typed Fields.
+//!
+//! `Gaussian3D` matches the exact 16-float ABI layout emitted by
+//! `entelechy-import <scene.ply>`, enabling zero-copy composition of learned
+//! 3D Gaussian splats alongside symbolic CSG, ray-traced lighting, and depth
+//! buffers in the same frame.
+
+/// One 3D Gaussian splat (64 bytes, 4x `Vec4` aligned for 128-bit GPU reads).
+struct Gaussian3D {
+    /// World-space center `(x, y, z)` and linear opacity `w` in `[0, 1]`.
+    pos_opacity: Vec4;
+    /// Linear semi-axis scales `(sx, sy, sz)` and padding `w`.
+    scale_pad: Vec4;
+    /// Unit rotation quaternion `(x, y, z, w)`.
+    rot: Vec4;
+    /// Base RGB color `(r, g, b)` and scale/tag `w`.
+    color_sh: Vec4;
+}
+
+/// Screen-space EWA projected 2D Gaussian ready for depth sorting and alpha
+/// compositing.
+struct ProjectedSplat {
+    /// `(px, py, view_depth, alive_flag)` (`alive_flag > 0.5` when visible).
+    screen_depth: Vec4;
+    /// Inverse 2D screen covariance `(a, b, c)` and linear opacity `w`.
+    conic_opacity: Vec4;
+    /// RGB color `(r, g, b)` and 3-sigma pixel bounding radius `w`.
+    color_radius: Vec4;
+}
+
+/// Rotates 3D vector `v` by unit quaternion `q = (x, y, z, w)`.
+fn splat_quat_rotate(q: Vec4, v: Vec3) -> Vec3 {
+    let qv = vec3(q.x, q.y, q.z);
+    let t = cross(qv, v) * 2.0;
+    return v + t * q.w + cross(qv, t);
+}
+
+/// Projects one 3D Gaussian splat through a pinhole camera (`cam_pos`,
+/// orthonormal basis `cam_right`, `cam_up`, `cam_fwd`, pixel focal lengths
+/// `focal`, and `viewport = vec2(width, height)`), computing its 2D screen
+/// covariance via the EWA perspective Jacobian `J W Σ W^T J^T + 0.3 I`, exact
+/// 2x2 conic inverse, and 3-sigma bounding radius.
+fn project_gaussian(
+    g: Gaussian3D,
+    cam_pos: Vec3,
+    cam_right: Vec3,
+    cam_up: Vec3,
+    cam_fwd: Vec3,
+    focal: Vec2,
+    viewport: Vec2
+) -> ProjectedSplat {
+    let rel = vec3(g.pos_opacity.x, g.pos_opacity.y, g.pos_opacity.z) - cam_pos;
+    let vx = dot(rel, cam_right);
+    let vy = dot(rel, cam_up);
+    let vz = dot(rel, cam_fwd);
+
+    if vz <= 0.05 || g.pos_opacity.w <= 0.002 {
+        return ProjectedSplat {
+            screen_depth: vec4(0.0, 0.0, 1.0e9, 0.0),
+            conic_opacity: vec4(0.0, 0.0, 0.0, 0.0),
+            color_radius: vec4(0.0, 0.0, 0.0, 0.0),
+        };
+    }
+
+    let inv_z = 1.0 / vz;
+    let px = viewport.x * 0.5 + (vx * inv_z) * focal.x;
+    let py = viewport.y * 0.5 - (vy * inv_z) * focal.y;
+
+    // World-space scaled basis axes M = R * diag(scale), then transform to camera space:
+    // V = W * M => view-space covariance Σ_view = V * V^T.
+    let ax_w = splat_quat_rotate(g.rot, vec3(g.scale_pad.x, 0.0, 0.0));
+    let ay_w = splat_quat_rotate(g.rot, vec3(0.0, g.scale_pad.y, 0.0));
+    let az_w = splat_quat_rotate(g.rot, vec3(0.0, 0.0, g.scale_pad.z));
+
+    let c0 = vec3(dot(ax_w, cam_right), dot(ax_w, cam_up), dot(ax_w, cam_fwd));
+    let c1 = vec3(dot(ay_w, cam_right), dot(ay_w, cam_up), dot(ay_w, cam_fwd));
+    let c2 = vec3(dot(az_w, cam_right), dot(az_w, cam_up), dot(az_w, cam_fwd));
+
+    // Perspective EWA Jacobian rows (mapping camera-space delta to pixel delta):
+    //   jx = (fx / z,  0,       -fx * vx / z^2)
+    //   jy = (0,      -fy / z,   fy * vy / z^2)
+    let jx = vec3(focal.x * inv_z, 0.0, -focal.x * vx * inv_z * inv_z);
+    let jy = vec3(0.0, -focal.y * inv_z, focal.y * vy * inv_z * inv_z);
+
+    // 2D projected basis vectors: p_k = (dot(jx, c_k), dot(jy, c_k)),
+    // so Σ_2d = sum_k p_k * p_k^T + 0.3 * I (anti-aliasing low-pass filter).
+    let p0x = dot(jx, c0);
+    let p0y = dot(jy, c0);
+    let p1x = dot(jx, c1);
+    let p1y = dot(jy, c1);
+    let p2x = dot(jx, c2);
+    let p2y = dot(jy, c2);
+
+    let cov_a = p0x * p0x + p1x * p1x + p2x * p2x + 0.3;
+    let cov_b = p0x * p0y + p1x * p1y + p2x * p2y;
+    let cov_c = p0y * p0y + p1y * p1y + p2y * p2y + 0.3;
+
+    let det = cov_a * cov_c - cov_b * cov_b;
+    if det <= 1.0e-6 {
+        return ProjectedSplat {
+            screen_depth: vec4(px, py, vz, 0.0),
+            conic_opacity: vec4(0.0, 0.0, 0.0, 0.0),
+            color_radius: vec4(0.0, 0.0, 0.0, 0.0),
+        };
+    }
+    let inv_det = 1.0 / det;
+    let conic_a = cov_c * inv_det;
+    let conic_b = -cov_b * inv_det;
+    let conic_c = cov_a * inv_det;
+
+    // 3-sigma pixel radius from larger eigenvalue of 2x2 symmetric Σ_2d.
+    let mid = 0.5 * (cov_a + cov_c);
+    let disc = sqrt(max(mid * mid - det, 0.0));
+    let lambda_max = max(mid + disc, 0.1);
+    let radius = ceil(3.0 * sqrt(lambda_max));
+
+    return ProjectedSplat {
+        screen_depth: vec4(px, py, vz, 1.0),
+        conic_opacity: vec4(conic_a, conic_b, conic_c, g.pos_opacity.w),
+        color_radius: vec4(g.color_sh.x, g.color_sh.y, g.color_sh.z, radius),
+    };
+}
+
+/// Evaluates analytic 2D Gaussian alpha contribution at screen `pixel` (`[x, y]`).
+fn eval_splat_alpha(s: ProjectedSplat, pixel: Vec2) -> Float {
+    if s.screen_depth.w < 0.5 {
+        return 0.0;
+    }
+    let dx = pixel.x - s.screen_depth.x;
+    let dy = pixel.y - s.screen_depth.y;
+    let rad = s.color_radius.w;
+    if abs(dx) > rad || abs(dy) > rad {
+        return 0.0;
+    }
+    let power = -0.5 * (
+        s.conic_opacity.x * dx * dx
+        + 2.0 * s.conic_opacity.y * dx * dy
+        + s.conic_opacity.z * dy * dy
+    );
+    if power > 0.0 || power < -12.0 {
+        return 0.0;
+    }
+    return min(0.99, s.conic_opacity.w * exp(power));
+}
+
+/// Converts positive view-space depth into a monotonic non-negative integer sort
+/// key (front-to-back ordering compatible with `parallel.entpkg` radix sort).
+fn splat_depth_key(depth: Float) -> Int {
+    let clamped = clamp(depth, 0.0, 2000.0);
+    return int(clamped * 65536.0);
+}
+
+/// Projects `splats: Rows<Gaussian3D>` into screen-space `ProjectedSplat` rows
+/// and front-to-back integer `keys` for sorting.
+kernel neural.splat_project@1 {
+    requires { field.read; field.write; }
+    input splats: Rows<Gaussian3D>;
+    param cam_pos: Vec3 = vec3(0.0, 0.0, 3.0);
+    param cam_right: Vec3 = vec3(1.0, 0.0, 0.0);
+    param cam_up: Vec3 = vec3(0.0, 1.0, 0.0);
+    param cam_fwd: Vec3 = vec3(0.0, 0.0, -1.0);
+    param focal: Vec2 = vec2(256.0, 256.0);
+    param viewport: Vec2 = vec2(256.0, 256.0);
+    output projected: Rows<ProjectedSplat>;
+    output keys: Rows<Int>;
+    compute {
+        let g = sample(splats);
+        let p = project_gaussian(g, cam_pos, cam_right, cam_up, cam_fwd, focal, viewport);
+        return {
+            projected: p,
+            keys: splat_depth_key(p.screen_depth.z),
+        };
+    }
+}
+
+/// Front-to-back depth-aware 3DGS compositor over a symbolic `background`
+/// image and `scene_depth` buffer (occluding any splat behind symbolic CSG /
+/// ray-traced geometry). Set `max_splats` >= `count(projected)`.
+kernel neural.splat_composite@1 {
+    requires { field.read; field.write; }
+    input background: Grid<Vec4>;
+    input scene_depth: Grid<Float>;
+    input projected: Rows<ProjectedSplat>;
+    param max_splats: Int = 256;
+    output image: Grid<Vec4>;
+    compute {
+        let px = vec2(float(coord().x) + 0.5, float(coord().y) + 0.5);
+        let bg = sample(background);
+        let z_sym = sample(scene_depth);
+        let n = min(count(projected), max_splats);
+
+        // Carry vec4(acc_r, acc_g, acc_b, transmittance).
+        let acc = loop n with state = vec4(0.0, 0.0, 0.0, 1.0) {
+            let s = at(projected, index());
+            let visible = s.screen_depth.w > 0.5 && s.screen_depth.z < z_sym && state.w > 0.005;
+            if visible {
+                let a = eval_splat_alpha(s, px);
+                let w = a * state.w;
+                vec4(
+                    state.x + w * s.color_radius.x,
+                    state.y + w * s.color_radius.y,
+                    state.z + w * s.color_radius.z,
+                    state.w * (1.0 - a)
+                )
+            } else {
+                state
+            }
+        };
+
+        let rgb = vec3(acc.x, acc.y, acc.z) + vec3(bg.x, bg.y, bg.z) * acc.w;
+        return vec4(rgb.x, rgb.y, rgb.z, 1.0);
+    }
+}

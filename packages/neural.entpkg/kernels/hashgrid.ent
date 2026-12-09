@@ -1,0 +1,158 @@
+//! Multi-resolution Instant-NGP spatial hash grid encoding and compact
+//! register-resident decoder MLPs over GPU-resident Typed Fields.
+//!
+//! Trilinear interpolation reads `Rows<Vec2>` hash tables via `at(...)`, so
+//! reverse-mode `grad` automatically differentiates straight back into all 8
+//! hashed lattice corners for live GPU training with zero hand-written backprop.
+
+use "activation.ent";
+
+/// Eight learned spatial features from four hash-grid levels (2 channels/level).
+struct HashFeat8 {
+    lo: Vec4;
+    hi: Vec4;
+}
+
+/// Instant-NGP 3D spatial prime hash mapped into `[0, table_size)` without
+/// signed-modulo artifacts, bit-identical across CPU, JIT, and GPU.
+fn hashgrid_index(ix: Int, iy: Int, iz: Int, table_size: Int) -> Int {
+    let h0 = mul_wrap(ix, 1) ^ mul_wrap(iy, 0x9e3779b1) ^ mul_wrap(iz, 0x3001c6d5);
+    let h1 = h0 ^ (h0 >>> 16);
+    let h2 = mul_wrap(h1, 0x7feb352d);
+    let h3 = h2 ^ (h2 >>> 15);
+    return umulhi(h3, max(table_size, 1));
+}
+
+/// Trilinearly interpolates a 2-channel learned feature from one hash-grid level.
+///
+/// `p` is typically normalized to `[0, 1]^3`; `level_offset` is the starting row
+/// of this level inside `table: Rows<Vec2>` (`level * table_size`).
+fn hashgrid_sample_level(
+    p: Vec3,
+    table: Rows<Vec2>,
+    level_offset: Int,
+    resolution: Float,
+    table_size: Int
+) -> Vec2 {
+    let scaled = p * resolution;
+    let base = floor(scaled);
+    let frac = scaled - base;
+    let ix = int(base.x);
+    let iy = int(base.y);
+    let iz = int(base.z);
+
+    let c000 = at(table, level_offset + hashgrid_index(ix, iy, iz, table_size));
+    let c100 = at(table, level_offset + hashgrid_index(ix + 1, iy, iz, table_size));
+    let c010 = at(table, level_offset + hashgrid_index(ix, iy + 1, iz, table_size));
+    let c110 = at(table, level_offset + hashgrid_index(ix + 1, iy + 1, iz, table_size));
+    let c001 = at(table, level_offset + hashgrid_index(ix, iy, iz + 1, table_size));
+    let c101 = at(table, level_offset + hashgrid_index(ix + 1, iy, iz + 1, table_size));
+    let c011 = at(table, level_offset + hashgrid_index(ix, iy + 1, iz + 1, table_size));
+    let c111 = at(table, level_offset + hashgrid_index(ix + 1, iy + 1, iz + 1, table_size));
+
+    let x00 = mix(c000, c100, frac.x);
+    let x10 = mix(c010, c110, frac.x);
+    let x01 = mix(c001, c101, frac.x);
+    let x11 = mix(c011, c111, frac.x);
+
+    let y0 = mix(x00, x10, frac.y);
+    let y1 = mix(x01, x11, frac.y);
+    return mix(y0, y1, frac.z);
+}
+
+/// Evaluates 4 multi-resolution hash levels packed sequentially inside
+/// `table: Rows<Vec2>` (`4 * table_size` entries total) with geometric growth
+/// `base_res * growth^level`.
+fn hashgrid_eval4(
+    p: Vec3,
+    table: Rows<Vec2>,
+    table_size: Int,
+    base_res: Float,
+    growth: Float
+) -> HashFeat8 {
+    let r0 = base_res;
+    let r1 = r0 * growth;
+    let r2 = r1 * growth;
+    let r3 = r2 * growth;
+
+    let f0 = hashgrid_sample_level(p, table, 0, r0, table_size);
+    let f1 = hashgrid_sample_level(p, table, table_size, r1, table_size);
+    let f2 = hashgrid_sample_level(p, table, table_size * 2, r2, table_size);
+    let f3 = hashgrid_sample_level(p, table, table_size * 3, r3, table_size);
+
+    return HashFeat8 {
+        lo: vec4(f0.x, f0.y, f1.x, f1.y),
+        hi: vec4(f2.x, f2.y, f3.x, f3.y),
+    };
+}
+
+/// One 8 -> 1 linear+bias unit against `HashFeat8`, reading 9 floats at `base`.
+fn hash_dot8(f: HashFeat8, weights: Rows<Float>, base: Int) -> Float {
+    let w0 = vec4(
+        at(weights, base),
+        at(weights, base + 1),
+        at(weights, base + 2),
+        at(weights, base + 3)
+    );
+    let w1 = vec4(
+        at(weights, base + 4),
+        at(weights, base + 5),
+        at(weights, base + 6),
+        at(weights, base + 7)
+    );
+    return dot(f.lo, w0) + dot(f.hi, w1) + at(weights, base + 8);
+}
+
+/// Register-resident 8 -> 16 -> 1 SiLU decoder MLP for Instant-NGP neural SDFs
+/// and scalar fields.
+///
+/// Weight layout in `weights: Rows<Float>` (161 floats total):
+/// - Layer 1 (8 -> 16, SiLU): indices `0..144` (16 rows of 9 floats).
+/// - Layer 2 (16 -> 1, linear): indices `144..161` (1 row of 17 floats).
+fn hashgrid_mlp_8_16_1(f: HashFeat8, weights: Rows<Float>) -> Float {
+    let h0 = vec4(
+        silu(hash_dot8(f, weights, 0)),
+        silu(hash_dot8(f, weights, 9)),
+        silu(hash_dot8(f, weights, 18)),
+        silu(hash_dot8(f, weights, 27))
+    );
+    let h1 = vec4(
+        silu(hash_dot8(f, weights, 36)),
+        silu(hash_dot8(f, weights, 45)),
+        silu(hash_dot8(f, weights, 54)),
+        silu(hash_dot8(f, weights, 63))
+    );
+    let h2 = vec4(
+        silu(hash_dot8(f, weights, 72)),
+        silu(hash_dot8(f, weights, 81)),
+        silu(hash_dot8(f, weights, 90)),
+        silu(hash_dot8(f, weights, 99))
+    );
+    let h3 = vec4(
+        silu(hash_dot8(f, weights, 108)),
+        silu(hash_dot8(f, weights, 117)),
+        silu(hash_dot8(f, weights, 126)),
+        silu(hash_dot8(f, weights, 135))
+    );
+    let b = 144;
+    let w0 = vec4(at(weights, b), at(weights, b + 1), at(weights, b + 2), at(weights, b + 3));
+    let w1 = vec4(at(weights, b + 4), at(weights, b + 5), at(weights, b + 6), at(weights, b + 7));
+    let w2 = vec4(at(weights, b + 8), at(weights, b + 9), at(weights, b + 10), at(weights, b + 11));
+    let w3 = vec4(at(weights, b + 12), at(weights, b + 13), at(weights, b + 14), at(weights, b + 15));
+    return dot(h0, w0) + dot(h1, w1) + dot(h2, w2) + dot(h3, w3) + at(weights, b + 16);
+}
+
+/// Batched 4-level Instant-NGP spatial hash encoder (`Rows<Vec3>` -> `Rows<HashFeat8>`).
+kernel neural.hashgrid_encode@1 {
+    requires { field.read; field.write; }
+    input points: Rows<Vec3>;
+    input table: Rows<Vec2>;
+    param table_size: Int = 256;
+    param base_res: Float = 4.0;
+    param growth: Float = 2.0;
+    output features: Rows<HashFeat8>;
+    compute {
+        let p = sample(points);
+        return hashgrid_eval4(p, table, table_size, base_res, growth);
+    }
+}

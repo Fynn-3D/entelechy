@@ -1,0 +1,214 @@
+//! Low-rank weight adapters (LoRA), scaled dot-product self-attention, and
+//! register-resident real-time control policy MLPs over Typed Fields.
+//!
+//! All primitives execute natively on GPU-resident `Rows<Float>` / `Rows<Vec4>`
+//! Fields and remain differentiable through reverse-mode `grad`.
+
+use "activation.ent";
+
+/// Computes one output channel `out_row` of a rank-`rank` LoRA adapter delta
+/// `(B * (A * x))` where:
+/// - `x` holds input rows of width `in_dim` starting at `in_offset`,
+/// - `lora_a` holds `[rank, in_dim]` row-major weights,
+/// - `lora_b` holds `[out_dim, rank]` row-major weights.
+fn lora_delta_unit(
+    x: Rows<Float>,
+    lora_a: Rows<Float>,
+    lora_b: Rows<Float>,
+    in_offset: Int,
+    out_row: Int,
+    in_dim: Int,
+    rank: Int
+) -> Float {
+    let b_base = out_row * rank;
+    return loop rank with acc = 0.0 {
+        let r = index();
+        let a_base = r * in_dim;
+        let hidden = loop in_dim with h = 0.0 {
+            let k = index();
+            h + at(x, in_offset + k) * at(lora_a, a_base + k)
+        };
+        acc + hidden * at(lora_b, b_base + r)
+    };
+}
+
+/// Applies a low-rank LoRA residual adapter on top of a frozen base linear
+/// projection: `out = base + (alpha / float(rank)) * B * (A * x)`.
+///
+/// Enables online adaptation of a neural field via `grad` while base weights
+/// stay frozen and CoW-shared across parallel universes.
+/// Set `domain = batch * out_dim`.
+kernel neural.lora_apply@1 {
+    requires { field.read; field.write; }
+    input base_out: Rows<Float>;
+    input x: Rows<Float>;
+    input lora_a: Rows<Float>;
+    input lora_b: Rows<Float>;
+    param in_dim: Int = 16;
+    param out_dim: Int = 16;
+    param rank: Int = 4;
+    param alpha: Float = 4.0;
+    output result: Rows<Float>;
+    compute {
+        let e = element();
+        let batch_row = e / out_dim;
+        let out_col = e % out_dim;
+        let scale = alpha / float(max(rank, 1));
+        let delta = lora_delta_unit(
+            x,
+            lora_a,
+            lora_b,
+            batch_row * in_dim,
+            out_col,
+            in_dim,
+            rank
+        );
+        return at(base_out, e) + scale * delta;
+    }
+}
+
+/// Scaled dot-product self-attention `softmax(Q K^T / sqrt(head_dim)) V` over
+/// flat `Rows<Float>` matrices of shape `[seq_len, head_dim]`.
+///
+/// Uses numerically stable max-shifted softmax so arbitrary token magnitudes
+/// never overflow to `Inf`/`NaN`. Set `domain = seq_len * head_dim`.
+kernel neural.attention@1 {
+    requires { field.read; field.write; }
+    input q: Rows<Float>;
+    input k: Rows<Float>;
+    input v: Rows<Float>;
+    param seq_len: Int = 8;
+    param head_dim: Int = 8;
+    output result: Rows<Float>;
+    compute {
+        let e = element();
+        let qi = e / head_dim;
+        let dj = e % head_dim;
+        let q_base = qi * head_dim;
+        let inv_sqrt_d = 1.0 / sqrt(float(max(head_dim, 1)));
+
+        // Pass 1: find max attention logit for numerical stability.
+        let max_score = loop seq_len with m = -1.0e30 {
+            let ki = index();
+            let k_base = ki * head_dim;
+            let s = loop head_dim with acc = 0.0 {
+                let c = index();
+                acc + at(q, q_base + c) * at(k, k_base + c)
+            };
+            max(m, s * inv_sqrt_d)
+        };
+
+        // Pass 2: accumulate unnormalized weighted value & partition sum in one Vec2.
+        let sum_pair = loop seq_len with pair = vec2(0.0, 0.0) {
+            let ki = index();
+            let k_base = ki * head_dim;
+            let s = loop head_dim with acc = 0.0 {
+                let c = index();
+                acc + at(q, q_base + c) * at(k, k_base + c)
+            };
+            let w = exp(s * inv_sqrt_d - max_score);
+            vec2(pair.x + w * at(v, k_base + dj), pair.y + w)
+        };
+
+        return sum_pair.x / max(sum_pair.y, 1.0e-12);
+    }
+}
+
+/// One 4 -> 1 unit for `policy_mlp_4_16_2` (5 floats at `row * 5`).
+fn policy_first4(obs: Vec4, weights: Rows<Float>, row: Int) -> Float {
+    let b = row * 5;
+    let w = vec4(at(weights, b), at(weights, b + 1), at(weights, b + 2), at(weights, b + 3));
+    return tanh(dot(obs, w) + at(weights, b + 4));
+}
+
+/// One 16 -> 1 unit reading 17 floats at `base`.
+fn policy_dot16(
+    h0: Vec4,
+    h1: Vec4,
+    h2: Vec4,
+    h3: Vec4,
+    weights: Rows<Float>,
+    base: Int
+) -> Float {
+    let w0 = vec4(at(weights, base), at(weights, base + 1), at(weights, base + 2), at(weights, base + 3));
+    let w1 = vec4(at(weights, base + 4), at(weights, base + 5), at(weights, base + 6), at(weights, base + 7));
+    let w2 = vec4(at(weights, base + 8), at(weights, base + 9), at(weights, base + 10), at(weights, base + 11));
+    let w3 = vec4(at(weights, base + 12), at(weights, base + 13), at(weights, base + 14), at(weights, base + 15));
+    return dot(h0, w0) + dot(h1, w1) + dot(h2, w2) + dot(h3, w3) + at(weights, base + 16);
+}
+
+/// Register-resident 4 -> 16 -> 16 -> 2 `tanh` real-time locomotion / control
+/// policy MLP (bounded actions in `[-1, 1]^2`).
+///
+/// Weight layout in `weights: Rows<Float>` (386 floats total):
+/// - Layer 1 (4 -> 16, tanh): indices `0..80` (16 rows of 5 floats).
+/// - Layer 2 (16 -> 16, tanh): indices `80..352` (16 rows of 17 floats).
+/// - Layer 3 (16 -> 2, tanh): indices `352..386` (2 rows of 17 floats).
+fn policy_mlp_4_16_2(obs: Vec4, weights: Rows<Float>) -> Vec2 {
+    let a0 = vec4(
+        policy_first4(obs, weights, 0),
+        policy_first4(obs, weights, 1),
+        policy_first4(obs, weights, 2),
+        policy_first4(obs, weights, 3)
+    );
+    let a1 = vec4(
+        policy_first4(obs, weights, 4),
+        policy_first4(obs, weights, 5),
+        policy_first4(obs, weights, 6),
+        policy_first4(obs, weights, 7)
+    );
+    let a2 = vec4(
+        policy_first4(obs, weights, 8),
+        policy_first4(obs, weights, 9),
+        policy_first4(obs, weights, 10),
+        policy_first4(obs, weights, 11)
+    );
+    let a3 = vec4(
+        policy_first4(obs, weights, 12),
+        policy_first4(obs, weights, 13),
+        policy_first4(obs, weights, 14),
+        policy_first4(obs, weights, 15)
+    );
+
+    let b0 = vec4(
+        tanh(policy_dot16(a0, a1, a2, a3, weights, 80)),
+        tanh(policy_dot16(a0, a1, a2, a3, weights, 97)),
+        tanh(policy_dot16(a0, a1, a2, a3, weights, 114)),
+        tanh(policy_dot16(a0, a1, a2, a3, weights, 131))
+    );
+    let b1 = vec4(
+        tanh(policy_dot16(a0, a1, a2, a3, weights, 148)),
+        tanh(policy_dot16(a0, a1, a2, a3, weights, 165)),
+        tanh(policy_dot16(a0, a1, a2, a3, weights, 182)),
+        tanh(policy_dot16(a0, a1, a2, a3, weights, 199))
+    );
+    let b2 = vec4(
+        tanh(policy_dot16(a0, a1, a2, a3, weights, 216)),
+        tanh(policy_dot16(a0, a1, a2, a3, weights, 233)),
+        tanh(policy_dot16(a0, a1, a2, a3, weights, 250)),
+        tanh(policy_dot16(a0, a1, a2, a3, weights, 267))
+    );
+    let b3 = vec4(
+        tanh(policy_dot16(a0, a1, a2, a3, weights, 284)),
+        tanh(policy_dot16(a0, a1, a2, a3, weights, 301)),
+        tanh(policy_dot16(a0, a1, a2, a3, weights, 318)),
+        tanh(policy_dot16(a0, a1, a2, a3, weights, 335))
+    );
+
+    return vec2(
+        tanh(policy_dot16(b0, b1, b2, b3, weights, 352)),
+        tanh(policy_dot16(b0, b1, b2, b3, weights, 369))
+    );
+}
+
+/// Batched real-time control policy inference (`Rows<Vec4>` observations +
+/// `Rows<Float>` weights -> `Rows<Vec2>` bounded actions in `[-1, 1]^2`).
+kernel neural.policy_eval4_2@1 {
+    requires { field.read; field.write; }
+    input observations: Rows<Vec4>;
+    input weights: Rows<Float>;
+    output actions: Rows<Vec2>;
+    compute {
+        return policy_mlp_4_16_2(sample(observations), weights);
+    }
+}
