@@ -13,6 +13,7 @@ mod clipboard;
 mod compile_ahead;
 mod composition;
 mod counted;
+mod cow_and_hash;
 mod failing;
 mod few;
 mod fields_node;

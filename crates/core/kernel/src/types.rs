@@ -5,9 +5,10 @@ use std::fmt;
 use std::sync::Arc;
 
 use entelechy_abi::{Capabilities, Domain, FieldData, Schema};
-use entelechy_ir::{KernelId, Manifest, Validated};
+use entelechy_ir::{IrHash, KernelId, Manifest, Validated};
 use entelechy_rules::{Backend, Check, Downloading, ExecutionError, NativeOp, Prepared};
 
+use crate::cache::{CachedMain, PreparedCache};
 use crate::placement::Typical;
 use crate::progress::Progress;
 
@@ -28,10 +29,12 @@ pub(crate) enum Body {
     Kernel {
         /// The Kernel as compiled, read by fusion and inspection.
         module: Box<Validated>,
+        /// Content-addressed alpha-canonical semantic identity of `module`.
+        semantic_hash: IrHash,
         /// The module the backend runs: the Kernel with its work accounted
         /// ([`entelechy_ir::account`]).
         run: Box<Validated>,
-        prepared: Box<dyn Prepared>,
+        prepared: Arc<dyn Prepared>,
         /// Why the main backend left it to the ordered one, decided when it
         /// was prepared; `None` when it runs on the main backend.
         routed: Option<Arc<str>>,
@@ -40,7 +43,7 @@ pub(crate) enum Body {
         typical: Typical,
         /// The module prepared on the ordered backend, the first time a run
         /// small enough goes there; `None` when that backend refuses it.
-        on_ordered: std::sync::OnceLock<Option<Box<dyn Prepared>>>,
+        on_ordered: std::sync::OnceLock<Option<Arc<dyn Prepared>>>,
         /// Why the main backend left it at a run, having prepared it (its
         /// device's own compiler failed on it when the run needed it
         /// built): the runs from then on go to the ordered backend.
@@ -96,6 +99,14 @@ impl KernelVersion {
         }
     }
 
+    /// Content-addressed semantic IR identity, or `None` for a native operation.
+    pub fn semantic_hash(&self) -> Option<IrHash> {
+        match &self.body {
+            Body::Kernel { semantic_hash, .. } => Some(*semantic_hash),
+            Body::Native(_) => None,
+        }
+    }
+
     /// The native operation this version stands for, if it is one.
     pub fn native(&self) -> Option<NativeOp> {
         match &self.body {
@@ -140,6 +151,16 @@ impl KernelVersion {
     /// was prepared there the first time a run went there; `None` when
     /// that backend refuses it.
     pub(crate) fn on_ordered(&self, ordered: &dyn Backend) -> Option<&dyn Prepared> {
+        self.on_ordered_cached(ordered, None)
+    }
+
+    /// Like [`KernelVersion::on_ordered`], consulting `cache` by semantic
+    /// [`IrHash`] before compiling on `ordered`.
+    pub(crate) fn on_ordered_cached(
+        &self,
+        ordered: &dyn Backend,
+        cache: Option<&PreparedCache>,
+    ) -> Option<&dyn Prepared> {
         match &self.body {
             Body::Kernel {
                 routed: Some(_),
@@ -147,9 +168,12 @@ impl KernelVersion {
                 ..
             } => Some(prepared.as_ref()),
             Body::Kernel {
-                run, on_ordered, ..
+                semantic_hash,
+                run,
+                on_ordered,
+                ..
             } => on_ordered
-                .get_or_init(|| prepared_quietly(ordered, run))
+                .get_or_init(|| prepared_quietly_cached(ordered, *semantic_hash, run, cache))
                 .as_deref(),
             Body::Native(_) => None,
         }
@@ -182,15 +206,17 @@ impl KernelVersion {
 /// A compiled, validated, backend-prepared Kernel not yet published.
 pub struct Candidate {
     module: Validated,
+    /// Content-addressed semantic identity of `module`.
+    semantic_hash: IrHash,
     /// The module the backend prepared: `module` with its work accounted.
     run: Validated,
     source: String,
-    prepared: Box<dyn Prepared>,
+    prepared: Arc<dyn Prepared>,
     /// Why the main backend left it to the ordered one, if it did.
-    routed: Option<String>,
+    routed: Option<Arc<str>>,
     /// What it was prepared with on the ordered backend before it was
     /// ready, for runs the size sends there; `None` when it was not.
-    ordered_ahead: Option<Option<Box<dyn Prepared>>>,
+    ordered_ahead: Option<Option<Arc<dyn Prepared>>>,
 }
 
 impl fmt::Debug for Candidate {
@@ -215,6 +241,11 @@ impl Candidate {
         &self.module
     }
 
+    /// Content-addressed semantic IR identity of this candidate.
+    pub fn semantic_hash(&self) -> IrHash {
+        self.semantic_hash
+    }
+
     /// The version made of it, as `id` at `generation`.
     pub(crate) fn into_version(self, id: KernelId, generation: Generation) -> KernelVersion {
         KernelVersion {
@@ -225,9 +256,10 @@ impl Candidate {
             body: Body::Kernel {
                 typical: Typical::from_validated(&self.run),
                 module: Box::new(self.module),
+                semantic_hash: self.semantic_hash,
                 run: Box::new(self.run),
                 prepared: self.prepared,
-                routed: self.routed.map(Arc::from),
+                routed: self.routed,
                 on_ordered: {
                     let on = std::sync::OnceLock::new();
                     if let Some(ahead) = self.ordered_ahead {
@@ -391,6 +423,7 @@ pub struct Preparer {
     pub(crate) ordered: Option<Arc<dyn Backend>>,
     pub(crate) grants: Capabilities,
     pub(crate) progress: Progress,
+    pub(crate) cache: PreparedCache,
 }
 
 impl Preparer {
@@ -446,7 +479,7 @@ impl Preparer {
             });
             if let Some(ordered) = self.ordered.as_deref()
                 && version.leaves(self.backend.as_ref())
-                && let Some(on_ordered) = version.on_ordered(ordered)
+                && let Some(on_ordered) = version.on_ordered_cached(ordered, Some(&self.cache))
             {
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     ordered.finish(on_ordered)
@@ -488,7 +521,7 @@ impl Preparer {
             });
             return;
         }
-        if let Some(on_ordered) = version.on_ordered(ordered) {
+        if let Some(on_ordered) = version.on_ordered_cached(ordered, Some(&self.cache)) {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 ordered.finish(on_ordered)
             }));
@@ -527,6 +560,7 @@ impl Preparer {
             source.to_owned(),
             ahead,
             &self.progress,
+            &self.cache,
         )
     }
 
@@ -539,6 +573,7 @@ impl Preparer {
             module,
             source.to_owned(),
             &self.progress,
+            &self.cache,
         )
     }
 }
@@ -549,10 +584,11 @@ pub(crate) fn prepare_on(
     module: Validated,
     source: String,
     progress: &Progress,
+    cache: &PreparedCache,
 ) -> Result<Candidate, PrepareError> {
     let id = module.manifest.id.clone();
     progress.step(&id, false, || {
-        prepare_unrecorded(main, ordered, module, source)
+        prepare_unrecorded(main, ordered, module, source, cache)
     })
 }
 
@@ -561,12 +597,47 @@ fn prepare_unrecorded(
     ordered: Option<&dyn Backend>,
     module: Validated,
     source: String,
+    cache: &PreparedCache,
 ) -> Result<Candidate, PrepareError> {
+    let semantic_hash = module.semantic_hash();
     let routed = ordered.and_then(|_| main.declines(&module));
     let backend = match ordered {
         Some(ordered) if routed.is_some() => ordered,
         _ => main,
     };
+    let cacheable = backend.shares_prepared_by_semantic_hash();
+
+    if cacheable {
+        if let Some(why) = routed.as_ref() {
+            if let Some(cached) = cache.get_routed(semantic_hash) {
+                return Ok(Candidate {
+                    module,
+                    semantic_hash,
+                    run: cached.run,
+                    source,
+                    prepared: cached.prepared,
+                    routed: Some(Arc::from(why.as_str())),
+                    ordered_ahead: None,
+                });
+            }
+        } else if let Some(cached) = cache.get_main(semantic_hash) {
+            let stale = ordered.is_some() && main.declines(&cached.run).is_some();
+            if !stale {
+                return Ok(Candidate {
+                    module,
+                    semantic_hash,
+                    run: cached.run,
+                    source,
+                    prepared: cached.prepared,
+                    routed: None,
+                    ordered_ahead: None,
+                });
+            }
+            cache.invalidate_main(semantic_hash);
+        }
+        cache.record_miss();
+    }
+
     // Work accounting is one rule in the IR, shared by every backend.
     let run =
         entelechy_ir::account(&module).map_err(|e| PrepareError::Accounting(e.to_string()))?;
@@ -582,8 +653,26 @@ fn prepare_unrecorded(
         },
         (prepared, _) => (prepared?, routed),
     };
+    let prepared: Arc<dyn Prepared> = Arc::from(prepared);
+    let routed: Option<Arc<str>> = routed.map(Arc::from);
+    let actual_cacheable = match (&routed, ordered) {
+        (Some(_), Some(ordered)) => ordered.shares_prepared_by_semantic_hash(),
+        _ => main.shares_prepared_by_semantic_hash(),
+    };
+    if actual_cacheable {
+        let entry = CachedMain {
+            run: run.clone(),
+            prepared: Arc::clone(&prepared),
+        };
+        if routed.is_some() {
+            cache.insert_routed(semantic_hash, entry);
+        } else {
+            cache.insert_main(semantic_hash, entry);
+        }
+    }
     Ok(Candidate {
         module,
+        semantic_hash,
         run,
         source,
         prepared,
@@ -612,8 +701,9 @@ pub(crate) fn prepare_finished(
     source: String,
     ahead: Ahead,
     progress: &Progress,
+    cache: &PreparedCache,
 ) -> Result<Candidate, PrepareError> {
-    let mut candidate = prepare_on(main, ordered, module, source, progress)?;
+    let mut candidate = prepare_on(main, ordered, module, source, progress, cache)?;
     if candidate.routed.is_some() {
         if ahead.ordered
             && let Some(ordered) = ordered
@@ -633,7 +723,15 @@ pub(crate) fn prepare_finished(
             }));
         });
         if ordered.is_some() && main.declines(&candidate.run).is_some() {
-            let rerouted = prepare_on(main, ordered, candidate.module, candidate.source, progress)?;
+            cache.invalidate_main(candidate.semantic_hash);
+            let rerouted = prepare_on(
+                main,
+                ordered,
+                candidate.module,
+                candidate.source,
+                progress,
+                cache,
+            )?;
             if let Some(ordered) = ordered {
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     ordered.finish(rerouted.prepared.as_ref())
@@ -643,7 +741,12 @@ pub(crate) fn prepare_finished(
         }
     }
     if let Some(ordered) = ordered.filter(|_| ahead.ordered) {
-        let on_ordered = prepared_quietly(ordered, &candidate.run);
+        let on_ordered = prepared_quietly_cached(
+            ordered,
+            candidate.semantic_hash,
+            &candidate.run,
+            Some(cache),
+        );
         if let Some(prepared) = on_ordered.as_deref() {
             let _ =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ordered.finish(prepared)));
@@ -668,15 +771,32 @@ fn prepared_on(backend: &dyn Backend, run: &Validated) -> Result<Box<dyn Prepare
         .map_err(PrepareError::Backend)
 }
 
-/// `run` prepared on `backend`, or `None` where it declines or fails it: a
-/// run small enough for the ordered backend then stays on the main one.
-fn prepared_quietly(backend: &dyn Backend, run: &Validated) -> Option<Box<dyn Prepared>> {
+/// `run` prepared on `backend`, consulting `cache` by `semantic_hash` first,
+/// or `None` where `backend` declines or fails it.
+fn prepared_quietly_cached(
+    backend: &dyn Backend,
+    semantic_hash: IrHash,
+    run: &Validated,
+    cache: Option<&PreparedCache>,
+) -> Option<Arc<dyn Prepared>> {
+    let cache = cache.filter(|_| backend.shares_prepared_by_semantic_hash());
+    if let Some(cache) = cache
+        && let Some(hit) = cache.get_ordered(semantic_hash)
+    {
+        return Some(hit);
+    }
     if backend.declines(run).is_some() {
         return None;
     }
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| backend.prepare(run)))
-        .ok()?
-        .ok()
+    let prepared: Arc<dyn Prepared> =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| backend.prepare(run)))
+            .ok()?
+            .ok()
+            .map(Arc::from)?;
+    if let Some(cache) = cache {
+        cache.insert_ordered(semantic_hash, Arc::clone(&prepared));
+    }
+    Some(prepared)
 }
 
 /// What executions answer besides their outputs, kept until taken: bytes

@@ -18,6 +18,7 @@ pub use size::{
 };
 mod fuse;
 mod group;
+pub mod hash;
 mod lanes;
 mod optimize;
 mod size;
@@ -40,6 +41,7 @@ pub use fuse::{
     stencil_radius_with_peers, tile_fn_radius,
 };
 pub use group::group_fault;
+pub use hash::{InvalidIrHash, IrHash, Sha256, semantic_hash};
 pub use lanes::lanes;
 pub use optimize::{carried_builders, optimize, renumbered};
 pub use specialize::{selector_param_mask, specialize_params};

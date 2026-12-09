@@ -786,6 +786,10 @@ impl Backend for WebGlBackend {
         true
     }
 
+    fn shares_prepared_by_semantic_hash(&self) -> bool {
+        true
+    }
+
     fn has_device(&self) -> bool {
         true
     }

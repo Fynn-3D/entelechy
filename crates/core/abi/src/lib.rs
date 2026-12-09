@@ -1298,6 +1298,9 @@ impl<'a> Scope<'a> {
         if self.consumable != Some(field) || self.consumed {
             return false;
         }
+        if !self.host.is_unique(field).unwrap_or(false) {
+            return false;
+        }
         if self.host.data(field).is_ok() {
             return false;
         }

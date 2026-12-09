@@ -24,12 +24,13 @@ pub use entelechy_abi::{
     Number, Pixel, Scalar, Schema, Scope, Shape, Value,
 };
 pub use entelechy_abi::{DEFAULT_WORK, MAX_WORK, TYPED, encoding};
-pub use entelechy_ir::{KernelId, Manifest, Validated};
+pub use entelechy_ir::{IrHash, KernelId, Manifest, Validated};
 pub use entelechy_rules::{
     Backend, Check, ClockedFrame, Downloading, ExecutionError, Extent, IndirectCount, NativeOp,
     Prepared, check_domain_shape, check_input_types, extent, input_type_fault,
 };
 
+mod cache;
 pub mod clock;
 mod hash;
 mod later;
@@ -38,6 +39,7 @@ mod prepare;
 pub mod progress;
 mod types;
 
+pub use cache::PreparedCacheStats;
 pub use later::Run;
 pub use placement::{
     DEFAULT_SMALL, FEW_ELEMENTS, FEW_FRESH_BYTES, FEW_LONG_WORK, HOST_BOUND_ELEMENTS,
@@ -72,6 +74,8 @@ pub struct Runtime {
     preparer: prepare::Preparer,
     /// What preparing is doing ([`Runtime::progress`]).
     progress: Progress,
+    /// Content-addressed compiled pipeline cache keyed by semantic [`IrHash`].
+    prepared_cache: cache::PreparedCache,
     /// What executions answered besides their outputs.
     telemetry: Telemetry,
     runs: later::Runs,
@@ -112,6 +116,7 @@ impl Runtime {
             revision: 0,
             preparer: prepare::Preparer::default(),
             progress: Progress::default(),
+            prepared_cache: cache::PreparedCache::default(),
             telemetry: Telemetry::default(),
             runs: later::Runs::new(),
             grants: Capability::ALL.into_iter().collect(),
@@ -149,6 +154,7 @@ impl Runtime {
                 Arc::clone(&self.backend),
                 self.ordered.clone(),
                 self.progress.clone(),
+                self.prepared_cache.clone(),
             );
         } else {
             self.preparer.stop();
@@ -174,6 +180,7 @@ impl Runtime {
             Arc::clone(&self.backend),
             self.ordered.clone(),
             self.progress.clone(),
+            self.prepared_cache.clone(),
         );
     }
 
@@ -265,6 +272,7 @@ impl Runtime {
                 source,
                 ahead,
                 &self.progress,
+                &self.prepared_cache,
             );
             self.preparer.finish(ticket, result);
         }
@@ -681,10 +689,19 @@ impl Runtime {
         }
     }
 
-    /// Releases a Field from the Host, dropping any queued readback for it.
+    /// Retains another reference to a live Field without copying its storage
+    /// or device residency.
+    pub fn retain(&mut self, handle: Handle) -> Result<(), HostError> {
+        self.host.retain(handle)
+    }
+
+    /// Releases one reference to a Field from the Host, dropping any queued
+    /// readback when the final reference is released.
     pub fn release(&mut self, handle: Handle) -> Result<(), HostError> {
-        self.coming.remove(&handle);
-        self.host.release(handle)
+        if self.host.release_and_check(handle)? {
+            self.coming.remove(&handle);
+        }
+        Ok(())
     }
 
     /// Brings a resident Field's words into Host memory and answers the
@@ -768,7 +785,23 @@ impl Runtime {
             module,
             source.to_owned(),
             &self.progress,
+            &self.prepared_cache,
         )
+    }
+
+    /// Telemetry for the content-addressed compiled pipeline cache keyed by
+    /// semantic [`IrHash`].
+    pub fn prepared_cache_stats(&self) -> PreparedCacheStats {
+        self.prepared_cache.stats()
+    }
+
+    /// Looks up a published Kernel version whose semantic IR identity matches
+    /// `hash`, if one is currently published in this runtime.
+    pub fn kernel_by_hash(&self, hash: IrHash) -> Option<Arc<KernelVersion>> {
+        self.kernels
+            .values()
+            .find(|v| v.semantic_hash() == Some(hash))
+            .cloned()
     }
 
     /// Sets the capabilities a Kernel may be given, by whoever runs the
@@ -798,6 +831,7 @@ impl Runtime {
             ordered: self.ordered.clone(),
             grants: self.grants,
             progress: self.progress.clone(),
+            cache: self.prepared_cache.clone(),
         }
     }
 
@@ -962,9 +996,10 @@ impl Runtime {
 
     /// Authorizes the next main-backend execution to move `handle`'s purely
     /// device-resident storage in place into its output Field instead of
-    /// copying. Cleared automatically after the execution consumes it.
+    /// copying, provided `handle` has a single owner. Cleared automatically
+    /// after the execution consumes it.
     pub fn set_consumable(&mut self, handle: Option<Handle>) {
-        self.consumable = handle;
+        self.consumable = handle.filter(|&h| self.host.is_unique(h).unwrap_or(false));
     }
 
     /// Whether the last execution moved its authorized consumable input's
@@ -1280,7 +1315,10 @@ impl Runtime {
         self.telemetry.last_measured = None;
         self.telemetry.held_on_device = 0;
         self.telemetry.consumed_base = false;
-        let consumable = self.consumable.take();
+        let consumable = self
+            .consumable
+            .take()
+            .filter(|&h| self.host.is_unique(h).unwrap_or(false));
         let backend = Arc::clone(&self.backend);
         let before = backend.uploaded();
         let (answered, consumed) = {
@@ -1356,7 +1394,10 @@ impl Runtime {
         self.telemetry.last_measured = None;
         self.telemetry.held_on_device = 0;
         self.telemetry.consumed_base = false;
-        let consumable = self.consumable.take();
+        let consumable = self
+            .consumable
+            .take()
+            .filter(|&h| self.host.is_unique(h).unwrap_or(false));
         match &version.body {
             Body::Kernel {
                 run,
@@ -1398,8 +1439,9 @@ impl Runtime {
                 };
                 let off: Option<(Arc<dyn Backend>, &dyn Prepared, Why)> =
                     match (&self.ordered, version.routed(), sized) {
-                        (Some(ordered), Some(why), _) => {
-                            version.on_ordered(ordered.as_ref()).map(|on| {
+                        (Some(ordered), Some(why), _) => version
+                            .on_ordered_cached(ordered.as_ref(), Some(&self.prepared_cache))
+                            .map(|on| {
                                 (
                                     Arc::clone(ordered),
                                     on,
@@ -1408,10 +1450,9 @@ impl Runtime {
                                         why: Arc::clone(why),
                                     },
                                 )
-                            })
-                        }
+                            }),
                         (Some(ordered), None, Some(why)) => version
-                            .on_ordered(ordered.as_ref())
+                            .on_ordered_cached(ordered.as_ref(), Some(&self.prepared_cache))
                             .map(|on| (Arc::clone(ordered), on, why)),
                         _ => None,
                     };

@@ -88,6 +88,9 @@ impl Backend for Remembered {
     fn repeats_exactly(&self) -> bool {
         self.inner.repeats_exactly()
     }
+    fn shares_prepared_by_semantic_hash(&self) -> bool {
+        self.inner.shares_prepared_by_semantic_hash()
+    }
     fn prepare(&self, module: &Validated) -> Result<Box<dyn Prepared>, String> {
         let id = module.manifest.id.to_string();
         let known = self.memo.lock().ok().and_then(|memo| {

@@ -396,6 +396,104 @@ impl Evaluator {
         }
         Ok(())
     }
+
+    /// Captures every committed `<~` state port by retaining its Host handle
+    /// without copying data or downloading device-resident Fields.
+    ///
+    /// Each entry in the returned map owns one Host reference that the caller
+    /// must eventually release via [`Runtime::release`].
+    pub fn capture_committed_handles(
+        &mut self,
+        runtime: &mut Runtime,
+    ) -> Result<BTreeMap<(NodeId, String), Handle>, EvaluateError> {
+        self.confirm(runtime)?;
+        let entries: Vec<((NodeId, String), Handle)> = self
+            .ledger
+            .committed_ports()
+            .map(|(key, handle)| (key.clone(), handle))
+            .collect();
+        let mut retained = Vec::with_capacity(entries.len());
+        let mut captured = BTreeMap::new();
+        for (key, handle) in entries {
+            if let Err(err) = runtime.retain(handle) {
+                for held in retained {
+                    release(runtime, held);
+                }
+                return Err(err.into());
+            }
+            retained.push(handle);
+            captured.insert(key, handle);
+        }
+        Ok(captured)
+    }
+
+    /// Replaces the evaluator's entire committed `<~` state with `handles` in
+    /// O(|state ports|) without copying Field words or downloading GPU
+    /// residency, preserving unrelated static cached node outputs.
+    ///
+    /// Incoming handles are validated and retained before any existing state
+    /// is released, so an invalid handle leaves the evaluator untouched.
+    pub fn install_committed_handles(
+        &mut self,
+        handles: &BTreeMap<(NodeId, String), Handle>,
+        runtime: &mut Runtime,
+    ) -> Result<(), EvaluateError> {
+        let mut unique_incoming = BTreeSet::new();
+        for &handle in handles.values() {
+            runtime.host().refcount(handle)?;
+            unique_incoming.insert(handle);
+        }
+
+        self.pruned = false;
+        self.recover(runtime);
+        self.confirm(runtime)?;
+        self.forget_runs(runtime);
+        self.quiet = None;
+        self.rest.clear();
+        self.alike.clear();
+        self.alike_state.clear();
+        self.changing.clear();
+        for (_, running) in std::mem::take(&mut self.running) {
+            runtime.discard_run(running.run);
+        }
+
+        // Preserve the evaluator's invariant of holding exactly one Host
+        // reference per unique handle anywhere across cache, committed state,
+        // and kept slots.
+        let mut newly_retained = Vec::new();
+        for &handle in &unique_incoming {
+            if !self.ledger.is_cached(handle) && !self.is_kept(handle) {
+                if let Err(err) = runtime.retain(handle) {
+                    for held in newly_retained {
+                        release(runtime, held);
+                    }
+                    return Err(err.into());
+                }
+                newly_retained.push(handle);
+            }
+        }
+
+        let old_keys: Vec<(NodeId, String)> = self
+            .ledger
+            .committed_ports()
+            .map(|(key, _)| key.clone())
+            .collect();
+        let mut removed = BTreeSet::new();
+        for key in old_keys {
+            if let Some(old) = self.ledger.commit_take(&key) {
+                removed.insert(old);
+            }
+        }
+        for (key, &handle) in handles {
+            self.ledger.commit_put(key.clone(), handle);
+        }
+        for old in removed {
+            if !self.ledger.is_cached(old) && !self.is_kept(old) {
+                release(runtime, old);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Runs a migration Kernel (a one-input map, default parameters) once

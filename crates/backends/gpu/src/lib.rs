@@ -915,6 +915,10 @@ impl Backend for WgpuBackend {
         true
     }
 
+    fn shares_prepared_by_semantic_hash(&self) -> bool {
+        true
+    }
+
     fn last_device_time(&self) -> Option<std::time::Duration> {
         self.last_device_time()
     }
@@ -2028,6 +2032,10 @@ impl Backend for GpuBackend {
 
     fn repeats_exactly(&self) -> bool {
         self.inner().repeats_exactly()
+    }
+
+    fn shares_prepared_by_semantic_hash(&self) -> bool {
+        self.inner().shares_prepared_by_semantic_hash()
     }
 
     fn uploaded(&self) -> u64 {

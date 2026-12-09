@@ -1980,6 +1980,7 @@ impl Evaluator {
             && !keep.contains(producer)
             && !self.is_kept(base_handle)
             && self.ledger.cached_handle_count(base_handle) == 1
+            && runtime.host().is_unique(base_handle).unwrap_or(false)
             && invocation
                 .inputs
                 .iter()

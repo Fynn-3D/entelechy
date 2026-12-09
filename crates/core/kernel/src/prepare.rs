@@ -12,6 +12,7 @@ use std::thread::JoinHandle;
 use entelechy_ir::Validated;
 use entelechy_rules::Backend;
 
+use crate::cache::PreparedCache;
 use crate::{Ahead, Candidate, PrepareError, Progress, Ticket, prepare_finished};
 
 /// A module handed to the worker.
@@ -43,6 +44,7 @@ struct Turns {
     backend: Arc<dyn Backend>,
     ordered: Option<Arc<dyn Backend>>,
     progress: Progress,
+    cache: PreparedCache,
     jobs: VecDeque<Job>,
 }
 
@@ -67,6 +69,7 @@ impl Preparer {
         backend: Arc<dyn Backend>,
         ordered: Option<Arc<dyn Backend>>,
         progress: Progress,
+        cache: PreparedCache,
     ) {
         let (jobs, inbox) = channel::<Job>();
         let (outbox, done) = channel::<Done>();
@@ -78,6 +81,7 @@ impl Preparer {
             let backend = Arc::clone(&backend);
             let ordered = ordered.clone();
             let progress = progress.clone();
+            let cache = cache.clone();
             let Ok(handle) = std::thread::Builder::new()
                 .name(format!("entelechy-prepare-{k}"))
                 // Room for the language's nesting bound
@@ -100,6 +104,7 @@ impl Preparer {
                             job.source,
                             job.ahead,
                             &progress,
+                            &cache,
                         );
                         if outbox
                             .send(Done {
@@ -122,6 +127,7 @@ impl Preparer {
                 backend,
                 ordered,
                 progress,
+                cache,
                 jobs: VecDeque::new(),
             });
             return;
@@ -145,12 +151,14 @@ impl Preparer {
         backend: Arc<dyn Backend>,
         ordered: Option<Arc<dyn Backend>>,
         progress: Progress,
+        cache: PreparedCache,
     ) {
         self.stop();
         self.turns = Some(Turns {
             backend,
             ordered,
             progress,
+            cache,
             jobs: VecDeque::new(),
         });
     }
@@ -174,6 +182,7 @@ impl Preparer {
                 job.source,
                 job.ahead,
                 &turns.progress,
+                &turns.cache,
             );
             made.push(Done {
                 ticket: job.ticket,

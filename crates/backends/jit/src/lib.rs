@@ -494,6 +494,10 @@ impl Backend for JitBackend {
         true
     }
 
+    fn shares_prepared_by_semantic_hash(&self) -> bool {
+        true
+    }
+
     /// A module whose estimated frames fit is taken unseen; one whose
     /// estimate passes the bound is compiled, and its frames as compiled
     /// decide.

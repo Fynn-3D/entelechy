@@ -15,14 +15,18 @@ use crate::{
     Module, Op, Port, PortType, Shape, ShapeIndex, StructDef, Type, UnaryOp, ValueId, schema_of,
 };
 
+/// Memoized derived metadata shared across copies of a [`Validated`] module.
+#[derive(Default)]
+struct ValidatedCache {
+    param_scalars: std::sync::OnceLock<Vec<Option<Vec<Scalar>>>>,
+    semantic_hash: std::sync::OnceLock<crate::IrHash>,
+}
+
 /// A module that passed [`validate`]. It is never changed, so its copies
 /// share one module: a cache, the running version and each backend's
 /// preparation hold the same one.
 #[derive(Clone)]
-pub struct Validated(
-    Arc<Module>,
-    Arc<std::sync::OnceLock<Vec<Option<Vec<Scalar>>>>>,
-);
+pub struct Validated(Arc<Module>, Arc<ValidatedCache>);
 
 impl fmt::Debug for Validated {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -40,7 +44,7 @@ impl Validated {
     /// The scalars each parameter is made of, in order (`None` for a type
     /// with no layout): found once, as a run checks its parameters by them.
     pub fn param_scalars(&self) -> &[Option<Vec<Scalar>>] {
-        self.1.get_or_init(|| {
+        self.1.param_scalars.get_or_init(|| {
             self.0
                 .manifest
                 .params
@@ -50,6 +54,15 @@ impl Validated {
                 })
                 .collect()
         })
+    }
+
+    /// Content-addressed alpha-canonical semantic SHA-256 identity of this
+    /// module, memoized once across all clones.
+    pub fn semantic_hash(&self) -> crate::IrHash {
+        *self
+            .1
+            .semantic_hash
+            .get_or_init(|| crate::semantic_hash(&self.0))
     }
 
     /// Gives the module back: this one when nothing else shares it, a copy

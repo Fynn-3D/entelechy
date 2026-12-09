@@ -1037,6 +1037,10 @@ impl Backend for CpuBackend {
         true
     }
 
+    fn shares_prepared_by_semantic_hash(&self) -> bool {
+        true
+    }
+
     fn prepare(&self, module: &Validated) -> Result<Box<dyn Prepared>, String> {
         Ok(Box::new(CpuCode(Code::of(module)?)))
     }

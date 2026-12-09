@@ -222,6 +222,9 @@ impl Backend for Apart {
     fn repeats_exactly(&self) -> bool {
         self.inner.repeats_exactly()
     }
+    fn shares_prepared_by_semantic_hash(&self) -> bool {
+        self.inner.shares_prepared_by_semantic_hash()
+    }
     fn prepare(&self, module: &Validated) -> Result<Box<dyn Prepared>, String> {
         if !chosen(&module.manifest.id.to_string(), self.split) {
             return self.inner.prepare(module);

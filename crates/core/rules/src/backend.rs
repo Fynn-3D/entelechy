@@ -661,6 +661,14 @@ pub trait Backend: Send + Sync {
         false
     }
 
+    /// Whether a [`Prepared`] pipeline built by this backend depends solely on
+    /// canonical semantic IR (independent of [`KernelId`] and symbol names),
+    /// allowing the runtime to deduplicate and share prepared pipelines across
+    /// alpha-equivalent Kernels by [`entelechy_ir::IrHash`].
+    fn shares_prepared_by_semantic_hash(&self) -> bool {
+        false
+    }
+
     /// Bytes this backend has uploaded from Host memory to its device
     /// since it was made. Zero for a backend that computes in Host memory.
     fn uploaded(&self) -> u64 {

@@ -1002,6 +1002,8 @@ pub enum HostError {
     },
     /// The Field's words are on a device; materialize it first.
     Resident(Handle),
+    /// The Field is shared by multiple owners and cannot be mutated in place.
+    Shared(Handle),
     /// The Field's elements are not pixels, so it has no image view.
     NotPixels,
 }
@@ -1040,6 +1042,10 @@ impl fmt::Display for HostError {
             Self::Resident(handle) => write!(
                 f,
                 "{handle} is resident on a device; materialize it before touching its elements"
+            ),
+            Self::Shared(handle) => write!(
+                f,
+                "{handle} is shared by multiple owners and cannot be mutated in place"
             ),
             Self::NotPixels => write!(f, "the elements are not pixels, so there is no image view"),
         }
@@ -1267,7 +1273,9 @@ impl Storage {
 struct Slot {
     generation: u32,
     storage: Storage,
-    /// Budget charged on adoption, returned on release.
+    /// Number of active owners retaining this live Field (`0` when free).
+    refs: u32,
+    /// Budget charged on adoption, returned on final release.
     charge: usize,
     /// What the Field was made from, where that is known.
     lineage: Option<Lineage>,
@@ -1558,6 +1566,7 @@ impl Host {
                 let slot = &mut self.slots[index as usize];
                 slot.generation = slot.generation.wrapping_add(1);
                 slot.storage = storage;
+                slot.refs = 1;
                 slot.charge = requested;
                 slot.lineage = None;
                 slot.writes = 0;
@@ -1567,6 +1576,7 @@ impl Host {
                 self.slots.push(Slot {
                     generation: 0,
                     storage,
+                    refs: 1,
                     charge: requested,
                     lineage: None,
                     writes: 0,
@@ -1611,6 +1621,9 @@ impl Host {
 
     fn data_mut(&mut self, handle: Handle) -> Result<&mut FieldData, HostError> {
         let slot = self.slot_mut(handle)?;
+        if slot.refs > 1 {
+            return Err(HostError::Shared(handle));
+        }
         // Words written in place are no longer known to be another's, nor
         // the ones a Field made from them was made from.
         slot.lineage = None;
@@ -1805,9 +1818,36 @@ impl Host {
         })
     }
 
-    /// Releases a Field, resident or not. The handle is invalid afterwards.
-    pub fn release(&mut self, handle: Handle) -> Result<(), HostError> {
+    /// Retains another reference to a live Field without copying its words or
+    /// charging additional budget. Each retain must be paired with a release;
+    /// storage and device residency stay live until the final owner releases.
+    pub fn retain(&mut self, handle: Handle) -> Result<(), HostError> {
         let slot = self.slot_mut(handle)?;
+        slot.refs = slot.refs.checked_add(1).ok_or(HostError::Shared(handle))?;
+        Ok(())
+    }
+
+    /// Number of active owners retaining `handle`.
+    pub fn refcount(&self, handle: Handle) -> Result<u32, HostError> {
+        Ok(self.slot(handle)?.refs)
+    }
+
+    /// Whether `handle` has exactly one owner and is safe to mutate or move in
+    /// place without affecting another owner.
+    pub fn is_unique(&self, handle: Handle) -> Result<bool, HostError> {
+        Ok(self.slot(handle)?.refs == 1)
+    }
+
+    /// Releases one reference to a Field, resident or not. Returns `Ok(true)`
+    /// when the final reference dropped and the slot's storage and device
+    /// residency were freed, or `Ok(false)` when other owners still retain it.
+    pub fn release_and_check(&mut self, handle: Handle) -> Result<bool, HostError> {
+        let slot = self.slot_mut(handle)?;
+        if slot.refs > 1 {
+            slot.refs -= 1;
+            return Ok(false);
+        }
+        slot.refs = 0;
         let storage = std::mem::replace(&mut slot.storage, Storage::Free);
         let charge = std::mem::take(&mut slot.charge);
         let version = Version {
@@ -1828,7 +1868,13 @@ impl Host {
         {
             self.keep_spare(data.storage, Some(version), made);
         }
-        Ok(())
+        Ok(true)
+    }
+
+    /// Releases one reference to a Field, resident or not. Once the last
+    /// reference is released, the handle is invalid afterwards.
+    pub fn release(&mut self, handle: Handle) -> Result<(), HostError> {
+        self.release_and_check(handle).map(|_| ())
     }
 
     /// Keeps a released buffer for reuse, with the Field whose words it
@@ -2693,5 +2739,69 @@ mod tests {
             .adopt_resident_bytes(Schema::pixel(), Domain::Grid(4, 4), 16, Box::new(()))
             .unwrap();
         assert!(host.is_block_compressed(resident_bc));
+    }
+
+    #[test]
+    fn retain_and_release_share_storage_and_guard_in_place_mutation() {
+        let mut host = Host::new(4096);
+        let handle = host
+            .create(Schema::new(vec![Scalar::Float]), Domain::Rows(8))
+            .unwrap();
+        let initial_words = host.used_words();
+        assert_eq!(host.refcount(handle), Ok(1));
+        assert_eq!(host.is_unique(handle), Ok(true));
+
+        let payload: Vec<u32> = (0..8).map(|i| (i as f32).to_bits()).collect();
+        host.write_values(handle, &payload).unwrap();
+
+        // Retaining adds zero words to the budget and blocks in-place mutation.
+        host.retain(handle).unwrap();
+        host.retain(handle).unwrap();
+        assert_eq!(host.refcount(handle), Ok(3));
+        assert_eq!(host.is_unique(handle), Ok(false));
+        assert_eq!(host.used_words(), initial_words);
+        assert_eq!(host.live(), 1);
+        assert_eq!(
+            host.storage_mut(handle).unwrap_err(),
+            HostError::Shared(handle)
+        );
+        assert_eq!(
+            host.write_values(handle, &payload).unwrap_err(),
+            HostError::Shared(handle)
+        );
+        assert_eq!(
+            host.write_storage(handle, &payload).unwrap_err(),
+            HostError::Shared(handle)
+        );
+        assert_eq!(
+            host.write_element(handle, 0, &[1.0f32.to_bits()])
+                .unwrap_err(),
+            HostError::Shared(handle)
+        );
+
+        // Residency transitions preserve the immutable logical value while shared.
+        host.make_resident(handle, Box::new(42u32)).unwrap();
+        assert_eq!(host.resident_count(), 1);
+        assert_eq!(host.let_go_of_copy(handle).unwrap(), 32);
+        host.materialize(handle, payload.clone()).unwrap();
+        assert_eq!(host.data(handle).unwrap().storage(), payload.as_slice());
+
+        // Non-final releases decrement refcount without freeing storage or device residency.
+        assert_eq!(host.release_and_check(handle), Ok(false));
+        assert_eq!(host.refcount(handle), Ok(2));
+        assert_eq!(host.used_words(), initial_words);
+        assert_eq!(host.live(), 1);
+
+        assert_eq!(host.release_and_check(handle), Ok(false));
+        assert_eq!(host.refcount(handle), Ok(1));
+        assert_eq!(host.is_unique(handle), Ok(true));
+
+        // Final release frees storage, drops device residency, and returns the budget.
+        assert_eq!(host.release_and_check(handle), Ok(true));
+        assert_eq!(host.used_words(), 0);
+        assert_eq!(host.live(), 0);
+        assert_eq!(host.resident_count(), 0);
+        assert_eq!(host.refcount(handle), Err(HostError::InvalidHandle(handle)));
+        assert_eq!(host.retain(handle), Err(HostError::InvalidHandle(handle)));
     }
 }
