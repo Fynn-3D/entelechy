@@ -574,6 +574,37 @@ impl Evaluator {
         }
     }
 
+    /// Releases every cached intermediate node output while preserving all
+    /// committed `<~` state, compiled/fused plans, and pins.
+    ///
+    /// Used to place off-stage Multiverse workspaces into a low-VRAM dormant
+    /// state while keeping instant zero-recompile resumption. Returns the
+    /// number of unique Host/GPU Handles released.
+    pub fn evict_outputs(&mut self, runtime: &mut Runtime) -> usize {
+        self.pruned = false;
+        self.alike.clear();
+        self.alike_state.clear();
+        self.adjoint_cache.clear();
+        self.recover(runtime);
+        let _ = self.confirm(runtime);
+        self.forget_runs(runtime);
+        let cache = self.ledger.take_cache();
+        let mut released = BTreeSet::new();
+        for cached in cache.into_values() {
+            for output in cached.outputs {
+                if !self.is_kept(output) && released.insert(output) {
+                    release(runtime, output);
+                }
+            }
+        }
+        released.len()
+    }
+
+    /// Number of nodes currently holding cached output Fields in this evaluator.
+    pub fn cached_output_nodes(&self) -> usize {
+        self.ledger.sizes().0
+    }
+
     /// Forgets committed state so `<~` bindings read their initial sources
     /// next evaluation. Cached outputs stay; runs off the frame are
     /// dropped, since they began from the forgotten state.

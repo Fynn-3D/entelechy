@@ -727,6 +727,18 @@ pub fn multiverse_overlay(
     height: u32,
     scale: u32,
 ) -> Panel {
+    multiverse_overlay_with_footer(tiles, None, width, height, scale)
+}
+
+/// [`multiverse_overlay`] with an optional compact bottom-right stage status
+/// pill (page indicator, universe count, and command-bar shortcut hint).
+pub fn multiverse_overlay_with_footer(
+    tiles: &[MultiverseTileBadge<'_>],
+    footer: Option<&str>,
+    width: u32,
+    height: u32,
+    scale: u32,
+) -> Panel {
     if width == 0 || height == 0 {
         return Panel {
             width: 0,
@@ -850,12 +862,429 @@ pub fn multiverse_overlay(
         }
     }
 
+    if let Some(footer_text) = footer {
+        let chars = truncate_chars(footer_text.trim(), 56);
+        if !chars.is_empty() {
+            let pad_x = 5 * s;
+            let pad_y = 3 * s;
+            let text_w = (chars.len() as u32 * CELL.0 - 1) * s;
+            let pill_w = (text_w + pad_x * 2).min(width.saturating_sub(12 * s));
+            let pill_h = 7 * s + pad_y * 2;
+            if pill_w > pad_x * 2 && pill_h + 8 * s <= height {
+                let px1 = width.saturating_sub(8 * s);
+                let py1 = height.saturating_sub(8 * s);
+                let px0 = px1.saturating_sub(pill_w);
+                let py0 = py1.saturating_sub(pill_h);
+                for y in py0..py1 {
+                    for x in px0..px1 {
+                        let on_edge = x < px0 + s || x + s >= px1 || y < py0 + s || y + s >= py1;
+                        set_px(&mut pixels, x, y, if on_edge { LINE_GOLD } else { PILL_BG });
+                    }
+                }
+                let max_chars = ((px1.saturating_sub(px0).saturating_sub(pad_x * 2))
+                    / (CELL.0 * s).max(1)) as usize;
+                if max_chars > 0 {
+                    draw_at(
+                        &chars[..chars.len().min(max_chars)],
+                        &mut pixels,
+                        width,
+                        px0 + pad_x,
+                        py0 + pad_y,
+                        s,
+                        TEXT_GOLD,
+                    );
+                }
+            }
+        }
+    }
+
     Panel {
         width,
         height,
         pixels,
         centered: false,
         origin: Some((0, 0)),
+    }
+}
+
+/// One row rendered inside the interactive Player command bar ([`command_bar`]).
+pub struct CommandBarLine<'a> {
+    /// Left-aligned primary label (command, branch name, or inspection row).
+    pub primary: &'a str,
+    /// Optional right-aligned subtle metadata or usage hint.
+    pub detail: &'a str,
+    /// Whether this row is currently selected (`Up`/`Down`).
+    pub selected: bool,
+    /// Whether this row represents the active/focused universe.
+    pub active: bool,
+}
+
+/// Visual state rendered into the Player's interactive Obsidian + Solar-Gold
+/// command bar ([`command_bar`]).
+pub struct CommandBarView<'a> {
+    /// Top header strip (active branch, page, world count).
+    pub header: &'a str,
+    /// Current command input text.
+    pub input: &'a str,
+    /// Caret position in Unicode characters (`0..=input.chars().count()`).
+    pub cursor: usize,
+    /// Optional one-line result or error banner `(message, is_error)`.
+    pub feedback: Option<(&'a str, bool)>,
+    /// Filtered suggestions or multi-line command output rows.
+    pub rows: &'a [CommandBarLine<'a>],
+    /// Bottom keybind hint strip.
+    pub footer: &'a str,
+}
+
+/// Renders the floating top-center Obsidian + Solar-Gold interactive command
+/// palette for `entelechy-player`.
+pub fn command_bar(view: &CommandBarView<'_>, win_w: u32, win_h: u32, scale: u32) -> Panel {
+    if win_w == 0 || win_h == 0 {
+        return Panel::default();
+    }
+    const BG: u32 = 0x000A_0B0F;
+    const HEADER_BG: u32 = 0x0010_1219;
+    const INPUT_BG: u32 = 0x0014_1721;
+    const ROW_SEL_BG: u32 = 0x0021_1B0E;
+    const BORDER: u32 = 0x00FF_B000;
+    const DIVIDER: u32 = 0x0022_2530;
+    const GOLD: u32 = 0x00FF_B000;
+    const IVORY: u32 = 0x00FF_F6E0;
+    const TEXT: u32 = 0x00D8_DCE6;
+    const MUTED: u32 = 0x0080_8696;
+    const OK_TEXT: u32 = 0x0082_E5AA;
+    const ERR_TEXT: u32 = 0x00FF_7B72;
+    const ERR_BG: u32 = 0x0024_0D0E;
+    const OK_BG: u32 = 0x000D_1F16;
+
+    let s = scale.max(1);
+    let max_w = win_w.saturating_sub(24 * s).max(160 * s).min(win_w);
+    let width = (500 * s).min(max_w);
+    let pad_x = 10 * s;
+    let char_w = (CELL.0 * s).max(1);
+    let max_cols = ((width.saturating_sub(pad_x * 2)) / char_w).max(8) as usize;
+
+    let header_h = 15 * s;
+    let input_h = 19 * s;
+    let feedback_h = if view.feedback.is_some() { 15 * s } else { 0 };
+    let row_h = 13 * s;
+    let footer_h = 13 * s;
+    let max_rows_fit = ((win_h
+        .saturating_sub(64 * s)
+        .saturating_sub(header_h + input_h + feedback_h + footer_h + 6 * s))
+        / row_h)
+        .min(10) as usize;
+    let shown_rows = view.rows.len().min(max_rows_fit);
+    let rows_h = shown_rows as u32 * row_h;
+    let height = (header_h + input_h + feedback_h + rows_h + footer_h + 4 * s).min(win_h);
+
+    let mut pixels = vec![BG; (width as usize).saturating_mul(height as usize)];
+
+    // Header band.
+    fill_rect(
+        &mut pixels,
+        width,
+        s,
+        s,
+        width.saturating_sub(2 * s),
+        header_h,
+        HEADER_BG,
+    );
+    let header_chars = truncate_chars(view.header, max_cols);
+    draw_at(&header_chars, &mut pixels, width, pad_x, s + 4 * s, s, GOLD);
+
+    // Input trough.
+    let input_y = s + header_h;
+    fill_rect(
+        &mut pixels,
+        width,
+        s,
+        input_y,
+        width.saturating_sub(2 * s),
+        s,
+        DIVIDER,
+    );
+    fill_rect(
+        &mut pixels,
+        width,
+        s,
+        input_y + s,
+        width.saturating_sub(2 * s),
+        input_h.saturating_sub(s),
+        INPUT_BG,
+    );
+    let prompt_y = input_y + 6 * s;
+    draw_at(&[':', ' '], &mut pixels, width, pad_x, prompt_y, s, GOLD);
+    let input_chars: Vec<char> = view.input.chars().map(|c| c.to_ascii_lowercase()).collect();
+    let input_cols = max_cols.saturating_sub(3).max(1);
+    let cursor = view.cursor.min(input_chars.len());
+    let scroll = if cursor >= input_cols {
+        cursor + 1 - input_cols
+    } else {
+        0
+    };
+    let visible_end = (scroll + input_cols).min(input_chars.len());
+    let visible_slice = &input_chars[scroll..visible_end];
+    let text_x = pad_x + 2 * char_w;
+    draw_at(
+        visible_slice,
+        &mut pixels,
+        width,
+        text_x,
+        prompt_y,
+        s,
+        IVORY,
+    );
+    // Crisp Solar-Gold block caret.
+    let caret_col = cursor.saturating_sub(scroll);
+    let caret_x = text_x + caret_col as u32 * char_w;
+    if caret_x + 2 * s <= width.saturating_sub(pad_x) {
+        fill_rect(
+            &mut pixels,
+            width,
+            caret_x,
+            prompt_y.saturating_sub(s),
+            2 * s,
+            9 * s,
+            GOLD,
+        );
+    }
+
+    // Optional feedback banner.
+    let mut y = input_y + input_h;
+    if let Some((msg, is_err)) = view.feedback {
+        fill_rect(
+            &mut pixels,
+            width,
+            s,
+            y,
+            width.saturating_sub(2 * s),
+            feedback_h,
+            if is_err { ERR_BG } else { OK_BG },
+        );
+        let msg_chars = truncate_chars(msg, max_cols);
+        draw_at(
+            &msg_chars,
+            &mut pixels,
+            width,
+            pad_x,
+            y + 4 * s,
+            s,
+            if is_err { ERR_TEXT } else { OK_TEXT },
+        );
+        y += feedback_h;
+    }
+
+    // Divider above list.
+    fill_rect(
+        &mut pixels,
+        width,
+        s,
+        y,
+        width.saturating_sub(2 * s),
+        s,
+        DIVIDER,
+    );
+    y += s;
+
+    // Suggestion / output rows.
+    for row in view.rows.iter().take(shown_rows) {
+        if y + row_h > height {
+            break;
+        }
+        if row.selected {
+            fill_rect(
+                &mut pixels,
+                width,
+                s,
+                y,
+                width.saturating_sub(2 * s),
+                row_h,
+                ROW_SEL_BG,
+            );
+            fill_rect(&mut pixels, width, s, y, 3 * s, row_h, GOLD);
+        }
+        let marker = if row.selected {
+            '>'
+        } else if row.active {
+            '*'
+        } else {
+            ' '
+        };
+        let text_y = y + 3 * s;
+        if marker != ' ' {
+            draw_at(&[marker], &mut pixels, width, pad_x, text_y, s, GOLD);
+        }
+        let detail_chars = if row.detail.is_empty() {
+            Vec::new()
+        } else {
+            truncate_chars(row.detail, max_cols / 2)
+        };
+        let detail_cols = if detail_chars.is_empty() {
+            0
+        } else {
+            detail_chars.len() + 2
+        };
+        let primary_cols = max_cols.saturating_sub(2 + detail_cols).max(4);
+        let primary_chars = truncate_chars(row.primary, primary_cols);
+        draw_at(
+            &primary_chars,
+            &mut pixels,
+            width,
+            pad_x + 2 * char_w,
+            text_y,
+            s,
+            if row.selected || row.active {
+                IVORY
+            } else {
+                TEXT
+            },
+        );
+        if !detail_chars.is_empty() {
+            let dw = detail_chars.len() as u32 * char_w;
+            let dx = width.saturating_sub(pad_x).saturating_sub(dw);
+            draw_at(
+                &detail_chars,
+                &mut pixels,
+                width,
+                dx,
+                text_y,
+                s,
+                if row.selected { GOLD } else { MUTED },
+            );
+        }
+        y += row_h;
+    }
+
+    // Footer hint band.
+    if y + footer_h <= height {
+        fill_rect(
+            &mut pixels,
+            width,
+            s,
+            y,
+            width.saturating_sub(2 * s),
+            s,
+            DIVIDER,
+        );
+        let footer_chars = truncate_chars(view.footer, max_cols);
+        draw_at(
+            &footer_chars,
+            &mut pixels,
+            width,
+            pad_x,
+            y + 3 * s,
+            s,
+            MUTED,
+        );
+    }
+
+    // Crisp outer Solar-Gold frame.
+    fill_rect(&mut pixels, width, 0, 0, width, s, BORDER);
+    fill_rect(
+        &mut pixels,
+        width,
+        0,
+        height.saturating_sub(s),
+        width,
+        s,
+        BORDER,
+    );
+    fill_rect(&mut pixels, width, 0, 0, s, height, BORDER);
+    fill_rect(
+        &mut pixels,
+        width,
+        width.saturating_sub(s),
+        0,
+        s,
+        height,
+        BORDER,
+    );
+
+    let ox = win_w.saturating_sub(width) / 2;
+    let oy = (20 * s).min(win_h.saturating_sub(height));
+    Panel {
+        width,
+        height,
+        pixels,
+        centered: false,
+        origin: Some((ox, oy)),
+    }
+}
+
+/// Renders a compact bottom-center Obsidian + Solar-Gold toast notification
+/// pill for quick feedback after executing a command-bar action.
+pub fn toast_pill(text: &str, is_error: bool, win_w: u32, win_h: u32, scale: u32) -> Panel {
+    if win_w == 0 || win_h == 0 || text.trim().is_empty() {
+        return Panel::default();
+    }
+    let s = scale.max(1);
+    let max_cols = ((win_w.saturating_sub(32 * s)) / (CELL.0 * s).max(1)).clamp(12, 72) as usize;
+    let chars = truncate_chars(text.trim(), max_cols);
+    let pad_x = 7 * s;
+    let pad_y = 4 * s;
+    let text_w = (chars.len() as u32 * CELL.0 - 1) * s;
+    let width = (text_w + pad_x * 2).min(win_w);
+    let height = (7 * s + pad_y * 2).min(win_h);
+    let bg = if is_error { 0x0024_0D0E } else { 0x000D_0E12 };
+    let border = if is_error { 0x00FF_3B30 } else { 0x00FF_B000 };
+    let ink = if is_error { 0x00FF_C8C4 } else { 0x00FF_F4D6 };
+    let mut pixels = vec![bg; (width as usize).saturating_mul(height as usize)];
+    fill_rect(&mut pixels, width, 0, 0, width, s, border);
+    fill_rect(
+        &mut pixels,
+        width,
+        0,
+        height.saturating_sub(s),
+        width,
+        s,
+        border,
+    );
+    fill_rect(&mut pixels, width, 0, 0, s, height, border);
+    fill_rect(
+        &mut pixels,
+        width,
+        width.saturating_sub(s),
+        0,
+        s,
+        height,
+        border,
+    );
+    draw_at(&chars, &mut pixels, width, pad_x, pad_y, s, ink);
+    let ox = win_w.saturating_sub(width) / 2;
+    let oy = win_h.saturating_sub(height + 16 * s);
+    Panel {
+        width,
+        height,
+        pixels,
+        centered: false,
+        origin: Some((ox, oy)),
+    }
+}
+
+/// Composites an opaque `src` panel into a fullscreen alpha-keyed `dst` panel
+/// (`0xFFRRGGBB` opaque, `0` transparent) at `src`'s origin (or centered).
+pub fn stamp_panel_keyed(dst: &mut Panel, src: &Panel) {
+    if dst.width == 0 || dst.height == 0 || src.width == 0 || src.height == 0 {
+        return;
+    }
+    let (ox, oy) = if src.centered {
+        (
+            dst.width.saturating_sub(src.width) / 2,
+            dst.height.saturating_sub(src.height) / 2,
+        )
+    } else {
+        src.origin.unwrap_or((0, 0))
+    };
+    let w = src.width.min(dst.width.saturating_sub(ox));
+    let h = src.height.min(dst.height.saturating_sub(oy));
+    for y in 0..h {
+        let src_row = (y * src.width) as usize;
+        let dst_row = ((oy + y) * dst.width + ox) as usize;
+        for x in 0..w {
+            dst.pixels[dst_row + x as usize] =
+                0xFF00_0000 | (src.pixels[src_row + x as usize] & 0x00FF_FFFF);
+        }
     }
 }
 

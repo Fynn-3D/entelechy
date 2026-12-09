@@ -1604,6 +1604,16 @@ impl Session {
         self.multiverse.head_info()
     }
 
+    /// Ordered names of every live branch in the multiverse (empty when not initialized).
+    pub fn multiverse_branches(&self) -> Vec<String> {
+        self.multiverse.branch_names()
+    }
+
+    /// Whether `branch` currently sits parked in low-VRAM dormant state.
+    pub fn multiverse_branch_is_dormant(&self, branch: &str) -> bool {
+        self.multiverse.is_branch_dormant(branch)
+    }
+
     /// Monotonic counter incremented each time [`Session::reset_state`] runs.
     pub fn state_epoch(&self) -> u64 {
         self.state_epoch

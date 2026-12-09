@@ -37,25 +37,90 @@ impl StageBackground {
 }
 
 /// Live split-screen stage state stored inside [`super::Multiverse`].
+///
+/// The ordered `branches` playlist may hold arbitrarily many universes (e.g., 32+
+/// parallel explorations); the viewport paginates it into slices of at most
+/// [`MAX_STAGE_TILES`] (9) visible tiles at a time so GPU frame time stays
+/// bounded while off-page worlds sleep with zero intermediate VRAM.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct MultiverseStage {
     pub(crate) enabled: bool,
     pub(crate) branches: Vec<String>,
+    /// Global 0-based index of the focused branch inside `branches`.
     pub(crate) focused: usize,
+    /// Optional explicit tiles-per-page cap (`1..=MAX_STAGE_TILES`); `None`
+    /// auto-fits up to [`MAX_STAGE_TILES`] per page.
+    pub(crate) page_size: Option<usize>,
+    /// Current 0-based page index (`0..total_pages()`).
+    pub(crate) page: usize,
     pub(crate) background: StageBackground,
 }
 
 impl MultiverseStage {
-    /// Ensures `focused` stays in bounds after adding/removing branches.
+    /// Effective tiles per page (`1..=MAX_STAGE_TILES`).
+    pub(crate) fn effective_page_size(&self) -> usize {
+        self.page_size
+            .map(|n| n.clamp(1, MAX_STAGE_TILES))
+            .unwrap_or(MAX_STAGE_TILES)
+    }
+
+    /// Number of pages across `branches` (`>= 1`).
+    pub(crate) fn total_pages(&self) -> usize {
+        let ps = self.effective_page_size();
+        self.branches.len().div_ceil(ps).max(1)
+    }
+
+    /// Range of indices in `branches` currently displayed on `self.page`.
+    pub(crate) fn visible_range(&self) -> std::ops::Range<usize> {
+        let ps = self.effective_page_size();
+        let page = self.page.min(self.total_pages().saturating_sub(1));
+        let start = (page * ps).min(self.branches.len());
+        let end = (start + ps).min(self.branches.len());
+        start..end
+    }
+
+    /// Slice of branches currently displayed on the active page.
+    pub(crate) fn visible_branches(&self) -> &[String] {
+        &self.branches[self.visible_range()]
+    }
+
+    /// 0-based index of the focused tile within the current visible page.
+    pub(crate) fn focused_local_index(&self) -> usize {
+        let range = self.visible_range();
+        if range.is_empty() {
+            return 0;
+        }
+        self.focused
+            .saturating_sub(range.start)
+            .min(range.len() - 1)
+    }
+
+    /// Ensures `focused` and `page` stay in bounds and aligned after playlist
+    /// mutations.
     pub(crate) fn clamp_focus(&mut self) {
         if self.branches.is_empty() {
             self.focused = 0;
-        } else if self.focused >= self.branches.len() {
+            self.page = 0;
+            return;
+        }
+        if self.focused >= self.branches.len() {
             self.focused = self.branches.len() - 1;
+        }
+        self.page = self.focused / self.effective_page_size();
+    }
+
+    /// Moves the viewport to `page` (clamped) and ensures `focused` lands on
+    /// that page.
+    pub(crate) fn set_page(&mut self, page: usize) {
+        let total = self.total_pages();
+        self.page = page.min(total.saturating_sub(1));
+        let range = self.visible_range();
+        if !range.is_empty() && !range.contains(&self.focused) {
+            self.focused = range.start;
         }
     }
 
-    /// Removes `branch` from the stage list if present and clamps focus.
+    /// Removes `branch` from the stage list if present and clamps focus/page.
     pub(crate) fn remove_branch(&mut self, branch: &str) {
         if let Some(pos) = self.branches.iter().position(|b| b == branch) {
             self.branches.remove(pos);
@@ -83,18 +148,26 @@ impl MultiverseStage {
 /// Mutation request for `op: "universe", action: "stage"`.
 #[derive(Clone, Debug, Default)]
 pub struct StageConfig {
-    /// Replace the staged branch list cleanly (1..=9 branches).
+    /// Replace the staged branch playlist cleanly (paginated automatically beyond 9).
     pub branches: Option<Vec<String>>,
-    /// Append one branch to the stage (if not already present).
+    /// Append one branch to the stage playlist (if not already present).
     pub add: Option<String>,
-    /// Remove one branch from the stage.
+    /// Remove one branch from the stage playlist.
     pub remove: Option<String>,
-    /// Focus a branch by name (adds it to the stage if not already staged).
+    /// Focus a branch by name (adds it if not staged and jumps to its page).
     pub focus: Option<String>,
     /// Explicitly enable or disable split-screen grid presentation.
     pub enabled: Option<bool>,
     /// Set unfocused tile stepping policy (`Live` or `Frozen`).
     pub background: Option<StageBackground>,
+    /// Jump to a 0-based stage page (`0..total_pages`).
+    pub page: Option<usize>,
+    /// Set tiles per page (`1..=MAX_STAGE_TILES`, or `0` to reset to auto).
+    pub page_size: Option<usize>,
+    /// Mount every live branch in the multiverse onto the paginated stage.
+    pub all: bool,
+    /// Mount every branch whose name starts with this prefix (e.g. `"dig/"`).
+    pub prefix: Option<String>,
     /// Clear the stage back to single-universe fullscreen mode.
     pub clear: bool,
 }
@@ -102,7 +175,7 @@ pub struct StageConfig {
 /// Read-only status of one tile on the Multiverse Stage.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StageTileSummary {
-    /// 0-based grid slot index.
+    /// 0-based grid slot index on the current visible page.
     pub index: usize,
     /// Branch name displayed in this tile.
     pub branch: String,
@@ -123,19 +196,29 @@ pub struct StageTileSummary {
 pub struct StageStatus {
     /// Whether split-screen grid mode is enabled.
     pub enabled: bool,
-    /// Whether >= 2 tiles are actively displayed in a grid.
+    /// Whether the paginated split-screen stage is actively displayed.
     pub active: bool,
-    /// Grid columns for the current tile count.
+    /// Grid columns for the current visible page.
     pub cols: u32,
-    /// Grid rows for the current tile count.
+    /// Grid rows for the current visible page.
     pub rows: u32,
-    /// Index of the focused tile.
+    /// 0-based index of the focused tile on the current visible page.
     pub focused_index: usize,
     /// Name of the focused branch, if any.
     pub focused_branch: Option<String>,
     /// Background stepping policy (`live` or `frozen`).
     pub background: StageBackground,
-    /// Ordered tiles currently mounted on the stage.
+    /// 0-based current page index.
+    pub page: usize,
+    /// Total pages across `total_branches` (`>= 1`).
+    pub total_pages: usize,
+    /// Effective tiles per page (`1..=MAX_STAGE_TILES`).
+    pub page_size: usize,
+    /// Total branches mounted in the stage playlist.
+    pub total_branches: usize,
+    /// Number of parked multiverse branches currently dormant (evicted caches).
+    pub dormant_count: usize,
+    /// Ordered tiles currently visible on `page`.
     pub tiles: Vec<StageTileSummary>,
 }
 
@@ -220,14 +303,29 @@ impl Session {
         self.multiverse.stage.is_grid_active()
     }
 
-    /// Number of branches currently staged on the Multiverse Stage.
+    /// Total number of branches mounted in the Multiverse Stage playlist.
     pub fn stage_tile_count(&self) -> usize {
         self.multiverse.stage.branches.len()
     }
 
-    /// Focused tile index on the Multiverse Stage.
+    /// Number of tiles currently displayed on the active stage page (`<= MAX_STAGE_TILES`).
+    pub fn stage_visible_count(&self) -> usize {
+        self.multiverse.stage.visible_branches().len()
+    }
+
+    /// 0-based index of the focused tile on the current visible stage page.
     pub fn stage_focused_index(&self) -> usize {
-        self.multiverse.stage.focused
+        self.multiverse.stage.focused_local_index()
+    }
+
+    /// 0-based active stage page index.
+    pub fn stage_page(&self) -> usize {
+        self.multiverse.stage.page
+    }
+
+    /// Total pages across the staged playlist (`>= 1`).
+    pub fn stage_total_pages(&self) -> usize {
+        self.multiverse.stage.total_pages()
     }
 
     /// Background stepping mode (`Live` or `Frozen`) for unfocused tiles.
@@ -238,9 +336,11 @@ impl Session {
     /// Read-only status of the Multiverse Stage.
     pub fn stage_status(&self) -> StageStatus {
         let st = &self.multiverse.stage;
-        let (cols, rows, _) = stage_grid(st.branches.len().max(1), 1280, 720);
-        let tiles = st
-            .branches
+        let range = st.visible_range();
+        let visible = &st.branches[range.clone()];
+        let (cols, rows, _) = stage_grid(visible.len().max(1), 1280, 720);
+        let local_focused = st.focused_local_index();
+        let tiles = visible
             .iter()
             .enumerate()
             .map(|(index, branch)| {
@@ -254,7 +354,7 @@ impl Session {
                     branch: branch.clone(),
                     world_hash_short,
                     scene_root,
-                    focused: index == st.focused,
+                    focused: range.start + index == st.focused,
                     frame_ms,
                     error,
                 }
@@ -265,9 +365,14 @@ impl Session {
             active: st.is_grid_active(),
             cols,
             rows,
-            focused_index: st.focused,
+            focused_index: local_focused,
             focused_branch: st.focused_branch().map(str::to_owned),
             background: st.background,
+            page: st.page.min(st.total_pages().saturating_sub(1)),
+            total_pages: st.total_pages(),
+            page_size: st.effective_page_size(),
+            total_branches: st.branches.len(),
+            dormant_count: self.multiverse.dormant_branch_count(),
             tiles,
         }
     }
@@ -275,11 +380,14 @@ impl Session {
     /// Updates the live Multiverse Stage configuration (`op: "universe", action: "stage"`).
     pub fn universe_stage(&mut self, cfg: StageConfig) -> Result<StageStatus, String> {
         self.ensure_multiverse()?;
+        let prev_visible: Vec<String> = self.multiverse.stage.visible_branches().to_vec();
 
         if cfg.clear {
             self.multiverse.stage.branches.clear();
             self.multiverse.stage.enabled = false;
             self.multiverse.stage.focused = 0;
+            self.multiverse.stage.page = 0;
+            let _ = self.sleep_offstage_workspaces();
             return Ok(self.stage_status());
         }
 
@@ -287,13 +395,66 @@ impl Session {
             self.multiverse.stage.background = bg;
         }
 
-        if let Some(list) = cfg.branches {
-            if list.len() > MAX_STAGE_TILES {
+        if let Some(ps) = cfg.page_size {
+            if ps == 0 {
+                self.multiverse.stage.page_size = None;
+            } else if ps <= MAX_STAGE_TILES {
+                self.multiverse.stage.page_size = Some(ps);
+            } else {
                 return Err(format!(
-                    "stage supports at most {MAX_STAGE_TILES} universes simultaneously, got {}",
-                    list.len()
+                    "`page_size` must be between 1 and {MAX_STAGE_TILES} (or 0 for auto), got {ps}"
                 ));
             }
+            self.multiverse.stage.clamp_focus();
+        }
+
+        if cfg.all {
+            let mut all = Vec::new();
+            if self.multiverse.has_branch(DEFAULT_BRANCH) {
+                all.push(DEFAULT_BRANCH.to_owned());
+            }
+            for branch in self.multiverse.branch_names() {
+                if !all.contains(&branch) {
+                    all.push(branch);
+                }
+            }
+            let prev_focused = self.multiverse.stage.focused_branch().map(str::to_owned);
+            self.multiverse.stage.branches = all;
+            if let Some(prev) = prev_focused
+                && let Some(pos) = self
+                    .multiverse
+                    .stage
+                    .branches
+                    .iter()
+                    .position(|b| b == &prev)
+            {
+                self.multiverse.stage.focused = pos;
+            }
+            self.multiverse.stage.clamp_focus();
+            if cfg.enabled.is_none() {
+                self.multiverse.stage.enabled = self.multiverse.stage.branches.len() >= 2;
+            }
+        }
+
+        if let Some(prefix) = cfg.prefix {
+            let matched: Vec<String> = self
+                .multiverse
+                .branch_names()
+                .into_iter()
+                .filter(|b| b.starts_with(&prefix))
+                .collect();
+            if matched.is_empty() {
+                return Err(format!("no universe branches match prefix `{prefix}`"));
+            }
+            self.multiverse.stage.branches = matched;
+            self.multiverse.stage.focused = 0;
+            self.multiverse.stage.page = 0;
+            if cfg.enabled.is_none() {
+                self.multiverse.stage.enabled = self.multiverse.stage.branches.len() >= 2;
+            }
+        }
+
+        if let Some(list) = cfg.branches {
             let mut deduped = Vec::with_capacity(list.len());
             for name in list {
                 if !self.multiverse.has_branch(&name) {
@@ -321,11 +482,6 @@ impl Session {
                 {
                     self.multiverse.stage.branches.push(head.to_owned());
                 }
-                if self.multiverse.stage.branches.len() >= MAX_STAGE_TILES {
-                    return Err(format!(
-                        "stage already holds the maximum {MAX_STAGE_TILES} universes"
-                    ));
-                }
                 self.multiverse.stage.branches.push(name);
             }
             if cfg.enabled.is_none() && self.multiverse.stage.branches.len() >= 2 {
@@ -350,15 +506,15 @@ impl Session {
             {
                 self.multiverse.stage.focused = pos;
             } else {
-                if self.multiverse.stage.branches.len() >= MAX_STAGE_TILES {
-                    return Err(format!(
-                        "stage already holds the maximum {MAX_STAGE_TILES} universes"
-                    ));
-                }
                 self.multiverse.stage.branches.push(name.clone());
                 self.multiverse.stage.focused = self.multiverse.stage.branches.len() - 1;
             }
+            self.multiverse.stage.clamp_focus();
             self.switch_branch_live(&name)?;
+        }
+
+        if let Some(page) = cfg.page {
+            self.multiverse.stage.set_page(page);
         }
 
         if let Some(en) = cfg.enabled {
@@ -370,7 +526,7 @@ impl Session {
                     auto.push(DEFAULT_BRANCH.to_owned());
                 }
                 for branch in self.multiverse.branch_names() {
-                    if !auto.contains(&branch) && auto.len() < MAX_STAGE_TILES {
+                    if !auto.contains(&branch) {
                         auto.push(branch);
                     }
                 }
@@ -388,21 +544,75 @@ impl Session {
             self.switch_branch_live(&focused)?;
         }
 
+        // Automatically evict intermediate GPU caches for universes that just
+        // paged or moved off-stage so 32+ worlds stay bounded in VRAM.
+        if self.multiverse.stage.visible_branches() != prev_visible.as_slice() {
+            let _ = self.sleep_offstage_workspaces();
+        }
+
         Ok(self.stage_status())
     }
 
-    /// Focuses tile `index` on the Multiverse Stage and switches live `HEAD` to
-    /// its branch ephemerally (zero DAG growth) so keyboard, mouse, gamepad,
-    /// and audio follow immediately.
-    pub fn stage_focus_index(&mut self, index: usize) -> Result<StageStatus, String> {
-        let Some(branch) = self.multiverse.stage.branches.get(index).cloned() else {
-            return Err(format!("stage tile index {index} out of range"));
+    /// Focuses tile `visible_index` on the current stage page and switches live
+    /// `HEAD` to its branch ephemerally (zero DAG growth).
+    pub fn stage_focus_index(&mut self, visible_index: usize) -> Result<StageStatus, String> {
+        let range = self.multiverse.stage.visible_range();
+        let global = range.start + visible_index;
+        let Some(branch) = (global < range.end)
+            .then(|| self.multiverse.stage.branches.get(global).cloned())
+            .flatten()
+        else {
+            return Err(format!("stage tile index {visible_index} out of range"));
         };
-        self.multiverse.stage.focused = index;
+        self.multiverse.stage.focused = global;
         if self.multiverse.current_head_branch() != Some(branch.as_str()) {
             self.switch_branch_live(&branch)?;
         }
         Ok(self.stage_status())
+    }
+
+    /// Advances the Multiverse Stage to the next page (wrapping around) and
+    /// puts the previous page's off-stage workspaces to sleep.
+    pub fn stage_page_next(&mut self) -> Result<StageStatus, String> {
+        let total = self.multiverse.stage.total_pages();
+        if total <= 1 {
+            return Ok(self.stage_status());
+        }
+        let next = (self.multiverse.stage.page + 1) % total;
+        self.universe_stage(StageConfig {
+            page: Some(next),
+            ..StageConfig::default()
+        })
+    }
+
+    /// Moves the Multiverse Stage to the previous page (wrapping around) and
+    /// puts the previous page's off-stage workspaces to sleep.
+    pub fn stage_page_prev(&mut self) -> Result<StageStatus, String> {
+        let total = self.multiverse.stage.total_pages();
+        if total <= 1 {
+            return Ok(self.stage_status());
+        }
+        let prev = (self.multiverse.stage.page + total - 1) % total;
+        self.universe_stage(StageConfig {
+            page: Some(prev),
+            ..StageConfig::default()
+        })
+    }
+
+    /// Jumps to 0-based `page` on the Multiverse Stage.
+    pub fn stage_set_page(&mut self, page: usize) -> Result<StageStatus, String> {
+        self.universe_stage(StageConfig {
+            page: Some(page),
+            ..StageConfig::default()
+        })
+    }
+
+    /// Updates tiles per page (`Some(1..=9)` or `None` for auto up to 9).
+    pub fn stage_set_page_size(&mut self, page_size: Option<usize>) -> Result<StageStatus, String> {
+        self.universe_stage(StageConfig {
+            page_size: Some(page_size.unwrap_or(0)),
+            ..StageConfig::default()
+        })
     }
 
     /// Toggles between Multiverse Grid mode and fullscreen focused mode (`F2` / double-click).
@@ -458,12 +668,8 @@ impl Session {
             let _ = self.set_overlap(false);
         }
 
-        let branches = self.multiverse.stage.branches.clone();
-        let focused_index = self
-            .multiverse
-            .stage
-            .focused
-            .min(branches.len().saturating_sub(1));
+        let branches = self.multiverse.stage.visible_branches().to_vec();
+        let focused_index = self.multiverse.stage.focused_local_index();
         let background = self.multiverse.stage.background;
         let (_, _, cells) = stage_grid(branches.len().max(1), win_w, win_h);
 

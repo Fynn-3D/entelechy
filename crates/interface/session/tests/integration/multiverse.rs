@@ -602,3 +602,182 @@ output state <- state.result;
         session.multiverse_clear();
     }
 }
+
+/// 32 independent stateful worlds mounted on a paginated Multiverse Stage
+/// (8 pages of 4 tiles) automatically evict intermediate off-page caches on
+/// page switches while keeping `<~` committed state lossless, DAG growth at 0,
+/// loose Host/GPU bytes at 0, and namespace prefix staging instant across CPU,
+/// JIT, and Metal GPU.
+#[test]
+fn thirty_two_worlds_paginated_stage_auto_sleeps_offpage_caches_and_resumes_losslessly() {
+    let make_world = |delta: f32| {
+        format!(
+            "\
+node seed: Grid<Float> {{ domain = vec2(8, 8); }}
+node state: kernel {{
+    requires {{ field.read; field.write; }}
+    input prev: Grid<Float> <~ state.result from seed.result;
+    output result: Grid<Float>;
+    compute {{ return sample(prev) + {delta:.1}; }}
+}}
+node mid: kernel {{
+    requires {{ field.read; field.write; }}
+    input s: Grid<Float> <- state.result;
+    output result: Grid<Float>;
+    compute {{ return sample(s) * 2.0 + 1.0; }}
+}}
+node pic: kernel {{
+    requires {{ field.read; field.write; }}
+    input m: Grid<Float> <- mid.result;
+    output result: Image;
+    compute {{
+        let v = clamp(sample(m) * 0.01, 0.0, 1.0);
+        return vec4(v, 0.4, 0.7, 1.0);
+    }}
+}}
+output result <- pic.result;
+output state <- state.result;
+"
+        )
+    };
+
+    for backend_name in ["cpu", "jit", "gpu"] {
+        let Ok(runtime) = Session::runtime_for(backend_name, Default::default()) else {
+            eprintln!("skipping {backend_name}: backend unavailable");
+            continue;
+        };
+        let store = Arc::new(Memory::default());
+        store
+            .write(
+                std::path::Path::new("scene.esn"),
+                make_world(1.0).as_bytes(),
+            )
+            .unwrap();
+        let mut session = Session::open_in(store, std::path::Path::new("scene.esn"), None, runtime);
+        session.sync();
+        assert!(session.graph().is_some(), "{backend_name}: root failed");
+
+        // Spawn 31 more full-topology worlds across 3 namespaces (32 worlds total).
+        for i in 1..32u32 {
+            let ns = match i % 3 {
+                0 => "dig",
+                1 => "art",
+                _ => "sim",
+            };
+            let name = format!("{ns}/w{i:02}");
+            session
+                .universe_spawn(entelechy_session::UniverseSpawnRequest {
+                    name,
+                    text: Some(make_world((i + 1) as f32)),
+                    stage: false,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        assert_eq!(session.universe_status().unwrap().branches.len(), 32);
+
+        // Mount all 32 worlds on a 2x2 paginated stage (8 pages x 4 tiles).
+        let st = session
+            .universe_stage(entelechy_session::StageConfig {
+                all: true,
+                page_size: Some(4),
+                ..entelechy_session::StageConfig::default()
+            })
+            .unwrap();
+        assert_eq!(st.total_branches, 32);
+        assert_eq!(st.page_size, 4);
+        assert_eq!(st.total_pages, 8);
+        assert_eq!(st.page, 0);
+        assert_eq!(st.tiles.len(), 4);
+
+        let initial_nodes = session.universe_status().unwrap().node_count;
+        let ctx = Context::default();
+
+        // Run 5 ticks on Page 1 (worlds 0..4).
+        for _ in 0..5 {
+            let frame = session.evaluate_stage_frame(&ctx, &ctx, 640, 360, 1.0);
+            assert_eq!(frame.tiles.len(), 4);
+            for t in &frame.tiles {
+                assert!(t.error.is_none(), "{backend_name}: {:?}", t.error);
+            }
+        }
+        let page1_branches: Vec<String> = session
+            .stage_status()
+            .tiles
+            .into_iter()
+            .map(|t| t.branch)
+            .collect();
+
+        // Flip to Page 2: Page 1's off-stage workspaces automatically sleep
+        // (intermediate outputs & thumbnails evicted) while `<~` state stays live.
+        let st2 = session.stage_page_next().unwrap();
+        assert_eq!(st2.page, 1);
+        assert!(
+            st2.dormant_count >= 4,
+            "{backend_name}: off-page worlds should sleep automatically, got {}",
+            st2.dormant_count
+        );
+        for b in &page1_branches {
+            assert!(
+                session.multiverse_branch_is_dormant(b),
+                "{backend_name}: page-1 branch `{b}` must be dormant after paging away"
+            );
+        }
+
+        // Run 3 ticks on Page 2, then wrap from Page 8 back to Page 1.
+        for _ in 0..3 {
+            let frame = session.evaluate_stage_frame(&ctx, &ctx, 640, 360, 1.0);
+            assert_eq!(frame.tiles.len(), 4);
+        }
+        let st_last = session.stage_set_page(7).unwrap();
+        assert_eq!(st_last.page, 7);
+        let st_wrap = session.stage_page_next().unwrap();
+        assert_eq!(st_wrap.page, 0, "{backend_name}: page_next wraps to page 0");
+
+        // Run 1 more tick on Page 1 (frame 6 for `main` -> expected state = 6.0)
+        // proving sleeping Page 1 lost ZERO `<~` simulation state!
+        let resumed = session.evaluate_stage_frame(&ctx, &ctx, 640, 360, 1.0);
+        assert_eq!(resumed.tiles.len(), 4);
+        let main_val = session
+            .with_universe("main", false, |s| {
+                let h = s
+                    .cached(&entelechy_graph::NodeId("state".into()), "result")
+                    .unwrap();
+                f32::from_bits(s.field(h).unwrap().values()[0])
+            })
+            .unwrap();
+        assert!(
+            (main_val - 6.0).abs() < 1e-3,
+            "{backend_name}: resumed `main` after dormancy expected 6.0, got {main_val}"
+        );
+
+        // Zero DAG bloat across all 32 worlds + page flips, and zero loose bytes!
+        assert_eq!(
+            session.universe_status().unwrap().node_count,
+            initial_nodes,
+            "{backend_name}: paginated stage frames & page flips must append ZERO DAG nodes"
+        );
+        let mmap = session.memory_map();
+        assert_eq!(
+            mmap.loose.host + mmap.loose.device,
+            0,
+            "{backend_name}: 32-world sleep + pagination must leave 0 loose bytes"
+        );
+
+        // Namespace prefix staging (`dig/`).
+        let dig_st = session
+            .universe_stage(entelechy_session::StageConfig {
+                prefix: Some("dig/".into()),
+                ..entelechy_session::StageConfig::default()
+            })
+            .unwrap();
+        assert!(dig_st.total_branches >= 10);
+        assert!(dig_st.tiles.iter().all(|t| t.branch.starts_with("dig/")));
+
+        // Explicit sleep frees any remaining off-stage caches cleanly.
+        let slept = session.universe_sleep(None).unwrap();
+        let _ = slept.freed_bytes;
+
+        session.multiverse_clear();
+    }
+}

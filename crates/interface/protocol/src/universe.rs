@@ -10,8 +10,8 @@ use std::path::PathBuf;
 use entelechy_kernel::Value;
 use entelechy_session::{
     MultiverseSharing, MultiverseStatus, MultiverseTree, Session, StageBackground, StageConfig,
-    StageStatus, UniverseDiff, UniverseDropResult, UniverseSaveResult, UniverseSpawnRequest,
-    UniverseStepResult, UniverseSummary,
+    StageStatus, UniverseDiff, UniverseDropResult, UniverseSaveResult, UniverseSleepResult,
+    UniverseSpawnRequest, UniverseStepResult, UniverseSummary,
 };
 use serde_json::{Map, Value as Json, json};
 
@@ -246,6 +246,10 @@ pub(crate) fn universe(session: &mut Session, request: &Request) -> Result<Json,
                 "focus",
                 "enabled",
                 "background",
+                "page",
+                "page_size",
+                "all",
+                "prefix",
                 "clear",
             ]
             .iter()
@@ -278,6 +282,32 @@ pub(crate) fn universe(session: &mut Session, request: &Request) -> Result<Json,
                 }
                 None => None,
             };
+            let page = match request.get("page") {
+                None => None,
+                Some(v) => {
+                    let n = v
+                        .as_i64()
+                        .ok_or_else(|| failure("`page` must be a non-negative integer"))?;
+                    if n < 0 {
+                        return Err(failure(format!("`page` must be >= 0, got {n}")));
+                    }
+                    Some(n as usize)
+                }
+            };
+            let page_size = match request.get("page_size") {
+                None => None,
+                Some(v) => {
+                    let n = v
+                        .as_i64()
+                        .ok_or_else(|| failure("`page_size` must be an integer between 0 and 9"))?;
+                    if !(0..=9).contains(&n) {
+                        return Err(failure(format!(
+                            "`page_size` must be between 0 and 9, got {n}"
+                        )));
+                    }
+                    Some(n as usize)
+                }
+            };
             let cfg = StageConfig {
                 branches,
                 add: request.get("add").and_then(Json::as_str).map(str::to_owned),
@@ -291,6 +321,13 @@ pub(crate) fn universe(session: &mut Session, request: &Request) -> Result<Json,
                     .map(str::to_owned),
                 enabled: request.get("enabled").and_then(Json::as_bool),
                 background,
+                page,
+                page_size,
+                all: request.get("all").and_then(Json::as_bool).unwrap_or(false),
+                prefix: request
+                    .get("prefix")
+                    .and_then(Json::as_str)
+                    .map(str::to_owned),
                 clear: request
                     .get("clear")
                     .and_then(Json::as_bool)
@@ -300,6 +337,14 @@ pub(crate) fn universe(session: &mut Session, request: &Request) -> Result<Json,
             let mut out = stage_json(&stage);
             out["action"] = json!("stage");
             Ok(out)
+        }
+        "sleep" => {
+            let target = request
+                .get("target")
+                .and_then(Json::as_str)
+                .or_else(|| request.get("name").and_then(Json::as_str));
+            let slept = session.universe_sleep(target).map_err(failure)?;
+            Ok(sleep_json(&slept))
         }
         "save" => {
             let target = request
@@ -355,7 +400,7 @@ pub(crate) fn universe(session: &mut Session, request: &Request) -> Result<Json,
             Ok(drop_json(&dropped))
         }
         other => Err(failure(format!(
-            "unknown universe action `{other}`; expected one of status, tree, commit, fork, spawn, checkout, step, diff, merge, drop, stage, save"
+            "unknown universe action `{other}`; expected one of status, tree, commit, fork, spawn, checkout, step, diff, merge, drop, stage, save, sleep"
         ))),
     }
 }
@@ -437,6 +482,7 @@ fn summary_json(u: &UniverseSummary) -> Json {
         "workspace": u.workspace,
         "scene_root": u.scene_root,
         "isolated": u.isolated,
+        "dormant": u.dormant,
     })
 }
 
@@ -449,6 +495,11 @@ pub(crate) fn stage_json(s: &StageStatus) -> Json {
         "focused_index": s.focused_index,
         "focused_branch": s.focused_branch,
         "background": s.background.as_str(),
+        "page": s.page,
+        "total_pages": s.total_pages,
+        "page_size": s.page_size,
+        "total_branches": s.total_branches,
+        "dormant_count": s.dormant_count,
         "tiles": s.tiles.iter().map(|t| json!({
             "index": t.index,
             "branch": t.branch,
@@ -458,6 +509,16 @@ pub(crate) fn stage_json(s: &StageStatus) -> Json {
             "frame_ms": t.frame_ms,
             "error": t.error,
         })).collect::<Vec<_>>(),
+    })
+}
+
+fn sleep_json(s: &UniverseSleepResult) -> Json {
+    json!({
+        "action": "sleep",
+        "slept_branches": s.slept_branches,
+        "released_handles": s.released_handles,
+        "freed_bytes": s.freed_bytes,
+        "sharing": sharing_json(&s.sharing),
     })
 }
 

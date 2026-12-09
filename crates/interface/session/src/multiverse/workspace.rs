@@ -3,7 +3,7 @@
 //! `"universe"` routing (`with_universe`), cross-workspace atomic `merge`, and
 //! Store-backed `save`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 #[cfg(feature = "documents")]
 use std::path::Path;
 use std::path::PathBuf;
@@ -25,7 +25,7 @@ use super::diff::validate_branch_name;
 use super::stage::StageConfig;
 #[cfg(feature = "documents")]
 use super::{BranchWorkspace, UniverseId, UniverseSaveResult, UniverseSpawnRequest};
-use super::{DEFAULT_BRANCH, UniverseNode, UniverseSummary};
+use super::{DEFAULT_BRANCH, UniverseNode, UniverseSleepResult, UniverseSummary};
 
 impl Session {
     /// Spawns a new full-topology universe branch (`op: "universe", action: "spawn"`)
@@ -756,6 +756,134 @@ output result <- void.result;\n";
     #[cfg(not(feature = "documents"))]
     pub(super) fn capture_active_overlay_docs(&self) -> Option<BTreeMap<PathBuf, Arc<String>>> {
         None
+    }
+
+    /// Places one named branch (`target = Some(branch)`) or every off-stage
+    /// parked universe (`target = None`) into a low-VRAM dormant state,
+    /// evicting intermediate node output caches and off-stage tile thumbnails
+    /// while keeping all committed `<~` state and compiled pipelines warm for
+    /// instant resumption.
+    pub fn universe_sleep(&mut self, target: Option<&str>) -> Result<UniverseSleepResult, String> {
+        self.ensure_multiverse()?;
+        let before = self.runtime().host().census();
+        let bytes_before = before.host + before.kept + before.device;
+
+        let mut slept = BTreeSet::new();
+        let mut released_handles = 0usize;
+
+        if let Some(branch) = target {
+            if !self.multiverse.has_branch(branch) {
+                let known = self.multiverse.branch_names();
+                return Err(format!(
+                    "unknown universe `{branch}`; live branches are [{}]",
+                    known.join(", ")
+                ));
+            }
+            let ws_key = self
+                .multiverse
+                .branch_workspace_key(branch)
+                .map(str::to_owned)
+                .unwrap_or_else(|| DEFAULT_BRANCH.to_owned());
+            if let Some(tc) = self.multiverse.tile_cache.get_mut(branch)
+                && let Some(h) = tc.last_output.take()
+            {
+                let _ = self.runtime.release(h);
+                released_handles += 1;
+            }
+            if ws_key == self.multiverse.active_workspace {
+                released_handles += self.evaluator.evict_outputs(&mut self.runtime);
+            } else if let Some(ws) = self.multiverse.workspaces.get_mut(&ws_key)
+                && let Some(ev) = ws.evaluator.as_mut()
+            {
+                released_handles += ev.evict_outputs(&mut self.runtime);
+            }
+            slept.insert(branch.to_owned());
+        } else {
+            let (slept_off, count) = self.sleep_offstage_workspaces();
+            slept.extend(slept_off);
+            released_handles += count;
+        }
+
+        let after = self.runtime().host().census();
+        let bytes_after = after.host + after.kept + after.device;
+        let freed_bytes = bytes_before.saturating_sub(bytes_after);
+
+        Ok(UniverseSleepResult {
+            slept_branches: slept.into_iter().collect(),
+            released_handles,
+            freed_bytes,
+            sharing: self.compute_sharing(),
+        })
+    }
+
+    /// Evicts intermediate node outputs and cached tile thumbnails for every
+    /// branch/workspace not currently mounted on the visible Multiverse Stage
+    /// page (and not currently active as `Session.evaluator`).
+    pub(super) fn sleep_offstage_workspaces(&mut self) -> (Vec<String>, usize) {
+        let mut visible_branches = BTreeSet::new();
+        if self.multiverse.stage.is_grid_active() {
+            for b in self.multiverse.stage.visible_branches() {
+                visible_branches.insert(b.clone());
+            }
+        } else if let Some(head) = self.multiverse.head_branch.as_ref() {
+            visible_branches.insert(head.clone());
+        }
+
+        let mut visible_workspaces = BTreeSet::new();
+        if !self.multiverse.active_workspace.is_empty() {
+            visible_workspaces.insert(self.multiverse.active_workspace.clone());
+        }
+        for b in &visible_branches {
+            if let Some(ws) = self.multiverse.branch_workspace_key(b) {
+                visible_workspaces.insert(ws.to_owned());
+            }
+        }
+
+        let all_branches = self.multiverse.branch_names();
+        let mut slept = BTreeSet::new();
+        let mut released_handles = 0usize;
+
+        for branch in &all_branches {
+            if visible_branches.contains(branch) {
+                continue;
+            }
+            if let Some(tc) = self.multiverse.tile_cache.get_mut(branch)
+                && let Some(h) = tc.last_output.take()
+            {
+                let _ = self.runtime.release(h);
+                released_handles += 1;
+                slept.insert(branch.clone());
+            }
+        }
+
+        let parked_keys: Vec<String> = self
+            .multiverse
+            .workspaces
+            .keys()
+            .filter(|k| !visible_workspaces.contains(*k))
+            .cloned()
+            .collect();
+        for ws_key in parked_keys {
+            let freed = if let Some(ws) = self.multiverse.workspaces.get_mut(&ws_key)
+                && let Some(ev) = ws.evaluator.as_mut()
+            {
+                ev.evict_outputs(&mut self.runtime)
+            } else {
+                0
+            };
+            if freed > 0 {
+                released_handles += freed;
+                for branch in &all_branches {
+                    if !visible_branches.contains(branch)
+                        && self.multiverse.branch_workspace_key(branch) == Some(ws_key.as_str())
+                    {
+                        slept.insert(branch.clone());
+                    }
+                }
+            }
+        }
+
+        (slept.into_iter().collect(), released_handles)
     }
 
     /// Swaps `(self.backing, self.evaluator)` with the workspace named

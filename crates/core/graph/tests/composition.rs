@@ -1665,3 +1665,83 @@ fn moving_input_gpu_state_node_rests_when_no_reader_is_spared() {
         "moving-input GPU state node whose readers all run must rest instead of comparing every frame (got {total_compares})"
     );
 }
+
+#[test]
+fn evict_outputs_releases_intermediates_and_preserves_committed_state() {
+    let mut rt = runtime();
+    let source = node("source", "test.source@1", None);
+    let state = Node {
+        id: id("state"),
+        kernel: "test.middle@1".parse().unwrap(),
+        inputs: BTreeMap::from([(
+            "source".into(),
+            Binding::Previous {
+                source: Source::Node {
+                    node: id("state"),
+                    port: "result".into(),
+                },
+                initial: Source::Node {
+                    node: id("source"),
+                    port: "result".into(),
+                },
+                migration: None,
+            },
+        )]),
+        params: BTreeMap::new(),
+        domain: None,
+        is_async: false,
+        awake: Vec::new(),
+        at: None,
+    };
+    let last = node("last", "test.last@1", Some("state"));
+    let scene = graph(vec![source, state, last], "last");
+    let mut ev = evaluator();
+
+    ev.evaluate(
+        &scene,
+        &mut rt,
+        &BTreeMap::new(),
+        &Context::default(),
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    let committed_before = ev.committed_states();
+    assert_eq!(committed_before.len(), 1);
+    let committed_handle = committed_before[0].2;
+    let live_before = rt.host().live();
+    assert_eq!(ev.cached_output_nodes(), 3);
+
+    let released = ev.evict_outputs(&mut rt);
+    assert!(
+        released >= 2,
+        "must release source and last intermediate outputs, got {released}"
+    );
+    assert_eq!(ev.cached_output_nodes(), 0);
+    assert!(
+        rt.host().live() < live_before,
+        "live Host handles must drop after evicting intermediates"
+    );
+    assert_eq!(
+        ev.committed_states(),
+        committed_before,
+        "committed `<~` state Handle must stay intact after eviction"
+    );
+    assert!(
+        rt.host().data(committed_handle).is_ok(),
+        "committed `<~` Handle must remain live in Host"
+    );
+
+    // Resuming re-computes intermediates cleanly from the preserved `<~` state.
+    ev.evaluate(
+        &scene,
+        &mut rt,
+        &BTreeMap::new(),
+        &Context::default(),
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    assert!(ev.cached(&id("last"), "result").is_some());
+
+    ev.clear(&mut rt);
+    assert_eq!(rt.host().live(), 0);
+}

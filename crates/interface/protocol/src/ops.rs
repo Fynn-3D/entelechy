@@ -1068,7 +1068,7 @@ pub fn operations() -> Vec<Operation> {
                     "action",
                     Ty::Words(&[
                         "status", "tree", "commit", "fork", "spawn", "checkout", "step", "diff",
-                        "merge", "drop", "stage", "save",
+                        "merge", "drop", "stage", "save", "sleep",
                     ]),
                     "multiverse operation to run; `status` when not given",
                 ),
@@ -1076,7 +1076,7 @@ pub fn operations() -> Vec<Operation> {
                 may(
                     "target",
                     Ty::Str,
-                    "branch name or universe id (`uN`) for `checkout`, `step`, `drop`, or `save`",
+                    "branch name or universe id (`uN`) for `checkout`, `step`, `drop`, `save`, or `sleep`",
                 ),
                 may(
                     "from",
@@ -1169,7 +1169,7 @@ pub fn operations() -> Vec<Operation> {
                 may(
                     "branches",
                     Ty::List(Box::new(Ty::Str)),
-                    "for `stage` (replace staged grid tiles, up to 9 branches) or `step` (advance multiple branches in one batch call)",
+                    "for `stage` (replace staged playlist, paginated beyond 9) or `step` (advance multiple branches in one batch call)",
                 ),
                 may(
                     "add",
@@ -1184,7 +1184,7 @@ pub fn operations() -> Vec<Operation> {
                 may(
                     "focus",
                     Ty::Str,
-                    "for `stage`: route keyboard, pointer, gamepad, and audio focus to this staged branch",
+                    "for `stage`: route keyboard, pointer, gamepad, and audio focus to this branch (jumps to its page)",
                 ),
                 may(
                     "enabled",
@@ -1197,12 +1197,32 @@ pub fn operations() -> Vec<Operation> {
                     "for `stage`: whether unfocused tiles keep evaluating every frame (`live`) or hold their cached GPU output (`frozen`)",
                 ),
                 may(
+                    "page",
+                    Ty::Int,
+                    "for `stage`: 0-based page index when viewing > `page_size` staged universes",
+                ),
+                may(
+                    "page_size",
+                    Ty::Int,
+                    "for `stage`: visible tiles per page (`1..=9`, or `0` for auto up to 9)",
+                ),
+                may(
+                    "all",
+                    Ty::Bool,
+                    "for `stage`: mount every live branch in the multiverse onto the paginated stage",
+                ),
+                may(
+                    "prefix",
+                    Ty::Str,
+                    "for `stage`: mount every branch whose name starts with this prefix (e.g. `dig/`)",
+                ),
+                may(
                     "clear",
                     Ty::Bool,
                     "for `stage`: clear the split-screen stage and return to single-universe mode",
                 ),
             ],
-            "action-specific payload: `status` (head, branches, sharing, prepared_cache, stage), `tree` (DAG nodes and branches), `commit`/`fork`/`spawn`/`checkout`/`merge` (universe summary), `step` (branch, universe, steps_ran, sharing; or `results` for batch `branches`), `diff` (semantic IrHash kernel diffs, param diffs, and CoW shared vs diverged state ports), `stage` (enabled, active, cols, rows, focused_index, focused_branch, background, tiles), `save` (branch, directory, written), or `drop` (freed_nodes, released_handles, sharing)",
+            "action-specific payload: `status` (head, branches, sharing, prepared_cache, stage), `tree` (DAG nodes and branches), `commit`/`fork`/`spawn`/`checkout`/`merge` (universe summary), `step` (branch, universe, steps_ran, sharing; or `results` for batch `branches`), `diff` (semantic IrHash kernel diffs, param diffs, and CoW shared vs diverged state ports), `stage` (enabled, active, cols, rows, focused_index, focused_branch, background, page, total_pages, page_size, total_branches, dormant_count, tiles), `save` (branch, directory, written), `sleep` (slept_branches, released_handles, freed_bytes, sharing), or `drop` (freed_nodes, released_handles, sharing)",
         ),
         op(
             "prove",

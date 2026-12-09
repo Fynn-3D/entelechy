@@ -162,6 +162,10 @@ pub struct UniverseSummary {
     /// Whether this universe runs over a private CoW overlay or independent
     /// project directory distinct from `"main"`.
     pub isolated: bool,
+    /// Whether this universe's parked workspace currently has its intermediate
+    /// node outputs evicted to conserve VRAM (preserving `<~` committed state
+    /// and compiled pipelines for instant wake-up).
+    pub dormant: bool,
 }
 
 /// Overview of the active multiverse (`op: "universe", action: "status"`).
@@ -350,6 +354,21 @@ pub struct UniverseSaveResult {
     pub written: Vec<String>,
 }
 
+/// Result of placing one or more universes into a low-VRAM dormant state
+/// (`op: "universe", action: "sleep"`), evicting intermediate node outputs while
+/// preserving committed `<~` state and compiled pipelines.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UniverseSleepResult {
+    /// Branches whose cached intermediate outputs or tile thumbnails were evicted.
+    pub slept_branches: Vec<String>,
+    /// Unique Host/GPU Handles released.
+    pub released_handles: usize,
+    /// Total Host + GPU bytes freed immediately.
+    pub freed_bytes: u64,
+    /// Updated multiverse structural-sharing telemetry.
+    pub sharing: MultiverseSharing,
+}
+
 /// Private document backing + warm [`entelechy_graph::Evaluator`] for one
 /// full-topology universe workspace.
 ///
@@ -536,8 +555,46 @@ impl Multiverse {
             .collect()
     }
 
+    pub(crate) fn is_workspace_dormant(&self, ws_key: &str) -> bool {
+        if self.active_workspace == ws_key {
+            return false;
+        }
+        self.workspaces
+            .get(ws_key)
+            .and_then(|ws| ws.evaluator.as_ref())
+            .is_some_and(|ev| ev.cached_output_nodes() == 0)
+    }
+
+    pub(crate) fn is_branch_dormant(&self, branch: &str) -> bool {
+        let Some(ws_key) = self.branch_workspace_key(branch) else {
+            return false;
+        };
+        self.is_workspace_dormant(ws_key)
+            && self
+                .tile_cache
+                .get(branch)
+                .is_none_or(|tc| tc.last_output.is_none())
+    }
+
+    pub(crate) fn branch_workspace_key(&self, branch: &str) -> Option<&str> {
+        if let Some(live) = self.live_states.get(branch) {
+            return Some(live.workspace.as_str());
+        }
+        let id = self.branches.get(branch)?;
+        let node = self.nodes.get(id)?;
+        Some(node.workspace.as_str())
+    }
+
+    pub(crate) fn dormant_branch_count(&self) -> usize {
+        self.branches
+            .keys()
+            .filter(|b| self.is_branch_dormant(b))
+            .count()
+    }
+
     pub(super) fn summary(&self, node: &UniverseNode) -> UniverseSummary {
         let isolated = node.workspace != DEFAULT_BRANCH;
+        let dormant = self.is_workspace_dormant(&node.workspace);
         UniverseSummary {
             id: node.id,
             parent: node.parent,
@@ -553,6 +610,7 @@ impl Multiverse {
             workspace: node.workspace.clone(),
             scene_root: node.scene_root.as_ref().map(|p| p.display().to_string()),
             isolated,
+            dormant,
         }
     }
 

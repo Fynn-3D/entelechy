@@ -276,6 +276,15 @@ impl Ledger {
         )
     }
 
+    /// Takes out every cached node output while leaving committed `<~` state
+    /// intact, clearing cached handle counts and cold placeholders.
+    pub(super) fn take_cache(&mut self) -> BTreeMap<NodeId, Cached> {
+        self.version += 1;
+        self.cached_handles.clear();
+        self.cold.clear();
+        std::mem::take(&mut self.cache).into_iter().collect()
+    }
+
     /// Puts a node's outputs in the cache, keeping the count; answers what
     /// was there. Outputs it had let go cold are forgotten.
     pub(super) fn cache_put(&mut self, id: &NodeId, fresh: Cached) -> Option<Cached> {

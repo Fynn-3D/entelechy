@@ -42,12 +42,14 @@ usage:
               [--allow clipboard.read|clipboard.write]... [--grant <capability,...>]
       Open a window showing the scene output once its Kernels have first
       prepared, showing Entelechy's Living Seed emblem and live build progress
-      on the canvas while Kernels compile and build. Pass 2 to 9 scene paths or
-      project folders to launch them side-by-side on the live split-screen
-      Multiverse Stage sharing one GPU device and pipeline cache (click a tile
-      or press Cmd/Ctrl+1..9 to route keyboard/pointer/gamepad/audio focus,
-      double-click or press F2 to toggle grid vs fullscreen, F3 to toggle
-      live vs frozen background tiles). Without <scene.esn> or
+      on the canvas while Kernels compile and build. Pass 2 or more scene paths
+      or project folders to launch them on the live paginated Multiverse Stage
+      sharing one GPU device and pipeline cache (click a tile or press
+      Cmd/Ctrl+1..9 to route keyboard/pointer/gamepad/audio focus, Cmd/Ctrl+[/]
+      or PageUp/PageDown to flip stage pages across 32+ worlds, double-click or
+      press F2 to toggle grid vs fullscreen, F3 to toggle live vs frozen
+      background tiles, F1 or Cmd/Ctrl+K/P to summon the interactive command
+      palette). Without <scene.esn> or
       --replay, open an empty resting stage; Cmd+O (Ctrl+O elsewhere, when
       --folder is not set) chooses a .esn scene or .replay file, and dropping
       a .esn, .replay, .ent or project folder onto the window switches to it
@@ -361,12 +363,6 @@ fn parse(args: &[String]) -> Result<Options, String> {
     let mut iter = args.iter().cloned();
     while let Some(arg) = iter.next() {
         if !arg.starts_with('-') && options.session.scene.is_some() {
-            if options.extra_scenes.len() + 1 >= entelechy_session::MAX_STAGE_TILES {
-                return Err(format!(
-                    "at most {} scenes can share the Multiverse Stage at once",
-                    entelechy_session::MAX_STAGE_TILES
-                ));
-            }
             options.extra_scenes.push(PathBuf::from(arg));
             continue;
         }
@@ -912,18 +908,23 @@ impl WindowHooks for DevHooks {
         if session.stage_tile_count() >= 2 {
             let st = session.stage_status();
             let focused = st.focused_branch.as_deref().unwrap_or("main");
+            let page_tag = if st.total_pages > 1 {
+                format!(" · p{}/{}", st.page + 1, st.total_pages)
+            } else {
+                String::new()
+            };
             let mode = if st.active {
                 format!(
-                    "Multiverse [{}x{} · focus: {focused} · {}]",
+                    "Multiverse [{}x{}{page_tag} · focus: {focused} · {}]",
                     st.cols,
                     st.rows,
                     st.background.as_str().to_uppercase()
                 )
             } else {
                 format!(
-                    "{focused} [{}/{} · F2 grid]",
+                    "{focused} [{}/{}{page_tag} · F2 grid]",
                     st.focused_index + 1,
-                    st.tiles.len()
+                    st.total_branches
                 )
             };
             return format!("Entelechy Player — {mode}{listen}");

@@ -4,6 +4,7 @@
 //! `entelechy-runner` share.
 
 pub mod audio;
+pub mod cmd;
 pub mod gamepad;
 pub mod pointer;
 pub mod sound_worker;

@@ -79,8 +79,8 @@ pub use multiverse::{
     DEFAULT_BRANCH, KernelAlphaEquiv, KernelDiff, MAX_STAGE_TILES, MultiverseSharing,
     MultiverseStatus, MultiverseTree, StageBackground, StageConfig, StageFrame, StageStatus,
     StageTileFrame, StageTileSummary, StateDivergence, UniverseDiff, UniverseDropResult,
-    UniverseId, UniverseNode, UniverseSaveResult, UniverseSpawnRequest, UniverseStepResult,
-    UniverseSummary, stage_grid,
+    UniverseId, UniverseNode, UniverseSaveResult, UniverseSleepResult, UniverseSpawnRequest,
+    UniverseStepResult, UniverseSummary, stage_grid,
 };
 #[cfg(feature = "documents")]
 pub use options::{SessionOptions, environment_packages};

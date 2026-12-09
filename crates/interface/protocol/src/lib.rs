@@ -4597,4 +4597,101 @@ output result <- view.result;\n";
 
         let _ = std::fs::remove_dir_all(&root_tmp);
     }
+
+    #[test]
+    fn multiverse_pagination_prefix_staging_and_sleep_over_protocol() {
+        let dir = std::env::temp_dir().join(format!(
+            "entelechy-protocol-stage-pages-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let scene = "\
+param gain: Float = 1.0;
+node zero: Grid<Float> { domain = vec2(4, 4); }
+node acc: kernel {
+    requires { field.read; field.write; }
+    input prev: Grid<Float> <~ acc.result from zero.result;
+    param gain: Float = gain;
+    output result: Grid<Float>;
+    compute { return sample(prev) + gain; }
+}
+node pic: kernel {
+    requires { field.read; field.write; }
+    input a: Grid<Float> <- acc.result;
+    output result: Image;
+    compute {
+        let v = clamp(sample(a) * 0.1, 0.0, 1.0);
+        return vec4(v, 0.2, 0.5, 1.0);
+    }
+}
+output result <- pic.result;
+";
+        let root = dir.join("scene.esn");
+        std::fs::write(&root, scene).unwrap();
+        let mut session = Session::open(&root, None, 4 << 20);
+        session.sync();
+
+        for i in 0..10u32 {
+            let ns = if i < 6 { "dig" } else { "art" };
+            handle(
+                &mut session,
+                &json!({
+                    "op": "universe",
+                    "action": "fork",
+                    "name": format!("{ns}/v{i}"),
+                    "from": "main",
+                    "isolate": true,
+                    "params": { "gain": (i + 1) as f64 }
+                }),
+            )
+            .unwrap();
+        }
+
+        // Mount all 11 universes with page_size = 4 (3 pages).
+        let st = handle(
+            &mut session,
+            &json!({
+                "op": "universe",
+                "action": "stage",
+                "all": true,
+                "page_size": 4
+            }),
+        )
+        .unwrap();
+        assert_eq!(st["total_branches"], 11);
+        assert_eq!(st["page_size"], 4);
+        assert_eq!(st["total_pages"], 3);
+        assert_eq!(st["page"], 0);
+        assert_eq!(st["tiles"].as_array().unwrap().len(), 4);
+
+        // Jump to page 2 (0-based, final 3 worlds).
+        let p2 = handle(
+            &mut session,
+            &json!({ "op": "universe", "action": "stage", "page": 2 }),
+        )
+        .unwrap();
+        assert_eq!(p2["page"], 2);
+        assert_eq!(p2["tiles"].as_array().unwrap().len(), 3);
+
+        // Filter stage to `dig/` namespace only (6 worlds -> 2 pages at page_size 4).
+        let dig = handle(
+            &mut session,
+            &json!({ "op": "universe", "action": "stage", "prefix": "dig/" }),
+        )
+        .unwrap();
+        assert_eq!(dig["total_branches"], 6);
+        assert_eq!(dig["total_pages"], 2);
+
+        // Sleep off-stage branches over protocol.
+        let slept = handle(
+            &mut session,
+            &json!({ "op": "universe", "action": "sleep" }),
+        )
+        .unwrap();
+        assert_eq!(slept["action"], "sleep");
+        assert!(slept["slept_branches"].is_array());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

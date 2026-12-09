@@ -1,0 +1,2034 @@
+//! Interactive tmux/Vim-style Command Palette (`cmd`) for `entelechy-player`.
+//!
+//! Summoned via `F1`, `Cmd/Ctrl+K`, or `Cmd/Ctrl+P`, this palette provides
+//! single-keystroke control over 32+ parallel universes (fuzzy jump, paginated
+//! stage layouts, namespace staging, low-VRAM dormancy, semantic diffs, fork,
+//! spawn, batch step, atomic merge, disk save) as well as live scene controls
+//! (`param`, `mem`, `open`, `pause`, `reset`, `hud`, `quit`), rendered into the
+//! existing Obsidian + Solar-Gold HUD overlay with zero extra render passes.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use entelechy_kernel::Value;
+#[cfg(feature = "documents")]
+use entelechy_session::UniverseSpawnRequest;
+use entelechy_session::play::{Play, hud};
+use entelechy_session::{Session, StageBackground, StageConfig};
+
+const TOAST_TTL: Duration = Duration::from_secs(3);
+const MAX_HISTORY: usize = 64;
+const MAX_VISIBLE_ROWS: usize = 10;
+
+/// Static catalog entry for command-bar autocomplete and `:help`.
+struct CommandSpec {
+    name: &'static str,
+    usage: &'static str,
+    summary: &'static str,
+}
+
+const COMMANDS: &[CommandSpec] = &[
+    CommandSpec {
+        name: "ls",
+        usage: "ls [prefix]",
+        summary: "list all universes with page, frame, hash, and sleep state",
+    },
+    CommandSpec {
+        name: "focus",
+        usage: "focus <branch|slot>",
+        summary: "jump to a universe (auto-flips stage page if off-screen)",
+    },
+    CommandSpec {
+        name: "fork",
+        usage: "fork <name> [from] [k=v...]",
+        summary: "zero-copy CoW fork a universe and mount on stage",
+    },
+    CommandSpec {
+        name: "spawn",
+        usage: "spawn <name> [scene]",
+        summary: "spawn an independent scene or blank RAM universe",
+    },
+    CommandSpec {
+        name: "stage",
+        usage: "stage all|<prefix/>|add|rm|clear|<b1 b2...>",
+        summary: "mount universes onto the paginated split-screen stage",
+    },
+    CommandSpec {
+        name: "page",
+        usage: "page <n|next|prev>",
+        summary: "switch stage page (auto-sleeps off-page caches)",
+    },
+    CommandSpec {
+        name: "layout",
+        usage: "layout <2|4|6|9|auto>",
+        summary: "set visible tiles per page (2x1, 2x2, 3x2, 3x3)",
+    },
+    CommandSpec {
+        name: "grid",
+        usage: "grid",
+        summary: "toggle split-screen grid vs fullscreen (f2)",
+    },
+    CommandSpec {
+        name: "live",
+        usage: "live",
+        summary: "run all tiles on current page live (f3)",
+    },
+    CommandSpec {
+        name: "frozen",
+        usage: "frozen",
+        summary: "hold unfocused tiles at cached frame (f3)",
+    },
+    CommandSpec {
+        name: "sleep",
+        usage: "sleep [branch]",
+        summary: "evict intermediate VRAM caches of off-stage (or named) worlds",
+    },
+    CommandSpec {
+        name: "step",
+        usage: "step [branch|all] <n>",
+        summary: "batch-advance one or all universes headlessly by n frames",
+    },
+    CommandSpec {
+        name: "diff",
+        usage: "diff [from] [to]",
+        summary: "semantic IrHash law, param, and CoW state diff",
+    },
+    CommandSpec {
+        name: "merge",
+        usage: "merge <from> [into]",
+        summary: "atomically merge a winning universe into target branch",
+    },
+    CommandSpec {
+        name: "checkout",
+        usage: "checkout <branch|uN>",
+        summary: "switch active HEAD to branch or node id",
+    },
+    CommandSpec {
+        name: "commit",
+        usage: "commit [label]",
+        summary: "record an immutable DAG checkpoint on active branch",
+    },
+    CommandSpec {
+        name: "drop",
+        usage: "drop <branch>",
+        summary: "delete branch and GC unreachable DAG nodes & VRAM",
+    },
+    CommandSpec {
+        name: "save",
+        usage: "save [branch] [dir]",
+        summary: "materialize a universe's documents onto disk",
+    },
+    CommandSpec {
+        name: "tree",
+        usage: "tree",
+        summary: "inspect multiverse DAG nodes and CoW sharing ratio",
+    },
+    CommandSpec {
+        name: "param",
+        usage: "param [name [value]]",
+        summary: "list or live-set declared scene parameters",
+    },
+    CommandSpec {
+        name: "mem",
+        usage: "mem",
+        summary: "show Host, GPU, and Multiverse CoW memory map",
+    },
+    CommandSpec {
+        name: "open",
+        usage: "open <path>",
+        summary: "open another .esn scene, .replay, or folder in place",
+    },
+    CommandSpec {
+        name: "pause",
+        usage: "pause",
+        summary: "toggle scene clock pause (f8)",
+    },
+    CommandSpec {
+        name: "reset",
+        usage: "reset",
+        summary: "reset committed <~ state on active universe (f5)",
+    },
+    CommandSpec {
+        name: "hud",
+        usage: "hud",
+        summary: "toggle F10 timing telemetry HUD",
+    },
+    CommandSpec {
+        name: "help",
+        usage: "help [command]",
+        summary: "show command palette reference",
+    },
+    CommandSpec {
+        name: "quit",
+        usage: "quit",
+        summary: "exit Entelechy Player",
+    },
+];
+
+/// Side effect requested by an executed command that `WindowRunner` handles.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CommandOutcome {
+    /// Command completed inside `Session` / `Play` / `CommandPalette`.
+    Handled,
+    /// Open another scene, replay, or folder via `WindowHooks::open_path`.
+    OpenPath(PathBuf),
+    /// Close the Player window cleanly.
+    Quit,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PaletteRow {
+    primary: String,
+    detail: String,
+    /// Text inserted when `Tab` completes this row (or command executed on `Enter`).
+    completion: Option<String>,
+    /// Direct command executed when `Enter` is pressed with empty input on this row.
+    quick_exec: Option<String>,
+    active: bool,
+}
+
+/// Interactive command-palette state owned by [`crate::window::WindowRunner`].
+#[derive(Debug, Default)]
+pub struct CommandPalette {
+    open: bool,
+    input: String,
+    cursor: usize,
+    selected: usize,
+    scroll: usize,
+    history: Vec<String>,
+    history_pos: Option<usize>,
+    feedback: Option<(String, bool)>,
+    output_rows: Option<Vec<PaletteRow>>,
+    toast: Option<(String, bool, Instant)>,
+    revision: u64,
+}
+
+impl CommandPalette {
+    /// Whether the interactive command bar is currently capturing keyboard input.
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    /// Monotonic revision bumped on every visual state change of the palette or
+    /// toast so the renderer only rebuilds pixels when needed.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Opens the command bar with an empty input line and fresh live suggestions.
+    pub fn open(&mut self) {
+        self.open = true;
+        self.input.clear();
+        self.cursor = 0;
+        self.selected = 0;
+        self.scroll = 0;
+        self.history_pos = None;
+        self.feedback = None;
+        self.output_rows = None;
+        self.bump();
+    }
+
+    /// Closes the command bar without executing pending text.
+    pub fn close(&mut self) {
+        if self.open {
+            self.open = false;
+            self.output_rows = None;
+            self.feedback = None;
+            self.bump();
+        }
+    }
+
+    /// Toggles the command bar open or closed.
+    pub fn toggle(&mut self) {
+        if self.open {
+            self.close();
+        } else {
+            self.open();
+        }
+    }
+
+    /// Shows a brief bottom-center toast pill for 3 seconds (e.g., after a
+    /// hotkey page flip or command execution).
+    pub fn show_toast(&mut self, message: impl Into<String>, is_error: bool) {
+        self.toast = Some((message.into(), is_error, Instant::now()));
+        self.bump();
+    }
+
+    /// Expires stale toast notifications; returns whether an active toast remains.
+    pub fn tick_toast(&mut self) -> bool {
+        if let Some((_, _, at)) = &self.toast
+            && at.elapsed() >= TOAST_TTL
+        {
+            self.toast = None;
+            self.bump();
+            return false;
+        }
+        self.toast.is_some()
+    }
+
+    /// Active toast message `(text, is_error)`, if still within its TTL.
+    pub fn active_toast(&self) -> Option<(&str, bool)> {
+        let (msg, is_err, at) = self.toast.as_ref()?;
+        if at.elapsed() < TOAST_TTL {
+            Some((msg.as_str(), *is_err))
+        } else {
+            None
+        }
+    }
+
+    /// Inserts typed printable ASCII characters at the caret.
+    pub fn insert_text(&mut self, text: &str) {
+        let clean: String = text
+            .chars()
+            .filter(|c| !c.is_control() && !('\u{F700}'..='\u{F8FF}').contains(c))
+            .collect();
+        if clean.is_empty() {
+            return;
+        }
+        let byte_at = char_to_byte(&self.input, self.cursor);
+        self.input.insert_str(byte_at, &clean);
+        self.cursor += clean.chars().count();
+        self.selected = 0;
+        self.scroll = 0;
+        self.history_pos = None;
+        self.output_rows = None;
+        self.feedback = None;
+        self.bump();
+    }
+
+    /// Deletes the character immediately before the caret.
+    pub fn backspace(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let start = char_to_byte(&self.input, self.cursor - 1);
+        let end = char_to_byte(&self.input, self.cursor);
+        self.input.replace_range(start..end, "");
+        self.cursor -= 1;
+        self.selected = 0;
+        self.scroll = 0;
+        self.history_pos = None;
+        self.output_rows = None;
+        self.feedback = None;
+        self.bump();
+    }
+
+    /// Deletes the character at the caret.
+    pub fn delete(&mut self) {
+        let len = self.input.chars().count();
+        if self.cursor >= len {
+            return;
+        }
+        let start = char_to_byte(&self.input, self.cursor);
+        let end = char_to_byte(&self.input, self.cursor + 1);
+        self.input.replace_range(start..end, "");
+        self.selected = 0;
+        self.scroll = 0;
+        self.output_rows = None;
+        self.bump();
+    }
+
+    /// Moves the caret one character left.
+    pub fn move_left(&mut self) {
+        if self.cursor > 0 {
+            self.cursor -= 1;
+            self.bump();
+        }
+    }
+
+    /// Moves the caret one character right.
+    pub fn move_right(&mut self) {
+        let len = self.input.chars().count();
+        if self.cursor < len {
+            self.cursor += 1;
+            self.bump();
+        }
+    }
+
+    /// Moves the caret to the start of the input line.
+    pub fn move_home(&mut self) {
+        if self.cursor != 0 {
+            self.cursor = 0;
+            self.bump();
+        }
+    }
+
+    /// Moves the caret to the end of the input line.
+    pub fn move_end(&mut self) {
+        let len = self.input.chars().count();
+        if self.cursor != len {
+            self.cursor = len;
+            self.bump();
+        }
+    }
+
+    /// Clears the input line (`Ctrl+U`).
+    pub fn clear_input(&mut self) {
+        if !self.input.is_empty() {
+            self.input.clear();
+            self.cursor = 0;
+            self.selected = 0;
+            self.scroll = 0;
+            self.output_rows = None;
+            self.bump();
+        }
+    }
+
+    /// Moves selection up (or scrolls output rows / recalls previous command).
+    pub fn move_up(&mut self, session: &Session) {
+        if let Some(rows) = &self.output_rows {
+            if self.scroll > 0 {
+                self.scroll -= 1;
+                self.bump();
+            } else if !rows.is_empty() && self.selected > 0 {
+                self.selected -= 1;
+                self.bump();
+            }
+            return;
+        }
+        let rows = self.suggestions(session);
+        if rows.is_empty() {
+            self.history_prev();
+            return;
+        }
+        if self.selected > 0 {
+            self.selected -= 1;
+            if self.selected < self.scroll {
+                self.scroll = self.selected;
+            }
+        } else if !self.history.is_empty() && self.input.is_empty() {
+            self.history_prev();
+            return;
+        } else {
+            self.selected = rows.len() - 1;
+            self.scroll = self.selected.saturating_sub(MAX_VISIBLE_ROWS - 1);
+        }
+        self.bump();
+    }
+
+    /// Moves selection down (or scrolls output rows).
+    pub fn move_down(&mut self, session: &Session) {
+        if let Some(rows) = &self.output_rows {
+            let max_scroll = rows.len().saturating_sub(MAX_VISIBLE_ROWS);
+            if self.scroll < max_scroll {
+                self.scroll += 1;
+                self.bump();
+            }
+            return;
+        }
+        let rows = self.suggestions(session);
+        if rows.is_empty() {
+            self.history_next();
+            return;
+        }
+        if self.selected + 1 < rows.len() {
+            self.selected += 1;
+            if self.selected >= self.scroll + MAX_VISIBLE_ROWS {
+                self.scroll = self.selected + 1 - MAX_VISIBLE_ROWS;
+            }
+        } else {
+            self.selected = 0;
+            self.scroll = 0;
+        }
+        self.bump();
+    }
+
+    /// Recalls an older command from history.
+    pub fn history_prev(&mut self) {
+        if self.history.is_empty() {
+            return;
+        }
+        let next = match self.history_pos {
+            None => self.history.len() - 1,
+            Some(pos) => pos.saturating_sub(1),
+        };
+        self.history_pos = Some(next);
+        self.input = self.history[next].clone();
+        self.cursor = self.input.chars().count();
+        self.selected = 0;
+        self.scroll = 0;
+        self.output_rows = None;
+        self.bump();
+    }
+
+    /// Moves forward toward newer history entries.
+    pub fn history_next(&mut self) {
+        let Some(pos) = self.history_pos else {
+            return;
+        };
+        if pos + 1 < self.history.len() {
+            let next = pos + 1;
+            self.history_pos = Some(next);
+            self.input = self.history[next].clone();
+        } else {
+            self.history_pos = None;
+            self.input.clear();
+        }
+        self.cursor = self.input.chars().count();
+        self.selected = 0;
+        self.scroll = 0;
+        self.output_rows = None;
+        self.bump();
+    }
+
+    /// Autocompletes the highlighted suggestion into the input line (`Tab`).
+    pub fn complete(&mut self, session: &Session) {
+        let rows = self.suggestions(session);
+        let Some(row) = rows.get(self.selected).or_else(|| rows.first()) else {
+            return;
+        };
+        if let Some(comp) = &row.completion {
+            self.input = comp.clone();
+            self.cursor = self.input.chars().count();
+            self.selected = 0;
+            self.scroll = 0;
+            self.output_rows = None;
+            self.feedback = None;
+            self.bump();
+        }
+    }
+
+    /// Executes the current input (or selected quick-action when input is empty).
+    pub fn submit(&mut self, session: &mut Session, play: &mut Play) -> CommandOutcome {
+        let trimmed = self.input.trim().to_owned();
+        if trimmed.is_empty() {
+            if self.output_rows.is_some() {
+                self.close();
+                return CommandOutcome::Handled;
+            }
+            let rows = self.suggestions(session);
+            if let Some(row) = rows.get(self.selected) {
+                if let Some(exec) = &row.quick_exec {
+                    return self.execute_line(exec.clone(), session, play);
+                }
+                if let Some(comp) = &row.completion {
+                    self.input = comp.clone();
+                    self.cursor = self.input.chars().count();
+                    self.selected = 0;
+                    self.scroll = 0;
+                    self.bump();
+                    return CommandOutcome::Handled;
+                }
+            }
+            self.close();
+            return CommandOutcome::Handled;
+        }
+        self.execute_line(trimmed, session, play)
+    }
+
+    /// Parses and executes a single command string against `session` and `play`.
+    pub fn execute_line(
+        &mut self,
+        raw: String,
+        session: &mut Session,
+        play: &mut Play,
+    ) -> CommandOutcome {
+        let trimmed = raw.trim().trim_start_matches(':').trim();
+        if trimmed.is_empty() {
+            self.close();
+            return CommandOutcome::Handled;
+        }
+        if self.history.last().map(String::as_str) != Some(trimmed) {
+            self.history.push(trimmed.to_owned());
+            if self.history.len() > MAX_HISTORY {
+                self.history.remove(0);
+            }
+        }
+        self.history_pos = None;
+
+        let tokens = tokenize(trimmed);
+        let Some(cmd_raw) = tokens.first() else {
+            self.close();
+            return CommandOutcome::Handled;
+        };
+        let cmd = cmd_raw.to_ascii_lowercase();
+        let args = &tokens[1..];
+
+        match self.dispatch(&cmd, args, session, play) {
+            Ok(DispatchResult::Done(msg)) => {
+                self.open = false;
+                self.input.clear();
+                self.cursor = 0;
+                self.output_rows = None;
+                self.feedback = None;
+                self.show_toast(msg, false);
+                CommandOutcome::Handled
+            }
+            Ok(DispatchResult::Inspect { banner, rows }) => {
+                self.input.clear();
+                self.cursor = 0;
+                self.selected = 0;
+                self.scroll = 0;
+                self.feedback = Some((banner, false));
+                self.output_rows = Some(rows);
+                self.bump();
+                CommandOutcome::Handled
+            }
+            Ok(DispatchResult::OpenPath(path)) => {
+                self.open = false;
+                self.input.clear();
+                self.cursor = 0;
+                self.output_rows = None;
+                self.feedback = None;
+                self.bump();
+                CommandOutcome::OpenPath(path)
+            }
+            Ok(DispatchResult::Quit) => {
+                self.open = false;
+                self.bump();
+                CommandOutcome::Quit
+            }
+            Err(err) => {
+                self.feedback = Some((err, true));
+                self.output_rows = None;
+                self.bump();
+                CommandOutcome::Handled
+            }
+        }
+    }
+
+    /// Renders the active command bar panel, or active toast pill if closed.
+    pub fn render_panel(
+        &self,
+        session: &Session,
+        win_w: u32,
+        win_h: u32,
+        scale: u32,
+    ) -> Option<hud::Panel> {
+        if self.open {
+            let header = self.header_text(session);
+            let owned_rows = match &self.output_rows {
+                Some(rows) => rows.clone(),
+                None => self.suggestions(session),
+            };
+            let start = self.scroll.min(owned_rows.len());
+            let end = (start + MAX_VISIBLE_ROWS).min(owned_rows.len());
+            let lines: Vec<hud::CommandBarLine<'_>> = owned_rows[start..end]
+                .iter()
+                .enumerate()
+                .map(|(i, row)| {
+                    let global_i = start + i;
+                    hud::CommandBarLine {
+                        primary: row.primary.as_str(),
+                        detail: row.detail.as_str(),
+                        selected: self.output_rows.is_none() && global_i == self.selected,
+                        active: row.active,
+                    }
+                })
+                .collect();
+            let footer = if self.output_rows.is_some() {
+                if owned_rows.len() > MAX_VISIBLE_ROWS {
+                    format!(
+                        "rows {}-{} of {} · up/down scroll · type new cmd · esc close",
+                        start + 1,
+                        end,
+                        owned_rows.len()
+                    )
+                } else {
+                    "type new command · enter or esc close".to_owned()
+                }
+            } else {
+                "tab complete · enter run · up/down select · cmd+[/] page · esc close".to_owned()
+            };
+            let feedback = self
+                .feedback
+                .as_ref()
+                .map(|(msg, is_err)| (msg.as_str(), *is_err));
+            let view = hud::CommandBarView {
+                header: &header,
+                input: &self.input,
+                cursor: self.cursor,
+                feedback,
+                rows: &lines,
+                footer: &footer,
+            };
+            return Some(hud::command_bar(&view, win_w, win_h, scale));
+        }
+
+        if let Some((msg, is_err)) = self.active_toast() {
+            return Some(hud::toast_pill(msg, is_err, win_w, win_h, scale));
+        }
+        None
+    }
+
+    fn bump(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    fn header_text(&self, session: &Session) -> String {
+        let stage = session.stage_status();
+        let total_worlds = session
+            .multiverse_head()
+            .map(|(_, _, _, branches, _)| branches)
+            .unwrap_or(1);
+        let focus = stage
+            .focused_branch
+            .as_deref()
+            .or_else(|| session.multiverse_head().and_then(|(b, ..)| b))
+            .unwrap_or("main");
+        if total_worlds >= 2 {
+            let dormant = if stage.dormant_count > 0 {
+                format!(" · {}z", stage.dormant_count)
+            } else {
+                String::new()
+            };
+            format!(
+                "cmd · {focus} · p{}/{} · {total_worlds}w{dormant} · {}",
+                stage.page + 1,
+                stage.total_pages,
+                stage.background.as_str()
+            )
+        } else {
+            let name = session.graph().map(|g| g.name.as_str()).unwrap_or("scene");
+            format!("cmd · {name} · f1/cmd+k")
+        }
+    }
+
+    fn suggestions(&self, session: &Session) -> Vec<PaletteRow> {
+        let raw = self.input.trim_start_matches(':');
+        let trimmed_start = raw.trim_start();
+        let has_space = trimmed_start.contains(char::is_whitespace);
+        let stage = session.stage_status();
+        let focused = stage
+            .focused_branch
+            .clone()
+            .or_else(|| {
+                session
+                    .multiverse_head()
+                    .and_then(|(b, ..)| b.map(str::to_owned))
+            })
+            .unwrap_or_else(|| "main".to_owned());
+
+        let branches: Vec<(String, String, bool)> = collect_branch_rows(session, &focused);
+
+        // Empty input: quick-jump universes first, then core commands.
+        if trimmed_start.is_empty() {
+            let mut out = Vec::new();
+            if branches.len() >= 2 {
+                for (name, detail, is_focused) in &branches {
+                    out.push(PaletteRow {
+                        primary: name.clone(),
+                        detail: detail.clone(),
+                        completion: Some(format!("focus {name}")),
+                        quick_exec: Some(format!("focus {name}")),
+                        active: *is_focused,
+                    });
+                }
+            }
+            for spec in COMMANDS {
+                out.push(PaletteRow {
+                    primary: spec.usage.to_owned(),
+                    detail: spec.summary.to_owned(),
+                    completion: Some(command_completion(spec.name)),
+                    quick_exec: None,
+                    active: false,
+                });
+            }
+            return out;
+        }
+
+        // Single token (no space yet): match both branches (instant jump!) and commands.
+        if !has_space {
+            let needle = trimmed_start.to_ascii_lowercase();
+            let mut out = Vec::new();
+            for (name, detail, is_focused) in &branches {
+                if name.to_ascii_lowercase().contains(&needle) {
+                    out.push(PaletteRow {
+                        primary: format!("focus {name}"),
+                        detail: detail.clone(),
+                        completion: Some(format!("focus {name}")),
+                        quick_exec: Some(format!("focus {name}")),
+                        active: *is_focused,
+                    });
+                }
+            }
+            for spec in COMMANDS {
+                if spec.name.starts_with(&needle)
+                    || spec.usage.to_ascii_lowercase().contains(&needle)
+                    || spec.summary.to_ascii_lowercase().contains(&needle)
+                {
+                    out.push(PaletteRow {
+                        primary: spec.usage.to_owned(),
+                        detail: spec.summary.to_owned(),
+                        completion: Some(command_completion(spec.name)),
+                        quick_exec: None,
+                        active: false,
+                    });
+                }
+            }
+            return out;
+        }
+
+        // Argument-aware completion after command name.
+        let trailing_space = raw.ends_with(char::is_whitespace);
+        let tokens = tokenize(trimmed_start);
+        let cmd = tokens[0].to_ascii_lowercase();
+        let current_arg = if trailing_space {
+            ""
+        } else {
+            tokens.last().map(String::as_str).unwrap_or("")
+        };
+        let prefix_tokens = if trailing_space {
+            tokens.as_slice()
+        } else {
+            &tokens[..tokens.len().saturating_sub(1)]
+        };
+        let base = prefix_tokens.join(" ");
+        let needle = current_arg.to_ascii_lowercase();
+
+        match cmd.as_str() {
+            "focus" | "checkout" | "co" | "drop" | "rm" | "merge" | "diff" | "sleep" | "save"
+            | "step" => {
+                let mut out = Vec::new();
+                if cmd == "step" && "all".starts_with(&needle) && prefix_tokens.len() == 1 {
+                    out.push(PaletteRow {
+                        primary: "all".to_owned(),
+                        detail: "step every live universe in batch".to_owned(),
+                        completion: Some("step all 60".to_owned()),
+                        quick_exec: None,
+                        active: false,
+                    });
+                }
+                for (name, detail, is_focused) in &branches {
+                    if name.to_ascii_lowercase().contains(&needle) {
+                        let comp = if cmd == "step" && prefix_tokens.len() == 1 {
+                            format!("{base} {name} 60")
+                        } else {
+                            format!("{base} {name}")
+                        };
+                        out.push(PaletteRow {
+                            primary: name.clone(),
+                            detail: detail.clone(),
+                            completion: Some(comp),
+                            quick_exec: None,
+                            active: *is_focused,
+                        });
+                    }
+                }
+                out
+            }
+            "layout" | "pagesize" => ["2", "4", "6", "9", "auto"]
+                .into_iter()
+                .filter(|opt| opt.starts_with(&needle))
+                .map(|opt| {
+                    let detail = match opt {
+                        "2" => "2x1 side-by-side",
+                        "4" => "2x2 quad grid",
+                        "6" => "3x2 six-up grid",
+                        "9" => "3x3 nine-up grid",
+                        _ => "auto up to 9 per page",
+                    };
+                    PaletteRow {
+                        primary: format!("layout {opt}"),
+                        detail: detail.to_owned(),
+                        completion: Some(format!("layout {opt}")),
+                        quick_exec: None,
+                        active: false,
+                    }
+                })
+                .collect(),
+            "page" => {
+                let mut out = Vec::new();
+                for (opt, detail) in [("next", "next stage page"), ("prev", "previous stage page")]
+                {
+                    if opt.starts_with(&needle) {
+                        out.push(PaletteRow {
+                            primary: format!("page {opt}"),
+                            detail: detail.to_owned(),
+                            completion: Some(format!("page {opt}")),
+                            quick_exec: None,
+                            active: false,
+                        });
+                    }
+                }
+                for p in 1..=stage.total_pages {
+                    let ps = p.to_string();
+                    if ps.starts_with(&needle) {
+                        out.push(PaletteRow {
+                            primary: format!("page {p}"),
+                            detail: format!("jump to page {p}/{}", stage.total_pages),
+                            completion: Some(format!("page {p}")),
+                            quick_exec: None,
+                            active: p == stage.page + 1,
+                        });
+                    }
+                }
+                out
+            }
+            "stage" => {
+                let mut out = Vec::new();
+                if prefix_tokens.len() == 1 {
+                    for (sub, detail, comp) in [
+                        ("all", "mount all universes across pages", "stage all"),
+                        ("add", "append a branch to stage", "stage add "),
+                        ("rm", "remove a branch from stage", "stage rm "),
+                        ("focus", "focus a branch on stage", "stage focus "),
+                        ("live", "run unfocused tiles live", "stage live"),
+                        ("frozen", "hold unfocused tiles frozen", "stage frozen"),
+                        ("clear", "return to single universe", "stage clear"),
+                    ] {
+                        if sub.starts_with(&needle) {
+                            out.push(PaletteRow {
+                                primary: format!("stage {sub}"),
+                                detail: detail.to_owned(),
+                                completion: Some(comp.to_owned()),
+                                quick_exec: None,
+                                active: false,
+                            });
+                        }
+                    }
+                    // Namespace prefixes (e.g. `dig/`).
+                    let mut namespaces = BTreeSet::new();
+                    for (name, _, _) in &branches {
+                        if let Some((ns, _)) = name.split_once('/') {
+                            namespaces.insert(format!("{ns}/"));
+                        }
+                    }
+                    for ns in namespaces {
+                        if ns.to_ascii_lowercase().starts_with(&needle) {
+                            out.push(PaletteRow {
+                                primary: format!("stage {ns}"),
+                                detail: "mount every branch in namespace".to_owned(),
+                                completion: Some(format!("stage {ns}")),
+                                quick_exec: None,
+                                active: false,
+                            });
+                        }
+                    }
+                }
+                for (name, detail, is_focused) in &branches {
+                    if name.to_ascii_lowercase().contains(&needle) {
+                        out.push(PaletteRow {
+                            primary: name.clone(),
+                            detail: detail.clone(),
+                            completion: Some(format!("{base} {name}")),
+                            quick_exec: None,
+                            active: *is_focused,
+                        });
+                    }
+                }
+                out
+            }
+            "param" => {
+                let mut out = Vec::new();
+                if let Some(graph) = session.graph() {
+                    let overrides = session.params();
+                    for p in &graph.params {
+                        if p.name.to_ascii_lowercase().contains(&needle) {
+                            let val = overrides.get(&p.name).unwrap_or(&p.default);
+                            out.push(PaletteRow {
+                                primary: p.name.clone(),
+                                detail: format!("{} = {val}", p.ty),
+                                completion: Some(format!("param {} ", p.name)),
+                                quick_exec: None,
+                                active: overrides.contains_key(&p.name),
+                            });
+                        }
+                    }
+                }
+                out
+            }
+            _ => COMMANDS
+                .iter()
+                .filter(|s| s.name == cmd)
+                .map(|s| PaletteRow {
+                    primary: s.usage.to_owned(),
+                    detail: s.summary.to_owned(),
+                    completion: None,
+                    quick_exec: None,
+                    active: false,
+                })
+                .collect(),
+        }
+    }
+
+    fn dispatch(
+        &mut self,
+        cmd: &str,
+        args: &[String],
+        session: &mut Session,
+        play: &mut Play,
+    ) -> Result<DispatchResult, String> {
+        // Direct branch jump: typing an existing branch name alone focuses it.
+        if args.is_empty()
+            && !COMMANDS.iter().any(|s| s.name == cmd)
+            && !matches!(
+                cmd,
+                "q" | "co"
+                    | "rm"
+                    | "zoom"
+                    | "f2"
+                    | "hold"
+                    | "f3"
+                    | "status"
+                    | "memory"
+                    | "pagesize"
+                    | "play"
+                    | "?"
+            )
+            && let Ok(st) = session.universe_status()
+            && st.branches.contains_key(cmd)
+        {
+            return self.cmd_focus(&[cmd.to_owned()], session);
+        }
+
+        match cmd {
+            "ls" | "status" => self.cmd_ls(args, session),
+            "tree" => self.cmd_tree(session),
+            "focus" => self.cmd_focus(args, session),
+            "fork" => self.cmd_fork(args, session),
+            "spawn" => self.cmd_spawn(args, session),
+            "stage" => self.cmd_stage(args, session),
+            "page" => self.cmd_page(args, session),
+            "layout" | "pagesize" => self.cmd_layout(args, session),
+            "grid" | "zoom" | "f2" => {
+                let st = session.stage_toggle_enabled();
+                let mode = if st.active {
+                    format!(
+                        "grid {}x{} · p{}/{}",
+                        st.cols,
+                        st.rows,
+                        st.page + 1,
+                        st.total_pages
+                    )
+                } else {
+                    format!(
+                        "fullscreen · {}",
+                        st.focused_branch.as_deref().unwrap_or("main")
+                    )
+                };
+                Ok(DispatchResult::Done(mode))
+            }
+            "live" => {
+                let _ = session.universe_stage(StageConfig {
+                    background: Some(StageBackground::Live),
+                    ..StageConfig::default()
+                })?;
+                Ok(DispatchResult::Done("background tiles: live".into()))
+            }
+            "frozen" | "hold" => {
+                let _ = session.universe_stage(StageConfig {
+                    background: Some(StageBackground::Frozen),
+                    ..StageConfig::default()
+                })?;
+                Ok(DispatchResult::Done(
+                    "background tiles: frozen (hold)".into(),
+                ))
+            }
+            "f3" => {
+                let st = session.stage_toggle_background();
+                Ok(DispatchResult::Done(format!(
+                    "background tiles: {}",
+                    st.background.as_str()
+                )))
+            }
+            "sleep" => self.cmd_sleep(args, session),
+            "step" => self.cmd_step(args, session),
+            "diff" => self.cmd_diff(args, session),
+            "merge" => self.cmd_merge(args, session),
+            "checkout" | "co" => self.cmd_checkout(args, session),
+            "commit" => {
+                let label = (!args.is_empty()).then(|| args.join(" "));
+                let sum = session.universe_commit(label)?;
+                Ok(DispatchResult::Done(format!(
+                    "committed {} ({}) · f{}",
+                    sum.id,
+                    sum.world_hash.short(),
+                    sum.frame
+                )))
+            }
+            "drop" | "rm" => self.cmd_drop(args, session),
+            "save" => self.cmd_save(args, session),
+            "param" => self.cmd_param(args, session),
+            "mem" | "memory" => self.cmd_mem(session),
+            "open" => {
+                let path = args.join(" ");
+                if path.trim().is_empty() {
+                    return Err("usage: open <scene.esn | folder | replay>".into());
+                }
+                Ok(DispatchResult::OpenPath(PathBuf::from(path.trim())))
+            }
+            "pause" => {
+                let next = !play.paused();
+                play.pause(next);
+                Ok(DispatchResult::Done(if next {
+                    "clock paused".into()
+                } else {
+                    "clock running".into()
+                }))
+            }
+            "play" => {
+                play.pause(false);
+                Ok(DispatchResult::Done("clock running".into()))
+            }
+            "reset" => {
+                session.reset_state();
+                Ok(DispatchResult::Done("state reset".into()))
+            }
+            "hud" => {
+                let next = !play.hud();
+                play.set_hud(session, next);
+                Ok(DispatchResult::Done(if next {
+                    "telemetry hud on".into()
+                } else {
+                    "telemetry hud off".into()
+                }))
+            }
+            "help" | "?" => self.cmd_help(args),
+            "quit" | "q" => Ok(DispatchResult::Quit),
+            other => Err(format!("unknown command `{other}` (try `help`)")),
+        }
+    }
+
+    fn cmd_ls(&self, args: &[String], session: &mut Session) -> Result<DispatchResult, String> {
+        let status = session.universe_status()?;
+        let stage = session.stage_status();
+        let filter = args.first().map(|s| s.to_ascii_lowercase());
+        let visible_set: BTreeSet<&str> = stage.tiles.iter().map(|t| t.branch.as_str()).collect();
+        let mut rows = Vec::new();
+        for (name, sum) in &status.branches {
+            if let Some(ref f) = filter
+                && !name.to_ascii_lowercase().contains(f)
+            {
+                continue;
+            }
+            let is_head = status.head_branch.as_deref() == Some(name.as_str());
+            let tag = if visible_set.contains(name.as_str()) {
+                "vis"
+            } else if sum.dormant {
+                "sleep"
+            } else {
+                "bg"
+            };
+            let iso = if sum.isolated { "iso" } else { "cow" };
+            rows.push(PaletteRow {
+                primary: name.clone(),
+                detail: format!(
+                    "{} · f{} · {} · {iso} · {tag}",
+                    sum.id,
+                    sum.frame,
+                    sum.world_hash.short()
+                ),
+                completion: Some(format!("focus {name}")),
+                quick_exec: Some(format!("focus {name}")),
+                active: is_head,
+            });
+        }
+        let banner = format!(
+            "{} universes · {} nodes · p{}/{} · {} dormant · cow {:.2}x",
+            status.branches.len(),
+            status.node_count,
+            stage.page + 1,
+            stage.total_pages,
+            stage.dormant_count,
+            status.sharing.sharing_ratio
+        );
+        Ok(DispatchResult::Inspect { banner, rows })
+    }
+
+    fn cmd_tree(&self, session: &mut Session) -> Result<DispatchResult, String> {
+        let tree = session.universe_tree()?;
+        let mut rows = Vec::with_capacity(tree.nodes.len());
+        for node in tree.nodes.iter().rev() {
+            let parent = node
+                .parent
+                .map(|p| format!("<- {p}"))
+                .unwrap_or_else(|| "root".to_owned());
+            let merged = node
+                .merged_from
+                .map(|m| format!(" + {m}"))
+                .unwrap_or_default();
+            let branches = if node.branches.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", node.branches.join(", "))
+            };
+            let label = node
+                .label
+                .as_deref()
+                .map(|l| format!(" \"{l}\""))
+                .unwrap_or_default();
+            rows.push(PaletteRow {
+                primary: format!("{} {parent}{merged}{branches}{label}", node.id),
+                detail: format!("f{} · {}", node.frame, node.world_hash.short()),
+                completion: None,
+                quick_exec: None,
+                active: node.id == tree.head_node,
+            });
+        }
+        let banner = format!(
+            "dag: {} nodes · {} branches · saved {}",
+            tree.nodes.len(),
+            tree.branches.len(),
+            format_bytes(tree.sharing.saved_bytes)
+        );
+        Ok(DispatchResult::Inspect { banner, rows })
+    }
+
+    fn cmd_focus(&self, args: &[String], session: &mut Session) -> Result<DispatchResult, String> {
+        let Some(target) = args.first() else {
+            return Err("usage: focus <branch | slot 1..9>".into());
+        };
+        if let Ok(slot) = target.parse::<usize>()
+            && (1..=9).contains(&slot)
+            && slot <= session.stage_visible_count()
+        {
+            let st = session.stage_focus_index(slot - 1)?;
+            let name = st.focused_branch.as_deref().unwrap_or("main");
+            return Ok(DispatchResult::Done(format!(
+                "focused [{slot}] {name} (p{}/{})",
+                st.page + 1,
+                st.total_pages
+            )));
+        }
+        let st = session.universe_stage(StageConfig {
+            focus: Some(target.clone()),
+            ..StageConfig::default()
+        })?;
+        Ok(DispatchResult::Done(format!(
+            "focused {target} · p{}/{}",
+            st.page + 1,
+            st.total_pages
+        )))
+    }
+
+    fn cmd_fork(&self, args: &[String], session: &mut Session) -> Result<DispatchResult, String> {
+        let Some(name) = args.first() else {
+            return Err("usage: fork <name> [from] [param=value...]".into());
+        };
+        let mut from: Option<&str> = None;
+        let mut overrides = BTreeMap::new();
+        for arg in &args[1..] {
+            if let Some((k, v)) = arg.split_once('=') {
+                let val = parse_param_value(session, k, v)?;
+                overrides.insert(k.to_owned(), val);
+            } else if from.is_none() {
+                from = Some(arg.as_str());
+            } else {
+                return Err(format!(
+                    "unexpected argument `{arg}`; expected `param=value`"
+                ));
+            }
+        }
+        let params_opt = (!overrides.is_empty()).then_some(overrides);
+        let sum =
+            session.universe_fork_ext(name, from, None, params_opt.as_ref(), false, false, true)?;
+        let st = session.stage_status();
+        Ok(DispatchResult::Done(format!(
+            "forked {name} ({}) · staged p{}/{}",
+            sum.world_hash.short(),
+            st.page + 1,
+            st.total_pages
+        )))
+    }
+
+    #[cfg(feature = "documents")]
+    fn cmd_spawn(&self, args: &[String], session: &mut Session) -> Result<DispatchResult, String> {
+        let Some(name) = args.first() else {
+            return Err("usage: spawn <name> [scene_path]".into());
+        };
+        let scene = (args.len() >= 2).then(|| PathBuf::from(args[1..].join(" ")));
+        let sum = session.universe_spawn(UniverseSpawnRequest {
+            name: name.clone(),
+            scene,
+            stage: true,
+            ..UniverseSpawnRequest::default()
+        })?;
+        let st = session.stage_status();
+        Ok(DispatchResult::Done(format!(
+            "spawned {name} ({}) · {} worlds · p{}/{}",
+            sum.world_hash.short(),
+            st.total_branches,
+            st.page + 1,
+            st.total_pages
+        )))
+    }
+
+    #[cfg(not(feature = "documents"))]
+    fn cmd_spawn(
+        &self,
+        _args: &[String],
+        _session: &mut Session,
+    ) -> Result<DispatchResult, String> {
+        Err("`spawn` requires a live document-backed player build".into())
+    }
+
+    fn cmd_stage(&self, args: &[String], session: &mut Session) -> Result<DispatchResult, String> {
+        let Some(first) = args.first().map(String::as_str) else {
+            let st = session.stage_status();
+            return Ok(DispatchResult::Done(format!(
+                "stage {}x{} · p{}/{} · {} branches · {}",
+                st.cols,
+                st.rows,
+                st.page + 1,
+                st.total_pages,
+                st.total_branches,
+                st.background.as_str()
+            )));
+        };
+        let cfg = match first {
+            "all" => StageConfig {
+                all: true,
+                enabled: Some(true),
+                ..StageConfig::default()
+            },
+            "clear" => StageConfig {
+                clear: true,
+                ..StageConfig::default()
+            },
+            "live" => StageConfig {
+                background: Some(StageBackground::Live),
+                ..StageConfig::default()
+            },
+            "frozen" | "hold" => StageConfig {
+                background: Some(StageBackground::Frozen),
+                ..StageConfig::default()
+            },
+            "add" => {
+                let b = args
+                    .get(1)
+                    .ok_or_else(|| "usage: stage add <branch>".to_owned())?;
+                StageConfig {
+                    add: Some(b.clone()),
+                    ..StageConfig::default()
+                }
+            }
+            "rm" | "remove" => {
+                let b = args
+                    .get(1)
+                    .ok_or_else(|| "usage: stage rm <branch>".to_owned())?;
+                StageConfig {
+                    remove: Some(b.clone()),
+                    ..StageConfig::default()
+                }
+            }
+            "focus" => {
+                let b = args
+                    .get(1)
+                    .ok_or_else(|| "usage: stage focus <branch>".to_owned())?;
+                StageConfig {
+                    focus: Some(b.clone()),
+                    ..StageConfig::default()
+                }
+            }
+            other if other.ends_with('/') || other.ends_with('*') => {
+                let prefix = other.trim_end_matches('*').to_owned();
+                StageConfig {
+                    prefix: Some(prefix),
+                    ..StageConfig::default()
+                }
+            }
+            _ => StageConfig {
+                branches: Some(args.to_vec()),
+                ..StageConfig::default()
+            },
+        };
+        let st = session.universe_stage(cfg)?;
+        Ok(DispatchResult::Done(format!(
+            "stage: {} branches · {}x{} · p{}/{}",
+            st.total_branches,
+            st.cols,
+            st.rows,
+            st.page + 1,
+            st.total_pages
+        )))
+    }
+
+    fn cmd_page(&self, args: &[String], session: &mut Session) -> Result<DispatchResult, String> {
+        let Some(arg) = args.first().map(String::as_str) else {
+            let st = session.stage_status();
+            return Ok(DispatchResult::Done(format!(
+                "page {}/{} ({} per page · {} staged)",
+                st.page + 1,
+                st.total_pages,
+                st.page_size,
+                st.total_branches
+            )));
+        };
+        let st = match arg {
+            "next" | "n" => session.stage_page_next()?,
+            "prev" | "p" => session.stage_page_prev()?,
+            num => {
+                let one_based = num.parse::<usize>().map_err(|_| {
+                    format!("`page` expects a page number, `next`, or `prev`; got `{num}`")
+                })?;
+                if one_based == 0 {
+                    return Err("page numbers start at 1".into());
+                }
+                session.stage_set_page(one_based - 1)?
+            }
+        };
+        Ok(DispatchResult::Done(format!(
+            "page {}/{} · focus: {} · {} dormant",
+            st.page + 1,
+            st.total_pages,
+            st.focused_branch.as_deref().unwrap_or("main"),
+            st.dormant_count
+        )))
+    }
+
+    fn cmd_layout(&self, args: &[String], session: &mut Session) -> Result<DispatchResult, String> {
+        let Some(arg) = args.first().map(String::as_str) else {
+            let st = session.stage_status();
+            return Ok(DispatchResult::Done(format!(
+                "layout: {} per page ({}x{})",
+                st.page_size, st.cols, st.rows
+            )));
+        };
+        let size = if arg == "auto" || arg == "0" {
+            None
+        } else {
+            let n = arg
+                .parse::<usize>()
+                .map_err(|_| format!("usage: layout <1..=9 | auto>, got `{arg}`"))?;
+            Some(n)
+        };
+        let st = session.stage_set_page_size(size)?;
+        Ok(DispatchResult::Done(format!(
+            "layout: {}x{} ({}/page · p{}/{})",
+            st.cols,
+            st.rows,
+            st.page_size,
+            st.page + 1,
+            st.total_pages
+        )))
+    }
+
+    fn cmd_sleep(&self, args: &[String], session: &mut Session) -> Result<DispatchResult, String> {
+        let target = args
+            .first()
+            .map(String::as_str)
+            .filter(|s| *s != "offstage");
+        let res = session.universe_sleep(target)?;
+        Ok(DispatchResult::Done(format!(
+            "slept {} worlds · released {} handles · freed {}",
+            res.slept_branches.len(),
+            res.released_handles,
+            format_bytes(res.freed_bytes)
+        )))
+    }
+
+    fn cmd_step(&self, args: &[String], session: &mut Session) -> Result<DispatchResult, String> {
+        match args {
+            [] => {
+                let res = session.universe_step(None, 1, None, None, None, None, false)?;
+                Ok(DispatchResult::Done(format!(
+                    "stepped {} -> f{}",
+                    res.branch, res.node.frame
+                )))
+            }
+            [only] => {
+                let n = only
+                    .parse::<u64>()
+                    .map_err(|_| "usage: step [branch|all] <steps>".to_owned())?;
+                if !(1..=1000).contains(&n) {
+                    return Err(format!("`steps` must be 1..=1000, got {n}"));
+                }
+                let res = session.universe_step(None, n, None, None, None, None, false)?;
+                Ok(DispatchResult::Done(format!(
+                    "stepped {} +{n} -> f{}",
+                    res.branch, res.node.frame
+                )))
+            }
+            [target, count, ..] => {
+                let n = count
+                    .parse::<u64>()
+                    .map_err(|_| format!("expected integer step count, got `{count}`"))?;
+                if !(1..=1000).contains(&n) {
+                    return Err(format!("`steps` must be 1..=1000, got {n}"));
+                }
+                if target == "all" {
+                    let status = session.universe_status()?;
+                    let branches: Vec<String> = status.branches.keys().cloned().collect();
+                    for b in &branches {
+                        session.universe_step(Some(b), n, None, None, None, None, false)?;
+                    }
+                    Ok(DispatchResult::Done(format!(
+                        "stepped {} universes +{n} frames",
+                        branches.len()
+                    )))
+                } else {
+                    let res =
+                        session.universe_step(Some(target), n, None, None, None, None, false)?;
+                    Ok(DispatchResult::Done(format!(
+                        "stepped {} +{n} -> f{}",
+                        res.branch, res.node.frame
+                    )))
+                }
+            }
+        }
+    }
+
+    fn cmd_diff(&self, args: &[String], session: &mut Session) -> Result<DispatchResult, String> {
+        let from = args.first().map(String::as_str);
+        let to = args.get(1).map(String::as_str);
+        let diff = session.universe_diff(from, to)?;
+        let mut rows = Vec::new();
+        for (id, _) in &diff.kernels_added {
+            rows.push(PaletteRow {
+                primary: format!("+ kernel {id}"),
+                detail: "added".into(),
+                completion: None,
+                quick_exec: None,
+                active: false,
+            });
+        }
+        for (id, _) in &diff.kernels_removed {
+            rows.push(PaletteRow {
+                primary: format!("- kernel {id}"),
+                detail: "removed".into(),
+                completion: None,
+                quick_exec: None,
+                active: false,
+            });
+        }
+        for k in &diff.kernels_changed {
+            rows.push(PaletteRow {
+                primary: format!("~ kernel {}", k.id),
+                detail: format!("g{} -> g{}", k.from_generation.0, k.to_generation.0),
+                completion: None,
+                quick_exec: None,
+                active: true,
+            });
+        }
+        for (name, v) in &diff.params_added {
+            rows.push(PaletteRow {
+                primary: format!("+ param {name} = {v}"),
+                detail: "added".into(),
+                completion: None,
+                quick_exec: None,
+                active: false,
+            });
+        }
+        for (name, from_v, to_v) in &diff.params_changed {
+            rows.push(PaletteRow {
+                primary: format!("~ param {name}: {from_v} -> {to_v}"),
+                detail: "changed".into(),
+                completion: None,
+                quick_exec: None,
+                active: true,
+            });
+        }
+        for s in &diff.states_diverged {
+            rows.push(PaletteRow {
+                primary: format!("~ state {}", s.port),
+                detail: format_bytes(s.to_bytes),
+                completion: None,
+                quick_exec: None,
+                active: false,
+            });
+        }
+        if rows.is_empty() {
+            rows.push(PaletteRow {
+                primary: if diff.same_world {
+                    "identical worlds (same world_hash)".into()
+                } else {
+                    "no law, param, or state divergence".into()
+                },
+                detail: format!("{} shared states", diff.states_shared.len()),
+                completion: None,
+                quick_exec: None,
+                active: false,
+            });
+        }
+        let banner = format!(
+            "diff {} -> {} · {} shared states ({} cow)",
+            diff.from.id,
+            diff.to.id,
+            diff.states_shared.len(),
+            format_bytes(diff.cow_shared_bytes)
+        );
+        Ok(DispatchResult::Inspect { banner, rows })
+    }
+
+    fn cmd_merge(&self, args: &[String], session: &mut Session) -> Result<DispatchResult, String> {
+        let Some(from) = args.first() else {
+            return Err("usage: merge <from> [into]".into());
+        };
+        let into = args.get(1).map(String::as_str);
+        let sum = session.universe_merge(from, into, None, true)?;
+        Ok(DispatchResult::Done(format!(
+            "merged {from} -> {} ({})",
+            sum.id,
+            sum.world_hash.short()
+        )))
+    }
+
+    fn cmd_checkout(
+        &self,
+        args: &[String],
+        session: &mut Session,
+    ) -> Result<DispatchResult, String> {
+        let Some(target) = args.first() else {
+            return Err("usage: checkout <branch | uN>".into());
+        };
+        let sum = session.universe_checkout(target, false)?;
+        Ok(DispatchResult::Done(format!(
+            "checked out {target} ({} · {})",
+            sum.id,
+            sum.world_hash.short()
+        )))
+    }
+
+    fn cmd_drop(&self, args: &[String], session: &mut Session) -> Result<DispatchResult, String> {
+        let Some(target) = args.first() else {
+            return Err("usage: drop <branch>".into());
+        };
+        let res = session.universe_drop(target)?;
+        Ok(DispatchResult::Done(format!(
+            "dropped {} · freed {} nodes, {} handles",
+            res.dropped_branch, res.freed_nodes, res.released_handles
+        )))
+    }
+
+    #[cfg(feature = "documents")]
+    fn cmd_save(&self, args: &[String], session: &mut Session) -> Result<DispatchResult, String> {
+        let target = args.first().map(String::as_str);
+        let dir = args.get(1).map(PathBuf::from);
+        let res = session.universe_save(target, dir.as_deref())?;
+        Ok(DispatchResult::Done(format!(
+            "saved {} ({} files) -> {}",
+            res.branch,
+            res.written.len(),
+            res.directory.display()
+        )))
+    }
+
+    #[cfg(not(feature = "documents"))]
+    fn cmd_save(&self, _args: &[String], _session: &mut Session) -> Result<DispatchResult, String> {
+        Err("`save` requires a live document-backed player build".into())
+    }
+
+    fn cmd_param(&self, args: &[String], session: &mut Session) -> Result<DispatchResult, String> {
+        if args.is_empty() {
+            let Some(graph) = session.graph() else {
+                return Err("no scene is loaded".into());
+            };
+            let overrides = session.params();
+            let rows: Vec<PaletteRow> = graph
+                .params
+                .iter()
+                .map(|p| {
+                    let val = overrides.get(&p.name).unwrap_or(&p.default);
+                    PaletteRow {
+                        primary: format!("{} = {val}", p.name),
+                        detail: format!("{} (default {})", p.ty, p.default),
+                        completion: Some(format!("param {} ", p.name)),
+                        quick_exec: None,
+                        active: overrides.contains_key(&p.name),
+                    }
+                })
+                .collect();
+            let banner = if rows.is_empty() {
+                "scene declares no graph params".to_owned()
+            } else {
+                format!("{} declared params", rows.len())
+            };
+            return Ok(DispatchResult::Inspect { banner, rows });
+        }
+        let name = &args[0];
+        if args.len() == 1 {
+            let Some(graph) = session.graph() else {
+                return Err("no scene is loaded".into());
+            };
+            let p = graph
+                .params
+                .iter()
+                .find(|p| &p.name == name)
+                .ok_or_else(|| format!("unknown param `{name}`"))?;
+            let val = session.params().get(name).unwrap_or(&p.default);
+            return Ok(DispatchResult::Done(format!("{name} = {val} ({})", p.ty)));
+        }
+        let raw_val = args[1..].join(" ");
+        let val = parse_param_value(session, name, &raw_val)?;
+        session
+            .set_param(name, val.clone())
+            .map_err(|e| e.to_string())?;
+        Ok(DispatchResult::Done(format!("param {name} = {val}")))
+    }
+
+    fn cmd_mem(&self, session: &mut Session) -> Result<DispatchResult, String> {
+        let map = session.memory_map();
+        let mut rows = vec![
+            PaletteRow {
+                primary: format!(
+                    "host {} (kept {})",
+                    format_bytes(map.census.host),
+                    format_bytes(map.census.kept)
+                ),
+                detail: format!("{} live fields", map.census.fields),
+                completion: None,
+                quick_exec: None,
+                active: false,
+            },
+            PaletteRow {
+                primary: format!("gpu device {}", format_bytes(map.census.device)),
+                detail: format!("loose {}", format_bytes(map.loose.host + map.loose.device)),
+                completion: None,
+                quick_exec: None,
+                active: false,
+            },
+        ];
+        if let Ok(st) = session.universe_status() {
+            let stage = session.stage_status();
+            rows.push(PaletteRow {
+                primary: format!(
+                    "multiverse: {} worlds · {} nodes · {} dormant",
+                    st.branches.len(),
+                    st.node_count,
+                    stage.dormant_count
+                ),
+                detail: format!(
+                    "cow {:.2}x (saved {})",
+                    st.sharing.sharing_ratio,
+                    format_bytes(st.sharing.saved_bytes)
+                ),
+                completion: None,
+                quick_exec: None,
+                active: true,
+            });
+        }
+        for (name, bytes) in &map.backends {
+            rows.push(PaletteRow {
+                primary: format!("backend {name}"),
+                detail: format_bytes(*bytes),
+                completion: None,
+                quick_exec: None,
+                active: false,
+            });
+        }
+        for entry in map.held.iter().take(4) {
+            rows.push(PaletteRow {
+                primary: format!("{} [{}]", entry.owner, entry.kind),
+                detail: format_bytes(entry.total()),
+                completion: None,
+                quick_exec: None,
+                active: false,
+            });
+        }
+        let total = map.census.host + map.census.kept + map.census.device;
+        Ok(DispatchResult::Inspect {
+            banner: format!(
+                "memory: total {} across {} fields",
+                format_bytes(total),
+                map.census.fields
+            ),
+            rows,
+        })
+    }
+
+    fn cmd_help(&self, args: &[String]) -> Result<DispatchResult, String> {
+        let filter = args.first().map(|s| s.to_ascii_lowercase());
+        let rows: Vec<PaletteRow> = COMMANDS
+            .iter()
+            .filter(|s| {
+                filter
+                    .as_ref()
+                    .is_none_or(|f| s.name.contains(f) || s.summary.contains(f))
+            })
+            .map(|s| PaletteRow {
+                primary: s.usage.to_owned(),
+                detail: s.summary.to_owned(),
+                completion: Some(command_completion(s.name)),
+                quick_exec: None,
+                active: false,
+            })
+            .collect();
+        Ok(DispatchResult::Inspect {
+            banner: "commands · f1/cmd+k palette · cmd+[/] page · f2 grid · f3 live/hold".into(),
+            rows,
+        })
+    }
+}
+
+enum DispatchResult {
+    Done(String),
+    Inspect {
+        banner: String,
+        rows: Vec<PaletteRow>,
+    },
+    OpenPath(PathBuf),
+    Quit,
+}
+
+fn command_completion(name: &str) -> String {
+    match name {
+        "ls" | "tree" | "grid" | "live" | "frozen" | "mem" | "pause" | "reset" | "hud" | "help"
+        | "quit" => name.to_owned(),
+        _ => format!("{name} "),
+    }
+}
+
+fn collect_branch_rows(session: &Session, focused: &str) -> Vec<(String, String, bool)> {
+    let stage = session.stage_status();
+    let visible: BTreeSet<&str> = stage.tiles.iter().map(|t| t.branch.as_str()).collect();
+    let Some((_, _, _, count, _)) = session.multiverse_head() else {
+        return Vec::new();
+    };
+    if count == 0 {
+        return Vec::new();
+    }
+    let mut rows = Vec::new();
+    for tile in &stage.tiles {
+        let root = tile.scene_root.as_deref().unwrap_or("");
+        let detail = if root.is_empty() {
+            format!(
+                "[{}] p{} · {}",
+                tile.index + 1,
+                stage.page + 1,
+                tile.world_hash_short
+            )
+        } else {
+            format!(
+                "[{}] p{} · {root} · {}",
+                tile.index + 1,
+                stage.page + 1,
+                tile.world_hash_short
+            )
+        };
+        rows.push((tile.branch.clone(), detail, tile.branch == focused));
+    }
+    for branch in session.multiverse_branches() {
+        if visible.contains(branch.as_str()) {
+            continue;
+        }
+        let detail = if session.multiverse_branch_is_dormant(&branch) {
+            "off-stage · sleep".to_owned()
+        } else {
+            "off-stage".to_owned()
+        };
+        rows.push((branch.clone(), detail, branch == focused));
+    }
+    rows
+}
+
+fn char_to_byte(s: &str, char_idx: usize) -> usize {
+    s.char_indices()
+        .nth(char_idx)
+        .map_or(s.len(), |(byte_idx, _)| byte_idx)
+}
+
+/// Splits a command line into whitespace-separated tokens, supporting quoted
+/// strings for paths or labels with spaces.
+pub fn tokenize(input: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    for ch in input.chars() {
+        match quote {
+            Some(q) if ch == q => {
+                quote = None;
+            }
+            Some(_) => cur.push(ch),
+            None if ch == '"' || ch == '\'' => {
+                quote = Some(ch);
+            }
+            None if ch.is_whitespace() => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            None => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn parse_param_value(session: &Session, name: &str, raw: &str) -> Result<Value, String> {
+    let s = raw.trim();
+    let parsed = if s.eq_ignore_ascii_case("true") {
+        Value::Bool(true)
+    } else if s.eq_ignore_ascii_case("false") {
+        Value::Bool(false)
+    } else if s.contains(',') {
+        let parts: Result<Vec<f32>, _> = s
+            .trim_matches(|c| c == '(' || c == ')' || c == '[' || c == ']')
+            .split(',')
+            .map(|p| p.trim().parse::<f32>())
+            .collect();
+        let nums = parts.map_err(|_| format!("invalid vector value `{raw}` for `{name}`"))?;
+        match nums.as_slice() {
+            [x, y] => Value::Vec2([*x, *y]),
+            [x, y, z] => Value::Vec3([*x, *y, *z]),
+            [x, y, z, w] => Value::Vec4([*x, *y, *z, *w]),
+            _ => return Err(format!("vector value `{raw}` must have 2, 3, or 4 floats")),
+        }
+    } else if let Ok(i) = s.parse::<i32>()
+        && !s.contains('.')
+    {
+        Value::Int(i)
+    } else if let Ok(f) = s.parse::<f32>() {
+        Value::Float(f)
+    } else {
+        return Err(format!(
+            "cannot parse `{raw}` as a value for param `{name}`"
+        ));
+    };
+
+    if let Some(decl) = session
+        .graph()
+        .and_then(|g| g.params.iter().find(|p| p.name == name))
+    {
+        parsed.shaped_like(&decl.default).ok_or_else(|| {
+            format!(
+                "param `{name}` is of type {}; `{raw}` does not match",
+                decl.ty
+            )
+        })
+    } else {
+        Ok(parsed)
+    }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KB: u64 = 1024;
+    const MB: u64 = 1024 * 1024;
+    const GB: u64 = 1024 * 1024 * 1024;
+    if bytes >= GB {
+        format!("{:.2} gb", bytes as f64 / GB as f64)
+    } else if bytes >= MB {
+        format!("{:.1} mb", bytes as f64 / MB as f64)
+    } else if bytes >= KB {
+        format!("{:.1} kb", bytes as f64 / KB as f64)
+    } else {
+        format!("{bytes} b")
+    }
+}
+
+#[cfg(all(test, feature = "documents"))]
+mod tests {
+    use super::*;
+    use entelechy_session::Session;
+
+    fn test_session() -> Session {
+        let simple = "\
+param gain: Float = 1.0;
+node zero: Grid<Float> { domain = vec2(8, 8); }
+node acc: kernel {
+    requires { field.read; field.write; }
+    input prev: Grid<Float> <~ acc.result from zero.result;
+    param gain: Float = gain;
+    output result: Grid<Float>;
+    compute { return sample(prev) + gain; }
+}
+node pic: kernel {
+    requires { field.read; field.write; }
+    input a: Grid<Float> <- acc.result;
+    output result: Image;
+    compute {
+        let v = clamp(sample(a) * 0.05, 0.0, 1.0);
+        return vec4(v, 0.3, 0.6, 1.0);
+    }
+}
+output result <- pic.result;
+";
+        let store = std::sync::Arc::new(entelechy_session::Memory::default());
+        entelechy_session::Store::write(
+            store.as_ref(),
+            std::path::Path::new("scene.esn"),
+            simple.as_bytes(),
+        )
+        .unwrap();
+        let runtime = Session::runtime_for("jit", Default::default()).expect("jit runtime");
+        let mut session = Session::open_in(store, std::path::Path::new("scene.esn"), None, runtime);
+        let events = session.sync();
+        assert!(session.graph().is_some(), "test scene failed: {events:?}");
+        session
+    }
+
+    #[test]
+    fn tokenize_preserves_quoted_paths_and_labels() {
+        assert_eq!(
+            tokenize("fork dig/v2 main gain=2.5"),
+            vec!["fork", "dig/v2", "main", "gain=2.5"]
+        );
+        assert_eq!(
+            tokenize("commit \"first milestone\" "),
+            vec!["commit", "first milestone"]
+        );
+    }
+
+    #[test]
+    fn command_palette_drives_fork_pagination_sleep_diff_and_param() {
+        let mut session = test_session();
+        let mut play = Play::new(|| 0.0);
+        let mut pal = CommandPalette::default();
+
+        // Spawn 6 branches via `:fork` and verify layout + pagination + sleep + param.
+        pal.open();
+        assert!(pal.is_open());
+        assert_eq!(
+            pal.execute_line("fork dig/a main gain=2.0".into(), &mut session, &mut play),
+            CommandOutcome::Handled
+        );
+        assert!(!pal.is_open(), "action commands close palette with toast");
+        assert!(pal.active_toast().is_some());
+
+        for name in ["dig/b", "dig/c", "dig/d", "dig/e"] {
+            pal.execute_line(format!("fork {name} main"), &mut session, &mut play);
+        }
+        pal.execute_line("stage all".into(), &mut session, &mut play);
+        pal.execute_line("layout 2".into(), &mut session, &mut play);
+        let st = session.stage_status();
+        assert_eq!(st.total_branches, 6);
+        assert_eq!(st.page_size, 2);
+        assert_eq!(st.total_pages, 3);
+        assert_eq!(st.page, 0);
+
+        pal.execute_line("page next".into(), &mut session, &mut play);
+        assert_eq!(session.stage_status().page, 1);
+
+        // Fuzzy direct branch jump across pages.
+        pal.execute_line("dig/e".into(), &mut session, &mut play);
+        let st2 = session.stage_status();
+        assert_eq!(st2.focused_branch.as_deref(), Some("dig/e"));
+        assert_eq!(st2.page, 2);
+
+        // Inspect commands stay open with rows.
+        pal.open();
+        pal.execute_line("ls".into(), &mut session, &mut play);
+        assert!(pal.is_open());
+        assert!(pal.render_panel(&session, 1280, 720, 2).is_some());
+
+        // Param mutation and sleep work cleanly.
+        pal.execute_line("param gain 4.5".into(), &mut session, &mut play);
+        assert_eq!(session.params().get("gain"), Some(&Value::Float(4.5)));
+        pal.execute_line("sleep".into(), &mut session, &mut play);
+
+        // Tab autocomplete on commands and branch names.
+        pal.open();
+        pal.insert_text("fo");
+        pal.complete(&session);
+        assert!(
+            pal.input.starts_with("focus ") || pal.input.starts_with("fork "),
+            "expected Tab completion, got `{}`",
+            pal.input
+        );
+
+        // Inspection commands: diff, tree, mem, help, and open path routing.
+        pal.execute_line("diff main dig/a".into(), &mut session, &mut play);
+        assert!(pal.is_open());
+        pal.execute_line("tree".into(), &mut session, &mut play);
+        assert!(pal.is_open());
+        pal.execute_line("mem".into(), &mut session, &mut play);
+        assert!(pal.is_open());
+        pal.execute_line("help".into(), &mut session, &mut play);
+        assert!(pal.is_open());
+        assert_eq!(
+            pal.execute_line("open examples/voxel".into(), &mut session, &mut play),
+            CommandOutcome::OpenPath(PathBuf::from("examples/voxel"))
+        );
+
+        // Merge + drop + quit.
+        pal.execute_line("merge dig/a main".into(), &mut session, &mut play);
+        pal.execute_line("drop dig/b".into(), &mut session, &mut play);
+        assert_eq!(
+            pal.execute_line("quit".into(), &mut session, &mut play),
+            CommandOutcome::Quit
+        );
+    }
+}
