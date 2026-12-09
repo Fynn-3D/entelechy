@@ -26,7 +26,7 @@ use crate::memory::COPY_LEAST;
 pub(crate) struct BundledScene {
     pub(super) graph: Option<Arc<Graph>>,
     pub(super) pending: Option<PendingBundle>,
-    pub(super) params: BTreeMap<String, Value>,
+    pub(crate) params: BTreeMap<String, Value>,
     pub(super) handles: BTreeMap<String, Handle>,
     pub(super) presented: Vec<(String, String)>,
     pub(super) feeds: Vec<(String, String)>,

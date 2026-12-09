@@ -441,13 +441,13 @@ pub fn operations() -> Vec<Operation> {
             "status",
             "The session at a glance.",
             vec![],
-            "backend, scene, watched, kernels (published Kernels), natives (the backend's native operations), nodes, loaded (whether a scene is), refused (why not, when not), failing (why the last frame failed, or null), revision (moved by every change but running), frame (the frames committed since that revision), fusion, grants, memory (`used` and `budget`, the Host's bytes; `cold`, the nodes whose outputs are let go, made again when read; where the bytes are: `host`, `device`, `kept` (resident Fields' Host copies), `spare`, `loose` (Fields nothing holds), `backends` (what each keeps of its own) and `top`, the largest Fields with what holds each), last_frame (read-only facts from the latest frame: `frame_ms`, `nodes_ms`, `device_ms`, `uploaded_bytes`, `downloaded_bytes`, `fused_groups`, `refused`, and per-node `nodes` sorted slowest-first; null before the first frame), ir_cache (process-wide validated IR cache counters: `entries`, `memory_hits`, `disk_hits`, `misses`, `pack_seeded`), organ (when mounted over an organ overlay: `id`, `title`, `source`, `base_files_count`, `editable_defaults`, `overlay_files`, optional `guide`, and optional `seeded_ir_modules`), versions (`entelechy`, `api`, `language`, `ir`, `package`)",
+            "backend, scene, watched, kernels (published Kernels), natives (the backend's native operations), nodes, loaded (whether a scene is), refused (why not, when not), failing (why the last frame failed, or null), revision (moved by every change but running), frame (the frames committed since that revision), fusion, grants, memory (`used` and `budget`, the Host's bytes; `cold`, the nodes whose outputs are let go, made again when read; where the bytes are: `host`, `device`, `kept` (resident Fields' Host copies), `spare`, `loose` (Fields nothing holds), `backends` (what each keeps of its own) and `top`, the largest Fields with what holds each), last_frame (read-only facts from the latest frame: `frame_ms`, `nodes_ms`, `device_ms`, `uploaded_bytes`, `downloaded_bytes`, `fused_groups`, `refused`, and per-node `nodes` sorted slowest-first; null before the first frame), ir_cache (process-wide validated IR cache counters: `entries`, `memory_hits`, `disk_hits`, `misses`, `pack_seeded`), prepared_cache (semantic `IrHash` backend pipeline dedup counters: `hits`, `misses`, `main_entries`, `ordered_entries`), universe (when multiverse is active: `head_branch`, `head_node`, `world_hash`, `branches`, `nodes`), organ (when mounted over an organ overlay: `id`, `title`, `source`, `base_files_count`, `editable_defaults`, `overlay_files`, optional `guide`, and optional `seeded_ir_modules`), versions (`entelechy`, `api`, `language`, `ir`, `package`)",
         ),
         op(
             "kernels",
-            "Every published Kernel, with its generation.",
+            "Every published Kernel, with its generation and semantic IR hash.",
             vec![],
-            "a list of manifests, each with its generation, which `publish`'s `expect` names",
+            "a list of manifests, each with its generation (which `publish`'s `expect` names) and content-addressed `semantic_hash`",
         ),
         op(
             "catalog",
@@ -1006,6 +1006,73 @@ pub fn operations() -> Vec<Operation> {
                 ),
             ]),
             "value (the exact scalar objective differentiated), seed, nodes_differentiated, params (`{name: gradient}`), and fields (`{target: summary | values | data}`)",
+        ),
+        op(
+            "universe",
+            "Branches, steps, diffs, merges, and drops content-addressed parallel universes over the live session with zero-copy Copy-on-Write Host/GPU state sharing.",
+            vec![
+                may(
+                    "action",
+                    Ty::Words(&[
+                        "status", "tree", "commit", "fork", "checkout", "step", "diff", "merge",
+                        "drop",
+                    ]),
+                    "multiverse operation to run; `status` when not given",
+                ),
+                may("name", Ty::Str, "new branch name for `fork`"),
+                may(
+                    "target",
+                    Ty::Str,
+                    "branch name or universe id (`uN`) for `checkout`, `step`, or `drop`",
+                ),
+                may(
+                    "from",
+                    Ty::Str,
+                    "source branch or universe id (`uN`) for `fork`, `diff`, or `merge`",
+                ),
+                may(
+                    "to",
+                    Ty::Str,
+                    "comparison target branch or universe id (`uN`) for `diff`; `HEAD` when not given",
+                ),
+                may(
+                    "into",
+                    Ty::Str,
+                    "destination branch for `merge`; active `HEAD` branch or `main` when not given",
+                ),
+                may(
+                    "label",
+                    Ty::Str,
+                    "optional checkpoint label for `commit`, `fork`, `step`, or `merge`",
+                ),
+                may(
+                    "params",
+                    Ty::Map("param", Box::new(Ty::Value)),
+                    "graph parameter overrides applied on `fork` or `step`",
+                ),
+                may(
+                    "steps",
+                    Ty::Int,
+                    "frames to advance in `step` (1..=1000); 1 when not given",
+                ),
+                may(
+                    "dt",
+                    Ty::Num,
+                    "time delta per frame in `step`; 1/60 when not given",
+                ),
+                may("time", Ty::Num, "explicit starting session time in `step`"),
+                may(
+                    "checkout",
+                    Ty::Bool,
+                    "whether `fork`, `step`, or `merge` leaves `HEAD` on the target branch",
+                ),
+                may(
+                    "discard",
+                    Ty::Bool,
+                    "for `checkout`: discard uncommitted live progress on the previous branch instead of committing it first",
+                ),
+            ],
+            "action-specific payload: `status` (head, branches, sharing, prepared_cache), `tree` (DAG nodes and branches), `commit`/`fork`/`checkout`/`merge` (universe summary), `step` (branch, universe, steps_ran, sharing), `diff` (semantic IrHash kernel diffs, param diffs, and CoW shared vs diverged state ports), or `drop` (freed_nodes, released_handles, sharing)",
         ),
         op(
             "pin",

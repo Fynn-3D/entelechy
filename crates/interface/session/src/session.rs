@@ -119,7 +119,18 @@ pub struct Session {
     audio_offload: Option<(Arc<Graph>, Arc<Graph>)>,
     /// Monotonic counter incremented by [`Session::reset_state`] so an
     /// offloaded real-time sound worker resets its own state in lockstep.
-    state_epoch: u64,
+    pub(super) state_epoch: u64,
+    /// Committed frame counter for multiverse timelines (incremented on every
+    /// successful evaluation or causal state step, reset on `reset_state`).
+    pub(super) eval_frames: u64,
+    /// Content-addressed multiverse DAG retaining zero-copy universe snapshots.
+    pub(super) multiverse: crate::multiverse::Multiverse,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.multiverse_clear();
+    }
 }
 
 pub(super) enum Backing {
@@ -421,6 +432,8 @@ impl Session {
             warmed: 0,
             audio_offload: None,
             state_epoch: 0,
+            eval_frames: 0,
+            multiverse: crate::multiverse::Multiverse::default(),
         }
     }
 
@@ -1356,6 +1369,7 @@ impl Session {
     pub(super) fn after_tick_committed(&mut self) {
         self.failing = None;
         self.has_evaluated = true;
+        self.eval_frames = self.eval_frames.wrapping_add(1);
         #[cfg(feature = "documents")]
         if let Backing::Documents(docs) = &mut self.backing {
             docs.history.ran();
@@ -1550,6 +1564,7 @@ impl Session {
     pub fn reset_state(&mut self) {
         self.evaluator.reset_state(&mut self.runtime);
         self.has_evaluated = false;
+        self.eval_frames = 0;
         self.last_report = None;
         self.state_epoch = self.state_epoch.wrapping_add(1);
         #[cfg(feature = "documents")]
@@ -1557,6 +1572,19 @@ impl Session {
             docs.history
                 .changed(crate::Change::Reset, docs.origin.clone());
         }
+    }
+
+    /// Compact summary of the active multiverse HEAD, if initialized.
+    pub fn multiverse_head(
+        &self,
+    ) -> Option<(
+        Option<&str>,
+        crate::UniverseId,
+        entelechy_ir::IrHash,
+        usize,
+        usize,
+    )> {
+        self.multiverse.head_info()
     }
 
     /// Monotonic counter incremented each time [`Session::reset_state`] runs.

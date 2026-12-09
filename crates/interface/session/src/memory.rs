@@ -114,6 +114,9 @@ impl Session {
                 holding.handle,
             );
         }
+        for (owner, handle) in self.multiverse.held_handles() {
+            claim(owner, "universe", handle);
+        }
         held.sort_by_key(|entry| std::cmp::Reverse(entry.total()));
         let (host_held, device_held) = held.iter().fold((0, 0), |(h, d), entry| {
             (h + entry.bytes.host, d + entry.bytes.device)

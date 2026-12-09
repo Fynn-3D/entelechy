@@ -295,7 +295,7 @@ impl Session {
     /// Reads on a scene being lowered on another thread, waiting for it:
     /// a param is judged by the newest scene read, whatever the thread's
     /// timing. What it says is said by the next sync.
-    pub(super) fn settle_lowering(&mut self) {
+    pub(crate) fn settle_lowering(&mut self) {
         let mut events = Vec::new();
         let docs = self.backing.docs_mut();
         docs.scene

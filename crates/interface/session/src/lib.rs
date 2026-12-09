@@ -25,6 +25,7 @@ mod clipboard;
 mod clocked;
 mod devices;
 mod memory;
+pub mod multiverse;
 #[cfg(feature = "documents")]
 mod observe;
 #[cfg(feature = "documents")]
@@ -62,6 +63,11 @@ pub use entelechy_documents::{
 pub use entelechy_gpu::Wait;
 pub use entelechy_graph::adjoint::{
     GradSeed, GradTarget, GraphAdjointError, GraphGradients, SeedSpec,
+};
+pub use multiverse::{
+    DEFAULT_BRANCH, KernelAlphaEquiv, KernelDiff, MultiverseSharing, MultiverseStatus,
+    MultiverseTree, StateDivergence, UniverseDiff, UniverseDropResult, UniverseId, UniverseNode,
+    UniverseStepResult, UniverseSummary,
 };
 #[cfg(feature = "documents")]
 pub use options::{SessionOptions, environment_packages};

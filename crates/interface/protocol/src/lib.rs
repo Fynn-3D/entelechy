@@ -29,6 +29,7 @@ mod request;
 mod run;
 mod transport;
 mod trial;
+mod universe;
 pub mod websocket;
 mod wire;
 
@@ -85,7 +86,7 @@ fn respond_parsed(session: &mut Session, parsed: &Result<(Json, Json), Json>) ->
 }
 
 /// The operations that run or read the scene.
-const RUNS_THE_SCENE: [&str; 5] = ["evaluate", "read", "write", "trace", "grad"];
+const RUNS_THE_SCENE: [&str; 6] = ["evaluate", "read", "write", "trace", "grad", "universe"];
 
 /// Handles one request by the function for the operation it names.
 pub fn handle(session: &mut Session, request: &Json) -> Result<Json, Json> {
@@ -134,6 +135,7 @@ pub fn handle(session: &mut Session, request: &Json) -> Result<Json, Json> {
         "write" => fields::write(session, &request),
         "trace" => fields::trace(session, &request),
         "grad" => grad::grad(session, &request),
+        "universe" => universe::universe(session, &request),
         "pin" => fields::pin(session, &request),
         "unpin" => fields::unpin(session, &request),
         "quit" => Ok(json!({ "bye": true })),
@@ -2393,6 +2395,367 @@ output ticks <- ticks.result;
             tick_after, 1.0,
             "`grad` must never mutate committed `<~` state"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Peak 1 (`op: "grad"`) + Peak 2 (`op: "universe"`): parallel Darwinian
+    /// evolution over a non-convex double-well landscape where a single
+    /// gradient-descent trajectory gets trapped in a false local minimum,
+    /// while 4 CoW-forked parallel universes explore both basins via `grad`
+    /// and atomically merge the global optimum back into `main`.
+    #[test]
+    fn multiverse_darwinian_evolution_combines_grad_and_universe_over_protocol() {
+        let dir = std::env::temp_dir().join(format!(
+            "entelechy-protocol-multiverse-darwin-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Double-well objective:
+        //   L(x, y) = 0.05 * (x^2 - 4)^2 + 0.5 * x + (y - 1)^2
+        // False local minimum near x ~ +1.87 (L ~ +0.94);
+        // True global minimum near x ~ -2.12 (L ~ -1.03, y = 1.0).
+        let scene_path = dir.join("scene.esn");
+        std::fs::write(
+            &scene_path,
+            r#"
+kernel well.init@1 {
+    requires { field.write; }
+    output result: Rows<Float>;
+    compute { return 0.0; }
+}
+
+kernel well.counter@1 {
+    requires { field.read; field.write; }
+    input prev: Rows<Float>;
+    output result: Rows<Float>;
+    compute { return sample(prev) + 1.0; }
+}
+
+kernel well.loss@1 {
+    requires { field.write; }
+    param x: Float = 0.5;
+    param y: Float = 0.0;
+    output result: Rows<Float>;
+    compute {
+        let q = x * x - 4.0;
+        let dy = y - 1.0;
+        return 0.05 * q * q + 0.5 * x + dy * dy;
+    }
+}
+
+param x: Float = 0.5;
+param y: Float = 0.0;
+
+node c0: well.init@1 { domain = 4; }
+node counter: well.counter@1 {
+    prev <~ counter.result from c0.result;
+    domain = 4;
+}
+node loss: well.loss@1 {
+    x = x;
+    y = y;
+    domain = 1;
+}
+
+output loss <- loss.result;
+output ticks <- counter.result;
+"#,
+        )
+        .unwrap();
+
+        let mut session = entelechy_session::Session::open(&scene_path, None, 1 << 20);
+        session.sync();
+        handle(&mut session, &json!({ "op": "evaluate" })).unwrap();
+
+        // Verify `kernels` exposes semantic `IrHash` and `status` exposes `prepared_cache`.
+        let kernels_reply = handle(&mut session, &json!({ "op": "kernels" })).unwrap();
+        let kernel_list = kernels_reply["kernels"].as_array().unwrap();
+        let user_kernels: Vec<&Json> = kernel_list
+            .iter()
+            .filter(|k| k["generation"].as_u64() != Some(0))
+            .collect();
+        assert_eq!(user_kernels.len(), 3);
+        assert!(
+            user_kernels
+                .iter()
+                .all(|k| { k["semantic_hash"].as_str().is_some_and(|h| h.len() == 64) }),
+            "every published non-native kernel must expose a 64-char semantic_hash: {kernels_reply}"
+        );
+
+        // Fork 4 parallel universes exploring distinct basins in zero-copy CoW.
+        let seeds: [(&str, f64, f64); 4] = [
+            ("basin_neg", -3.0, -1.5),
+            ("basin_mid_neg", -0.5, 2.5),
+            ("basin_mid_pos", 0.5, -0.5),
+            ("basin_pos", 3.0, 2.0),
+        ];
+        for (name, sx, sy) in seeds {
+            let forked = handle(
+                &mut session,
+                &json!({
+                    "op": "universe",
+                    "action": "fork",
+                    "name": name,
+                    "from": "main",
+                    "params": { "x": sx, "y": sy }
+                }),
+            )
+            .unwrap();
+            assert_eq!(forked["branch"], name);
+        }
+
+        // Run reverse-mode `grad` descent inside each parallel universe!
+        let mut results: Vec<(&str, f64, f64, f64)> = Vec::new();
+        for (name, mut px, mut py) in seeds {
+            handle(
+                &mut session,
+                &json!({ "op": "universe", "action": "checkout", "target": name }),
+            )
+            .unwrap();
+            let mut last_val = f64::INFINITY;
+            for _ in 0..25 {
+                let g = handle(
+                    &mut session,
+                    &json!({ "op": "grad", "output": "loss", "wrt": ["x", "y"] }),
+                )
+                .unwrap();
+                last_val = g["value"].as_f64().unwrap();
+                let gx = g["params"]["x"].as_f64().unwrap();
+                let gy = g["params"]["y"].as_f64().unwrap();
+                px -= 0.15 * gx;
+                py -= 0.25 * gy;
+                handle(
+                    &mut session,
+                    &json!({ "op": "param", "values": { "x": px, "y": py } }),
+                )
+                .unwrap();
+            }
+            handle(
+                &mut session,
+                &json!({ "op": "universe", "action": "commit", "label": format!("converged_{name}") }),
+            )
+            .unwrap();
+            results.push((name, last_val, px, py));
+        }
+
+        // Verify `basin_pos` got trapped in the false local minimum (loss > +0.8),
+        // while `basin_neg` discovered the true global minimum (loss < -0.95)!
+        let pos = results.iter().find(|r| r.0 == "basin_pos").unwrap();
+        assert!(
+            pos.1 > 0.8 && pos.2 > 1.5,
+            "basin_pos should be trapped in false local min: {pos:?}"
+        );
+        let winner = results.iter().min_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
+        assert!(
+            winner.1 < -0.95 && winner.2 < -1.8 && (winner.3 - 1.0).abs() < 0.05,
+            "winning universe must reach global minimum near (-2.1, 1.0): {results:?}"
+        );
+
+        // Atomically merge the winning reality back into `main` and check it out.
+        let merged = handle(
+            &mut session,
+            &json!({
+                "op": "universe",
+                "action": "merge",
+                "from": winner.0,
+                "into": "main",
+                "checkout": true
+            }),
+        )
+        .unwrap();
+        assert!(merged["universe"]["merged_from"].is_string());
+
+        // Evaluate `main` and confirm live reality now holds the global minimum!
+        handle(&mut session, &json!({ "op": "evaluate" })).unwrap();
+        let main_loss = handle(
+            &mut session,
+            &json!({ "op": "read", "output": "loss", "from": 0, "count": 1 }),
+        )
+        .unwrap()["values"][0]
+            .as_f64()
+            .unwrap();
+        assert!(
+            main_loss < -0.95,
+            "merged main must produce global minimum loss < -0.95, got {main_loss}"
+        );
+
+        // Drop all 4 experimental branches and verify `status` & `tree` stay clean.
+        for (name, _, _) in seeds {
+            handle(
+                &mut session,
+                &json!({ "op": "universe", "action": "drop", "target": name }),
+            )
+            .unwrap();
+        }
+        let status = handle(&mut session, &json!({ "op": "status" })).unwrap();
+        assert_eq!(status["universe"]["head_branch"], "main");
+        assert_eq!(status["universe"]["branches"], 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Verifies semantic `IrHash` alpha-equivalence detection in `universe diff`,
+    /// O(1) compiled pipeline reuse across law branches, and MCP tool schema/call.
+    #[test]
+    fn multiverse_semantic_ir_hash_diff_law_branching_and_mcp_tool() {
+        let dir = std::env::temp_dir().join(format!(
+            "entelechy-protocol-multiverse-laws-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let scene_path = dir.join("scene.esn");
+        std::fs::write(
+            &scene_path,
+            r#"
+kernel law.f@1 {
+    requires { field.write; }
+    output result: Rows<Float>;
+    compute {
+        let x = float(element());
+        return x * 2.0 + 1.0;
+    }
+}
+node f: law.f@1 { domain = 8; }
+output result <- f.result;
+"#,
+        )
+        .unwrap();
+
+        let mut session = entelechy_session::Session::open(&scene_path, None, 1 << 20);
+        session.sync();
+        handle(&mut session, &json!({ "op": "evaluate" })).unwrap();
+
+        // Fork `law_alpha` and hot-swap an alpha-equivalent Kernel (renamed local + comment).
+        handle(
+            &mut session,
+            &json!({ "op": "universe", "action": "fork", "name": "law_alpha", "checkout": true }),
+        )
+        .unwrap();
+        handle(
+            &mut session,
+            &json!({
+                "op": "publish",
+                "source": r#"
+// Alpha-equivalent rewrite: different comment & local variable name, exact same math.
+kernel law.f@1 {
+    requires { field.write; }
+    output result: Rows<Float>;
+    compute {
+        let idx_f = float(element());
+        return idx_f * 2.0 + 1.0;
+    }
+}
+"#
+            }),
+        )
+        .unwrap();
+        handle(
+            &mut session,
+            &json!({ "op": "universe", "action": "commit" }),
+        )
+        .unwrap();
+
+        // Diff `main` -> `law_alpha`: must classify `law.f@1` under `alpha_equivalent`,
+        // with ZERO semantic `changed` kernels and `prepared_cache.hits >= 1`!
+        let diff_alpha = handle(
+            &mut session,
+            &json!({ "op": "universe", "action": "diff", "from": "main", "to": "law_alpha" }),
+        )
+        .unwrap();
+        assert_eq!(
+            diff_alpha["kernels"]["changed"].as_array().unwrap().len(),
+            0
+        );
+        let alpha_list = diff_alpha["kernels"]["alpha_equivalent"]
+            .as_array()
+            .unwrap();
+        assert_eq!(alpha_list.len(), 1);
+        assert_eq!(alpha_list[0]["id"], "law.f@1");
+
+        let status = handle(
+            &mut session,
+            &json!({ "op": "universe", "action": "status" }),
+        )
+        .unwrap();
+        assert!(
+            status["prepared_cache"]["hits"].as_u64().unwrap() >= 1,
+            "alpha-equivalent law publish must hit semantic IrHash prepared_cache: {status}"
+        );
+
+        // Fork `law_beta` from `main` with a genuinely different mathematical law (`* 5.0`).
+        handle(
+            &mut session,
+            &json!({ "op": "universe", "action": "fork", "name": "law_beta", "from": "main", "checkout": true }),
+        )
+        .unwrap();
+        handle(
+            &mut session,
+            &json!({
+                "op": "publish",
+                "source": r#"
+kernel law.f@1 {
+    requires { field.write; }
+    output result: Rows<Float>;
+    compute {
+        let x = float(element());
+        return x * 5.0 + 1.0;
+    }
+}
+"#
+            }),
+        )
+        .unwrap();
+        handle(&mut session, &json!({ "op": "evaluate" })).unwrap();
+        let beta_val = handle(
+            &mut session,
+            &json!({ "op": "read", "output": "result", "from": 2, "count": 1 }),
+        )
+        .unwrap()["values"][0]
+            .as_f64()
+            .unwrap();
+        assert!((beta_val - 11.0).abs() < 1e-5, "beta at index 2 == 11.0");
+
+        let diff_beta = handle(
+            &mut session,
+            &json!({ "op": "universe", "action": "diff", "from": "main", "to": "law_beta" }),
+        )
+        .unwrap();
+        let changed = diff_beta["kernels"]["changed"].as_array().unwrap();
+        assert_eq!(changed.len(), 1);
+        assert_ne!(changed[0]["from_hash"], changed[0]["to_hash"]);
+
+        // Switching back to `main` reinstates the original `law.f@1` (* 2.0) in O(1)!
+        handle(
+            &mut session,
+            &json!({ "op": "universe", "action": "checkout", "target": "main" }),
+        )
+        .unwrap();
+        handle(&mut session, &json!({ "op": "evaluate" })).unwrap();
+        let main_val = handle(
+            &mut session,
+            &json!({ "op": "read", "output": "result", "from": 2, "count": 1 }),
+        )
+        .unwrap()["values"][0]
+            .as_f64()
+            .unwrap();
+        assert!(
+            (main_val - 5.0).abs() < 1e-5,
+            "main reinstated at index 2 == 5.0"
+        );
+
+        // Verify MCP tool auto-derivation includes `universe`.
+        let mcp_tools = crate::mcp::protocol_tools();
+        let uni_tool = mcp_tools
+            .iter()
+            .find(|t| t.name == "universe")
+            .expect("MCP protocol_tools must expose `universe`");
+        assert!(uni_tool.input_schema["properties"]["action"].is_object());
+        assert!(uni_tool.input_schema["properties"]["params"].is_object());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

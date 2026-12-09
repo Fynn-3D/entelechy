@@ -11,6 +11,7 @@ use crate::wire::{failure, graph_json, manifest_json};
 /// The session at a glance, and the versions it speaks.
 pub(crate) fn status(session: &Session) -> Result<Json, Json> {
     let cache = entelechy_session::ir_cache::stats();
+    let prepared = session.runtime().prepared_cache_stats();
     let mut out = json!({
         "versions": versions(),
         "backend": session.runtime().backend_name(),
@@ -35,7 +36,23 @@ pub(crate) fn status(session: &Session) -> Result<Json, Json> {
             "misses": cache.misses,
             "pack_seeded": cache.pack_seeded,
         },
+        "prepared_cache": {
+            "hits": prepared.hits,
+            "misses": prepared.misses,
+            "main_entries": prepared.main_entries,
+            "ordered_entries": prepared.ordered_entries,
+        },
     });
+    if let Some((head_branch, head_node, world_hash, branches, nodes)) = session.multiverse_head() {
+        out["universe"] = json!({
+            "head_branch": head_branch,
+            "head_node": head_node.to_string(),
+            "world_hash": world_hash.to_string(),
+            "world_hash_short": world_hash.short(),
+            "branches": branches,
+            "nodes": nodes,
+        });
+    }
     if let Some(organ) = session.organ_info() {
         out["organ"] = crate::organ::organ_info_json(organ, &session.overlay_relative_paths());
     }
@@ -137,6 +154,9 @@ fn version_json(version: &entelechy_kernel::KernelVersion) -> Json {
         (None, None) => &[][..],
     };
     let mut json = manifest_json(version.manifest(), version.generation(), structs);
+    if let Some(hash) = version.semantic_hash() {
+        json["semantic_hash"] = Json::String(hash.to_string());
+    }
     with_docs(&mut json, version.source());
     json
 }

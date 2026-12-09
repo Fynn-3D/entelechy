@@ -33,6 +33,7 @@ mod lazy;
 mod memory;
 mod memory_map;
 mod mixed;
+mod multiverse;
 mod offset;
 mod outline;
 mod outputs;
