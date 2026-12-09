@@ -705,6 +705,178 @@ pub fn attention_pill(label: &str, scale: u32, origin: (u32, u32)) -> Panel {
     }
 }
 
+/// Descriptor of one universe tile drawn into the alpha-keyed Multiverse Stage
+/// HUD overlay ([`multiverse_overlay`]).
+pub struct MultiverseTileBadge<'a> {
+    /// Target sub-rectangle `(x, y, width, height)` in physical window pixels.
+    pub cell: super::Placement,
+    /// Display label rendered in the tile's top-left pill (e.g. `"[1] dig_voxel · 2.4ms"`).
+    pub label: &'a str,
+    /// Whether this tile currently owns keyboard, pointer, gamepad, and audio focus.
+    pub focused: bool,
+    /// Whether this tile encountered a compile or evaluation error.
+    pub failed: bool,
+}
+
+/// Renders an alpha-keyed fullscreen HUD overlay (`0xFFRRGGBB` opaque, `0`
+/// transparent) with crisp tile borders, a Solar-Gold focused frame, and a
+/// compact top-left status badge for every universe on the Multiverse Stage.
+pub fn multiverse_overlay(
+    tiles: &[MultiverseTileBadge<'_>],
+    width: u32,
+    height: u32,
+    scale: u32,
+) -> Panel {
+    if width == 0 || height == 0 {
+        return Panel {
+            width: 0,
+            height: 0,
+            pixels: Vec::new(),
+            centered: false,
+            origin: Some((0, 0)),
+        };
+    }
+    let s = scale.max(1);
+    let mut pixels = vec![0u32; (width as usize).saturating_mul(height as usize)];
+
+    const OPAQUE: u32 = 0xFF00_0000;
+    const LINE_DIM: u32 = OPAQUE | 0x0026_262E;
+    const LINE_GOLD: u32 = OPAQUE | 0x00FF_B000;
+    const LINE_ERR: u32 = OPAQUE | 0x00FF_3B30;
+    const PILL_BG: u32 = OPAQUE | 0x000D_0E12;
+    const PILL_BG_ERR: u32 = OPAQUE | 0x0026_0C0C;
+    const TEXT_GOLD: u32 = OPAQUE | 0x00FF_F4D6;
+    const TEXT_DIM: u32 = OPAQUE | 0x00C8_C8D2;
+    const TEXT_ERR: u32 = OPAQUE | 0x00FF_C8C4;
+
+    let set_px = |buf: &mut [u32], x: u32, y: u32, col: u32| {
+        if x < width && y < height {
+            buf[(y * width + x) as usize] = col;
+        }
+    };
+
+    // Draw unfocused borders first, then focused tile border on top so shared
+    // cell boundaries always show the crisp Solar-Gold active frame.
+    for pass in [false, true] {
+        for tile in tiles {
+            if tile.focused != pass {
+                continue;
+            }
+            let c = tile.cell;
+            if c.width == 0 || c.height == 0 {
+                continue;
+            }
+            let border_col = if tile.failed {
+                LINE_ERR
+            } else if tile.focused {
+                LINE_GOLD
+            } else {
+                LINE_DIM
+            };
+            let thick = if tile.focused { (2 * s).max(2) } else { s };
+            let x0 = c.x.min(width);
+            let y0 = c.y.min(height);
+            let x1 = c.x.saturating_add(c.width).min(width);
+            let y1 = c.y.saturating_add(c.height).min(height);
+            for b in 0..thick {
+                for x in x0..x1 {
+                    if y0 + b < y1 {
+                        set_px(&mut pixels, x, y0 + b, border_col);
+                    }
+                    if y1 > b && y1 - 1 - b >= y0 {
+                        set_px(&mut pixels, x, y1 - 1 - b, border_col);
+                    }
+                }
+                for y in y0..y1 {
+                    if x0 + b < x1 {
+                        set_px(&mut pixels, x0 + b, y, border_col);
+                    }
+                    if x1 > b && x1 - 1 - b >= x0 {
+                        set_px(&mut pixels, x1 - 1 - b, y, border_col);
+                    }
+                }
+            }
+
+            // Compact top-left label pill inside the tile.
+            let chars: Vec<char> = tile
+                .label
+                .trim()
+                .chars()
+                .take(44)
+                .map(|ch| ch.to_ascii_lowercase())
+                .collect();
+            if chars.is_empty() {
+                continue;
+            }
+            let pad_x = 4 * s;
+            let pad_y = 3 * s;
+            let text_w = (chars.len() as u32 * CELL.0 - 1) * s;
+            let pill_w = (text_w + pad_x * 2).min(c.width.saturating_sub(thick * 2));
+            let pill_h = (7 * s + pad_y * 2).min(c.height.saturating_sub(thick * 2));
+            if pill_w <= pad_x * 2 || pill_h <= pad_y * 2 {
+                continue;
+            }
+            let px0 = x0.saturating_add(thick + 2 * s).min(x1);
+            let py0 = y0.saturating_add(thick + 2 * s).min(y1);
+            let px1 = px0.saturating_add(pill_w).min(x1);
+            let py1 = py0.saturating_add(pill_h).min(y1);
+            let bg = if tile.failed { PILL_BG_ERR } else { PILL_BG };
+            for y in py0..py1 {
+                for x in px0..px1 {
+                    let on_edge = x < px0 + s || x + s >= px1 || y < py0 + s || y + s >= py1;
+                    set_px(&mut pixels, x, y, if on_edge { border_col } else { bg });
+                }
+            }
+            let txt_col = if tile.failed {
+                TEXT_ERR
+            } else if tile.focused {
+                TEXT_GOLD
+            } else {
+                TEXT_DIM
+            };
+            let max_chars = ((px1.saturating_sub(px0).saturating_sub(pad_x * 2))
+                / (CELL.0 * s).max(1)) as usize;
+            if max_chars > 0 {
+                draw_at(
+                    &chars[..chars.len().min(max_chars)],
+                    &mut pixels,
+                    width,
+                    px0 + pad_x,
+                    py0 + pad_y,
+                    s,
+                    txt_col,
+                );
+            }
+        }
+    }
+
+    Panel {
+        width,
+        height,
+        pixels,
+        centered: false,
+        origin: Some((0, 0)),
+    }
+}
+
+/// Stamps an alpha-keyed HUD overlay (`(word >> 24) != 0` draws `0x00RRGGBB`,
+/// `0` stays transparent) into a CPU-blitted framebuffer.
+pub fn stamp_keyed(panel: &Panel, frame: &mut [u32], frame_width: u32, frame_height: u32) {
+    let (ox, oy) = panel.origin.unwrap_or((0, 0));
+    let w = panel.width.min(frame_width.saturating_sub(ox));
+    let h = panel.height.min(frame_height.saturating_sub(oy));
+    for y in 0..h {
+        let src_row = (y * panel.width) as usize;
+        let dst_row = ((oy + y) * frame_width + ox) as usize;
+        for x in 0..w {
+            let word = panel.pixels[src_row + x as usize];
+            if (word >> 24) != 0 {
+                frame[dst_row + x as usize] = word & 0x00FF_FFFF;
+            }
+        }
+    }
+}
+
 /// Stamps an anti-aliased Solar-Gold co-creation attention reticle into a
 /// CPU-blitted `0x00RRGGBB` frame buffer.
 pub fn stamp_reticle(

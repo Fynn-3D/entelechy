@@ -5,10 +5,12 @@
 //! (JSON lines, WebSocket, Player `--serve`, and MCP).
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use entelechy_kernel::Value;
 use entelechy_session::{
-    MultiverseSharing, MultiverseStatus, MultiverseTree, Session, UniverseDiff, UniverseDropResult,
+    MultiverseSharing, MultiverseStatus, MultiverseTree, Session, StageBackground, StageConfig,
+    StageStatus, UniverseDiff, UniverseDropResult, UniverseSaveResult, UniverseSpawnRequest,
     UniverseStepResult, UniverseSummary,
 };
 use serde_json::{Map, Value as Json, json};
@@ -25,7 +27,8 @@ pub(crate) fn universe(session: &mut Session, request: &Request) -> Result<Json,
     match action {
         "status" => {
             let status = session.universe_status().map_err(failure)?;
-            Ok(status_json(&status))
+            let stage = session.stage_status();
+            Ok(status_json(&status, &stage))
         }
         "tree" => {
             let tree = session.universe_tree().map_err(failure)?;
@@ -57,15 +60,99 @@ pub(crate) fn universe(session: &mut Session, request: &Request) -> Result<Json,
                 .get("checkout")
                 .and_then(Json::as_bool)
                 .unwrap_or(false);
+            let isolate = request
+                .get("isolate")
+                .and_then(Json::as_bool)
+                .unwrap_or(false);
+            let stage = request
+                .get("stage")
+                .and_then(Json::as_bool)
+                .unwrap_or(false);
             let summary = session
-                .universe_fork(name, from, label, params.as_ref(), checkout)
+                .universe_fork_ext(name, from, label, params.as_ref(), checkout, isolate, stage)
                 .map_err(failure)?;
-            Ok(json!({
+            let mut out = json!({
                 "action": "fork",
                 "branch": name,
                 "checked_out": checkout,
+                "isolated": summary.isolated,
+                "staged": stage,
                 "universe": summary_json(&summary),
-            }))
+            });
+            if stage {
+                out["stage"] = stage_json(&session.stage_status());
+            }
+            Ok(out)
+        }
+        "spawn" => {
+            let name = request
+                .get("name")
+                .and_then(Json::as_str)
+                .ok_or_else(|| failure("`spawn` requires `name` (new branch name)"))?
+                .to_owned();
+            let scene = request
+                .get("scene")
+                .and_then(Json::as_str)
+                .map(PathBuf::from);
+            let dir = request.get("dir").and_then(Json::as_str).map(PathBuf::from);
+            let text = request
+                .get("text")
+                .and_then(Json::as_str)
+                .map(str::to_owned);
+            let mut documents = Vec::new();
+            if let Some(list) = request.get("documents").and_then(Json::as_array) {
+                for item in list {
+                    let path = item
+                        .get("path")
+                        .and_then(Json::as_str)
+                        .ok_or_else(|| failure("each `documents` entry requires `path`"))?;
+                    let body = item
+                        .get("text")
+                        .and_then(Json::as_str)
+                        .ok_or_else(|| failure("each `documents` entry requires `text`"))?;
+                    documents.push((PathBuf::from(path), body.to_owned()));
+                }
+            }
+            let overlay = request
+                .get("overlay")
+                .and_then(Json::as_bool)
+                .unwrap_or(false);
+            let checkout = request
+                .get("checkout")
+                .and_then(Json::as_bool)
+                .unwrap_or(false);
+            let stage = request
+                .get("stage")
+                .and_then(Json::as_bool)
+                .unwrap_or(false);
+            let label = request
+                .get("label")
+                .and_then(Json::as_str)
+                .map(str::to_owned);
+            let summary = session
+                .universe_spawn(UniverseSpawnRequest {
+                    name: name.clone(),
+                    scene,
+                    dir,
+                    text,
+                    documents,
+                    overlay,
+                    checkout,
+                    stage,
+                    label,
+                })
+                .map_err(failure)?;
+            let mut out = json!({
+                "action": "spawn",
+                "branch": name,
+                "checked_out": checkout,
+                "staged": stage,
+                "universe": summary_json(&summary),
+            });
+            if stage {
+                out["stage"] = stage_json(&session.stage_status());
+            }
+            Ok(out)
         }
         "checkout" => {
             let target = request
@@ -88,7 +175,6 @@ pub(crate) fn universe(session: &mut Session, request: &Request) -> Result<Json,
             }))
         }
         "step" => {
-            let target = request.get("target").and_then(Json::as_str);
             let steps = match request.get("steps") {
                 None => 1u64,
                 Some(v) => {
@@ -105,7 +191,6 @@ pub(crate) fn universe(session: &mut Session, request: &Request) -> Result<Json,
             };
             let dt = request.get("dt").and_then(Json::as_f64);
             let time = request.get("time").and_then(Json::as_f64);
-            let params = parse_params_map(session, request)?;
             let label = request
                 .get("label")
                 .and_then(Json::as_str)
@@ -114,10 +199,118 @@ pub(crate) fn universe(session: &mut Session, request: &Request) -> Result<Json,
                 .get("checkout")
                 .and_then(Json::as_bool)
                 .unwrap_or(false);
+            if let Some(branch_list) = request.get("branches").and_then(Json::as_array) {
+                if branch_list.is_empty() {
+                    return Err(failure("`branches` in `step` cannot be empty"));
+                }
+                let mut results = Vec::with_capacity(branch_list.len());
+                for item in branch_list {
+                    let branch = item
+                        .as_str()
+                        .ok_or_else(|| failure("each entry in `branches` must be a branch name"))?;
+                    let params = parse_params_map_for(session, Some(branch), request)?;
+                    let res = session
+                        .universe_step(
+                            Some(branch),
+                            steps,
+                            dt,
+                            time,
+                            params.as_ref(),
+                            label.clone(),
+                            false,
+                        )
+                        .map_err(failure)?;
+                    results.push(step_json(&res));
+                }
+                let status = session.universe_status().map_err(failure)?;
+                return Ok(json!({
+                    "action": "step",
+                    "batch": true,
+                    "steps": steps,
+                    "results": results,
+                    "sharing": sharing_json(&status.sharing),
+                }));
+            }
+            let target = request.get("target").and_then(Json::as_str);
+            let params = parse_params_map_for(session, target, request)?;
             let result = session
                 .universe_step(target, steps, dt, time, params.as_ref(), label, checkout)
                 .map_err(failure)?;
             Ok(step_json(&result))
+        }
+        "stage" => {
+            let has_mutation = [
+                "branches",
+                "add",
+                "remove",
+                "focus",
+                "enabled",
+                "background",
+                "clear",
+            ]
+            .iter()
+            .any(|k| request.get(k).is_some());
+            if !has_mutation {
+                let mut out = stage_json(&session.stage_status());
+                out["action"] = json!("stage");
+                return Ok(out);
+            }
+            let branches = match request.get("branches").and_then(Json::as_array) {
+                Some(list) => {
+                    let mut names = Vec::with_capacity(list.len());
+                    for item in list {
+                        let name = item
+                            .as_str()
+                            .ok_or_else(|| failure("`branches` entries must be branch names"))?;
+                        names.push(name.to_owned());
+                    }
+                    Some(names)
+                }
+                None => None,
+            };
+            let background = match request.get("background").and_then(Json::as_str) {
+                Some("live") => Some(StageBackground::Live),
+                Some("frozen") => Some(StageBackground::Frozen),
+                Some(other) => {
+                    return Err(failure(format!(
+                        "`background` must be `live` or `frozen`, not `{other}`"
+                    )));
+                }
+                None => None,
+            };
+            let cfg = StageConfig {
+                branches,
+                add: request.get("add").and_then(Json::as_str).map(str::to_owned),
+                remove: request
+                    .get("remove")
+                    .and_then(Json::as_str)
+                    .map(str::to_owned),
+                focus: request
+                    .get("focus")
+                    .and_then(Json::as_str)
+                    .map(str::to_owned),
+                enabled: request.get("enabled").and_then(Json::as_bool),
+                background,
+                clear: request
+                    .get("clear")
+                    .and_then(Json::as_bool)
+                    .unwrap_or(false),
+            };
+            let stage = session.universe_stage(cfg).map_err(failure)?;
+            let mut out = stage_json(&stage);
+            out["action"] = json!("stage");
+            Ok(out)
+        }
+        "save" => {
+            let target = request
+                .get("target")
+                .and_then(Json::as_str)
+                .or_else(|| request.get("name").and_then(Json::as_str));
+            let dir = request.get("dir").and_then(Json::as_str).map(PathBuf::from);
+            let saved = session
+                .universe_save(target, dir.as_deref())
+                .map_err(failure)?;
+            Ok(save_json(&saved))
         }
         "diff" => {
             let from = request.get("from").and_then(Json::as_str);
@@ -162,9 +355,25 @@ pub(crate) fn universe(session: &mut Session, request: &Request) -> Result<Json,
             Ok(drop_json(&dropped))
         }
         other => Err(failure(format!(
-            "unknown universe action `{other}`; expected one of status, tree, commit, fork, checkout, step, diff, merge, drop"
+            "unknown universe action `{other}`; expected one of status, tree, commit, fork, spawn, checkout, step, diff, merge, drop, stage, save"
         ))),
     }
+}
+
+fn parse_params_map_for(
+    session: &mut Session,
+    target: Option<&str>,
+    request: &Request,
+) -> Result<Option<BTreeMap<String, Value>>, Json> {
+    if request.get("params").is_none() {
+        return Ok(None);
+    }
+    if let Some(branch) = target {
+        return session
+            .with_universe(branch, false, |s| parse_params_map(s, request))
+            .map_err(failure)?;
+    }
+    parse_params_map(session, request)
 }
 
 fn parse_params_map(
@@ -225,10 +434,43 @@ fn summary_json(u: &UniverseSummary) -> Json {
         "param_count": u.param_count,
         "state_ports": u.state_ports,
         "branches": u.branches,
+        "workspace": u.workspace,
+        "scene_root": u.scene_root,
+        "isolated": u.isolated,
     })
 }
 
-fn status_json(s: &MultiverseStatus) -> Json {
+pub(crate) fn stage_json(s: &StageStatus) -> Json {
+    json!({
+        "enabled": s.enabled,
+        "active": s.active,
+        "cols": s.cols,
+        "rows": s.rows,
+        "focused_index": s.focused_index,
+        "focused_branch": s.focused_branch,
+        "background": s.background.as_str(),
+        "tiles": s.tiles.iter().map(|t| json!({
+            "index": t.index,
+            "branch": t.branch,
+            "world_hash_short": t.world_hash_short,
+            "scene_root": t.scene_root,
+            "focused": t.focused,
+            "frame_ms": t.frame_ms,
+            "error": t.error,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+fn save_json(s: &UniverseSaveResult) -> Json {
+    json!({
+        "action": "save",
+        "branch": s.branch,
+        "directory": s.directory.display().to_string(),
+        "written": s.written,
+    })
+}
+
+fn status_json(s: &MultiverseStatus, stage: &StageStatus) -> Json {
     let mut branches = Map::new();
     for (name, summary) in &s.branches {
         branches.insert(name.clone(), summary_json(summary));
@@ -251,6 +493,7 @@ fn status_json(s: &MultiverseStatus) -> Json {
             "main_entries": s.prepared_cache.main_entries,
             "ordered_entries": s.prepared_cache.ordered_entries,
         },
+        "stage": stage_json(stage),
     })
 }
 

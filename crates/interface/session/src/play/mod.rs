@@ -135,6 +135,49 @@ pub fn present(
     placed
 }
 
+/// CPU presentation into a target sub-rectangle `cell` inside a framebuffer of
+/// `(target_width, target_height)` without clearing pixels outside `cell`.
+pub fn present_into(
+    pixels: &[[f32; 4]],
+    width: u32,
+    height: u32,
+    cell: Placement,
+    target_width: u32,
+    target_height: u32,
+    frame: &mut [u32],
+) -> Placement {
+    if width == 0 || height == 0 || cell.width == 0 || cell.height == 0 {
+        return Placement::default();
+    }
+    let inner = placement(width, height, cell.width, cell.height);
+    let placed = Placement {
+        x: cell.x.saturating_add(inner.x),
+        y: cell.y.saturating_add(inner.y),
+        width: inner.width,
+        height: inner.height,
+    };
+    if placed.width == 0 || placed.height == 0 {
+        return placed;
+    }
+    let max_y = placed.y.saturating_add(placed.height).min(target_height);
+    let max_x = placed.x.saturating_add(placed.width).min(target_width);
+    for dy in 0..(max_y.saturating_sub(placed.y)) {
+        let sy =
+            ((dy as u64 * height as u64) / placed.height as u64).min(height as u64 - 1) as usize;
+        let row = &pixels[sy * width as usize..(sy + 1) * width as usize];
+        let target_row = (placed.y + dy) as usize * target_width as usize;
+        for dx in 0..(max_x.saturating_sub(placed.x)) {
+            let sx =
+                ((dx as u64 * width as u64) / placed.width as u64).min(width as u64 - 1) as usize;
+            let [r, g, b, _] = row[sx];
+            let channel = |v: f32| u32::from(entelechy_formats::byte(v));
+            frame[target_row + (placed.x + dx) as usize] =
+                (channel(r) << 16) | (channel(g) << 8) | channel(b);
+        }
+    }
+    placed
+}
+
 /// The browser's code for a key, by the key's name or the character it
 /// typed (`key()` reads these; its help lists them): a letter or a digit
 /// by its ASCII uppercase, a character typed with shift by the key under
@@ -913,6 +956,40 @@ impl Play {
     /// Records the opened sound device's description.
     pub fn sound_opened(&mut self, description: impl Into<String>) {
         self.sound = Some(description.into());
+    }
+
+    /// Whether developer hotkeys (F2/F3/F5–F10) are turned off (standalone app).
+    pub fn is_standalone(&self) -> bool {
+        self.standalone
+    }
+
+    /// Builds the focused and neutral [`Context`] pair for a live Multiverse
+    /// Stage tick, settling pad chatter, consuming one-frame wheel/typing/press
+    /// state, and reporting whether the 4 Hz disk hot-reload check is due.
+    pub fn take_stage_contexts(&mut self, view: View) -> (Context, Context, bool) {
+        let now = (self.clock)();
+        let sync_due = self.synced.is_none_or(|at| now - at >= SYNC_EVERY);
+        if sync_due {
+            self.synced = Some(now);
+        }
+        self.stats.begin(now);
+        self.settle_pad();
+        let mut focused = self.context(view);
+        self.typing = focused.input.type_text(&self.typing).to_owned();
+        self.input.wheel = [0.0, 0.0];
+        self.pressed.clear();
+        for held in std::mem::take(&mut self.late) {
+            self.set(held, false);
+        }
+        let base = Context {
+            time: focused.time,
+            window: focused.window,
+            scale: focused.scale,
+            ..Context::default()
+        };
+        self.shown = true;
+        self.resting = false;
+        (focused, base, sync_due)
     }
 
     /// One frame: syncs disk changes (every [`SYNC_EVERY`] seconds, every

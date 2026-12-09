@@ -36,7 +36,7 @@ const fn part(
 
 /// Every part of the envelope: what a request carries beside its
 /// operation's fields, what an answer carries, and what an error may.
-pub const PARTS: [Part; 22] = [
+pub const PARTS: [Part; 23] = [
     part(
         "op",
         "request",
@@ -48,6 +48,12 @@ pub const PARTS: [Part; 22] = [
         "request",
         "value",
         "Anything; the answer carries it back as it was sent, to pair them.",
+    ),
+    part(
+        "universe",
+        "request",
+        "string",
+        "Optional Multiverse branch name to route a scene operation to without moving `HEAD`; forked branches auto-isolate on `compose`.",
     ),
     part(
         "id",

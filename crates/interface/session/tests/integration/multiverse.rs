@@ -251,3 +251,165 @@ output backdrop <- atlas.result;
         let _ = status_after_drop;
     }
 }
+
+#[test]
+fn full_topology_multiverse_stage_runs_four_distinct_games_on_all_backends() {
+    // Four completely different topologies sharing ONE Host + GPU device +
+    // IrHash pipeline cache, with intentional `KernelId` collisions (`game.draw@1`
+    // defined with different laws across worlds!) and input focus verification.
+    let world_main = r#"
+kernel game.draw@1 {
+    requires { field.write; input.read; }
+    output result: Image;
+    compute {
+        let boost = if pointer_down() { 0.25 } else { 0.0 };
+        return vec4(0.85, 0.20 + boost, 0.10, 1.0);
+    }
+}
+node view: game.draw@1 { domain = vec2(16, 16); }
+output result <- view.result;
+"#;
+
+    let world_sand = r#"
+kernel game.draw@1 {
+    requires { field.write; input.read; }
+    output result: Image;
+    compute {
+        let boost = if pointer_down() { 0.30 } else { 0.0 };
+        return vec4(0.10, 0.75, 0.85 - boost, 1.0);
+    }
+}
+node sand_pass: game.draw@1 { domain = vec2(16, 16); }
+output result <- sand_pass.result;
+"#;
+
+    let world_sdf = r#"
+kernel sdf.clay@1 {
+    requires { field.write; input.read; }
+    output result: Image;
+    compute {
+        let boost = if pointer_down() { 0.40 } else { 0.0 };
+        return vec4(0.15 + boost, 0.85, 0.30, 1.0);
+    }
+}
+node clay: sdf.clay@1 { domain = vec2(16, 16); }
+output result <- clay.result;
+"#;
+
+    let world_mech = r#"
+kernel mech.drill@1 {
+    requires { field.write; input.read; }
+    output result: Image;
+    compute {
+        let boost = if pointer_down() { 0.35 } else { 0.0 };
+        return vec4(0.65, 0.20, 0.90 - boost, 1.0);
+    }
+}
+node drill: mech.drill@1 { domain = vec2(16, 16); }
+output result <- drill.result;
+"#;
+
+    for (backend_name, runtime) in three_backend_runtimes() {
+        let store = Arc::new(Memory::default());
+        let root = PathBuf::from("/stage/main/scene.esn");
+        store.write(&root, world_main.as_bytes()).unwrap();
+        let mut session = Session::open_in(store, &root, None, runtime);
+        session.sync();
+
+        for (name, src) in [
+            ("dig_sand", world_sand),
+            ("dig_sdf", world_sdf),
+            ("dig_mech", world_mech),
+        ] {
+            session
+                .universe_spawn(entelechy_session::UniverseSpawnRequest {
+                    name: name.to_owned(),
+                    text: Some(src.to_owned()),
+                    stage: true,
+                    ..Default::default()
+                })
+                .unwrap_or_else(|e| panic!("{backend_name}: spawn `{name}` failed: {e}"));
+        }
+
+        assert!(
+            session.stage_is_active(),
+            "{backend_name}: stage must be active"
+        );
+        let st = session.stage_status();
+        assert_eq!(
+            (st.cols, st.rows),
+            (2, 2),
+            "{backend_name}: 4 worlds = 2x2 grid"
+        );
+        assert_eq!(st.tiles.len(), 4);
+
+        // Focus tile 2 (`dig_sdf`) and press pointer_down in `focused_ctx` ONLY!
+        session.stage_focus_index(2).unwrap();
+        let mut focused_ctx = Context {
+            time: 0.1,
+            ..Context::default()
+        };
+        focused_ctx.input.pointer_down = true;
+        let base_ctx = Context {
+            time: 0.1,
+            ..Context::default()
+        };
+
+        let frame = session.evaluate_stage_frame(&focused_ctx, &base_ctx, 640, 360, 1.0);
+        assert_eq!(frame.tiles.len(), 4);
+        assert_eq!(frame.focused_index, 2);
+        assert!(frame.focused_report.is_some());
+
+        // Inspect pixel 0 of all 4 tiles:
+        // - tile 0 (`main`, unfocused): (0.85, 0.20, 0.10) — no pointer_down boost!
+        // - tile 1 (`dig_sand`, unfocused): (0.10, 0.75, 0.85) — same `game.draw@1` id, ZERO collision!
+        // - tile 2 (`dig_sdf`, FOCUSED): (0.55, 0.85, 0.30) — received pointer_down boost (+0.40)!
+        // - tile 3 (`dig_mech`, unfocused): (0.65, 0.20, 0.90) — no pointer_down boost!
+        let expected = [
+            [0.85f32, 0.20, 0.10],
+            [0.10f32, 0.75, 0.85],
+            [0.55f32, 0.85, 0.30],
+            [0.65f32, 0.20, 0.90],
+        ];
+        for (idx, tile) in frame.tiles.iter().enumerate() {
+            assert!(
+                tile.error.is_none(),
+                "{backend_name}: tile {idx} ({}) errored: {:?}",
+                tile.branch,
+                tile.error
+            );
+            let h = tile.picture.expect("tile produced picture Handle");
+            let img = session.picture(h).expect("read tile image");
+            let px = img.pixels()[0];
+            for c in 0..3 {
+                assert!(
+                    (px[c] - expected[idx][c]).abs() < 1e-3,
+                    "{backend_name}: tile {idx} ({}) channel {c} expected {}, got {px:?}",
+                    tile.branch,
+                    expected[idx][c]
+                );
+            }
+        }
+
+        // Switch background mode to Frozen and confirm unfocused tiles reuse
+        // cached handles cleanly without error.
+        session.stage_toggle_background();
+        assert_eq!(
+            session.stage_background(),
+            entelechy_session::StageBackground::Frozen
+        );
+        let frozen_frame = session.evaluate_stage_frame(&focused_ctx, &base_ctx, 640, 360, 1.0);
+        assert_eq!(frozen_frame.tiles.len(), 4);
+        assert_eq!(frozen_frame.tiles[0].picture, frame.tiles[0].picture);
+        assert_eq!(frozen_frame.tiles[1].picture, frame.tiles[1].picture);
+
+        // Switch HEAD back to `main`, then drop all 3 spawned worlds and verify
+        // stage deactivates & cleans up.
+        session.universe_checkout("main", false).unwrap();
+        for name in ["dig_sand", "dig_sdf", "dig_mech"] {
+            session.universe_drop(name).unwrap();
+        }
+        assert!(!session.stage_is_active());
+        session.multiverse_clear();
+    }
+}

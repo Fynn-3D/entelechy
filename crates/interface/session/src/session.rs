@@ -1587,6 +1587,10 @@ impl Session {
         }
     }
 
+    pub(crate) fn clear_finish_used_key(&mut self) {
+        self.finish_used_key = None;
+    }
+
     /// Compact summary of the active multiverse HEAD, if initialized.
     pub fn multiverse_head(
         &self,

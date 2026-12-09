@@ -26,6 +26,7 @@ mod clocked;
 mod devices;
 mod memory;
 pub mod multiverse;
+pub mod multiverse_stage;
 #[cfg(feature = "documents")]
 mod observe;
 #[cfg(feature = "documents")]
@@ -77,7 +78,11 @@ pub use entelechy_ir::proof::{
 pub use multiverse::{
     DEFAULT_BRANCH, KernelAlphaEquiv, KernelDiff, MultiverseSharing, MultiverseStatus,
     MultiverseTree, StateDivergence, UniverseDiff, UniverseDropResult, UniverseId, UniverseNode,
-    UniverseStepResult, UniverseSummary,
+    UniverseSaveResult, UniverseSpawnRequest, UniverseStepResult, UniverseSummary,
+};
+pub use multiverse_stage::{
+    MAX_STAGE_TILES, StageBackground, StageConfig, StageFrame, StageStatus, StageTileFrame,
+    StageTileSummary, stage_grid,
 };
 #[cfg(feature = "documents")]
 pub use options::{SessionOptions, environment_packages};

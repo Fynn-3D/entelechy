@@ -92,9 +92,41 @@ fn respond_parsed(session: &mut Session, parsed: &Result<(Json, Json), Json>) ->
 const RUNS_THE_SCENE: [&str; 6] = ["evaluate", "read", "write", "trace", "grad", "universe"];
 
 /// Handles one request by the function for the operation it names.
+///
+/// When the request carries `"universe": "<branch>"`, executes the operation
+/// inside that branch's isolated workspace (auto-isolating forked branches on
+/// `compose`) and restores `HEAD` atomically before returning.
 pub fn handle(session: &mut Session, request: &Json) -> Result<Json, Json> {
     ops::check(request)?;
+    let target_universe = request
+        .get("universe")
+        .and_then(Json::as_str)
+        .map(str::to_owned);
     let request = Request::new(request)?;
+    if let Some(branch) = target_universe {
+        let isolate_for_compose = request.op() == "compose";
+        return session
+            .with_universe(&branch, isolate_for_compose, |scoped| {
+                handle_inner(scoped, &request)
+            })
+            .map_err(wire::failure)?;
+    }
+    let head_to_isolate = (request.op() == "compose")
+        .then(|| {
+            session
+                .multiverse_head()
+                .and_then(|(b, _, _, _, _)| b.filter(|name| *name != "main").map(str::to_owned))
+        })
+        .flatten();
+    if let Some(head_branch) = head_to_isolate {
+        session
+            .ensure_branch_isolated(&head_branch)
+            .map_err(wire::failure)?;
+    }
+    handle_inner(session, &request)
+}
+
+fn handle_inner(session: &mut Session, request: &Request) -> Result<Json, Json> {
     // What runs or reads the scene is refused while none is loaded,
     // saying why and what to do.
     if RUNS_THE_SCENE.contains(&request.op())
@@ -108,21 +140,21 @@ pub fn handle(session: &mut Session, request: &Json) -> Result<Json, Json> {
     match request.op() {
         "status" => inspect::status(session),
         "kernels" => inspect::kernels(session),
-        "catalog" => inspect::catalog(session, &request),
-        "kernel" => inspect::kernel(session, &request),
+        "catalog" => inspect::catalog(session, request),
+        "kernel" => inspect::kernel(session, request),
         "graph" => inspect::graph(session),
-        "document" => inspect::document(session, &request),
-        "history" => inspect::history(session, &request),
-        "help" => inspect::help(&request),
-        "compose" => create::compose(session, &request),
-        "trial" => trial::trial(session, &request),
+        "document" => inspect::document(session, request),
+        "history" => inspect::history(session, request),
+        "help" => inspect::help(request),
+        "compose" => create::compose(session, request),
+        "trial" => trial::trial(session, request),
         "sync" => create::sync(session),
-        "prepare" => create::prepare(session, &request),
-        "publish" => create::publish(session, &request),
-        "retire" => create::retire(session, &request),
-        "param" => create::param(session, &request),
-        "evaluate" => run::evaluate(session, &request),
-        "reset" => run::reset(session, &request),
+        "prepare" => create::prepare(session, request),
+        "publish" => create::publish(session, request),
+        "retire" => create::retire(session, request),
+        "param" => create::param(session, request),
+        "evaluate" => run::evaluate(session, request),
+        "reset" => run::reset(session, request),
         // A window's clock is its own (the Player answers this); a serve's
         // is its caller's.
         "pause" => Err(wire::failure(
@@ -132,18 +164,18 @@ pub fn handle(session: &mut Session, request: &Json) -> Result<Json, Json> {
         "open" => Err(wire::failure(
             "`open` switches the scene of a running `entelechy-player --serve` window; headless `entelechy serve` holds one scene (use `compose` to replace it or `entelechy mcp` with `local: true` to open another)".to_owned(),
         )),
-        "read" => fields::read(session, &request),
-        "snapshot" => fields::snapshot(session, &request),
-        "restore" => fields::restore(session, &request),
-        "write" => fields::write(session, &request),
-        "trace" => fields::trace(session, &request),
-        "grad" => grad::grad(session, &request),
-        "universe" => universe::universe(session, &request),
-        "prove" => prove::prove(session, &request),
-        "solve" => solve::solve(session, &request),
-        "pin" => fields::pin(session, &request),
-        "unpin" => fields::unpin(session, &request),
-        "attention" => attention::handle_headless(session, &request),
+        "read" => fields::read(session, request),
+        "snapshot" => fields::snapshot(session, request),
+        "restore" => fields::restore(session, request),
+        "write" => fields::write(session, request),
+        "trace" => fields::trace(session, request),
+        "grad" => grad::grad(session, request),
+        "universe" => universe::universe(session, request),
+        "prove" => prove::prove(session, request),
+        "solve" => solve::solve(session, request),
+        "pin" => fields::pin(session, request),
+        "unpin" => fields::unpin(session, request),
+        "attention" => attention::handle_headless(session, request),
         "quit" => Ok(json!({ "bye": true })),
         other => {
             let near = entelechy_language::nearest(other, ops::names());
@@ -4210,5 +4242,359 @@ kernel race.step@1 {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Four completely different architectural variants of one game ("Dig")
+    /// coexist inside ONE Session: isolated CoW `fork`, auto-isolated plain
+    /// `fork` on `compose`, envelope `"universe"` routing leaving `HEAD` and
+    /// disk untouched, 2x2 live `stage`, batch `step`, cross-workspace atomic
+    /// `merge` of the winner into `main`, disk `save`, and clean `drop` GC.
+    #[test]
+    fn parallel_multiverse_four_dig_variants_compose_stage_merge_and_save_over_protocol() {
+        let dir = std::env::temp_dir().join(format!(
+            "entelechy-protocol-dig-multiverse-{}",
+            std::process::id()
+        ));
+        let save_dir = std::env::temp_dir().join(format!(
+            "entelechy-protocol-dig-saved-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&save_dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let base_scene = "\
+node dig_voxel: kernel {\n\
+    requires { field.write; }\n\
+    output result: Image;\n\
+    domain = vec2(8, 8);\n\
+    compute { return vec4(0.90, 0.55, 0.15, 1.0); }\n\
+}\n\
+output result <- dig_voxel.result;\n";
+        std::fs::write(dir.join("scene.esn"), base_scene).unwrap();
+
+        let mut session = Session::open(
+            &dir.join("scene.esn"),
+            None,
+            entelechy_session::DEFAULT_BUDGET_WORDS,
+        );
+        session.sync();
+
+        // Fork 3 sibling architectures of "Dig":
+        // - `dig_sand` & `dig_sdf` explicitly isolated + mounted on the stage
+        // - `dig_mech` plain fork (NOT isolated up front) to prove auto-isolation on `compose`!
+        let f_sand = handle(
+            &mut session,
+            &json!({ "op": "universe", "action": "fork", "name": "dig_sand", "isolate": true, "stage": true }),
+        )
+        .expect("fork dig_sand");
+        assert_eq!(f_sand["isolated"], true);
+        assert_eq!(f_sand["staged"], true);
+
+        handle(
+            &mut session,
+            &json!({ "op": "universe", "action": "fork", "name": "dig_sdf", "isolate": true, "stage": true }),
+        )
+        .expect("fork dig_sdf");
+        let f_mech = handle(
+            &mut session,
+            &json!({ "op": "universe", "action": "fork", "name": "dig_mech" }),
+        )
+        .expect("fork dig_mech");
+        assert_eq!(f_mech["isolated"], false);
+
+        // Concurrently rewrite EACH branch's full topology via envelope `"universe"` routing!
+        let sand_scene = "\
+node sand_grid: kernel {\n\
+    requires { field.write; }\n\
+    output result: Image;\n\
+    domain = vec2(8, 8);\n\
+    compute { return vec4(0.10, 0.80, 0.90, 1.0); }\n\
+}\n\
+output result <- sand_grid.result;\n";
+        let sdf_scene = "\
+node clay_sdf: kernel {\n\
+    requires { field.write; }\n\
+    output result: Image;\n\
+    domain = vec2(8, 8);\n\
+    compute { return vec4(0.20, 0.90, 0.35, 1.0); }\n\
+}\n\
+output result <- clay_sdf.result;\n";
+        let mech_scene = "\
+node mech_drill: kernel {\n\
+    requires { field.write; }\n\
+    output result: Image;\n\
+    domain = vec2(8, 8);\n\
+    compute { return vec4(0.70, 0.25, 0.95, 1.0); }\n\
+}\n\
+output result <- mech_drill.result;\n";
+
+        handle(
+            &mut session,
+            &json!({ "op": "compose", "universe": "dig_sand", "text": sand_scene }),
+        )
+        .expect("compose dig_sand");
+        handle(
+            &mut session,
+            &json!({ "op": "compose", "universe": "dig_sdf", "text": sdf_scene }),
+        )
+        .expect("compose dig_sdf");
+        handle(
+            &mut session,
+            &json!({ "op": "compose", "universe": "dig_mech", "text": mech_scene }),
+        )
+        .expect("compose dig_mech auto-isolates");
+
+        // Verify disk on `main` is completely untouched and HEAD stayed on `main`.
+        assert_eq!(
+            std::fs::read_to_string(dir.join("scene.esn")).unwrap(),
+            base_scene,
+            "isolated parallel edits must never mutate main on disk"
+        );
+        let status = handle(
+            &mut session,
+            &json!({ "op": "universe", "action": "status" }),
+        )
+        .expect("universe status");
+        assert_eq!(status["head"]["branch"], "main");
+        assert_eq!(
+            status["branches"]["dig_mech"]["isolated"], true,
+            "plain fork must auto-isolate on compose"
+        );
+
+        // Stage all 4 worlds into a 2x2 live split-screen grid.
+        let stage = handle(
+            &mut session,
+            &json!({
+                "op": "universe",
+                "action": "stage",
+                "branches": ["main", "dig_sand", "dig_sdf", "dig_mech"],
+                "focus": "dig_sdf"
+            }),
+        )
+        .expect("stage 4 dig variants");
+        assert_eq!(stage["active"], true);
+        assert_eq!(stage["cols"], 2);
+        assert_eq!(stage["rows"], 2);
+        assert_eq!(stage["focused_branch"], "dig_sdf");
+
+        // Batch-step two variants in one call.
+        let stepped = handle(
+            &mut session,
+            &json!({
+                "op": "universe",
+                "action": "step",
+                "branches": ["dig_sand", "dig_sdf"],
+                "steps": 3
+            }),
+        )
+        .expect("batch step");
+        assert_eq!(stepped["batch"], true);
+        assert_eq!(stepped["results"].as_array().unwrap().len(), 2);
+
+        // Read each variant's output via `"universe"` routing and confirm distinct colors!
+        for (branch, want_r, want_g) in [
+            ("main", 0.90f64, 0.55f64),
+            ("dig_sand", 0.10, 0.80),
+            ("dig_sdf", 0.20, 0.90),
+            ("dig_mech", 0.70, 0.25),
+        ] {
+            handle(
+                &mut session,
+                &json!({ "op": "evaluate", "universe": branch }),
+            )
+            .expect("eval variant");
+            let read = handle(
+                &mut session,
+                &json!({ "op": "read", "universe": branch, "output": "result", "from": 0, "count": 1 }),
+            )
+            .expect("read variant");
+            let r = read["values"][0][0].as_f64().unwrap();
+            let g = read["values"][0][1].as_f64().unwrap();
+            assert!(
+                (r - want_r).abs() < 1e-3 && (g - want_g).abs() < 1e-3,
+                "variant `{branch}` expected ({want_r}, {want_g}), got ({r}, {g})"
+            );
+        }
+
+        // Save `dig_sand` cleanly to a brand-new project directory on disk.
+        let saved = handle(
+            &mut session,
+            &json!({
+                "op": "universe",
+                "action": "save",
+                "target": "dig_sand",
+                "dir": save_dir.display().to_string()
+            }),
+        )
+        .expect("save dig_sand");
+        assert_eq!(saved["branch"], "dig_sand");
+        let saved_text = std::fs::read_to_string(save_dir.join("scene.esn")).unwrap();
+        assert!(saved_text.contains("sand_grid"), "saved file: {saved_text}");
+
+        // Atomically merge winning topology (`dig_sdf`) into `main`.
+        handle(
+            &mut session,
+            &json!({ "op": "universe", "action": "merge", "from": "dig_sdf", "into": "main", "checkout": true }),
+        )
+        .expect("merge dig_sdf into main");
+        handle(&mut session, &json!({ "op": "evaluate" })).expect("eval merged main");
+        let merged_read = handle(
+            &mut session,
+            &json!({ "op": "read", "output": "result", "from": 0, "count": 1 }),
+        )
+        .expect("read merged main");
+        assert!(
+            (merged_read["values"][0][1].as_f64().unwrap() - 0.90).abs() < 1e-3,
+            "merged main should now render dig_sdf green channel 0.90: {merged_read}"
+        );
+
+        // Verify MCP tool schemas expose envelope `"universe"` on scene ops
+        // and all new actions on `universe`.
+        let tools = crate::mcp::protocol_tools();
+        for op_name in ["compose", "publish", "evaluate", "read", "status", "graph"] {
+            let tool = tools.iter().find(|t| t.name == op_name).unwrap();
+            assert!(
+                tool.input_schema["properties"].get("universe").is_some(),
+                "MCP tool `{op_name}` must expose `universe` routing field"
+            );
+        }
+
+        // Drop all experimental branches cleanly.
+        for b in ["dig_sand", "dig_sdf", "dig_mech"] {
+            handle(
+                &mut session,
+                &json!({ "op": "universe", "action": "drop", "target": b }),
+            )
+            .expect("drop branch");
+        }
+        let final_stage = handle(
+            &mut session,
+            &json!({ "op": "universe", "action": "stage" }),
+        )
+        .expect("stage status");
+        assert_eq!(final_stage["active"], false);
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&save_dir);
+    }
+
+    /// Two completely independent mini-games in separate disk directories that
+    /// BOTH define `game.step@1` with conflicting laws run and edit concurrently
+    /// inside one `Session` with zero `KernelId` collision and zero cross-folder
+    /// disk interference.
+    #[test]
+    fn parallel_independent_minigames_with_conflicting_kernel_ids_and_isolated_dirs() {
+        let root_tmp = std::env::temp_dir().join(format!(
+            "entelechy-protocol-minigames-{}",
+            std::process::id()
+        ));
+        let dig_dir = root_tmp.join("game_dig");
+        let rhythm_dir = root_tmp.join("game_rhythm");
+        let _ = std::fs::remove_dir_all(&root_tmp);
+        std::fs::create_dir_all(&dig_dir).unwrap();
+        std::fs::create_dir_all(&rhythm_dir).unwrap();
+
+        let dig_v1 = "\
+kernel game.step@1 {\n\
+    requires { field.write; }\n\
+    output result: Image;\n\
+    compute { return vec4(0.80, 0.40, 0.10, 1.0); }\n\
+}\n\
+node view: game.step@1 { domain = vec2(8, 8); }\n\
+output result <- view.result;\n";
+        let rhythm_v1 = "\
+kernel game.step@1 {\n\
+    requires { field.write; }\n\
+    output result: Image;\n\
+    compute { return vec4(0.15, 0.25, 0.95, 1.0); }\n\
+}\n\
+node view: game.step@1 { domain = vec2(8, 8); }\n\
+output result <- view.result;\n";
+        std::fs::write(dig_dir.join("scene.esn"), dig_v1).unwrap();
+        std::fs::write(rhythm_dir.join("scene.esn"), rhythm_v1).unwrap();
+
+        let mut session = Session::open(
+            &dig_dir.join("scene.esn"),
+            None,
+            entelechy_session::DEFAULT_BUDGET_WORDS,
+        );
+        session.sync();
+
+        // Spawn the second independent project from its own directory into the same Session.
+        let spawned = handle(
+            &mut session,
+            &json!({
+                "op": "universe",
+                "action": "spawn",
+                "name": "rhythm",
+                "scene": rhythm_dir.join("scene.esn").display().to_string(),
+                "stage": true
+            }),
+        )
+        .expect("spawn rhythm game");
+        assert_eq!(spawned["branch"], "rhythm");
+        assert_eq!(spawned["stage"]["active"], true);
+        assert_eq!(spawned["stage"]["cols"], 2);
+        assert_eq!(spawned["stage"]["rows"], 1);
+
+        // Edit `rhythm` directly on disk via `"universe": "rhythm"` without touching `game_dig`!
+        let rhythm_v2 = "\
+kernel game.step@1 {\n\
+    requires { field.write; }\n\
+    output result: Image;\n\
+    compute { return vec4(0.95, 0.10, 0.85, 1.0); }\n\
+}\n\
+node view: game.step@1 { domain = vec2(8, 8); }\n\
+output result <- view.result;\n";
+        handle(
+            &mut session,
+            &json!({ "op": "compose", "universe": "rhythm", "text": rhythm_v2 }),
+        )
+        .expect("compose rhythm");
+
+        assert_eq!(
+            std::fs::read_to_string(dig_dir.join("scene.esn")).unwrap(),
+            dig_v1,
+            "game_dig on disk must remain untouched"
+        );
+        assert_eq!(
+            std::fs::read_to_string(rhythm_dir.join("scene.esn")).unwrap(),
+            rhythm_v2,
+            "game_rhythm on disk must persist its own edit"
+        );
+
+        // Verify both independent games render their own conflicting `game.step@1` cleanly!
+        handle(
+            &mut session,
+            &json!({ "op": "evaluate", "universe": "main" }),
+        )
+        .unwrap();
+        let dig_px = handle(
+            &mut session,
+            &json!({ "op": "read", "universe": "main", "from": 0, "count": 1 }),
+        )
+        .unwrap();
+        handle(
+            &mut session,
+            &json!({ "op": "evaluate", "universe": "rhythm" }),
+        )
+        .unwrap();
+        let rhythm_px = handle(
+            &mut session,
+            &json!({ "op": "read", "universe": "rhythm", "from": 0, "count": 1 }),
+        )
+        .unwrap();
+
+        assert!(
+            (dig_px["values"][0][0].as_f64().unwrap() - 0.80).abs() < 1e-3,
+            "dig must keep r=0.80, got {dig_px}"
+        );
+        assert!(
+            (rhythm_px["values"][0][2].as_f64().unwrap() - 0.85).abs() < 1e-3,
+            "rhythm must render updated b=0.85, got {rhythm_px}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root_tmp);
     }
 }

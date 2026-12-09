@@ -42,7 +42,8 @@ pub(crate) fn delivery_tools() -> Vec<ToolSpec> {
                     "dir": { "type": "string", "description": "Destination project directory. Required for pure-memory empty-stage sessions; omit on a disk-backed scene to flush live `publish`ed Kernels in place." },
                     "overwrite": { "type": "boolean", "description": "Allow overwriting an existing scene in `dir` (default false)." },
                     "open": { "type": "boolean", "description": "After writing to a new `dir`, switch the active session / attached live Player onto the saved scene (default true)." },
-                    "include_published": { "type": "boolean", "description": "Fold live in-memory `publish`ed Kernels cleanly back into their owning `.ent`/`.esn` documents (default true)." }
+                    "include_published": { "type": "boolean", "description": "Fold live in-memory `publish`ed Kernels cleanly back into their owning `.ent`/`.esn` documents (default true)." },
+                    "universe": { "type": "string", "description": "Optional Multiverse branch name to materialize to `dir` (or its own directory) without disturbing HEAD." }
                 },
                 "additionalProperties": false
             }),
@@ -75,6 +76,7 @@ pub(crate) fn delivery_tools() -> Vec<ToolSpec> {
                 "type": "object",
                 "properties": {
                     "scene": { "type": "string", "description": "Optional `.esn`, `.replay`, `.ent`, `.json` organ, or project folder to load (opens an empty resting stage when omitted)." },
+                    "scenes": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 9, "description": "Optional list of `.esn` scenes or project folders (up to 9) to launch side-by-side on the live split-screen Multiverse Stage sharing one GPU device." },
                     "organ": { "type": "string", "description": "Optional Creation Organ id (from `ENTELECHY_ORGANS`) or `.json`/directory path to mount read-only under a writable overlay." },
                     "window": { "type": "array", "items": { "type": "integer" }, "minItems": 2, "maxItems": 2, "description": "Initial logical window size [width, height], e.g. [1152, 648]." },
                     "backend": { "type": "string", "enum": ["gpu", "jit", "cpu", "best"], "description": "Execution backend (default `best`)." },
@@ -239,6 +241,18 @@ impl LocalMcpHost {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
+        if let Some(branch) = args
+            .get("universe")
+            .and_then(Json::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let mut req = json!({ "action": "save", "target": branch });
+            if let Some(dir) = &dir_arg {
+                req["dir"] = json!(dir.display().to_string());
+            }
+            return self.dispatch_protocol("universe", &req);
+        }
 
         let snap = self.dispatch_protocol(
             "document",
@@ -850,13 +864,38 @@ impl LocalMcpHost {
             .and_then(Json::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        let scenes: Option<Vec<String>> = match args.get("scenes").and_then(Json::as_array) {
+            Some(list) => {
+                let mut out = Vec::with_capacity(list.len());
+                for item in list {
+                    let s = item
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(
+                            || json!({ "message": "`scenes` entries must be non-empty strings" }),
+                        )?;
+                    out.push(s.to_owned());
+                }
+                if out.is_empty() || out.len() > 9 {
+                    return Err(json!({ "message": "`scenes` takes 1 to 9 scene paths" }));
+                }
+                Some(out)
+            }
+            None => None,
+        };
         let organ = args
             .get("organ")
             .and_then(Json::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        if scene.is_some() && organ.is_some() {
-            return Err(json!({ "message": "`player` takes `scene` or `organ`, not both" }));
+        let mode_count = usize::from(scene.is_some())
+            + usize::from(scenes.is_some())
+            + usize::from(organ.is_some());
+        if mode_count > 1 {
+            return Err(
+                json!({ "message": "`player` takes at most one of `scene`, `scenes`, or `organ`" }),
+            );
         }
 
         // Reuse an already-attached live Player unless `new_window: true`.
@@ -866,6 +905,42 @@ impl LocalMcpHost {
                     let mut switched = self.call_organ(&json!({ "mount": organ_spec }))?;
                     if let Some(obj) = switched.as_object_mut() {
                         obj.insert("reused".to_owned(), json!(true));
+                    }
+                    return Ok(switched);
+                }
+                if let Some(scene_list) = &scenes {
+                    let mut switched = self.call_open(&json!({ "scene": scene_list[0] }))?;
+                    let mut spawned = Vec::new();
+                    for (idx, extra) in scene_list.iter().enumerate().skip(1) {
+                        let stem = Path::new(extra)
+                            .parent()
+                            .filter(|_| {
+                                Path::new(extra)
+                                    .file_name()
+                                    .is_some_and(|f| f == "scene.esn")
+                            })
+                            .and_then(|p| p.file_name())
+                            .or_else(|| Path::new(extra).file_stem())
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| format!("u{}", idx + 1));
+                        let name = format!("{stem}_{idx}");
+                        let res = self.dispatch_protocol(
+                            "universe",
+                            &json!({
+                                "action": "spawn",
+                                "name": name,
+                                "scene": extra,
+                                "stage": true,
+                            }),
+                        )?;
+                        spawned.push(res);
+                    }
+                    if let Some(obj) = switched.as_object_mut() {
+                        obj.insert("reused".to_owned(), json!(true));
+                        if !spawned.is_empty() {
+                            obj.insert("spawned".to_owned(), Json::Array(spawned));
+                        }
                     }
                     return Ok(switched);
                 }
@@ -896,6 +971,10 @@ impl LocalMcpHost {
         let mut cmd = Command::new(&exe);
         if let Some(organ_spec) = organ {
             cmd.args(["--organ", organ_spec]);
+        } else if let Some(scene_list) = &scenes {
+            for s in scene_list {
+                cmd.arg(s);
+            }
         } else if let Some(scene_path) = scene {
             cmd.arg(scene_path);
         }

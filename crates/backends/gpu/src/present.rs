@@ -81,7 +81,8 @@ struct Frame {
     flags: vec4<f32>,
     // x: pixel encoding (0 = wide vec4<f32>, 1 = f16, 2 = unorm8);
     // y, z: explicit overlay top-left origin in window pixels when flags.w < 0.5;
-    // w: reserved
+    // w: 1 when overlay is alpha-keyed (`(word >> 24) != 0` draws; transparent
+    //    pixels discard when `sizes.z < 0.5` for multi-tile HUD compositing)
     extra: vec4<f32>,
     // x, y: AI co-creation attention reticle center in physical window pixels;
     // z: outer ring radius in physical window pixels;
@@ -142,10 +143,16 @@ fn fs(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let ox = select(frame.extra.y, floor((frame.sizes.x - frame.flags.y) * 0.5), frame.flags.w > 0.5);
     let oy = select(frame.extra.z, floor((frame.sizes.y - frame.flags.z) * 0.5), frame.flags.w > 0.5);
     let op = position.xy - vec2<f32>(ox, oy);
+    let keyed = frame.extra.w > 0.5;
     if (op.x >= 0.0 && op.y >= 0.0 && op.x < frame.flags.y && op.y < frame.flags.z) {
         let o = overlay[u32(op.y) * u32(frame.flags.y) + u32(op.x)];
-        let c = vec3<f32>(f32((o >> 16u) & 255u), f32((o >> 8u) & 255u), f32(o & 255u)) / 255.0;
-        return encode(c);
+        if (!keyed || ((o >> 24u) != 0u)) {
+            let c = vec3<f32>(f32((o >> 16u) & 255u), f32((o >> 8u) & 255u), f32(o & 255u)) / 255.0;
+            return encode(c);
+        }
+    }
+    if (keyed && frame.sizes.z < 0.5) {
+        discard;
     }
     let p = position.xy - frame.place.xy;
     if (p.x < 0.0 || p.y < 0.0 || p.x >= frame.place.z || p.y >= frame.place.w) {
@@ -208,6 +215,38 @@ pub struct Overlay<'a> {
     pub reticle: Option<Reticle>,
 }
 
+/// One resident GPU image drawn into a sub-rectangle of the window by
+/// [`Display::present_tiles`] with zero GPU-to-CPU readbacks.
+pub struct Tile<'a> {
+    /// Resident device image (`Session::on_device`), or `None` for a blank cell.
+    pub device: Option<&'a (dyn Any + Send + Sync)>,
+    /// Source image width in pixels.
+    pub width: u32,
+    /// Source image height in pixels.
+    pub height: u32,
+    /// Source buffer pixel encoding.
+    pub encoding: Encoding,
+    /// Target sub-rectangle `(x, y, width, height)` in physical window pixels.
+    pub cell: Placement,
+    /// Optional reticle rendered inside this tile (for the focused universe).
+    pub reticle: Option<Reticle>,
+}
+
+/// Fits an image of `(width, height)` inside `cell`, preserving aspect ratio
+/// and centering it within `cell`.
+pub fn placement_in(width: u32, height: u32, cell: Placement) -> Placement {
+    if width == 0 || height == 0 || cell.width == 0 || cell.height == 0 {
+        return Placement::default();
+    }
+    let inner = placement(width, height, cell.width, cell.height);
+    Placement {
+        x: cell.x.saturating_add(inner.x),
+        y: cell.y.saturating_add(inner.y),
+        width: inner.width,
+        height: inner.height,
+    }
+}
+
 struct WgpuPresenter {
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
@@ -228,6 +267,11 @@ struct WgpuPresenter {
     overlay_scratch: Vec<u8>,
     /// Cached bind group for `(image_id, overlay_gen)` (`image_id == 0` is `blank`).
     bind_group: Option<(u64, u64, wgpu::BindGroup)>,
+    /// Per-tile uniform buffers for multi-universe [`Display::present_tiles`].
+    tile_uniforms: Vec<wgpu::Buffer>,
+    /// Cached per-slot bind groups `(image_id, overlay_gen, bind_group)` for
+    /// multi-tile presentation (last slot holds the alpha-keyed HUD overlay pass).
+    tile_bind_groups: Vec<Option<(u64, u64, wgpu::BindGroup)>>,
 }
 
 impl Drop for WgpuPresenter {
@@ -236,6 +280,9 @@ impl Drop for WgpuPresenter {
             self.uniform.destroy();
             self.blank.destroy();
             self.overlay.destroy();
+            for buf in &self.tile_uniforms {
+                buf.destroy();
+            }
         }
     }
 }
@@ -358,6 +405,35 @@ impl Display {
             _ => Err("presenter belongs to a different GPU driver".to_string()),
         }
     }
+    /// Draws multiple resident GPU images into sub-rectangles of the window in
+    /// one render pass without reading any tile back to the CPU.
+    ///
+    /// When `overlay` is provided, its pixels are alpha-keyed (`(word >> 24) != 0`
+    /// draws `0x00RRGGBB`, `0` stays transparent) and composited over every tile
+    /// in the same pass so grid hairlines, active-universe borders, and labels
+    /// render at 60 FPS with zero readbacks. Returns the letterboxed placement
+    /// of each tile (or `None` if the swapchain skipped this frame).
+    pub fn present_tiles(
+        &self,
+        presenter: &mut Presenter,
+        tiles: &[Tile<'_>],
+        window_width: u32,
+        window_height: u32,
+        overlay: Option<Overlay<'_>>,
+    ) -> Result<Option<Vec<Placement>>, String> {
+        match (&self.0, &mut presenter.0) {
+            (DisplayDriver::Wgpu(d), PresenterDriver::Wgpu(p)) => {
+                d.present_tiles(p, tiles, window_width, window_height, overlay)
+            }
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            (DisplayDriver::WebGl(_), PresenterDriver::WebGl(_)) => {
+                let _ = (tiles, window_width, window_height, overlay);
+                Err("multi-tile presentation is not supported on WebGL2".to_string())
+            }
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            _ => Err("presenter belongs to a different GPU driver".to_string()),
+        }
+    }
 }
 
 impl WgpuDisplay {
@@ -470,6 +546,8 @@ impl WgpuDisplay {
             overlay_key: None,
             overlay_scratch: Vec::new(),
             bind_group: None,
+            tile_uniforms: Vec::new(),
+            tile_bind_groups: Vec::new(),
         })
     }
 
@@ -694,6 +772,313 @@ impl WgpuDisplay {
         Ok(Some(placement))
     }
 
+    fn upload_overlay(&self, presenter: &mut WgpuPresenter, overlay: Option<Overlay<'_>>) {
+        let Some(o) = overlay else {
+            return;
+        };
+        if o.pixels.is_empty() {
+            return;
+        }
+        let byte_len = o.pixels.len() * 4;
+        let needed = (byte_len.max(16) as u64).div_ceil(16) * 16;
+        if needed > presenter.overlay.size() {
+            let grown = needed.next_power_of_two().max(4096);
+            let next = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("blit overlay"),
+                size: grown,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            presenter.bind_group = None;
+            for slot in &mut presenter.tile_bind_groups {
+                *slot = None;
+            }
+            let old = std::mem::replace(&mut presenter.overlay, next);
+            crate::wait::discard(old);
+            presenter.overlay_gen = presenter.overlay_gen.wrapping_add(1);
+            presenter.overlay_key = None;
+        }
+        let key = (o.width, o.height, hash_overlay_pixels(o.pixels));
+        if presenter.overlay_key != Some(key) {
+            presenter.overlay_scratch.clear();
+            presenter.overlay_scratch.reserve(byte_len);
+            for &p in o.pixels {
+                presenter
+                    .overlay_scratch
+                    .extend_from_slice(&p.to_le_bytes());
+            }
+            self.queue
+                .write_buffer(&presenter.overlay, 0, &presenter.overlay_scratch);
+            presenter.overlay_key = Some(key);
+        }
+    }
+
+    fn present_tiles(
+        &self,
+        presenter: &mut WgpuPresenter,
+        tiles: &[Tile<'_>],
+        window_width: u32,
+        window_height: u32,
+        overlay: Option<Overlay<'_>>,
+    ) -> Result<Option<Vec<Placement>>, String> {
+        let _ = self.batch.flush();
+        let (gpu_device, queue) = (&self.device, &self.queue);
+        if (presenter.config.width, presenter.config.height) != (window_width, window_height)
+            && window_width > 0
+            && window_height > 0
+        {
+            presenter.config.width = window_width;
+            presenter.config.height = window_height;
+            presenter.surface.configure(gpu_device, &presenter.config);
+        }
+
+        // Resolve every tile buffer up front before acquiring the swapchain texture.
+        struct ResolvedTile<'a> {
+            image: Option<(u64, &'a wgpu::Buffer)>,
+            enc: f32,
+            width: u32,
+            height: u32,
+            cell: Placement,
+            placed: Placement,
+            reticle: Option<Reticle>,
+        }
+        let mut resolved = Vec::with_capacity(tiles.len());
+        let mut placements = Vec::with_capacity(tiles.len());
+        for tile in tiles {
+            let (image, enc, placed) = match tile.device {
+                Some(dev) => {
+                    let enc = encoding_code(tile.encoding)?;
+                    let img = dev
+                        .downcast_ref::<DeviceImage>()
+                        .ok_or_else(|| "image is resident on a different backend".to_string())?;
+                    let buf = img.buffer.as_ref().ok_or_else(|| {
+                        "resident compressed texture cannot be presented directly without unpacking"
+                            .to_string()
+                    })?;
+                    let placed = placement_in(tile.width, tile.height, tile.cell);
+                    (Some((img.id, buf)), enc, placed)
+                }
+                None => (None, 0.0, Placement::default()),
+            };
+            placements.push(placed);
+            resolved.push(ResolvedTile {
+                image,
+                enc,
+                width: tile.width,
+                height: tile.height,
+                cell: tile.cell,
+                placed,
+                reticle: tile.reticle,
+            });
+        }
+
+        let texture = match presenter.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(texture)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => texture,
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+                return Ok(None);
+            }
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                presenter.surface.configure(gpu_device, &presenter.config);
+                return Ok(None);
+            }
+            other => return Err(format!("no surface texture: {other:?}")),
+        };
+
+        let has_overlay = overlay.is_some_and(|o| !o.pixels.is_empty());
+        if has_overlay {
+            self.upload_overlay(presenter, overlay);
+        }
+
+        let total_slots = resolved.len() + usize::from(has_overlay);
+        while presenter.tile_uniforms.len() < total_slots {
+            presenter.tile_uniforms.push(self.buffer(
+                "blit tile frame",
+                &[0; 80],
+                wgpu::BufferUsages::UNIFORM,
+            ));
+            presenter.tile_bind_groups.push(None);
+        }
+
+        // Upload per-tile uniforms and ensure cached bind groups.
+        let srgb = presenter.srgb as u8 as f32;
+        for (idx, rt) in resolved.iter().enumerate() {
+            let mark = rt
+                .reticle
+                .map_or([0.0; 4], |r| [r.x, r.y, r.radius, r.alpha]);
+            let frame: [f32; 20] = [
+                window_width as f32,
+                window_height as f32,
+                rt.width as f32,
+                rt.height as f32,
+                rt.placed.x as f32,
+                rt.placed.y as f32,
+                rt.placed.width as f32,
+                rt.placed.height as f32,
+                srgb,
+                0.0,
+                0.0,
+                0.0,
+                rt.enc,
+                0.0,
+                0.0,
+                0.0,
+                mark[0],
+                mark[1],
+                mark[2],
+                mark[3],
+            ];
+            let mut frame_bytes = [0u8; 80];
+            for (chunk, &v) in frame_bytes.chunks_exact_mut(4).zip(&frame) {
+                chunk.copy_from_slice(&v.to_le_bytes());
+            }
+            queue.write_buffer(&presenter.tile_uniforms[idx], 0, &frame_bytes);
+
+            let (image_id, image_buf) = match rt.image {
+                Some((id, buf)) => (id, buf),
+                None => (0, &presenter.blank),
+            };
+            let hit = presenter.tile_bind_groups[idx]
+                .as_ref()
+                .is_some_and(|(id, ov_gen, _)| *id == image_id && *ov_gen == presenter.overlay_gen);
+            if !hit {
+                let bg = gpu_device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("entelechy tile blit"),
+                    layout: &presenter.layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: presenter.tile_uniforms[idx].as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: image_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: presenter.overlay.as_entire_binding(),
+                        },
+                    ],
+                });
+                presenter.tile_bind_groups[idx] = Some((image_id, presenter.overlay_gen, bg));
+            }
+        }
+
+        // Upload alpha-keyed overlay pass uniform (last slot).
+        if let Some(o) = overlay
+            && has_overlay
+        {
+            let ov_idx = resolved.len();
+            let (ox, oy) = o.origin.map_or((0.0, 0.0), |(x, y)| (x as f32, y as f32));
+            let frame: [f32; 20] = [
+                window_width as f32,
+                window_height as f32,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                srgb,
+                o.width as f32,
+                o.height as f32,
+                f32::from(u8::from(o.centered)),
+                0.0,
+                ox,
+                oy,
+                1.0, // alpha-keyed overlay; transparent pixels discard
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+            ];
+            let mut frame_bytes = [0u8; 80];
+            for (chunk, &v) in frame_bytes.chunks_exact_mut(4).zip(&frame) {
+                chunk.copy_from_slice(&v.to_le_bytes());
+            }
+            queue.write_buffer(&presenter.tile_uniforms[ov_idx], 0, &frame_bytes);
+            let hit = presenter.tile_bind_groups[ov_idx]
+                .as_ref()
+                .is_some_and(|(id, ov_gen, _)| *id == 0 && *ov_gen == presenter.overlay_gen);
+            if !hit {
+                let bg = gpu_device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("entelechy tile overlay"),
+                    layout: &presenter.layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: presenter.tile_uniforms[ov_idx].as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: presenter.blank.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: presenter.overlay.as_entire_binding(),
+                        },
+                    ],
+                });
+                presenter.tile_bind_groups[ov_idx] = Some((0, presenter.overlay_gen, bg));
+            }
+        }
+
+        let view = texture
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = gpu_device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("entelechy present tiles"),
+        });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("entelechy tile blit"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&presenter.pipeline);
+            for (idx, rt) in resolved.iter().enumerate() {
+                let cx = rt.cell.x.min(window_width);
+                let cy = rt.cell.y.min(window_height);
+                let cw = rt.cell.width.min(window_width.saturating_sub(cx));
+                let ch = rt.cell.height.min(window_height.saturating_sub(cy));
+                if cw == 0 || ch == 0 {
+                    continue;
+                }
+                let bg = &presenter.tile_bind_groups[idx]
+                    .as_ref()
+                    .expect("tile bind group cached")
+                    .2;
+                pass.set_scissor_rect(cx, cy, cw, ch);
+                pass.set_bind_group(0, bg, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            if has_overlay && window_width > 0 && window_height > 0 {
+                let bg = &presenter.tile_bind_groups[resolved.len()]
+                    .as_ref()
+                    .expect("overlay bind group cached")
+                    .2;
+                pass.set_scissor_rect(0, 0, window_width, window_height);
+                pass.set_bind_group(0, bg, &[]);
+                pass.draw(0..3, 0..1);
+            }
+        }
+        queue.submit(Some(encoder.finish()));
+        self.waiter_control.note_activity();
+        queue.present(texture);
+        Ok(Some(placements))
+    }
+
     /// A buffer of `contents`, as the backend makes one.
     fn buffer(&self, label: &str, contents: &[u8], usage: wgpu::BufferUsages) -> wgpu::Buffer {
         let size = (contents.len().max(16) as u64).div_ceil(16) * 16;
@@ -762,6 +1147,26 @@ mod tests {
             }
         );
         assert_eq!(placement(0, 1, 4, 4), Placement::default());
+    }
+
+    #[test]
+    fn placement_in_fits_inside_cell() {
+        let cell = Placement {
+            x: 100,
+            y: 50,
+            width: 200,
+            height: 100,
+        };
+        assert_eq!(
+            placement_in(1, 1, cell),
+            Placement {
+                x: 150,
+                y: 50,
+                width: 100,
+                height: 100,
+            }
+        );
+        assert_eq!(placement_in(0, 10, cell), Placement::default());
     }
 
     #[test]

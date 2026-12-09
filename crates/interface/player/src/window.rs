@@ -9,12 +9,11 @@ use std::process::ExitCode;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use entelechy_gpu::present::{Display, Overlay, Presenter, Reticle};
+use entelechy_gpu::present::{Display, Overlay, Presenter, Reticle, Tile};
 use entelechy_graph::{Graph, NodeId};
 use entelechy_session::Session;
 use entelechy_session::audio_slice::AudioSlice;
 pub use entelechy_session::bundle::PointerMode;
-#[cfg(feature = "software-blit")]
 use entelechy_session::play::hud;
 use entelechy_session::play::{self, Frame, Placement, Play, View};
 use winit::application::ApplicationHandler;
@@ -173,6 +172,25 @@ pub struct WindowRunner<H> {
     swallowed_button: Option<MouseButton>,
     modifiers: ModifiersState,
     composing: bool,
+    /// Active Multiverse Stage tile rectangles `(cell, letterboxed_image)`.
+    stage_cells: Vec<(Placement, Placement)>,
+    /// Last tile click `(tile_index, when)` for double-click fullscreen toggle.
+    last_stage_click: Option<(usize, Instant)>,
+    /// Cached alpha-keyed Multiverse Stage HUD overlay (rebuilt on layout/focus
+    /// changes and at 4 Hz for smooth ms readouts — zero alloc/upload otherwise).
+    stage_overlay: Option<(StageOverlayKey, hud::Panel)>,
+    /// Last time stage badge milliseconds were refreshed (4 Hz cadence).
+    stage_badge_tick: Option<Instant>,
+    /// Cached per-tile badge labels matching `stage_badge_tick`.
+    stage_badge_labels: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StageOverlayKey {
+    width: u32,
+    height: u32,
+    scale: u32,
+    tiles: Vec<(Placement, String, bool, bool)>,
 }
 
 impl<H: WindowHooks> WindowRunner<H> {
@@ -219,6 +237,11 @@ impl<H: WindowHooks> WindowRunner<H> {
             swallowed_button: None,
             modifiers: ModifiersState::empty(),
             composing: false,
+            stage_cells: Vec::new(),
+            last_stage_click: None,
+            stage_overlay: None,
+            stage_badge_tick: None,
+            stage_badge_labels: Vec::new(),
         }
     }
 
@@ -271,7 +294,8 @@ impl<H: WindowHooks> WindowRunner<H> {
         }
     }
 
-    fn stop_sound_worker(&mut self) {
+    /// Stops any offloaded background audio worker and detaches session offload.
+    pub fn stop_sound_worker(&mut self) {
         if let Some(mut worker) = self.sound_worker.take() {
             worker.stop();
         }
@@ -552,6 +576,10 @@ impl<H: WindowHooks> WindowRunner<H> {
         if let Some(gamepad) = &mut self.gamepad {
             gamepad.poll(&mut self.play);
         }
+        if self.session.stage_is_active() {
+            let view = self.view();
+            return self.frame_stage(view);
+        }
         self.reconcile_audio_before_frame();
         let view = self.view();
         let frame = self.play.frame(&mut self.session, view);
@@ -590,6 +618,274 @@ impl<H: WindowHooks> WindowRunner<H> {
         }
     }
 
+    /// Evaluates every staged parallel universe and presents all tiles in a
+    /// single zero-readback GPU pass (or software blit fallback), routing
+    /// keyboard, pointer, gamepad, and audio exclusively to the focused tile.
+    fn frame_stage(&mut self, view: View) -> Option<entelechy_graph::Report> {
+        if self.sound_worker.is_some() || self.pending_audio_slice.is_some() {
+            self.stop_sound_worker();
+        }
+        let (win_w, win_h) = match &self.window {
+            Some(window) => {
+                let s = window.inner_size();
+                (s.width.max(1), s.height.max(1))
+            }
+            None => (
+                view.window[0].round().max(1.0) as u32,
+                view.window[1].round().max(1.0) as u32,
+            ),
+        };
+        let (focused_ctx, base_ctx, sync_due) = self.play.take_stage_contexts(view);
+        let stage_frame = self.session.evaluate_stage_frame_with_sync(
+            &focused_ctx,
+            &base_ctx,
+            win_w,
+            win_h,
+            view.scale,
+            sync_due,
+        );
+
+        // Route audio exclusively from the focused universe.
+        if let Some(audio) = &mut self.audio {
+            audio.set_paused(self.play.paused());
+        }
+        self.sound(stage_frame.focused_sound);
+
+        // Refresh per-tile badge labels immediately on structural/focus/error
+        // changes, and otherwise at 4 Hz so GPU overlay uploads stay at 0 B/frame.
+        let now = Instant::now();
+        let bg_tag =
+            if self.session.stage_background() == entelechy_session::StageBackground::Frozen {
+                " · hold"
+            } else {
+                ""
+            };
+        let tick_due = self
+            .stage_badge_tick
+            .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(250))
+            || self.stage_badge_labels.len() != stage_frame.tiles.len();
+        if tick_due {
+            self.stage_badge_tick = Some(now);
+            self.stage_badge_labels = stage_frame
+                .tiles
+                .iter()
+                .map(|t| {
+                    if t.error.is_some() {
+                        format!("[{}] {} · fault", t.index + 1, t.branch)
+                    } else if t.focused {
+                        format!("[{}] {} · {:.1}ms", t.index + 1, t.branch, t.frame_ms)
+                    } else {
+                        format!(
+                            "[{}] {} · {:.1}ms{bg_tag}",
+                            t.index + 1,
+                            t.branch,
+                            t.frame_ms
+                        )
+                    }
+                })
+                .collect();
+        } else {
+            // Keep focus/error state exact even between 4 Hz millisecond ticks.
+            for (idx, t) in stage_frame.tiles.iter().enumerate() {
+                if let Some(label) = self.stage_badge_labels.get_mut(idx) {
+                    let wants_fault = t.error.is_some();
+                    if wants_fault != label.ends_with("fault")
+                        || !label.starts_with(&format!("[{}] {}", t.index + 1, t.branch))
+                    {
+                        *label = if wants_fault {
+                            format!("[{}] {} · fault", t.index + 1, t.branch)
+                        } else if t.focused {
+                            format!("[{}] {} · {:.1}ms", t.index + 1, t.branch, t.frame_ms)
+                        } else {
+                            format!(
+                                "[{}] {} · {:.1}ms{bg_tag}",
+                                t.index + 1,
+                                t.branch,
+                                t.frame_ms
+                            )
+                        };
+                    }
+                }
+            }
+        }
+
+        let scale_px = view.scale.round().max(1.0) as u32;
+        let overlay_key = StageOverlayKey {
+            width: win_w,
+            height: win_h,
+            scale: scale_px,
+            tiles: stage_frame
+                .tiles
+                .iter()
+                .enumerate()
+                .map(|(i, t)| {
+                    (
+                        t.cell,
+                        self.stage_badge_labels.get(i).cloned().unwrap_or_default(),
+                        t.focused,
+                        t.error.is_some(),
+                    )
+                })
+                .collect(),
+        };
+        let needs_rebuild = self
+            .stage_overlay
+            .as_ref()
+            .is_none_or(|(k, _)| *k != overlay_key);
+        if needs_rebuild {
+            let badges: Vec<hud::MultiverseTileBadge<'_>> = stage_frame
+                .tiles
+                .iter()
+                .enumerate()
+                .map(|(i, t)| hud::MultiverseTileBadge {
+                    cell: t.cell,
+                    label: self
+                        .stage_badge_labels
+                        .get(i)
+                        .map(String::as_str)
+                        .unwrap_or(""),
+                    focused: t.focused,
+                    failed: t.error.is_some(),
+                })
+                .collect();
+            let panel = hud::multiverse_overlay(&badges, win_w, win_h, scale_px);
+            self.stage_overlay = Some((overlay_key, panel));
+        }
+
+        let focused_reticle = self.play.active_reticle().map(|m| Reticle {
+            x: m.x,
+            y: m.y,
+            radius: m.radius,
+            alpha: m.alpha,
+        });
+
+        let mut presented_placements: Option<Vec<Placement>> = None;
+        let mut presented_sizes: Vec<(u32, u32)> = vec![(0, 0); stage_frame.tiles.len()];
+
+        // Zero-readback GPU multi-tile presentation path.
+        if let (Some(window), Some(presenter), Some(display)) =
+            (&self.window, &mut self.presenter, &self.display)
+        {
+            let mut gpu_tiles = Vec::with_capacity(stage_frame.tiles.len());
+            for (idx, tile) in stage_frame.tiles.iter().enumerate() {
+                if let Some(handle) = tile.picture
+                    && let Some((device, w, h, encoding)) = self.session.on_device(handle)
+                {
+                    presented_sizes[idx] = (w, h);
+                    gpu_tiles.push(Tile {
+                        device: Some(device),
+                        width: w,
+                        height: h,
+                        encoding,
+                        cell: tile.cell,
+                        reticle: if tile.focused { focused_reticle } else { None },
+                    });
+                } else {
+                    gpu_tiles.push(Tile {
+                        device: None,
+                        width: 0,
+                        height: 0,
+                        encoding: entelechy_kernel::Encoding::Word,
+                        cell: tile.cell,
+                        reticle: None,
+                    });
+                }
+            }
+            let overlay = self.stage_overlay.as_ref().map(|(_, p)| Overlay {
+                pixels: &p.pixels,
+                width: p.width,
+                height: p.height,
+                centered: false,
+                origin: Some((0, 0)),
+                reticle: None,
+            });
+            window.pre_present_notify();
+            match display.present_tiles(presenter, &gpu_tiles, win_w, win_h, overlay) {
+                Ok(Some(placements)) => {
+                    presented_placements = Some(placements);
+                }
+                Ok(None) => {
+                    presented_placements = Some(stage_frame.tiles.iter().map(|t| t.cell).collect());
+                }
+                Err(err) => {
+                    eprintln!("present_tiles failed: {err}; falling back to blit");
+                }
+            }
+        }
+
+        // Software blit fallback (CPU / JIT backends or non-resident tiles).
+        #[cfg(feature = "software-blit")]
+        if presented_placements.is_none()
+            && let (Some(window), Some(surface)) = (&self.window, &mut self.surface)
+        {
+            let size = window.inner_size();
+            if let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
+                && surface.resize(w, h).is_ok()
+                && let Ok(mut buffer) = surface.buffer_mut()
+            {
+                buffer.fill(0x000A_0B0E);
+                let mut placements = Vec::with_capacity(stage_frame.tiles.len());
+                for (idx, tile) in stage_frame.tiles.iter().enumerate() {
+                    if let Some(handle) = tile.picture
+                        && let Ok(img) = self.session.picture(handle)
+                    {
+                        let (iw, ih) = (img.width(), img.height());
+                        presented_sizes[idx] = (iw, ih);
+                        let placed = play::present_into(
+                            img.pixels(),
+                            iw,
+                            ih,
+                            tile.cell,
+                            size.width,
+                            size.height,
+                            &mut buffer,
+                        );
+                        placements.push(placed);
+                    } else {
+                        placements.push(tile.cell);
+                    }
+                }
+                if let Some(mark) = self.play.active_reticle() {
+                    hud::stamp_reticle(mark, &mut buffer, size.width, size.height);
+                }
+                if let Some((_, panel)) = &self.stage_overlay {
+                    hud::stamp_keyed(panel, &mut buffer, size.width, size.height);
+                }
+                let _ = buffer.present();
+                presented_placements = Some(placements);
+            }
+        }
+
+        let placements = presented_placements
+            .unwrap_or_else(|| stage_frame.tiles.iter().map(|t| t.cell).collect());
+        self.stage_cells = stage_frame
+            .tiles
+            .iter()
+            .zip(placements.iter().copied())
+            .map(|(t, img_place)| (t.cell, img_place))
+            .collect();
+
+        // Update Play's landed placement & size to the focused tile so pointer
+        // coordinates and shared attention map directly into the focused game.
+        if let Some(focused_tile) = stage_frame.tiles.get(stage_frame.focused_index) {
+            self.last_output = focused_tile.picture;
+            let focused_size = presented_sizes
+                .get(stage_frame.focused_index)
+                .copied()
+                .unwrap_or((0, 0));
+            if focused_size != (0, 0) {
+                self.last_size = focused_size;
+            }
+            let focused_place = placements
+                .get(stage_frame.focused_index)
+                .copied()
+                .unwrap_or(focused_tile.cell);
+            self.play.landed(Some(focused_place), self.last_size);
+        }
+
+        stage_frame.focused_report
+    }
+
     /// Refreshes the window's title from [`WindowHooks::title`].
     pub fn update_title(&self) {
         if let Some(window) = &self.window {
@@ -605,6 +901,11 @@ impl<H: WindowHooks> WindowRunner<H> {
         self.last_frame = None;
         self.last_size = (0, 0);
         self.loading_presented = false;
+        self.stage_cells.clear();
+        self.last_stage_click = None;
+        self.stage_overlay = None;
+        self.stage_badge_tick = None;
+        self.stage_badge_labels.clear();
         self.audio = None;
         self.audio_failed = false;
         self.pointer_look = Some(play::PointerLook::System);
@@ -986,6 +1287,42 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 let held = state == ElementState::Pressed;
+                if held
+                    && button == MouseButton::Left
+                    && self.session.stage_is_active()
+                    && !self.stage_cells.is_empty()
+                {
+                    let cx = self.cursor.0.max(0.0) as u32;
+                    let cy = self.cursor.1.max(0.0) as u32;
+                    if let Some(hit_idx) = self.stage_cells.iter().position(|(cell, _)| {
+                        cx >= cell.x
+                            && cy >= cell.y
+                            && cx < cell.x.saturating_add(cell.width)
+                            && cy < cell.y.saturating_add(cell.height)
+                    }) {
+                        let now = Instant::now();
+                        if let Some((prev_idx, prev_at)) = self.last_stage_click
+                            && prev_idx == hit_idx
+                            && now.duration_since(prev_at) <= Duration::from_millis(320)
+                        {
+                            self.last_stage_click = None;
+                            let _ = self.session.stage_focus_index(hit_idx);
+                            self.session.stage_toggle_enabled();
+                            self.stop_sound_worker();
+                            self.update_title();
+                            self.play.wake();
+                            return;
+                        }
+                        self.last_stage_click = Some((hit_idx, now));
+                        if hit_idx != self.session.stage_focused_index() {
+                            let _ = self.session.stage_focus_index(hit_idx);
+                            self.stop_sound_worker();
+                            self.update_title();
+                            self.play.wake();
+                            return;
+                        }
+                    }
+                }
                 if held && self.pointer_mode != PointerMode::Free && self.held.is_none() {
                     self.hold();
                     if self.pointer_mode == PointerMode::Lock && !self.play.replaying() {
@@ -1092,6 +1429,36 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                     Key::Character(text) => text.to_string(),
                     _ => return,
                 };
+                if down && !self.play.is_standalone() && self.session.stage_tile_count() >= 2 {
+                    if name == "F2" {
+                        self.session.stage_toggle_enabled();
+                        self.stop_sound_worker();
+                        self.update_title();
+                        self.play.wake();
+                        return;
+                    }
+                    if name == "F3" {
+                        self.session.stage_toggle_background();
+                        self.stage_badge_tick = None;
+                        self.update_title();
+                        self.play.wake();
+                        return;
+                    }
+                    if shortcut
+                        && name.len() == 1
+                        && let Some(digit) = name.chars().next().and_then(|c| c.to_digit(10))
+                        && (1..=9).contains(&digit)
+                    {
+                        let idx = (digit - 1) as usize;
+                        if idx < self.session.stage_tile_count() {
+                            let _ = self.session.stage_focus_index(idx);
+                            self.stop_sound_worker();
+                            self.update_title();
+                            self.play.wake();
+                            return;
+                        }
+                    }
+                }
                 if down
                     && name == "Escape"
                     && self.pointer_mode == PointerMode::Lock

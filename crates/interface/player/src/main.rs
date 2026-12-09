@@ -33,7 +33,7 @@ output result <- void.result;
 
 const USAGE: &str = "\
 usage:
-  entelechy-player [<scene.esn>] [--library <dir|file>] [--input <name>=<path>]...
+  entelechy-player [<scene.esn>]... [--library <dir|file>] [--input <name>=<path>]...
               [--output <name>=<path>]... [--param <name>=<literal>]... [--scale <n>]
               [--folder <name,...> [--folder-allow <file.write,file.delete>]]
               [--replay <file.replay>] [--show-while-building]
@@ -42,7 +42,12 @@ usage:
               [--allow clipboard.read|clipboard.write]... [--grant <capability,...>]
       Open a window showing the scene output once its Kernels have first
       prepared, showing Entelechy's Living Seed emblem and live build progress
-      on the canvas while Kernels compile and build. Without <scene.esn> or
+      on the canvas while Kernels compile and build. Pass 2 to 9 scene paths or
+      project folders to launch them side-by-side on the live split-screen
+      Multiverse Stage sharing one GPU device and pipeline cache (click a tile
+      or press Cmd/Ctrl+1..9 to route keyboard/pointer/gamepad/audio focus,
+      double-click or press F2 to toggle grid vs fullscreen, F3 to toggle
+      live vs frozen background tiles). Without <scene.esn> or
       --replay, open an empty resting stage; Cmd+O (Ctrl+O elsewhere, when
       --folder is not set) chooses a .esn scene or .replay file, and dropping
       a .esn, .replay, .ent or project folder onto the window switches to it
@@ -109,6 +114,7 @@ usage:
 
 struct Options {
     session: entelechy_session::SessionOptions,
+    extra_scenes: Vec<PathBuf>,
     scale: u32,
     window: Option<(u32, u32)>,
     serve: bool,
@@ -290,9 +296,54 @@ fn discover_packages(base: &[PathBuf], scene: Option<&Path>) -> Vec<PathBuf> {
     dirs
 }
 
+fn branch_name_for_scene(path: &Path, existing: &[String]) -> String {
+    let raw = if path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| matches!(n, "scene.esn" | "main.esn"))
+    {
+        path.parent()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("world")
+    } else {
+        path.file_stem().and_then(|s| s.to_str()).unwrap_or("world")
+    };
+    let mut base: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if base.is_empty()
+        || base == "main"
+        || (base.starts_with('u')
+            && base.len() > 1
+            && base[1..].bytes().all(|b| b.is_ascii_digit()))
+    {
+        base = format!("world_{base}");
+    }
+    if !existing.contains(&base) {
+        return base;
+    }
+    let mut n = 2usize;
+    loop {
+        let candidate = format!("{base}_{n}");
+        if !existing.contains(&candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
 fn parse(args: &[String]) -> Result<Options, String> {
     let mut options = Options {
         session: entelechy_session::SessionOptions::from_environment(),
+        extra_scenes: Vec::new(),
         scale: 2,
         window: None,
         serve: false,
@@ -309,6 +360,16 @@ fn parse(args: &[String]) -> Result<Options, String> {
     };
     let mut iter = args.iter().cloned();
     while let Some(arg) = iter.next() {
+        if !arg.starts_with('-') && options.session.scene.is_some() {
+            if options.extra_scenes.len() + 1 >= entelechy_session::MAX_STAGE_TILES {
+                return Err(format!(
+                    "at most {} scenes can share the Multiverse Stage at once",
+                    entelechy_session::MAX_STAGE_TILES
+                ));
+            }
+            options.extra_scenes.push(PathBuf::from(arg));
+            continue;
+        }
         if options.session.read(&arg, &mut || iter.next())? {
             continue;
         }
@@ -383,6 +444,24 @@ fn parse(args: &[String]) -> Result<Options, String> {
             }
             Target::EmptyStage => {}
         }
+    }
+    if !options.extra_scenes.is_empty() {
+        if options.replay.is_some() || options.organ.is_some() {
+            return Err("multiple scenes cannot be combined with --replay or --organ".into());
+        }
+        let mut resolved_extras = Vec::with_capacity(options.extra_scenes.len());
+        for extra in &options.extra_scenes {
+            match resolve_path_target(extra)? {
+                Target::Scene(scene) | Target::OverlayScene(scene) => resolved_extras.push(scene),
+                _ => {
+                    return Err(format!(
+                        "{}: additional Multiverse Stage arguments must be .esn scenes or project folders",
+                        extra.display()
+                    ));
+                }
+            }
+        }
+        options.extra_scenes = resolved_extras;
     }
     if let Some(replay) = &options.replay {
         options
@@ -579,12 +658,17 @@ impl StageEnv {
     fn spawn_load(
         &self,
         target: Target,
+        extra_scenes: Vec<PathBuf>,
         from_cli: bool,
         keep_hud: bool,
         warm_view: View,
         label: Option<PathBuf>,
     ) -> Result<PendingLoad, String> {
-        let title = target.display_title().unwrap_or_else(|| "scene".to_owned());
+        let title = if extra_scenes.is_empty() {
+            target.display_title().unwrap_or_else(|| "scene".to_owned())
+        } else {
+            format!("Multiverse ({} worlds)", extra_scenes.len() + 1)
+        };
         let (mut session, replay_to_run) = self.prepare_session(target, from_cli)?;
         let progress = session.progress();
         let fusing = Arc::new(AtomicBool::new(false));
@@ -615,6 +699,37 @@ impl StageEnv {
                 }
                 if aborted_worker.load(Ordering::Acquire) {
                     return;
+                }
+
+                // Spawn any additional CLI scenes into parallel universe branches
+                // sharing this warm Host/GPU backend and stage them together.
+                if !extra_scenes.is_empty() && session.why_no_scene().is_none() {
+                    let mut used_names = vec!["main".to_owned()];
+                    for extra in &extra_scenes {
+                        if aborted_worker.load(Ordering::Acquire) {
+                            return;
+                        }
+                        let name = branch_name_for_scene(extra, &used_names);
+                        used_names.push(name.clone());
+                        if let Err(err) =
+                            session.universe_spawn(entelechy_session::UniverseSpawnRequest {
+                                name: name.clone(),
+                                scene: Some(extra.clone()),
+                                dir: None,
+                                text: None,
+                                documents: Vec::new(),
+                                overlay: false,
+                                checkout: false,
+                                stage: true,
+                                label: Some(format!("cli {}", extra.display())),
+                            })
+                        {
+                            eprintln!(
+                                "multiverse spawn `{name}` ({}) failed: {err}",
+                                extra.display()
+                            );
+                        }
+                    }
                 }
 
                 // Pre-warm fused pointwise GPU pipelines and device input uploads
@@ -723,7 +838,7 @@ impl DevHooks {
         let _ = play.confirm(session);
         let pending = self
             .stage
-            .spawn_load(target, false, keep_hud, view, label)?;
+            .spawn_load(target, Vec::new(), false, keep_hud, view, label)?;
         let title = pending.title.clone();
 
         if let Some(superseded) = self.pending_open.take() {
@@ -793,6 +908,25 @@ impl WindowHooks for DevHooks {
         }
         if self.empty_stage {
             return format!("Entelechy Player{listen}");
+        }
+        if session.stage_tile_count() >= 2 {
+            let st = session.stage_status();
+            let focused = st.focused_branch.as_deref().unwrap_or("main");
+            let mode = if st.active {
+                format!(
+                    "Multiverse [{}x{} · focus: {focused} · {}]",
+                    st.cols,
+                    st.rows,
+                    st.background.as_str().to_uppercase()
+                )
+            } else {
+                format!(
+                    "{focused} [{}/{} · F2 grid]",
+                    st.focused_index + 1,
+                    st.tiles.len()
+                )
+            };
+            return format!("Entelechy Player — {mode}{listen}");
         }
         let name = session
             .organ_info()
@@ -883,6 +1017,7 @@ impl WindowHooks for DevHooks {
         }
         let had_pending = !pending.is_empty();
         let mut composed = false;
+        let mut universe_changed = false;
         let mut opened_new = false;
         let mut answers = std::mem::take(&mut runner.hooks.answers);
         let mut quit = {
@@ -981,6 +1116,9 @@ impl WindowHooks for DevHooks {
             if incoming.op() == Some("compose") {
                 composed = true;
             }
+            if incoming.op() == Some("universe") {
+                universe_changed = true;
+            }
             let mut served = ServedRunner(runner);
             quit |= answers.answer(&mut served, incoming);
         }
@@ -988,6 +1126,14 @@ impl WindowHooks for DevHooks {
         if composed && runner.hooks.empty_stage && runner.session.graph().is_some() {
             runner.hooks.empty_stage = false;
             runner.play.set_stage_card(None);
+            runner.update_title();
+        }
+        if universe_changed {
+            if runner.hooks.empty_stage && runner.session.stage_is_active() {
+                runner.hooks.empty_stage = false;
+                runner.play.set_stage_card(None);
+            }
+            runner.stop_sound_worker();
             runner.update_title();
         }
         if had_pending && !opened_new {
@@ -1117,6 +1263,12 @@ impl entelechy_protocol::Served for ServedRunner<'_> {
         if request.get("op").and_then(Json::as_str) != Some("evaluate") {
             return None;
         }
+        // An evaluate explicitly targeting a specific universe branch executes
+        // via the protocol's scoped `with_universe` path without disturbing
+        // the human's focused tile or window clock.
+        if request.get("universe").and_then(Json::as_str).is_some() {
+            return None;
+        }
         if entelechy_protocol::steps_asked(request) {
             let view = self.0.view();
             let window_ctx = self.0.play.context(view);
@@ -1232,13 +1384,17 @@ fn main() -> ExitCode {
         (None, None, Some(scene)) => Target::Scene(scene.clone()),
         (None, None, None) => Target::EmptyStage,
     };
-    let stage_name = match &initial_target {
-        Target::EmptyStage => "empty stage".to_owned(),
-        Target::Scene(path) | Target::OverlayScene(path) => {
-            entelechy_session::banner::stage_label(path)
+    let stage_name = if !options.extra_scenes.is_empty() {
+        format!("multiverse · {} worlds", options.extra_scenes.len() + 1)
+    } else {
+        match &initial_target {
+            Target::EmptyStage => "empty stage".to_owned(),
+            Target::Scene(path) | Target::OverlayScene(path) => {
+                entelechy_session::banner::stage_label(path)
+            }
+            Target::Organ(spec) => format!("organ · {spec}"),
+            Target::Replay(replay) => entelechy_session::banner::stage_label(&replay.scene),
         }
-        Target::Organ(spec) => format!("organ · {spec}"),
-        Target::Replay(replay) => entelechy_session::banner::stage_label(&replay.scene),
     };
     let listen_label = if options.serve {
         Some(listen_bound.as_deref().unwrap_or("stdin/stdout"))
@@ -1304,7 +1460,14 @@ fn main() -> ExitCode {
             rate: 0.0,
             queued: 0,
         };
-        let pending = match stage.spawn_load(initial_target, true, false, initial_view, None) {
+        let pending = match stage.spawn_load(
+            initial_target,
+            options.extra_scenes.clone(),
+            true,
+            false,
+            initial_view,
+            None,
+        ) {
             Ok(pending) => pending,
             Err(error) => {
                 eprintln!("error: {error}");
@@ -1435,5 +1598,30 @@ mod tests {
             .err()
             .expect("missing path refused");
         assert!(err.contains("does not exist"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn parses_multiple_scenes_for_multiverse_stage_and_deduplicates_branch_names() {
+        let logo = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../examples/logo/scene.esn")
+            .display()
+            .to_string();
+        let text = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../examples/text/scene.esn")
+            .display()
+            .to_string();
+        let opts = parse(&[logo.clone(), text.clone()]).expect("multi-scene CLI parses cleanly");
+        assert!(opts.session.scene.is_some());
+        assert_eq!(opts.extra_scenes.len(), 1);
+        assert!(opts.extra_scenes[0].ends_with("text/scene.esn"));
+
+        let mut used = vec!["main".to_owned()];
+        let first = branch_name_for_scene(Path::new("/tmp/dig/scene.esn"), &used);
+        assert_eq!(first, "dig");
+        used.push(first);
+        let second = branch_name_for_scene(Path::new("/tmp/dig/scene.esn"), &used);
+        assert_eq!(second, "dig_2");
+        let main_collision = branch_name_for_scene(Path::new("/tmp/main/scene.esn"), &used);
+        assert_eq!(main_collision, "world_main");
     }
 }

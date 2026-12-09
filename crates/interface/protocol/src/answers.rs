@@ -77,15 +77,27 @@ impl Answers {
         {
             return send(&incoming, envelope(id, Err(error)), false);
         }
-        let changes = matches!(incoming.op(), Some("compose" | "publish" | "trial"));
+        let changes = matches!(
+            incoming.op(),
+            Some("compose" | "publish" | "trial" | "universe")
+        );
         if let Some(waiting) = &self.waiting
             && (changes || waiting.incoming.from == incoming.from)
         {
             self.queued.push_back(incoming);
             return false;
         }
+        let targets_universe = incoming
+            .parsed
+            .as_ref()
+            .ok()
+            .and_then(|(_, req)| req.get("universe"))
+            .and_then(Json::as_str)
+            .is_some();
         match incoming.op() {
-            Some("compose" | "publish") => self.begin(served.session(), incoming),
+            Some("compose" | "publish") if !targets_universe => {
+                self.begin(served.session(), incoming)
+            }
             _ => {
                 let (response, quit) = served
                     .own(&incoming)
@@ -150,9 +162,22 @@ impl Answers {
         let begun = match Request::new(request) {
             Err(error) => Begun::Answered(Err(error)),
             Ok(request) if request.op() == "compose" => {
-                match create::compose_with(session, &request, false) {
-                    Ok(answer) if session.scene_waiting() => Begun::Waits(On::Scene(answer)),
-                    answered => Begun::Answered(answered),
+                let head_to_isolate = session.multiverse_head().and_then(|(b, _, _, _, _)| {
+                    b.filter(|name| *name != "main").map(str::to_owned)
+                });
+                let isolate_err = head_to_isolate.and_then(|head_branch| {
+                    session
+                        .ensure_branch_isolated(&head_branch)
+                        .err()
+                        .map(crate::wire::failure)
+                });
+                if let Some(err) = isolate_err {
+                    Begun::Answered(Err(err))
+                } else {
+                    match create::compose_with(session, &request, false) {
+                        Ok(answer) if session.scene_waiting() => Begun::Waits(On::Scene(answer)),
+                        answered => Begun::Answered(answered),
+                    }
                 }
             }
             Ok(request) => match create::publish_begin(session, &request) {

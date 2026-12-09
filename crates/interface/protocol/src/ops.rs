@@ -434,6 +434,39 @@ fn op(
     }
 }
 
+/// Operations that accept the optional envelope-level `universe` routing field
+/// to target a specific parallel Multiverse branch without moving `HEAD`.
+pub(crate) fn accepts_universe(op: &str) -> bool {
+    matches!(
+        op,
+        "status"
+            | "kernels"
+            | "kernel"
+            | "graph"
+            | "document"
+            | "history"
+            | "compose"
+            | "trial"
+            | "sync"
+            | "prepare"
+            | "publish"
+            | "retire"
+            | "param"
+            | "evaluate"
+            | "read"
+            | "write"
+            | "snapshot"
+            | "restore"
+            | "reset"
+            | "trace"
+            | "grad"
+            | "prove"
+            | "solve"
+            | "pin"
+            | "unpin"
+    )
+}
+
 /// Every operation, in the order an agent meets them.
 pub fn operations() -> Vec<Operation> {
     vec![
@@ -441,7 +474,7 @@ pub fn operations() -> Vec<Operation> {
             "status",
             "The session at a glance.",
             vec![],
-            "backend, scene, watched, kernels (published Kernels), natives (the backend's native operations), nodes, loaded (whether a scene is), refused (why not, when not), failing (why the last frame failed, or null), revision (moved by every change but running), frame (the frames committed since that revision), fusion, grants, memory (`used` and `budget`, the Host's bytes; `cold`, the nodes whose outputs are let go, made again when read; where the bytes are: `host`, `device`, `kept` (resident Fields' Host copies), `spare`, `loose` (Fields nothing holds), `backends` (what each keeps of its own) and `top`, the largest Fields with what holds each), last_frame (read-only facts from the latest frame: `frame_ms`, `nodes_ms`, `device_ms`, `uploaded_bytes`, `downloaded_bytes`, `fused_groups`, `refused`, and per-node `nodes` sorted slowest-first; null before the first frame), ir_cache (process-wide validated IR cache counters: `entries`, `memory_hits`, `disk_hits`, `misses`, `pack_seeded`), prepared_cache (semantic `IrHash` backend pipeline dedup counters: `hits`, `misses`, `main_entries`, `ordered_entries`), universe (when multiverse is active: `head_branch`, `head_node`, `world_hash`, `branches`, `nodes`), organ (when mounted over an organ overlay: `id`, `title`, `source`, `base_files_count`, `editable_defaults`, `overlay_files`, optional `guide`, and optional `seeded_ir_modules`), attention (when served from a live Player window: `window`, `output`, `scale`, `focused`, `paused`, `hud`, `preview`, `pointer`, `pointer_uv`, `last_click`, `last_drag`, `active_age_s`, `seq`, `mark`), versions (`entelechy`, `api`, `language`, `ir`, `package`)",
+            "backend, scene, watched, kernels (published Kernels), natives (the backend's native operations), nodes, loaded (whether a scene is), refused (why not, when not), failing (why the last frame failed, or null), revision (moved by every change but running), frame (the frames committed since that revision), fusion, grants, memory (`used` and `budget`, the Host's bytes; `cold`, the nodes whose outputs are let go, made again when read; where the bytes are: `host`, `device`, `kept` (resident Fields' Host copies), `spare`, `loose` (Fields nothing holds), `backends` (what each keeps of its own) and `top`, the largest Fields with what holds each), last_frame (read-only facts from the latest frame: `frame_ms`, `nodes_ms`, `device_ms`, `uploaded_bytes`, `downloaded_bytes`, `fused_groups`, `refused`, and per-node `nodes` sorted slowest-first; null before the first frame), ir_cache (process-wide validated IR cache counters: `entries`, `memory_hits`, `disk_hits`, `misses`, `pack_seeded`), prepared_cache (semantic `IrHash` backend pipeline dedup counters: `hits`, `misses`, `main_entries`, `ordered_entries`), universe (when multiverse is active: `head_branch`, `head_node`, `world_hash`, `branches`, `nodes`, optional `stage`), organ (when mounted over an organ overlay: `id`, `title`, `source`, `base_files_count`, `editable_defaults`, `overlay_files`, optional `guide`, and optional `seeded_ir_modules`), attention (when served from a live Player window: `window`, `output`, `scale`, `focused`, `paused`, `hud`, `preview`, `pointer`, `pointer_uv`, `last_click`, `last_drag`, `active_age_s`, `seq`, `mark`), versions (`entelechy`, `api`, `language`, `ir`, `package`)",
         ),
         op(
             "kernels",
@@ -1029,21 +1062,21 @@ pub fn operations() -> Vec<Operation> {
         ),
         op(
             "universe",
-            "Branches, steps, diffs, merges, and drops content-addressed parallel universes over the live session with zero-copy Copy-on-Write Host/GPU state sharing.",
+            "Spawns, forks, stages, steps, diffs, merges, saves, and drops content-addressed parallel universes over the live session, sharing one Host, GPU device, and semantic `IrHash` pipeline cache with zero-copy CoW state and optional per-branch isolated workspaces.",
             vec![
                 may(
                     "action",
                     Ty::Words(&[
-                        "status", "tree", "commit", "fork", "checkout", "step", "diff", "merge",
-                        "drop",
+                        "status", "tree", "commit", "fork", "spawn", "checkout", "step", "diff",
+                        "merge", "drop", "stage", "save",
                     ]),
                     "multiverse operation to run; `status` when not given",
                 ),
-                may("name", Ty::Str, "new branch name for `fork`"),
+                may("name", Ty::Str, "new branch name for `fork` or `spawn`"),
                 may(
                     "target",
                     Ty::Str,
-                    "branch name or universe id (`uN`) for `checkout`, `step`, or `drop`",
+                    "branch name or universe id (`uN`) for `checkout`, `step`, `drop`, or `save`",
                 ),
                 may(
                     "from",
@@ -1063,7 +1096,7 @@ pub fn operations() -> Vec<Operation> {
                 may(
                     "label",
                     Ty::Str,
-                    "optional checkpoint label for `commit`, `fork`, `step`, or `merge`",
+                    "optional checkpoint label for `commit`, `fork`, `spawn`, `step`, or `merge`",
                 ),
                 may(
                     "params",
@@ -1084,15 +1117,92 @@ pub fn operations() -> Vec<Operation> {
                 may(
                     "checkout",
                     Ty::Bool,
-                    "whether `fork`, `step`, or `merge` leaves `HEAD` on the target branch",
+                    "whether `fork`, `spawn`, `step`, or `merge` leaves `HEAD` on the target branch",
                 ),
                 may(
                     "discard",
                     Ty::Bool,
                     "for `checkout`: discard uncommitted live progress on the previous branch instead of committing it first",
                 ),
+                may(
+                    "isolate",
+                    Ty::Bool,
+                    "for `fork`: give the branch a private CoW document overlay so `compose` edits can rewrite topology without touching `from` or disk",
+                ),
+                may(
+                    "stage",
+                    Ty::Bool,
+                    "for `fork` or `spawn`: also add the new branch to the live split-screen Multiverse Stage grid",
+                ),
+                may(
+                    "scene",
+                    Ty::Str,
+                    "for `spawn`: path to an existing `.esn` scene file or project directory to mount alongside the active universe",
+                ),
+                may(
+                    "dir",
+                    Ty::Str,
+                    "for `spawn` (dedicated project directory to create/mount) or `save` (target disk directory to materialize the branch into)",
+                ),
+                may(
+                    "text",
+                    Ty::Str,
+                    "for `spawn`: inline `.esn` scene text for a zero-disk in-memory parallel universe",
+                ),
+                may(
+                    "documents",
+                    Ty::List(Box::new(Ty::Record(vec![
+                        needs(
+                            "path",
+                            Ty::Str,
+                            "document path relative to the spawned universe root",
+                        ),
+                        needs("text", Ty::Str, "document source text"),
+                    ]))),
+                    "for `spawn`: additional `.ent`/`.esn`/data files seeded into the new universe store",
+                ),
+                may(
+                    "overlay",
+                    Ty::Bool,
+                    "for `spawn`: mount `scene` or `dir` read-only under a writable in-memory CoW overlay so edits never touch disk",
+                ),
+                may(
+                    "branches",
+                    Ty::List(Box::new(Ty::Str)),
+                    "for `stage` (replace staged grid tiles, up to 9 branches) or `step` (advance multiple branches in one batch call)",
+                ),
+                may(
+                    "add",
+                    Ty::Str,
+                    "for `stage`: add a branch to the live split-screen Multiverse Stage",
+                ),
+                may(
+                    "remove",
+                    Ty::Str,
+                    "for `stage`: remove a branch from the live Multiverse Stage",
+                ),
+                may(
+                    "focus",
+                    Ty::Str,
+                    "for `stage`: route keyboard, pointer, gamepad, and audio focus to this staged branch",
+                ),
+                may(
+                    "enabled",
+                    Ty::Bool,
+                    "for `stage`: show the split-screen grid (`true`) or single-universe fullscreen (`false`)",
+                ),
+                may(
+                    "background",
+                    Ty::Words(&["live", "frozen"]),
+                    "for `stage`: whether unfocused tiles keep evaluating every frame (`live`) or hold their cached GPU output (`frozen`)",
+                ),
+                may(
+                    "clear",
+                    Ty::Bool,
+                    "for `stage`: clear the split-screen stage and return to single-universe mode",
+                ),
             ],
-            "action-specific payload: `status` (head, branches, sharing, prepared_cache), `tree` (DAG nodes and branches), `commit`/`fork`/`checkout`/`merge` (universe summary), `step` (branch, universe, steps_ran, sharing), `diff` (semantic IrHash kernel diffs, param diffs, and CoW shared vs diverged state ports), or `drop` (freed_nodes, released_handles, sharing)",
+            "action-specific payload: `status` (head, branches, sharing, prepared_cache, stage), `tree` (DAG nodes and branches), `commit`/`fork`/`spawn`/`checkout`/`merge` (universe summary), `step` (branch, universe, steps_ran, sharing; or `results` for batch `branches`), `diff` (semantic IrHash kernel diffs, param diffs, and CoW shared vs diverged state ports), `stage` (enabled, active, cols, rows, focused_index, focused_branch, background, tiles), `save` (branch, directory, written), or `drop` (freed_nodes, released_handles, sharing)",
         ),
         op(
             "prove",
@@ -1383,7 +1493,11 @@ pub fn check(request: &Json) -> Result<(), Json> {
         }
     };
     for key in object.keys() {
-        if key == "op" || key == "id" || takes.contains(&key.as_str()) {
+        if key == "op"
+            || key == "id"
+            || (key == "universe" && accepts_universe(op.name))
+            || takes.contains(&key.as_str())
+        {
             continue;
         }
         let similar = entelechy_language::nearest(key, takes.iter().copied());
@@ -1406,6 +1520,17 @@ pub fn check(request: &Json) -> Result<(), Json> {
         return Err(json!({
             "message": format!("`{}` needs `{}` ({}); it takes {}", op.name, missing.name, missing.doc, listed()),
             "fields": takes,
+        }));
+    }
+    if accepts_universe(op.name)
+        && let Some(value) = object.get("universe")
+        && let Err(why) = Ty::Str.check(value, "universe")
+    {
+        return Err(json!({
+            "message": format!("`{}`: {why}", op.name),
+            "fields": takes,
+            "field": "universe",
+            "expected": Ty::Str.describe(),
         }));
     }
     for field in &op.fields {
@@ -1442,7 +1567,19 @@ impl Operation {
     /// Standard JSON Schema for this operation's arguments, matching
     /// [`check`].
     pub fn input_schema(&self) -> Json {
-        fields_object_schema(&self.fields)
+        let mut schema = fields_object_schema(&self.fields);
+        if accepts_universe(self.name)
+            && let Some(props) = schema.get_mut("properties").and_then(Json::as_object_mut)
+        {
+            props.insert(
+                "universe".to_owned(),
+                json!({
+                    "type": "string",
+                    "description": "Optional Multiverse branch name to target for this call without disturbing HEAD or other parallel agents' branches."
+                }),
+            );
+        }
+        schema
     }
 }
 

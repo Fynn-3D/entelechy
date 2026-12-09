@@ -133,6 +133,43 @@ impl Session {
         Self::open_in(Arc::new(crate::Disk::default()), scene, library, runtime)
     }
 
+    /// Builds a fresh document-backed [`Backing`] over `store` and `scene`.
+    pub(crate) fn make_docs_backing(
+        store: Arc<dyn Store>,
+        scene: &Path,
+        library: Option<&Path>,
+    ) -> Backing {
+        let reads = Arc::new(std::sync::Mutex::new(
+            entelechy_documents::reads::Reads::default(),
+        ));
+        let store: Arc<dyn Store> = Arc::new(entelechy_documents::reads::Held::new(
+            store,
+            Arc::clone(&reads),
+        ));
+        Backing::Documents(Box::new(Docs {
+            scene: scene::Scene::new(store, scene, library),
+            kernels: kernels::Kernels::default(),
+            inputs: inputs::Inputs::default(),
+            reads,
+            writes: writes::Writes::default(),
+            nothing_saved: false,
+            placed: BTreeMap::new(),
+            placed_at: None,
+            idle: BTreeMap::new(),
+            unrun: BTreeMap::new(),
+            shaped: None,
+            history: entelechy_documents::history::History::default(),
+            origin: crate::Origin::Local,
+            claim: Claim::None,
+            later: Vec::new(),
+            resized: false,
+            bound: BTreeMap::new(),
+            chosen: None,
+            accepted: BTreeMap::new(),
+            organ: None,
+        }))
+    }
+
     /// Creates a session whose documents are in `store`: the disk, or
     /// files handed in ([`crate::Memory`]).
     pub fn open_in(
@@ -141,38 +178,7 @@ impl Session {
         library: Option<&Path>,
         runtime: Runtime,
     ) -> Self {
-        let reads = Arc::new(std::sync::Mutex::new(
-            entelechy_documents::reads::Reads::default(),
-        ));
-        let store: Arc<dyn Store> = Arc::new(entelechy_documents::reads::Held::new(
-            store,
-            Arc::clone(&reads),
-        ));
-        Self::from_backing(
-            runtime,
-            Backing::Documents(Box::new(Docs {
-                scene: scene::Scene::new(store, scene, library),
-                kernels: kernels::Kernels::default(),
-                inputs: inputs::Inputs::default(),
-                reads,
-                writes: writes::Writes::default(),
-                nothing_saved: false,
-                placed: BTreeMap::new(),
-                placed_at: None,
-                idle: BTreeMap::new(),
-                unrun: BTreeMap::new(),
-                shaped: None,
-                history: entelechy_documents::history::History::default(),
-                origin: crate::Origin::Local,
-                claim: Claim::None,
-                later: Vec::new(),
-                resized: false,
-                bound: BTreeMap::new(),
-                chosen: None,
-                accepted: BTreeMap::new(),
-                organ: None,
-            })),
-        )
+        Self::from_backing(runtime, Self::make_docs_backing(store, scene, library))
     }
 
     /// Where the session's documents are. Callers acting for others go

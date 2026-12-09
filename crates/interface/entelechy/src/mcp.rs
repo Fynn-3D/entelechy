@@ -263,7 +263,12 @@ impl LocalMcpHost {
         }
     }
 
-    fn call_status(&mut self) -> Result<Json, Json> {
+    fn call_status(&mut self, args: &Json) -> Result<Json, Json> {
+        let mut status_args = serde_json::Map::new();
+        if let Some(u) = args.get("universe").and_then(Json::as_str) {
+            status_args.insert("universe".to_owned(), json!(u));
+        }
+        let status_payload = Json::Object(status_args);
         match &mut self.target {
             Target::Idle => Ok(json!({
                 "mode": "idle",
@@ -283,7 +288,7 @@ impl LocalMcpHost {
                 "hint": "Call `open` with a `.esn` scene path, `organ` to discover/mount a Creation Organ, or `attach` to a running `entelechy-player --serve --listen` address.",
             })),
             Target::Local(_) => {
-                let mut ans = self.dispatch_protocol("status", &json!({}))?;
+                let mut ans = self.dispatch_protocol("status", &status_payload)?;
                 if let Some(obj) = ans.as_object_mut() {
                     obj.insert("mode".to_owned(), json!("local"));
                 }
@@ -291,7 +296,7 @@ impl LocalMcpHost {
             }
             Target::Attached(remote) => {
                 let addr = remote.address.clone();
-                let mut ans = remote.send("status", &json!({}))?;
+                let mut ans = remote.send("status", &status_payload)?;
                 if let Some(obj) = ans.as_object_mut() {
                     obj.insert("mode".to_owned(), json!("attached"));
                     obj.insert("address".to_owned(), json!(addr));
@@ -614,6 +619,10 @@ impl LocalMcpHost {
             .and_then(Json::as_bool)
             .unwrap_or(false);
         let measure = args.get("measure").and_then(Json::as_bool).unwrap_or(false);
+        let universe = args
+            .get("universe")
+            .and_then(Json::as_str)
+            .map(str::to_owned);
 
         let mut applied_params = None;
         if let Some(params_val) = args.get("params") {
@@ -628,7 +637,11 @@ impl LocalMcpHost {
                         "message": "`frame` cannot combine non-empty `params` with `skip_evaluate: true`",
                     }));
                 }
-                let res = self.dispatch_protocol("param", &json!({ "values": params_val }))?;
+                let mut param_req = json!({ "values": params_val });
+                if let Some(u) = &universe {
+                    param_req["universe"] = json!(u);
+                }
+                let res = self.dispatch_protocol("param", &param_req)?;
                 applied_params = res.get("values").cloned();
             }
         }
@@ -639,7 +652,7 @@ impl LocalMcpHost {
             let mut eval_args = serde_json::Map::new();
             for key in [
                 "time", "rate", "queued", "window", "scale", "pointer", "down", "buttons", "keys",
-                "text", "wheel", "steps", "dt", "until", "settle", "measure", "nodes",
+                "text", "wheel", "steps", "dt", "until", "settle", "measure", "nodes", "universe",
             ] {
                 if let Some(v) = args.get(key) {
                     eval_args.insert(key.to_owned(), v.clone());
@@ -723,6 +736,9 @@ impl LocalMcpHost {
 
         let mut read_args = serde_json::Map::new();
         read_args.insert("format".to_owned(), json!("png"));
+        if let Some(u) = &universe {
+            read_args.insert("universe".to_owned(), json!(u));
+        }
         let target_label = if let Some(node) = args.get("node").and_then(Json::as_str) {
             read_args.insert("node".to_owned(), json!(node));
             if let Some(port) = args.get("port").and_then(Json::as_str) {
@@ -734,7 +750,7 @@ impl LocalMcpHost {
         } else {
             let output = match args.get("output").and_then(Json::as_str) {
                 Some(name) => name.to_owned(),
-                None => self.resolve_picture_output()?,
+                None => self.resolve_picture_output(universe.as_deref())?,
             };
             read_args.insert("output".to_owned(), json!(output));
             output
@@ -743,6 +759,9 @@ impl LocalMcpHost {
         let mut pic = self.dispatch_protocol("read", &Json::Object(read_args))?;
         if let Some(obj) = pic.as_object_mut() {
             obj.insert("target".to_owned(), json!(target_label));
+            if let Some(u) = &universe {
+                obj.insert("universe".to_owned(), json!(u));
+            }
             if let Some(params) = applied_params {
                 obj.insert("params".to_owned(), params);
             }
@@ -753,8 +772,12 @@ impl LocalMcpHost {
         Ok(pic)
     }
 
-    fn resolve_picture_output(&mut self) -> Result<String, Json> {
-        let graph = self.dispatch_protocol("graph", &json!({}))?;
+    fn resolve_picture_output(&mut self, universe: Option<&str>) -> Result<String, Json> {
+        let graph_args = match universe {
+            Some(u) => json!({ "universe": u }),
+            None => json!({}),
+        };
+        let graph = self.dispatch_protocol("graph", &graph_args)?;
         let Some(outputs) = graph.get("outputs").and_then(Json::as_array) else {
             return Ok("result".to_owned());
         };
@@ -931,7 +954,8 @@ impl McpHost for LocalMcpHost {
                         "until": { "type": "string", "description": "Stop stepping early once `node` or `node.port` element 0 becomes non-zero or non-finite." },
                         "settle": { "type": "boolean", "description": "Wait for async/background nodes to settle." },
                         "measure": { "type": "boolean", "description": "Measure true per-node GPU execution milliseconds and include the full evaluation report." },
-                        "nodes": { "type": "array", "items": { "type": "string" }, "description": "Subset of nodes to evaluate or keep materialized." }
+                        "nodes": { "type": "array", "items": { "type": "string" }, "description": "Subset of nodes to evaluate or keep materialized." },
+                        "universe": { "type": "string", "description": "Optional Multiverse branch name to evaluate and capture without disturbing HEAD or sibling branches." }
                     },
                     "additionalProperties": false
                 }),
@@ -986,7 +1010,7 @@ impl McpHost for LocalMcpHost {
             "replay" => self.call_replay(arguments),
             "import" => self.call_import(arguments),
             "export" => self.call_export(arguments),
-            "status" => self.call_status(),
+            "status" => self.call_status(arguments),
             "help" => self.call_help(arguments),
             "catalog" => self.call_catalog(arguments),
             other => self.dispatch_protocol(other, arguments),
@@ -1042,7 +1066,7 @@ impl McpHost for LocalMcpHost {
     fn read_resource(&mut self, uri: &str) -> Result<(String, &'static str), Json> {
         match uri {
             "entelechy://status" => {
-                let data = self.call_status()?;
+                let data = self.call_status(&json!({}))?;
                 let text = serde_json::to_string_pretty(&data).unwrap_or_else(|_| data.to_string());
                 Ok((text, "application/json"))
             }

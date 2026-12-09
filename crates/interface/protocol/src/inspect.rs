@@ -44,7 +44,7 @@ pub(crate) fn status(session: &Session) -> Result<Json, Json> {
         },
     });
     if let Some((head_branch, head_node, world_hash, branches, nodes)) = session.multiverse_head() {
-        out["universe"] = json!({
+        let mut universe = json!({
             "head_branch": head_branch,
             "head_node": head_node.to_string(),
             "world_hash": world_hash.to_string(),
@@ -52,6 +52,10 @@ pub(crate) fn status(session: &Session) -> Result<Json, Json> {
             "branches": branches,
             "nodes": nodes,
         });
+        if session.stage_tile_count() > 0 {
+            universe["stage"] = crate::universe::stage_json(&session.stage_status());
+        }
+        out["universe"] = universe;
     }
     if let Some(organ) = session.organ_info() {
         out["organ"] = crate::organ::organ_info_json(organ, &session.overlay_relative_paths());
