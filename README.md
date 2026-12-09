@@ -1,75 +1,88 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/media/entelechy-logo-dark.png">
-    <img src="docs/media/entelechy-logo-light.png" alt="Entelechy: a solar-amber seed grows one node, then two, then three, then the ten thousand above an invariant horizon" width="520">
+    <img src="docs/media/entelechy-logo-light.png" alt="Entelechy" width="380">
   </picture>
 </p>
 
-<h3 align="center">Where worlds awaken, and capability grows itself.</h3>
+<h3 align="center">A Differentiable, Content-Addressed, Proof-Carrying Runtime for Live Computation</h3>
 
 <p align="center">
-A differentiable, proof-carrying, multiverse runtime where worlds, tools and machines are written as pure typed laws,<br>
-composed as live graphs, evolved by gradients and parallel realities while running, and carried anywhere.
+  <a href="https://entelechy.run">Website</a> ·
+  <a href="https://play.entelechy.run">Playground</a> ·
+  <a href="https://docs.entelechy.run">Documentation</a> ·
+  <a href="docs/REFERENCE.md">Reference</a> ·
+  <a href="docs/PROTOCOL.md">Protocol</a> ·
+  <a href="CORE-ARCHITECTURE.md">Architecture</a>
 </p>
 
-<p align="center">
-  <a href="https://entelechy.run"><b>Website</b></a> ·
-  <a href="https://play.entelechy.run"><b>Playground</b></a> ·
-  <a href="https://docs.entelechy.run"><b>Documentation</b></a>
-</p>
+---
 
-<p align="center">
-  <a href="#beyond-forward-engines">Four dimensions</a> ·
-  <a href="#how-a-world-becomes">How it works</a> ·
-  <a href="#inhabit-what-you-create">MCP &amp; AI protocol</a> ·
-  <a href="#one-ir-everywhere">Portability</a> ·
-  <a href="#start">Start</a> ·
-  <a href="packages/README.md">Packages</a> ·
-  <a href="examples/README.md">Examples</a> ·
-  <a href="docs/REFERENCE.md">Reference</a>
-</p>
+## Abstract
 
-> **Host is the world.**  
-> **Kernel is the law.**  
-> **Graph is the structure.**  
-> **AI is the creator.**
+**Entelechy** is a deterministic, hot-swappable runtime for interactive simulation, rendering, audio synthesis, neural-symbolic computation, and embeddable machine control. Programs are factored into pure, typed computational laws (`.ent` Kernels of the form $Y = K(X, P, C)$) and declarative reactive graphs (`.esn` Scenes) operating over a single numerical resource abstraction—the **Typed Field** (`Rows<T>`, `Grid<T>`, `Volume<T>`).
 
-## Everything here was computed
+Every Kernel lowers to one backend-neutral, SSA-structured intermediate representation (**Entelechy IR**) that supports: (1) source-to-IR reverse-mode automatic differentiation with zero-tape loop pruning (`stop_grad`) and $O(\sqrt{T})$ checkpointed backpropagation through time (BPTT); (2) semantic content addressing (`IrHash`) over a Copy-on-Write multiverse DAG (`universe`); (3) static interval verification, monotonic-cost E-Graph rewriting (`prove`), and bidirectional causal constraint solving coupled with multi-universe search (`solve`); and (4) deterministic execution across five compilation targets (`cpu`, Cranelift native `jit`, WebAssembly/WASI `jit`, WGSL `gpu`, and GLSL `gpu`) plus a zero-copy C ABI (`entelechy-ffi`).
 
-<table>
-  <tr>
-    <td width="33%"><a href="examples/differentiable/README.md"><img src="docs/media/gallery-differentiable.jpg" alt="Living Inverse Light Studio"></a><br><sub><b>Inverse rendering, live on GPU.</b> Native <code>node grads: grad</code> solves 3D studio lighting at 60+ FPS with zero hand-written derivatives.</sub></td>
-    <td width="33%"><a href="examples/trajectory/README.md"><img src="docs/media/gallery-trajectory.jpg" alt="60-Frame BPTT Trajectory Observatory"></a><br><sub><b>60-frame checkpointed BPTT.</b> Differentiating through drag and a swirling crosswind vortex to land dead-center in one <code>solve</code> call.</sub></td>
-    <td width="33%"><a href="examples/neuro-symbolic/README.md"><img src="docs/media/gallery-neuro-symbolic.jpg" alt="Unified Neuro-Symbolic World"></a><br><sub><b>Neuro-symbolic in one Field.</b> Symbolic CSG, a provable conservation law, a live-trained Instant-NGP core and 3D Gaussian Splats sharing GPU memory.</sub></td>
-  </tr>
-  <tr>
-    <td width="33%"><a href="examples/showcase/README.md"><img src="docs/media/gallery-showcase.jpg" alt="A gamepad"></a><br><sub><b>A product shot,</b> modeled by signed distances and lit by physically based shading.</sub></td>
-    <td width="33%"><a href="examples/path/README.md"><img src="docs/media/gallery-path.jpg" alt="A path-traced scene"></a><br><sub><b>Light, traced.</b> A progressive path tracer: samples and bounces are graph parameters.</sub></td>
-    <td width="33%"><a href="examples/nebula/README.md"><img src="docs/media/gallery-nebula.jpg" alt="A nebula"></a><br><sub><b>A nebula from noise,</b> finished as film: glow, depth of field, grain.</sub></td>
-  </tr>
-  <tr>
-    <td width="33%"><a href="examples/physics/README.md"><img src="docs/media/gallery-physics.jpg" alt="Boxes and balls"></a><br><sub><b>Rigid bodies &amp; differentiable contacts</b> that fall, stack, slide and bounce, stepped by the <code>physics</code> package.</sub></td>
-    <td width="33%"><a href="examples/cube-puzzle/README.md"><img src="docs/media/gallery-cube-puzzle.jpg" alt="A cube puzzle"></a><br><sub><b>A network learns</b> how far a cube puzzle is scrambled, trained by gradient descent.</sub></td>
-    <td width="33%"><a href="examples/voxel/README.md"><img src="docs/media/gallery-voxel.jpg" alt="A voxel editor"></a><br><sub><b>A voxel editor</b> over a <code>Volume&lt;Int&gt;</code>, ray-walked with undo, an axis compass and a toolbar.</sub></td>
-  </tr>
-</table>
+---
 
-Every pixel, gradient, collision, neural weight, waveform and widget above — [the logo at the top of this page included](examples/logo/README.md) — is computed by `.ent` Kernels, composed by `.esn` scenes, and verified by `.replay` scripts, none with a line of application Rust. The Host knows no light, no neural network, no rigid body, no editor. It knows memory, compute, devices, files, time and budgets.
+## 1. System Architecture
 
-## Beyond forward engines
+Entelechy is structured as a strict six-layer acyclic crate hierarchy enforced by workspace tests:
 
-Conventional engines separate rendering, differentiable simulation, formal verification, and AI tooling into incompatible stacks. Entelechy unifies four native dimensions over one minimal IR and one `Typed Field` substrate:
+```text
+Layer 6  Interface Layer   CLI · Player · Runner · Creation Protocol / MCP · Export · C ABI · Bridges
+Layer 5  Graph Runtime     Typed port wiring · Explicit <~ feedback · Checkpointed BPTT · Causal Solver
+Layer 4  Kernel Runtime    Versioned registry · Capability enforcement · Atomic frame-boundary hot-swap
+Layer 3  Entelechy IR      Typed SSA · Adjoint VJP pass · Interval prover · E-Graph · Semantic IrHash
+Layer 2  Capability ABI    Explicit `requires` grants · Opaque Field handles · Bounded memory & work
+Layer 1  Host Core         Memory allocation · Compute dispatch · Devices · Files · Clocks · Budgets
+```
 
-| Dimension | Traditional Engines | Entelechy |
-| --- | --- | --- |
-| **1. Differentiable World IR** | Forward-only black box; trial-and-error tuning | Native reverse-mode AD over the IR (`grad` nodes & ops), zero-tape `stop_grad(x: T) -> T` for implicit raymarch differentiation & STE, $O(\sqrt{T})$ checkpointed multi-frame BPTT across `<~` state, GPU-resident zero-copy training, and pure-`.ent` continuous-time TOI Saltation & IPC/Barrier contacts in [`physics`](packages/physics.entpkg/README.md) |
-| **2. Content-Addressed Multiverse** | Single mutable timeline; heavy manual snapshots | Every Kernel law is identified by semantic `IrHash`; `universe` forks, steps, diffs and atomically merges parallel realities with zero-copy Copy-on-Write GPU state sharing |
-| **3. Proof-Carrying & Constraint World** | Imperative one-way scripts; runtime failures | `prove` certifies no-div-zero, finite bounds, conservation invariants and monotonic E-Graph rewrites before execution; `solve` synthesizes bidirectional causal DAGs and couples **Multiverse exploration with Adjoint/BPTT refinement** to escape local traps, minimize live `output(...)` objectives, and race parallel `.ent` laws |
-| **4. Neuro-Symbolic Unified Field** | PyTorch isolated from 60 FPS graphics, physics & audio | Symbolic CAD/physics Kernels, live-trained neural fields (Fourier MLPs, Instant-NGP hash grids, policies) and 3D Gaussian Splats share one GPU-resident `Typed Field` with zero PCIe readback and deterministic replay |
+### Structural Invariants
 
-## How a world becomes
+- **Layer isolation and dependency discipline.** `core` depends exclusively on `core`; `frontend` depends on `core`; each backend (`cpu`, `jit`, `gpu`) depends exclusively on `core`; only `interface` bridges multiple layers. All of `core`, `frontend`, and the `cpu` reference backend carry **zero external crate dependencies**. `unsafe` Rust is restricted solely to `entelechy-jit` (invoking emitted machine code) and `entelechy-ffi` (marshaling raw C pointers).
+- **Unified numerical substrate.** Images, PCM audio, triangle meshes, signed distance fields, skeletal rigs, physics state, neural weights, and virtual-machine memory share one storage and lifetime model: a [`Typed Field`](docs/TYPED-FIELD-ARCHITECTURE.md) parameterized by `(Schema, Domain, Residency)`. Kernels execute in six pure/structured modes: pointwise `Map`, named `Multi-Output`, associative `Reduce` (`merge`), sequential `Scan`, deterministic atomic `Scatter`, and off-frame `Async` ([`examples/modes`](examples/modes/README.md)).
+- **Atomic hot-swap.** Replacing a Kernel or Graph compiles, type-checks, capability-checks, and prepares the candidate beside the active graph, then commits atomically at the frame boundary. Rejected candidates report exact `file:line:column` diagnostics without mutating committed `<~` state.
 
-**A law (`.ent`).** A Kernel is a pure typed function, `Y = K(X, P, C)`. It reaches the machine only through explicit capabilities (`requires`) and supports zero-overhead gradient control (`stop_grad`) when differentiating through iterative solvers:
+---
+
+## 2. Core Technical Mechanisms
+
+### 2.1 Differentiable World IR & Checkpointed BPTT
+
+Automatic differentiation is implemented as a pure `IR -> Adjoint IR` transformation rather than a host-level tape interpreter. The synthesized Vector-Jacobian Product (VJP) module is validated and compiled through the exact same backends (`cpu`, `jit`, `gpu`) as forward Kernels:
+
+- **In-graph and protocol AD.** Scenes declare first-class reverse-mode nodes (`node g: grad { of <- loss; wrt <- weights; }`) for 60+ FPS on-device optimization, while external agents query exact scalar/Field gradients via `op: "grad"`. Random gather ops (`at`, `at_linear`, `part`) lower to deterministic power-of-two fixed-point `Rows<IVec4>` scatter accumulators so CPU, JIT, and GPU gradients agree closely across hardware.
+- **Zero-tape gradient barriers (`stop_grad`).** `stop_grad(x: T) -> T` is a polymorphic identity in forward execution with zero codegen overhead on every backend and $\partial/\partial x = 0$ in reverse mode. Reverse activity analysis prunes forward loops isolated behind `stop_grad`, emitting zero tape storage and zero reverse loops—enabling zero-tape implicit raymarch differentiation and Straight-Through Estimators.
+- **Checkpointed multi-frame BPTT & differentiable contacts.** `grad` and `solve` differentiate through stateful `<~` temporal loops over $T \in [1, 4096]$ steps using $O(\sqrt{T})$ Griewank state checkpointing without mutating committed session state. Continuous-time time-of-impact (TOI) plane bounces—whose analytical splitting automatically produces exact Saltation gradients—together with smooth softplus barriers, $C^2$ IPC log-barriers, and regularized Coulomb friction live purely as Layer 2 `.ent` atoms in [`packages/physics.entpkg`](packages/physics.entpkg/README.md).
+
+### 2.2 Content-Addressed Multiverse Runtime
+
+Every validated Kernel module is assigned a canonical, alpha-invariant SHA-256 semantic digest (`IrHash`). The session runtime maintains a persistent multiverse DAG (`op: "universe"`):
+
+- Each `UniverseNode` captures active `Arc<KernelVersion>` laws, parameter overrides, frame/clock metadata, and committed `<~` Field handles retained strictly by Host reference count—incurring **zero Field copies and zero GPU-to-CPU readbacks**.
+- Operations `fork`, `checkout`, `step`, `diff` (reporting semantic `IrHash` deltas, alpha-equivalent republishes, parameter changes, and Copy-on-Write shared bytes), `merge`, and `drop` (mark-and-sweep handle GC) enable parallel multi-timeline exploration inside a single runtime process.
+
+### 2.3 Static Verification, E-Graph Rewriting & Hybrid Constraint Solving
+
+- **Proof-carrying laws (`op: "prove"`).** Interval abstract interpretation over Entelechy IR certifies division-by-zero freedom (`no_div_zero`), finite output bounds (`finite_output`), user-supplied algebraic/conservation invariants (`invariants`), and formal equivalence between Kernel versions (`action: "equivalent"`). An equality-saturation pass (`action: "optimize"`) rewrites IR under strict monotonic DAG-cost gating before optional atomic hot-swap.
+- **Causal DAG synthesis & Multiverse × Adjoint solving (`op: "solve"`).** Given declarative bidirectional constraints (`==`, `<=`, `>=`) over parameters and live scene probes (`output(name[.field][@idx])`), the solver applies Dulmage–Mendelsohn bipartite matching and Tarjan SCC decomposition to synthesize a directed causal execution plan, solving coupled nonlinear blocks via projected Augmented-Lagrangian Levenberg–Marquardt backed by reverse-mode AD / BPTT.
+- **Global-local hybrid search.** Supplying `universes`, `bounds`, `seeds`, `branches`, or `minimize` activates a two-stage funnel: (1) deterministic Halton low-discrepancy generation (and/or existing multiverse branches carrying distinct `.ent` laws and `<~` states) screened by cheap primal probes with farthest-point basin diversity preservation; (2) exact AD/BPTT local refinement on survivors, lexicographic ranking by feasibility and `minimize` objective, optional zero-copy branch retention (`keep_branches`), and atomic CoW merge (`apply: true`) of the winning law and parameters onto `HEAD`.
+
+### 2.4 Neuro-Symbolic Unified Execution
+
+Because neural parameters, spatial hash tables, 3D Gaussian primitives, and Adam optimizer moments are ordinary typed Fields (`Rows<Float>`, `Rows<Vec2>`, `Rows<Gaussian3D>`), symbolic geometry/physics Kernels and learned neural modules execute in the same frame graph over shared device memory ([`packages/neural.entpkg`](packages/neural.entpkg/README.md), [`examples/neuro-symbolic`](examples/neuro-symbolic/README.md)). No external Python interpreter, tensor runtime, or PCIe host synchronization is required.
+
+---
+
+## 3. Programming Model
+
+A complete Entelechy project consists solely of three declarative text document types:
+
+### Kernel Specification (`.ent`)
+
+Pure, strongly typed computation with explicit capability declarations (`requires`):
 
 ```text
 // kernels/implicit_hit.ent
@@ -83,7 +96,6 @@ kernel ray.implicit_hit@1 {
     }
     compute {
         let rd = normalize(sample(dirs));
-        // Zero-tape sphere trace forward; exact 1-step implicit derivative backward.
         let t_star = stop_grad(loop 48 with t = 0.0 until t > 10.0 {
             let d = sd_sphere(rd * t, radius);
             if d < 1.0e-5 { t } else { t + d }
@@ -95,7 +107,9 @@ kernel ray.implicit_hit@1 {
 }
 ```
 
-**A structure (`.esn`).** A scene wires versioned `KernelID`s through typed ports, carries temporal state explicitly through `<~`, composes subgraphs as nodes, and can wire reverse-mode `grad` directly inside the live frame:
+### Graph Composition (`.esn`)
+
+Nodes bind versioned `KernelID`s, wire typed ports (`<-`), carry explicit temporal feedback (`<~`), and instantiate in-graph `grad` nodes:
 
 ```text
 // scene.esn
@@ -110,7 +124,9 @@ node adam:        neural.adam_step@1    { state <~ adam.result from adam0.result
 output result <- view.result;
 ```
 
-**A proof (`.replay`).** A declarative replay feeds inputs, steps frames, and checks pixels or typed Field elements across backends with no native rebuild:
+### Verification Replay (`.replay`)
+
+Declarative input scripts assert exact pixels or typed Field elements across `cpu`, `jit`, and `gpu` without recompiling Rust:
 
 ```text
 # tests/differentiable.replay
@@ -120,76 +136,68 @@ expect step2.result[0].position = 1.6 0.6988 0.001
 expect step2.result[0].velocity = 2.0 -0.1390 0.001
 ```
 
-**Evolution while running.** Edit a `.ent` law or `.esn` graph and the replacement is compiled, validated and prepared beside the living graph, then swapped atomically at the frame boundary. A broken mutation is refused at `file:line:column` and the running world keeps its momentum intact. In [`genesis`](examples/genesis/README.md), a running world writes a new `.ent` law through an explicit `to files` output, reads diagnostics back through `= checks`, and hot-swaps its own law of growth on the next frame.
+---
 
-## Inhabit what you create
+## 4. Programmatic Control Interface (Creation Protocol & MCP)
 
-Entelechy is built for AI and humans to inhabit the same living world through one open contract — native **MCP** (`entelechy mcp`), JSON lines over stdio/socket/WebSocket (`entelechy serve`), or the C ABI (`entelechy_request`). Any model, any agent, any CLI; identical authority and validation for all.
+External tools and AI agents interact with a live session through one schema-validated wire contract over stdio JSON-Lines (`entelechy serve`), TCP/WebSocket (`entelechy player --serve`), native **Model Context Protocol** (`entelechy mcp`), or in-process C calls (`entelechy_request`):
+
+- **Access & resource control.** Execution is bounded by granted capabilities (`--grant`), explicit filesystem allowances (`--allow`), Host memory budgets (`--memory`), and per-element work limits (`--work`).
+- **Observability & shared focus.** Callers inspect numerical summaries (`read`), trace per-element execution (`trace`), profile per-node GPU/CPU timings (`evaluate { measure: true }`), capture viewport frames (`frame`), and exchange viewport coordinates, pixel/Field probes, and overlay reticles (`attention`).
+- **Verification & inverse solving over the wire:**
+
+```json
+{"op":"prove","action":"kernel","kernel":"ns.energy_transfer@1","invariants":["out.core + out.aura == prev.core + prev.aura"]}
+```
+
+```json
+{"op":"solve","constraints":["output(pos.x) == -0.5","output(pos.y) == 1.4"],"free":["launch_vx","launch_vy"],"bounds":{"launch_vx":[0,12],"launch_vy":[-4,2.5]},"minimize":"launch_vx^2 + launch_vy^2","universes":16,"refine":5,"steps":60,"from_initial":true,"keep_branches":true,"apply":true}
+```
+
+The authoritative operation table and syntax reference are generated directly from the runtime implementation: [`docs/PROTOCOL.md`](docs/PROTOCOL.md) and [`docs/REFERENCE.md`](docs/REFERENCE.md).
+
+---
+
+## 5. Backends, Export & Interoperability
+
+| Target | Implementation | Characteristics |
+| --- | --- | --- |
+| `cpu` | `entelechy-cpu` | Zero-dependency reference interpreter; authoritative bit-level specification |
+| `jit` (native) | `entelechy-jit` (Cranelift) | Native machine code matching `cpu` bit-for-bit |
+| `jit` (WebAssembly) | `entelechy-jit` (WASM) | Browser and WASI execution matching `cpu` bit-for-bit |
+| `gpu` (WGSL) | `entelechy-gpu` (`wgpu`) | Metal, Vulkan, DirectX 12, and WebGPU compute shaders; persistent device residency |
+| `gpu` (GLSL) | `entelechy-gpu` | WebGL fallback compute/fragment emission from the same IR |
+
+- **Standalone bundles and application export.** `entelechy export <scene.esn|scene.bundle> --out <target>` compiles validated IR, lowered graphs, baked Fields, subsetted font contours, and persistent save slots into binary `.bundle` archives, single-file offline `.html` pages, standalone desktop executables (`.app`, `.exe`, `.bin`), and mobile Xcode/NDK projects (`.ios`, `.android`).
+- **Asset interchange.** `entelechy import` and `entelechy export` convert glTF/GLB meshes and skinned rigs, WAV/MIDI audio, SVG paths, and OpenType/WOFF fonts to and from typed Fields ([`docs/USAGE.md`](docs/USAGE.md)).
+- **Embeddable C ABI & external bridges.** [`entelechy-ffi`](crates/interface/ffi/include/entelechy.h) compiles to `libentelechy_ffi.a` / `.so` / `.dylib` (and supports `--no-default-features` for minimal bundle-only playback), allowing C, C++, Zig, Swift, C#, Python, external game engines, robotics loops, and edge Linux/ARM64 hosts to evaluate compiled scenes and read typed Fields in place without copying ([C](bridges/c/README.md) · [Blender](bridges/blender/README.md) · [Godot](bridges/godot/README.md) · [Web](bridges/web/README.md) · [iOS](bridges/ios/README.md) · [Android](bridges/android/README.md)).
+
+---
+
+## 6. Build & Quick Start
+
+Requires Rust 1.93 or later. `cargo build --release` writes `entelechy`, `entelechy-player`, `entelechy-import`, and `entelechy-export` to `target/release/`:
 
 ```sh
-entelechy mcp                                  # native MCP server (zero-terminal full lifecycle)
-entelechy player scene.esn --serve --listen 127.0.0.1:7788   # live 60 FPS window + protocol
+cargo build --release
+
+entelechy new hello                                          # scaffold .ent, .esn and .replay
+entelechy player hello/scene.esn                             # run interactively with live hot-swap
+entelechy mcp                                                # start native MCP server
+entelechy replay hello/tests/hello.replay                    # verify deterministically across backends
+entelechy run examples/trajectory/scene.esn --out traj.png   # evaluate one frame to file
+entelechy export examples/voxel/scene.esn --out voxel.html   # export self-contained offline HTML
+entelechy export examples/voxel/scene.esn --out Voxel.app    # export standalone desktop bundle
+entelechy help                                               # print live syntax, builtins & protocol
 ```
 
-```text
-→ {"op":"attention","probe":true,"crop":64}
-← {"ok":{"target":"click","at":[412,218],"probe":{"hex":"#FFB000",...},"crop":{...}}}
+---
 
-→ {"op":"prove","action":"kernel","kernel":"ns.energy_transfer@1","invariants":["out.core + out.aura == prev.core + prev.aura"]}
-← {"ok":{"no_div_zero":"proved","finite_output":"proved","invariants":[{"verdict":"proved"}]}}
+## 7. Standard Packages & Reference Programs
 
-→ {"op":"solve","constraints":["output(pos.x) == -0.5","output(pos.y) == 1.4"],
-   "free":["launch_vx","launch_vy"],"bounds":{"launch_vx":[0,12],"launch_vy":[-4,2.5]},
-   "minimize":"launch_vx^2 + launch_vy^2","universes":16,"refine":5,
-   "steps":60,"from_initial":true,"keep_branches":true,"apply":true}
-← {"ok":{"status":"solved","used_adjoint":true,"multiverse":{"screened":16,"refined":5,"merged_into":"main",...}}}
-```
+### Official Packages ([`packages/`](packages/README.md))
 
-The safe path is the powerful path:
-
-- **Authority is granted.** A Kernel runs only with declared and granted capabilities; file reads and writes stay inside explicit allowances.
-- **Every law is validated and provable first.** Compilation, capability checks, interval proofs and E-Graph equivalence run before anything touches the living world.
-- **State commits only when truth is valid.** A frame's `<~` state and file outputs commit atomically only when evaluation succeeds whole.
-- **Shared human–AI perception.** `frame` returns live pixels, `attention` shares live clicks, drags, probes and visual reticles on the Player viewport, `read` and `trace` inspect exact Field values, and `universe` lets agents explore and merge competing worlds without disturbing reality.
-
-`entelechy help` renders the exact syntax and API directly from the compiler and protocol tables ([the same reference](docs/REFERENCE.md)); wire contracts live in [the protocol guide](docs/PROTOCOL.md).
-
-## One IR, everywhere
-
-Images, audio buffers, meshes, skeletons, signed distance fields, neural weights, UI layouts and virtual-machine memory share one representation: a **typed Field** (`Rows<T>`, `Grid<T>`, `Volume<T>`, `Image`), executed through element maps, named multi-outputs, `merge` reductions, `scan` over memory, atomic `scatter` and off-frame `async` nodes ([`modes`](examples/modes/README.md), [Typed Fields](docs/TYPED-FIELD-ARCHITECTURE.md)).
-
-Every Kernel lowers to one backend-neutral IR and executes deterministically across five targets:
-
-- **`cpu`** — the zero-dependency reference interpreter.
-- **`jit`** — native machine code through Cranelift, and WebAssembly in browsers and under WASI, bit-identical to `cpu`.
-- **`gpu`** — WGSL compute shaders via `wgpu` (Metal, Vulkan, DirectX 12, WebGPU) and GLSL (WebGL), keeping Fields resident on device across nodes, frames and training steps.
-
-Because the entire core (`host`, `abi`, `ir`, `rules`, `kernel`, `graph`, `cpu`, `compiler`, `scene`) carries **zero external dependencies**, Entelechy travels cleanly from virtual worlds to physical devices:
-
-- **Standalone distribution.** `entelechy export <scene.esn|scene.bundle> --out <target>` packs validated IR, lowered Graph, baked Fields, font contours and persistent save slots into a binary `.bundle`, a single offline `.html` page, a standalone desktop application (`.app`, `.exe`, `.bin`), or a mobile Xcode/NDK project (`.ios`, `.android`).
-- **Embeddable C ABI (`entelechy-ffi`).** Static and dynamic libraries (`libentelechy_ffi.a` / `.so` / `.dylib`) expose [one C header](crates/interface/ffi/include/entelechy.h) so any C, C++, Zig, Swift, C#, Python, game engine, robotics controller or edge Linux/ARM64 device can evaluate compiled `.bundle` worlds and read typed Fields in place with zero copies ([C bridge](bridges/c/README.md)).
-- **Asset & tool bridges.** `entelechy import` and `entelechy export` round-trip glTF/GLB meshes and skinned rigs, WAV/MIDI audio, SVG vectors and OpenType/WOFF fonts; open bridges connect [Blender](bridges/blender/README.md), [Godot](bridges/godot/README.md), [Web](bridges/web/README.md), [iOS](bridges/ios/README.md), [Android](bridges/android/README.md) and [C](bridges/c/README.md).
-
-## Start
-
-From source (Rust 1.93 or later), `cargo build --release` builds the workspace binaries in `target/release/`:
-
-```sh
-entelechy new hello                                          # scaffold Kernel, scene and replay test
-entelechy player hello/scene.esn                             # open live; edit .ent/.esn while it runs
-entelechy mcp                                                # start native MCP server for AI co-creation
-entelechy replay hello/tests/hello.replay                    # verify frame by frame across backends
-entelechy run examples/trajectory/scene.esn --out traj.png   # evaluate once and write an output
-entelechy export examples/voxel/scene.esn --out voxel.html   # pack runtime + scene into one HTML page
-entelechy export examples/voxel/scene.esn --out Voxel.app    # pack runner + scene into a standalone app
-entelechy help                                               # inspect syntax, builtins and protocol live
-```
-
-See [Usage](docs/USAGE.md) for all commands, profiling, replay assertions, import/export formats and server flags.
-
-## Capabilities grow as packages
-
-The Host stays boring, stable and small; the language stays quiet. Reusable domains live in [`packages/`](packages/README.md). Each `.entpkg` bundles pure functions, versioned Kernels, subgraph presets and cross-backend replay proofs:
+Reusable primitive domains are packaged as `.entpkg` modules outside the Host, layered acyclicly and tested across backends:
 
 | Layer | Packages |
 | --- | --- |
@@ -199,52 +207,29 @@ The Host stays boring, stable and small; the language stays quiet. Reusable doma
 | **Simulation** | [`physics`](packages/physics.entpkg/README.md) · [`animation`](packages/animation.entpkg/README.md) |
 | **Interaction** | [`text`](packages/text.entpkg/README.md) · [`ui`](packages/ui.entpkg/README.md) · [`controls`](packages/controls.entpkg/README.md) |
 
-## What runs on it
+### Reference Programs ([`examples/`](examples/README.md))
 
-| Domain | Programs in [`examples/`](examples/README.md) |
+| Category | Examples |
 | --- | --- |
-| **Differentiable & Neuro-Symbolic** | [live GPU inverse rendering](examples/differentiable/README.md), [60-frame BPTT trajectory observatory](examples/trajectory/README.md), [unified neuro-symbolic CSG + Instant-NGP + 3DGS world](examples/neuro-symbolic/README.md), [online 60 FPS neural sculpting](examples/neural-live/README.md), [SIREN implicit sculpture](examples/neural/README.md), [self-rewriting `.ent` world](examples/genesis/README.md), [gradient-trained cube puzzle](examples/cube-puzzle/README.md) |
-| **Rendering** | [path tracing](examples/path/README.md), [signed-distance PBR](examples/showcase/README.md), [software & native rasterization](examples/mesh/README.md), [ten million culled triangles](examples/culled/README.md), [marching surfaces](examples/surface/README.md), [nebula & film look](examples/nebula/README.md), [vector art](examples/vector/README.md), [constructed logo & blueprint](examples/logo/README.md) |
-| **Simulation** | [a million bodies & spatial hashing](examples/swarm/README.md), [Navier-Stokes smoke](examples/fluid/README.md), [rigid bodies & differentiable contacts](examples/physics/README.md), [wave function collapse](examples/collapse/README.md) |
-| **Sound** | [synthesizer, FFT spectrum, plucked strings, drum sampler, MIDI & procedural score](examples/sound/README.md) |
-| **Rigs** | [glTF and Blender skeletons posed, blended, aimed and walked](examples/animation/README.md) |
-| **Games, editors & machines** | [voxel editor & lit crypt](examples/voxel/README.md), [turn-based tactics](examples/slg/README.md), [falling blocks & snake](examples/arcade/README.md), [settings & HUD](examples/ui/README.md), [CHIP-8 & ARM7TDMI Thumb cores](examples/machines/README.md) |
+| **Differentiable & Neuro-Symbolic** | [`differentiable`](examples/differentiable/README.md) (GPU inverse rendering), [`trajectory`](examples/trajectory/README.md) (60-frame BPTT), [`neuro-symbolic`](examples/neuro-symbolic/README.md) (CSG + Instant-NGP + 3DGS), [`neural-live`](examples/neural-live/README.md), [`neural`](examples/neural/README.md), [`genesis`](examples/genesis/README.md), [`cube-puzzle`](examples/cube-puzzle/README.md) |
+| **Rendering & Geometry** | [`path`](examples/path/README.md), [`showcase`](examples/showcase/README.md), [`mesh`](examples/mesh/README.md), [`culled`](examples/culled/README.md), [`surface`](examples/surface/README.md), [`nebula`](examples/nebula/README.md), [`vector`](examples/vector/README.md), [`logo`](examples/logo/README.md) (self-bootstrapped mark & blueprint) |
+| **Simulation** | [`physics`](examples/physics/README.md), [`fluid`](examples/fluid/README.md), [`swarm`](examples/swarm/README.md), [`collapse`](examples/collapse/README.md) |
+| **Audio & Animation** | [`sound`](examples/sound/README.md), [`animation`](examples/animation/README.md) |
+| **Interactive Systems & VMs** | [`voxel`](examples/voxel/README.md), [`slg`](examples/slg/README.md), [`arcade`](examples/arcade/README.md), [`ui`](examples/ui/README.md), [`machines`](examples/machines/README.md) (CHIP-8 & ARM7TDMI Thumb) |
 
-## How it is built
+---
 
-```text
-Host Core        memory, devices, files, time, budgets
-Capability ABI   declared capabilities, opaque handles
-Entelechy IR     typed SSA, adjoint VJP, interval proofs, E-Graph, IrHash
-Kernel Runtime   prepare, validate, atomic hot-swap
-Graph Runtime    composition by KernelID, <~ state, BPTT, causal constraint DAG
-Interfaces       CLI, Player, Runner, MCP & Creation Protocol, Multiverse, export, C ABI, bridges
-```
+## 8. Documentation Index
 
-Rust in strict architectural layers enforced by tests: `core` depends on `core` alone, `frontend` on `core`, each backend on `core` alone, and only `interface` depends on everything. `core`, `frontend`, and `cpu` take zero external dependencies; `unsafe` is confined strictly to `entelechy-jit` (invoking generated machine code) and `entelechy-ffi` (reading C pointers at the FFI boundary). Verified continuously across native macOS (Apple Silicon / Metal), Cranelift JIT, WASI, WebAssembly, WebGPU and WebGL.
-
-## Read further
-
-| Question | Document |
+| Topic | Document |
 | --- | --- |
-| The architecture and its boundaries | [CORE-ARCHITECTURE](CORE-ARCHITECTURE.md), [ARCHITECTURE-PLAN](ARCHITECTURE-PLAN.md) |
-| Why one resource | [Typed Fields](docs/TYPED-FIELD-ARCHITECTURE.md) |
-| Reusable capability domains | [Packages](packages/README.md) |
-| Whole runnable programs | [Examples](examples/README.md) |
-| Everything a Kernel, a scene and an agent may write | [Reference](docs/REFERENCE.md) |
-| How a Kernel or a scene is written | [Documents](docs/DOCUMENTS.md) |
-| What an agent sends over the wire | [Protocol](docs/PROTOCOL.md) |
-| Which command does what | [Usage](docs/USAGE.md) |
-| How skeletons, weights and clips are stored | [Rigs](docs/RIGS.md) |
-| Why it is this way | [Decisions](docs/DECISIONS.md) |
-| Where the code and its evidence are | [Implementation](IMPLEMENTATION.md) |
-| The rules for working on Entelechy | [AGENTS](AGENTS.md), [PROCESS](PROCESS.md) |
+| Architectural boundaries and roadmap | [CORE-ARCHITECTURE.md](CORE-ARCHITECTURE.md) · [ARCHITECTURE-PLAN.md](ARCHITECTURE-PLAN.md) |
+| Unified resource model | [docs/TYPED-FIELD-ARCHITECTURE.md](docs/TYPED-FIELD-ARCHITECTURE.md) |
+| Language, scene, and runtime reference | [docs/REFERENCE.md](docs/REFERENCE.md) · [docs/DOCUMENTS.md](docs/DOCUMENTS.md) |
+| Wire protocol and CLI usage | [docs/PROTOCOL.md](docs/PROTOCOL.md) · [docs/USAGE.md](docs/USAGE.md) · [docs/RIGS.md](docs/RIGS.md) |
+| Design rationale and implementation map | [docs/DECISIONS.md](docs/DECISIONS.md) · [IMPLEMENTATION.md](IMPLEMENTATION.md) |
+| Contribution and engineering contract | [AGENTS.md](AGENTS.md) · [PROCESS.md](PROCESS.md) |
 
 ## License
 
-MIT, see [LICENSE](LICENSE).
-
-> **Keep the world stable.**  
-> **Keep the laws replaceable.**  
-> **Keep composition open.**  
-> **Let capability grow.**
+MIT. See [LICENSE](LICENSE).
