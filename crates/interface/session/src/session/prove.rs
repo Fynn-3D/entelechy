@@ -135,10 +135,16 @@ impl Session {
 
         let opt = optimize_with_egraph(module, mode, limits)
             .map_err(|e| format!("e-graph optimization produced invalid IR: {e}"))?;
-        let hash_after = opt.module.semantic_hash();
-        let changed =
-            hash_after != hash_before || opt.instructions_after != opt.instructions_before;
-        let equivalence = prove_equivalent(module, &opt.module, limits);
+        let improved =
+            opt.cost_after < opt.cost_before || opt.instructions_after < opt.instructions_before;
+        let (out_module, instructions_after) = if improved {
+            (opt.module, opt.instructions_after)
+        } else {
+            (module.clone(), opt.instructions_before)
+        };
+        let hash_after = out_module.semantic_hash();
+        let changed = improved && hash_after != hash_before;
+        let equivalence = prove_equivalent(module, &out_module, limits);
 
         let mut applied = false;
         let mut gen_after = gen_before;
@@ -146,7 +152,7 @@ impl Session {
             let source = version.source().to_owned();
             let candidate = self
                 .runtime
-                .prepare_module(opt.module, &source)
+                .prepare_module(out_module, &source)
                 .map_err(|e| format!("failed to prepare e-graph optimized kernel `{id}`: {e}"))?;
             let published = self
                 .runtime
@@ -166,7 +172,7 @@ impl Session {
             generation_before: gen_before,
             generation_after: gen_after,
             instructions_before: opt.instructions_before,
-            instructions_after: opt.instructions_after,
+            instructions_after,
             rules_fired: opt.report.rules_fired,
             iterations: opt.report.iterations,
             eclasses: opt.report.eclasses,

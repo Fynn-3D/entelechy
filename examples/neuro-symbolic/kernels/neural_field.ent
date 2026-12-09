@@ -5,8 +5,8 @@
 use "../../../packages/neural.entpkg";
 use "symbolic.ent";
 
-/// Unpacks 512 flat `Rows<Float>` Adam parameters into 256 `Rows<Vec2>`
-/// Instant-NGP hash table entries (4 multi-resolution levels x 64 entries).
+/// Unpacks 2048 flat `Rows<Float>` Adam parameters into 1024 `Rows<Vec2>`
+/// Instant-NGP hash table entries (4 multi-resolution levels x 256 entries).
 kernel ns.unpack_hashgrid@1 {
     requires { field.read; field.write; }
     input weights: Rows<Float>;
@@ -17,7 +17,7 @@ kernel ns.unpack_hashgrid@1 {
     }
 }
 
-/// Initializes the 512 flat hashgrid weights near neutral `0.25` with small
+/// Initializes the flat hashgrid weights near neutral `0.25` with small
 /// deterministic symmetry-breaking offsets.
 kernel ns.init_weights@1 {
     requires { field.write; }
@@ -36,11 +36,11 @@ kernel ns.train_points@1 {
     compute {
         let i = element();
         let fi = float(i);
-        // Fibonacci sphere over the central orb surface (radius 0.58 around y = 0.12).
+        // Fibonacci sphere over the central orb surface (radius 0.54 around y = 0.14).
         let y_unit = 1.0 - (fi + 0.5) * (2.0 / 64.0);
         let r_xz = sqrt(max(1.0 - y_unit * y_unit, 0.0));
         let phi = fi * 2.3999632;
-        return vec3(cos(phi) * r_xz * 0.58, 0.12 + y_unit * 0.58, sin(phi) * r_xz * 0.58);
+        return vec3(cos(phi) * r_xz * 0.54, 0.14 + y_unit * 0.54, sin(phi) * r_xz * 0.54);
     }
 }
 
@@ -81,14 +81,207 @@ kernel ns.field_loss@1 {
     }
 }
 
+/// Evaluates the deep nocturnal sanctuary backdrop + tight backlit core aura.
+fn ns_sky_color(rd: Vec3, mood: Int) -> Vec3 {
+    let up = clamp(rd.y * 0.65 + 0.25, 0.0, 1.0);
+    let horizon = match mood {
+        0 => vec3(0.015, 0.026, 0.054),
+        1 => vec3(0.008, 0.032, 0.062),
+        _ => vec3(0.038, 0.015, 0.032),
+    };
+    let zenith = vec3(0.002, 0.004, 0.010);
+    let base = mix(horizon, zenith, pow(up, 0.65));
+
+    // Tight, jewel-like atmospheric aura concentrated directly behind the orb.
+    let aim = normalize(vec3(0.0, 0.04, -1.0));
+    let halo = pow(max(dot(rd, aim), 0.0), 28.0);
+    let halo_col = match mood {
+        0 => vec3(0.18, 0.13, 0.06),
+        1 => vec3(0.04, 0.19, 0.26),
+        _ => vec3(0.24, 0.08, 0.05),
+    };
+    return base + halo_col * halo;
+}
+
+/// High-contrast procedural cathedral/studio HDR reflection map for true
+/// dark-to-gold metallic specular gradients on brass rings and obsidian bevels.
+fn ns_env_light(r_dir: Vec3, mood: Int) -> Vec3 {
+    let base = ns_sky_color(r_dir, mood);
+    let key_strip = pow(max(dot(r_dir, normalize(vec3(0.58, 0.72, 0.38))), 0.0), 18.0);
+    let rim_strip = pow(max(dot(r_dir, normalize(vec3(-0.78, 0.36, -0.50))), 0.0), 12.0);
+    let top_band = smoothstep(0.45, 0.92, r_dir.y) * 0.24;
+    let dark_equator = smoothstep(-0.15, 0.25, abs(r_dir.y));
+    let warm = vec3(2.8, 2.15, 1.25);
+    let cool = match mood {
+        0 => vec3(0.32, 0.95, 1.55),
+        1 => vec3(0.28, 1.35, 1.75),
+        _ => vec3(1.55, 0.58, 0.36),
+    };
+    return base * (0.45 + 0.55 * dark_equator) + warm * key_strip + cool * rim_strip + vec3(0.12, 0.16, 0.24) * top_band;
+}
+
+/// Analytical ray vs bounding sphere intersection returning `(t_near, t_far)`
+/// or `(-1.0, -1.0)` when the ray misses completely.
+fn ns_sphere_bounds(ro: Vec3, rd: Vec3, center: Vec3, radius: Float) -> Vec2 {
+    let oc = ro - center;
+    let b = dot(oc, rd);
+    let c = dot(oc, oc) - radius * radius;
+    let h = b * b - c;
+    if h < 0.0 {
+        return vec2(-1.0, -1.0);
+    }
+    let s = sqrt(h);
+    let t0 = max(-b - s, 0.0);
+    let t1 = -b + s;
+    return if t1 > 0.0 { vec2(t0, t1) } else { vec2(-1.0, -1.0) };
+}
+
+/// Analytical 3-tap ambient occlusion along surface normal `n`.
+fn ns_ao(p: Vec3, n: Vec3) -> Float {
+    let d1 = ns_symbolic_sdf(p + n * 0.04);
+    let d2 = ns_symbolic_sdf(p + n * 0.12);
+    let d3 = ns_symbolic_sdf(p + n * 0.26);
+    let occ = (0.04 - d1) * 4.0 + (0.12 - d2) * 2.0 + (0.26 - d3) * 0.9;
+    return clamp(1.0 - occ * 0.55, 0.16, 1.0);
+}
+
+/// Shades a hit on the hero neuro-symbolic sculpture (neural monolith, brass
+/// armillary rings, stepped obsidian pedestal, or luminous collar inlay).
+fn ns_shade_hero(p: Vec3, n: Vec3, rd: Vec3, mat: Float, table: Rows<Vec2>, mood: Int) -> Vec3 {
+    let key_dir = normalize(vec3(0.62, 0.78, 0.54));
+    let rim_dir = normalize(vec3(-0.76, 0.38, -0.52));
+    let key_col = vec3(2.15, 1.72, 1.18);
+    let rim_col = match mood {
+        0 => vec3(0.28, 0.98, 1.55),
+        1 => vec3(0.25, 1.45, 1.85),
+        _ => vec3(1.55, 0.58, 0.36),
+    };
+    let ao = ns_ao(p, n);
+
+    if mat < 1.5 {
+        // Material 1: Live-trained Instant-NGP Neural Monolith with smooth
+        // central-difference relief normal perturbation (zero trilinear seams!).
+        let nf = ns_decode_surface(hashgrid_eval4(ns_norm_coord(p), table, 256, 2.0, 2.0));
+        let eps = 0.055;
+        let rxp = ns_decode_surface(hashgrid_eval4(ns_norm_coord(p + vec3(eps, 0.0, 0.0)), table, 256, 2.0, 2.0)).x;
+        let rxm = ns_decode_surface(hashgrid_eval4(ns_norm_coord(p - vec3(eps, 0.0, 0.0)), table, 256, 2.0, 2.0)).x;
+        let ryp = ns_decode_surface(hashgrid_eval4(ns_norm_coord(p + vec3(0.0, eps, 0.0)), table, 256, 2.0, 2.0)).x;
+        let rym = ns_decode_surface(hashgrid_eval4(ns_norm_coord(p - vec3(0.0, eps, 0.0)), table, 256, 2.0, 2.0)).x;
+        let rzp = ns_decode_surface(hashgrid_eval4(ns_norm_coord(p + vec3(0.0, 0.0, eps)), table, 256, 2.0, 2.0)).x;
+        let rzm = ns_decode_surface(hashgrid_eval4(ns_norm_coord(p - vec3(0.0, 0.0, eps)), table, 256, 2.0, 2.0)).x;
+        let grad_r = vec3(rxp - rxm, ryp - rym, rzp - rzm) / (2.0 * eps);
+        let tangent_grad = grad_r - n * dot(grad_r, n);
+        let nb = normalize(n - tangent_grad * 0.14);
+
+        let relief = clamp(nf.x, 0.0, 1.0);
+        let sheen = clamp(nf.y, 0.0, 1.0);
+
+        // High-contrast dark smoked-sapphire obsidian valleys inlaid with
+        // molten Solar-Gold and bioluminescent cyan neural veins.
+        let ridge = smoothstep(0.36, 0.82, relief);
+        let vein = smoothstep(0.56, 0.88, relief);
+        let valley_col = match mood {
+            0 => vec3(0.018, 0.042, 0.088),
+            1 => vec3(0.012, 0.036, 0.078),
+            _ => vec3(0.062, 0.018, 0.044),
+        };
+        let gold_col = match mood {
+            0 => vec3(1.18, 0.68, 0.15),
+            1 => vec3(0.18, 0.88, 1.08),
+            _ => vec3(1.22, 0.42, 0.20),
+        };
+        let accent_col = match mood {
+            0 => vec3(0.12, 0.78, 1.02),
+            1 => vec3(0.76, 0.94, 1.08),
+            _ => vec3(1.15, 0.78, 0.32),
+        };
+        let ridge_col = mix(accent_col, gold_col, smoothstep(0.25, 0.78, sheen));
+        let albedo = mix(valley_col, ridge_col, 0.18 + 0.82 * ridge);
+
+        let ndl = max(dot(nb, key_dir), 0.0);
+        let ndr = max(dot(nb, rim_dir), 0.0);
+        let half_k = normalize(key_dir - rd);
+        let half_r = normalize(rim_dir - rd);
+        let spec_sharp = pow(max(dot(nb, half_k), 0.0), 84.0);
+        let spec_broad = pow(max(dot(nb, half_k), 0.0), 18.0);
+        let spec_rim = pow(max(dot(nb, half_r), 0.0), 28.0);
+        let fresnel = pow(1.0 - max(dot(nb, -rd), 0.0), 3.4);
+        let env_ref = ns_env_light(reflect(rd, nb), mood);
+
+        let diffuse = albedo * (key_col * (0.06 + 0.52 * ndl) + rim_col * (0.24 * ndr)) * ao;
+        let metal_spec = mix(vec3(0.85, 0.92, 1.0), ridge_col, 0.72)
+            * (spec_sharp * 0.78 + spec_broad * 0.14)
+            * key_col;
+        let irid_rim = mix(accent_col, gold_col, 1.0 - sheen) * (fresnel * 0.68 + spec_rim * 0.30);
+        let core_emit = ridge_col * (0.04 + 0.28 * vein * vein);
+        return diffuse + metal_spec + irid_rim + env_ref * mix(vec3(0.05, 0.07, 0.11), ridge_col, 0.55) * (0.20 + 0.52 * fresnel) + core_emit;
+    }
+
+    if mat < 2.5 {
+        // Material 2: True Metallic Burnished Gold Armillary Rings (low diffuse,
+        // rich dark-bronze-to-molten-gold HDR reflections!).
+        let f0 = vec3(1.0, 0.71, 0.25);
+        let ndl = max(dot(n, key_dir), 0.0);
+        let ndr = max(dot(n, rim_dir), 0.0);
+        let half_k = normalize(key_dir - rd);
+        let spec = pow(max(dot(n, half_k), 0.0), 96.0) * 2.8 + pow(max(dot(n, half_k), 0.0), 22.0) * 0.52;
+        let fresnel = pow(1.0 - max(dot(n, -rd), 0.0), 4.2);
+        let env_ref = ns_env_light(reflect(rd, n), mood);
+        let metal_col = mix(f0, vec3(1.0, 0.95, 0.82), fresnel);
+        return (f0 * (0.03 + 0.18 * ndl) * key_col
+            + f0 * rim_col * (0.14 * ndr)
+            + f0 * spec * key_col * 0.45
+            + metal_col * env_ref * 1.35) * ao;
+    }
+
+    if mat < 3.5 {
+        // Material 3: Stepped Polished Black Basalt / Obsidian Pedestal.
+        let obsidian = vec3(0.012, 0.016, 0.026);
+        let ndl = max(dot(n, key_dir), 0.0);
+        let half_k = normalize(key_dir - rd);
+        let spec = pow(max(dot(n, half_k), 0.0), 88.0) * 1.15;
+        let fresnel = pow(1.0 - max(dot(n, -rd), 0.0), 3.8);
+        let env_ref = ns_env_light(reflect(rd, n), mood);
+        let core_bounce = exp(-length(p - vec3(0.0, -0.45, 0.0)) * 2.5) * max(n.y, 0.0);
+        let bounce_col = match mood {
+            0 => vec3(0.75, 0.48, 0.14),
+            1 => vec3(0.14, 0.62, 0.78),
+            _ => vec3(0.82, 0.30, 0.15),
+        };
+        return (obsidian * (0.25 + 0.85 * ndl) * key_col
+            + vec3(0.86, 0.90, 1.0) * spec * 0.42
+            + env_ref * (0.06 + 0.48 * fresnel)) * ao
+            + bounce_col * core_bounce * 0.55;
+    }
+
+    // Material 4: Luminous Recessed Solar-Gold / Cyan Pedestal Collar.
+    let glow = match mood {
+        0 => vec3(2.8, 1.72, 0.42),
+        1 => vec3(0.32, 2.15, 2.65),
+        _ => vec3(2.85, 0.96, 0.38),
+    };
+    return glow;
+}
+
+/// ACES Filmic tone mapping curve (Narkowicz fit) -> Display-Referred sRGB.
+fn ns_aces_srgb(col: Vec3) -> Vec3 {
+    let x = max(col, vec3(0.0, 0.0, 0.0));
+    let mapped = (x * (x * 2.51 + vec3(0.03, 0.03, 0.03)))
+        / (x * (x * 2.43 + vec3(0.59, 0.59, 0.59)) + vec3(0.14, 0.14, 0.14));
+    let clamped = clamp(mapped, vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0));
+    return pow(clamped, vec3(1.0 / 2.2, 1.0 / 2.2, 1.0 / 2.2));
+}
+
 /// Ray-marches the unified symbolic CSG skeleton shaded by the live GPU-resident
-/// Instant-NGP neural surface field, outputting BOTH display sRGB `color` and
-/// view-space `depth` for interpenetrating 3D Gaussian Splatting compositing.
+/// Instant-NGP neural surface field over an analytical infinite obsidian mirror
+/// floor, outputting BOTH display sRGB `color` and exact view-space `depth` for
+/// interpenetrating 3D Gaussian Splatting compositing.
 kernel ns.render_base@1 {
     requires { field.read; field.write; }
     input table: Rows<Vec2>;
-    param cam_pos: Vec3 = vec3(0.0, 0.45, 3.0);
+    param cam_pos: Vec3 = vec3(0.0, 0.44, 3.28);
     param focal_scale: Float = 1.25;
+    param mood: Int = 0;
     output color: Grid<Vec4>;
     output depth: Grid<Float>;
     compute {
@@ -99,78 +292,125 @@ kernel ns.render_base@1 {
             (res.y * 0.5 - px.y) / (res.y * focal_scale)
         );
 
-        let cam_fwd = normalize(vec3(0.0, 0.0, 0.0) - cam_pos);
+        let cam_fwd = normalize(vec3(0.0, 0.02, 0.0) - cam_pos);
         let cam_right = normalize(cross(cam_fwd, vec3(0.0, 1.0, 0.0)));
         let cam_up = cross(cam_right, cam_fwd);
         let rd = normalize(cam_right * uv.x + cam_up * uv.y + cam_fwd);
 
-        // Fixed-step sphere tracing over the symbolic SDF skeleton.
-        let hit = loop 44 with state = vec2(0.0, 0.0) {
-            let t = state.x;
-            if state.y > 0.5 || t > 12.0 {
-                state
-            } else {
-                let d = ns_symbolic_sdf(cam_pos + rd * t);
-                if d < 0.0025 {
-                    vec2(t, 1.0)
+        // 1. Tight bounding-sphere early exit around the hero sculpture.
+        let bnd_c = vec3(0.0, -0.08, 0.0);
+        let bnd_r = 1.38;
+        let bnd = ns_sphere_bounds(cam_pos, rd, bnd_c, bnd_r);
+
+        let hero_hit = if bnd.y > 0.0 {
+            loop 44 with state = vec3(bnd.x, 0.0, 0.0) {
+                let t = state.x;
+                if state.y > 0.5 || t > bnd.y {
+                    state
                 } else {
-                    vec2(t + d, 0.0)
+                    let h = ns_hero_sdf(cam_pos + rd * t);
+                    if h.x < 0.0018 {
+                        vec3(t, 1.0, h.y)
+                    } else {
+                        vec3(t + h.x, 0.0, 0.0)
+                    }
                 }
             }
-        };
-
-        let bg_t = clamp(rd.y * 0.5 + 0.5, 0.0, 1.0);
-        let sky = mix(vec3(0.04, 0.06, 0.11), vec3(0.11, 0.17, 0.28), bg_t);
-
-        if hit.y < 0.5 {
-            return {
-                color: vec4(sky.x, sky.y, sky.z, 1.0),
-                depth: 100.0,
-            };
-        }
-
-        let t = hit.x;
-        let p = cam_pos + rd * t;
-        let e = 0.002;
-        let n = normalize(vec3(
-            ns_symbolic_sdf(p + vec3(e, 0.0, 0.0)) - ns_symbolic_sdf(p - vec3(e, 0.0, 0.0)),
-            ns_symbolic_sdf(p + vec3(0.0, e, 0.0)) - ns_symbolic_sdf(p - vec3(0.0, e, 0.0)),
-            ns_symbolic_sdf(p + vec3(0.0, 0.0, e)) - ns_symbolic_sdf(p - vec3(0.0, 0.0, e))
-        ));
-
-        let light_dir = normalize(vec3(0.6, 0.85, 0.5));
-        let ndl = max(dot(n, light_dir), 0.0);
-        let half_v = normalize(light_dir - rd);
-        let spec = pow(max(dot(n, half_v), 0.0), 36.0);
-        let fresnel = pow(1.0 - max(dot(n, -rd), 0.0), 3.0);
-
-        let is_floor = p.y < -0.82;
-        let col_lin = if is_floor {
-            let check_x = floor(p.x * 2.0);
-            let check_z = floor(p.z * 2.0);
-            let tile = fract((check_x + check_z) * 0.5) * 2.0;
-            let base = mix(vec3(0.08, 0.10, 0.14), vec3(0.14, 0.17, 0.23), tile);
-            let ao = clamp(length(vec2(p.x, p.z)) * 0.55, 0.2, 1.0);
-            base * (0.28 + 0.72 * ndl) * ao + vec3(0.10, 0.16, 0.24) * fresnel * 0.25
         } else {
-            // Query live-trained Instant-NGP HashGrid neural field on the surface!
-            let nf = hashgrid_eval4(ns_norm_coord(p), table, 256, 2.0, 2.0);
-            let surf = ns_decode_surface(nf);
-            let relief = clamp(surf.x, 0.0, 1.0);
-            let sheen = clamp(surf.y, 0.0, 1.0);
-            let warm = vec3(0.95, 0.68, 0.24);
-            let cool = vec3(0.16, 0.76, 0.96);
-            let albedo = mix(cool, warm, sheen) * (0.55 + 0.65 * relief);
-            let diffuse = albedo * (0.22 + 0.85 * ndl);
-            let rim = mix(cool, warm, 1.0 - sheen) * fresnel * 0.65;
-            diffuse + vec3(0.95, 0.96, 1.0) * spec * 0.65 + rim
+            vec3(100.0, 0.0, 0.0)
         };
 
-        // Tone-map & encode to display-referred sRGB.
-        let mapped = col_lin / (col_lin + vec3(1.0, 1.0, 1.0));
-        let srgb = pow(max(mapped, vec3(0.0, 0.0, 0.0)), vec3(1.0 / 2.2, 1.0 / 2.2, 1.0 / 2.2));
-        // View-space Z depth along camera forward axis for exact 3DGS depth test!
-        let view_z = dot(p - cam_pos, cam_fwd);
+        // 2. Analytical infinite obsidian mirror floor at y = -0.82.
+        let floor_y = -0.82;
+        let t_floor = if rd.y < -1.0e-4 { (floor_y - cam_pos.y) / rd.y } else { 1.0e6 };
+        let hit_hero = hero_hit.y > 0.5 && hero_hit.x < t_floor;
+        let hit_floor = !hit_hero && t_floor > 0.0 && t_floor < 60.0;
+
+        let shaded = if hit_hero {
+            let t = hero_hit.x;
+            let p = cam_pos + rd * t;
+            let e = 0.0018;
+            let n = normalize(vec3(
+                ns_symbolic_sdf(p + vec3(e, 0.0, 0.0)) - ns_symbolic_sdf(p - vec3(e, 0.0, 0.0)),
+                ns_symbolic_sdf(p + vec3(0.0, e, 0.0)) - ns_symbolic_sdf(p - vec3(0.0, e, 0.0)),
+                ns_symbolic_sdf(p + vec3(0.0, 0.0, e)) - ns_symbolic_sdf(p - vec3(0.0, 0.0, e))
+            ));
+            let c = ns_shade_hero(p, n, rd, hero_hit.z, table, mood);
+            vec4(c.x, c.y, c.z, dot(p - cam_pos, cam_fwd))
+        } else if hit_floor {
+            let p = cam_pos + rd * t_floor;
+            let r = length(vec2(p.x, p.z));
+            let n = vec3(0.0, 1.0, 0.0);
+
+            // Subtle concentric golden temple inlays etched into mirror obsidian.
+            let ring1 = exp(-pow((r - 1.16) * 58.0, 2.0));
+            let ring2 = exp(-pow((r - 1.68) * 52.0, 2.0));
+            let ring3 = exp(-pow((r - 2.38) * 44.0, 2.0));
+            let inlay = clamp(ring1 + ring2 * 0.72 + ring3 * 0.45, 0.0, 1.0) * exp(-r * 0.22);
+            let inlay_col = match mood {
+                0 => vec3(1.35, 0.92, 0.34),
+                1 => vec3(0.32, 1.18, 1.42),
+                _ => vec3(1.42, 0.62, 0.36),
+            };
+
+            // Contact shadow directly beneath plinth & levitating core.
+            let contact_ao = smoothstep(0.82, 1.55, r);
+            let floor_base = vec3(0.006, 0.009, 0.016) * (0.25 + 0.75 * contact_ao) + inlay_col * inlay * 0.55;
+
+            // Real planar mirror reflection into the hero astrolabe sculpture!
+            let r_dir = vec3(rd.x, -rd.y, rd.z);
+            let r_ori = p + vec3(0.0, 0.004, 0.0);
+            let rbnd = ns_sphere_bounds(r_ori, r_dir, bnd_c, bnd_r);
+            let refl = if rbnd.y > 0.0 {
+                let rhit = loop 22 with st = vec3(rbnd.x, 0.0, 0.0) {
+                    let rt = st.x;
+                    if st.y > 0.5 || rt > rbnd.y {
+                        st
+                    } else {
+                        let rh = ns_hero_sdf(r_ori + r_dir * rt);
+                        if rh.x < 0.004 {
+                            vec3(rt, 1.0, rh.y)
+                        } else {
+                            vec3(rt + rh.x, 0.0, 0.0)
+                        }
+                    }
+                };
+                if rhit.y > 0.5 {
+                    let rp = r_ori + r_dir * rhit.x;
+                    let re = 0.004;
+                    let rn = normalize(vec3(
+                        ns_symbolic_sdf(rp + vec3(re, 0.0, 0.0)) - ns_symbolic_sdf(rp - vec3(re, 0.0, 0.0)),
+                        ns_symbolic_sdf(rp + vec3(0.0, re, 0.0)) - ns_symbolic_sdf(rp - vec3(0.0, re, 0.0)),
+                        ns_symbolic_sdf(rp + vec3(0.0, 0.0, re)) - ns_symbolic_sdf(rp - vec3(0.0, 0.0, re))
+                    ));
+                    ns_shade_hero(rp, rn, r_dir, rhit.z, table, mood)
+                } else {
+                    ns_sky_color(r_dir, mood)
+                }
+            } else {
+                ns_sky_color(r_dir, mood)
+            };
+
+            let fresnel = 0.12 + 0.76 * pow(1.0 - max(dot(n, -rd), 0.0), 3.2);
+            let floor_col = floor_base + refl * fresnel * (0.38 + 0.62 * contact_ao);
+
+            // Smooth atmospheric horizon fade into the twilight dome (zero hard edge!).
+            let fog = 1.0 - exp(-t_floor * 0.075);
+            let c = mix(floor_col, ns_sky_color(rd, mood), clamp(fog, 0.0, 1.0));
+            vec4(c.x, c.y, c.z, dot(p - cam_pos, cam_fwd))
+        } else {
+            let c = ns_sky_color(rd, mood);
+            vec4(c.x, c.y, c.z, 100.0)
+        };
+
+        let col_lin = vec3(shaded.x, shaded.y, shaded.z);
+        let view_z = shaded.w;
+
+        // Subtle optical cinema vignette keeping focus locked on the astrolabe.
+        let v_dist = dot(uv, uv);
+        let vig = clamp(1.0 - v_dist * 0.42, 0.62, 1.0);
+        let srgb = ns_aces_srgb(col_lin * vig);
+
         return {
             color: vec4(srgb.x, srgb.y, srgb.z, 1.0),
             depth: view_z,

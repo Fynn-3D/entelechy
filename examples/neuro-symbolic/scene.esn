@@ -4,9 +4,10 @@
 // - Neural Flesh: GPU-resident 4-level Instant-NGP spatial hash grid (`Rows<Vec2>`)
 //   live-trained every frame inside `<~` via native `.esn` reverse-mode `grad` +
 //   `neural.adam_step@1` with zero hand-written backprop.
-// - 3D Gaussian Splatting Aura: 32 orbiting luminous anisotropic `Gaussian3D`
-//   splats projected via `neural.splat_project@1` and depth-composited via
-//   `neural.splat_composite@1` against the ray-marched symbolic depth buffer.
+// - 3D Gaussian Splatting Aura: 96 tangentially aligned luminous anisotropic
+//   `Gaussian3D` stardust splats projected via `neural.splat_project@1` and
+//   depth-composited via `neural.splat_composite@1` against the ray-marched
+//   symbolic depth buffer.
 //
 // Zero Python. Zero PCIe readback. Deterministic across CPU, JIT, and GPU.
 use "../../packages/neural.entpkg";
@@ -73,8 +74,9 @@ node loss_now: ns.field_loss@1 {
 // Ray-march symbolic CSG + live-trained Instant-NGP neural surface -> color + exact depth.
 node base_render: ns.render_base@1 {
     table <- table_now.table;
-    cam_pos = vec3(0.0, 0.45, 3.0);
+    cam_pos = vec3(0.0, 0.44, 3.28);
     focal_scale = 1.25;
+    mood = mood;
     domain = window();
 }
 
@@ -82,12 +84,13 @@ node base_render: ns.render_base@1 {
 node splats: ns.make_splats@1 {
     energy <- energy.next;
     orbit_radius = orbit_radius;
-    domain = 32;
+    mood = mood;
+    domain = 96;
 }
 
 node projected: ns.project_splats@1 {
     splats <- splats.splats;
-    cam_pos = vec3(0.0, 0.45, 3.0);
+    cam_pos = vec3(0.0, 0.44, 3.28);
     focal_scale = 1.25;
 }
 
@@ -95,7 +98,7 @@ node composited: neural.splat_composite@1 {
     background <- base_render.color;
     scene_depth <- base_render.depth;
     projected <- projected.projected;
-    max_splats = 32;
+    max_splats = 96;
 }
 
 output result <- composited.image;

@@ -11,9 +11,9 @@ Splats over one shared Typed Field memory with zero PCIe readback:
   (`Rows<Vec2>` via `neural.entpkg`) live-trained every frame inside `<~` using
   Entelechy's native `.esn` reverse-mode `node hg_grads: grad` and
   `neural.adam_step@1` with zero hand-written derivatives.
-- **3D Gaussian Splatting aura**: 32 orbiting luminous anisotropic splats
-  projected by `neural.splat_project@1` and occluded against the ray-marched
-  symbolic depth buffer by `neural.splat_composite@1`.
+- **3D Gaussian Splatting aura**: 96 tangentially aligned luminous anisotropic
+  stardust splats projected by `neural.splat_project@1` and occluded against
+  the ray-marched symbolic depth buffer by `neural.splat_composite@1`.
 
 ## Run
 

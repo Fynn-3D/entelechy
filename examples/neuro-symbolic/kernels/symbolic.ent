@@ -1,10 +1,11 @@
 //! Symbolic skeleton & conserved orbital mechanics for the unified
 //! neuro-symbolic studio.
 //!
-//! Pure analytical signed-distance geometry + conserved energy ledger
-//! (`ns.energy_transfer@1` proves exact energy conservation at compile time via
-//! `op: "prove"`) + ray-marched studio backdrop producing both color and exact
-//! view-space depth for interpenetrating 3D Gaussian Splatting compositing.
+//! Pure analytical signed-distance geometry (levitating neural monolith, twin
+//! beveled brass armillary rings, stepped obsidian-and-gold architectural
+//! plinth) + conserved energy ledger (`ns.energy_transfer@1` proves exact
+//! energy conservation at compile time via `op: "prove"`) + tangentially
+//! aligned anisotropic 3D Gaussian Splatting stardust streams.
 
 use "../../../packages/neural.entpkg";
 
@@ -39,17 +40,76 @@ kernel ns.energy_init@1 {
     }
 }
 
-/// Exact analytical SDF of a chamfered pedestal ring + central orb.
-fn ns_symbolic_sdf(p: Vec3) -> Float {
-    let q = vec2(length(vec2(p.x, p.z)) - 0.88, p.y + 0.35);
-    let ring = length(q) - 0.14;
-    let core = length(p - vec3(0.0, 0.12, 0.0)) - 0.58;
-    let floor_d = p.y + 0.85;
-    return min(min(core, ring), floor_d);
+/// Rotates `p` around the X axis by `(c = cos(a), s = sin(a))`.
+fn ns_rot_x(p: Vec3, c: Float, s: Float) -> Vec3 {
+    return vec3(p.x, c * p.y - s * p.z, s * p.y + c * p.z);
 }
 
-/// Evaluates the deterministic target neural relief & palette at 3D point `p`
-/// for mood `mood` (`0 = crystalline gold`, `1 = bioluminescent cyan`, `2 = plasma coral`).
+/// Rotates `p` around the Z axis by `(c = cos(a), s = sin(a))`.
+fn ns_rot_z(p: Vec3, c: Float, s: Float) -> Vec3 {
+    return vec3(c * p.x - s * p.y, s * p.x + c * p.y, p.z);
+}
+
+/// Signed distance to a beveled rectangular-section celestial ring in the XZ plane.
+fn ns_bevel_ring(p: Vec3, major: Float, half_w: Float, half_h: Float, bevel: Float) -> Float {
+    let q = vec2(abs(length(vec2(p.x, p.z)) - major) - half_w, abs(p.y) - half_h);
+    let outside = length(max(q, vec2(0.0, 0.0)));
+    let inside = min(max(q.x, q.y), 0.0);
+    return outside + inside - bevel;
+}
+
+/// Signed distance to a beveled vertical cylinder centered at `y = 0`.
+fn ns_bevel_cyl(p: Vec3, radius: Float, half_h: Float, bevel: Float) -> Float {
+    let d = vec2(length(vec2(p.x, p.z)) - radius, abs(p.y) - half_h);
+    return length(max(d, vec2(0.0, 0.0))) + min(max(d.x, d.y), 0.0) - bevel;
+}
+
+/// Analytical SDF + material id of the hero neuro-symbolic astrolabe sculpture
+/// (`1 = neural core`, `2 = brushed brass armillary`, `3 = obsidian plinth`,
+/// `4 = luminous inlay ring`). Floor is intersected analytically at `y = -0.82`.
+fn ns_hero_sdf(p: Vec3) -> Vec2 {
+    let core_c = vec3(0.0, 0.14, 0.0);
+    let pc = p - core_c;
+
+    // 1. Levitating central neural core orb (matches training probe radius 0.58
+    //    scaled slightly inward so relief micro-sculpture sits cleanly on it).
+    let d_core = length(pc) - 0.54;
+
+    // 2. Twin tilted chamfered brass armillary rings framing the neural core.
+    let pa = ns_rot_z(ns_rot_x(pc, 0.88295, 0.46947), 0.95106, 0.30902);
+    let ring_a = ns_bevel_ring(pa, 0.84, 0.022, 0.036, 0.008);
+
+    let pb = ns_rot_z(ns_rot_x(pc, 0.84805, -0.52992), 0.92718, -0.37461);
+    let ring_b = ns_bevel_ring(pb, 0.99, 0.018, 0.026, 0.006);
+
+    // Subtle equatorial gimbal ring with slim silhouette.
+    let ring_eq = ns_bevel_ring(pc, 0.72, 0.011, 0.016, 0.004);
+    let d_brass = min(min(ring_a, ring_b), ring_eq);
+
+    // 3. Stepped architectural obsidian pedestal anchored on y = -0.82.
+    let base_tier = ns_bevel_cyl(p - vec3(0.0, -0.75, 0.0), 0.96, 0.065, 0.012);
+    let mid_tier = ns_bevel_cyl(p - vec3(0.0, -0.60, 0.0), 0.72, 0.075, 0.014);
+    let top_lip = ns_bevel_ring(p - vec3(0.0, -0.51, 0.0), 0.62, 0.028, 0.018, 0.006);
+    let d_plinth = min(min(base_tier, mid_tier), top_lip);
+
+    // 4. Recessed luminous collar ring nestled at the top of the pedestal.
+    let d_inlay = ns_bevel_ring(p - vec3(0.0, -0.505, 0.0), 0.52, 0.014, 0.008, 0.003);
+
+    let h0 = vec2(d_core, 1.0);
+    let h1 = if d_brass < h0.x { vec2(d_brass, 2.0) } else { h0 };
+    let h2 = if d_plinth < h1.x { vec2(d_plinth, 3.0) } else { h1 };
+    let h3 = if d_inlay < h2.x { vec2(d_inlay, 4.0) } else { h2 };
+    return h3;
+}
+
+/// Scalar SDF wrapper for normals and ambient occlusion.
+fn ns_symbolic_sdf(p: Vec3) -> Float {
+    return ns_hero_sdf(p).x;
+}
+
+/// Evaluates the deterministic target neural relief & iridescence at 3D point `p`
+/// for mood `mood` (`0 = solar sanctuary gold`, `1 = bioluminescent abyss cyan`,
+/// `2 = molten amber coral`).
 fn ns_target_signal(p: Vec3, mood: Int, phase: Float) -> Vec2 {
     let u = p.x * 5.2 + phase;
     let v = p.y * 5.2 - phase * 0.6;
@@ -63,33 +123,84 @@ fn ns_target_signal(p: Vec3, mood: Int, phase: Float) -> Vec2 {
     return vec2(clamp(bump, 0.0, 1.0), clamp(sheen, 0.0, 1.0));
 }
 
-/// Generates 32 orbiting luminous 3D Gaussian splats driven by session `time()`
-/// and the conserved halo energy.
+/// Builds a unit quaternion rotating local +X onto unit tangent vector `dir`.
+fn ns_align_x_quat(dir: Vec3) -> Vec4 {
+    let d = normalize(dir);
+    if d.x < -0.999 {
+        return vec4(0.0, 1.0, 0.0, 0.0);
+    }
+    let w = 1.0 + d.x;
+    let q = vec4(0.0, -d.z, d.y, w);
+    return q / max(length(q), 1.0e-5);
+}
+
+/// Generates 96 crisp, tangentially aligned anisotropic 3D Gaussian Splats
+/// forming a twin-ribbon luminous stardust aura driven by session `time()`,
+/// mood palette, and the conserved halo energy.
 kernel ns.make_splats@1 {
     requires { field.read; field.write; time.read; }
     input energy: Rows<EnergyPair>;
     param orbit_radius: Float = 1.15;
+    param mood: Int = 0;
     output splats: Rows<Gaussian3D>;
     compute {
         let i = element();
+        let fi = float(i);
+        let n = float(max(domain(), 1));
         let e_halo = at(energy, 0).halo;
-        let t = float(time()) * 0.9 + float(i) * (6.2831853 / 32.0);
-        let ring = if (i % 2) == 0 { 1.0 } else { -1.0 };
-        let r = orbit_radius + 0.14 * sin(t * 2.0 + float(i));
-        let x = cos(t) * r;
-        let z = sin(t) * r;
-        let y = 0.12 + 0.36 * sin(t * 1.5 * ring + float(i) * 0.4);
+        let stream = i % 2;
+        let is_glint = (i % 3) == 0;
 
-        let pulse = 0.5 + 0.5 * sin(t * 3.0 + e_halo * 0.2);
-        let col_a = vec3(0.15, 0.78, 1.0);
-        let col_b = vec3(1.0, 0.42, 0.18);
-        let col = mix(col_a, col_b, pulse);
+        // Two counter-tilted elliptical stardust orbits matching the armillary feel.
+        let dir_sign = if stream == 0 { 1.0 } else { -1.0 };
+        let theta = float(time()) * (0.55 * dir_sign) + fi * (6.2831853 / n);
+        let r_jitter = 0.09 * sin(fi * 3.7 + float(time()) * 0.8);
+        let r = orbit_radius * (if stream == 0 { 0.96 } else { 1.12 }) + r_jitter;
+        let y_wave = 0.07 * sin(theta * 2.0 + fi * 1.3);
 
-        let ang = t * 0.5;
-        let rot = vec4(0.0, sin(ang), 0.0, cos(ang));
+        let local_p = vec3(cos(theta) * r, y_wave, sin(theta) * r);
+        let local_tan = normalize(vec3(-sin(theta) * dir_sign, 0.14 * cos(theta * 2.0 + fi * 1.3), cos(theta) * dir_sign));
+
+        // Tilt each stream along a distinct orbital plane.
+        let tilted_p = if stream == 0 {
+            ns_rot_z(ns_rot_x(local_p, 0.9063, 0.4226), 0.9659, 0.2588)
+        } else {
+            ns_rot_z(ns_rot_x(local_p, 0.8829, -0.4695), 0.9511, -0.3090)
+        };
+        let tilted_tan = if stream == 0 {
+            ns_rot_z(ns_rot_x(local_tan, 0.9063, 0.4226), 0.9659, 0.2588)
+        } else {
+            ns_rot_z(ns_rot_x(local_tan, 0.8829, -0.4695), 0.9511, -0.3090)
+        };
+        let pos = tilted_p + vec3(0.0, 0.14, 0.0);
+
+        let pulse = 0.5 + 0.5 * sin(theta * 3.0 + fi * 0.7 + e_halo * 0.25);
+        let col_a = match mood {
+            0 => vec3(1.0, 0.82, 0.42),
+            1 => vec3(0.32, 0.92, 1.0),
+            _ => vec3(1.0, 0.62, 0.34),
+        };
+        let col_b = match mood {
+            0 => vec3(0.36, 0.88, 1.0),
+            1 => vec3(0.86, 0.94, 1.0),
+            _ => vec3(1.0, 0.88, 0.56),
+        };
+        let base_col = mix(col_a, col_b, pulse);
+        let col = if is_glint {
+            mix(base_col, vec3(1.0, 0.98, 0.92), 0.48)
+        } else {
+            base_col * 0.92
+        };
+
+        // Crisp elongated star-core glints interleaved with delicate gossamer streaks.
+        let sx = if is_glint { 0.036 } else { 0.072 };
+        let sy = if is_glint { 0.0068 } else { 0.0115 };
+        let op = if is_glint { 0.92 } else { 0.36 };
+        let rot = ns_align_x_quat(tilted_tan);
+
         return Gaussian3D {
-            pos_opacity: vec4(x, y, z, 0.78),
-            scale_pad: vec4(0.13, 0.065, 0.065, 0.0),
+            pos_opacity: vec4(pos.x, pos.y, pos.z, op),
+            scale_pad: vec4(sx, sy, sy, 0.0),
             rot: rot,
             color_sh: vec4(col.x, col.y, col.z, 1.0),
         };
@@ -101,13 +212,13 @@ kernel ns.make_splats@1 {
 kernel ns.project_splats@1 {
     requires { field.read; field.write; input.read; }
     input splats: Rows<Gaussian3D>;
-    param cam_pos: Vec3 = vec3(0.0, 0.45, 3.0);
+    param cam_pos: Vec3 = vec3(0.0, 0.44, 3.28);
     param focal_scale: Float = 1.25;
     output projected: Rows<ProjectedSplat>;
     compute {
         let g = sample(splats);
         let vp = window();
-        let cam_fwd = normalize(vec3(0.0, 0.0, 0.0) - cam_pos);
+        let cam_fwd = normalize(vec3(0.0, 0.02, 0.0) - cam_pos);
         let cam_right = normalize(cross(cam_fwd, vec3(0.0, 1.0, 0.0)));
         let cam_up = cross(cam_right, cam_fwd);
         let f = vp.y * focal_scale;

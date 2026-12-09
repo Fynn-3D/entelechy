@@ -557,3 +557,127 @@ output energy <- e.e;
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn egraph_optimize_never_regresses_optimal_part_narrowed_kernel_and_preserves_narrowing() {
+    let dir =
+        std::env::temp_dir().join(format!("entelechy-egraph-monotonic-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let scene_path = dir.join("scene.esn");
+    std::fs::write(
+        &scene_path,
+        r#"
+struct EnergyPair {
+    core: Float;
+    halo: Float;
+}
+
+kernel mono.init@1 {
+    requires { field.write; }
+    output out: Rows<EnergyPair>;
+    compute {
+        return EnergyPair { core: 6.5, halo: 3.5 };
+    }
+}
+
+kernel mono.optimal_transfer@1 {
+    requires { field.read; field.write; }
+    input prev: Rows<EnergyPair>;
+    param transfer: Float = 0.25;
+    output next: Rows<EnergyPair>;
+    compute {
+        let p = sample(prev);
+        return EnergyPair {
+            core: p.core - transfer,
+            halo: p.halo + transfer,
+        };
+    }
+}
+
+kernel mono.redundant_transfer@1 {
+    requires { field.read; field.write; }
+    input prev: Rows<EnergyPair>;
+    param transfer: Float = 0.25;
+    output next: Rows<EnergyPair>;
+    compute {
+        let p = sample(prev);
+        return EnergyPair {
+            core: (p.core + transfer) - transfer - transfer,
+            halo: p.halo + transfer + (transfer - transfer),
+        };
+    }
+}
+
+node e0: mono.init@1 { domain = 1; }
+node opt: mono.optimal_transfer@1 { prev <- e0.out; }
+node red: mono.redundant_transfer@1 { prev <- e0.out; }
+output out <- opt.next;
+output red_out <- red.next;
+"#,
+    )
+    .unwrap();
+
+    let mut session = entelechy_session::Session::open(
+        &scene_path,
+        None,
+        entelechy_session::DEFAULT_BUDGET_WORDS,
+    );
+    session.sync();
+    assert!(session.graph().is_some());
+
+    // 1. Already-optimal kernel with `Part`-narrowed struct fields and `a - b`:
+    //    E-Graph must NOT inflate 6 -> 7 instructions or report `changed = true`!
+    let opt_id: entelechy_ir::KernelId = "mono.optimal_transfer@1".parse().unwrap();
+    let res_opt = session
+        .optimize_kernel_egraph(
+            &opt_id,
+            RewriteMode::Algebraic,
+            SaturateLimits::default(),
+            true,
+        )
+        .unwrap();
+    assert!(
+        !res_opt.changed,
+        "optimal kernel must report changed=false, got {res_opt:?}"
+    );
+    assert!(!res_opt.applied);
+    assert_eq!(
+        res_opt.instructions_after, res_opt.instructions_before,
+        "optimal kernel must never gain instructions: {res_opt:?}"
+    );
+    assert_eq!(
+        res_opt.semantic_hash_after, res_opt.semantic_hash_before,
+        "unchanged optimal kernel must preserve its exact IrHash"
+    );
+
+    // 2. Redundant `Part`-narrowed kernel: E-Graph must strictly simplify AND
+    //    post-lowering `ir::optimize` must preserve `Part` narrowing (<= 6 insts)!
+    let red_id: entelechy_ir::KernelId = "mono.redundant_transfer@1".parse().unwrap();
+    let res_red = session
+        .optimize_kernel_egraph(
+            &red_id,
+            RewriteMode::Algebraic,
+            SaturateLimits::default(),
+            true,
+        )
+        .unwrap();
+    assert!(
+        res_red.changed,
+        "redundant kernel must simplify: {res_red:?}"
+    );
+    assert!(res_red.applied);
+    assert!(
+        res_red.instructions_after < res_red.instructions_before,
+        "expected strict instruction drop ({} -> {})",
+        res_red.instructions_before,
+        res_red.instructions_after
+    );
+    assert_eq!(
+        res_red.instructions_after, res_opt.instructions_before,
+        "post-egraph IR optimize must restore Part narrowing down to optimal 6 instructions"
+    );
+    assert!(res_red.equivalence.verdict.is_proved());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

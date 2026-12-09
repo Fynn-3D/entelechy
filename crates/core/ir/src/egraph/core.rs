@@ -647,10 +647,9 @@ impl EGraph {
         }
     }
 
-    /// Extracts the minimum-cost acyclic expression DAG rooted at `root` using
-    /// Bellman-Ford fixed-point relaxation over all e-classes.
-    pub fn extract(&self, root: Id) -> ExtractedExpr {
-        let root = self.find(root);
+    /// Computes the minimum-cost acyclic node choice for every reachable
+    /// e-class using Bellman-Ford fixed-point relaxation.
+    pub(crate) fn best_choices(&self) -> HashMap<Id, (u64, ENode, Type)> {
         let mut best: HashMap<Id, (u64, ENode, Type)> = HashMap::new();
 
         // Fixed-point relaxation guarantees finding minimum-cost acyclic choices
@@ -690,6 +689,33 @@ impl EGraph {
                 }
             }
         }
+        best
+    }
+
+    /// Computes the deduplicated DAG cost across all `roots` under `best`,
+    /// charging each shared e-class once.
+    pub(crate) fn dag_cost(&self, best: &HashMap<Id, (u64, ENode, Type)>, roots: &[Id]) -> u64 {
+        let mut visited: BTreeSet<Id> = BTreeSet::new();
+        let mut stack: Vec<Id> = roots.iter().map(|&r| self.find(r)).collect();
+        let mut total = 0u64;
+        while let Some(cid) = stack.pop() {
+            let cid = self.find(cid);
+            if !visited.insert(cid) {
+                continue;
+            }
+            if let Some((_, node, _)) = best.get(&cid) {
+                total = total.saturating_add(u64::from(node.local_cost()));
+                node.for_each_child(|ch| stack.push(self.find(ch)));
+            }
+        }
+        total
+    }
+
+    /// Extracts the minimum-cost acyclic expression DAG rooted at `root` using
+    /// Bellman-Ford fixed-point relaxation over all e-classes.
+    pub fn extract(&self, root: Id) -> ExtractedExpr {
+        let root = self.find(root);
+        let best = self.best_choices();
 
         // Materialize a shared bottom-up DAG from `best` starting at `root`.
         let mut nodes = Vec::new();

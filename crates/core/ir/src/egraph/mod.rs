@@ -142,11 +142,12 @@ pub fn optimize_with_egraph(
     let mut all_rules = std::collections::BTreeSet::new();
     let mut total_cost_before = 0u64;
     let mut total_cost_after = 0u64;
+    let mut any_improved = false;
 
     let structs = out.structs.clone();
     let inputs = out.manifest.inputs.clone();
     let mut opt_fn = |func: &mut Function| {
-        let (rep, cb, ca) = optimize_function(func, &structs, &inputs, mode, limits);
+        let (rep, cb, ca, improved) = optimize_function(func, &structs, &inputs, mode, limits);
         agg_report.iterations = agg_report.iterations.max(rep.iterations);
         agg_report.saturated &= rep.saturated;
         agg_report.rewrites_applied += rep.rewrites_applied;
@@ -157,6 +158,7 @@ pub fn optimize_with_egraph(
         }
         total_cost_before += cb;
         total_cost_after += ca;
+        any_improved |= improved;
     };
 
     for f in &mut out.functions {
@@ -171,6 +173,21 @@ pub fn optimize_with_egraph(
     }
 
     agg_report.rules_fired = all_rules.into_iter().collect();
+
+    // Strict monotonicity gate: if no function achieved a lower DAG cost, keep
+    // the original validated module verbatim so E-Graph exploration never
+    // inflates instruction count or causes spurious hash churn.
+    if !any_improved || total_cost_after >= total_cost_before {
+        return Ok(EGraphOptimizeResult {
+            module: module.clone(),
+            report: agg_report,
+            instructions_before,
+            instructions_after: instructions_before,
+            cost_before: total_cost_before,
+            cost_after: total_cost_before,
+        });
+    }
+
     for f in &mut out.functions {
         *f = crate::renumbered(std::mem::replace(
             f,
@@ -186,6 +203,9 @@ pub fn optimize_with_egraph(
     out.entry = crate::renumbered(out.entry);
     out.merge = out.merge.map(crate::renumbered);
     out.init = out.init.map(crate::renumbered);
+    // Re-run standard IR optimization after E-Graph lowering so compiler passes
+    // such as `Part` field-read narrowing, CSE, and DCE polish the rewritten IR.
+    let out = crate::optimize(out);
     let instructions_after = count_module_instructions(&out);
     let validated = validate(out)?;
     Ok(EGraphOptimizeResult {
@@ -697,7 +717,7 @@ fn optimize_function(
     inputs: &[crate::Port],
     mode: RewriteMode,
     limits: SaturateLimits,
-) -> (SaturationReport, u64, u64) {
+) -> (SaturationReport, u64, u64, bool) {
     // Only rewrite top-level pure expressions when there are no opaque nested
     // blocks that capture outer SSA `ValueId`s (otherwise keep `func` untouched
     // to preserve nested block scoping invariants cleanly).
@@ -710,20 +730,47 @@ fn optimize_function(
             },
             0,
             0,
+            false,
         );
     }
 
     let mut eg = EGraph::new();
     let lifted = lift_function(&mut eg, func, structs, inputs, None, 0);
 
-    // Compute baseline cost before saturation.
-    let cost_before: u64 = lifted.results.iter().map(|&r| eg.extract(r).cost).sum();
+    // Collect every pure root whose value must be lowered (opaque operands +
+    // function results) so baseline and post-saturation DAG costs are compared
+    // identically with shared subexpressions charged once.
+    let mut roots: Vec<Id> = Vec::with_capacity(
+        lifted.results.len()
+            + lifted
+                .opaques
+                .iter()
+                .map(|a| a.operand_classes.len())
+                .sum::<usize>(),
+    );
+    for anchor in &lifted.opaques {
+        for &op_cid in anchor.operand_classes.values() {
+            roots.push(op_cid);
+        }
+    }
+    roots.extend_from_slice(&lifted.results);
+
+    let best_before = eg.best_choices();
+    let cost_before = eg.dag_cost(&best_before, &roots);
 
     let report = saturate(&mut eg, mode, limits);
 
-    let cost_after: u64 = lifted.results.iter().map(|&r| eg.extract(r).cost).sum();
+    let best_after = eg.best_choices();
+    let cost_after = eg.dag_cost(&best_after, &roots);
 
-    // Lower extracted minimal-cost expressions back to SSA `Instruction`s.
+    // Never accept a non-improving rewrite: leaving `func` untouched preserves
+    // `Part` narrowing, instruction order, and semantic hash identically.
+    if cost_after >= cost_before {
+        return (report, cost_before, cost_before, false);
+    }
+
+    // Lower extracted minimal-cost expressions back to SSA `Instruction`s with
+    // full DAG sharing across all opaque operands and results.
     let mut new_body: Vec<Instruction> = Vec::new();
     let mut next_vid = 0u32;
     let mut opaque_vids: HashMap<u32, ValueId> = HashMap::new();
@@ -733,9 +780,16 @@ fn optimize_function(
     // minimal-cost operands right before each opaque instruction).
     for anchor in &lifted.opaques {
         let mut operand_map: HashMap<ValueId, ValueId> = HashMap::new();
-        for (&orig_op_vid, &op_eclass) in &anchor.operand_classes {
-            let vid = lower_eclass(
+        let mut sorted_ops: Vec<(ValueId, Id)> = anchor
+            .operand_classes
+            .iter()
+            .map(|(&v, &c)| (v, c))
+            .collect();
+        sorted_ops.sort_by_key(|(v, _)| v.0);
+        for (orig_op_vid, op_eclass) in sorted_ops {
+            let vid = lower_eclass_with_best(
                 &eg,
+                &best_after,
                 op_eclass,
                 &opaque_vids,
                 &mut lowered_eclass,
@@ -759,8 +813,9 @@ fn optimize_function(
 
     let mut new_results = Vec::with_capacity(lifted.results.len());
     for &res_class in &lifted.results {
-        let vid = lower_eclass(
+        let vid = lower_eclass_with_best(
             &eg,
+            &best_after,
             res_class,
             &opaque_vids,
             &mut lowered_eclass,
@@ -784,11 +839,12 @@ fn optimize_function(
     func.body = new_body;
     func.results = new_results;
     func.bindings = new_bindings;
-    (report, cost_before, cost_after)
+    (report, cost_before, cost_after, true)
 }
 
-fn lower_eclass(
+fn lower_eclass_with_best(
     eg: &EGraph,
+    best: &HashMap<Id, (u64, ENode, Type)>,
     cid: Id,
     opaque_vids: &HashMap<u32, ValueId>,
     lowered: &mut HashMap<Id, ValueId>,
@@ -799,59 +855,76 @@ fn lower_eclass(
     if let Some(&vid) = lowered.get(&root) {
         return vid;
     }
-    let extracted = eg.extract(root);
-    let mut local_vids: Vec<ValueId> = Vec::with_capacity(extracted.nodes.len());
-    for node in &extracted.nodes {
-        let vid = match &node.op {
-            ENode::Opaque(oid) => opaque_vids[oid],
-            other => {
-                let ir_op = enode_to_ir_op(other, &local_vids);
-                let vid = ValueId(*next_vid);
-                *next_vid += 1;
-                out.push(Instruction {
-                    id: vid,
-                    ty: node.ty,
-                    op: ir_op,
-                });
-                vid
-            }
-        };
-        local_vids.push(vid);
-    }
-    let res = local_vids[extracted.root.0 as usize];
-    lowered.insert(root, res);
-    res
-}
-
-fn enode_to_ir_op(node: &ENode, local: &[ValueId]) -> Op {
-    match node {
-        ENode::Const(ConstVal::Float(b)) => Op::Const(Value::Float(f32::from_bits(*b))),
-        ENode::Const(ConstVal::Double(b)) => Op::Const(Value::Double(f64::from_bits(*b))),
-        ENode::Const(ConstVal::Int(v)) => Op::Const(Value::Int(*v)),
-        ENode::Const(ConstVal::Long(v)) => Op::Const(Value::Long(*v)),
-        ENode::Const(ConstVal::Bool(v)) => Op::Const(Value::Bool(*v)),
-        ENode::Param(i) => Op::Param(*i),
-        ENode::Arg(i) => Op::Arg(*i),
-        ENode::Sample(i) => Op::Sample(*i),
-        ENode::Count(i) => Op::Count(*i),
-        ENode::Size(i) => Op::Size(*i),
-        ENode::Coord => Op::Coord,
-        ENode::Domain => Op::Domain,
-        ENode::Element => Op::Element,
-        ENode::Time => Op::Time,
-        ENode::Clock => Op::Clock,
-        ENode::Lane => Op::Lane,
-        ENode::Unary(op, a) => Op::Unary(*op, local[a.0 as usize]),
-        ENode::Binary(op, a, b) => Op::Binary(*op, local[a.0 as usize], local[b.0 as usize]),
+    let (_, node, ty) = best.get(&root).expect("reachable eclass has acyclic node");
+    let vid = match node {
+        ENode::Opaque(oid) => opaque_vids[oid],
+        ENode::Const(ConstVal::Float(b)) => emit_inst(
+            out,
+            next_vid,
+            *ty,
+            Op::Const(Value::Float(f32::from_bits(*b))),
+        ),
+        ENode::Const(ConstVal::Double(b)) => emit_inst(
+            out,
+            next_vid,
+            *ty,
+            Op::Const(Value::Double(f64::from_bits(*b))),
+        ),
+        ENode::Const(ConstVal::Int(v)) => emit_inst(out, next_vid, *ty, Op::Const(Value::Int(*v))),
+        ENode::Const(ConstVal::Long(v)) => {
+            emit_inst(out, next_vid, *ty, Op::Const(Value::Long(*v)))
+        }
+        ENode::Const(ConstVal::Bool(v)) => {
+            emit_inst(out, next_vid, *ty, Op::Const(Value::Bool(*v)))
+        }
+        ENode::Param(i) => emit_inst(out, next_vid, *ty, Op::Param(*i)),
+        ENode::Arg(i) => emit_inst(out, next_vid, *ty, Op::Arg(*i)),
+        ENode::Sample(i) => emit_inst(out, next_vid, *ty, Op::Sample(*i)),
+        ENode::Count(i) => emit_inst(out, next_vid, *ty, Op::Count(*i)),
+        ENode::Size(i) => emit_inst(out, next_vid, *ty, Op::Size(*i)),
+        ENode::Coord => emit_inst(out, next_vid, *ty, Op::Coord),
+        ENode::Domain => emit_inst(out, next_vid, *ty, Op::Domain),
+        ENode::Element => emit_inst(out, next_vid, *ty, Op::Element),
+        ENode::Time => emit_inst(out, next_vid, *ty, Op::Time),
+        ENode::Clock => emit_inst(out, next_vid, *ty, Op::Clock),
+        ENode::Lane => emit_inst(out, next_vid, *ty, Op::Lane),
+        ENode::Unary(op, a) => {
+            let va = lower_eclass_with_best(eg, best, *a, opaque_vids, lowered, out, next_vid);
+            emit_inst(out, next_vid, *ty, Op::Unary(*op, va))
+        }
+        ENode::Binary(op, a, b) => {
+            let va = lower_eclass_with_best(eg, best, *a, opaque_vids, lowered, out, next_vid);
+            let vb = lower_eclass_with_best(eg, best, *b, opaque_vids, lowered, out, next_vid);
+            emit_inst(out, next_vid, *ty, Op::Binary(*op, va, vb))
+        }
         ENode::Intrinsic(intr, args) => {
-            Op::Intrinsic(*intr, args.iter().map(|a| local[a.0 as usize]).collect())
+            let vargs = args
+                .iter()
+                .map(|&a| lower_eclass_with_best(eg, best, a, opaque_vids, lowered, out, next_vid))
+                .collect();
+            emit_inst(out, next_vid, *ty, Op::Intrinsic(*intr, vargs))
         }
         ENode::Construct(parts) => {
-            Op::Construct(parts.iter().map(|p| local[p.0 as usize]).collect())
+            let vparts = parts
+                .iter()
+                .map(|&p| lower_eclass_with_best(eg, best, p, opaque_vids, lowered, out, next_vid))
+                .collect();
+            emit_inst(out, next_vid, *ty, Op::Construct(vparts))
         }
-        ENode::Extract(src, idx) => Op::Extract(local[src.0 as usize], *idx),
-        ENode::Opaque(_) => unreachable!("opaque leaves resolved directly via opaque_vids"),
-    }
+        ENode::Extract(src, idx) => {
+            let vs = lower_eclass_with_best(eg, best, *src, opaque_vids, lowered, out, next_vid);
+            emit_inst(out, next_vid, *ty, Op::Extract(vs, *idx))
+        }
+    };
+    lowered.insert(root, vid);
+    vid
+}
+
+fn emit_inst(out: &mut Vec<Instruction>, next_vid: &mut u32, ty: Type, op: Op) -> ValueId {
+    let vid = ValueId(*next_vid);
+    *next_vid += 1;
+    out.push(Instruction { id: vid, ty, op });
+    vid
 }
 
 fn remap_op_operands(op: &Op, map: &HashMap<ValueId, ValueId>) -> Op {
