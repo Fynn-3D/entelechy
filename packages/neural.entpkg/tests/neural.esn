@@ -180,6 +180,128 @@ node probe4: kernel {
     }
 }
 
+// Wide [4, 128] -> [4, 64] tiled vs scalar dense linear parity check.
+node wide_x: kernel {
+    requires { field.write; }
+    output result: Rows<Float>;
+    domain = 512;
+    compute { return sin(float(element()) * 0.17); }
+}
+
+node wide_w: kernel {
+    requires { field.write; }
+    output result: Rows<Float>;
+    domain = 8192;
+    compute { return cos(float(element()) * 0.07) * 0.125; }
+}
+
+node wide_b: kernel {
+    requires { field.write; }
+    output result: Rows<Float>;
+    domain = 64;
+    compute { return float(element() - 32) * 0.02; }
+}
+
+node wide_ref: neural.linear@1 {
+    x <- wide_x.result;
+    weights <- wide_w.result;
+    bias <- wide_b.result;
+    in_dim = 128;
+    out_dim = 64;
+    activation = 4;
+    domain = 256;
+}
+
+node wide_tiled: neural.linear_tiled@1 {
+    x <- wide_x.result;
+    weights <- wide_w.result;
+    bias <- wide_b.result;
+    in_dim = 128;
+    out_dim = 64;
+    activation = 4;
+    domain = 256;
+}
+
+node wide_diff: kernel {
+    requires { field.read; field.write; }
+    input a: Rows<Float> <- wide_ref.result;
+    input b: Rows<Float> <- wide_tiled.result;
+    output result: Float;
+    compute over a { return abs(sample(a) - sample(b)); }
+    merge(x, y) { return max(x, y); }
+}
+
+// 128-bit packed `Rows<Vec4>` dense layer parity check against `wide_ref`.
+node wide_x4: neural.pack_vec4@1 {
+    source <- wide_x.result;
+    domain = 128;
+}
+
+node wide_w4: neural.pack_vec4@1 {
+    source <- wide_w.result;
+    domain = 2048;
+}
+
+node wide_vec4: neural.linear_vec4@1 {
+    x <- wide_x4.result;
+    weights <- wide_w4.result;
+    bias <- wide_b.result;
+    in_vec4 = 32;
+    out_dim = 64;
+    activation = 4;
+    domain = 256;
+}
+
+node wide_vec4_diff: kernel {
+    requires { field.read; field.write; }
+    input a: Rows<Float> <- wide_ref.result;
+    input b: Rows<Float> <- wide_vec4.result;
+    output result: Float;
+    compute over a { return abs(sample(a) - sample(b)); }
+    merge(x, y) { return max(x, y); }
+}
+
+// Unaligned [2, 3] -> [2, 2] tiled check matching `projected`.
+node small_tiled: neural.linear_tiled@1 {
+    x <- lin_x.result;
+    weights <- lin_w.result;
+    bias <- lin_b.result;
+    in_dim = 3;
+    out_dim = 2;
+    activation = 1;
+    domain = 4;
+}
+
+// Live Adam optimizer primitives check: w0 = [0.0, 2.0], grad = [-1.0, 2.0], lr = 0.1, step = 1.
+node adam_w0: kernel {
+    requires { field.write; }
+    output result: Rows<Float>;
+    domain = 2;
+    compute { return if element() == 0 { 0.0 } else { 2.0 }; }
+}
+
+node adam_g: kernel {
+    requires { field.write; }
+    output result: Rows<Float>;
+    domain = 2;
+    compute { return if element() == 0 { -1.0 } else { 2.0 }; }
+}
+
+node adam_s0: neural.adam_init@1 {
+    weights <- adam_w0.result;
+}
+
+node adam_s1: neural.adam_step@1 {
+    state <- adam_s0.result;
+    grads <- adam_g.result;
+    lr = 0.1;
+    step = 1.0;
+}
+
+node adam_w1: neural.adam_weights@1 {
+    state <- adam_s1.result;
+}
+
 output acts <- acts.result;
 output encoded <- encoded.result;
 output projected <- projected.result;
@@ -188,3 +310,7 @@ output rms <- rms.result;
 output probs <- probs.result;
 output slice <- slice.result;
 output probe4 <- probe4.result;
+output wide_diff <- wide_diff.result;
+output wide_vec4_diff <- wide_vec4_diff.result;
+output small_tiled <- small_tiled.result;
+output adam_w1 <- adam_w1.result;
