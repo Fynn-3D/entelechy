@@ -1098,6 +1098,44 @@ pub(crate) fn trim_and_key(store: &dyn Store, kernel: &Kernel) -> (Kernel, Strin
     (trimmed, key)
 }
 
+/// Path-independent hash of the declarations `kernel` reaches (omitting
+/// filesystem `Origin` paths) so persistent IR caches and pre-linked `organ.ir`
+/// packs stay 100% portable across working directories and machines.
+pub(crate) fn portable_declarations_key(store: &dyn Store, kernel: &Kernel) -> String {
+    use std::fmt::Write;
+    let trimmed = kernel.trimmed();
+    let mut key = Twice::default();
+    for s in &trimmed.structs {
+        let _ = write!(key, "struct{}:", s.name.value);
+        for (fname, fty) in &s.fields {
+            let _ = write!(key, "{}:{},", fname.value, fty.value);
+        }
+    }
+    for t in &trimmed.types {
+        let _ = write!(key, "type{}={};", t.name.value, t.target.value);
+    }
+    for function in &trimmed.functions {
+        let entelechy_language::FnDecl {
+            name,
+            generics,
+            args,
+            ret,
+            body,
+            origin: _,
+        } = function;
+        let _ = write!(key, "fn{}", name.value);
+        for g in generics {
+            let _ = write!(key, "<{}>", g.value);
+        }
+        let _ = write!(key, "(");
+        for (aname, aty) in args {
+            let _ = write!(key, "{}:{},", aname.value, aty.value);
+        }
+        let _ = write!(key, ")->{}:{:032x};", ret.value, body_hash(store, body));
+    }
+    format!("{:032x}", key.finish())
+}
+
 fn hashed(
     store: &dyn Store,
     structs: &[&entelechy_language::StructDecl],

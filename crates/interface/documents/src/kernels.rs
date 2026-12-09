@@ -1072,7 +1072,8 @@ fn compiled(
     if let Some(module) = store.parsed().and_then(lookup) {
         return Ok(module);
     }
-    let digest = crate::ir_cache::key(id, text, declarations);
+    let portable_decl = crate::sources::portable_declarations_key(store, kernel);
+    let digest = crate::ir_cache::key(id, text, &portable_decl);
     if let Some(module) = crate::ir_cache::get(&digest) {
         if let Some(parsed) = store.parsed() {
             let mut kept = parsed

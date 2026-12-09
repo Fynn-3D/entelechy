@@ -1843,4 +1843,50 @@ output sound <- apu.result to sound;
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn portable_ir_cache_hits_across_different_directories_with_imported_helpers() {
+        let root = std::env::temp_dir().join(format!(
+            "entelechy-protocol-portable-ir-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir_a = root.join("place_alpha");
+        let dir_b = root.join("place_beta");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+
+        let helper = "struct Gain { k: Float; }\nfn boost(x: Float, g: Gain) -> Float { return x * g.k + 1.0; }\n";
+        let scene = "use \"helpers.ent\";\nkernel portable.test@1 {\n    requires { field.write; }\n    output result: Rows<Float>;\n    compute { return boost(float(element()), Gain { k: 3.0 }); }\n}\nnode p: portable.test@1 { domain = 4; }\noutput result <- p.result;\n";
+        for d in [&dir_a, &dir_b] {
+            std::fs::write(d.join("helpers.ent"), helper).unwrap();
+            std::fs::write(d.join("scene.esn"), scene).unwrap();
+        }
+
+        let disk_a: std::sync::Arc<dyn entelechy_session::Store> =
+            std::sync::Arc::new(entelechy_session::Disk::default());
+        let rt_a = entelechy_session::Warm::open("cpu", entelechy_session::Limits::default())
+            .unwrap()
+            .runtime();
+        let mut sess_a = Session::open_in(disk_a, &dir_a.join("scene.esn"), None, rt_a);
+        sess_a.sync();
+        let (pack_a, count_a) = sess_a.export_ir_pack();
+        assert_eq!(count_a, 1);
+
+        let disk_b: std::sync::Arc<dyn entelechy_session::Store> =
+            std::sync::Arc::new(entelechy_session::Disk::default());
+        let rt_b = entelechy_session::Warm::open("cpu", entelechy_session::Limits::default())
+            .unwrap()
+            .runtime();
+        let mut sess_b = Session::open_in(disk_b, &dir_b.join("scene.esn"), None, rt_b);
+        sess_b.sync();
+        let (pack_b, count_b) = sess_b.export_ir_pack();
+        assert_eq!(count_b, 1);
+        assert_eq!(
+            pack_a, pack_b,
+            "identical kernels with imported helpers in different directories must produce the exact same content-addressed IR cache digest and pack bytes"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
