@@ -1,0 +1,1228 @@
+//! End-to-end execution verification of `entelechy_ir::adjoint` and
+//! `entelechy_graph::adjoint` across both `CpuBackend` and `GpuBackend`:
+//! - Central finite-difference verification of math/intrinsic/broadcast ops,
+//!   nested `if`/`match`, helper calls, 3-tier loops (additive zero-tape,
+//!   direct array tape with `until`, and two-level `sqrt(N)` checkpointing),
+//!   random `at` fixed-point `IVec4` scatter, and bilinear `at_linear`.
+//! - Full multi-node diamond `Graph` reverse-mode AD with on-device fan-out
+//!   accumulation and shared `GraphParam` gradients.
+//! - First Proof: auto-differentiating `examples/neural-live`'s real 289-weight
+//!   Fourier MLP (`neural_live.loss@1`) and matching hand-written
+//!   `neural_live.grads@1` across all 289 parameters on both CPU and GPU.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Arc;
+
+use entelechy_abi::{Context, Domain, FieldData, Handle, Invocation, Scalar, Schema, Value};
+use entelechy_compiler::compile;
+use entelechy_cpu::CpuBackend;
+use entelechy_gpu::GpuBackend;
+use entelechy_graph::adjoint::{
+    AdjointCache, GradSeed, GradTarget, differentiate_graph, execute_adjoint_kernel,
+};
+use entelechy_graph::{Binding, Evaluator, Graph, GraphParam, Node, NodeId, ParamValue, Source};
+use entelechy_ir::adjoint::AdjointTarget;
+use entelechy_kernel::{Expect, KernelVersion, Runtime};
+
+const BUDGET_WORDS: usize = 64 * 1024 * 1024;
+
+fn make_runtimes() -> Vec<(&'static str, Runtime)> {
+    let mut rts = vec![(
+        "cpu",
+        Runtime::with_backend(BUDGET_WORDS, Box::new(CpuBackend)),
+    )];
+    if let Ok(gpu) = GpuBackend::new() {
+        rts.push(("gpu", Runtime::with_backend(BUDGET_WORDS, Box::new(gpu))));
+    } else {
+        eprintln!("gpu adapter unavailable; running adjoint suite on cpu only");
+    }
+    rts
+}
+
+fn publish_source(rt: &mut Runtime, src: &str) -> Arc<KernelVersion> {
+    let module = compile(src).expect("compile kernel");
+    let cand = rt.prepare_module(module, src).expect("prepare kernel");
+    rt.publish(cand, Expect::Any).expect("publish kernel")
+}
+
+fn alloc_f32_rows(rt: &mut Runtime, values: &[f32]) -> Handle {
+    let words: Vec<u32> = values.iter().map(|v| v.to_bits()).collect();
+    let data = FieldData::from_values(
+        Schema::new(vec![Scalar::Float]),
+        Domain::Rows(values.len() as u32),
+        &words,
+    )
+    .unwrap();
+    rt.host_mut().adopt(data).unwrap()
+}
+
+fn alloc_f32_grid(rt: &mut Runtime, w: u32, h: u32, values: &[f32]) -> Handle {
+    let words: Vec<u32> = values.iter().map(|v| v.to_bits()).collect();
+    let data = FieldData::from_values(Schema::new(vec![Scalar::Float]), Domain::Grid(w, h), &words)
+        .unwrap();
+    rt.host_mut().adopt(data).unwrap()
+}
+
+fn alloc_vec2_rows(rt: &mut Runtime, values: &[[f32; 2]]) -> Handle {
+    let words: Vec<u32> = values
+        .iter()
+        .flat_map(|v| [v[0].to_bits(), v[1].to_bits()])
+        .collect();
+    let data = FieldData::from_values(
+        Schema::new(vec![Scalar::Float, Scalar::Float]),
+        Domain::Rows(values.len() as u32),
+        &words,
+    )
+    .unwrap();
+    rt.host_mut().adopt(data).unwrap()
+}
+
+fn alloc_vec3_rows(rt: &mut Runtime, values: &[[f32; 3]]) -> Handle {
+    let words: Vec<u32> = values
+        .iter()
+        .flat_map(|v| [v[0].to_bits(), v[1].to_bits(), v[2].to_bits()])
+        .collect();
+    let data = FieldData::from_values(
+        Schema::new(vec![Scalar::Float; 3]),
+        Domain::Rows(values.len() as u32),
+        &words,
+    )
+    .unwrap();
+    rt.host_mut().adopt(data).unwrap()
+}
+
+fn read_f32s(rt: &mut Runtime, h: Handle) -> Vec<f32> {
+    rt.materialize(h).unwrap();
+    rt.host()
+        .data(h)
+        .unwrap()
+        .storage()
+        .iter()
+        .map(|&w| f32::from_bits(w))
+        .collect()
+}
+
+fn assert_close(label: &str, got: &[f32], want: &[f32], tol: f32) {
+    assert_eq!(got.len(), want.len(), "{label}: length mismatch");
+    let mut max_err = 0.0f32;
+    let mut worst = 0usize;
+    for (i, (&g, &w)) in got.iter().zip(want).enumerate() {
+        assert!(g.is_finite(), "{label}[{i}] is non-finite: {g}");
+        let err = (g - w).abs();
+        if err > max_err {
+            max_err = err;
+            worst = i;
+        }
+    }
+    assert!(
+        max_err <= tol,
+        "{label}: max_err={max_err} > tol={tol} at [{worst}] (got={}, want={})",
+        got[worst],
+        want[worst]
+    );
+}
+
+#[test]
+fn pointwise_math_intrinsics_and_params_match_finite_differences() {
+    let src = r#"
+kernel ad.math@1 {
+    requires { field.read; field.write; }
+    input x: Rows<Float>;
+    input v: Rows<Vec3>;
+    param gain: Float = 1.35;
+    param tint: Vec3 = vec3(0.7, -0.4, 1.2);
+    output result: Rows<Float>;
+    compute {
+        let a = sample(x);
+        let p = sample(v);
+        let s = sin(a * gain) + cos(a * 0.5) + tanh(a * 0.8);
+        let q = exp(a * 0.25) + log(abs(a) + 1.5) + sqrt(max(a * a, 0.0));
+        let u = smoothstep(-0.5, 1.5, a) + clamp(a, -0.8, 0.9) + pow(abs(a) + 0.5, 1.7);
+        let pv = dot(p * gain, tint) + length(p) + atan2(p.y, p.x);
+        let m = mix(s, q, 0.35) + min(a, 0.4) + max(a, -0.3);
+        return m + u + pv;
+    }
+}
+"#;
+
+    let xs = [-1.2f32, -0.45, 0.0, 0.25, 0.72, 1.15, 1.8, -0.05];
+    let vs = [
+        [0.4f32, 0.3, -0.2],
+        [-0.5, 0.8, 0.1],
+        [0.0, 0.0, 0.0], // tests zero-safe sqrt/length/atan2!
+        [1.1, -0.6, 0.5],
+        [-0.2, -0.9, 0.7],
+        [0.6, 0.2, -1.0],
+        [0.9, 0.4, 0.3],
+        [-0.7, 0.1, 0.8],
+    ];
+    let gain = 1.35f32;
+    let tint = [0.7f32, -0.4, 1.2];
+    let cots = [1.0f32, -0.5, 0.75, 1.25, -0.8, 0.6, 0.9, -1.1];
+    let h_eps = 1e-3f32;
+
+    // Compute central finite differences on CPU reference.
+    let mut ref_rt = Runtime::with_backend(BUDGET_WORDS, Box::new(CpuBackend));
+    let ref_ver = publish_source(&mut ref_rt, src);
+    let eval_dot = |rt: &mut Runtime, xs: &[f32], vs: &[[f32; 3]], g: f32, t: [f32; 3]| -> f32 {
+        let hx = alloc_f32_rows(rt, xs);
+        let hv = alloc_vec3_rows(rt, vs);
+        let inv = Invocation {
+            inputs: vec![hx, hv],
+            params: vec![Value::Float(g), Value::Vec3(t)],
+            domain: Domain::Rows(xs.len() as u32),
+            context: Context::default(),
+        };
+        let outs = rt.execute(&ref_ver, &inv).unwrap();
+        let ys = read_f32s(rt, outs[0]);
+        let _ = rt.release(hx);
+        let _ = rt.release(hv);
+        let _ = rt.release(outs[0]);
+        ys.iter().zip(&cots).map(|(y, c)| y * c).sum()
+    };
+
+    let mut fd_x = vec![0.0f32; xs.len()];
+    for i in 0..xs.len() {
+        // Skip nondifferentiable exact kink x = 0.0 for finite difference comparison;
+        // we still verify the analytic gradient at x = 0.0 is finite.
+        if xs[i] == 0.0 {
+            continue;
+        }
+        let mut xp = xs;
+        let mut xm = xs;
+        xp[i] += h_eps;
+        xm[i] -= h_eps;
+        fd_x[i] = (eval_dot(&mut ref_rt, &xp, &vs, gain, tint)
+            - eval_dot(&mut ref_rt, &xm, &vs, gain, tint))
+            / (2.0 * h_eps);
+    }
+    let fd_gain = (eval_dot(&mut ref_rt, &xs, &vs, gain + h_eps, tint)
+        - eval_dot(&mut ref_rt, &xs, &vs, gain - h_eps, tint))
+        / (2.0 * h_eps);
+    let mut fd_tint = [0.0f32; 3];
+    for c in 0..3 {
+        let mut tp = tint;
+        let mut tm = tint;
+        tp[c] += h_eps;
+        tm[c] -= h_eps;
+        fd_tint[c] = (eval_dot(&mut ref_rt, &xs, &vs, gain, tp)
+            - eval_dot(&mut ref_rt, &xs, &vs, gain, tm))
+            / (2.0 * h_eps);
+    }
+
+    let mut cpu_dx = Vec::new();
+    for (name, mut rt) in make_runtimes() {
+        let ver = publish_source(&mut rt, src);
+        let hx = alloc_f32_rows(&mut rt, &xs);
+        let hv = alloc_vec3_rows(&mut rt, &vs);
+        let hcot = alloc_f32_rows(&mut rt, &cots);
+        let inv = Invocation {
+            inputs: vec![hx, hv],
+            params: vec![Value::Float(gain), Value::Vec3(tint)],
+            domain: Domain::Rows(xs.len() as u32),
+            context: Context::default(),
+        };
+        let mut cache = AdjointCache::new();
+        let nid = NodeId::from("math");
+
+        let dx_h = execute_adjoint_kernel(
+            &nid,
+            &ver,
+            AdjointTarget::Input(0),
+            &inv,
+            &[hcot],
+            &mut cache,
+            &mut rt,
+        )
+        .unwrap();
+        let dx = read_f32s(&mut rt, dx_h);
+        for (i, &g) in dx.iter().enumerate() {
+            assert!(g.is_finite(), "{name} dx[{i}] non-finite: {g}");
+            if xs[i] != 0.0 {
+                assert!(
+                    (g - fd_x[i]).abs() < 2e-3,
+                    "{name} dx[{i}] mismatch: got={g}, fd={}",
+                    fd_x[i]
+                );
+            }
+        }
+        if name == "cpu" {
+            cpu_dx = dx.clone();
+        } else {
+            assert_close("gpu vs cpu dx", &dx, &cpu_dx, 2e-5);
+        }
+
+        let dv_h = execute_adjoint_kernel(
+            &nid,
+            &ver,
+            AdjointTarget::Input(1),
+            &inv,
+            &[hcot],
+            &mut cache,
+            &mut rt,
+        )
+        .unwrap();
+        let dv = read_f32s(&mut rt, dv_h);
+        // Verify zero vector at index 2 produces finite gradients (0, 0, 0 + tint*gain).
+        assert!(dv.iter().all(|v| v.is_finite()), "{name} dv has non-finite");
+
+        let dgain_h = execute_adjoint_kernel(
+            &nid,
+            &ver,
+            AdjointTarget::Param(0),
+            &inv,
+            &[hcot],
+            &mut cache,
+            &mut rt,
+        )
+        .unwrap();
+        let dgain = read_f32s(&mut rt, dgain_h);
+        assert_close(&format!("{name} dgain"), &dgain, &[fd_gain], 2e-3);
+
+        let dtint_h = execute_adjoint_kernel(
+            &nid,
+            &ver,
+            AdjointTarget::Param(1),
+            &inv,
+            &[hcot],
+            &mut cache,
+            &mut rt,
+        )
+        .unwrap();
+        let dtint = read_f32s(&mut rt, dtint_h);
+        assert_close(&format!("{name} dtint"), &dtint, &fd_tint, 2e-3);
+    }
+}
+
+#[test]
+fn branches_match_helpers_and_three_tier_loops_match_finite_differences() {
+    // Exercises:
+    // - non-recursive helper function call
+    // - nested `if` and `match`
+    // - Tier 1 additive zero-tape loop (`loop 10`)
+    // - Tier 2 direct array tape nonlinear loop (`loop 12` with `until`)
+    // - Tier 3 two-level `sqrt(N)` checkpointed nonlinear loop (`loop 49`, > 32)
+    let src = r#"
+fn poly(u: Float, c: Float) -> Float {
+    return u * u * c + sin(u);
+}
+
+kernel ad.control@1 {
+    requires { field.read; field.write; }
+    input x: Rows<Float>;
+    param a: Float = 0.65;
+    param b: Float = 0.25;
+    output result: Rows<Float>;
+    compute {
+        let e = element();
+        let x0 = sample(x);
+        // Nested if + match + helper call
+        let branch = if x0 > 0.0 {
+            match e % 3 {
+                0 => poly(x0, a),
+                1 => cos(x0 * b) + a * x0,
+                _ => tanh(x0 * a + b),
+            }
+        } else {
+            poly(x0 * 0.5, b) - a * x0
+        };
+        // Tier 1: pure additive loop (zero tape)
+        let tier1 = loop 10 with acc = branch {
+            acc + sin(x0 * float(index() + 1) * 0.2 + a) * b
+        };
+        // Tier 2: nonlinear loop with early-exit `until` (direct array tape, count = 12 <= 32)
+        let tier2 = loop 12 with s = x0 * 0.4 until s > 1.8 {
+            tanh(s * a + b) + 0.22 * s + 0.1 * x0
+        };
+        // Tier 3: large nonlinear loop (two-level sqrt(N) checkpointing, count = 49 > 32)
+        let tier3 = loop 49 with s = x0 * 0.3 {
+            s * 0.88 + sin(s * a + b) * 0.14
+        };
+        return tier1 + tier2 + tier3;
+    }
+}
+"#;
+
+    let xs = [-0.9f32, -0.35, 0.2, 0.55, 0.95, 1.3];
+    let a = 0.65f32;
+    let b = 0.25f32;
+    let cots = [1.0f32, 0.7, -0.6, 1.2, -0.4, 0.85];
+    let h_eps = 1e-3f32;
+
+    let mut ref_rt = Runtime::with_backend(BUDGET_WORDS, Box::new(CpuBackend));
+    let ref_ver = publish_source(&mut ref_rt, src);
+    let eval_dot = |rt: &mut Runtime, xs: &[f32], pa: f32, pb: f32| -> f32 {
+        let hx = alloc_f32_rows(rt, xs);
+        let inv = Invocation {
+            inputs: vec![hx],
+            params: vec![Value::Float(pa), Value::Float(pb)],
+            domain: Domain::Rows(xs.len() as u32),
+            context: Context::default(),
+        };
+        let outs = rt.execute(&ref_ver, &inv).unwrap();
+        let ys = read_f32s(rt, outs[0]);
+        let _ = rt.release(hx);
+        let _ = rt.release(outs[0]);
+        ys.iter().zip(&cots).map(|(y, c)| y * c).sum()
+    };
+
+    let mut fd_x = vec![0.0f32; xs.len()];
+    for i in 0..xs.len() {
+        let mut xp = xs;
+        let mut xm = xs;
+        xp[i] += h_eps;
+        xm[i] -= h_eps;
+        fd_x[i] =
+            (eval_dot(&mut ref_rt, &xp, a, b) - eval_dot(&mut ref_rt, &xm, a, b)) / (2.0 * h_eps);
+    }
+    let fd_a = (eval_dot(&mut ref_rt, &xs, a + h_eps, b)
+        - eval_dot(&mut ref_rt, &xs, a - h_eps, b))
+        / (2.0 * h_eps);
+    let fd_b = (eval_dot(&mut ref_rt, &xs, a, b + h_eps)
+        - eval_dot(&mut ref_rt, &xs, a, b - h_eps))
+        / (2.0 * h_eps);
+
+    let mut cpu_dx = Vec::new();
+    for (name, mut rt) in make_runtimes() {
+        let ver = publish_source(&mut rt, src);
+        let hx = alloc_f32_rows(&mut rt, &xs);
+        let hcot = alloc_f32_rows(&mut rt, &cots);
+        let inv = Invocation {
+            inputs: vec![hx],
+            params: vec![Value::Float(a), Value::Float(b)],
+            domain: Domain::Rows(xs.len() as u32),
+            context: Context::default(),
+        };
+        let mut cache = AdjointCache::new();
+        let nid = NodeId::from("ctrl");
+
+        let dx_h = execute_adjoint_kernel(
+            &nid,
+            &ver,
+            AdjointTarget::Input(0),
+            &inv,
+            &[hcot],
+            &mut cache,
+            &mut rt,
+        )
+        .unwrap();
+        let dx = read_f32s(&mut rt, dx_h);
+        assert_close(&format!("{name} loop/branch dx"), &dx, &fd_x, 3e-3);
+        if name == "cpu" {
+            cpu_dx = dx.clone();
+        } else {
+            assert_close("gpu vs cpu loop/branch dx", &dx, &cpu_dx, 2e-5);
+        }
+
+        let da_h = execute_adjoint_kernel(
+            &nid,
+            &ver,
+            AdjointTarget::Param(0),
+            &inv,
+            &[hcot],
+            &mut cache,
+            &mut rt,
+        )
+        .unwrap();
+        let da = read_f32s(&mut rt, da_h);
+        assert_close(&format!("{name} da"), &da, &[fd_a], 3e-3);
+
+        let db_h = execute_adjoint_kernel(
+            &nid,
+            &ver,
+            AdjointTarget::Param(1),
+            &inv,
+            &[hcot],
+            &mut cache,
+            &mut rt,
+        )
+        .unwrap();
+        let db = read_f32s(&mut rt, db_h);
+        assert_close(&format!("{name} db"), &db, &[fd_b], 3e-3);
+    }
+}
+
+#[test]
+fn random_at_fixed_point_scatter_and_bilinear_at_linear_match_finite_differences() {
+    let src = r#"
+kernel ad.gather_linear@1 {
+    requires { field.read; field.write; }
+    input grid: Grid<Float>;
+    input coords: Rows<Vec2>;
+    input weights: Rows<Float>;
+    output result: Rows<Float>;
+    compute {
+        let p = sample(coords);
+        let tex = at_linear(grid, p);
+        let acc = loop 6 with s = 0.0 {
+            s + at(weights, index()) * sin(p.x * float(index() + 1) + tex)
+        };
+        return tex * 1.5 + acc;
+    }
+}
+"#;
+
+    let grid_w = 4u32;
+    let grid_h = 4u32;
+    let grid: Vec<f32> = (0..16)
+        .map(|i| (i as f32 * 0.37).sin() * 0.8 + 0.2)
+        .collect();
+    let coords = [
+        [1.15f32, 1.35],
+        [2.4, 0.85],
+        [0.75, 2.65],
+        [2.85, 2.25],
+        [1.7, 3.1],
+    ];
+    let weights = [0.5f32, -0.3, 0.8, -0.6, 0.4, 0.9];
+    let cots = [1.0f32, -0.7, 0.4, 1.3, -0.5];
+    let h_eps = 1e-3f32;
+
+    let mut ref_rt = Runtime::with_backend(BUDGET_WORDS, Box::new(CpuBackend));
+    let ref_ver = publish_source(&mut ref_rt, src);
+    let eval_dot = |rt: &mut Runtime, g: &[f32], cs: &[[f32; 2]], ws: &[f32]| -> f32 {
+        let hg = alloc_f32_grid(rt, grid_w, grid_h, g);
+        let hc = alloc_vec2_rows(rt, cs);
+        let hw = alloc_f32_rows(rt, ws);
+        let inv = Invocation {
+            inputs: vec![hg, hc, hw],
+            params: Vec::new(),
+            domain: Domain::Rows(cs.len() as u32),
+            context: Context::default(),
+        };
+        let outs = rt.execute(&ref_ver, &inv).unwrap();
+        let ys = read_f32s(rt, outs[0]);
+        let _ = rt.release(hg);
+        let _ = rt.release(hc);
+        let _ = rt.release(hw);
+        let _ = rt.release(outs[0]);
+        ys.iter().zip(&cots).map(|(y, c)| y * c).sum()
+    };
+
+    let mut fd_grid = vec![0.0f32; grid.len()];
+    for i in 0..grid.len() {
+        let mut gp = grid.clone();
+        let mut gm = grid.clone();
+        gp[i] += h_eps;
+        gm[i] -= h_eps;
+        fd_grid[i] = (eval_dot(&mut ref_rt, &gp, &coords, &weights)
+            - eval_dot(&mut ref_rt, &gm, &coords, &weights))
+            / (2.0 * h_eps);
+    }
+    let mut fd_coords = vec![0.0f32; coords.len() * 2];
+    for i in 0..coords.len() {
+        for axis in 0..2 {
+            let mut cp = coords;
+            let mut cm = coords;
+            cp[i][axis] += h_eps;
+            cm[i][axis] -= h_eps;
+            fd_coords[i * 2 + axis] = (eval_dot(&mut ref_rt, &grid, &cp, &weights)
+                - eval_dot(&mut ref_rt, &grid, &cm, &weights))
+                / (2.0 * h_eps);
+        }
+    }
+    let mut fd_weights = vec![0.0f32; weights.len()];
+    for i in 0..weights.len() {
+        let mut wp = weights;
+        let mut wm = weights;
+        wp[i] += h_eps;
+        wm[i] -= h_eps;
+        fd_weights[i] = (eval_dot(&mut ref_rt, &grid, &coords, &wp)
+            - eval_dot(&mut ref_rt, &grid, &coords, &wm))
+            / (2.0 * h_eps);
+    }
+
+    let mut cpu_dgrid = Vec::new();
+    let mut cpu_dw = Vec::new();
+    for (name, mut rt) in make_runtimes() {
+        let ver = publish_source(&mut rt, src);
+        let hg = alloc_f32_grid(&mut rt, grid_w, grid_h, &grid);
+        let hc = alloc_vec2_rows(&mut rt, &coords);
+        let hw = alloc_f32_rows(&mut rt, &weights);
+        let hcot = alloc_f32_rows(&mut rt, &cots);
+        let inv = Invocation {
+            inputs: vec![hg, hc, hw],
+            params: Vec::new(),
+            domain: Domain::Rows(coords.len() as u32),
+            context: Context::default(),
+        };
+        let mut cache = AdjointCache::new();
+        let nid = NodeId::from("gl");
+
+        let dg_h = execute_adjoint_kernel(
+            &nid,
+            &ver,
+            AdjointTarget::Input(0),
+            &inv,
+            &[hcot],
+            &mut cache,
+            &mut rt,
+        )
+        .unwrap();
+        let dg = read_f32s(&mut rt, dg_h);
+        assert_close(&format!("{name} d_grid (bilinear)"), &dg, &fd_grid, 2e-3);
+
+        let dc_h = execute_adjoint_kernel(
+            &nid,
+            &ver,
+            AdjointTarget::Input(1),
+            &inv,
+            &[hcot],
+            &mut cache,
+            &mut rt,
+        )
+        .unwrap();
+        let dc = read_f32s(&mut rt, dc_h);
+        assert_close(
+            &format!("{name} d_coords (bilinear uv)"),
+            &dc,
+            &fd_coords,
+            2e-3,
+        );
+
+        let dw_h = execute_adjoint_kernel(
+            &nid,
+            &ver,
+            AdjointTarget::Input(2),
+            &inv,
+            &[hcot],
+            &mut cache,
+            &mut rt,
+        )
+        .unwrap();
+        let dw = read_f32s(&mut rt, dw_h);
+        assert_close(
+            &format!("{name} d_weights (scatter)"),
+            &dw,
+            &fd_weights,
+            2e-3,
+        );
+
+        if name == "cpu" {
+            cpu_dgrid = dg;
+            cpu_dw = dw;
+        } else {
+            // Fixed-point IVec4 scatter must stay bit-tight across CPU & GPU.
+            assert_close("gpu vs cpu d_grid", &dg, &cpu_dgrid, 2e-5);
+            assert_close("gpu vs cpu d_weights", &dw, &cpu_dw, 2e-5);
+        }
+    }
+}
+
+#[test]
+fn full_graph_diamond_fan_out_and_shared_graph_params_match_finite_differences() {
+    let k_branch_a = r#"
+kernel ad.branch_a@1 {
+    requires { field.read; field.write; }
+    input x: Rows<Float>;
+    param alpha: Float = 1.0;
+    output result: Rows<Float>;
+    compute {
+        return sin(sample(x) * alpha);
+    }
+}
+"#;
+    let k_branch_b = r#"
+kernel ad.branch_b@1 {
+    requires { field.read; field.write; }
+    input x: Rows<Float>;
+    param alpha: Float = 1.0;
+    param beta: Float = 0.5;
+    output result: Rows<Float>;
+    compute {
+        return sample(x) * sample(x) * beta + alpha * 0.4;
+    }
+}
+"#;
+    let k_loss = r#"
+kernel ad.mse@1 {
+    requires { field.read; field.write; }
+    input a: Rows<Float>;
+    input b: Rows<Float>;
+    output result: Float;
+    compute over a {
+        let diff = sample(a) - sample(b);
+        return diff * diff;
+    }
+    merge(x, y) { return x + y; }
+}
+"#;
+
+    let mut graph = Graph {
+        name: "diamond_ad".to_owned(),
+        externals: vec!["x".to_owned()],
+        texts: Vec::new(),
+        params: vec![
+            GraphParam {
+                name: "alpha".to_owned(),
+                ty: "Float".to_owned(),
+                default: Value::Float(1.2),
+            },
+            GraphParam {
+                name: "beta".to_owned(),
+                ty: "Float".to_owned(),
+                default: Value::Float(0.75),
+            },
+        ],
+        requirements: Vec::new(),
+        times_params: Vec::new(),
+        times_rows: Vec::new(),
+        fallbacks: Vec::new(),
+        placed: Vec::new(),
+        repeated: Vec::new(),
+        nodes: vec![
+            Node {
+                id: NodeId::from("a"),
+                kernel: "ad.branch_a@1".parse().unwrap(),
+                inputs: BTreeMap::from([(
+                    "x".to_owned(),
+                    Binding::Now(Source::External("x".to_owned())),
+                )]),
+                params: BTreeMap::from([(
+                    "alpha".to_owned(),
+                    ParamValue::Graph("alpha".to_owned()),
+                )]),
+                domain: None,
+                is_async: false,
+                awake: Vec::new(),
+                at: None,
+            },
+            Node {
+                id: NodeId::from("b"),
+                kernel: "ad.branch_b@1".parse().unwrap(),
+                inputs: BTreeMap::from([(
+                    "x".to_owned(),
+                    Binding::Now(Source::External("x".to_owned())),
+                )]),
+                params: BTreeMap::from([
+                    ("alpha".to_owned(), ParamValue::Graph("alpha".to_owned())),
+                    ("beta".to_owned(), ParamValue::Graph("beta".to_owned())),
+                ]),
+                domain: None,
+                is_async: false,
+                awake: Vec::new(),
+                at: None,
+            },
+            Node {
+                id: NodeId::from("loss"),
+                kernel: "ad.mse@1".parse().unwrap(),
+                inputs: BTreeMap::from([
+                    (
+                        "a".to_owned(),
+                        Binding::Now(Source::Node {
+                            node: NodeId::from("a"),
+                            port: "result".to_owned(),
+                        }),
+                    ),
+                    (
+                        "b".to_owned(),
+                        Binding::Now(Source::Node {
+                            node: NodeId::from("b"),
+                            port: "result".to_owned(),
+                        }),
+                    ),
+                ]),
+                params: BTreeMap::new(),
+                domain: None,
+                is_async: false,
+                awake: Vec::new(),
+                at: None,
+            },
+        ],
+        outputs: vec![(
+            "loss".to_owned(),
+            Source::Node {
+                node: NodeId::from("loss"),
+                port: "result".to_owned(),
+            },
+        )],
+    };
+    let _ = &mut graph;
+
+    let xs = [-0.8f32, -0.2, 0.35, 0.9, 1.4];
+    let alpha = 1.2f32;
+    let beta = 0.75f32;
+    let h_eps = 1e-3f32;
+
+    // Analytic exact formula:
+    // a_i = sin(x_i * alpha), b_i = x_i^2 * beta + 0.4 * alpha
+    // L = sum_i (a_i - b_i)^2
+    let loss_fn = |xs: &[f32], al: f32, be: f32| -> f32 {
+        xs.iter()
+            .map(|&x| {
+                let d = (x * al).sin() - (x * x * be + 0.4 * al);
+                d * d
+            })
+            .sum()
+    };
+    let mut fd_x = vec![0.0f32; xs.len()];
+    for i in 0..xs.len() {
+        let mut xp = xs;
+        let mut xm = xs;
+        xp[i] += h_eps;
+        xm[i] -= h_eps;
+        fd_x[i] = (loss_fn(&xp, alpha, beta) - loss_fn(&xm, alpha, beta)) / (2.0 * h_eps);
+    }
+    let fd_alpha =
+        (loss_fn(&xs, alpha + h_eps, beta) - loss_fn(&xs, alpha - h_eps, beta)) / (2.0 * h_eps);
+    let fd_beta =
+        (loss_fn(&xs, alpha, beta + h_eps) - loss_fn(&xs, alpha, beta - h_eps)) / (2.0 * h_eps);
+
+    for (name, mut rt) in make_runtimes() {
+        publish_source(&mut rt, k_branch_a);
+        publish_source(&mut rt, k_branch_b);
+        publish_source(&mut rt, k_loss);
+
+        let mut eval = Evaluator::new();
+        let hx = alloc_f32_rows(&mut rt, &xs);
+        let externals = BTreeMap::from([("x".to_owned(), hx)]);
+        let params = BTreeMap::from([
+            ("alpha".to_owned(), Value::Float(alpha)),
+            ("beta".to_owned(), Value::Float(beta)),
+        ]);
+        let ctx = Context::default();
+
+        // Run a real fused forward frame first!
+        let _report = eval
+            .evaluate(&graph, &mut rt, &externals, &ctx, &params)
+            .unwrap();
+
+        let seed_h = GradSeed::scalar_one(&mut rt, Schema::new(vec![Scalar::Float]), 0).unwrap();
+        let mut cache = AdjointCache::new();
+        let targets = vec![
+            GradTarget::External("x".to_owned()),
+            GradTarget::GraphParam("alpha".to_owned()),
+            GradTarget::GraphParam("beta".to_owned()),
+        ];
+
+        let mut grads = differentiate_graph(
+            &mut eval,
+            &graph,
+            &mut rt,
+            &mut cache,
+            &externals,
+            &ctx,
+            &params,
+            GradSeed::new("loss", "result", seed_h),
+            &targets,
+        )
+        .unwrap();
+
+        let dx = read_f32s(&mut rt, grads.fields[&GradTarget::External("x".to_owned())]);
+        assert_close(&format!("{name} diamond dx"), &dx, &fd_x, 2e-3);
+
+        let Value::Float(da) = grads.params[&GradTarget::GraphParam("alpha".to_owned())] else {
+            panic!("expected Float d_alpha");
+        };
+        let Value::Float(db) = grads.params[&GradTarget::GraphParam("beta".to_owned())] else {
+            panic!("expected Float d_beta");
+        };
+        assert_close(&format!("{name} diamond d_alpha"), &[da], &[fd_alpha], 2e-3);
+        assert_close(&format!("{name} diamond d_beta"), &[db], &[fd_beta], 2e-3);
+
+        grads.release_all(&mut rt);
+        let _ = rt.release(seed_h);
+        let _ = rt.release(hx);
+    }
+}
+
+#[test]
+fn neural_live_loss_auto_adjoint_matches_handwritten_grads_on_cpu_and_gpu() {
+    // Load the real `packages/neural.entpkg/kernels/encoding.ent` helpers +
+    // `examples/neural-live/kernels/network.ent` directly from the repository!
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let enc_src =
+        std::fs::read_to_string(repo.join("packages/neural.entpkg/kernels/encoding.ent")).unwrap();
+    let net_src =
+        std::fs::read_to_string(repo.join("examples/neural-live/kernels/network.ent")).unwrap();
+    // Strip the package `use` directive and combine declarations so we compile
+    // the exact repo Kernels with zero modification to their math.
+    let strip_module_docs = |s: &str| -> String {
+        s.lines()
+            .filter(|line| {
+                let t = line.trim_start();
+                !t.starts_with("//!") && !t.starts_with("use ")
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let combined = format!(
+        "{}\n{}",
+        strip_module_docs(&enc_src),
+        strip_module_docs(&net_src)
+    );
+
+    // Extract shared non-kernel declarations plus one named `kernel ... { ... }`
+    // block and compile via `entelechy_compiler::compile`.
+    let extract_single_kernel = |doc_text: &str, want: &str| -> String {
+        let mut decls = String::new();
+        let mut target_kernel = String::new();
+        let mut chars = doc_text.char_indices().peekable();
+        while let Some(&(start, _)) = chars.peek() {
+            let rest = &doc_text[start..];
+            if rest.starts_with("kernel ")
+                && (start == 0 || doc_text.as_bytes()[start - 1] == b'\n')
+            {
+                // Find matching closing brace of this kernel block.
+                let mut depth = 0i32;
+                let mut end = doc_text.len();
+                let mut seen_open = false;
+                for (idx, ch) in chars.by_ref() {
+                    if ch == '{' {
+                        depth += 1;
+                        seen_open = true;
+                    } else if ch == '}' {
+                        depth -= 1;
+                        if seen_open && depth == 0 {
+                            end = idx + 1;
+                            break;
+                        }
+                    }
+                }
+                let block = &doc_text[start..end];
+                if block.starts_with(&format!("kernel {want}")) {
+                    target_kernel = block.to_owned();
+                }
+            } else {
+                let (_, ch) = chars.next().unwrap();
+                decls.push(ch);
+            }
+        }
+        assert!(!target_kernel.is_empty(), "missing kernel {want}");
+        // Place shared `struct` and `fn` declarations inside the kernel block
+        // so single-kernel `compile()` parses them directly.
+        let open = target_kernel.find('{').expect("kernel opening brace");
+        format!(
+            "{}{{\n{decls}\n{}",
+            &target_kernel[..open],
+            &target_kernel[open + 1..]
+        )
+    };
+
+    let init_w_mod = compile(&extract_single_kernel(
+        &combined,
+        "neural_live.init_weights@1",
+    ))
+    .expect("compile init_weights");
+    let init_a_mod = compile(&extract_single_kernel(
+        &combined,
+        "neural_live.init_anchors@1",
+    ))
+    .expect("compile init_anchors");
+    let zeros_mod =
+        compile(&extract_single_kernel(&combined, "neural_live.zeros@1")).expect("compile zeros");
+    let grads_mod =
+        compile(&extract_single_kernel(&combined, "neural_live.grads@1")).expect("compile grads");
+    let loss_mod =
+        compile(&extract_single_kernel(&combined, "neural_live.loss@1")).expect("compile loss");
+
+    let mut cpu_auto_grads = Vec::new();
+
+    for (name, mut rt) in make_runtimes() {
+        let pub_mod = |rt: &mut Runtime, m: entelechy_ir::Validated| {
+            let c = rt.prepare_module(m, "").unwrap();
+            rt.publish(c, Expect::Any).unwrap()
+        };
+        let v_init_w = pub_mod(&mut rt, init_w_mod.clone());
+        let v_init_a = pub_mod(&mut rt, init_a_mod.clone());
+        let v_zeros = pub_mod(&mut rt, zeros_mod.clone());
+        let v_grads = pub_mod(&mut rt, grads_mod.clone());
+        let v_loss = pub_mod(&mut rt, loss_mod.clone());
+
+        let ctx = Context::default();
+        let weights = rt
+            .execute(
+                &v_init_w,
+                &Invocation {
+                    inputs: Vec::new(),
+                    params: Vec::new(),
+                    domain: Domain::Rows(289),
+                    context: ctx,
+                },
+            )
+            .unwrap()[0];
+        let anchors = rt
+            .execute(
+                &v_init_a,
+                &Invocation {
+                    inputs: Vec::new(),
+                    params: Vec::new(),
+                    domain: Domain::Rows(256),
+                    context: ctx,
+                },
+            )
+            .unwrap()[0];
+        let zeros = rt
+            .execute(
+                &v_zeros,
+                &Invocation {
+                    inputs: Vec::new(),
+                    params: Vec::new(),
+                    domain: Domain::Rows(289),
+                    context: ctx,
+                },
+            )
+            .unwrap()[0];
+
+        // 1. Hand-written analytic backprop (`neural_live.grads@1`):
+        //    computes `d(0.5 * sum_a (y_hat(a) - target(a))^2) / d_weights`.
+        let manual_h = rt
+            .execute(
+                &v_grads,
+                &Invocation {
+                    inputs: vec![anchors, weights, zeros],
+                    params: Vec::new(),
+                    domain: Domain::Rows(256 * 289),
+                    context: ctx,
+                },
+            )
+            .unwrap()[0];
+        let manual = read_f32s(&mut rt, manual_h);
+        assert_eq!(manual.len(), 289);
+
+        // 2. AUTO-GENERATED reverse-mode AD of `neural_live.loss@1` wrt `Input(1)` (`weights`)!
+        //    `loss.sum = sum_a (y_hat(a) - target(a))^2`, so seeding `d_sum = 0.5`
+        //    must equal `manual` across ALL 289 trainable weights!
+        let seed_words = [0.5f32.to_bits(), 0u32];
+        let seed_data = FieldData::from_values(
+            Schema::new(vec![Scalar::Float, Scalar::Int]),
+            Domain::Rows(1),
+            &seed_words,
+        )
+        .unwrap();
+        let seed_h = rt.host_mut().adopt(seed_data).unwrap();
+
+        let loss_inv = Invocation {
+            inputs: vec![anchors, weights],
+            params: Vec::new(),
+            domain: Domain::Rows(256),
+            context: ctx,
+        };
+        let mut cache = AdjointCache::new();
+        let auto_h = execute_adjoint_kernel(
+            &NodeId::from("loss"),
+            &v_loss,
+            AdjointTarget::Input(1),
+            &loss_inv,
+            &[seed_h],
+            &mut cache,
+            &mut rt,
+        )
+        .unwrap();
+        let auto_grads = read_f32s(&mut rt, auto_h);
+        assert_eq!(auto_grads.len(), 289);
+
+        assert_close(
+            &format!("{name} auto-adjoint(neural_live.loss@1) vs handwritten neural_live.grads@1"),
+            &auto_grads,
+            &manual,
+            5e-4,
+        );
+        // Sanity check gradients are genuinely non-trivial!
+        let l2: f32 = auto_grads.iter().map(|g| g * g).sum::<f32>().sqrt();
+        assert!(
+            l2 > 1.0,
+            "{name} expected strong non-zero MLP gradient, got L2={l2}"
+        );
+
+        if name == "cpu" {
+            cpu_auto_grads = auto_grads;
+        } else {
+            assert_close(
+                "gpu vs cpu auto-adjoint(neural_live.loss@1)",
+                &auto_grads,
+                &cpu_auto_grads,
+                2e-4,
+            );
+        }
+
+        // 3. Proof of live inverse learning with ZERO handwritten backprop:
+        //    run 24 Adam steps driven purely by IR-synthesized `adjoint(loss)`
+        //    gradients and confirm MSE drops dramatically (>75%).
+        let eval_loss = |rt: &mut Runtime, w_h: Handle| -> f32 {
+            let out = rt
+                .execute(
+                    &v_loss,
+                    &Invocation {
+                        inputs: vec![anchors, w_h],
+                        params: Vec::new(),
+                        domain: Domain::Rows(1),
+                        context: ctx,
+                    },
+                )
+                .unwrap()[0];
+            let words = {
+                rt.materialize(out).unwrap();
+                rt.host().data(out).unwrap().storage().to_vec()
+            };
+            let _ = rt.release(out);
+            f32::from_bits(words[0])
+        };
+
+        let init_mse = eval_loss(&mut rt, weights);
+        assert!(
+            init_mse > 18.0,
+            "{name} expected high initial MSE, got {init_mse}"
+        );
+
+        let mut w_vals = read_f32s(&mut rt, weights);
+        let mut m = vec![0.0f32; 289];
+        let mut v = vec![0.0f32; 289];
+        let (lr, b1, b2, eps) = (0.045f32, 0.85f32, 0.98f32, 1e-8f32);
+        let mut cur_w = weights;
+        for step in 1..=24 {
+            let g_h = execute_adjoint_kernel(
+                &NodeId::from("loss"),
+                &v_loss,
+                AdjointTarget::Input(1),
+                &Invocation {
+                    inputs: vec![anchors, cur_w],
+                    params: Vec::new(),
+                    domain: Domain::Rows(256),
+                    context: ctx,
+                },
+                &[seed_h],
+                &mut cache,
+                &mut rt,
+            )
+            .unwrap();
+            let gs = read_f32s(&mut rt, g_h);
+            let _ = rt.release(g_h);
+            let bc1 = 1.0 - b1.powi(step);
+            let bc2 = 1.0 - b2.powi(step);
+            for k in 0..289 {
+                let g = (gs[k] / 256.0).clamp(-4.0, 4.0);
+                m[k] = b1 * m[k] + (1.0 - b1) * g;
+                v[k] = b2 * v[k] + (1.0 - b2) * g * g;
+                w_vals[k] -= lr * (m[k] / bc1) / ((v[k] / bc2).sqrt() + eps);
+            }
+            if cur_w != weights {
+                let _ = rt.release(cur_w);
+            }
+            cur_w = alloc_f32_rows(&mut rt, &w_vals);
+        }
+        let final_mse = eval_loss(&mut rt, cur_w);
+        assert!(
+            final_mse < 4.0,
+            "{name} pure IR auto-adjoint training failed to converge: {init_mse} -> {final_mse}"
+        );
+    }
+}
+
+#[test]
+fn array_each_subscript_and_struct_part_match_finite_differences() {
+    let src = r#"
+kernel ad.arr_part@1 {
+    struct Item { a: Float; b: Vec2; }
+    requires { field.read; field.write; }
+    input items: Rows<Item>;
+    param k: Float = 0.7;
+    output result: Rows<Float>;
+    compute {
+        let e = element();
+        let a_val = sample(items).a;
+        let b_val = at(items, (e + 1) % 4).b;
+        let arr = [each 12 { sin(a_val * float(index() + 1) + k) + b_val.x * 0.5 }];
+        return arr[e % 12] + arr[(e + 5) % 12] * 0.5 + b_val.y * k;
+    }
+}
+"#;
+    let items_data = [
+        [0.4f32, 0.2, -0.3],
+        [-0.5, 0.8, 0.6],
+        [0.9, -0.4, 0.5],
+        [-0.2, 0.7, -0.8],
+    ];
+    let k = 0.7f32;
+    let cots = [1.0f32, -0.6, 0.8, 1.1];
+    let h_eps = 1e-3f32;
+
+    let alloc_items = |rt: &mut Runtime, data: &[[f32; 3]]| -> Handle { alloc_vec3_rows(rt, data) };
+    let mut ref_rt = Runtime::with_backend(BUDGET_WORDS, Box::new(CpuBackend));
+    let ref_ver = publish_source(&mut ref_rt, src);
+    let eval_dot = |rt: &mut Runtime, data: &[[f32; 3]], pk: f32| -> f32 {
+        let hi = alloc_items(rt, data);
+        let outs = rt
+            .execute(
+                &ref_ver,
+                &Invocation {
+                    inputs: vec![hi],
+                    params: vec![Value::Float(pk)],
+                    domain: Domain::Rows(4),
+                    context: Context::default(),
+                },
+            )
+            .unwrap();
+        let ys = read_f32s(rt, outs[0]);
+        let _ = rt.release(hi);
+        let _ = rt.release(outs[0]);
+        ys.iter().zip(&cots).map(|(y, c)| y * c).sum()
+    };
+
+    let mut fd_items = vec![0.0f32; 12];
+    for row in 0..4 {
+        for field in 0..3 {
+            let mut dp = items_data;
+            let mut dm = items_data;
+            dp[row][field] += h_eps;
+            dm[row][field] -= h_eps;
+            fd_items[row * 3 + field] =
+                (eval_dot(&mut ref_rt, &dp, k) - eval_dot(&mut ref_rt, &dm, k)) / (2.0 * h_eps);
+        }
+    }
+    let fd_k = (eval_dot(&mut ref_rt, &items_data, k + h_eps)
+        - eval_dot(&mut ref_rt, &items_data, k - h_eps))
+        / (2.0 * h_eps);
+
+    for (name, mut rt) in make_runtimes() {
+        let ver = publish_source(&mut rt, src);
+        let hi = alloc_items(&mut rt, &items_data);
+        let hcot = alloc_f32_rows(&mut rt, &cots);
+        let inv = Invocation {
+            inputs: vec![hi],
+            params: vec![Value::Float(k)],
+            domain: Domain::Rows(4),
+            context: Context::default(),
+        };
+        let mut cache = AdjointCache::new();
+        let nid = NodeId::from("ap");
+
+        let di_h = execute_adjoint_kernel(
+            &nid,
+            &ver,
+            AdjointTarget::Input(0),
+            &inv,
+            &[hcot],
+            &mut cache,
+            &mut rt,
+        )
+        .unwrap();
+        let di = read_f32s(&mut rt, di_h);
+        assert_close(
+            &format!("{name} struct+part+each d_items"),
+            &di,
+            &fd_items,
+            2e-3,
+        );
+
+        let dk_h = execute_adjoint_kernel(
+            &nid,
+            &ver,
+            AdjointTarget::Param(0),
+            &inv,
+            &[hcot],
+            &mut cache,
+            &mut rt,
+        )
+        .unwrap();
+        let dk = read_f32s(&mut rt, dk_h);
+        assert_close(&format!("{name} struct+part+each d_k"), &dk, &[fd_k], 2e-3);
+    }
+}

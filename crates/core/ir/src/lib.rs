@@ -8,6 +8,7 @@
 //! a Kernel's capabilities before it runs.
 
 mod account;
+pub mod adjoint;
 pub mod binary;
 mod display;
 pub use display::{NamedManifest, port_type_name, type_name};

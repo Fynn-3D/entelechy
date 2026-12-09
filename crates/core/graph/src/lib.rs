@@ -8,6 +8,7 @@
 //! only when its inputs changed, and commits state between evaluations.
 //! The Graph binds nodes by id; it never sees source or Kernel bodies.
 
+pub mod adjoint;
 mod domain;
 mod evaluate;
 mod hash;

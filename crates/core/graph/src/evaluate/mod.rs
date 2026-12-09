@@ -630,6 +630,11 @@ impl Evaluator {
         Some(cached.outputs[index])
     }
 
+    /// Committed `<~` state handle for `(node, port)`, if any.
+    pub(crate) fn committed_state(&self, node: &NodeId, port: &str) -> Option<Handle> {
+        self.ledger.committed(&(node.clone(), port.to_owned()))
+    }
+
     /// What would execute for `graph` now under `context` (its window and
     /// scale size what reads them), in evaluation order. Prepares fused
     /// versions; executes nothing.
