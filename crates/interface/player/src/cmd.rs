@@ -61,8 +61,8 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "layout",
-        usage: "layout <2|4|6|9|auto>",
-        summary: "set visible tiles per page (2x1, 2x2, 3x2, 3x3)",
+        usage: "layout <1|2|4|6|9|auto>",
+        summary: "set visible tiles per page (1x1 tabs, 2x1, 2x2, 3x2, 3x3)",
     },
     CommandSpec {
         name: "grid",
@@ -808,11 +808,12 @@ impl CommandPalette {
                 }
                 out
             }
-            "layout" | "pagesize" => ["2", "4", "6", "9", "auto"]
+            "layout" | "pagesize" => ["1", "2", "4", "6", "9", "auto"]
                 .into_iter()
                 .filter(|opt| opt.starts_with(&needle))
                 .map(|opt| {
                     let detail = match opt {
+                        "1" => "1x1 single-world tabs",
                         "2" => "2x1 side-by-side",
                         "4" => "2x2 quad grid",
                         "6" => "3x2 six-up grid",
@@ -1972,6 +1973,9 @@ output result <- pic.result;
             pal.execute_line(format!("fork {name} main"), &mut session, &mut play);
         }
         pal.execute_line("stage all".into(), &mut session, &mut play);
+        pal.execute_line("layout 1".into(), &mut session, &mut play);
+        assert_eq!(session.stage_status().page_size, 1);
+        assert_eq!(session.stage_status().total_pages, 6);
         pal.execute_line("layout 2".into(), &mut session, &mut play);
         let st = session.stage_status();
         assert_eq!(st.total_branches, 6);

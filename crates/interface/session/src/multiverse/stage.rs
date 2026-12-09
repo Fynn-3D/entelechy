@@ -381,6 +381,11 @@ impl Session {
     pub fn universe_stage(&mut self, cfg: StageConfig) -> Result<StageStatus, String> {
         self.ensure_multiverse()?;
         let prev_visible: Vec<String> = self.multiverse.stage.visible_branches().to_vec();
+        let navigated = cfg.page.is_some()
+            || cfg.focus.is_some()
+            || cfg.all
+            || cfg.prefix.is_some()
+            || cfg.branches.is_some();
 
         if cfg.clear {
             self.multiverse.stage.branches.clear();
@@ -536,8 +541,10 @@ impl Session {
             self.multiverse.stage.enabled = en && self.multiverse.stage.branches.len() >= 2;
         }
 
-        // Keep active HEAD aligned with the focused tile without appending DAG history.
-        if self.multiverse.stage.is_grid_active()
+        // Keep active HEAD aligned with the focused tile whenever the stage
+        // grid is active or the caller explicitly navigated pages/playlist,
+        // including while zoomed into a single universe fullscreen (F2).
+        if (self.multiverse.stage.is_grid_active() || navigated)
             && let Some(focused) = self.multiverse.stage.focused_branch().map(str::to_owned)
             && self.multiverse.current_head_branch() != Some(focused.as_str())
         {

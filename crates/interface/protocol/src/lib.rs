@@ -4674,6 +4674,39 @@ output result <- pic.result;
         assert_eq!(p2["page"], 2);
         assert_eq!(p2["tiles"].as_array().unwrap().len(), 3);
 
+        // Fullscreen mode (`enabled: false`) + page flip must STILL switch active HEAD!
+        let fs_p0 = handle(
+            &mut session,
+            &json!({ "op": "universe", "action": "stage", "enabled": false, "page": 0 }),
+        )
+        .unwrap();
+        assert_eq!(fs_p0["active"], false);
+        let head_p0 = fs_p0["focused_branch"].as_str().unwrap().to_owned();
+        let fs_p1 = handle(
+            &mut session,
+            &json!({ "op": "universe", "action": "stage", "page": 1 }),
+        )
+        .unwrap();
+        let head_p1 = fs_p1["focused_branch"].as_str().unwrap().to_owned();
+        assert_ne!(head_p0, head_p1, "fullscreen page flip must advance focus");
+        let st_after = handle(
+            &mut session,
+            &json!({ "op": "universe", "action": "status" }),
+        )
+        .unwrap();
+        assert_eq!(
+            st_after["head"]["branch"].as_str(),
+            Some(head_p1.as_str()),
+            "fullscreen page flip must switch active HEAD branch"
+        );
+
+        // `attention` reports the active focused universe and stage page directly!
+        let att = handle(&mut session, &json!({ "op": "attention" })).unwrap();
+        assert_eq!(att["universe"].as_str(), Some(head_p1.as_str()));
+        assert_eq!(att["stage"]["page"], 1);
+        assert_eq!(att["stage"]["total_pages"], 3);
+        assert_eq!(att["stage"]["total_branches"], 11);
+
         // Filter stage to `dig/` namespace only (6 worlds -> 2 pages at page_size 4).
         let dig = handle(
             &mut session,

@@ -1469,7 +1469,7 @@ pub fn operations() -> Vec<Operation> {
                     "place a live Solar-Gold visual reticle on the Player overlay, or `null` to clear it",
                 ),
             ],
-            "window (bool), window_size, output_size, scale, focused, paused, time, hud, preview, pointer_mode, pointer, dwell_s, buttons, keys, dragging, last_click, last_drag, last_wheel, last_key, active_age_s, seq, recent, mark, optional `probe` (`pixel`, `rgba`, `srgb8`, `hex`, `nodes`), and optional `crop` (`width`, `height`, `origin`, `center`, `format`: \"png\", `data`)",
+            "window (bool), window_size, output_size, scale, focused, paused, time, hud, preview, pointer_mode, pointer, dwell_s, buttons, keys, dragging, last_click, last_drag, last_wheel, last_key, active_age_s, seq, recent, mark, optional `universe` / `universe_node` / `world_hash_short` / `stage`, optional `probe` (`pixel`, `rgba`, `srgb8`, `hex`, `nodes`), and optional `crop` (`width`, `height`, `origin`, `center`, `format`: \"png\", `data`)",
         ),
         op(
             "quit",

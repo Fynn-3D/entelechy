@@ -1392,6 +1392,11 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 let held = state == ElementState::Pressed;
+                if held && self.cmd.is_open() {
+                    self.cmd.close();
+                    self.play.wake();
+                    return;
+                }
                 if held
                     && button == MouseButton::Left
                     && self.session.stage_is_active()

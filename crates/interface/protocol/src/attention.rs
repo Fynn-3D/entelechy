@@ -368,6 +368,7 @@ pub fn handle_window(
         });
     }
 
+    attach_universe_context(session, &mut out);
     attach_probe_and_crop(
         session,
         Some(play),
@@ -400,8 +401,33 @@ pub(crate) fn handle_headless(session: &mut Session, request: &Request) -> Resul
         "seq": 0,
         "recent": [],
     });
+    attach_universe_context(session, &mut out);
     attach_probe_and_crop(session, None, pic_handle, output_size, 0.0, raw, &mut out)?;
     Ok(out)
+}
+
+fn attach_universe_context(session: &Session, out: &mut Json) {
+    let Some((head_branch, head_node, world_hash, total_branches, _)) = session.multiverse_head()
+    else {
+        return;
+    };
+    let stage = session.stage_status();
+    let active_branch = stage.focused_branch.as_deref().or(head_branch);
+    out["universe"] = json!(active_branch);
+    out["universe_node"] = json!(head_node.to_string());
+    out["world_hash_short"] = json!(world_hash.short());
+    if stage.total_branches >= 2 || total_branches >= 2 {
+        out["stage"] = json!({
+            "active": stage.active,
+            "page": stage.page,
+            "total_pages": stage.total_pages,
+            "page_size": stage.page_size,
+            "focused_index": stage.focused_index,
+            "total_branches": stage.total_branches,
+            "dormant_count": stage.dormant_count,
+            "background": stage.background.as_str(),
+        });
+    }
 }
 
 fn attach_probe_and_crop(

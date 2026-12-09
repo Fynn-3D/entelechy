@@ -387,8 +387,8 @@ impl Evaluator {
         self.ensure_state_ports(graph);
         let has_device = runtime.has_device();
         let host_native_mask = native_host_mask(runtime);
-        if let Some((last, executing)) = &self.planned_from
-            && last.kernels == runtime.revision()
+        let rev = runtime.revision();
+        if let Some((last, executing)) = &mut self.planned_from
             && last.window == context.window
             && last.scale == context.scale
             && last.fusion == self.fusion
@@ -397,8 +397,20 @@ impl Evaluator {
             && last.pinned == self.pinned
             && last.overrides == *overrides
             && last.externals == *externals
-            && self.state_extents_match(&last.states, runtime)
+            && (last.kernels == rev
+                || last.node_generations.iter().all(|(id, generation)| {
+                    runtime
+                        .kernel(id)
+                        .is_some_and(|version| version.generation() == *generation)
+                }))
+            && state_extents_match(
+                self.state_ports.as_deref(),
+                &self.ledger,
+                &last.states,
+                runtime,
+            )
         {
+            last.kernels = rev;
             return Ok(Arc::clone(executing));
         }
         let states = self.state_extents(graph, runtime);
@@ -414,9 +426,19 @@ impl Evaluator {
         // A fused version still preparing joins a later plan: until none
         // is, each frame plans again.
         self.planned_from = self.pending.is_empty().then(|| {
+            let mut seen = BTreeSet::new();
+            let mut node_generations = Vec::new();
+            for node in &graph.nodes {
+                if seen.insert(node.kernel.clone())
+                    && let Some(version) = runtime.kernel(&node.kernel)
+                {
+                    node_generations.push((node.kernel.clone(), version.generation()));
+                }
+            }
             (
                 PlanInputs {
                     kernels: runtime.revision(),
+                    node_generations,
                     externals: externals.clone(),
                     overrides: overrides.clone(),
                     window: context.window,
@@ -451,20 +473,6 @@ impl Evaluator {
             ports.dedup();
             ports
         });
-    }
-
-    fn state_extents_match(&self, expected: &[Option<Domain>], runtime: &Runtime) -> bool {
-        let Some(ports) = &self.state_ports else {
-            return false;
-        };
-        ports.len() == expected.len()
-            && ports.iter().zip(expected).all(|((key, _), wanted)| {
-                let current = self
-                    .ledger
-                    .committed(key)
-                    .and_then(|handle| runtime.host().domain(handle).ok());
-                current == *wanted
-            })
     }
 
     /// The extent each port holding state has now, in order of node and
@@ -1821,6 +1829,24 @@ impl Evaluator {
     }
 }
 
+fn state_extents_match(
+    ports: Option<&[((NodeId, String), String)]>,
+    ledger: &super::ledger::Ledger,
+    expected: &[Option<Domain>],
+    runtime: &Runtime,
+) -> bool {
+    let Some(ports) = ports else {
+        return false;
+    };
+    ports.len() == expected.len()
+        && ports.iter().zip(expected).all(|((key, _), wanted)| {
+            let current = ledger
+                .committed(key)
+                .and_then(|handle| runtime.host().domain(handle).ok());
+            current == *wanted
+        })
+}
+
 /// What a plan reads besides the graph, each small to compare: the
 /// published Kernels' revision, the caller's Fields and parameters, the
 /// window, the extent of each port holding state, the pins and whether
@@ -1828,6 +1854,10 @@ impl Evaluator {
 #[derive(PartialEq)]
 pub(super) struct PlanInputs {
     kernels: u64,
+    /// Deduplicated `(KernelId, Generation)` versions referenced by this
+    /// graph's nodes so unrelated `Runtime::reinstate` transitions across
+    /// sibling Multiverse workspaces never evict this Evaluator's L1 plan cache.
+    node_generations: Vec<(KernelId, Generation)>,
     externals: BTreeMap<String, Handle>,
     overrides: BTreeMap<String, Value>,
     window: [f32; 2],
