@@ -14,6 +14,7 @@ mod compile_ahead;
 mod composition;
 mod counted;
 mod cow_and_hash;
+mod egraph_and_proof;
 mod failing;
 mod few;
 mod fields_node;

@@ -11,6 +11,7 @@ mod account;
 pub mod adjoint;
 pub mod binary;
 mod display;
+pub mod egraph;
 pub use display::{NamedManifest, port_type_name, type_name};
 pub use size::{
     Carried, Sizes, call_multiplicities, carried, expanded_function_sizes, flattened_instructions,
@@ -21,6 +22,7 @@ mod group;
 pub mod hash;
 mod lanes;
 mod optimize;
+pub mod proof;
 mod size;
 mod specialize;
 mod usage;
