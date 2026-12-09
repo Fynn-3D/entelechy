@@ -955,7 +955,7 @@ pub fn operations() -> Vec<Operation> {
         ),
         op(
             "grad",
-            "Differentiates a scene output or node port in reverse mode across the active single-frame Graph without mutating `<~` state; with no context fields, under the last frame's context.",
+            "Differentiates a scene output or node port in reverse mode across one frame or `steps` checkpointed BPTT time steps across `<~` state without mutating committed state; with no context fields, under the last frame's context.",
             with_context(vec![
                 may(
                     "output",
@@ -990,6 +990,26 @@ pub fn operations() -> Vec<Operation> {
                     "targets to differentiate with respect to: a graph param (`exposure` or `param:exposure`), `node_param:<node>.<param>`, `node:<node>[.<port>]`, or `input:<name>`; all differentiable scene params when not given",
                 ),
                 may(
+                    "steps",
+                    Ty::Int,
+                    "time steps to unroll across `<~` feedback state via checkpointed BPTT (1..=4096; 1 for single-frame AD when not given)",
+                ),
+                may(
+                    "dt",
+                    Ty::Num,
+                    "time increment in seconds between consecutive BPTT steps (default 1/60)",
+                ),
+                may(
+                    "checkpoint_every",
+                    Ty::Int,
+                    "state checkpoint stride in steps for BPTT (`isqrt(steps)` when not given)",
+                ),
+                may(
+                    "from_initial",
+                    Ty::Bool,
+                    "start step 0 from `<~` initial sources rather than committed state (without resetting the live session)",
+                ),
+                may(
                     "format",
                     Ty::Words(&["summary", "words", "field"]),
                     "how Field gradients in `fields` are returned; `summary` when not given",
@@ -1005,7 +1025,7 @@ pub fn operations() -> Vec<Operation> {
                     "how many elements from `from` of each Field gradient to return as `values`, at most 4096; 1 when not given",
                 ),
             ]),
-            "value (the exact scalar objective differentiated), seed, nodes_differentiated, params (`{name: gradient}`), and fields (`{target: summary | values | data}`)",
+            "value (the exact scalar objective differentiated), seed, steps, checkpoints, recomputations, nodes_differentiated, params (`{name: gradient}`), and fields (`{target: summary | values | data}`)",
         ),
         op(
             "universe",
@@ -1169,6 +1189,26 @@ pub fn operations() -> Vec<Operation> {
                     "time",
                     Ty::Num,
                     "optional session time for live `output(...)` probes",
+                ),
+                may(
+                    "steps",
+                    Ty::Int,
+                    "optional BPTT rollout steps across `<~` state for trajectory inverse solving (1..=4096; default 1)",
+                ),
+                may(
+                    "dt",
+                    Ty::Num,
+                    "time increment in seconds between consecutive BPTT steps (default 1/60)",
+                ),
+                may(
+                    "checkpoint_every",
+                    Ty::Int,
+                    "state checkpoint stride in steps for BPTT (`isqrt(steps)` when not given)",
+                ),
+                may(
+                    "from_initial",
+                    Ty::Bool,
+                    "start step 0 from `<~` initial sources rather than committed state when probing `output(...)`",
                 ),
             ],
             "status (`solved` | `infeasible` | `max_iterations`), values, applied_params, used_adjoint, oracle_evals, max_violation, iterations, causal_plan (synthesized DAG stages), and per_constraint residuals",

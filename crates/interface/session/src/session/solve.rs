@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 
 use entelechy_abi::{Context, Scalar, Value};
-use entelechy_graph::adjoint::{GradSeed, GradTarget, SeedSpec};
+use entelechy_graph::adjoint::{BpttConfig, GradSeed, GradTarget, SeedSpec};
 use entelechy_graph::constraint::{
     OracleSample, OutputOracle, OutputRef, SolveRequest, SolveResult, SolveStatus,
     parse_constraint, solve_system,
@@ -32,6 +32,9 @@ pub struct SessionSolveRequest {
     pub max_iters: usize,
     /// Maximum acceptable constraint violation.
     pub tolerance: f64,
+    /// Multi-frame BPTT configuration (`steps = 1` for single-frame solving,
+    /// `steps > 1` for checkpointed multi-frame trajectory inverse solving).
+    pub bptt: BpttConfig,
 }
 
 impl Default for SessionSolveRequest {
@@ -43,6 +46,7 @@ impl Default for SessionSolveRequest {
             apply: false,
             max_iters: 120,
             tolerance: 1.0e-5,
+            bptt: BpttConfig::default(),
         }
     }
 }
@@ -146,6 +150,7 @@ impl Session {
             context: *context,
             param_defaults: &param_defaults,
             resolved_outputs: &resolved_outputs,
+            bptt: req.bptt,
             used_adjoint: false,
             eval_count: 0,
         };
@@ -184,6 +189,7 @@ struct SessionOutputOracle<'a> {
     context: Context,
     param_defaults: &'a BTreeMap<String, Value>,
     resolved_outputs: &'a BTreeMap<OutputRef, ResolvedOutput>,
+    bptt: BpttConfig,
     used_adjoint: bool,
     eval_count: usize,
 }
@@ -216,7 +222,7 @@ impl SessionOutputOracle<'_> {
         let seed = Self::seed_for(res);
         let mut grads = self
             .session
-            .grad(&self.context, seed, &[])
+            .grad_trajectory(&self.context, seed, &[], self.bptt)
             .map_err(|e| format!("failed to probe output `{}.{}`: {e}", res.node, res.port))?;
         let val = grads.value;
         self.session.release_gradients(&mut grads);
@@ -263,8 +269,11 @@ impl OutputOracle for SessionOutputOracle<'_> {
                 continue;
             }
 
-            // Primary path: exact reverse-mode AD via Peak 1 `Session::grad`!
-            match self.session.grad(&self.context, seed, &targets) {
+            // Primary path: exact reverse-mode AD (single-frame or multi-frame BPTT)!
+            match self
+                .session
+                .grad_trajectory(&self.context, seed, &targets, self.bptt)
+            {
                 Ok(mut grads) => {
                     self.used_adjoint = true;
                     let val = grads.value.ok_or_else(|| {

@@ -1,10 +1,11 @@
-//! Single-frame reverse-mode automatic differentiation on a live [`Session`].
+//! Reverse-mode automatic differentiation (single-frame and checkpointed
+//! multi-frame BPTT) on a live [`Session`].
 
 #[cfg(feature = "documents")]
 use std::sync::Arc;
 
 use entelechy_graph::adjoint::{
-    GradSeed, GradTarget, GraphAdjointError, GraphGradients, differentiate_graph,
+    BpttConfig, GradSeed, GradTarget, GraphAdjointError, GraphGradients, differentiate_trajectory,
 };
 use entelechy_kernel::Context;
 
@@ -29,6 +30,22 @@ impl Session {
         seed: GradSeed,
         targets: &[GradTarget],
     ) -> Result<GraphGradients, GraphAdjointError> {
+        self.grad_trajectory(context, seed, targets, BpttConfig::default())
+    }
+
+    /// Differentiates a seeded node output across `config.steps` time steps
+    /// with $O(\sqrt{T})$ state checkpointing across `<~` feedback cycles,
+    /// without mutating committed `<~` state.
+    ///
+    /// Call [`Session::release_gradients`] once any returned Field handles in
+    /// [`GraphGradients::fields`] have been consumed.
+    pub fn grad_trajectory(
+        &mut self,
+        context: &Context,
+        seed: GradSeed,
+        targets: &[GradTarget],
+        config: BpttConfig,
+    ) -> Result<GraphGradients, GraphAdjointError> {
         #[cfg(feature = "documents")]
         if let Backing::Documents(docs) = &mut self.backing {
             let store = Arc::clone(docs.scene.store());
@@ -41,7 +58,7 @@ impl Session {
             .shared_graph()
             .cloned()
             .ok_or_else(|| GraphAdjointError::Invalid("no scene is loaded".to_owned()))?;
-        differentiate_graph(
+        differentiate_trajectory(
             &mut self.evaluator,
             &graph,
             &mut self.runtime,
@@ -51,6 +68,7 @@ impl Session {
             self.backing.params(),
             seed,
             targets,
+            config,
         )
     }
 

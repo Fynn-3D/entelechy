@@ -3331,4 +3331,168 @@ output cam <- cam.result;
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn bptt_60_step_physics_jump_inverse_solve_and_grad_over_protocol() {
+        let dir = std::env::temp_dir().join(format!(
+            "entelechy-protocol-bptt-jump-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("scene.esn"),
+            r#"
+param launch_vx: Float = 4.0;
+param launch_vy: Float = 5.0;
+param drag: Float = 0.04;
+
+struct Body {
+    x: Float;
+    y: Float;
+    vx: Float;
+    vy: Float;
+}
+
+kernel jump.init@1 {
+    requires { field.write; }
+    param vx: Float = 4.0;
+    param vy: Float = 5.0;
+    output state: Rows<Body>;
+    compute {
+        return Body { x: 0.0, y: 0.0, vx: vx, vy: vy };
+    }
+}
+
+kernel jump.step@1 {
+    requires { field.read; field.write; }
+    input prev: Rows<Body>;
+    param drag: Float = 0.04;
+    output state: Rows<Body>;
+    compute {
+        let b = sample(prev);
+        let speed = sqrt(b.vx * b.vx + b.vy * b.vy + 0.01);
+        let ax = -drag * speed * b.vx;
+        let ay = -9.81 - drag * speed * b.vy;
+        let dt = 1.0 / 60.0;
+        let nvx = b.vx + ax * dt;
+        let nvy = b.vy + ay * dt;
+        return Body {
+            x: b.x + nvx * dt,
+            y: b.y + nvy * dt,
+            vx: nvx,
+            vy: nvy,
+        };
+    }
+}
+
+node jump0: jump.init@1 {
+    vx = launch_vx;
+    vy = launch_vy;
+    domain = 1;
+}
+
+node body: jump.step@1 {
+    prev <~ body.state from jump0.state;
+    drag = drag;
+}
+
+output pos <- body.state;
+"#,
+        )
+        .unwrap();
+
+        let mut session = Session::open(
+            &dir.join("scene.esn"),
+            None,
+            entelechy_session::DEFAULT_BUDGET_WORDS,
+        );
+        session.sync();
+        assert!(session.graph().is_some());
+
+        // 1. Direct 60-step checkpointed BPTT via `op: "grad"` without mutating session state.
+        let grad_ans = handle(
+            &mut session,
+            &json!({
+                "op": "grad",
+                "output": "pos",
+                "field": "x",
+                "steps": 60,
+                "dt": 1.0 / 60.0,
+                "checkpoint_every": 8,
+                "from_initial": true,
+                "wrt": ["launch_vx", "launch_vy", "drag"]
+            }),
+        )
+        .expect("bptt grad");
+        assert_eq!(grad_ans["steps"], 60);
+        assert_eq!(grad_ans["checkpoints"], 8);
+        assert_eq!(grad_ans["recomputations"], 56);
+        let dvx = grad_ans["params"]["launch_vx"].as_f64().unwrap();
+        let ddrag = grad_ans["params"]["drag"].as_f64().unwrap();
+        assert!(
+            dvx > 0.5,
+            "d(x_60)/d(launch_vx) must be positive, got {dvx}"
+        );
+        assert!(
+            ddrag < -0.5,
+            "d(x_60)/d(drag) must be negative, got {ddrag}"
+        );
+        let status_after_grad = handle(&mut session, &json!({ "op": "status" })).unwrap();
+        assert_eq!(
+            status_after_grad["frame"], 0,
+            "BPTT grad must not mutate live frame counter"
+        );
+
+        // 2. Inverse trajectory control via `op: "solve"` coupled with 60-step BPTT:
+        //    automatically discover `(launch_vx, launch_vy)` so the robot lands
+        //    precisely on `(7.5, 2.0)` after 60 nonlinear-drag physics frames!
+        let solve_ans = handle(
+            &mut session,
+            &json!({
+                "op": "solve",
+                "constraints": [
+                    "output(pos.x) == 7.5",
+                    "output(pos.y) == 2.0"
+                ],
+                "free": ["launch_vx", "launch_vy"],
+                "steps": 60,
+                "dt": 1.0 / 60.0,
+                "from_initial": true,
+                "apply": true,
+                "tolerance": 1e-4
+            }),
+        )
+        .expect("bptt trajectory solve");
+        assert_eq!(solve_ans["status"], "solved", "{solve_ans}");
+        assert_eq!(solve_ans["used_adjoint"], true);
+
+        // 3. Roll out 60 real forward frames on the live session and prove the
+        //    body actually lands dead-center on `(7.5, 2.0)`!
+        for t in 0..60 {
+            handle(
+                &mut session,
+                &json!({ "op": "evaluate", "time": (t as f64) / 60.0 }),
+            )
+            .expect("forward step");
+        }
+        let landed = handle(
+            &mut session,
+            &json!({ "op": "read", "output": "pos", "from": 0, "count": 1 }),
+        )
+        .expect("read landed body");
+        let body = &landed["values"][0];
+        let x = body[0]
+            .as_f64()
+            .unwrap_or_else(|| panic!("unexpected read payload: {landed}"));
+        let y = body[1]
+            .as_f64()
+            .unwrap_or_else(|| panic!("unexpected read payload: {landed}"));
+        assert!(
+            (x - 7.5).abs() < 1e-3 && (y - 2.0).abs() < 1e-3,
+            "60-frame forward rollout must hit platform (7.5, 2.0), got ({x}, {y})"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

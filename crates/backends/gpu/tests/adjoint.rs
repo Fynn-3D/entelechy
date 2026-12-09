@@ -1527,3 +1527,492 @@ kernel nn.sgd@1 {
         losses[1]
     );
 }
+
+#[test]
+fn checkpointed_bptt_60_steps_matches_finite_differences_across_strides_on_cpu_and_gpu() {
+    use entelechy_graph::adjoint::{BpttConfig, SeedSpec, differentiate_trajectory};
+
+    // Coupled 2-node `<~` nonlinear physics system (position + velocity with
+    // quadratic aerodynamic drag + thrust + gravity) feeding a final-frame
+    // target-platform squared distance loss.
+    let k_init_pos = r#"
+kernel bptt.init_pos@1 {
+    requires { field.write; }
+    output p: Rows<Vec2>;
+    compute {
+        return vec2(0.0, 0.0);
+    }
+}
+"#;
+    let k_init_vel = r#"
+kernel bptt.init_vel@1 {
+    requires { field.write; }
+    param launch_vx: Float = 8.0;
+    param launch_vy: Float = 10.5;
+    output v: Rows<Vec2>;
+    compute {
+        return vec2(launch_vx, launch_vy);
+    }
+}
+"#;
+    let k_step_vel = r#"
+kernel bptt.step_vel@1 {
+    requires { field.read; field.write; }
+    input prev_v: Rows<Vec2>;
+    input prev_p: Rows<Vec2>;
+    param thrust: Float = 0.8;
+    param drag: Float = 0.045;
+    output v: Rows<Vec2>;
+    compute {
+        let v = sample(prev_v);
+        let p = sample(prev_p);
+        let speed = sqrt(v.x * v.x + v.y * v.y + 0.01);
+        let ax = thrust - drag * speed * v.x - 0.02 * p.x;
+        let ay = -9.81 - drag * speed * v.y;
+        let dt = 1.0 / 60.0;
+        return vec2(v.x + ax * dt, v.y + ay * dt);
+    }
+}
+"#;
+    let k_step_pos = r#"
+kernel bptt.step_pos@1 {
+    requires { field.read; field.write; }
+    input prev_p: Rows<Vec2>;
+    input cur_v: Rows<Vec2>;
+    output p: Rows<Vec2>;
+    compute {
+        let p = sample(prev_p);
+        let v = sample(cur_v);
+        let dt = 1.0 / 60.0;
+        return vec2(p.x + v.x * dt, p.y + v.y * dt);
+    }
+}
+"#;
+    let k_loss = r#"
+kernel bptt.loss@1 {
+    requires { field.read; field.write; }
+    input p: Rows<Vec2>;
+    output mse: Rows<Float>;
+    compute {
+        let pos = sample(p);
+        let dx = pos.x - 7.5;
+        let dy = pos.y - 2.2;
+        return dx * dx + dy * dy;
+    }
+}
+"#;
+    let sources = [k_init_pos, k_init_vel, k_step_vel, k_step_pos, k_loss];
+
+    let graph = Graph {
+        name: "bptt_jump".into(),
+        externals: Vec::new(),
+        texts: Vec::new(),
+        fallbacks: Vec::new(),
+        placed: Vec::new(),
+        repeated: Vec::new(),
+        times_params: Vec::new(),
+        times_rows: Vec::new(),
+        params: vec![
+            GraphParam {
+                name: "launch_vx".into(),
+                ty: "Float".into(),
+                default: Value::Float(8.0),
+            },
+            GraphParam {
+                name: "launch_vy".into(),
+                ty: "Float".into(),
+                default: Value::Float(10.5),
+            },
+            GraphParam {
+                name: "thrust".into(),
+                ty: "Float".into(),
+                default: Value::Float(0.8),
+            },
+            GraphParam {
+                name: "drag".into(),
+                ty: "Float".into(),
+                default: Value::Float(0.045),
+            },
+        ],
+        requirements: Vec::new(),
+        adjoints: BTreeMap::new(),
+        nodes: vec![
+            Node {
+                id: NodeId::from("pos0"),
+                kernel: "bptt.init_pos@1".parse().unwrap(),
+                inputs: BTreeMap::new(),
+                params: BTreeMap::new(),
+                domain: Some(entelechy_graph::DomainSpec::Literal(Domain::Rows(1))),
+                is_async: false,
+                awake: Vec::new(),
+                at: None,
+            },
+            Node {
+                id: NodeId::from("vel0"),
+                kernel: "bptt.init_vel@1".parse().unwrap(),
+                inputs: BTreeMap::new(),
+                params: BTreeMap::from([
+                    ("launch_vx".into(), ParamValue::Graph("launch_vx".into())),
+                    ("launch_vy".into(), ParamValue::Graph("launch_vy".into())),
+                ]),
+                domain: Some(entelechy_graph::DomainSpec::Literal(Domain::Rows(1))),
+                is_async: false,
+                awake: Vec::new(),
+                at: None,
+            },
+            Node {
+                id: NodeId::from("vel"),
+                kernel: "bptt.step_vel@1".parse().unwrap(),
+                inputs: BTreeMap::from([
+                    (
+                        "prev_v".into(),
+                        Binding::Previous {
+                            source: Source::Node {
+                                node: NodeId::from("vel"),
+                                port: "v".into(),
+                            },
+                            initial: Source::Node {
+                                node: NodeId::from("vel0"),
+                                port: "v".into(),
+                            },
+                            migration: None,
+                        },
+                    ),
+                    (
+                        "prev_p".into(),
+                        Binding::Previous {
+                            source: Source::Node {
+                                node: NodeId::from("pos"),
+                                port: "p".into(),
+                            },
+                            initial: Source::Node {
+                                node: NodeId::from("pos0"),
+                                port: "p".into(),
+                            },
+                            migration: None,
+                        },
+                    ),
+                ]),
+                params: BTreeMap::from([
+                    ("thrust".into(), ParamValue::Graph("thrust".into())),
+                    ("drag".into(), ParamValue::Graph("drag".into())),
+                ]),
+                domain: Some(entelechy_graph::DomainSpec::Literal(Domain::Rows(1))),
+                is_async: false,
+                awake: Vec::new(),
+                at: None,
+            },
+            Node {
+                id: NodeId::from("pos"),
+                kernel: "bptt.step_pos@1".parse().unwrap(),
+                inputs: BTreeMap::from([
+                    (
+                        "prev_p".into(),
+                        Binding::Previous {
+                            source: Source::Node {
+                                node: NodeId::from("pos"),
+                                port: "p".into(),
+                            },
+                            initial: Source::Node {
+                                node: NodeId::from("pos0"),
+                                port: "p".into(),
+                            },
+                            migration: None,
+                        },
+                    ),
+                    (
+                        "cur_v".into(),
+                        Binding::Now(Source::Node {
+                            node: NodeId::from("vel"),
+                            port: "v".into(),
+                        }),
+                    ),
+                ]),
+                params: BTreeMap::new(),
+                domain: Some(entelechy_graph::DomainSpec::Literal(Domain::Rows(1))),
+                is_async: false,
+                awake: Vec::new(),
+                at: None,
+            },
+            Node {
+                id: NodeId::from("loss"),
+                kernel: "bptt.loss@1".parse().unwrap(),
+                inputs: BTreeMap::from([(
+                    "p".into(),
+                    Binding::Now(Source::Node {
+                        node: NodeId::from("pos"),
+                        port: "p".into(),
+                    }),
+                )]),
+                params: BTreeMap::new(),
+                domain: Some(entelechy_graph::DomainSpec::Literal(Domain::Rows(1))),
+                is_async: false,
+                awake: Vec::new(),
+                at: None,
+            },
+        ],
+        outputs: vec![(
+            "loss".into(),
+            Source::Node {
+                node: NodeId::from("loss"),
+                port: "mse".into(),
+            },
+        )],
+    };
+
+    let targets = vec![
+        GradTarget::GraphParam("launch_vx".into()),
+        GradTarget::GraphParam("launch_vy".into()),
+        GradTarget::GraphParam("thrust".into()),
+        GradTarget::GraphParam("drag".into()),
+        GradTarget::NodeOutput {
+            node: NodeId::from("vel0"),
+            port: "v".into(),
+        },
+    ];
+
+    let base_params = BTreeMap::from([
+        ("launch_vx".to_owned(), Value::Float(8.0)),
+        ("launch_vy".to_owned(), Value::Float(10.5)),
+        ("thrust".to_owned(), Value::Float(0.8)),
+        ("drag".to_owned(), Value::Float(0.045)),
+    ]);
+
+    // Reference central finite differences over 60 forward steps on CPU.
+    let eval_60_loss = |p: &BTreeMap<String, Value>| -> f64 {
+        let mut rt = Runtime::with_backend(BUDGET_WORDS, Box::new(CpuBackend));
+        for s in sources {
+            publish_source(&mut rt, s);
+        }
+        let mut ev = Evaluator::new();
+        let exts = BTreeMap::new();
+        let mut last = 0.0;
+        for t in 0..60 {
+            let ctx = Context {
+                time: (t as f64) / 60.0,
+                ..Context::default()
+            };
+            let rep = ev.evaluate(&graph, &mut rt, &exts, &ctx, p).unwrap();
+            if t == 59 {
+                let h = rep.outputs[0].1;
+                last = read_f32s(&mut rt, h)[0] as f64;
+            }
+        }
+        last
+    };
+
+    let mut fd_grads = BTreeMap::new();
+    for (name, base_v, eps) in [
+        ("launch_vx", 8.0_f32, 2.0e-3_f32),
+        ("launch_vy", 10.5_f32, 2.0e-3_f32),
+        ("thrust", 0.8_f32, 2.0e-3_f32),
+        ("drag", 0.045_f32, 5.0e-4_f32),
+    ] {
+        let mut p_hi = base_params.clone();
+        p_hi.insert(name.to_owned(), Value::Float(base_v + eps));
+        let mut p_lo = base_params.clone();
+        p_lo.insert(name.to_owned(), Value::Float(base_v - eps));
+        let fd = (eval_60_loss(&p_hi) - eval_60_loss(&p_lo)) / (2.0 * eps as f64);
+        fd_grads.insert(name, fd);
+    }
+
+    // Verify on BOTH CPU and real Metal GPU across 3 checkpointing strides!
+    for (bname, mut rt) in make_runtimes() {
+        for s in sources {
+            publish_source(&mut rt, s);
+        }
+        let mut ev = Evaluator::new();
+        let mut cache = AdjointCache::new();
+        let exts = BTreeMap::new();
+        let ctx = Context::default();
+
+        // Advance 5 live committed frames first so we ALSO prove `from_initial: true`
+        // leaves committed state completely untouched and leaks zero Host words/handles!
+        for t in 0..5 {
+            let c = Context {
+                time: (t as f64) / 60.0,
+                ..Context::default()
+            };
+            ev.evaluate(&graph, &mut rt, &exts, &c, &base_params)
+                .unwrap();
+        }
+        let committed_before: Vec<(NodeId, String, Vec<u32>)> = ev
+            .committed_states()
+            .into_iter()
+            .map(|(n, p, h)| {
+                rt.materialize(h).unwrap();
+                let words = rt.host().data(h).unwrap().values().to_vec();
+                (n, p, words)
+            })
+            .collect();
+        let live_before = rt.host().live();
+        let used_before = rt.host().used_words();
+
+        let mut stride_results: Vec<BTreeMap<String, f64>> = Vec::new();
+        for (stride, exp_cp, exp_recomp) in [
+            (Some(60), 1usize, 0usize),
+            (None, 9usize, 56usize),
+            (Some(10), 6usize, 50usize),
+        ] {
+            let seed = GradSeed::from_spec(
+                NodeId::from("loss"),
+                "mse",
+                SeedSpec::Construct {
+                    at: Some([0, 0, 0]),
+                    scalar_index: Some(0),
+                    scale: 1.0,
+                },
+            );
+            let mut grads = differentiate_trajectory(
+                &mut ev,
+                &graph,
+                &mut rt,
+                &mut cache,
+                &exts,
+                &ctx,
+                &base_params,
+                seed,
+                &targets,
+                BpttConfig {
+                    steps: 60,
+                    dt: 1.0 / 60.0,
+                    checkpoint_every: stride,
+                    from_initial: true,
+                },
+            )
+            .unwrap();
+            assert_eq!(grads.steps, 60);
+            assert_eq!(grads.checkpoints, exp_cp, "{bname} stride={stride:?}");
+            assert_eq!(
+                grads.recomputations, exp_recomp,
+                "{bname} stride={stride:?}"
+            );
+
+            let mut map = BTreeMap::new();
+            for name in ["launch_vx", "launch_vy", "thrust", "drag"] {
+                let Value::Float(g) = grads.params[&GradTarget::GraphParam(name.into())] else {
+                    panic!("expected float grad for {name}");
+                };
+                let fd = fd_grads[name];
+                let tol = 2.0e-3 * fd.abs().max(1.0);
+                assert!(
+                    ((g as f64) - fd).abs() < tol,
+                    "{bname} stride={stride:?} param `{name}`: bptt={g}, fd={fd}, diff={}",
+                    ((g as f64) - fd).abs()
+                );
+                map.insert(name.to_owned(), g as f64);
+            }
+
+            // Also verify `node:vel0.v` Field gradient matches `(dL/dlaunch_vx, dL/dlaunch_vy)`!
+            let vel0_h = grads.fields[&GradTarget::NodeOutput {
+                node: NodeId::from("vel0"),
+                port: "v".into(),
+            }];
+            let vel0_g = read_f32s(&mut rt, vel0_h);
+            assert!(((vel0_g[0] as f64) - map["launch_vx"]).abs() < 1e-4);
+            assert!(((vel0_g[1] as f64) - map["launch_vy"]).abs() < 1e-4);
+
+            grads.release_all(&mut rt);
+            stride_results.push(map);
+        }
+
+        // All checkpointing strides must match each other to float precision!
+        for other in &stride_results[1..] {
+            for (k, &v0) in &stride_results[0] {
+                let v1 = other[k];
+                assert!(
+                    (v0 - v1).abs() < 1e-4,
+                    "{bname}: checkpoint stride mismatch for `{k}`: {v0} vs {v1}"
+                );
+            }
+        }
+
+        // Zero leaked Host handles/words and 100% untouched committed `<~` state!
+        assert_eq!(
+            rt.host().live(),
+            live_before,
+            "{bname}: BPTT leaked Host handles ({} vs {})",
+            rt.host().live(),
+            live_before
+        );
+        assert_eq!(
+            rt.host().used_words(),
+            used_before,
+            "{bname}: BPTT leaked Host words ({} vs {})",
+            rt.host().used_words(),
+            used_before
+        );
+        let committed_after: Vec<(NodeId, String, Vec<u32>)> = ev
+            .committed_states()
+            .into_iter()
+            .map(|(n, p, h)| {
+                rt.materialize(h).unwrap();
+                let words = rt.host().data(h).unwrap().values().to_vec();
+                (n, p, words)
+            })
+            .collect();
+        assert_eq!(
+            committed_after, committed_before,
+            "{bname}: BPTT must never mutate live committed state"
+        );
+
+        // Also test live mid-simulation BPTT (`from_initial: false`) differentiating
+        // 20 further steps back to committed starting state `vel.v` and `thrust`!
+        let seed_live = GradSeed::from_spec(
+            NodeId::from("loss"),
+            "mse",
+            SeedSpec::Construct {
+                at: Some([0, 0, 0]),
+                scalar_index: Some(0),
+                scale: 1.0,
+            },
+        );
+        let mut live_grads = differentiate_trajectory(
+            &mut ev,
+            &graph,
+            &mut rt,
+            &mut cache,
+            &exts,
+            &ctx,
+            &base_params,
+            seed_live,
+            &[
+                GradTarget::GraphParam("thrust".into()),
+                GradTarget::NodeOutput {
+                    node: NodeId::from("vel"),
+                    port: "v".into(),
+                },
+            ],
+            BpttConfig {
+                steps: 20,
+                dt: 1.0 / 60.0,
+                checkpoint_every: None,
+                from_initial: false,
+            },
+        )
+        .unwrap();
+        let Value::Float(live_thrust_g) =
+            live_grads.params[&GradTarget::GraphParam("thrust".into())]
+        else {
+            panic!("expected float grad for thrust");
+        };
+        assert!(
+            live_thrust_g.is_finite() && live_thrust_g.abs() > 1e-3,
+            "{bname}: live mid-sim BPTT thrust grad must be finite and non-zero, got {live_thrust_g}"
+        );
+        let live_vel_h = live_grads.fields[&GradTarget::NodeOutput {
+            node: NodeId::from("vel"),
+            port: "v".into(),
+        }];
+        let live_vel_g = read_f32s(&mut rt, live_vel_h);
+        assert!(
+            live_vel_g[0].is_finite()
+                && live_vel_g[1].is_finite()
+                && (live_vel_g[0].abs() + live_vel_g[1].abs()) > 1e-3,
+            "{bname}: live mid-sim BPTT dL/dS0[vel] must be non-zero: {live_vel_g:?}"
+        );
+        live_grads.release_all(&mut rt);
+        assert_eq!(rt.host().live(), live_before);
+        assert_eq!(rt.host().used_words(), used_before);
+    }
+}

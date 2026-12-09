@@ -33,6 +33,7 @@ use crate::{
 
 pub use crate::adjoint_expand::{ExpandedAdjoints, expand_adjoints};
 use crate::adjoint_expand::{flat_type_for_logical, logical_scalars};
+pub use crate::bptt::{BpttConfig, MAX_BPTT_STEPS, differentiate_trajectory};
 
 /// A quantity in a [`Graph`] to differentiate with respect to.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -141,7 +142,7 @@ impl GradSeed {
     }
 }
 
-/// Gradients produced by [`differentiate_graph`].
+/// Gradients produced by [`differentiate_graph`] or [`differentiate_trajectory`].
 #[derive(Clone, Debug, Default)]
 pub struct GraphGradients {
     /// Scalar objective value `L = ⟨cotangent, Y⟩` evaluated at the seeded
@@ -156,6 +157,15 @@ pub struct GraphGradients {
     /// Nodes whose VJP Kernels executed during the reverse sweep, in execution
     /// (reverse topological) order.
     pub nodes_differentiated: Vec<NodeId>,
+    /// Number of forward/reverse time steps differentiated (`1` for single-frame
+    /// AD, `> 1` for multi-frame BPTT).
+    pub steps: usize,
+    /// Number of `<~` state checkpoints stored during the forward rollout (`0`
+    /// for single-frame AD).
+    pub checkpoints: usize,
+    /// Number of checkpointed segment forward steps recomputed during the
+    /// backward pass (`0` for single-frame AD or uncheckpointed full tape).
+    pub recomputations: usize,
 }
 
 impl GraphGradients {
@@ -960,6 +970,9 @@ pub fn differentiate_graph(
             fields,
             params: final_params,
             nodes_differentiated,
+            steps: 1,
+            checkpoints: 0,
+            recomputations: 0,
         })
     })();
 
@@ -972,7 +985,7 @@ pub fn differentiate_graph(
 /// Builds a cotangent Field handle for [`SeedSpec::Construct`] matching
 /// `primal_h`'s `(Schema, Domain)` and evaluates the exact scalar objective
 /// `L = ⟨cotangent, Y⟩` over the seeded elements and scalar lanes.
-fn construct_seed_and_value(
+pub(crate) fn construct_seed_and_value(
     node: &NodeId,
     port: &str,
     primal_h: Handle,
@@ -1255,7 +1268,7 @@ fn pack_handles(
 
 /// Accumulates `delta` into `map[key]`; when a previous cotangent exists
 /// (fan-out), adds both Fields on-device using a cached `Mode::Map` add Kernel.
-fn accumulate_field_cotangent<K: Ord>(
+pub(crate) fn accumulate_field_cotangent<K: Ord>(
     map: &mut BTreeMap<K, Handle>,
     key: K,
     delta: Handle,
@@ -1382,7 +1395,10 @@ fn build_field_add_module(
         .map_err(|e| GraphAdjointError::Invalid(format!("invalid optimized add IR: {e}")))
 }
 
-fn clone_field_handle(runtime: &mut Runtime, handle: Handle) -> Result<Handle, GraphAdjointError> {
+pub(crate) fn clone_field_handle(
+    runtime: &mut Runtime,
+    handle: Handle,
+) -> Result<Handle, GraphAdjointError> {
     runtime
         .materialize(handle)
         .map_err(|error| GraphAdjointError::Execution {
@@ -1393,7 +1409,7 @@ fn clone_field_handle(runtime: &mut Runtime, handle: Handle) -> Result<Handle, G
     Ok(runtime.host_mut().adopt(copied)?)
 }
 
-fn decode_value(ty: Type, structs: &[StructDef], words: &[u32]) -> Value {
+pub(crate) fn decode_value(ty: Type, structs: &[StructDef], words: &[u32]) -> Value {
     let mut off = 0usize;
     decode_value_at(ty, structs, words, &mut off)
 }
@@ -1457,7 +1473,11 @@ fn decode_value_at(ty: Type, structs: &[StructDef], words: &[u32], off: &mut usi
     }
 }
 
-fn accum_param_value(map: &mut BTreeMap<GradTarget, Value>, target: GradTarget, delta: Value) {
+pub(crate) fn accum_param_value(
+    map: &mut BTreeMap<GradTarget, Value>,
+    target: GradTarget,
+    delta: Value,
+) {
     match map.get_mut(&target) {
         None => {
             map.insert(target, delta);
@@ -1507,7 +1527,7 @@ fn add_values(a: &Value, b: &Value) -> Value {
     }
 }
 
-fn zero_like(v: &Value) -> Value {
+pub(crate) fn zero_like(v: &Value) -> Value {
     match v {
         Value::Float(_) => Value::Float(0.0),
         Value::Int(_) => Value::Int(0),

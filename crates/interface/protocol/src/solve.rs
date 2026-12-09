@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use entelechy_session::{Session, SessionSolveRequest};
 use serde_json::{Map, Value as Json, json};
 
+use crate::grad::parse_bptt;
 use crate::request::Request;
 use crate::wire::failure;
 
@@ -72,6 +73,8 @@ pub(crate) fn solve(session: &mut Session, request: &Request) -> Result<Json, Js
         context.time = time;
     }
 
+    let bptt = parse_bptt(request)?;
+
     let req = SessionSolveRequest {
         constraints,
         pins,
@@ -79,6 +82,7 @@ pub(crate) fn solve(session: &mut Session, request: &Request) -> Result<Json, Js
         apply,
         max_iters,
         tolerance,
+        bptt,
     };
     let outcome = session.solve_constraints(&context, &req).map_err(failure)?;
 

@@ -62,7 +62,7 @@ pub use entelechy_documents::{
 /// How a device is waited for: blocking, or giving a page turns.
 pub use entelechy_gpu::Wait;
 pub use entelechy_graph::adjoint::{
-    GradSeed, GradTarget, GraphAdjointError, GraphGradients, SeedSpec,
+    BpttConfig, GradSeed, GradTarget, GraphAdjointError, GraphGradients, MAX_BPTT_STEPS, SeedSpec,
 };
 pub use entelechy_graph::constraint::{
     CausalStage, Constraint, ConstraintOp, ConstraintResidual, OutputRef, SolveResult, SolveStatus,

@@ -7,7 +7,7 @@
 
 use entelechy_graph::NodeId;
 use entelechy_kernel::{Handle, Scalar};
-use entelechy_session::{GradSeed, GradTarget, SeedSpec, Session};
+use entelechy_session::{BpttConfig, GradSeed, GradTarget, MAX_BPTT_STEPS, SeedSpec, Session};
 use serde_json::{Map, Value as Json, json};
 
 use entelechy_formats::base64::base64;
@@ -25,6 +25,7 @@ pub(crate) fn grad(session: &mut Session, request: &Request) -> Result<Json, Jso
     let (scalar_index, field_name) = resolve_seed_field(session, &seed_node, &seed_port, request)?;
     let (targets, target_keys) = parse_wrt(session, request)?;
     let field_view = parse_field_view(request)?;
+    let bptt = parse_bptt(request)?;
 
     // Match `trace`: when no context fields are given, differentiate under the
     // last evaluated frame's context.
@@ -45,7 +46,7 @@ pub(crate) fn grad(session: &mut Session, request: &Request) -> Result<Json, Jso
     );
 
     let mut grads = session
-        .grad(&context, seed, &targets)
+        .grad_trajectory(&context, seed, &targets, bptt)
         .map_err(|e| failure(e.to_string()))?;
 
     // Always release every Field handle returned by `session.grad` before
@@ -151,6 +152,44 @@ fn parse_coordinate(request: &Request) -> Result<Option<[u32; 3]>, Json> {
         return Ok(Some([idx, 0, 0]));
     }
     Ok(None)
+}
+
+/// Parses optional multi-frame BPTT parameters shared by `op: "grad"` and
+/// `op: "solve"`.
+pub(crate) fn parse_bptt(request: &Request) -> Result<BpttConfig, Json> {
+    let mut cfg = BpttConfig::default();
+    if let Some(v) = request.get("steps") {
+        let Some(n) = v.as_u64() else {
+            return Err(failure(format!(
+                "`steps` must be an integer in 1..={MAX_BPTT_STEPS}"
+            )));
+        };
+        if n == 0 || n > MAX_BPTT_STEPS as u64 {
+            return Err(failure(format!(
+                "`steps` must be between 1 and {MAX_BPTT_STEPS}"
+            )));
+        }
+        cfg.steps = n as usize;
+    }
+    if let Some(v) = request.get("dt") {
+        let Some(dt) = v.as_f64().filter(|x| x.is_finite() && *x >= 0.0) else {
+            return Err(failure("`dt` must be a finite non-negative number"));
+        };
+        cfg.dt = dt;
+    }
+    if let Some(v) = request.get("checkpoint_every") {
+        let Some(k) = v.as_u64().filter(|&n| n >= 1) else {
+            return Err(failure("`checkpoint_every` must be an integer >= 1"));
+        };
+        cfg.checkpoint_every = Some(k as usize);
+    }
+    if let Some(v) = request.get("from_initial") {
+        let Some(b) = v.as_bool() else {
+            return Err(failure("`from_initial` must be a boolean"));
+        };
+        cfg.from_initial = b;
+    }
+    Ok(cfg)
 }
 
 /// Parses optional finite `weight` cotangent multiplier (default `1.0`).
@@ -507,6 +546,9 @@ fn format_gradients(
     let mut answer = json!({
         "value": grads.value,
         "seed": seed_meta,
+        "steps": grads.steps,
+        "checkpoints": grads.checkpoints,
+        "recomputations": grads.recomputations,
         "nodes_differentiated": nodes_differentiated,
         "params": Json::Object(params_obj),
         "fields": Json::Object(fields_obj),
