@@ -54,7 +54,7 @@ composed as live graphs, evolved by gradients and parallel realities while runni
   </tr>
 </table>
 
-Every pixel, gradient, collision, neural weight, waveform and widget above is computed by `.ent` Kernels, composed by `.esn` scenes, and verified by `.replay` scripts — none with a line of application Rust. The Host knows no light, no neural network, no rigid body, no editor. It knows memory, compute, devices, files, time and budgets.
+Every pixel, gradient, collision, neural weight, waveform and widget above — [the logo at the top of this page included](examples/logo/README.md) — is computed by `.ent` Kernels, composed by `.esn` scenes, and verified by `.replay` scripts, none with a line of application Rust. The Host knows no light, no neural network, no rigid body, no editor. It knows memory, compute, devices, files, time and budgets.
 
 ## Beyond forward engines
 

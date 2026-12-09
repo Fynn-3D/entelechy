@@ -1,44 +1,42 @@
 # Logo
 
-Entelechy's logo, drawn by Entelechy: a gold seed on the ground grows a
-graph, one, two, three, then the ten thousand things, whole and thick near
-the seed, dotted and hollow as it reaches out, still becoming. Beside it is
-the name, each letter a few strokes measured in one Kernel, no font; the C
-holds the seed.
+Entelechy's self-bootstrapped Solar-Seed v2.0 logo, drawn purely by Entelechy
+with no external font or image assets: a quiet Host horizon bar carries a
+solar-amber seed (`#FFB000`) that grows an open DAG — one, two, three squares
+rising on an integer lattice, still open at the crown. Beside it sits the bold
+lowercase geometric wordmark `entelechy`, constructed from signed-distance
+primitives inside the same Kernel.
 
-- **A construction.** The mark stands on a lattice of step `a`, the
-  diamond's half-diagonal, and every radius and stroke is a whole number of
-  modules `m = a / 40`. The one, the two and the middle of the three are the
-  diamond's corners; the outer two of the three lie on a 3-4-5 slope from
-  the two; the nine rings of the crown stand fifteen degrees apart on a
-  circle of three steps. `kernels/logo.ent` writes each as a function.
-- **A lockup in the same steps.** A margin of `a`, the mark, a gap of `a`,
-  the name two steps high on the diamond's middle line, as heavy as the
-  trunk.
-- **Its own drawing sheet.** `construction.esn` draws the sheet the mark
-  is built on: the grid and the lattice, the guides each point stands
-  on, the crown's circle, the diamond, the 3-4-5 triangles of the outer
-  branches, every circle's outline, the mark faint beneath. The sheet is
-  drawn by the same functions that draw the mark (`kernels/construction.ent`
-  uses `kernels/logo.ent`), so it cannot disagree with it: change the
-  lattice or a measure and the mark and its sheet move together.
-- **One Kernel, every version.** `light`, `ink`, `alone` and `clear` choose
-  dark or light, color or one ink (`ink = 2` pure black or white), the
-  lockup or the mark alone, on a ground or on nothing.
+- **A strict lattice construction.** Every node of the mark is a `u x u`
+  square on a 5-column integer grid: Row 2 holds the single Solar Seed at
+  column 2; Row 1 branches to columns 1 and 3 (forming the open central
+  diamond); Row 0 opens to columns 0, 2 and 4. The quiet Host horizon bar
+  (`2u x 0.2u`) rests `0.6u` beneath the seed. `kernels/logo.ent` defines each
+  piece as a pure function.
+- **Its own blueprint sheet.** `construction.esn` renders the construction
+  sheet from the exact same functions in `kernels/logo.ent`: the integer
+  lattice, 45-degree bifurcation diagonals, structural row/column guides,
+  dashed causal DAG rays (`1 -> 2 -> 3`), blueprint outlines, and the faint
+  Solar-Seed mark beneath — so the mark and its sheet can never drift apart.
+- **One Kernel, every variant.** `light`, `ink`, `alone` and `clear` choose
+  obsidian dark or crisp white ground, brand color or single ink (`ink = 2`
+  pure black or white), full lockup or standalone icon, and opaque or
+  transparent alpha.
 
 ```sh
 entelechy player examples/logo/scene.esn
 entelechy player examples/logo/construction.esn --window 800x800
-entelechy run examples/logo/scene.esn --param light=1 --out logo.png
+entelechy run examples/logo/scene.esn --param clear=1 --param light=0 --param width=1200 --param height=360 --out docs/media/entelechy-logo-dark.png
+entelechy run examples/logo/scene.esn --param clear=1 --param light=1 --param width=1200 --param height=360 --out docs/media/entelechy-logo-light.png
 entelechy run examples/logo/scene.esn --param alone=1 --param width=1024 --param height=1024 --out mark.png
 entelechy replay examples/logo/tests/logo.replay examples/logo/tests/construction.replay --backend gpu
 ```
 
-The front page's two logos are this scene at 1200 by 360 with `clear=1`,
-`light=0` and `light=1`.
+The repository README's dark and light logos are generated directly from this
+scene at `1200 x 360` with `clear=1`, `light=0` and `light=1`.
 
-`tests/logo.replay` holds the seed, the first node, a hollow ring, a letter
-and the C's seed to their colors, on dark, on light and in one ink;
-`tests/construction.replay` holds the sheet's guide at the seed's middle
-and its outline at the seed's radius over the faint seed, and the
-diamond's edge.
+`tests/logo.replay` verifies the dark obsidian ground, Solar Seed (`#FFB000`),
+bifurcation and crown squares, hollow diamond center, quiet Host horizon bar,
+and wordmark across dark, light, and single-ink modes;
+`tests/construction.replay` verifies the blueprint paper, seed guide dot, faint
+seed fill, and structural lattice outlines.

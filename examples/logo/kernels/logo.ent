@@ -1,75 +1,103 @@
-// Entelechy's logo: the mark (a gold seed on the ground growing a graph,
-// one, two, three, then the ten thousand things) beside its name, drawn
-// letter by letter in strokes, no font: E N T E L E C H Y, the C holding
-// the seed. On dark or on light, in color or in one ink.
+// Entelechy's self-bootstrapped logo (Solar-Seed v2.0):
 //
-// The mark is constructed. Its step is the lattice `a`, the diamond's
-// half-diagonal; every radius and width is a whole number of modules
-// `m = a / 40`. The one, the two and the middle of the three stand on the
-// diamond's corners; the outer two of the three lie five quarters of a
-// step out from the two along a 3-4-5 slope, so all three stand a step up.
-// The seed lies as far below the one as each outer branch is long. The
-// crown is nine rings on a circle of three steps about a point half a step
-// below the diamond's middle, fifteen degrees apart.
+// The Minimalist Soul Mark ("The Living Seed & Open DAG") stands on a strict
+// integer lattice of cell size `u` (5 cells wide, 3.8 cells tall):
+//   - Horizon (Host): a quiet 2u x 0.2u ground bar centered below the seed.
+//   - Row 2 (Kernel / Law): 1 solar-amber (#FFB000) u x u square at col 2.
+//   - Row 1 (Bifurcation): 2 solid squares at cols 1 and 3.
+//   - Row 0 (Open Crown): 3 solid squares at cols 0, 2 and 4 — one begets two,
+//     two three, three the ten thousand things, open at the crown.
+//
+// Beside the mark sits the lowercase geometric wordmark `entelechy`, built
+// purely from signed-distance primitives in this Kernel with no external font.
+// One Kernel renders every variant: dark or light ground, full color or single
+// ink (`ink = 1` toned, `ink = 2` pure black/white), lockup or standalone icon
+// (`alone = 1`), and opaque or transparent (`clear = 1`).
 
-/// How far `p` is from the segment `a`–`b`.
-fn to_segment(p: Vec2, a: Vec2, b: Vec2) -> Float {
-    let ab = b - a;
-    let h = saturate(dot(p - a, ab) / max(dot(ab, ab), 0.000001));
-    return length(p - a - ab * h);
+/// Exact signed distance from `p` to an axis-aligned box centered at `c` with
+/// half extents `h`.
+fn sd_box(p: Vec2, c: Vec2, h: Vec2) -> Float {
+    let q = abs(p - c) - h;
+    return length(max(q, vec2(0.0, 0.0))) + min(max(q.x, q.y), 0.0);
 }
 
-/// How far `p` is from the arc of the circle about `c` of radius `r`
-/// between angles `a0` and `a1` (counter-clockwise from +x).
-fn arc(p: Vec2, c: Vec2, r: Float, a0: Float, a1: Float) -> Float {
-    let d = p - c;
-    let a = atan2(d.y, d.x);
-    let e0 = c + vec2(cos(a0), sin(a0)) * r;
-    let e1 = c + vec2(cos(a1), sin(a1)) * r;
-    return if a >= a0 && a <= a1 { abs(length(d) - r) } else { min(length(p - e0), length(p - e1)) };
+/// Exact signed distance from `p` to a rounded rectangle centered at `c`,
+/// half extents `h`, corner radius `r`.
+fn sd_rbox(p: Vec2, c: Vec2, h: Vec2, r: Float) -> Float {
+    let rr = min(r, min(h.x, h.y));
+    let q = abs(p - c) - (h - vec2(rr, rr));
+    return length(max(q, vec2(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - rr;
 }
 
-/// The name's letters.
-type Glyph = enum { E, N, T, L, C, H, Y };
-
-/// How far `p` (in a letter's box: 0.62 wide, 1 tall) is from letter `k`'s
-/// strokes.
-fn letter(k: Glyph, p: Vec2) -> Float {
-    return match k {
-        Glyph.E => min(min(to_segment(p, vec2(0.0, 0.0), vec2(0.0, 1.0)), to_segment(p, vec2(0.0, 1.0), vec2(0.56, 1.0))),
-            min(to_segment(p, vec2(0.0, 0.5), vec2(0.46, 0.5)), to_segment(p, vec2(0.0, 0.0), vec2(0.56, 0.0)))),
-        Glyph.N => min(to_segment(p, vec2(0.0, 0.0), vec2(0.0, 1.0)), min(to_segment(p, vec2(0.0, 1.0), vec2(0.6, 0.0)), to_segment(p, vec2(0.6, 0.0), vec2(0.6, 1.0)))),
-        Glyph.T => min(to_segment(p, vec2(0.0, 1.0), vec2(0.62, 1.0)), to_segment(p, vec2(0.31, 1.0), vec2(0.31, 0.0))),
-        Glyph.L => min(to_segment(p, vec2(0.0, 1.0), vec2(0.0, 0.0)), to_segment(p, vec2(0.0, 0.0), vec2(0.52, 0.0))),
-        // A stadium's outline open to the right: its two half-circles,
-        // each stopping short of the right, and the left side between.
-        Glyph.C => min(to_segment(p, vec2(0.0, 0.31), vec2(0.0, 0.69)),
-            min(arc(p, vec2(0.31, 0.69), 0.31, 0.6, 3.1415927), arc(p, vec2(0.31, 0.31), 0.31, -3.1415927, -0.6))),
-        Glyph.H => min(to_segment(p, vec2(0.0, 0.0), vec2(0.0, 1.0)), min(to_segment(p, vec2(0.6, 0.0), vec2(0.6, 1.0)), to_segment(p, vec2(0.0, 0.5), vec2(0.6, 0.5)))),
-        Glyph.Y => min(to_segment(p, vec2(0.0, 1.0), vec2(0.31, 0.5)), min(to_segment(p, vec2(0.62, 1.0), vec2(0.31, 0.5)), to_segment(p, vec2(0.31, 0.5), vec2(0.31, 0.0)))),
-    };
+/// Signed distance to a slanted parallelogram stroke spanning `y in [y0, y1]`
+/// with horizontal center shifting linearly from `x0` (at `y0`) to `x1` (at `y1`)
+/// and horizontal half-width `hw`. Gives crisp flat top/bottom terminals.
+fn sd_slant(p: Vec2, x0: Float, y0: Float, x1: Float, y1: Float, hw: Float) -> Float {
+    let dy = max(y1 - y0, 0.0001);
+    let t = (p.y - y0) / dy;
+    let cx = mix(x0, x1, t);
+    // Project horizontal distance onto the normal of the slanted edge.
+    let slope = (x1 - x0) / dy;
+    let inv_norm = 1.0 / sqrt(1.0 + slope * slope);
+    let dx = (abs(p.x - cx) - hw) * inv_norm;
+    let vy = max(y0 - p.y, p.y - y1);
+    return max(dx, vy);
 }
 
-/// The graph's hues: at its root and at its tip, on dark or `light`.
-fn root_hue(light: Int) -> Vec3 { return if light == 1 { vec3(0.05, 0.55, 0.85) } else { vec3(0.3, 0.82, 1.0) }; }
-fn tip_hue(light: Int) -> Vec3 { return if light == 1 { vec3(0.42, 0.2, 0.85) } else { vec3(0.62, 0.42, 1.0) }; }
+/// Logical cell size `u` of the 5-column Solar-Seed lattice (`5u` wide).
+fn seed_cell() -> Float { return 0.36; }
 
-/// The one ink: near black on light, near white on dark; `ink` 2 pure
-/// black or pure white.
+/// Number of square nodes in the Living Seed mark: 1 seed + 2 mid + 3 crown.
+fn mark_square_center(i: Int) -> Vec2 {
+    let u = seed_cell();
+    // Columns relative to center column (2):
+    //   0: seed (col 0, row 0)
+    //   1, 2: bifurcation (cols -1, +1, row +1)
+    //   3, 4, 5: open crown (cols -2, 0, +2, row +2)
+    let cx = [0.0, -1.0, 1.0, -2.0, 0.0, 2.0];
+    let cy = [0.0, 1.0, 1.0, 2.0, 2.0, 2.0];
+    return vec2(cx[i], cy[i]) * u;
+}
+
+/// Quiet Host horizon bar: center (x, y) and half-extents (hx, hy).
+/// Sits `0.6u` below the bottom of the seed (`-0.5u`), `2u` wide by `0.2u` tall.
+fn host_horizon() -> Vec4 {
+    let u = seed_cell();
+    // Center y = -0.5u (seed bottom) - 0.6u (gap) - 0.1u (half bar) = -1.2u.
+    return vec4(0.0, -1.2 * u, 1.0 * u, 0.1 * u);
+}
+
+/// Reach of the Solar-Seed mark from the seed center: left, right, up, down.
+fn seed_mark_reach() -> Vec4 {
+    let u = seed_cell();
+    return vec4(2.5 * u, 2.5 * u, 2.5 * u, 1.3 * u);
+}
+
+/// Solar-Amber seed color (`#FFB000`).
+fn seed_gold() -> Vec3 { return vec3(1.0, 0.6901961, 0.0); }
+
+/// Quiet Host horizon grey (`#595959` on dark, `#6E6E6E` on light).
+fn host_grey(light: Int) -> Vec3 {
+    return if light == 1 { vec3(0.45, 0.45, 0.45) } else { vec3(0.3490196, 0.3490196, 0.3490196) };
+}
+
+/// Primary ink: pure `#FFFFFF` on obsidian dark, pure `#000000` on light.
 fn ink_color(light: Int, ink: Int) -> Vec3 {
     if ink == 2 { return if light == 1 { vec3(0.0, 0.0, 0.0) } else { vec3(1.0, 1.0, 1.0) }; }
-    return if light == 1 { vec3(0.08, 0.09, 0.16) } else { vec3(0.93, 0.95, 1.0) };
+    return if light == 1 { vec3(0.0, 0.0, 0.0) } else { vec3(1.0, 1.0, 1.0) };
 }
 
-/// The seed's gold.
-fn seed_gold() -> Vec3 { return vec3(1.0, 0.7, 0.2); }
-
-/// The name's letters, in order.
-fn name_letter(i: Int) -> Glyph {
-    return [Glyph.E, Glyph.N, Glyph.T, Glyph.E, Glyph.L, Glyph.E, Glyph.C, Glyph.H, Glyph.Y][i];
+/// Smooth coverage from a signed distance `d` with pixel filter width `px`.
+fn fill_aa(d: Float, px: Float) -> Float {
+    return 1.0 - smoothstep(-px * 0.55, px * 0.55, d);
 }
 
-/// A layer laid over what is there: `col` where `a` covers.
+/// Stroke coverage around distance `d` with half-width `w`.
+fn stroke(d: Float, w: Float, px: Float) -> Float {
+    return 1.0 - smoothstep(w - px, w + px, d);
+}
+
+/// Porter-Duff source-over compositing.
 fn lay(acc: Vec4, col: Vec3, a: Float) -> Vec4 {
     let k = saturate(a);
     let w = k + acc.w * (1.0 - k);
@@ -77,129 +105,144 @@ fn lay(acc: Vec4, col: Vec3, a: Float) -> Vec4 {
     return vec4(c, w);
 }
 
-/// What is there cut away where `a` covers, the ground showing through.
-fn cut(acc: Vec4, a: Float) -> Vec4 { return vec4(acc.xyz, acc.w * (1.0 - saturate(a))); }
-
-/// Coverage of a stroke `w` wide at distance `d`, `px` a pixel.
-fn stroke(d: Float, w: Float, px: Float) -> Float { return 1.0 - smoothstep(w - px, w + px, d); }
-
-/// How far `p` is from the segment `a`–`b` (x), and how far along it, 0 to 1 (y).
-fn along(p: Vec2, a: Vec2, b: Vec2) -> Vec2 {
-    let ab = b - a;
-    let h = saturate(dot(p - a, ab) / max(dot(ab, ab), 0.000001));
-    return vec2(length(p - a - ab * h), h);
-}
-
-/// The lattice's step `a` and the module `m` (a / 40).
-fn lattice() -> Float { return 0.32; }
-fn module() -> Float { return lattice() / 40.0; }
-
-/// The seed's middle: two and a quarter steps below the diamond's.
-fn seed_center() -> Vec2 { return vec2(0.0, -2.25 * lattice()); }
-
-/// The nodes: the one (0), the two (1, 2), the three (3 to 5).
-fn lattice_node(i: Int) -> Vec2 {
-    let a = lattice();
-    let xs = [0.0, -1.0, 1.0, -1.75, 0.0, 1.75];
-    let ys = [-1.0, 0.0, 0.0, 1.0, 1.0, 1.0];
-    return vec2(xs[i], ys[i]) * a;
-}
-
-/// The nodes' radii: the one eleven modules, the two nine, the three seven.
-fn node_radius(i: Int) -> Float {
-    let m = module();
-    return match i { 0 => 11.0 * m, 1 | 2 => 9.0 * m, _ => 7.0 * m };
-}
-
-/// The crown circle's middle: half a step below the diamond's.
-fn crown_center() -> Vec2 { return vec2(0.0, -0.5 * lattice()); }
-
-/// The crown's `i`th ring (of nine), every fifteen degrees from sixty left
-/// to sixty right, the outermost on the line of the three.
-fn lattice_crown(i: Int) -> Vec2 {
-    let t = (float(i) - 4.0) * 0.26179939;
-    return crown_center() + vec2(sin(t), cos(t)) * (3.0 * lattice());
-}
-
-/// The ground's line: its height, ten modules below the seed, and its
-/// half-length, thirty modules.
-fn ground_line() -> Vec2 { return vec2(seed_center().y - 26.0 * module(), 30.0 * module()); }
-
-/// The mark at `p` (the diamond's middle at the origin, y up): its color
-/// and how much of it covers (w), on a `light` ground or dark, in one ink
-/// if `ink` is 1 or 2, `px` a pixel. The Way begets one, one two, two
-/// three, three the ten thousand things: a gold seed on the ground (the
-/// Host) grows a graph, whole and thick near it, thinner, dotted and hollow
-/// as it reaches out, still becoming.
+/// Evaluates the Solar-Seed v2.0 mark at `p` (seed center at origin, y up).
 fn seed_mark(p: Vec2, light: Int, ink: Int, px: Float) -> Vec4 {
-    let a = lattice();
-    let m = module();
-    let s = seed_center();
-    let ink_c = ink_color(light, ink);
-    let top = crown_center().y + 3.0 * a;
-    let f = saturate((p.y - s.y) / (top - s.y));
-    let hue = if ink >= 1 { ink_c } else { mix(root_hue(light), tip_hue(light), f) };
-    let tip = if ink >= 1 { ink_c } else { tip_hue(light) };
-    let gold = if ink >= 1 { ink_c } else { seed_gold() };
-    let earth = if ink >= 1 { ink_c } else if light == 1 { vec3(0.45, 0.47, 0.58) } else { vec3(0.55, 0.58, 0.72) };
-    let acc0 = vec4(hue, 0.0);
-    // The ground, three modules either side of its line.
-    let gl = ground_line();
-    let g = along(p, vec2(-gl.y, gl.x), vec2(gl.y, gl.x));
-    let acc1 = lay(acc0, earth, stroke(g.x, 3.0 * m, px));
-    // The ten thousand: dots of two modules, about seven apart, the first
-    // touching its node, the last two modules short of its ring.
-    let dots = loop 9 with c = 0.0 {
-        let i = index();
-        let n0 = lattice_node(3 + i / 3);
-        let ab = lattice_crown(i) - n0;
-        let dir = ab / length(ab);
-        let from = 7.0 * m + 2.0 * m;
-        let span = length(ab) - from - 11.0 * m;
-        let n = max(floor(span / (7.0 * m) + 0.5), 1.0);
-        let gap = span / n;
-        let k = clamp(floor((dot(p - n0, dir) - from) / gap + 0.5), 0.0, n);
-        max(c, stroke(length(p - n0 - dir * (from + k * gap)), 2.0 * m, px))
+    let u = seed_cell();
+    let half_u = vec2(0.5 * u, 0.5 * u);
+    let fg = ink_color(light, ink);
+    let gold = if ink >= 1 { fg } else { seed_gold() };
+    let grey = if ink >= 1 { fg } else { host_grey(light) };
+
+    // 1. Quiet Host horizon bar.
+    let hz = host_horizon();
+    let d_host = sd_box(p, hz.xy, hz.zw);
+    let acc0 = lay(vec4(grey, 0.0), grey, fill_aa(d_host, px));
+
+    // 2. Upper 5 DAG squares (Row 1 bifurcation + Row 0 open crown).
+    let d_nodes = loop 5 with d = 100.0 {
+        let c = mark_square_center(index() + 1);
+        min(d, sd_box(p, c, half_u))
     };
-    let acc2 = lay(acc1, tip, dots);
-    // The trunk seven modules either side of its line, the first branches
-    // five, the second three.
-    let ea = [0, 0, 1, 1, 2, 2];
-    let eb = [1, 2, 3, 4, 4, 5];
-    let edges = loop 6 with c = 0.0 {
-        let i = index();
-        let e = along(p, lattice_node(ea[i]), lattice_node(eb[i]));
-        max(c, stroke(e.x, if i < 2 { 5.0 * m } else { 3.0 * m }, px))
-    };
-    let trunk = along(p, s, lattice_node(0));
-    let acc3 = lay(acc2, hue, max(edges, stroke(trunk.x, 7.0 * m, px)));
-    // The nodes.
-    let nodes = loop 6 with c = 0.0 { max(c, stroke(length(p - lattice_node(index())), node_radius(index()), px)) };
-    let acc4 = lay(acc3, hue, nodes);
-    // The rings: five modules round, two either side, hollow within.
-    let ring = loop 9 with c = 100.0 { min(c, length(p - lattice_crown(index()))) };
-    let acc5 = cut(acc4, stroke(ring, 3.0 * m, px));
-    let acc6 = lay(acc5, tip, stroke(abs(ring - 5.0 * m), 2.0 * m, px));
-    // The seed: sixteen modules.
-    return lay(acc6, gold, stroke(length(p - s), 16.0 * m, px));
+    let acc1 = lay(acc0, fg, fill_aa(d_nodes, px));
+
+    // 3. Row 2 Solar Seed square (#FFB000).
+    let d_seed = sd_box(p, mark_square_center(0), half_u);
+    return lay(acc1, gold, fill_aa(d_seed, px));
 }
 
-/// How far the mark reaches from its diamond's middle: left and right,
-/// above and below.
-fn seed_mark_reach() -> Vec4 {
-    let a = lattice();
-    let m = module();
-    let side = 3.0 * a * sin(1.04719755) + 7.0 * m;
-    let up = crown_center().y + 3.0 * a + 7.0 * m;
-    let down = -(ground_line().x - 3.0 * m);
-    return vec4(side, side, up, down);
+/// Lowercase glyphs of the `entelechy` geometric wordmark.
+type Glyph = enum { E, N, T, L, C, H, Y };
+
+fn name_letter(i: Int) -> Glyph {
+    return [Glyph.E, Glyph.N, Glyph.T, Glyph.E, Glyph.L, Glyph.E, Glyph.C, Glyph.H, Glyph.Y][i];
+}
+
+/// Advance width of each glyph in x-height units (`y in [0, 1]`).
+fn glyph_advance(k: Glyph) -> Float {
+    return match k {
+        Glyph.E => 0.90,
+        Glyph.N => 0.90,
+        Glyph.T => 0.62,
+        Glyph.L => 0.36,
+        Glyph.C => 0.85,
+        Glyph.H => 0.90,
+        Glyph.Y => 0.84,
+    };
+}
+
+/// X origin of letter `i` (`0..9`) in x-height units.
+fn letter_offset(i: Int) -> Float {
+    let offs = [0.0, 0.90, 1.80, 2.42, 3.32, 3.68, 4.58, 5.43, 6.33];
+    return offs[i];
+}
+
+/// Shared bold arch + right leg used by lowercase `n` and `h`.
+fn glyph_arch(p: Vec2, sw: Float) -> Float {
+    // Outer silhouette: vertical right leg all the way to y = 0, rounded shoulder peaking at y = 1.0.
+    let outer = max(sd_rbox(p, vec2(0.41, 0.20), vec2(0.39, 0.80), 0.36), -p.y);
+    // Inner counter open at the bottom so both legs stand perfectly vertical on the baseline.
+    let inner = sd_rbox(vec2(p.x, max(p.y, 0.20)), vec2(0.41, 0.20), vec2(0.39 - sw, 0.80 - sw * 0.88), max(0.36 - sw, 0.04));
+    let arch = max(outer, -inner);
+    // Clean shoulder bridge joining left stem cleanly to the arch crown.
+    let bridge = sd_box(p, vec2(0.24, 1.0 - sw * 0.44), vec2(0.18, sw * 0.44));
+    return min(arch, max(bridge, outer));
+}
+
+/// Signed distance to bold geometric grotesque lowercase glyph `k` in x-height
+/// coordinates (`y = 0` baseline, `y = 1` x-height, ascenders to `1.38`).
+fn glyph_sdf(k: Glyph, p: Vec2) -> Float {
+    let sw = 0.215;
+    return match k {
+        Glyph.E => {
+            let outer = sd_rbox(p, vec2(0.42, 0.50), vec2(0.42, 0.50), 0.39);
+            let inner = sd_rbox(p, vec2(0.42, 0.50), vec2(0.42 - sw, 0.50 - sw * 0.86), 0.39 - sw);
+            let ring = max(outer, -inner);
+            // Open lower-right aperture below the crossbar.
+            let gap = sd_box(p, vec2(0.70, 0.31), vec2(0.30, 0.145));
+            let open_ring = max(ring, -gap);
+            // Crisp horizontal crossbar spanning inside the outer silhouette.
+            let bar = max(sd_box(p, vec2(0.43, 0.535), vec2(0.42, sw * 0.42)), outer);
+            min(open_ring, bar)
+        },
+        Glyph.N => {
+            let stem = sd_box(p, vec2(sw * 0.5, 0.50), vec2(sw * 0.5, 0.50));
+            min(stem, glyph_arch(p, sw))
+        },
+        Glyph.T => {
+            // Vertical stem down into a clean geometric lower-right curved foot.
+            let top_stem = sd_box(p, vec2(0.25, 0.78), vec2(sw * 0.5, 0.54));
+            let bar = sd_box(p, vec2(0.29, 0.90), vec2(0.29, sw * 0.43));
+            // Lower L-curve: rounded bottom-left corner with crisp horizontal tip.
+            let foot_outer = sd_rbox(p, vec2(0.44, 0.34), vec2(0.2975, 0.34), 0.22);
+            let foot_inner = sd_rbox(p, vec2(0.44 + sw, 0.34 + sw * 0.88), vec2(0.2975, 0.34), 0.08);
+            let foot = max(max(foot_outer, -foot_inner), max(p.x - 0.56, p.y - 0.36));
+            min(min(top_stem, bar), foot)
+        },
+        Glyph.L => {
+            sd_box(p, vec2(0.14, 0.69), vec2(sw * 0.5, 0.69))
+        },
+        Glyph.C => {
+            let outer = sd_rbox(p, vec2(0.42, 0.50), vec2(0.42, 0.50), 0.39);
+            let inner = sd_rbox(p, vec2(0.42, 0.50), vec2(0.42 - sw, 0.50 - sw * 0.86), 0.39 - sw);
+            let ring = max(outer, -inner);
+            let gap = sd_box(p, vec2(0.70, 0.50), vec2(0.28, 0.24));
+            max(ring, -gap)
+        },
+        Glyph.H => {
+            let stem = sd_box(p, vec2(sw * 0.5, 0.69), vec2(sw * 0.5, 0.69));
+            min(stem, glyph_arch(p, sw))
+        },
+        Glyph.Y => {
+            // Clean Space Grotesk geometric y: crisp V joining into angled descender + flat foot.
+            let left_arm = sd_slant(p, 0.44, 0.04, 0.13, 1.0, sw * 0.55);
+            let right_arm = sd_slant(p, 0.32, -0.34, 0.72, 1.0, sw * 0.55);
+            let foot = sd_box(p, vec2(0.22, -0.245), vec2(0.165, sw * 0.44));
+            min(min(left_arm, right_arm), foot)
+        }
+    };
+}
+
+/// Evaluates the full lowercase `entelechy` wordmark SDF at `lp` (in x-height units).
+fn wordmark_sdf(lp: Vec2) -> Float {
+    return loop 9 with d = 100.0 {
+        let i = index();
+        let ox = letter_offset(i);
+        let q = vec2(lp.x - ox, lp.y);
+        // Tight AABB early-skip per glyph for crisp performance.
+        if q.x > -0.2 && q.x < glyph_advance(name_letter(i)) + 0.2 && q.y > -0.55 && q.y < 1.6 {
+            min(d, glyph_sdf(name_letter(i), q))
+        } else {
+            d
+        }
+    };
 }
 
 kernel logo.draw@1 {
     requires { field.write; }
-    /// 1 on a light ground; 1 in one ink (2 pure black or white); 1 the
-    /// mark alone, on nothing; 1 the lockup on nothing, for a page of
-    /// either color.
+    /// `light`: 0 dark obsidian, 1 light paper;
+    /// `ink`: 0 brand color (#FFB000 seed), 1 monochrome, 2 pure black/white;
+    /// `alone`: 1 standalone Solar-Seed mark on transparent/solid ground;
+    /// `clear`: 1 transparent background for light or dark surfaces.
     param light: Int = 0;
     param ink: Int = 0;
     param alone: Int = 0;
@@ -208,50 +251,59 @@ kernel logo.draw@1 {
     compute {
         let size = domain();
         let px_ = coord() + 0.5;
-        let ground = if ink == 2 { if light == 1 { vec3(1.0, 1.0, 1.0) } else { vec3(0.0, 0.0, 0.0) } }
-            else if light == 1 { vec3(0.97, 0.97, 0.98) } else { vec3(0.035, 0.04, 0.085) };
+        let ground = if light == 1 { vec3(1.0, 1.0, 1.0) } else { vec3(0.0, 0.0, 0.0) };
         let reach = seed_mark_reach();
+
         if alone == 1 {
-            // The mark fills the picture's height with a tenth to spare.
-            let unit = size.y * 0.48;
-            let q = (px_ - size * 0.5) / unit * vec2(1.0, -1.0);
-            let fit = 2.2 * max(reach.x, (reach.z + reach.w) * 0.5) / 2.0;
-            let mid = (reach.z - reach.w) * 0.5;
-            let m = seed_mark(q * fit + vec2(0.0, mid), light, ink, fit / unit);
-            return m;
+            // Standalone square icon: Solar-Seed mark centered with clean breathing room.
+            let total_h = reach.z + reach.w;
+            let total_w = reach.x + reach.y;
+            let span = max(total_w, total_h) * 1.32;
+            let unit = min(size.x, size.y) / span;
+            let mid_y = (reach.z - reach.w) * 0.5;
+            let q = (px_ - size * 0.5) / unit * vec2(1.0, -1.0) + vec2(0.0, mid_y);
+            let m = seed_mark(q, light, ink, 1.0 / unit);
+            if clear == 1 {
+                return m;
+            }
+            return vec4(mix(ground, m.xyz, m.w), 1.0);
         }
-        // The lockup, in steps of the lattice (a): a margin of a all round,
-        // the mark, a gap of a, the name two steps high (the diamond's
-        // height) on the diamond's middle line.
-        let a_px = size.y / ((reach.z + reach.w) / lattice() + 2.0);
-        let unit = a_px / lattice();
-        let origin = vec2(a_px + reach.x * unit, a_px + reach.z * unit);
-        let q = (px_ - origin) / unit * vec2(1.0, -1.0);
+
+        // Full horizontal lockup: 5-cell Solar-Seed mark + 1.25-cell breathing gap
+        // + bold lowercase geometric `entelechy` wordmark aligned to the seed's
+        // baseline and Host horizon.
+        let u = seed_cell();
+        let u_px = size.y * (50.0 / 360.0);
+        let unit = u_px / u;
+
+        // Horizontal centering of the combined lockup (mark 5u + gap 1.25u + word 14.3u).
+        let xh = 2.08 * u_px;
+        let mark_w = 5.0 * u_px;
+        let gap_w = 1.25 * u_px;
+        let word_w = 7.17 * xh;
+        let total_lockup = mark_w + gap_w + word_w;
+        let left_margin = (size.x - total_lockup) * 0.5;
+
+        // Vertical centering of the 3.8u mark (`Row 0 top = +2.5u`, `Host bottom = -1.3u`).
+        let mark_h = 3.8 * u_px;
+        let top_margin = (size.y - mark_h) * 0.5;
+        let seed_origin = vec2(left_margin + 2.5 * u_px, top_margin + 2.5 * u_px);
+
+        let q = (px_ - seed_origin) / unit * vec2(1.0, -1.0);
         let m = seed_mark(q, light, ink, 1.0 / unit);
-        let cap = 2.0 * a_px;
-        let advance = 0.62 + 0.34;
-        // The gap of a is to the letters' outer edge: their strokes reach
-        // seven modules left of their boxes.
-        let left = origin.x + reach.y * unit + a_px + 7.0 * module() * unit;
-        let lp = vec2((px_.x - left) / cap, (origin.y + cap * 0.5 - px_.y) / cap);
-        let i = int(floor(lp.x / advance));
-        let local = vec2(lp.x - float(i) * advance, lp.y);
-        let d_here = if i >= 0 && i < 9 { letter(name_letter(i), local) } else { 100.0 };
-        let d_next = if i + 1 >= 0 && i + 1 < 9 { letter(name_letter(i + 1), local - vec2(advance, 0.0)) } else { 100.0 };
-        // The letters as heavy as the trunk: seven modules either side.
-        let weight = 7.0 * module() * unit / cap;
-        let text = 1.0 - smoothstep(weight - 1.2 / cap, weight + 1.2 / cap, min(d_here, d_next));
-        // The C holds the seed.
-        let seed = 1.0 - smoothstep(0.1 - 1.2 / cap, 0.1 + 1.2 / cap, length(lp - vec2(6.0 * advance + 0.31, 0.5)));
-        let ink_c = ink_color(light, ink);
-        let gold = if ink >= 1 { ink_c } else { seed_gold() };
+
+        // Wordmark baseline aligns cleanly with the bottom of the Solar Seed (`+0.5u` below center).
+        let word_left = left_margin + mark_w + gap_w;
+        let baseline_y = seed_origin.y + 0.5 * u_px;
+        let lp = vec2((px_.x - word_left) / xh, (baseline_y - px_.y) / xh);
+        let text = fill_aa(wordmark_sdf(lp), 1.05 / xh);
+
+        let fg = ink_color(light, ink);
         if clear == 1 {
-            // On nothing: the mark, the name and its seed, each where it covers.
-            let under = if m.w > 0.0 { m.xyz } else { ink_c };
-            let cc = mix(mix(under, ink_c, text), gold, seed);
-            return vec4(cc, max(max(m.w, text), seed));
+            let acc = lay(m, fg, text);
+            return acc;
         }
-        let c = mix(mix(mix(ground, m.xyz, m.w), ink_c, text), gold, seed);
-        return vec4(c, 1.0);
+        let col = mix(mix(ground, m.xyz, m.w), fg, text);
+        return vec4(col, 1.0);
     }
 }
