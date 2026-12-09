@@ -108,11 +108,13 @@ fn project_gaussian(
     let conic_b = -cov_b * inv_det;
     let conic_c = cov_a * inv_det;
 
-    // 3-sigma pixel radius from larger eigenvalue of 2x2 symmetric Σ_2d.
+    // Exact alpha-threshold pixel radius (op * exp(-0.5 * d^2) = 0.004) from
+    // larger eigenvalue of 2x2 symmetric Σ_2d (matches `splat_tiled.ent`!).
     let mid = 0.5 * (cov_a + cov_c);
     let disc = sqrt(max(mid * mid - det, 0.0));
     let lambda_max = max(mid + disc, 0.1);
-    let radius = ceil(3.0 * sqrt(lambda_max));
+    let cutoff = max(2.0 * log(max(g.pos_opacity.w / 0.004, 1.001)), 0.5);
+    let radius = ceil(sqrt(cutoff * lambda_max));
 
     return ProjectedSplat {
         screen_depth: vec4(px, py, vz, 1.0),
@@ -140,7 +142,8 @@ fn eval_splat_alpha(s: ProjectedSplat, pixel: Vec2) -> Float {
     if power > 0.0 || power < -12.0 {
         return 0.0;
     }
-    return min(0.99, s.conic_opacity.w * exp(power));
+    let a = min(0.99, s.conic_opacity.w * exp(power));
+    return if a < 0.00392 { 0.0 } else { a };
 }
 
 /// Converts positive view-space depth into a monotonic non-negative integer sort

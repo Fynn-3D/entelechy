@@ -1,0 +1,388 @@
+//! Tile-binned GPU 3D Gaussian Splatting (16x16 screen tiles) for 100K–1M+
+//! splat scenes over pure Typed Fields and `parallel.entpkg`.
+//!
+//! Pipeline (composed declaratively in `graphs/splat_tiled.esn`):
+//! 1. `neural.splat_project_tiled@1`: EWA covariance projection + exact
+//!    alpha-threshold ellipse bounding box + frustum/opacity culling +
+//!    16-bit logarithmic depth keys.
+//! 2. `parallel/compact.esn` + `parallel/sort.esn`: stream-compact visible
+//!    splats and sort ONLY visible splats front-to-back by depth.
+//! 3. `parallel/runs.esn` + `neural.splat_build_pairs@1`: load-balanced pure
+//!    `Map` expansion (via `owner(e, ends)`, zero scatter atomics!) emitting
+//!    `(tile_id, splat_id)` pairs already ordered front-to-back.
+//! 4. `parallel/sort.esn`: stable radix sort on `tile_id` alone groups every
+//!    16x16 tile contiguously while preserving exact front-to-back depth order.
+//! 5. `neural.splat_tile_ranges@1`: zero-atomic binary-search `[start, end)`
+//!    ranges per tile.
+//! 6. `neural.splat_render_tiled@1`: pixel-parallel front-to-back compositor
+//!    reading ONLY its own 16x16 tile's splat range, with early exit on both
+//!    transmittance saturation (`T <= 0.004`) AND symbolic depth-wall occlusion!
+
+use "parallel.entpkg";
+use "splat.ent";
+
+/// Maps positive view-space depth `z` in `[z_near, z_far]` into a monotonic
+/// `depth_bits`-bit non-negative integer key using logarithmic spacing
+/// (~0.015% relative depth resolution at 16 bits across `[0.05, 500.0]`).
+fn splat_log_depth_key(depth: Float, z_near: Float, z_far: Float, depth_bits: Int) -> Int {
+    let zn = max(z_near, 1.0e-4);
+    let zf = max(z_far, zn * 2.0);
+    let z = clamp(depth, zn, zf);
+    let u = log2(z / zn) / log2(zf / zn);
+    let max_key = (1 << clamp(depth_bits, 1, 24)) - 1;
+    return clamp(int(u * float(max_key) + 0.5), 0, max_key);
+}
+
+/// Projects `splats: Rows<Gaussian3D>` against `background`'s viewport size,
+/// computing tight alpha-threshold 16x16 tile bounding boxes (`tx0, ty0, tw, th`),
+/// logarithmic front-to-back depth keys, and frustum visibility flags (`0` / `1`).
+kernel neural.splat_project_tiled@1 {
+    requires { field.read; field.write; }
+    input splats: Rows<Gaussian3D>;
+    input background: Grid<Vec4>;
+    param cam_pos: Vec3 = vec3(0.0, 0.0, 3.0);
+    param cam_right: Vec3 = vec3(1.0, 0.0, 0.0);
+    param cam_up: Vec3 = vec3(0.0, 1.0, 0.0);
+    param cam_fwd: Vec3 = vec3(0.0, 0.0, -1.0);
+    param focal: Vec2 = vec2(256.0, 256.0);
+    param z_near: Float = 0.05;
+    param z_far: Float = 500.0;
+    param depth_bits: Int = 14;
+    param tile_size: Int = 16;
+    param max_radius: Float = 256.0;
+    output projected: Rows<ProjectedSplat>;
+    output tile_boxes: Rows<IVec4>;
+    output depth_keys: Rows<Int>;
+    output visible: Rows<Int>;
+    compute {
+        let g = sample(splats);
+        let vp = size(background);
+        let vp_w = int(vp.x);
+        let vp_h = int(vp.y);
+        let ts = max(tile_size, 1);
+        let ts_f = float(ts);
+        let tiles_x = (vp_w + ts - 1) / ts;
+        let tiles_y = (vp_h + ts - 1) / ts;
+
+        let rel = vec3(g.pos_opacity.x, g.pos_opacity.y, g.pos_opacity.z) - cam_pos;
+        let vx = dot(rel, cam_right);
+        let vy = dot(rel, cam_up);
+        let vz = dot(rel, cam_fwd);
+        let op = g.pos_opacity.w;
+
+        let dead_proj = ProjectedSplat {
+            screen_depth: vec4(0.0, 0.0, z_far, 0.0),
+            conic_opacity: vec4(0.0, 0.0, 0.0, 0.0),
+            color_radius: vec4(0.0, 0.0, 0.0, 0.0),
+        };
+        let dead_box = ivec4(0, 0, 0, 0);
+
+        if vz <= z_near || vz >= z_far || op <= 0.004 {
+            return {
+                projected: dead_proj,
+                tile_boxes: dead_box,
+                depth_keys: 0,
+                visible: 0,
+            };
+        }
+
+        let inv_z = 1.0 / vz;
+        let px = vp.x * 0.5 + (vx * inv_z) * focal.x;
+        let py = vp.y * 0.5 - (vy * inv_z) * focal.y;
+
+        // World-space scaled basis axes M = R * diag(scale), then camera space V = W * M.
+        let ax_w = splat_quat_rotate(g.rot, vec3(g.scale_pad.x, 0.0, 0.0));
+        let ay_w = splat_quat_rotate(g.rot, vec3(0.0, g.scale_pad.y, 0.0));
+        let az_w = splat_quat_rotate(g.rot, vec3(0.0, 0.0, g.scale_pad.z));
+
+        let c0 = vec3(dot(ax_w, cam_right), dot(ax_w, cam_up), dot(ax_w, cam_fwd));
+        let c1 = vec3(dot(ay_w, cam_right), dot(ay_w, cam_up), dot(ay_w, cam_fwd));
+        let c2 = vec3(dot(az_w, cam_right), dot(az_w, cam_up), dot(az_w, cam_fwd));
+
+        let jx = vec3(focal.x * inv_z, 0.0, -focal.x * vx * inv_z * inv_z);
+        let jy = vec3(0.0, -focal.y * inv_z, focal.y * vy * inv_z * inv_z);
+
+        let p0x = dot(jx, c0);
+        let p0y = dot(jy, c0);
+        let p1x = dot(jx, c1);
+        let p1y = dot(jy, c1);
+        let p2x = dot(jx, c2);
+        let p2y = dot(jy, c2);
+
+        let cov_a = p0x * p0x + p1x * p1x + p2x * p2x + 0.3;
+        let cov_b = p0x * p0y + p1x * p1y + p2x * p2y;
+        let cov_c = p0y * p0y + p1y * p1y + p2y * p2y + 0.3;
+
+        let det = cov_a * cov_c - cov_b * cov_b;
+        if det <= 1.0e-6 {
+            return {
+                projected: dead_proj,
+                tile_boxes: dead_box,
+                depth_keys: 0,
+                visible: 0,
+            };
+        }
+
+        let inv_det = 1.0 / det;
+        let conic_a = cov_c * inv_det;
+        let conic_b = -cov_b * inv_det;
+        let conic_c = cov_a * inv_det;
+
+        // Exact alpha-threshold tight axis-aligned ellipse half-extents matching
+        // Kerbl et al. 1/255 alpha cutoff (`eval_splat_alpha`):
+        //   op * exp(-0.5 * d^2) = 0.0039  =>  d^2 = 2 * ln(op / 0.0039)
+        //   rx = sqrt(d^2 * cov_a), ry = sqrt(d^2 * cov_c).
+        let cutoff = max(2.0 * log(max(op / 0.0039, 1.001)), 0.5);
+        let rx = min(ceil(sqrt(cutoff * cov_a)), max_radius);
+        let ry = min(ceil(sqrt(cutoff * cov_c)), max_radius);
+        let radius = max(rx, ry);
+
+        let tx0 = clamp(int(floor((px - rx) / ts_f)), 0, tiles_x);
+        let tx1 = clamp(int(floor((px + rx) / ts_f)) + 1, 0, tiles_x);
+        let ty0 = clamp(int(floor((py - ry) / ts_f)), 0, tiles_y);
+        let ty1 = clamp(int(floor((py + ry) / ts_f)) + 1, 0, tiles_y);
+        let tw = max(tx1 - tx0, 0);
+        let th = max(ty1 - ty0, 0);
+
+        if tw <= 0 || th <= 0 {
+            return {
+                projected: dead_proj,
+                tile_boxes: dead_box,
+                depth_keys: 0,
+                visible: 0,
+            };
+        }
+
+        let proj = ProjectedSplat {
+            screen_depth: vec4(px, py, vz, 1.0),
+            conic_opacity: vec4(conic_a, conic_b, conic_c, op),
+            color_radius: vec4(g.color_sh.x, g.color_sh.y, g.color_sh.z, radius),
+        };
+        return {
+            projected: proj,
+            tile_boxes: ivec4(tx0, ty0, tw, th),
+            depth_keys: splat_log_depth_key(vz, z_near, z_far, depth_bits),
+            visible: 1,
+        };
+    }
+}
+
+/// Lightweight 16x16 tile-grid extent carrier (`domain = ceil(size(background) / 16)`).
+kernel neural.splat_tiles@1 {
+    requires { field.read; field.write; }
+    input background: Grid<Vec4>;
+    output tiles: Grid<Int>;
+    compute { return 0; }
+}
+
+/// Guards a scalar row count against zero so downstream `domain = value(safe)`
+/// allocations remain valid even when all splats are frustum-culled.
+kernel neural.splat_safe_count@1 {
+    requires { field.read; field.write; }
+    input raw_count: Rows<Int>;
+    output count: Rows<Int>;
+    compute {
+        return max(at(raw_count, 0), 1);
+    }
+}
+
+/// Gathers depth sort keys for only the stream-compacted visible splats.
+/// Set `domain = value(safe_count)`.
+kernel neural.splat_vis_keys@1 {
+    requires { field.read; field.write; }
+    input kept: Rows<Int>;
+    input depth_keys: Rows<Int>;
+    input raw_count: Rows<Int>;
+    input safe_count: Rows<Int>;
+    output keys: Rows<Int>;
+    compute {
+        let i = element();
+        if i >= at(raw_count, 0) {
+            return 0;
+        }
+        return at(depth_keys, at(kept, i));
+    }
+}
+
+/// Computes each depth-ordered visible splat's touched tile count (`tw * th`)
+/// so `parallel/runs.esn` can prefix-sum exact pair offsets in front-to-back order.
+kernel neural.splat_ordered_tile_counts@1 {
+    requires { field.read; field.write; }
+    input depth_order: Rows<Int>;
+    input kept: Rows<Int>;
+    input tile_boxes: Rows<IVec4>;
+    input raw_count: Rows<Int>;
+    output counts: Rows<Int>;
+    compute {
+        let r = element();
+        if r >= at(raw_count, 0) {
+            return 0;
+        }
+        let splat_id = at(kept, at(depth_order, r));
+        let box = at(tile_boxes, splat_id);
+        return box.z * box.w;
+    }
+}
+
+/// Load-balanced pure `Map` expansion of `(tile_id, splat_id)` pairs over
+/// `domain = value(entries)` via `owner(e, ends)` binary search.
+///
+/// Emits pairs already strictly ordered front-to-back by depth so a single
+/// stable `parallel/sort.esn` on `pair_tiles` groups every tile in exact
+/// front-to-back order with zero scatter atomics.
+kernel neural.splat_build_pairs@1 {
+    requires { field.read; field.write; }
+    input entries: Rows<Int>;
+    input counts: Rows<Int>;
+    input ends: Rows<Int>;
+    input depth_order: Rows<Int>;
+    input kept: Rows<Int>;
+    input tile_boxes: Rows<IVec4>;
+    input tiles: Grid<Int>;
+    output pair_tiles: Rows<Int>;
+    output pair_splats: Rows<Int>;
+    compute {
+        let total = at(ends, count(ends) - 1);
+        let e = element();
+        if total <= 0 || e >= total {
+            return {
+                pair_tiles: 0,
+                pair_splats: -1,
+            };
+        }
+        let r = owner(e, ends);
+        let run_start = at(ends, r) - at(counts, r);
+        let k = e - run_start;
+        let splat_id = at(kept, at(depth_order, r));
+        let box = at(tile_boxes, splat_id);
+        let tx = box.x + (k % box.z);
+        let ty = box.y + (k / box.z);
+        let tiles_x = int(size(tiles).x);
+        return {
+            pair_tiles: ty * tiles_x + tx,
+            pair_splats: splat_id,
+        };
+    }
+}
+
+/// Binary-search lower bound: first index `i` in `0..n` whose sorted tile key
+/// `pair_tiles[pair_order[i]] >= target`.
+fn splat_tile_lower_bound(
+    target: Int,
+    pair_tiles: Rows<Int>,
+    pair_order: Rows<Int>,
+    n: Int
+) -> Int {
+    let bounds = loop 26 with r = ivec2(0, n) until r.x >= r.y {
+        let mid = (r.x + r.y) / 2;
+        let k = at(pair_tiles, at(pair_order, mid));
+        if k < target {
+            ivec2(mid + 1, r.y)
+        } else {
+            ivec2(r.x, mid)
+        }
+    };
+    return bounds.x;
+}
+
+/// Computes exact `[start, end)` sorted-pair ranges for every 16x16 screen tile
+/// using zero-atomic binary search (`domain = count(tiles)`).
+kernel neural.splat_tile_ranges@1 {
+    requires { field.read; field.write; }
+    input tiles: Grid<Int>;
+    input pair_tiles: Rows<Int>;
+    input pair_splats: Rows<Int>;
+    input pair_order: Rows<Int>;
+    output ranges: Rows<IVec2>;
+    compute {
+        let tid = element();
+        let n = count(pair_order);
+        if n <= 0 || at(pair_splats, at(pair_order, 0)) < 0 {
+            return ivec2(0, 0);
+        }
+        let lo = splat_tile_lower_bound(tid, pair_tiles, pair_order, n);
+        let hi = splat_tile_lower_bound(tid + 1, pair_tiles, pair_order, n);
+        return ivec2(lo, hi);
+    }
+}
+
+/// Materializes tile-sorted `ProjectedSplat` rows sequentially in GPU memory so
+/// every pixel in a tile streams coalesced L1/L2 cache lines with zero random
+/// gather indirection.
+kernel neural.splat_gather_sorted@1 {
+    requires { field.read; field.write; }
+    input pair_order: Rows<Int>;
+    input pair_splats: Rows<Int>;
+    input projected: Rows<ProjectedSplat>;
+    output sorted: Rows<ProjectedSplat>;
+    compute {
+        let splat_id = at(pair_splats, sample(pair_order));
+        if splat_id < 0 {
+            return ProjectedSplat {
+                screen_depth: vec4(0.0, 0.0, 1.0e9, 0.0),
+                conic_opacity: vec4(0.0, 0.0, 0.0, 0.0),
+                color_radius: vec4(0.0, 0.0, 0.0, 0.0),
+            };
+        }
+        return at(projected, splat_id);
+    }
+}
+
+/// High-throughput tile-binned front-to-back 3D Gaussian Splatting compositor
+/// with exact symbolic depth-buffer occlusion.
+///
+/// Each pixel streams ONLY its own tile's sequentially packed `sorted` splats
+/// (zero random gather indirection!), exiting early on BOTH transmittance
+/// saturation (`T <= 0.004`) AND the first splat behind `scene_depth`.
+kernel neural.splat_render_tiled@1 {
+    requires { field.read; field.write; }
+    input background: Grid<Vec4>;
+    input scene_depth: Grid<Float>;
+    input sorted: Rows<ProjectedSplat>;
+    input tile_ranges: Rows<IVec2>;
+    input tiles: Grid<Int>;
+    param tile_size: Int = 16;
+    param max_per_tile: Int = 512;
+    output image: Grid<Vec4>;
+    compute {
+        let c = coord();
+        let px = vec2(float(c.x) + 0.5, float(c.y) + 0.5);
+        let bg = sample(background);
+        let z_sym = sample(scene_depth);
+
+        let ts = max(tile_size, 1);
+        let tiles_x = int(size(tiles).x);
+        let tid = (int(c.y) / ts) * tiles_x + (int(c.x) / ts);
+        let range = at(tile_ranges, tid);
+        let n = min(max(range.y - range.x, 0), max_per_tile);
+
+        // Carry vec4(acc_r, acc_g, acc_b, transmittance); negative w signals
+        // early depth-wall break (`s.z >= z_sym` terminates all deeper splats!).
+        let acc = loop n with state = vec4(0.0, 0.0, 0.0, 1.0) until state.w <= 0.004 {
+            let s = at(sorted, range.x + index());
+            if s.screen_depth.w < 0.5 {
+                state
+            } else if s.screen_depth.z >= z_sym {
+                // Preserve remaining transmittance while halting further reads.
+                vec4(state.x, state.y, state.z, -state.w)
+            } else {
+                let a = eval_splat_alpha(s, px);
+                if a > 0.0 {
+                    let w = a * state.w;
+                    vec4(
+                        state.x + w * s.color_radius.x,
+                        state.y + w * s.color_radius.y,
+                        state.z + w * s.color_radius.z,
+                        state.w * (1.0 - a)
+                    )
+                } else {
+                    state
+                }
+            }
+        };
+
+        let trans = abs(acc.w);
+        let rgb = vec3(acc.x, acc.y, acc.z) + vec3(bg.x, bg.y, bg.z) * trans;
+        return vec4(rgb.x, rgb.y, rgb.z, 1.0);
+    }
+}

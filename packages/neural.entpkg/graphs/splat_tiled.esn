@@ -1,0 +1,139 @@
+//! Tile-binned GPU 3D Gaussian Splatting sub-graph (16x16 screen tiles) for
+//! 100K–1M+ splats composited with a symbolic background and depth buffer.
+//!
+//! Place it with:
+//!   node gs: graph "neural.entpkg/graphs/splat_tiled.esn" {
+//!       splats <- cloud;
+//!       background <- sym.color;
+//!       scene_depth <- sym.depth;
+//!       cam_pos = vec3(0.0, 0.0, 3.0);
+//!       focal = vec2(512.0, 512.0);
+//!       tile_bits = 12;
+//!   }
+//!
+//! `tile_bits` must satisfy `2^tile_bits >= ceil(width/16) * ceil(height/16)`
+//! (10 bits up to 512x512, 12 bits up to 1280x720, 13 bits up to 1920x1080,
+//! 14 bits up to 2560x1440).
+use "parallel.entpkg";
+use "../kernels/splat_tiled.ent";
+
+input splats: Rows<Gaussian3D>;
+input background: Grid<Vec4>;
+input scene_depth: Grid<Float>;
+
+param cam_pos: Vec3 = vec3(0.0, 0.0, 3.0);
+param cam_right: Vec3 = vec3(1.0, 0.0, 0.0);
+param cam_up: Vec3 = vec3(0.0, 1.0, 0.0);
+param cam_fwd: Vec3 = vec3(0.0, 0.0, -1.0);
+param focal: Vec2 = vec2(256.0, 256.0);
+param z_near: Float = 0.05;
+param z_far: Float = 500.0;
+param depth_bits: Int = 14;
+param tile_size: Int = 16;
+param tile_bits: Int = 12;
+param max_radius: Float = 256.0;
+param max_per_tile: Int = 512;
+
+// Screen tile grid sized directly from `background` and `tile_size`.
+node tiles: neural.splat_tiles@1 {
+    background <- background;
+    domain = ceil(size(background) / tile_size);
+}
+
+// 1. Project, frustum/opacity-cull, compute tight ellipse tile boxes & log-depth keys.
+node proj: neural.splat_project_tiled@1 {
+    splats <- splats;
+    background <- background;
+    cam_pos = cam_pos;
+    cam_right = cam_right;
+    cam_up = cam_up;
+    cam_fwd = cam_fwd;
+    focal = focal;
+    z_near = z_near;
+    z_far = z_far;
+    depth_bits = depth_bits;
+    tile_size = tile_size;
+    max_radius = max_radius;
+}
+
+// 2. Stream-compact visible splats and sort ONLY visible splats front-to-back!
+node kept: graph "parallel.entpkg/graphs/compact.esn" {
+    flags <- proj.visible;
+}
+node safe_vis: neural.splat_safe_count@1 {
+    raw_count <- kept.count;
+    domain = 1;
+}
+node vis_keys: neural.splat_vis_keys@1 {
+    kept <- kept.indices;
+    depth_keys <- proj.depth_keys;
+    raw_count <- kept.count;
+    safe_count <- safe_vis.count;
+    domain = value(safe_count);
+}
+node depth_order: graph "parallel.entpkg/graphs/sort.esn" {
+    keys <- vis_keys.keys;
+    bits = depth_bits;
+}
+
+// 3. Load-balanced pure-Map tile-pair expansion in exact front-to-back depth order.
+node ordered_counts: neural.splat_ordered_tile_counts@1 {
+    depth_order <- depth_order.result;
+    kept <- kept.indices;
+    tile_boxes <- proj.tile_boxes;
+    raw_count <- kept.count;
+}
+node pair_ends: parallel.runs_ends@1 {
+    counts <- ordered_counts.counts;
+}
+node pair_entries: parallel.runs_entries@1 {
+    ends <- pair_ends.result;
+    domain = 1;
+}
+node pairs: neural.splat_build_pairs@1 {
+    entries <- pair_entries.result;
+    counts <- ordered_counts.counts;
+    ends <- pair_ends.result;
+    depth_order <- depth_order.result;
+    kept <- kept.indices;
+    tile_boxes <- proj.tile_boxes;
+    tiles <- tiles.tiles;
+    domain = value(entries);
+}
+
+// 4. Stable radix sort on `tile_id` groups each tile contiguously while preserving depth order!
+node pair_order: graph "parallel.entpkg/graphs/sort.esn" {
+    keys <- pairs.pair_tiles;
+    bits = tile_bits;
+}
+
+// 5. Zero-atomic binary-search `[start, end)` per 16x16 tile.
+node tile_ranges: neural.splat_tile_ranges@1 {
+    tiles <- tiles.tiles;
+    pair_tiles <- pairs.pair_tiles;
+    pair_splats <- pairs.pair_splats;
+    pair_order <- pair_order.result;
+    domain = count(tiles);
+}
+
+// 6. Gather tile-sorted splats sequentially for zero-indirection GPU L1/L2 streaming.
+node sorted: neural.splat_gather_sorted@1 {
+    pair_order <- pair_order.result;
+    pair_splats <- pairs.pair_splats;
+    projected <- proj.projected;
+}
+
+// 7. Tile-binned depth-aware pixel compositor with early saturation & wall-occlusion exits!
+node rendered: neural.splat_render_tiled@1 {
+    background <- background;
+    scene_depth <- scene_depth;
+    sorted <- sorted.sorted;
+    tile_ranges <- tile_ranges.ranges;
+    tiles <- tiles.tiles;
+    tile_size = tile_size;
+    max_per_tile = max_per_tile;
+}
+
+output image <- rendered.image;
+output visible_count <- kept.count;
+output pair_count <- pair_entries.result;

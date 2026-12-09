@@ -1,0 +1,183 @@
+// Pixel-for-pixel parity test for 16x16 tile-binned 3DGS (`graphs/splat_tiled.esn`):
+// - Out-of-order overlapping translucent splats (verifies true front-to-back sorting),
+// - Rotated anisotropic ellipses straddling 16x16 tile boundaries (verifies zero seams),
+// - Symbolic depth-wall occlusion (`z = 6.0 >= z_sym = 4.0` early exit),
+// - Frustum & opacity culling (`visible_count` drops off-screen/behind-camera/zero-alpha splats),
+// - Empty-frustum resilience (`0` visible splats returns exact background).
+use "../kernels/";
+
+// 8 splats intentionally stored OUT OF DEPTH ORDER + 3 culled splats:
+//   0: behind-camera culled (z_world = 10 -> vz = -7)
+//   1: back blue splat occluded by symbolic wall (z = 6.0 > 4.0)
+//   2: mid translucent green splat (z = 3.5, overlaps center)
+//   3: front translucent red splat (z = 2.0, overlaps center + straddles tile seam!)
+//   4: zero-opacity culled
+//   5: tilted anisotropic cyan ellipse straddling tile boundary (x=16, y=16, z=2.8)
+//   6: off-screen frustum-culled splat (x = 40.0)
+//   7: small amber splat in lower-right quadrant (z = 2.4)
+node mixed_splats: kernel {
+    requires { field.write; }
+    output result: Rows<Gaussian3D>;
+    domain = 8;
+    compute {
+        return match element() {
+            0 => Gaussian3D {
+                pos_opacity: vec4(0.0, 0.0, 10.0, 0.9),
+                scale_pad: vec4(0.3, 0.3, 0.3, 0.0),
+                rot: vec4(0.0, 0.0, 0.0, 1.0),
+                color_sh: vec4(1.0, 1.0, 1.0, 1.0),
+            },
+            1 => Gaussian3D {
+                pos_opacity: vec4(0.0, 0.0, -3.0, 0.95),
+                scale_pad: vec4(0.5, 0.5, 0.5, 0.0),
+                rot: vec4(0.0, 0.0, 0.0, 1.0),
+                color_sh: vec4(0.0, 0.1, 1.0, 1.0),
+            },
+            2 => Gaussian3D {
+                pos_opacity: vec4(0.0, 0.0, -0.5, 0.7),
+                scale_pad: vec4(0.45, 0.45, 0.2, 0.0),
+                rot: vec4(0.0, 0.0, 0.0, 1.0),
+                color_sh: vec4(0.1, 0.95, 0.2, 1.0),
+            },
+            3 => Gaussian3D {
+                pos_opacity: vec4(-0.1, 0.05, 1.0, 0.65),
+                scale_pad: vec4(0.32, 0.16, 0.12, 0.0),
+                rot: vec4(0.0, 0.0, 0.382683, 0.923880),
+                color_sh: vec4(0.95, 0.15, 0.1, 1.0),
+            },
+            4 => Gaussian3D {
+                pos_opacity: vec4(0.0, 0.0, 0.5, 0.001),
+                scale_pad: vec4(0.3, 0.3, 0.3, 0.0),
+                rot: vec4(0.0, 0.0, 0.0, 1.0),
+                color_sh: vec4(1.0, 1.0, 0.0, 1.0),
+            },
+            5 => Gaussian3D {
+                pos_opacity: vec4(-0.68, 0.68, 0.2, 0.8),
+                scale_pad: vec4(0.42, 0.11, 0.11, 0.0),
+                rot: vec4(0.0, 0.0, -0.5, 0.866025),
+                color_sh: vec4(0.1, 0.85, 0.95, 1.0),
+            },
+            6 => Gaussian3D {
+                pos_opacity: vec4(40.0, 0.0, 0.0, 0.9),
+                scale_pad: vec4(0.2, 0.2, 0.2, 0.0),
+                rot: vec4(0.0, 0.0, 0.0, 1.0),
+                color_sh: vec4(1.0, 0.0, 1.0, 1.0),
+            },
+            _ => Gaussian3D {
+                pos_opacity: vec4(0.55, -0.45, 0.6, 0.85),
+                scale_pad: vec4(0.18, 0.28, 0.14, 0.0),
+                rot: vec4(0.0, 0.0, 0.258819, 0.965926),
+                color_sh: vec4(1.0, 0.72, 0.15, 1.0),
+            },
+        };
+    }
+}
+
+// Manually depth-sorted reference copy of the exact same 5 visible splats
+// (z = 2.0, 2.4, 2.8, 3.5, 6.0) for brute-force pixel-for-pixel parity!
+node sorted_ref_splats: kernel {
+    requires { field.read; field.write; }
+    input src: Rows<Gaussian3D> <- mixed_splats.result;
+    output result: Rows<Gaussian3D>;
+    domain = 5;
+    compute {
+        let idx = match element() {
+            0 => 3,
+            1 => 7,
+            2 => 5,
+            3 => 2,
+            _ => 1,
+        };
+        return at(src, idx);
+    }
+}
+
+node bg: kernel {
+    requires { field.write; }
+    output color: Grid<Vec4>;
+    output depth: Grid<Float>;
+    domain = vec2(64, 64);
+    compute {
+        return {
+            color: vec4(0.05, 0.08, 0.12, 1.0),
+            depth: 4.0,
+        };
+    }
+}
+
+// Tile-binned 16x16 GPU 3DGS pipeline!
+node tiled: graph "../graphs/splat_tiled.esn" {
+    splats <- mixed_splats.result;
+    background <- bg.color;
+    scene_depth <- bg.depth;
+    cam_pos = vec3(0.0, 0.0, 3.0);
+    focal = vec2(64.0, 64.0);
+    tile_bits = 4;
+}
+
+// Brute-force depth-sorted reference on the exact same viewport & depth buffer!
+node ref_proj: neural.splat_project@1 {
+    splats <- sorted_ref_splats.result;
+    cam_pos = vec3(0.0, 0.0, 3.0);
+    focal = vec2(64.0, 64.0);
+    viewport = vec2(64.0, 64.0);
+}
+node ref_img: neural.splat_composite@1 {
+    background <- bg.color;
+    scene_depth <- bg.depth;
+    projected <- ref_proj.projected;
+    max_splats = 8;
+}
+
+// Maximum RGB pixel difference across the ENTIRE 64x64 image (including tile seams!).
+node max_diff: kernel {
+    requires { field.read; field.write; }
+    input a: Grid<Vec4> <- tiled.image;
+    input b: Grid<Vec4> <- ref_img.image;
+    output result: Float;
+    compute over a {
+        let d = abs(sample(a) - sample(b));
+        return max(max(d.x, d.y), d.z);
+    }
+    merge(x, y) { return max(x, y); }
+}
+
+// Empty-frustum resilience: camera looks away -> 0 visible splats, exact background!
+node empty_view: graph "../graphs/splat_tiled.esn" {
+    splats <- mixed_splats.result;
+    background <- bg.color;
+    scene_depth <- bg.depth;
+    cam_pos = vec3(0.0, 0.0, -50.0);
+    focal = vec2(64.0, 64.0);
+    tile_bits = 4;
+}
+
+// Tile-binned 32x32 GPU 3DGS parity check (2x2 tiles -> tile_bits = 2)!
+node tiled32: graph "../graphs/splat_tiled.esn" {
+    splats <- mixed_splats.result;
+    background <- bg.color;
+    scene_depth <- bg.depth;
+    cam_pos = vec3(0.0, 0.0, 3.0);
+    focal = vec2(64.0, 64.0);
+    tile_size = 32;
+    tile_bits = 2;
+}
+
+node max_diff32: kernel {
+    requires { field.read; field.write; }
+    input a: Grid<Vec4> <- tiled32.image;
+    input b: Grid<Vec4> <- ref_img.image;
+    output result: Float;
+    compute over a {
+        let d = abs(sample(a) - sample(b));
+        return max(max(d.x, d.y), d.z);
+    }
+    merge(x, y) { return max(x, y); }
+}
+
+output tiled_img <- tiled.image;
+output visible_count <- tiled.visible_count;
+output max_diff <- max_diff.result;
+output max_diff32 <- max_diff32.result;
+output empty_img <- empty_view.image;
+output empty_vis <- empty_view.visible_count;

@@ -61,6 +61,7 @@ mod scope;
 mod show;
 mod shown_while_building;
 mod tables;
+mod tiled_3dgs;
 mod turns;
 mod typed;
 mod unbuilt;

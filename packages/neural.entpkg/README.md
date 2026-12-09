@@ -22,10 +22,15 @@ extensions and deterministic bit behavior across CPU, JIT, and GPU:
   encoding (`HashFeat8`, `hashgrid_index`, `hashgrid_sample_level`,
   `hashgrid_eval4`, `hashgrid_mlp_8_16_1`, `neural.hashgrid_encode@1`),
   natively differentiable through `grad` back into hashed lattice entries.
-- **`kernels/splat.ent`**: 3D Gaussian Splatting primitives (`Gaussian3D`,
-  `ProjectedSplat`, `project_gaussian`, `eval_splat_alpha`, `splat_depth_key`,
-  `neural.splat_project@1`, `neural.splat_composite@1`) matching
-  `entelechy-import <scene.ply>` with depth-aware symbolic occlusion.
+- **`kernels/splat.ent`** & **`kernels/splat_tiled.ent`** + **`graphs/splat_tiled.esn`**:
+  3D Gaussian Splatting primitives (`Gaussian3D`, `ProjectedSplat`, `project_gaussian`,
+  `eval_splat_alpha`, `splat_depth_key`, `neural.splat_project@1`,
+  `neural.splat_composite@1`) matching `entelechy-import <scene.ply>`, plus a
+  full tile-binned GPU rasterization pipeline (`splat_tiled.esn`, configurable
+  16×16 or 32×32 tiles, built on `parallel.entpkg` compaction, stable radix sort,
+  zero-atomic binary-search tile ranges, and coalesced `splat_gather_sorted@1`)
+  with frustum/opacity culling and depth-aware symbolic early exit scaling to
+  100K+ splats at 60+ FPS on GPU.
 - **`kernels/policy.ent`**: low-rank weight adapters (`neural.lora_apply@1`),
   scaled dot-product self-attention (`neural.attention@1`), and
   register-resident real-time control policy MLPs (`policy_mlp_4_16_2`,

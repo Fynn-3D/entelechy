@@ -1,0 +1,22 @@
+scene splat_tiled.esn
+
+frame 0.0
+
+# 5 of 8 splats survive frustum + opacity culling (3 culled cleanly).
+expect tiled.visible_count[0] = 5
+
+# Tile-binned 16x16 AND 32x32 pipelines match brute-force depth-sorted reference
+# across ALL 4096 pixels (including tile seams, tilted ellipses, and z=4 wall)!
+expect max_diff.result[0] < 0.0001
+expect max_diff32.result[0] < 0.0001
+
+# Center pixel blends front translucent red (z=2.0) OVER mid green (z=3.5),
+# while occluded blue (z=6.0 >= 4.0) is cleanly skipped!
+expect tiled.image[30, 31].r > 0.55
+expect tiled.image[30, 31].b < 0.15
+
+# Empty frustum (0 visible splats) yields exact symbolic background with zero NaN!
+expect empty_view.visible_count[0] = 0
+expect empty_view.image[32, 32].r = 0.05 0.0005
+expect empty_view.image[32, 32].g = 0.08 0.0005
+expect empty_view.image[32, 32].b = 0.12 0.0005
