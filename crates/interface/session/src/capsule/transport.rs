@@ -206,19 +206,16 @@ pub fn cache_get(world_hash: &[u8; 32]) -> Result<Option<Vec<u8>>, String> {
     Ok(Some(bytes))
 }
 
-/// Stores a verified capsule into the local content-addressed cache atomically.
+/// Stores a verified capsule into the local content-addressed cache atomically
+/// via [`entelechy_documents::store::Disk`].
 #[cfg(not(target_arch = "wasm32"))]
 pub fn cache_put(verified: &VerifiedCapsule, raw_bytes: &[u8]) -> Result<PathBuf, String> {
-    let dir = cache_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let hex = verified.trust.world_hash_hex();
-    let dest = dir.join(format!("{hex}.entc"));
-    let tmp = dir.join(format!("{hex}.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, raw_bytes).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, &dest).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("{}: {e}", dest.display())
-    })?;
+    use entelechy_documents::store::{Disk, Store};
+
+    let dest = cache_path(&verified.trust.world_hash_hex());
+    Disk::default()
+        .write(&dest, raw_bytes)
+        .map_err(|e| format!("{}: {e}", dest.display()))?;
     Ok(dest)
 }
 
