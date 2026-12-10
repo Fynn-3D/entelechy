@@ -1,0 +1,399 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{microtype}
+\usepackage[hidelinks,colorlinks=true,linkcolor=blue!55!black,citecolor=blue!55!black,urlcolor=blue!55!black]{hyperref}
+
+\theoremstyle{plain}
+\newtheorem{theorem}{Theorem}
+\theoremstyle{definition}
+\newtheorem{invariant}{Invariant}
+
+\lstset{
+  basicstyle=\ttfamily\footnotesize,
+  breaklines=true,
+  columns=fullflexible,
+  frame=single,
+  rulecolor=\color{black!20},
+  backgroundcolor=\color{black!2},
+  xleftmargin=6pt,
+  xrightmargin=6pt,
+  aboveskip=8pt,
+  belowskip=8pt
+}
+
+\title{\textbf{Entelechy: A Unified Typed-Field Dynamic Kernel Runtime for Differentiable, Verifiable, and Multiverse Interactive Systems}}
+\author{
+  Fynn (\texttt{Fynn-3D})\\
+  \small Independent Researcher $\cdot$ Entelechy Project\\
+  \small \url{https://github.com/Fynn-3D/entelechy}
+}
+\date{Technical Paper (v2.0) $\cdot$ Anchored to Commit \texttt{b41a826e} $\cdot$ CC BY 4.0}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Interactive software systems---spanning real-time graphics, physical simulation, audio synthesis, neural rendering, and autonomous agent environments---remain fragmented across incompatible abstractions. Contemporary engines split computation across host scripts, GPU shaders, physics middleware, external neural frameworks, and opaque asset pipelines, sacrificing cross-backend determinism, live hot-swappability, formal verification, and safe AI co-creation.
+
+We present \textbf{Entelechy}, an AI-native dynamic kernel runtime built around four orthogonal primitives: a minimal \textbf{Host Core} governing typed memory and execution budgets, pure \textbf{Kernels} ($Y = K(X, P, C)$) gated by an explicit four-capability \textbf{ABI}, declarative \textbf{Graphs} owning composition and explicit temporal state (\texttt{<\textasciitilde}), and a provider-agnostic \textbf{Creation Protocol} through which humans and AI agents evolve live worlds without restarting the runtime. Rather than introducing separate resource managers per media domain, Entelechy unifies images, audio buffers, triangle meshes, voxel volumes, neural parameters, 3D Gaussian Splats, and UI state under a single refcounted Copy-on-Write \textbf{Typed Field} abstraction (\texttt{Rows<T>}, \texttt{Grid<T>}, \texttt{Volume<T>}). All Kernels compile into a zero-dependency, six-mode structured SSA intermediate representation (\textbf{Entelechy IR}) executed across three conforming backends: a reference CPU interpreter, a bit-identical Cranelift/WebAssembly JIT, and a wgpu WGSL/GLSL GPU backend.
+
+Because every domain lowers to one pure, capability-bounded, finite-domain IR, four traditionally disjoint mathematical capabilities emerge natively from the same core substrate without bolt-on frameworks: (1) IR-level reverse-mode automatic differentiation with 3-tier loop checkpointing and multi-step backpropagation through time (BPTT); (2) zero-dependency equality saturation (E-Graphs) and path-sensitive interval proof certificates; (3) Dulmage--Mendelsohn causal DAG decomposition for bidirectional constraint solving coupled to GPU adjoints; and (4) a content-addressed, zero-copy Copy-on-Write \textbf{Multiverse} DAG enabling 32+ parallel live world branches over a single shared GPU device. Across \textbf{25 Rust crates} (\textbf{247,171 source lines}, zero external dependencies in all 10 core/frontend/conformance crates and 4 pure interface crates), \textbf{1,283 automated tests}, and \textbf{135 cross-backend replay suites} on Apple M4, Entelechy achieves up to \textbf{26.5$\times$ bit-identical JIT acceleration} and \textbf{374.7$\times$ GPU acceleration} over the reference interpreter ($0.68\text{ ms/frame}$ at $320\times 180$ and $4.52\text{ ms/frame}$ at $1280\times 720$ on a 20-Kernel unified neuro-symbolic scene, and $0.44\text{ ms/frame}$ at $1280\times 720$ on 2D Navier--Stokes fluid simulation), while preserving zero-downtime atomic hot reload and machine-enforced layer boundaries.
+\end{abstract}
+
+\noindent\textbf{Keywords:} Interactive Systems, Typed Fields, Intermediate Representations, Hot Reload, Automatic Differentiation, Equality Saturation, Copy-on-Write Multiverse, AI-Native Creation Protocols.
+
+\section{Introduction}
+
+Interactive computing engines face a structural mismatch in the era of AI-assisted creation. Dominant engines (Unreal Engine, Unity, Godot, Bevy) assume human engineers author static native C++/C\#/Rust modules ahead of time, write platform-specific shader dialects separately, and restart or re-link the process whenever core laws change. When a human or autonomous AI agent attempts to synthesize, inspect, formally verify, differentiate, or compare competing interactive worlds inside such architectures, it confronts five systemic barriers:
+\begin{enumerate}[leftmargin=1.5em]
+  \item \textbf{Fragmented Resource and Execution Lifecycles.} Rendering textures, compute buffers, audio rings, physics bodies, scene hierarchies, and neural tensors reside in separate subsystems with ad-hoc host/device synchronization and incompatible memory ownership.
+  \item \textbf{Unsafe and Non-Atomic Live Mutation.} Editing or injecting native host code risks memory corruption, unbounded loops, hidden global state, or crashing a live session upon syntax or type failure.
+  \item \textbf{Absence of Cross-Backend Determinism.} Host scripts, compute shaders, and physics plugins diverge silently across CPU, GPU, desktop, and browser targets, defeating reproducible testing and exact execution proofs.
+  \item \textbf{Disconnected Mathematical Tooling.} Differentiable graphics/physics~\cite{he2018slang,hu2019taichi,bradbury2018jax}, formal static verification~\cite{cousot1977abstract,willsey2021egg}, and constraint solvers operate as offline external pipelines rather than first-class live primitives over the running world.
+  \item \textbf{Single-Timeline Authoring.} Exploring competing physics laws, shader aesthetics, or agent policies requires duplicating projects or spawning separate processes that cannot share GPU pipelines or VRAM allocations.
+\end{enumerate}
+
+\subsection*{Architectural Thesis}
+Entelechy resolves these tensions by collapsing engine complexity into four strictly separated abstractions: \emph{the Host defines the world; Kernels define pure laws inside it; Graphs define structure and explicit state; humans and AI evolve worlds through typed contracts.} Every interactive subsystem---triangle rasterization, ray tracing, rigid-body dynamics, vector font rendering, Instant-NGP spatial hash grids, tile-binned 3D Gaussian Splatting, audio synthesis, and UI layout---is authored in one typed Kernel language (\texttt{.ent}) and wired in one declarative Graph language (\texttt{.esn}). The Host contains zero application or product logic; it provides only bounded typed memory, explicit capabilities, opaque handles, and conforming backend execution.
+
+\subsection*{Contributions}
+All contributions are implemented and empirically verified at repository commit \texttt{b41a826e}:
+\begin{enumerate}[leftmargin=1.5em]
+  \item \textbf{Seven-Layer Runtime with Machine-Enforced Purity (Section~\ref{sec:arch}).} A unidirectional dependency lattice whose zero-dependency core, \texttt{\#![forbid(unsafe\_code)]} perimeter, and single-owner write isolation are mechanically checked on every build.
+  \item \textbf{Unified Refcounted CoW Typed Field Model (Section~\ref{sec:fields}).} One typed, extent-indexed, optionally narrow-encoded or hardware block-compressed resource unifying graphics, audio, geometry, neural parameters, and UI without parallel resource managers.
+  \item \textbf{Formal Semantics, Six-Mode SSA IR, Alpha-Canonical Identity, and Atomic Hot Reload (Section~\ref{sec:ir}).} An operational semantics and four system theorems governing bounded termination, atomic generation swapping with \texttt{<\textasciitilde} state migration, alpha-canonical \texttt{IrHash} pipeline deduplication, and bit-exact CPU/JIT conformance.
+  \item \textbf{Four Unified Mathematical Peaks via Structural Closure (Section~\ref{sec:peaks}).} Native reverse-mode AD + multi-step BPTT, zero-dependency E-Graph saturation and interval proof certificates, Dulmage--Mendelsohn causal DAG constraint synthesis, and a zero-copy CoW Multiverse DAG, unified by one shared set of five IR preconditions.
+  \item \textbf{AI-Native Creation Protocol and Comprehensive Evaluation (Sections~\ref{sec:protocol}--\ref{sec:eval}).} Provider-agnostic JSON-lines / WebSocket / native MCP co-creation featuring speculative multi-branch \texttt{trial}, pre-linked Creation Organs, and non-destructive \texttt{F4} Atom Pen attention, validated across 1,283 automated tests, 135 cross-backend replays, multi-resolution benchmarks, and 32-universe CoW stress tests.
+\end{enumerate}
+
+\section{Layered Architecture and Machine-Enforced Invariants}
+\label{sec:arch}
+
+Entelechy partitions its \textbf{25 Rust workspace crates} into four strictly ordered directories (\texttt{crates/core}, \texttt{crates/frontend}, \texttt{crates/backends}, \texttt{crates/interface}) implementing a seven-layer runtime:
+
+\begin{lstlisting}
+Layer 7: AI / Interface       entelechy (CLI), player, protocol (JSON/WS/MCP), ffi (C ABI),
+                              export, import, session, documents, formats, pq, capsule
+---------------------------------------------------------------------------------------------
+Layer 6: Graph Runtime        entelechy-graph   (composition, <~ state, AD expand, constraints)
+Layer 5: Kernel Runtime       entelechy-kernel  (registry, atomic hot swap, IrHash cache)
+Layer 4: Frontend / Backends  language, compiler, scene  |  cpu, jit (Cranelift), gpu (wgpu)
+Layer 3: Entelechy IR         entelechy-ir      (SSA IR, validator, IrHash, VJP, E-Graph, proof)
+Layer 2: Capability ABI       entelechy-abi     (types, Scope, 4 capabilities, opaque Handles)
+Layer 1: Host Core            entelechy-host    (FieldData, CoW handles, budgets, narrow/BC)
+\end{lstlisting}
+
+\subsection{Machine-Enforced Invariants}
+Architectural boundaries in long-lived engines routinely erode. Entelechy encodes its structural boundaries as executable workspace tests (\texttt{crates/interface/entelechy/tests/cli/layers.rs} and \texttt{owners.rs}):
+
+\begin{invariant}[Unidirectional Dependency Lattice]
+Core crates depend only on core; frontend crates depend only on core and frontend; backend crates depend only on core and never on one another (\texttt{cpu}, \texttt{jit}, and \texttt{gpu} are mutually isolated). No transitive cycle may exist even across \texttt{dev-dependencies}.
+\end{invariant}
+
+\begin{invariant}[Zero-Dependency Core and Plain Interfaces]
+All 6 core crates, all 3 frontend crates, \texttt{entelechy-cpu}, \texttt{entelechy-conformance}, and 4 pure interface crates (\texttt{formats}, \texttt{documents}, \texttt{pq}, \texttt{capsule}) take zero third-party crates (15 of 25 crates). Below the shell interface layer, only \texttt{entelechy-jit} (Cranelift) and \texttt{entelechy-gpu} (wgpu + browser bindings) may import machine-specific crates.
+\end{invariant}
+
+\begin{invariant}[Memory Safety Perimeter]
+The workspace enforces \texttt{\#![forbid(unsafe\_code)]} globally; only three crates permit tightly scoped \texttt{unsafe}: \texttt{entelechy-jit} (invoking JIT-emitted native code), \texttt{entelechy-ffi} (dereferencing C caller pointers), and \texttt{entelechy-gpu} (scoped native hardware ray-query opt-in under \texttt{\#![deny(unsafe\_code)]}).
+\end{invariant}
+
+\begin{invariant}[Host Purity and Single-Owner Write Isolation]
+No non-test source file under \texttt{crates/core} may reference \texttt{std::fs}, \texttt{std::path}, or \texttt{PathBuf}. Across the interface crates (\texttt{session}, \texttt{documents}, \texttt{pq}, \texttt{capsule}, \texttt{protocol}, \texttt{ffi}, \texttt{player}, \texttt{formats}), all disk mutations route exclusively through \texttt{entelechy\_documents::store::Disk}, using symlink-safe \texttt{create\_new} temporary files and atomic renames.
+\end{invariant}
+
+\begin{invariant}[Closed Static Capability Gate]
+Every Kernel declares capabilities from the closed set $\mathcal{C}_{\text{ABI}} = \{\texttt{field.read},\ \texttt{field.write},\ \texttt{time.read},\ \texttt{input.read}\}$. IR validation rejects any instruction whose required capability is absent from the Kernel manifest, and runtime execution passes an opaque ABI \texttt{Scope} containing only granted capabilities. Kernels never hold filesystem, clipboard, or network authority.
+\end{invariant}
+
+\begin{table}[t]
+\centering
+\small
+\caption{Workspace crate layers, source lines of code (commit \texttt{b41a826e}), dependency policy, and \texttt{unsafe} perimeter.}
+\label{tab:layers}
+\begin{tabular}{@{}lrrll@{}}
+\toprule
+Layer & Crates & Source LOC & External Crates Allowed & \texttt{unsafe} Allowed \\
+\midrule
+\texttt{core} & 6 & 66,203 & \textbf{0} & \textbf{No} \\
+\texttt{frontend} & 3 & 18,533 & \textbf{0} & \textbf{No} \\
+\texttt{backends} & 4 & 55,919 & \texttt{jit}: Cranelift; \texttt{gpu}: wgpu & \texttt{jit}, \texttt{gpu} (scoped) \\
+\texttt{interface} (plain) & 4 & 31,060 & \textbf{0} & \textbf{No} \\
+\texttt{interface} (shell) & 8 & 75,456 & Window/audio/JSON/codecs & \texttt{ffi} only \\
+\midrule
+\textbf{Total} & \textbf{25} & \textbf{247,171} & \textbf{15 / 25 zero-dep} & \textbf{3 / 25 crates} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Worked Example: Pure Laws, Typed Fields, and Explicit State}
+To make the separation between \textbf{Kernel (law)} and \textbf{Graph (structure + state)} concrete, consider Conway's Game of Life (\texttt{examples/life}):
+
+\begin{lstlisting}
+// examples/life/kernels/life.ent
+struct Cell { alive: Bool; age: Int; }
+type Cells = Grid<Cell>;
+
+kernel life.step@1 {
+    requires { field.read; field.write; input.read; }
+    input previous: Cells;
+    param brush: Float = 2.0;
+    output result: Cells;
+
+    fn alive_at(p: Vec2) -> Int { return int(at(previous, p).alive); }
+
+    compute {
+        let c = coord();
+        let me = sample(previous);
+        let n = loop 9 with sum = 0 {
+            let offset = vec2(float(index() % 3), float(index() / 3)) - 1.0;
+            sum + if index() == 4 { 0 } else { alive_at(c + offset) }
+        };
+        let survives = me.alive && (n == 2 || n == 3);
+        let born = !me.alive && n == 3;
+        let painted = pointer_down() && length(c - pointer()) <= brush;
+        let alive = (survives || born || painted) && !key(67);
+        let age = if alive { min(me.age + 1, 60) } else { 0 };
+        return Cell { alive: alive, age: age };
+    }
+}
+\end{lstlisting}
+
+\begin{lstlisting}
+// examples/life/scene.esn
+use "kernels/";
+
+node seed: life.seed@1 { domain = vec2(160, 120); noise = 0.3; }
+node life: life.step@1 { previous <~ life.result from seed.result; brush = 2.0; }
+node show: life.show@1 { cells <- life.result; }
+output result <- show.result;
+\end{lstlisting}
+
+Five architectural consequences appear in 25 lines: (1) \texttt{Grid<Cell>} stores real \texttt{Bool} and exact \texttt{Int} state rather than encoded pixels; (2) \texttt{life.step@1} is pure, while temporal recurrence lives exclusively on \texttt{previous <\textasciitilde\ life.result from seed.result}; (3) removing \texttt{input.read} fails IR validation statically; (4) compile-time interval abstract interpretation statically proves all 18 integer division/modulo sites division-by-zero-free and bounds \texttt{age} $\in [0, 60]$; and (5) editing the survival rule hot-swaps atomically across CPU, JIT, or Metal GPU while preserving committed \texttt{Grid<Cell>} state.
+
+\section{Unified Typed-Field Data Model}
+\label{sec:fields}
+
+Every bulk resource managed by the Host is a \textbf{Typed Field}:
+\[
+  F = \langle \sigma,\ D,\ \epsilon,\ B \rangle
+\]
+where:
+\begin{itemize}[leftmargin=1.5em]
+  \item \textbf{Schema $\sigma = [s_0, \dots, s_{k-1}]$} is a flat tuple of primitive scalars $s_i \in \{\texttt{Float}, \texttt{Int}, \texttt{Bool}, \texttt{Double}, \texttt{Long}\}$, canonically flattened from user structs and fixed arrays (\texttt{Image} is a compatibility view over \texttt{Grid<Vec4>} with \texttt{is\_pixel = true}).
+  \item \textbf{Domain $D$} is a finite, static-rank extent: $\texttt{Rows}(n)$ ($|D|=n$), $\texttt{Grid}(w,h)$ ($|D|=wh$), or $\texttt{Volume}(w,h,d)$ ($|D|=whd$).
+  \item \textbf{Storage Encoding $\epsilon$} maps logical 32/64-bit Kernel scalars onto compact physical storage via one Host-owned encoding layer (\texttt{crates/core/host/src/encoding.rs}): full-width scalars, 8 narrow encodings (\texttt{unorm8}, \texttt{snorm8}, \texttt{u8}, \texttt{i8}, \texttt{f16}, \texttt{u16}, \texttt{i16}, \texttt{unorm16}), or hardware block-compressed textures (\texttt{BC1}, \texttt{BC4}, \texttt{BC5}, \texttt{BC7}) with mipmap chains and GPU-transcoded \texttt{dct+zlib} assets.
+  \item \textbf{Residency and CoW Backing $B$} holds opaque \texttt{Handle} ownership with reference counts (\texttt{retain}, \texttt{release\_and\_check}), per-session memory word budgets (\texttt{DEFAULT\_BUDGET\_WORDS = 512M} words = 2 GiB), and lazy Host$\leftrightarrow$GPU migration.
+\end{itemize}
+
+Any handle with reference count $> 1$ is strictly immutable at the Host boundary (\texttt{HostError::Shared}). Because Kernels allocate fresh output handles rather than mutating inputs in place, sharing gigabytes of static textures, meshes, neural weights, or unchanged \texttt{<\textasciitilde} state across checkpoints, speculative trials, or 32 parallel universes costs $O(1)$ handle increments and zero copied bytes. Under this single abstraction, Entelechy's 20 official standard packages (\texttt{packages/*.entpkg}) implement triangle rasterization (\texttt{Scatter(Min)} over packed 64-bit \texttt{Long} depth/ID keys), M\"oller--Trumbore ray tracing, impulse rigid-body physics, analytic vector graphics, compact contour fonts, Instant-NGP spatial hash grids~\cite{muller2022instant}, online Adam optimization, and tile-binned 3D Gaussian Splatting~\cite{kerbl2023gaussians} purely in \texttt{.ent} and \texttt{.esn}.
+
+\section{Formal Semantics, Six-Mode SSA IR, and Atomic Hot Reload}
+\label{sec:ir}
+
+\subsection{Formal Operational Semantics}
+We formalize a running Entelechy world as a four-tuple $W = (\mathcal{R}, G, \Theta, \Sigma)$, where $\mathcal{R} : \text{KernelId} \rightharpoonup (\text{Gen} \times M \times \text{Prepared})$ is the versioned Kernel Registry, $G = (V, E_{\text{now}}, E_{\text{prev}}, O)$ is the flattened Graph with acyclic intra-frame edges $E_{\text{now}}$ and temporal recurrence edges $E_{\text{prev}}$, $\Theta : \text{ParamName} \to \text{Value}$ maps graph parameters, and $\Sigma : (V \times \text{Port}) \rightharpoonup \text{Handle}$ stores committed \texttt{<\textasciitilde} state handles.
+
+Given Host state $H$ (memory cap $W_{\max}$, global work cap $B_{\text{Host}}$), granted capabilities $\mathcal{G} \subseteq \mathcal{C}_{\text{ABI}}$, and validated module $M$ (requirements $\text{reqs}(M)$, per-element loop budget $B_M$), Kernel evaluation satisfies:
+\[
+\frac{
+  \text{reqs}(M) \subseteq \mathcal{G} \quad
+  \forall e \in D_{\text{out}},\ (H, M, X, P, C) \vdash e \Downarrow (y_e, w_e) \quad
+  \forall e,\ w_e \le B_M \quad
+  \sum_{e} w_e \le B_{\text{Host}} \quad
+  \text{words}(H') \le W_{\max}
+}{
+  (H, \mathcal{G}) \vdash M(X, P, C) \Downarrow \Bigl(H',\ Y,\ \sum_e w_e\Bigr)
+}
+\]
+Let $V = [v_1, \dots, v_m]$ be a topological ordering of $(V, E_{\text{now}})$. Evaluating frame $t$ under external input $I_t$ reads previous states solely from $\Sigma_t$ and stages next states into $\Sigma'_{t+1}$:
+\[
+W_t \xrightarrow{\ I_t\ } W_{t+1} =
+\begin{cases}
+  (\mathcal{R}, G, \Theta, \Sigma'_{t+1}) & \text{if every } v_k \in V \text{ succeeds,} \\
+  W_t & \text{if any } v_k \text{ fails (provisional handles released).}
+\end{cases}
+\]
+
+\subsection{Six Backend-Independent Parallel Modes and Semantic \texttt{IrHash}}
+
+\begin{table}[t]
+\centering
+\small
+\caption{Six structured parallel execution modes in Entelechy IR.}
+\label{tab:modes}
+\begin{tabularx}{\textwidth}{@{}llXX@{}}
+\toprule
+Mode & Parallel Domain & Algebraic / Ordering Contract & Typical Applications \\
+\midrule
+\texttt{Map} & Output $D_{\text{out}}$ & Element-independent $y[i] = f(i, X, P, C)$ & Shading, ray tracing, neural inference \\
+\texttt{Reduce} & Input $D_{\text{in}}$ & Associative/commutative \texttt{merge} $\to \texttt{Rows}(1)$ & Loss totals, energy, bounding boxes \\
+\texttt{Scan} & Input \texttt{Rows(n)} & Sequential carry (\texttt{init} + \texttt{Carried}) $\to \texttt{Rows}(n)$ & Audio IIR/state synthesis \\
+\texttt{Scatter} & Input $D_{\text{in}}$ & Atomic/ordered \texttt{combine} (\texttt{Sum/Min/Max/Overwrite}) & Triangle rasterization, VJP adjoints \\
+\texttt{Prefix} & Input \texttt{Rows(n)} & Order-free inclusive scan (\texttt{Sum/Min/Max}) & Stream compaction, radix sort, binning \\
+\texttt{Group(s)} & Output $D_{\text{out}}$ & Cooperative workgroup tile + shared local memory & Tiled GEMM, 3DGS tile splatting \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Every validated IR module carries a deterministic 256-bit alpha-canonical identity (\texttt{entelechy\_ir::semantic\_hash}):
+\[
+  \text{IrHash}(M) = \text{SHA-256}\bigl(\texttt{"entelechy.ir.semantic.v1\textbackslash 0"} \,\|\, \text{Canon}(M)\bigr)
+\]
+where $\text{Canon}(M)$ erases non-semantic provenance (Kernel name/version, comments, local \texttt{let} identifiers, struct/helper names, dead definitions, \texttt{match} arm order) while canonically hashing ABI/IR versions, mode, capabilities, types, schemas, encodings, defaults, budgets, and alpha-renamed SSA value graphs.
+
+\subsection{Core System Theorems}
+
+\begin{theorem}[Termination and Resource Boundedness]
+For every module $M$ passing \texttt{entelechy\_ir::validate} and \texttt{entelechy\_ir::account}, every invocation on any conforming backend (\texttt{cpu}, \texttt{jit}, \texttt{gpu}) executes at most $\min(B_M \cdot |D|, B_{\text{Host}})$ loop iterations and allocates at most $W_{\max}$ total live Host words.
+\end{theorem}
+\begin{proof}[Proof Sketch]
+Entelechy IR forbids unstructured jumps, dynamic recursion, and in-Kernel heap allocation. \texttt{entelechy\_ir::account} instruments every loop back-edge with a monotonic \texttt{work spend} guard checking both per-element budget $B_M$ and atomic global counter $B_{\text{Host}}$. Output Fields are pre-allocated against \texttt{used\_words <= W\_max} prior to dispatch. Execution therefore terminates within bounded work and memory without OS watchdogs.
+\end{proof}
+
+\begin{theorem}[Atomic Hot-Reload and CoW Non-Interference]
+Suppose a running world $W_t = (\mathcal{R}, G, \Theta, \Sigma_t)$ attempts to publish replacement Kernel $M'$ for identifier $k$ at generation $g$. (a) If compilation, IR validation, capability checking, or backend preparation of $M'$ fails, $\mathcal{R}(k)$ remains at generation $g$ and $\Sigma_t$ is unchanged. (b) If preparation succeeds, generation swap $g \to g+1$ is atomic at frame boundaries, migrating schema changes via any declared \texttt{migrate} Kernel or resetting cleanly to \texttt{from initial}. (c) No concurrent branch or speculative trial sharing handles with $\Sigma_t$ observes in-place mutation.
+\end{theorem}
+\begin{proof}[Proof Sketch]
+\texttt{entelechy\_kernel::Runtime} executes all fallible stages strictly prior to committing generation $g \to g+1$ and invalidating dependent caches. Frame evaluation commits $\Sigma'_{t+1}$ only when every topological node succeeds. Host refcounting enforces \texttt{refcount > 1 => HostError::Shared}, structurally isolating all shared handles.
+\end{proof}
+
+\begin{theorem}[Alpha-Canonical Equivalence and Pipeline Cache Soundness]
+Under collision resistance of SHA-256, $\text{IrHash}(M_1) = \text{IrHash}(M_2)$ implies $M_1$ and $M_2$ are semantically isomorphic up to alpha-renaming: $\forall X, P, C,\ \llbracket M_1 \rrbracket(X,P,C) = \llbracket M_2 \rrbracket(X,P,C)$, so sharing a single prepared backend pipeline \texttt{Arc<dyn Prepared>} keyed by \texttt{IrHash} is behaviorally exact.
+\end{theorem}
+\begin{proof}[Proof Sketch]
+$\text{Canon}(M)$ hashes every semantic determinant of execution and alpha-normalizes all bound SSA identifiers and helper indices; equal canonical byte streams correspond to bijectively renamed isomorphic IR graphs with identical operational behavior.
+\end{proof}
+
+\begin{theorem}[CPU--JIT Bit-Exact Conformance]
+Across Entelechy's conformance matrix (36 language features $\times$ 7 execution forms, 8 narrow encodings, 64-bit \texttt{Double}/\texttt{Long} arithmetic, and randomized differential fuzzing), the Cranelift/WebAssembly JIT backend (\texttt{entelechy-jit}) matches the reference interpreter (\texttt{entelechy-cpu}) word-for-word: $\forall M, X, P, C,\ \text{words}(\llbracket M \rrbracket_{\text{jit}}) \equiv \text{words}(\llbracket M \rrbracket_{\text{cpu}})$.
+\end{theorem}
+\begin{proof}[Evidence]
+Continuously verified by \texttt{crates/backends/jit/tests/matrix.rs} and cross-backend execution attestation in our companion paper (bit-exact SHA-256 final state equality across 107 frames of live reverse-mode AD + Adam and 63 frames of neuro-symbolic hashgrid training).
+\end{proof}
+
+\section{Four Mathematical Peaks Unified on One IR}
+\label{sec:peaks}
+
+\subsection{Peak 1: In-Graph Reverse-Mode AD and Multi-Step BPTT}
+\texttt{entelechy\_ir::adjoint} transforms arbitrary validated Kernels into pure reverse-mode VJP IR modules executing identically on \texttt{cpu}, \texttt{jit}, and \texttt{gpu}. It implements three-tier loop checkpointing (unrolled register tapes for small static loops, bounded dynamic tapes, and binomial checkpointing~\cite{griewank2008evaluating} for long loops), GPU-resident fixed-point \texttt{IVec4} atomic \texttt{Scatter(Sum)} gradient accumulators for random gathers (\texttt{at}/\texttt{sample}), first-class \texttt{grad} nodes inside \texttt{.esn} scenes, and multi-step Backpropagation Through Time across \texttt{<\textasciitilde} recurrence edges (\texttt{Session::grad}, with \texttt{stop\_grad} barriers) inverting 60-frame double-bounce trajectories in real time.
+
+\subsection{Peak 2: Zero-Dependency Equality Saturation and Proof-Carrying Kernels}
+\texttt{entelechy\_ir::egraph} and \texttt{entelechy\_ir::proof} provide algebraic optimization and static safety certification with zero external SMT/SAT dependencies. Hash-consed equality saturation~\cite{willsey2021egg} saturates SSA DAGs under \texttt{Exact} or \texttt{Algebraic} rewrites within bounded \texttt{SaturateLimits}, gating extraction on strict cost non-degradation before live hot-swap, proving cross-AST equivalence, and certifying \texttt{Mode::Reduce} commutativity and associativity. Path-sensitive interval abstract interpretation~\cite{cousot1977abstract} propagates scalar/vector bounds across branches, narrow encodings, and loops to emit machine-checkable \texttt{ProofCertificate}s certifying division-by-zero freedom, strict output finiteness, and conservation invariants (returning counterexamples when disproved).
+
+\subsection{Peak 3: Bidirectional Causal Constraint Synthesis}
+\texttt{entelechy\_graph::constraint} and \texttt{Session::solve} construct the bipartite variable--constraint incidence graph of user/AI equations over parameters and live Field probes, apply Dulmage--Mendelsohn decomposition~\cite{dulmage1958coverings} (Kuhn matching~\cite{kuhn1955hungarian} + Tarjan SCCs~\cite{tarjan1972depth}) to synthesize an ordered Causal DAG, resolve acyclic blocks via closed-form/Gaussian elimination, and solve coupled nonlinear and \texttt{OutputOracle} blocks via Augmented-Lagrangian Levenberg--Marquardt driven directly by exact reverse-mode \texttt{Session::grad} Jacobians.
+
+\subsection{Peak 4: Content-Addressed Copy-on-Write Multiverse}
+\texttt{crates/interface/session/src/multiverse/} lifts Git-style branching to live GPU worlds. Each checkpoint carries a canonical \texttt{WorldHash}; \texttt{fork} retains refcounted \texttt{<\textasciitilde} Field handles in $O(1)$ without copying VRAM buffers (allocating 0 extra Field words across 32 parallel branches with \texttt{sharing\_ratio >= 32.9x}). A single \texttt{entelechy-player} window sharing one \texttt{wgpu::Device} and \texttt{IrHash} pipeline cache drives 32+ worlds across paginated split-screen grids while placing off-page worlds into low-VRAM dormancy, supporting $O(1)$ semantic law diffing, atomic merges, and mark-and-sweep handle reclamation.
+
+\subsection{The Unifying Closure Property}
+All four peaks emerged natively rather than being bolted on because they share the \textbf{exact same five IR preconditions}: (i) pure value semantics (no globals or aliasing), (ii) finite static-rank typed domains, (iii) structured bounded control flow, (iv) explicit \texttt{<\textasciitilde} Graph recurrence edges, and (v) closed four-capability ABI manifests with alpha-canonical \texttt{IrHash} identity. Conventional engines violate all five at their foundation; once established in Layers 1--3, AD, formal proofs, causal solving, and CoW Multiverse become closed transformations over the same IR.
+
+\section{AI-Native Creation Protocol and Shared Human--AI Attention}
+\label{sec:protocol}
+
+Entelechy exposes a model-agnostic \textbf{Creation Protocol} (\texttt{crates/interface/protocol}, 27 core ops + window/MCP tools) over stdio JSON-lines, TCP/WebSocket (\texttt{--serve --listen}), and native \textbf{Model Context Protocol (MCP)} stdio (\texttt{entelechy mcp}, returning native MCP image and audio blocks):
+\begin{itemize}[leftmargin=1.5em]
+  \item \textbf{Speculative Multi-Branch \texttt{trial}:} Evaluates competing candidate edits inside isolated in-memory \texttt{Kept} shadows from the live \texttt{<\textasciitilde} snapshot against compile, runtime, finiteness, budget, and download gates, committing only the winner atomically.
+  \item \textbf{Self-Describing Creation Organs:} Read-only project bases paired with differential \texttt{Kept} overlays and pre-linked \texttt{organ.ir} binary IR caches enable zero-compile mounting of specialized authoring studios.
+  \item \textbf{Non-Destructive Viewport Atom Pen (\texttt{attention}):} Pressing \texttt{F4} in \texttt{entelechy-player} arms a presenter-layer vector overlay isolated from scene input; querying \texttt{op: "attention"} returns UV-normalized strokes, annotated PNG crops, and exact 2D polygon statistics over underlying \texttt{Grid} Fields.
+\end{itemize}
+
+\section{Empirical Evaluation}
+\label{sec:eval}
+
+All measurements were collected on an \textbf{Apple M4} (macOS 26.2, \texttt{rustc 1.93}, \texttt{--release} binaries built from commit \texttt{b41a826e}, Metal GPU via \texttt{wgpu}, Cranelift JIT).
+
+\subsection{Full 14-Stage Verification Matrix}
+Running \texttt{cargo xtask verify} on commit \texttt{b41a826e} completes all 14 stages in \textbf{2 min 30 s} with zero failures: workspace \texttt{rustfmt} + 20 atom package checks; 5 \texttt{clippy -D warnings} targets (workspace, \texttt{wasm32}, \texttt{clippy-page}, \texttt{clippy-single}, \texttt{clippy-runner}); \textbf{1,283 automated tests} (conformance, fuzzing, AD/BPTT, E-Graph, proof, constraint solver, 32-universe multiverse, PQ/capsule, FFI header/ABI, \texttt{layers}/\texttt{owners} guards); headless Chrome WebGPU/WebGL2/WASM + C/Godot/AI bridges; native release builds; \textbf{135 declarative \texttt{.replay} suites} across 38 examples and 20 packages; and \texttt{wasm32-wasip1} WASI execution via \texttt{wasmtime}.
+
+\subsection{Multi-Backend Steady-State Performance ($320\times 180$ and $1280\times 720$ HD)}
+
+\begin{table}[t]
+\centering
+\small
+\caption{Three-backend steady-state frame times at $320\times 180$ (\texttt{entelechy bench --backend all --frames 15 --repeat 3}, minimum run excluding first-frame compilation).}
+\label{tab:bench320}
+\begin{tabular}{@{}lrrrrrrr@{}}
+\toprule
+Scene & Kernels & CPU (ms) & JIT (ms) & JIT/CPU & GPU (ms) & GPU/CPU & GPU Host (ms) \\
+\midrule
+\texttt{examples/life} & 3 & 3.99 & 0.29 & \textbf{13.9$\times$} & 0.33 & 12.0$\times$ & 0.04 \\
+\texttt{examples/differentiable} & 16 & 57.31 & 3.87 & \textbf{14.8$\times$} & 0.52 & \textbf{111.1$\times$} & 0.16 \\
+\texttt{examples/voxel} & 7 & 179.33 & 9.76 & \textbf{18.4$\times$} & 0.58 & \textbf{308.2$\times$} & 0.23 \\
+\texttt{examples/neuro-symbolic} & 20 & 253.56 & 9.56 & \textbf{26.5$\times$} & 0.68 & \textbf{374.7$\times$} & 0.18 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[t]
+\centering
+\small
+\caption{HD $1280\times 720$ GPU Metal performance and pointwise IR fusion ablation on Apple M4.}
+\label{tab:bench720}
+\begin{tabularx}{\textwidth}{@{}lrrrX@{}}
+\toprule
+HD Scene ($1280\times 720$) & GPU (ms) & FPS & Host CPU (ms) & Workload / Ablation Note \\
+\midrule
+\texttt{examples/fluid} & \textbf{0.44} & \textbf{2,273} & 0.09 & 2D Navier--Stokes vorticity + advection \\
+\texttt{examples/voxel} & \textbf{3.05} & \textbf{328} & 0.05 & 3D Volume DDA raymarching @ 921K pixels \\
+\texttt{examples/neuro-symbolic} & \textbf{4.52} & \textbf{221} & 0.18 & Live 20-Kernel neural training + 3DGS render \\
+\texttt{examples/darkroom} (fused) & \textbf{17.18} & \textbf{58} & 0.38 & Multi-pass JFA outline + neon + vignette \\
+\texttt{examples/darkroom} (\texttt{--no-fusion}) & 17.95 & 56 & 0.39 & Disabling fusion adds $+0.77\text{ ms/frame}$ ($+4.5\%$) \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Two empirical findings stand out: (1) on tiny grids (\texttt{examples/life}, $160\times 120$), Cranelift \texttt{jit} ($0.29\text{ ms}$) beats Metal \texttt{gpu} ($0.33\text{ ms}$) due to command-submission overhead, validating Entelechy's automatic \texttt{--small} work router; (2) on compute-rich workloads, Metal GPU achieves $111\times$--$375\times$ speedup over \texttt{cpu} ($0.68\text{ ms}$ at $320\times 180$ and $4.52\text{ ms}$ / 221 FPS at $1280\times 720$ on the 20-Kernel neuro-symbolic flagship with just $0.18\text{ ms}$ host CPU work), while \texttt{jit} delivers $13.9\times$--$26.5\times$ bit-exact speedup.
+
+\subsection{Multiverse CoW Sharing and Four-Peak Verification}
+Integration tests (\texttt{multiverse.rs}, \texttt{four\_peaks.rs}) verify that forking 32 parallel universes on \texttt{cpu}, \texttt{jit}, and \texttt{gpu} allocates \textbf{0 additional Field words} (\texttt{sharing\_ratio >= 32.9x}), steps all 32 independently by 5 frames without mutating \texttt{main}, reclaims 100\% of dropped branch storage via mark-and-sweep GC, and closes 60-step BPTT bank-shot inversion, monotonic E-Graph optimization, interval safety proofs, and causal solving in one runtime.
+
+\section{Related Work}
+\label{sec:related}
+
+Compared to Halide~\cite{ragankelley2013halide}, Taichi~\cite{hu2019taichi}, Slang~\cite{he2018slang}, and JAX~\cite{bradbury2018jax}---which target offline or host-embedded array pipelines without live hot-reloadable multi-domain world graphs---Entelechy runs complete interactive applications (rendering, audio, physics, UI, neural training) inside one zero-Python runtime. Compared to Unreal Engine 5, Unity, and Bevy, Entelechy never exposes native host memory to application logic, unlocking atomic hot-swapping, static proof-carrying verification~\cite{necula1997pcc}, and zero-copy GPU world branching. Unison~\cite{chiusano2020unison} pioneered content-addressed functional ASTs; Entelechy extends semantic content addressing (\texttt{IrHash} and \texttt{WorldHash}) to GPU-resident multi-backend data-parallel worlds.
+
+\section{Limitations and Threats to Validity}
+
+\begin{enumerate}[leftmargin=1.5em]
+  \item \textbf{GPU Floating-Point Rounding Drift.} While \texttt{cpu} and \texttt{jit} agree bit-for-bit, GPU hardware permits FMA contraction and transcendental approximations within IEEE-754/WGSL tolerances; Entelechy tests sensitivity via \texttt{--round-apart} and restricts cryptographic execution attestations (Companion Paper 2) to bit-exact \texttt{cpu}/\texttt{jit}.
+  \item \textbf{Browser WebAssembly Peak Memory Retention.} On 32-bit \texttt{wasm32-unknown-unknown}, linear memory cannot shrink below high-water mark; spare retention is capped at 16 MiB, yet 200+ Kernel scenes still peak near $\sim$66 MB during initial scan passes.
+  \item \textbf{Deep \texttt{use} Chain Compilation Scaling.} Lowering is sub-second on 50--200 Kernel games, while transitive \texttt{use} graphs hundreds of files deep remain super-linear and motivate future incremental module indexing.
+  \item \textbf{Windows WebGPU Driver TDR Watchdogs.} Sliding-window async pipeline warming (\texttt{WARM\_AHEAD = 8}, \texttt{MAX\_HEAVY\_IN\_FLIGHT = 3}) and sliced 3D dispatches mitigate 2-second WDDM driver resets, though broad Windows driver coverage remains ongoing.
+\end{enumerate}
+
+\section{Conclusion}
+
+Entelechy demonstrates that an interactive runtime need not grow by accreting disconnected subsystems. By keeping the Host Core minimal and dependency-free, gating Kernels behind a four-capability ABI over one Copy-on-Write Typed Field resource, and lowering every domain into a six-mode structured SSA IR, four capabilities historically siloed across compilers, formal methods, differentiable ML, and game engines emerge as unified, hot-reloadable runtime primitives. In our companion paper (\emph{PQ-EWP}), we show how this exact semantic IR, interval prover, and capability substrate directly enables post-quantum signed, proof-carrying, zero-trust interactive worlds across desktop, WebAssembly, and mobile hosts.
+
+\appendix
+\section{Artifact Reproducibility Guide}
+
+All claims and tables reproduce directly from repository commit \texttt{b41a826e}:
+\begin{lstlisting}
+cargo xtask verify
+cargo test -p entelechy --test cli -- layers owners
+cargo build --release -p entelechy
+./target/release/entelechy bench examples/neuro-symbolic/scene.esn \
+  --backend all --frames 15 --repeat 3 --window 320x180
+./target/release/entelechy bench examples/darkroom/scene.esn \
+  --backend gpu --frames 20 --repeat 3 --window 1280x720
+cargo test -p entelechy-session --test integration multiverse four_peaks
+\end{lstlisting}
+
+\bibliographystyle{plain}
+\bibliography{references}
+
+\end{document}

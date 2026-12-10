@@ -1,0 +1,325 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{microtype}
+\usepackage[hidelinks,colorlinks=true,linkcolor=blue!55!black,citecolor=blue!55!black,urlcolor=blue!55!black]{hyperref}
+
+\theoremstyle{plain}
+\newtheorem{theorem}{Theorem}
+
+\lstset{
+  basicstyle=\ttfamily\footnotesize,
+  breaklines=true,
+  columns=fullflexible,
+  frame=single,
+  rulecolor=\color{black!20},
+  backgroundcolor=\color{black!2},
+  xleftmargin=6pt,
+  xrightmargin=6pt,
+  aboveskip=8pt,
+  belowskip=8pt
+}
+
+\title{\textbf{PQ-EWP: A Post-Quantum, Proof-Carrying, Zero-Trust Protocol for Content-Addressed Interactive Worlds}}
+\author{
+  Fynn (\texttt{Fynn-3D})\\
+  \small Independent Researcher $\cdot$ Entelechy Project\\
+  \small \url{https://github.com/Fynn-3D/entelechy}
+}
+\date{Technical Paper (v2.0) $\cdot$ Anchored to Commit \texttt{b41a826e} $\cdot$ CC BY 4.0}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Distributing rich interactive software---games, physical simulations, neural worlds, and creative tools---across the open internet currently forces an undesirable trilemma: ship opaque native executables with ambient OS privileges, run bloated JavaScript/DOM web applications bound to mutable TLS hosts, or adopt Web3 stacks whose classical signatures (ECDSA/Ed25519) face quantum obsolescence and whose payment middleware centralizes trust.
+
+We present \textbf{PQ-EWP (Post-Quantum Entelechy World Protocol)}, an open zero-trust protocol for signing, distributing, independently verifying, sandboxing, attesting, and live-forking interactive worlds compiled to \textbf{Entelechy IR}. PQ-EWP rests on two standalone, zero-external-dependency, \texttt{\#![forbid(unsafe\_code)]}, backend-free Rust crates: \textbf{\texttt{entelechy-pq}} (2,546 LOC), implementing \textbf{NIST FIPS 202} (\texttt{SHAKE128/256}), \textbf{NIST FIPS 204} (\texttt{ML-DSA-65}), and \textbf{NIST FIPS 205} (\texttt{SLH-DSA-SHA2-128s/128f}) verified bit-for-bit against official NIST ACVP Known-Answer Test vectors; and \textbf{\texttt{entelechy-capsule}} (4,436 LOC), implementing pure, zero-I/O verification of \textbf{\texttt{.entc} Post-Quantum World Capsules}, compile-time IR proof certification, and \textbf{\texttt{.entattest} Deterministic Execution Attestations}.
+
+Every \texttt{.entc} capsule binds a compiled multi-backend world bundle, a canonical semantic \texttt{world\_hash} (\texttt{ent://<64-hex>}), optional cryptographic fork lineage (\texttt{parent\_world\_hash}), compile-time IR interval/finiteness/reduction proof certificates, and optional signed sources under a crypto-agile post-quantum signature. Across desktop Player, CLI, Creation Protocol, and native C/WebAssembly/mobile FFI, opening any local, \texttt{ent://}, or \texttt{http(s)://} capsule verifies the PQ signature, validates every embedded IR module, \textbf{independently re-derives and checks} \texttt{world\_hash}, per-Kernel \texttt{IrHash} digests, required capabilities, loop budgets, and every \texttt{ir-interval-certificate} proof---defeating both capability spoofing and author-forged safety claims---and enforces a default \textbf{Zero-Trust Sandbox} (512 MiB memory cap, $10^9$ work-unit cap, no filesystem or clipboard access). Signed forkable worlds unpack via \texttt{:fork} into an in-memory Copy-on-Write overlay for live remixing and re-sign via \texttt{:capsule} into child capsules automatically linked to their parent hash. Finally, \texttt{.entattest} binds deterministic \texttt{.replay} execution to fusion-invariant final state hashes verified \textbf{100\% bit-for-bit} from Cranelift \texttt{jit} to reference \texttt{cpu} across Conway's Life (6 frames), 107-frame reverse-mode AD optimization ($10.6\times$ JIT speedup), and 63-frame unified neuro-symbolic training ($15.0\times$ JIT speedup), while keeping commerce strictly outside the runtime via a protocol-agnostic RFC 9110 HTTP 402 hook. Real proof-carrying capsules span \textbf{10.0 KB} (3 IR proofs, \textbf{3.3 ms} cold verify) to \textbf{85.5 KB} (20 IR proofs + full forkable source, \textbf{14.0 ms} cold verify) on Apple M4.
+\end{abstract}
+
+\noindent\textbf{Keywords:} Post-Quantum Cryptography, ML-DSA, SLH-DSA, Proof-Carrying Code, Capability Sandboxing, Content-Addressed Worlds, Deterministic Execution Attestation, HTTP 402.
+
+\section{Introduction}
+
+For three decades, the World Wide Web demonstrated universal, zero-install access to hypertext documents. Yet when stretched to high-performance interactive worlds---3D simulations, differentiable neural environments, real-time audio/graphics instruments, and collaborative agent sandboxes---the classical stack exhibits four foundational defects: (1) \emph{host-centric rather than content-addressed trust}, tying provenance to mutable servers and short-lived TLS certificates; (2) \emph{quantum vulnerability of long-lived artifacts}, as classical signatures (RSA, ECDSA, Ed25519) fall in polynomial time to Shor's algorithm~\cite{shor1994algorithms}; (3) \emph{opaque execution without verifiable safety proofs}, forcing browsers into multi-million-line sandboxes without pre-execution proofs of capabilities, loop budgets, or numeric safety; and (4) \emph{protocol bloat and payment-rail coupling}, entangling runtimes with volatile blockchains or centralized settlement facilitators.
+
+Built directly over Entelechy's typed-field SSA IR (Companion Paper 1), \textbf{PQ-EWP} replaces trusted servers and opaque binaries with post-quantum signed, proof-carrying, capability-bounded World Capsules (\texttt{.entc}) grounded in four principles: zero external cryptographic supply chain, triple cryptographic + structural + mathematical verification, $1\times$-overhead bit-exact execution attestations, and strict separation of commerce from the runtime.
+
+\section{Threat Model, Security Goals, and System Overview}
+\label{sec:threat}
+
+\subsection{Adversary Model}
+We consider an active adversary $\mathcal{A}$ controlling untrusted networks, mirrors, repositories, and arbitrary creator keys:
+\begin{itemize}[leftmargin=1.5em]
+  \item \textbf{T1 (Post-Quantum Forger):} $\mathcal{A}$ accesses a CRQC breaking classical discrete-log/factoring signatures to forge world authorship or rewrite historical attestations.
+  \item \textbf{T2 (Malicious World Author):} $\mathcal{A}$ signs a valid \texttt{.entc} attempting sandbox escape, filesystem/clipboard exfiltration, RAM/VRAM exhaustion, or GPU infinite-loop lockup.
+  \item \textbf{T3 (Header / Capability / Proof Spoofer):} $\mathcal{A}$ generates a legitimate PQ keypair, embeds restricted Kernels or div-zero risks, rewrites header capabilities or \texttt{ir-interval-certificate} summaries to claim benign safety, and signs the forged header with $\mathcal{A}$'s valid private key.
+  \item \textbf{T4 (Tampering Mirror / Dishonest Prover):} $\mathcal{A}$ flips bits in transit, poisons local caches, swaps IR beneath benign sources, or emits a fraudulent \texttt{.entattest} claiming an unexecuted final state.
+  \item \textbf{T5 (Compromised Payment Facilitator / Supply Chain):} As 2026 audits of centralized HTTP 402 facilitators demonstrated (\emph{Free Shopping}, \emph{Asset Theft}, \emph{Gas Abuse} in x402 v1), embedding third-party settlement SDKs inside a world browser exposes all receivers to upstream compromise.
+\end{itemize}
+Compromised host OS kernels, malicious GPU drivers, and physical side-channel extraction on a compromised signing machine are out of scope (Section~\ref{sec:limits}).
+
+\subsection{Security Properties}
+PQ-EWP enforces six explicit properties: \textbf{P1} (Post-Quantum EUF-CMA authenticity under NIST FIPS 204/205), \textbf{P2} (semantic content integrity \texttt{ent://<world\_hash>} and immutable \texttt{parent\_world\_hash} lineage), \textbf{P3} (anti-spoofing capability, budget, and IR proof non-forgeability), \textbf{P4} (zero-trust 512 MiB / $10^9$-work resource and device isolation across desktop, WASM, and mobile FFI), \textbf{P5} (fusion-invariant bit-exact execution attestation across \texttt{cpu}/\texttt{jit}), and \textbf{P6} (zero-coupling commerce boundary).
+
+\begin{lstlisting}
+Author Machine (creator.pqkey)
+     |  compile Bundle v3 + auto-derive IR Proofs + clean Sources
+     v  sign(signing_digest, "entelechy.capsule.v1")
++-------------------------------------------------------------------+
+|  .entc Post-Quantum World Capsule  (ent://<world_hash>)           |
+|  [PQ PubKey | WorldHash | Parent | IrHashes | Caps | Proofs | IR] |
++---------------------------------+---------------------------------+
+                                  |  Local / ent:// CAS / http(s)://
+                                  |  (optional HTTP 402 -> ENTELECHY_402_HELPER)
+                                  v
++-------------------------------------------------------------------+
+|  Pure Zero-I/O Verifier (entelechy-pq + entelechy-capsule)        |
+|  1. Bounds-checked decode & path sanitization (clean_source_path) |
+|  2. NIST FIPS 204/205 PQ signature verification                   |
+|  3. Bundle decode + entelechy_ir::validate on every IR module     |
+|  4. Re-derive & assert world_hash, ir_hashes, capabilities, budget|
+|  5. Independently re-derive & assert every ir-interval-certificate|
+|  6. Enforce SandboxPolicy::zero_trust() (512 MiB, 10^9 work)      |
++-----------------+----------------------------------+--------------+
+                  |                                  |
+                  v                                  v
+  Desktop Player / Protocol            C ABI / Web WASM / iOS / Android
+  (Title Badge + :trust)               (entelechy_open_capsule + trust_json)
+                  |
+                  |  :fork [name] -> In-memory Kept overlay (forked_from = parent)
+                  |  :capsule child.entc key.pqkey [title]
+                  v
+  Child .entc Capsule (parent_world_hash = parent.world_hash, fresh IR proofs)
+\end{lstlisting}
+
+\section{Zero-Dependency Post-Quantum Cryptography (\texttt{entelechy-pq})}
+\label{sec:pq}
+
+Every public key (\texttt{entpk1:<suite>:<hex>}), keyfile (\texttt{.pqkey}), capsule (\texttt{.entc}), and attestation (\texttt{.entattest}) carries an explicit wire \texttt{SuiteId} supporting dual-assumption crypto-agility (Table~\ref{tab:suites}). Pairing Module-Lattice (\texttt{ML-DSA-65}~\cite{ducas2018dilithium,nist2024fips204}) with stateless pure-hash (\texttt{SLH-DSA-SHA2}~\cite{bernstein2019sphincs,nist2024fips205}) provides assumption diversity: root worlds signed under \texttt{SLH-DSA-SHA2} remain secure under SHA-256 security alone even if structured lattices were weakened.
+
+\begin{table}[t]
+\centering
+\small
+\caption{Crypto-agile NIST post-quantum genesis suites in \texttt{entelechy-pq} (2,546 LOC, 0 external deps, \texttt{\#![forbid(unsafe\_code)]}).}
+\label{tab:suites}
+\begin{tabular}{@{}lclrrrr@{}}
+\toprule
+\texttt{SuiteId} & Wire & Standard & Assumption & PK (B) & SK (B) & Sig (B) \\
+\midrule
+\texttt{MlDsa65} & 1 & NIST FIPS 204~\cite{nist2024fips204} & Module-LWE/SIS (Cat. 3) & 1,952 & 4,032 & 3,309 \\
+\texttt{SlhDsaSha2\_128s} & 2 & NIST FIPS 205~\cite{nist2024fips205} & Pure SHA-256 (Cat. 1) & 32 & 64 & 7,856 \\
+\texttt{SlhDsaSha2\_128f} & 3 & NIST FIPS 205~\cite{nist2024fips205} & Pure SHA-256 (Cat. 1) & 32 & 64 & 17,088 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Automated unit tests validate every primitive bit-for-bit against official \textbf{NIST ACVP} Known-Answer Test vectors: FIPS 202~\cite{nist2015fips202} \texttt{SHAKE128}/\texttt{SHAKE256}, FIPS 204 \texttt{ML-DSA-65} keyGen and sigGen (\texttt{sig\_sha256 = 4056c69b...90ad}), and FIPS 205 \texttt{SLH-DSA-SHA2-128s}/\texttt{128f} keyGen (\texttt{tcId: 1, 21}) and sigGen vectors.
+
+\subsection{Strict Domain Separation Hierarchy}
+To preclude cross-protocol signature or hash replay, every cryptographic digest and FIPS 204/205 context parameter uses a unique, versioned domain separator (Table~\ref{tab:domains}).
+
+\begin{table}[t]
+\centering
+\small
+\caption{Complete PQ-EWP domain-separation hierarchy across \texttt{pq}, \texttt{ir}, \texttt{capsule}, and \texttt{session}.}
+\label{tab:domains}
+\begin{tabular}{@{}llll@{}}
+\toprule
+Cryptographic Object & Domain Separator / Context & Primitive & Module \\
+\midrule
+Public Key Fingerprint & \texttt{"entelechy.pq.pk.v1\textbackslash 0"} & SHA-256 (8 B prefix) & \texttt{pq/src/lib.rs} \\
+Alpha-Canonical IR Hash & \texttt{"entelechy.ir.semantic.v1\textbackslash 0"} & SHA-256 & \texttt{ir/src/hash.rs} \\
+Semantic \texttt{world\_hash} & \texttt{"entelechy.world.v1\textbackslash 0"} & SHA-256 & \texttt{capsule/src/hash.rs} \\
+IR Proof Certificate Digest & \texttt{"entelechy.proof.v1\textbackslash 0"} & SHA-256 & \texttt{capsule/src/proof.rs} \\
+Capsule Signing Pre-Hash & \texttt{"entelechy.capsule.sign.v1\textbackslash 0"} & SHA-256 & \texttt{capsule/src/codec.rs} \\
+Capsule PQ Signature Context & \texttt{"entelechy.capsule.v1"} & FIPS 204/205 \texttt{ctx} & \texttt{capsule/src/codec.rs} \\
+Fusion-Invariant State Hash & \texttt{"entelechy.state.v1\textbackslash 0"} & SHA-256 & \texttt{session/src/capsule/attest.rs} \\
+Attestation Signing Pre-Hash & \texttt{"entelechy.attest.sign.v1\textbackslash 0"} & SHA-256 & \texttt{capsule/src/attest.rs} \\
+Attestation PQ Context & \texttt{"entelechy.attest.v1"} & FIPS 204/205 \texttt{ctx} & \texttt{capsule/src/attest.rs} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Proof-Carrying World Capsules (\texttt{.entc}) and Pure Verification}
+\label{sec:capsule}
+
+A \texttt{.entc} capsule (\texttt{crates/interface/capsule/src/codec.rs}) is a strictly bounds-checked, little-endian binary envelope capped at \texttt{MAX\_CAPSULE\_BYTES = 128 MiB} with zero trailing bytes allowed, carrying: magic header (\texttt{"ENTCAPSULE\textbackslash 0..."}), version, \texttt{suite\_id}, \texttt{author\_pubkey}, \texttt{title}, canonical \texttt{world\_hash}, optional \texttt{parent\_world\_hash}, canonical \texttt{"name@version"}-sorted \texttt{ir\_hashes}, \texttt{capabilities}, \texttt{max\_budget}, \texttt{proofs}, path-sanitized \texttt{sources}, compiled \texttt{Bundle v3} payload, and PQ signature.
+
+By default, packing a capsule invokes \texttt{certify\_bundle\_proofs} (\texttt{crates/interface/capsule/src/proof.rs}), running path-sensitive interval abstract interpretation~\cite{cousot1977abstract} and E-Graph reduction-law proofs~\cite{willsey2021egg} (\texttt{entelechy\_ir::proof::prove\_module}) on every validated IR module to emit signed \texttt{ir-interval-certificate} proofs (opt-out via \texttt{--no-proofs}).
+
+\subsection{Formal Security Theorems}
+
+\begin{theorem}[Post-Quantum Authenticity, Anti-Spoofing, and Proof Non-Forgeability]
+Let \texttt{Capsule::verify(bytes)} return \texttt{Ok(VerifiedCapsule \{ trust, bundle, sources \})} on adversarial input \texttt{bytes}. Under EUF-CMA security of \texttt{trust.suite} (NIST FIPS 204 or 205) and collision resistance of SHA-256:
+\begin{enumerate}[leftmargin=1.5em]
+  \item Every field of \texttt{trust}, \texttt{sources}, and \texttt{bundle\_bytes} was signed by the holder of \texttt{trust.author\_pubkey}'s secret key under context \texttt{"entelechy.capsule.v1"}.
+  \item Every path in \texttt{sources} is a unique, normalized relative path free of leading \texttt{/}, drive prefixes, \texttt{..}, dot-hidden segments, or control characters.
+  \item Every module $M \in \texttt{bundle.modules}$ passes full static SSA, type, capability, and work-budget validation (\texttt{entelechy\_ir::validate}).
+  \item \texttt{trust.world\_hash}, \texttt{trust.ir\_hashes}, \texttt{trust.capabilities}, and \texttt{trust.max\_budget} equal the exact values freshly recomputed from \texttt{bundle}.
+  \item Every proof in \texttt{trust.proofs} names an existing Kernel in \texttt{bundle}, and every \texttt{ir-interval-certificate} proof matches the exact summary and SHA-256 digest independently re-derived from the decoded IR module. Even a malicious author signing with their own valid PQ private key cannot forge a false safety certificate.
+\end{enumerate}
+\end{theorem}
+\begin{proof}[Proof Sketch]
+\texttt{Capsule::decode} enforces strict length bounds, zero trailing bytes, and \texttt{clean\_source\_path} normalization (2). Next, \texttt{signing\_digest} commits to all header fields, \texttt{proofs}, \texttt{sources}, and \texttt{SHA-256(bundle\_bytes)} under \texttt{"entelechy.capsule.sign.v1\textbackslash 0"}, and \texttt{author\_pubkey.verify} checks the FIPS 204/205 signature under \texttt{"entelechy.capsule.v1"} (1). Decoding \texttt{bundle\_bytes} and invoking \texttt{compute\_bundle\_manifest} validates every IR module (3) and recomputes the complete capability union across Kernel ABI manifests, device bindings, and save slots, plus \texttt{max\_budget}, sorted \texttt{ir\_hashes}, and \texttt{world\_hash}, asserting exact header equality (4). Finally, \texttt{verify\_bundle\_proofs} rejects unknown Kernel IDs and independently re-runs \texttt{certify\_module\_proof} on every \texttt{ir-interval-certificate}, asserting exact equality of \texttt{summary} and \texttt{digest} (5).
+\end{proof}
+
+\begin{theorem}[Cross-Context Domain Separation and Fork Lineage Integrity]
+(a) No valid \texttt{.entattest} signature can be replayed as a \texttt{.entc} signature (or vice versa), even under the same PQ keypair. (b) Any chain of forked capsules $C_0 \leftarrow C_1 \leftarrow \dots \leftarrow C_k$ with $C_i.\texttt{parent\_world\_hash} = C_{i-1}.\texttt{world\_hash}$ forms an immutable, post-quantum authenticated Merkle lineage DAG.
+\end{theorem}
+\begin{proof}[Proof Sketch]
+(a) Both FIPS 204 and FIPS 205 bind disjoint context strings (\texttt{"entelechy.capsule.v1"} vs.\ \texttt{"entelechy.attest.v1"}) inside standardized $M' = \texttt{0x00} \| \text{len}(\text{ctx}) \| \text{ctx} \| \text{msg}$, and signed pre-hashes use disjoint domain prefixes. (b) Each $C_i$ signs \texttt{parent\_world\_hash} inside its PQ signature while $C_{i-1}.\texttt{world\_hash}$ collision-resistantly commits to $C_{i-1}$'s complete semantics.
+\end{proof}
+
+\subsection{Pure Backend-Free, Zero-I/O Verification Crate}
+\texttt{crates/interface/capsule} (4,436 LOC) carries zero external dependencies, \texttt{\#![forbid(unsafe\_code)]}, zero backend coupling, and zero OS I/O. Workspace guard \texttt{layers::pq\_and\_capsule\_reach\_no\_backend\_and\_capsule\_does\_no\_io} mechanically verifies on every commit that neither \texttt{entelechy-pq} nor \texttt{entelechy-capsule} reaches \texttt{crates/backends/*} and that \texttt{capsule/src} contains zero references to \texttt{std::fs}, \texttt{std::net}, \texttt{std::process}, or \texttt{TcpStream} outside tests.
+
+\section{Zero-Trust World Browser, Closed \texttt{:fork $\to$ :capsule} Loop, and Universal FFI}
+\label{sec:browser}
+
+In \texttt{entelechy-player}, opening any \texttt{.entc} file, \texttt{ent://<world\_hash>}, or \texttt{http(s)://} URL executes \texttt{Capsule::verify}, caches verified bytes into local CAS via \texttt{Disk} Store, and enforces \texttt{SandboxPolicy::zero\_trust()}: refusing \texttt{file.\{read,write,delete\}} and \texttt{clipboard.\{read,write\}}, stripping save slots and clipboard bindings, clamping limits to 512 MiB and $10^9$ loop work on an isolated Host (\texttt{Warm::runtime\_with\_limits}), and omitting \texttt{SystemClipboard}. Window titles show \texttt{[pq:<16-hex> $\cdot$ ml-dsa-65 $\cdot$ zero-trust]}; \texttt{:trust} inspects full provenance and verified IR proofs.
+
+When \texttt{trust.forkable} is true, \texttt{:fork [name]} unpacks signed sources into an in-memory \texttt{Kept} overlay (zero disk writes), records \texttt{forked\_from = Some(trust.world\_hash)}, and hot-switches into a live editable Multiverse session with \texttt{F4} Atom Pen and AI co-creation. Running \texttt{:capsule child.entc key.pqkey [title]} inside Player compiles the remix, auto-embeds fresh IR proofs, inherits \texttt{forked\_from} as \texttt{parent\_world\_hash}, signs and self-verifies, writes atomically via \texttt{Disk}, and populates local \texttt{ent://} CAS.
+
+To extend identical zero-trust verification to browsers (\texttt{wasm32-unknown-unknown}), iOS, Android, and C/C++ hosts, \texttt{entelechy-ffi} (\texttt{include/entelechy.h}) exports \texttt{entelechy\_open\_capsule}, \texttt{entelechy\_open\_capsule\_owned}, and \texttt{entelechy\_capsule\_trust\_json} (zero \texttt{serde\_json} dependency), and transparently enforces PQ + IR proof + zero-trust verification inside \texttt{entelechy\_open\_bundle} and \texttt{entelechy\_bundle\_wasm}.
+
+\section{Bit-Exact Deterministic Execution Attestations (\texttt{.entattest})}
+\label{sec:attest}
+
+\texttt{.entattest} signs a canonical proof that executing a declarative \texttt{.replay} against a world produced an exact final state. To ensure invariance under pointwise IR fusion and intermediate cache eviction, \texttt{compute\_session\_state\_hash} hashes exclusively (1) every committed \texttt{<\textasciitilde} temporal state Field (\texttt{Held::State}, sorted by \texttt{(node, port)}) and (2) every declared Graph output on the final frame (\texttt{report.outputs}, sorted by name) under \texttt{"entelechy.state.v1\textbackslash 0"}.
+
+\begin{theorem}[Attestation Soundness and Optimization Invariance]
+If \texttt{verify\_replay\_attestation(attest, replay, backend\_v)} succeeds on $\texttt{backend\_v} \in \{\texttt{cpu}, \texttt{jit}\}$, then (1) \texttt{attest} carries a valid PQ signature under \texttt{"entelechy.attest.v1"}; (2) \texttt{SHA-256(replay) == attest.replay\_hash}; and (3) executing \texttt{replay} against a world with identical \texttt{world\_hash} and \texttt{ir\_hashes} on \texttt{backend\_v} produces bit-for-bit identical committed \texttt{<\textasciitilde} states and declared outputs at frame \texttt{attest.frames}, invariant to pointwise IR fusion.
+\end{theorem}
+\begin{proof}[Proof Sketch]
+Verification checks the PQ signature, exact replay SHA-256 digest, frame count, canonical \texttt{world\_hash}, canonical \texttt{"name@version"}-sorted \texttt{ir\_hashes}, and canonical \texttt{end\_state\_hash} over \texttt{Held::State} and \texttt{report.outputs}. By CPU--JIT bit-exact conformance (Companion Paper 1, Theorem 4) and preservation of committed state and declared outputs under pointwise fusion, honest verifiers agree bit-for-bit while any input, law, or state drift fails verification.
+\end{proof}
+
+\section{Content-Addressed Transport and Decoupled HTTP 402 Boundary}
+\label{sec:transport}
+
+\texttt{WorldUri} resolves \texttt{ent://<64-hex>}, \texttt{http(s)://}, and local \texttt{.entc} paths. Local CAS writes route through atomic \texttt{Disk} Store, and every \texttt{cache\_get} re-verifies \texttt{Capsule::verify} and checks \texttt{verified.trust.world\_hash == requested\_hash} against cache poisoning.
+
+Motivated by 2026 empirical audits of HTTP 402 payment facilitators (e.g., x402 v1 facilitator centralization exploits) and rapid payment-rail churn, PQ-EWP embeds \textbf{zero wallets, keys, tokens, or payment SDKs}. \texttt{entelechy-capsule::uri} provides a pure 25-line RFC 9110~\cite{rfc9110} HTTP 402 parser (\texttt{parse\_http\_402}), and \texttt{transport} optionally invokes an external user-configured helper (\texttt{ENTELECHY\_402\_HELPER}) strictly outside the runtime's trust boundary.
+
+\section{Empirical Evaluation}
+\label{sec:eval}
+
+All measurements were conducted on an \textbf{Apple M4} (macOS 26.2, \texttt{rustc 1.93}, \texttt{--release} binaries built from commit \texttt{b41a826e}).
+
+\subsection{Proof-Carrying World Capsule Sizes and Cold Verification Latencies}
+
+\begin{table}[t]
+\centering
+\small
+\caption{Five real proof-carrying worlds across NIST FIPS 204/205 suites (median of 5 cold-process CLI runs, including IR validation, independent proof re-derivation, and PQ verification).}
+\label{tab:capsules}
+\begin{tabular}{@{}lrrrrrrrr@{}}
+\toprule
+World Scene & Mods/Prfs & Srcs & ML-DSA & No-Src & SLH-128s & SLH-128f & Pack (ms) & Verify (ms) \\
+\midrule
+\texttt{examples/life} & 3 / 3 & 2 & \textbf{10,017 B} & 7,060 B & 12,644 B & 21,876 B & 5.7 & \textbf{3.3} \\
+\texttt{examples/logo} & 1 / 1 & 4 & \textbf{28,723 B} & 9,895 B & 31,350 B & 40,582 B & 12.1 & \textbf{4.7} \\
+\texttt{examples/voxel} & 7 / 7 & 2 & \textbf{46,775 B} & 25,393 B & 49,402 B & 58,634 B & 27.4 & \textbf{6.4} \\
+\texttt{examples/differentiable} & 16 / 16 & 4 & \textbf{80,741 B} & 58,279 B & 83,368 B & 92,600 B & 44.3 & \textbf{14.7} \\
+\texttt{examples/neuro-symbolic} & 20 / 20 & 4 & \textbf{85,482 B} & 54,252 B & 88,109 B & 97,341 B & 42.9 & \textbf{14.0} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Wire-Size and Proof-Reverification Cost Ablation}
+
+\begin{table}[t]
+\centering
+\small
+\caption{Ablation isolating proof-certificate and forkable-source overhead under \texttt{ML-DSA-65} (median of 7 cold CLI \texttt{verify} runs).}
+\label{tab:ablation}
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+World Scene & Base (\texttt{--no-source --no-proofs}) & \texttt{+ IR Proofs} & Proof $\Delta$ (Size / Time) & \texttt{+ Sources} (Default) \\
+\midrule
+\texttt{examples/life} (3) & 6,631 B (3.3 ms) & 7,060 B (3.9 ms) & \textbf{+429 B (+0.6 ms)} & 10,017 B (3.7 ms) \\
+\texttt{examples/differentiable} (16) & 55,700 B (5.0 ms) & 58,279 B (20.6 ms) & \textbf{+2,579 B (+15.6 ms)} & 80,741 B (23.7 ms) \\
+\texttt{examples/neuro-symbolic} (20) & 51,154 B (13.6 ms) & 54,252 B (20.0 ms) & \textbf{+3,098 B (+6.4 ms)} & 85,482 B (23.9 ms) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Embedding independently re-verifiable IR proof certificates costs only \textbf{0.4--3.1 KB} ($\sim$143--161 B/Kernel) and \textbf{0.6--15.6 ms} of receiver-side mathematical re-derivation (dominated by E-Graph commutativity/associativity saturation on \texttt{Mode::Reduce} loss Kernels).
+
+\subsection{Cross-Backend Bit-Exact Execution Attestation (\texttt{jit} $\to$ \texttt{cpu})}
+
+\begin{table}[t]
+\centering
+\small
+\caption{Cross-backend deterministic attestation: signed on Cranelift \texttt{jit}, independently re-executed and verified on reference \texttt{cpu}.}
+\label{tab:attest}
+\begin{tabular}{@{}lrrrrrrl@{}}
+\toprule
+Replay Benchmark & Frames & Mods & Size & \texttt{jit} (ms) & \texttt{cpu} (ms) & Speedup & Result \\
+\midrule
+\texttt{life/tests/blinker.replay} & 6 & 3 & 11,104 B & 5.8 & 7.7 & 1.3$\times$ & \textbf{PASS} (\texttt{562c7385...}) \\
+\texttt{differentiable.replay} & 107 & 16 & 12,372 B & 263.9 & 2,795.8 & \textbf{10.6$\times$} & \textbf{PASS} (\texttt{bd98ac06...}) \\
+\texttt{neuro\_symbolic.replay} & 63 & 20 & 12,731 B & 209.7 & 3,150.6 & \textbf{15.0$\times$} & \textbf{PASS} (\texttt{ac3be4e1...}) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+All three benchmarks---including 107 frames of reverse-mode AD + Adam and 63 frames of unified neuro-symbolic HashGrid + 3DGS training---confirm 100\% bit-exact equality across \texttt{world\_hash}, \texttt{ir\_hashes}, and \texttt{end\_state\_hash}. (Initial v1.0 cross-backend benchmarking uncovered a subtle ordering mismatch between structured \texttt{KernelId::Ord} and \texttt{"name@version"} string ordering on dotted synthesized AD helpers where ASCII \texttt{'.' < '@'}; unifying both to canonical string ordering resolved the issue and is pinned by a regression test.)
+
+\subsection{Threat-to-Defense Verification Matrix}
+Automated tests across \texttt{entelechy-pq}, \texttt{entelechy-capsule}, \texttt{entelechy-session}, \texttt{entelechy-player}, \texttt{entelechy-protocol}, and \texttt{entelechy-ffi} verify all five threat classes: \textbf{T1} (5 official NIST ACVP KATs pass), \textbf{T2} (zero-trust sandbox refuses \texttt{clipboard.read} and \texttt{file.write} on Session and C/WASM FFI), \textbf{T3} (spoofed capability headers and author-signed forged \texttt{ir-interval-certificate} summaries are rejected by \texttt{Capsule::verify}), \textbf{T4} (1-bit tamper across all three PQ suites and replay law drift are rejected), and \textbf{T5} (HTTP 200/402 boundary and zero-IO/zero-dep crate guards pass).
+
+\section{Related Work}
+\label{sec:related}
+
+PQ-EWP synthesizes three research threads: \textbf{Proof-Carrying Code}~\cite{necula1997pcc} and Typed Assembly Language~\cite{morrisett1999tal} (realized practically at 3.3--14.7 ms via interval + E-Graph IR proof re-derivation), \textbf{Content-Addressed Merkle Systems}~\cite{benet2014ipfs} (upgraded from opaque byte CIDs to alpha-canonical semantic \texttt{WorldHash} + live \texttt{:fork $\to$ :capsule} lineage), and \textbf{NIST Post-Quantum Signatures}~\cite{nist2024fips204,nist2024fips205} alongside artifact transparency~\cite{newman2022sigstore} and portable sandboxing~\cite{haas2017wasm}, while avoiding the $10^3$--$10^5\times$ prover overhead of general-purpose ZK-VMs and the facilitator centralization of embedded HTTP 402 payment stacks.
+
+\section{Limitations and Future Work}
+\label{sec:limits}
+
+\begin{enumerate}[leftmargin=1.5em]
+  \item \textbf{Constant-Time Side-Channel Audit.} While \texttt{entelechy-pq} passes official NIST ACVP functional KATs and enforces \texttt{\#![forbid(unsafe\_code)]}, formal microarchitectural constant-time verification (\texttt{dudect} / timing-leak analysis) of secret-key signing remains future work; verification operates exclusively on public data.
+  \item \textbf{Decentralized Discovery and Trust Web.} PQ-EWP v1 resolves \texttt{ent://} via local CAS and configurable HTTP gateways (\texttt{ENTELECHY\_WORLD\_GATEWAY}); decentralized DHT routing and PQ key-to-identity endorsement registries remain future work.
+  \item \textbf{Succinct Zero-Knowledge Attestations.} Lowering bounded deterministic Entelechy IR directly to a post-quantum hash-based STARK prover is a natural extension for very long or private-input simulations while preserving the \texttt{.entattest} envelope.
+\end{enumerate}
+
+\section{Conclusion}
+
+PQ-EWP demonstrates that an open, post-quantum, proof-carrying, zero-trust interactive world protocol requires neither sprawling browser engines, centralized payment facilitators, nor third-party cryptographic supply chains. Pairing a 2.5K-line zero-dependency NIST FIPS 202/204/205 crate with a 4.4K-line pure zero-I/O verifier over Entelechy IR shrinks interactive worlds to tens of kilobytes, independently verifies cryptographic authorship and mathematical safety proofs in milliseconds across desktop, WebAssembly, and C/mobile hosts, executes without ambient authority, attests deterministic outcomes bit-for-bit across backends, and closes live human--AI \texttt{:fork $\to$ :capsule} world lineage.
+
+\appendix
+\section{Artifact Reproducibility Guide}
+
+All benchmarks, security tests, and cross-backend attestations reproduce directly from commit \texttt{b41a826e}:
+\begin{lstlisting}
+cargo build --release -p entelechy
+cargo test -p entelechy-pq -p entelechy-capsule -p entelechy-ffi
+cargo test -p entelechy-session --lib capsule
+cargo test -p entelechy --test cli -- layers owners
+
+./target/release/entelechy keygen --suite ml-dsa-65 --out /tmp/creator.pqkey
+./target/release/entelechy capsule examples/life/scene.esn \
+  --key /tmp/creator.pqkey --out /tmp/life.entc
+./target/release/entelechy verify /tmp/life.entc
+./target/release/entelechy attest examples/neuro-symbolic/tests/neuro_symbolic.replay \
+  --key /tmp/creator.pqkey --backend jit --out /tmp/neuro.entattest
+./target/release/entelechy verify /tmp/neuro.entattest \
+  --replay examples/neuro-symbolic/tests/neuro_symbolic.replay --backend cpu
+\end{lstlisting}
+
+\bibliographystyle{plain}
+\bibliography{references}
+
+\end{document}
