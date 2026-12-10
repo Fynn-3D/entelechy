@@ -91,8 +91,10 @@ pub fn compile(scene: &Path, chars: Option<&str>) -> Result<Compiled, String> {
     })
 }
 
-/// Reads an already-compiled `.bundle` (`ENTELECHYBUNDLE`) or compiles a `.esn`
-/// scene document into a [`Compiled`] bundle.
+/// Reads an already-compiled `.bundle` (`ENTELECHYBUNDLE`), a signed `.entc`
+/// PQ World Capsule (verified before packing, preserving its cryptographic
+/// envelope intact for receiver-side zero-trust verification), or compiles a
+/// `.esn` scene document into a [`Compiled`] payload.
 pub fn load_or_compile(input: &Path, chars: Option<&str>) -> Result<Compiled, String> {
     let ext = input
         .extension()
@@ -112,6 +114,23 @@ pub fn load_or_compile(input: &Path, chars: Option<&str>) -> Result<Compiled, St
             bundle: bytes,
             modules: decoded.modules.len(),
             inputs: decoded.inputs.len(),
+            fonts: Vec::new(),
+        });
+    }
+    if ext == "entc" {
+        if chars.is_some() {
+            return Err(
+                "--chars subsets font nodes while compiling a .esn scene, not a signed .entc capsule"
+                    .into(),
+            );
+        }
+        let bytes = std::fs::read(input).map_err(|e| format!("{}: {e}", input.display()))?;
+        let verified = entelechy_capsule::Capsule::verify(&bytes)
+            .map_err(|e| format!("{}: {e}", input.display()))?;
+        return Ok(Compiled {
+            bundle: bytes,
+            modules: verified.bundle.modules.len(),
+            inputs: verified.bundle.inputs.len(),
             fonts: Vec::new(),
         });
     }

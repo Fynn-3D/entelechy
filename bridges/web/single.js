@@ -211,9 +211,38 @@ async function inflateStream(bytes, format = "gzip") {
   }
 }
 
-async function allocAndOpenBundle(exports, bundleBytes, backendName) {
-  const owned = typeof exports.entelechy_open_bundle_owned === "function";
-  const rawOpen = owned ? exports.entelechy_open_bundle_owned : exports.entelechy_open_bundle;
+function readCapsuleTrust(exports, session) {
+  if (!session || typeof exports.entelechy_capsule_trust_json !== "function") return null;
+  const ptr = exports.entelechy_capsule_trust_json(session);
+  if (!ptr) return null;
+  const mem = new Uint8Array(exports.memory.buffer);
+  let end = ptr;
+  while (mem[end]) end++;
+  try {
+    return JSON.parse(new TextDecoder().decode(mem.subarray(ptr, end)));
+  } catch {
+    return null;
+  }
+}
+
+async function allocAndOpenBundle(exports, bundleBytes, backendName, { requireCapsule = false } = {}) {
+  const owned = requireCapsule
+    ? typeof exports.entelechy_open_capsule_owned === "function"
+    : typeof exports.entelechy_open_bundle_owned === "function";
+  const rawOpen = requireCapsule
+    ? owned
+      ? exports.entelechy_open_capsule_owned
+      : exports.entelechy_open_capsule
+    : owned
+      ? exports.entelechy_open_bundle_owned
+      : exports.entelechy_open_bundle;
+  if (typeof rawOpen !== "function") {
+    throw new Error(
+      requireCapsule
+        ? "This WebAssembly build does not export entelechy_open_capsule"
+        : "This WebAssembly build does not export entelechy_open_bundle",
+    );
+  }
   const openBundle =
     typeof WebAssembly.promising === "function" ? WebAssembly.promising(rawOpen) : rawOpen;
   const enc = new TextEncoder();
@@ -250,7 +279,18 @@ async function allocAndOpenBundle(exports, bundleBytes, backendName) {
 }
 
 class SinglePlayer {
-  constructor(exports, session, canvas, shown, pointer = "free", bundleGz = null, needsGpu = false, onfail = null) {
+  constructor(
+    exports,
+    session,
+    canvas,
+    shown,
+    pointer = "free",
+    bundleGz = null,
+    needsGpu = false,
+    onfail = null,
+    capsuleTrust = null,
+    verifyMs = 0,
+  ) {
     this.x = exports;
     this.session = session;
     this.canvas = canvas;
@@ -259,6 +299,8 @@ class SinglePlayer {
     this._bundleGz = bundleGz;
     this.needsGpu = !!needsGpu;
     this.onfail = typeof onfail === "function" ? onfail : null;
+    this.capsuleTrust = capsuleTrust || null;
+    this.verifyMs = verifyMs || 0;
     this.ready = false;
     this.shownFrames = 0;
     this.context = canvas.getContext("2d");
@@ -294,8 +336,9 @@ class SinglePlayer {
     this.listen();
   }
 
-  static async start({ glue, wasm, bundle, bundleZlib = null, bundleGzip = null, backend, pointer, canvas, shown, told = () => {}, paint = null, onfail = null }) {
-    const show = (part, what, badge) => (paint ? paint(part, what, badge) : told(part, what, badge));
+  /// Instantiates the slim WebAssembly runtime once so a host page can open
+  /// multiple `.entc` capsules or probe tampered bytes without re-instantiating.
+  static async loadRuntime({ glue, wasm, shown = null }) {
     globalThis.entelechy_webgl_canvas = shown || null;
     globalThis.entelechy_webgl ??= makeWebGlHost();
     const host = makeHost();
@@ -309,21 +352,69 @@ class SinglePlayer {
     const patched = glue
       .replaceAll('from "entelechy"', `from ${JSON.stringify(hostUrl)}`)
       .replaceAll("from 'entelechy'", `from ${JSON.stringify(hostUrl)}`);
-    glue = null;
     const glueUrl = URL.createObjectURL(new Blob([patched], { type: "text/javascript" }));
-    await told(0.14, "starting entelechy...");
-    let exports;
     try {
       const mod = await import(glueUrl);
-      exports = await mod.default({ module_or_path: wasm });
-      wasm = null;
+      const exports = await mod.default({ module_or_path: wasm });
       host.bind(exports);
+      return { exports, host };
     } finally {
       URL.revokeObjectURL(glueUrl);
       URL.revokeObjectURL(hostUrl);
     }
+  }
 
-    await told(0.2, "opening scene...");
+  /// Runs the real in-WASM NIST FIPS 204/205 signature + IR proof verifier on
+  /// `capsuleBytes` via `entelechy_open_capsule_owned`, closes the probe
+  /// session immediately, and returns `{ ok, trust, error, verifyMs }`.
+  static async verifyCapsule(runtime, capsuleBytes, backend = "jit") {
+    const exports = runtime?.exports || runtime;
+    const t0 = performance.now();
+    try {
+      const session = await allocAndOpenBundle(exports, capsuleBytes, backend, { requireCapsule: true });
+      const verifyMs = performance.now() - t0;
+      const trust = readCapsuleTrust(exports, session);
+      try {
+        exports.entelechy_close(session);
+      } catch {}
+      return { ok: true, trust, verifyMs };
+    } catch (error) {
+      return { ok: false, error: error.message || String(error), verifyMs: performance.now() - t0 };
+    }
+  }
+
+  static async start({
+    runtime = null,
+    glue = null,
+    wasm = null,
+    bundle,
+    bundleZlib = null,
+    bundleGzip = null,
+    backend,
+    pointer,
+    canvas,
+    shown,
+    requireCapsule = false,
+    oncapsuletrust = null,
+    told = () => {},
+    paint = null,
+    onfail = null,
+  }) {
+    const show = (part, what, badge) => (paint ? paint(part, what, badge) : told(part, what, badge));
+    globalThis.entelechy_webgl_canvas = shown || null;
+    globalThis.entelechy_webgl ??= makeWebGlHost();
+    let exports;
+    if (runtime) {
+      exports = runtime.exports || runtime;
+    } else {
+      await told(0.14, "starting entelechy...");
+      const loaded = await SinglePlayer.loadRuntime({ glue, wasm, shown });
+      glue = null;
+      wasm = null;
+      exports = loaded.exports;
+    }
+
+    await told(0.2, requireCapsule ? "verifying post-quantum capsule..." : "opening scene...");
     const chosenBackend = backend || "best";
     const bundlePacked =
       chosenBackend === "jit"
@@ -335,8 +426,16 @@ class SinglePlayer {
             : null;
     bundleZlib = null;
     bundleGzip = null;
-    const session = await allocAndOpenBundle(exports, bundle, chosenBackend);
+    const tOpen0 = performance.now();
+    const session = await allocAndOpenBundle(exports, bundle, chosenBackend, { requireCapsule });
+    const verifyMs = performance.now() - tOpen0;
     bundle = null;
+    const capsuleTrust = readCapsuleTrust(exports, session);
+    if (capsuleTrust && typeof oncapsuletrust === "function") {
+      try {
+        oncapsuletrust(capsuleTrust, verifyMs);
+      } catch {}
+    }
 
     const needsGpu =
       typeof exports.entelechy_play_needs_gpu === "function" && exports.entelechy_play_needs_gpu(session) === 1;
@@ -392,6 +491,8 @@ class SinglePlayer {
       needsGpu ? null : bundlePacked,
       needsGpu,
       onfail,
+      capsuleTrust,
+      verifyMs,
     );
     const badge =
       rawBackend === "gpu"
@@ -573,8 +674,19 @@ class SinglePlayer {
   }
 
   listen() {
-    window.addEventListener("gamepadconnected", () => this.wake());
+    if (this._events) this._events.abort();
+    this._events = new AbortController();
+    const { signal } = this._events;
+    const editable = (el) => !!(
+      el && (
+        el.isContentEditable ||
+        /^(TEXTAREA|INPUT|SELECT)$/.test(el.tagName) ||
+        (typeof el.closest === "function" && el.closest("input, textarea, select, [contenteditable='true'], [contenteditable='']"))
+      )
+    );
+    window.addEventListener("gamepadconnected", () => this.wake(), { signal });
     window.addEventListener("keydown", (event) => {
+      if (editable(event.target) || editable(document.activeElement)) return;
       const text = written(event);
       if (text) this.hand(() => this.typed(text));
       const key = codeKey(event);
@@ -584,15 +696,23 @@ class SinglePlayer {
       this.startSound().catch(() => {});
       this.hand(() => this.key(key, true));
       if (this.ready && !this.running) this.run();
-    });
+    }, { signal });
     window.addEventListener("keyup", (event) => {
+      if (editable(event.target) || editable(document.activeElement)) {
+        if (event.code && this.downByCode.has(event.code)) {
+          const held = this.downByCode.get(event.code);
+          this.downByCode.delete(event.code);
+          if (held) this.hand(() => this.key(held, false));
+        }
+        return;
+      }
       const key = (event.code && this.downByCode.get(event.code)) || codeKey(event);
       if (event.code) this.downByCode.delete(event.code);
       if (HELD.has(event.key) || HELD.has(key)) event.preventDefault();
       if (!key) return;
       this.hand(() => this.key(key, false));
-    });
-    window.addEventListener("blur", () => this.releaseAll());
+    }, { signal });
+    window.addEventListener("blur", () => this.releaseAll(), { signal });
     document.addEventListener("visibilitychange", () => {
       if (document.hidden) {
         this.releaseAll();
@@ -605,19 +725,19 @@ class SinglePlayer {
       } else {
         this.wake();
       }
-    });
+    }, { signal });
     window.addEventListener("pagehide", () => {
       this.syncSaves();
-    });
+    }, { signal });
     document.addEventListener("pointerlockchange", () => {
       const locked = document.pointerLockElement === this.canvas;
       document.body.classList.toggle("locked", locked);
       if (locked) this.lockFailedOnce = false;
       else this.releaseAll();
-    });
+    }, { signal });
     window.addEventListener("pointerdown", () => {
       this.startSound().catch(() => {});
-    });
+    }, { signal });
     const scale = () => window.devicePixelRatio || 1;
     const clampHeld = (dx, dy) => {
       const mostX = Math.max(0, this.canvas.width - 1);
@@ -650,7 +770,7 @@ class SinglePlayer {
       const [x, y] = [event.offsetX * s, event.offsetY * s];
       this.heldAt = [x, y];
       this.hand(() => this.x.entelechy_play_pointer(this.session, x, y));
-    });
+    }, { signal });
     this.canvas.addEventListener("pointerdown", (event) => {
       this.canvas.focus();
       event.preventDefault();
@@ -676,7 +796,7 @@ class SinglePlayer {
       }
       this.hand(() => this.x.entelechy_play_button(this.session, button, 1));
       if (this.ready && !this.running) this.run();
-    });
+    }, { signal });
     this.canvas.addEventListener("pointerup", (event) => {
       const button = BUTTON[event.button] ?? 0;
       if (this.swallowedButton === button) {
@@ -684,14 +804,14 @@ class SinglePlayer {
         return;
       }
       this.hand(() => this.x.entelechy_play_button(this.session, button, 0));
-    });
-    this.canvas.addEventListener("contextmenu", (event) => event.preventDefault());
+    }, { signal });
+    this.canvas.addEventListener("contextmenu", (event) => event.preventDefault(), { signal });
     this.canvas.addEventListener("wheel", (event) => {
       event.preventDefault();
       const unit = event.deltaMode === 1 ? 1 : 1 / 40;
       const [x, y] = [event.deltaX * unit, -event.deltaY * unit];
       this.hand(() => this.x.entelechy_play_wheel(this.session, x, y));
-    }, { passive: false });
+    }, { passive: false, signal });
     const fit = () => {
       const width = Math.max(1, Math.round(this.canvas.clientWidth * scale()));
       const height = Math.max(1, Math.round(this.canvas.clientHeight * scale()));
@@ -705,7 +825,8 @@ class SinglePlayer {
       }
       if (changed) this.wake();
     };
-    new ResizeObserver(fit).observe(this.canvas);
+    this._resizeObserver = new ResizeObserver(fit);
+    this._resizeObserver.observe(this.canvas);
     fit();
   }
 
@@ -1006,7 +1127,25 @@ class SinglePlayer {
 
   stop() {
     this.running = false;
+    if (this._events) {
+      this._events.abort();
+      this._events = null;
+    }
+    if (this._resizeObserver) {
+      this._resizeObserver.disconnect();
+      this._resizeObserver = null;
+    }
+    if (this.audio?.context) {
+      try { this.audio.context.close().catch(() => {}); } catch {}
+      this.audio = null;
+    }
     this.wake();
+    return this.inTurn(async () => {
+      if (this.session && this.x?.entelechy_close) {
+        try { this.x.entelechy_close(this.session); } catch {}
+        this.session = 0;
+      }
+    });
   }
 }
 

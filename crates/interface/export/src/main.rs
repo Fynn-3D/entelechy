@@ -46,11 +46,13 @@ usage:
       To .bundle: a scene (.esn) compiled into one standalone binary bundle
       (its validated IR modules, lowered Graph, baked Field inputs and compact
       font atlases, subsetted by --chars / --chars-file as for .html).
-      To .html: a scene (.esn) or precompiled bundle (.bundle) as one page that
-      plays it, opened from the disk with nothing beside it: the Player in a
-      page, Entelechy's bundle runtime, and the scene's binary bundle. --web is
-      where Entelechy for the web is (the directory holding bridges/web and
-      target/page; the current directory by default).
+      To .html: a scene (.esn), precompiled bundle (.bundle), or signed .entc
+      world capsule as one page that plays it, opened from the disk with nothing
+      beside it: the Player in a page, Entelechy's bundle runtime, and the scene
+      payload (.entc capsules are verified in WebAssembly at launch under the
+      zero-trust sandbox). --web is where Entelechy for the web is (the
+      directory holding bridges/web and target/page; the current directory by
+      default).
       To .app, .exe, .bin or .entapp: a scene (.esn) or bundle (.bundle) packed
       with a prebuilt `entelechy-runner` binary (--runner <file>, else beside
       entelechy-export) into a standalone native desktop application: a macOS
@@ -129,7 +131,7 @@ fn require_single_scene<'a>(inputs: &'a [PathBuf], what: &str) -> Result<&'a Pat
 fn require_scene_or_bundle<'a>(inputs: &'a [PathBuf], what: &str) -> Result<&'a Path, String> {
     let [scene] = inputs else {
         return Err(format!(
-            "{what} is made of one scene (.esn) or bundle (.bundle)"
+            "{what} is made of one scene (.esn), bundle (.bundle), or capsule (.entc)"
         ));
     };
     let ext = scene
@@ -137,9 +139,9 @@ fn require_scene_or_bundle<'a>(inputs: &'a [PathBuf], what: &str) -> Result<&'a 
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
-    if !matches!(ext.as_str(), "esn" | "bundle") {
+    if !matches!(ext.as_str(), "esn" | "bundle" | "entc") {
         return Err(format!(
-            "{}: {what} is made of a scene (.esn) or compiled bundle (.bundle)",
+            "{}: {what} is made of a scene (.esn), compiled bundle (.bundle), or signed capsule (.entc)",
             scene.display()
         ));
     }

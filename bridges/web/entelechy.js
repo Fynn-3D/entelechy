@@ -261,6 +261,13 @@ class EntelechyInPage {
       typeof WebAssembly.promising === "function" ? WebAssembly.promising(exports[name]) : exports[name];
     this.open_files = promising("entelechy_open_files");
     this.open_replay = promising("entelechy_open_replay");
+    this.open_capsule =
+      typeof exports.entelechy_open_capsule_owned === "function"
+        ? promising("entelechy_open_capsule_owned")
+        : typeof exports.entelechy_open_capsule === "function"
+          ? promising("entelechy_open_capsule")
+          : null;
+    this.open_capsule_is_owned = typeof exports.entelechy_open_capsule_owned === "function";
     this.request = promising("entelechy_request");
     this.presenting = promising("entelechy_present");
     this.turn = promising("entelechy_play_turn");
@@ -476,6 +483,41 @@ class EntelechyInPage {
       if (progressPtr) this.x.entelechy_free(progressPtr, 4);
     }
     if (this.onpreparing) this.onpreparing(0);
+  }
+
+  /// Opens a signed `.entc` PQ World Capsule under the zero-trust sandbox:
+  /// verifies its NIST FIPS 204/205 signature and re-derives every compile-time
+  /// IR proof in WebAssembly before activating the session.
+  async openCapsule(bytes, backend = "jit", options = {}) {
+    if (!this.open_capsule) throw new Error("this WebAssembly build lacks entelechy_open_capsule");
+    if (this.session) this.x.entelechy_close(this.session);
+    const dataPtr = this.x.entelechy_alloc(bytes.length);
+    if (!dataPtr) throw new Error("Entelechy has no room for the capsule");
+    this.memory().set(bytes, dataPtr);
+    let passedOwnership = false;
+    try {
+      this.session = await this.withText(backend, (on) => {
+        passedOwnership = this.open_capsule_is_owned;
+        return this.open_capsule(dataPtr, bytes.length, on);
+      });
+    } finally {
+      if (!passedOwnership) this.x.entelechy_free(dataPtr, bytes.length);
+    }
+    if (!this.session) throw new Error(this.text(this.x.entelechy_open_error()));
+    await this.loaded(options);
+    return this.capsuleTrust();
+  }
+
+  /// Parsed JSON trust certificate for a `.entc` capsule session, or `null`.
+  capsuleTrust() {
+    if (!this.session || typeof this.x.entelechy_capsule_trust_json !== "function") return null;
+    const ptr = this.x.entelechy_capsule_trust_json(this.session);
+    if (!ptr) return null;
+    try {
+      return JSON.parse(this.text(ptr));
+    } catch {
+      return null;
+    }
   }
 
   /// Opens the scene the replay at `path` (among the files put) names,

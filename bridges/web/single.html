@@ -47,6 +47,19 @@
     pointer-events: none; opacity: 0; transition: opacity .18s; }
   body.ready[data-pointer="lock"]:not(.locked) #prompt,
   body.ready[data-pointer="hold"]:not(.locked) #prompt { opacity: 1; }
+  #pq-badge { position: absolute; left: 12px; bottom: 12px; z-index: 15; display: none; flex-direction: column; gap: 6px;
+    max-width: min(440px, calc(100vw - 24px)); font: 500 11px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  #pq-badge.on { display: flex; }
+  #pq-badge button { align-self: flex-start; padding: 4px 10px; background: rgba(5, 5, 5, .92); border: 1px solid #22c55e;
+    color: #22c55e; font: 600 10.5px/1.2 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; cursor: pointer; }
+  #pq-badge button:hover { background: #0f1a12; }
+  #pq-panel { display: none; padding: 10px 12px; background: rgba(5, 5, 5, .96); border: 1px solid #262626;
+    color: #d4d4d4; max-height: 50vh; overflow: auto; }
+  #pq-panel.open { display: block; }
+  #pq-panel .row { margin: 2px 0; word-break: break-all; }
+  #pq-panel .k { color: #8c8c8c; }
+  #pq-panel .v { color: #ffffff; }
+  #pq-panel .proof { margin-top: 4px; padding-top: 4px; border-top: 1px solid #1f1f1f; color: #a3e635; font-size: 10.5px; }
 </style>
 </head>
 <body data-backend="@@slot:backend@@" data-pointer="@@slot:pointer@@">
@@ -63,6 +76,7 @@ wrote), `runtime` (`entelechy_single_bg.wasm`) and `bundle` (`Bundle::encode`).
 -->
 <canvas id="view" tabindex="0"></canvas>
 <canvas id="shown"></canvas>
+<div id="pq-badge"><button type="button" id="pq-toggle"></button><div id="pq-panel"></div></div>
 <div id="prompt">Click to capture mouse · Esc to release</div>
 <div id="loading" data-stage="0">
   <div class="card">
@@ -195,6 +209,41 @@ wrote), `runtime` (`entelechy_single_bg.wasm`) and `bundle` (`Bundle::encode`).
       paint,
       onfail,
     });
+    if (player.capsuleTrust) {
+      const t = player.capsuleTrust;
+      const pq = document.getElementById("pq-badge");
+      const toggle = document.getElementById("pq-toggle");
+      const panel = document.getElementById("pq-panel");
+      const rawFp = String(t.author_fingerprint || "");
+      const fp = rawFp.startsWith("pq:") ? rawFp : `pq:${rawFp}`;
+      toggle.textContent = `[${fp.slice(0, 19)} · ${t.suite} · zero-trust · ${t.proof_count} IR proofs]`;
+      const addRow = (k, v) => {
+        const row = document.createElement("div");
+        row.className = "row";
+        const ks = document.createElement("span");
+        ks.className = "k";
+        ks.textContent = `${k}: `;
+        const vs = document.createElement("span");
+        vs.className = "v";
+        vs.textContent = v;
+        row.append(ks, vs);
+        panel.appendChild(row);
+      };
+      addRow("standard", `${t.suite} (${t.standard})`);
+      addRow("world", t.uri || "");
+      addRow("author", fp);
+      if (t.parent_world_hash) addRow("forked_from", `ent://${t.parent_world_hash}`);
+      addRow("sandbox", t.sandboxed ? "zero-trust (512 MiB · no fs · no clipboard)" : "standard");
+      addRow("verified_in", `${player.verifyMs.toFixed(1)} ms (in-browser WASM)`);
+      for (const p of t.proofs || []) {
+        const el = document.createElement("div");
+        el.className = "proof";
+        el.textContent = `✓ ${p.kernel_id} [${p.kind}]: ${p.summary}`;
+        panel.appendChild(el);
+      }
+      toggle.addEventListener("click", () => panel.classList.toggle("open"));
+      pq.classList.add("on");
+    }
     globalThis.player = player;
     document.getElementById("view").focus();
     told(1, "");

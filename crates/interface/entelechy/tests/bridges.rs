@@ -211,6 +211,97 @@ fn a_scene_exported_as_one_page_opens_from_the_disk() {
     let _ = std::fs::remove_file(&page);
 }
 
+/// A signed `.entc` PQ World Capsule exported as one offline page verifies its
+/// NIST FIPS 204 signature and IR proofs inside browser WebAssembly with zero
+/// network fetches, and rejects a 1-bit tampered copy in the same WASM runtime.
+#[cfg(unix)]
+#[test]
+fn a_post_quantum_capsule_verifies_and_rejects_tampering_in_the_browser() {
+    let Some(node) = tool(&["node", "/usr/local/bin/node", "/opt/homebrew/bin/node"]) else {
+        eprintln!("skipped: no node on this machine");
+        return;
+    };
+    let Some(chrome) = tool(&[
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        "google-chrome",
+        "chromium",
+    ]) else {
+        eprintln!("skipped: no Chrome on this machine");
+        return;
+    };
+    let glue = match page_module() {
+        Ok(glue) => glue,
+        Err(why) => {
+            eprintln!("skipped: {why}");
+            return;
+        }
+    };
+    let pid = std::process::id();
+    let web = root().join(format!("target/web/capsule-release-{pid}"));
+    let _ = std::fs::remove_dir_all(&web);
+    std::fs::create_dir_all(web.join("target")).expect("a directory");
+    std::os::unix::fs::symlink(root().join("bridges"), web.join("bridges"))
+        .expect("a link to the bridges");
+    std::os::unix::fs::symlink(
+        glue.parent().expect("the page's build"),
+        web.join("target/page"),
+    )
+    .expect("a link to the page's build");
+
+    let key = web.join("author.pqkey");
+    let capsule = web.join("life.entc");
+    let entelechy_bin = env!("CARGO_BIN_EXE_entelechy");
+    let keygen = Command::new(entelechy_bin)
+        .current_dir(root())
+        .args(["keygen", "--suite", "ml-dsa-65", "--out"])
+        .arg(&key)
+        .output()
+        .expect("entelechy keygen runs");
+    assert!(
+        keygen.status.success(),
+        "entelechy keygen failed:\n{}",
+        String::from_utf8_lossy(&keygen.stderr)
+    );
+    let packed = Command::new(entelechy_bin)
+        .current_dir(root())
+        .args(["capsule", "examples/life/scene.esn", "--key"])
+        .arg(&key)
+        .args(["--title", "Conway Life PQ", "--out"])
+        .arg(&capsule)
+        .output()
+        .expect("entelechy capsule runs");
+    assert!(
+        packed.status.success(),
+        "entelechy capsule failed:\n{}",
+        String::from_utf8_lossy(&packed.stderr)
+    );
+
+    let made = entelechy_export::page::page(&capsule, &web, Some("jit"), None)
+        .expect("the signed .entc capsule exports as one page");
+    assert!(!made.page.contains(&root().to_string_lossy().into_owned()));
+    let page = root().join(format!("target/web/life-capsule-{pid}.html"));
+    std::fs::write(&page, &made.page).expect("the capsule page written");
+
+    let mut command = Command::new(node);
+    command
+        .current_dir(root())
+        .arg("bridges/web/capsule.test.mjs")
+        .arg("--page")
+        .arg(&page)
+        .arg("--capsule")
+        .arg(&capsule)
+        .arg("--chrome")
+        .arg(chrome);
+    passed(
+        command,
+        "a post-quantum capsule in the browser",
+        "capsule: 1-bit tamper rejected in browser WASM",
+    );
+    let _ = std::fs::remove_dir_all(&web);
+    let _ = std::fs::remove_file(&page);
+}
+
 #[test]
 fn the_web_bridge_passes_its_own_test() {
     let Some(node) = tool(&["node", "/usr/local/bin/node", "/opt/homebrew/bin/node"]) else {

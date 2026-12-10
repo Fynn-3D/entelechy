@@ -1024,6 +1024,7 @@ dependencies = [
 name = "entelechy-export"
 version = "0.1.0"
 dependencies = [
+ "entelechy-capsule",
  "entelechy-formats",
  "entelechy-host",
  "entelechy-import",

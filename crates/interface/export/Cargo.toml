@@ -16,6 +16,7 @@ name = "entelechy-export"
 path = "src/main.rs"
 
 [dependencies]
+entelechy-capsule = { path = "../../interface/capsule" }
 entelechy-formats = { path = "../../interface/formats" }
 entelechy-host = { path = "../../core/host" }
 entelechy-import = { path = "../../interface/import" }
