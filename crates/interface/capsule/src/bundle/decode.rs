@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use entelechy_abi::{
-    ABI_VERSION, BlockFormat, Capabilities, Capability, CompressedBlocks, Domain, PortType, Scalar,
-    Schema, Shape, Type, Value,
+    ABI_VERSION, BlockFormat, Capabilities, Capability, CompressedBlocks, Domain, FieldData,
+    PortType, Scalar, Schema, Shape, Type, Value,
 };
 use entelechy_graph::{
     Awake, Binding, Compare, DomainExpr, DomainOp, DomainSpec, Graph, GraphParam, Node, NodeId,
@@ -15,13 +15,11 @@ use entelechy_ir::{
     Block, Combine, Field, Function, IR_VERSION, Instruction, Intrinsic, KernelId, MAX_ARRAY_COUNT,
     Manifest, Mode, Module, Op, Param, Port, Step, StructDef, UnaryOp, ValueId,
 };
-use entelechy_kernel::FieldData;
 
 use super::{
-    BINARIES, Bundle, BundledAtlas, BundledFont, BundledSave, MAGIC, MAX_BLOCK_NESTING, MAX_ITEMS,
-    MAX_NESTING, MIN_VERSION, VERSION, clean_save_slot,
+    BINARIES, Bundle, BundledAtlas, BundledFont, BundledSave, COPY_LEAST, MAGIC, MAX_BLOCK_NESTING,
+    MAX_ITEMS, MAX_NESTING, MIN_VERSION, VERSION, clean_save_slot,
 };
-use crate::memory::COPY_LEAST;
 
 impl Bundle {
     /// Decodes a bundle produced by [`Bundle::encode`].

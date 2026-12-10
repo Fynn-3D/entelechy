@@ -3,7 +3,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use entelechy_abi::{ABI_VERSION, BlockFormat, Capability, Domain, Scalar, Shape, Type, Value};
+use entelechy_abi::{
+    ABI_VERSION, BlockFormat, Capability, Domain, FieldData, Scalar, Shape, Type, Value,
+};
 use entelechy_graph::{
     Binding, Compare, DomainExpr, DomainOp, DomainSpec, Graph, ParamValue, Source,
 };
@@ -11,7 +13,6 @@ use entelechy_ir::{
     Block, Combine, Function, IR_VERSION, Instruction, Intrinsic, KernelId, Mode, Module, Op, Port,
     Step, UnaryOp,
 };
-use entelechy_kernel::FieldData;
 
 use super::{BINARIES, Bundle, BundledAtlas, MAGIC, VERSION};
 

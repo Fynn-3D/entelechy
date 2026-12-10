@@ -1,0 +1,20 @@
+[package]
+name = "entelechy-capsule"
+description = "Pure Post-Quantum Entelechy World Capsules (.entc), compiled scene bundles, semantic world hashing, zero-trust policy, attestation codecs, and URI/HTTP-402 parsing"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+entelechy-abi = { path = "../../core/abi" }
+entelechy-ir = { path = "../../core/ir" }
+entelechy-graph = { path = "../../core/graph", default-features = false }
+entelechy-formats = { path = "../formats" }
+entelechy-pq = { path = "../pq" }
+
+[lints]
+workspace = true

@@ -967,6 +967,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "entelechy-capsule"
+version = "0.1.0"
+dependencies = [
+ "entelechy-abi",
+ "entelechy-formats",
+ "entelechy-graph",
+ "entelechy-ir",
+ "entelechy-pq",
+]
+
+[[package]]
 name = "entelechy-compiler"
 version = "0.1.0"
 dependencies = [
@@ -1150,6 +1161,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "entelechy-pq"
+version = "0.1.0"
+dependencies = [
+ "entelechy-ir",
+]
+
+[[package]]
 name = "entelechy-protocol"
 version = "0.1.0"
 dependencies = [
@@ -1188,6 +1206,7 @@ name = "entelechy-session"
 version = "0.1.0"
 dependencies = [
  "entelechy-abi",
+ "entelechy-capsule",
  "entelechy-compiler",
  "entelechy-conformance",
  "entelechy-cpu",
@@ -1200,6 +1219,7 @@ dependencies = [
  "entelechy-jit",
  "entelechy-kernel",
  "entelechy-language",
+ "entelechy-pq",
  "entelechy-rules",
  "entelechy-scene",
 ]

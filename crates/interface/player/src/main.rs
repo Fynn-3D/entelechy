@@ -782,7 +782,11 @@ impl StageEnv {
                     let mut verified = entelechy_session::capsule::Capsule::verify(&bytes)?;
                     let _ = entelechy_session::capsule::transport::cache_put(&verified, &bytes);
                     let policy = entelechy_session::capsule::SandboxPolicy::zero_trust();
-                    let clamped = policy.enforce(&mut verified, requested_limits)?;
+                    let clamped = entelechy_session::capsule::enforce_limits(
+                        &policy,
+                        &mut verified,
+                        requested_limits,
+                    )?;
                     let trust_summary = format!(
                         "verified PQ capsule `{}` {} · ent://{}",
                         verified.trust.title,

@@ -1,3 +1,4 @@
+#![warn(missing_docs)]
 //! Genesis Post-Quantum Cryptography for the Entelechy World Protocol (`PQ-EWP`).
 //!
 //! Zero external dependencies, 100% safe Rust (`#![forbid(unsafe_code)]`),

@@ -47,6 +47,8 @@ entelechy-cpu = { path = "../../backends/cpu", optional = true }
 entelechy-gpu = { path = "../../backends/gpu", default-features = false }
 entelechy-formats = { path = "../../interface/formats" }
 entelechy-documents = { path = "../../interface/documents", default-features = false }
+entelechy-pq = { path = "../../interface/pq" }
+entelechy-capsule = { path = "../../interface/capsule" }
 
 # iOS forbids mapping executable pages for a runtime JIT; bundled iOS apps run
 # on Metal (`entelechy-gpu`) with the interpreter beside it for small work.

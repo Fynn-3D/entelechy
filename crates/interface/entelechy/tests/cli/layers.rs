@@ -45,7 +45,12 @@ const YARDSTICKS: [&str; 3] = [
 ];
 
 /// Interface crates that take no external dependency.
-const PLAIN_INTERFACES: [&str; 2] = ["entelechy-formats", "entelechy-documents"];
+const PLAIN_INTERFACES: [&str; 4] = [
+    "entelechy-formats",
+    "entelechy-documents",
+    "entelechy-pq",
+    "entelechy-capsule",
+];
 
 /// The crates allowed `unsafe`: the JIT runs its code, the FFI reads a C
 /// caller's pointers, and the GPU opts into native `wgpu::ExperimentalFeatures`
@@ -434,5 +439,64 @@ fn the_core_knows_no_file() {
     }
     let mut found = Vec::new();
     walk(&root().join("crates/core"), &mut found);
-    assert!(found.is_empty(), "{}", found.join("\n"));
+    assert!(
+        found.is_empty(),
+        "crates/core must know no files:\n{}",
+        found.join("\n")
+    );
+}
+
+/// Pure Post-Quantum cryptography (`entelechy-pq`) and World Capsule verification
+/// (`entelechy-capsule`) sit in the zero-dependency interface ring: neither may
+/// ever pull in a backend (`gpu`, `jit`, `cpu`), and `entelechy-capsule` performs
+/// zero filesystem, network, or subprocess IO so verifiers stay 100% pure.
+#[test]
+fn pq_and_capsule_reach_no_backend_and_capsule_does_no_io() {
+    let crates = crates();
+    for root_crate in ["entelechy-pq", "entelechy-capsule"] {
+        let mut reached = vec![root_crate.to_owned()];
+        let mut next = 0;
+        while next < reached.len() {
+            for dependency in &crates[&reached[next]].inside {
+                if !reached.contains(dependency) {
+                    reached.push(dependency.clone());
+                }
+            }
+            next += 1;
+        }
+        let backends: Vec<&String> = reached
+            .iter()
+            .filter(|name| crates[*name].layer == "backends")
+            .collect();
+        assert!(
+            backends.is_empty(),
+            "{root_crate} reaches backends: {backends:?}"
+        );
+    }
+
+    fn walk_no_io(dir: &Path, found: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                if path.file_name().is_none_or(|name| name != "tests") {
+                    walk_no_io(&path, found);
+                }
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                let text = std::fs::read_to_string(&path).unwrap();
+                let text = text.split("#[cfg(test)]").next().unwrap_or_default();
+                for word in ["std::fs", "std::net", "std::process", "TcpStream"] {
+                    if text.contains(word) {
+                        found.push(format!("{} names `{word}`", path.display()));
+                    }
+                }
+            }
+        }
+    }
+    let mut found = Vec::new();
+    walk_no_io(&root().join("crates/interface/capsule/src"), &mut found);
+    assert!(
+        found.is_empty(),
+        "entelechy-capsule must stay pure (no fs/net/process IO):\n{}",
+        found.join("\n")
+    );
 }

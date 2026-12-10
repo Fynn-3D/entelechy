@@ -9,7 +9,7 @@ use crate::Session;
 
 /// The fewest bytes of an input's Host copy that are let go once the
 /// input is on a device.
-pub(crate) const COPY_LEAST: u64 = 1 << 20;
+pub(crate) use entelechy_capsule::bundle::COPY_LEAST;
 
 /// A session's memory, at one moment ([`Session::memory_map`]).
 #[derive(Clone, Debug, Default)]

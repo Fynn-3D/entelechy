@@ -5,11 +5,9 @@
 //! compiled [`Bundle`](super::Bundle) bytes. On macOS it sits in
 //! `Contents/Resources/app.entapp` beside the untouched Mach-O runner so the
 //! linker signature holds; on Windows and Linux it is appended to the runner
-//! executable with a 24-byte footer ([`pack_executable`], [`read_trailer`]).
+//! executable with a 24-byte footer ([`pack_executable`], [`read_trailer_from`]).
 
-use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
 
 const APP_MAGIC: &[u8; 16] = b"ENTELECHYAPP\0\x01\0\0";
 const TRAILER_MAGIC: &[u8; 16] = b"ENTELECHYTRLR\x01\0\0";
@@ -172,48 +170,52 @@ pub fn unpack_trailer(executable: &[u8]) -> Result<Option<Standalone>, String> {
     Standalone::decode(&executable[start..body_end]).map(Some)
 }
 
-/// Seeks to the end of `path` and reads an appended [`Standalone`] trailer when
-/// present, without reading the runner image itself into memory.
-pub fn read_trailer(path: &Path) -> Result<Option<Standalone>, String> {
-    let mut file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let total = file
+/// Seeks to the end of `reader` and reads an appended [`Standalone`] trailer
+/// when present, without reading the runner image itself into memory.
+pub fn read_trailer_from<R: Read + Seek>(
+    mut reader: R,
+    label: &str,
+) -> Result<Option<Standalone>, String> {
+    let total = reader
         .seek(SeekFrom::End(0))
-        .map_err(|e| format!("{}: {e}", path.display()))?;
+        .map_err(|e| format!("{label}: {e}"))?;
     if total < FOOTER_LEN as u64 {
         return Ok(None);
     }
-    file.seek(SeekFrom::End(-(FOOTER_LEN as i64)))
-        .map_err(|e| format!("{}: {e}", path.display()))?;
+    reader
+        .seek(SeekFrom::End(-(FOOTER_LEN as i64)))
+        .map_err(|e| format!("{label}: {e}"))?;
     let mut footer = [0u8; FOOTER_LEN];
-    file.read_exact(&mut footer)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
+    reader
+        .read_exact(&mut footer)
+        .map_err(|e| format!("{label}: {e}"))?;
     if &footer[8..] != TRAILER_MAGIC {
         return Ok(None);
     }
     let len = u64::from_le_bytes(footer[..8].try_into().expect("8 bytes"));
     if len > MAX_PAYLOAD_BYTES {
         return Err(format!(
-            "{}: standalone trailer length {len} exceeds limit",
-            path.display()
+            "{label}: standalone trailer length {len} exceeds limit"
         ));
     }
     let body_end = total - FOOTER_LEN as u64;
     let Some(start) = body_end.checked_sub(len) else {
         return Err(format!(
-            "{}: standalone trailer length exceeds executable size",
-            path.display()
+            "{label}: standalone trailer length exceeds executable size"
         ));
     };
     let cap = usize::try_from(len)
-        .map_err(|_| format!("{}: standalone trailer overflows memory", path.display()))?;
-    file.seek(SeekFrom::Start(start))
-        .map_err(|e| format!("{}: {e}", path.display()))?;
+        .map_err(|_| format!("{label}: standalone trailer overflows memory"))?;
+    reader
+        .seek(SeekFrom::Start(start))
+        .map_err(|e| format!("{label}: {e}"))?;
     let mut payload = vec![0u8; cap];
-    file.read_exact(&mut payload)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
+    reader
+        .read_exact(&mut payload)
+        .map_err(|e| format!("{label}: {e}"))?;
     Standalone::decode(&payload)
         .map(Some)
-        .map_err(|e| format!("{}: {e}", path.display()))
+        .map_err(|e| format!("{label}: {e}"))
 }
 
 fn put_str(out: &mut Vec<u8>, text: &str) {
@@ -293,14 +295,15 @@ mod tests {
         assert!(packed.starts_with(runner));
         assert_eq!(unpack_trailer(&packed).unwrap(), Some(app.clone()));
 
-        let dir = std::env::temp_dir().join(format!("entelechy-trailer-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let plain_path = dir.join("plain.exe");
-        let packed_path = dir.join("packed.exe");
-        std::fs::write(&plain_path, runner).unwrap();
-        std::fs::write(&packed_path, &packed).unwrap();
-        assert_eq!(read_trailer(&plain_path).unwrap(), None);
-        assert_eq!(read_trailer(&packed_path).unwrap(), Some(app));
-        let _ = std::fs::remove_dir_all(&dir);
+        let mut plain_cursor = std::io::Cursor::new(runner.as_slice());
+        let mut packed_cursor = std::io::Cursor::new(packed.as_slice());
+        assert_eq!(
+            read_trailer_from(&mut plain_cursor, "plain.exe").unwrap(),
+            None
+        );
+        assert_eq!(
+            read_trailer_from(&mut packed_cursor, "packed.exe").unwrap(),
+            Some(app)
+        );
     }
 }

@@ -10,14 +10,17 @@ mod decode;
 mod encode;
 pub mod standalone;
 
-pub use standalone::{PointerMode, Standalone, pack_executable, read_trailer, unpack_trailer};
+pub use standalone::{PointerMode, Standalone, pack_executable, read_trailer_from, unpack_trailer};
 
 use std::collections::{BTreeMap, HashMap};
 
-use entelechy_abi::{Domain, Value};
+use entelechy_abi::{Domain, FieldData, Value};
 use entelechy_graph::{Graph, Source};
 use entelechy_ir::{BinaryOp, MAX_TYPE_DEPTH, Module};
-use entelechy_kernel::FieldData;
+
+/// Minimum input Field size (1 MiB) eligible for releasing its Host copy once
+/// uploaded to a GPU device.
+pub const COPY_LEAST: u64 = 1 << 20;
 
 pub(super) const MAGIC: &[u8; 16] = b"ENTELECHYBUNDLE\0";
 pub(super) const MIN_VERSION: u32 = 1;
@@ -95,7 +98,7 @@ pub fn clean_save_slot(raw: &str) -> Result<String, String> {
     Ok(parts.join("/"))
 }
 
-/// How a `font` node's atlas is handed to [`crate::Session::bundle_with_fonts`].
+/// How a `font` node's atlas is handed to `Session::bundle_with_fonts`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum BundledAtlas {
     /// Unflattened contours (`entelechy_import::font::read_compact`), encoded

@@ -1,0 +1,16 @@
+[package]
+name = "entelechy-pq"
+description = "Zero-dependency, pure safe-Rust NIST FIPS 202/204/205 post-quantum cryptography for the Entelechy World Protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+entelechy-ir = { path = "../../core/ir" }
+
+[lints]
+workspace = true

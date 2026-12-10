@@ -54,6 +54,8 @@ const RULES: &[Rule] = &[
         within: &[
             "crates/interface/session/src",
             "crates/interface/documents/src",
+            "crates/interface/pq/src",
+            "crates/interface/capsule/src",
             "crates/interface/protocol/src",
             "crates/interface/ffi/src",
             "crates/interface/player/src",

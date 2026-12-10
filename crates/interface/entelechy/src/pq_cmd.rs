@@ -285,7 +285,8 @@ pub fn verify(args: &[String]) -> Result<(), String> {
         }
         let mut verified = Capsule::verify(&bytes)?;
         let policy = SandboxPolicy::zero_trust();
-        let zero_trust_check = policy.enforce(&mut verified, Limits::default());
+        let zero_trust_check =
+            entelechy_session::capsule::enforce_limits(&policy, &mut verified, Limits::default());
         let (zero_trust_ok, zero_trust_note) = match zero_trust_check {
             Ok(_) => (true, "passed".to_owned()),
             Err(why) => (false, why),
