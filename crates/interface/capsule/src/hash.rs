@@ -29,7 +29,11 @@ pub struct BundleManifest {
 /// [`BundleManifest`] (`world_hash`, `ir_hashes`, `capabilities`, `max_budget`).
 pub fn compute_bundle_manifest(bundle: &Bundle) -> Result<BundleManifest, String> {
     let mut modules_sorted: Vec<&Module> = bundle.modules.iter().collect();
-    modules_sorted.sort_by(|a, b| a.manifest.id.cmp(&b.manifest.id));
+    // Canonical order matches `compute_world_hash` and `ExecutionAttestation::sign`:
+    // lexicographical on the formatted `"name@version"` string so dotted names
+    // (such as synthesized AD kernels `foo.grad@1` alongside `foo@1`) never
+    // diverge between `KernelId::Ord` and `String::Ord`.
+    modules_sorted.sort_by(|a, b| a.manifest.id.to_string().cmp(&b.manifest.id.to_string()));
 
     let mut ir_hashes = Vec::with_capacity(modules_sorted.len());
     let mut caps = BTreeSet::new();

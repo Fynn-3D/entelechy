@@ -201,8 +201,10 @@ stage: `Cmd+O` (`Ctrl+O` elsewhere, when `--folder` is not set) chooses a
 `.esn`, `.entc`, `.replay`, or project folder onto the window switches to it in
 place over the same warm backend. Opening a `.entc` file, `ent://<world_hash>`,
 or `http(s)://.../*.entc` URL verifies its NIST Post-Quantum signature and
-enforces the zero-trust sandbox (`:trust` inspects full provenance; `:fork
-[name]` unpacks signed sources into a live editable in-memory overlay). It takes `run`'s `--library`,
+enforces the zero-trust sandbox (`:trust` inspects full provenance and proof
+certificates; `:fork [name]` unpacks signed sources into a live editable
+in-memory overlay; `:capsule <out.entc> <key.pqkey> [title]` re-signs the
+active remix into a child capsule inheriting its `parent_world_hash`). It takes `run`'s `--library`,
 `--input`, `--output`, `--backend`, `--memory`, `--work`, `--small`,
 `--allow` and `--grant`, and:
 
@@ -247,11 +249,15 @@ entelechy verify blinker.entattest --replay examples/life/tests/blinker.replay -
 Signs compiled scenes as content-addressed `.entc` Post-Quantum World Capsules
 and deterministic `.replay` runs as `.entattest` execution proofs using
 zero-dependency pure-Rust NIST FIPS 204 (`ml-dsa-65`) and NIST FIPS 205
-(`slh-dsa-128s`, `slh-dsa-128f`). `entelechy verify` checks the Post-Quantum
-signature, validates every embedded IR module, and re-derives `world_hash`,
-`IrHash` list, capabilities, and work budget against the signed header. Remote
-`http(s)://` capsule fetches support a protocol-agnostic HTTP 402 hook via
-`ENTELECHY_402_HELPER` without embedding wallets or payment SDKs.
+(`slh-dsa-128s`, `slh-dsa-128f`). By default, `entelechy capsule` automatically
+derives and embeds compile-time IR interval/finiteness/reduction proof
+certificates (pass `--no-proofs` to omit). `entelechy verify` checks the
+Post-Quantum signature, validates every embedded IR module, re-derives
+`world_hash`, `IrHash` list, capabilities, work budget, and every embedded IR
+proof certificate against the signed header, and reports zero-trust sandbox
+compatibility. Remote `http(s)://` capsule fetches support a protocol-agnostic
+HTTP 402 hook via `ENTELECHY_402_HELPER` without embedding wallets or payment
+SDKs.
 
 ## Replay tests
 

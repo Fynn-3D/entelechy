@@ -159,6 +159,20 @@ pub trait WindowHooks: Sized {
     ) -> bool {
         false
     }
+
+    /// Compiles and Post-Quantum signs the active live scene into a `.entc`
+    /// World Capsule (`:capsule <out.entc> <key.pqkey> [title]`), inheriting
+    /// any `forked_from` parent world hash and embedding IR proof certificates.
+    fn pack_capsule(
+        &mut self,
+        _out: std::path::PathBuf,
+        _key: std::path::PathBuf,
+        _title: Option<String>,
+        _session: &mut Session,
+        _play: &mut Play,
+    ) -> Result<String, String> {
+        Err("signing PQ capsules is unavailable in standalone runner mode".into())
+    }
 }
 
 /// Live window state driving `Session` + `Play` over `winit`.
@@ -2095,6 +2109,24 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                                         self.after_scene_switch();
                                     } else {
                                         self.say();
+                                    }
+                                }
+                                crate::cmd::CommandOutcome::PackCapsule { out, key, title } => {
+                                    match self.hooks.pack_capsule(
+                                        out,
+                                        key,
+                                        title,
+                                        &mut self.session,
+                                        &mut self.play,
+                                    ) {
+                                        Ok(msg) => {
+                                            self.cmd.show_toast(msg, false);
+                                            self.say();
+                                        }
+                                        Err(err) => {
+                                            self.cmd.show_toast(err, true);
+                                            self.say();
+                                        }
                                     }
                                 }
                                 crate::cmd::CommandOutcome::Quit => {

@@ -501,6 +501,7 @@ impl Capsule {
                 capsule.max_budget, computed.max_budget
             ));
         }
+        crate::proof::verify_bundle_proofs(&bundle, &capsule.proofs)?;
 
         let author_fingerprint = capsule.author_pubkey.fingerprint();
         let source_count = capsule.sources.len();

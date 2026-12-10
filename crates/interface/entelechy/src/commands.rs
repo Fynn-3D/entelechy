@@ -666,9 +666,11 @@ hash-based). With --out, writes a self-describing `.pqkey` file (0600 on Unix)."
             summary: "Compile and Post-Quantum sign a scene into a `.entc` World Capsule.",
             doc: "\
 Compile a scene into a standalone binary bundle, compute its canonical semantic
-`world_hash` and `IrHash` manifest, attach signed project sources for `:fork`
-(unless --no-source is set), and sign the capsule with a Post-Quantum creator key.
-With --cache, stores the verified capsule in the local `ent://<world_hash>` cache.",
+`world_hash` and `IrHash` manifest, attach compile-time IR interval/finiteness
+proof certificates (unless --no-proofs is set) and signed project sources for
+`:fork` (unless --no-source is set), and sign the capsule with a Post-Quantum
+creator key. With --cache, stores the verified capsule in the local
+`ent://<world_hash>` cache.",
             flags: vec![
                 valued("--key", "<file.pqkey>", "Post-quantum creator signing key file."),
                 valued(
@@ -685,6 +687,10 @@ With --cache, stores the verified capsule in the local `ent://<world_hash>` cach
                 switch(
                     "--no-source",
                     "Omit signed project sources (produces a non-forkable executable capsule).",
+                ),
+                switch(
+                    "--no-proofs",
+                    "Omit automatic compile-time IR interval/finiteness proof certificates.",
                 ),
                 switch(
                     "--cache",

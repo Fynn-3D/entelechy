@@ -14,6 +14,7 @@ pub mod bundle;
 pub mod codec;
 pub mod hash;
 pub mod policy;
+pub mod proof;
 pub mod uri;
 
 pub use attest::{ATTESTATION_SIGN_CTX, ATTESTATION_VERSION, ExecutionAttestation};
@@ -25,4 +26,5 @@ pub use hash::{
     BundleManifest, compute_bundle_manifest, compute_world_hash, hash_domain, hash_field_data,
 };
 pub use policy::{DEFAULT_SANDBOX_WORDS, DEFAULT_SANDBOX_WORK, SandboxPolicy};
+pub use proof::{IR_PROOF_KIND, certify_bundle_proofs, certify_module_proof, verify_bundle_proofs};
 pub use uri::{FetchOutcome, PaymentChallenge, WorldUri, parse_http_402};

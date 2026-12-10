@@ -4838,7 +4838,7 @@ output result <- pic.result;
         let _ = src.sync();
         let kp = PqKeyPair::from_seed(SuiteId::MlDsa65, &[0x33; 48]);
         let wire = src
-            .pack_capsule(Some("Protocol PQ World"), None, true, Vec::new(), &kp)
+            .pack_capsule(Some("Protocol PQ World"), None, true, true, Vec::new(), &kp)
             .unwrap()
             .encode();
 

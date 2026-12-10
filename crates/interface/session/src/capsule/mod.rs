@@ -25,9 +25,10 @@ use crate::{Limits, Session};
 
 pub use entelechy_capsule::{
     BundleManifest, CAPSULE_MAGIC, CAPSULE_SIGN_CTX, CAPSULE_VERSION, Capsule, CapsuleProof,
-    CapsuleTrust, DEFAULT_SANDBOX_WORDS, DEFAULT_SANDBOX_WORK, MAX_CAPSULE_BYTES, SandboxPolicy,
-    VerifiedCapsule, clean_source_path, compute_bundle_manifest, compute_world_hash, hash_domain,
-    hash_field_data, is_capsule_bytes,
+    CapsuleTrust, DEFAULT_SANDBOX_WORDS, DEFAULT_SANDBOX_WORK, IR_PROOF_KIND, MAX_CAPSULE_BYTES,
+    SandboxPolicy, VerifiedCapsule, certify_bundle_proofs, certify_module_proof, clean_source_path,
+    compute_bundle_manifest, compute_world_hash, hash_domain, hash_field_data, is_capsule_bytes,
+    verify_bundle_proofs,
 };
 
 /// Enforces `policy` on `verified` and clamps `requested` Host [`Limits`].
@@ -80,7 +81,20 @@ impl Session {
         turns: bool,
         policy: &SandboxPolicy,
     ) -> Result<crate::LoadedBundle, String> {
-        let mut verified = Capsule::verify(bytes)?;
+        let verified = Capsule::verify(bytes)?;
+        Self::open_verified_capsule(verified, backend, limits, wait, turns, policy)
+    }
+
+    /// Enforces `policy` on an already-verified [`VerifiedCapsule`], clamps
+    /// `limits`, and opens the compiled [`crate::bundle::Bundle`] on `backend`.
+    pub fn open_verified_capsule(
+        mut verified: VerifiedCapsule,
+        backend: &str,
+        limits: Limits,
+        wait: entelechy_gpu::Wait,
+        turns: bool,
+        policy: &SandboxPolicy,
+    ) -> Result<crate::LoadedBundle, String> {
         let clamped = enforce_limits(policy, &mut verified, limits)?;
         let mut loaded = Self::open_bundle(verified.bundle, backend, clamped, wait, turns)?;
         loaded.session.capsule_trust = Some(verified.trust);
@@ -127,14 +141,18 @@ impl Session {
     }
 
     /// Compiles and signs the currently loaded document-backed scene into a
-    /// Post-Quantum [`Capsule`].
+    /// Post-Quantum [`Capsule`]. When `include_proofs` is `true`, automatically
+    /// runs `certify_bundle_proofs` to embed independently verifiable compile-time
+    /// IR interval/finiteness/reduction proof certificates before any caller-supplied
+    /// `extra_proofs`.
     #[cfg(feature = "documents")]
     pub fn pack_capsule(
         &mut self,
         title: Option<&str>,
         parent_world_hash: Option<[u8; 32]>,
         include_sources: bool,
-        proofs: Vec<CapsuleProof>,
+        include_proofs: bool,
+        extra_proofs: Vec<CapsuleProof>,
         keypair: &PqKeyPair,
     ) -> Result<Capsule, String> {
         let default_title = title
@@ -166,6 +184,12 @@ impl Session {
         };
 
         let bundle = self.bundle_default_fonts()?;
+        let mut proofs = if include_proofs {
+            certify_bundle_proofs(&bundle)?
+        } else {
+            Vec::new()
+        };
+        proofs.extend(extra_proofs);
         Capsule::pack_and_sign(bundle, default_title, parent, sources, proofs, keypair)
     }
 }
@@ -292,6 +316,7 @@ output main <- img.out;
                     Some("PQ Demo World"),
                     Some(parent),
                     true,
+                    true,
                     vec![proof.clone()],
                     &kp,
                 )
@@ -305,7 +330,15 @@ output main <- img.out;
             assert_eq!(verified.trust.parent_world_hash, Some(parent));
             assert!(verified.trust.forkable);
             assert_eq!(verified.trust.source_count, 2);
-            assert_eq!(verified.trust.proofs, vec![proof]);
+            assert_eq!(verified.trust.proofs.len(), 2);
+            assert_eq!(verified.trust.proofs[0].kind, IR_PROOF_KIND);
+            assert_eq!(verified.trust.proofs[0].kernel_id, "pq.fill@1");
+            assert!(
+                verified.trust.proofs[0].summary.contains("div_zero=proved"),
+                "auto proof summary: {}",
+                verified.trust.proofs[0].summary
+            );
+            assert_eq!(verified.trust.proofs[1], proof);
             assert_eq!(verified.trust.capabilities, vec!["field.write".to_owned()]);
             assert_eq!(verified.trust.ir_hashes.len(), 1);
 
@@ -411,7 +444,7 @@ output main <- img.out;
         let mut session = sample_scene_session();
         let kp = PqKeyPair::from_seed(SuiteId::MlDsa65, &[0x55; 48]);
         let mut capsule = session
-            .pack_capsule(Some("Spoof Test"), None, false, Vec::new(), &kp)
+            .pack_capsule(Some("Spoof Test"), None, false, false, Vec::new(), &kp)
             .expect("pack");
         capsule.capabilities.clear();
         let digest = capsule.signing_digest();
@@ -420,6 +453,30 @@ output main <- img.out;
         let err = Capsule::verify(&wire).expect_err("spoofed header must be rejected");
         assert!(
             err.contains("capability manifest"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn capsule_verify_rejects_forged_ir_proof_certificate() {
+        let mut session = sample_scene_session();
+        let kp = PqKeyPair::from_seed(SuiteId::MlDsa65, &[0x66; 48]);
+        let mut capsule = session
+            .pack_capsule(Some("Forged Proof"), None, false, true, Vec::new(), &kp)
+            .expect("pack");
+        assert_eq!(capsule.proofs.len(), 1);
+        assert_eq!(capsule.proofs[0].kind, IR_PROOF_KIND);
+
+        // Even if the author signs a tampered proof claim with their own valid
+        // ML-DSA-65 private key, `Capsule::verify` independently re-derives the
+        // IR proof certificate and rejects the forgery.
+        capsule.proofs[0].summary = "div_zero=proved; finite=proved; bounds=out:[0,0]".into();
+        let digest = capsule.signing_digest();
+        capsule.signature = kp.sign(&digest, CAPSULE_SIGN_CTX).expect("re-sign");
+        let wire = capsule.encode();
+        let err = Capsule::verify(&wire).expect_err("forged IR proof must be rejected");
+        assert!(
+            err.contains("does not match verified IR proof"),
             "unexpected error: {err}"
         );
     }

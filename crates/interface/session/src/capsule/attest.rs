@@ -428,4 +428,88 @@ kernel attest.step@1 {
             .is_err()
         );
     }
+
+    #[test]
+    fn dotted_kernel_names_attest_and_verify_identically() {
+        // Regression test: ASCII '.' (46) < '@' (64), so `"foo.grad@1"` sorts
+        // before `"foo@1"` as a string while `KernelId::Ord` puts `"foo@1"`
+        // first. `compute_bundle_manifest` and `ExecutionAttestation::sign`
+        // must agree on canonical `"name@version"` order.
+        let mem = Arc::new(crate::Memory::default());
+        let scene_path = PathBuf::from("/virtual/dotted_attest/scene.esn");
+        let kernel_path = PathBuf::from("/virtual/dotted_attest/kernels/ad.ent");
+        let replay_path = PathBuf::from("/virtual/dotted_attest/tests/run.replay");
+
+        mem.write(
+            &kernel_path,
+            br#"kernel ad.loss@1 {
+    requires { field.write; }
+    output out: Rows<Int>;
+    compute {
+        return element() + 1;
+    }
+}
+
+kernel ad.loss.grad@1 {
+    requires { field.read; field.write; }
+    input prev: Rows<Int>;
+    output out: Rows<Int>;
+    compute {
+        return at(prev, element()) * 2;
+    }
+}
+"#,
+        )
+        .expect("write kernel");
+        mem.write(
+            &scene_path,
+            br#"use "kernels/ad.ent";
+
+node base: ad.loss@1 {
+    domain = 4;
+}
+
+node grad: ad.loss.grad@1 {
+    prev <- base.out;
+    domain = 4;
+}
+
+output main <- grad.out;
+"#,
+        )
+        .expect("write scene");
+        mem.write(
+            &replay_path,
+            b"scene ../scene.esn\nframe 0.0\nexpect grad.out[0] = 2\n",
+        )
+        .expect("write replay");
+
+        let kp = PqKeyPair::from_seed(SuiteId::MlDsa65, &[0x88; 48]);
+        let attest = attest_replay_in(Arc::clone(&mem) as Arc<dyn Store>, &replay_path, &kp, "cpu")
+            .expect("attest dotted kernels on cpu");
+        assert_eq!(attest.ir_hashes.len(), 2);
+        assert_eq!(attest.ir_hashes[0].0, "ad.loss.grad@1");
+        assert_eq!(attest.ir_hashes[1].0, "ad.loss@1");
+
+        let verified_cpu = verify_replay_attestation_in(
+            Arc::clone(&mem) as Arc<dyn Store>,
+            &attest,
+            &replay_path,
+            "cpu",
+        )
+        .expect("verify dotted kernels on cpu");
+        assert_eq!(verified_cpu.end_state_hash, attest.end_state_hash);
+
+        #[cfg(all(feature = "jit", not(target_os = "ios")))]
+        {
+            let verified_jit = verify_replay_attestation_in(
+                Arc::clone(&mem) as Arc<dyn Store>,
+                &attest,
+                &replay_path,
+                "jit",
+            )
+            .expect("verify dotted kernels on jit");
+            assert_eq!(verified_jit.end_state_hash, attest.end_state_hash);
+        }
+    }
 }

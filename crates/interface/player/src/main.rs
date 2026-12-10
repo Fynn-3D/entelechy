@@ -1466,6 +1466,41 @@ impl WindowHooks for DevHooks {
             }
         }
     }
+
+    fn pack_capsule(
+        &mut self,
+        out: PathBuf,
+        key: PathBuf,
+        title: Option<String>,
+        session: &mut Session,
+        play: &mut Play,
+    ) -> Result<String, String> {
+        let disk = entelechy_session::Disk::default();
+        let key_text = <dyn entelechy_session::Store>::read_text(&disk, &key)
+            .map_err(|e| format!("{}: {e}", key.display()))?;
+        let kp = entelechy_session::pq::PqKeyPair::decode_keyfile(&key_text)
+            .map_err(|e| format!("{}: {e}", key.display()))?;
+        let cap = session.pack_capsule(title.as_deref(), None, true, true, Vec::new(), &kp)?;
+        let wire = cap.encode();
+        let verified = entelechy_session::capsule::Capsule::verify(&wire)?;
+        entelechy_session::Store::write(&disk, &out, &wire)
+            .map_err(|e| format!("{}: {e}", out.display()))?;
+        let _ = entelechy_session::capsule::transport::cache_put(&verified, &wire);
+        let parent_note = verified
+            .trust
+            .parent_world_hash
+            .map(|p| format!(" <- ent://{}", entelechy_session::pq::encode_hex(&p[..6])))
+            .unwrap_or_default();
+        let msg = format!(
+            "signed ent://{}{parent_note} · {} proofs · {} B -> {}",
+            verified.trust.world_hash_short(),
+            verified.trust.proofs.len(),
+            wire.len(),
+            out.display()
+        );
+        play.say(msg.clone());
+        Ok(msg)
+    }
 }
 
 struct ServedRunner<'a>(&'a mut WindowRunner<DevHooks>);

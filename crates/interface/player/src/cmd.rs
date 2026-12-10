@@ -145,6 +145,11 @@ const COMMANDS: &[CommandSpec] = &[
         summary: "inspect Post-Quantum capsule signature, WorldHash, capabilities, and sandbox",
     },
     CommandSpec {
+        name: "capsule",
+        usage: "capsule <out.entc> <key.pqkey> [title]",
+        summary: "sign active world into a PQ .entc capsule (auto-links fork parent + IR proofs)",
+    },
+    CommandSpec {
         name: "pause",
         usage: "pause",
         summary: "toggle scene clock pause (f8)",
@@ -185,6 +190,15 @@ pub enum CommandOutcome {
     OpenPath(PathBuf),
     /// Fork the currently loaded PQ capsule's signed sources into a live editable session.
     ForkCapsule(Option<String>),
+    /// Sign the active live editable world into a Post-Quantum `.entc` capsule.
+    PackCapsule {
+        /// Destination `.entc` capsule file path.
+        out: PathBuf,
+        /// Creator `.pqkey` signing key file path.
+        key: PathBuf,
+        /// Optional human-readable world title override.
+        title: Option<String>,
+    },
     /// Close the Player window cleanly.
     Quit,
 }
@@ -594,6 +608,15 @@ impl CommandPalette {
                 self.feedback = None;
                 self.bump();
                 CommandOutcome::ForkCapsule(name)
+            }
+            Ok(DispatchResult::PackCapsule { out, key, title }) => {
+                self.open = false;
+                self.input.clear();
+                self.cursor = 0;
+                self.output_rows = None;
+                self.feedback = None;
+                self.bump();
+                CommandOutcome::PackCapsule { out, key, title }
             }
             Ok(DispatchResult::Quit) => {
                 self.open = false;
@@ -1098,6 +1121,7 @@ impl CommandPalette {
                 Ok(DispatchResult::OpenPath(PathBuf::from(path.trim())))
             }
             "trust" | "pq" => self.cmd_trust(session),
+            "capsule" => self.cmd_capsule(args, session),
             "pause" => {
                 let next = !play.paused();
                 play.pause(next);
@@ -1406,6 +1430,14 @@ impl CommandPalette {
                     quick_exec: None,
                     active: false,
                 },
+                PaletteRow {
+                    primary: "re-sign".to_owned(),
+                    detail: "run `:capsule <out.entc> <key.pqkey> [title]` to sign child world"
+                        .to_owned(),
+                    completion: Some("capsule ".to_owned()),
+                    quick_exec: None,
+                    active: false,
+                },
             ];
             return Ok(DispatchResult::Inspect {
                 banner: format!("forked remix ← ent://{}", &hex[..12]),
@@ -1416,6 +1448,42 @@ impl CommandPalette {
         Ok(DispatchResult::Done(
             "local editable scene (not a signed PQ capsule)".into(),
         ))
+    }
+
+    fn cmd_capsule(&self, args: &[String], session: &Session) -> Result<DispatchResult, String> {
+        if session.capsule_trust().is_some() {
+            return Err(
+                "viewing a read-only signed capsule; run `:fork [name]` first to remix and re-sign"
+                    .into(),
+            );
+        }
+        if args.len() < 2 {
+            return Err("usage: capsule <out.entc> <key.pqkey> [title]".into());
+        }
+        let out = PathBuf::from(&args[0]);
+        let key = PathBuf::from(&args[1]);
+        if out
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_none_or(|e| !e.eq_ignore_ascii_case("entc"))
+        {
+            return Err(format!(
+                "capsule output path must end with `.entc`, got `{}`",
+                args[0]
+            ));
+        }
+        if key
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_none_or(|e| !e.eq_ignore_ascii_case("pqkey"))
+        {
+            return Err(format!(
+                "capsule signing key must end with `.pqkey`, got `{}`",
+                args[1]
+            ));
+        }
+        let title = (args.len() > 2).then(|| args[2..].join(" "));
+        Ok(DispatchResult::PackCapsule { out, key, title })
     }
 
     #[cfg(feature = "documents")]
@@ -2023,6 +2091,11 @@ enum DispatchResult {
     },
     OpenPath(PathBuf),
     ForkCapsule(Option<String>),
+    PackCapsule {
+        out: PathBuf,
+        key: PathBuf,
+        title: Option<String>,
+    },
     Quit,
 }
 
@@ -2357,7 +2430,7 @@ output result <- pic.result;
         let _ = src_session.sync();
         let kp = PqKeyPair::from_seed(SuiteId::MlDsa65, &[0x99; 48]);
         let capsule = src_session
-            .pack_capsule(Some("PQ Cmd Test"), None, true, Vec::new(), &kp)
+            .pack_capsule(Some("PQ Cmd Test"), None, true, true, Vec::new(), &kp)
             .unwrap();
         let wire = capsule.encode();
 
@@ -2391,10 +2464,70 @@ output result <- pic.result;
         );
         assert!(pal.render_panel(&loaded.session, 1280, 720, 2).is_some());
 
+        // `:capsule` is refused while viewing a read-only capsule until forked.
+        pal.open();
+        assert_eq!(
+            pal.execute_line(
+                "capsule child.entc key.pqkey".into(),
+                &mut loaded.session,
+                &mut play
+            ),
+            CommandOutcome::Handled
+        );
+        assert!(
+            pal.feedback
+                .as_ref()
+                .is_some_and(|(msg, is_err)| *is_err && msg.contains(":fork")),
+            "expected :fork hint, got {:?}",
+            pal.feedback
+        );
+
         // `:fork my-remix` emits ForkCapsule so WindowRunner switches into live overlay.
         assert_eq!(
             pal.execute_line("fork my-remix".into(), &mut loaded.session, &mut play),
             CommandOutcome::ForkCapsule(Some("my-remix".into()))
+        );
+
+        // Once forked into a live editable session, `:capsule` emits PackCapsule
+        // and `:trust` surfaces the parent lineage and re-sign action.
+        let parent_hash = loaded.session.capsule_trust().unwrap().world_hash;
+        src_session.set_forked_from(Some(parent_hash));
+        pal.open();
+        assert_eq!(
+            pal.execute_line("trust".into(), &mut src_session, &mut play),
+            CommandOutcome::Handled
+        );
+        let fork_rows = pal.output_rows.as_ref().expect("fork trust rows");
+        assert!(fork_rows.iter().any(|r| r.primary == "forked-from"));
+        assert!(fork_rows.iter().any(|r| r.primary == "re-sign"));
+
+        assert_eq!(
+            pal.execute_line(
+                "capsule remix.entc creator.pqkey My Remix".into(),
+                &mut src_session,
+                &mut play
+            ),
+            CommandOutcome::PackCapsule {
+                out: PathBuf::from("remix.entc"),
+                key: PathBuf::from("creator.pqkey"),
+                title: Some("My Remix".into()),
+            }
+        );
+
+        // Swapped extensions produce a crisp error rather than failing later.
+        pal.open();
+        assert_eq!(
+            pal.execute_line(
+                "capsule creator.pqkey remix.entc".into(),
+                &mut src_session,
+                &mut play
+            ),
+            CommandOutcome::Handled
+        );
+        assert!(
+            pal.feedback
+                .as_ref()
+                .is_some_and(|(msg, is_err)| *is_err && msg.contains(".entc"))
         );
     }
 }

@@ -93,6 +93,9 @@ pub struct EntelechySession {
     /// Stable active backend label (`"gpu"`, `"webgl2"`, `"jit"`, `"cpu"`),
     /// readable without entering `held`.
     backend: CString,
+    /// Verified Post-Quantum `.entc` capsule trust metadata as JSON, populated
+    /// when opened from a signed capsule and immutable for the session lifetime.
+    capsule_trust: Option<CString>,
     /// Last formatted loading detail string from `entelechy_play_loading`,
     /// kept outside `held` so live progress polling never collides with an
     /// in-flight suspended turn.
@@ -494,10 +497,14 @@ fn new_session(
             backend_name
         },
     );
+    let capsule_trust = session
+        .capsule_trust()
+        .map(|trust| c_string(&format_capsule_trust_json(trust)));
     Box::into_raw(Box::new(EntelechySession {
         inside: Cell::new(false),
         progress,
         backend,
+        capsule_trust,
         loading_detail: RefCell::new(CString::default()),
         held: UnsafeCell::new(Held {
             session,
@@ -682,7 +689,7 @@ pub unsafe extern "C" fn entelechy_bundle_wasm(
                     .as_ref()
                     .is_some_and(|(d, l, _)| *d == digest && *l == len);
                 if !reuse {
-                    let bundle = entelechy_session::bundle::Bundle::decode(bytes)?;
+                    let bundle = decode_bundle_or_capsule(bytes)?;
                     let mut validated = Vec::with_capacity(bundle.modules.len());
                     for module in bundle.modules {
                         validated.push(entelechy_ir::validate(module).map_err(|e| e.to_string())?);
@@ -711,7 +718,7 @@ pub unsafe extern "C" fn entelechy_bundle_wasm(
         #[cfg(not(target_arch = "wasm32"))]
         {
             let _ = index;
-            let bundle = entelechy_session::bundle::Bundle::decode(bytes)?;
+            let bundle = decode_bundle_or_capsule(bytes)?;
             for module in bundle.modules {
                 let validated = entelechy_ir::validate(module).map_err(|e| e.to_string())?;
                 let _ = entelechy_ir::account(&validated).map_err(|e| e.to_string())?;
@@ -728,9 +735,10 @@ pub unsafe extern "C" fn entelechy_bundle_wasm(
     }
 }
 
-/// Opens a compiled binary scene bundle (`Bundle::encode`) on `backend`
-/// ("gpu", "jit", or "best"; NULL for "best"); NULL with
-/// `entelechy_open_error` set on failure.
+/// Opens a compiled binary scene bundle (`Bundle::encode`) or Post-Quantum
+/// `.entc` World Capsule on `backend` ("gpu", "jit", or "best"; NULL for
+/// "best"); `.entc` capsules are PQ-verified and zero-trust sandboxed
+/// automatically. NULL with `entelechy_open_error` set on failure.
 ///
 /// # Safety
 /// `data` points to `len` bytes (or may be NULL when `len` is 0); `backend`
@@ -741,12 +749,13 @@ pub unsafe extern "C" fn entelechy_open_bundle(
     len: usize,
     backend: *const c_char,
 ) -> *mut EntelechySession {
-    unsafe { open_bundle_inner(data.cast_mut(), len, backend, false) }
+    unsafe { open_bundle_inner(data.cast_mut(), len, backend, false, false) }
 }
 
-/// Opens a compiled binary scene bundle (`Bundle::encode`) from buffer `data`
-/// allocated by [`entelechy_alloc`], freeing `(data, len)` immediately after
-/// decoding so the session and device uploads reuse its memory.
+/// Opens a compiled binary scene bundle (`Bundle::encode`) or Post-Quantum
+/// `.entc` World Capsule from buffer `data` allocated by [`entelechy_alloc`],
+/// freeing `(data, len)` immediately after decoding/verifying so the session
+/// and device uploads reuse its memory.
 ///
 /// # Safety
 /// `data` is NULL (when `len` is 0) or a pointer returned by
@@ -758,7 +767,158 @@ pub unsafe extern "C" fn entelechy_open_bundle_owned(
     len: usize,
     backend: *const c_char,
 ) -> *mut EntelechySession {
-    unsafe { open_bundle_inner(data, len, backend, true) }
+    unsafe { open_bundle_inner(data, len, backend, true, false) }
+}
+
+/// Verifies a Post-Quantum `.entc` World Capsule (NIST FIPS 204/205 signature,
+/// IR validation, canonical `world_hash`, and IR proof certificates), enforces
+/// the zero-trust sandbox (`SandboxPolicy::zero_trust()`), and opens it on
+/// `backend`. Refuses unsigned bundles; returns NULL with
+/// `entelechy_open_error` set on failure.
+///
+/// # Safety
+/// `data` points to `len` bytes (or may be NULL when `len` is 0); `backend`
+/// is NULL or a NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn entelechy_open_capsule(
+    data: *const u8,
+    len: usize,
+    backend: *const c_char,
+) -> *mut EntelechySession {
+    unsafe { open_bundle_inner(data.cast_mut(), len, backend, false, true) }
+}
+
+/// As [`entelechy_open_capsule`], taking ownership of `data` (from
+/// [`entelechy_alloc`]) and freeing it immediately after verification.
+///
+/// # Safety
+/// `data` is NULL (when `len` is 0) or a pointer returned by
+/// `entelechy_alloc(len)`, not freed yet; ownership passes to this call
+/// whether opening succeeds or fails. `backend` is NULL or NUL-terminated.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn entelechy_open_capsule_owned(
+    data: *mut u8,
+    len: usize,
+    backend: *const c_char,
+) -> *mut EntelechySession {
+    unsafe { open_bundle_inner(data, len, backend, true, true) }
+}
+
+/// Returns verified Post-Quantum `.entc` capsule provenance as a NUL-terminated
+/// JSON object (suite, standard, author fingerprint, `world_hash`, `ent://`
+/// URI, parent hash, capabilities, budget, proof certificates, and sandbox
+/// status), valid for the lifetime of `session`; returns NULL when `session`
+/// is NULL or was not opened from a verified PQ capsule.
+///
+/// # Safety
+/// `session` is NULL or a live session.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn entelechy_capsule_trust_json(
+    session: *const EntelechySession,
+) -> *const c_char {
+    let Some(session) = (unsafe { session.as_ref() }) else {
+        return std::ptr::null();
+    };
+    match &session.capsule_trust {
+        Some(json) => json.as_ptr(),
+        None => std::ptr::null(),
+    }
+}
+
+fn decode_bundle_or_capsule(bytes: &[u8]) -> Result<entelechy_session::bundle::Bundle, String> {
+    if entelechy_session::capsule::is_capsule_bytes(bytes) {
+        let mut verified = entelechy_session::capsule::Capsule::verify(bytes)?;
+        let policy = entelechy_session::capsule::SandboxPolicy::zero_trust();
+        let _ = entelechy_session::capsule::enforce_limits(
+            &policy,
+            &mut verified,
+            entelechy_session::Limits::default(),
+        )?;
+        Ok(verified.bundle)
+    } else {
+        entelechy_session::bundle::Bundle::decode(bytes)
+    }
+}
+
+fn format_capsule_trust_json(trust: &entelechy_session::capsule::CapsuleTrust) -> String {
+    let mut out = String::with_capacity(512);
+    out.push('{');
+    out.push_str("\"suite\":");
+    push_json_str(&mut out, trust.suite.name());
+    out.push_str(",\"standard\":");
+    push_json_str(&mut out, trust.suite.standard());
+    out.push_str(",\"author_fingerprint\":");
+    push_json_str(&mut out, &trust.author_fingerprint);
+    let world_hex = trust.world_hash_hex();
+    out.push_str(",\"world_hash\":");
+    push_json_str(&mut out, &world_hex);
+    out.push_str(",\"uri\":");
+    push_json_str(&mut out, &format!("ent://{world_hex}"));
+    out.push_str(",\"parent_world_hash\":");
+    match trust.parent_world_hash_hex() {
+        Some(parent) => push_json_str(&mut out, &parent),
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"title\":");
+    push_json_str(&mut out, &trust.title);
+    out.push_str(",\"capabilities\":[");
+    for (i, cap) in trust.capabilities.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        push_json_str(&mut out, cap);
+    }
+    out.push_str("],\"max_budget\":");
+    out.push_str(&trust.max_budget.to_string());
+    out.push_str(",\"ir_modules\":");
+    out.push_str(&trust.ir_hashes.len().to_string());
+    out.push_str(",\"proof_count\":");
+    out.push_str(&trust.proofs.len().to_string());
+    out.push_str(",\"proofs\":[");
+    for (i, proof) in trust.proofs.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"kernel_id\":");
+        push_json_str(&mut out, &proof.kernel_id);
+        out.push_str(",\"kind\":");
+        push_json_str(&mut out, &proof.kind);
+        out.push_str(",\"summary\":");
+        push_json_str(&mut out, &proof.summary);
+        out.push('}');
+    }
+    out.push_str("],\"forkable\":");
+    out.push_str(if trust.forkable { "true" } else { "false" });
+    out.push_str(",\"source_count\":");
+    out.push_str(&trust.source_count.to_string());
+    out.push_str(",\"sandboxed\":");
+    out.push_str(if trust.sandboxed { "true" } else { "false" });
+    out.push('}');
+    out
+}
+
+fn push_json_str(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+enum DecodedWorld {
+    Bundle(Box<entelechy_session::bundle::Bundle>),
+    Capsule(Box<entelechy_session::capsule::VerifiedCapsule>),
 }
 
 unsafe fn open_bundle_inner(
@@ -766,6 +926,7 @@ unsafe fn open_bundle_inner(
     len: usize,
     backend: *const c_char,
     owned: bool,
+    capsule_only: bool,
 ) -> *mut EntelechySession {
     struct OwnedAllocation {
         ptr: *mut u8,
@@ -788,28 +949,47 @@ unsafe fn open_bundle_inner(
         std::ptr::null_mut()
     };
     if data.is_null() && len > 0 {
-        return set_error("entelechy_open_bundle needs bundle bytes".to_owned());
+        return set_error(if capsule_only {
+            "entelechy_open_capsule needs capsule bytes".to_owned()
+        } else {
+            "entelechy_open_bundle needs bundle bytes".to_owned()
+        });
     }
     let backend = unsafe { text(backend) }.unwrap_or("best");
     let turns = cfg!(all(target_arch = "wasm32", target_os = "unknown"));
     let made = catch_unwind(AssertUnwindSafe(|| {
-        let bundle = {
+        let decoded = {
             let bytes = if len == 0 {
                 &[][..]
             } else {
                 unsafe { std::slice::from_raw_parts(data.cast_const(), len) }
             };
-            entelechy_session::bundle::Bundle::decode(bytes)
+            if capsule_only || entelechy_session::capsule::is_capsule_bytes(bytes) {
+                entelechy_session::capsule::Capsule::verify(bytes)
+                    .map(|v| DecodedWorld::Capsule(Box::new(v)))
+            } else {
+                entelechy_session::bundle::Bundle::decode(bytes)
+                    .map(|b| DecodedWorld::Bundle(Box::new(b)))
+            }
         };
         drop(guard.take());
-        let bundle = bundle?;
-        let loaded = Session::open_bundle(
-            bundle,
-            backend,
-            entelechy_session::Limits::default(),
-            waiting(),
-            turns,
-        )?;
+        let loaded = match decoded? {
+            DecodedWorld::Capsule(verified) => Session::open_verified_capsule(
+                *verified,
+                backend,
+                entelechy_session::Limits::default(),
+                waiting(),
+                turns,
+                &entelechy_session::capsule::SandboxPolicy::zero_trust(),
+            )?,
+            DecodedWorld::Bundle(bundle) => Session::open_bundle(
+                *bundle,
+                backend,
+                entelechy_session::Limits::default(),
+                waiting(),
+                turns,
+            )?,
+        };
         let mut play = entelechy_session::play::Play::new(clock);
         for passed in loaded.passed_over {
             play.say(format!("backend passed over: {passed}"));
@@ -1662,5 +1842,141 @@ mod tests {
         unsafe { entelechy_close(s2) };
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "full")]
+    #[test]
+    fn pq_capsule_verifies_sandboxes_and_reports_trust_through_c_abi() {
+        let mem = std::sync::Arc::new(entelechy_session::Memory::default());
+        let root = std::path::PathBuf::from("/virtual/ffi_pq/scene.esn");
+        let kernel = std::path::PathBuf::from("/virtual/ffi_pq/kernels/k.ent");
+        entelechy_session::Store::write(
+            mem.as_ref(),
+            &kernel,
+            br#"kernel ffipq.k@1 {
+    requires { field.write; }
+    output result: Image;
+    compute { return vec4(0.2, 0.4, 0.8, 1.0); }
+}
+"#,
+        )
+        .unwrap();
+        entelechy_session::Store::write(
+            mem.as_ref(),
+            &root,
+            b"use \"kernels/k.ent\";\nnode n: ffipq.k@1 { domain = vec2(4, 4); }\noutput picture <- n.result;\n",
+        )
+        .unwrap();
+
+        let built = entelechy_session::Session::build(
+            "cpu",
+            entelechy_session::Limits::default(),
+            entelechy_session::Wait::blocking(),
+        )
+        .unwrap();
+        let mut docs = entelechy_session::Session::open_in(mem, &root, None, built.runtime);
+        let _ = docs.sync();
+        let kp = entelechy_session::pq::PqKeyPair::from_seed(
+            entelechy_session::pq::SuiteId::MlDsa65,
+            &[0x5a; 48],
+        );
+        let wire = docs
+            .pack_capsule(Some("FFI PQ World"), None, true, true, Vec::new(), &kp)
+            .unwrap()
+            .encode();
+        let raw_bundle = docs.bundle_default_fonts().unwrap().encode();
+
+        let jit = CString::new("jit").unwrap();
+
+        // 1. Valid `.entc` opens via `entelechy_open_capsule`, reports JSON trust + IR proof,
+        //    and evaluates a frame cleanly.
+        let s = unsafe { entelechy_open_capsule(wire.as_ptr(), wire.len(), jit.as_ptr()) };
+        assert!(!s.is_null(), "{}", unsafe {
+            CStr::from_ptr(entelechy_open_error()).to_string_lossy()
+        });
+        let trust_ptr = unsafe { entelechy_capsule_trust_json(s) };
+        assert!(!trust_ptr.is_null());
+        let trust_json = unsafe { CStr::from_ptr(trust_ptr) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            trust_json.contains("\"suite\":\"ml-dsa-65\""),
+            "{trust_json}"
+        );
+        assert!(
+            trust_json.contains("\"standard\":\"NIST FIPS 204\""),
+            "{trust_json}"
+        );
+        assert!(
+            trust_json.contains("\"title\":\"FFI PQ World\""),
+            "{trust_json}"
+        );
+        assert!(trust_json.contains("\"sandboxed\":true"), "{trust_json}");
+        assert!(trust_json.contains("\"proof_count\":1"), "{trust_json}");
+        assert!(
+            trust_json.contains("ir-interval-certificate"),
+            "{trust_json}"
+        );
+        assert_eq!(unsafe { entelechy_play_frame(s, 16.0, 16.0, 1.0, 0.0) }, 0);
+        unsafe { entelechy_close(s) };
+
+        // 2. Owned allocation path (`entelechy_open_capsule_owned`) works and frees buffer.
+        let owned_buf = entelechy_alloc(wire.len());
+        assert!(!owned_buf.is_null());
+        unsafe { std::ptr::copy_nonoverlapping(wire.as_ptr(), owned_buf, wire.len()) };
+        let s_owned = unsafe { entelechy_open_capsule_owned(owned_buf, wire.len(), jit.as_ptr()) };
+        assert!(!s_owned.is_null());
+        assert!(!unsafe { entelechy_capsule_trust_json(s_owned) }.is_null());
+        unsafe { entelechy_close(s_owned) };
+
+        // 3. `entelechy_open_bundle` transparently verifies `.entc` and returns NULL trust on raw bundle.
+        let s_via_bundle =
+            unsafe { entelechy_open_bundle(wire.as_ptr(), wire.len(), jit.as_ptr()) };
+        assert!(!s_via_bundle.is_null());
+        assert!(!unsafe { entelechy_capsule_trust_json(s_via_bundle) }.is_null());
+        unsafe { entelechy_close(s_via_bundle) };
+
+        let s_raw =
+            unsafe { entelechy_open_bundle(raw_bundle.as_ptr(), raw_bundle.len(), jit.as_ptr()) };
+        assert!(!s_raw.is_null());
+        assert!(unsafe { entelechy_capsule_trust_json(s_raw) }.is_null());
+        unsafe { entelechy_close(s_raw) };
+
+        // 4. `entelechy_open_capsule` refuses raw unsigned bundle bytes.
+        let bad_raw =
+            unsafe { entelechy_open_capsule(raw_bundle.as_ptr(), raw_bundle.len(), jit.as_ptr()) };
+        assert!(bad_raw.is_null());
+
+        // 5. A 1-bit tamper in the `.entc` capsule is rejected by PQ verification.
+        let mut tampered = wire.clone();
+        let mid = tampered.len() / 2;
+        tampered[mid] ^= 0x01;
+        let bad_tamper =
+            unsafe { entelechy_open_capsule(tampered.as_ptr(), tampered.len(), jit.as_ptr()) };
+        assert!(bad_tamper.is_null());
+
+        // 6. A signed capsule requesting `clipboard.read` is rejected by zero-trust sandbox.
+        let mut clip_bundle = docs.bundle_default_fonts().unwrap();
+        clip_bundle
+            .feeds
+            .push(("clip_in".into(), "clipboard".into()));
+        let clip_wire = entelechy_session::capsule::Capsule::pack_and_sign(
+            clip_bundle,
+            "Clipboard Probe".into(),
+            None,
+            Vec::new(),
+            Vec::new(),
+            &kp,
+        )
+        .unwrap()
+        .encode();
+        let bad_clip =
+            unsafe { entelechy_open_capsule(clip_wire.as_ptr(), clip_wire.len(), jit.as_ptr()) };
+        assert!(bad_clip.is_null());
+        let err_msg = unsafe { CStr::from_ptr(entelechy_open_error()) }
+            .to_string_lossy()
+            .into_owned();
+        assert!(err_msg.contains("clipboard.read"), "{err_msg}");
     }
 }

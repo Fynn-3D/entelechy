@@ -119,14 +119,29 @@ void entelechy_files_free(EntelechyFiles *files);
  * reading no disk. */
 EntelechySession *entelechy_open_files(EntelechyFiles *files, const char *scene, const char *backend);
 /* Opens a compiled binary scene bundle (`len` bytes at `data`, written by
- * Bundle::encode) on `backend` ("gpu", "jit", or "best"; NULL for "best"),
- * with no compiler or document store. NULL with entelechy_open_error() set on
- * failure. */
+ * Bundle::encode) or a Post-Quantum `.entc` World Capsule on `backend` ("gpu",
+ * "jit", or "best"; NULL for "best"), with no compiler or document store.
+ * `.entc` capsules are PQ-verified and zero-trust sandboxed automatically.
+ * NULL with entelechy_open_error() set on failure. */
 EntelechySession *entelechy_open_bundle(const uint8_t *data, size_t len, const char *backend);
 /* As entelechy_open_bundle, taking ownership of `data` (from
  * entelechy_alloc) and freeing it once decoded so the session opens into the
  * same memory. */
 EntelechySession *entelechy_open_bundle_owned(uint8_t *data, size_t len, const char *backend);
+/* Verifies a Post-Quantum `.entc` World Capsule (NIST FIPS 204/205 signature,
+ * IR validation, canonical world_hash, and embedded IR proof certificates),
+ * enforces the zero-trust sandbox, and opens it on `backend`. Refuses unsigned
+ * bundles; returns NULL with entelechy_open_error() set on failure. */
+EntelechySession *entelechy_open_capsule(const uint8_t *data, size_t len, const char *backend);
+/* As entelechy_open_capsule, taking ownership of `data` (from
+ * entelechy_alloc) and freeing it immediately after verification. */
+EntelechySession *entelechy_open_capsule_owned(uint8_t *data, size_t len, const char *backend);
+/* Verified Post-Quantum `.entc` capsule provenance as a JSON object (suite,
+ * standard, author_fingerprint, world_hash, uri, parent_world_hash, title,
+ * capabilities, max_budget, ir_modules, proof_count, proofs, forkable,
+ * source_count, sandboxed), valid for the lifetime of `session`; returns NULL
+ * when `session` is NULL or was not opened from a verified PQ capsule. */
+const char *entelechy_capsule_trust_json(const EntelechySession *session);
 /* Compiles the `index`-th static, position-independent WebAssembly Kernel
  * module of a binary scene bundle (`len` bytes at `data`) for this
  * WebAssembly build's helper table, writing its byte length to `*out_len` and

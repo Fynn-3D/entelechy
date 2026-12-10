@@ -85,6 +85,7 @@ pub fn capsule(args: &[String]) -> Result<(), String> {
     let mut parent_hash: Option<[u8; 32]> = None;
     let mut title: Option<String> = None;
     let mut include_sources = true;
+    let mut include_proofs = true;
     let mut store_in_cache = false;
 
     let mut iter = args.iter();
@@ -126,6 +127,7 @@ pub fn capsule(args: &[String]) -> Result<(), String> {
                 title = Some(t.clone());
             }
             "--no-source" => include_sources = false,
+            "--no-proofs" => include_proofs = false,
             "--cache" => store_in_cache = true,
             other if !other.starts_with("--") => {
                 if scene.is_some() {
@@ -167,6 +169,7 @@ pub fn capsule(args: &[String]) -> Result<(), String> {
         title.as_deref(),
         parent_hash,
         include_sources,
+        include_proofs,
         Vec::new(),
         &keypair,
     )?;
@@ -199,6 +202,7 @@ pub fn capsule(args: &[String]) -> Result<(), String> {
         println!("parent:      ent://{parent}");
     }
     println!("modules:     {}", verified.trust.ir_hashes.len());
+    println!("proofs:      {}", verified.trust.proofs.len());
     println!("capabilities:{}", format_list(&verified.trust.capabilities));
     println!("max-budget:  {}", verified.trust.max_budget);
     println!(
@@ -298,6 +302,18 @@ pub fn verify(args: &[String]) -> Result<(), String> {
                 .iter()
                 .map(|(k, v)| (k.clone(), serde_json::Value::String(v.to_hex())))
                 .collect();
+            let proofs_json: Vec<serde_json::Value> = t
+                .proofs
+                .iter()
+                .map(|p| {
+                    serde_json::json!({
+                        "kernel_id": p.kernel_id,
+                        "kind": p.kind,
+                        "summary": p.summary,
+                        "digest": encode_hex(&p.digest),
+                    })
+                })
+                .collect();
             let obj = serde_json::json!({
                 "kind": "capsule",
                 "verified": true,
@@ -313,6 +329,7 @@ pub fn verify(args: &[String]) -> Result<(), String> {
                 "capabilities": t.capabilities,
                 "max_budget": t.max_budget,
                 "proof_count": t.proofs.len(),
+                "proofs": proofs_json,
                 "forkable": t.forkable,
                 "source_count": t.source_count,
                 "zero_trust_ok": zero_trust_ok,
