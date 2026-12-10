@@ -197,9 +197,12 @@ off the frames and swaps in when ready, and any compile or evaluation
 fault is shown directly on the canvas until the next working frame.
 Without `<scene.esn>` (or `--replay`), it opens an empty `0 Hz` resting
 stage: `Cmd+O` (`Ctrl+O` elsewhere, when `--folder` is not set) chooses a
-`.esn` or `.replay` file, and dropping a `.esn`, `.replay` or project
-folder onto the window switches to it in place over the same warm
-backend. It takes `run`'s `--library`,
+`.esn`, `.entc` (Post-Quantum World Capsule), or `.replay` file, and dropping a
+`.esn`, `.entc`, `.replay`, or project folder onto the window switches to it in
+place over the same warm backend. Opening a `.entc` file, `ent://<world_hash>`,
+or `http(s)://.../*.entc` URL verifies its NIST Post-Quantum signature and
+enforces the zero-trust sandbox (`:trust` inspects full provenance; `:fork
+[name]` unpacks signed sources into a live editable in-memory overlay). It takes `run`'s `--library`,
 `--input`, `--output`, `--backend`, `--memory`, `--work`, `--small`,
 `--allow` and `--grant`, and:
 
@@ -229,6 +232,26 @@ clears), F5 resets state, F6 cycles the preview
 through the nodes, F8 holds the scene's time and F9 or F7 steps it, F10
 shows the frame's data (`frame`, `cpu`, `wait`, `gpu`, nodes, memory,
 the nodes that waited for the device, and the busiest nodes on it). Every other key is the scene's.
+
+## Post-Quantum World Capsules and Attestations
+
+```sh
+entelechy keygen --suite ml-dsa-65 --out creator.pqkey
+entelechy capsule examples/life/scene.esn --key creator.pqkey --out life.entc --cache
+entelechy verify life.entc
+entelechy player life.entc
+entelechy attest examples/life/tests/blinker.replay --key creator.pqkey --out blinker.entattest
+entelechy verify blinker.entattest --replay examples/life/tests/blinker.replay --backend cpu
+```
+
+Signs compiled scenes as content-addressed `.entc` Post-Quantum World Capsules
+and deterministic `.replay` runs as `.entattest` execution proofs using
+zero-dependency pure-Rust NIST FIPS 204 (`ml-dsa-65`) and NIST FIPS 205
+(`slh-dsa-128s`, `slh-dsa-128f`). `entelechy verify` checks the Post-Quantum
+signature, validates every embedded IR module, and re-derives `world_hash`,
+`IrHash` list, capabilities, and work budget against the signed header. Remote
+`http(s)://` capsule fetches support a protocol-agnostic HTTP 402 hook via
+`ENTELECHY_402_HELPER` without embedding wallets or payment SDKs.
 
 ## Replay tests
 

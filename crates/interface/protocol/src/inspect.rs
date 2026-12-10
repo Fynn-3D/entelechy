@@ -12,10 +12,15 @@ use crate::wire::{failure, graph_json, manifest_json};
 pub(crate) fn status(session: &Session) -> Result<Json, Json> {
     let cache = entelechy_session::ir_cache::stats();
     let prepared = session.runtime().prepared_cache_stats();
+    let scene_label = if let Some(trust) = session.capsule_trust() {
+        format!("ent://{}", trust.world_hash_hex())
+    } else {
+        session.root().display().to_string()
+    };
     let mut out = json!({
         "versions": versions(),
         "backend": session.runtime().backend_name(),
-        "scene": session.root().display().to_string(),
+        "scene": scene_label,
         "watched": session.watched().iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
         "kernels": session.runtime().kernels().filter(|v| v.native().is_none()).count(),
         "natives": session.runtime().kernels().filter(|v| v.native().is_some()).count(),
@@ -59,6 +64,30 @@ pub(crate) fn status(session: &Session) -> Result<Json, Json> {
     }
     if let Some(organ) = session.organ_info() {
         out["organ"] = crate::organ::organ_info_json(organ, &session.overlay_relative_paths());
+    }
+    if let Some(trust) = session.capsule_trust() {
+        out["capsule"] = json!({
+            "suite": trust.suite.name(),
+            "standard": trust.suite.standard(),
+            "author_fingerprint": trust.author_fingerprint,
+            "world_hash": trust.world_hash_hex(),
+            "uri": format!("ent://{}", trust.world_hash_hex()),
+            "parent_world_hash": trust.parent_world_hash_hex(),
+            "title": trust.title,
+            "capabilities": trust.capabilities,
+            "max_budget": trust.max_budget,
+            "ir_modules": trust.ir_hashes.len(),
+            "proof_count": trust.proofs.len(),
+            "forkable": trust.forkable,
+            "source_count": trust.source_count,
+            "sandboxed": trust.sandboxed,
+        });
+    }
+    if let Some(parent) = session.forked_from() {
+        out["forked_from"] = json!(format!(
+            "ent://{}",
+            entelechy_session::pq::encode_hex(&parent)
+        ));
     }
     Ok(out)
 }

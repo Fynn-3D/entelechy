@@ -637,6 +637,111 @@ demand via the `open` and `attach` tools. See docs/PROTOCOL.md.",
             ),
             passes: false,
         },
+        Command {
+            name: "keygen",
+            args: "",
+            summary: "Generate a Post-Quantum creator signing keypair (NIST FIPS 204 / 205).",
+            doc: "\
+Generate a fresh Post-Quantum creator keypair using OS cryptographic entropy.
+Supported suites: `ml-dsa-65` (NIST FIPS 204, default), `slh-dsa-128s`
+(NIST FIPS 205 compact hash-based), and `slh-dsa-128f` (NIST FIPS 205 fast
+hash-based). With --out, writes a self-describing `.pqkey` file (0600 on Unix).",
+            flags: vec![
+                valued(
+                    "--suite",
+                    "ml-dsa-65|slh-dsa-128s|slh-dsa-128f",
+                    "Post-quantum signature suite (ml-dsa-65 by default).",
+                ),
+                valued(
+                    "--out",
+                    "<file.pqkey>",
+                    "Writes the keypair to a `.pqkey` file instead of stdout.",
+                ),
+            ],
+            passes: false,
+        },
+        Command {
+            name: "capsule",
+            args: "<scene.esn> --key <file.pqkey>",
+            summary: "Compile and Post-Quantum sign a scene into a `.entc` World Capsule.",
+            doc: "\
+Compile a scene into a standalone binary bundle, compute its canonical semantic
+`world_hash` and `IrHash` manifest, attach signed project sources for `:fork`
+(unless --no-source is set), and sign the capsule with a Post-Quantum creator key.
+With --cache, stores the verified capsule in the local `ent://<world_hash>` cache.",
+            flags: vec![
+                valued("--key", "<file.pqkey>", "Post-quantum creator signing key file."),
+                valued(
+                    "--out",
+                    "<world.entc>",
+                    "Output capsule path (defaults to `<scene>.entc`).",
+                ),
+                valued(
+                    "--parent",
+                    "<world_hash>",
+                    "Optional parent `world_hash` (or `ent://<hash>`) recording fork lineage.",
+                ),
+                valued("--title", "<name>", "Human-readable world title."),
+                switch(
+                    "--no-source",
+                    "Omit signed project sources (produces a non-forkable executable capsule).",
+                ),
+                switch(
+                    "--cache",
+                    "Also store the verified capsule in the local `ent://` content-addressed cache.",
+                ),
+            ],
+            passes: false,
+        },
+        Command {
+            name: "verify",
+            args: "<world.entc|ent://hash|http(s)://...|file.entattest>",
+            summary: "Verify a Post-Quantum World Capsule or Deterministic Execution Attestation.",
+            doc: "\
+Verify a `.entc` capsule (local file, `ent://<world_hash>`, or `http(s)://` URL):
+checks the NIST Post-Quantum signature, validates every embedded IR module,
+re-derives and compares `world_hash`, `IrHash` list, capabilities, and budget,
+and reports zero-trust sandbox compatibility. For a `.entattest` file, verifies
+its PQ signature and—when --replay is given—re-executes the replay to confirm a
+bit-identical final state hash.",
+            flags: vec![
+                valued(
+                    "--replay",
+                    "<file.replay>",
+                    "Re-execute this replay against a `.entattest` file to verify bit-exact state.",
+                ),
+                valued(
+                    "--backend",
+                    "jit|cpu",
+                    "Deterministic backend used with --replay (jit by default).",
+                ),
+                switch("--json", "Emit structured JSON instead of human-readable lines."),
+            ],
+            passes: false,
+        },
+        Command {
+            name: "attest",
+            args: "<file.replay> --key <file.pqkey>",
+            summary: "Run a replay deterministically and emit a Post-Quantum `.entattest` proof.",
+            doc: "\
+Run `<file.replay>` on a bit-exact deterministic backend (`jit` by default, or
+`cpu`), verify that all expectations pass, hash the canonical world identity and
+final committed `<~` states + outputs, and sign a portable `.entattest` document.",
+            flags: vec![
+                valued("--key", "<file.pqkey>", "Post-quantum creator signing key file."),
+                valued(
+                    "--out",
+                    "<file.entattest>",
+                    "Output path (`-` for stdout; defaults to `<replay>.entattest`).",
+                ),
+                valued(
+                    "--backend",
+                    "jit|cpu",
+                    "Deterministic backend (jit by default).",
+                ),
+            ],
+            passes: false,
+        },
     ]
 }
 

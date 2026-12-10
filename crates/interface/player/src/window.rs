@@ -136,7 +136,7 @@ pub trait WindowHooks: Sized {
         false
     }
 
-    /// Opens a `.esn`, `.replay`, or project folder requested via the
+    /// Opens a `.esn`, `.replay`, `.entc`, URI, or project folder requested via the
     /// interactive command bar (`:open <path>`); returns true if switched.
     fn open_path(
         &mut self,
@@ -146,6 +146,18 @@ pub trait WindowHooks: Sized {
         view: View,
     ) -> bool {
         self.drop_path(path, session, play, view)
+    }
+
+    /// Forks the currently loaded PQ capsule's signed source documents into a
+    /// live editable session overlay (`:fork [name]`); returns true if switched.
+    fn fork_capsule(
+        &mut self,
+        _name: Option<String>,
+        _session: &mut Session,
+        _play: &mut Play,
+        _view: View,
+    ) -> bool {
+        false
     }
 }
 
@@ -2063,6 +2075,19 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                                     let view = self.view();
                                     if self.hooks.open_path(
                                         path,
+                                        &mut self.session,
+                                        &mut self.play,
+                                        view,
+                                    ) {
+                                        self.after_scene_switch();
+                                    } else {
+                                        self.say();
+                                    }
+                                }
+                                crate::cmd::CommandOutcome::ForkCapsule(name) => {
+                                    let view = self.view();
+                                    if self.hooks.fork_capsule(
+                                        name,
                                         &mut self.session,
                                         &mut self.play,
                                         view,

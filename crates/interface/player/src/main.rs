@@ -126,6 +126,7 @@ struct Options {
     show_while_building: bool,
     replay: Option<entelechy_session::replay::Replay>,
     organ: Option<String>,
+    capsule: Option<String>,
     organs: Vec<PathBuf>,
     pointer_mode: PointerMode,
     folder: Vec<String>,
@@ -137,6 +138,13 @@ enum Target {
     Scene(PathBuf),
     OverlayScene(PathBuf),
     Organ(String),
+    Capsule(String),
+    ForkedCapsule {
+        sources: Vec<(String, String)>,
+        parent_world_hash: [u8; 32],
+        title: String,
+        fork_name: Option<String>,
+    },
     Replay(entelechy_session::replay::Replay),
 }
 
@@ -162,6 +170,27 @@ impl Target {
                     .unwrap_or(spec);
                 Some(label.to_owned())
             }
+            Self::Capsule(spec) => {
+                if let Some(rest) = spec.strip_prefix("ent://") {
+                    let short = &rest[..rest.len().min(12)];
+                    return Some(format!("ent://{short}"));
+                }
+                let p = Path::new(spec);
+                let label = p
+                    .file_stem()
+                    .or_else(|| p.file_name())
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(spec);
+                Some(label.to_owned())
+            }
+            Self::ForkedCapsule {
+                title, fork_name, ..
+            } => Some(
+                fork_name
+                    .as_deref()
+                    .map(|n| format!("fork:{n}"))
+                    .unwrap_or_else(|| format!("fork:{title}")),
+            ),
             Self::Replay(replay) => replay
                 .scene
                 .parent()
@@ -207,7 +236,25 @@ fn resolve_scene_in_dir(dir: &Path) -> Result<PathBuf, String> {
     }
 }
 
+fn resolve_spec_target(raw: &str) -> Result<Target, String> {
+    let trimmed = raw.trim();
+    if entelechy_session::capsule::transport::WorldUri::is_capsule_target(trimmed) {
+        if !entelechy_session::capsule::transport::WorldUri::is_remote_or_ent(trimmed)
+            && !Path::new(trimmed).exists()
+        {
+            return Err(format!("{trimmed}: capsule file does not exist"));
+        }
+        return Ok(Target::Capsule(trimmed.to_owned()));
+    }
+    resolve_path_target(Path::new(trimmed))
+}
+
 fn resolve_path_target(path: &Path) -> Result<Target, String> {
+    if let Some(raw) = path.to_str()
+        && entelechy_session::capsule::transport::WorldUri::is_remote_or_ent(raw)
+    {
+        return Ok(Target::Capsule(raw.trim().to_owned()));
+    }
     if !path.exists() {
         return Err(format!("{}: path does not exist", path.display()));
     }
@@ -218,6 +265,9 @@ fn resolve_path_target(path: &Path) -> Result<Target, String> {
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or_default();
+    if ext.eq_ignore_ascii_case("entc") {
+        return Ok(Target::Capsule(path.display().to_string()));
+    }
     if ext.eq_ignore_ascii_case("replay") {
         return load_replay_file(path).map(Target::Replay);
     }
@@ -245,7 +295,7 @@ fn resolve_path_target(path: &Path) -> Result<Target, String> {
         }
     }
     Err(format!(
-        "{}: expected a .esn scene, .replay file, or project folder",
+        "{}: expected a .esn scene, .entc PQ capsule, .replay file, or project folder",
         path.display()
     ))
 }
@@ -355,6 +405,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         show_while_building: false,
         replay: None,
         organ: None,
+        capsule: None,
         organs: entelechy_protocol::organ::environment_organs(),
         pointer_mode: PointerMode::Free,
         folder: Vec::new(),
@@ -418,15 +469,23 @@ fn parse(args: &[String]) -> Result<Options, String> {
     }
     if options.replay.is_none()
         && options.organ.is_none()
+        && options.capsule.is_none()
         && let Some(given) = options.session.scene.clone()
-        && (given.is_dir()
+        && (given
+            .to_str()
+            .is_some_and(entelechy_session::capsule::transport::WorldUri::is_capsule_target)
+            || given.is_dir()
             || given.extension().and_then(|e| e.to_str()).is_some_and(|e| {
                 e.eq_ignore_ascii_case("replay")
                     || e.eq_ignore_ascii_case("ent")
                     || e.eq_ignore_ascii_case("json")
             }))
     {
-        match resolve_path_target(&given)? {
+        let resolved = given
+            .to_str()
+            .map(resolve_spec_target)
+            .unwrap_or_else(|| resolve_path_target(&given))?;
+        match resolved {
             Target::Scene(scene) | Target::OverlayScene(scene) => {
                 options.session.scene = Some(scene)
             }
@@ -434,16 +493,22 @@ fn parse(args: &[String]) -> Result<Options, String> {
                 options.session.scene = None;
                 options.organ = Some(spec);
             }
+            Target::Capsule(spec) => {
+                options.session.scene = None;
+                options.capsule = Some(spec);
+            }
             Target::Replay(replay) => {
                 options.session.scene = None;
                 options.replay = Some(replay);
             }
-            Target::EmptyStage => {}
+            Target::EmptyStage | Target::ForkedCapsule { .. } => {}
         }
     }
     if !options.extra_scenes.is_empty() {
-        if options.replay.is_some() || options.organ.is_some() {
-            return Err("multiple scenes cannot be combined with --replay or --organ".into());
+        if options.replay.is_some() || options.organ.is_some() || options.capsule.is_some() {
+            return Err(
+                "multiple scenes cannot be combined with --replay, --organ, or a PQ capsule".into(),
+            );
         }
         let mut resolved_extras = Vec::with_capacity(options.extra_scenes.len());
         for extra in &options.extra_scenes {
@@ -489,9 +554,9 @@ fn listed(text: &str) -> Vec<String> {
 
 fn empty_stage_prompt() -> &'static str {
     if cfg!(target_os = "macos") {
-        "cmd+o or drop a .esn / .replay"
+        "cmd+o or drop a .esn / .entc / .replay"
     } else {
-        "ctrl+o or drop a .esn / .replay"
+        "ctrl+o or drop a .esn / .entc / .replay"
     }
 }
 
@@ -520,7 +585,7 @@ impl Drop for PendingLoad {
 }
 
 struct StageEnv {
-    warm: Warm,
+    warm: Arc<Warm>,
     backend_name: &'static str,
     base_options: entelechy_session::SessionOptions,
     organ_dirs: Vec<PathBuf>,
@@ -593,8 +658,10 @@ impl StageEnv {
         }
         let mut replay_to_run = None;
         let mut organ_info = None;
+        let mut forked_from = None;
         let store: Arc<dyn Store> = match target {
             Target::EmptyStage => unreachable!("empty stage uses open_empty"),
+            Target::Capsule(_) => unreachable!("capsule uses spawn_capsule_load"),
             Target::Scene(path) => {
                 session_options.packages =
                     discover_packages(&session_options.packages, Some(&path));
@@ -623,6 +690,23 @@ impl StageEnv {
                 organ_info = Some(prepared.info);
                 prepared.store
             }
+            Target::ForkedCapsule {
+                sources,
+                parent_world_hash,
+                fork_name,
+                ..
+            } => {
+                session_options.packages = discover_packages(&session_options.packages, None);
+                let (kept, root_scene) = entelechy_session::capsule::materialize_fork_overlay(
+                    &sources,
+                    parent_world_hash,
+                    fork_name.as_deref(),
+                    session_options.store(),
+                )?;
+                session_options.scene = Some(root_scene);
+                forked_from = Some(parent_world_hash);
+                kept
+            }
             Target::Replay(replay) => {
                 if !from_cli || session_options.scene.is_none() {
                     session_options.scene = Some(replay.scene.clone());
@@ -641,6 +725,9 @@ impl StageEnv {
         if let Some(info) = organ_info {
             session.set_organ_info(Some(info));
         }
+        if let Some(parent) = forked_from {
+            session.set_forked_from(Some(parent));
+        }
         if let Some(replay) = &replay_to_run {
             entelechy_session::replay::allow_on(replay, &mut session)?;
         }
@@ -649,6 +736,106 @@ impl StageEnv {
         }
         session.show_while_building(self.show_while_building && replay_to_run.is_none());
         Ok((session, replay_to_run))
+    }
+
+    fn spawn_capsule_load(
+        &self,
+        spec: String,
+        title: String,
+        from_cli: bool,
+        keep_hud: bool,
+        warm_view: View,
+        label: Option<PathBuf>,
+    ) -> Result<PendingLoad, String> {
+        let warm = Arc::clone(&self.warm);
+        let requested_limits = self.base_options.limits;
+        let progress = Progress::default();
+        let fusing = Arc::new(AtomicBool::new(false));
+        let fusing_worker = Arc::clone(&fusing);
+        let go = Arc::new(AtomicBool::new(false));
+        let go_worker = Arc::clone(&go);
+        let aborted = Arc::new(AtomicBool::new(false));
+        let aborted_worker = Arc::clone(&aborted);
+        let (sender, receiver) = channel();
+        std::thread::Builder::new()
+            .name("entelechy-capsule-load".into())
+            .spawn(move || {
+                let waited = Instant::now();
+                while !go_worker.load(Ordering::Acquire)
+                    && waited.elapsed() < Duration::from_millis(500)
+                {
+                    std::thread::sleep(Duration::from_millis(4));
+                }
+                if aborted_worker.load(Ordering::Acquire) {
+                    return;
+                }
+                let result = (|| -> Result<LoadedScene, String> {
+                    let uri = entelechy_session::capsule::transport::WorldUri::parse(&spec)?;
+                    let bytes = match entelechy_session::capsule::transport::fetch_capsule(&uri)? {
+                        entelechy_session::capsule::transport::FetchOutcome::Ready(bytes) => bytes,
+                        entelechy_session::capsule::transport::FetchOutcome::PaymentRequired(
+                            ch,
+                        ) => {
+                            return Err(ch.summary());
+                        }
+                    };
+                    let mut verified = entelechy_session::capsule::Capsule::verify(&bytes)?;
+                    let _ = entelechy_session::capsule::transport::cache_put(&verified, &bytes);
+                    let policy = entelechy_session::capsule::SandboxPolicy::zero_trust();
+                    let clamped = policy.enforce(&mut verified, requested_limits)?;
+                    let trust_summary = format!(
+                        "verified PQ capsule `{}` {} · ent://{}",
+                        verified.trust.title,
+                        verified.trust.badge_label(),
+                        verified.trust.world_hash_short()
+                    );
+                    eprintln!("{trust_summary}");
+                    let runtime = warm.runtime_with_limits(clamped);
+                    let (mut session, said) = Session::open_capsule_on(runtime, verified, false)?;
+                    for line in said {
+                        eprintln!("{line}");
+                    }
+                    if aborted_worker.load(Ordering::Acquire) {
+                        return Err("aborted".into());
+                    }
+                    let mut initial_size = None;
+                    let mut play = Play::new(clock);
+                    fusing_worker.store(true, Ordering::Release);
+                    let warm_ctx = play.context(warm_view);
+                    let _ = session.set_overlap(true);
+                    if let Ok(report) = session.evaluate(&warm_ctx)
+                        && let Ok(size) = session.runtime().host().image_size(report.output)
+                    {
+                        initial_size = Some(size);
+                    }
+                    let _ = session.set_overlap(false);
+                    session.reset_state();
+                    session.set_background(true);
+                    if keep_hud {
+                        play.set_hud(&mut session, true);
+                    }
+                    play.say(trust_summary);
+                    Ok(LoadedScene {
+                        session,
+                        play,
+                        from_cli,
+                        initial_size,
+                        label,
+                    })
+                })();
+                if !aborted_worker.load(Ordering::Acquire) {
+                    let _ = sender.send(result);
+                }
+            })
+            .map_err(|e| format!("cannot start capsule loader thread: {e}"))?;
+        Ok(PendingLoad {
+            title,
+            progress,
+            fusing,
+            go,
+            aborted,
+            receiver,
+        })
     }
 
     fn spawn_load(
@@ -665,6 +852,9 @@ impl StageEnv {
         } else {
             format!("Multiverse ({} worlds)", extra_scenes.len() + 1)
         };
+        if let Target::Capsule(spec) = target {
+            return self.spawn_capsule_load(spec, title, from_cli, keep_hud, warm_view, label);
+        }
         let (mut session, replay_to_run) = self.prepare_session(target, from_cli)?;
         let progress = session.progress();
         let fusing = Arc::new(AtomicBool::new(false));
@@ -798,7 +988,9 @@ struct DevHooks {
 
 impl DevHooks {
     fn apply_loaded(runner: &mut WindowRunner<Self>, mut loaded: LoadedScene) {
-        loaded.session.give_clipboard(Box::new(SystemClipboard));
+        if !loaded.session.capsule_trust().is_some_and(|t| t.sandboxed) {
+            loaded.session.give_clipboard(Box::new(SystemClipboard));
+        }
         if let Some(path) = &loaded.label {
             loaded.play.say(format!("opened {}", path.display()));
         }
@@ -828,6 +1020,8 @@ impl DevHooks {
         let kind = match &target {
             Target::Replay(_) => "replay",
             Target::Organ(_) | Target::OverlayScene(_) => "organ",
+            Target::Capsule(_) => "capsule",
+            Target::ForkedCapsule { .. } => "fork",
             Target::Scene(_) | Target::EmptyStage => "scene",
         };
         let keep_hud = play.hud();
@@ -862,7 +1056,10 @@ impl DevHooks {
         play: &mut Play,
         view: View,
     ) -> Result<(String, &'static str), String> {
-        let target = resolve_path_target(path)?;
+        let target = path
+            .to_str()
+            .map(resolve_spec_target)
+            .unwrap_or_else(|| resolve_path_target(path))?;
         self.switch_target_checked(target, Some(path.to_path_buf()), session, play, view)
     }
 
@@ -929,17 +1126,33 @@ impl WindowHooks for DevHooks {
             };
             return format!("Entelechy Player — {mode}{listen}");
         }
+        if let Some(trust) = session.capsule_trust() {
+            return format!(
+                "Entelechy Player: {} {}{listen}",
+                trust.title,
+                trust.badge_label()
+            );
+        }
         let name = session
             .organ_info()
             .map(|organ| organ.title.clone())
             .or_else(|| session.graph().map(|graph| graph.name.clone()))
             .unwrap_or_else(|| "no scene".into());
+        let fork_tag = session
+            .forked_from()
+            .map(|parent| {
+                format!(
+                    " [fork ← ent:{}]",
+                    entelechy_session::pq::encode_hex(&parent[..6])
+                )
+            })
+            .unwrap_or_default();
         let folder = session
             .chosen_folder()
             .and_then(|dir| dir.file_name())
             .map(|name| format!(" — {}", name.to_string_lossy()))
             .unwrap_or_default();
-        format!("Entelechy Player: {name}{folder}{listen}")
+        format!("Entelechy Player: {name}{fork_tag}{folder}{listen}")
     }
 
     fn poll_pending(runner: &mut WindowRunner<Self>, event_loop: &ActiveEventLoop) {
@@ -959,6 +1172,21 @@ impl WindowHooks for DevHooks {
                             "loaded": runner.session.graph().is_some(),
                             "refused": runner.session.why_no_scene(),
                         });
+                        if let Some(trust) = runner.session.capsule_trust() {
+                            answer["scene"] = json!(format!("ent://{}", trust.world_hash_hex()));
+                            answer["title"] = json!(trust.title);
+                            answer["capsule"] = json!({
+                                "suite": trust.suite.name(),
+                                "standard": trust.suite.standard(),
+                                "author_fingerprint": trust.author_fingerprint,
+                                "world_hash": trust.world_hash_hex(),
+                                "parent_world_hash": trust.parent_world_hash_hex(),
+                                "capabilities": trust.capabilities,
+                                "max_budget": trust.max_budget,
+                                "forkable": trust.forkable,
+                                "sandboxed": trust.sandboxed,
+                            });
+                        }
                         if let Some(organ) = runner.session.organ_info() {
                             answer["title"] = json!(organ.title);
                             answer["organ"] = entelechy_protocol::organ::organ_info_json(
@@ -1070,7 +1298,7 @@ impl WindowHooks for DevHooks {
                             Ok(Target::OverlayScene(p.to_path_buf()))
                         }
                     } else {
-                        resolve_path_target(Path::new(scene))
+                        resolve_spec_target(scene)
                     };
                     (scene.to_owned(), target)
                 } else {
@@ -1182,8 +1410,11 @@ impl WindowHooks for DevHooks {
 
     fn open_shortcut(&mut self, session: &mut Session, play: &mut Play, view: View) -> bool {
         let Some(file) = rfd::FileDialog::new()
-            .set_title("Open an Entelechy scene or replay")
-            .add_filter("Entelechy (.esn, .replay, .ent)", &["esn", "replay", "ent"])
+            .set_title("Open an Entelechy scene, PQ capsule, or replay")
+            .add_filter(
+                "Entelechy (.esn, .entc, .replay, .ent)",
+                &["esn", "entc", "replay", "ent"],
+            )
             .pick_file()
         else {
             return false;
@@ -1199,6 +1430,37 @@ impl WindowHooks for DevHooks {
         view: View,
     ) -> bool {
         self.switch_to(&path, session, play, view)
+    }
+
+    fn fork_capsule(
+        &mut self,
+        name: Option<String>,
+        session: &mut Session,
+        play: &mut Play,
+        view: View,
+    ) -> bool {
+        let Some(trust) = session.capsule_trust().cloned() else {
+            play.say("fork failed: active session is not a PQ capsule".into());
+            return false;
+        };
+        let sources = session.capsule_sources().to_vec();
+        if sources.is_empty() {
+            play.say("fork failed: capsule carries no signed source documents".into());
+            return false;
+        }
+        let target = Target::ForkedCapsule {
+            sources,
+            parent_world_hash: trust.world_hash,
+            title: trust.title,
+            fork_name: name,
+        };
+        match self.switch_target_checked(target, None, session, play, view) {
+            Ok(_) => true,
+            Err(why) => {
+                play.say(format!("fork failed: {why}"));
+                false
+            }
+        }
     }
 }
 
@@ -1382,11 +1644,17 @@ fn main() -> ExitCode {
         }
     };
     let backend_name = warm.runtime().backend_name();
-    let initial_target = match (&options.organ, &options.replay, &options.session.scene) {
-        (Some(organ), _, _) => Target::Organ(organ.clone()),
-        (None, Some(replay), _) => Target::Replay(replay.clone()),
-        (None, None, Some(scene)) => Target::Scene(scene.clone()),
-        (None, None, None) => Target::EmptyStage,
+    let initial_target = match (
+        &options.organ,
+        &options.capsule,
+        &options.replay,
+        &options.session.scene,
+    ) {
+        (Some(organ), _, _, _) => Target::Organ(organ.clone()),
+        (None, Some(capsule), _, _) => Target::Capsule(capsule.clone()),
+        (None, None, Some(replay), _) => Target::Replay(replay.clone()),
+        (None, None, None, Some(scene)) => Target::Scene(scene.clone()),
+        (None, None, None, None) => Target::EmptyStage,
     };
     let stage_name = if !options.extra_scenes.is_empty() {
         format!("multiverse · {} worlds", options.extra_scenes.len() + 1)
@@ -1397,6 +1665,8 @@ fn main() -> ExitCode {
                 entelechy_session::banner::stage_label(path)
             }
             Target::Organ(spec) => format!("organ · {spec}"),
+            Target::Capsule(spec) => format!("pq capsule · {spec}"),
+            Target::ForkedCapsule { title, .. } => format!("fork · {title}"),
             Target::Replay(replay) => entelechy_session::banner::stage_label(&replay.scene),
         }
     };
@@ -1435,7 +1705,7 @@ fn main() -> ExitCode {
         );
     }
     let stage = StageEnv {
-        warm,
+        warm: Arc::new(warm),
         backend_name,
         base_options: options.session,
         organ_dirs: options.organs,
@@ -1526,7 +1796,7 @@ mod tests {
         )
         .unwrap();
         let stage = StageEnv {
-            warm,
+            warm: Arc::new(warm),
             backend_name: "jit",
             base_options: entelechy_session::SessionOptions::default(),
             organ_dirs: Vec::new(),
@@ -1627,5 +1897,23 @@ mod tests {
         assert_eq!(second, "dig_2");
         let main_collision = branch_name_for_scene(Path::new("/tmp/main/scene.esn"), &used);
         assert_eq!(main_collision, "world_main");
+    }
+
+    #[test]
+    fn parses_pq_capsule_uri_and_url_targets() {
+        let ent = format!("ent://{}", "ab".repeat(32));
+        let opts = parse(std::slice::from_ref(&ent)).expect("ent:// URI parses cleanly");
+        assert!(opts.session.scene.is_none());
+        assert_eq!(opts.capsule.as_deref(), Some(ent.as_str()));
+
+        let url = "https://worlds.example.org/demo.entc".to_owned();
+        let opts_url =
+            parse(std::slice::from_ref(&url)).expect("https:// capsule URL parses cleanly");
+        assert_eq!(opts_url.capsule.as_deref(), Some(url.as_str()));
+
+        assert!(matches!(
+            resolve_spec_target(&ent),
+            Ok(Target::Capsule(ref s)) if s == &ent
+        ));
     }
 }

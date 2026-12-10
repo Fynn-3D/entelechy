@@ -474,7 +474,7 @@ pub fn operations() -> Vec<Operation> {
             "status",
             "The session at a glance.",
             vec![],
-            "backend, scene, watched, kernels (published Kernels), natives (the backend's native operations), nodes, loaded (whether a scene is), refused (why not, when not), failing (why the last frame failed, or null), revision (moved by every change but running), frame (the frames committed since that revision), fusion, grants, memory (`used` and `budget`, the Host's bytes; `cold`, the nodes whose outputs are let go, made again when read; where the bytes are: `host`, `device`, `kept` (resident Fields' Host copies), `spare`, `loose` (Fields nothing holds), `backends` (what each keeps of its own) and `top`, the largest Fields with what holds each), last_frame (read-only facts from the latest frame: `frame_ms`, `nodes_ms`, `device_ms`, `uploaded_bytes`, `downloaded_bytes`, `fused_groups`, `refused`, and per-node `nodes` sorted slowest-first; null before the first frame), ir_cache (process-wide validated IR cache counters: `entries`, `memory_hits`, `disk_hits`, `misses`, `pack_seeded`), prepared_cache (semantic `IrHash` backend pipeline dedup counters: `hits`, `misses`, `main_entries`, `ordered_entries`), universe (when multiverse is active: `head_branch`, `head_node`, `world_hash`, `branches`, `nodes`, optional `stage`), organ (when mounted over an organ overlay: `id`, `title`, `source`, `base_files_count`, `editable_defaults`, `overlay_files`, optional `guide`, and optional `seeded_ir_modules`), attention (when served from a live Player window: `window`, `output`, `scale`, `focused`, `paused`, `hud`, `preview`, `pointer`, `pointer_uv`, `last_click`, `last_drag`, `active_age_s`, `pen_active`, `pen_color`, `stroke_count`, `last_stroke`, `seq`, `mark`), versions (`entelechy`, `api`, `language`, `ir`, `package`)",
+            "backend, scene, watched, kernels (published Kernels), natives (the backend's native operations), nodes, loaded (whether a scene is), refused (why not, when not), failing (why the last frame failed, or null), revision (moved by every change but running), frame (the frames committed since that revision), fusion, grants, memory (`used` and `budget`, the Host's bytes; `cold`, the nodes whose outputs are let go, made again when read; where the bytes are: `host`, `device`, `kept` (resident Fields' Host copies), `spare`, `loose` (Fields nothing holds), `backends` (what each keeps of its own) and `top`, the largest Fields with what holds each), last_frame (read-only facts from the latest frame: `frame_ms`, `nodes_ms`, `device_ms`, `uploaded_bytes`, `downloaded_bytes`, `fused_groups`, `refused`, and per-node `nodes` sorted slowest-first; null before the first frame), ir_cache (process-wide validated IR cache counters: `entries`, `memory_hits`, `disk_hits`, `misses`, `pack_seeded`), prepared_cache (semantic `IrHash` backend pipeline dedup counters: `hits`, `misses`, `main_entries`, `ordered_entries`), universe (when multiverse is active: `head_branch`, `head_node`, `world_hash`, `branches`, `nodes`, optional `stage`), organ (when mounted over an organ overlay: `id`, `title`, `source`, `base_files_count`, `editable_defaults`, `overlay_files`, optional `guide`, and optional `seeded_ir_modules`), capsule (when running a verified Post-Quantum `.entc` World Capsule: `suite`, `standard`, `author_fingerprint`, `world_hash`, `uri`, `parent_world_hash`, `title`, `capabilities`, `max_budget`, `ir_modules`, `proof_count`, `forkable`, `source_count`, `sandboxed`), forked_from (optional `ent://<world_hash>` when forked from a verified capsule), attention (when served from a live Player window: `window`, `output`, `scale`, `focused`, `paused`, `hud`, `preview`, `pointer`, `pointer_uv`, `last_click`, `last_drag`, `active_age_s`, `pen_active`, `pen_color`, `stroke_count`, `last_stroke`, `seq`, `mark`), versions (`entelechy`, `api`, `language`, `ir`, `package`)",
         ),
         op(
             "kernels",
@@ -929,12 +929,12 @@ pub fn operations() -> Vec<Operation> {
         ),
         op(
             "open",
-            "Switches the running Player window in place to another `.esn` scene, `.replay`, `.ent` Kernel's scene, project folder, or read-only Creation Organ over its warm backend.",
+            "Switches the running Player window in place to another `.esn` scene, `.entc` Post-Quantum World Capsule (`ent://` / `http(s)://` / local file), `.replay`, `.ent` Kernel's scene, project folder, or read-only Creation Organ over its warm backend.",
             vec![
                 may(
                     "scene",
                     Ty::Str,
-                    "path to a `.esn` scene, `.replay`, `.ent`, or project folder",
+                    "path or URI to a `.esn` scene, `.entc` PQ capsule (`ent://<world_hash>`, `http(s)://...`, or file), `.replay`, `.ent`, or project folder",
                 ),
                 may(
                     "organ",
@@ -947,7 +947,7 @@ pub fn operations() -> Vec<Operation> {
                     "mount `scene` read-only under a writable in-memory overlay so disk files stay untouched",
                 ),
             ],
-            "opened, scene, title, kind, loaded, refused, and optional organ metadata (Player only; refused on headless `serve`)",
+            "opened, scene, title, kind, loaded, refused, optional capsule provenance, and optional organ metadata (Player only; refused on headless `serve`)",
         ),
         op(
             "reset",

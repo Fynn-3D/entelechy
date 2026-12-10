@@ -58,6 +58,10 @@ fn main() -> ExitCode {
         Some("catalog") => catalog_cmd(&args[1..]),
         Some("inspect") => inspect_cmd(&args[1..]),
         Some("trace") => trace(&args[1..]),
+        Some("keygen") => entelechy::pq_cmd::keygen(&args[1..]),
+        Some("capsule") => entelechy::pq_cmd::capsule(&args[1..]),
+        Some("verify") => entelechy::pq_cmd::verify(&args[1..]),
+        Some("attest") => entelechy::pq_cmd::attest(&args[1..]),
         Some("help") => help(&args[1..]),
         Some("version") => {
             println!(

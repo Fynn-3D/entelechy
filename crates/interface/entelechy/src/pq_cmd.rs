@@ -1,0 +1,513 @@
+//! CLI handlers for Post-Quantum Entelechy World Protocol (`PQ-EWP`) commands:
+//! `keygen`, `capsule`, `verify`, and `attest`.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use entelechy_session::capsule::attest::{
+    ExecutionAttestation, attest_replay, verify_replay_attestation,
+};
+use entelechy_session::capsule::transport::{FetchOutcome, WorldUri, cache_put, fetch_capsule};
+use entelechy_session::capsule::{Capsule, SandboxPolicy, is_capsule_bytes};
+use entelechy_session::pq::{PqKeyPair, SuiteId, decode_hex, encode_hex};
+use entelechy_session::{Event, Limits, Session, SessionOptions, Wait};
+
+/// Runs `entelechy keygen [--suite <name>] [--out <file.pqkey>]`.
+pub fn keygen(args: &[String]) -> Result<(), String> {
+    let mut suite = SuiteId::MlDsa65;
+    let mut out: Option<PathBuf> = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--suite" => {
+                let name = iter.next().ok_or_else(|| {
+                    "--suite needs ml-dsa-65, slh-dsa-128s, or slh-dsa-128f".to_owned()
+                })?;
+                suite = SuiteId::parse(name).ok_or_else(|| {
+                    format!(
+                        "unknown PQ suite `{name}` (expected ml-dsa-65, slh-dsa-128s, or slh-dsa-128f)"
+                    )
+                })?;
+            }
+            "--out" => {
+                let path = iter
+                    .next()
+                    .ok_or_else(|| "--out needs a file path".to_owned())?;
+                let p = PathBuf::from(path);
+                if p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_none_or(|e| !e.eq_ignore_ascii_case("pqkey"))
+                {
+                    return Err(format!(
+                        "--out for keygen must end with `.pqkey`, found `{path}`"
+                    ));
+                }
+                out = Some(p);
+            }
+            other => return Err(format!("unexpected argument `{other}`")),
+        }
+    }
+
+    let kp = PqKeyPair::generate(suite)?;
+    let encoded = kp.encode_keyfile();
+    if let Some(path) = out {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+        std::fs::write(&path, encoded.as_bytes())
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
+        println!("suite:       {} ({})", kp.suite.name(), kp.suite.standard());
+        println!("fingerprint: {}", kp.public.fingerprint());
+        println!("public-key:  {}", kp.public.encode_text());
+        println!("wrote:       {}", path.display());
+    } else {
+        eprintln!(
+            "generated {} ({}) keypair · fingerprint {}",
+            kp.suite.name(),
+            kp.suite.standard(),
+            kp.public.fingerprint()
+        );
+        print!("{encoded}");
+    }
+    Ok(())
+}
+
+/// Runs `entelechy capsule <scene.esn> --key <file.pqkey> [--out <world.entc>] ...`.
+pub fn capsule(args: &[String]) -> Result<(), String> {
+    let mut scene: Option<PathBuf> = None;
+    let mut key_path: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut parent_hash: Option<[u8; 32]> = None;
+    let mut title: Option<String> = None;
+    let mut include_sources = true;
+    let mut store_in_cache = false;
+
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--key" => {
+                let path = iter
+                    .next()
+                    .ok_or_else(|| "--key needs a .pqkey file path".to_owned())?;
+                key_path = Some(PathBuf::from(path));
+            }
+            "--out" => {
+                let path = iter
+                    .next()
+                    .ok_or_else(|| "--out needs a .entc file path".to_owned())?;
+                out_path = Some(PathBuf::from(path));
+            }
+            "--parent" => {
+                let hex = iter
+                    .next()
+                    .ok_or_else(|| "--parent needs a 64-character hex world hash".to_owned())?;
+                let cleaned = hex.strip_prefix("ent://").unwrap_or(hex);
+                let raw = decode_hex(cleaned)
+                    .map_err(|e| format!("invalid --parent hash `{hex}`: {e}"))?;
+                if raw.len() != 32 {
+                    return Err(format!(
+                        "--parent must be a 64-character hex world hash, got {} bytes",
+                        raw.len()
+                    ));
+                }
+                let mut arr = [0u8; 32];
+                arr.copy_from_slice(&raw);
+                parent_hash = Some(arr);
+            }
+            "--title" => {
+                let t = iter
+                    .next()
+                    .ok_or_else(|| "--title needs a world title".to_owned())?;
+                title = Some(t.clone());
+            }
+            "--no-source" => include_sources = false,
+            "--cache" => store_in_cache = true,
+            other if !other.starts_with("--") => {
+                if scene.is_some() {
+                    return Err(format!("capsule takes one scene, found extra `{other}`"));
+                }
+                scene = Some(PathBuf::from(other));
+            }
+            other => return Err(format!("unexpected argument `{other}`")),
+        }
+    }
+
+    let scene = scene.ok_or_else(|| "capsule needs a `<scene.esn>` path".to_owned())?;
+    let key_path = key_path.ok_or_else(|| "capsule requires `--key <file.pqkey>`".to_owned())?;
+    let key_text =
+        std::fs::read_to_string(&key_path).map_err(|e| format!("{}: {e}", key_path.display()))?;
+    let keypair =
+        PqKeyPair::decode_keyfile(&key_text).map_err(|e| format!("{}: {e}", key_path.display()))?;
+
+    let under = SessionOptions::from_environment().store();
+    let built = Session::build("cpu", Limits::default(), Wait::blocking())
+        .map_err(|why| format!("{}: {why}", scene.display()))?;
+    let mut session = Session::open_in(Arc::clone(&under), &scene, None, built.runtime);
+    session.start_from_nothing_saved();
+    let events = session.sync();
+    for event in &events {
+        match event {
+            Event::SceneRejected(error) => return Err(format!("{}: {error}", scene.display())),
+            Event::Rejected { path, error } => {
+                return Err(format!("{}: {error}", path.display()));
+            }
+            _ => {}
+        }
+    }
+    if session.graph().is_none() {
+        return Err(format!("{}: scene did not load", scene.display()));
+    }
+
+    let cap = session.pack_capsule(
+        title.as_deref(),
+        parent_hash,
+        include_sources,
+        Vec::new(),
+        &keypair,
+    )?;
+    let encoded = cap.encode();
+    // Self-check before writing to disk.
+    let verified = Capsule::verify(&encoded)?;
+
+    let out = out_path.unwrap_or_else(|| default_capsule_out(&scene));
+    if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    std::fs::write(&out, &encoded).map_err(|e| format!("{}: {e}", out.display()))?;
+
+    let cached_at = if store_in_cache {
+        Some(cache_put(&verified, &encoded)?)
+    } else {
+        None
+    };
+
+    println!("title:       {}", verified.trust.title);
+    println!(
+        "suite:       {} ({})",
+        verified.trust.suite.name(),
+        verified.trust.suite.standard()
+    );
+    println!("author:      {}", verified.trust.author_fingerprint);
+    println!("world-hash:  {}", verified.trust.world_hash_hex());
+    println!("uri:         ent://{}", verified.trust.world_hash_hex());
+    if let Some(parent) = verified.trust.parent_world_hash_hex() {
+        println!("parent:      ent://{parent}");
+    }
+    println!("modules:     {}", verified.trust.ir_hashes.len());
+    println!("capabilities:{}", format_list(&verified.trust.capabilities));
+    println!("max-budget:  {}", verified.trust.max_budget);
+    println!(
+        "forkable:    {} ({} source files)",
+        verified.trust.forkable, verified.trust.source_count
+    );
+    println!("bytes:       {}", encoded.len());
+    println!("wrote:       {}", out.display());
+    if let Some(c) = cached_at {
+        println!("cached:      {}", c.display());
+    }
+    Ok(())
+}
+
+fn default_capsule_out(scene: &Path) -> PathBuf {
+    let stem = scene
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| *s != "scene")
+        .or_else(|| {
+            scene
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+        })
+        .unwrap_or("world");
+    PathBuf::from(format!("{stem}.entc"))
+}
+
+/// Runs `entelechy verify <capsule.entc|ent://hash|http(s)://...|file.entattest> ...`.
+pub fn verify(args: &[String]) -> Result<(), String> {
+    let mut target: Option<String> = None;
+    let mut replay_path: Option<PathBuf> = None;
+    let mut backend = "jit".to_owned();
+    let mut as_json = false;
+
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--replay" => {
+                let p = iter
+                    .next()
+                    .ok_or_else(|| "--replay needs a .replay path".to_owned())?;
+                replay_path = Some(PathBuf::from(p));
+            }
+            "--backend" => {
+                let b = iter
+                    .next()
+                    .ok_or_else(|| "--backend needs jit or cpu".to_owned())?;
+                if b != "jit" && b != "cpu" {
+                    return Err(format!(
+                        "--backend for deterministic verification must be `jit` or `cpu`, got `{b}`"
+                    ));
+                }
+                backend = b.clone();
+            }
+            "--json" => as_json = true,
+            other if !other.starts_with("--") => {
+                if target.is_some() {
+                    return Err(format!("verify takes one target, found extra `{other}`"));
+                }
+                target = Some(other.to_owned());
+            }
+            other => return Err(format!("unexpected argument `{other}`")),
+        }
+    }
+
+    let target = target.ok_or_else(|| {
+        "verify needs a `<world.entc>`, `ent://<hash>`, `http(s)://...`, or `<file.entattest>`"
+            .to_owned()
+    })?;
+
+    let uri = WorldUri::parse(&target)?;
+    let bytes = match fetch_capsule(&uri)? {
+        FetchOutcome::Ready(bytes) => bytes,
+        FetchOutcome::PaymentRequired(challenge) => {
+            return Err(challenge.summary());
+        }
+    };
+
+    if is_capsule_bytes(&bytes) {
+        if replay_path.is_some() {
+            return Err("--replay applies to `.entattest` files, not `.entc` capsules".into());
+        }
+        let mut verified = Capsule::verify(&bytes)?;
+        let policy = SandboxPolicy::zero_trust();
+        let zero_trust_check = policy.enforce(&mut verified, Limits::default());
+        let (zero_trust_ok, zero_trust_note) = match zero_trust_check {
+            Ok(_) => (true, "passed".to_owned()),
+            Err(why) => (false, why),
+        };
+        let t = &verified.trust;
+        if as_json {
+            let ir_map: serde_json::Map<String, serde_json::Value> = t
+                .ir_hashes
+                .iter()
+                .map(|(k, v)| (k.clone(), serde_json::Value::String(v.to_hex())))
+                .collect();
+            let obj = serde_json::json!({
+                "kind": "capsule",
+                "verified": true,
+                "suite": t.suite.name(),
+                "standard": t.suite.standard(),
+                "author_fingerprint": t.author_fingerprint,
+                "author_pubkey": t.author_pubkey.encode_text(),
+                "title": t.title,
+                "world_hash": t.world_hash_hex(),
+                "uri": format!("ent://{}", t.world_hash_hex()),
+                "parent_world_hash": t.parent_world_hash_hex(),
+                "ir_hashes": ir_map,
+                "capabilities": t.capabilities,
+                "max_budget": t.max_budget,
+                "proof_count": t.proofs.len(),
+                "forkable": t.forkable,
+                "source_count": t.source_count,
+                "zero_trust_ok": zero_trust_ok,
+                "zero_trust_note": zero_trust_note,
+            });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&obj).map_err(|e| e.to_string())?
+            );
+        } else {
+            println!("VERIFIED PQ WORLD CAPSULE");
+            println!("title:        {}", t.title);
+            println!("suite:        {} ({})", t.suite.name(), t.suite.standard());
+            println!("author:       {}", t.author_fingerprint);
+            println!("world-hash:   {}", t.world_hash_hex());
+            println!("uri:          ent://{}", t.world_hash_hex());
+            if let Some(parent) = t.parent_world_hash_hex() {
+                println!("parent:       ent://{parent}");
+            }
+            println!("capabilities:{}", format_list(&t.capabilities));
+            println!("max-budget:   {}", t.max_budget);
+            println!("ir-modules:   {}", t.ir_hashes.len());
+            for (id, ir) in &t.ir_hashes {
+                println!("  ir: {id} {}", ir.to_hex());
+            }
+            if !t.proofs.is_empty() {
+                println!("proofs:       {}", t.proofs.len());
+                for p in &t.proofs {
+                    println!("  proof: {} [{}] {}", p.kernel_id, p.kind, p.summary);
+                }
+            }
+            println!("forkable:     {} ({} sources)", t.forkable, t.source_count);
+            println!("zero-trust:   {zero_trust_note}");
+        }
+        return Ok(());
+    }
+
+    // Otherwise check whether the file is a `.entattest` text attestation.
+    let text = std::str::from_utf8(&bytes).map_err(|_| {
+        "file is neither an Entelechy `.entc` PQ World Capsule nor a `.entattest` document"
+            .to_owned()
+    })?;
+    if !ExecutionAttestation::is_attestation_text(text) {
+        return Err(
+            "file is neither an Entelechy `.entc` PQ World Capsule nor a `.entattest` document"
+                .into(),
+        );
+    }
+
+    let attest = ExecutionAttestation::decode_text(text)?;
+    attest.verify_signature()?;
+
+    let reexecuted = if let Some(replay) = &replay_path {
+        Some(verify_replay_attestation(&attest, replay, &backend)?)
+    } else {
+        None
+    };
+
+    if as_json {
+        let obj = serde_json::json!({
+            "kind": "attestation",
+            "signature_verified": true,
+            "reexecution_verified": reexecuted.is_some(),
+            "verified_backend": reexecuted.as_ref().map(|r| r.verified_backend.as_str()),
+            "suite": attest.suite.name(),
+            "standard": attest.suite.standard(),
+            "author_fingerprint": attest.author_pubkey.fingerprint(),
+            "world_hash": encode_hex(&attest.world_hash),
+            "replay_hash": encode_hex(&attest.replay_hash),
+            "frames": attest.frames,
+            "attested_backend": attest.backend,
+            "end_state_hash": encode_hex(&attest.end_state_hash),
+            "ir_modules": attest.ir_hashes.len(),
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&obj).map_err(|e| e.to_string())?
+        );
+    } else {
+        if let Some(res) = reexecuted {
+            println!(
+                "VERIFIED PQ EXECUTION ATTESTATION (signature + bit-exact `{}` re-execution)",
+                res.verified_backend
+            );
+        } else {
+            println!(
+                "VERIFIED PQ EXECUTION ATTESTATION SIGNATURE (pass --replay <file.replay> to re-execute)"
+            );
+        }
+        println!(
+            "suite:          {} ({})",
+            attest.suite.name(),
+            attest.suite.standard()
+        );
+        println!("author:         {}", attest.author_pubkey.fingerprint());
+        println!("world-hash:     {}", encode_hex(&attest.world_hash));
+        println!("replay-hash:    {}", encode_hex(&attest.replay_hash));
+        println!("frames:         {}", attest.frames);
+        println!("backend:        {}", attest.backend);
+        println!("end-state-hash: {}", encode_hex(&attest.end_state_hash));
+        println!("ir-modules:     {}", attest.ir_hashes.len());
+    }
+    Ok(())
+}
+
+/// Runs `entelechy attest <file.replay> --key <file.pqkey> [--out <file.entattest>] [--backend jit|cpu]`.
+pub fn attest(args: &[String]) -> Result<(), String> {
+    let mut replay: Option<PathBuf> = None;
+    let mut key_path: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut backend = "jit".to_owned();
+
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--key" => {
+                let p = iter
+                    .next()
+                    .ok_or_else(|| "--key needs a .pqkey file path".to_owned())?;
+                key_path = Some(PathBuf::from(p));
+            }
+            "--out" => {
+                let p = iter.next().ok_or_else(|| {
+                    "--out needs a .entattest path (or `-` for stdout)".to_owned()
+                })?;
+                out_path = Some(PathBuf::from(p));
+            }
+            "--backend" => {
+                let b = iter
+                    .next()
+                    .ok_or_else(|| "--backend needs jit or cpu".to_owned())?;
+                if b != "jit" && b != "cpu" {
+                    return Err(format!(
+                        "--backend for deterministic attestation must be `jit` or `cpu`, got `{b}`"
+                    ));
+                }
+                backend = b.clone();
+            }
+            other if !other.starts_with("--") => {
+                if replay.is_some() {
+                    return Err(format!("attest takes one replay, found extra `{other}`"));
+                }
+                replay = Some(PathBuf::from(other));
+            }
+            other => return Err(format!("unexpected argument `{other}`")),
+        }
+    }
+
+    let replay = replay.ok_or_else(|| "attest needs a `<file.replay>` path".to_owned())?;
+    let key_path = key_path.ok_or_else(|| "attest requires `--key <file.pqkey>`".to_owned())?;
+    let key_text =
+        std::fs::read_to_string(&key_path).map_err(|e| format!("{}: {e}", key_path.display()))?;
+    let keypair =
+        PqKeyPair::decode_keyfile(&key_text).map_err(|e| format!("{}: {e}", key_path.display()))?;
+
+    let attestation = attest_replay(&replay, &keypair, &backend)?;
+    let encoded = attestation.encode_text();
+
+    let out = out_path.unwrap_or_else(|| {
+        let mut p = replay.clone();
+        p.set_extension("entattest");
+        p
+    });
+    if out == Path::new("-") {
+        print!("{encoded}");
+    } else {
+        if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+        std::fs::write(&out, encoded.as_bytes()).map_err(|e| format!("{}: {e}", out.display()))?;
+        println!(
+            "suite:          {} ({})",
+            attestation.suite.name(),
+            attestation.suite.standard()
+        );
+        println!(
+            "author:         {}",
+            attestation.author_pubkey.fingerprint()
+        );
+        println!("world-hash:     {}", encode_hex(&attestation.world_hash));
+        println!("replay-hash:    {}", encode_hex(&attestation.replay_hash));
+        println!("frames:         {}", attestation.frames);
+        println!("backend:        {}", attestation.backend);
+        println!(
+            "end-state-hash: {}",
+            encode_hex(&attestation.end_state_hash)
+        );
+        println!("wrote:          {}", out.display());
+    }
+    Ok(())
+}
+
+fn format_list(items: &[String]) -> String {
+    if items.is_empty() {
+        " (none)".to_owned()
+    } else {
+        format!(" {}", items.join(", "))
+    }
+}

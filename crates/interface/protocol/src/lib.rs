@@ -4807,4 +4807,57 @@ output result <- pic.result;
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn status_reports_pq_capsule_provenance_without_panicking_on_bundled_session() {
+        use entelechy_session::Store;
+        use entelechy_session::capsule::SandboxPolicy;
+        use entelechy_session::pq::{PqKeyPair, SuiteId};
+        use std::sync::Arc;
+
+        let mem = Arc::new(entelechy_session::Memory::default());
+        let root = std::path::PathBuf::from("/virtual/proto_pq/scene.esn");
+        let kern = std::path::PathBuf::from("/virtual/proto_pq/kernels/k.ent");
+        mem.write(
+            &kern,
+            b"kernel protopq.k@1 {\n  requires { field.write; }\n  output out: Image;\n  compute { return vec4(0.2, 0.4, 0.6, 1.0); }\n}\n",
+        )
+        .unwrap();
+        mem.write(
+            &root,
+            b"use \"kernels/k.ent\";\nnode n: protopq.k@1 { domain = vec2(4, 4); }\noutput main <- n.out;\n",
+        )
+        .unwrap();
+        let built = Session::build(
+            "cpu",
+            entelechy_session::Limits::default(),
+            entelechy_session::Wait::blocking(),
+        )
+        .unwrap();
+        let mut src = Session::open_in(mem, &root, None, built.runtime);
+        let _ = src.sync();
+        let kp = PqKeyPair::from_seed(SuiteId::MlDsa65, &[0x33; 48]);
+        let wire = src
+            .pack_capsule(Some("Protocol PQ World"), None, true, Vec::new(), &kp)
+            .unwrap()
+            .encode();
+
+        let mut loaded = Session::open_capsule(
+            &wire,
+            "cpu",
+            entelechy_session::Limits::default(),
+            entelechy_session::Wait::blocking(),
+            false,
+            &SandboxPolicy::zero_trust(),
+        )
+        .unwrap();
+        let st = handle(&mut loaded.session, &json!({ "op": "status" })).unwrap();
+        assert_eq!(st["loaded"], true);
+        assert!(st["scene"].as_str().unwrap().starts_with("ent://"));
+        assert_eq!(st["capsule"]["suite"], "ml-dsa-65");
+        assert_eq!(st["capsule"]["standard"], "NIST FIPS 204");
+        assert_eq!(st["capsule"]["title"], "Protocol PQ World");
+        assert_eq!(st["capsule"]["sandboxed"], true);
+        assert_eq!(st["capsule"]["forkable"], true);
+    }
 }

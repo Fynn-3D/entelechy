@@ -41,8 +41,8 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "fork",
-        usage: "fork <name> [from] [k=v...]",
-        summary: "zero-copy CoW fork a universe and mount on stage",
+        usage: "fork [name] [from] [k=v...]",
+        summary: "CoW-fork a universe, or fork a PQ capsule into a live editable world",
     },
     CommandSpec {
         name: "spawn",
@@ -136,8 +136,13 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "open",
-        usage: "open <path>",
-        summary: "open another .esn scene, .replay, or folder in place",
+        usage: "open <path|world.entc|ent://hash|url>",
+        summary: "open a .esn scene, .entc PQ capsule, ent:// hash, URL, or replay",
+    },
+    CommandSpec {
+        name: "trust",
+        usage: "trust",
+        summary: "inspect Post-Quantum capsule signature, WorldHash, capabilities, and sandbox",
     },
     CommandSpec {
         name: "pause",
@@ -176,8 +181,10 @@ const COMMANDS: &[CommandSpec] = &[
 pub enum CommandOutcome {
     /// Command completed inside `Session` / `Play` / `CommandPalette`.
     Handled,
-    /// Open another scene, replay, or folder via `WindowHooks::open_path`.
+    /// Open another scene, replay, capsule, URI, or folder via `WindowHooks::open_path`.
     OpenPath(PathBuf),
+    /// Fork the currently loaded PQ capsule's signed sources into a live editable session.
+    ForkCapsule(Option<String>),
     /// Close the Player window cleanly.
     Quit,
 }
@@ -579,6 +586,15 @@ impl CommandPalette {
                 self.bump();
                 CommandOutcome::OpenPath(path)
             }
+            Ok(DispatchResult::ForkCapsule(name)) => {
+                self.open = false;
+                self.input.clear();
+                self.cursor = 0;
+                self.output_rows = None;
+                self.feedback = None;
+                self.bump();
+                CommandOutcome::ForkCapsule(name)
+            }
             Ok(DispatchResult::Quit) => {
                 self.open = false;
                 self.bump();
@@ -684,6 +700,8 @@ impl CommandPalette {
                 stage.total_pages,
                 stage.background.as_str()
             )
+        } else if let Some(trust) = session.capsule_trust() {
+            format!("cmd · {} · {}", trust.title, trust.badge_label())
         } else {
             let name = session.graph().map(|g| g.name.as_str()).unwrap_or("scene");
             format!("cmd · {name} · f1/cmd+k")
@@ -1073,10 +1091,13 @@ impl CommandPalette {
             "open" => {
                 let path = args.join(" ");
                 if path.trim().is_empty() {
-                    return Err("usage: open <scene.esn | folder | replay>".into());
+                    return Err(
+                        "usage: open <scene.esn | world.entc | ent://hash | url | replay>".into(),
+                    );
                 }
                 Ok(DispatchResult::OpenPath(PathBuf::from(path.trim())))
             }
+            "trust" | "pq" => self.cmd_trust(session),
             "pause" => {
                 let next = !play.paused();
                 play.pause(next);
@@ -1223,6 +1244,16 @@ impl CommandPalette {
     }
 
     fn cmd_fork(&self, args: &[String], session: &mut Session) -> Result<DispatchResult, String> {
+        if let Some(trust) = session.capsule_trust() {
+            if !trust.forkable {
+                return Err(
+                    "this PQ capsule carries no signed source documents and cannot be forked"
+                        .into(),
+                );
+            }
+            let name = args.first().cloned();
+            return Ok(DispatchResult::ForkCapsule(name));
+        }
         let Some(name) = args.first() else {
             return Err("usage: fork <name> [from] [param=value...]".into());
         };
@@ -1250,6 +1281,141 @@ impl CommandPalette {
             st.page + 1,
             st.total_pages
         )))
+    }
+
+    fn cmd_trust(&self, session: &Session) -> Result<DispatchResult, String> {
+        if let Some(trust) = session.capsule_trust() {
+            let mut rows = vec![
+                PaletteRow {
+                    primary: "signature".to_owned(),
+                    detail: format!(
+                        "{} ({}) · verified",
+                        trust.suite.name(),
+                        trust.suite.standard()
+                    ),
+                    completion: None,
+                    quick_exec: None,
+                    active: true,
+                },
+                PaletteRow {
+                    primary: "author".to_owned(),
+                    detail: trust.author_fingerprint.clone(),
+                    completion: None,
+                    quick_exec: None,
+                    active: true,
+                },
+                PaletteRow {
+                    primary: "world-uri".to_owned(),
+                    detail: format!("ent://{}", trust.world_hash_hex()),
+                    completion: None,
+                    quick_exec: None,
+                    active: false,
+                },
+                PaletteRow {
+                    primary: "sandbox".to_owned(),
+                    detail: if trust.sandboxed {
+                        "zero-trust (512 MiB · 1B work · no fs · no clipboard)".to_owned()
+                    } else {
+                        "verified (custom policy)".to_owned()
+                    },
+                    completion: None,
+                    quick_exec: None,
+                    active: trust.sandboxed,
+                },
+                PaletteRow {
+                    primary: "capabilities".to_owned(),
+                    detail: if trust.capabilities.is_empty() {
+                        "(none)".to_owned()
+                    } else {
+                        trust.capabilities.join(", ")
+                    },
+                    completion: None,
+                    quick_exec: None,
+                    active: false,
+                },
+                PaletteRow {
+                    primary: "max-budget".to_owned(),
+                    detail: format!("{} iterations/element", trust.max_budget),
+                    completion: None,
+                    quick_exec: None,
+                    active: false,
+                },
+                PaletteRow {
+                    primary: "forkable".to_owned(),
+                    detail: if trust.forkable {
+                        format!(
+                            "yes ({} signed sources · run `:fork [name]` to remix)",
+                            trust.source_count
+                        )
+                    } else {
+                        "no (compiled IR capsule only)".to_owned()
+                    },
+                    completion: trust.forkable.then(|| "fork ".to_owned()),
+                    quick_exec: trust.forkable.then(|| "fork".to_owned()),
+                    active: trust.forkable,
+                },
+            ];
+            if let Some(parent) = trust.parent_world_hash_hex() {
+                rows.insert(
+                    3,
+                    PaletteRow {
+                        primary: "parent".to_owned(),
+                        detail: format!("ent://{parent}"),
+                        completion: None,
+                        quick_exec: None,
+                        active: false,
+                    },
+                );
+            }
+            for (id, ir) in &trust.ir_hashes {
+                rows.push(PaletteRow {
+                    primary: format!("ir {id}"),
+                    detail: ir.short(),
+                    completion: None,
+                    quick_exec: None,
+                    active: false,
+                });
+            }
+            for proof in &trust.proofs {
+                rows.push(PaletteRow {
+                    primary: format!("proof {}", proof.kernel_id),
+                    detail: format!("[{}] {}", proof.kind, proof.summary),
+                    completion: None,
+                    quick_exec: None,
+                    active: false,
+                });
+            }
+            let banner = format!("pq capsule: {} {}", trust.title, trust.badge_label());
+            return Ok(DispatchResult::Inspect { banner, rows });
+        }
+
+        if let Some(parent) = session.forked_from() {
+            let hex = entelechy_session::pq::encode_hex(&parent);
+            let rows = vec![
+                PaletteRow {
+                    primary: "mode".to_owned(),
+                    detail: "live editable remix (in-memory overlay)".to_owned(),
+                    completion: None,
+                    quick_exec: None,
+                    active: true,
+                },
+                PaletteRow {
+                    primary: "forked-from".to_owned(),
+                    detail: format!("ent://{hex}"),
+                    completion: None,
+                    quick_exec: None,
+                    active: false,
+                },
+            ];
+            return Ok(DispatchResult::Inspect {
+                banner: format!("forked remix ← ent://{}", &hex[..12]),
+                rows,
+            });
+        }
+
+        Ok(DispatchResult::Done(
+            "local editable scene (not a signed PQ capsule)".into(),
+        ))
     }
 
     #[cfg(feature = "documents")]
@@ -1856,13 +2022,14 @@ enum DispatchResult {
         rows: Vec<PaletteRow>,
     },
     OpenPath(PathBuf),
+    ForkCapsule(Option<String>),
     Quit,
 }
 
 fn command_completion(name: &str) -> String {
     match name {
-        "ls" | "tree" | "grid" | "live" | "frozen" | "mem" | "pause" | "reset" | "hud" | "help"
-        | "quit" => name.to_owned(),
+        "ls" | "tree" | "grid" | "live" | "frozen" | "mem" | "pause" | "reset" | "hud"
+        | "trust" | "help" | "quit" => name.to_owned(),
         _ => format!("{name} "),
     }
 }
@@ -2156,6 +2323,78 @@ output result <- pic.result;
         assert_eq!(
             pal.execute_line("quit".into(), &mut session, &mut play),
             CommandOutcome::Quit
+        );
+    }
+
+    #[cfg(feature = "documents")]
+    #[test]
+    fn command_palette_trust_and_fork_on_verified_pq_capsule() {
+        use entelechy_session::Store;
+        use entelechy_session::capsule::SandboxPolicy;
+        use entelechy_session::pq::{PqKeyPair, SuiteId};
+        use std::sync::Arc;
+
+        let mem = Arc::new(entelechy_session::Memory::default());
+        let root = PathBuf::from("/virtual/cmd_pq/scene.esn");
+        let kern = PathBuf::from("/virtual/cmd_pq/kernels/k.ent");
+        mem.write(
+            &kern,
+            b"kernel cmdpq.k@1 {\n  requires { field.write; }\n  output out: Image;\n  compute { return vec4(0.1, 0.2, 0.3, 1.0); }\n}\n",
+        )
+        .unwrap();
+        mem.write(
+            &root,
+            b"use \"kernels/k.ent\";\nnode n: cmdpq.k@1 { domain = vec2(4, 4); }\noutput main <- n.out;\n",
+        )
+        .unwrap();
+        let built = Session::build(
+            "cpu",
+            entelechy_session::Limits::default(),
+            entelechy_session::Wait::blocking(),
+        )
+        .unwrap();
+        let mut src_session = Session::open_in(mem, &root, None, built.runtime);
+        let _ = src_session.sync();
+        let kp = PqKeyPair::from_seed(SuiteId::MlDsa65, &[0x99; 48]);
+        let capsule = src_session
+            .pack_capsule(Some("PQ Cmd Test"), None, true, Vec::new(), &kp)
+            .unwrap();
+        let wire = capsule.encode();
+
+        let mut loaded = Session::open_capsule(
+            &wire,
+            "cpu",
+            entelechy_session::Limits::default(),
+            entelechy_session::Wait::blocking(),
+            false,
+            &SandboxPolicy::zero_trust(),
+        )
+        .unwrap();
+        let mut play = Play::new(|| 0.0);
+        let mut pal = CommandPalette::default();
+
+        // `:trust` opens inspect rows showing verified NIST FIPS 204 provenance.
+        pal.open();
+        assert_eq!(
+            pal.execute_line("trust".into(), &mut loaded.session, &mut play),
+            CommandOutcome::Handled
+        );
+        assert!(pal.is_open());
+        let rows = pal.output_rows.as_ref().expect("trust rows");
+        assert!(
+            rows.iter()
+                .any(|r| r.primary == "signature" && r.detail.contains("NIST FIPS 204"))
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r.primary == "sandbox" && r.detail.contains("zero-trust"))
+        );
+        assert!(pal.render_panel(&loaded.session, 1280, 720, 2).is_some());
+
+        // `:fork my-remix` emits ForkCapsule so WindowRunner switches into live overlay.
+        assert_eq!(
+            pal.execute_line("fork my-remix".into(), &mut loaded.session, &mut play),
+            CommandOutcome::ForkCapsule(Some("my-remix".into()))
         );
     }
 }

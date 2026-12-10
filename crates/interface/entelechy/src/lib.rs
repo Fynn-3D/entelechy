@@ -8,6 +8,7 @@ pub mod inspect;
 pub mod mcp;
 mod mcp_tools;
 pub mod package;
+pub mod pq_cmd;
 pub mod render;
 /// Replays, owned by the session.
 pub use entelechy_session::replay;
