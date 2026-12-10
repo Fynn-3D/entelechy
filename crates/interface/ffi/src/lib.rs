@@ -847,6 +847,8 @@ fn format_capsule_trust_json(trust: &entelechy_session::capsule::CapsuleTrust) -
     push_json_str(&mut out, trust.suite.name());
     out.push_str(",\"standard\":");
     push_json_str(&mut out, trust.suite.standard());
+    out.push_str(",\"author_pubkey\":");
+    push_json_str(&mut out, &trust.author_pubkey.encode_text());
     out.push_str(",\"author_fingerprint\":");
     push_json_str(&mut out, &trust.author_fingerprint);
     let world_hex = trust.world_hash_hex();
@@ -895,6 +897,348 @@ fn format_capsule_trust_json(trust: &entelechy_session::capsule::CapsuleTrust) -
     out.push_str(if trust.sandboxed { "true" } else { "false" });
     out.push('}');
     out
+}
+
+thread_local! {
+    static PQ_TEXT: RefCell<CString> = RefCell::new(CString::default());
+    static CAPSULE_WIRE: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+fn store_pq_text(s: String) -> *const c_char {
+    PQ_TEXT.with(|slot| {
+        *slot.borrow_mut() = c_string(&s);
+        slot.borrow().as_ptr()
+    })
+}
+
+fn fail_pq_null(msg: String) -> *const c_char {
+    OPEN_ERROR.with(|slot| *slot.borrow_mut() = c_string(&msg));
+    std::ptr::null()
+}
+
+fn parse_pq_suite(suite: *const c_char) -> Result<entelechy_session::pq::SuiteId, String> {
+    let raw = unsafe { text(suite) }.unwrap_or("ml-dsa-65").trim();
+    if raw.is_empty() {
+        return Ok(entelechy_session::pq::SuiteId::MlDsa65);
+    }
+    entelechy_session::pq::SuiteId::parse(raw).ok_or_else(|| format!("unknown PQ suite `{raw}`"))
+}
+
+fn parse_pq_seed(
+    suite: entelechy_session::pq::SuiteId,
+    seed: *const u8,
+    seed_len: usize,
+) -> Result<[u8; 48], String> {
+    if seed.is_null() || seed_len < 32 {
+        return Err("PQ seed must be at least 32 bytes".to_owned());
+    }
+    if suite != entelechy_session::pq::SuiteId::MlDsa65 && seed_len < 48 {
+        return Err(format!("{suite} requires a 48-byte deterministic seed"));
+    }
+    let slice = unsafe { std::slice::from_raw_parts(seed, seed_len) };
+    let mut out = [0u8; 48];
+    let take = seed_len.min(48);
+    out[..take].copy_from_slice(&slice[..take]);
+    Ok(out)
+}
+
+/// Deterministically derives a Post-Quantum public key and creator fingerprint
+/// from a 32-to-48-byte root seed (e.g. derived from a BIP-39 sovereign root).
+/// Returns a thread-local JSON string (`suite`, `standard`, `pubkey`,
+/// `fingerprint`), or NULL with `entelechy_open_error()` set on failure.
+///
+/// # Safety
+/// `suite` is NULL or a NUL-terminated suite name; `seed` points to `seed_len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn entelechy_pq_derive_pubkey(
+    suite: *const c_char,
+    seed: *const u8,
+    seed_len: usize,
+) -> *const c_char {
+    let res = catch_unwind(AssertUnwindSafe(|| -> Result<String, String> {
+        let suite = parse_pq_suite(suite)?;
+        let seed48 = parse_pq_seed(suite, seed, seed_len)?;
+        let kp = entelechy_session::pq::PqKeyPair::from_seed(suite, &seed48);
+        let mut out = String::with_capacity(4096);
+        out.push_str("{\"suite\":");
+        push_json_str(&mut out, kp.suite.name());
+        out.push_str(",\"standard\":");
+        push_json_str(&mut out, kp.suite.standard());
+        out.push_str(",\"pubkey\":");
+        push_json_str(&mut out, &kp.public.encode_text());
+        out.push_str(",\"fingerprint\":");
+        push_json_str(&mut out, &kp.public.fingerprint());
+        out.push('}');
+        Ok(out)
+    }));
+    match res {
+        Ok(Ok(json)) => store_pq_text(json),
+        Ok(Err(err)) => fail_pq_null(err),
+        Err(_) => fail_pq_null("panic during PQ key derivation".to_owned()),
+    }
+}
+
+/// Deterministically signs `msg` under domain context `ctx` using a Post-Quantum
+/// keypair derived from `seed`. Returns a thread-local JSON string containing
+/// `suite`, `standard`, `pubkey`, `fingerprint`, and `signature_hex`, or NULL
+/// with `entelechy_open_error()` set on failure.
+///
+/// # Safety
+/// `suite` is NULL or NUL-terminated; `seed`, `msg`, and `ctx` point to their
+/// respective lengths (may be NULL when length is 0).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn entelechy_pq_sign_message(
+    suite: *const c_char,
+    seed: *const u8,
+    seed_len: usize,
+    msg: *const u8,
+    msg_len: usize,
+    ctx: *const u8,
+    ctx_len: usize,
+) -> *const c_char {
+    let res = catch_unwind(AssertUnwindSafe(|| -> Result<String, String> {
+        let suite = parse_pq_suite(suite)?;
+        let seed48 = parse_pq_seed(suite, seed, seed_len)?;
+        let msg_bytes = if msg_len == 0 {
+            &[][..]
+        } else if msg.is_null() {
+            return Err("message pointer is NULL".to_owned());
+        } else {
+            unsafe { std::slice::from_raw_parts(msg, msg_len) }
+        };
+        let ctx_bytes = if ctx_len == 0 {
+            &[][..]
+        } else if ctx.is_null() {
+            return Err("context pointer is NULL".to_owned());
+        } else {
+            unsafe { std::slice::from_raw_parts(ctx, ctx_len) }
+        };
+        let kp = entelechy_session::pq::PqKeyPair::from_seed(suite, &seed48);
+        let sig = kp.sign(msg_bytes, ctx_bytes)?;
+        let mut out = String::with_capacity(sig.len() * 2 + kp.public.bytes.len() * 2 + 256);
+        out.push_str("{\"suite\":");
+        push_json_str(&mut out, kp.suite.name());
+        out.push_str(",\"standard\":");
+        push_json_str(&mut out, kp.suite.standard());
+        out.push_str(",\"pubkey\":");
+        push_json_str(&mut out, &kp.public.encode_text());
+        out.push_str(",\"fingerprint\":");
+        push_json_str(&mut out, &kp.public.fingerprint());
+        out.push_str(",\"signature_hex\":");
+        push_json_str(&mut out, &entelechy_session::pq::encode_hex(&sig));
+        out.push('}');
+        Ok(out)
+    }));
+    match res {
+        Ok(Ok(json)) => store_pq_text(json),
+        Ok(Err(err)) => fail_pq_null(err),
+        Err(_) => fail_pq_null("panic during PQ message signing".to_owned()),
+    }
+}
+
+/// Verifies a Post-Quantum signature (`sig_hex`) over `msg` under domain context
+/// `ctx` against portable public key text `pubkey_text` (`entpk1:<suite>:<hex>`).
+/// Returns `1` when valid, `0` when the signature is invalid, or `-1` on
+/// malformed inputs (with `entelechy_open_error()` set).
+///
+/// # Safety
+/// `pubkey_text` and `sig_hex` are NUL-terminated strings; `msg` and `ctx` point
+/// to their respective lengths.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn entelechy_pq_verify_message(
+    pubkey_text: *const c_char,
+    msg: *const u8,
+    msg_len: usize,
+    ctx: *const u8,
+    ctx_len: usize,
+    sig_hex: *const c_char,
+) -> c_int {
+    let res = catch_unwind(AssertUnwindSafe(|| -> Result<bool, String> {
+        let pk_str =
+            unsafe { text(pubkey_text) }.ok_or_else(|| "pubkey_text is required".to_owned())?;
+        let sig_str = unsafe { text(sig_hex) }.ok_or_else(|| "sig_hex is required".to_owned())?;
+        let pk = entelechy_session::pq::PqPublicKey::decode_text(pk_str)?;
+        let sig = entelechy_session::pq::decode_hex(sig_str)?;
+        let msg_bytes = if msg_len == 0 {
+            &[][..]
+        } else if msg.is_null() {
+            return Err("message pointer is NULL".to_owned());
+        } else {
+            unsafe { std::slice::from_raw_parts(msg, msg_len) }
+        };
+        let ctx_bytes = if ctx_len == 0 {
+            &[][..]
+        } else if ctx.is_null() {
+            return Err("context pointer is NULL".to_owned());
+        } else {
+            unsafe { std::slice::from_raw_parts(ctx, ctx_len) }
+        };
+        Ok(pk.verify(msg_bytes, ctx_bytes, &sig))
+    }));
+    match res {
+        Ok(Ok(true)) => 1,
+        Ok(Ok(false)) => 0,
+        Ok(Err(err)) => {
+            OPEN_ERROR.with(|slot| *slot.borrow_mut() = c_string(&err));
+            -1
+        }
+        Err(_) => {
+            OPEN_ERROR.with(|slot| *slot.borrow_mut() = c_string("panic during PQ verification"));
+            -1
+        }
+    }
+}
+
+/// Exports the deterministic keypair derived from `seed` as a CLI/Desktop-compatible
+/// `.pqkey` keyfile string. Valid until the next PQ text call on this thread;
+/// returns NULL with `entelechy_open_error()` set on failure.
+///
+/// # Safety
+/// `suite` is NULL or NUL-terminated; `seed` points to `seed_len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn entelechy_pq_export_keyfile(
+    suite: *const c_char,
+    seed: *const u8,
+    seed_len: usize,
+) -> *const c_char {
+    let res = catch_unwind(AssertUnwindSafe(|| -> Result<String, String> {
+        let suite = parse_pq_suite(suite)?;
+        let seed48 = parse_pq_seed(suite, seed, seed_len)?;
+        let kp = entelechy_session::pq::PqKeyPair::from_seed(suite, &seed48);
+        Ok(kp.encode_keyfile())
+    }));
+    match res {
+        Ok(Ok(keyfile)) => store_pq_text(keyfile),
+        Ok(Err(err)) => fail_pq_null(err),
+        Err(_) => fail_pq_null("panic during PQ keyfile export".to_owned()),
+    }
+}
+
+/// Statically verifies a raw Post-Quantum `.entc` World Capsule without opening
+/// a runtime backend: checks the NIST FIPS 204/205 signature, validates every IR
+/// module, re-derives every compile-time IR proof certificate, checks the
+/// canonical `world_hash`, and enforces the default zero-trust sandbox policy.
+/// Returns a thread-local JSON trust report on success, or NULL with
+/// `entelechy_open_error()` set on rejection.
+///
+/// # Safety
+/// `data` points to `len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn entelechy_verify_capsule_json(
+    data: *const u8,
+    len: usize,
+) -> *const c_char {
+    let res = catch_unwind(AssertUnwindSafe(|| -> Result<String, String> {
+        if data.is_null() || len == 0 {
+            return Err("capsule bytes are empty".to_owned());
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(data, len) };
+        if !entelechy_session::capsule::is_capsule_bytes(bytes) {
+            return Err("bytes are not a signed .entc Post-Quantum World Capsule".to_owned());
+        }
+        let mut verified = entelechy_session::capsule::Capsule::verify(bytes)?;
+        let policy = entelechy_session::capsule::SandboxPolicy::zero_trust();
+        let _ = entelechy_session::capsule::enforce_limits(
+            &policy,
+            &mut verified,
+            entelechy_session::Limits::default(),
+        )?;
+        let mut json = format_capsule_trust_json(&verified.trust);
+        if json.ends_with('}') {
+            json.pop();
+            json.push_str(&format!(
+                ",\"size_bytes\":{},\"zero_trust_ok\":true}}",
+                bytes.len()
+            ));
+        }
+        Ok(json)
+    }));
+    match res {
+        Ok(Ok(json)) => store_pq_text(json),
+        Ok(Err(err)) => fail_pq_null(err),
+        Err(_) => fail_pq_null("panic while verifying .entc capsule".to_owned()),
+    }
+}
+
+/// Compiles, certifies IR proofs, and signs the live document-backed `session`
+/// into a Post-Quantum `.entc` World Capsule using the keypair derived from
+/// `seed`. Writes the byte length to `*out_len` and returns a thread-local
+/// pointer to the `.entc` bytes (valid until the next `entelechy_pack_capsule`
+/// call on this thread), or NULL with `*out_len = 0` and `entelechy_open_error()`
+/// set on failure.
+///
+/// # Safety
+/// `session` is a live session; `suite`, `title`, and `parent_hash_hex` are NULL
+/// or NUL-terminated; `seed` points to `seed_len` bytes; `out_len` is writable.
+#[cfg(feature = "full")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn entelechy_pack_capsule(
+    session: *mut EntelechySession,
+    suite: *const c_char,
+    seed: *const u8,
+    seed_len: usize,
+    title: *const c_char,
+    parent_hash_hex: *const c_char,
+    include_sources: c_int,
+    out_len: *mut usize,
+) -> *const u8 {
+    if !out_len.is_null() {
+        unsafe { *out_len = 0 };
+    }
+    let fail = |msg: String| -> *const u8 {
+        OPEN_ERROR.with(|slot| *slot.borrow_mut() = c_string(&msg));
+        std::ptr::null()
+    };
+    if out_len.is_null() {
+        return fail("out_len pointer is required".to_owned());
+    }
+    let Some(mut s) = (unsafe { enter(session) }) else {
+        return fail("entelechy_pack_capsule needs a live session".to_owned());
+    };
+    let outcome = catch_unwind(AssertUnwindSafe(|| -> Result<Vec<u8>, String> {
+        let suite = parse_pq_suite(suite)?;
+        let seed48 = parse_pq_seed(suite, seed, seed_len)?;
+        let kp = entelechy_session::pq::PqKeyPair::from_seed(suite, &seed48);
+        let title_opt = unsafe { text(title) }
+            .map(str::trim)
+            .filter(|t| !t.is_empty());
+        let parent_opt = match unsafe { text(parent_hash_hex) }
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+        {
+            Some(raw) => {
+                let clean = raw.strip_prefix("ent://").unwrap_or(raw);
+                let decoded = entelechy_session::pq::decode_hex(clean)?;
+                let arr: [u8; 32] = decoded
+                    .try_into()
+                    .map_err(|_| "parent_hash_hex must be 64 hex chars (32 bytes)".to_owned())?;
+                Some(arr)
+            }
+            None => None,
+        };
+        let capsule = s.session.pack_capsule(
+            title_opt,
+            parent_opt,
+            include_sources != 0,
+            true,
+            Vec::new(),
+            &kp,
+        )?;
+        Ok(capsule.encode())
+    }));
+    match outcome {
+        Ok(Ok(bytes)) => CAPSULE_WIRE.with(|slot| {
+            let mut buf = slot.borrow_mut();
+            *buf = bytes;
+            unsafe { *out_len = buf.len() };
+            buf.as_ptr()
+        }),
+        Ok(Err(err)) => {
+            s.error = c_string(&err);
+            fail(err)
+        }
+        Err(_) => fail("panic while packing .entc capsule".to_owned()),
+    }
 }
 
 fn push_json_str(out: &mut String, s: &str) {
@@ -1978,5 +2322,163 @@ mod tests {
             .to_string_lossy()
             .into_owned();
         assert!(err_msg.contains("clipboard.read"), "{err_msg}");
+    }
+
+    #[test]
+    fn pq_identity_signing_keyfile_and_pack_verify_roundtrip_through_c_abi() {
+        let suite = CString::new("ml-dsa-65").unwrap();
+        let seed = [0x3Cu8; 48];
+
+        // 1. Deterministic public key derivation matches PqKeyPair::from_seed.
+        let expected_kp = entelechy_session::pq::PqKeyPair::from_seed(
+            entelechy_session::pq::SuiteId::MlDsa65,
+            &seed,
+        );
+        let pub_ptr =
+            unsafe { entelechy_pq_derive_pubkey(suite.as_ptr(), seed.as_ptr(), seed.len()) };
+        assert!(!pub_ptr.is_null());
+        let pub_json = unsafe { CStr::from_ptr(pub_ptr) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            pub_json.contains(&expected_kp.public.fingerprint()),
+            "{pub_json}"
+        );
+        assert!(
+            pub_json.contains(&expected_kp.public.encode_text()),
+            "{pub_json}"
+        );
+
+        // 2. Keyfile export round-trips cleanly through CLI PqKeyPair::decode_keyfile.
+        let kf_ptr =
+            unsafe { entelechy_pq_export_keyfile(suite.as_ptr(), seed.as_ptr(), seed.len()) };
+        assert!(!kf_ptr.is_null());
+        let kf_text = unsafe { CStr::from_ptr(kf_ptr) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let decoded_kp = entelechy_session::pq::PqKeyPair::decode_keyfile(&kf_text).unwrap();
+        assert_eq!(decoded_kp.public, expected_kp.public);
+        assert_eq!(decoded_kp.secret, expected_kp.secret);
+
+        // 3. Challenge signing and verification (plus tamper rejection).
+        let msg = b"entelechy:pq-auth:v1|zkc_test123|login|fynn";
+        let ctx = b"entelechy.auth.v1";
+        let sig_ptr = unsafe {
+            entelechy_pq_sign_message(
+                suite.as_ptr(),
+                seed.as_ptr(),
+                seed.len(),
+                msg.as_ptr(),
+                msg.len(),
+                ctx.as_ptr(),
+                ctx.len(),
+            )
+        };
+        assert!(!sig_ptr.is_null());
+        let sig_json = unsafe { CStr::from_ptr(sig_ptr) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let sig_marker = "\"signature_hex\":\"";
+        let start = sig_json.find(sig_marker).unwrap() + sig_marker.len();
+        let end = sig_json[start..].find('"').unwrap() + start;
+        let sig_hex = CString::new(&sig_json[start..end]).unwrap();
+        let pk_c = CString::new(expected_kp.public.encode_text()).unwrap();
+        assert_eq!(
+            unsafe {
+                entelechy_pq_verify_message(
+                    pk_c.as_ptr(),
+                    msg.as_ptr(),
+                    msg.len(),
+                    ctx.as_ptr(),
+                    ctx.len(),
+                    sig_hex.as_ptr(),
+                )
+            },
+            1
+        );
+        let tampered_msg = b"entelechy:pq-auth:v1|zkc_test123|login|evil";
+        assert_eq!(
+            unsafe {
+                entelechy_pq_verify_message(
+                    pk_c.as_ptr(),
+                    tampered_msg.as_ptr(),
+                    tampered_msg.len(),
+                    ctx.as_ptr(),
+                    ctx.len(),
+                    sig_hex.as_ptr(),
+                )
+            },
+            0
+        );
+
+        // 4. Pack a live session into a signed `.entc` capsule and statically verify it.
+        let files = entelechy_files();
+        let k_path = CString::new("work/kernels/k.ent").unwrap();
+        let k_src = br#"kernel ffipack.k@1 {
+    requires { field.write; }
+    output result: Image;
+    compute { return vec4(0.25, 0.5, 0.75, 1.0); }
+}
+"#;
+        let s_path = CString::new("work/scene.esn").unwrap();
+        let s_src = b"use \"kernels/k.ent\";\nnode n: ffipack.k@1 { domain = vec2(8, 8); }\noutput picture <- n.result;\n";
+        assert_eq!(
+            unsafe { entelechy_files_put(files, k_path.as_ptr(), k_src.as_ptr(), k_src.len()) },
+            0
+        );
+        assert_eq!(
+            unsafe { entelechy_files_put(files, s_path.as_ptr(), s_src.as_ptr(), s_src.len()) },
+            0
+        );
+        let jit = CString::new("jit").unwrap();
+        let sess = unsafe { entelechy_open_files(files, s_path.as_ptr(), jit.as_ptr()) };
+        assert!(!sess.is_null());
+        unsafe { entelechy_files_free(files) };
+
+        let title = CString::new("Live Packed World").unwrap();
+        let mut cap_len: usize = 0;
+        let cap_ptr = unsafe {
+            entelechy_pack_capsule(
+                sess,
+                suite.as_ptr(),
+                seed.as_ptr(),
+                seed.len(),
+                title.as_ptr(),
+                std::ptr::null(),
+                1,
+                &mut cap_len,
+            )
+        };
+        assert!(!cap_ptr.is_null());
+        assert!(cap_len > 128);
+        let cap_bytes = unsafe { std::slice::from_raw_parts(cap_ptr, cap_len) }.to_vec();
+        unsafe { entelechy_close(sess) };
+
+        let v_ptr = unsafe { entelechy_verify_capsule_json(cap_bytes.as_ptr(), cap_bytes.len()) };
+        assert!(!v_ptr.is_null());
+        let v_json = unsafe { CStr::from_ptr(v_ptr) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert!(v_json.contains("\"zero_trust_ok\":true"), "{v_json}");
+        assert!(v_json.contains("\"forkable\":true"), "{v_json}");
+        assert!(
+            v_json.contains(&expected_kp.public.fingerprint()),
+            "{v_json}"
+        );
+        assert!(
+            v_json.contains(&expected_kp.public.encode_text()),
+            "{v_json}"
+        );
+
+        let mut bad_cap = cap_bytes;
+        let mid = bad_cap.len() / 2;
+        bad_cap[mid] ^= 0x01;
+        assert!(
+            unsafe { entelechy_verify_capsule_json(bad_cap.as_ptr(), bad_cap.len()) }.is_null()
+        );
     }
 }

@@ -520,6 +520,50 @@ class EntelechyInPage {
     }
   }
 
+  /// Packs, certifies IR proofs, and signs the active Studio session into a
+  /// Post-Quantum `.entc` World Capsule using the keypair derived from `seedBytes`.
+  packCapsule({ seedBytes, title = "", parentHash = "", includeSources = true, suite = "ml-dsa-65" }) {
+    if (!this.session) throw new Error("no live session to pack");
+    if (typeof this.x.entelechy_pack_capsule !== "function") {
+      throw new Error("this WebAssembly build lacks entelechy_pack_capsule");
+    }
+    const seed = seedBytes instanceof Uint8Array ? seedBytes : new Uint8Array(seedBytes);
+    const seedPtr = this.x.entelechy_alloc(seed.length);
+    const lenPtr = this.x.entelechy_alloc(4);
+    if (!seedPtr || !lenPtr) {
+      if (seedPtr) this.x.entelechy_free(seedPtr, seed.length);
+      if (lenPtr) this.x.entelechy_free(lenPtr, 4);
+      throw new Error("out of WASM memory");
+    }
+    try {
+      this.memory().set(seed, seedPtr);
+      return this.withText(suite, (suitePtr) =>
+        this.withText(title || "", (titlePtr) =>
+          this.withText(parentHash || "", (parentPtr) => {
+            const outPtr = this.x.entelechy_pack_capsule(
+              this.session,
+              suitePtr,
+              seedPtr,
+              seed.length,
+              title ? titlePtr : 0,
+              parentHash ? parentPtr : 0,
+              includeSources ? 1 : 0,
+              lenPtr,
+            );
+            if (!outPtr) {
+              throw new Error(this.text(this.x.entelechy_open_error()) || "packCapsule failed");
+            }
+            const byteLen = new Uint32Array(this.x.memory.buffer, lenPtr, 1)[0];
+            return new Uint8Array(this.x.memory.buffer, outPtr, byteLen).slice();
+          }),
+        ),
+      );
+    } finally {
+      this.x.entelechy_free(seedPtr, seed.length);
+      this.x.entelechy_free(lenPtr, 4);
+    }
+  }
+
   /// Opens the scene the replay at `path` (among the files put) names,
   /// and plays it: see `EntelechyPlayer`.
   async openReplay(path, backend = "jit") {

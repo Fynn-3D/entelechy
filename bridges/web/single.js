@@ -211,15 +211,20 @@ async function inflateStream(bytes, format = "gzip") {
   }
 }
 
+function readText(exports, ptr) {
+  if (!ptr) return "";
+  const mem = new Uint8Array(exports.memory.buffer);
+  let end = ptr;
+  while (mem[end]) end++;
+  return new TextDecoder().decode(mem.subarray(ptr, end));
+}
+
 function readCapsuleTrust(exports, session) {
   if (!session || typeof exports.entelechy_capsule_trust_json !== "function") return null;
   const ptr = exports.entelechy_capsule_trust_json(session);
   if (!ptr) return null;
-  const mem = new Uint8Array(exports.memory.buffer);
-  let end = ptr;
-  while (mem[end]) end++;
   try {
-    return JSON.parse(new TextDecoder().decode(mem.subarray(ptr, end)));
+    return JSON.parse(readText(exports, ptr));
   } catch {
     return null;
   }
@@ -365,11 +370,29 @@ class SinglePlayer {
   }
 
   /// Runs the real in-WASM NIST FIPS 204/205 signature + IR proof verifier on
-  /// `capsuleBytes` via `entelechy_open_capsule_owned`, closes the probe
-  /// session immediately, and returns `{ ok, trust, error, verifyMs }`.
+  /// `capsuleBytes` via `entelechy_verify_capsule_json` (fast static path) or
+  /// `entelechy_open_capsule_owned`, returning `{ ok, trust, error, verifyMs }`.
   static async verifyCapsule(runtime, capsuleBytes, backend = "jit") {
     const exports = runtime?.exports || runtime;
     const t0 = performance.now();
+    if (typeof exports.entelechy_verify_capsule_json === "function") {
+      const bytes = capsuleBytes instanceof Uint8Array ? capsuleBytes : new Uint8Array(capsuleBytes);
+      const ptr = exports.entelechy_alloc(bytes.length);
+      if (!ptr) return { ok: false, error: "out of WASM memory", verifyMs: performance.now() - t0 };
+      try {
+        new Uint8Array(exports.memory.buffer, ptr, bytes.length).set(bytes);
+        const resPtr = exports.entelechy_verify_capsule_json(ptr, bytes.length);
+        const verifyMs = performance.now() - t0;
+        if (!resPtr) {
+          return { ok: false, error: readText(exports, exports.entelechy_open_error()), verifyMs };
+        }
+        return { ok: true, trust: JSON.parse(readText(exports, resPtr)), verifyMs };
+      } catch (error) {
+        return { ok: false, error: error.message || String(error), verifyMs: performance.now() - t0 };
+      } finally {
+        exports.entelechy_free(ptr, bytes.length);
+      }
+    }
     try {
       const session = await allocAndOpenBundle(exports, capsuleBytes, backend, { requireCapsule: true });
       const verifyMs = performance.now() - t0;
@@ -380,6 +403,91 @@ class SinglePlayer {
       return { ok: true, trust, verifyMs };
     } catch (error) {
       return { ok: false, error: error.message || String(error), verifyMs: performance.now() - t0 };
+    }
+  }
+
+  /// Deterministically derives a Post-Quantum public key + fingerprint from a
+  /// 32-to-48-byte root seed using pure-Rust WASM (`entelechy-pq`).
+  static pqDerive(runtime, seedBytes, suite = "ml-dsa-65") {
+    const exports = runtime?.exports || runtime;
+    if (typeof exports.entelechy_pq_derive_pubkey !== "function") {
+      throw new Error("this WebAssembly build lacks entelechy_pq_derive_pubkey");
+    }
+    const seed = seedBytes instanceof Uint8Array ? seedBytes : new Uint8Array(seedBytes);
+    const suiteBytes = new TextEncoder().encode(`${suite}\0`);
+    const suitePtr = exports.entelechy_alloc(suiteBytes.length);
+    const seedPtr = exports.entelechy_alloc(seed.length);
+    try {
+      new Uint8Array(exports.memory.buffer, suitePtr, suiteBytes.length).set(suiteBytes);
+      new Uint8Array(exports.memory.buffer, seedPtr, seed.length).set(seed);
+      const outPtr = exports.entelechy_pq_derive_pubkey(suitePtr, seedPtr, seed.length);
+      if (!outPtr) throw new Error(readText(exports, exports.entelechy_open_error()) || "PQ key derivation failed");
+      return JSON.parse(readText(exports, outPtr));
+    } finally {
+      exports.entelechy_free(suitePtr, suiteBytes.length);
+      exports.entelechy_free(seedPtr, seed.length);
+    }
+  }
+
+  /// Deterministically signs `message` under `context` with a PQ keypair derived
+  /// from `seedBytes`, returning `{ suite, standard, pubkey, fingerprint, signature_hex }`.
+  static pqSign(runtime, seedBytes, message, context = "entelechy.auth.v1", suite = "ml-dsa-65") {
+    const exports = runtime?.exports || runtime;
+    if (typeof exports.entelechy_pq_sign_message !== "function") {
+      throw new Error("this WebAssembly build lacks entelechy_pq_sign_message");
+    }
+    const enc = new TextEncoder();
+    const seed = seedBytes instanceof Uint8Array ? seedBytes : new Uint8Array(seedBytes);
+    const msg = typeof message === "string" ? enc.encode(message) : new Uint8Array(message);
+    const ctx = typeof context === "string" ? enc.encode(context) : new Uint8Array(context);
+    const suiteBytes = enc.encode(`${suite}\0`);
+    const suitePtr = exports.entelechy_alloc(suiteBytes.length);
+    const seedPtr = exports.entelechy_alloc(seed.length);
+    const msgPtr = exports.entelechy_alloc(Math.max(1, msg.length));
+    const ctxPtr = exports.entelechy_alloc(Math.max(1, ctx.length));
+    try {
+      new Uint8Array(exports.memory.buffer, suitePtr, suiteBytes.length).set(suiteBytes);
+      new Uint8Array(exports.memory.buffer, seedPtr, seed.length).set(seed);
+      if (msg.length) new Uint8Array(exports.memory.buffer, msgPtr, msg.length).set(msg);
+      if (ctx.length) new Uint8Array(exports.memory.buffer, ctxPtr, ctx.length).set(ctx);
+      const outPtr = exports.entelechy_pq_sign_message(
+        suitePtr,
+        seedPtr,
+        seed.length,
+        msgPtr,
+        msg.length,
+        ctxPtr,
+        ctx.length,
+      );
+      if (!outPtr) throw new Error(readText(exports, exports.entelechy_open_error()) || "PQ signing failed");
+      return JSON.parse(readText(exports, outPtr));
+    } finally {
+      exports.entelechy_free(suitePtr, suiteBytes.length);
+      exports.entelechy_free(seedPtr, seed.length);
+      exports.entelechy_free(msgPtr, Math.max(1, msg.length));
+      exports.entelechy_free(ctxPtr, Math.max(1, ctx.length));
+    }
+  }
+
+  /// Exports a CLI/Desktop-compatible `.pqkey` keyfile string from `seedBytes`.
+  static pqExportKeyfile(runtime, seedBytes, suite = "ml-dsa-65") {
+    const exports = runtime?.exports || runtime;
+    if (typeof exports.entelechy_pq_export_keyfile !== "function") {
+      throw new Error("this WebAssembly build lacks entelechy_pq_export_keyfile");
+    }
+    const seed = seedBytes instanceof Uint8Array ? seedBytes : new Uint8Array(seedBytes);
+    const suiteBytes = new TextEncoder().encode(`${suite}\0`);
+    const suitePtr = exports.entelechy_alloc(suiteBytes.length);
+    const seedPtr = exports.entelechy_alloc(seed.length);
+    try {
+      new Uint8Array(exports.memory.buffer, suitePtr, suiteBytes.length).set(suiteBytes);
+      new Uint8Array(exports.memory.buffer, seedPtr, seed.length).set(seed);
+      const outPtr = exports.entelechy_pq_export_keyfile(suitePtr, seedPtr, seed.length);
+      if (!outPtr) throw new Error(readText(exports, exports.entelechy_open_error()) || "PQ keyfile export failed");
+      return readText(exports, outPtr);
+    } finally {
+      exports.entelechy_free(suitePtr, suiteBytes.length);
+      exports.entelechy_free(seedPtr, seed.length);
     }
   }
 

@@ -137,11 +137,42 @@ EntelechySession *entelechy_open_capsule(const uint8_t *data, size_t len, const 
  * entelechy_alloc) and freeing it immediately after verification. */
 EntelechySession *entelechy_open_capsule_owned(uint8_t *data, size_t len, const char *backend);
 /* Verified Post-Quantum `.entc` capsule provenance as a JSON object (suite,
- * standard, author_fingerprint, world_hash, uri, parent_world_hash, title,
- * capabilities, max_budget, ir_modules, proof_count, proofs, forkable,
- * source_count, sandboxed), valid for the lifetime of `session`; returns NULL
- * when `session` is NULL or was not opened from a verified PQ capsule. */
+ * standard, author_pubkey, author_fingerprint, world_hash, uri,
+ * parent_world_hash, title, capabilities, max_budget, ir_modules, proof_count,
+ * proofs, forkable, source_count, sandboxed), valid for the lifetime of
+ * `session`; returns NULL when `session` is NULL or was not opened from a
+ * verified PQ capsule. */
 const char *entelechy_capsule_trust_json(const EntelechySession *session);
+/* Deterministically derives a Post-Quantum public key and creator fingerprint
+ * from a 32-to-48-byte root seed. Returns thread-local JSON (valid until the
+ * next PQ text call on this thread), or NULL with entelechy_open_error() set. */
+const char *entelechy_pq_derive_pubkey(const char *suite, const uint8_t *seed, size_t seed_len);
+/* Deterministically signs `msg` under domain context `ctx` using a PQ keypair
+ * derived from `seed`. Returns thread-local JSON (`suite`, `standard`,
+ * `pubkey`, `fingerprint`, `signature_hex`), or NULL on error. */
+const char *entelechy_pq_sign_message(const char *suite, const uint8_t *seed, size_t seed_len,
+                                      const uint8_t *msg, size_t msg_len,
+                                      const uint8_t *ctx, size_t ctx_len);
+/* Verifies a Post-Quantum signature (`sig_hex`) over `msg` under `ctx` against
+ * `pubkey_text` (`entpk1:<suite>:<hex>`). Returns 1 valid, 0 invalid, -1 error. */
+int entelechy_pq_verify_message(const char *pubkey_text,
+                                const uint8_t *msg, size_t msg_len,
+                                const uint8_t *ctx, size_t ctx_len,
+                                const char *sig_hex);
+/* Exports the keypair derived from `seed` as a CLI/Desktop-compatible `.pqkey`
+ * text string (valid until the next PQ text call on this thread), or NULL. */
+const char *entelechy_pq_export_keyfile(const char *suite, const uint8_t *seed, size_t seed_len);
+/* Statically verifies a `.entc` capsule (PQ signature, IR proofs, canonical
+ * world_hash, and zero-trust sandbox) without opening a backend session.
+ * Returns thread-local JSON trust report, or NULL with entelechy_open_error(). */
+const char *entelechy_verify_capsule_json(const uint8_t *data, size_t len);
+/* Packs, certifies IR proofs, and signs a live document-backed session into a
+ * Post-Quantum `.entc` capsule using the keypair derived from `seed`. Writes
+ * length to `*out_len` and returns thread-local bytes, or NULL on error. */
+const uint8_t *entelechy_pack_capsule(EntelechySession *session, const char *suite,
+                                      const uint8_t *seed, size_t seed_len,
+                                      const char *title, const char *parent_hash_hex,
+                                      int include_sources, size_t *out_len);
 /* Compiles the `index`-th static, position-independent WebAssembly Kernel
  * module of a binary scene bundle (`len` bytes at `data`) for this
  * WebAssembly build's helper table, writing its byte length to `*out_len` and
