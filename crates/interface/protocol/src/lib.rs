@@ -3317,8 +3317,9 @@ output cam <- cam.result;
         assert!(cleared.get("mark").is_none());
         assert!(play.active_reticle().is_none());
 
-        // Native Atom Pen stroke: circle around (32, 16), verify auto-probe,
-        // PNG stroke burn-in, summary reporting, and `clear_strokes`.
+        // Native Atom Pen strokes: circle #1 around (32, 16) and #2 around (12, 48),
+        // verify explicit `stroke_id`, 2D image & Grid Field region stats,
+        // PNG stroke burn-in, labeled reticle snapping, and `clear_strokes`.
         play.set_pen_active(true);
         for i in 0..12 {
             let a = (i as f32 / 12.0) * std::f32::consts::TAU * 0.92;
@@ -3329,22 +3330,38 @@ output cam <- cam.result;
                 true,
             );
             if i == 0 {
-                play.pen_begin_at(pt, None);
+                play.pen_begin_at(pt, Some("main".into()));
             } else {
                 play.pen_move_at(pt);
             }
         }
-        let committed = play.pen_end().expect("stroke committed");
+        let committed = play.pen_end().expect("stroke #1 committed");
         assert!(committed.closed);
+        // Second stroke in cyan so `stroke_id: 1` selects the earlier stroke cleanly.
+        play.set_pen_color(entelechy_session::play::attention::PenColor::Cyan);
+        play.pen_begin_at(
+            entelechy_session::play::attention::AttentionPoint::from_output(
+                12.0,
+                48.0,
+                (64, 64),
+                true,
+            ),
+            Some("main".into()),
+        );
+        let _ = play.pen_end().expect("stroke #2 committed");
+
         let pen_summary = crate::attention::summary_json(&play);
         assert_eq!(pen_summary["pen_active"], true);
-        assert_eq!(pen_summary["stroke_count"], 1);
-        assert_eq!(pen_summary["last_stroke"]["id"], 1);
+        assert_eq!(pen_summary["stroke_count"], 2);
+        assert_eq!(pen_summary["last_stroke"]["id"], 2);
 
         let pen_req = json!({
             "op": "attention",
+            "stroke_id": 1,
             "probe": true,
+            "nodes": ["view.depth"],
             "crop": 32,
+            "mark": { "stroke_id": 1, "label": "Checked #1" },
             "clear_strokes": true,
         });
         assert!(ops::check(&pen_req).is_ok());
@@ -3359,10 +3376,25 @@ output cam <- cam.result;
         assert_eq!(pen_ans["pen_active"], true);
         assert_eq!(pen_ans["probe"]["source"], "stroke");
         assert_eq!(pen_ans["probe"]["stroke_id"], 1);
+        assert_eq!(pen_ans["probe"]["region"]["inside_polygon"], true);
+        assert!(pen_ans["probe"]["region"]["samples"].as_u64().unwrap() > 20);
+        assert_eq!(pen_ans["probe"]["region"]["nonfinite_count"], 0);
+        assert!(
+            pen_ans["probe"]["nodes"]["view.depth"]["region"]["samples"]
+                .as_u64()
+                .unwrap()
+                > 20
+        );
+        assert_eq!(
+            pen_ans["probe"]["nodes"]["view.depth"]["region"]["nonfinite_count"],
+            0
+        );
+        assert_eq!(pen_ans["mark"]["label"], "Checked #1");
         assert_eq!(pen_ans["crop"]["strokes_drawn"], 1);
-        assert_eq!(pen_ans["strokes_cleared"], 1);
+        assert_eq!(pen_ans["strokes_cleared"], 2);
         assert_eq!(pen_ans["strokes"], json!([]));
         assert!(play.attention().strokes().is_empty());
+        play.clear_attention_mark();
         play.set_pen_active(false);
 
         // Verify MCP tool schema exposes `attention` AND promotes `crop.data` to native `image/png`.

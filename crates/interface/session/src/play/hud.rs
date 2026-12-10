@@ -1327,6 +1327,89 @@ pub fn pen_status_pill(
     }
 }
 
+/// Renders an Obsidian + Solar-Gold text label pill beside a live AI attention
+/// reticle directly into a fullscreen alpha-keyed `Panel` (`0xAARRGGBB`),
+/// modulated by the reticle's fade `alpha` and clipped to `clip`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_mark_label_keyed(
+    dst: &mut Panel,
+    rx: f32,
+    ry: f32,
+    radius: f32,
+    alpha: f32,
+    label: &str,
+    scale: u32,
+    clip: Option<super::Placement>,
+) {
+    if dst.width == 0 || dst.height == 0 || alpha <= 0.02 {
+        return;
+    }
+    let chars = truncate_chars(label.trim(), 40);
+    if chars.is_empty() {
+        return;
+    }
+    let su = scale.max(1);
+    let (cx0, cy0, cx1, cy1) = match clip {
+        Some(c) => (
+            c.x.min(dst.width),
+            c.y.min(dst.height),
+            c.x.saturating_add(c.width).min(dst.width),
+            c.y.saturating_add(c.height).min(dst.height),
+        ),
+        None => (0, 0, dst.width, dst.height),
+    };
+    let pad_x = 5 * su;
+    let pad_y = 3 * su;
+    let text_w = (chars.len() as u32 * CELL.0 - 1) * su;
+    let bw = text_w + pad_x * 2;
+    let bh = 7 * su + pad_y * 2;
+    if bw + 4 * su > cx1.saturating_sub(cx0) || bh + 4 * su > cy1.saturating_sub(cy0) {
+        return;
+    }
+    let gap = (radius + 8.0 * su as f32).round() as i32;
+    let right_x = rx.round() as i32 + gap;
+    let left_x = rx.round() as i32 - gap - bw as i32;
+    let bx = if right_x + bw as i32 + 2 * su as i32 <= cx1 as i32 {
+        right_x
+    } else if left_x >= cx0 as i32 + 2 * su as i32 {
+        left_x
+    } else {
+        right_x
+    }
+    .clamp(cx0 as i32 + 2 * su as i32, (cx1 - bw - 2 * su) as i32) as u32;
+    let by = (ry.round() as i32 - bh as i32 / 2)
+        .clamp(cy0 as i32 + 2 * su as i32, (cy1 - bh - 2 * su) as i32) as u32;
+
+    let bg_a = (alpha.clamp(0.0, 1.0) * 228.0).round() as u8;
+    let fg_a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+    const BG_RGB: u32 = 0x000D_0E12;
+    const BORDER_RGB: u32 = 0x00FF_B000;
+    const INK_RGB: u32 = 0x00FF_F4D6;
+
+    // Render glyphs into a tiny scratch panel so alpha-blending preserves
+    // anything underneath cleanly while fading smoothly with the reticle.
+    let mut tmp = vec![0u32; (bw as usize).saturating_mul(bh as usize)];
+    draw_at(&chars, &mut tmp, bw, pad_x, pad_y, su, 1);
+
+    let width = dst.width;
+    for y in 0..bh {
+        let dst_row = ((by + y) * width + bx) as usize;
+        let tmp_row = (y * bw) as usize;
+        for x in 0..bw {
+            let on_edge = x < su || x + su >= bw || y < su || y + su >= bh;
+            let (col, a) = if on_edge {
+                (BORDER_RGB, fg_a)
+            } else if tmp[tmp_row + x as usize] != 0 {
+                (INK_RGB, fg_a)
+            } else {
+                (BG_RGB, bg_a)
+            };
+            dst.pixels[dst_row + x as usize] =
+                blend_argb_over(dst.pixels[dst_row + x as usize], col, a);
+        }
+    }
+}
+
 fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
     let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
@@ -2188,5 +2271,38 @@ mod tests {
         let pill = pen_status_pill("crimson", 0x00FF_3B30, 2, 640, 360, 1);
         assert!(pill.width > 0 && pill.height > 0);
         assert!(pill.origin.unwrap().0 + pill.width <= 640);
+
+        // AI reticle label pill renders cleanly beside reticle and respects clip.
+        let mut label_panel = Panel {
+            width: 320,
+            height: 180,
+            pixels: vec![0u32; 320 * 180],
+            centered: false,
+            origin: Some((0, 0)),
+        };
+        draw_mark_label_keyed(
+            &mut label_panel,
+            100.0,
+            90.0,
+            18.0,
+            1.0,
+            "Brick House #2",
+            1,
+            None,
+        );
+        assert!(
+            label_panel
+                .pixels
+                .iter()
+                .any(|&p| (p & 0x00FF_FFFF) == 0x00FF_B000),
+            "Solar-Gold label border should be drawn"
+        );
+        assert!(
+            label_panel
+                .pixels
+                .iter()
+                .any(|&p| (p & 0x00FF_FFFF) == 0x00FF_F4D6),
+            "Ivory label glyphs should be drawn"
+        );
     }
 }

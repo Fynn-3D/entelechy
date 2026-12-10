@@ -227,6 +227,26 @@ fn parse_point_spec(
     now: f64,
     default_target: &str,
 ) -> Result<Option<ResolvedPoint>, Json> {
+    if let Some(id_val) = obj.get("stroke_id") {
+        let id = id_val
+            .as_u64()
+            .filter(|&n| n > 0)
+            .ok_or_else(|| failure("`stroke_id` must be a positive integer"))?;
+        let Some(play) = play else {
+            return Err(failure(
+                "`stroke_id` requires a live `entelechy-player --serve` window",
+            ));
+        };
+        let stroke = play
+            .attention()
+            .stroke_by_id(id)
+            .ok_or_else(|| failure(format!("no Atom Pen stroke with id {id}")))?;
+        return Ok(Some(ResolvedPoint {
+            point: stroke.center,
+            source: "stroke",
+            stroke_id: Some(stroke.id),
+        }));
+    }
     if let Some(at) = obj.get("at").and_then(Json::as_array) {
         if at.len() != 2 {
             return Err(failure("`at` must be `[x, y]` in output pixels"));
@@ -368,11 +388,15 @@ pub fn handle_window(
             )),
     };
 
-    let active_universe: Option<String> = session.stage_status().focused_branch.or_else(|| {
-        session
-            .multiverse_head()
-            .and_then(|(b, ..)| b.map(str::to_owned))
-    });
+    let active_universe: Option<String> = session
+        .stage_status()
+        .focused_branch
+        .or_else(|| {
+            session
+                .multiverse_head()
+                .and_then(|(b, ..)| b.map(str::to_owned))
+        })
+        .or_else(|| Some("main".to_owned()));
 
     // Apply optional AI visual reticle update before reading state.
     if let Some(mark_val) = request.get("mark") {
@@ -634,6 +658,9 @@ fn attach_probe_and_crop(
         ));
     };
 
+    let resolved_stroke: Option<&StrokeRecord> =
+        stroke_id.and_then(|id| play.and_then(|p| p.attention().stroke_by_id(id)));
+
     let mut probe_obj = serde_json::Map::new();
     probe_obj.insert("source".to_owned(), json!(resolved_from));
     if let Some(id) = stroke_id {
@@ -684,13 +711,22 @@ fn attach_probe_and_crop(
             probe_obj.insert("srgb8".to_owned(), json!(srgb));
             probe_obj.insert("hex".to_owned(), json!(hex));
 
+            if let Some(stroke) = resolved_stroke
+                && let Some(region) = probe_image_region(&image, stroke)
+            {
+                probe_obj.insert("region".to_owned(), region);
+            }
+
             if let Some(side) = crop_size {
                 let burn_strokes: Vec<&StrokeRecord> = play
                     .map(|p| {
                         p.attention()
                             .strokes()
                             .iter()
-                            .filter(|s| s.matches_universe(active_universe))
+                            .filter(|s| {
+                                stroke_id.is_some_and(|id| s.id == id)
+                                    || s.matches_universe(active_universe)
+                            })
                             .collect()
                     })
                     .unwrap_or_default();
@@ -703,7 +739,7 @@ fn attach_probe_and_crop(
     if !extra_nodes.is_empty() {
         let mut sampled = serde_json::Map::new();
         for spec in &extra_nodes {
-            let entry = sample_node_at(session, spec, point)?;
+            let entry = sample_node_at(session, spec, point, resolved_stroke)?;
             sampled.insert(spec.clone(), entry);
         }
         probe_obj.insert("nodes".to_owned(), Json::Object(sampled));
@@ -898,9 +934,143 @@ impl CropCanvas<'_> {
     }
 }
 
+fn point_in_polygon(px: f32, py: f32, poly: &[(f32, f32)]) -> bool {
+    let mut inside = false;
+    let n = poly.len();
+    if n < 3 {
+        return false;
+    }
+    let mut j = n - 1;
+    for i in 0..n {
+        let (xi, yi) = poly[i];
+        let (xj, yj) = poly[j];
+        let crosses = ((yi > py) != (yj > py)) && (px < (xj - xi) * (py - yi) / (yj - yi) + xi);
+        if crosses {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+/// Computes 2D spatial color, luminance, and non-finite statistics across an
+/// Atom Pen stroke's interior polygon (falling back to its bounding box for
+/// open lines or narrow loops).
+fn probe_image_region(image: &entelechy_kernel::Image, stroke: &StrokeRecord) -> Option<Json> {
+    let w = image.width();
+    let h = image.height();
+    if w == 0 || h == 0 || stroke.points.is_empty() {
+        return None;
+    }
+    let wf = w as f32;
+    let hf = h as f32;
+    let x0 = ((stroke.lo.u * wf).floor() as i64).clamp(0, i64::from(w - 1)) as u32;
+    let y0 = ((stroke.lo.v * hf).floor() as i64).clamp(0, i64::from(h - 1)) as u32;
+    let x1 = ((stroke.hi.u * wf).ceil() as i64).clamp(i64::from(x0), i64::from(w - 1)) as u32;
+    let y1 = ((stroke.hi.v * hf).ceil() as i64).clamp(i64::from(y0), i64::from(h - 1)) as u32;
+    let bw = x1 - x0 + 1;
+    let bh = y1 - y0 + 1;
+    let step = (((u64::from(bw) * u64::from(bh)) as f64) / 16_384.0)
+        .sqrt()
+        .ceil()
+        .max(1.0) as u32;
+    let poly: Vec<(f32, f32)> = stroke.points.iter().map(|p| (p.u * wf, p.v * hf)).collect();
+    let try_poly = stroke.closed && poly.len() >= 3 && bw >= 3 && bh >= 3;
+    let pixels = image.pixels();
+
+    let scan = |use_poly: bool| -> (u64, u64, [f64; 4], f64, f64) {
+        let mut samples = 0u64;
+        let mut nonfinite = 0u64;
+        let mut sum = [0.0f64; 4];
+        let mut min_luma = f64::INFINITY;
+        let mut max_luma = f64::NEG_INFINITY;
+        let mut y = y0;
+        while y <= y1 {
+            let fy = y as f32 + 0.5;
+            let row = (y as usize) * (w as usize);
+            let mut x = x0;
+            while x <= x1 {
+                if !use_poly || point_in_polygon(x as f32 + 0.5, fy, &poly) {
+                    let c = pixels[row + x as usize];
+                    samples += 1;
+                    if c.iter().all(|v| v.is_finite()) {
+                        for k in 0..4 {
+                            sum[k] += f64::from(c[k]);
+                        }
+                        let luma = 0.2126 * f64::from(c[0])
+                            + 0.7152 * f64::from(c[1])
+                            + 0.0722 * f64::from(c[2]);
+                        min_luma = min_luma.min(luma);
+                        max_luma = max_luma.max(luma);
+                    } else {
+                        nonfinite += 1;
+                    }
+                }
+                x = x.saturating_add(step);
+            }
+            y = y.saturating_add(step);
+        }
+        (samples, nonfinite, sum, min_luma, max_luma)
+    };
+
+    let (used_poly, (samples, nonfinite, sum, min_luma, max_luma)) = if try_poly {
+        let res = scan(true);
+        if res.0 > 0 {
+            (true, res)
+        } else {
+            (false, scan(false))
+        }
+    } else {
+        (false, scan(false))
+    };
+
+    if samples == 0 {
+        return None;
+    }
+    let finite = samples.saturating_sub(nonfinite);
+    let mean = if finite > 0 {
+        let inv = 1.0 / finite as f64;
+        [sum[0] * inv, sum[1] * inv, sum[2] * inv, sum[3] * inv]
+    } else {
+        [0.0; 4]
+    };
+    let mean_hex = format!(
+        "#{:02X}{:02X}{:02X}",
+        entelechy_formats::byte(mean[0] as f32),
+        entelechy_formats::byte(mean[1] as f32),
+        entelechy_formats::byte(mean[2] as f32),
+    );
+    Some(json!({
+        "bbox": {
+            "min": [x0, y0],
+            "max": [x1, y1],
+            "size": [bw, bh],
+        },
+        "samples": samples,
+        "inside_polygon": used_poly,
+        "mean_rgba": [
+            round_n(mean[0], 10_000.0),
+            round_n(mean[1], 10_000.0),
+            round_n(mean[2], 10_000.0),
+            round_n(mean[3], 10_000.0),
+        ],
+        "mean_hex": mean_hex,
+        "min_luma": if min_luma.is_finite() { json!(round_n(min_luma, 10_000.0)) } else { Json::Null },
+        "max_luma": if max_luma.is_finite() { json!(round_n(max_luma, 10_000.0)) } else { Json::Null },
+        "nonfinite_count": nonfinite,
+    }))
+}
+
 /// Samples a `Grid` port at `point`'s UV (or element `0` for `Rows(1)` state
-/// ports such as `cam.result` / `lens.result` / `energy.next`).
-fn sample_node_at(session: &mut Session, spec: &str, point: AttentionPoint) -> Result<Json, Json> {
+/// ports such as `cam.result` / `lens.result` / `energy.next`), and attaches
+/// 2D region `min`/`max`/`mean`/`nonfinite_count` stats when probing a `Grid`
+/// through an Atom Pen stroke.
+fn sample_node_at(
+    session: &mut Session,
+    spec: &str,
+    point: AttentionPoint,
+    stroke: Option<&StrokeRecord>,
+) -> Result<Json, Json> {
     let (node_id, port_name) = session.resolve_port(spec).map_err(failure)?;
     session
         .warm(&node_id, &port_name)
@@ -945,11 +1115,169 @@ fn sample_node_at(session: &mut Session, spec: &str, point: AttentionPoint) -> R
     let start = elem_idx.saturating_mul(stride);
     let elem_words = &words[start..(start + stride).min(words.len())];
     let decoded = decode_element_json(schema, elem_words, field_names.as_deref());
-    Ok(json!({
+    let mut entry = json!({
         "node": node_id.to_string(),
         "port": port_name,
         "at": coord_json,
         "value": decoded,
+    });
+    if let (Domain::Grid(w, h), Some(stroke)) = (domain, stroke)
+        && let Some(region) = probe_grid_region(data, w, h, stroke, field_names.as_deref())
+    {
+        entry["region"] = region;
+    }
+    Ok(entry)
+}
+
+fn probe_grid_region(
+    data: &entelechy_kernel::FieldData,
+    w: u32,
+    h: u32,
+    stroke: &StrokeRecord,
+    names: Option<&[String]>,
+) -> Option<Json> {
+    if w == 0 || h == 0 || stroke.points.is_empty() {
+        return None;
+    }
+    let schema = data.schema();
+    let scalars = schema.scalars();
+    let stride = schema.value_words();
+    if stride == 0 || scalars.is_empty() {
+        return None;
+    }
+    let mut chan_offsets: Vec<(usize, Scalar)> = Vec::new();
+    let mut w_idx = 0usize;
+    while w_idx < scalars.len() {
+        let s = scalars[w_idx];
+        chan_offsets.push((w_idx, s));
+        w_idx += s.words();
+    }
+    let n_ch = chan_offsets.len();
+    let wf = w as f32;
+    let hf = h as f32;
+    let gx0 = ((stroke.lo.u * wf).floor() as i64).clamp(0, i64::from(w - 1)) as u32;
+    let gy0 = ((stroke.lo.v * hf).floor() as i64).clamp(0, i64::from(h - 1)) as u32;
+    let gx1 = ((stroke.hi.u * wf).ceil() as i64).clamp(i64::from(gx0), i64::from(w - 1)) as u32;
+    let gy1 = ((stroke.hi.v * hf).ceil() as i64).clamp(i64::from(gy0), i64::from(h - 1)) as u32;
+    let bw = gx1 - gx0 + 1;
+    let bh = gy1 - gy0 + 1;
+    let step = (((u64::from(bw) * u64::from(bh)) as f64) / 4_096.0)
+        .sqrt()
+        .ceil()
+        .max(1.0) as u32;
+    let poly: Vec<(f32, f32)> = stroke.points.iter().map(|p| (p.u * wf, p.v * hf)).collect();
+    let try_poly = stroke.closed && poly.len() >= 3 && bw >= 3 && bh >= 3;
+    let words = data.values();
+
+    let scan = |use_poly: bool| {
+        let mut samples = 0u64;
+        let mut nonfinite = 0u64;
+        let mut mins = vec![f64::INFINITY; n_ch];
+        let mut maxs = vec![f64::NEG_INFINITY; n_ch];
+        let mut sums = vec![0.0f64; n_ch];
+        let mut counts = vec![0u64; n_ch];
+        let mut y = gy0;
+        while y <= gy1 {
+            let fy = y as f32 + 0.5;
+            let row = (y as usize) * (w as usize);
+            let mut x = gx0;
+            while x <= gx1 {
+                if !use_poly || point_in_polygon(x as f32 + 0.5, fy, &poly) {
+                    let start = (row + x as usize).saturating_mul(stride);
+                    if start + stride <= words.len() {
+                        let ew = &words[start..start + stride];
+                        samples += 1;
+                        let mut cell_bad = false;
+                        for (ci, &(off, sc)) in chan_offsets.iter().enumerate() {
+                            let val = match sc {
+                                Scalar::Float => Some(f64::from(f32::from_bits(ew[off]))),
+                                Scalar::Int => Some(f64::from(ew[off] as i32)),
+                                Scalar::Bool => Some(if ew[off] != 0 { 1.0 } else { 0.0 }),
+                                Scalar::Double => {
+                                    let bits = u64::from(ew[off]) | (u64::from(ew[off + 1]) << 32);
+                                    Some(f64::from_bits(bits))
+                                }
+                                Scalar::Long => {
+                                    let bits = u64::from(ew[off]) | (u64::from(ew[off + 1]) << 32);
+                                    Some((bits as i64) as f64)
+                                }
+                            };
+                            if let Some(v) = val {
+                                if v.is_finite() {
+                                    mins[ci] = mins[ci].min(v);
+                                    maxs[ci] = maxs[ci].max(v);
+                                    sums[ci] += v;
+                                    counts[ci] += 1;
+                                } else {
+                                    cell_bad = true;
+                                }
+                            }
+                        }
+                        if cell_bad {
+                            nonfinite += 1;
+                        }
+                    }
+                }
+                x = x.saturating_add(step);
+            }
+            y = y.saturating_add(step);
+        }
+        (samples, nonfinite, mins, maxs, sums, counts)
+    };
+
+    let (samples, nonfinite, mins, maxs, sums, counts) = if try_poly {
+        let res = scan(true);
+        if res.0 > 0 { res } else { scan(false) }
+    } else {
+        scan(false)
+    };
+    if samples == 0 {
+        return None;
+    }
+    let pack = |vals: Vec<Json>| -> Json {
+        if vals.len() == 1 {
+            return vals.into_iter().next().unwrap_or(Json::Null);
+        }
+        if let Some(names) = names
+            && names.len() == vals.len()
+            && names.iter().all(|n| !n.is_empty())
+        {
+            let mut map = serde_json::Map::new();
+            for (name, v) in names.iter().zip(vals) {
+                map.insert(name.clone(), v);
+            }
+            return Json::Object(map);
+        }
+        Json::Array(vals)
+    };
+    let fmt_opt = |v: f64| {
+        if v.is_finite() {
+            json!(round_n(v, 100_000.0))
+        } else {
+            Json::Null
+        }
+    };
+    let min_j = pack(mins.into_iter().map(fmt_opt).collect());
+    let max_j = pack(maxs.into_iter().map(fmt_opt).collect());
+    let mean_j = pack(
+        sums.into_iter()
+            .zip(counts)
+            .map(|(s, c)| {
+                if c > 0 {
+                    fmt_opt(s / c as f64)
+                } else {
+                    Json::Null
+                }
+            })
+            .collect(),
+    );
+    Some(json!({
+        "bbox": [[gx0, gy0], [gx1, gy1]],
+        "samples": samples,
+        "min": min_j,
+        "max": max_j,
+        "mean": mean_j,
+        "nonfinite_count": nonfinite,
     }))
 }
 

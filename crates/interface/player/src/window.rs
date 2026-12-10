@@ -218,6 +218,7 @@ struct StageOverlayKey {
     footer: Option<String>,
     cmd_rev: u64,
     pen_rev: u64,
+    mark_label: Option<(i32, i32, u8, String)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -242,6 +243,7 @@ struct PenOverlayKey {
     cmd_rev: u64,
     has_cmd: bool,
     hud_sig: Option<(u32, u32, u64)>,
+    mark_label: Option<(i32, i32, u8, String)>,
 }
 
 fn panel_sig(pixels: &[u32]) -> u64 {
@@ -818,6 +820,32 @@ impl<H: WindowHooks> WindowRunner<H> {
                 (img_place, sz)
             })
             .collect();
+        let focused_mark_info = {
+            let now_s = self.play.now();
+            let focused_place = tile_img_info
+                .get(stage_frame.focused_index)
+                .copied()
+                .unwrap_or((Placement::default(), (0, 0)));
+            let focused_cell = stage_frame
+                .tiles
+                .get(stage_frame.focused_index)
+                .map(|t| t.cell);
+            self.play
+                .attention()
+                .active_mark(&focused_place.0, focused_place.1, now_s)
+                .and_then(|active| {
+                    let label = self.play.attention().mark(now_s)?.label.as_ref()?.clone();
+                    Some((active, label, focused_cell))
+                })
+        };
+        let stage_mark_sig = focused_mark_info.as_ref().map(|(m, label, _)| {
+            (
+                m.x.round() as i32,
+                m.y.round() as i32,
+                (m.alpha * 32.0).round() as u8,
+                label.clone(),
+            )
+        });
         let overlay_key = StageOverlayKey {
             width: win_w,
             height: win_h,
@@ -839,6 +867,7 @@ impl<H: WindowHooks> WindowRunner<H> {
             footer: Some(footer.clone()),
             cmd_rev,
             pen_rev,
+            mark_label: stage_mark_sig,
         };
         let needs_rebuild = self
             .stage_overlay
@@ -868,7 +897,7 @@ impl<H: WindowHooks> WindowRunner<H> {
                     let img_place = tile_img_info[i].0;
                     for stroke in att.strokes() {
                         let on_tile = stroke.universe.as_deref() == Some(t.branch.as_str())
-                            || (stroke.universe.is_none() && t.focused);
+                            || (stroke.universe.is_none() && t.branch == "main");
                         if !on_tile {
                             continue;
                         }
@@ -889,7 +918,7 @@ impl<H: WindowHooks> WindowRunner<H> {
                     }
                     if let Some(active) = att.active_stroke() {
                         let on_tile = active.universe.as_deref() == Some(t.branch.as_str())
-                            || (active.universe.is_none() && t.focused);
+                            || (active.universe.is_none() && t.branch == "main");
                         if on_tile {
                             let pts: Vec<(f32, f32)> = active
                                 .points
@@ -907,6 +936,18 @@ impl<H: WindowHooks> WindowRunner<H> {
                             );
                         }
                     }
+                }
+                if let Some((active, label, clip_cell)) = &focused_mark_info {
+                    hud::draw_mark_label_keyed(
+                        &mut panel,
+                        active.x,
+                        active.y,
+                        active.radius,
+                        active.alpha,
+                        label,
+                        scale_px,
+                        *clip_cell,
+                    );
                 }
                 if self.play.pen_active() {
                     let focused_u = stage_st.focused_branch.as_deref();
@@ -1159,11 +1200,15 @@ impl<H: WindowHooks> WindowRunner<H> {
     }
 
     fn active_universe_name(&self) -> Option<String> {
-        self.session.stage_status().focused_branch.or_else(|| {
-            self.session
-                .multiverse_head()
-                .and_then(|(b, ..)| b.map(str::to_owned))
-        })
+        self.session
+            .stage_status()
+            .focused_branch
+            .or_else(|| {
+                self.session
+                    .multiverse_head()
+                    .and_then(|(b, ..)| b.map(str::to_owned))
+            })
+            .or_else(|| Some("main".to_owned()))
     }
 
     fn refresh_pen_overlay(&mut self, win_w: u32, win_h: u32, scale_px: u32, place: Placement) {
@@ -1172,8 +1217,31 @@ impl<H: WindowHooks> WindowRunner<H> {
             return;
         }
         let active_u = self.active_universe_name();
-        let need_pen =
-            self.play.pen_active() || self.play.attention().has_strokes_for(active_u.as_deref());
+        let now_s = self.play.now();
+        let out_sz = if self.last_size != (0, 0) {
+            self.last_size
+        } else {
+            self.play.output_size()
+        };
+        let mark_label_info = self
+            .play
+            .attention()
+            .active_mark(&place, out_sz, now_s)
+            .and_then(|active| {
+                let label = self.play.attention().mark(now_s)?.label.as_ref()?.clone();
+                Some((active, label))
+            });
+        let mark_label_sig = mark_label_info.as_ref().map(|(m, label)| {
+            (
+                m.x.round() as i32,
+                m.y.round() as i32,
+                (m.alpha * 32.0).round() as u8,
+                label.clone(),
+            )
+        });
+        let need_pen = self.play.pen_active()
+            || self.play.attention().has_strokes_for(active_u.as_deref())
+            || mark_label_sig.is_some();
         if !need_pen {
             self.pen_overlay = None;
             return;
@@ -1192,6 +1260,7 @@ impl<H: WindowHooks> WindowRunner<H> {
             cmd_rev: self.cmd.revision(),
             has_cmd: self.cmd_overlay.is_some(),
             hud_sig,
+            mark_label: mark_label_sig,
         };
         if self.pen_overlay.as_ref().is_some_and(|(k, _)| *k == key) {
             return;
@@ -1228,7 +1297,8 @@ impl<H: WindowHooks> WindowRunner<H> {
         if let Some(active) = att.active_stroke() {
             let matches = match (active.universe.as_deref(), active_u.as_deref()) {
                 (Some(mine), Some(u)) => mine == u,
-                _ => true,
+                (None, Some("main")) | (None, None) | (Some(_), None) => true,
+                (None, Some(_)) => false,
             };
             if matches {
                 let pts: Vec<(f32, f32)> = active
@@ -1246,6 +1316,18 @@ impl<H: WindowHooks> WindowRunner<H> {
                     None,
                 );
             }
+        }
+        if let Some((active, label)) = &mark_label_info {
+            hud::draw_mark_label_keyed(
+                &mut panel,
+                active.x,
+                active.y,
+                active.radius,
+                active.alpha,
+                label,
+                scale_px,
+                None,
+            );
         }
         if self.play.pen_active() {
             let pill = hud::pen_status_pill(
@@ -2349,6 +2431,21 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
             return;
         }
         if self.play.resting() && !has_pad && !self.cmd.is_open() {
+            let now_s = self.play.now();
+            let mark_alive = self.play.attention().mark(now_s).is_some();
+            let had_mark_label = self
+                .pen_overlay
+                .as_ref()
+                .is_some_and(|(k, _)| k.mark_label.is_some());
+            if mark_alive || had_mark_label {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(
+                    Instant::now() + Duration::from_millis(16),
+                ));
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+                return;
+            }
             if self.cmd.tick_toast() {
                 event_loop.set_control_flow(ControlFlow::WaitUntil(
                     Instant::now() + Duration::from_millis(100),

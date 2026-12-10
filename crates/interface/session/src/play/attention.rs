@@ -198,11 +198,16 @@ pub struct StrokeRecord {
 }
 
 impl StrokeRecord {
-    /// Whether this stroke belongs to `universe` (or is universe-agnostic).
+    /// Whether this stroke belongs to `universe`.
+    ///
+    /// Strokes recorded in single-universe mode default to `"main"` so they
+    /// stay pinned to `main` after forking into a Multiverse Stage without
+    /// bleeding onto other branches.
     pub fn matches_universe(&self, universe: Option<&str>) -> bool {
         match (self.universe.as_deref(), universe) {
             (Some(mine), Some(active)) => mine == active,
-            _ => true,
+            (None, Some("main")) | (None, None) | (Some(_), None) => true,
+            (None, Some(_)) => false,
         }
     }
 }
@@ -886,6 +891,11 @@ impl Attention {
         &self.strokes
     }
 
+    /// Looks up a committed Atom Pen stroke by its monotonic `id`.
+    pub fn stroke_by_id(&self, id: u64) -> Option<&StrokeRecord> {
+        self.strokes.iter().find(|s| s.id == id)
+    }
+
     /// Most recent committed Atom Pen stroke matching `universe` (or overall
     /// when `universe` is `None`).
     pub fn latest_stroke(&self, universe: Option<&str>) -> Option<&StrokeRecord> {
@@ -1173,16 +1183,30 @@ mod tests {
         assert_eq!(att.pen_clear(Some("voxel")), 1);
         assert!(att.latest_stroke(Some("voxel")).is_none());
         assert_eq!(att.latest_stroke(Some("nebula")).unwrap().id, 2);
+        assert_eq!(att.stroke_by_id(2).unwrap().color, PenColor::Cyan);
+        assert!(att.stroke_by_id(1).is_none());
+
+        // A pre-multiverse stroke pinned to "main" never bleeds onto "nebula".
+        att.pen_begin(
+            AttentionPoint::from_output(50.0, 50.0, (640, 360), true),
+            Some("main".into()),
+            3.5,
+        );
+        let s3 = att.pen_end(3.6).unwrap().clone();
+        assert!(s3.matches_universe(Some("main")));
+        assert!(s3.matches_universe(None));
+        assert!(!s3.matches_universe(Some("nebula")));
+        assert!(att.pen_undo(Some("main")));
 
         // Undo removes remaining stroke on "nebula".
         assert!(att.pen_undo(Some("nebula")));
         assert!(att.strokes().is_empty());
-        assert!(
+        assert_eq!(
             att.events_since(0)
                 .iter()
                 .filter(|e| matches!(e.kind, AttentionEventKind::Stroke { .. }))
-                .count()
-                == 2
+                .count(),
+            3
         );
     }
 }

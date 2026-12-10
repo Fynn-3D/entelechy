@@ -1753,11 +1753,15 @@ impl CommandPalette {
         session: &Session,
         play: &mut Play,
     ) -> Result<DispatchResult, String> {
-        let active_u = session.stage_status().focused_branch.or_else(|| {
-            session
-                .multiverse_head()
-                .and_then(|(b, ..)| b.map(str::to_owned))
-        });
+        let active_u = session
+            .stage_status()
+            .focused_branch
+            .or_else(|| {
+                session
+                    .multiverse_head()
+                    .and_then(|(b, ..)| b.map(str::to_owned))
+            })
+            .or_else(|| Some("main".to_owned()));
         let Some(sub) = args.first().map(|s| s.to_ascii_lowercase()) else {
             let on = play.toggle_pen();
             return Ok(DispatchResult::Done(if on {

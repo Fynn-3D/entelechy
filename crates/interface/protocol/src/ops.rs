@@ -1415,6 +1415,11 @@ pub fn operations() -> Vec<Operation> {
                     "which live focus point to probe or crop (`stroke`, `click`, `pointer`, or `mark`; defaults to the newest Atom Pen stroke or click, else active mark, else pointer)",
                 ),
                 may(
+                    "stroke_id",
+                    Ty::Int,
+                    "explicit Atom Pen stroke id to probe (with 2D region stats) or crop",
+                ),
+                may(
                     "at",
                     Ty::Numbers(&["x", "y"]),
                     "explicit output pixel coordinate `[x, y]` to probe or crop",
@@ -1427,7 +1432,7 @@ pub fn operations() -> Vec<Operation> {
                 may(
                     "nodes",
                     Ty::List(Box::new(Ty::Str)),
-                    "additional scene `node` or `node.port` Fields to sample at the focus coordinate (e.g. `[\"view.depth\", \"cam\"]`)",
+                    "additional scene `node` or `node.port` Fields to sample at the focus coordinate (e.g. `[\"view.depth\", \"cam\"]`; Grid nodes also report 2D `region` stats when probing a stroke)",
                 ),
                 may(
                     "crop",
@@ -1460,6 +1465,11 @@ pub fn operations() -> Vec<Operation> {
                                 "snap reticle to the human's latest Atom Pen `stroke`, `click`, or current `pointer`",
                             ),
                             may(
+                                "stroke_id",
+                                Ty::Int,
+                                "snap reticle to a specific Atom Pen stroke by id",
+                            ),
+                            may(
                                 "label",
                                 Ty::Str,
                                 "short text label (up to 40 chars) displayed beside the reticle",
@@ -1474,7 +1484,7 @@ pub fn operations() -> Vec<Operation> {
                     "place a live Solar-Gold visual reticle on the Player overlay, or `null` to clear it",
                 ),
             ],
-            "window (bool), window_size, output_size, scale, focused, paused, time, hud, preview, pointer_mode, pointer, dwell_s, buttons, keys, dragging, last_click, last_drag, last_wheel, last_key, active_age_s, pen_active, pen_color, strokes, optional `strokes_cleared`, seq, recent, mark, optional `universe` / `universe_node` / `world_hash_short` / `stage`, optional `probe` (`pixel`, `rgba`, `srgb8`, `hex`, `stroke_id`, `nodes`), and optional `crop` (`width`, `height`, `origin`, `center`, `strokes_drawn`, `format`: \"png\", `data`)",
+            "window (bool), window_size, output_size, scale, focused, paused, time, hud, preview, pointer_mode, pointer, dwell_s, buttons, keys, dragging, last_click, last_drag, last_wheel, last_key, active_age_s, pen_active, pen_color, strokes, optional `strokes_cleared`, seq, recent, mark, optional `universe` / `universe_node` / `world_hash_short` / `stage`, optional `probe` (`pixel`, `rgba`, `srgb8`, `hex`, `stroke_id`, `region`, `nodes`), and optional `crop` (`width`, `height`, `origin`, `center`, `strokes_drawn`, `format`: \"png\", `data`)",
         ),
         op(
             "quit",

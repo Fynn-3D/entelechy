@@ -1240,7 +1240,10 @@ impl entelechy_protocol::Served for ServedRunner<'_> {
                 displayed,
                 request,
             );
-            if request.get("mark").is_some() && result.is_ok() {
+            if (request.get("mark").is_some()
+                || request.get("clear_strokes").and_then(Json::as_bool) == Some(true))
+                && result.is_ok()
+            {
                 self.0.play.wake();
             }
             return Some((entelechy_protocol::envelope(id, result), false));
