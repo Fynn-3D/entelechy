@@ -1727,7 +1727,11 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                     self.play.pen_move_at(pt);
                     return;
                 }
-                if self.held.is_none() && self.pointer_mode != PointerMode::Lock {
+                if self.held.is_none()
+                    && self.pointer_mode != PointerMode::Lock
+                    && !self.play.pen_active()
+                    && !self.cmd.is_open()
+                {
                     self.play.pointer(position.x as f32, position.y as f32);
                 }
             }
@@ -1871,11 +1875,13 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                let (x, y) = match delta {
-                    MouseScrollDelta::LineDelta(x, y) => (x, y),
-                    MouseScrollDelta::PixelDelta(p) => (p.x as f32 / 40.0, p.y as f32 / 40.0),
-                };
-                self.play.wheel(x, y);
+                if !self.cmd.is_open() && !self.play.pen_active() {
+                    let (x, y) = match delta {
+                        MouseScrollDelta::LineDelta(x, y) => (x, y),
+                        MouseScrollDelta::PixelDelta(p) => (p.x as f32 / 40.0, p.y as f32 / 40.0),
+                    };
+                    self.play.wheel(x, y);
+                }
             }
             WindowEvent::ModifiersChanged(modifiers) => {
                 self.modifiers = modifiers.state();
