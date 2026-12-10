@@ -229,7 +229,7 @@ Reusable primitive domains are packaged as `.entpkg` modules outside the Host, l
 | Language, scene, and runtime reference | [docs/REFERENCE.md](docs/REFERENCE.md) · [docs/DOCUMENTS.md](docs/DOCUMENTS.md) |
 | Wire protocol and CLI usage | [docs/PROTOCOL.md](docs/PROTOCOL.md) · [docs/USAGE.md](docs/USAGE.md) · [docs/RIGS.md](docs/RIGS.md) |
 | Design rationale and implementation map | [docs/DECISIONS.md](docs/DECISIONS.md) · [IMPLEMENTATION.md](IMPLEMENTATION.md) |
-| Technical papers (frozen archival snapshots) | [papers/README.md](papers/README.md) · [Paper 1: Runtime](papers/01-entelechy-runtime/paper.md) · [Paper 2: PQ-EWP](papers/02-pq-ewp/paper.md) |
+| Technical papers (frozen archival snapshots) | [papers/README.md](papers/README.md) · [Paper 1: Runtime](papers/01-entelechy-runtime/paper.md) ([DOI](https://doi.org/10.5281/zenodo.25037803)) · [Paper 2: PQ-EWP](papers/02-pq-ewp/paper.md) ([DOI](https://doi.org/10.5281/zenodo.25039166)) |
 | Contribution and engineering contract | [AGENTS.md](AGENTS.md) · [PROCESS.md](PROCESS.md) |
 
 ## License

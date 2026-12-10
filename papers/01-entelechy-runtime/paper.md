@@ -2,7 +2,7 @@
 
 **Technical Paper (v2.0) — Anchored to Repository Commit `b41a826e`**  
 **Author:** Fynn (`Fynn-3D`), Independent Researcher · Entelechy Project  
-**Repository:** `https://github.com/Fynn-3D/entelechy` · **License:** CC BY 4.0  
+**DOI:** [10.5281/zenodo.25037803](https://doi.org/10.5281/zenodo.25037803) · **Repository:** `https://github.com/Fynn-3D/entelechy` · **License:** CC BY 4.0  
 **Keywords:** Interactive Systems, Typed Fields, Intermediate Representations, Hot Reload, Automatic Differentiation, Equality Saturation, Copy-on-Write Multiverse, AI-Native Creation Protocols
 
 ---
@@ -429,10 +429,13 @@ cargo test -p entelechy-session --test integration multiverse four_peaks
 
 ```bibtex
 @misc{fynn2026entelechy,
-  title        = {Entelechy: A Unified Typed-Field Dynamic Kernel Runtime for Differentiable, Verifiable, and Multiverse Interactive Systems},
-  author       = {Fynn (Fynn-3D)},
-  year         = {2026},
-  howpublished = {\url{https://github.com/Fynn-3D/entelechy}},
-  note         = {Technical paper anchored to commit b41a826e}
+  title     = {Entelechy: A Unified Typed-Field Dynamic Kernel Runtime for Differentiable, Verifiable, and Multiverse Interactive Systems},
+  author    = {Fynn (Fynn-3D)},
+  year      = {2026},
+  version   = {v2.0},
+  publisher = {Zenodo},
+  doi       = {10.5281/zenodo.25037803},
+  url       = {https://doi.org/10.5281/zenodo.25037803},
+  note      = {Anchored to commit b41a826e (https://github.com/Fynn-3D/entelechy)}
 }
 ```

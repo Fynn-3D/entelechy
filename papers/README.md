@@ -8,10 +8,10 @@ This directory archives frozen, commit-anchored technical papers documenting Ent
 
 ## Papers
 
-| # | Title | Focus | Commit Anchor | Formats | License |
-| --- | --- | --- | --- | --- | --- |
-| **01** | **Entelechy: A Unified Typed-Field Dynamic Kernel Runtime for Differentiable, Verifiable, and Multiverse Interactive Systems** | Seven-layer architecture, CoW Typed Fields, six-mode SSA IR, operational semantics, 4 system theorems, AD/BPTT, E-Graphs & interval proofs, causal solver, 32-way GPU Multiverse, MCP & Atom Pen | `b41a826e` | [Markdown](01-entelechy-runtime/paper.md) · [LaTeX](01-entelechy-runtime/paper.tex) · [BibTeX](01-entelechy-runtime/references.bib) | CC BY 4.0 |
-| **02** | **PQ-EWP: A Post-Quantum, Proof-Carrying, Zero-Trust Protocol for Content-Addressed Interactive Worlds** | Zero-dependency NIST FIPS 202/204/205 (`ML-DSA-65`, `SLH-DSA-128s/f`), pure zero-I/O `.entc` World Capsules, independent receiver-side IR proof re-derivation, zero-trust sandbox, `:fork` → `:capsule` lineage, C/WASM FFI, `.entattest` cross-backend proofs, decoupled RFC 9110 HTTP 402 | `b41a826e` | [Markdown](02-pq-ewp/paper.md) · [LaTeX](02-pq-ewp/paper.tex) · [BibTeX](02-pq-ewp/references.bib) | CC BY 4.0 |
+| # | Title | Focus | Commit Anchor | Zenodo DOI | Formats | License |
+| --- | --- | --- | --- | --- | --- | --- |
+| **01** | **Entelechy: A Unified Typed-Field Dynamic Kernel Runtime for Differentiable, Verifiable, and Multiverse Interactive Systems** | Seven-layer architecture, CoW Typed Fields, six-mode SSA IR, operational semantics, 4 system theorems, AD/BPTT, E-Graphs & interval proofs, causal solver, 32-way GPU Multiverse, MCP & Atom Pen | `b41a826e` | [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25037803.svg)](https://doi.org/10.5281/zenodo.25037803) | [Markdown](01-entelechy-runtime/paper.md) · [LaTeX](01-entelechy-runtime/paper.tex) · [BibTeX](01-entelechy-runtime/references.bib) | CC BY 4.0 |
+| **02** | **PQ-EWP: A Post-Quantum, Proof-Carrying, Zero-Trust Protocol for Content-Addressed Interactive Worlds** | Zero-dependency NIST FIPS 202/204/205 (`ML-DSA-65`, `SLH-DSA-128s/f`), pure zero-I/O `.entc` World Capsules, independent receiver-side IR proof re-derivation, zero-trust sandbox, `:fork` → `:capsule` lineage, C/WASM FFI, `.entattest` cross-backend proofs, decoupled RFC 9110 HTTP 402 | `b41a826e` | [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25039166.svg)](https://doi.org/10.5281/zenodo.25039166) | [Markdown](02-pq-ewp/paper.md) · [LaTeX](02-pq-ewp/paper.tex) · [BibTeX](02-pq-ewp/references.bib) | CC BY 4.0 |
 
 ---
 
@@ -46,19 +46,25 @@ cargo xtask verify
 
 ```bibtex
 @misc{fynn2026entelechy,
-  title        = {Entelechy: A Unified Typed-Field Dynamic Kernel Runtime for Differentiable, Verifiable, and Multiverse Interactive Systems},
-  author       = {Fynn (Fynn-3D)},
-  year         = {2026},
-  howpublished = {\url{https://github.com/Fynn-3D/entelechy}},
-  note         = {Technical paper anchored to commit b41a826e}
+  title     = {Entelechy: A Unified Typed-Field Dynamic Kernel Runtime for Differentiable, Verifiable, and Multiverse Interactive Systems},
+  author    = {Fynn (Fynn-3D)},
+  year      = {2026},
+  version   = {v2.0},
+  publisher = {Zenodo},
+  doi       = {10.5281/zenodo.25037803},
+  url       = {https://doi.org/10.5281/zenodo.25037803},
+  note      = {Anchored to commit b41a826e (https://github.com/Fynn-3D/entelechy)}
 }
 
 @misc{fynn2026pqewp,
-  title        = {PQ-EWP: A Post-Quantum, Proof-Carrying, Zero-Trust Protocol for Content-Addressed Interactive Worlds},
-  author       = {Fynn (Fynn-3D)},
-  year         = {2026},
-  howpublished = {\url{https://github.com/Fynn-3D/entelechy}},
-  note         = {Technical paper anchored to commit b41a826e}
+  title     = {PQ-EWP: A Post-Quantum, Proof-Carrying, Zero-Trust Protocol for Content-Addressed Interactive Worlds},
+  author    = {Fynn (Fynn-3D)},
+  year      = {2026},
+  version   = {v2.0},
+  publisher = {Zenodo},
+  doi       = {10.5281/zenodo.25039166},
+  url       = {https://doi.org/10.5281/zenodo.25039166},
+  note      = {Anchored to commit b41a826e (https://github.com/Fynn-3D/entelechy)}
 }
 ```
 

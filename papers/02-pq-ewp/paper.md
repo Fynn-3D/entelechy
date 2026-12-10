@@ -2,8 +2,8 @@
 
 **Technical Paper (v2.0) — Anchored to Repository Commit `b41a826e`**  
 **Author:** Fynn (`Fynn-3D`), Independent Researcher · Entelechy Project  
-**Repository:** `https://github.com/Fynn-3D/entelechy` · **License:** CC BY 4.0  
-**Companion Paper:** *Entelechy: A Unified Typed-Field Dynamic Kernel Runtime for Differentiable, Verifiable, and Multiverse Interactive Systems*  
+**DOI:** [10.5281/zenodo.25039166](https://doi.org/10.5281/zenodo.25039166) · **Repository:** `https://github.com/Fynn-3D/entelechy` · **License:** CC BY 4.0  
+**Companion Paper:** *Entelechy: A Unified Typed-Field Dynamic Kernel Runtime for Differentiable, Verifiable, and Multiverse Interactive Systems* ([DOI: 10.5281/zenodo.25037803](https://doi.org/10.5281/zenodo.25037803))  
 **Keywords:** Post-Quantum Cryptography, ML-DSA, SLH-DSA, Proof-Carrying Code, Capability Sandboxing, Content-Addressed Worlds, Deterministic Execution Attestation, HTTP 402
 
 ---
@@ -415,10 +415,13 @@ cargo test -p entelechy --test cli -- layers owners
 
 ```bibtex
 @misc{fynn2026pqewp,
-  title        = {PQ-EWP: A Post-Quantum, Proof-Carrying, Zero-Trust Protocol for Content-Addressed Interactive Worlds},
-  author       = {Fynn (Fynn-3D)},
-  year         = {2026},
-  howpublished = {\url{https://github.com/Fynn-3D/entelechy}},
-  note         = {Technical paper anchored to commit b41a826e}
+  title     = {PQ-EWP: A Post-Quantum, Proof-Carrying, Zero-Trust Protocol for Content-Addressed Interactive Worlds},
+  author    = {Fynn (Fynn-3D)},
+  year      = {2026},
+  version   = {v2.0},
+  publisher = {Zenodo},
+  doi       = {10.5281/zenodo.25039166},
+  url       = {https://doi.org/10.5281/zenodo.25039166},
+  note      = {Anchored to commit b41a826e (https://github.com/Fynn-3D/entelechy)}
 }
 ```
