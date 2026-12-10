@@ -19,10 +19,9 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 #[cfg(not(target_arch = "wasm32"))]
-use super::{Capsule, MAX_CAPSULE_BYTES, VerifiedCapsule};
-use crate::pq::decode_hex;
-#[cfg(not(target_arch = "wasm32"))]
-use crate::pq::encode_hex;
+use super::MAX_CAPSULE_BYTES;
+use super::{Capsule, VerifiedCapsule};
+use crate::pq::{decode_hex, encode_hex};
 
 /// Parsed capsule address: content-addressed `ent://`, HTTP(S) URL, or local path.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -161,7 +160,6 @@ pub fn parse_http_402(url: &str, headers: &[(String, String)], body: &[u8]) -> P
 
 /// Local content-addressed cache directory (`ENTELECHY_WORLD_CACHE`, else
 /// `$HOME/.cache/entelechy/worlds`, else `<temp>/entelechy/worlds`).
-#[cfg(not(target_arch = "wasm32"))]
 pub fn cache_dir() -> PathBuf {
     if let Ok(explicit) = std::env::var("ENTELECHY_WORLD_CACHE")
         && !explicit.trim().is_empty()
@@ -180,14 +178,12 @@ pub fn cache_dir() -> PathBuf {
 }
 
 /// Cache file path for a 64-character lowercase hex `world_hash`.
-#[cfg(not(target_arch = "wasm32"))]
 pub fn cache_path(world_hash_hex: &str) -> PathBuf {
     cache_dir().join(format!("{world_hash_hex}.entc"))
 }
 
 /// Looks up a cached `.entc` capsule by `world_hash`, verifying its signature
 /// and content hash before returning the raw bytes.
-#[cfg(not(target_arch = "wasm32"))]
 pub fn cache_get(world_hash: &[u8; 32]) -> Result<Option<Vec<u8>>, String> {
     let hex = encode_hex(world_hash);
     let path = cache_path(&hex);
@@ -208,7 +204,6 @@ pub fn cache_get(world_hash: &[u8; 32]) -> Result<Option<Vec<u8>>, String> {
 
 /// Stores a verified capsule into the local content-addressed cache atomically
 /// via [`entelechy_documents::store::Disk`].
-#[cfg(not(target_arch = "wasm32"))]
 pub fn cache_put(verified: &VerifiedCapsule, raw_bytes: &[u8]) -> Result<PathBuf, String> {
     use entelechy_documents::store::{Disk, Store};
 
@@ -221,7 +216,6 @@ pub fn cache_put(verified: &VerifiedCapsule, raw_bytes: &[u8]) -> Result<PathBuf
 
 /// Fetches a capsule from disk, the local content-addressed cache (`ent://`),
 /// or a remote HTTP/HTTPS endpoint (with optional `ENTELECHY_402_HELPER`).
-#[cfg(not(target_arch = "wasm32"))]
 pub fn fetch_capsule(uri: &WorldUri) -> Result<FetchOutcome, String> {
     match uri {
         WorldUri::Local(path) => {
@@ -246,6 +240,13 @@ pub fn fetch_capsule(uri: &WorldUri) -> Result<FetchOutcome, String> {
         }
         WorldUri::Http(url) => fetch_http_with_402(url),
     }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn fetch_http_with_402(url: &str) -> Result<FetchOutcome, String> {
+    Err(format!(
+        "remote HTTP/HTTPS capsule fetch (`{url}`) is not supported on wasm32/WASI targets"
+    ))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
