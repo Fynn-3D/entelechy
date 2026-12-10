@@ -134,6 +134,14 @@ pub struct Session {
     pub(super) eval_frames: u64,
     /// Content-addressed multiverse DAG retaining zero-copy universe snapshots.
     pub(super) multiverse: crate::multiverse::Multiverse,
+    /// Verified Post-Quantum provenance metadata when opened from a `.entc`
+    /// World Capsule.
+    pub(crate) capsule_trust: Option<crate::capsule::CapsuleTrust>,
+    /// Signed relative project sources carried by a forkable `.entc` capsule.
+    pub(crate) capsule_sources: Vec<(String, String)>,
+    /// Parent `world_hash` when this live document session was forked from a
+    /// verified PQ capsule.
+    pub(crate) forked_from: Option<[u8; 32]>,
 }
 
 impl Drop for Session {
@@ -190,6 +198,14 @@ pub(crate) enum Claim {
 }
 
 impl Backing {
+    #[cfg(feature = "documents")]
+    pub(super) fn try_docs(&self) -> Option<&Docs> {
+        match self {
+            Self::Documents(docs) => Some(docs),
+            Self::Bundled(_) => None,
+        }
+    }
+
     #[cfg(feature = "documents")]
     pub(super) fn docs(&self) -> &Docs {
         match self {
@@ -445,6 +461,9 @@ impl Session {
             state_epoch: 0,
             eval_frames: 0,
             multiverse: crate::multiverse::Multiverse::default(),
+            capsule_trust: None,
+            capsule_sources: Vec::new(),
+            forked_from: None,
         }
     }
 

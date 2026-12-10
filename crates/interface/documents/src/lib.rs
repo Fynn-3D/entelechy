@@ -443,3 +443,17 @@ mod items {
 
 #[cfg(feature = "documents")]
 pub use items::*;
+
+/// Parses a TrueType/OpenType/WOFF font file into a compact bundled contour
+/// table, optionally keeping only the characters in `chars` (or every glyph
+/// when `chars` is `None` and `keep_all` is true).
+#[cfg(feature = "documents")]
+pub fn read_compact_font(
+    bytes: &[u8],
+    chars: Option<&str>,
+    keep_all: bool,
+) -> Result<entelechy_formats::font::CompactFont, String> {
+    entelechy_import::font::read_compact(bytes, chars, keep_all)
+        .map(|(compact, _)| compact)
+        .map_err(|e| e.to_string())
+}

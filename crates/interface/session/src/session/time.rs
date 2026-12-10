@@ -30,33 +30,35 @@ impl Session {
     /// The world's position: its revision (moved by every change but
     /// running) and the frames committed since.
     pub fn position(&self) -> (u64, u64) {
-        self.backing.docs().history.position()
+        self.backing
+            .try_docs()
+            .map_or((0, self.eval_frames), |docs| docs.history.position())
     }
 
     /// The remembered changes after revision `since`, oldest first.
     pub fn changes_since(&self, since: u64) -> Vec<crate::Record> {
-        self.backing
-            .docs()
-            .history
-            .changes(since)
-            .cloned()
-            .collect()
+        self.backing.try_docs().map_or_else(Vec::new, |docs| {
+            docs.history.changes(since).cloned().collect()
+        })
     }
 
     /// The attempts refused at or after revision `since`, oldest first.
     pub fn attempts_since(&self, since: u64) -> Vec<crate::Attempt> {
-        self.backing
-            .docs()
-            .history
-            .attempts(since)
-            .cloned()
-            .collect()
+        self.backing.try_docs().map_or_else(Vec::new, |docs| {
+            docs.history.attempts(since).cloned().collect()
+        })
     }
 
     /// Why no scene is loaded, when none is: the scene document's last
     /// refusal the history keeps, or that it has not loaded.
     pub fn why_no_scene(&self) -> Option<String> {
-        let docs = self.backing.docs();
+        let Some(docs) = self.backing.try_docs() else {
+            return if self.graph().is_some() {
+                None
+            } else {
+                Some("bundled capsule has not loaded".to_owned())
+            };
+        };
         if docs.scene.graph().is_some() {
             return None;
         }

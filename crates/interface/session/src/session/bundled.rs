@@ -268,6 +268,54 @@ impl Session {
         })
     }
 
+    /// Opens a compiled [`Bundle`] directly over an existing `runtime` (for
+    /// example one built from [`crate::Warm::runtime_with_limits`] sharing a
+    /// live window's GPU device and display).
+    pub fn open_bundle_on(
+        mut runtime: Runtime,
+        bundle: Bundle,
+        turns: bool,
+    ) -> Result<(Self, Vec<String>), String> {
+        let Bundle {
+            modules,
+            graph,
+            params,
+            inputs,
+            dct_sources: _,
+            presented,
+            feeds,
+            fonts,
+            saves,
+        } = bundle;
+        let mut validated = Vec::with_capacity(modules.len());
+        for module in modules {
+            validated.push(entelechy_ir::validate(module).map_err(|e| e.to_string())?);
+        }
+        validated
+            .iter()
+            .try_for_each(|m| runtime.granted(m).map_err(|e| e.to_string()))?;
+        let (nodes, links) = shape_progress(&graph);
+        runtime.progress().shape(nodes, links);
+        if !turns {
+            let mut candidates = Vec::with_capacity(validated.len());
+            for m in &validated {
+                let candidate = runtime
+                    .prepare_module(m.clone(), "")
+                    .map_err(|e| e.to_string())?;
+                candidates.push((candidate, Expect::Absent));
+            }
+            runtime
+                .publish_all(candidates)
+                .map(|_| ())
+                .map_err(|e| e.to_string())?;
+        }
+        let mut session = Self::start_bundle(
+            runtime, &validated, graph, params, inputs, presented, feeds, fonts, saves, turns,
+        )?;
+        let said = session.take_bundle_said();
+        Ok((session, said))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn start_bundle(
         mut runtime: Runtime,

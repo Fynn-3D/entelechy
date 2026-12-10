@@ -21,6 +21,7 @@ pub mod audio_slice;
 pub mod banner;
 pub mod bench;
 pub mod bundle;
+pub mod capsule;
 mod clipboard;
 mod clocked;
 mod devices;
@@ -32,6 +33,7 @@ mod observe;
 #[cfg(feature = "documents")]
 mod options;
 pub mod play;
+pub mod pq;
 pub mod preparing;
 pub mod remember;
 #[cfg(feature = "documents")]

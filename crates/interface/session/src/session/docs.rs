@@ -281,9 +281,11 @@ impl Session {
         &self.backing.docs().scene.files().field_nodes
     }
 
-    /// The scene document.
+    /// The scene document (empty path for compiled bundle/capsule sessions).
     pub fn root(&self) -> &Path {
-        self.backing.docs().scene.root()
+        self.backing
+            .try_docs()
+            .map_or_else(|| Path::new(""), |docs| docs.scene.root())
     }
 
     /// The type of the param `name` the scene declares, as written; an
@@ -347,7 +349,9 @@ impl Session {
 
     /// Every document the session currently watches.
     pub fn watched(&self) -> Vec<PathBuf> {
-        let docs = self.backing.docs();
+        let Some(docs) = self.backing.try_docs() else {
+            return Vec::new();
+        };
         docs.kernels
             .documents()
             .into_iter()
@@ -667,7 +671,7 @@ impl Session {
     /// The folder last chosen ([`Session::choose_folder`]).
     pub fn chosen_folder(&self) -> Option<&Path> {
         self.backing
-            .docs()
+            .try_docs()?
             .chosen
             .as_ref()
             .map(|(dir, _)| dir.as_path())
@@ -728,7 +732,10 @@ impl Session {
     /// Whether the active scene root is held in memory (`Kept` / `Memory`)
     /// rather than backed directly by disk.
     pub fn is_memory_backed(&self) -> bool {
-        let root = self.backing.docs().scene.root();
+        let Some(docs) = self.backing.try_docs() else {
+            return true;
+        };
+        let root = docs.scene.root();
         self.store()
             .stamp(root)
             .is_some_and(|stamp| stamp.is_in_memory())
@@ -743,7 +750,7 @@ impl Session {
     /// Mounted read-only Creation Organ metadata, if this session runs over
     /// an organ overlay.
     pub fn organ_info(&self) -> Option<&crate::OrganInfo> {
-        self.backing.docs().organ.as_ref()
+        self.backing.try_docs()?.organ.as_ref()
     }
 
     /// Exports a deterministic pre-linked binary IR pack containing every
@@ -766,11 +773,14 @@ impl Session {
     /// Relative paths (forward slashes) currently written in the topmost
     /// writable [`crate::Kept`] overlay.
     pub fn overlay_relative_paths(&self) -> Vec<String> {
+        let Some(docs) = self.backing.try_docs() else {
+            return Vec::new();
+        };
         let store = self.store();
         let Some(paths) = store.overlay_paths() else {
             return Vec::new();
         };
-        let root = self.backing.docs().scene.root();
+        let root = docs.scene.root();
         let dir = root.parent().unwrap_or_else(|| Path::new("."));
         let home = store.canonical(dir).unwrap_or_else(|_| store.whole(dir));
         let mut out: Vec<String> = paths

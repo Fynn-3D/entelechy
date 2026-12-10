@@ -272,17 +272,30 @@ impl Warm {
     /// A runtime of its own over the backends, preparing each module once
     /// across every runtime given.
     pub fn runtime(&self) -> Runtime {
-        self.runtime_through(&|backend| backend)
+        self.runtime_through(self.limits, &|backend| backend)
+    }
+
+    /// [`Warm::runtime`] with explicit Host memory and work limits (used when
+    /// enforcing a zero-trust sandbox on an untrusted capsule over a shared
+    /// window device).
+    pub fn runtime_with_limits(&self, limits: crate::Limits) -> Runtime {
+        self.runtime_through(limits, &|backend| backend)
     }
 
     /// [`Warm::runtime`] with the Kernels [`crate::apart::chosen`] by
     /// `split` rounding apart ([`crate::apart`]): a module rounded apart
     /// is prepared once too, whichever runtime asks.
     pub fn runtime_apart(&self, split: u32) -> Runtime {
-        self.runtime_through(&|backend| Box::new(crate::apart::Apart::new(backend, split)))
+        self.runtime_through(self.limits, &|backend| {
+            Box::new(crate::apart::Apart::new(backend, split))
+        })
     }
 
-    fn runtime_through(&self, wrap: &dyn Fn(Box<dyn Backend>) -> Box<dyn Backend>) -> Runtime {
+    fn runtime_through(
+        &self,
+        limits: crate::Limits,
+        wrap: &dyn Fn(Box<dyn Backend>) -> Box<dyn Backend>,
+    ) -> Runtime {
         let main: Box<dyn Backend> = Box::new(Remembered::new(
             Arc::clone(&self.main),
             Arc::clone(&self.main_memo),
@@ -293,9 +306,9 @@ impl Warm {
                 Arc::clone(&self.ordered_memo),
             )) as Box<dyn Backend>
         });
-        let mut runtime = Runtime::with_backends(self.limits.words, wrap(main), ordered.map(wrap));
-        runtime.host_mut().set_work(self.limits.work);
-        runtime.set_small(self.limits.small);
+        let mut runtime = Runtime::with_backends(limits.words, wrap(main), ordered.map(wrap));
+        runtime.host_mut().set_work(limits.work);
+        runtime.set_small(limits.small);
         runtime
     }
 }
