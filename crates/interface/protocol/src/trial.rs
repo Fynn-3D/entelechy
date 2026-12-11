@@ -10,12 +10,12 @@
 //! untouched.
 
 use std::collections::BTreeSet;
-use std::time::Instant;
 
 use serde_json::{Map as JsonMap, Value as Json, json};
 
 use entelechy_formats::base64::base64;
 use entelechy_graph::Source;
+use entelechy_rules::clock;
 use entelechy_session::{Session, Snapshot, ir_cache};
 
 use crate::create::{
@@ -535,9 +535,9 @@ fn evaluate_candidate(
         last_ctx = ctx;
         let measure_this = opts.measure && (step + 1 == steps);
         shadow.set_measured(measure_this);
-        let started = Instant::now();
+        let started = clock::now();
         let evaluated = shadow.evaluate(&ctx);
-        let took_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let took_ms = clock::since(started).as_secs_f64() * 1000.0;
         if measure_this {
             shadow.set_measured(false);
         }

@@ -123,6 +123,10 @@ pub unsafe extern "C" fn entelechy_play_typed(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn entelechy_play_pointer(session: *mut EntelechySession, x: f32, y: f32) {
     if let Some(mut s) = unsafe { enter(session) } {
+        #[cfg(feature = "full")]
+        {
+            s.stage_cursor = (x, y);
+        }
         s.play.pointer(x, y);
     }
 }
@@ -166,6 +170,37 @@ pub unsafe extern "C" fn entelechy_play_button(
     down: c_int,
 ) {
     if let (Some(mut s), Ok(which)) = (unsafe { enter(session) }, u8::try_from(which)) {
+        #[cfg(feature = "full")]
+        if down != 0 && which == 0 && s.session.stage_is_active() && !s.stage_cells.is_empty() {
+            let cx = s.stage_cursor.0.max(0.0) as u32;
+            let cy = s.stage_cursor.1.max(0.0) as u32;
+            if let Some(hit_idx) = s.stage_cells.iter().position(|(cell, _, _, _)| {
+                cx >= cell.x
+                    && cy >= cell.y
+                    && cx < cell.x.saturating_add(cell.width)
+                    && cy < cell.y.saturating_add(cell.height)
+            }) {
+                let now = clock();
+                if let Some((prev_idx, prev_at)) = s.last_stage_click
+                    && prev_idx == hit_idx
+                    && (now - prev_at) <= 0.32
+                {
+                    s.last_stage_click = None;
+                    let _ = s.session.stage_focus_index(hit_idx);
+                    s.session.stage_toggle_enabled();
+                    s.play.wake();
+                    return;
+                }
+                s.last_stage_click = Some((hit_idx, now));
+                if hit_idx != s.session.stage_focused_index() {
+                    let _ = s.session.stage_focus_index(hit_idx);
+                    let (_, img_place, _, sz) = s.stage_cells[hit_idx].clone();
+                    s.play.landed(Some(img_place), sz);
+                    s.play.wake();
+                    return;
+                }
+            }
+        }
         s.play.button(which, down != 0);
     }
 }
@@ -259,6 +294,184 @@ pub unsafe extern "C" fn entelechy_play_frame(
     };
     guarded(&mut s, |s| {
         s.clear();
+        #[cfg(feature = "full")]
+        {
+            s.last_view = (width, height, scale);
+            if s.session.stage_is_active() {
+                let win_w = width.round().max(1.0) as u32;
+                let win_h = height.round().max(1.0) as u32;
+                let (focused_ctx, base_ctx, sync_due) = s.play.take_stage_contexts(view);
+                let stage_frame = s.session.evaluate_stage_frame_with_sync(
+                    &focused_ctx,
+                    &base_ctx,
+                    win_w,
+                    win_h,
+                    view.scale,
+                    sync_due,
+                );
+                let now = clock();
+                let bg_tag =
+                    if s.session.stage_background() == entelechy_session::StageBackground::Frozen {
+                        " · hold"
+                    } else {
+                        ""
+                    };
+                let tick_due = s.stage_badge_tick.is_none_or(|t| now - t >= 0.25)
+                    || s.stage_badge_labels.len() != stage_frame.tiles.len();
+                if tick_due {
+                    s.stage_badge_tick = Some(now);
+                    s.stage_badge_labels = stage_frame
+                        .tiles
+                        .iter()
+                        .map(|t| {
+                            if t.error.is_some() {
+                                format!("[{}] {} · fault", t.index + 1, t.branch)
+                            } else if t.focused {
+                                format!("[{}] {} · {:.1}ms", t.index + 1, t.branch, t.frame_ms)
+                            } else {
+                                format!(
+                                    "[{}] {} · {:.1}ms{bg_tag}",
+                                    t.index + 1,
+                                    t.branch,
+                                    t.frame_ms
+                                )
+                            }
+                        })
+                        .collect();
+                } else {
+                    for (idx, t) in stage_frame.tiles.iter().enumerate() {
+                        if let Some(label) = s.stage_badge_labels.get_mut(idx) {
+                            let wants_fault = t.error.is_some();
+                            if wants_fault != label.ends_with("fault")
+                                || !label.starts_with(&format!("[{}] {}", t.index + 1, t.branch))
+                            {
+                                *label = if wants_fault {
+                                    format!("[{}] {} · fault", t.index + 1, t.branch)
+                                } else if t.focused {
+                                    format!("[{}] {} · {:.1}ms", t.index + 1, t.branch, t.frame_ms)
+                                } else {
+                                    format!(
+                                        "[{}] {} · {:.1}ms{bg_tag}",
+                                        t.index + 1,
+                                        t.branch,
+                                        t.frame_ms
+                                    )
+                                };
+                            }
+                        }
+                    }
+                }
+                let stage_st = s.session.stage_status();
+                let dormant_tag = if stage_st.dormant_count > 0 {
+                    format!(" · {}z", stage_st.dormant_count)
+                } else {
+                    String::new()
+                };
+                let footer = if stage_st.total_pages > 1 {
+                    format!(
+                        "p{}/{} · {}w{dormant_tag} · {}",
+                        stage_st.page + 1,
+                        stage_st.total_pages,
+                        stage_st.total_branches,
+                        stage_st.background.as_str()
+                    )
+                } else {
+                    format!(
+                        "{}x{}{dormant_tag} · {}",
+                        stage_st.cols,
+                        stage_st.rows,
+                        stage_st.background.as_str()
+                    )
+                };
+                let scale_px = view.scale.round().max(1.0) as u32;
+                let overlay_key = crate::StageOverlayKey {
+                    width: win_w,
+                    height: win_h,
+                    scale: scale_px,
+                    tiles: stage_frame
+                        .tiles
+                        .iter()
+                        .enumerate()
+                        .map(|(i, t)| {
+                            (
+                                t.cell,
+                                s.stage_badge_labels.get(i).cloned().unwrap_or_default(),
+                                t.focused,
+                                t.error.is_some(),
+                            )
+                        })
+                        .collect(),
+                    footer: footer.clone(),
+                };
+                if s.stage_overlay
+                    .as_ref()
+                    .is_none_or(|(k, _)| *k != overlay_key)
+                {
+                    let badges: Vec<hud::MultiverseTileBadge<'_>> = stage_frame
+                        .tiles
+                        .iter()
+                        .enumerate()
+                        .map(|(i, t)| hud::MultiverseTileBadge {
+                            cell: t.cell,
+                            label: s
+                                .stage_badge_labels
+                                .get(i)
+                                .map(String::as_str)
+                                .unwrap_or(""),
+                            focused: t.focused,
+                            failed: t.error.is_some(),
+                        })
+                        .collect();
+                    let panel = hud::multiverse_overlay_with_footer(
+                        &badges,
+                        Some(&footer),
+                        win_w,
+                        win_h,
+                        scale_px,
+                    );
+                    s.stage_overlay = Some((overlay_key, panel));
+                }
+                s.stage_cells = stage_frame
+                    .tiles
+                    .iter()
+                    .map(|t| {
+                        let sz = t
+                            .picture
+                            .and_then(|h| s.session.runtime().host().image_size(h).ok())
+                            .unwrap_or((0, 0));
+                        let img_place = if sz.0 > 0 && sz.1 > 0 {
+                            entelechy_gpu::present::placement_in(sz.0, sz.1, t.cell)
+                        } else {
+                            t.cell
+                        };
+                        (t.cell, img_place, t.branch.clone(), sz)
+                    })
+                    .collect();
+                *s.report.borrow_mut() = CString::default();
+                s.last_report = stage_frame.focused_report.clone();
+                if let Some(focused_tile) = stage_frame.tiles.get(stage_frame.focused_index) {
+                    s.shown = focused_tile
+                        .picture
+                        .map(|pic| (pic, stage_frame.focused_sound));
+                    if let Some((_, img_place, _, sz)) =
+                        s.stage_cells.get(stage_frame.focused_index)
+                    {
+                        s.play.landed(Some(*img_place), *sz);
+                    }
+                    if let Some(report) = &stage_frame.focused_report
+                        && let Some(look) = s.play.pointer_look(&mut s.session, report)
+                    {
+                        s.pointer_look = Some(look);
+                    }
+                } else {
+                    s.shown = None;
+                }
+                s.stage_frame = Some(stage_frame);
+                return 0;
+            }
+            s.stage_frame = None;
+            s.stage_cells.clear();
+        }
         match s.play.frame(&mut s.session, view) {
             Frame::Wait => 1,
             Frame::Shown(shown) => {
@@ -297,20 +510,67 @@ pub unsafe extern "C" fn entelechy_play_present(
     let canvas = canvas.to_owned();
     guarded(&mut s, |s| {
         s.clear();
+        #[cfg(feature = "full")]
+        if s.stage_frame.is_some() {
+            match s.present_stage_on(&canvas) {
+                Ok(Some((placements, sizes))) => {
+                    if let Some(stage_frame) = &s.stage_frame {
+                        s.stage_cells = stage_frame
+                            .tiles
+                            .iter()
+                            .enumerate()
+                            .map(|(i, t)| {
+                                let img_place = placements.get(i).copied().unwrap_or(t.cell);
+                                let sz = sizes.get(i).copied().unwrap_or((0, 0));
+                                (t.cell, img_place, t.branch.clone(), sz)
+                            })
+                            .collect();
+                        if let Some((_, img_place, _, sz)) =
+                            s.stage_cells.get(stage_frame.focused_index)
+                        {
+                            s.play.landed(Some(*img_place), *sz);
+                        }
+                    }
+                    return 0;
+                }
+                Ok(None) => return 1,
+                Err(message) => return s.fail(message),
+            }
+        }
         let Some((picture, _)) = s.shown else {
             return 1;
         };
         let started = clock();
         let panel = s.play.panel().cloned();
-        let overlay = panel.as_ref().map(|panel| entelechy_gpu::present::Overlay {
-            pixels: &panel.pixels,
-            width: panel.width,
-            height: panel.height,
-            centered: panel.centered,
-            origin: panel.origin,
-            keyed: false,
-            reticle: None,
-        });
+        let reticle = s
+            .play
+            .active_reticle()
+            .map(|m| entelechy_gpu::present::Reticle {
+                x: m.x,
+                y: m.y,
+                radius: m.radius,
+                alpha: m.alpha,
+            });
+        let overlay = match &panel {
+            Some(panel) => Some(entelechy_gpu::present::Overlay {
+                pixels: &panel.pixels,
+                width: panel.width,
+                height: panel.height,
+                centered: panel.centered,
+                origin: panel.origin,
+                keyed: false,
+                reticle,
+            }),
+            None => reticle.map(|reticle| entelechy_gpu::present::Overlay {
+                pixels: &[],
+                width: 0,
+                height: 0,
+                centered: false,
+                origin: None,
+                keyed: false,
+                reticle: Some(reticle),
+            }),
+        };
         match s.present_on(&canvas, picture, overlay) {
             Ok(Some((placement, size))) => {
                 let path = if placement.is_some() {
@@ -347,6 +607,53 @@ pub unsafe extern "C" fn entelechy_play_pixels(
     let drawn = guarded(&mut s, |s| {
         s.clear();
         let started = clock();
+        #[cfg(feature = "full")]
+        if let Some(stage_frame) = s.stage_frame.clone() {
+            s.pixels.clear();
+            s.pixels
+                .resize(width as usize * height as usize, 0x000A_0B0E);
+            let mut placements = Vec::with_capacity(stage_frame.tiles.len());
+            let mut sizes = vec![(0u32, 0u32); stage_frame.tiles.len()];
+            for (idx, tile) in stage_frame.tiles.iter().enumerate() {
+                if let Some(handle) = tile.picture
+                    && let Ok(image) = s.session.picture(handle)
+                {
+                    let (iw, ih) = (image.width(), image.height());
+                    sizes[idx] = (iw, ih);
+                    let placed = entelechy_session::play::present_into(
+                        image.pixels(),
+                        iw,
+                        ih,
+                        tile.cell,
+                        width,
+                        height,
+                        &mut s.pixels,
+                    );
+                    placements.push(placed);
+                } else {
+                    placements.push(tile.cell);
+                }
+            }
+            if let Some(mark) = s.play.active_reticle() {
+                hud::stamp_reticle(mark, &mut s.pixels, width, height);
+            }
+            if let Some((_, panel)) = &s.stage_overlay {
+                hud::stamp_keyed(panel, &mut s.pixels, width, height);
+            }
+            s.stage_cells = stage_frame
+                .tiles
+                .iter()
+                .enumerate()
+                .map(|(i, t)| {
+                    let img_place = placements.get(i).copied().unwrap_or(t.cell);
+                    (t.cell, img_place, t.branch.clone(), sizes[i])
+                })
+                .collect();
+            if let Some((_, img_place, _, sz)) = s.stage_cells.get(stage_frame.focused_index) {
+                s.play.landed(Some(*img_place), *sz);
+            }
+            return 0;
+        }
         // The picture read back; when it cannot be, the last is shown.
         let mut downloaded = false;
         if let Some((picture, _)) = s.shown
@@ -366,6 +673,9 @@ pub unsafe extern "C" fn entelechy_play_pixels(
             height,
             &mut s.pixels,
         );
+        if let Some(mark) = s.play.active_reticle() {
+            hud::stamp_reticle(mark, &mut s.pixels, width, height);
+        }
         if let Some(panel) = s.play.panel() {
             hud::stamp(panel, &mut s.pixels, width, height);
         }

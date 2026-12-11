@@ -846,7 +846,10 @@ pub fn multiverse_overlay_with_footer(
             } else {
                 TEXT_DIM
             };
-            let max_chars = ((px1.saturating_sub(px0).saturating_sub(pad_x * 2))
+            let max_chars = ((px1
+                .saturating_sub(px0)
+                .saturating_sub(pad_x * 2)
+                .saturating_add(s))
                 / (CELL.0 * s).max(1)) as usize;
             if max_chars > 0 {
                 draw_at(
@@ -881,7 +884,10 @@ pub fn multiverse_overlay_with_footer(
                         set_px(&mut pixels, x, y, if on_edge { LINE_GOLD } else { PILL_BG });
                     }
                 }
-                let max_chars = ((px1.saturating_sub(px0).saturating_sub(pad_x * 2))
+                let max_chars = ((px1
+                    .saturating_sub(px0)
+                    .saturating_sub(pad_x * 2)
+                    .saturating_add(s))
                     / (CELL.0 * s).max(1)) as usize;
                 if max_chars > 0 {
                     draw_at(

@@ -2,9 +2,8 @@
 //! per-tile frame evaluation (zero DAG growth, zero GPU handle leaks), and
 //! focus routing inside one shared [`Session`] and GPU device.
 
-use std::time::Instant;
-
 use entelechy_kernel::{Context, Handle};
+use entelechy_rules::clock;
 use entelechy_rules::placement::Placement;
 
 use crate::Session;
@@ -767,10 +766,10 @@ impl Session {
             ctx.scale = scale.max(1.0);
             self.set_window(Some((ctx.window, ctx.scale)));
 
-            let started = Instant::now();
+            let started = clock::now();
             match self.evaluate(&ctx) {
                 Ok(report) => {
-                    let frame_ms = started.elapsed().as_secs_f64() * 1000.0;
+                    let frame_ms = clock::since(started).as_secs_f64() * 1000.0;
                     let picture = primary_image_output(self, &report);
                     if let Some(h) = picture {
                         self.multiverse_cache_tile_output(branch, h);
@@ -792,7 +791,7 @@ impl Session {
                     });
                 }
                 Err(err) => {
-                    let frame_ms = started.elapsed().as_secs_f64() * 1000.0;
+                    let frame_ms = clock::since(started).as_secs_f64() * 1000.0;
                     let msg = err.to_string();
                     self.multiverse
                         .record_tile_telemetry(branch, frame_ms, Some(msg.clone()));

@@ -77,6 +77,32 @@ pub fn respond_line(session: &mut Session, line: &str) -> (String, bool) {
     respond_parsed(session, &parse_request(line))
 }
 
+/// Answers one request line with live [`entelechy_session::play::Play`] window
+/// context so `attention` probes, crops, and targeting reticles work inside
+/// embedded hosts (such as browser WASM FFI) just like `entelechy-player`.
+pub fn respond_line_with_play(
+    session: &mut Session,
+    play: &mut entelechy_session::play::Play,
+    view: entelechy_session::play::View,
+    displayed: Option<entelechy_kernel::Handle>,
+    line: &str,
+) -> (String, bool) {
+    match parse_request(line) {
+        Ok((id, request)) => {
+            let op = request.get("op").and_then(Json::as_str);
+            if op == Some("attention") {
+                let res = ops::check(&request).and_then(|()| {
+                    attention::handle_window(session, play, view, displayed, &request)
+                });
+                return (envelope(&id, res), false);
+            }
+            let quit = op == Some("quit");
+            (envelope(&id, handle(session, &request)), quit)
+        }
+        Err(error) => (envelope(&Json::Null, Err(error)), false),
+    }
+}
+
 /// Answers a request line already read ([`parse_request`]).
 fn respond_parsed(session: &mut Session, parsed: &Result<(Json, Json), Json>) -> (String, bool) {
     match parsed {

@@ -142,6 +142,17 @@ unsafe fn enter<'a>(session: *const EntelechySession) -> Option<Entered<'a>> {
     Some(Entered(session))
 }
 
+/// Cache key for the alpha-keyed Multiverse Stage HUD overlay panel.
+#[cfg(feature = "full")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StageOverlayKey {
+    width: u32,
+    height: u32,
+    scale: u32,
+    tiles: Vec<(entelechy_session::play::Placement, String, bool, bool)>,
+    footer: String,
+}
+
 /// A running scene and the buffers its answers live in.
 struct Held {
     session: Session,
@@ -192,6 +203,35 @@ struct Held {
     /// Scratch buffers for `entelechy_save_slot` and `entelechy_save_take`.
     save_slot: CString,
     save_bytes: Vec<u8>,
+    /// Last evaluated Multiverse Stage frame while `session.stage_is_active()`.
+    #[cfg(feature = "full")]
+    stage_frame: Option<entelechy_session::StageFrame>,
+    /// Cached alpha-keyed Multiverse Stage HUD overlay panel.
+    #[cfg(feature = "full")]
+    stage_overlay: Option<(StageOverlayKey, entelechy_session::play::hud::Panel)>,
+    /// Last time (seconds from `clock()`) stage badge milliseconds refreshed (4 Hz).
+    #[cfg(feature = "full")]
+    stage_badge_tick: Option<f64>,
+    /// Cached per-tile badge labels matching `stage_badge_tick`.
+    #[cfg(feature = "full")]
+    stage_badge_labels: Vec<String>,
+    /// Active Multiverse Stage tile geometry `(cell, letterboxed_image, branch, output_size)`.
+    #[cfg(feature = "full")]
+    stage_cells: Vec<(
+        entelechy_session::play::Placement,
+        entelechy_session::play::Placement,
+        String,
+        (u32, u32),
+    )>,
+    /// Last tile click `(tile_index, clock_s)` for double-click fullscreen toggle.
+    #[cfg(feature = "full")]
+    last_stage_click: Option<(usize, f64)>,
+    /// Last raw canvas cursor position in physical pixels (for Multiverse Stage hit-testing).
+    #[cfg(feature = "full")]
+    stage_cursor: (f32, f32),
+    /// Last `(width, height, scale)` seen by `entelechy_play_frame`.
+    #[cfg(feature = "full")]
+    last_view: (f32, f32, f32),
 }
 
 mod play;
@@ -200,6 +240,10 @@ pub use play::*;
 /// Where a presented picture landed (`None`: the canvas took no frame)
 /// and its size.
 type Presented = (Option<entelechy_session::play::Placement>, (u32, u32));
+
+/// Tile placements and image sizes returned from presenting a Multiverse Stage.
+#[cfg(feature = "full")]
+type PresentedStage = (Vec<entelechy_session::play::Placement>, Vec<(u32, u32)>);
 
 thread_local! {
     static OPEN_ERROR: RefCell<CString> = RefCell::new(CString::default());
@@ -243,47 +287,15 @@ impl Held {
         Ok(self.present_on(canvas, handle, None)?.is_some())
     }
 
-    /// Draws `handle` from the GPU on the page's canvas `canvas`, with
-    /// `overlay` over its corner. `None` when it is no picture the device
-    /// holds; else where it landed (`None` when the canvas took no frame)
-    /// and its size.
+    /// Resolves a canvas surface target (`HtmlCanvasElement` or worker `OffscreenCanvas`)
+    /// and ensures `presenter` targets it on a WebGPU `display`.
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-    fn present_on(
-        &mut self,
+    fn ensure_wgpu_presenter(
+        display: &entelechy_gpu::present::Display,
+        presenter_slot: &mut Option<(String, entelechy_gpu::present::Presenter)>,
         canvas: &str,
-        handle: Handle,
-        overlay: Option<entelechy_gpu::present::Overlay<'_>>,
-    ) -> Result<Option<Presented>, String> {
+    ) -> Result<(u32, u32), String> {
         use wasm_bindgen::JsCast;
-        let Some(display) = &self.display else {
-            return Ok(None);
-        };
-        let Some((device, width, height, encoding)) = self.session.on_device(handle) else {
-            return Ok(None);
-        };
-        if let Some((window_width, window_height)) = display.webgl_canvas_size(canvas)? {
-            if self.presenter.as_ref().is_none_or(|(id, _)| id != canvas) {
-                let presenter = display
-                    .webgl_presenter(canvas)
-                    .expect("webgl_canvas_size answered");
-                self.presenter = Some((canvas.to_owned(), presenter));
-            }
-            let (_, presenter) = self.presenter.as_mut().expect("just made");
-            let placed = display.present(
-                presenter,
-                device,
-                width,
-                height,
-                encoding,
-                window_width,
-                window_height,
-                overlay,
-            )?;
-            return Ok(Some((placed, (width, height))));
-        }
-        // The page's canvas element; in a worker, which has no page, the
-        // OffscreenCanvas the page handed over, kept by the worker under
-        // the canvas's id in `entelechy_canvases`.
         let (target, window_width, window_height) = match web_sys::window()
             .and_then(|window| window.document())
         {
@@ -314,10 +326,52 @@ impl Held {
                 )
             }
         };
-        if self.presenter.as_ref().is_none_or(|(id, _)| id != canvas) {
+        if presenter_slot.as_ref().is_none_or(|(id, _)| id != canvas) {
             let presenter = display.presenter(target, window_width, window_height)?;
-            self.presenter = Some((canvas.to_owned(), presenter));
+            *presenter_slot = Some((canvas.to_owned(), presenter));
         }
+        Ok((window_width, window_height))
+    }
+
+    /// Draws `handle` from the GPU on the page's canvas `canvas`, with
+    /// `overlay` over its corner. `None` when it is no picture the device
+    /// holds; else where it landed (`None` when the canvas took no frame)
+    /// and its size.
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    fn present_on(
+        &mut self,
+        canvas: &str,
+        handle: Handle,
+        overlay: Option<entelechy_gpu::present::Overlay<'_>>,
+    ) -> Result<Option<Presented>, String> {
+        let Some(display) = &self.display else {
+            return Ok(None);
+        };
+        let Some((device, width, height, encoding)) = self.session.on_device(handle) else {
+            return Ok(None);
+        };
+        if let Some((window_width, window_height)) = display.webgl_canvas_size(canvas)? {
+            if self.presenter.as_ref().is_none_or(|(id, _)| id != canvas) {
+                let presenter = display
+                    .webgl_presenter(canvas)
+                    .expect("webgl_canvas_size answered");
+                self.presenter = Some((canvas.to_owned(), presenter));
+            }
+            let (_, presenter) = self.presenter.as_mut().expect("just made");
+            let placed = display.present(
+                presenter,
+                device,
+                width,
+                height,
+                encoding,
+                window_width,
+                window_height,
+                overlay,
+            )?;
+            return Ok(Some((placed, (width, height))));
+        }
+        let (window_width, window_height) =
+            Self::ensure_wgpu_presenter(display, &mut self.presenter, canvas)?;
         let (_, presenter) = self.presenter.as_mut().expect("just made");
         let placed = display.present(
             presenter,
@@ -332,6 +386,86 @@ impl Held {
         Ok(Some((placed, (width, height))))
     }
 
+    /// Presents all active Multiverse Stage tiles directly from the WebGPU
+    /// device with zero GPU-to-CPU readbacks. Returns `Ok(None)` when running
+    /// on WebGL2 or without a WebGPU display so callers cleanly fall back to
+    /// `entelechy_play_pixels`.
+    #[cfg(all(feature = "full", target_arch = "wasm32", target_os = "unknown"))]
+    fn present_stage_on(&mut self, canvas: &str) -> Result<Option<PresentedStage>, String> {
+        let Some(display) = &self.display else {
+            return Ok(None);
+        };
+        if display.webgl_canvas_size(canvas)?.is_some() {
+            return Ok(None);
+        }
+        let (window_width, window_height) =
+            Self::ensure_wgpu_presenter(display, &mut self.presenter, canvas)?;
+        let Some(stage_frame) = self.stage_frame.as_ref() else {
+            return Ok(None);
+        };
+        let focused_reticle = self
+            .play
+            .active_reticle()
+            .map(|m| entelechy_gpu::present::Reticle {
+                x: m.x,
+                y: m.y,
+                radius: m.radius,
+                alpha: m.alpha,
+            });
+        let mut presented_sizes = vec![(0u32, 0u32); stage_frame.tiles.len()];
+        let mut gpu_tiles = Vec::with_capacity(stage_frame.tiles.len());
+        let mut any_resident = false;
+        for (idx, tile) in stage_frame.tiles.iter().enumerate() {
+            if let Some(handle) = tile.picture
+                && let Some((device, w, h, encoding)) = self.session.on_device(handle)
+            {
+                any_resident = true;
+                presented_sizes[idx] = (w, h);
+                gpu_tiles.push(entelechy_gpu::present::Tile {
+                    device: Some(device),
+                    width: w,
+                    height: h,
+                    encoding,
+                    cell: tile.cell,
+                    reticle: if tile.focused { focused_reticle } else { None },
+                });
+            } else {
+                gpu_tiles.push(entelechy_gpu::present::Tile {
+                    device: None,
+                    width: 0,
+                    height: 0,
+                    encoding: entelechy_kernel::Encoding::Word,
+                    cell: tile.cell,
+                    reticle: None,
+                });
+            }
+        }
+        if !any_resident {
+            return Ok(None);
+        }
+        let overlay = self
+            .stage_overlay
+            .as_ref()
+            .map(|(_, p)| entelechy_gpu::present::Overlay {
+                pixels: &p.pixels,
+                width: p.width,
+                height: p.height,
+                centered: false,
+                origin: Some((0, 0)),
+                keyed: true,
+                reticle: None,
+            });
+        let display = self.display.as_ref().expect("display present");
+        let (_, presenter) = self.presenter.as_mut().expect("just made");
+        match display.present_tiles(presenter, &gpu_tiles, window_width, window_height, overlay)? {
+            Some(placements) => Ok(Some((placements, presented_sizes))),
+            None => Ok(Some((
+                stage_frame.tiles.iter().map(|t| t.cell).collect(),
+                presented_sizes,
+            ))),
+        }
+    }
+
     /// Outside a page there is no canvas: an error.
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     fn present_on(
@@ -340,6 +474,17 @@ impl Held {
         _handle: Handle,
         _overlay: Option<entelechy_gpu::present::Overlay<'_>>,
     ) -> Result<Option<Presented>, String> {
+        Err(
+            "a picture is presented on a page's canvas; a program reads it with entelechy_output"
+                .into(),
+        )
+    }
+
+    #[cfg(all(
+        feature = "full",
+        not(all(target_arch = "wasm32", target_os = "unknown"))
+    ))]
+    fn present_stage_on(&mut self, _canvas: &str) -> Result<Option<PresentedStage>, String> {
         Err(
             "a picture is presented on a page's canvas; a program reads it with entelechy_output"
                 .into(),
@@ -532,6 +677,22 @@ fn new_session(
             queued: 0,
             save_slot: CString::default(),
             save_bytes: Vec::new(),
+            #[cfg(feature = "full")]
+            stage_frame: None,
+            #[cfg(feature = "full")]
+            stage_overlay: None,
+            #[cfg(feature = "full")]
+            stage_badge_tick: None,
+            #[cfg(feature = "full")]
+            stage_badge_labels: Vec::new(),
+            #[cfg(feature = "full")]
+            stage_cells: Vec::new(),
+            #[cfg(feature = "full")]
+            last_stage_click: None,
+            #[cfg(feature = "full")]
+            stage_cursor: (0.0, 0.0),
+            #[cfg(feature = "full")]
+            last_view: (0.0, 0.0, 1.0),
         }),
     }))
 }
@@ -1956,7 +2117,7 @@ pub unsafe extern "C" fn entelechy_request(
         return EMPTY.as_ptr();
     };
     let line = unsafe { text(line) }.unwrap_or("").to_owned();
-    guarded(&mut session, |s| {
+    let status = guarded(&mut session, |s| {
         s.clear();
         s.widened.clear();
         if s.session.is_bundled() {
@@ -1971,12 +2132,31 @@ pub unsafe extern "C" fn entelechy_request(
         let before = s.session.act_for(entelechy_session::Origin::Protocol(
             "entelechy_request".into(),
         ));
-        let (response, _quit) = entelechy_protocol::respond_line(&mut s.session, &line);
+        let (lw, lh, lscale) = s.last_view;
+        let view = entelechy_session::play::View {
+            window: [lw, lh],
+            scale: lscale,
+            rate: 0.0,
+            queued: s.queued,
+        };
+        let displayed = s.shown.map(|(picture, _)| picture);
+        let (response, _quit) = entelechy_protocol::respond_line_with_play(
+            &mut s.session,
+            &mut s.play,
+            view,
+            displayed,
+            &line,
+        );
         s.session.act_for(before);
         s.play.wake();
         s.response = c_string(&response);
         0
     });
+    if status < 0 && session.response.as_bytes().is_empty() {
+        let msg = session.error.to_string_lossy();
+        let escaped = msg.replace('\\', "\\\\").replace('"', "\\\"");
+        session.response = c_string(&format!(r#"{{"error":{{"message":"{escaped}"}}}}"#));
+    }
     session.response.as_ptr()
 }
 
@@ -2480,5 +2660,95 @@ mod tests {
         assert!(
             unsafe { entelechy_verify_capsule_json(bad_cap.as_ptr(), bad_cap.len()) }.is_null()
         );
+    }
+
+    /// Multiverse Stage renders distinct parallel universe tiles through the
+    /// standard `entelechy_play_frame` + `entelechy_play_pixels` path, switches
+    /// focus on tile click, and serves live window `attention` over `entelechy_request`.
+    #[cfg(feature = "full")]
+    #[test]
+    fn multiverse_stage_renders_tiles_and_focuses_on_click() {
+        let files = entelechy_files();
+        let s_path = CString::new("work/scene.esn").unwrap();
+        let s_src = br#"param hue: Float = 0.0;
+kernel stage_paint@1 {
+    requires { field.write; }
+    param hue: Float = 0.0;
+    output result: Image;
+    compute {
+        if hue > 0.5 {
+            return vec4(0.1, 0.2, 0.95, 1.0);
+        }
+        return vec4(0.95, 0.2, 0.1, 1.0);
+    }
+}
+node paint: stage_paint@1 {
+    domain = vec2(32, 32);
+    hue = hue;
+}
+output picture <- paint.result;
+"#;
+        assert_eq!(
+            unsafe { entelechy_files_put(files, s_path.as_ptr(), s_src.as_ptr(), s_src.len()) },
+            0
+        );
+        let cpu = CString::new("cpu").unwrap();
+        let sess = unsafe { entelechy_open_files(files, s_path.as_ptr(), cpu.as_ptr()) };
+        assert!(!sess.is_null());
+        unsafe { entelechy_files_free(files) };
+
+        let req = |line: &str| -> String {
+            let c = CString::new(line).unwrap();
+            let ptr = unsafe { entelechy_request(sess, c.as_ptr()) };
+            unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned()
+        };
+
+        // Fork a blue universe alongside red `main` and mount both on the split-screen stage.
+        let forked = req(
+            r#"{"op":"universe","action":"fork","name":"blue","params":{"hue":1.0},"stage":true}"#,
+        );
+        assert!(forked.contains("\"ok\""), "{forked}");
+        let staged = req(r#"{"op":"universe","action":"stage","enabled":true}"#);
+        assert!(staged.contains("\"active\":true"), "{staged}");
+
+        // Render a 2x1 split-screen stage frame and read pixels.
+        assert_eq!(
+            unsafe { entelechy_play_frame(sess, 160.0, 80.0, 1.0, 0.0) },
+            0
+        );
+        let ptr = unsafe { entelechy_play_pixels(sess, 160, 80) };
+        assert!(!ptr.is_null());
+        let buf = unsafe { std::slice::from_raw_parts(ptr, 160 * 80) };
+        let left_px = buf[40 * 160 + 40];
+        let right_px = buf[40 * 160 + 120];
+        let (lr, lb) = ((left_px >> 16) & 255, left_px & 255);
+        let (rr, rb) = ((right_px >> 16) & 255, right_px & 255);
+        assert!(
+            lr > 200 && lb < 60,
+            "left tile should be red: 0x{left_px:06x}"
+        );
+        assert!(
+            rb > 200 && rr < 60,
+            "right tile should be blue: 0x{right_px:06x}"
+        );
+
+        // Clicking inside the right tile focuses `blue`.
+        unsafe {
+            entelechy_play_pointer(sess, 120.0, 40.0);
+            entelechy_play_button(sess, 0, 1);
+            entelechy_play_button(sess, 0, 0);
+        }
+        let status = req(r#"{"op":"universe","action":"status"}"#);
+        assert!(
+            status.contains("\"focused_branch\":\"blue\""),
+            "clicking right tile should focus blue: {status}"
+        );
+
+        // Live window attention reports the live browser/FFI pointer & universe context.
+        let att = req(r#"{"op":"attention","probe":true}"#);
+        assert!(att.contains("\"window\":true"), "{att}");
+        assert!(att.contains("\"universe\":\"blue\""), "{att}");
+
+        unsafe { entelechy_close(sess) };
     }
 }

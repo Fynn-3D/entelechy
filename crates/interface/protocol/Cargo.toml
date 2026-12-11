@@ -19,6 +19,7 @@ entelechy-ir = { path = "../../core/ir" }
 entelechy-language = { path = "../../frontend/language" }
 entelechy-scene = { path = "../../frontend/scene" }
 entelechy-kernel = { path = "../../core/kernel" }
+entelechy-rules = { path = "../../core/rules" }
 serde_json = "1"
 
 [lints]

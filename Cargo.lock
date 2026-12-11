@@ -1178,6 +1178,7 @@ dependencies = [
  "entelechy-ir",
  "entelechy-kernel",
  "entelechy-language",
+ "entelechy-rules",
  "entelechy-scene",
  "entelechy-session",
  "serde_json",
