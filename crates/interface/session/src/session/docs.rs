@@ -23,7 +23,14 @@ pub(super) fn project_path_within(
     package_dirs: &[PathBuf],
     path: &Path,
 ) -> Result<PathBuf, String> {
-    let wanted = store.whole(&dir.join(path));
+    let joined = if path.is_absolute()
+        || (!home.as_os_str().is_empty() && home != Path::new(".") && path.starts_with(home))
+    {
+        path.to_path_buf()
+    } else {
+        dir.join(path)
+    };
+    let wanted = store.whole(&joined);
     let mut existing = wanted.clone();
     let mut rest = Vec::new();
     while store.kind(&existing).is_none() {

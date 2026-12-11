@@ -236,6 +236,9 @@ pub struct Overlay<'a> {
     pub keyed: bool,
     /// Optional anti-aliased co-creation attention reticle.
     pub reticle: Option<Reticle>,
+    /// Optional monotonic content revision. When `Some`, [`Display`] skips
+    /// per-frame full-pixel hashing and only uploads when `(width, height, rev)` changes.
+    pub revision: Option<u64>,
 }
 
 /// One resident GPU image drawn into a sub-rectangle of the window by
@@ -285,8 +288,8 @@ struct WgpuPresenter {
     overlay: wgpu::Buffer,
     /// Bumped whenever `overlay` is reallocated so cached bind groups invalidate.
     overlay_gen: u64,
-    /// `(width, height, pixel_hash)` currently resident in `overlay`.
-    overlay_key: Option<(u32, u32, u64)>,
+    /// `(width, height, is_revision, key)` currently resident in `overlay`.
+    overlay_key: Option<(u32, u32, bool, u64)>,
     /// Reusable CPU byte scratch for converting `u32` overlay words to bytes.
     overlay_scratch: Vec<u8>,
     /// Cached bind group for `(image_id, overlay_gen)` (`image_id == 0` is `blank`).
@@ -723,38 +726,7 @@ impl WgpuDisplay {
             chunk.copy_from_slice(&v.to_le_bytes());
         }
         queue.write_buffer(&presenter.uniform, 0, &frame_bytes);
-        if let Some(o) = overlay
-            && !o.pixels.is_empty()
-        {
-            let byte_len = o.pixels.len() * 4;
-            let needed = (byte_len.max(16) as u64).div_ceil(16) * 16;
-            if needed > presenter.overlay.size() {
-                let grown = needed.next_power_of_two().max(4096);
-                let next = gpu_device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("blit overlay"),
-                    size: grown,
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
-                presenter.bind_group = None;
-                let old = std::mem::replace(&mut presenter.overlay, next);
-                crate::wait::discard(old);
-                presenter.overlay_gen = presenter.overlay_gen.wrapping_add(1);
-                presenter.overlay_key = None;
-            }
-            let key = (o.width, o.height, hash_overlay_pixels(o.pixels));
-            if presenter.overlay_key != Some(key) {
-                presenter.overlay_scratch.clear();
-                presenter.overlay_scratch.reserve(byte_len);
-                for &p in o.pixels {
-                    presenter
-                        .overlay_scratch
-                        .extend_from_slice(&p.to_le_bytes());
-                }
-                queue.write_buffer(&presenter.overlay, 0, &presenter.overlay_scratch);
-                presenter.overlay_key = Some(key);
-            }
-        }
+        self.upload_overlay(presenter, overlay);
         let (image_id, image_buf) = match image_buffer {
             Some((id, buf)) => (id, buf),
             None => (0, &presenter.blank),
@@ -848,9 +820,17 @@ impl WgpuDisplay {
             presenter.overlay_gen = presenter.overlay_gen.wrapping_add(1);
             presenter.overlay_key = None;
         }
-        let key = (o.width, o.height, hash_overlay_pixels(o.pixels));
+        let key = match o.revision {
+            Some(rev) => (o.width, o.height, true, rev),
+            None => (o.width, o.height, false, hash_overlay_pixels(o.pixels)),
+        };
         if presenter.overlay_key != Some(key) {
             presenter.overlay_scratch.clear();
+            if presenter.overlay_scratch.capacity() > byte_len.saturating_mul(4)
+                && byte_len < 65_536
+            {
+                presenter.overlay_scratch.shrink_to(byte_len);
+            }
             presenter.overlay_scratch.reserve(byte_len);
             for &p in o.pixels {
                 presenter

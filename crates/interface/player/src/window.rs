@@ -217,6 +217,8 @@ pub struct WindowRunner<H> {
     /// Cached alpha-keyed Multiverse Stage HUD overlay (rebuilt on layout/focus
     /// changes, Atom Pen strokes, and at 4 Hz for smooth ms readouts).
     stage_overlay: Option<(StageOverlayKey, hud::Panel)>,
+    /// Monotonic revision bumped whenever `stage_overlay` pixels are rebuilt.
+    stage_overlay_rev: u64,
     /// Last time stage badge milliseconds were refreshed (4 Hz cadence).
     stage_badge_tick: Option<Instant>,
     /// Cached per-tile badge labels matching `stage_badge_tick`.
@@ -329,6 +331,7 @@ impl<H: WindowHooks> WindowRunner<H> {
             stage_cells: Vec::new(),
             last_stage_click: None,
             stage_overlay: None,
+            stage_overlay_rev: 0,
             stage_badge_tick: None,
             stage_badge_labels: Vec::new(),
             cmd: crate::cmd::CommandPalette::default(),
@@ -997,6 +1000,7 @@ impl<H: WindowHooks> WindowRunner<H> {
                 hud::stamp_panel_keyed(&mut panel, &cmd_panel);
             }
             self.stage_overlay = Some((overlay_key, panel));
+            self.stage_overlay_rev = self.stage_overlay_rev.wrapping_add(1).max(1);
         }
 
         let focused_reticle = self.play.active_reticle().map(|m| Reticle {
@@ -1046,6 +1050,7 @@ impl<H: WindowHooks> WindowRunner<H> {
                 origin: Some((0, 0)),
                 keyed: true,
                 reticle: None,
+                revision: Some(self.stage_overlay_rev),
             });
             window.pre_present_notify();
             match display.present_tiles(presenter, &gpu_tiles, win_w, win_h, overlay) {
@@ -1395,6 +1400,7 @@ impl<H: WindowHooks> WindowRunner<H> {
                 origin: Some((0, 0)),
                 keyed: true,
                 reticle,
+                revision: None,
             });
         }
         let panel = cmd_panel.or_else(|| play.panel());
@@ -1407,6 +1413,7 @@ impl<H: WindowHooks> WindowRunner<H> {
                 origin: panel.origin,
                 keyed: false,
                 reticle,
+                revision: None,
             }),
             (None, Some(reticle)) => Some(Overlay {
                 pixels: &[],
@@ -1416,6 +1423,7 @@ impl<H: WindowHooks> WindowRunner<H> {
                 origin: None,
                 keyed: false,
                 reticle: Some(reticle),
+                revision: None,
             }),
             (None, None) => None,
         }

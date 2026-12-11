@@ -209,7 +209,11 @@ struct Held {
     /// Cached alpha-keyed Multiverse Stage HUD overlay panel.
     #[cfg(feature = "full")]
     stage_overlay: Option<(StageOverlayKey, entelechy_session::play::hud::Panel)>,
-    /// Last time (seconds from `clock()`) stage badge milliseconds refreshed (4 Hz).
+    /// Monotonic revision bumped whenever `stage_overlay` pixels change so
+    /// WebGPU presentation skips per-frame full-window pixel hashing.
+    #[cfg(feature = "full")]
+    stage_overlay_rev: u64,
+    /// Last time (seconds from `clock()`) stage badge milliseconds refreshed (1 Hz).
     #[cfg(feature = "full")]
     stage_badge_tick: Option<f64>,
     /// Cached per-tile badge labels matching `stage_badge_tick`.
@@ -454,6 +458,7 @@ impl Held {
                 origin: Some((0, 0)),
                 keyed: true,
                 reticle: None,
+                revision: Some(self.stage_overlay_rev),
             });
         let display = self.display.as_ref().expect("display present");
         let (_, presenter) = self.presenter.as_mut().expect("just made");
@@ -681,6 +686,8 @@ fn new_session(
             stage_frame: None,
             #[cfg(feature = "full")]
             stage_overlay: None,
+            #[cfg(feature = "full")]
+            stage_overlay_rev: 0,
             #[cfg(feature = "full")]
             stage_badge_tick: None,
             #[cfg(feature = "full")]

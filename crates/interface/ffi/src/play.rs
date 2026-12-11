@@ -316,7 +316,7 @@ pub unsafe extern "C" fn entelechy_play_frame(
                     } else {
                         ""
                     };
-                let tick_due = s.stage_badge_tick.is_none_or(|t| now - t >= 0.25)
+                let tick_due = s.stage_badge_tick.is_none_or(|t| now - t >= 1.0)
                     || s.stage_badge_labels.len() != stage_frame.tiles.len();
                 if tick_due {
                     s.stage_badge_tick = Some(now);
@@ -430,6 +430,7 @@ pub unsafe extern "C" fn entelechy_play_frame(
                         scale_px,
                     );
                     s.stage_overlay = Some((overlay_key, panel));
+                    s.stage_overlay_rev = s.stage_overlay_rev.wrapping_add(1).max(1);
                 }
                 s.stage_cells = stage_frame
                     .tiles
@@ -470,7 +471,10 @@ pub unsafe extern "C" fn entelechy_play_frame(
                 return 0;
             }
             s.stage_frame = None;
+            s.stage_overlay = None;
             s.stage_cells.clear();
+            s.stage_badge_labels.clear();
+            s.stage_badge_tick = None;
         }
         match s.play.frame(&mut s.session, view) {
             Frame::Wait => 1,
@@ -560,6 +564,7 @@ pub unsafe extern "C" fn entelechy_play_present(
                 origin: panel.origin,
                 keyed: false,
                 reticle,
+                revision: None,
             }),
             None => reticle.map(|reticle| entelechy_gpu::present::Overlay {
                 pixels: &[],
@@ -569,6 +574,7 @@ pub unsafe extern "C" fn entelechy_play_present(
                 origin: None,
                 keyed: false,
                 reticle: Some(reticle),
+                revision: None,
             }),
         };
         match s.present_on(&canvas, picture, overlay) {
@@ -608,13 +614,27 @@ pub unsafe extern "C" fn entelechy_play_pixels(
         s.clear();
         let started = clock();
         #[cfg(feature = "full")]
+        let is_live_size = {
+            let live_w = s.last_view.0.round().max(1.0) as u32;
+            let live_h = s.last_view.1.round().max(1.0) as u32;
+            (width == live_w && height == live_h) || live_w <= 1 || live_h <= 1
+        };
+        #[cfg(not(feature = "full"))]
+        let is_live_size = true;
+        #[cfg(feature = "full")]
         if let Some(stage_frame) = s.stage_frame.clone() {
             s.pixels.clear();
             s.pixels
                 .resize(width as usize * height as usize, 0x000A_0B0E);
+            let scaled_cells = (!is_live_size)
+                .then(|| entelechy_session::stage_grid(stage_frame.tiles.len(), width, height).2);
             let mut placements = Vec::with_capacity(stage_frame.tiles.len());
             let mut sizes = vec![(0u32, 0u32); stage_frame.tiles.len()];
             for (idx, tile) in stage_frame.tiles.iter().enumerate() {
+                let cell = scaled_cells
+                    .as_ref()
+                    .and_then(|c| c.get(idx).copied())
+                    .unwrap_or(tile.cell);
                 if let Some(handle) = tile.picture
                     && let Ok(image) = s.session.picture(handle)
                 {
@@ -624,33 +644,35 @@ pub unsafe extern "C" fn entelechy_play_pixels(
                         image.pixels(),
                         iw,
                         ih,
-                        tile.cell,
+                        cell,
                         width,
                         height,
                         &mut s.pixels,
                     );
                     placements.push(placed);
                 } else {
-                    placements.push(tile.cell);
+                    placements.push(cell);
                 }
             }
-            if let Some(mark) = s.play.active_reticle() {
-                hud::stamp_reticle(mark, &mut s.pixels, width, height);
-            }
-            if let Some((_, panel)) = &s.stage_overlay {
-                hud::stamp_keyed(panel, &mut s.pixels, width, height);
-            }
-            s.stage_cells = stage_frame
-                .tiles
-                .iter()
-                .enumerate()
-                .map(|(i, t)| {
-                    let img_place = placements.get(i).copied().unwrap_or(t.cell);
-                    (t.cell, img_place, t.branch.clone(), sizes[i])
-                })
-                .collect();
-            if let Some((_, img_place, _, sz)) = s.stage_cells.get(stage_frame.focused_index) {
-                s.play.landed(Some(*img_place), *sz);
+            if is_live_size {
+                if let Some(mark) = s.play.active_reticle() {
+                    hud::stamp_reticle(mark, &mut s.pixels, width, height);
+                }
+                if let Some((_, panel)) = &s.stage_overlay {
+                    hud::stamp_keyed(panel, &mut s.pixels, width, height);
+                }
+                s.stage_cells = stage_frame
+                    .tiles
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| {
+                        let img_place = placements.get(i).copied().unwrap_or(t.cell);
+                        (t.cell, img_place, t.branch.clone(), sizes[i])
+                    })
+                    .collect();
+                if let Some((_, img_place, _, sz)) = s.stage_cells.get(stage_frame.focused_index) {
+                    s.play.landed(Some(*img_place), *sz);
+                }
             }
             return 0;
         }
@@ -673,20 +695,22 @@ pub unsafe extern "C" fn entelechy_play_pixels(
             height,
             &mut s.pixels,
         );
-        if let Some(mark) = s.play.active_reticle() {
-            hud::stamp_reticle(mark, &mut s.pixels, width, height);
+        if is_live_size {
+            if let Some(mark) = s.play.active_reticle() {
+                hud::stamp_reticle(mark, &mut s.pixels, width, height);
+            }
+            if let Some(panel) = s.play.panel() {
+                hud::stamp(panel, &mut s.pixels, width, height);
+            }
+            let size = (*shown_width, *shown_height);
+            s.play.placed(
+                Some(placement),
+                size,
+                "downloaded and blitted",
+                downloaded,
+                clock() - started,
+            );
         }
-        if let Some(panel) = s.play.panel() {
-            hud::stamp(panel, &mut s.pixels, width, height);
-        }
-        let size = (*shown_width, *shown_height);
-        s.play.placed(
-            Some(placement),
-            size,
-            "downloaded and blitted",
-            downloaded,
-            clock() - started,
-        );
         0
     });
     if drawn == 0 {
