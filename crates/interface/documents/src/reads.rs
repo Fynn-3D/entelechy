@@ -261,6 +261,9 @@ impl Store for Held {
     fn parsed(&self) -> Option<&Parsed> {
         self.inner.parsed()
     }
+    fn package_trust(&self, dir: &Path) -> Option<entelechy_capsule::PackageTrust> {
+        self.inner.package_trust(dir)
+    }
     fn stamps_directories(&self) -> bool {
         self.inner.stamps_directories()
     }

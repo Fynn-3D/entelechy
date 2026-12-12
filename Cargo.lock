@@ -1009,6 +1009,7 @@ dependencies = [
 name = "entelechy-documents"
 version = "0.1.0"
 dependencies = [
+ "entelechy-capsule",
  "entelechy-compiler",
  "entelechy-formats",
  "entelechy-graph",

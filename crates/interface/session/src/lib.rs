@@ -239,6 +239,10 @@ pub use remember::Warm;
 pub use session::{Session, StepError, StepOutcome, StepStop};
 
 #[cfg(feature = "documents")]
+pub use entelechy_documents::package::{
+    collect_package_files, package_capabilities, package_lineage, parse_package_id,
+};
+#[cfg(feature = "documents")]
 pub use entelechy_documents::sources::{
     Declarations, PACKAGE_VERSION, declarations_for, declarations_within, locate_document,
     package_manifest, read_document, used_documents,

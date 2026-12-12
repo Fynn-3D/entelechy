@@ -1057,6 +1057,31 @@ fn format_capsule_trust_json(trust: &entelechy_session::capsule::CapsuleTrust) -
         push_json_str(&mut out, &proof.summary);
         out.push('}');
     }
+    out.push_str("],\"packages\":[");
+    for (i, pkg) in trust.packages.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"name\":");
+        push_json_str(&mut out, &pkg.name);
+        out.push_str(",\"edition\":");
+        out.push_str(&pkg.edition.to_string());
+        out.push_str(",\"pkg_hash\":");
+        push_json_str(&mut out, &pkg.pkg_hash_hex());
+        out.push_str(",\"uri\":");
+        push_json_str(&mut out, &pkg.uri());
+        out.push_str(",\"author_fingerprint\":");
+        match pkg.author_fingerprint() {
+            Some(fp) => push_json_str(&mut out, &fp),
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"author_pubkey\":");
+        match &pkg.author_pubkey {
+            Some(pk) => push_json_str(&mut out, &pk.encode_text()),
+            None => out.push_str("null"),
+        }
+        out.push('}');
+    }
     out.push_str("],\"forkable\":");
     out.push_str(if trust.forkable { "true" } else { "false" });
     out.push_str(",\"source_count\":");
@@ -2445,6 +2470,7 @@ mod tests {
         );
         assert!(trust_json.contains("\"sandboxed\":true"), "{trust_json}");
         assert!(trust_json.contains("\"proof_count\":1"), "{trust_json}");
+        assert!(trust_json.contains("\"packages\":[]"), "{trust_json}");
         assert!(
             trust_json.contains("ir-interval-certificate"),
             "{trust_json}"

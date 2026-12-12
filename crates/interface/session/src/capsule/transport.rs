@@ -16,10 +16,23 @@ use std::time::Duration;
 
 #[cfg(not(target_arch = "wasm32"))]
 use super::MAX_CAPSULE_BYTES;
-use super::{Capsule, VerifiedCapsule};
+use super::{Capsule, PackageArchive, VerifiedCapsule, VerifiedPackage};
 use crate::pq::encode_hex;
 
-pub use entelechy_capsule::uri::{FetchOutcome, PaymentChallenge, WorldUri, parse_http_402};
+pub use entelechy_capsule::uri::{
+    FetchOutcome, PackageUri, PaymentChallenge, WorldUri, parse_http_402,
+};
+
+fn fallback_temp_dir() -> PathBuf {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::env::temp_dir()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        PathBuf::from(".entelechy-cache")
+    }
+}
 
 /// Local content-addressed cache directory (`ENTELECHY_WORLD_CACHE`, else
 /// `$HOME/.cache/entelechy/worlds`, else `<temp>/entelechy/worlds`).
@@ -37,7 +50,7 @@ pub fn cache_dir() -> PathBuf {
             .join("entelechy")
             .join("worlds");
     }
-    std::env::temp_dir().join("entelechy").join("worlds")
+    fallback_temp_dir().join("entelechy").join("worlds")
 }
 
 /// Cache file path for a 64-character lowercase hex `world_hash`.
@@ -75,6 +88,118 @@ pub fn cache_put(verified: &VerifiedCapsule, raw_bytes: &[u8]) -> Result<PathBuf
         .write(&dest, raw_bytes)
         .map_err(|e| format!("{}: {e}", dest.display()))?;
     Ok(dest)
+}
+
+/// Local content-addressed package cache directory (`ENTELECHY_PKG_CACHE`, else
+/// `$HOME/.cache/entelechy/packages`, else `<temp>/entelechy/packages`).
+pub fn pkg_cache_dir() -> PathBuf {
+    if let Ok(explicit) = std::env::var("ENTELECHY_PKG_CACHE")
+        && !explicit.trim().is_empty()
+    {
+        return PathBuf::from(explicit);
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        return PathBuf::from(home)
+            .join(".cache")
+            .join("entelechy")
+            .join("packages");
+    }
+    fallback_temp_dir().join("entelechy").join("packages")
+}
+
+/// Returns `true` when `ENTELECHY_PKG_CACHE` is explicitly disabled (`"0"`).
+pub fn pkg_cache_disabled() -> bool {
+    std::env::var("ENTELECHY_PKG_CACHE").is_ok_and(|v| v.trim() == "0")
+}
+
+/// Directory holding verified single-file `.entpkg` archives mounted by name
+/// (`<pkg_cache_dir>/shelf/<name>.entpkg`), appended after explicit
+/// `ENTELECHY_PACKAGES` directories in [`crate::environment_packages`].
+pub fn pkg_shelf_dir() -> PathBuf {
+    pkg_cache_dir().join("shelf")
+}
+
+/// Content-addressed cache file path for a 64-character lowercase hex `pkg_hash`.
+pub fn pkg_hash_path(pkg_hash_hex: &str) -> PathBuf {
+    pkg_cache_dir()
+        .join("by-hash")
+        .join(format!("{pkg_hash_hex}.entpkg"))
+}
+
+/// Looks up a cached `.entpkg` archive by `pkg_hash`, verifying its hash and
+/// optional PQ signature before returning the raw bytes.
+pub fn pkg_cache_get(pkg_hash: &[u8; 32]) -> Result<Option<Vec<u8>>, String> {
+    let hex = encode_hex(pkg_hash);
+    let path = pkg_hash_path(&hex);
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let verified = PackageArchive::verify(&bytes)?;
+    if verified.trust.pkg_hash != *pkg_hash {
+        return Err(format!(
+            "cached package {} failed hash integrity check (expected {hex}, got {})",
+            path.display(),
+            verified.trust.pkg_hash_hex()
+        ));
+    }
+    Ok(Some(bytes))
+}
+
+/// Stores a verified `.entpkg` archive atomically into the local CAS
+/// (`by-hash/<pkg_hash>.entpkg`) and, when the archive carries a valid package
+/// name, into the local mounted shelf (`shelf/<name>.entpkg`) via
+/// [`entelechy_documents::store::Disk`].
+pub fn pkg_cache_put(
+    verified: &VerifiedPackage,
+    raw_bytes: &[u8],
+) -> Result<(PathBuf, Option<PathBuf>), String> {
+    use entelechy_documents::store::{Disk, Store};
+
+    let disk = Disk::default();
+    let by_hash = pkg_hash_path(&verified.trust.pkg_hash_hex());
+    disk.write(&by_hash, raw_bytes)
+        .map_err(|e| format!("{}: {e}", by_hash.display()))?;
+    let shelf = if !verified.trust.name.is_empty() {
+        let dest = pkg_shelf_dir().join(format!("{}.entpkg", verified.trust.name));
+        disk.write(&dest, raw_bytes)
+            .map_err(|e| format!("{}: {e}", dest.display()))?;
+        Some(dest)
+    } else {
+        None
+    };
+    Ok((by_hash, shelf))
+}
+
+/// Fetches an `.entpkg` archive from disk, the local content-addressed package
+/// cache (`entpkg://`), or a remote HTTP/HTTPS endpoint (with optional
+/// `ENTELECHY_402_HELPER`).
+pub fn fetch_package(uri: &PackageUri) -> Result<FetchOutcome, String> {
+    match uri {
+        PackageUri::Local(path) => {
+            let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            Ok(FetchOutcome::Ready(bytes))
+        }
+        PackageUri::EntPkg { pkg_hash, hex } => {
+            if let Some(bytes) = pkg_cache_get(pkg_hash)? {
+                return Ok(FetchOutcome::Ready(bytes));
+            }
+            if let Ok(gateway) = std::env::var("ENTELECHY_PKG_GATEWAY")
+                && !gateway.trim().is_empty()
+            {
+                let base = gateway.trim().trim_end_matches('/');
+                let url = format!("{base}/{hex}.entpkg");
+                return fetch_http_with_402(&url);
+            }
+            Err(format!(
+                "package entpkg://{hex} is not in local cache ({}); cache it via `entelechy pack --cache` or set ENTELECHY_PKG_GATEWAY",
+                pkg_cache_dir().display()
+            ))
+        }
+        PackageUri::Http(url) => fetch_http_with_402(url),
+    }
 }
 
 /// Fetches a capsule from disk, the local content-addressed cache (`ent://`),

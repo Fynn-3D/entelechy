@@ -74,6 +74,10 @@ pub struct PackageSummary {
     pub kernels: usize,
     /// Number of preset graphs indexed from this package.
     pub graphs: usize,
+    /// Canonical 64-hex `pkg_hash` when loaded from a single-file `.entpkg` archive.
+    pub pkg_hash: Option<String>,
+    /// Verified PQ author fingerprint (`pq:<16-hex>`) when loaded from a PQ-signed `.entpkg`.
+    pub author_fingerprint: Option<String>,
 }
 
 /// One discovered Kernel or preset graph capability.
@@ -276,6 +280,7 @@ pub fn scan(
                 .count()
                 - before_g;
 
+            let trust = store.package_trust(&candidate);
             packages.push(PackageSummary {
                 name: short.to_owned(),
                 id: declared.id.value,
@@ -284,6 +289,8 @@ pub fn scan(
                 path: candidate,
                 kernels,
                 graphs,
+                pkg_hash: trust.as_ref().map(|t| t.pkg_hash_hex()),
+                author_fingerprint: trust.and_then(|t| t.author_fingerprint),
             });
         }
     }

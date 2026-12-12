@@ -106,10 +106,16 @@ It commits nothing. The protocol's `trace` is the same as JSON.
 entelechy package packages/ui.entpkg
 ```
 
-Checks a package and says what it holds; `entelechy pack` writes it as
-one `.entpkg` file and `entelechy unpack` reads it back. A scene uses a
-package by path or by name through `ENTELECHY_PACKAGES`. `entelechy
-version` prints the API, language, IR and package versions.
+Checks a package directory or single-file `.entpkg` archive and says what it
+holds. `entelechy pack <dir> [<out.entpkg>] [--key <file.pqkey>] [--cache]`
+writes a compressed, content-addressed, optionally Post-Quantum signed `.entpkg`
+archive that can be mounted directly without unpacking (and stored into the
+local `entpkg://` CAS shelf with `--cache`). `entelechy verify` verifies `.entc`
+capsules, `.entpkg` archives (including `entpkg://<hash>`), and `.entattest`
+files; `entelechy unpack` verifies and extracts an `.entpkg` archive back into a
+directory. A scene uses a package by path, by name through `ENTELECHY_PACKAGES`,
+or from the local cached shelf (`ENTELECHY_PKG_CACHE/shelf`). `entelechy version`
+prints the API, language, IR and package versions.
 
 ## Search available capabilities
 

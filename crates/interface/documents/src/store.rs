@@ -2,6 +2,8 @@
 //! through a [`Store`]: the [`Disk`], or [`Memory`], files the caller
 //! handed in (a page). The caller chooses; the session behaves the same.
 
+#[cfg(feature = "documents")]
+use std::collections::BTreeSet;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::io;
@@ -313,6 +315,12 @@ pub trait Store: Send + Sync {
     fn parsed(&self) -> Option<&Parsed> {
         None
     }
+    /// Verified trust metadata when `dir` is a mounted single-file `.entpkg`
+    /// archive. Returns `None` for ordinary directories or non-package paths.
+    #[cfg(feature = "documents")]
+    fn package_trust(&self, _dir: &Path) -> Option<entelechy_capsule::PackageTrust> {
+        None
+    }
     /// Whether a directory's stamp changes whenever what it holds does
     /// (an entry added, removed or renamed).
     fn stamps_directories(&self) -> bool {
@@ -484,6 +492,73 @@ pub(crate) fn folded(path: &Path) -> PathBuf {
     plain
 }
 
+/// A verified single-file `.entpkg` archive mounted read-only as a virtual
+/// directory tree inside [`Disk`].
+#[cfg(feature = "documents")]
+#[derive(Debug)]
+struct MountedArchive {
+    trust: entelechy_capsule::PackageTrust,
+    files: BTreeMap<String, Vec<u8>>,
+    dirs: BTreeSet<String>,
+}
+
+#[cfg(feature = "documents")]
+type MountedResult = Result<(Stamp, Arc<MountedArchive>), (Stamp, String)>;
+
+#[cfg(feature = "documents")]
+#[derive(Clone, Debug)]
+enum MountedEntry {
+    Valid {
+        stamp: Stamp,
+        archive: Arc<MountedArchive>,
+    },
+    Invalid {
+        stamp: Stamp,
+        error: String,
+    },
+    NotArchive {
+        stamp: Stamp,
+    },
+}
+
+/// If `path` passes through a regular file whose name ends in `.entpkg`,
+/// splits it into `(archive_file_path, normalized_inner_relative_path)`.
+/// Performs zero syscalls when no path component ends in `.entpkg`.
+#[cfg(feature = "documents")]
+fn split_archive_path(path: &Path) -> Option<(PathBuf, String)> {
+    let has_entpkg = path.components().any(|c| {
+        matches!(c, Component::Normal(seg) if Path::new(seg).extension().is_some_and(|e| e == "entpkg"))
+    });
+    if !has_entpkg {
+        return None;
+    }
+    let mut prefix = PathBuf::new();
+    let mut archive: Option<PathBuf> = None;
+    let mut inner_parts: Vec<String> = Vec::new();
+    for component in path.components() {
+        if archive.is_none() {
+            prefix.push(component);
+            if matches!(component, Component::Normal(seg) if Path::new(seg).extension().is_some_and(|e| e == "entpkg"))
+                && std::fs::metadata(&prefix).is_ok_and(|m| m.is_file())
+            {
+                archive = Some(prefix.clone());
+            }
+        } else {
+            match component {
+                Component::CurDir => {}
+                Component::Normal(seg) => {
+                    inner_parts.push(seg.to_string_lossy().into_owned());
+                }
+                Component::ParentDir => {
+                    inner_parts.pop()?;
+                }
+                Component::RootDir | Component::Prefix(_) => return None,
+            }
+        }
+    }
+    archive.map(|a| (a, inner_parts.join("/")))
+}
+
 /// The process's file system, and the directories packages are found in
 /// by name, as whoever opened the session gave them.
 #[derive(Clone, Debug, Default)]
@@ -491,6 +566,10 @@ pub struct Disk {
     packages: Vec<PathBuf>,
     #[cfg(feature = "documents")]
     parsed: Parsed,
+    /// Verified single-file `.entpkg` archives mounted transparently as
+    /// read-only directories, keyed by `whole(archive_path)`.
+    #[cfg(feature = "documents")]
+    archives: Arc<RwLock<HashMap<PathBuf, MountedEntry>>>,
     /// What a sync found of each path, while one runs.
     found: std::sync::Arc<RwLock<Option<Found>>>,
     /// The runs open ([`Store::sync_begins`]).
@@ -523,10 +602,147 @@ impl Disk {
         }
     }
 
+    #[cfg(feature = "documents")]
+    fn mount_archive(&self, archive_path: &Path) -> Option<MountedResult> {
+        let meta = std::fs::metadata(archive_path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        let stamp = Stamp(Seen::Disk(meta.modified().ok(), meta.len()));
+        let key = self.whole(archive_path);
+        if let Some(entry) = self
+            .archives
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+            .cloned()
+        {
+            match entry {
+                MountedEntry::Valid { stamp: s, archive } if s == stamp => {
+                    return Some(Ok((stamp, archive)));
+                }
+                MountedEntry::Invalid { stamp: s, error } if s == stamp => {
+                    return Some(Err((stamp, error)));
+                }
+                MountedEntry::NotArchive { stamp: s } if s == stamp => {
+                    return None;
+                }
+                _ => {}
+            }
+        }
+        let bytes = std::fs::read(archive_path).ok()?;
+        if !entelechy_capsule::is_package_archive_bytes(&bytes) {
+            self.archives
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(key, MountedEntry::NotArchive { stamp });
+            return None;
+        }
+        match entelechy_capsule::PackageArchive::verify(&bytes) {
+            Ok(verified) => {
+                let mut files = BTreeMap::new();
+                let mut dirs = BTreeSet::new();
+                dirs.insert(String::new());
+                for (rel, data) in verified.files {
+                    let mut cur = Path::new(&rel);
+                    while let Some(parent) = cur.parent() {
+                        let p = parent.to_string_lossy().replace('\\', "/");
+                        dirs.insert(p);
+                        if parent.as_os_str().is_empty() {
+                            break;
+                        }
+                        cur = parent;
+                    }
+                    files.insert(rel, data);
+                }
+                let mounted = Arc::new(MountedArchive {
+                    trust: verified.trust,
+                    files,
+                    dirs,
+                });
+                self.archives
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(
+                        key,
+                        MountedEntry::Valid {
+                            stamp,
+                            archive: Arc::clone(&mounted),
+                        },
+                    );
+                Some(Ok((stamp, mounted)))
+            }
+            Err(error) => {
+                self.archives
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(
+                        key,
+                        MountedEntry::Invalid {
+                            stamp,
+                            error: error.clone(),
+                        },
+                    );
+                Some(Err((stamp, error)))
+            }
+        }
+    }
+
+    #[cfg(feature = "documents")]
+    fn read_mounted(&self, path: &Path) -> Option<io::Result<Vec<u8>>> {
+        let (archive_path, inner) = split_archive_path(path)?;
+        if inner.is_empty() {
+            return None;
+        }
+        match self.mount_archive(&archive_path)? {
+            Ok((_, mounted)) => Some(
+                mounted
+                    .files
+                    .get(&inner)
+                    .cloned()
+                    .ok_or_else(|| io::ErrorKind::NotFound.into()),
+            ),
+            Err((_, why)) => Some(Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "invalid .entpkg archive `{}`: {why}",
+                    archive_path.display()
+                ),
+            ))),
+        }
+    }
+
     /// Reads both [`Kind`] and [`Stamp`] from one `metadata` syscall, cached
     /// per path for the active sync without holding any lock across syscalls.
     fn meta(&self, path: &Path) -> Option<(Kind, Stamp)> {
         let probe = || {
+            #[cfg(feature = "documents")]
+            if let Some((archive_path, inner)) = split_archive_path(path)
+                && let Some(mounted) = self.mount_archive(&archive_path)
+            {
+                return match mounted {
+                    Ok((stamp, archive)) => {
+                        if inner.is_empty() || archive.dirs.contains(&inner) {
+                            Some((Kind::Dir, stamp))
+                        } else if archive.files.contains_key(&inner) {
+                            Some((Kind::File, stamp))
+                        } else {
+                            None
+                        }
+                    }
+                    Err((stamp, _)) => {
+                        // Surface archive verification failures when the session reads `package.esn`
+                        // rather than hiding them behind a generic "package not found" error.
+                        if inner.is_empty() {
+                            Some((Kind::Dir, stamp))
+                        } else if inner == "package.esn" {
+                            Some((Kind::File, stamp))
+                        } else {
+                            None
+                        }
+                    }
+                };
+            }
             let metadata = std::fs::metadata(path).ok()?;
             let kind = if metadata.is_dir() {
                 Kind::Dir
@@ -569,6 +785,8 @@ impl Disk {
             packages,
             #[cfg(feature = "documents")]
             parsed: Parsed::default(),
+            #[cfg(feature = "documents")]
+            archives: Default::default(),
             found: Default::default(),
             runs: Default::default(),
         }
@@ -588,6 +806,18 @@ impl Store for Disk {
     #[cfg(feature = "documents")]
     fn parsed(&self) -> Option<&Parsed> {
         Some(&self.parsed)
+    }
+
+    #[cfg(feature = "documents")]
+    fn package_trust(&self, dir: &Path) -> Option<entelechy_capsule::PackageTrust> {
+        let (archive_path, inner) = split_archive_path(dir)?;
+        if !inner.is_empty() {
+            return None;
+        }
+        match self.mount_archive(&archive_path)? {
+            Ok((_, mounted)) => Some(mounted.trust.clone()),
+            Err(_) => None,
+        }
     }
 
     fn sync_begins(&self) {
@@ -617,10 +847,21 @@ impl Store for Disk {
     }
 
     fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
+        #[cfg(feature = "documents")]
+        if let Some(result) = self.read_mounted(path) {
+            return result;
+        }
         std::fs::read(path)
     }
 
     fn read_start(&self, path: &Path, bytes: usize) -> io::Result<Vec<u8>> {
+        #[cfg(feature = "documents")]
+        if let Some(result) = self.read_mounted(path) {
+            return result.map(|mut all| {
+                all.truncate(bytes);
+                all
+            });
+        }
         use std::io::Read;
         let mut start = Vec::with_capacity(bytes);
         std::fs::File::open(path)?
@@ -631,10 +872,22 @@ impl Store for Disk {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn read_later(&self, path: &Path) -> Box<dyn Later> {
+        #[cfg(feature = "documents")]
+        if let Some(result) = self.read_mounted(path) {
+            return read_now(result);
+        }
         io_pool::read_later(path.to_path_buf())
     }
 
     fn read_words(&self, path: &Path, from: usize) -> io::Result<(Vec<u32>, usize)> {
+        #[cfg(feature = "documents")]
+        if let Some(result) = self.read_mounted(path) {
+            let all = result?;
+            let body = all.get(from..).unwrap_or_default();
+            let mut words = Vec::with_capacity(body.len().div_ceil(4));
+            extend_words(&mut words, body);
+            return Ok((words, body.len()));
+        }
         use std::io::{Read, Seek};
         let mut file = std::fs::File::open(path)?;
         let length = file.metadata()?.len() as usize;
@@ -653,6 +906,15 @@ impl Store for Disk {
     }
 
     fn write(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        #[cfg(feature = "documents")]
+        if let Some((_, inner)) = split_archive_path(path)
+            && !inner.is_empty()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "cannot write inside a mounted .entpkg archive",
+            ));
+        }
         static WRITE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
         let parent = path
@@ -718,6 +980,40 @@ impl Store for Disk {
     }
 
     fn list(&self, dir: &Path) -> io::Result<Vec<PathBuf>> {
+        #[cfg(feature = "documents")]
+        if let Some((archive_path, inner)) = split_archive_path(dir)
+            && let Some(mounted) = self.mount_archive(&archive_path)
+        {
+            return match mounted {
+                Ok((_, archive)) => {
+                    if !archive.dirs.contains(&inner) {
+                        return Err(io::ErrorKind::NotFound.into());
+                    }
+                    let prefix = if inner.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{inner}/")
+                    };
+                    let mut children = BTreeSet::new();
+                    for rel in archive.files.keys() {
+                        if let Some(rest) = rel.strip_prefix(&prefix)
+                            && let Some(first) = rest.split('/').next()
+                            && !first.is_empty()
+                        {
+                            children.insert(first.to_owned());
+                        }
+                    }
+                    Ok(children.into_iter().map(|c| dir.join(c)).collect())
+                }
+                Err((_, why)) => Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "invalid .entpkg archive `{}`: {why}",
+                        archive_path.display()
+                    ),
+                )),
+            };
+        }
         // What a directory holds, as its kind and stamp, is looked at once
         // a sync; a failed read is not kept.
         if self.runs.load(std::sync::atomic::Ordering::Acquire) == 0 {
@@ -841,6 +1137,32 @@ impl Store for Disk {
 
 impl Disk {
     fn resolved(&self, path: &Path) -> io::Result<PathBuf> {
+        #[cfg(feature = "documents")]
+        if let Some((archive_path, inner)) = split_archive_path(path)
+            && let Some(mounted) = self.mount_archive(&archive_path)
+        {
+            let canon_archive = match archive_path.canonicalize() {
+                Err(error) if error.kind() == io::ErrorKind::Unsupported => {
+                    self.whole(&archive_path)
+                }
+                Ok(resolved) => strip_verbatim(resolved),
+                Err(error) => return Err(error),
+            };
+            if inner.is_empty() {
+                return Ok(canon_archive);
+            }
+            return match mounted {
+                Ok((_, archive)) => {
+                    if archive.files.contains_key(&inner) || archive.dirs.contains(&inner) {
+                        Ok(canon_archive.join(&inner))
+                    } else {
+                        Err(io::ErrorKind::NotFound.into())
+                    }
+                }
+                Err(_) if inner == "package.esn" => Ok(canon_archive.join(&inner)),
+                Err(_) => Err(io::ErrorKind::NotFound.into()),
+            };
+        }
         match path.canonicalize() {
             Err(error) if error.kind() == io::ErrorKind::Unsupported => {
                 if !path.exists() {
@@ -1420,6 +1742,11 @@ impl Store for Kept {
         self.base.parsed()
     }
 
+    #[cfg(feature = "documents")]
+    fn package_trust(&self, dir: &Path) -> Option<entelechy_capsule::PackageTrust> {
+        self.base.package_trust(dir)
+    }
+
     fn stamps_directories(&self) -> bool {
         self.base.stamps_directories()
     }
@@ -1583,6 +1910,11 @@ impl Store for Overlay<'_> {
 
     fn packages(&self) -> &[PathBuf] {
         self.base.packages()
+    }
+
+    #[cfg(feature = "documents")]
+    fn package_trust(&self, dir: &Path) -> Option<entelechy_capsule::PackageTrust> {
+        self.base.package_trust(dir)
     }
 }
 
@@ -2089,6 +2421,107 @@ mod parsed_tests {
             .unwrap();
         assert_ne!(disk.stamp(&canon), stamp_before);
         disk.sync_ends();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disk_mounts_signed_entpkg_archive_read_only_and_rejects_tampering() {
+        use entelechy_capsule::pq::{PqKeyPair, SuiteId};
+        use entelechy_capsule::{PackageArchive, PackageMeta};
+
+        let dir = std::env::temp_dir().join(format!(
+            "entelechy-store-entpkg-mount-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let kp = PqKeyPair::from_seed(SuiteId::MlDsa65, &[0x31; 48]);
+        let files = vec![
+            (
+                "package.esn".to_owned(),
+                b"//! Sample mounted organ.\npackage organ@1 { language = 1; ir = 1; }\nuse \"kernels/\";\n".to_vec(),
+            ),
+            (
+                "kernels/op.ent".to_owned(),
+                b"/// Adds one.\nkernel organ.inc@1 {\n  requires { field.read; field.write; }\n  input x: Grid<Float>;\n  output y: Grid<Float>;\n  compute { return sample(x) + 1.0; }\n}\n".to_vec(),
+            ),
+            (
+                "graphs/pass.esn".to_owned(),
+                b"use \"../kernels/\";\ninput x: Grid<Float>;\nnode n: organ.inc@1 { x <- x; }\noutput y <- n.y;\n".to_vec(),
+            ),
+        ];
+        let meta = PackageMeta {
+            name: "organ".into(),
+            edition: 1,
+            language: 1,
+            ir: 1,
+            capabilities: vec!["field.read".into(), "field.write".into()],
+        };
+        let wire = PackageArchive::pack(meta, files, Some(&kp))
+            .unwrap()
+            .encode();
+        let archive_path = dir.join("organ.entpkg");
+        std::fs::write(&archive_path, &wire).unwrap();
+
+        let disk = Disk::with_packages(vec![dir.clone()]);
+        assert_eq!(disk.kind(&archive_path), Some(Kind::Dir));
+        assert_eq!(
+            disk.kind(&archive_path.join("package.esn")),
+            Some(Kind::File)
+        );
+        assert_eq!(disk.kind(&archive_path.join("kernels")), Some(Kind::Dir));
+        assert_eq!(
+            disk.kind(&archive_path.join("kernels/op.ent")),
+            Some(Kind::File)
+        );
+        let listed = disk.list(&archive_path).unwrap();
+        assert!(listed.iter().any(|p| p.ends_with("package.esn")));
+        assert!(listed.iter().any(|p| p.ends_with("kernels")));
+
+        let trust = disk.package_trust(&archive_path).expect("mounted trust");
+        assert_eq!(trust.name, "organ");
+        assert_eq!(
+            trust.author_fingerprint.as_deref(),
+            Some(kp.public.fingerprint().as_str())
+        );
+
+        // Catalog discovers the mounted single-file archive with hash & PQ fingerprint.
+        let cat = crate::catalog::query(&disk, None, &crate::catalog::CatalogQuery::default());
+        let summary = cat
+            .packages
+            .iter()
+            .find(|p| p.name == "organ")
+            .expect("catalog indexed mounted organ");
+        assert_eq!(summary.kernels, 1);
+        assert_eq!(summary.graphs, 1);
+        assert_eq!(
+            summary.pkg_hash.as_deref(),
+            Some(trust.pkg_hash_hex().as_str())
+        );
+        assert_eq!(
+            summary.author_fingerprint.as_deref(),
+            Some(kp.public.fingerprint().as_str())
+        );
+
+        // Writing inside a mounted archive must be refused.
+        assert_eq!(
+            disk.write(&archive_path.join("kernels/evil.ent"), b"bad")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        // A tampered archive is rejected on read with a verification error.
+        let mut tampered = wire;
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0xff;
+        let evil_path = dir.join("evil.entpkg");
+        std::fs::write(&evil_path, &tampered).unwrap();
+        let err = disk.read(&evil_path.join("package.esn")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(err.to_string().contains("invalid .entpkg archive"), "{err}");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

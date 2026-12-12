@@ -285,6 +285,8 @@ pub fn catalog_result_json(res: &entelechy_session::catalog::CatalogResult) -> J
             "path": p.path.display().to_string(),
             "kernels": p.kernels,
             "graphs": p.graphs,
+            "pkg_hash": p.pkg_hash,
+            "author_fingerprint": p.author_fingerprint,
         })).collect::<Vec<_>>(),
         "total": res.total,
         "entries": res.entries.iter().map(|e| json!({

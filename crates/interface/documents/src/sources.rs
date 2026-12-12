@@ -153,6 +153,9 @@ impl Store for Watching<'_> {
     fn parsed(&self) -> Option<&Parsed> {
         self.store.parsed()
     }
+    fn package_trust(&self, dir: &Path) -> Option<entelechy_capsule::PackageTrust> {
+        self.store.package_trust(dir)
+    }
     fn sync_begins(&self) {
         self.store.sync_begins();
     }
@@ -238,7 +241,7 @@ fn used_through_its_manifest(store: &dyn Store, base: &Path, path: &Path) -> Res
 
 /// The package `path` lies inside: the nearest directory above it named
 /// `*.entpkg` that holds a manifest.
-pub(crate) fn package_holding(store: &dyn Store, path: &Path) -> Option<PathBuf> {
+pub fn package_holding(store: &dyn Store, path: &Path) -> Option<PathBuf> {
     path.ancestors()
         .skip(1)
         .find(|dir| {

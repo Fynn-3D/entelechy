@@ -74,36 +74,17 @@ fn main() -> ExitCode {
             );
             Ok(())
         }
-        Some("pack") => match &args[1..] {
-            [dir, rest @ ..] => {
-                let dir = Path::new(dir);
-                let out = rest.first().map(PathBuf::from).unwrap_or_else(|| {
-                    let name = dir
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_default();
-                    PathBuf::from(if name.ends_with(".entpkg") {
-                        name
-                    } else {
-                        format!("{name}.entpkg")
-                    })
-                });
-                entelechy::package::pack(dir, &out).map(|count| {
-                    eprintln!("packed {count} file(s) into {}", out.display());
-                })
-            }
-            _ => usage_error("pack needs a package directory"),
-        },
+        Some("pack") => pack_cmd(&args[1..]),
         Some("unpack") => match &args[1..] {
-            [file, dir, ..] => entelechy::package::unpack(Path::new(file), Path::new(dir))
+            [target, dir, ..] => entelechy::package::unpack(target, Path::new(dir))
                 .map(|count| eprintln!("unpacked {count} file(s) into {dir}")),
-            _ => usage_error("unpack needs an .entpkg file and a new directory"),
+            _ => usage_error("unpack needs an .entpkg file/URI and a new directory"),
         },
         Some("package") => match &args[1..] {
             [dir, ..] => {
                 entelechy::package::describe(Path::new(dir)).map(|text| println!("{text}"))
             }
-            _ => usage_error("package needs a package directory"),
+            _ => usage_error("package needs a package directory or .entpkg archive"),
         },
         _ => {
             entelechy_session::banner::print_stderr(&entelechy_session::banner::BannerInfo {
@@ -166,6 +147,86 @@ fn check(args: &[String]) -> Result<(), String> {
     } else {
         Ok(())
     }
+}
+
+fn pack_cmd(args: &[String]) -> Result<(), String> {
+    let mut dir: Option<PathBuf> = None;
+    let mut out: Option<PathBuf> = None;
+    let mut key_path: Option<PathBuf> = None;
+    let mut store_in_cache = false;
+
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--key" => {
+                let p = iter
+                    .next()
+                    .ok_or_else(|| "--key needs a .pqkey file path".to_owned())?;
+                key_path = Some(PathBuf::from(p));
+            }
+            "--out" => {
+                let p = iter
+                    .next()
+                    .ok_or_else(|| "--out needs a .entpkg output path".to_owned())?;
+                out = Some(PathBuf::from(p));
+            }
+            "--cache" => store_in_cache = true,
+            other if other.starts_with("--") => {
+                return Err(format!("unexpected argument `{other}`"));
+            }
+            other => {
+                if dir.is_none() {
+                    dir = Some(PathBuf::from(other));
+                } else if out.is_none() {
+                    out = Some(PathBuf::from(other));
+                } else {
+                    return Err(format!("unexpected extra argument `{other}`"));
+                }
+            }
+        }
+    }
+
+    let dir = dir.ok_or_else(|| "pack needs a package directory".to_owned())?;
+    let out = out.unwrap_or_else(|| {
+        let name = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        PathBuf::from(if name.ends_with(".entpkg") {
+            name
+        } else {
+            format!("{name}.entpkg")
+        })
+    });
+    let keypair = match &key_path {
+        Some(path) => {
+            let text =
+                std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            Some(
+                entelechy_session::pq::PqKeyPair::decode_keyfile(&text)
+                    .map_err(|e| format!("{}: {e}", path.display()))?,
+            )
+        }
+        None => None,
+    };
+
+    let report =
+        entelechy::package::pack_with_options(&dir, &out, keypair.as_ref(), store_in_cache)?;
+    eprintln!(
+        "packed {} file(s) ({} bytes) into {}",
+        report.files,
+        report.bytes,
+        out.display()
+    );
+    eprintln!("pkg-hash: {}", report.trust.pkg_hash_hex());
+    eprintln!("uri:      {}", report.trust.uri());
+    if let (Some(suite), Some(fp)) = (report.trust.suite, &report.trust.author_fingerprint) {
+        eprintln!("signed:   {fp} ({})", suite.name());
+    }
+    if let Some(shelf) = &report.cached_shelf {
+        eprintln!("cached:   {}", shelf.display());
+    }
+    Ok(())
 }
 
 fn catalog_cmd(args: &[String]) -> Result<(), String> {
@@ -248,6 +309,8 @@ fn catalog_cmd(args: &[String]) -> Result<(), String> {
                 "path": p.path.display().to_string(),
                 "kernels": p.kernels,
                 "graphs": p.graphs,
+                "pkg_hash": p.pkg_hash,
+                "author_fingerprint": p.author_fingerprint,
             })).collect::<Vec<_>>(),
             "total": res.total,
             "entries": res.entries.iter().map(|e| serde_json::json!({

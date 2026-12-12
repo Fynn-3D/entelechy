@@ -24,11 +24,14 @@ use crate::pq::{PqKeyPair, encode_hex};
 use crate::{Limits, Session};
 
 pub use entelechy_capsule::{
-    BundleManifest, CAPSULE_MAGIC, CAPSULE_SIGN_CTX, CAPSULE_VERSION, Capsule, CapsuleProof,
-    CapsuleTrust, DEFAULT_SANDBOX_WORDS, DEFAULT_SANDBOX_WORK, IR_PROOF_KIND, MAX_CAPSULE_BYTES,
-    SandboxPolicy, VerifiedCapsule, certify_bundle_proofs, certify_module_proof, clean_source_path,
-    compute_bundle_manifest, compute_world_hash, hash_domain, hash_field_data, is_capsule_bytes,
-    verify_bundle_proofs,
+    BundleManifest, CAPSULE_MAGIC, CAPSULE_SIGN_CTX, CAPSULE_VERSION, CAPSULE_VERSION_V1, Capsule,
+    CapsuleProof, CapsuleTrust, DEFAULT_SANDBOX_WORDS, DEFAULT_SANDBOX_WORK, IR_PROOF_KIND,
+    MAX_CAPSULE_BYTES, MAX_PACKAGE_BYTES, PACKAGE_ARCHIVE_MAGIC, PACKAGE_ARCHIVE_V1,
+    PACKAGE_ARCHIVE_V2, PACKAGE_SIGN_CTX, PackageArchive, PackageLineage, PackageMeta,
+    PackageSignature, PackageTrust, PackageUri, SandboxPolicy, VerifiedCapsule, VerifiedPackage,
+    certify_bundle_proofs, certify_module_proof, clean_package_name, clean_source_path,
+    compute_bundle_manifest, compute_package_hash, compute_world_hash, hash_domain,
+    hash_field_data, is_capsule_bytes, is_package_archive_bytes, verify_bundle_proofs,
 };
 
 /// Enforces `policy` on `verified` and clamps `requested` Host [`Limits`].
@@ -140,11 +143,79 @@ impl Session {
         })
     }
 
+    /// Collects the sorted, deduplicated cryptographic [`PackageLineage`] of
+    /// every `.entpkg` capability package referenced by the currently loaded
+    /// document-backed scene (including preset graphs, Kernels, fonts, and
+    /// package-backed assets).
+    #[cfg(feature = "documents")]
+    pub fn used_package_lineage(&self) -> Vec<PackageLineage> {
+        let Some(docs) = self.backing.try_docs() else {
+            return Vec::new();
+        };
+        let store = docs.scene.store().as_ref();
+        let mut pkg_roots: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
+        let mut consider = |path: &std::path::Path| {
+            let located = entelechy_documents::sources::file_at(store, path);
+            let candidate = store.canonical(&located).unwrap_or(located);
+            if let Some(root) = entelechy_documents::sources::package_holding(store, &candidate) {
+                let key = store.canonical(&root).unwrap_or_else(|_| root.clone());
+                pkg_roots.entry(key).or_insert(root);
+            }
+        };
+
+        for (path, _) in docs
+            .scene
+            .placed()
+            .chain(docs.kernels.stamps())
+            .chain(docs.scene.depends())
+        {
+            consider(path);
+        }
+        let files = docs.scene.files();
+        for asset in &files.assets {
+            consider(&asset.path);
+        }
+        for (_, path, _, _) in &files.sequences {
+            consider(path);
+        }
+        for (_, path) in files
+            .checks
+            .iter()
+            .chain(files.files.iter())
+            .chain(files.outlines.iter())
+        {
+            consider(path);
+        }
+        for font in &files.fonts {
+            consider(&font.path);
+        }
+        for node in &files.file_nodes {
+            consider(&node.dir);
+        }
+        for node in &files.field_nodes {
+            consider(&node.dir);
+        }
+
+        let mut lineage = Vec::new();
+        for root in pkg_roots.into_values() {
+            if let Ok(entry) = entelechy_documents::package::package_lineage(store, &root) {
+                lineage.push(entry);
+            }
+        }
+        lineage.sort_by(|a, b| {
+            a.name
+                .cmp(&b.name)
+                .then(a.edition.cmp(&b.edition))
+                .then(a.pkg_hash.cmp(&b.pkg_hash))
+        });
+        lineage
+    }
+
     /// Compiles and signs the currently loaded document-backed scene into a
     /// Post-Quantum [`Capsule`]. When `include_proofs` is `true`, automatically
     /// runs `certify_bundle_proofs` to embed independently verifiable compile-time
     /// IR interval/finiteness/reduction proof certificates before any caller-supplied
-    /// `extra_proofs`.
+    /// `extra_proofs`, and records the cryptographic `.entpkg` dependency lineage.
     #[cfg(feature = "documents")]
     pub fn pack_capsule(
         &mut self,
@@ -164,6 +235,7 @@ impl Session {
             })
             .unwrap_or_else(|| "untitled-world".to_owned());
         let parent = parent_world_hash.or(self.forked_from);
+        let packages = self.used_package_lineage();
 
         let sources = if include_sources {
             let snapshot = self.project_documents(true)?;
@@ -190,7 +262,15 @@ impl Session {
             Vec::new()
         };
         proofs.extend(extra_proofs);
-        Capsule::pack_and_sign(bundle, default_title, parent, sources, proofs, keypair)
+        Capsule::pack_and_sign_with_packages(
+            bundle,
+            default_title,
+            parent,
+            sources,
+            proofs,
+            packages,
+            keypair,
+        )
     }
 }
 
@@ -244,7 +324,8 @@ fn sanitize_fork_slug(raw: &str) -> String {
         .to_owned()
 }
 
-#[cfg(all(test, feature = "documents"))]
+#[cfg(test)]
+#[cfg(feature = "documents")]
 mod tests {
     use super::*;
     use crate::Store;
@@ -479,5 +560,130 @@ output main <- img.out;
             err.contains("does not match verified IR proof"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn signed_entpkg_mounts_directly_and_flows_cryptographic_lineage_into_entc() {
+        let base = std::env::temp_dir().join(format!(
+            "entelechy-entpkg-lineage-e2e-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let shelf = base.join("shelf");
+        let scene_dir = base.join("world");
+        let dir_pkg = base.join("dir_shelf").join("organ_demo.entpkg");
+        std::fs::create_dir_all(&shelf).unwrap();
+        std::fs::create_dir_all(&scene_dir).unwrap();
+        std::fs::create_dir_all(dir_pkg.join("kernels")).unwrap();
+
+        let manifest_bytes =
+            b"package organ_demo@1 { language = 1; ir = 1; }\nuse \"kernels/\";\n".to_vec();
+        let kernel_bytes = br#"kernel organ_demo.tint@1 {
+    requires { field.write; }
+    output result: Image;
+    compute { return vec4(0.25, 0.75, 0.5, 1.0); }
+}
+"#
+        .to_vec();
+        std::fs::write(dir_pkg.join("package.esn"), &manifest_bytes).unwrap();
+        std::fs::write(dir_pkg.join("kernels/tint.ent"), &kernel_bytes).unwrap();
+
+        // Author A signs the `.entpkg` capability organ.
+        let pkg_author = PqKeyPair::from_seed(SuiteId::MlDsa65, &[0x11; 48]);
+        let files = vec![
+            ("package.esn".to_owned(), manifest_bytes),
+            ("kernels/tint.ent".to_owned(), kernel_bytes),
+        ];
+        let pkg_archive = PackageArchive::pack(
+            PackageMeta {
+                name: "organ_demo".into(),
+                edition: 1,
+                language: 1,
+                ir: 1,
+                capabilities: vec!["field.write".into()],
+            },
+            files,
+            Some(&pkg_author),
+        )
+        .expect("pack organ_demo");
+        let pkg_wire = pkg_archive.encode();
+        let pkg_verified = PackageArchive::verify(&pkg_wire).expect("verify organ_demo");
+        std::fs::write(shelf.join("organ_demo.entpkg"), &pkg_wire).unwrap();
+
+        // Scene uses `organ_demo.entpkg` directly from the single-file archive without unpacking.
+        let scene_path = scene_dir.join("scene.esn");
+        std::fs::write(
+            &scene_path,
+            "use \"organ_demo.entpkg\";\nnode n: organ_demo.tint@1 { domain = vec2(8, 8); }\noutput picture <- n.result;\n",
+        )
+        .unwrap();
+
+        let disk = Arc::new(crate::Disk::with_packages(vec![shelf.clone()]));
+        let built = Session::build("cpu", Limits::default(), entelechy_gpu::Wait::blocking())
+            .expect("build cpu");
+        let mut session = Session::open_in(disk, &scene_path, None, built.runtime);
+        let _ = session.sync();
+        assert!(
+            session.graph().is_some(),
+            "scene using mounted .entpkg must load"
+        );
+
+        // Author B packs the world into a PQ `.entc` capsule.
+        let world_author = PqKeyPair::from_seed(SuiteId::MlDsa65, &[0x22; 48]);
+        let capsule = session
+            .pack_capsule(
+                Some("Organ World"),
+                None,
+                true,
+                true,
+                Vec::new(),
+                &world_author,
+            )
+            .expect("pack world capsule");
+        let cap_wire = capsule.encode();
+        let verified_cap = Capsule::verify(&cap_wire).expect("verify v2 world capsule");
+
+        assert_eq!(
+            verified_cap.trust.author_fingerprint,
+            world_author.public.fingerprint()
+        );
+        assert_eq!(verified_cap.trust.packages.len(), 1);
+        let dep = &verified_cap.trust.packages[0];
+        assert_eq!(dep.name, "organ_demo");
+        assert_eq!(dep.edition, 1);
+        assert_eq!(dep.pkg_hash, pkg_verified.trust.pkg_hash);
+        assert_eq!(
+            dep.author_fingerprint().as_deref(),
+            Some(pkg_author.public.fingerprint().as_str())
+        );
+
+        // Tampering with package lineage invalidates the world capsule's PQ signature.
+        let mut forged = Capsule::decode(&cap_wire).expect("decode");
+        forged.packages[0].pkg_hash[0] ^= 0xff;
+        assert!(Capsule::verify(&forged.encode()).is_err());
+
+        // Plain directory package produces the exact bit-identical `pkg_hash` in lineage.
+        let dir_disk = Arc::new(crate::Disk::with_packages(vec![base.join("dir_shelf")]));
+        let built2 = Session::build("cpu", Limits::default(), entelechy_gpu::Wait::blocking())
+            .expect("build cpu");
+        let mut dir_session = Session::open_in(dir_disk, &scene_path, None, built2.runtime);
+        let _ = dir_session.sync();
+        let dir_lineage = dir_session.used_package_lineage();
+        assert_eq!(dir_lineage.len(), 1);
+        assert_eq!(dir_lineage[0].pkg_hash, pkg_verified.trust.pkg_hash);
+        assert!(dir_lineage[0].author_pubkey.is_none());
+
+        // Legacy v1 capsules (without package lineage) still decode & verify seamlessly.
+        let mut v1 = Capsule::decode(&cap_wire).expect("decode");
+        v1.version = CAPSULE_VERSION_V1;
+        v1.packages.clear();
+        let v1_digest = v1.signing_digest();
+        v1.signature = world_author
+            .sign(&v1_digest, CAPSULE_SIGN_CTX)
+            .expect("sign v1");
+        let v1_verified = Capsule::verify(&v1.encode()).expect("v1 verify");
+        assert!(v1_verified.trust.packages.is_empty());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

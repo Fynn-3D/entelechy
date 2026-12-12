@@ -68,6 +68,12 @@ pub fn environment_packages() -> Vec<PathBuf> {
         .and_then(|exe| Some(exe.parent()?.parent()?.join("packages")))
         .filter(|dir| dir.is_dir());
     dirs.extend(installed);
+    if !crate::capsule::transport::pkg_cache_disabled() {
+        let cached_shelf = crate::capsule::transport::pkg_shelf_dir();
+        if cached_shelf.is_dir() && !dirs.contains(&cached_shelf) {
+            dirs.push(cached_shelf);
+        }
+    }
     dirs
 }
 

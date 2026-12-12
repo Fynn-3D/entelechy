@@ -13,18 +13,26 @@ pub mod attest;
 pub mod bundle;
 pub mod codec;
 pub mod hash;
+pub mod pkg;
 pub mod policy;
 pub mod proof;
 pub mod uri;
 
 pub use attest::{ATTESTATION_SIGN_CTX, ATTESTATION_VERSION, ExecutionAttestation};
 pub use codec::{
-    CAPSULE_MAGIC, CAPSULE_SIGN_CTX, CAPSULE_VERSION, Capsule, CapsuleProof, CapsuleTrust,
-    MAX_CAPSULE_BYTES, VerifiedCapsule, clean_source_path, is_capsule_bytes,
+    CAPSULE_MAGIC, CAPSULE_SIGN_CTX, CAPSULE_VERSION, CAPSULE_VERSION_V1, Capsule, CapsuleProof,
+    CapsuleTrust, MAX_CAPSULE_BYTES, PackageLineage, VerifiedCapsule, clean_source_path,
+    is_capsule_bytes,
 };
+pub use entelechy_pq as pq;
 pub use hash::{
     BundleManifest, compute_bundle_manifest, compute_world_hash, hash_domain, hash_field_data,
 };
+pub use pkg::{
+    MAX_PACKAGE_BYTES, PACKAGE_ARCHIVE_MAGIC, PACKAGE_ARCHIVE_V1, PACKAGE_ARCHIVE_V2,
+    PACKAGE_SIGN_CTX, PackageArchive, PackageMeta, PackageSignature, PackageTrust, VerifiedPackage,
+    clean_package_name, compute_package_hash, is_package_archive_bytes,
+};
 pub use policy::{DEFAULT_SANDBOX_WORDS, DEFAULT_SANDBOX_WORK, SandboxPolicy};
 pub use proof::{IR_PROOF_KIND, certify_bundle_proofs, certify_module_proof, verify_bundle_proofs};
-pub use uri::{FetchOutcome, PaymentChallenge, WorldUri, parse_http_402};
+pub use uri::{FetchOutcome, PackageUri, PaymentChallenge, WorldUri, parse_http_402};

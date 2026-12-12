@@ -1119,9 +1119,17 @@ reaching two packages of one name, two editions of it, is refused. A
 `use` naming nothing beside the document is looked for by name beside
 the package the document is in, so a package names the packages it uses
 (`use "parallel.entpkg";`) wherever they are kept together, then in the
-directories `ENTELECHY_PACKAGES` lists. `entelechy pack` writes a package as one `.entpkg`
-file, `entelechy unpack` reads it back, `entelechy package` says what one holds. A
-Kernel reached by two paths is one file and one owner.
+directories `ENTELECHY_PACKAGES` lists, then the local verified package shelf
+(`ENTELECHY_PKG_CACHE/shelf`, defaulting to `$HOME/.cache/entelechy/packages/shelf`).
+`entelechy pack` writes a package as one compressed, content-addressed (`pkg_hash`),
+optionally Post-Quantum signed (`--key`) `.entpkg` archive that `Disk` mounts
+read-only without unpacking; `--cache` installs it into the local `entpkg://` CAS
+and shelf, `entelechy verify` verifies it, `entelechy unpack` verifies and reads it
+back, and `entelechy package` checks either a directory or a mounted `.entpkg`
+archive. When a scene is packed into a `.entc` World Capsule, every referenced
+package's name, edition, `pkg_hash`, and optional PQ author key are bound into the
+capsule's signed dependency lineage. A Kernel reached by two paths is one file and
+one owner.
 
 ### Loading
 

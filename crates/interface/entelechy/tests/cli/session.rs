@@ -1929,6 +1929,7 @@ fn packages_pack_unpack_describe_and_refuse_a_newer_language() {
         .arg("elsewhere/scene.esn")
         .current_dir(&dir)
         .env_remove("ENTELECHY_PACKAGES")
+        .env("ENTELECHY_PKG_CACHE", "0")
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout).replace('\\', "/");
@@ -1990,6 +1991,212 @@ fn packages_pack_unpack_describe_and_refuse_a_newer_language() {
             && stdout.contains("entelechy.package = 1"),
         "{stdout}"
     );
+}
+
+#[test]
+fn signed_entpkg_mounts_directly_caches_and_flows_into_entc_lineage() {
+    let dir = std::env::temp_dir().join(format!(
+        "entelechy-cli-pq-entpkg-lineage-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let pkg_dir = dir.join("lensfx.entpkg");
+    let cache_dir = dir.join("pkg_cache");
+    std::fs::create_dir_all(pkg_dir.join("kernels")).unwrap();
+    std::fs::write(
+        pkg_dir.join("package.esn"),
+        "//! Lens effect organ.\npackage lensfx@1 { language = 1; ir = 1; }\nuse \"kernels/\";\n",
+    )
+    .unwrap();
+    std::fs::write(
+        pkg_dir.join("kernels/gain.ent"),
+        "kernel lensfx.gain@1 {\n  requires { field.write; }\n  output picture: Image;\n  compute { return vec4(0.2, 0.4, 0.8, 1.0); }\n}\n",
+    )
+    .unwrap();
+
+    let entelechy = env!("CARGO_BIN_EXE_entelechy");
+    let pkg_key = dir.join("pkg_author.pqkey");
+    let world_key = dir.join("world_author.pqkey");
+    for k in [&pkg_key, &world_key] {
+        let out = Command::new(entelechy)
+            .args(["keygen", "--out"])
+            .arg(k)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // 1. Pack & PQ-sign `lensfx.entpkg` into a compressed v2 archive and install into CAS cache.
+    let archive = dir.join("lensfx-packed.entpkg");
+    let packed = Command::new(entelechy)
+        .args(["pack"])
+        .arg(&pkg_dir)
+        .arg(&archive)
+        .arg("--key")
+        .arg(&pkg_key)
+        .arg("--cache")
+        .env("ENTELECHY_PKG_CACHE", &cache_dir)
+        .output()
+        .unwrap();
+    let pack_err = String::from_utf8_lossy(&packed.stderr);
+    assert!(packed.status.success(), "{pack_err}");
+    assert!(pack_err.contains("pkg-hash:"), "{pack_err}");
+    assert!(pack_err.contains("signed:"), "{pack_err}");
+
+    // 2. Verify the `.entpkg` archive by file path AND by `entpkg://<hash>` URI.
+    let ver_file = Command::new(entelechy)
+        .args(["verify"])
+        .arg(&archive)
+        .arg("--json")
+        .output()
+        .unwrap();
+    let ver_stdout = String::from_utf8_lossy(&ver_file.stdout);
+    assert!(
+        ver_file.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ver_file.stderr)
+    );
+    assert!(ver_stdout.contains("\"kind\": \"package\""), "{ver_stdout}");
+    assert!(ver_stdout.contains("\"signed\": true"), "{ver_stdout}");
+    assert!(ver_stdout.contains("\"field.write\""), "{ver_stdout}");
+
+    let pkg_hash = ver_stdout
+        .lines()
+        .find(|l| l.contains("\"pkg_hash\""))
+        .unwrap()
+        .split('"')
+        .nth(3)
+        .unwrap()
+        .to_owned();
+    let pkg_author_fp = ver_stdout
+        .lines()
+        .find(|l| l.contains("\"author_fingerprint\""))
+        .unwrap()
+        .split('"')
+        .nth(3)
+        .unwrap()
+        .to_owned();
+
+    let ver_uri = Command::new(entelechy)
+        .args(["verify", &format!("entpkg://{pkg_hash}"), "--json"])
+        .env("ENTELECHY_PKG_CACHE", &cache_dir)
+        .output()
+        .unwrap();
+    assert!(
+        ver_uri.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ver_uri.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&ver_uri.stdout).contains(&pkg_hash),
+        "{}",
+        String::from_utf8_lossy(&ver_uri.stdout)
+    );
+
+    // 3. `entelechy package` inspects the mounted single-file archive directly without unpacking.
+    let shelf_archive = cache_dir.join("shelf").join("lensfx.entpkg");
+    assert!(shelf_archive.is_file());
+    let desc = Command::new(entelechy)
+        .args(["package"])
+        .arg(&shelf_archive)
+        .output()
+        .unwrap();
+    let desc_out = String::from_utf8_lossy(&desc.stdout);
+    assert!(
+        desc.status.success(),
+        "{}",
+        String::from_utf8_lossy(&desc.stderr)
+    );
+    assert!(desc_out.contains("package lensfx@1"), "{desc_out}");
+    assert!(desc_out.contains(&pkg_hash), "{desc_out}");
+
+    // 4. A scene uses `lensfx.entpkg` with NO `ENTELECHY_PACKAGES`—resolved straight from
+    //    the verified single-file CAS shelf—and packs into an `.entc` capsule carrying its lineage.
+    let scene_dir = dir.join("scene_proj");
+    std::fs::create_dir_all(&scene_dir).unwrap();
+    let scene = scene_dir.join("scene.esn");
+    std::fs::write(
+        &scene,
+        "use \"lensfx.entpkg\";\nnode n: lensfx.gain@1 { domain = vec2(8, 8); }\noutput picture <- n.picture;\n",
+    )
+    .unwrap();
+    let check = Command::new(entelechy)
+        .args(["check"])
+        .arg(&scene)
+        .env_remove("ENTELECHY_PACKAGES")
+        .env("ENTELECHY_PKG_CACHE", &cache_dir)
+        .output()
+        .unwrap();
+    assert!(
+        check.status.success(),
+        "{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+
+    let world_entc = dir.join("world.entc");
+    let cap = Command::new(entelechy)
+        .args(["capsule"])
+        .arg(&scene)
+        .arg("--key")
+        .arg(&world_key)
+        .arg("--out")
+        .arg(&world_entc)
+        .env_remove("ENTELECHY_PACKAGES")
+        .env("ENTELECHY_PKG_CACHE", &cache_dir)
+        .output()
+        .unwrap();
+    let cap_out = String::from_utf8_lossy(&cap.stdout);
+    assert!(
+        cap.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cap.stderr)
+    );
+    assert!(cap_out.contains("packages:    1"), "{cap_out}");
+    assert!(cap_out.contains(&pkg_author_fp), "{cap_out}");
+
+    let ver_cap = Command::new(entelechy)
+        .args(["verify"])
+        .arg(&world_entc)
+        .arg("--json")
+        .output()
+        .unwrap();
+    let ver_cap_out = String::from_utf8_lossy(&ver_cap.stdout);
+    assert!(
+        ver_cap.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ver_cap.stderr)
+    );
+    assert!(
+        ver_cap_out.contains("\"kind\": \"capsule\""),
+        "{ver_cap_out}"
+    );
+    assert!(ver_cap_out.contains(&pkg_hash), "{ver_cap_out}");
+    assert!(ver_cap_out.contains(&pkg_author_fp), "{ver_cap_out}");
+    assert!(
+        ver_cap_out.contains(&format!("entpkg://{pkg_hash}")),
+        "{ver_cap_out}"
+    );
+
+    // 5. `entelechy unpack` works straight from `entpkg://<hash>` URI!
+    let unpacked_from_uri = dir.join("from_uri").join("lensfx.entpkg");
+    let unp = Command::new(entelechy)
+        .args(["unpack", &format!("entpkg://{pkg_hash}")])
+        .arg(&unpacked_from_uri)
+        .env("ENTELECHY_PKG_CACHE", &cache_dir)
+        .output()
+        .unwrap();
+    assert!(
+        unp.status.success(),
+        "{}",
+        String::from_utf8_lossy(&unp.stderr)
+    );
+    assert!(unpacked_from_uri.join("kernels/gain.ent").is_file());
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

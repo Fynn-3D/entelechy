@@ -5,6 +5,127 @@
 //! for in by the session's options. `help`'s `packages` section
 //! answers this table; `tests/package.rs` holds a package to it.
 
+use std::collections::BTreeSet;
+use std::path::Path;
+
+use entelechy_capsule::{PackageLineage, compute_package_hash};
+
+use crate::sources::{package_files, package_manifest};
+use crate::store::{Kind, Store};
+
+/// Splits a declared package identifier (`name@edition`) into `(name, edition)`.
+pub fn parse_package_id(id: &str) -> (String, u32) {
+    match id.split_once('@') {
+        Some((name, ver)) => (name.to_owned(), ver.parse::<u32>().unwrap_or(1)),
+        None => (id.to_owned(), 1),
+    }
+}
+
+/// Collects every non-hidden file under a package root `dir` through `store`
+/// as sorted `(relative_forward_path, bytes)` pairs.
+pub fn collect_package_files(
+    store: &dyn Store,
+    dir: &Path,
+) -> Result<Vec<(String, Vec<u8>)>, String> {
+    fn walk(
+        store: &dyn Store,
+        root: &Path,
+        dir: &Path,
+        out: &mut Vec<(String, Vec<u8>)>,
+    ) -> Result<(), String> {
+        let mut entries = store
+            .list(dir)
+            .map_err(|e| format!("{}: {e}", dir.display()))?;
+        entries.sort();
+        for path in entries {
+            if path
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with('.'))
+            {
+                continue;
+            }
+            match store.kind(&path) {
+                Some(Kind::Dir) => walk(store, root, &path, out)?,
+                Some(Kind::File) => {
+                    let rel = path
+                        .strip_prefix(root)
+                        .unwrap_or(&path)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    let bytes = store
+                        .read(&path)
+                        .map_err(|e| format!("{}: {e}", path.display()))?;
+                    out.push((rel, bytes));
+                }
+                None => {}
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    walk(store, dir, dir, &mut out)?;
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
+}
+
+/// Collects the sorted unique union of ABI capability strings declared across
+/// every Kernel exported by the package at `dir`.
+pub fn package_capabilities(store: &dyn Store, dir: &Path) -> Result<Vec<String>, String> {
+    let files = package_files(store, dir)?;
+    let mut caps = BTreeSet::new();
+    for file in files {
+        let Ok(doc) = store.document(&file) else {
+            continue;
+        };
+        for kernel in &doc.kernels {
+            for req in &kernel.requires {
+                let name = req.value.trim();
+                if !name.is_empty() {
+                    caps.insert(name.to_owned());
+                }
+            }
+        }
+    }
+    Ok(caps.into_iter().collect())
+}
+
+/// Computes the cryptographic [`PackageLineage`] record for the package at
+/// `dir` (whether mounted from a PQ-signed single-file `.entpkg` archive or
+/// loaded from a plain directory on disk).
+pub fn package_lineage(store: &dyn Store, dir: &Path) -> Result<PackageLineage, String> {
+    let manifest = dir.join("package.esn");
+    let declared = package_manifest(store, &manifest)?;
+    let (name, edition) = parse_package_id(&declared.id.value);
+
+    if let Some(trust) = store.package_trust(dir) {
+        return Ok(PackageLineage {
+            name: if trust.name.is_empty() {
+                name
+            } else {
+                trust.name
+            },
+            edition: if trust.edition == 0 {
+                edition
+            } else {
+                trust.edition
+            },
+            pkg_hash: trust.pkg_hash,
+            author_suite: trust.suite,
+            author_pubkey: trust.author_pubkey,
+        });
+    }
+
+    let files = collect_package_files(store, dir)?;
+    let pkg_hash = compute_package_hash(&files)?;
+    Ok(PackageLineage {
+        name,
+        edition,
+        pkg_hash,
+        author_suite: None,
+        author_pubkey: None,
+    })
+}
+
 /// One part of a package, as the session reads it.
 pub struct Part {
     /// Its name.

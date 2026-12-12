@@ -358,25 +358,40 @@ and the package format, each its own.",
         },
         Command {
             name: "package",
-            args: "<dir.entpkg>",
-            summary: "Check a package directory and say what it holds.",
-            doc: "Check a package directory as `entelechy check` checks a document: its manifest, the Kernels it uses compiled, and each preset graph read; then say what it holds. A preset's Kernels are found where a scene places it.",
+            args: "<dir.entpkg|file.entpkg>",
+            summary: "Check a package directory or archive and say what it holds.",
+            doc: "Check a package directory or single-file `.entpkg` archive as `entelechy check` checks a document: its manifest, the Kernels it uses compiled, and each preset graph read; then say what it holds. A preset's Kernels are found where a scene places it.",
             flags: Vec::new(),
             passes: false,
         },
         Command {
             name: "pack",
-            args: "<dir.entpkg> [<file.entpkg>]",
-            summary: "Write a package directory as one archive file.",
-            doc: "Write a package directory as one archive file, its manifest checked.",
-            flags: Vec::new(),
+            args: "<dir.entpkg> [<file.entpkg>] [--key <file.pqkey>] [--cache]",
+            summary: "Write a package directory as a compressed, content-addressed `.entpkg` archive.",
+            doc: "Write a package directory as a compressed v2 `.entpkg` archive with canonical `pkg_hash` and declared capability manifest (optionally Post-Quantum signed with `--key`). With `--cache`, stores the verified archive in the local `entpkg://` CAS and mounts it into the local shelf for direct `use` without unpacking.",
+            flags: vec![
+                valued(
+                    "--key",
+                    "<file.pqkey>",
+                    "Optional post-quantum creator signing key file.",
+                ),
+                valued(
+                    "--out",
+                    "<file.entpkg>",
+                    "Output archive path (alternative to the positional `<file.entpkg>` argument).",
+                ),
+                switch(
+                    "--cache",
+                    "Also store the verified archive in the local `entpkg://` CAS and mounted shelf.",
+                ),
+            ],
             passes: false,
         },
         Command {
             name: "unpack",
-            args: "<file.entpkg> <new dir>",
-            summary: "Read a package archive back into a directory.",
-            doc: "Read an archive back into a directory, its manifest checked.",
+            args: "<file.entpkg|entpkg://hash|http(s)://...> <new dir>",
+            summary: "Verify and unpack a package archive into a directory.",
+            doc: "Verify a v1 or v2 `.entpkg` archive (local path, `entpkg://<hash>`, or `http(s)://...`)—checking `pkg_hash` and any Post-Quantum signature—and unpack it into a new directory with its manifest checked.",
             flags: Vec::new(),
             passes: false,
         },
@@ -701,14 +716,17 @@ creator key. With --cache, stores the verified capsule in the local
         },
         Command {
             name: "verify",
-            args: "<world.entc|ent://hash|http(s)://...|file.entattest>",
-            summary: "Verify a Post-Quantum World Capsule or Deterministic Execution Attestation.",
+            args: "<world.entc|pkg.entpkg|ent://hash|entpkg://hash|http(s)://...|file.entattest>",
+            summary: "Verify a PQ World Capsule, Capability Package archive, or Execution Attestation.",
             doc: "\
-Verify a `.entc` capsule (local file, `ent://<world_hash>`, or `http(s)://` URL):
+Verify a `.entc` world capsule (local file, `ent://<world_hash>`, or `http(s)://` URL):
 checks the NIST Post-Quantum signature, validates every embedded IR module,
-re-derives and compares `world_hash`, `IrHash` list, capabilities, and budget,
-and reports zero-trust sandbox compatibility. For a `.entattest` file, verifies
-its PQ signature and—when --replay is given—re-executes the replay to confirm a
+re-derives and compares `world_hash`, `IrHash` list, capabilities, budget, and
+cryptographic `.entpkg` dependency lineage, and reports zero-trust sandbox
+compatibility. For a `.entpkg` package archive (local file, `entpkg://<pkg_hash>`,
+or `http(s)://` URL), verifies its canonical `pkg_hash`, capability manifest, and
+optional Post-Quantum signature. For a `.entattest` file, verifies its PQ
+signature and—when --replay is given—re-executes the replay to confirm a
 bit-identical final state hash.",
             flags: vec![
                 valued(

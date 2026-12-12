@@ -7,8 +7,12 @@ use std::sync::Arc;
 use entelechy_session::capsule::attest::{
     ExecutionAttestation, attest_replay, verify_replay_attestation,
 };
-use entelechy_session::capsule::transport::{FetchOutcome, WorldUri, cache_put, fetch_capsule};
-use entelechy_session::capsule::{Capsule, SandboxPolicy, is_capsule_bytes};
+use entelechy_session::capsule::transport::{
+    FetchOutcome, PackageUri, WorldUri, cache_put, fetch_capsule, fetch_package,
+};
+use entelechy_session::capsule::{
+    Capsule, PackageArchive, SandboxPolicy, is_capsule_bytes, is_package_archive_bytes,
+};
 use entelechy_session::pq::{PqKeyPair, SuiteId, decode_hex, encode_hex};
 use entelechy_session::{Event, Limits, Session, SessionOptions, Wait};
 
@@ -203,6 +207,16 @@ pub fn capsule(args: &[String]) -> Result<(), String> {
     }
     println!("modules:     {}", verified.trust.ir_hashes.len());
     println!("proofs:      {}", verified.trust.proofs.len());
+    if !verified.trust.packages.is_empty() {
+        println!("packages:    {}", verified.trust.packages.len());
+        for pkg in &verified.trust.packages {
+            let author = pkg
+                .author_fingerprint()
+                .map(|fp| format!(" ({fp})"))
+                .unwrap_or_default();
+            println!("  pkg: {}@{} {}{author}", pkg.name, pkg.edition, pkg.uri());
+        }
+    }
     println!("capabilities:{}", format_list(&verified.trust.capabilities));
     println!("max-budget:  {}", verified.trust.max_budget);
     println!(
@@ -271,17 +285,83 @@ pub fn verify(args: &[String]) -> Result<(), String> {
     }
 
     let target = target.ok_or_else(|| {
-        "verify needs a `<world.entc>`, `ent://<hash>`, `http(s)://...`, or `<file.entattest>`"
+        "verify needs a `<world.entc>`, `<pkg.entpkg>`, `ent://<hash>`, `entpkg://<hash>`, `http(s)://...`, or `<file.entattest>`"
             .to_owned()
     })?;
 
-    let uri = WorldUri::parse(&target)?;
-    let bytes = match fetch_capsule(&uri)? {
-        FetchOutcome::Ready(bytes) => bytes,
-        FetchOutcome::PaymentRequired(challenge) => {
-            return Err(challenge.summary());
+    let bytes = if PackageUri::is_package_target(&target) {
+        let uri = PackageUri::parse(&target)?;
+        match fetch_package(&uri)? {
+            FetchOutcome::Ready(bytes) => bytes,
+            FetchOutcome::PaymentRequired(challenge) => {
+                return Err(challenge.summary());
+            }
+        }
+    } else {
+        let uri = WorldUri::parse(&target)?;
+        match fetch_capsule(&uri)? {
+            FetchOutcome::Ready(bytes) => bytes,
+            FetchOutcome::PaymentRequired(challenge) => {
+                return Err(challenge.summary());
+            }
         }
     };
+
+    if is_package_archive_bytes(&bytes) {
+        if replay_path.is_some() {
+            return Err("--replay applies to `.entattest` files, not `.entpkg` packages".into());
+        }
+        let verified = PackageArchive::verify(&bytes)?;
+        let t = &verified.trust;
+        if as_json {
+            let obj = serde_json::json!({
+                "kind": "package",
+                "verified": true,
+                "format_version": t.format_version,
+                "name": t.name,
+                "edition": t.edition,
+                "language": t.language,
+                "ir": t.ir,
+                "pkg_hash": t.pkg_hash_hex(),
+                "uri": t.uri(),
+                "capabilities": t.capabilities,
+                "file_count": t.file_count,
+                "compressed": t.compressed,
+                "signed": t.is_signed(),
+                "suite": t.suite.map(|s| s.name()),
+                "standard": t.suite.map(|s| s.standard()),
+                "author_fingerprint": t.author_fingerprint,
+                "author_pubkey": t.author_pubkey.as_ref().map(|pk| pk.encode_text()),
+            });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&obj).map_err(|e| e.to_string())?
+            );
+        } else {
+            if t.is_signed() {
+                println!("VERIFIED PQ CAPABILITY PACKAGE");
+            } else {
+                println!("VERIFIED CAPABILITY PACKAGE (UNSIGNED)");
+            }
+            if !t.name.is_empty() {
+                println!("package:      {}@{}", t.name, t.edition);
+            }
+            println!("format:       v{}", t.format_version);
+            println!("pkg-hash:     {}", t.pkg_hash_hex());
+            println!("uri:          {}", t.uri());
+            if let (Some(suite), Some(fp)) = (t.suite, &t.author_fingerprint) {
+                println!("suite:        {} ({})", suite.name(), suite.standard());
+                println!("author:       {fp}");
+            }
+            if t.language > 0 || t.ir > 0 {
+                println!("requires-ver: language {}, ir {}", t.language, t.ir);
+            }
+            println!("capabilities:{}", format_list(&t.capabilities));
+            println!("files:        {}", t.file_count);
+            println!("compressed:   {}", t.compressed);
+        }
+        return Ok(());
+    }
 
     if is_capsule_bytes(&bytes) {
         if replay_path.is_some() {
@@ -314,6 +394,20 @@ pub fn verify(args: &[String]) -> Result<(), String> {
                     })
                 })
                 .collect();
+            let packages_json: Vec<serde_json::Value> = t
+                .packages
+                .iter()
+                .map(|p| {
+                    serde_json::json!({
+                        "name": p.name,
+                        "edition": p.edition,
+                        "pkg_hash": p.pkg_hash_hex(),
+                        "uri": p.uri(),
+                        "author_fingerprint": p.author_fingerprint(),
+                        "author_pubkey": p.author_pubkey.as_ref().map(|pk| pk.encode_text()),
+                    })
+                })
+                .collect();
             let obj = serde_json::json!({
                 "kind": "capsule",
                 "verified": true,
@@ -330,6 +424,7 @@ pub fn verify(args: &[String]) -> Result<(), String> {
                 "max_budget": t.max_budget,
                 "proof_count": t.proofs.len(),
                 "proofs": proofs_json,
+                "packages": packages_json,
                 "forkable": t.forkable,
                 "source_count": t.source_count,
                 "zero_trust_ok": zero_trust_ok,
@@ -361,6 +456,16 @@ pub fn verify(args: &[String]) -> Result<(), String> {
                     println!("  proof: {} [{}] {}", p.kernel_id, p.kind, p.summary);
                 }
             }
+            if !t.packages.is_empty() {
+                println!("packages:     {}", t.packages.len());
+                for pkg in &t.packages {
+                    let author = pkg
+                        .author_fingerprint()
+                        .map(|fp| format!(" ({fp})"))
+                        .unwrap_or_default();
+                    println!("  pkg: {}@{} {}{author}", pkg.name, pkg.edition, pkg.uri());
+                }
+            }
             println!("forkable:     {} ({} sources)", t.forkable, t.source_count);
             println!("zero-trust:   {zero_trust_note}");
         }
@@ -369,12 +474,12 @@ pub fn verify(args: &[String]) -> Result<(), String> {
 
     // Otherwise check whether the file is a `.entattest` text attestation.
     let text = std::str::from_utf8(&bytes).map_err(|_| {
-        "file is neither an Entelechy `.entc` PQ World Capsule nor a `.entattest` document"
+        "file is not an Entelechy `.entc` capsule, `.entpkg` package, or `.entattest` attestation"
             .to_owned()
     })?;
     if !ExecutionAttestation::is_attestation_text(text) {
         return Err(
-            "file is neither an Entelechy `.entc` PQ World Capsule nor a `.entattest` document"
+            "file is not an Entelechy `.entc` capsule, `.entpkg` package, or `.entattest` attestation"
                 .into(),
         );
     }

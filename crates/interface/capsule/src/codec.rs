@@ -12,8 +12,12 @@ use crate::hash::{compute_bundle_manifest, hash_bytes, hash_str, hash_u32, hash_
 /// Sixteen-byte binary header identifying an Entelechy PQ World Capsule (`.entc`).
 pub const CAPSULE_MAGIC: &[u8; 16] = b"ENTCAPSULE\0\0\0\0\0\0";
 
-/// Current PQ World Capsule wire format version.
-pub const CAPSULE_VERSION: u32 = 1;
+/// Legacy v1 PQ World Capsule wire format version (without package lineage).
+pub const CAPSULE_VERSION_V1: u32 = 1;
+
+/// Current PQ World Capsule wire format version (with cryptographic `.entpkg`
+/// dependency lineage).
+pub const CAPSULE_VERSION: u32 = 2;
 
 /// Domain-separation context string bound into every capsule signature.
 pub const CAPSULE_SIGN_CTX: &[u8] = b"entelechy.capsule.v1";
@@ -32,6 +36,9 @@ const MAX_CAPSULE_PROOFS: usize = 4096;
 
 /// Maximum number of signed source documents carried by a capsule.
 const MAX_CAPSULE_SOURCES: usize = 4096;
+
+/// Maximum number of `.entpkg` dependency lineage records carried by a capsule.
+const MAX_CAPSULE_PACKAGES: usize = 1024;
 
 /// Maximum byte length of a single text metadata field or source file (16 MiB).
 const MAX_TEXT_BYTES: usize = 16 * 1024 * 1024;
@@ -81,6 +88,40 @@ pub struct CapsuleProof {
     pub digest: [u8; 32],
 }
 
+/// Cryptographic lineage entry binding an `.entpkg` capability package used to
+/// build a `.entc` World Capsule: package name, edition, canonical `pkg_hash`,
+/// and (when built from a PQ-signed `.entpkg`) the package author's public key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackageLineage {
+    /// Package name without `.entpkg` suffix (e.g. `"rt_cinema"`).
+    pub name: String,
+    /// Manifest edition (`package name@edition`).
+    pub edition: u32,
+    /// Canonical 256-bit content hash (`pkg_hash`) of the package's files.
+    pub pkg_hash: [u8; 32],
+    /// Post-quantum suite of the package author when built from a signed `.entpkg`.
+    pub author_suite: Option<SuiteId>,
+    /// Package author's post-quantum public key when built from a signed `.entpkg`.
+    pub author_pubkey: Option<PqPublicKey>,
+}
+
+impl PackageLineage {
+    /// Full 64-character lowercase hex encoding of `pkg_hash`.
+    pub fn pkg_hash_hex(&self) -> String {
+        encode_hex(&self.pkg_hash)
+    }
+
+    /// Content-addressed package URI (`entpkg://<64-hex>`).
+    pub fn uri(&self) -> String {
+        format!("entpkg://{}", self.pkg_hash_hex())
+    }
+
+    /// Short stable package author fingerprint (`pq:<16-hex>`), when signed.
+    pub fn author_fingerprint(&self) -> Option<String> {
+        self.author_pubkey.as_ref().map(PqPublicKey::fingerprint)
+    }
+}
+
 /// Verified cryptographic identity, capability manifest, and sandbox status of
 /// a loaded [`Capsule`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -105,6 +146,8 @@ pub struct CapsuleTrust {
     pub max_budget: u32,
     /// Signed proof certificates attached to the capsule.
     pub proofs: Vec<CapsuleProof>,
+    /// Cryptographic `.entpkg` capability packages referenced when compiling this world.
+    pub packages: Vec<PackageLineage>,
     /// Whether the capsule carries signed source documents enabling `:fork`.
     pub forkable: bool,
     /// Number of signed source documents carried by the capsule.
@@ -167,6 +210,8 @@ pub struct Capsule {
     pub max_budget: u32,
     /// Proof certificates attached by the author.
     pub proofs: Vec<CapsuleProof>,
+    /// Cryptographic `.entpkg` dependency lineage entries (v2+).
+    pub packages: Vec<PackageLineage>,
     /// Optional signed project sources `(relative_path, utf8_text)`, root scene first.
     pub sources: Vec<(String, String)>,
     /// Encoded compiled [`Bundle`] payload.
@@ -189,7 +234,7 @@ pub struct VerifiedCapsule {
 
 impl Capsule {
     /// Packs `bundle`, metadata, optional proofs, and optional project sources
-    /// into a Post-Quantum signed [`Capsule`].
+    /// into a Post-Quantum signed [`Capsule`] (with empty `.entpkg` lineage).
     pub fn pack_and_sign(
         bundle: Bundle,
         title: String,
@@ -198,15 +243,66 @@ impl Capsule {
         proofs: Vec<CapsuleProof>,
         keypair: &PqKeyPair,
     ) -> Result<Self, String> {
+        Self::pack_and_sign_with_packages(
+            bundle,
+            title,
+            parent_world_hash,
+            sources,
+            proofs,
+            Vec::new(),
+            keypair,
+        )
+    }
+
+    /// Packs `bundle`, metadata, optional proofs, cryptographic `.entpkg`
+    /// dependency lineage, and optional project sources into a Post-Quantum
+    /// signed [`Capsule`].
+    pub fn pack_and_sign_with_packages(
+        bundle: Bundle,
+        title: String,
+        parent_world_hash: Option<[u8; 32]>,
+        sources: Vec<(String, String)>,
+        proofs: Vec<CapsuleProof>,
+        packages: Vec<PackageLineage>,
+        keypair: &PqKeyPair,
+    ) -> Result<Self, String> {
         if title.len() > MAX_TEXT_BYTES {
             return Err("capsule title exceeds maximum length".into());
         }
         if proofs.len() > MAX_CAPSULE_PROOFS {
             return Err("capsule exceeds maximum proof count".into());
         }
+        if packages.len() > MAX_CAPSULE_PACKAGES {
+            return Err("capsule exceeds maximum package lineage count".into());
+        }
         if sources.len() > MAX_CAPSULE_SOURCES {
             return Err("capsule exceeds maximum source count".into());
         }
+        let mut clean_packages = Vec::with_capacity(packages.len());
+        let mut seen_pkgs = BTreeSet::new();
+        for mut pkg in packages {
+            pkg.name = crate::pkg::clean_package_name(&pkg.name)?;
+            match (&pkg.author_suite, &pkg.author_pubkey) {
+                (None, None) => {}
+                (Some(s), Some(pk)) if pk.suite == *s => {}
+                _ => {
+                    return Err(format!(
+                        "package lineage `{}` has mismatched author suite and public key",
+                        pkg.name
+                    ));
+                }
+            }
+            if seen_pkgs.insert((pkg.name.clone(), pkg.edition, pkg.pkg_hash)) {
+                clean_packages.push(pkg);
+            }
+        }
+        clean_packages.sort_by(|a, b| {
+            a.name
+                .cmp(&b.name)
+                .then(a.edition.cmp(&b.edition))
+                .then(a.pkg_hash.cmp(&b.pkg_hash))
+        });
+
         let mut clean_sources = Vec::with_capacity(sources.len());
         let mut seen_paths = BTreeSet::new();
         for (raw_path, text) in sources {
@@ -236,6 +332,7 @@ impl Capsule {
             capabilities: manifest.capabilities,
             max_budget: manifest.max_budget,
             proofs,
+            packages: clean_packages,
             sources: clean_sources,
             bundle_bytes,
             signature: Vec::new(),
@@ -283,6 +380,21 @@ impl Capsule {
             hash_str(&mut h, path);
             hash_str(&mut h, text);
         }
+        if self.version >= CAPSULE_VERSION {
+            hash_u32(&mut h, self.packages.len() as u32);
+            for pkg in &self.packages {
+                hash_str(&mut h, &pkg.name);
+                hash_u32(&mut h, pkg.edition);
+                h.update(&pkg.pkg_hash);
+                match (&pkg.author_suite, &pkg.author_pubkey) {
+                    (Some(suite), Some(pk)) => {
+                        h.update(&[1, suite.wire_id()]);
+                        hash_bytes(&mut h, &pk.bytes);
+                    }
+                    _ => h.update(&[0]),
+                }
+            }
+        }
         hash_u64(&mut h, self.bundle_bytes.len() as u64);
         h.update(&sha256(&self.bundle_bytes));
         h.finalize()
@@ -326,6 +438,22 @@ impl Capsule {
             put_str(&mut out, path);
             put_str(&mut out, text);
         }
+        if self.version >= CAPSULE_VERSION {
+            put_u32(&mut out, self.packages.len() as u32);
+            for pkg in &self.packages {
+                put_str(&mut out, &pkg.name);
+                put_u32(&mut out, pkg.edition);
+                out.extend_from_slice(&pkg.pkg_hash);
+                match (&pkg.author_suite, &pkg.author_pubkey) {
+                    (Some(suite), Some(pk)) => {
+                        out.push(1);
+                        out.push(suite.wire_id());
+                        put_bytes(&mut out, &pk.bytes);
+                    }
+                    _ => out.push(0),
+                }
+            }
+        }
         put_bytes(&mut out, &self.bundle_bytes);
         put_bytes(&mut out, &self.signature);
         out
@@ -345,9 +473,9 @@ impl Capsule {
             return Err("not an Entelechy PQ World Capsule (bad magic header)".into());
         }
         let version = r.u32()?;
-        if version != CAPSULE_VERSION {
+        if version != CAPSULE_VERSION_V1 && version != CAPSULE_VERSION {
             return Err(format!(
-                "unsupported capsule version {version} (expected {CAPSULE_VERSION})"
+                "unsupported capsule version {version} (expected {CAPSULE_VERSION_V1} or {CAPSULE_VERSION})"
             ));
         }
         let suite_byte = r.u8()?;
@@ -430,6 +558,48 @@ impl Capsule {
             sources.push((clean, text));
         }
 
+        let mut packages = Vec::new();
+        if version >= CAPSULE_VERSION {
+            let pkg_count = r.u32()? as usize;
+            if pkg_count > MAX_CAPSULE_PACKAGES {
+                return Err(format!(
+                    "capsule declares too many package lineage entries ({pkg_count})"
+                ));
+            }
+            packages.reserve(pkg_count);
+            for _ in 0..pkg_count {
+                let raw_name = r.string(256)?;
+                let name = crate::pkg::clean_package_name(&raw_name)?;
+                let edition = r.u32()?;
+                let pkg_hash = r.arr32()?;
+                let has_author = r.u8()?;
+                let (author_suite, author_pubkey) = match has_author {
+                    0 => (None, None),
+                    1 => {
+                        let s_byte = r.u8()?;
+                        let s = SuiteId::from_wire_id(s_byte).ok_or_else(|| {
+                            format!("unknown package lineage PQ suite id `{s_byte}`")
+                        })?;
+                        let pk_bytes = r.bytes(65_536)?;
+                        let pk = PqPublicKey::from_bytes(s, pk_bytes)?;
+                        (Some(s), Some(pk))
+                    }
+                    other => {
+                        return Err(format!(
+                            "malformed capsule: invalid package author flag `{other}`"
+                        ));
+                    }
+                };
+                packages.push(PackageLineage {
+                    name,
+                    edition,
+                    pkg_hash,
+                    author_suite,
+                    author_pubkey,
+                });
+            }
+        }
+
         let bundle_bytes = r.bytes(MAX_CAPSULE_BYTES)?;
         let signature = r.bytes(65_536)?;
         if !r.is_empty() {
@@ -450,6 +620,7 @@ impl Capsule {
             capabilities,
             max_budget,
             proofs,
+            packages,
             sources,
             bundle_bytes,
             signature,
@@ -516,6 +687,7 @@ impl Capsule {
             capabilities: capsule.capabilities,
             max_budget: capsule.max_budget,
             proofs: capsule.proofs,
+            packages: capsule.packages,
             forkable: source_count > 0,
             source_count,
             sandboxed: false,
