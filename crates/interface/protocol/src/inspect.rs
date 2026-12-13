@@ -66,6 +66,7 @@ pub(crate) fn status(session: &Session) -> Result<Json, Json> {
         out["organ"] = crate::organ::organ_info_json(organ, &session.overlay_relative_paths());
     }
     if let Some(trust) = session.capsule_trust() {
+        let packages: Vec<Json> = trust.packages.iter().map(package_lineage_json).collect();
         out["capsule"] = json!({
             "suite": trust.suite.name(),
             "standard": trust.suite.standard(),
@@ -78,10 +79,23 @@ pub(crate) fn status(session: &Session) -> Result<Json, Json> {
             "max_budget": trust.max_budget,
             "ir_modules": trust.ir_hashes.len(),
             "proof_count": trust.proofs.len(),
+            "packages": packages,
             "forkable": trust.forkable,
             "source_count": trust.source_count,
             "sandboxed": trust.sandboxed,
         });
+    }
+    let lineage: Vec<Json> = if let Some(trust) = session.capsule_trust() {
+        trust.packages.iter().map(package_lineage_json).collect()
+    } else {
+        session
+            .used_package_lineage()
+            .iter()
+            .map(package_lineage_json)
+            .collect()
+    };
+    if !lineage.is_empty() {
+        out["packages"] = Json::Array(lineage);
     }
     if let Some(parent) = session.forked_from() {
         out["forked_from"] = json!(format!(
@@ -90,6 +104,17 @@ pub(crate) fn status(session: &Session) -> Result<Json, Json> {
         ));
     }
     Ok(out)
+}
+
+fn package_lineage_json(pkg: &entelechy_session::capsule::PackageLineage) -> Json {
+    json!({
+        "name": pkg.name,
+        "edition": pkg.edition,
+        "pkg_hash": pkg.pkg_hash_hex(),
+        "uri": pkg.uri(),
+        "author_fingerprint": pkg.author_fingerprint(),
+        "author_pubkey": pkg.author_pubkey.as_ref().map(|pk| pk.encode_text()),
+    })
 }
 
 /// Pure read-only facts from the most recent evaluated frame (no side effects).
@@ -594,4 +619,177 @@ pub(crate) fn help(request: &Request) -> Result<Json, Json> {
             "versions": versions(),
         })),
     }
+}
+
+/// Cryptographically verifies a `.entc` World Capsule, `.entpkg` Capability
+/// Package archive, or `.entattest` Execution Attestation (local path,
+/// `ent://<hash>`, `entpkg://<hash>`, or `http(s)://...`), optionally caching
+/// a verified capsule or package into the local CAS and mounted shelf.
+pub(crate) fn verify(request: &Request) -> Result<Json, Json> {
+    verify_target(request.json())
+}
+
+/// Standalone verification handler shared by the Creation Protocol's `verify`
+/// op and idle `entelechy mcp` calls.
+pub fn verify_target(args: &Json) -> Result<Json, Json> {
+    use entelechy_session::capsule::attest::ExecutionAttestation;
+    use entelechy_session::capsule::transport::{
+        FetchOutcome, PackageUri, WorldUri, cache_put, fetch_capsule, fetch_package, pkg_cache_put,
+    };
+    use entelechy_session::capsule::{
+        Capsule, PackageArchive, SandboxPolicy, enforce_limits, is_capsule_bytes,
+        is_package_archive_bytes,
+    };
+    use entelechy_session::pq::encode_hex;
+
+    let target = args
+        .get("target")
+        .and_then(Json::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| failure("`verify` needs a non-empty string `target`"))?;
+    let store_in_cache = args.get("cache").and_then(Json::as_bool).unwrap_or(false);
+
+    let bytes = if PackageUri::is_package_target(target) {
+        let uri = PackageUri::parse(target).map_err(failure)?;
+        match fetch_package(&uri).map_err(failure)? {
+            FetchOutcome::Ready(bytes) => bytes,
+            FetchOutcome::PaymentRequired(challenge) => return Err(failure(challenge.summary())),
+        }
+    } else {
+        let uri = WorldUri::parse(target).map_err(failure)?;
+        match fetch_capsule(&uri).map_err(failure)? {
+            FetchOutcome::Ready(bytes) => bytes,
+            FetchOutcome::PaymentRequired(challenge) => return Err(failure(challenge.summary())),
+        }
+    };
+
+    if is_package_archive_bytes(&bytes) {
+        let verified = PackageArchive::verify(&bytes).map_err(failure)?;
+        let (cached_hash, cached_shelf) = if store_in_cache {
+            let (h, s) = pkg_cache_put(&verified, &bytes).map_err(failure)?;
+            (Some(h), s)
+        } else {
+            (None, None)
+        };
+        let t = &verified.trust;
+        let mut out = json!({
+            "kind": "package",
+            "verified": true,
+            "format_version": t.format_version,
+            "name": t.name,
+            "edition": t.edition,
+            "language": t.language,
+            "ir": t.ir,
+            "pkg_hash": t.pkg_hash_hex(),
+            "uri": t.uri(),
+            "capabilities": t.capabilities,
+            "file_count": t.file_count,
+            "compressed": t.compressed,
+            "signed": t.is_signed(),
+            "suite": t.suite.map(|s| s.name()),
+            "standard": t.suite.map(|s| s.standard()),
+            "author_fingerprint": t.author_fingerprint,
+            "author_pubkey": t.author_pubkey.as_ref().map(|pk| pk.encode_text()),
+            "size_bytes": bytes.len(),
+        });
+        if let Some(p) = &cached_hash {
+            out["cached_path"] = json!(p.display().to_string());
+        }
+        if let Some(s) = &cached_shelf {
+            out["cached_shelf"] = json!(s.display().to_string());
+        }
+        return Ok(out);
+    }
+
+    if is_capsule_bytes(&bytes) {
+        let mut verified = Capsule::verify(&bytes).map_err(failure)?;
+        let cached_at = if store_in_cache {
+            Some(cache_put(&verified, &bytes).map_err(failure)?)
+        } else {
+            None
+        };
+        let policy = SandboxPolicy::zero_trust();
+        let (zero_trust_ok, zero_trust_note) =
+            match enforce_limits(&policy, &mut verified, entelechy_session::Limits::default()) {
+                Ok(_) => (true, "passed".to_owned()),
+                Err(why) => (false, why),
+            };
+        let t = &verified.trust;
+        let ir_map: serde_json::Map<String, Json> = t
+            .ir_hashes
+            .iter()
+            .map(|(k, v)| (k.clone(), Json::String(v.to_hex())))
+            .collect();
+        let proofs: Vec<Json> = t
+            .proofs
+            .iter()
+            .map(|p| {
+                json!({
+                    "kernel_id": p.kernel_id,
+                    "kind": p.kind,
+                    "summary": p.summary,
+                    "digest": encode_hex(&p.digest),
+                })
+            })
+            .collect();
+        let packages: Vec<Json> = t.packages.iter().map(package_lineage_json).collect();
+        let mut out = json!({
+            "kind": "capsule",
+            "verified": true,
+            "suite": t.suite.name(),
+            "standard": t.suite.standard(),
+            "author_fingerprint": t.author_fingerprint,
+            "author_pubkey": t.author_pubkey.encode_text(),
+            "title": t.title,
+            "world_hash": t.world_hash_hex(),
+            "uri": format!("ent://{}", t.world_hash_hex()),
+            "parent_world_hash": t.parent_world_hash_hex(),
+            "ir_hashes": ir_map,
+            "capabilities": t.capabilities,
+            "max_budget": t.max_budget,
+            "proof_count": t.proofs.len(),
+            "proofs": proofs,
+            "packages": packages,
+            "forkable": t.forkable,
+            "source_count": t.source_count,
+            "zero_trust_ok": zero_trust_ok,
+            "zero_trust_note": zero_trust_note,
+            "size_bytes": bytes.len(),
+        });
+        if let Some(c) = &cached_at {
+            out["cached_path"] = json!(c.display().to_string());
+        }
+        return Ok(out);
+    }
+
+    if store_in_cache {
+        return Err(failure(
+            "`cache: true` applies to `.entc` capsules and `.entpkg` packages, not `.entattest` files",
+        ));
+    }
+
+    let text = std::str::from_utf8(&bytes).map_err(|_| {
+        failure("target is not an Entelechy `.entc` capsule, `.entpkg` package, or `.entattest` attestation")
+    })?;
+    if !ExecutionAttestation::is_attestation_text(text) {
+        return Err(failure(
+            "target is not an Entelechy `.entc` capsule, `.entpkg` package, or `.entattest` attestation",
+        ));
+    }
+    let attest = ExecutionAttestation::decode_text(text).map_err(failure)?;
+    attest.verify_signature().map_err(failure)?;
+    Ok(json!({
+        "kind": "attestation",
+        "verified": true,
+        "suite": attest.suite.name(),
+        "standard": attest.suite.standard(),
+        "author_fingerprint": attest.author_pubkey.fingerprint(),
+        "world_hash": encode_hex(&attest.world_hash),
+        "replay_hash": encode_hex(&attest.replay_hash),
+        "frames": attest.frames,
+        "attested_backend": attest.backend,
+        "end_state_hash": encode_hex(&attest.end_state_hash),
+        "ir_modules": attest.ir_hashes.len(),
+    }))
 }

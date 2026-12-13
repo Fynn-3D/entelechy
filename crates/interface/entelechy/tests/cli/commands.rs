@@ -466,3 +466,114 @@ output result <- pic.result;
     drop(_guard);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `entelechy install` and `entelechy verify --cache` verify a PQ-signed
+/// `.entpkg`, install it into the local `ENTELECHY_PKG_CACHE` CAS + shelf,
+/// and make it immediately importable via `use "<name>.entpkg";` with zero
+/// unpacking or extra `ENTELECHY_PACKAGES` flags.
+#[test]
+fn install_and_verify_cache_mount_signed_entpkg_on_shelf() {
+    let dir = std::env::temp_dir().join(format!("entelechy-cli-install-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let pkg_dir = dir.join("spark.entpkg");
+    let cache_dir = dir.join("pkg-cache");
+    std::fs::create_dir_all(&pkg_dir).unwrap();
+    std::fs::write(
+        pkg_dir.join("package.esn"),
+        "package spark@1 { language = 1; ir = 1; }\nuse \"k.ent\";\n",
+    )
+    .unwrap();
+    std::fs::write(
+        pkg_dir.join("k.ent"),
+        "kernel spark.dot@1 {\n  requires { field.write; }\n  output result: Image;\n  compute { return vec4(0.9, 0.6, 0.2, 1.0); }\n}\n",
+    )
+    .unwrap();
+    let key_path = dir.join("creator.pqkey");
+    let kp = entelechy_session::pq::PqKeyPair::from_seed(
+        entelechy_session::pq::SuiteId::MlDsa65,
+        &[0x61; 48],
+    );
+    std::fs::write(&key_path, kp.encode_keyfile()).unwrap();
+
+    let packed_path = dir.join("spark-release.entpkg");
+    let pack_out = entelechy(&[
+        "pack",
+        pkg_dir.to_str().unwrap(),
+        "--key",
+        key_path.to_str().unwrap(),
+        "--out",
+        packed_path.to_str().unwrap(),
+    ]);
+    assert!(pack_out.status.success(), "stderr: {}", stderr(&pack_out));
+
+    // 1. `entelechy install --json` verifies and installs into isolated ENTELECHY_PKG_CACHE.
+    let install_out = Command::new(env!("CARGO_BIN_EXE_entelechy"))
+        .args(["install", packed_path.to_str().unwrap(), "--json"])
+        .env("ENTELECHY_PKG_CACHE", &cache_dir)
+        .stdin(Stdio::null())
+        .output()
+        .expect("install runs");
+    assert!(
+        install_out.status.success(),
+        "stderr: {}",
+        stderr(&install_out)
+    );
+    let installed: serde_json::Value =
+        serde_json::from_slice(&install_out.stdout).expect("valid install json");
+    assert_eq!(installed["installed"], true);
+    assert_eq!(installed["name"], "spark");
+    assert_eq!(installed["signed"], true);
+    assert_eq!(installed["use"], "use \"spark.entpkg\";");
+    let pkg_hash = installed["pkg_hash"].as_str().unwrap().to_owned();
+    assert!(cache_dir.join("shelf/spark.entpkg").is_file());
+    assert!(
+        cache_dir
+            .join(format!("by-hash/{pkg_hash}.entpkg"))
+            .is_file()
+    );
+
+    // 2. A scene in a fresh folder can `use "spark.entpkg";` via the installed shelf alone.
+    let app_dir = dir.join("app");
+    std::fs::create_dir_all(&app_dir).unwrap();
+    let scene_path = app_dir.join("scene.esn");
+    std::fs::write(
+        &scene_path,
+        "use \"spark.entpkg\";\nnode n: spark.dot@1 { domain = vec2(4, 4); }\noutput main <- n.result;\n",
+    )
+    .unwrap();
+    let check_out = Command::new(env!("CARGO_BIN_EXE_entelechy"))
+        .args(["check", scene_path.to_str().unwrap()])
+        .env("ENTELECHY_PKG_CACHE", &cache_dir)
+        .env("ENTELECHY_PACKAGES", "")
+        .stdin(Stdio::null())
+        .output()
+        .expect("check runs");
+    assert!(
+        check_out.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&check_out.stdout),
+        stderr(&check_out)
+    );
+
+    // 3. `entelechy verify entpkg://<hash> --cache --json` resolves from CAS and succeeds.
+    let uri = format!("entpkg://{pkg_hash}");
+    let verify_out = Command::new(env!("CARGO_BIN_EXE_entelechy"))
+        .args(["verify", &uri, "--cache", "--json"])
+        .env("ENTELECHY_PKG_CACHE", &cache_dir)
+        .stdin(Stdio::null())
+        .output()
+        .expect("verify runs");
+    assert!(
+        verify_out.status.success(),
+        "stderr: {}",
+        stderr(&verify_out)
+    );
+    let verified: serde_json::Value =
+        serde_json::from_slice(&verify_out.stdout).expect("valid verify json");
+    assert_eq!(verified["verified"], true);
+    assert_eq!(verified["pkg_hash"], pkg_hash);
+    assert!(verified["cached_path"].as_str().is_some());
+    assert!(verified["cached_shelf"].as_str().is_some());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

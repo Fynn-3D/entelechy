@@ -328,6 +328,13 @@ impl LocalMcpHost {
         }
     }
 
+    fn call_verify(&mut self, args: &Json) -> Result<Json, Json> {
+        match &mut self.target {
+            Target::Idle => entelechy_protocol::verify_target(args),
+            Target::Local(_) | Target::Attached(_) => self.dispatch_protocol("verify", args),
+        }
+    }
+
     /// Builds a concise session summary for `open` and `attach` so clients get
     /// immediate orientation (scene, backend, counts, outputs, live params, and
     /// any refusal/fault) without dumping full memory maps or per-node timings.
@@ -1013,6 +1020,7 @@ impl McpHost for LocalMcpHost {
             "status" => self.call_status(arguments),
             "help" => self.call_help(arguments),
             "catalog" => self.call_catalog(arguments),
+            "verify" => self.call_verify(arguments),
             other => self.dispatch_protocol(other, arguments),
         }
     }

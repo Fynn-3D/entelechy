@@ -520,6 +520,48 @@ class EntelechyInPage {
     }
   }
 
+  /// Statically verifies a `.entc` World Capsule in WebAssembly without opening
+  /// a backend session, returning the parsed JSON trust certificate.
+  verifyCapsule(bytes) {
+    if (typeof this.x.entelechy_verify_capsule_json !== "function") {
+      throw new Error("this WebAssembly build lacks entelechy_verify_capsule_json");
+    }
+    const raw = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    return this.withBytes(raw, (ptr, len) => {
+      const outPtr = this.x.entelechy_verify_capsule_json(ptr, len);
+      if (!outPtr) throw new Error(this.text(this.x.entelechy_open_error()) || "capsule verification failed");
+      return JSON.parse(this.text(outPtr));
+    });
+  }
+
+  /// Statically verifies an `.entpkg` Capability Package archive in WebAssembly
+  /// (canonical `pkg_hash`, capability manifest, and optional PQ signature).
+  verifyPackage(bytes) {
+    if (typeof this.x.entelechy_verify_package_json !== "function") {
+      throw new Error("this WebAssembly build lacks entelechy_verify_package_json");
+    }
+    const raw = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    return this.withBytes(raw, (ptr, len) => {
+      const outPtr = this.x.entelechy_verify_package_json(ptr, len);
+      if (!outPtr) throw new Error(this.text(this.x.entelechy_open_error()) || "package verification failed");
+      return JSON.parse(this.text(outPtr));
+    });
+  }
+
+  /// Verifies and extracts an `.entpkg` Capability Package archive in
+  /// WebAssembly, returning `{ trust, files }`.
+  extractPackage(bytes) {
+    if (typeof this.x.entelechy_extract_package_json !== "function") {
+      throw new Error("this WebAssembly build lacks entelechy_extract_package_json");
+    }
+    const raw = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    return this.withBytes(raw, (ptr, len) => {
+      const outPtr = this.x.entelechy_extract_package_json(ptr, len);
+      if (!outPtr) throw new Error(this.text(this.x.entelechy_open_error()) || "package extraction failed");
+      return JSON.parse(this.text(outPtr));
+    });
+  }
+
   /// Packs, certifies IR proofs, and signs the active Studio session into a
   /// Post-Quantum `.entc` World Capsule using the keypair derived from `seedBytes`.
   packCapsule({ seedBytes, title = "", parentHash = "", includeSources = true, suite = "ml-dsa-65" }) {

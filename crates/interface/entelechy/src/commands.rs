@@ -725,9 +725,10 @@ re-derives and compares `world_hash`, `IrHash` list, capabilities, budget, and
 cryptographic `.entpkg` dependency lineage, and reports zero-trust sandbox
 compatibility. For a `.entpkg` package archive (local file, `entpkg://<pkg_hash>`,
 or `http(s)://` URL), verifies its canonical `pkg_hash`, capability manifest, and
-optional Post-Quantum signature. For a `.entattest` file, verifies its PQ
-signature and—when --replay is given—re-executes the replay to confirm a
-bit-identical final state hash.",
+optional Post-Quantum signature. With --cache, stores a verified `.entc` capsule
+or `.entpkg` package in the local content-addressed cache and mounted shelf.
+For a `.entattest` file, verifies its PQ signature and—when --replay is given—
+re-executes the replay to confirm a bit-identical final state hash.",
             flags: vec![
                 valued(
                     "--replay",
@@ -739,8 +740,30 @@ bit-identical final state hash.",
                     "jit|cpu",
                     "Deterministic backend used with --replay (jit by default).",
                 ),
+                switch(
+                    "--cache",
+                    "Store a verified `.entc` capsule or `.entpkg` package in the local content-addressed cache and mounted shelf.",
+                ),
                 switch("--json", "Emit structured JSON instead of human-readable lines."),
             ],
+            passes: false,
+        },
+        Command {
+            name: "install",
+            args: "<pkg.entpkg|entpkg://hash|http(s)://...>",
+            summary: "Verify and install a Capability Package into the local mounted shelf.",
+            doc: "\
+Fetch a single-file `.entpkg` capability package (local file, `entpkg://<pkg_hash>`,
+or `http(s)://` URL, supporting HTTP 402 challenges via `ENTELECHY_402_HELPER`),
+verify its canonical `pkg_hash`, capability manifest, and optional NIST
+Post-Quantum signature, and install it atomically into the local `entpkg://`
+content-addressed cache and mounted shelf (`$HOME/.cache/entelechy/packages/shelf`,
+or `ENTELECHY_PKG_CACHE`) so any scene can `use \"<name>.entpkg\";` immediately
+without unpacking.",
+            flags: vec![switch(
+                "--json",
+                "Emit structured JSON instead of human-readable lines.",
+            )],
             passes: false,
         },
         Command {

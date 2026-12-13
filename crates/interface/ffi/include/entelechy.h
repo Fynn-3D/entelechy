@@ -166,6 +166,14 @@ const char *entelechy_pq_export_keyfile(const char *suite, const uint8_t *seed, 
  * world_hash, and zero-trust sandbox) without opening a backend session.
  * Returns thread-local JSON trust report, or NULL with entelechy_open_error(). */
 const char *entelechy_verify_capsule_json(const uint8_t *data, size_t len);
+/* Statically verifies a `.entpkg` capability package archive (v1 or v2: wire
+ * integrity, canonical pkg_hash, capabilities, and optional PQ signature).
+ * Returns thread-local JSON trust report, or NULL with entelechy_open_error(). */
+const char *entelechy_verify_package_json(const uint8_t *data, size_t len);
+/* Verifies and extracts a `.entpkg` capability package archive (v1 or v2) into
+ * thread-local JSON `{"trust": ..., "files": [{"path", "text"|"bytes_base64"}]}`,
+ * or NULL with entelechy_open_error() on rejection. */
+const char *entelechy_extract_package_json(const uint8_t *data, size_t len);
 /* Packs, certifies IR proofs, and signs a live document-backed session into a
  * Post-Quantum `.entc` capsule using the keypair derived from `seed`. Writes
  * length to `*out_len` and returns thread-local bytes, or NULL on error. */

@@ -406,6 +406,60 @@ class SinglePlayer {
     }
   }
 
+  /// Verifies a single-file `.entpkg` Capability Package archive in WebAssembly
+  /// (`pkg_hash`, capability manifest, and optional NIST PQ signature), returning
+  /// `{ ok, trust, error, verifyMs }`.
+  static verifyPackage(runtime, packageBytes) {
+    const exports = runtime?.exports || runtime;
+    const t0 = performance.now();
+    if (typeof exports.entelechy_verify_package_json !== "function") {
+      return { ok: false, error: "this WebAssembly build lacks entelechy_verify_package_json", verifyMs: 0 };
+    }
+    const bytes = packageBytes instanceof Uint8Array ? packageBytes : new Uint8Array(packageBytes);
+    const ptr = exports.entelechy_alloc(bytes.length);
+    if (!ptr) return { ok: false, error: "out of WASM memory", verifyMs: performance.now() - t0 };
+    try {
+      new Uint8Array(exports.memory.buffer, ptr, bytes.length).set(bytes);
+      const resPtr = exports.entelechy_verify_package_json(ptr, bytes.length);
+      const verifyMs = performance.now() - t0;
+      if (!resPtr) {
+        return { ok: false, error: readText(exports, exports.entelechy_open_error()), verifyMs };
+      }
+      return { ok: true, trust: JSON.parse(readText(exports, resPtr)), verifyMs };
+    } catch (error) {
+      return { ok: false, error: error.message || String(error), verifyMs: performance.now() - t0 };
+    } finally {
+      exports.entelechy_free(ptr, bytes.length);
+    }
+  }
+
+  /// Verifies and extracts a single-file `.entpkg` Capability Package archive in
+  /// WebAssembly, returning `{ ok, trust, files, error, verifyMs }`.
+  static extractPackage(runtime, packageBytes) {
+    const exports = runtime?.exports || runtime;
+    const t0 = performance.now();
+    if (typeof exports.entelechy_extract_package_json !== "function") {
+      return { ok: false, error: "this WebAssembly build lacks entelechy_extract_package_json", verifyMs: 0 };
+    }
+    const bytes = packageBytes instanceof Uint8Array ? packageBytes : new Uint8Array(packageBytes);
+    const ptr = exports.entelechy_alloc(bytes.length);
+    if (!ptr) return { ok: false, error: "out of WASM memory", verifyMs: performance.now() - t0 };
+    try {
+      new Uint8Array(exports.memory.buffer, ptr, bytes.length).set(bytes);
+      const resPtr = exports.entelechy_extract_package_json(ptr, bytes.length);
+      const verifyMs = performance.now() - t0;
+      if (!resPtr) {
+        return { ok: false, error: readText(exports, exports.entelechy_open_error()), verifyMs };
+      }
+      const parsed = JSON.parse(readText(exports, resPtr));
+      return { ok: true, trust: parsed.trust, files: parsed.files || [], verifyMs };
+    } catch (error) {
+      return { ok: false, error: error.message || String(error), verifyMs: performance.now() - t0 };
+    } finally {
+      exports.entelechy_free(ptr, bytes.length);
+    }
+  }
+
   /// Deterministically derives a Post-Quantum public key + fingerprint from a
   /// 32-to-48-byte root seed using pure-Rust WASM (`entelechy-pq`).
   static pqDerive(runtime, seedBytes, suite = "ml-dsa-65") {

@@ -909,3 +909,84 @@ fn open_bundle_and_play_turn_surface_landing_and_turn_results() {
     unsafe { entelechy_ffi::entelechy_close(session) };
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn verify_and_extract_package_abi_handles_signed_v2_binary_assets_and_tamper() {
+    use entelechy_session::capsule::{PackageArchive, PackageMeta};
+    use entelechy_session::pq::{PqKeyPair, SuiteId};
+
+    let kp = PqKeyPair::from_seed(SuiteId::MlDsa65, &[0x5a; 48]);
+    let meta = PackageMeta {
+        name: "abi_organ".to_owned(),
+        edition: 2,
+        language: 1,
+        ir: 1,
+        capabilities: vec!["field.write".to_owned()],
+    };
+    let files = vec![
+        (
+            "package.esn".to_owned(),
+            b"package abi_organ@2 { language = 1; ir = 1; }\nuse \"k.ent\";\n".to_vec(),
+        ),
+        (
+            "k.ent".to_owned(),
+            b"kernel abi_organ.fill@1 { requires { field.write; } output result: Image; compute { return vec4(1.0); } }\n".to_vec(),
+        ),
+        ("data/lut.bin".to_owned(), vec![0u8, 1, 2, 255, 128, 42]),
+    ];
+    let archive = PackageArchive::pack(meta, files, Some(&kp)).expect("pack v2");
+    let wire = archive.encode();
+
+    let trust_ptr =
+        unsafe { entelechy_ffi::entelechy_verify_package_json(wire.as_ptr(), wire.len()) };
+    assert!(!trust_ptr.is_null(), "{}", unsafe {
+        str_of(entelechy_ffi::entelechy_open_error())
+    });
+    let trust_text = unsafe { str_of(trust_ptr) };
+    assert!(trust_text.contains("\"kind\":\"package\""), "{trust_text}");
+    assert!(
+        trust_text.contains("\"name\":\"abi_organ\""),
+        "{trust_text}"
+    );
+    assert!(trust_text.contains("\"signed\":true"), "{trust_text}");
+    assert!(
+        trust_text.contains("\"suite\":\"ml-dsa-65\""),
+        "{trust_text}"
+    );
+    assert!(
+        trust_text.contains(&kp.public.fingerprint()),
+        "{trust_text}"
+    );
+
+    let extracted_ptr =
+        unsafe { entelechy_ffi::entelechy_extract_package_json(wire.as_ptr(), wire.len()) };
+    assert!(!extracted_ptr.is_null(), "{}", unsafe {
+        str_of(entelechy_ffi::entelechy_open_error())
+    });
+    let extracted = unsafe { str_of(extracted_ptr) };
+    assert!(
+        extracted.contains("\"path\":\"package.esn\""),
+        "{extracted}"
+    );
+    assert!(
+        extracted.contains("\"text\":\"package abi_organ@2 {"),
+        "{extracted}"
+    );
+    assert!(
+        extracted.contains("\"path\":\"data/lut.bin\""),
+        "{extracted}"
+    );
+    assert!(
+        extracted.contains("\"bytes_base64\":\"AAEC/4Aq\""),
+        "{extracted}"
+    );
+
+    // Flipping a single byte must fail verification cleanly with error text.
+    let mut tampered = wire.clone();
+    let mid = tampered.len() / 2;
+    tampered[mid] ^= 0x01;
+    let bad =
+        unsafe { entelechy_ffi::entelechy_verify_package_json(tampered.as_ptr(), tampered.len()) };
+    assert!(bad.is_null());
+    assert!(!unsafe { str_of(entelechy_ffi::entelechy_open_error()) }.is_empty());
+}

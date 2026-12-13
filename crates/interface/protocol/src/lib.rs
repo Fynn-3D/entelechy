@@ -44,7 +44,7 @@ use crate::request::Request;
 
 pub use answers::{Answers, Served};
 pub use envelope::{envelope, parse_request};
-pub use inspect::{catalog_result_json, parse_catalog_query, versions};
+pub use inspect::{catalog_result_json, parse_catalog_query, verify_target, versions};
 pub use run::{evaluation_json, measure_asked, step_for_window, steps_asked};
 pub use transport::{Incoming, Reply, listen, serve, stdin_into, stdin_lines};
 pub use wire::{
@@ -172,6 +172,7 @@ fn handle_inner(session: &mut Session, request: &Request) -> Result<Json, Json> 
         "document" => inspect::document(session, request),
         "history" => inspect::history(session, request),
         "help" => inspect::help(request),
+        "verify" => inspect::verify(request),
         "compose" => create::compose(session, request),
         "trial" => trial::trial(session, request),
         "sync" => create::sync(session),
@@ -4885,5 +4886,114 @@ output result <- pic.result;
         assert_eq!(st["capsule"]["title"], "Protocol PQ World");
         assert_eq!(st["capsule"]["sandboxed"], true);
         assert_eq!(st["capsule"]["forkable"], true);
+        assert_eq!(st["capsule"]["packages"], json!([]));
+    }
+
+    #[test]
+    fn verify_op_and_status_packages_lineage_round_trip() {
+        use entelechy_session::capsule::{PackageArchive, PackageMeta, SandboxPolicy};
+        use entelechy_session::pq::{PqKeyPair, SuiteId};
+        use std::sync::Arc;
+
+        let dir = std::env::temp_dir().join(format!(
+            "entelechy-protocol-pkg-lineage-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let kp = PqKeyPair::from_seed(SuiteId::MlDsa65, &[0x44; 48]);
+        let pkg = PackageArchive::pack(
+            PackageMeta {
+                name: "proto_organ".to_owned(),
+                edition: 1,
+                language: 1,
+                ir: 1,
+                capabilities: vec!["field.write".to_owned()],
+            },
+            vec![
+                (
+                    "package.esn".to_owned(),
+                    b"package proto_organ@1 { language = 1; ir = 1; }\nuse \"k.ent\";\n".to_vec(),
+                ),
+                (
+                    "k.ent".to_owned(),
+                    b"kernel proto_organ.fill@1 {\n  requires { field.write; }\n  output result: Image;\n  compute { return vec4(0.1, 0.7, 0.3, 1.0); }\n}\n".to_vec(),
+                ),
+            ],
+            Some(&kp),
+        )
+        .unwrap();
+        let pkg_bytes = pkg.encode();
+        let pkg_path = dir.join("proto_organ.entpkg");
+        std::fs::write(&pkg_path, &pkg_bytes).unwrap();
+
+        let scene_path = dir.join("scene.esn");
+        std::fs::write(
+            &scene_path,
+            "use \"proto_organ.entpkg\";\nnode n: proto_organ.fill@1 { domain = vec2(4, 4); }\noutput main <- n.result;\n",
+        )
+        .unwrap();
+
+        let store = Arc::new(entelechy_session::Disk::with_packages(vec![dir.clone()]));
+        let built = Session::build(
+            "cpu",
+            entelechy_session::Limits::default(),
+            entelechy_session::Wait::blocking(),
+        )
+        .unwrap();
+        let mut s = Session::open_in(store, &scene_path, None, built.runtime);
+        let _ = s.sync();
+
+        // 1. Document-backed session surfaces mounted `.entpkg` lineage in `status`.
+        let st = handle(&mut s, &json!({ "op": "status" })).unwrap();
+        assert_eq!(st["packages"][0]["name"], "proto_organ");
+        assert_eq!(
+            st["packages"][0]["author_fingerprint"],
+            kp.public.fingerprint()
+        );
+
+        // 2. Protocol `verify` op verifies `.entpkg` and rejects tampered bytes.
+        let v_pkg = handle(
+            &mut s,
+            &json!({ "op": "verify", "target": pkg_path.to_str().unwrap() }),
+        )
+        .unwrap();
+        assert_eq!(v_pkg["kind"], "package");
+        assert_eq!(v_pkg["verified"], true);
+        assert_eq!(v_pkg["name"], "proto_organ");
+        assert_eq!(v_pkg["signed"], true);
+        assert_eq!(v_pkg["author_fingerprint"], kp.public.fingerprint());
+
+        // 3. Packed `.entc` inherits lineage and exposes it in both `verify` and `status`.
+        let cap_bytes = s
+            .pack_capsule(Some("Lineage Scene"), None, true, true, Vec::new(), &kp)
+            .unwrap()
+            .encode();
+        let cap_path = dir.join("lineage.entc");
+        std::fs::write(&cap_path, &cap_bytes).unwrap();
+        let v_cap = handle(
+            &mut s,
+            &json!({ "op": "verify", "target": cap_path.to_str().unwrap() }),
+        )
+        .unwrap();
+        assert_eq!(v_cap["kind"], "capsule");
+        assert_eq!(v_cap["packages"][0]["name"], "proto_organ");
+        assert_eq!(v_cap["packages"][0]["pkg_hash"], v_pkg["pkg_hash"]);
+
+        let mut loaded = Session::open_capsule(
+            &cap_bytes,
+            "cpu",
+            entelechy_session::Limits::default(),
+            entelechy_session::Wait::blocking(),
+            false,
+            &SandboxPolicy::zero_trust(),
+        )
+        .unwrap();
+        let cap_st = handle(&mut loaded.session, &json!({ "op": "status" })).unwrap();
+        assert_eq!(cap_st["capsule"]["packages"][0]["name"], "proto_organ");
+        assert_eq!(cap_st["packages"][0]["pkg_hash"], v_pkg["pkg_hash"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

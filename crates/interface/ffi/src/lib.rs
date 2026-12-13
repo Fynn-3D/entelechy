@@ -1353,6 +1353,183 @@ pub unsafe extern "C" fn entelechy_verify_capsule_json(
     }
 }
 
+fn format_package_trust_json(
+    trust: &entelechy_session::capsule::PackageTrust,
+    size_bytes: usize,
+) -> String {
+    let mut out = String::with_capacity(512);
+    out.push_str("{\"kind\":\"package\",\"verified\":true,\"format_version\":");
+    out.push_str(&trust.format_version.to_string());
+    out.push_str(",\"name\":");
+    push_json_str(&mut out, &trust.name);
+    out.push_str(",\"edition\":");
+    out.push_str(&trust.edition.to_string());
+    out.push_str(",\"language\":");
+    out.push_str(&trust.language.to_string());
+    out.push_str(",\"ir\":");
+    out.push_str(&trust.ir.to_string());
+    out.push_str(",\"pkg_hash\":");
+    push_json_str(&mut out, &trust.pkg_hash_hex());
+    out.push_str(",\"uri\":");
+    push_json_str(&mut out, &trust.uri());
+    out.push_str(",\"capabilities\":[");
+    for (i, cap) in trust.capabilities.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        push_json_str(&mut out, cap);
+    }
+    out.push_str("],\"file_count\":");
+    out.push_str(&trust.file_count.to_string());
+    out.push_str(",\"compressed\":");
+    out.push_str(if trust.compressed { "true" } else { "false" });
+    out.push_str(",\"signed\":");
+    out.push_str(if trust.is_signed() { "true" } else { "false" });
+    out.push_str(",\"suite\":");
+    match trust.suite {
+        Some(suite) => push_json_str(&mut out, suite.name()),
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"standard\":");
+    match trust.suite {
+        Some(suite) => push_json_str(&mut out, suite.standard()),
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"author_fingerprint\":");
+    match &trust.author_fingerprint {
+        Some(fp) => push_json_str(&mut out, fp),
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"author_pubkey\":");
+    match &trust.author_pubkey {
+        Some(pk) => push_json_str(&mut out, &pk.encode_text()),
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"size_bytes\":");
+    out.push_str(&size_bytes.to_string());
+    out.push('}');
+    out
+}
+
+fn is_text_package_file(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".ent")
+        || lower.ends_with(".esn")
+        || lower.ends_with(".csv")
+        || lower.ends_with(".json")
+        || lower.ends_with(".md")
+        || lower.ends_with(".txt")
+        || lower.ends_with(".replay")
+}
+
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b2 & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// Statically verifies a raw `.entpkg` Capability Package archive (v1 or v2):
+/// validates wire integrity, decompresses v2 payload, re-derives canonical
+/// `pkg_hash`, and checks any attached NIST FIPS 204/205 Post-Quantum
+/// signature. Returns a thread-local JSON trust report on success, or NULL
+/// with `entelechy_open_error()` set on rejection.
+///
+/// # Safety
+/// `data` points to `len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn entelechy_verify_package_json(
+    data: *const u8,
+    len: usize,
+) -> *const c_char {
+    let res = catch_unwind(AssertUnwindSafe(|| -> Result<String, String> {
+        if data.is_null() || len == 0 {
+            return Err("package archive bytes are empty".to_owned());
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(data, len) };
+        if !entelechy_session::capsule::is_package_archive_bytes(bytes) {
+            return Err("bytes are not an Entelechy .entpkg capability package archive".to_owned());
+        }
+        let verified = entelechy_session::capsule::PackageArchive::verify(bytes)?;
+        Ok(format_package_trust_json(&verified.trust, bytes.len()))
+    }));
+    match res {
+        Ok(Ok(json)) => store_pq_text(json),
+        Ok(Err(err)) => fail_pq_null(err),
+        Err(_) => fail_pq_null("panic while verifying .entpkg package".to_owned()),
+    }
+}
+
+/// Verifies and extracts a raw `.entpkg` Capability Package archive (v1 or v2),
+/// returning a thread-local JSON object `{"trust": ..., "files": [...]}` where
+/// each file carries `{"path", "text"}` for UTF-8 text files or
+/// `{"path", "bytes_base64"}` for binary assets, or NULL with
+/// `entelechy_open_error()` set on rejection.
+///
+/// # Safety
+/// `data` points to `len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn entelechy_extract_package_json(
+    data: *const u8,
+    len: usize,
+) -> *const c_char {
+    let res = catch_unwind(AssertUnwindSafe(|| -> Result<String, String> {
+        if data.is_null() || len == 0 {
+            return Err("package archive bytes are empty".to_owned());
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(data, len) };
+        if !entelechy_session::capsule::is_package_archive_bytes(bytes) {
+            return Err("bytes are not an Entelechy .entpkg capability package archive".to_owned());
+        }
+        let verified = entelechy_session::capsule::PackageArchive::verify(bytes)?;
+        let trust_json = format_package_trust_json(&verified.trust, bytes.len());
+        let mut out = String::with_capacity(trust_json.len() + bytes.len() * 2 + 128);
+        out.push_str("{\"trust\":");
+        out.push_str(&trust_json);
+        out.push_str(",\"files\":[");
+        for (i, (rel, raw)) in verified.files.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"path\":");
+            push_json_str(&mut out, rel);
+            if is_text_package_file(rel)
+                && let Ok(text) = std::str::from_utf8(raw)
+            {
+                out.push_str(",\"text\":");
+                push_json_str(&mut out, text);
+            } else {
+                out.push_str(",\"bytes_base64\":");
+                push_json_str(&mut out, &encode_base64(raw));
+            }
+            out.push('}');
+        }
+        out.push_str("]}");
+        Ok(out)
+    }));
+    match res {
+        Ok(Ok(json)) => store_pq_text(json),
+        Ok(Err(err)) => fail_pq_null(err),
+        Err(_) => fail_pq_null("panic while extracting .entpkg package".to_owned()),
+    }
+}
+
 /// Compiles, certifies IR proofs, and signs the live document-backed `session`
 /// into a Post-Quantum `.entc` World Capsule using the keypair derived from
 /// `seed`. Writes the byte length to `*out_len` and returns a thread-local

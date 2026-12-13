@@ -474,7 +474,7 @@ pub fn operations() -> Vec<Operation> {
             "status",
             "The session at a glance.",
             vec![],
-            "backend, scene, watched, kernels (published Kernels), natives (the backend's native operations), nodes, loaded (whether a scene is), refused (why not, when not), failing (why the last frame failed, or null), revision (moved by every change but running), frame (the frames committed since that revision), fusion, grants, memory (`used` and `budget`, the Host's bytes; `cold`, the nodes whose outputs are let go, made again when read; where the bytes are: `host`, `device`, `kept` (resident Fields' Host copies), `spare`, `loose` (Fields nothing holds), `backends` (what each keeps of its own) and `top`, the largest Fields with what holds each), last_frame (read-only facts from the latest frame: `frame_ms`, `nodes_ms`, `device_ms`, `uploaded_bytes`, `downloaded_bytes`, `fused_groups`, `refused`, and per-node `nodes` sorted slowest-first; null before the first frame), ir_cache (process-wide validated IR cache counters: `entries`, `memory_hits`, `disk_hits`, `misses`, `pack_seeded`), prepared_cache (semantic `IrHash` backend pipeline dedup counters: `hits`, `misses`, `main_entries`, `ordered_entries`), universe (when multiverse is active: `head_branch`, `head_node`, `world_hash`, `branches`, `nodes`, optional `stage`), organ (when mounted over an organ overlay: `id`, `title`, `source`, `base_files_count`, `editable_defaults`, `overlay_files`, optional `guide`, and optional `seeded_ir_modules`), capsule (when running a verified Post-Quantum `.entc` World Capsule: `suite`, `standard`, `author_fingerprint`, `world_hash`, `uri`, `parent_world_hash`, `title`, `capabilities`, `max_budget`, `ir_modules`, `proof_count`, `forkable`, `source_count`, `sandboxed`), forked_from (optional `ent://<world_hash>` when forked from a verified capsule), attention (when served from a live Player window: `window`, `output`, `scale`, `focused`, `paused`, `hud`, `preview`, `pointer`, `pointer_uv`, `last_click`, `last_drag`, `active_age_s`, `pen_active`, `pen_color`, `stroke_count`, `last_stroke`, `seq`, `mark`), versions (`entelechy`, `api`, `language`, `ir`, `package`)",
+            "backend, scene, watched, kernels (published Kernels), natives (the backend's native operations), nodes, loaded (whether a scene is), refused (why not, when not), failing (why the last frame failed, or null), revision (moved by every change but running), frame (the frames committed since that revision), fusion, grants, memory (`used` and `budget`, the Host's bytes; `cold`, the nodes whose outputs are let go, made again when read; where the bytes are: `host`, `device`, `kept` (resident Fields' Host copies), `spare`, `loose` (Fields nothing holds), `backends` (what each keeps of its own) and `top`, the largest Fields with what holds each), last_frame (read-only facts from the latest frame: `frame_ms`, `nodes_ms`, `device_ms`, `uploaded_bytes`, `downloaded_bytes`, `fused_groups`, `refused`, and per-node `nodes` sorted slowest-first; null before the first frame), ir_cache (process-wide validated IR cache counters: `entries`, `memory_hits`, `disk_hits`, `misses`, `pack_seeded`), prepared_cache (semantic `IrHash` backend pipeline dedup counters: `hits`, `misses`, `main_entries`, `ordered_entries`), universe (when multiverse is active: `head_branch`, `head_node`, `world_hash`, `branches`, `nodes`, optional `stage`), organ (when mounted over an organ overlay: `id`, `title`, `source`, `base_files_count`, `editable_defaults`, `overlay_files`, optional `guide`, and optional `seeded_ir_modules`), capsule (when running a verified Post-Quantum `.entc` World Capsule: `suite`, `standard`, `author_fingerprint`, `world_hash`, `uri`, `parent_world_hash`, `title`, `capabilities`, `max_budget`, `ir_modules`, `proof_count`, `packages`, `forkable`, `source_count`, `sandboxed`), packages (optional cryptographic `.entpkg` dependency lineage used by the active scene or capsule: `name`, `edition`, `pkg_hash`, `uri`, `author_fingerprint`, `author_pubkey`), forked_from (optional `ent://<world_hash>` when forked from a verified capsule), attention (when served from a live Player window: `window`, `output`, `scale`, `focused`, `paused`, `hud`, `preview`, `pointer`, `pointer_uv`, `last_click`, `last_drag`, `active_age_s`, `pen_active`, `pen_color`, `stroke_count`, `last_stroke`, `seq`, `mark`), versions (`entelechy`, `api`, `language`, `ir`, `package`)",
         ),
         op(
             "kernels",
@@ -1485,6 +1485,23 @@ pub fn operations() -> Vec<Operation> {
                 ),
             ],
             "window (bool), window_size, output_size, scale, focused, paused, time, hud, preview, pointer_mode, pointer, dwell_s, buttons, keys, dragging, last_click, last_drag, last_wheel, last_key, active_age_s, pen_active, pen_color, strokes, optional `strokes_cleared`, seq, recent, mark, optional `universe` / `universe_node` / `world_hash_short` / `stage`, optional `probe` (`pixel`, `rgba`, `srgb8`, `hex`, `stroke_id`, `region`, `nodes`), and optional `crop` (`width`, `height`, `origin`, `center`, `strokes_drawn`, `format`: \"png\", `data`)",
+        ),
+        op(
+            "verify",
+            "Cryptographically verifies a `.entc` World Capsule, `.entpkg` Capability Package archive, or `.entattest` Execution Attestation, optionally caching verified capsules and packages locally.",
+            vec![
+                needs(
+                    "target",
+                    Ty::Str,
+                    "local path, `ent://<world_hash>`, `entpkg://<pkg_hash>`, or `http(s)://...` URL",
+                ),
+                may(
+                    "cache",
+                    Ty::Bool,
+                    "also store a verified `.entc` capsule or `.entpkg` package in the local CAS and mounted shelf (default false)",
+                ),
+            ],
+            "kind (`capsule` | `package` | `attestation`), verified, cryptographic identity (`world_hash`/`pkg_hash`, `uri`, `suite`, `author_fingerprint`), declared `capabilities`, `.entc` `proofs` and `packages` lineage, and optional `cached_path` / `cached_shelf` when `cache: true`",
         ),
         op(
             "quit",

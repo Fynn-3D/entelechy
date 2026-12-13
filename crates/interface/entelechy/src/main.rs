@@ -61,6 +61,7 @@ fn main() -> ExitCode {
         Some("keygen") => entelechy::pq_cmd::keygen(&args[1..]),
         Some("capsule") => entelechy::pq_cmd::capsule(&args[1..]),
         Some("verify") => entelechy::pq_cmd::verify(&args[1..]),
+        Some("install") => entelechy::pq_cmd::install(&args[1..]),
         Some("attest") => entelechy::pq_cmd::attest(&args[1..]),
         Some("help") => help(&args[1..]),
         Some("version") => {

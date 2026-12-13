@@ -8,7 +8,7 @@ use entelechy_session::capsule::attest::{
     ExecutionAttestation, attest_replay, verify_replay_attestation,
 };
 use entelechy_session::capsule::transport::{
-    FetchOutcome, PackageUri, WorldUri, cache_put, fetch_capsule, fetch_package,
+    FetchOutcome, PackageUri, WorldUri, cache_put, fetch_capsule, fetch_package, pkg_cache_put,
 };
 use entelechy_session::capsule::{
     Capsule, PackageArchive, SandboxPolicy, is_capsule_bytes, is_package_archive_bytes,
@@ -246,12 +246,13 @@ fn default_capsule_out(scene: &Path) -> PathBuf {
     PathBuf::from(format!("{stem}.entc"))
 }
 
-/// Runs `entelechy verify <capsule.entc|ent://hash|http(s)://...|file.entattest> ...`.
+/// Runs `entelechy verify <capsule.entc|pkg.entpkg|ent://hash|entpkg://hash|http(s)://...|file.entattest> ...`.
 pub fn verify(args: &[String]) -> Result<(), String> {
     let mut target: Option<String> = None;
     let mut replay_path: Option<PathBuf> = None;
     let mut backend = "jit".to_owned();
     let mut as_json = false;
+    let mut store_in_cache = false;
 
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -274,6 +275,7 @@ pub fn verify(args: &[String]) -> Result<(), String> {
                 backend = b.clone();
             }
             "--json" => as_json = true,
+            "--cache" => store_in_cache = true,
             other if !other.starts_with("--") => {
                 if target.is_some() {
                     return Err(format!("verify takes one target, found extra `{other}`"));
@@ -312,9 +314,15 @@ pub fn verify(args: &[String]) -> Result<(), String> {
             return Err("--replay applies to `.entattest` files, not `.entpkg` packages".into());
         }
         let verified = PackageArchive::verify(&bytes)?;
+        let (cached_hash, cached_shelf) = if store_in_cache {
+            let (h, s) = pkg_cache_put(&verified, &bytes)?;
+            (Some(h), s)
+        } else {
+            (None, None)
+        };
         let t = &verified.trust;
         if as_json {
-            let obj = serde_json::json!({
+            let mut obj = serde_json::json!({
                 "kind": "package",
                 "verified": true,
                 "format_version": t.format_version,
@@ -333,6 +341,12 @@ pub fn verify(args: &[String]) -> Result<(), String> {
                 "author_fingerprint": t.author_fingerprint,
                 "author_pubkey": t.author_pubkey.as_ref().map(|pk| pk.encode_text()),
             });
+            if let Some(p) = &cached_hash {
+                obj["cached_path"] = serde_json::json!(p.display().to_string());
+            }
+            if let Some(s) = &cached_shelf {
+                obj["cached_shelf"] = serde_json::json!(s.display().to_string());
+            }
             println!(
                 "{}",
                 serde_json::to_string_pretty(&obj).map_err(|e| e.to_string())?
@@ -359,6 +373,12 @@ pub fn verify(args: &[String]) -> Result<(), String> {
             println!("capabilities:{}", format_list(&t.capabilities));
             println!("files:        {}", t.file_count);
             println!("compressed:   {}", t.compressed);
+            if let Some(p) = &cached_hash {
+                println!("cached-hash:  {}", p.display());
+            }
+            if let Some(s) = &cached_shelf {
+                println!("cached-shelf: {}", s.display());
+            }
         }
         return Ok(());
     }
@@ -368,6 +388,11 @@ pub fn verify(args: &[String]) -> Result<(), String> {
             return Err("--replay applies to `.entattest` files, not `.entc` capsules".into());
         }
         let mut verified = Capsule::verify(&bytes)?;
+        let cached_at = if store_in_cache {
+            Some(cache_put(&verified, &bytes)?)
+        } else {
+            None
+        };
         let policy = SandboxPolicy::zero_trust();
         let zero_trust_check =
             entelechy_session::capsule::enforce_limits(&policy, &mut verified, Limits::default());
@@ -408,7 +433,7 @@ pub fn verify(args: &[String]) -> Result<(), String> {
                     })
                 })
                 .collect();
-            let obj = serde_json::json!({
+            let mut obj = serde_json::json!({
                 "kind": "capsule",
                 "verified": true,
                 "suite": t.suite.name(),
@@ -430,6 +455,9 @@ pub fn verify(args: &[String]) -> Result<(), String> {
                 "zero_trust_ok": zero_trust_ok,
                 "zero_trust_note": zero_trust_note,
             });
+            if let Some(c) = &cached_at {
+                obj["cached_path"] = serde_json::json!(c.display().to_string());
+            }
             println!(
                 "{}",
                 serde_json::to_string_pretty(&obj).map_err(|e| e.to_string())?
@@ -468,8 +496,18 @@ pub fn verify(args: &[String]) -> Result<(), String> {
             }
             println!("forkable:     {} ({} sources)", t.forkable, t.source_count);
             println!("zero-trust:   {zero_trust_note}");
+            if let Some(c) = &cached_at {
+                println!("cached:       {}", c.display());
+            }
         }
         return Ok(());
+    }
+
+    if store_in_cache {
+        return Err(
+            "--cache applies to `.entc` capsules and `.entpkg` packages, not `.entattest` files"
+                .into(),
+        );
     }
 
     // Otherwise check whether the file is a `.entattest` text attestation.
@@ -623,6 +661,103 @@ pub fn attest(args: &[String]) -> Result<(), String> {
             encode_hex(&attestation.end_state_hash)
         );
         println!("wrote:          {}", out.display());
+    }
+    Ok(())
+}
+
+/// Runs `entelechy install <pkg.entpkg|entpkg://hash|http(s)://...> [--json]`.
+pub fn install(args: &[String]) -> Result<(), String> {
+    let mut target: Option<String> = None;
+    let mut as_json = false;
+
+    for arg in args {
+        match arg.as_str() {
+            "--json" => as_json = true,
+            other if !other.starts_with("--") => {
+                if target.is_some() {
+                    return Err(format!("install takes one target, found extra `{other}`"));
+                }
+                target = Some(other.to_owned());
+            }
+            other => return Err(format!("unexpected argument `{other}`")),
+        }
+    }
+
+    let target = target.ok_or_else(|| {
+        "install needs a `<pkg.entpkg>`, `entpkg://<hash>`, or `http(s)://...` target".to_owned()
+    })?;
+
+    let uri = PackageUri::parse(&target)?;
+    let bytes = match fetch_package(&uri)? {
+        FetchOutcome::Ready(bytes) => bytes,
+        FetchOutcome::PaymentRequired(challenge) => return Err(challenge.summary()),
+    };
+    if !is_package_archive_bytes(&bytes) {
+        return Err(format!(
+            "`{target}` is not an Entelechy `.entpkg` capability package archive"
+        ));
+    }
+    let verified = PackageArchive::verify(&bytes)?;
+    if verified.trust.name.is_empty() {
+        return Err(
+            "cannot install an unnamed legacy v1 `.entpkg` archive; repack it with `entelechy pack`"
+                .into(),
+        );
+    }
+
+    let (cached_hash, cached_shelf) = pkg_cache_put(&verified, &bytes)?;
+    let shelf = cached_shelf
+        .ok_or_else(|| "installed package could not be mounted on the local shelf".to_owned())?;
+    let t = &verified.trust;
+    let use_stmt = format!("use \"{}.entpkg\";", t.name);
+
+    if as_json {
+        let obj = serde_json::json!({
+            "kind": "package",
+            "installed": true,
+            "verified": true,
+            "format_version": t.format_version,
+            "name": t.name,
+            "edition": t.edition,
+            "language": t.language,
+            "ir": t.ir,
+            "pkg_hash": t.pkg_hash_hex(),
+            "uri": t.uri(),
+            "capabilities": t.capabilities,
+            "file_count": t.file_count,
+            "bytes": bytes.len(),
+            "compressed": t.compressed,
+            "signed": t.is_signed(),
+            "suite": t.suite.map(|s| s.name()),
+            "standard": t.suite.map(|s| s.standard()),
+            "author_fingerprint": t.author_fingerprint,
+            "author_pubkey": t.author_pubkey.as_ref().map(|pk| pk.encode_text()),
+            "use": use_stmt,
+            "cached_path": cached_hash.display().to_string(),
+            "shelf_path": shelf.display().to_string(),
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&obj).map_err(|e| e.to_string())?
+        );
+    } else {
+        if t.is_signed() {
+            println!("INSTALLED PQ CAPABILITY PACKAGE");
+        } else {
+            println!("INSTALLED CAPABILITY PACKAGE (UNSIGNED)");
+        }
+        println!("package:      {}@{}", t.name, t.edition);
+        println!("pkg-hash:     {}", t.pkg_hash_hex());
+        println!("uri:          {}", t.uri());
+        if let (Some(suite), Some(fp)) = (t.suite, &t.author_fingerprint) {
+            println!("suite:        {} ({})", suite.name(), suite.standard());
+            println!("author:       {fp}");
+        }
+        println!("capabilities:{}", format_list(&t.capabilities));
+        println!("files:        {} ({} bytes)", t.file_count, bytes.len());
+        println!("shelf:        {}", shelf.display());
+        println!("cas:          {}", cached_hash.display());
+        println!("use:          {use_stmt}");
     }
     Ok(())
 }
