@@ -474,7 +474,7 @@ pub fn operations() -> Vec<Operation> {
             "status",
             "The session at a glance.",
             vec![],
-            "backend, scene, watched, kernels (published Kernels), natives (the backend's native operations), nodes, loaded (whether a scene is), refused (why not, when not), failing (why the last frame failed, or null), revision (moved by every change but running), frame (the frames committed since that revision), fusion, grants, memory (`used` and `budget`, the Host's bytes; `cold`, the nodes whose outputs are let go, made again when read; where the bytes are: `host`, `device`, `kept` (resident Fields' Host copies), `spare`, `loose` (Fields nothing holds), `backends` (what each keeps of its own) and `top`, the largest Fields with what holds each), last_frame (read-only facts from the latest frame: `frame_ms`, `nodes_ms`, `device_ms`, `uploaded_bytes`, `downloaded_bytes`, `fused_groups`, `refused`, and per-node `nodes` sorted slowest-first; null before the first frame), ir_cache (process-wide validated IR cache counters: `entries`, `memory_hits`, `disk_hits`, `misses`, `pack_seeded`), prepared_cache (semantic `IrHash` backend pipeline dedup counters: `hits`, `misses`, `main_entries`, `ordered_entries`), universe (when multiverse is active: `head_branch`, `head_node`, `world_hash`, `branches`, `nodes`, optional `stage`), organ (when mounted over an organ overlay: `id`, `title`, `source`, `base_files_count`, `editable_defaults`, `overlay_files`, optional `guide`, and optional `seeded_ir_modules`), capsule (when running a verified Post-Quantum `.entc` World Capsule: `suite`, `standard`, `author_fingerprint`, `world_hash`, `uri`, `parent_world_hash`, `title`, `capabilities`, `max_budget`, `ir_modules`, `proof_count`, `packages`, `forkable`, `source_count`, `sandboxed`), packages (optional cryptographic `.entpkg` dependency lineage used by the active scene or capsule: `name`, `edition`, `pkg_hash`, `uri`, `author_fingerprint`, `author_pubkey`), forked_from (optional `ent://<world_hash>` when forked from a verified capsule), attention (when served from a live Player window: `window`, `output`, `scale`, `focused`, `paused`, `hud`, `preview`, `pointer`, `pointer_uv`, `last_click`, `last_drag`, `active_age_s`, `pen_active`, `pen_color`, `stroke_count`, `last_stroke`, `seq`, `mark`), versions (`entelechy`, `api`, `language`, `ir`, `package`)",
+            "backend, scene, watched, kernels (published Kernels), natives (the backend's native operations), nodes, loaded (whether a scene is), refused (why not, when not), failing (why the last frame failed, or null), revision (moved by every change but running), frame (the frames committed since that revision), fusion, grants, memory (`used` and `budget`, the Host's bytes; `cold`, the nodes whose outputs are let go, made again when read; where the bytes are: `host`, `device`, `kept` (resident Fields' Host copies), `spare`, `loose` (Fields nothing holds), `backends` (what each keeps of its own) and `top`, the largest Fields with what holds each), last_frame (read-only facts from the latest frame: `frame_ms`, `nodes_ms`, `device_ms`, `device` (`clocked`, `source`: `\"gpu_timestamp\"` | `\"queue_wait\"`, `frame`, `busy_ms`, `between_ms`), `bottleneck` (top node + `gpu_millis`/`millis`/`share_pct`), `uploaded_bytes`, `downloaded_bytes`, `fused_groups`, `refused`, and per-node `nodes` sorted slowest-first with `gpu_millis` & `share_pct`; null before the first frame), ir_cache (process-wide validated IR cache counters: `entries`, `memory_hits`, `disk_hits`, `misses`, `pack_seeded`), prepared_cache (semantic `IrHash` backend pipeline dedup counters: `hits`, `misses`, `main_entries`, `ordered_entries`), universe (when multiverse is active: `head_branch`, `head_node`, `world_hash`, `branches`, `nodes`, optional `stage`), organ (when mounted over an organ overlay: `id`, `title`, `source`, `base_files_count`, `editable_defaults`, `overlay_files`, optional `guide`, and optional `seeded_ir_modules`), capsule (when running a verified Post-Quantum `.entc` World Capsule: `suite`, `standard`, `author_fingerprint`, `world_hash`, `uri`, `parent_world_hash`, `title`, `capabilities`, `max_budget`, `ir_modules`, `proof_count`, `packages`, `forkable`, `source_count`, `sandboxed`), packages (optional cryptographic `.entpkg` dependency lineage used by the active scene or capsule: `name`, `edition`, `pkg_hash`, `uri`, `author_fingerprint`, `author_pubkey`), forked_from (optional `ent://<world_hash>` when forked from a verified capsule), attention (when served from a live Player window: `window`, `output`, `scale`, `focused`, `paused`, `hud`, `preview`, `pointer`, `pointer_uv`, `last_click`, `last_drag`, `active_age_s`, `pen_active`, `pen_color`, `stroke_count`, `last_stroke`, `seq`, `visual_seq`, `visual_reason`, `resting`, `mark`), versions (`entelechy`, `api`, `language`, `ir`, `package`)",
         ),
         op(
             "kernels",
@@ -738,16 +738,35 @@ pub fn operations() -> Vec<Operation> {
         ),
         op(
             "publish",
-            "Compiles, validates and prepares a Kernel, then swaps it in whole; answered once it stands. The running world changes, not a file: the document it came from is left as it is.",
+            "Compiles, validates and prepares one Kernel (`source`) or several Kernels atomically (`sources`), then swaps them in whole; answered once they stand. With `sources`, every Kernel compiles, prepares, and passes `expect` before any swaps (all land in one revision or none do, avoiding transient interface mismatches). The running world changes, not a file: use `compose({ documents: [...] })` or `save` to persist to disk.",
             vec![
-                needs("source", Ty::Str, "a document with one Kernel"),
+                may(
+                    "source",
+                    Ty::Str,
+                    "a document with one Kernel (single publish)",
+                ),
+                may(
+                    "sources",
+                    Ty::List(Box::new(Ty::Either(vec![
+                        Ty::Str,
+                        Ty::Record(vec![
+                            needs("source", Ty::Str, "a document with one Kernel"),
+                            may(
+                                "expect",
+                                Ty::Either(vec![Ty::Words(&["absent", "any"]), Ty::Int]),
+                                "optional per-Kernel expectation (`absent`, generation number, or `any`)",
+                            ),
+                        ]),
+                    ]))),
+                    "non-empty list of Kernel source strings or `{source, expect?}` entries swapped atomically as one revision",
+                ),
                 may(
                     "expect",
                     Ty::Either(vec![Ty::Words(&["absent", "any"]), Ty::Int]),
-                    "`absent` for a new Kernel, a generation `kernels` answered, or `any`; `any` when not given",
+                    "`absent` for a new Kernel, a generation `kernels` answered, or `any`; `any` when not given (also serves as default for `sources` entries without `expect`)",
                 ),
             ],
-            "id, generation; and when it computes a `<~` port's initial source, `keeps` (those `node.port`s, which keep what they committed) and `reset` (the requests that start them from the new law)",
+            "id, generation (or `atomic`, `count`, `published: [{ id, generation, keeps?, reset? }]` for `sources`); and when any Kernel computes a `<~` port's initial source, `keeps` and `reset`",
         ),
         op(
             "retire",
@@ -1405,6 +1424,21 @@ pub fn operations() -> Vec<Operation> {
                     "only return `recent` interaction events with sequence number greater than `since`",
                 ),
                 may(
+                    "since_visual",
+                    Ty::Int,
+                    "visual-change sequence watermark (from previous `visual_seq`); used with `include_frame: \"if_changed\"` and `watch_ms` to skip unchanged frames",
+                ),
+                may(
+                    "include_frame",
+                    Ty::Either(vec![Ty::Bool, Ty::Words(&["if_changed"])]),
+                    "attach the live viewport PNG (`true`, or `\"if_changed\"` to emit PNG only when `seq > since` or `visual_seq > since_visual`) with active Atom Pen strokes burned in and luma/nonfinite telemetry",
+                ),
+                may(
+                    "watch_ms",
+                    Ty::Int,
+                    "wait up to this many milliseconds (0..=5000) on an attached live Player until a new human interaction (`seq > since`) or visual frame change (`visual_seq > since_visual`) arrives, then return immediately",
+                ),
+                may(
                     "probe",
                     Ty::Bool,
                     "sample exact RGBA/sRGB/hex pixel color at the resolved focus point (default false)",
@@ -1484,7 +1518,7 @@ pub fn operations() -> Vec<Operation> {
                     "place a live Solar-Gold visual reticle on the Player overlay, or `null` to clear it",
                 ),
             ],
-            "window (bool), window_size, output_size, scale, focused, paused, time, hud, preview, pointer_mode, pointer, dwell_s, buttons, keys, dragging, last_click, last_drag, last_wheel, last_key, active_age_s, pen_active, pen_color, strokes, optional `strokes_cleared`, seq, recent, mark, optional `universe` / `universe_node` / `world_hash_short` / `stage`, optional `probe` (`pixel`, `rgba`, `srgb8`, `hex`, `stroke_id`, `region`, `nodes`), and optional `crop` (`width`, `height`, `origin`, `center`, `strokes_drawn`, `format`: \"png\", `data`)",
+            "window (bool), window_size, output_size, scale, focused, paused, time, hud, preview, pointer_mode, pointer, dwell_s, buttons, keys, dragging, last_click, last_drag, last_wheel, last_key, active_age_s, pen_active, pen_color, strokes, optional `strokes_cleared`, seq, visual_seq, visual_reason, resting, recent, mark, optional `universe` / `universe_node` / `world_hash_short` / `stage`, optional `probe` (`pixel`, `rgba`, `srgb8`, `hex`, `stroke_id`, `region`, `nodes`), optional `crop` (`width`, `height`, `origin`, `center`, `strokes_drawn`, `format`: \"png\", `data`), and optional `frame` (`width`, `height`, `visual_seq`, `luma_mean`, `nonfinite_count`, `strokes_drawn?`, `format`: \"png\", `data`, or `{ unchanged: true }`)",
         ),
         op(
             "verify",

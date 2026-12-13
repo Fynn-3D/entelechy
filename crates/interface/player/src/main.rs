@@ -636,6 +636,9 @@ impl StageEnv {
 
         let mut play = Play::new(clock);
         play.set_stage_card(Some(self.empty_card(None)));
+        if self.serve {
+            play.set_always_clocked(&mut session, true);
+        }
         if keep_hud {
             play.set_hud(&mut session, true);
         }
@@ -748,6 +751,7 @@ impl StageEnv {
         label: Option<PathBuf>,
     ) -> Result<PendingLoad, String> {
         let warm = Arc::clone(&self.warm);
+        let serve = self.serve;
         let requested_limits = self.base_options.limits;
         let progress = Progress::default();
         let fusing = Arc::new(AtomicBool::new(false));
@@ -815,6 +819,9 @@ impl StageEnv {
                     let _ = session.set_overlap(false);
                     session.reset_state();
                     session.set_background(true);
+                    if serve {
+                        play.set_always_clocked(&mut session, true);
+                    }
                     if keep_hud {
                         play.set_hud(&mut session, true);
                     }
@@ -860,6 +867,7 @@ impl StageEnv {
             return self.spawn_capsule_load(spec, title, from_cli, keep_hud, warm_view, label);
         }
         let (mut session, replay_to_run) = self.prepare_session(target, from_cli)?;
+        let serve = self.serve;
         let progress = session.progress();
         let fusing = Arc::new(AtomicBool::new(false));
         let fusing_worker = Arc::clone(&fusing);
@@ -944,6 +952,9 @@ impl StageEnv {
                     return;
                 }
                 session.set_background(true);
+                if serve {
+                    play.set_always_clocked(&mut session, true);
+                }
                 if keep_hud {
                     play.set_hud(&mut session, true);
                 }

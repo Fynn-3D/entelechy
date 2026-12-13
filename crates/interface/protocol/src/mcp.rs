@@ -29,9 +29,12 @@ pub const SERVER_TITLE: &str = "Entelechy Creation Engine";
 /// Concise system instructions delivered to MCP clients on `initialize`.
 pub const INSTRUCTIONS: &str = "\
 You are connected to a self-contained native Entelechy Engine MCP server (Host is the world; Kernel is the law; Graph is the structure; AI is the creator).\n\
-End-to-End Lifecycle (zero terminal needed): Call `new({ dir, kind: \"game\"|\"picture\"|\"sound\" })` to scaffold and open a new project from scratch; `player({ scene? })` to launch and auto-attach a live 60 FPS desktop `entelechy-player` window (omit `scene` for an empty zero-disk RAM stage); `organ({ list: true })` / `organ({ mount: \"<id or path>\" })` to mount a read-only Creation Organ workbench (portable `.json` archive or local folder from `ENTELECHY_ORGANS`) over a clean writable in-memory overlay without mutating the organ on disk; `open({ scene, overlay? })` to open a warm local session or switch an attached live Player in place over its warm GPU backend (pass `overlay: true` for read-only base + RAM overlay, or `local: true` for a separate headless session); `save({ dir? })` to materialize a pure-memory creation onto disk or flush live in-memory `publish`ed Kernels back into owning `.ent`/`.esn` files; `attach` / `detach` to bridge or release a running Player; `import` to bring external `.glb`/`.png`/`.wav`/`.mp3`/`.mid`/`.svg`/`.ttf` assets in; `replay` to run automated `.replay` regression suites (including against in-memory scenes); and `export` to ship standalone `.html`, `.bundle`, `.app`, `.exe`, `.glb`, `.wav`, or `.png` deliverables directly from disk, memory, or mounted organs. `help`, `catalog`, `check`, `inspect`, `new`, `organ`, `player`, `replay`, `import`, and `export` all work even when idle.\n\
-Live Iteration Loop: `graph` / `document({ list: true })` -> `compose` (atomically validate and write `.esn`/`.ent`/`.replay` files or declared scene text inputs such as an organ's `recipe.txt` / `.csv` / `.cad`, with optional `reset: true` to restart `<~` state) or `publish` (in-memory Kernel hot-swap keeping `@1` unchanged; persist later with `save({})`) or `param({ values: { ... } })` (set multiple params atomically) -> `frame({ params?, keys?, pointer?, steps?, universe? })` (atomically applies optional `params`/inputs, evaluates synchronously on both local sessions and attached Players, and returns a native `image/png` block) -> `attention({ probe?, nodes?, crop?, mark?, at? })` (two-way human-AI shared attention: read where the human pointed, clicked, dragged, scrolled, or pressed keys on the live Player, sample pixel RGBA/hex and arbitrary node Fields at that point, capture a magnified PNG crop, and place/clear a presenter-level targeting reticle with a short label on the live viewport without touching the scene) -> `read({ output, format: \"wav\" })` (native `audio/wav` block + peak/rms/clipping even with live Player audio offload) -> `read({ node, format: \"summary\" })` & `trace({ node, at })` for exact numeric proprioception and per-element debugging -> `grad({ output?, node?, at?, field?, wrt?, steps?, dt?, checkpoint_every?, from_initial? })` for exact single-frame or checkpointed multi-frame BPTT reverse-mode automatic differentiation across `<~` state (`value`, `params`, and `fields` gradients for inverse rendering and physics/trajectory solving) -> `universe({ action: \"spawn\"|\"fork\"|\"stage\"|\"step\"|\"diff\"|\"merge\"|\"save\"|\"drop\"|\"status\"|\"tree\" })` for full-topology parallel universes (multiple variants of one game or multiple independent games sharing one Host/GPU/IrHash cache, CoW isolated workspaces, live split-screen Multiverse Stage grid, semantic `IrHash` diffing, atomic merge, and disk materialization; pass `\"universe\": \"<branch>\"` on any scene tool like `compose`/`publish`/`param`/`frame`/`read`/`save` to operate on that branch in parallel without disturbing `HEAD` or sibling agents) -> `prove({ action: \"kernel\"|\"equivalent\"|\"optimize\", kernel, invariants?, assumptions?, other?, source?, apply? })` for compile-time safety/conservation proofs, formal equivalence checking, and E-Graph optimization -> `solve({ constraints, pins?, free?, bounds?, minimize?, universes?, refine?, seeds?, branches?, seed?, keep_branches?, steps?, dt?, from_initial?, apply? })` for declarative bidirectional constraint solving, automatic causal DAG synthesis, and Multiverse × Adjoint global-local hybrid solving (deterministic parallel exploration + exact single-frame or multi-frame BPTT refinement + CoW winner merge).\n\
-Core Contracts: (1) `Image` outputs are Display-Referred sRGB in [0..1] (no hidden host gamma; apply pow(max(col, vec3(0.0)), vec3(1.0/2.2)) when lighting linearly). (2) Keep `@1` unchanged when hot-swapping via `publish` to increment generation without losing `<~` state. (3) Never invent `.ent`/`.esn` syntax—call `help` or `catalog` first. (4) Pass `measure: true` to `evaluate` or `frame` for full per-node GPU execution milliseconds and placement details.";
+End-to-End Lifecycle (zero terminal needed): Call `new({ dir, kind: \"game\"|\"picture\"|\"sound\" })` to scaffold and open a new project from scratch; `player({ scene? })` to launch and auto-attach a live 60 FPS desktop `entelechy-player` window (omit `scene` for an empty zero-disk RAM stage); `organ({ list: true })` / `organ({ mount: \"<id or path>\" })` to mount a read-only native tool workbench (portable `.json` archive or local folder from `ENTELECHY_ORGANS`) over a clean writable in-memory overlay; `open({ scene, overlay? })` to open a warm local session or switch an attached live Player in place over its warm GPU backend; `save({ dir? })` to flush in-memory `publish`ed Kernels to disk; `attach` / `detach` to bridge a running Player; `import` to bring `.glb`/`.png`/`.wav`/`.mp3`/`.mid`/`.svg`/`.ttf`/`.ply`/`.safetensors` assets in; `replay` for deterministic verification; and `export` to ship standalone deliverables.\n\
+Atomic Hot-Swap (zero transient port mismatches): When changing interfaces across multiple Kernels or scene wiring at once, ALWAYS use EITHER `publish({ sources: [srcA, srcB, ...] })` (atomic in-memory multi-Kernel swap — all compile, prepare, and swap in one revision or none do) OR `compose({ documents: [{ path, text/edits }, ...] })` / `trial({ documents: [...], commit: true })` (atomic multi-file validation & write). Never edit interdependent `.ent`/`.esn` files one-by-one when their ports change together.\n\
+Zero-Stall GPU Observability: Served/MCP GPU sessions automatically record asynchronous hardware `TIMESTAMP_QUERY` per-node timings with zero frame stalls. Call `status` anytime to inspect `last_frame.bottleneck`, `last_frame.device` (`source: \"gpu_timestamp\"`, `busy_ms`), per-node `last_frame.nodes[].gpu_millis` & `share_pct`, fusion `refused` reasons, `uploaded_bytes`/`downloaded_bytes`, and `memory.top` (Top-20 VRAM Field owners). Pass `measure: true` to `evaluate`/`frame` only when you need synchronous isolated device waits.\n\
+Change-Aware Continuous Visual Perception: Call `attention({ since, since_visual, watch_ms: 2500, include_frame: \"if_changed\", probe: true })` to wait reactively on an attached live Player until human camera orbits, clicks, Atom Pen circles, or scene frames change — returning gestures, pixel/Field probes, and a native `image/png` ONLY when something changed. `frame({ params?, steps?, if_changed?, universe? })` automatically computes quantitative `visual_diff` (`changed`, `mean_abs_diff`, `max_diff`, `changed_ratio`, `luma_mean`) against the prior capture and skips redundant PNG output when `if_changed: true`.\n\
+Differentiable IR, Neural Compute & Multiverse: Combine `grad` (exact single-frame or checkpointed multi-frame BPTT reverse-mode AD over `.ent` IR with `stop_grad`), `solve` (Multiverse × Adjoint global-local constraint & inverse-rendering solver), `prove` (compile-time interval/finiteness/equivalence proofs & E-Graph optimization), `universe` (CoW parallel universes & live split-screen Multiverse Stage), and `neural.entpkg` (HashGrid, Vec4/tiled linear layers, LoRA/attention, online GPU Adam, SIREN, and 100K+ tiled 3DGS splatting).\n\
+Core Contracts: (1) `Image` outputs are Display-Referred sRGB in [0..1] (apply pow(max(col, vec3(0.0)), vec3(1.0/2.2)) when lighting linearly). (2) Keep `@1` unchanged when hot-swapping via `publish` to preserve `<~` state. (3) Never invent `.ent`/`.esn` syntax—call `help` or `catalog` first.";
 
 /// One MCP tool descriptor exposed by `tools/list`.
 #[derive(Clone, Debug)]
@@ -164,12 +167,28 @@ pub fn default_prompts() -> Vec<PromptSpec> {
         },
         PromptSpec {
             name: "optimize_scene",
-            description: "Measure true per-node GPU timings, fusion refusals, and memory footprint.",
+            description: "Inspect zero-stall hardware GPU timestamps, bottlenecks, fusion refusals, and VRAM footprint.",
             arguments: vec![PromptArg {
                 name: "target_ms",
                 description: "Target frame budget in milliseconds (e.g. 16.6 for 60 FPS).",
                 required: false,
             }],
+        },
+        PromptSpec {
+            name: "inverse_optimize",
+            description: "Optimize lighting, material, geometry, or physics parameters from target error via reverse-mode AD (`grad`), `solve`, and `neural.entpkg`.",
+            arguments: vec![
+                PromptArg {
+                    name: "objective",
+                    description: "Target visual, physical, or scalar error metric to minimize.",
+                    required: true,
+                },
+                PromptArg {
+                    name: "params",
+                    description: "Optional comma-separated scene params or Fields to optimize.",
+                    required: false,
+                },
+            ],
         },
     ]
 }
@@ -194,10 +213,10 @@ pub fn render_prompt(name: &str, arguments: &Json) -> Result<Json, Json> {
                 "Build this Entelechy creation: {goal}\n\n\
                  Follow the live creation loop:\n\
                  {open_step}\
-                 2. Call `catalog` to discover reusable Kernels and preset graphs before writing primitives from scratch.\n\
-                 3. Author or hot-swap `.ent` Kernels via `publish` (keep `@1` unchanged so `<~` state persists) and structure via `compose`.\n\
-                 4. Call `frame` to evaluate and visually inspect the rendered PNG directly.\n\
-                 5. Iterate until the visual result, motion, and frame timings are clean."
+                 2. Call `catalog` to discover reusable Kernels, PQ-signed `.entpkg` capability packages (including `neural.entpkg`), and preset graphs before writing primitives from scratch.\n\
+                 3. Author or hot-swap `.ent` Kernels atomically: use `publish({{ \"sources\": [...] }})` for multi-Kernel interface updates or `compose({{ \"documents\": [...] }})` for multi-file `.ent`/`.esn` edits (keep `@1` unchanged so `<~` state persists).\n\
+                 4. Call `frame` (inspecting both the returned PNG and quantitative `visual_diff`) or `attention({{ \"since\": seq, \"since_visual\": vseq, \"watch_ms\": 2500, \"include_frame\": \"if_changed\", \"probe\": true }})` during live human co-creation.\n\
+                 5. Check `status.last_frame.bottleneck` and `memory.top` until visuals, motion, and GPU timings are clean."
             );
             Ok(json!({
                 "description": "Live Entelechy creation workflow",
@@ -223,12 +242,29 @@ pub fn render_prompt(name: &str, arguments: &Json) -> Result<Json, Json> {
             let target = arg("target_ms").unwrap_or("16.6");
             let text = format!(
                 "Profile and optimize the active Entelechy scene toward a {target} ms frame budget:\n\
-                 1. Call `frame({{ \"measure\": true }})` to capture true per-node GPU execution millis.\n\
-                 2. Call `status` and inspect `last_frame.nodes`, `last_frame.refused` (fusion refusals), `last_frame.uploaded_bytes`/`downloaded_bytes`, and `memory.top`.\n\
-                 3. Eliminate unnecessary host-device roundtrips, split/gate idle passes, and verify gains with another `evaluate({{ \"measure\": true }})`."
+                 1. Call `status` first to read zero-stall hardware GPU timings directly (`last_frame.device.source`, `last_frame.bottleneck`, per-node `last_frame.nodes[].gpu_millis` & `share_pct`, fusion `refused` reasons, `uploaded_bytes`/`downloaded_bytes`, and `memory.top`).\n\
+                 2. If you need isolated synchronous per-pass measurements on a single frame, call `frame({{ \"measure\": true }})`.\n\
+                 3. Eliminate unnecessary host-device roundtrips, split/gate idle passes, fuse compatible pointwise stages, and verify gains via `status` + `frame`."
             );
             Ok(json!({
                 "description": "Entelechy GPU & fusion profiling workflow",
+                "messages": [{ "role": "user", "content": { "type": "text", "text": text } }],
+            }))
+        }
+        "inverse_optimize" => {
+            let objective =
+                arg("objective").ok_or_else(|| json!({ "message": "`objective` is required" }))?;
+            let params = arg("params").unwrap_or("relevant scene params or trainable Fields");
+            let text = format!(
+                "Use Entelechy's native differentiable IR & neural primitives to optimize: {objective}\n\
+                 Target variables: {params}\n\n\
+                 1. Inspect `graph` and `catalog({{ \"package\": \"neural\" }})` to see existing differentiable nodes and `neural.entpkg` primitives (`HashGrid`, `NeuralAdam`, `SIREN`, tiled `3DGS`, `stop_grad`).\n\
+                 2. Express the target error as a scalar node/output in the Graph (using `stop_grad` where non-differentiable branches should detach).\n\
+                 3. Call `grad({{ \"output\": \"<loss>\", \"wrt\": [...] }})` (with optional `steps`/`dt` for checkpointed multi-frame BPTT) to verify exact non-zero gradients.\n\
+                 4. Run `solve({{ \"minimize\": \"<loss>\", \"free\": [...], \"bounds\": {{ ... }}, \"universes\": 4, \"refine\": true, \"apply\": true }})` or wire `neural.adam_step@1` inside `<~` for live GPU-resident optimization, then inspect with `frame`."
+            );
+            Ok(json!({
+                "description": "Entelechy differentiable inverse optimization workflow",
                 "messages": [{ "role": "user", "content": { "type": "text", "text": text } }],
             }))
         }
@@ -284,6 +320,19 @@ pub fn tool_result(answer: Result<Json, Json>) -> Json {
                     let placeholder =
                         format!("<{} base64 chars, returned as image block>", data.len());
                     crop.insert("data".to_owned(), Json::String(placeholder));
+                    content.push(json!({
+                        "type": "image",
+                        "data": data,
+                        "mimeType": "image/png",
+                    }));
+                }
+                if let Some(frame) = obj.get_mut("frame").and_then(Json::as_object_mut)
+                    && frame.get("format").and_then(Json::as_str) == Some("png")
+                    && let Some(data) = frame.get("data").and_then(Json::as_str).map(str::to_owned)
+                {
+                    let placeholder =
+                        format!("<{} base64 chars, returned as image block>", data.len());
+                    frame.insert("data".to_owned(), Json::String(placeholder));
                     content.push(json!({
                         "type": "image",
                         "data": data,
@@ -647,8 +696,11 @@ mod tests {
             );
         }
         let publish = tools.iter().find(|t| t.name == "publish").expect("publish");
+        assert!(publish.input_schema["properties"]["source"].is_object());
+        assert!(publish.input_schema["properties"]["sources"].is_object());
+        let prepare = tools.iter().find(|t| t.name == "prepare").expect("prepare");
         assert!(
-            publish.input_schema["required"]
+            prepare.input_schema["required"]
                 .as_array()
                 .expect("required")
                 .iter()

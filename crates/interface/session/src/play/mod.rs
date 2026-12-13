@@ -417,6 +417,14 @@ pub struct Play {
     pointer_refused: Option<String>,
     /// Passive human interaction state and active AI co-creation reticle.
     attention: attention::Attention,
+    /// Keep asynchronous GPU frame clocking active even when the F10 HUD is hidden
+    /// (for example in `--serve` sessions attached by an AI agent).
+    keep_clocked: bool,
+    /// Monotonic counter advanced whenever a rendered frame actually changes
+    /// visually (new evaluation work, state commit, scene/kernel edit, or input).
+    visual_seq: u64,
+    /// Short cause of the latest [`Self::visual_seq`] increment.
+    visual_reason: &'static str,
 }
 
 /// How long a pad button's release waits, in seconds: a press within it
@@ -474,6 +482,9 @@ impl Play {
             pointer_shown: PointerLook::System,
             pointer_refused: None,
             attention: attention::Attention::new(now),
+            keep_clocked: false,
+            visual_seq: 0,
+            visual_reason: "init",
         }
     }
 
@@ -620,7 +631,31 @@ impl Play {
         self.panel = None;
         self.panel_cache = None;
         self.resting = false;
-        session.set_clocked(on);
+        session.set_clocked(on || self.keep_clocked);
+    }
+
+    /// Keeps asynchronous GPU hardware timestamp clocking enabled even while
+    /// the F10 HUD overlay is hidden (e.g. for live `--serve` AI telemetry).
+    pub fn set_always_clocked(&mut self, session: &mut Session, on: bool) {
+        self.keep_clocked = on;
+        session.set_clocked(self.hud || self.keep_clocked);
+    }
+
+    /// Monotonic visual-change sequence number; stays constant while resting.
+    pub fn visual_seq(&self) -> u64 {
+        self.visual_seq
+    }
+
+    /// Short cause of the latest visual change (`"init"`, `"first_frame"`,
+    /// `"eval"`, `"state"`, `"input"`, `"stroke"`, etc.).
+    pub fn visual_reason(&self) -> &'static str {
+        self.visual_reason
+    }
+
+    /// Marks an external visual change (e.g. Atom Pen stroke or protocol edit).
+    pub fn mark_visual_change(&mut self, reason: &'static str) {
+        self.visual_seq = self.visual_seq.wrapping_add(1);
+        self.visual_reason = reason;
     }
 
     /// A key by name (`a`, `ArrowLeft`, `F5`). F5 resets state, F6
@@ -669,8 +704,8 @@ impl Play {
                     self.hud = !self.hud;
                     self.panel = None;
                     self.panel_cache = None;
-                    // Its device time is clocked only while the line shows.
-                    session.set_clocked(self.hud);
+                    // Keep device clocking active while either the HUD shows or `--serve` asks for it.
+                    session.set_clocked(self.hud || self.keep_clocked);
                 }
             }
             _ => {
@@ -892,7 +927,13 @@ impl Play {
     /// Commits the active Atom Pen stroke, if any.
     pub fn pen_end(&mut self) -> Option<&attention::StrokeRecord> {
         self.resting = false;
-        self.attention.pen_end((self.clock)())
+        let committed = self.attention.pen_end((self.clock)()).is_some();
+        if committed {
+            self.mark_visual_change("stroke");
+            self.attention.latest_stroke(None)
+        } else {
+            None
+        }
     }
 
     /// Removes the latest committed Atom Pen stroke on `universe` (or overall
@@ -901,6 +942,7 @@ impl Play {
         let removed = self.attention.pen_undo(universe);
         if removed {
             self.resting = false;
+            self.mark_visual_change("stroke");
         }
         removed
     }
@@ -911,6 +953,7 @@ impl Play {
         let removed = self.attention.pen_clear(universe);
         if removed > 0 {
             self.resting = false;
+            self.mark_visual_change("stroke");
         }
         removed
     }
@@ -1253,12 +1296,25 @@ impl Play {
                     self.said.push("evaluating again".into());
                 }
                 self.status = "running".into();
+                let first_frame = !self.shown;
                 self.shown = true;
                 let input_settled = self.pressed.is_empty()
                     && self.late.is_empty()
                     && self.typing.is_empty()
                     && self.pad_released.is_empty()
                     && self.input.wheel == [0.0, 0.0];
+                if first_frame || !report.executed.is_empty() || !report.committed.is_empty() {
+                    let reason = if first_frame {
+                        "first_frame"
+                    } else if !input_settled {
+                        "input"
+                    } else if !report.committed.is_empty() {
+                        "state"
+                    } else {
+                        "eval"
+                    };
+                    self.mark_visual_change(reason);
+                }
                 let clock_settled = self.paused() || !session.reads_clock_for(None);
                 self.resting = !self.hud
                     && !mark_alive

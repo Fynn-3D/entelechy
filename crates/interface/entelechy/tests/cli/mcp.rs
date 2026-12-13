@@ -1245,3 +1245,84 @@ fn organ_discovery_mount_overlay_compose_save_and_disk_isolation() {
     mcp.finish();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn mcp_frame_visual_diff_if_changed_viewport_resource_and_inverse_prompt() {
+    let dir =
+        std::env::temp_dir().join(format!("entelechy-mcp-visual-diff-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let scene = "\
+param brightness: Float = 0.2;
+kernel shade.flat@1 {
+    requires { field.write; }
+    param b: Float = 0.2;
+    output result: Image;
+    compute { return vec4(b, b, b, 1.0); }
+}
+node s: shade.flat@1 { b = brightness; domain = vec2(32, 18); }
+output picture <- s.result;
+";
+    let scene_path = dir.join("scene.esn");
+    std::fs::write(&scene_path, scene).unwrap();
+
+    let mut mcp = McpProc::spawn(&[]);
+    let _ = mcp.request(
+        "initialize",
+        json!({ "protocolVersion": "2025-06-18", "capabilities": {} }),
+    );
+    mcp.notify("notifications/initialized");
+
+    let opened = mcp.call_tool(
+        "open",
+        json!({ "scene": scene_path.to_str().unwrap(), "backend": "cpu" }),
+    );
+    assert!(opened.get("isError").is_none(), "open failed: {opened}");
+
+    // 1. First frame returns PNG + visual_diff.first == true.
+    let f1 = mcp.call_tool("frame", json!({}));
+    assert!(f1.get("isError").is_none(), "f1 failed: {f1}");
+    assert_eq!(f1["structuredContent"]["visual_diff"]["first"], true);
+    assert_eq!(f1["structuredContent"]["visual_diff"]["changed"], true);
+    assert_eq!(f1["content"][1]["type"], "image");
+
+    // 2. Identical frame with `if_changed: true` reports unchanged and omits PNG!
+    let f2 = mcp.call_tool("frame", json!({ "if_changed": true }));
+    assert!(f2.get("isError").is_none(), "f2 failed: {f2}");
+    assert_eq!(f2["structuredContent"]["unchanged"], true);
+    assert_eq!(f2["structuredContent"]["visual_diff"]["changed"], false);
+    assert_eq!(f2["content"].as_array().unwrap().len(), 1);
+
+    // 3. Changing `brightness` produces non-zero `mean_abs_diff` and returns PNG even with `if_changed: true`.
+    let f3 = mcp.call_tool(
+        "frame",
+        json!({ "params": { "brightness": 0.9 }, "if_changed": true }),
+    );
+    assert!(f3.get("isError").is_none(), "f3 failed: {f3}");
+    assert_eq!(f3["structuredContent"]["visual_diff"]["changed"], true);
+    assert!(
+        f3["structuredContent"]["visual_diff"]["mean_abs_diff"]
+            .as_f64()
+            .unwrap()
+            > 0.5
+    );
+    assert_eq!(f3["content"][1]["type"], "image");
+
+    // 4. `entelechy://viewport` resource and `inverse_optimize` prompt are available.
+    let vp = mcp.request("resources/read", json!({ "uri": "entelechy://viewport" }));
+    let vp_text = vp["result"]["contents"][0]["text"].as_str().unwrap();
+    let vp_json: serde_json::Value = serde_json::from_str(vp_text).unwrap();
+    assert!(vp_json["last_frame"]["bottleneck"]["node"].is_string());
+
+    let prompt = mcp.request(
+        "prompts/get",
+        json!({ "name": "inverse_optimize", "arguments": { "objective": "match target key light" } }),
+    );
+    let ptext = prompt["result"]["messages"][0]["content"]["text"]
+        .as_str()
+        .unwrap();
+    assert!(ptext.contains("neural.entpkg") && ptext.contains("grad"));
+
+    mcp.finish();
+    let _ = std::fs::remove_dir_all(&dir);
+}

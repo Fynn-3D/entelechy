@@ -125,22 +125,34 @@ fn last_frame_json(session: &Session) -> Json {
     struct NodeRow {
         node: String,
         millis: f64,
+        gpu_millis: Option<f64>,
         backend: Option<&'static str>,
         routed: Option<String>,
         uploaded: u64,
         downloaded: u64,
     }
-    let device_ms = session
-        .device_times()
-        .map(|d| d.busy.as_secs_f64() * 1000.0);
+    let device = session.device_times();
+    let device_ms = device.as_ref().map(|d| d.busy.as_secs_f64() * 1000.0);
+    let gpu_by_node: std::collections::HashMap<String, f64> = device
+        .as_ref()
+        .map(|d| {
+            d.nodes
+                .iter()
+                .map(|(node, dur)| (node.to_string(), dur.as_secs_f64() * 1000.0))
+                .collect()
+        })
+        .unwrap_or_default();
     let mut rows: Vec<NodeRow> = rep
         .timings
         .iter()
         .map(|(node, dur)| {
+            let name = node.to_string();
             let placed = rep.placements.iter().find(|p| p.node == *node);
+            let gpu_millis = gpu_by_node.get(&name).copied();
             NodeRow {
-                node: node.to_string(),
+                node: name,
                 millis: dur.as_secs_f64() * 1000.0,
+                gpu_millis,
                 backend: placed.map(|p| p.backend),
                 routed: placed.and_then(|p| p.routed.as_deref().map(str::to_owned)),
                 uploaded: placed.map_or(0, |p| p.uploaded),
@@ -149,13 +161,57 @@ fn last_frame_json(session: &Session) -> Json {
         })
         .collect();
     let nodes_ms: f64 = rows.iter().map(|r| r.millis).sum();
-    rows.sort_by(|a, b| b.millis.total_cmp(&a.millis));
+    let frame_ms = device_ms.unwrap_or(nodes_ms);
+    rows.sort_by(|a, b| {
+        b.gpu_millis
+            .unwrap_or(b.millis)
+            .total_cmp(&a.gpu_millis.unwrap_or(a.millis))
+    });
     let uploaded_bytes: u64 = rep.placements.iter().map(|p| p.uploaded).sum();
     let downloaded_bytes: u64 = rep.placements.iter().map(|p| p.downloaded).sum();
+    let denom = if frame_ms > 1e-6 { frame_ms } else { 0.0 };
+    let pct = |ms: f64| {
+        if denom > 0.0 {
+            Some(((ms / denom) * 1000.0).round() / 10.0)
+        } else {
+            None
+        }
+    };
+    let bottleneck = rows.first().map(|top| {
+        let hot_ms = top.gpu_millis.unwrap_or(top.millis);
+        let mut b = json!({
+            "node": top.node,
+            "millis": top.millis,
+            "backend": top.backend,
+            "routed": top.routed,
+        });
+        if let Some(gpu) = top.gpu_millis {
+            b["gpu_millis"] = json!(gpu);
+        }
+        if let Some(share) = pct(hot_ms) {
+            b["share_pct"] = json!(share);
+        }
+        b
+    });
+    let device_info = match &device {
+        Some(d) => json!({
+            "clocked": session.is_clocked(),
+            "source": session.device_clock_source(),
+            "frame": d.frame,
+            "busy_ms": d.busy.as_secs_f64() * 1000.0,
+            "between_ms": d.between.as_secs_f64() * 1000.0,
+        }),
+        None => json!({
+            "clocked": session.is_clocked(),
+            "source": session.device_clock_source(),
+        }),
+    };
     json!({
-        "frame_ms": device_ms.unwrap_or(nodes_ms),
+        "frame_ms": frame_ms,
         "nodes_ms": nodes_ms,
         "device_ms": device_ms,
+        "device": device_info,
+        "bottleneck": bottleneck,
         "uploaded_bytes": uploaded_bytes,
         "downloaded_bytes": downloaded_bytes,
         "fused_groups": rep.fused.len(),
@@ -164,14 +220,24 @@ fn last_frame_json(session: &Session) -> Json {
             "members": rf.members.iter().map(ToString::to_string).collect::<Vec<_>>(),
             "reason": rf.reason,
         })).collect::<Vec<_>>(),
-        "nodes": rows.into_iter().map(|r| json!({
-            "node": r.node,
-            "millis": r.millis,
-            "backend": r.backend,
-            "routed": r.routed,
-            "uploaded": r.uploaded,
-            "downloaded": r.downloaded,
-        })).collect::<Vec<_>>(),
+        "nodes": rows.into_iter().map(|r| {
+            let hot_ms = r.gpu_millis.unwrap_or(r.millis);
+            let mut item = json!({
+                "node": r.node,
+                "millis": r.millis,
+                "backend": r.backend,
+                "routed": r.routed,
+                "uploaded": r.uploaded,
+                "downloaded": r.downloaded,
+            });
+            if let Some(gpu) = r.gpu_millis {
+                item["gpu_millis"] = json!(gpu);
+            }
+            if let Some(share) = pct(hot_ms) {
+                item["share_pct"] = json!(share);
+            }
+            item
+        }).collect::<Vec<_>>(),
     })
 }
 

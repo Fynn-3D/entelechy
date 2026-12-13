@@ -1339,6 +1339,17 @@ impl Session {
         }
     }
 
+    /// Whether asynchronous device frame clocking is active.
+    pub fn is_clocked(&self) -> bool {
+        self.runtime.is_clocked()
+    }
+
+    /// Clock source backing asynchronous device timings (`"gpu_timestamp"` or
+    /// `"queue_wait"`), or `None` when unclocked / CPU.
+    pub fn device_clock_source(&self) -> Option<&'static str> {
+        self.runtime.device_clock_source()
+    }
+
     /// The device's busy time for the latest clocked frame it has done.
     pub fn frame_device_time(&self) -> Option<std::time::Duration> {
         self.runtime.frame_device_time()

@@ -798,6 +798,18 @@ pub trait Backend: Send + Sync {
         let _ = on;
     }
 
+    /// Whether asynchronous frame clocking is currently enabled on this backend.
+    fn is_clocked(&self) -> bool {
+        false
+    }
+
+    /// How asynchronous frame clocking measures GPU time when enabled:
+    /// `"gpu_timestamp"` (hardware `TIMESTAMP_QUERY` passes) or `"queue_wait"`
+    /// (device queue completion callbacks), or `None` when unclocked / CPU.
+    fn device_clock_source(&self) -> Option<&'static str> {
+        None
+    }
+
     /// How many runs the clocked frame open now has been given: a caller
     /// marks what it runs between two marks as its own.
     fn clock_mark(&self) -> usize {

@@ -1256,7 +1256,8 @@ fn help_answers_the_reference_or_a_name() {
     assert_eq!(window, ["builtins", "scene", "replay"]);
     let publish = &responses[5]["ok"]["found"][0];
     assert_eq!(publish["fields"][0]["name"], "source");
-    assert_eq!(publish["fields"][0]["required"], true);
+    assert_eq!(publish["fields"][1]["name"], "sources");
+    assert_eq!(publish["fields"][0]["required"], false);
     let value = &responses[6]["ok"]["found"][0];
     assert_eq!(
         (&value["section"], &value["kind"]),

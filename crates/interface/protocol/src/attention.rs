@@ -171,6 +171,9 @@ pub fn summary_json(play: &Play) -> Json {
         "pen_color": att.pen_color().as_str(),
         "stroke_count": att.strokes().len(),
         "seq": att.seq(),
+        "visual_seq": play.visual_seq(),
+        "visual_reason": play.visual_reason(),
+        "resting": play.resting(),
     });
     if let Some(stroke) = att.latest_stroke(None) {
         out["last_stroke"] = json!({
@@ -460,6 +463,9 @@ pub fn handle_window(
         "pen_color": att.pen_color().as_str(),
         "strokes": strokes_json,
         "seq": att.seq(),
+        "visual_seq": play.visual_seq(),
+        "visual_reason": play.visual_reason(),
+        "resting": play.resting(),
         "recent": recent,
     });
     if let Some(drag) = att.dragging() {
@@ -529,6 +535,16 @@ pub fn handle_window(
         request,
         &mut out,
     )?;
+    attach_viewport_frame(
+        session,
+        Some(play),
+        active_universe.as_deref(),
+        pic_handle,
+        play.visual_seq(),
+        play.attention().seq(),
+        request,
+        &mut out,
+    )?;
     if clear_strokes {
         let cleared = play.pen_clear(active_universe.as_deref());
         let remaining: Vec<Json> = play
@@ -557,12 +573,20 @@ pub(crate) fn handle_headless(session: &mut Session, request: &Request) -> Resul
     let output_size = pic_handle
         .and_then(|h| session.runtime().host().image_size(h).ok())
         .unwrap_or((0, 0));
+    let headless_vseq = session
+        .position()
+        .0
+        .wrapping_mul(1_000_000)
+        .wrapping_add(session.position().1);
     let mut out = json!({
         "window": false,
         "output_size": [output_size.0, output_size.1],
         "pen_active": false,
         "strokes": [],
         "seq": 0,
+        "visual_seq": headless_vseq,
+        "visual_reason": "eval",
+        "resting": false,
         "recent": [],
     });
     attach_universe_context(session, &mut out);
@@ -573,6 +597,16 @@ pub(crate) fn handle_headless(session: &mut Session, request: &Request) -> Resul
         pic_handle,
         output_size,
         0.0,
+        raw,
+        &mut out,
+    )?;
+    attach_viewport_frame(
+        session,
+        None,
+        None,
+        pic_handle,
+        headless_vseq,
+        0,
         raw,
         &mut out,
     )?;
@@ -820,6 +854,122 @@ fn build_crop_png(
         obj["strokes_drawn"] = json!(burned);
     }
     obj
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attach_viewport_frame(
+    session: &mut Session,
+    play: Option<&Play>,
+    active_universe: Option<&str>,
+    pic_handle: Option<Handle>,
+    visual_seq: u64,
+    event_seq: u64,
+    request: &Json,
+    out: &mut Json,
+) -> Result<(), Json> {
+    enum FrameMode {
+        None,
+        Always,
+        IfChanged,
+    }
+    let mode = match request.get("include_frame") {
+        None | Some(Json::Null) | Some(Json::Bool(false)) => FrameMode::None,
+        Some(Json::Bool(true)) => FrameMode::Always,
+        Some(Json::String(s)) if s == "if_changed" => FrameMode::IfChanged,
+        Some(_) => {
+            return Err(failure(
+                "`include_frame` must be `true`, `false`, or `\"if_changed\"`",
+            ));
+        }
+    };
+    if matches!(mode, FrameMode::None) {
+        return Ok(());
+    }
+    if matches!(mode, FrameMode::IfChanged) {
+        let since_ev = request.get("since").and_then(Json::as_u64);
+        let since_vis = request.get("since_visual").and_then(Json::as_u64);
+        let ev_changed = since_ev.is_some_and(|s| event_seq > s);
+        let vis_changed = since_vis.is_some_and(|s| visual_seq > s);
+        let any_filter = since_ev.is_some() || since_vis.is_some();
+        if any_filter && !ev_changed && !vis_changed {
+            out["frame"] = json!({
+                "unchanged": true,
+                "visual_seq": visual_seq,
+                "seq": event_seq,
+            });
+            return Ok(());
+        }
+    }
+    let Some(handle) = pic_handle else {
+        out["frame"] = json!({
+            "available": false,
+            "visual_seq": visual_seq,
+        });
+        return Ok(());
+    };
+    let image = session
+        .picture(handle)
+        .map_err(|e| failure(e.to_string()))?;
+    let w = image.width();
+    let h = image.height();
+    let mut pixels = image.pixels().to_vec();
+    let mut luma_sum = 0.0f64;
+    let mut finite_count = 0u64;
+    let mut nonfinite_count = 0u64;
+    for &[r, g, b, _] in &pixels {
+        if r.is_finite() && g.is_finite() && b.is_finite() {
+            luma_sum += 0.2126 * f64::from(r.clamp(0.0, 1.0))
+                + 0.7152 * f64::from(g.clamp(0.0, 1.0))
+                + 0.0722 * f64::from(b.clamp(0.0, 1.0));
+            finite_count += 1;
+        } else {
+            nonfinite_count += 1;
+        }
+    }
+    let mut burned = 0usize;
+    if let Some(play) = play {
+        let strokes: Vec<&StrokeRecord> = play
+            .attention()
+            .strokes()
+            .iter()
+            .filter(|s| {
+                active_universe.is_none()
+                    || s.universe.is_none()
+                    || s.universe.as_deref() == active_universe
+            })
+            .collect();
+        if !strokes.is_empty() {
+            let mut canvas = CropCanvas {
+                pixels: &mut pixels,
+                cw: w,
+                ch: h,
+                x0: 0,
+                y0: 0,
+                img_w: w.max(1) as f32,
+                img_h: h.max(1) as f32,
+            };
+            for stroke in &strokes {
+                if canvas.burn_stroke(stroke) {
+                    burned += 1;
+                }
+            }
+        }
+    }
+    let bytes = png::encode(w, h, &pixels);
+    let mut frame_obj = json!({
+        "width": w,
+        "height": h,
+        "visual_seq": visual_seq,
+        "luma_mean": if finite_count > 0 { round_n(luma_sum / finite_count as f64, 10_000.0) } else { 0.0 },
+        "nonfinite_count": nonfinite_count,
+        "format": "png",
+        "data": base64(&bytes),
+    });
+    if burned > 0 {
+        frame_obj["strokes_drawn"] = json!(burned);
+    }
+    out["frame"] = frame_obj;
+    Ok(())
 }
 
 struct CropCanvas<'a> {

@@ -300,6 +300,23 @@ pub struct Publishing {
     source: String,
 }
 
+#[cfg(feature = "documents")]
+struct PublishingItem {
+    ticket: entelechy_kernel::Ticket,
+    expect: entelechy_kernel::Expect,
+    source: String,
+    prepared: Option<Result<entelechy_kernel::Candidate, String>>,
+}
+
+/// An atomic multi-Kernel `publish` batch being prepared
+/// ([`Session::publish_batch_later`]), finished by [`Session::publishing_batch`].
+/// Every Kernel in the batch compiles, prepares, and passes its `expect`
+/// check before any Kernel swaps in — all land together or none do.
+#[cfg(feature = "documents")]
+pub struct PublishingBatch {
+    items: Vec<PublishingItem>,
+}
+
 /// A session opened and its scene read ([`Session::open_loaded`]).
 #[cfg(feature = "documents")]
 pub struct Loaded {

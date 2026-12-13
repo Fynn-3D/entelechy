@@ -644,6 +644,9 @@ impl LocalMcpHost {
             .restrict_reads()
             .map_err(|m| json!({ "message": m }))?;
         let sync_events = session.sync();
+        if session.runtime().has_device() {
+            session.set_clocked(true);
+        }
         let cache_after = entelechy_session::ir_cache::stats();
         let overlay_files = session.overlay_relative_paths();
         let errors: Vec<String> = sync_events
@@ -658,6 +661,7 @@ impl LocalMcpHost {
             .map(ToString::to_string)
             .collect();
         self.target = Target::Local(Box::new(session));
+        self.last_frame = None;
         let summary = self.compact_session_summary(None)?;
         let mut out = serde_json::Map::new();
         out.insert("mode".to_owned(), json!("local"));

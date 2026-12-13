@@ -47,6 +47,7 @@ pub fn run(config: Config) -> Result<(), String> {
         organ_dirs: config.organ_dirs.clone(),
         default_window: config.window,
         target: Target::Idle,
+        last_frame: None,
         #[cfg(not(target_arch = "wasm32"))]
         launched_player: None,
     };
@@ -104,6 +105,9 @@ fn open_local_session(
     session.set_window(resolved_window);
     session.restrict_reads()?;
     let _ = session.sync();
+    if session.runtime().has_device() {
+        session.set_clocked(true);
+    }
     Ok(session)
 }
 
@@ -214,12 +218,23 @@ impl RemoteClient {
     }
 }
 
+/// Compact 32x18 perceptual sRGB fingerprint of the last captured `frame`
+/// for zero-roundtrip quantitative `visual_diff` and `if_changed: true` gating.
+pub(crate) struct PerceptualFrame {
+    target: String,
+    width: u32,
+    height: u32,
+    thumb: Vec<[f32; 3]>,
+    luma_mean: f64,
+}
+
 /// Stateful MCP host implementing [`McpHost`] for the `entelechy mcp` CLI.
 pub struct LocalMcpHost {
     pub(crate) base_options: SessionOptions,
     pub(crate) organ_dirs: Vec<PathBuf>,
     pub(crate) default_window: Option<([f32; 2], f32)>,
     pub(crate) target: Target,
+    pub(crate) last_frame: Option<PerceptualFrame>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) launched_player: Option<std::process::Child>,
 }
@@ -232,6 +247,7 @@ impl LocalMcpHost {
             organ_dirs: entelechy_protocol::organ::environment_organs(),
             default_window: window,
             target: Target::Idle,
+            last_frame: None,
             #[cfg(not(target_arch = "wasm32"))]
             launched_player: None,
         }
@@ -539,6 +555,9 @@ impl LocalMcpHost {
             .restrict_reads()
             .map_err(|m| json!({ "message": m }))?;
         let sync_events = session.sync();
+        if session.runtime().has_device() {
+            session.set_clocked(true);
+        }
         let errors: Vec<String> = sync_events
             .iter()
             .filter(|e| {
@@ -551,6 +570,7 @@ impl LocalMcpHost {
             .map(ToString::to_string)
             .collect();
         self.target = Target::Local(Box::new(session));
+        self.last_frame = None;
         let summary = self.compact_session_summary(None)?;
         let mut out = serde_json::Map::new();
         out.insert("mode".to_owned(), json!("local"));
@@ -575,6 +595,7 @@ impl LocalMcpHost {
         let (client, initial_status) =
             RemoteClient::connect(address).map_err(|m| json!({ "message": m }))?;
         self.target = Target::Attached(client);
+        self.last_frame = None;
         let summary = self.compact_session_summary(Some(initial_status))?;
         Ok(json!({
             "mode": "attached",
@@ -594,6 +615,7 @@ impl LocalMcpHost {
             .and_then(Json::as_bool)
             .unwrap_or(false);
         self.target = Target::Idle;
+        self.last_frame = None;
         #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
         let mut closed_player = false;
         #[cfg(not(target_arch = "wasm32"))]
@@ -623,6 +645,10 @@ impl LocalMcpHost {
         }
         let skip_eval = args
             .get("skip_evaluate")
+            .and_then(Json::as_bool)
+            .unwrap_or(false);
+        let if_changed = args
+            .get("if_changed")
             .and_then(Json::as_bool)
             .unwrap_or(false);
         let measure = args.get("measure").and_then(Json::as_bool).unwrap_or(false);
@@ -764,6 +790,20 @@ impl LocalMcpHost {
         };
 
         let mut pic = self.dispatch_protocol("read", &Json::Object(read_args))?;
+        let cache_key = match &universe {
+            Some(u) => format!("{u}:{target_label}"),
+            None => target_label.clone(),
+        };
+        let mut visual_diff = None;
+        let mut unchanged = false;
+        if let Some(b64) = pic.get("data").and_then(Json::as_str)
+            && let Some(fp) = perceptual_from_png_b64(&cache_key, b64)
+        {
+            let (diff_json, is_changed) = diff_perceptual(self.last_frame.as_ref(), &fp);
+            visual_diff = Some(diff_json);
+            unchanged = !is_changed;
+            self.last_frame = Some(fp);
+        }
         if let Some(obj) = pic.as_object_mut() {
             obj.insert("target".to_owned(), json!(target_label));
             if let Some(u) = &universe {
@@ -775,8 +815,81 @@ impl LocalMcpHost {
             if let Some(eval) = evaluation {
                 obj.insert("evaluation".to_owned(), eval);
             }
+            if let Some(diff) = visual_diff {
+                obj.insert("visual_diff".to_owned(), diff);
+            }
+            if if_changed && unchanged {
+                obj.remove("data");
+                obj.remove("format");
+                obj.insert("unchanged".to_owned(), json!(true));
+            }
         }
         Ok(pic)
+    }
+
+    fn call_attention(&mut self, args: &Json) -> Result<Json, Json> {
+        let watch_ms = args
+            .get("watch_ms")
+            .and_then(Json::as_u64)
+            .unwrap_or(0)
+            .min(5_000);
+        if watch_ms == 0 || !matches!(self.target, Target::Attached(_)) {
+            return self.dispatch_protocol("attention", args);
+        }
+        let since_ev = args.get("since").and_then(Json::as_u64);
+        let since_vis = args.get("since_visual").and_then(Json::as_u64);
+        let mut poll_args = args.as_object().cloned().unwrap_or_default();
+        poll_args.remove("include_frame");
+        poll_args.remove("crop");
+        poll_args.remove("probe");
+        poll_args.remove("nodes");
+        poll_args.remove("clear_strokes");
+        poll_args.remove("mark");
+        poll_args.remove("watch_ms");
+        let poll_payload = Json::Object(poll_args);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(watch_ms);
+        let mut baseline_ev = since_ev;
+        let mut baseline_vis = since_vis;
+        loop {
+            let peek = self.dispatch_protocol("attention", &poll_payload)?;
+            let cur_ev = peek.get("seq").and_then(Json::as_u64).unwrap_or(0);
+            let cur_vis = peek.get("visual_seq").and_then(Json::as_u64).unwrap_or(0);
+            let ev_moved = match baseline_ev {
+                Some(prev) => cur_ev > prev,
+                None => {
+                    baseline_ev = Some(cur_ev);
+                    false
+                }
+            };
+            let vis_moved = match baseline_vis {
+                Some(prev) => cur_vis > prev,
+                None => {
+                    baseline_vis = Some(cur_vis);
+                    false
+                }
+            };
+            if ev_moved || vis_moved || std::time::Instant::now() >= deadline {
+                let mut final_args = args.as_object().cloned().unwrap_or_default();
+                if since_ev.is_none()
+                    && let Some(b) = baseline_ev
+                {
+                    final_args.insert("since".to_owned(), json!(b));
+                }
+                if since_vis.is_none()
+                    && let Some(b) = baseline_vis
+                {
+                    final_args.insert("since_visual".to_owned(), json!(b));
+                }
+                let mut ans = self.dispatch_protocol("attention", &Json::Object(final_args))?;
+                if let Some(obj) = ans.as_object_mut() {
+                    obj.insert("watched".to_owned(), json!(true));
+                    obj.insert("woke_on_change".to_owned(), json!(ev_moved || vis_moved));
+                }
+                return Ok(ans);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(60));
+        }
     }
 
     fn resolve_picture_output(&mut self, universe: Option<&str>) -> Result<String, Json> {
@@ -947,6 +1060,7 @@ impl McpHost for LocalMcpHost {
                         "node": { "type": "string", "description": "Optional node id to capture instead of a scene output." },
                         "port": { "type": "string", "description": "Port of `node` (default `result`)." },
                         "skip_evaluate": { "type": "boolean", "description": "Peek at the last rendered picture without calling `evaluate` first (cannot be combined with non-empty `params`)." },
+                        "if_changed": { "type": "boolean", "description": "Omit the PNG payload and return `unchanged: true` alongside `visual_diff` when the rendered picture is perceptually identical to the last captured frame." },
                         "time": { "type": "number", "description": "Session time in seconds." },
                         "window": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2, "description": "Window size [width, height] in logical pixels." },
                         "scale": { "type": "number", "description": "Display scale factor." },
@@ -1021,6 +1135,7 @@ impl McpHost for LocalMcpHost {
             "help" => self.call_help(arguments),
             "catalog" => self.call_catalog(arguments),
             "verify" => self.call_verify(arguments),
+            "attention" => self.call_attention(arguments),
             other => self.dispatch_protocol(other, arguments),
         }
     }
@@ -1064,7 +1179,13 @@ impl McpHost for LocalMcpHost {
             list.push(ResourceSpec {
                 uri: "entelechy://attention".into(),
                 name: "Shared Viewport Attention".into(),
-                description: "Live human viewport focus (pointer, clicks, drags, scroll, keys, preview, pause, recent gestures, and active AI reticle).".into(),
+                description: "Live human viewport focus (pointer, clicks, drags, scroll, keys, preview, pause, visual_seq, recent gestures, and active AI reticle).".into(),
+                mime_type: "application/json",
+            });
+            list.push(ResourceSpec {
+                uri: "entelechy://viewport".into(),
+                name: "Live Viewport Telemetry".into(),
+                description: "Combined live snapshot of shared attention (`visual_seq`, strokes), zero-stall GPU hardware timestamps (`last_frame.bottleneck`, per-node `gpu_millis`), and VRAM totals.".into(),
                 mime_type: "application/json",
             });
         }
@@ -1103,6 +1224,20 @@ impl McpHost for LocalMcpHost {
                 let text = serde_json::to_string_pretty(&data).unwrap_or_else(|_| data.to_string());
                 Ok((text, "application/json"))
             }
+            "entelechy://viewport" => {
+                let status = self.call_status(&json!({}))?;
+                let data = json!({
+                    "scene": status.get("scene").cloned().unwrap_or(Json::Null),
+                    "backend": status.get("backend").cloned().unwrap_or(Json::Null),
+                    "frame": status.get("frame").cloned().unwrap_or(Json::Null),
+                    "failing": status.get("failing").cloned().unwrap_or(Json::Null),
+                    "attention": status.get("attention").cloned().unwrap_or(Json::Null),
+                    "last_frame": status.get("last_frame").cloned().unwrap_or(Json::Null),
+                    "memory": status.get("memory").cloned().unwrap_or(Json::Null),
+                });
+                let text = serde_json::to_string_pretty(&data).unwrap_or_else(|_| data.to_string());
+                Ok((text, "application/json"))
+            }
             other => Err(json!({ "message": format!("unknown resource `{other}`") })),
         }
     }
@@ -1135,12 +1270,28 @@ fn compact_evaluation(eval: &Json) -> Json {
             .sum();
         out.insert("total_ms".to_owned(), json!(round_ms(total)));
     }
-    if let Some(busy) = eval
-        .get("device")
-        .and_then(|d| d.get("busy"))
-        .and_then(Json::as_f64)
-    {
-        out.insert("device_ms".to_owned(), json!(round_ms(busy)));
+    if let Some(dev) = eval.get("device").and_then(Json::as_object) {
+        if let Some(busy) = dev.get("busy").and_then(Json::as_f64) {
+            out.insert("device_ms".to_owned(), json!(round_ms(busy)));
+        }
+        if let Some(src) = dev.get("source").and_then(Json::as_str) {
+            out.insert("device_source".to_owned(), json!(src));
+        }
+        if let Some(nodes) = dev.get("nodes").and_then(Json::as_array)
+            && !nodes.is_empty()
+        {
+            let mut sorted: Vec<(&str, f64)> = nodes
+                .iter()
+                .filter_map(|row| Some((row.get("node")?.as_str()?, row.get("millis")?.as_f64()?)))
+                .collect();
+            sorted.sort_by(|a, b| b.1.total_cmp(&a.1));
+            let top: Vec<Json> = sorted
+                .into_iter()
+                .take(3)
+                .map(|(n, ms)| json!({ "node": n, "gpu_millis": round_ms(ms) }))
+                .collect();
+            out.insert("device_top".to_owned(), Json::Array(top));
+        }
     }
     if let Some(measured) = eval.get("measured").and_then(Json::as_bool) {
         out.insert("measured".to_owned(), json!(measured));
@@ -1159,4 +1310,101 @@ fn compact_evaluation(eval: &Json) -> Json {
         out.insert("note".to_owned(), note.clone());
     }
     Json::Object(out)
+}
+
+const PERCEPTUAL_W: usize = 32;
+const PERCEPTUAL_H: usize = 18;
+
+fn round4(v: f64) -> f64 {
+    let r = (v * 10_000.0).round() / 10_000.0;
+    if r == 0.0 { 0.0 } else { r }
+}
+
+fn perceptual_from_png_b64(target: &str, b64: &str) -> Option<PerceptualFrame> {
+    let bytes = entelechy_formats::base64::unbase64(b64).ok()?;
+    let decoded = entelechy_formats::png::decode(&bytes).ok()?;
+    let w = decoded.width as usize;
+    let h = decoded.height as usize;
+    let ch = decoded.channels;
+    if w == 0 || h == 0 || ch == 0 {
+        return None;
+    }
+    let mut thumb = Vec::with_capacity(PERCEPTUAL_W * PERCEPTUAL_H);
+    let mut luma_sum = 0.0f64;
+    for ty in 0..PERCEPTUAL_H {
+        let sy = ((ty * h) / PERCEPTUAL_H).min(h - 1);
+        for tx in 0..PERCEPTUAL_W {
+            let sx = ((tx * w) / PERCEPTUAL_W).min(w - 1);
+            let idx = (sy * w + sx) * ch;
+            let r = decoded.samples.get(idx).copied().unwrap_or(0.0);
+            let g = if ch >= 2 {
+                decoded.samples.get(idx + 1).copied().unwrap_or(r)
+            } else {
+                r
+            };
+            let b = if ch >= 3 {
+                decoded.samples.get(idx + 2).copied().unwrap_or(r)
+            } else {
+                r
+            };
+            thumb.push([r, g, b]);
+            luma_sum += 0.2126 * f64::from(r) + 0.7152 * f64::from(g) + 0.0722 * f64::from(b);
+        }
+    }
+    let count = (PERCEPTUAL_W * PERCEPTUAL_H) as f64;
+    Some(PerceptualFrame {
+        target: target.to_owned(),
+        width: decoded.width,
+        height: decoded.height,
+        thumb,
+        luma_mean: luma_sum / count,
+    })
+}
+
+fn diff_perceptual(prev: Option<&PerceptualFrame>, cur: &PerceptualFrame) -> (Json, bool) {
+    let Some(prev) = prev.filter(|p| p.target == cur.target && p.thumb.len() == cur.thumb.len())
+    else {
+        return (
+            json!({
+                "changed": true,
+                "first": true,
+                "luma_mean": round4(cur.luma_mean),
+            }),
+            true,
+        );
+    };
+    let size_changed = prev.width != cur.width || prev.height != cur.height;
+    let mut abs_sum = 0.0f64;
+    let mut max_diff = 0.0f64;
+    let mut changed_cells = 0usize;
+    for (a, b) in prev.thumb.iter().zip(&cur.thumb) {
+        let dr = f64::from((a[0] - b[0]).abs());
+        let dg = f64::from((a[1] - b[1]).abs());
+        let db = f64::from((a[2] - b[2]).abs());
+        let cell_mean = (dr + dg + db) / 3.0;
+        let cell_max = dr.max(dg).max(db);
+        abs_sum += cell_mean;
+        if cell_max > max_diff {
+            max_diff = cell_max;
+        }
+        if cell_max >= 0.015 {
+            changed_cells += 1;
+        }
+    }
+    let n = cur.thumb.len().max(1) as f64;
+    let mean_abs_diff = abs_sum / n;
+    let changed_ratio = changed_cells as f64 / n;
+    let changed = size_changed || mean_abs_diff >= 0.001 || max_diff >= 0.015;
+    (
+        json!({
+            "changed": changed,
+            "size_changed": size_changed,
+            "mean_abs_diff": round4(mean_abs_diff),
+            "max_diff": round4(max_diff),
+            "changed_ratio": round4(changed_ratio),
+            "luma_mean": round4(cur.luma_mean),
+            "prev_luma_mean": round4(prev.luma_mean),
+        }),
+        changed,
+    )
 }

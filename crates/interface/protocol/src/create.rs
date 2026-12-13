@@ -444,44 +444,112 @@ pub(crate) fn prepare(session: &mut Session, request: &Request) -> Result<Json, 
     Ok(json)
 }
 
-/// Publishes a Kernel against the generation expected.
+/// One in-flight `publish`: either a single Kernel or an atomic batch.
+pub(crate) enum PublishInFlight {
+    Single(entelechy_session::Publishing),
+    Batch(entelechy_session::PublishingBatch),
+}
+
+fn parse_expect_value(raw: Option<&Json>) -> Result<Expect, Json> {
+    match raw {
+        None | Some(Json::Null) => Ok(Expect::Any),
+        Some(Json::String(s)) if s == "any" => Ok(Expect::Any),
+        Some(Json::String(s)) if s == "absent" => Ok(Expect::Absent),
+        Some(Json::Number(n)) => Ok(Expect::Generation(Generation(
+            n.as_u64()
+                .ok_or_else(|| failure("`expect` generation must be a whole number"))?,
+        ))),
+        Some(_) => Err(failure(
+            "`expect` is \"absent\", \"any\", or a generation number",
+        )),
+    }
+}
+
+/// Publishes one Kernel (`source`) or several atomically (`sources`).
 pub(crate) fn publish(session: &mut Session, request: &Request) -> Result<Json, Json> {
-    let publishing = publish_begin(session, request)?;
+    let mut in_flight = publish_begin(session, request)?;
     loop {
-        if let Some(published) = session.publishing(&publishing) {
-            return published_json(session, published);
+        if let Some(answer) = publish_poll(session, &mut in_flight) {
+            return answer;
         }
         session.wait_a_turn();
     }
 }
 
-/// A begun `publish`: its source compiled, and prepared off the frame
+/// A begun `publish`: every source compiled, and prepared off the frame
 /// where the session does so.
 pub(crate) fn publish_begin(
     session: &mut Session,
     request: &Request,
-) -> Result<entelechy_session::Publishing, Json> {
-    let source = request.text("source")?;
-    let expect = match request.get("expect") {
-        None | Some(Json::Null) => Expect::Any,
-        Some(Json::String(s)) if s == "any" => Expect::Any,
-        Some(Json::String(s)) if s == "absent" => Expect::Absent,
-        Some(Json::Number(n)) => Expect::Generation(Generation(
-            n.as_u64()
-                .ok_or_else(|| failure("`expect` generation must be a whole number"))?,
-        )),
-        Some(_) => {
-            return Err(failure(
-                "`expect` is \"absent\", \"any\", or a generation number",
-            ));
+) -> Result<PublishInFlight, Json> {
+    let has_single = request.get("source").is_some();
+    let has_batch = request.get("sources").is_some();
+    if has_single && has_batch {
+        return Err(failure(
+            "`publish` takes either `source` or `sources`, not both",
+        ));
+    }
+    let default_expect = parse_expect_value(request.get("expect"))?;
+    if has_batch {
+        let list = request
+            .get("sources")
+            .and_then(Json::as_array)
+            .ok_or_else(|| {
+                failure("`sources` must be a non-empty array of Kernel source strings or `{source, expect?}` objects")
+            })?;
+        if list.is_empty() {
+            return Err(failure("`sources` must contain at least one Kernel"));
         }
-    };
-    session
-        .publish_later(&source, expect)
-        .map_err(|e| diagnostic_json(&e))
+        let mut items = Vec::with_capacity(list.len());
+        for (idx, entry) in list.iter().enumerate() {
+            match entry {
+                Json::String(src) => items.push((src.clone(), default_expect)),
+                Json::Object(obj) => {
+                    let src = obj.get("source").and_then(Json::as_str).ok_or_else(|| {
+                        failure(format!("`sources[{idx}]` object requires string `source`"))
+                    })?;
+                    let item_expect = match obj.get("expect") {
+                        Some(val) => parse_expect_value(Some(val))?,
+                        None => default_expect,
+                    };
+                    items.push((src.to_owned(), item_expect));
+                }
+                _ => {
+                    return Err(failure(format!(
+                        "`sources[{idx}]` must be a Kernel source string or `{{\"source\": ..., \"expect\"?: ...}}`"
+                    )));
+                }
+            }
+        }
+        let batch = session
+            .publish_batch_later(&items)
+            .map_err(|e| diagnostic_json(&e))?;
+        return Ok(PublishInFlight::Batch(batch));
+    }
+    let source = request.text("source")?;
+    let single = session
+        .publish_later(&source, default_expect)
+        .map_err(|e| diagnostic_json(&e))?;
+    Ok(PublishInFlight::Single(single))
 }
 
-/// What a finished `publish` answers.
+/// Polls an in-flight single or batch `publish`, returning `Some(answer)` once
+/// all candidates have settled and swapped atomically (or refused).
+pub(crate) fn publish_poll(
+    session: &mut Session,
+    in_flight: &mut PublishInFlight,
+) -> Option<Result<Json, Json>> {
+    match in_flight {
+        PublishInFlight::Single(publishing) => session
+            .publishing(publishing)
+            .map(|published| published_json(session, published)),
+        PublishInFlight::Batch(batch) => session
+            .publishing_batch(batch)
+            .map(|published| published_batch_json(session, published)),
+    }
+}
+
+/// What a finished single `publish` answers.
 pub(crate) fn published_json(
     session: &Session,
     published: Result<
@@ -502,6 +570,55 @@ pub(crate) fn published_json(
             .map(|(node, port)| json!({ "op": "reset", "node": *node.0, "port": port }))
             .collect();
         answer["keeps"] = json!(kept);
+        answer["reset"] = Json::Array(resets);
+    }
+    Ok(answer)
+}
+
+/// What a finished atomic multi-Kernel `publish` answers.
+pub(crate) fn published_batch_json(
+    session: &Session,
+    published: Result<
+        Vec<std::sync::Arc<entelechy_kernel::KernelVersion>>,
+        entelechy_session::Diagnostic,
+    >,
+) -> Result<Json, Json> {
+    let versions = published.map_err(|e| diagnostic_json(&e))?;
+    let mut entries = Vec::with_capacity(versions.len());
+    let mut all_kept = Vec::new();
+    let mut seen_kept = std::collections::BTreeSet::new();
+    for version in &versions {
+        let mut entry =
+            json!({ "id": version.id().to_string(), "generation": version.generation().0 });
+        let kept = session.started_by(version.id());
+        if !kept.is_empty() {
+            let resets: Vec<Json> = kept
+                .iter()
+                .filter_map(|at| entelechy_graph::split_port(at))
+                .map(|(node, port)| json!({ "op": "reset", "node": *node.0, "port": port }))
+                .collect();
+            for k in &kept {
+                if seen_kept.insert(k.clone()) {
+                    all_kept.push(k.clone());
+                }
+            }
+            entry["keeps"] = json!(kept);
+            entry["reset"] = Json::Array(resets);
+        }
+        entries.push(entry);
+    }
+    let mut answer = json!({
+        "atomic": true,
+        "count": entries.len(),
+        "published": entries,
+    });
+    if !all_kept.is_empty() {
+        let resets: Vec<Json> = all_kept
+            .iter()
+            .filter_map(|at| entelechy_graph::split_port(at))
+            .map(|(node, port)| json!({ "op": "reset", "node": *node.0, "port": port }))
+            .collect();
+        answer["keeps"] = json!(all_kept);
         answer["reset"] = Json::Array(resets);
     }
     Ok(answer)

@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 
 use serde_json::Value as Json;
 
-use entelechy_session::{Origin, Publishing, Session};
+use entelechy_session::{Origin, Session};
 
 use crate::create;
 use crate::request::Request;
@@ -54,8 +54,8 @@ struct Waiting {
 enum On {
     /// A `compose`, with what its own sync said.
     Scene(Json),
-    /// A `publish` being prepared.
-    Kernel(Publishing),
+    /// A single or atomic batch `publish` being prepared.
+    Kernel(create::PublishInFlight),
 }
 
 impl Answers {
@@ -115,13 +115,13 @@ impl Answers {
     /// Answers the waiting request once it lands, then the queue in turn;
     /// true when the process should end.
     pub fn poll(&mut self, served: &mut dyn Served) -> bool {
-        let Some(waiting) = &self.waiting else {
+        let Some(waiting) = &mut self.waiting else {
             return false;
         };
         let session = served.session();
         let origin = Origin::Protocol(waiting.incoming.from.clone());
         let before = session.act_for(origin);
-        let done = match &waiting.on {
+        let done = match &mut waiting.on {
             On::Scene(answer) => {
                 // A served session without frames lands the scene here.
                 session.sync();
@@ -135,9 +135,7 @@ impl Answers {
                     Ok(answer)
                 })
             }
-            On::Kernel(publishing) => session
-                .publishing(publishing)
-                .map(|published| create::published_json(session, published)),
+            On::Kernel(publishing) => create::publish_poll(session, publishing),
         };
         session.act_for(before);
         let Some(result) = done else {
@@ -182,8 +180,8 @@ impl Answers {
             }
             Ok(request) => match create::publish_begin(session, &request) {
                 Err(error) => Begun::Answered(Err(error)),
-                Ok(publishing) => match session.publishing(&publishing) {
-                    Some(published) => Begun::Answered(create::published_json(session, published)),
+                Ok(mut publishing) => match create::publish_poll(session, &mut publishing) {
+                    Some(answer) => Begun::Answered(answer),
                     None => Begun::Waits(On::Kernel(publishing)),
                 },
             },

@@ -302,16 +302,21 @@ mod tests {
         let (dir, mut session) = session("fields");
         session.sync();
         let error = handle(&mut session, &json!({ "op": "publish", "sorce": "x" })).unwrap_err();
-        assert_eq!(error["fields"], json!(["source", "expect"]), "{error}");
+        assert_eq!(
+            error["fields"],
+            json!(["source", "sources", "expect"]),
+            "{error}"
+        );
         assert_eq!(error["similar"], json!(["source"]), "{error}");
-        let error = handle(&mut session, &json!({ "op": "publish" })).unwrap_err();
+        let error = handle(&mut session, &json!({ "op": "prepare" })).unwrap_err();
         assert!(
             error["message"]
                 .as_str()
                 .unwrap()
-                .starts_with("`publish` needs `source`"),
+                .starts_with("`prepare` needs `source`"),
             "{error}"
         );
+        assert!(handle(&mut session, &json!({ "op": "publish" })).is_err());
         let error = handle(&mut session, &json!({ "op": "status", "verbose": true })).unwrap_err();
         assert!(
             error["message"]
@@ -4993,6 +4998,161 @@ output result <- pic.result;
         let cap_st = handle(&mut loaded.session, &json!({ "op": "status" })).unwrap();
         assert_eq!(cap_st["capsule"]["packages"][0]["name"], "proto_organ");
         assert_eq!(cap_st["packages"][0]["pkg_hash"], v_pkg["pkg_hash"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_multi_kernel_publish_swaps_all_or_none_and_status_reports_bottleneck() {
+        let dir = std::env::temp_dir().join(format!(
+            "entelechy-protocol-atomic-batch-publish-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let scene = "\
+kernel pair.prod@1 {
+    requires { field.write; }
+    output val: Grid<Float>;
+    compute { return 0.25; }
+}
+kernel pair.cons@1 {
+    requires { field.read; field.write; }
+    input src: Grid<Float>;
+    output picture: Image;
+    compute {
+        let v = sample(src);
+        return vec4(v, 0.0, 0.0, 1.0);
+    }
+}
+node p: pair.prod@1 { domain = vec2(4, 4); }
+node c: pair.cons@1 { src <- p.val; domain = vec2(4, 4); }
+output result <- c.picture;
+";
+        let scene_path = dir.join("scene.esn");
+        std::fs::write(&scene_path, scene).unwrap();
+        let built = Session::build(
+            "cpu",
+            entelechy_session::Limits::default(),
+            entelechy_session::Wait::blocking(),
+        )
+        .unwrap();
+        let mut session = Session::open_in(
+            std::sync::Arc::new(entelechy_session::Disk::default()),
+            &scene_path,
+            None,
+            built.runtime,
+        );
+        let _ = session.sync();
+
+        let before_ks = handle(&mut session, &json!({ "op": "kernels" })).unwrap();
+        let gen_of = |id: &str| {
+            before_ks["kernels"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|k| k["id"] == id)
+                .unwrap()["generation"]
+                .as_u64()
+                .unwrap()
+        };
+        let prod_g = gen_of("pair.prod@1");
+        let cons_g = gen_of("pair.cons@1");
+
+        // 1. Atomic multi-kernel interface change (Float -> Vec4 across producer & consumer) succeeds in one revision!
+        let prod_v2 = "\
+kernel pair.prod@1 {
+    requires { field.write; }
+    output val: Grid<Vec4>;
+    compute { return vec4(0.8, 0.4, 0.2, 1.0); }
+}";
+        let cons_v2 = "\
+kernel pair.cons@1 {
+    requires { field.read; field.write; }
+    input src: Grid<Vec4>;
+    output picture: Image;
+    compute { return sample(src); }
+}";
+        let batch_ok = handle(
+            &mut session,
+            &json!({
+                "op": "publish",
+                "sources": [
+                    { "source": prod_v2, "expect": prod_g },
+                    { "source": cons_v2, "expect": cons_g }
+                ]
+            }),
+        )
+        .expect("atomic batch publish");
+        assert_eq!(batch_ok["atomic"], true);
+        assert_eq!(batch_ok["count"], 2);
+        let prod_g2 = batch_ok["published"][0]["generation"].as_u64().unwrap();
+        let cons_g2 = batch_ok["published"][1]["generation"].as_u64().unwrap();
+        assert!(prod_g2 > prod_g);
+        assert!(cons_g2 > cons_g);
+
+        let _ = handle(&mut session, &json!({ "op": "evaluate" })).expect("evaluate after swap");
+        // `status.last_frame` exposes structured `device`, `bottleneck`, and `nodes[].share_pct`.
+        let st = handle(&mut session, &json!({ "op": "status" })).unwrap();
+        assert!(st["last_frame"]["device"].is_object());
+        assert!(st["last_frame"]["bottleneck"]["node"].is_string());
+        assert!(st["last_frame"]["nodes"][0]["share_pct"].is_number());
+        let px = handle(
+            &mut session,
+            &json!({ "op": "read", "output": "result", "from": 0, "count": 1 }),
+        )
+        .unwrap();
+        assert!((px["values"][0][0].as_f64().unwrap() - 0.8).abs() < 1e-4);
+
+        // 2. Failing second kernel (stale expect) refuses the ENTIRE batch — first kernel stays untouched!
+        let prod_v3 = "\
+kernel pair.prod@1 {
+    requires { field.write; }
+    output val: Grid<Vec4>;
+    compute { return vec4(0.1, 0.9, 0.1, 1.0); }
+}";
+        let stale_err = handle(
+            &mut session,
+            &json!({
+                "op": "publish",
+                "sources": [
+                    { "source": prod_v3, "expect": prod_g2 },
+                    { "source": cons_v2, "expect": 99 }
+                ]
+            }),
+        )
+        .unwrap_err();
+        assert!(stale_err["message"].as_str().unwrap().contains("99"));
+
+        // Confirm `pair.prod@1` stayed untouched at generation 2 (0.8 red, not 0.1)!
+        let _ = handle(&mut session, &json!({ "op": "evaluate" })).unwrap();
+        let px2 = handle(
+            &mut session,
+            &json!({ "op": "read", "output": "result", "from": 0, "count": 1 }),
+        )
+        .unwrap();
+        assert!((px2["values"][0][0].as_f64().unwrap() - 0.8).abs() < 1e-4);
+
+        // 3. `attention` change-aware `include_frame: "if_changed"` skips unchanged and attaches PNG on change!
+        let att_png = handle(
+            &mut session,
+            &json!({ "op": "attention", "include_frame": true }),
+        )
+        .unwrap();
+        let vseq = att_png["visual_seq"].as_u64().unwrap();
+        assert_eq!(att_png["frame"]["format"], "png");
+        assert!(att_png["frame"]["luma_mean"].as_f64().unwrap() > 0.3);
+        let promoted = crate::mcp::tool_result(Ok(att_png.clone()));
+        assert_eq!(promoted["content"][1]["type"], "image");
+        assert_eq!(promoted["content"][1]["mimeType"], "image/png");
+
+        let att_same = handle(
+            &mut session,
+            &json!({ "op": "attention", "since_visual": vseq, "include_frame": "if_changed" }),
+        )
+        .unwrap();
+        assert_eq!(att_same["frame"]["unchanged"], true);
+        assert!(att_same["frame"].get("data").is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

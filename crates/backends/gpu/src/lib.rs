@@ -946,6 +946,21 @@ impl Backend for WgpuBackend {
         self.frames.set_clocked(on, self.timestamps);
     }
 
+    fn is_clocked(&self) -> bool {
+        self.frames.clocked()
+    }
+
+    fn device_clock_source(&self) -> Option<&'static str> {
+        if !self.frames.clocked() {
+            return None;
+        }
+        Some(if self.frames.stamps() {
+            "gpu_timestamp"
+        } else {
+            "queue_wait"
+        })
+    }
+
     fn clock_mark(&self) -> usize {
         self.frames.mark()
     }
@@ -2125,6 +2140,14 @@ impl Backend for GpuBackend {
 
     fn set_clocked(&self, on: bool) {
         self.inner().set_clocked(on);
+    }
+
+    fn is_clocked(&self) -> bool {
+        self.inner().is_clocked()
+    }
+
+    fn device_clock_source(&self) -> Option<&'static str> {
+        self.inner().device_clock_source()
     }
 
     fn clock_mark(&self) -> usize {

@@ -326,6 +326,12 @@ impl Backend for Apart {
     fn set_clocked(&self, on: bool) {
         self.inner.set_clocked(on);
     }
+    fn is_clocked(&self) -> bool {
+        self.inner.is_clocked()
+    }
+    fn device_clock_source(&self) -> Option<&'static str> {
+        self.inner.device_clock_source()
+    }
     fn clock_mark(&self) -> usize {
         self.inner.clock_mark()
     }

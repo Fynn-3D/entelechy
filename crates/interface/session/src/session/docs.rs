@@ -12,7 +12,7 @@ use entelechy_formats::ppm;
 use entelechy_kernel::{Expect, KernelId, Runtime};
 
 use super::{BEST, Backing, Claim, Docs, Session, TURN};
-use crate::{Limits, Publishing, SessionError};
+use crate::{Limits, Publishing, PublishingBatch, PublishingItem, SessionError};
 
 /// Resolves `path` (relative to `dir` or whole) strictly under `home` and
 /// outside every directory in `package_dirs`.
@@ -1649,6 +1649,131 @@ impl Session {
         let publishing = self.publish_later(source, expect)?;
         loop {
             if let Some(published) = self.publishing(&publishing) {
+                return published;
+            }
+            self.wait_a_turn();
+        }
+    }
+
+    /// Starts an atomic multi-Kernel publish without waiting: compiles every
+    /// source up-front (refusing the whole batch if any fails or duplicates a
+    /// Kernel id) and prepares all modules off the frame thread.
+    /// [`Session::publishing_batch`] finishes the atomic swap once every item
+    /// has prepared.
+    pub fn publish_batch_later(
+        &mut self,
+        sources: &[(String, Expect)],
+    ) -> Result<PublishingBatch, crate::Diagnostic> {
+        if sources.is_empty() {
+            return Err(crate::Diagnostic::new(
+                "`sources` must contain at least one Kernel source",
+            ));
+        }
+        let mut compiled = Vec::with_capacity(sources.len());
+        let mut seen_ids = std::collections::BTreeSet::new();
+        for (source, expect) in sources {
+            let res = {
+                let docs = self.backing.docs();
+                docs.scene.compile_source(source, &docs.kernels)
+            };
+            match res {
+                Ok(module) => {
+                    if !seen_ids.insert(module.manifest.id.clone()) {
+                        let err = crate::Diagnostic::new(format!(
+                            "duplicate Kernel `{}` in atomic publish batch",
+                            module.manifest.id
+                        ));
+                        self.refused_source(source, &err);
+                        return Err(err);
+                    }
+                    compiled.push((module, source.clone(), *expect));
+                }
+                Err(error) => {
+                    self.refused_source(source, &error);
+                    return Err(error);
+                }
+            }
+        }
+        let items = compiled
+            .into_iter()
+            .map(|(module, source, expect)| {
+                let ticket = self.runtime.prepare_later(module, source.clone());
+                PublishingItem {
+                    ticket,
+                    expect,
+                    source,
+                    prepared: None,
+                }
+            })
+            .collect();
+        Ok(PublishingBatch { items })
+    }
+
+    /// Polls an in-flight [`PublishingBatch`]; returns `None` while any item
+    /// is still preparing. Once every item finishes preparing, either swaps
+    /// every Kernel atomically via [`Runtime::publish_all`] or refuses the
+    /// entire batch leaving all previously running versions intact.
+    pub fn publishing_batch(
+        &mut self,
+        batch: &mut PublishingBatch,
+    ) -> Option<Result<Vec<Arc<entelechy_kernel::KernelVersion>>, crate::Diagnostic>> {
+        for item in &mut batch.items {
+            if item.prepared.is_none()
+                && let Some(res) = self.runtime.poll(item.ticket)
+            {
+                item.prepared = Some(res.map_err(|e| e.to_string()));
+            }
+        }
+        if batch.items.iter().any(|item| item.prepared.is_none()) {
+            return None;
+        }
+        let mut candidates = Vec::with_capacity(batch.items.len());
+        let mut sources = Vec::with_capacity(batch.items.len());
+        for item in &mut batch.items {
+            match item.prepared.take().expect("all items prepared") {
+                Ok(candidate) => {
+                    candidates.push((candidate, item.expect));
+                    sources.push(item.source.clone());
+                }
+                Err(msg) => {
+                    let err = crate::Diagnostic::new(msg);
+                    self.refused_source(&item.source, &err);
+                    return Some(Err(err));
+                }
+            }
+        }
+        match self.runtime.publish_all(candidates) {
+            Ok(versions) => {
+                let docs = self.backing.docs_mut();
+                for (version, source) in versions.iter().zip(&sources) {
+                    docs.history.published(
+                        version.id(),
+                        version.generation(),
+                        source,
+                        docs.origin.clone(),
+                    );
+                }
+                Some(Ok(versions))
+            }
+            Err(stale) => {
+                let err = crate::Diagnostic::new(stale.to_string());
+                if let Some(first) = sources.first() {
+                    self.refused_source(first, &err);
+                }
+                Some(Err(err))
+            }
+        }
+    }
+
+    /// Compiles, validates, prepares, and atomically publishes several Kernels
+    /// together: all swap in one revision or none do.
+    pub fn publish_sources(
+        &mut self,
+        sources: &[(String, Expect)],
+    ) -> Result<Vec<Arc<entelechy_kernel::KernelVersion>>, crate::Diagnostic> {
+        let mut batch = self.publish_batch_later(sources)?;
+        loop {
+            if let Some(published) = self.publishing_batch(&mut batch) {
                 return published;
             }
             self.wait_a_turn();

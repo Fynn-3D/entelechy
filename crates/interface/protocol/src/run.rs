@@ -73,17 +73,21 @@ pub fn evaluation_json(
 ) -> Json {
     let mut answer = report_json(session, report);
     answer["measured"] = json!(measured);
-    answer["device"] = device_json(session.device_times());
+    answer["device"] = device_json(session.device_times(), session.device_clock_source());
     answer
 }
 
 /// The latest clocked frame the device has done, node by node, or null.
-fn device_json(times: Option<entelechy_session::DeviceTimes>) -> Json {
+fn device_json(
+    times: Option<entelechy_session::DeviceTimes>,
+    source: Option<&'static str>,
+) -> Json {
     let millis = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
     match times {
         None => Json::Null,
         Some(times) => json!({
             "frame": times.frame,
+            "source": source,
             "busy": millis(times.busy),
             "between": millis(times.between),
             "nodes": times.nodes.iter().map(|(node, busy)| json!({ "node": node.to_string(), "millis": millis(*busy) })).collect::<Vec<_>>(),

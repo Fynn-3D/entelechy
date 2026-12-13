@@ -346,6 +346,18 @@ impl Runtime {
         self.backend().set_clocked(on);
     }
 
+    /// Whether asynchronous device frame clocking is active
+    /// ([`Backend::is_clocked`]).
+    pub fn is_clocked(&self) -> bool {
+        self.backend().is_clocked()
+    }
+
+    /// Clock source backing asynchronous device timings
+    /// ([`Backend::device_clock_source`]).
+    pub fn device_clock_source(&self) -> Option<&'static str> {
+        self.backend().device_clock_source()
+    }
+
     /// How many runs the open clocked frame has been given
     /// ([`Backend::clock_mark`]).
     pub fn clock_mark(&self) -> usize {

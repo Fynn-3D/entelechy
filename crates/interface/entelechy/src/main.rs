@@ -989,6 +989,9 @@ fn serve(args: &[String]) -> Result<(), String> {
     session.restrict_reads()?;
     report_events(&session.sync());
     session.set_background(true);
+    if session.runtime().has_device() {
+        session.set_clocked(true);
+    }
     let (sink, requests) = std::sync::mpsc::channel();
     let interactive_banner = entelechy_session::banner::should_print();
     let mut listen_bound = None;
