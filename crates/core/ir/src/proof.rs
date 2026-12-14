@@ -92,6 +92,11 @@ impl Interval {
         Self::range(-UNCONSTRAINED_FINITE, UNCONSTRAINED_FINITE)
     }
 
+    /// Exact 32-bit signed integer range (`[i32::MIN, i32::MAX]`).
+    pub fn i32_range() -> Self {
+        Self::range(f64::from(i32::MIN), f64::from(i32::MAX))
+    }
+
     /// Any non-negative finite number (`[0, 1e18]`, e.g. `coord`, `element`).
     pub fn non_negative() -> Self {
         Self::range(0.0, UNCONSTRAINED_FINITE)
@@ -323,6 +328,26 @@ impl Interval {
         (self.mul(recip), true)
     }
 
+    fn eff_lo(self) -> f64 {
+        if self.may_be_neg_inf() {
+            f64::NEG_INFINITY
+        } else {
+            self.lo
+        }
+    }
+
+    fn eff_hi(self) -> f64 {
+        if self.may_be_pos_inf() {
+            f64::INFINITY
+        } else {
+            self.hi
+        }
+    }
+
+    fn exceeds_f32(x: f64) -> bool {
+        !x.is_finite() || x.abs() > f32::MAX as f64
+    }
+
     fn abs(self) -> Self {
         if self.may_be_nan {
             return Self::top();
@@ -332,12 +357,16 @@ impl Interval {
         } else {
             self.lo.abs().min(self.hi.abs())
         };
-        let hi = self.lo.abs().max(self.hi.abs());
+        let hi = if self.may_be_neg_inf() || self.may_be_pos_inf() {
+            f64::INFINITY
+        } else {
+            self.lo.abs().max(self.hi.abs())
+        };
         Self {
             lo,
             hi,
             may_be_nan: false,
-            may_be_inf: !lo.is_finite() || !hi.is_finite(),
+            may_be_inf: self.may_be_inf || Self::exceeds_f32(lo) || Self::exceeds_f32(hi),
         }
     }
 
@@ -345,13 +374,13 @@ impl Interval {
         if self.may_be_nan || other.may_be_nan {
             return Self::top();
         }
-        let lo = self.lo.min(other.lo);
-        let hi = self.hi.min(other.hi);
+        let lo = self.eff_lo().min(other.eff_lo());
+        let hi = self.eff_hi().min(other.eff_hi());
         Self {
             lo,
             hi,
             may_be_nan: false,
-            may_be_inf: !lo.is_finite() || !hi.is_finite(),
+            may_be_inf: Self::exceeds_f32(lo) || Self::exceeds_f32(hi),
         }
     }
 
@@ -359,13 +388,13 @@ impl Interval {
         if self.may_be_nan || other.may_be_nan {
             return Self::top();
         }
-        let lo = self.lo.max(other.lo);
-        let hi = self.hi.max(other.hi);
+        let lo = self.eff_lo().max(other.eff_lo());
+        let hi = self.eff_hi().max(other.eff_hi());
         Self {
             lo,
             hi,
             may_be_nan: false,
-            may_be_inf: !lo.is_finite() || !hi.is_finite(),
+            may_be_inf: Self::exceeds_f32(lo) || Self::exceeds_f32(hi),
         }
     }
 }
@@ -874,6 +903,7 @@ struct IntervalInterp<'a> {
     div_sites_checked: usize,
     div_zero_risks: Vec<String>,
     domain_faults: Vec<String>,
+    unroll_budget: usize,
 }
 
 impl<'a> IntervalInterp<'a> {
@@ -884,6 +914,7 @@ impl<'a> IntervalInterp<'a> {
             div_sites_checked: 0,
             div_zero_risks: Vec::new(),
             domain_faults: Vec::new(),
+            unroll_budget: 2048,
         }
     }
 
@@ -914,7 +945,7 @@ impl<'a> IntervalInterp<'a> {
         }
     }
 
-    fn encoding_interval(enc: Encoding) -> Interval {
+    fn encoding_interval(enc: Encoding, ty: Type) -> Interval {
         match enc {
             Encoding::Unorm8 | Encoding::Unorm16 => Interval::range(0.0, 1.0),
             Encoding::Snorm8 => Interval::range(-1.0, 1.0),
@@ -923,6 +954,7 @@ impl<'a> IntervalInterp<'a> {
             Encoding::U16 => Interval::range(0.0, 65535.0),
             Encoding::I16 => Interval::range(-32768.0, 32767.0),
             Encoding::F16 => Interval::range(-65504.0, 65504.0),
+            Encoding::Word if ty == Type::Int => Interval::i32_range(),
             Encoding::Word => Interval::any_finite(),
         }
     }
@@ -933,7 +965,7 @@ impl<'a> IntervalInterp<'a> {
         };
         let encodings = port.ty.schema.encodings();
         let mut cursor = 0usize;
-        self.build_named_abs(port.ty.element, &port.name, &mut |full_name| {
+        self.build_named_abs(port.ty.element, &port.name, &mut |full_name, leaf_ty| {
             let enc = encodings.get(cursor).copied().unwrap_or(Encoding::Word);
             cursor += 1;
             if let Some(&(lo, hi)) = self
@@ -944,7 +976,7 @@ impl<'a> IntervalInterp<'a> {
             {
                 Interval::range(lo, hi)
             } else {
-                Self::encoding_interval(enc)
+                Self::encoding_interval(enc, leaf_ty)
             }
         })
     }
@@ -953,7 +985,7 @@ impl<'a> IntervalInterp<'a> {
         let Some(param) = self.module.manifest.params.get(param_idx as usize) else {
             return AbsVal::scalar(Interval::top());
         };
-        self.build_named_abs(param.ty, &param.name, &mut |full_name| {
+        self.build_named_abs(param.ty, &param.name, &mut |full_name, leaf_ty| {
             if let Some(&(lo, hi)) = self
                 .assumptions
                 .ranges
@@ -961,6 +993,8 @@ impl<'a> IntervalInterp<'a> {
                 .or_else(|| self.assumptions.ranges.get(&param.name))
             {
                 Interval::range(lo, hi)
+            } else if leaf_ty == Type::Int {
+                Interval::i32_range()
             } else {
                 Interval::any_finite()
             }
@@ -971,11 +1005,11 @@ impl<'a> IntervalInterp<'a> {
         &self,
         ty: Type,
         prefix: &str,
-        leaf: &mut impl FnMut(&str) -> Interval,
+        leaf: &mut impl FnMut(&str, Type) -> Interval,
     ) -> AbsVal {
         match ty {
             Type::Bool => AbsVal::Bool(AbsBool::Unknown),
-            Type::Float | Type::Double | Type::Int | Type::Long => AbsVal::scalar(leaf(prefix)),
+            Type::Float | Type::Double | Type::Int | Type::Long => AbsVal::scalar(leaf(prefix, ty)),
             Type::Vector(s, n) => {
                 let lanes = ["x", "y", "z", "w"];
                 let mut parts = Vec::with_capacity(usize::from(n));
@@ -1286,8 +1320,14 @@ impl<'a> IntervalInterp<'a> {
                 body,
             } => {
                 let mut state = get(env, *init);
-                if bound.is_none() && *count <= 32 {
-                    let mut exited: Option<AbsVal> = None;
+                let count_usize = *count as usize;
+                if count_usize <= 256 && count_usize <= self.unroll_budget {
+                    self.unroll_budget -= count_usize;
+                    let mut exited: Option<AbsVal> = if bound.is_some() {
+                        Some(state.clone())
+                    } else {
+                        None
+                    };
                     let mut reachable = true;
                     for iter in 0..*count {
                         let idx = Interval::point(f64::from(iter));
@@ -1330,6 +1370,12 @@ impl<'a> IntervalInterp<'a> {
                             ops,
                             types,
                         );
+                        if bound.is_some() {
+                            exited = Some(match exited {
+                                Some(prev) => prev.join(&state),
+                                None => state.clone(),
+                            });
+                        }
                     }
                     match (exited, reachable) {
                         (Some(ex), true) => ex.join(&state),
@@ -1339,7 +1385,8 @@ impl<'a> IntervalInterp<'a> {
                 } else {
                     let max_idx = Interval::range(0.0, f64::from((*count).saturating_sub(1)));
                     let mut widened = state.clone();
-                    for step in 0..4 {
+                    let mut converged = false;
+                    for step in 0..10 {
                         if let Some(until_block) = until {
                             let mut ue = env.clone();
                             let _ = self.eval_block(
@@ -1364,13 +1411,40 @@ impl<'a> IntervalInterp<'a> {
                         );
                         let joined = widened.join(&next);
                         if intervals_equal(&widened, &joined) {
-                            return joined;
+                            widened = joined;
+                            converged = true;
+                            break;
                         }
-                        widened = if step == 3 {
-                            widen_directional(&widened, &joined)
-                        } else {
+                        widened = if step < 3 {
                             joined
+                        } else {
+                            widen_to_infinity(&widened, &joined)
                         };
+                    }
+                    if !converged {
+                        widened = self.abstract_of_type(inst.ty, Interval::top());
+                        if let Some(until_block) = until {
+                            let mut ue = env.clone();
+                            let _ = self.eval_block(
+                                until_block,
+                                args,
+                                Some(&widened),
+                                Some(max_idx),
+                                &mut ue,
+                                ops,
+                                types,
+                            );
+                        }
+                        let mut e = env.clone();
+                        let _ = self.eval_block(
+                            body,
+                            args,
+                            Some(&widened),
+                            Some(max_idx),
+                            &mut e,
+                            ops,
+                            types,
+                        );
                     }
                     widened
                 }
@@ -1936,9 +2010,10 @@ fn refine_for_condition(
     }
 }
 
-/// Widens only the scalar fields that grew between `prev` and `joined`, keeping
-/// already-converged fields and monotonic bounds intact.
-fn widen_directional(prev: &AbsVal, joined: &AbsVal) -> AbsVal {
+/// Sound widening operator: pushes any endpoint that grew between `prev` and
+/// `joined` directly to `±Inf` (`may_be_inf = true`), preserving stable
+/// endpoints, already-converged sibling fields, and `!may_be_nan`.
+fn widen_to_infinity(prev: &AbsVal, joined: &AbsVal) -> AbsVal {
     match (prev, joined) {
         (AbsVal::Scalar(a), AbsVal::Scalar(b)) => {
             if a.iv.lo.to_bits() == b.iv.lo.to_bits()
@@ -1948,20 +2023,27 @@ fn widen_directional(prev: &AbsVal, joined: &AbsVal) -> AbsVal {
             {
                 return AbsVal::Scalar(*b);
             }
-            if !b.iv.is_finite() {
+            if b.iv.may_be_nan {
                 return AbsVal::scalar(Interval::top());
             }
-            let lo = if b.iv.lo < a.iv.lo {
-                b.iv.lo.min(-UNCONSTRAINED_FINITE)
+            let lo = if b.iv.lo < a.iv.lo || b.iv.may_be_neg_inf() {
+                f64::NEG_INFINITY
             } else {
                 a.iv.lo
             };
-            let hi = if b.iv.hi > a.iv.hi {
-                b.iv.hi.max(UNCONSTRAINED_FINITE)
+            let hi = if b.iv.hi > a.iv.hi || b.iv.may_be_pos_inf() {
+                f64::INFINITY
             } else {
                 a.iv.hi
             };
-            AbsVal::scalar(Interval::range(lo, hi))
+            AbsVal::scalar(Interval {
+                lo,
+                hi,
+                may_be_nan: false,
+                may_be_inf: b.iv.may_be_inf
+                    || Interval::exceeds_f32(lo)
+                    || Interval::exceeds_f32(hi),
+            })
         }
         (AbsVal::Bool(a), AbsVal::Bool(b)) => {
             if a == b {
@@ -1974,7 +2056,7 @@ fn widen_directional(prev: &AbsVal, joined: &AbsVal) -> AbsVal {
             AbsVal::Aggregate(
                 xs.iter()
                     .zip(ys)
-                    .map(|(x, y)| widen_directional(x, y))
+                    .map(|(x, y)| widen_to_infinity(x, y))
                     .collect(),
             )
         }
@@ -4227,5 +4309,329 @@ mod tests {
         assert!(lc_cert.finite_output.is_proved(), "{lc_cert:?}");
         assert!(lc_cert.invariants[0].verdict.is_proved(), "{lc_cert:?}");
         assert!(lc_cert.invariants[1].verdict.is_proved(), "{lc_cert:?}");
+    }
+
+    #[test]
+    fn loop_widening_catches_delayed_div_zero_exponential_overflow_and_inf_through_abs_min_max() {
+        let mut req = Capabilities::default();
+        req.insert(Capability::FieldWrite);
+
+        // 1. Delayed division-by-zero in both unrolled (`loop 100`) and widened (`loop 500`) loops:
+        //    `loop N with s = vec2(0.0, 0.0) { vec2(s.x + 1000.0, s.y + k / (s.x - 5000.0)) }`
+        //    Iteration 5 hits `s.x == 5000.0`, so `no_div_zero` MUST NOT be proved.
+        for count in [100u32, 500u32] {
+            let delayed_div = validate(Module {
+                manifest: Manifest {
+                    id: "sound.delayed_div@1".parse::<KernelId>().unwrap(),
+                    mode: Mode::Map,
+                    requires: req,
+                    inputs: vec![],
+                    params: vec![Param {
+                        name: "k".into(),
+                        ty: Type::Float,
+                        default: Value::Float(1.0),
+                    }],
+                    outputs: vec![Port {
+                        name: "out".into(),
+                        ty: PortType {
+                            element: Type::Float,
+                            shape: Shape::Rows,
+                            schema: Schema::new(vec![Scalar::Float]),
+                        },
+                    }],
+                    memories: vec![],
+                    budget: DEFAULT_BUDGET,
+                },
+                structs: vec![],
+                functions: vec![],
+                entry: Function {
+                    name: "entry".into(),
+                    args: vec![],
+                    body: vec![
+                        Instruction {
+                            id: ValueId(0),
+                            ty: Type::Vec2,
+                            op: Op::Const(Value::Vec2([0.0, 0.0])),
+                        },
+                        Instruction {
+                            id: ValueId(1),
+                            ty: Type::Float,
+                            op: Op::Param(0),
+                        },
+                        Instruction {
+                            id: ValueId(2),
+                            ty: Type::Float,
+                            op: Op::Const(Value::Float(5000.0)),
+                        },
+                        Instruction {
+                            id: ValueId(3),
+                            ty: Type::Float,
+                            op: Op::Const(Value::Float(1000.0)),
+                        },
+                        Instruction {
+                            id: ValueId(4),
+                            ty: Type::Vec2,
+                            op: Op::Loop {
+                                count,
+                                bound: None,
+                                init: ValueId(0),
+                                until: None,
+                                body: Block {
+                                    body: vec![
+                                        Instruction {
+                                            id: ValueId(5),
+                                            ty: Type::Vec2,
+                                            op: Op::Carried,
+                                        },
+                                        Instruction {
+                                            id: ValueId(6),
+                                            ty: Type::Float,
+                                            op: Op::Extract(ValueId(5), 0),
+                                        },
+                                        Instruction {
+                                            id: ValueId(7),
+                                            ty: Type::Float,
+                                            op: Op::Extract(ValueId(5), 1),
+                                        },
+                                        Instruction {
+                                            id: ValueId(8),
+                                            ty: Type::Float,
+                                            op: Op::Binary(BinaryOp::Sub, ValueId(6), ValueId(2)),
+                                        },
+                                        Instruction {
+                                            id: ValueId(9),
+                                            ty: Type::Float,
+                                            op: Op::Binary(BinaryOp::Div, ValueId(1), ValueId(8)),
+                                        },
+                                        Instruction {
+                                            id: ValueId(10),
+                                            ty: Type::Float,
+                                            op: Op::Binary(BinaryOp::Add, ValueId(6), ValueId(3)),
+                                        },
+                                        Instruction {
+                                            id: ValueId(11),
+                                            ty: Type::Float,
+                                            op: Op::Binary(BinaryOp::Add, ValueId(7), ValueId(9)),
+                                        },
+                                        Instruction {
+                                            id: ValueId(12),
+                                            ty: Type::Vec2,
+                                            op: Op::Construct(vec![ValueId(10), ValueId(11)]),
+                                        },
+                                    ],
+                                    result: ValueId(12),
+                                },
+                            },
+                        },
+                        Instruction {
+                            id: ValueId(13),
+                            ty: Type::Float,
+                            op: Op::Extract(ValueId(4), 1),
+                        },
+                    ],
+                    results: vec![ValueId(13)],
+                    bindings: vec![],
+                },
+                merge: None,
+                init: None,
+            })
+            .unwrap();
+            let cert = prove_module(
+                &delayed_div,
+                &ProofAssumptions::default(),
+                &[],
+                SaturateLimits::default(),
+            );
+            assert!(
+                !cert.no_div_zero.is_proved(),
+                "count={count} must catch delayed div-by-zero: {cert:?}"
+            );
+            assert!(
+                !cert.finite_output.is_proved(),
+                "count={count} must not prove finite: {cert:?}"
+            );
+        }
+
+        // 2. Exponential growth (`x = x * 2.0` for 200 and 500 iterations starting from
+        //    `max(init_x, 1.0)`) overflows `f32::MAX` and MUST NOT prove `finite_output`.
+        for count in [200u32, 500u32] {
+            let exp_loop = validate(Module {
+                manifest: Manifest {
+                    id: "sound.exp_overflow@1".parse::<KernelId>().unwrap(),
+                    mode: Mode::Map,
+                    requires: req,
+                    inputs: vec![],
+                    params: vec![Param {
+                        name: "start".into(),
+                        ty: Type::Float,
+                        default: Value::Float(1.0),
+                    }],
+                    outputs: vec![Port {
+                        name: "out".into(),
+                        ty: PortType {
+                            element: Type::Float,
+                            shape: Shape::Rows,
+                            schema: Schema::new(vec![Scalar::Float]),
+                        },
+                    }],
+                    memories: vec![],
+                    budget: DEFAULT_BUDGET,
+                },
+                structs: vec![],
+                functions: vec![],
+                entry: Function {
+                    name: "entry".into(),
+                    args: vec![],
+                    body: vec![
+                        Instruction {
+                            id: ValueId(0),
+                            ty: Type::Float,
+                            op: Op::Param(0),
+                        },
+                        Instruction {
+                            id: ValueId(1),
+                            ty: Type::Float,
+                            op: Op::Const(Value::Float(1.0)),
+                        },
+                        Instruction {
+                            id: ValueId(2),
+                            ty: Type::Float,
+                            op: Op::Const(Value::Float(2.0)),
+                        },
+                        Instruction {
+                            id: ValueId(3),
+                            ty: Type::Float,
+                            op: Op::Intrinsic(
+                                Intrinsic::Clamp,
+                                vec![ValueId(0), ValueId(1), ValueId(2)],
+                            ),
+                        },
+                        Instruction {
+                            id: ValueId(4),
+                            ty: Type::Float,
+                            op: Op::Loop {
+                                count,
+                                bound: None,
+                                init: ValueId(3),
+                                until: None,
+                                body: Block {
+                                    body: vec![
+                                        Instruction {
+                                            id: ValueId(5),
+                                            ty: Type::Float,
+                                            op: Op::Carried,
+                                        },
+                                        Instruction {
+                                            id: ValueId(6),
+                                            ty: Type::Float,
+                                            op: Op::Binary(BinaryOp::Mul, ValueId(5), ValueId(2)),
+                                        },
+                                    ],
+                                    result: ValueId(6),
+                                },
+                            },
+                        },
+                    ],
+                    results: vec![ValueId(4)],
+                    bindings: vec![],
+                },
+                merge: None,
+                init: None,
+            })
+            .unwrap();
+            let cert = prove_module(
+                &exp_loop,
+                &ProofAssumptions::default(),
+                &[],
+                SaturateLimits::default(),
+            );
+            assert!(
+                !cert.finite_output.is_proved(),
+                "count={count} exponential overflow must not prove finite: {cert:?}"
+            );
+        }
+
+        // 3. `abs`/`min`/`max` must preserve `may_be_inf` when an operand exceeds `f32::MAX`.
+        let inf_abs = validate(Module {
+            manifest: Manifest {
+                id: "sound.inf_abs@1".parse::<KernelId>().unwrap(),
+                mode: Mode::Map,
+                requires: req,
+                inputs: vec![],
+                params: vec![Param {
+                    name: "x".into(),
+                    ty: Type::Float,
+                    default: Value::Float(1.0),
+                }],
+                outputs: vec![Port {
+                    name: "out".into(),
+                    ty: PortType {
+                        element: Type::Float,
+                        shape: Shape::Rows,
+                        schema: Schema::new(vec![Scalar::Float]),
+                    },
+                }],
+                memories: vec![],
+                budget: DEFAULT_BUDGET,
+            },
+            structs: vec![],
+            functions: vec![],
+            entry: Function {
+                name: "entry".into(),
+                args: vec![],
+                body: vec![
+                    Instruction {
+                        id: ValueId(0),
+                        ty: Type::Float,
+                        op: Op::Param(0),
+                    },
+                    Instruction {
+                        id: ValueId(1),
+                        ty: Type::Float,
+                        op: Op::Binary(BinaryOp::Mul, ValueId(0), ValueId(0)),
+                    },
+                    Instruction {
+                        id: ValueId(2),
+                        ty: Type::Float,
+                        op: Op::Const(Value::Float(1.0e10)),
+                    },
+                    Instruction {
+                        id: ValueId(3),
+                        ty: Type::Float,
+                        op: Op::Binary(BinaryOp::Mul, ValueId(1), ValueId(2)),
+                    },
+                    Instruction {
+                        id: ValueId(4),
+                        ty: Type::Float,
+                        op: Op::Intrinsic(Intrinsic::Abs, vec![ValueId(3)]),
+                    },
+                    Instruction {
+                        id: ValueId(5),
+                        ty: Type::Float,
+                        op: Op::Const(Value::Float(0.0)),
+                    },
+                    Instruction {
+                        id: ValueId(6),
+                        ty: Type::Float,
+                        op: Op::Intrinsic(Intrinsic::Max, vec![ValueId(4), ValueId(5)]),
+                    },
+                ],
+                results: vec![ValueId(6)],
+                bindings: vec![],
+            },
+            merge: None,
+            init: None,
+        })
+        .unwrap();
+        let inf_cert = prove_module(
+            &inf_abs,
+            &ProofAssumptions::default(),
+            &[],
+            SaturateLimits::default(),
+        );
+        assert!(
+            !inf_cert.finite_output.is_proved(),
+            "abs/max must not erase f32::MAX overflow: {inf_cert:?}"
+        );
     }
 }
