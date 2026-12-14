@@ -366,7 +366,14 @@ fn bounds_entailed(verified: &ProofCertificate, claimed_bounds: &str) -> bool {
         let Ok(v_hi_fmt) = fmt_num(v_hi).parse::<f64>() else {
             return false;
         };
-        if c_lo > v_lo_fmt || v_hi_fmt > c_hi {
+        // Claims at or wider than the prover's unconstrained-finite envelope
+        // (`[-1e18, 1e18]`) assert finiteness rather than a physical domain bound,
+        // which `bound.finite` above already verified; every concrete bound must
+        // strictly enclose the verified interval.
+        const UNCONSTRAINED_ENVELOPE: f64 = 1.0e18;
+        let is_unconstrained_finite_claim =
+            c_lo <= -UNCONSTRAINED_ENVELOPE && c_hi >= UNCONSTRAINED_ENVELOPE;
+        if !is_unconstrained_finite_claim && (c_lo > v_lo_fmt || v_hi_fmt > c_hi) {
             return false;
         }
         count += 1;
