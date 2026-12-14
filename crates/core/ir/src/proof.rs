@@ -1628,9 +1628,21 @@ impl<'a> IntervalInterp<'a> {
             (Intrinsic::Log | Intrinsic::Log2, [x]) => {
                 let mut dom_risk = false;
                 let res = x.map_scalars(&mut |iv| {
-                    if !iv.is_finite() || iv.lo <= 0.0 {
+                    if iv.may_be_nan || iv.lo <= 0.0 {
                         dom_risk = true;
                         Interval::top()
+                    } else if !iv.is_finite() {
+                        let lo = if intr == Intrinsic::Log {
+                            iv.lo.ln()
+                        } else {
+                            iv.lo.log2()
+                        };
+                        Interval {
+                            lo,
+                            hi: f64::INFINITY,
+                            may_be_nan: false,
+                            may_be_inf: true,
+                        }
                     } else if intr == Intrinsic::Log {
                         Interval::range(iv.lo.ln(), iv.hi.ln())
                     } else {
@@ -1937,12 +1949,12 @@ fn widen_directional(prev: &AbsVal, joined: &AbsVal) -> AbsVal {
                 return AbsVal::scalar(Interval::top());
             }
             let lo = if b.iv.lo < a.iv.lo {
-                -UNCONSTRAINED_FINITE
+                b.iv.lo.min(-UNCONSTRAINED_FINITE)
             } else {
                 a.iv.lo
             };
             let hi = if b.iv.hi > a.iv.hi {
-                UNCONSTRAINED_FINITE
+                b.iv.hi.max(UNCONSTRAINED_FINITE)
             } else {
                 a.iv.hi
             };
@@ -4100,5 +4112,107 @@ mod tests {
             gauss_cert.invariants[1].verdict.is_proved(),
             "{gauss_cert:?}"
         );
+
+        // 6. `clamp(log(max(x * x * 1e10, 0.0002)), 0.0, 1.0)`: even when the
+        //    upper bound overflows `f32::MAX` (`may_be_inf = true`), `lo >= 0.0002 > 0`
+        //    is strictly positive so `log` has no domain fault and `clamp` recovers `[0, 1]`.
+        let log_clamp = validate(Module {
+            manifest: Manifest {
+                id: "math.log_clamp@1".parse::<KernelId>().unwrap(),
+                mode: Mode::Map,
+                requires: req,
+                inputs: vec![],
+                params: vec![Param {
+                    name: "x".into(),
+                    ty: Type::Float,
+                    default: Value::Float(1.0),
+                }],
+                outputs: vec![Port {
+                    name: "out".into(),
+                    ty: PortType {
+                        element: Type::Float,
+                        shape: Shape::Rows,
+                        schema: Schema::new(vec![Scalar::Float]),
+                    },
+                }],
+                memories: vec![],
+                budget: DEFAULT_BUDGET,
+            },
+            structs: vec![],
+            functions: vec![],
+            entry: Function {
+                name: "entry".into(),
+                args: vec![],
+                body: vec![
+                    Instruction {
+                        id: ValueId(0),
+                        ty: Type::Float,
+                        op: Op::Param(0),
+                    },
+                    Instruction {
+                        id: ValueId(1),
+                        ty: Type::Float,
+                        op: Op::Binary(BinaryOp::Mul, ValueId(0), ValueId(0)),
+                    },
+                    Instruction {
+                        id: ValueId(2),
+                        ty: Type::Float,
+                        op: Op::Const(Value::Float(1.0e10)),
+                    },
+                    Instruction {
+                        id: ValueId(3),
+                        ty: Type::Float,
+                        op: Op::Binary(BinaryOp::Mul, ValueId(1), ValueId(2)),
+                    },
+                    Instruction {
+                        id: ValueId(4),
+                        ty: Type::Float,
+                        op: Op::Const(Value::Float(0.0002)),
+                    },
+                    Instruction {
+                        id: ValueId(5),
+                        ty: Type::Float,
+                        op: Op::Intrinsic(Intrinsic::Max, vec![ValueId(3), ValueId(4)]),
+                    },
+                    Instruction {
+                        id: ValueId(6),
+                        ty: Type::Float,
+                        op: Op::Intrinsic(Intrinsic::Log, vec![ValueId(5)]),
+                    },
+                    Instruction {
+                        id: ValueId(7),
+                        ty: Type::Float,
+                        op: Op::Const(Value::Float(0.0)),
+                    },
+                    Instruction {
+                        id: ValueId(8),
+                        ty: Type::Float,
+                        op: Op::Const(Value::Float(1.0)),
+                    },
+                    Instruction {
+                        id: ValueId(9),
+                        ty: Type::Float,
+                        op: Op::Intrinsic(
+                            Intrinsic::Clamp,
+                            vec![ValueId(6), ValueId(7), ValueId(8)],
+                        ),
+                    },
+                ],
+                results: vec![ValueId(9)],
+                bindings: vec![],
+            },
+            merge: None,
+            init: None,
+        })
+        .unwrap();
+        let lc_cert = prove_module(
+            &log_clamp,
+            &ProofAssumptions::default(),
+            &["out >= 0.0".to_owned(), "out <= 1.0".to_owned()],
+            SaturateLimits::default(),
+        );
+        assert!(lc_cert.finite_output.is_proved(), "{lc_cert:?}");
+        assert!(lc_cert.invariants[0].verdict.is_proved(), "{lc_cert:?}");
+        assert!(lc_cert.invariants[1].verdict.is_proved(), "{lc_cert:?}");
     }
 }
