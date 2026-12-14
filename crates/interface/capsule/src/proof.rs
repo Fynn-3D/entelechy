@@ -366,14 +366,7 @@ fn bounds_entailed(verified: &ProofCertificate, claimed_bounds: &str) -> bool {
         let Ok(v_hi_fmt) = fmt_num(v_hi).parse::<f64>() else {
             return false;
         };
-        // Claims at or wider than the prover's unconstrained-finite envelope
-        // (`[-1e18, 1e18]`) assert finiteness rather than a physical domain bound,
-        // which `bound.finite` above already verified; every concrete bound must
-        // strictly enclose the verified interval.
-        const UNCONSTRAINED_ENVELOPE: f64 = 1.0e18;
-        let is_unconstrained_finite_claim =
-            c_lo <= -UNCONSTRAINED_ENVELOPE && c_hi >= UNCONSTRAINED_ENVELOPE;
-        if !is_unconstrained_finite_claim && (c_lo > v_lo_fmt || v_hi_fmt > c_hi) {
+        if c_lo > v_lo_fmt || v_hi_fmt > c_hi {
             return false;
         }
         count += 1;
@@ -487,5 +480,15 @@ mod tests {
             "div_zero=proved; finite=proved"
         ));
         assert!(!verified_entails_claimed(&cert, "div_zero=proved; bogus=1"));
+
+        // Even claims at `[-1e18, 1e18]` must strictly enclose the verified interval
+        // (no wildcard bypass when the verified bound is wider, e.g. `[-1e35, 1e35]`).
+        let mut wide_cert = cert.clone();
+        wide_cert.output_bounds[0].scalars[0].interval =
+            entelechy_ir::proof::Interval::range(-1.0e35, 1.0e35);
+        assert!(!verified_entails_claimed(
+            &wide_cert,
+            "div_zero=proved(1 sites); finite=proved; bounds=result:[-1000000000000000000,1000000000000000000]"
+        ));
     }
 }
