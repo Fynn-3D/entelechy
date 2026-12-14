@@ -1355,7 +1355,23 @@ impl<'a> IntervalInterp<'a> {
                 body,
             } => {
                 let mut state = get(env, *init);
-                let count_usize = *count as usize;
+                let eff_count = match bound {
+                    Some(b_id) => {
+                        let biv = get(env, *b_id).as_interval();
+                        if biv.is_finite() {
+                            let b_hi = biv.hi.max(0.0).floor();
+                            if b_hi < f64::from(*count) {
+                                b_hi as u32
+                            } else {
+                                *count
+                            }
+                        } else {
+                            *count
+                        }
+                    }
+                    None => *count,
+                };
+                let count_usize = eff_count as usize;
                 if count_usize <= 256 && count_usize <= self.unroll_budget {
                     self.unroll_budget -= count_usize;
                     let mut exited: Option<AbsVal> = if bound.is_some() {
@@ -1364,7 +1380,7 @@ impl<'a> IntervalInterp<'a> {
                         None
                     };
                     let mut reachable = true;
-                    for iter in 0..*count {
+                    for iter in 0..eff_count {
                         let idx = Interval::point(f64::from(iter));
                         if let Some(until_block) = until {
                             let mut ue = env.clone();
@@ -1418,7 +1434,7 @@ impl<'a> IntervalInterp<'a> {
                         (None, _) => state,
                     }
                 } else {
-                    let max_idx = Interval::range(0.0, f64::from((*count).saturating_sub(1)));
+                    let max_idx = Interval::range(0.0, f64::from(eff_count.saturating_sub(1)));
                     let mut widened = state.clone();
                     let mut converged = false;
                     let mut additive_bounds: Option<AbsVal> = None;
@@ -1449,7 +1465,7 @@ impl<'a> IntervalInterp<'a> {
                             additive_bounds = extract_additive_loop_bounds(
                                 body,
                                 inst.ty,
-                                *count,
+                                eff_count,
                                 &state,
                                 &e,
                                 &self.module.structs,
