@@ -311,7 +311,7 @@ fn div_zero_entailed(verified: &ProofCertificate, claimed: &str) -> bool {
             let Ok(sites) = inner.parse::<usize>() else {
                 return false;
             };
-            verified.no_div_zero.is_proved() && verified.div_sites_checked == sites
+            sites > 0 && verified.no_div_zero.is_proved() && verified.div_sites_checked >= sites
         }
     }
 }
