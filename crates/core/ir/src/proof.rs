@@ -102,25 +102,33 @@ impl Interval {
         Self::range(i64::MIN as f64, i64::MAX as f64)
     }
 
-    fn wrap_i32(self) -> Self {
+    /// Intersects a checked 32-bit signed integer interval with `[i32::MIN, i32::MAX]`.
+    /// Checked integer `Add`/`Sub`/`Mul` trap on overflow rather than wrapping,
+    /// so every non-trapping result lies inside `[lo.max(MIN), hi.min(MAX)]`.
+    fn clamp_i32(self) -> Self {
         if self.may_be_nan {
             return Self::i32_range();
         }
-        if !self.is_finite() || self.lo < f64::from(i32::MIN) || self.hi > f64::from(i32::MAX) {
-            Self::i32_range()
+        let lo = self.eff_lo().max(f64::from(i32::MIN));
+        let hi = self.eff_hi().min(f64::from(i32::MAX));
+        if lo <= hi {
+            Self::range(lo, hi)
         } else {
-            self
+            Self::i32_range()
         }
     }
 
-    fn wrap_i64(self) -> Self {
+    /// Intersects a checked 64-bit signed integer interval with `[i64::MIN, i64::MAX]`.
+    fn clamp_i64(self) -> Self {
         if self.may_be_nan {
             return Self::i64_range();
         }
-        if !self.is_finite() || self.lo < i64::MIN as f64 || self.hi > i64::MAX as f64 {
-            Self::i64_range()
+        let lo = self.eff_lo().max(i64::MIN as f64);
+        let hi = self.eff_hi().min(i64::MAX as f64);
+        if lo <= hi {
+            Self::range(lo, hi)
         } else {
-            self
+            Self::i64_range()
         }
     }
 
@@ -946,7 +954,9 @@ impl<'a> IntervalInterp<'a> {
     fn abstract_of_type(&self, ty: Type, base_interval: Interval) -> AbsVal {
         match ty {
             Type::Bool => AbsVal::Bool(AbsBool::Unknown),
-            Type::Float | Type::Double | Type::Int | Type::Long => AbsVal::scalar(base_interval),
+            Type::Int => AbsVal::scalar(base_interval.clamp_i32()),
+            Type::Long => AbsVal::scalar(base_interval.clamp_i64()),
+            Type::Float | Type::Double => AbsVal::scalar(base_interval),
             Type::Vector(s, n) => {
                 let elem = self.abstract_of_type(Type::Scalar(s), base_interval);
                 AbsVal::Aggregate(vec![elem; usize::from(n)])
@@ -1518,19 +1528,19 @@ impl<'a> IntervalInterp<'a> {
         a: &AbsVal,
         b: &AbsVal,
     ) -> AbsVal {
-        let wrap_int = |iv: Interval| -> Interval {
+        let clamp_int = |iv: Interval| -> Interval {
             match ty.scalar() {
-                Some(Type::Int) => iv.wrap_i32(),
-                Some(Type::Long) => iv.wrap_i64(),
+                Some(Type::Int) => iv.clamp_i32(),
+                Some(Type::Long) => iv.clamp_i64(),
                 _ => iv,
             }
         };
         match op {
-            BinaryOp::Add => a.zip_scalars(b, &mut |x, y| wrap_int(x.add(y))),
-            BinaryOp::Sub => a.zip_scalars(b, &mut |x, y| wrap_int(x.sub(y))),
+            BinaryOp::Add => a.zip_scalars(b, &mut |x, y| clamp_int(x.add(y))),
+            BinaryOp::Sub => a.zip_scalars(b, &mut |x, y| clamp_int(x.sub(y))),
             BinaryOp::Mul => a.zip_abs(b, &mut |x, y| {
                 let mut m = x.mul(y);
-                m.iv = wrap_int(m.iv);
+                m.iv = clamp_int(m.iv);
                 if m.iv.contains_zero() && !m.nonzero {
                     m.min_abs = 0.0;
                 }
@@ -2103,7 +2113,7 @@ fn widen_for_type(ty: Type, prev: &AbsVal, joined: &AbsVal, structs: &[StructDef
             } else {
                 a.iv.hi
             };
-            AbsVal::scalar(Interval::range(lo, hi).wrap_i32())
+            AbsVal::scalar(Interval::range(lo, hi).clamp_i32())
         }
         (Type::Long, AbsVal::Scalar(a), AbsVal::Scalar(b)) => {
             if a.iv.lo.to_bits() == b.iv.lo.to_bits()
@@ -2123,7 +2133,7 @@ fn widen_for_type(ty: Type, prev: &AbsVal, joined: &AbsVal, structs: &[StructDef
             } else {
                 a.iv.hi
             };
-            AbsVal::scalar(Interval::range(lo, hi).wrap_i64())
+            AbsVal::scalar(Interval::range(lo, hi).clamp_i64())
         }
         (_, AbsVal::Scalar(a), AbsVal::Scalar(b)) => {
             if a.iv.lo.to_bits() == b.iv.lo.to_bits()
@@ -2235,22 +2245,72 @@ fn fallback_top_for_type(ty: Type, structs: &[StructDef]) -> AbsVal {
     }
 }
 
-/// Computes exact closed-form sound bounds for loop-carried scalar lanes whose
-/// update has the form `carried_lane ± delta` where `delta` has zero transitive
-/// dependency on `Op::Carried` (`count * delta` over `0..=count`). Non-additive
-/// lanes are marked with `Interval::top()` so normal Tarski widening handles them.
-fn extract_additive_loop_bounds(
-    block: &Block,
-    ty: Type,
-    count: u32,
-    init: &AbsVal,
-    body_env: &HashMap<ValueId, AbsVal>,
-    structs: &[StructDef],
-) -> Option<AbsVal> {
-    let mut carried_dep: HashSet<ValueId> = HashSet::new();
-    let mut carried_lane: HashMap<ValueId, Vec<usize>> = HashMap::new();
-    let mut block_ops: HashMap<ValueId, &Op> = HashMap::new();
+#[derive(Clone, Copy, Debug)]
+struct LaneAffine {
+    /// Sound over-approximation of carried-independent reset values on paths
+    /// that overwrite this lane without reading `Op::Carried`.
+    reset: Option<Interval>,
+    /// Sound over-approximation of additive deltas (`carried[lane] + d`) on
+    /// paths that preserve or shift this lane.
+    delta: Option<Interval>,
+}
 
+impl LaneAffine {
+    fn join(self, other: Self) -> Self {
+        let reset = match (self.reset, other.reset) {
+            (Some(a), Some(b)) => Some(a.join(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
+        let delta = match (self.delta, other.delta) {
+            (Some(a), Some(b)) => Some(a.join(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
+        Self { reset, delta }
+    }
+
+    fn shift(self, offset: Interval) -> Option<Self> {
+        if !offset.is_finite() {
+            return None;
+        }
+        let reset = match self.reset {
+            Some(r) => {
+                let s = r.add(offset);
+                if !s.is_finite() {
+                    return None;
+                }
+                Some(s)
+            }
+            None => None,
+        };
+        let delta = match self.delta {
+            Some(d) => {
+                let s = d.add(offset);
+                if !s.is_finite() {
+                    return None;
+                }
+                Some(s)
+            }
+            None => None,
+        };
+        Some(Self { reset, delta })
+    }
+}
+
+struct AdditiveCtx<'a> {
+    body_env: &'a HashMap<ValueId, AbsVal>,
+    block_ops: HashMap<ValueId, &'a Op>,
+    carried_dep: HashSet<ValueId>,
+    carried_lane: HashMap<ValueId, Vec<usize>>,
+}
+
+fn collect_loop_block_ops<'a>(
+    block: &'a Block,
+    block_ops: &mut HashMap<ValueId, &'a Op>,
+    carried_dep: &mut HashSet<ValueId>,
+    carried_lane: &mut HashMap<ValueId, Vec<usize>>,
+) {
     for inst in &block.body {
         block_ops.insert(inst.id, &inst.op);
         match &inst.op {
@@ -2268,13 +2328,55 @@ fn extract_additive_loop_bounds(
                     carried_lane.insert(inst.id, next);
                 }
             }
+            Op::If {
+                condition,
+                then,
+                otherwise,
+            } => {
+                collect_loop_block_ops(then, block_ops, carried_dep, carried_lane);
+                collect_loop_block_ops(otherwise, block_ops, carried_dep, carried_lane);
+                if carried_dep.contains(condition)
+                    || carried_dep.contains(&then.result)
+                    || carried_dep.contains(&otherwise.result)
+                {
+                    carried_dep.insert(inst.id);
+                }
+            }
             other => {
-                if op_depends_on_set(other, &carried_dep) {
+                if op_depends_on_set(other, carried_dep) {
                     carried_dep.insert(inst.id);
                 }
             }
         }
     }
+}
+
+/// Computes exact closed-form sound bounds for loop-carried scalar lanes whose
+/// update on every control-flow path either resets to a carried-independent
+/// value `r ∈ R`, preserves `carried[lane]`, or shifts `carried[lane] ± d`
+/// where `d ∈ D` has zero transitive dependency on `Op::Carried`:
+/// `base = init ⊔ R`, `bound = [base.lo + N * min(0, D.lo), base.hi + N * max(0, D.hi)]`.
+/// Non-affine lanes are marked with `Interval::top()` so normal Tarski widening handles them.
+fn extract_additive_loop_bounds(
+    block: &Block,
+    ty: Type,
+    count: u32,
+    init: &AbsVal,
+    body_env: &HashMap<ValueId, AbsVal>,
+    structs: &[StructDef],
+) -> Option<AbsVal> {
+    let mut ctx = AdditiveCtx {
+        body_env,
+        block_ops: HashMap::new(),
+        carried_dep: HashSet::new(),
+        carried_lane: HashMap::new(),
+    };
+    collect_loop_block_ops(
+        block,
+        &mut ctx.block_ops,
+        &mut ctx.carried_dep,
+        &mut ctx.carried_lane,
+    );
 
     let mut any_additive = false;
     let out = build_additive_tree(
@@ -2283,10 +2385,7 @@ fn extract_additive_loop_bounds(
         &mut Vec::new(),
         count,
         init,
-        body_env,
-        &block_ops,
-        &carried_dep,
-        &carried_lane,
+        &ctx,
         structs,
         &mut any_additive,
     );
@@ -2352,38 +2451,170 @@ fn block_depends_on_set(block: &Block, outer_dep: &HashSet<ValueId>) -> bool {
     local.contains(&block.result)
 }
 
+fn eval_carried_indep_scalar(
+    val_id: ValueId,
+    extract_path: &[usize],
+    ctx: &AdditiveCtx<'_>,
+    depth: u32,
+) -> Option<Interval> {
+    if depth > 16 || ctx.carried_dep.contains(&val_id) {
+        return None;
+    }
+    if let Some(mut v) = ctx.body_env.get(&val_id).cloned() {
+        for &idx in extract_path {
+            v = v.extract(idx);
+        }
+        let iv = v.as_interval();
+        return iv.is_finite().then_some(iv);
+    }
+    match ctx.block_ops.get(&val_id).copied()? {
+        Op::Const(v) => {
+            let mut av = IntervalInterp::abs_const(v);
+            for &idx in extract_path {
+                av = av.extract(idx);
+            }
+            let iv = av.as_interval();
+            iv.is_finite().then_some(iv)
+        }
+        Op::Construct(parts) if !extract_path.is_empty() => {
+            let part = *parts.get(extract_path[0])?;
+            eval_carried_indep_scalar(part, &extract_path[1..], ctx, depth + 1)
+        }
+        Op::Extract(src, idx) => {
+            let mut next = Vec::with_capacity(extract_path.len() + 1);
+            next.push(*idx as usize);
+            next.extend_from_slice(extract_path);
+            eval_carried_indep_scalar(*src, &next, ctx, depth + 1)
+        }
+        Op::Unary(UnaryOp::Neg, a) if extract_path.is_empty() => {
+            let iv = eval_carried_indep_scalar(*a, &[], ctx, depth + 1)?.neg();
+            iv.is_finite().then_some(iv)
+        }
+        Op::Binary(BinaryOp::Add, a, b) if extract_path.is_empty() => {
+            let ia = eval_carried_indep_scalar(*a, &[], ctx, depth + 1)?;
+            let ib = eval_carried_indep_scalar(*b, &[], ctx, depth + 1)?;
+            let iv = ia.add(ib);
+            iv.is_finite().then_some(iv)
+        }
+        Op::Binary(BinaryOp::Sub, a, b) if extract_path.is_empty() => {
+            let ia = eval_carried_indep_scalar(*a, &[], ctx, depth + 1)?;
+            let ib = eval_carried_indep_scalar(*b, &[], ctx, depth + 1)?;
+            let iv = ia.sub(ib);
+            iv.is_finite().then_some(iv)
+        }
+        Op::Binary(BinaryOp::Mul, a, b) if extract_path.is_empty() => {
+            let ia = eval_carried_indep_scalar(*a, &[], ctx, depth + 1)?;
+            let ib = eval_carried_indep_scalar(*b, &[], ctx, depth + 1)?;
+            let iv = ia.mul(ib);
+            iv.is_finite().then_some(iv)
+        }
+        Op::If {
+            then, otherwise, ..
+        } => {
+            let ta = eval_carried_indep_scalar(then.result, extract_path, ctx, depth + 1)?;
+            let tb = eval_carried_indep_scalar(otherwise.result, extract_path, ctx, depth + 1)?;
+            let iv = ta.join(tb);
+            iv.is_finite().then_some(iv)
+        }
+        _ => None,
+    }
+}
+
+fn classify_lane_step(
+    val_id: ValueId,
+    extract_path: &[usize],
+    target_lane: &[usize],
+    ctx: &AdditiveCtx<'_>,
+    depth: u32,
+) -> Option<LaneAffine> {
+    if depth > 24 {
+        return None;
+    }
+    if let Some(prefix) = ctx.carried_lane.get(&val_id)
+        && prefix.len() + extract_path.len() == target_lane.len()
+        && target_lane[..prefix.len()] == prefix[..]
+        && target_lane[prefix.len()..] == *extract_path
+    {
+        return Some(LaneAffine {
+            reset: None,
+            delta: Some(Interval::point(0.0)),
+        });
+    }
+    if !ctx.carried_dep.contains(&val_id) {
+        let iv = eval_carried_indep_scalar(val_id, extract_path, ctx, 0)?;
+        return Some(LaneAffine {
+            reset: Some(iv),
+            delta: None,
+        });
+    }
+    match ctx.block_ops.get(&val_id).copied()? {
+        Op::Construct(parts) if !extract_path.is_empty() => {
+            let part = *parts.get(extract_path[0])?;
+            classify_lane_step(part, &extract_path[1..], target_lane, ctx, depth + 1)
+        }
+        Op::Extract(src, idx) => {
+            let mut next = Vec::with_capacity(extract_path.len() + 1);
+            next.push(*idx as usize);
+            next.extend_from_slice(extract_path);
+            classify_lane_step(*src, &next, target_lane, ctx, depth + 1)
+        }
+        Op::If {
+            then, otherwise, ..
+        } => {
+            let a = classify_lane_step(then.result, extract_path, target_lane, ctx, depth + 1)?;
+            let b =
+                classify_lane_step(otherwise.result, extract_path, target_lane, ctx, depth + 1)?;
+            Some(a.join(b))
+        }
+        Op::Binary(BinaryOp::Add, a, b) if extract_path.is_empty() => {
+            if !ctx.carried_dep.contains(b) {
+                let d = eval_carried_indep_scalar(*b, &[], ctx, 0)?;
+                classify_lane_step(*a, &[], target_lane, ctx, depth + 1)?.shift(d)
+            } else if !ctx.carried_dep.contains(a) {
+                let d = eval_carried_indep_scalar(*a, &[], ctx, 0)?;
+                classify_lane_step(*b, &[], target_lane, ctx, depth + 1)?.shift(d)
+            } else {
+                None
+            }
+        }
+        Op::Binary(BinaryOp::Sub, a, b) if extract_path.is_empty() => {
+            if !ctx.carried_dep.contains(b) {
+                let d = eval_carried_indep_scalar(*b, &[], ctx, 0)?;
+                classify_lane_step(*a, &[], target_lane, ctx, depth + 1)?.shift(d.neg())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_additive_tree(
-    val_id: ValueId,
+    result_id: ValueId,
     ty: Type,
     path: &mut Vec<usize>,
     count: u32,
     init: &AbsVal,
-    body_env: &HashMap<ValueId, AbsVal>,
-    block_ops: &HashMap<ValueId, &Op>,
-    carried_dep: &HashSet<ValueId>,
-    carried_lane: &HashMap<ValueId, Vec<usize>>,
+    ctx: &AdditiveCtx<'_>,
     structs: &[StructDef],
     any_additive: &mut bool,
 ) -> AbsVal {
-    match (ty, init, block_ops.get(&val_id).copied()) {
-        (Type::Vector(s, _), AbsVal::Aggregate(init_parts), Some(Op::Construct(parts)))
-            if parts.len() == init_parts.len() =>
+    match (ty, init) {
+        (Type::Vector(s, n), AbsVal::Aggregate(init_parts))
+            if init_parts.len() == usize::from(n) =>
         {
             let elem_ty = Type::Scalar(s);
-            let mut out = Vec::with_capacity(parts.len());
-            for (i, (&p_id, init_p)) in parts.iter().zip(init_parts).enumerate() {
+            let mut out = Vec::with_capacity(init_parts.len());
+            for (i, init_p) in init_parts.iter().enumerate() {
                 path.push(i);
                 out.push(build_additive_tree(
-                    p_id,
+                    result_id,
                     elem_ty,
                     path,
                     count,
                     init_p,
-                    body_env,
-                    block_ops,
-                    carried_dep,
-                    carried_lane,
+                    ctx,
                     structs,
                     any_additive,
                 ));
@@ -2391,29 +2622,20 @@ fn build_additive_tree(
             }
             AbsVal::Aggregate(out)
         }
-        (Type::Struct(idx), AbsVal::Aggregate(init_parts), Some(Op::Construct(parts)))
-            if parts.len() == init_parts.len() =>
-        {
-            if let Some(def) = structs.get(idx as usize) {
-                let mut out = Vec::with_capacity(parts.len());
-                for (i, ((field, &p_id), init_p)) in def
-                    .fields
-                    .iter()
-                    .zip(parts.iter())
-                    .zip(init_parts)
-                    .enumerate()
-                {
+        (Type::Struct(idx), AbsVal::Aggregate(init_parts)) => {
+            if let Some(def) = structs.get(idx as usize)
+                && def.fields.len() == init_parts.len()
+            {
+                let mut out = Vec::with_capacity(init_parts.len());
+                for (i, (field, init_p)) in def.fields.iter().zip(init_parts).enumerate() {
                     path.push(i);
                     out.push(build_additive_tree(
-                        p_id,
+                        result_id,
                         field.ty,
                         path,
                         count,
                         init_p,
-                        body_env,
-                        block_ops,
-                        carried_dep,
-                        carried_lane,
+                        ctx,
                         structs,
                         any_additive,
                     ));
@@ -2423,77 +2645,41 @@ fn build_additive_tree(
             }
             AbsVal::scalar(Interval::top())
         }
-        (
-            Type::Float | Type::Double | Type::Int | Type::Long,
-            AbsVal::Scalar(init_s),
-            Some(Op::Binary(BinaryOp::Add, a, b)),
-        ) => {
-            let delta_id = if carried_lane.get(a) == Some(path) && !carried_dep.contains(b) {
-                Some(*b)
-            } else if carried_lane.get(b) == Some(path) && !carried_dep.contains(a) {
-                Some(*a)
-            } else {
-                None
-            };
-            if let Some(did) = delta_id
-                && let Some(delta_val) = body_env.get(&did)
+        (Type::Float | Type::Double | Type::Int | Type::Long, AbsVal::Scalar(init_s)) => {
+            if init_s.iv.is_finite()
+                && let Some(affine) = classify_lane_step(result_id, path, path, ctx, 0)
             {
-                let d = delta_val.as_interval();
-                if init_s.iv.is_finite() && d.is_finite() {
-                    let n = f64::from(count);
-                    let lo = init_s.iv.lo + (d.lo * n).min(0.0);
-                    let hi = init_s.iv.hi + (d.hi * n).max(0.0);
-                    let raw = Interval {
-                        lo,
-                        hi,
-                        may_be_nan: false,
-                        may_be_inf: Interval::exceeds_f32(lo) || Interval::exceeds_f32(hi),
-                    };
-                    let iv = match ty {
-                        Type::Int => raw.wrap_i32(),
-                        Type::Long => raw.wrap_i64(),
-                        _ => raw,
-                    };
-                    *any_additive = true;
-                    return AbsVal::scalar(iv);
-                }
+                let base = match affine.reset {
+                    Some(r) if r.is_finite() => init_s.iv.join(r),
+                    Some(_) => return AbsVal::scalar(Interval::top()),
+                    None => init_s.iv,
+                };
+                let d = match affine.delta {
+                    Some(d) if d.is_finite() => d,
+                    Some(_) => return AbsVal::scalar(Interval::top()),
+                    None => Interval::point(0.0),
+                };
+                let n = f64::from(count);
+                let lo = base.lo + (d.lo * n).min(0.0);
+                let hi = base.hi + (d.hi * n).max(0.0);
+                let raw = Interval {
+                    lo,
+                    hi,
+                    may_be_nan: false,
+                    may_be_inf: Interval::exceeds_f32(lo) || Interval::exceeds_f32(hi),
+                };
+                let iv = match ty {
+                    Type::Int => raw.clamp_i32(),
+                    Type::Long => raw.clamp_i64(),
+                    _ => raw,
+                };
+                *any_additive = true;
+                return AbsVal::scalar(iv);
             }
             AbsVal::scalar(Interval::top())
         }
-        (
-            Type::Float | Type::Double | Type::Int | Type::Long,
-            AbsVal::Scalar(init_s),
-            Some(Op::Binary(BinaryOp::Sub, a, b)),
-        ) if carried_lane.get(a) == Some(path) && !carried_dep.contains(b) => {
-            if let Some(delta_val) = body_env.get(b) {
-                let d = delta_val.as_interval().neg();
-                if init_s.iv.is_finite() && d.is_finite() {
-                    let n = f64::from(count);
-                    let lo = init_s.iv.lo + (d.lo * n).min(0.0);
-                    let hi = init_s.iv.hi + (d.hi * n).max(0.0);
-                    let raw = Interval {
-                        lo,
-                        hi,
-                        may_be_nan: false,
-                        may_be_inf: Interval::exceeds_f32(lo) || Interval::exceeds_f32(hi),
-                    };
-                    let iv = match ty {
-                        Type::Int => raw.wrap_i32(),
-                        Type::Long => raw.wrap_i64(),
-                        _ => raw,
-                    };
-                    *any_additive = true;
-                    return AbsVal::scalar(iv);
-                }
-            }
-            AbsVal::scalar(Interval::top())
-        }
-        (Type::Vector(_, n), AbsVal::Aggregate(_), _) => {
+        (Type::Vector(_, n), _) => {
             AbsVal::Aggregate(vec![AbsVal::scalar(Interval::top()); usize::from(n)])
-        }
-        (Type::Struct(idx), AbsVal::Aggregate(init_parts), _) => {
-            let _ = idx;
-            AbsVal::Aggregate(vec![AbsVal::scalar(Interval::top()); init_parts.len()])
         }
         _ => AbsVal::scalar(Interval::top()),
     }
