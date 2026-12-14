@@ -220,6 +220,43 @@ pub struct Capsule {
     pub signature: Vec<u8>,
 }
 
+/// Unsigned Post-Quantum World Capsule ready for detached client-side signing.
+///
+/// Carries the canonical unsigned [`Capsule`] (with empty `signature`) and its
+/// 256-bit [`Capsule::signing_digest`] so a headless host can compile, certify
+/// IR proofs, and compute the canonical payload while the author's private key
+/// stays on the client device to sign only the 32-byte digest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreparedCapsule {
+    /// Canonical unsigned capsule (`signature` is empty).
+    pub capsule: Capsule,
+    /// 256-bit digest to be signed under [`CAPSULE_SIGN_CTX`].
+    pub signing_digest: [u8; 32],
+}
+
+impl PreparedCapsule {
+    /// Full 64-character lowercase hex encoding of `signing_digest`.
+    pub fn signing_digest_hex(&self) -> String {
+        encode_hex(&self.signing_digest)
+    }
+
+    /// Full 64-character lowercase hex encoding of `world_hash`.
+    pub fn world_hash_hex(&self) -> String {
+        encode_hex(&self.capsule.world_hash)
+    }
+
+    /// Canonical wire encoding of the unsigned capsule (empty signature).
+    pub fn encode_unsigned(&self) -> Vec<u8> {
+        self.capsule.encode()
+    }
+
+    /// Verifies `signature` against `author_pubkey` over `signing_digest` under
+    /// [`CAPSULE_SIGN_CTX`] and seals the final signed [`Capsule`].
+    pub fn seal(self, signature: Vec<u8>) -> Result<Capsule, String> {
+        self.capsule.seal_signature(signature)
+    }
+}
+
 /// Output of [`Capsule::verify`]: verified trust metadata, decoded validated
 /// [`Bundle`], and verified signed sources.
 #[derive(Clone, Debug)]
@@ -233,39 +270,40 @@ pub struct VerifiedCapsule {
 }
 
 impl Capsule {
-    /// Packs `bundle`, metadata, optional proofs, and optional project sources
-    /// into a Post-Quantum signed [`Capsule`] (with empty `.entpkg` lineage).
-    pub fn pack_and_sign(
+    /// Prepares a canonical unsigned [`PreparedCapsule`] bound to
+    /// `author_pubkey` (with empty `.entpkg` lineage) without requiring the
+    /// author's secret key.
+    pub fn prepare(
         bundle: Bundle,
         title: String,
         parent_world_hash: Option<[u8; 32]>,
         sources: Vec<(String, String)>,
         proofs: Vec<CapsuleProof>,
-        keypair: &PqKeyPair,
-    ) -> Result<Self, String> {
-        Self::pack_and_sign_with_packages(
+        author_pubkey: PqPublicKey,
+    ) -> Result<PreparedCapsule, String> {
+        Self::prepare_with_packages(
             bundle,
             title,
             parent_world_hash,
             sources,
             proofs,
             Vec::new(),
-            keypair,
+            author_pubkey,
         )
     }
 
-    /// Packs `bundle`, metadata, optional proofs, cryptographic `.entpkg`
-    /// dependency lineage, and optional project sources into a Post-Quantum
-    /// signed [`Capsule`].
-    pub fn pack_and_sign_with_packages(
+    /// Prepares a canonical unsigned [`PreparedCapsule`] carrying compiled IR,
+    /// proofs, cryptographic `.entpkg` lineage, and optional sources bound to
+    /// `author_pubkey` without requiring the author's secret key.
+    pub fn prepare_with_packages(
         bundle: Bundle,
         title: String,
         parent_world_hash: Option<[u8; 32]>,
         sources: Vec<(String, String)>,
         proofs: Vec<CapsuleProof>,
         packages: Vec<PackageLineage>,
-        keypair: &PqKeyPair,
-    ) -> Result<Self, String> {
+        author_pubkey: PqPublicKey,
+    ) -> Result<PreparedCapsule, String> {
         if title.len() > MAX_TEXT_BYTES {
             return Err("capsule title exceeds maximum length".into());
         }
@@ -318,10 +356,9 @@ impl Capsule {
 
         let manifest = compute_bundle_manifest(&bundle)?;
         let bundle_bytes = bundle.encode();
-        let author_pubkey = keypair.public.clone();
-        let suite = keypair.suite;
+        let suite = author_pubkey.suite;
 
-        let mut capsule = Self {
+        let capsule = Self {
             version: CAPSULE_VERSION,
             suite,
             author_pubkey,
@@ -337,9 +374,92 @@ impl Capsule {
             bundle_bytes,
             signature: Vec::new(),
         };
-        let digest = capsule.signing_digest();
-        capsule.signature = keypair.sign(&digest, CAPSULE_SIGN_CTX)?;
-        Ok(capsule)
+        let signing_digest = capsule.signing_digest();
+        Ok(PreparedCapsule {
+            capsule,
+            signing_digest,
+        })
+    }
+
+    /// Attaches and verifies a detached Post-Quantum `signature` over this
+    /// capsule's [`Self::signing_digest`] under [`CAPSULE_SIGN_CTX`].
+    pub fn seal_signature(mut self, signature: Vec<u8>) -> Result<Self, String> {
+        let expected_len = self.suite.sig_bytes();
+        if signature.len() != expected_len {
+            return Err(format!(
+                "{} signature must be {expected_len} bytes, got {}",
+                self.suite.name(),
+                signature.len()
+            ));
+        }
+        let digest = self.signing_digest();
+        if !self
+            .author_pubkey
+            .verify(&digest, CAPSULE_SIGN_CTX, &signature)
+        {
+            return Err(format!(
+                "post-quantum signature verification failed ({})",
+                self.suite.name()
+            ));
+        }
+        self.signature = signature;
+        Ok(self)
+    }
+
+    /// Decodes an unsigned capsule produced by [`PreparedCapsule::encode_unsigned`],
+    /// attaches and verifies `signature`, and returns the sealed [`Capsule`].
+    pub fn seal_encoded(unsigned_bytes: &[u8], signature: &[u8]) -> Result<Self, String> {
+        let unsigned = Self::decode(unsigned_bytes)?;
+        if !unsigned.signature.is_empty() {
+            return Err("capsule is already signed; expected an unsigned prepared capsule".into());
+        }
+        unsigned.seal_signature(signature.to_vec())
+    }
+
+    /// Packs `bundle`, metadata, optional proofs, and optional project sources
+    /// into a Post-Quantum signed [`Capsule`] (with empty `.entpkg` lineage).
+    pub fn pack_and_sign(
+        bundle: Bundle,
+        title: String,
+        parent_world_hash: Option<[u8; 32]>,
+        sources: Vec<(String, String)>,
+        proofs: Vec<CapsuleProof>,
+        keypair: &PqKeyPair,
+    ) -> Result<Self, String> {
+        Self::pack_and_sign_with_packages(
+            bundle,
+            title,
+            parent_world_hash,
+            sources,
+            proofs,
+            Vec::new(),
+            keypair,
+        )
+    }
+
+    /// Packs `bundle`, metadata, optional proofs, cryptographic `.entpkg`
+    /// dependency lineage, and optional project sources into a Post-Quantum
+    /// signed [`Capsule`].
+    pub fn pack_and_sign_with_packages(
+        bundle: Bundle,
+        title: String,
+        parent_world_hash: Option<[u8; 32]>,
+        sources: Vec<(String, String)>,
+        proofs: Vec<CapsuleProof>,
+        packages: Vec<PackageLineage>,
+        keypair: &PqKeyPair,
+    ) -> Result<Self, String> {
+        let prepared = Self::prepare_with_packages(
+            bundle,
+            title,
+            parent_world_hash,
+            sources,
+            proofs,
+            packages,
+            keypair.public.clone(),
+        )?;
+        let signature = keypair.sign(&prepared.signing_digest, CAPSULE_SIGN_CTX)?;
+        prepared.seal(signature)
     }
 
     /// Computes the 256-bit digest covered by the Post-Quantum signature.

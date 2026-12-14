@@ -66,10 +66,14 @@ pub fn certify_bundle_proofs(bundle: &Bundle) -> Result<Vec<CapsuleProof>, Strin
 /// Independently verifies every [`CapsuleProof`] attached to a capsule against
 /// its decoded [`Bundle`]:
 /// 1. Every proof's `kernel_id` must name a module actually present in `bundle`.
-/// 2. Every [`IR_PROOF_KIND`] proof is independently re-derived from the
-///    decoded IR module and must match both `summary` and `digest` bit-for-bit,
-///    so even a valid PQ signature from a malicious author cannot forge a false
-///    mathematical safety claim.
+/// 2. Every [`IR_PROOF_KIND`] proof's `digest` must bind `kernel_id`, the
+///    module's semantic hash, and `summary`, and the independently re-derived
+///    IR proof certificate must mathematically entail every safety claim and
+///    output interval bound asserted in `summary`.
+///
+/// Exact matches pass immediately; conservative summaries signed by an earlier
+/// prover pass when the verifier proves strictly stronger safety or tighter
+/// bounds, while forged or stronger-than-verified claims are always rejected.
 ///
 /// Returns the number of independently re-verified [`IR_PROOF_KIND`] certificates.
 pub fn verify_bundle_proofs(bundle: &Bundle, proofs: &[CapsuleProof]) -> Result<usize, String> {
@@ -96,11 +100,29 @@ pub fn verify_bundle_proofs(bundle: &Bundle, proofs: &[CapsuleProof]) -> Result<
                     proof.kernel_id
                 )
             })?;
-            let expected = certify_module_proof(&validated);
-            if proof.summary != expected.summary || proof.digest != expected.digest {
+            let cert = prove_module(
+                &validated,
+                &ProofAssumptions::default(),
+                &[],
+                SaturateLimits::default(),
+            );
+            let expected_summary = format_certificate_summary(&cert);
+            let expected_digest = proof_digest(
+                &proof.kernel_id,
+                cert.semantic_hash.as_bytes(),
+                &proof.summary,
+            );
+            if proof.digest != expected_digest {
                 return Err(format!(
                     "capsule proof certificate for `{}` does not match verified IR proof (claimed `{}`, verified `{}`)",
-                    proof.kernel_id, proof.summary, expected.summary
+                    proof.kernel_id, proof.summary, expected_summary
+                ));
+            }
+            if proof.summary != expected_summary && !verified_entails_claimed(&cert, &proof.summary)
+            {
+                return Err(format!(
+                    "capsule proof certificate for `{}` does not match verified IR proof (claimed `{}`, verified `{}`)",
+                    proof.kernel_id, proof.summary, expected_summary
                 ));
             }
             verified_ir += 1;
@@ -201,5 +223,262 @@ fn fmt_num(x: f64) -> String {
         } else {
             trimmed.to_owned()
         }
+    }
+}
+
+/// Returns `true` iff every claim in `claimed_summary` is well-formed and
+/// mathematically entailed by `verified`:
+/// - `unknown` claims make no safety assertion and are entailed by any verdict;
+/// - `proved` / `proved(N sites)` claims require `verified` to prove the same
+///   property (and exact site count `N`);
+/// - `disproved` claims require `verified` to disprove the same property;
+/// - each claimed `port:[c_lo,c_hi]` bound requires `verified` to prove a
+///   finite output interval `[v_lo,v_hi]` enclosed inside `[c_lo,c_hi]`.
+fn verified_entails_claimed(verified: &ProofCertificate, claimed_summary: &str) -> bool {
+    let mut saw_div = false;
+    let mut saw_fin = false;
+    let mut saw_reduce = false;
+    let mut saw_bounds = false;
+
+    for raw_part in claimed_summary.split("; ") {
+        let part = raw_part.trim();
+        if let Some(val) = part.strip_prefix("div_zero=") {
+            if saw_div {
+                return false;
+            }
+            saw_div = true;
+            if !div_zero_entailed(verified, val) {
+                return false;
+            }
+        } else if let Some(val) = part.strip_prefix("finite=") {
+            if saw_fin {
+                return false;
+            }
+            saw_fin = true;
+            if !verdict_entails(&verified.finite_output, val) {
+                return false;
+            }
+        } else if let Some(val) = part.strip_prefix("reduce=") {
+            if saw_reduce {
+                return false;
+            }
+            saw_reduce = true;
+            let Some(laws) = &verified.reduce_laws else {
+                return false;
+            };
+            let Some((comm_part, assoc_part)) = val.split_once(',') else {
+                return false;
+            };
+            let Some(comm_tag) = comm_part.strip_prefix("comm:") else {
+                return false;
+            };
+            let Some(assoc_tag) = assoc_part.strip_prefix("assoc:") else {
+                return false;
+            };
+            if !verdict_entails(&laws.commutative, comm_tag)
+                || !verdict_entails(&laws.associative, assoc_tag)
+            {
+                return false;
+            }
+        } else if let Some(val) = part.strip_prefix("bounds=") {
+            if saw_bounds || val.is_empty() {
+                return false;
+            }
+            saw_bounds = true;
+            if !bounds_entailed(verified, val) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+
+    saw_div && saw_fin
+}
+
+fn div_zero_entailed(verified: &ProofCertificate, claimed: &str) -> bool {
+    match claimed {
+        "unknown" => true,
+        "proved" => verified.no_div_zero.is_proved() && verified.div_sites_checked == 0,
+        "disproved" => verified.no_div_zero.is_disproved(),
+        other => {
+            let Some(inner) = other
+                .strip_prefix("proved(")
+                .and_then(|s| s.strip_suffix(" sites)"))
+            else {
+                return false;
+            };
+            let Ok(sites) = inner.parse::<usize>() else {
+                return false;
+            };
+            verified.no_div_zero.is_proved() && verified.div_sites_checked == sites
+        }
+    }
+}
+
+fn verdict_entails(verified: &ProofVerdict, claimed_tag: &str) -> bool {
+    match claimed_tag {
+        "unknown" => true,
+        "proved" => verified.is_proved(),
+        "disproved" => verified.is_disproved(),
+        _ => false,
+    }
+}
+
+fn bounds_entailed(verified: &ProofCertificate, claimed_bounds: &str) -> bool {
+    // Entries have the form `port:[lo,hi]` separated by `,` outside `[...]`.
+    let mut rest = claimed_bounds;
+    let mut count = 0usize;
+    while !rest.is_empty() {
+        let Some((port, after_colon)) = rest.split_once(":[") else {
+            return false;
+        };
+        let Some((range_str, tail)) = after_colon.split_once(']') else {
+            return false;
+        };
+        let Some((lo_s, hi_s)) = range_str.split_once(',') else {
+            return false;
+        };
+        let (Ok(c_lo), Ok(c_hi)) = (lo_s.parse::<f64>(), hi_s.parse::<f64>()) else {
+            return false;
+        };
+        if !c_lo.is_finite() || !c_hi.is_finite() || c_lo > c_hi {
+            return false;
+        }
+        let Some(bound) = verified.output_bounds.iter().find(|b| b.port == port) else {
+            return false;
+        };
+        if !bound.finite || bound.scalars.is_empty() {
+            return false;
+        }
+        let mut v_lo = f64::INFINITY;
+        let mut v_hi = f64::NEG_INFINITY;
+        for s in &bound.scalars {
+            if !s.interval.is_finite() {
+                return false;
+            }
+            v_lo = v_lo.min(s.interval.lo);
+            v_hi = v_hi.max(s.interval.hi);
+        }
+        let Ok(v_lo_fmt) = fmt_num(v_lo).parse::<f64>() else {
+            return false;
+        };
+        let Ok(v_hi_fmt) = fmt_num(v_hi).parse::<f64>() else {
+            return false;
+        };
+        if c_lo > v_lo_fmt || v_hi_fmt > c_hi {
+            return false;
+        }
+        count += 1;
+        if let Some(next) = tail.strip_prefix(',') {
+            if next.is_empty() {
+                return false;
+            }
+            rest = next;
+        } else if tail.is_empty() {
+            rest = "";
+        } else {
+            return false;
+        }
+    }
+    count > 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use entelechy_ir::{
+        BinaryOp, Capabilities, Capability, DEFAULT_BUDGET, Function, Instruction, KernelId,
+        Manifest, Mode, Op, Port, PortType, Scalar, Schema, Shape, Type, ValueId, validate,
+    };
+
+    fn sample_uv_module() -> Module {
+        let mut requires = Capabilities::default();
+        requires.insert(Capability::FieldWrite);
+        Module {
+            manifest: Manifest {
+                id: "test.uv@1".parse::<KernelId>().unwrap(),
+                mode: Mode::Map,
+                requires,
+                inputs: vec![],
+                params: vec![],
+                outputs: vec![Port {
+                    name: "result".into(),
+                    ty: PortType {
+                        element: Type::Vec2,
+                        shape: Shape::Grid,
+                        schema: Schema::new(vec![Scalar::Float, Scalar::Float]),
+                    },
+                }],
+                memories: vec![],
+                budget: DEFAULT_BUDGET,
+            },
+            structs: vec![],
+            functions: vec![],
+            entry: Function {
+                name: "entry".into(),
+                args: vec![],
+                body: vec![
+                    Instruction {
+                        id: ValueId(0),
+                        ty: Type::Vec2,
+                        op: Op::Coord,
+                    },
+                    Instruction {
+                        id: ValueId(1),
+                        ty: Type::Vec2,
+                        op: Op::Domain,
+                    },
+                    Instruction {
+                        id: ValueId(2),
+                        ty: Type::Vec2,
+                        op: Op::Binary(BinaryOp::Div, ValueId(0), ValueId(1)),
+                    },
+                ],
+                results: vec![ValueId(2)],
+                bindings: vec![],
+            },
+            merge: None,
+            init: None,
+        }
+    }
+
+    #[test]
+    fn entailment_accepts_weaker_historical_claims_and_rejects_forgeries() {
+        let module = sample_uv_module();
+        let validated = validate(module.clone()).unwrap();
+        let cert = prove_module(
+            &validated,
+            &ProofAssumptions::default(),
+            &[],
+            SaturateLimits::default(),
+        );
+        assert!(cert.no_div_zero.is_proved());
+        assert!(cert.finite_output.is_proved());
+
+        // Conservative legacy claims from an older prover are entailed.
+        assert!(verified_entails_claimed(
+            &cert,
+            "div_zero=unknown; finite=unknown"
+        ));
+        assert!(verified_entails_claimed(
+            &cert,
+            "div_zero=proved(1 sites); finite=proved; bounds=result:[-1000000000000000000,1000000000000000000]"
+        ));
+
+        // Forged tighter bounds, wrong div-site count, or malformed claims are rejected.
+        assert!(!verified_entails_claimed(
+            &cert,
+            "div_zero=proved(1 sites); finite=proved; bounds=result:[0,1]"
+        ));
+        assert!(!verified_entails_claimed(
+            &cert,
+            "div_zero=proved(99 sites); finite=proved"
+        ));
+        assert!(!verified_entails_claimed(
+            &cert,
+            "div_zero=proved; finite=proved"
+        ));
+        assert!(!verified_entails_claimed(&cert, "div_zero=proved; bogus=1"));
     }
 }

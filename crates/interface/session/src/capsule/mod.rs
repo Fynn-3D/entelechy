@@ -20,7 +20,7 @@ use std::sync::Arc;
 #[cfg(feature = "documents")]
 use crate::bundle::{Bundle, BundledAtlas};
 #[cfg(feature = "documents")]
-use crate::pq::{PqKeyPair, encode_hex};
+use crate::pq::{PqKeyPair, PqPublicKey, encode_hex};
 use crate::{Limits, Session};
 
 pub use entelechy_capsule::{
@@ -28,10 +28,10 @@ pub use entelechy_capsule::{
     CapsuleProof, CapsuleTrust, DEFAULT_SANDBOX_WORDS, DEFAULT_SANDBOX_WORK, IR_PROOF_KIND,
     MAX_CAPSULE_BYTES, MAX_PACKAGE_BYTES, PACKAGE_ARCHIVE_MAGIC, PACKAGE_ARCHIVE_V1,
     PACKAGE_ARCHIVE_V2, PACKAGE_SIGN_CTX, PackageArchive, PackageLineage, PackageMeta,
-    PackageSignature, PackageTrust, PackageUri, SandboxPolicy, VerifiedCapsule, VerifiedPackage,
-    certify_bundle_proofs, certify_module_proof, clean_package_name, clean_source_path,
-    compute_bundle_manifest, compute_package_hash, compute_world_hash, hash_domain,
-    hash_field_data, is_capsule_bytes, is_package_archive_bytes, verify_bundle_proofs,
+    PackageSignature, PackageTrust, PackageUri, PreparedCapsule, SandboxPolicy, VerifiedCapsule,
+    VerifiedPackage, certify_bundle_proofs, certify_module_proof, clean_package_name,
+    clean_source_path, compute_bundle_manifest, compute_package_hash, compute_world_hash,
+    hash_domain, hash_field_data, is_capsule_bytes, is_package_archive_bytes, verify_bundle_proofs,
 };
 
 /// Enforces `policy` on `verified` and clamps `requested` Host [`Limits`].
@@ -211,21 +211,21 @@ impl Session {
         lineage
     }
 
-    /// Compiles and signs the currently loaded document-backed scene into a
-    /// Post-Quantum [`Capsule`]. When `include_proofs` is `true`, automatically
-    /// runs `certify_bundle_proofs` to embed independently verifiable compile-time
-    /// IR interval/finiteness/reduction proof certificates before any caller-supplied
-    /// `extra_proofs`, and records the cryptographic `.entpkg` dependency lineage.
+    /// Compiles, certifies IR proofs, and prepares a canonical unsigned
+    /// [`PreparedCapsule`] bound to `author_pubkey` without requiring the
+    /// author's secret key. The caller signs `prepared.signing_digest` under
+    /// [`CAPSULE_SIGN_CTX`] on the client device and finishes with
+    /// [`PreparedCapsule::seal`] or [`Capsule::seal_encoded`].
     #[cfg(feature = "documents")]
-    pub fn pack_capsule(
+    pub fn prepare_capsule(
         &mut self,
         title: Option<&str>,
         parent_world_hash: Option<[u8; 32]>,
         include_sources: bool,
         include_proofs: bool,
         extra_proofs: Vec<CapsuleProof>,
-        keypair: &PqKeyPair,
-    ) -> Result<Capsule, String> {
+        author_pubkey: &PqPublicKey,
+    ) -> Result<PreparedCapsule, String> {
         let default_title = title
             .map(str::to_owned)
             .or_else(|| {
@@ -262,15 +262,42 @@ impl Session {
             Vec::new()
         };
         proofs.extend(extra_proofs);
-        Capsule::pack_and_sign_with_packages(
+        Capsule::prepare_with_packages(
             bundle,
             default_title,
             parent,
             sources,
             proofs,
             packages,
-            keypair,
+            author_pubkey.clone(),
         )
+    }
+
+    /// Compiles and signs the currently loaded document-backed scene into a
+    /// Post-Quantum [`Capsule`]. When `include_proofs` is `true`, automatically
+    /// runs `certify_bundle_proofs` to embed independently verifiable compile-time
+    /// IR interval/finiteness/reduction proof certificates before any caller-supplied
+    /// `extra_proofs`, and records the cryptographic `.entpkg` dependency lineage.
+    #[cfg(feature = "documents")]
+    pub fn pack_capsule(
+        &mut self,
+        title: Option<&str>,
+        parent_world_hash: Option<[u8; 32]>,
+        include_sources: bool,
+        include_proofs: bool,
+        extra_proofs: Vec<CapsuleProof>,
+        keypair: &PqKeyPair,
+    ) -> Result<Capsule, String> {
+        let prepared = self.prepare_capsule(
+            title,
+            parent_world_hash,
+            include_sources,
+            include_proofs,
+            extra_proofs,
+            &keypair.public,
+        )?;
+        let signature = keypair.sign(&prepared.signing_digest, CAPSULE_SIGN_CTX)?;
+        prepared.seal(signature)
     }
 }
 
@@ -685,5 +712,55 @@ output main <- img.out;
         assert!(v1_verified.trust.packages.is_empty());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn two_phase_prepare_and_seal_matches_pack_capsule_bit_for_bit() {
+        let mut session = sample_scene_session();
+        let kp = PqKeyPair::from_seed(SuiteId::MlDsa65, &[0x77; 48]);
+        let wrong_kp = PqKeyPair::from_seed(SuiteId::MlDsa65, &[0x88; 48]);
+
+        let one_shot = session
+            .pack_capsule(Some("Two-Phase World"), None, true, true, Vec::new(), &kp)
+            .expect("one-shot pack")
+            .encode();
+
+        let prepared = session
+            .prepare_capsule(
+                Some("Two-Phase World"),
+                None,
+                true,
+                true,
+                Vec::new(),
+                &kp.public,
+            )
+            .expect("prepare");
+        let unsigned_wire = prepared.encode_unsigned();
+
+        // Unsigned prepared capsules can never pass zero-trust verification.
+        assert!(Capsule::verify(&unsigned_wire).is_err());
+
+        // Detached client-side signing over only the 32-byte digest.
+        let sig = kp
+            .sign(&prepared.signing_digest, CAPSULE_SIGN_CTX)
+            .expect("detached sign");
+        let sealed = Capsule::seal_encoded(&unsigned_wire, &sig)
+            .expect("seal")
+            .encode();
+        assert_eq!(sealed, one_shot, "two-phase .entc must be bit-identical");
+
+        let verified = Capsule::verify(&sealed).expect("verify sealed");
+        assert_eq!(verified.trust.world_hash_hex(), prepared.world_hash_hex());
+        assert_eq!(verified.trust.author_fingerprint, kp.public.fingerprint());
+
+        // Wrong key, tampered unsigned bytes, and double-sealing are rejected.
+        let bad_sig = wrong_kp
+            .sign(&prepared.signing_digest, CAPSULE_SIGN_CTX)
+            .expect("wrong sign");
+        assert!(Capsule::seal_encoded(&unsigned_wire, &bad_sig).is_err());
+        let mut tampered = unsigned_wire.clone();
+        tampered[20] ^= 0x01;
+        assert!(Capsule::seal_encoded(&tampered, &sig).is_err());
+        assert!(Capsule::seal_encoded(&sealed, &sig).is_err());
     }
 }
