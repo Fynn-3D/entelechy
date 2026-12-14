@@ -311,11 +311,14 @@ impl Interval {
         if other.contains_zero() {
             return (Self::top(), false);
         }
-        if self.may_be_nan || other.may_be_nan || self.may_be_inf || other.may_be_inf {
+        if self.may_be_nan || other.may_be_nan || other.may_be_inf {
             return (Self::top(), true);
         }
         let r_lo = 1.0 / other.hi;
         let r_hi = 1.0 / other.lo;
+        if !r_lo.is_finite() || !r_hi.is_finite() {
+            return (Self::top(), true);
+        }
         let recip = Interval::range(r_lo, r_hi);
         (self.mul(recip), true)
     }
@@ -4182,23 +4185,33 @@ mod tests {
                     Instruction {
                         id: ValueId(7),
                         ty: Type::Float,
-                        op: Op::Const(Value::Float(0.0)),
+                        op: Op::Const(Value::Float(std::f32::consts::LN_10)),
                     },
                     Instruction {
                         id: ValueId(8),
                         ty: Type::Float,
-                        op: Op::Const(Value::Float(1.0)),
+                        op: Op::Binary(BinaryOp::Div, ValueId(6), ValueId(7)),
                     },
                     Instruction {
                         id: ValueId(9),
                         ty: Type::Float,
+                        op: Op::Const(Value::Float(0.0)),
+                    },
+                    Instruction {
+                        id: ValueId(10),
+                        ty: Type::Float,
+                        op: Op::Const(Value::Float(1.0)),
+                    },
+                    Instruction {
+                        id: ValueId(11),
+                        ty: Type::Float,
                         op: Op::Intrinsic(
                             Intrinsic::Clamp,
-                            vec![ValueId(6), ValueId(7), ValueId(8)],
+                            vec![ValueId(8), ValueId(9), ValueId(10)],
                         ),
                     },
                 ],
-                results: vec![ValueId(9)],
+                results: vec![ValueId(11)],
                 bindings: vec![],
             },
             merge: None,
