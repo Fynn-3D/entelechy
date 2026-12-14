@@ -230,7 +230,8 @@ fn fmt_num(x: f64) -> String {
 /// mathematically entailed by `verified`:
 /// - `unknown` claims make no safety assertion and are entailed by any verdict;
 /// - `proved` / `proved(N sites)` claims require `verified` to prove the same
-///   property (and exact site count `N`);
+///   universal property (matching zero vs non-zero division-site presence; exact
+///   dynamic visit counts `N` depend on fixpoint iteration count);
 /// - `disproved` claims require `verified` to disprove the same property;
 /// - each claimed `port:[c_lo,c_hi]` bound requires `verified` to prove a
 ///   finite output interval `[v_lo,v_hi]` enclosed inside `[c_lo,c_hi]`.
@@ -311,7 +312,7 @@ fn div_zero_entailed(verified: &ProofCertificate, claimed: &str) -> bool {
             let Ok(sites) = inner.parse::<usize>() else {
                 return false;
             };
-            sites > 0 && verified.no_div_zero.is_proved() && verified.div_sites_checked >= sites
+            sites > 0 && verified.no_div_zero.is_proved() && verified.div_sites_checked > 0
         }
     }
 }
@@ -466,14 +467,22 @@ mod tests {
             "div_zero=proved(1 sites); finite=proved; bounds=result:[-1000000000000000000,1000000000000000000]"
         ));
 
-        // Forged tighter bounds, wrong div-site count, or malformed claims are rejected.
+        // Different dynamic visit counts for `proved(N sites)` still entail the
+        // same universal div-zero theorem when the module has checked divisions.
+        assert!(verified_entails_claimed(
+            &cert,
+            "div_zero=proved(99 sites); finite=proved"
+        ));
+        // Forged tighter bounds, div-count presence mismatch, or malformed claims are rejected.
         assert!(!verified_entails_claimed(
             &cert,
             "div_zero=proved(1 sites); finite=proved; bounds=result:[0,1]"
         ));
+        let mut zero_div_cert = cert.clone();
+        zero_div_cert.div_sites_checked = 0;
         assert!(!verified_entails_claimed(
-            &cert,
-            "div_zero=proved(99 sites); finite=proved"
+            &zero_div_cert,
+            "div_zero=proved(1 sites); finite=proved"
         ));
         assert!(!verified_entails_claimed(
             &cert,
