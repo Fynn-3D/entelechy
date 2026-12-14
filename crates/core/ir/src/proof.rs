@@ -19,7 +19,7 @@
 //!   saturation + interval arithmetic, or emits concrete counterexamples when
 //!   violated.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::egraph::{
     ConstVal, EGraph, ENode, Id, ProofVerdict, ReduceLawsProof, RewriteMode, SaturateLimits,
@@ -97,6 +97,33 @@ impl Interval {
         Self::range(f64::from(i32::MIN), f64::from(i32::MAX))
     }
 
+    /// Exact 64-bit signed integer range (`[i64::MIN, i64::MAX]`, finite in f64/f32).
+    pub fn i64_range() -> Self {
+        Self::range(i64::MIN as f64, i64::MAX as f64)
+    }
+
+    fn wrap_i32(self) -> Self {
+        if self.may_be_nan {
+            return Self::i32_range();
+        }
+        if !self.is_finite() || self.lo < f64::from(i32::MIN) || self.hi > f64::from(i32::MAX) {
+            Self::i32_range()
+        } else {
+            self
+        }
+    }
+
+    fn wrap_i64(self) -> Self {
+        if self.may_be_nan {
+            return Self::i64_range();
+        }
+        if !self.is_finite() || self.lo < i64::MIN as f64 || self.hi > i64::MAX as f64 {
+            Self::i64_range()
+        } else {
+            self
+        }
+    }
+
     /// Any non-negative finite number (`[0, 1e18]`, e.g. `coord`, `element`).
     pub fn non_negative() -> Self {
         Self::range(0.0, UNCONSTRAINED_FINITE)
@@ -140,8 +167,8 @@ impl Interval {
 
     /// Interval intersection (refinement under a branch guard).
     pub fn intersect(self, other: Self) -> Self {
-        let lo = self.lo.max(other.lo);
-        let hi = self.hi.min(other.hi);
+        let lo = self.eff_lo().max(other.eff_lo());
+        let hi = self.eff_hi().min(other.eff_hi());
         if lo > hi {
             // Unreachable branch: keep narrowest valid point.
             Self {
@@ -155,9 +182,7 @@ impl Interval {
                 lo,
                 hi,
                 may_be_nan: self.may_be_nan && other.may_be_nan,
-                may_be_inf: (self.may_be_inf && other.may_be_inf)
-                    || !lo.is_finite()
-                    || !hi.is_finite(),
+                may_be_inf: Self::exceeds_f32(lo) || Self::exceeds_f32(hi),
             }
         }
     }
@@ -1230,7 +1255,7 @@ impl<'a> IntervalInterp<'a> {
                         return va.map_abs(&mut |x| x.square().neg());
                     }
                 }
-                self.eval_binary(inst.id, *op, &va, &vb)
+                self.eval_binary(inst.id, inst.ty, *op, &va, &vb)
             }
             Op::Construct(parts) => AbsVal::Aggregate(parts.iter().map(|&p| get(env, p)).collect()),
             Op::Extract(src, idx) => get(env, *src).extract(*idx as usize),
@@ -1386,6 +1411,7 @@ impl<'a> IntervalInterp<'a> {
                     let max_idx = Interval::range(0.0, f64::from((*count).saturating_sub(1)));
                     let mut widened = state.clone();
                     let mut converged = false;
+                    let mut additive_bounds: Option<AbsVal> = None;
                     for step in 0..10 {
                         if let Some(until_block) = until {
                             let mut ue = env.clone();
@@ -1409,7 +1435,20 @@ impl<'a> IntervalInterp<'a> {
                             ops,
                             types,
                         );
-                        let joined = widened.join(&next);
+                        if step == 0 {
+                            additive_bounds = extract_additive_loop_bounds(
+                                body,
+                                inst.ty,
+                                *count,
+                                &state,
+                                &e,
+                                &self.module.structs,
+                            );
+                        }
+                        let mut joined = widened.join(&next);
+                        if let Some(add_b) = &additive_bounds {
+                            joined = apply_additive_bounds(&joined, add_b);
+                        }
                         if intervals_equal(&widened, &joined) {
                             widened = joined;
                             converged = true;
@@ -1418,11 +1457,17 @@ impl<'a> IntervalInterp<'a> {
                         widened = if step < 3 {
                             joined
                         } else {
-                            widen_to_infinity(&widened, &joined)
+                            let w =
+                                widen_for_type(inst.ty, &widened, &joined, &self.module.structs);
+                            if let Some(add_b) = &additive_bounds {
+                                apply_additive_bounds(&w, add_b)
+                            } else {
+                                w
+                            }
                         };
                     }
                     if !converged {
-                        widened = self.abstract_of_type(inst.ty, Interval::top());
+                        widened = fallback_top_for_type(inst.ty, &self.module.structs);
                         if let Some(until_block) = until {
                             let mut ue = env.clone();
                             let _ = self.eval_block(
@@ -1465,11 +1510,32 @@ impl<'a> IntervalInterp<'a> {
         }
     }
 
-    fn eval_binary(&mut self, id: ValueId, op: BinaryOp, a: &AbsVal, b: &AbsVal) -> AbsVal {
+    fn eval_binary(
+        &mut self,
+        id: ValueId,
+        ty: Type,
+        op: BinaryOp,
+        a: &AbsVal,
+        b: &AbsVal,
+    ) -> AbsVal {
+        let wrap_int = |iv: Interval| -> Interval {
+            match ty.scalar() {
+                Some(Type::Int) => iv.wrap_i32(),
+                Some(Type::Long) => iv.wrap_i64(),
+                _ => iv,
+            }
+        };
         match op {
-            BinaryOp::Add => a.zip_scalars(b, &mut |x, y| x.add(y)),
-            BinaryOp::Sub => a.zip_scalars(b, &mut |x, y| x.sub(y)),
-            BinaryOp::Mul => a.zip_abs(b, &mut |x, y| x.mul(y)),
+            BinaryOp::Add => a.zip_scalars(b, &mut |x, y| wrap_int(x.add(y))),
+            BinaryOp::Sub => a.zip_scalars(b, &mut |x, y| wrap_int(x.sub(y))),
+            BinaryOp::Mul => a.zip_abs(b, &mut |x, y| {
+                let mut m = x.mul(y);
+                m.iv = wrap_int(m.iv);
+                if m.iv.contains_zero() && !m.nonzero {
+                    m.min_abs = 0.0;
+                }
+                m
+            }),
             BinaryOp::Div | BinaryOp::Rem => {
                 self.div_sites_checked += 1;
                 let mut any_zero = false;
@@ -1563,8 +1629,8 @@ impl<'a> IntervalInterp<'a> {
                     AbsBool::Unknown
                 })
             }
-            BinaryOp::Greater => self.eval_binary(id, BinaryOp::Less, b, a),
-            BinaryOp::GreaterEqual => self.eval_binary(id, BinaryOp::LessEqual, b, a),
+            BinaryOp::Greater => self.eval_binary(id, ty, BinaryOp::Less, b, a),
+            BinaryOp::GreaterEqual => self.eval_binary(id, ty, BinaryOp::LessEqual, b, a),
             BinaryOp::Equal => {
                 let (x, y) = (a.as_interval(), b.as_interval());
                 AbsVal::Bool(if x.is_finite() && y.is_finite() {
@@ -1579,9 +1645,11 @@ impl<'a> IntervalInterp<'a> {
                     AbsBool::Unknown
                 })
             }
-            BinaryOp::NotEqual => {
-                AbsVal::Bool(self.eval_binary(id, BinaryOp::Equal, a, b).as_bool().not())
-            }
+            BinaryOp::NotEqual => AbsVal::Bool(
+                self.eval_binary(id, ty, BinaryOp::Equal, a, b)
+                    .as_bool()
+                    .not(),
+            ),
             BinaryOp::And => AbsVal::Bool(a.as_bool().and(b.as_bool())),
             BinaryOp::Or => AbsVal::Bool(a.as_bool().or(b.as_bool())),
             _ => a.zip_scalars(b, &mut |_, _| Interval::any_finite()),
@@ -1941,7 +2009,7 @@ fn refine_for_condition(
                 return;
             };
             let (li, ri) = (ls.iv, rs.iv);
-            if !li.is_finite() || !ri.is_finite() {
+            if li.may_be_nan || ri.may_be_nan {
                 return;
             }
             const EPS: f64 = 1.0e-12;
@@ -1955,32 +2023,32 @@ fn refine_for_condition(
             };
             match eff {
                 BinaryOp::Greater => {
-                    let new_l = li.intersect(Interval::range(ri.lo + EPS, f64::INFINITY));
-                    let new_r = ri.intersect(Interval::range(f64::NEG_INFINITY, li.hi - EPS));
+                    let new_l = li.intersect(Interval::range(ri.eff_lo() + EPS, f64::INFINITY));
+                    let new_r = ri.intersect(Interval::range(f64::NEG_INFINITY, li.eff_hi() - EPS));
                     env.insert(lhs, update_scalar(ls, new_l));
                     env.insert(rhs, update_scalar(rs, new_r));
                     refine_abs_operand(lhs, BinaryOp::Greater, ri, ops, env);
                     refine_abs_operand(rhs, BinaryOp::Less, li, ops, env);
                 }
                 BinaryOp::GreaterEqual => {
-                    let new_l = li.intersect(Interval::range(ri.lo, f64::INFINITY));
-                    let new_r = ri.intersect(Interval::range(f64::NEG_INFINITY, li.hi));
+                    let new_l = li.intersect(Interval::range(ri.eff_lo(), f64::INFINITY));
+                    let new_r = ri.intersect(Interval::range(f64::NEG_INFINITY, li.eff_hi()));
                     env.insert(lhs, update_scalar(ls, new_l));
                     env.insert(rhs, update_scalar(rs, new_r));
                     refine_abs_operand(lhs, BinaryOp::GreaterEqual, ri, ops, env);
                     refine_abs_operand(rhs, BinaryOp::LessEqual, li, ops, env);
                 }
                 BinaryOp::Less => {
-                    let new_l = li.intersect(Interval::range(f64::NEG_INFINITY, ri.hi - EPS));
-                    let new_r = ri.intersect(Interval::range(li.lo + EPS, f64::INFINITY));
+                    let new_l = li.intersect(Interval::range(f64::NEG_INFINITY, ri.eff_hi() - EPS));
+                    let new_r = ri.intersect(Interval::range(li.eff_lo() + EPS, f64::INFINITY));
                     env.insert(lhs, update_scalar(ls, new_l));
                     env.insert(rhs, update_scalar(rs, new_r));
                     refine_abs_operand(lhs, BinaryOp::Less, ri, ops, env);
                     refine_abs_operand(rhs, BinaryOp::Greater, li, ops, env);
                 }
                 BinaryOp::LessEqual => {
-                    let new_l = li.intersect(Interval::range(f64::NEG_INFINITY, ri.hi));
-                    let new_r = ri.intersect(Interval::range(li.lo, f64::INFINITY));
+                    let new_l = li.intersect(Interval::range(f64::NEG_INFINITY, ri.eff_hi()));
+                    let new_r = ri.intersect(Interval::range(li.eff_lo(), f64::INFINITY));
                     env.insert(lhs, update_scalar(ls, new_l));
                     env.insert(rhs, update_scalar(rs, new_r));
                     refine_abs_operand(lhs, BinaryOp::LessEqual, ri, ops, env);
@@ -1992,12 +2060,12 @@ fn refine_for_condition(
                     env.insert(rhs, update_scalar(rs, inter));
                 }
                 BinaryOp::NotEqual => {
-                    if ri.lo == 0.0 && ri.hi == 0.0 {
+                    if ri.is_finite() && ri.lo == 0.0 && ri.hi == 0.0 {
                         let is_int = is_integer_value(lhs, types);
                         env.insert(lhs, AbsVal::Scalar(ls.with_nonzero(is_int)));
                         refine_abs_operand(lhs, BinaryOp::NotEqual, ri, ops, env);
                     }
-                    if li.lo == 0.0 && li.hi == 0.0 {
+                    if li.is_finite() && li.lo == 0.0 && li.hi == 0.0 {
                         let is_int = is_integer_value(rhs, types);
                         env.insert(rhs, AbsVal::Scalar(rs.with_nonzero(is_int)));
                         refine_abs_operand(rhs, BinaryOp::NotEqual, li, ops, env);
@@ -2010,12 +2078,54 @@ fn refine_for_condition(
     }
 }
 
-/// Sound widening operator: pushes any endpoint that grew between `prev` and
-/// `joined` directly to `±Inf` (`may_be_inf = true`), preserving stable
-/// endpoints, already-converged sibling fields, and `!may_be_nan`.
-fn widen_to_infinity(prev: &AbsVal, joined: &AbsVal) -> AbsVal {
-    match (prev, joined) {
-        (AbsVal::Scalar(a), AbsVal::Scalar(b)) => {
+/// Sound type-aware widening operator:
+/// - `Int` widens to `[i32::MIN, i32::MAX]` (integers have no Inf/NaN).
+/// - `Long` widens to `[i64::MIN, i64::MAX]` (finite in f64/f32).
+/// - `Float` / `Double` widen growing endpoints directly to `±Inf` (`may_be_inf = true`),
+///   preserving stable endpoints, already-converged sibling fields, and `!may_be_nan`.
+fn widen_for_type(ty: Type, prev: &AbsVal, joined: &AbsVal, structs: &[StructDef]) -> AbsVal {
+    match (ty, prev, joined) {
+        (Type::Int, AbsVal::Scalar(a), AbsVal::Scalar(b)) => {
+            if a.iv.lo.to_bits() == b.iv.lo.to_bits()
+                && a.iv.hi.to_bits() == b.iv.hi.to_bits()
+                && a.iv.may_be_nan == b.iv.may_be_nan
+                && a.iv.may_be_inf == b.iv.may_be_inf
+            {
+                return AbsVal::Scalar(*b);
+            }
+            let lo = if b.iv.lo < a.iv.lo || !b.iv.is_finite() {
+                f64::from(i32::MIN)
+            } else {
+                a.iv.lo
+            };
+            let hi = if b.iv.hi > a.iv.hi || !b.iv.is_finite() {
+                f64::from(i32::MAX)
+            } else {
+                a.iv.hi
+            };
+            AbsVal::scalar(Interval::range(lo, hi).wrap_i32())
+        }
+        (Type::Long, AbsVal::Scalar(a), AbsVal::Scalar(b)) => {
+            if a.iv.lo.to_bits() == b.iv.lo.to_bits()
+                && a.iv.hi.to_bits() == b.iv.hi.to_bits()
+                && a.iv.may_be_nan == b.iv.may_be_nan
+                && a.iv.may_be_inf == b.iv.may_be_inf
+            {
+                return AbsVal::Scalar(*b);
+            }
+            let lo = if b.iv.lo < a.iv.lo || !b.iv.is_finite() {
+                i64::MIN as f64
+            } else {
+                a.iv.lo
+            };
+            let hi = if b.iv.hi > a.iv.hi || !b.iv.is_finite() {
+                i64::MAX as f64
+            } else {
+                a.iv.hi
+            };
+            AbsVal::scalar(Interval::range(lo, hi).wrap_i64())
+        }
+        (_, AbsVal::Scalar(a), AbsVal::Scalar(b)) => {
             if a.iv.lo.to_bits() == b.iv.lo.to_bits()
                 && a.iv.hi.to_bits() == b.iv.hi.to_bits()
                 && a.iv.may_be_nan == b.iv.may_be_nan
@@ -2045,22 +2155,364 @@ fn widen_to_infinity(prev: &AbsVal, joined: &AbsVal) -> AbsVal {
                     || Interval::exceeds_f32(hi),
             })
         }
-        (AbsVal::Bool(a), AbsVal::Bool(b)) => {
+        (_, AbsVal::Bool(a), AbsVal::Bool(b)) => {
             if a == b {
                 AbsVal::Bool(*a)
             } else {
                 AbsVal::Bool(AbsBool::Unknown)
             }
         }
+        (Type::Vector(s, _), AbsVal::Aggregate(xs), AbsVal::Aggregate(ys))
+            if xs.len() == ys.len() =>
+        {
+            let elem_ty = Type::Scalar(s);
+            AbsVal::Aggregate(
+                xs.iter()
+                    .zip(ys)
+                    .map(|(x, y)| widen_for_type(elem_ty, x, y, structs))
+                    .collect(),
+            )
+        }
+        (Type::Matrix(s, n), AbsVal::Aggregate(xs), AbsVal::Aggregate(ys))
+            if xs.len() == ys.len() =>
+        {
+            let col_ty = Type::Vector(s, n);
+            AbsVal::Aggregate(
+                xs.iter()
+                    .zip(ys)
+                    .map(|(x, y)| widen_for_type(col_ty, x, y, structs))
+                    .collect(),
+            )
+        }
+        (Type::Struct(idx), AbsVal::Aggregate(xs), AbsVal::Aggregate(ys))
+            if xs.len() == ys.len() =>
+        {
+            if let Some(def) = structs.get(idx as usize) {
+                AbsVal::Aggregate(
+                    def.fields
+                        .iter()
+                        .zip(xs.iter().zip(ys))
+                        .map(|(f, (x, y))| widen_for_type(f.ty, x, y, structs))
+                        .collect(),
+                )
+            } else {
+                joined.clone()
+            }
+        }
+        _ => joined.clone(),
+    }
+}
+
+/// Conservative type-aware top element when fixed-point iteration exhausts its
+/// step budget: integers remain within their exact hardware bit-width, while
+/// floating-point scalars fall back to `Interval::top()`.
+fn fallback_top_for_type(ty: Type, structs: &[StructDef]) -> AbsVal {
+    match ty {
+        Type::Bool => AbsVal::Bool(AbsBool::Unknown),
+        Type::Int => AbsVal::scalar(Interval::i32_range()),
+        Type::Long => AbsVal::scalar(Interval::i64_range()),
+        Type::Float | Type::Double => AbsVal::scalar(Interval::top()),
+        Type::Vector(s, n) => {
+            let elem = fallback_top_for_type(Type::Scalar(s), structs);
+            AbsVal::Aggregate(vec![elem; usize::from(n)])
+        }
+        Type::Matrix(s, n) => {
+            let col = fallback_top_for_type(Type::Vector(s, n), structs);
+            AbsVal::Aggregate(vec![col; usize::from(n)])
+        }
+        Type::Struct(idx) => {
+            if let Some(def) = structs.get(idx as usize) {
+                AbsVal::Aggregate(
+                    def.fields
+                        .iter()
+                        .map(|f| fallback_top_for_type(f.ty, structs))
+                        .collect(),
+                )
+            } else {
+                AbsVal::scalar(Interval::top())
+            }
+        }
+    }
+}
+
+/// Computes exact closed-form sound bounds for loop-carried scalar lanes whose
+/// update has the form `carried_lane ± delta` where `delta` has zero transitive
+/// dependency on `Op::Carried` (`count * delta` over `0..=count`). Non-additive
+/// lanes are marked with `Interval::top()` so normal Tarski widening handles them.
+fn extract_additive_loop_bounds(
+    block: &Block,
+    ty: Type,
+    count: u32,
+    init: &AbsVal,
+    body_env: &HashMap<ValueId, AbsVal>,
+    structs: &[StructDef],
+) -> Option<AbsVal> {
+    let mut carried_dep: HashSet<ValueId> = HashSet::new();
+    let mut carried_lane: HashMap<ValueId, Vec<usize>> = HashMap::new();
+    let mut block_ops: HashMap<ValueId, &Op> = HashMap::new();
+
+    for inst in &block.body {
+        block_ops.insert(inst.id, &inst.op);
+        match &inst.op {
+            Op::Carried => {
+                carried_dep.insert(inst.id);
+                carried_lane.insert(inst.id, Vec::new());
+            }
+            Op::Extract(src, idx) => {
+                if carried_dep.contains(src) {
+                    carried_dep.insert(inst.id);
+                }
+                if let Some(path) = carried_lane.get(src) {
+                    let mut next = path.clone();
+                    next.push(*idx as usize);
+                    carried_lane.insert(inst.id, next);
+                }
+            }
+            other => {
+                if op_depends_on_set(other, &carried_dep) {
+                    carried_dep.insert(inst.id);
+                }
+            }
+        }
+    }
+
+    let mut any_additive = false;
+    let out = build_additive_tree(
+        block.result,
+        ty,
+        &mut Vec::new(),
+        count,
+        init,
+        body_env,
+        &block_ops,
+        &carried_dep,
+        &carried_lane,
+        structs,
+        &mut any_additive,
+    );
+    if any_additive { Some(out) } else { None }
+}
+
+fn op_depends_on_set(op: &Op, dep: &HashSet<ValueId>) -> bool {
+    match op {
+        Op::Carried => true,
+        Op::Unary(_, a) | Op::Extract(a, _) | Op::Emit(a) | Op::Exchange(a, _) => dep.contains(a),
+        Op::Binary(_, a, b) | Op::Subscript(a, b) => dep.contains(a) || dep.contains(b),
+        Op::At(_, a) | Op::AtLinear(_, a) => dep.contains(a),
+        Op::AtFiltered { at, .. } => dep.contains(at),
+        Op::Part { path, .. } => path
+            .iter()
+            .any(|s| matches!(s, crate::Step::Index(v) if dep.contains(v))),
+        Op::Put(_, a, b) => dep.contains(a) || dep.contains(b),
+        Op::Construct(xs) | Op::Call(_, xs) | Op::Intrinsic(_, xs) => {
+            xs.iter().any(|x| dep.contains(x))
+        }
+        Op::If {
+            condition,
+            then,
+            otherwise,
+        } => {
+            dep.contains(condition)
+                || block_depends_on_set(then, dep)
+                || block_depends_on_set(otherwise, dep)
+        }
+        Op::Match {
+            scrutinee,
+            arms,
+            otherwise,
+        } => {
+            dep.contains(scrutinee)
+                || block_depends_on_set(otherwise, dep)
+                || arms.iter().any(|(_, b)| block_depends_on_set(b, dep))
+        }
+        Op::Loop {
+            bound,
+            init,
+            until,
+            body,
+            ..
+        } => {
+            bound.is_some_and(|b| dep.contains(&b))
+                || dep.contains(init)
+                || until.as_ref().is_some_and(|u| block_depends_on_set(u, dep))
+                || block_depends_on_set(body, dep)
+        }
+        Op::Each { body, .. } | Op::Lanes { body } => block_depends_on_set(body, dep),
+        _ => false,
+    }
+}
+
+fn block_depends_on_set(block: &Block, outer_dep: &HashSet<ValueId>) -> bool {
+    let mut local = outer_dep.clone();
+    for inst in &block.body {
+        if op_depends_on_set(&inst.op, &local) {
+            local.insert(inst.id);
+        }
+    }
+    local.contains(&block.result)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_additive_tree(
+    val_id: ValueId,
+    ty: Type,
+    path: &mut Vec<usize>,
+    count: u32,
+    init: &AbsVal,
+    body_env: &HashMap<ValueId, AbsVal>,
+    block_ops: &HashMap<ValueId, &Op>,
+    carried_dep: &HashSet<ValueId>,
+    carried_lane: &HashMap<ValueId, Vec<usize>>,
+    structs: &[StructDef],
+    any_additive: &mut bool,
+) -> AbsVal {
+    match (ty, init, block_ops.get(&val_id).copied()) {
+        (Type::Vector(s, _), AbsVal::Aggregate(init_parts), Some(Op::Construct(parts)))
+            if parts.len() == init_parts.len() =>
+        {
+            let elem_ty = Type::Scalar(s);
+            let mut out = Vec::with_capacity(parts.len());
+            for (i, (&p_id, init_p)) in parts.iter().zip(init_parts).enumerate() {
+                path.push(i);
+                out.push(build_additive_tree(
+                    p_id,
+                    elem_ty,
+                    path,
+                    count,
+                    init_p,
+                    body_env,
+                    block_ops,
+                    carried_dep,
+                    carried_lane,
+                    structs,
+                    any_additive,
+                ));
+                path.pop();
+            }
+            AbsVal::Aggregate(out)
+        }
+        (Type::Struct(idx), AbsVal::Aggregate(init_parts), Some(Op::Construct(parts)))
+            if parts.len() == init_parts.len() =>
+        {
+            if let Some(def) = structs.get(idx as usize) {
+                let mut out = Vec::with_capacity(parts.len());
+                for (i, ((field, &p_id), init_p)) in def
+                    .fields
+                    .iter()
+                    .zip(parts.iter())
+                    .zip(init_parts)
+                    .enumerate()
+                {
+                    path.push(i);
+                    out.push(build_additive_tree(
+                        p_id,
+                        field.ty,
+                        path,
+                        count,
+                        init_p,
+                        body_env,
+                        block_ops,
+                        carried_dep,
+                        carried_lane,
+                        structs,
+                        any_additive,
+                    ));
+                    path.pop();
+                }
+                return AbsVal::Aggregate(out);
+            }
+            AbsVal::scalar(Interval::top())
+        }
+        (
+            Type::Float | Type::Double | Type::Int | Type::Long,
+            AbsVal::Scalar(init_s),
+            Some(Op::Binary(BinaryOp::Add, a, b)),
+        ) => {
+            let delta_id = if carried_lane.get(a) == Some(path) && !carried_dep.contains(b) {
+                Some(*b)
+            } else if carried_lane.get(b) == Some(path) && !carried_dep.contains(a) {
+                Some(*a)
+            } else {
+                None
+            };
+            if let Some(did) = delta_id
+                && let Some(delta_val) = body_env.get(&did)
+            {
+                let d = delta_val.as_interval();
+                if init_s.iv.is_finite() && d.is_finite() {
+                    let n = f64::from(count);
+                    let lo = init_s.iv.lo + (d.lo * n).min(0.0);
+                    let hi = init_s.iv.hi + (d.hi * n).max(0.0);
+                    let raw = Interval {
+                        lo,
+                        hi,
+                        may_be_nan: false,
+                        may_be_inf: Interval::exceeds_f32(lo) || Interval::exceeds_f32(hi),
+                    };
+                    let iv = match ty {
+                        Type::Int => raw.wrap_i32(),
+                        Type::Long => raw.wrap_i64(),
+                        _ => raw,
+                    };
+                    *any_additive = true;
+                    return AbsVal::scalar(iv);
+                }
+            }
+            AbsVal::scalar(Interval::top())
+        }
+        (
+            Type::Float | Type::Double | Type::Int | Type::Long,
+            AbsVal::Scalar(init_s),
+            Some(Op::Binary(BinaryOp::Sub, a, b)),
+        ) if carried_lane.get(a) == Some(path) && !carried_dep.contains(b) => {
+            if let Some(delta_val) = body_env.get(b) {
+                let d = delta_val.as_interval().neg();
+                if init_s.iv.is_finite() && d.is_finite() {
+                    let n = f64::from(count);
+                    let lo = init_s.iv.lo + (d.lo * n).min(0.0);
+                    let hi = init_s.iv.hi + (d.hi * n).max(0.0);
+                    let raw = Interval {
+                        lo,
+                        hi,
+                        may_be_nan: false,
+                        may_be_inf: Interval::exceeds_f32(lo) || Interval::exceeds_f32(hi),
+                    };
+                    let iv = match ty {
+                        Type::Int => raw.wrap_i32(),
+                        Type::Long => raw.wrap_i64(),
+                        _ => raw,
+                    };
+                    *any_additive = true;
+                    return AbsVal::scalar(iv);
+                }
+            }
+            AbsVal::scalar(Interval::top())
+        }
+        (Type::Vector(_, n), AbsVal::Aggregate(_), _) => {
+            AbsVal::Aggregate(vec![AbsVal::scalar(Interval::top()); usize::from(n)])
+        }
+        (Type::Struct(idx), AbsVal::Aggregate(init_parts), _) => {
+            let _ = idx;
+            AbsVal::Aggregate(vec![AbsVal::scalar(Interval::top()); init_parts.len()])
+        }
+        _ => AbsVal::scalar(Interval::top()),
+    }
+}
+
+/// Replaces scalar lanes where an exact closed-form additive bound was proved
+/// (`!may_be_nan`), leaving all non-additive lanes (`top()`) untouched.
+fn apply_additive_bounds(cur: &AbsVal, add_b: &AbsVal) -> AbsVal {
+    match (cur, add_b) {
+        (AbsVal::Scalar(_), AbsVal::Scalar(b)) if !b.iv.may_be_nan => AbsVal::Scalar(*b),
         (AbsVal::Aggregate(xs), AbsVal::Aggregate(ys)) if xs.len() == ys.len() => {
             AbsVal::Aggregate(
                 xs.iter()
                     .zip(ys)
-                    .map(|(x, y)| widen_to_infinity(x, y))
+                    .map(|(x, y)| apply_additive_bounds(x, y))
                     .collect(),
             )
         }
-        _ => joined.clone(),
+        _ => cur.clone(),
     }
 }
 
@@ -4632,6 +5084,477 @@ mod tests {
         assert!(
             !inf_cert.finite_output.is_proved(),
             "abs/max must not erase f32::MAX overflow: {inf_cert:?}"
+        );
+    }
+
+    #[test]
+    fn additive_and_int_loops_preserve_soundness_and_tight_bounds() {
+        let mut req = Capabilities::default();
+        req.insert(Capability::FieldWrite);
+
+        // 1. Carried-independent additive vector loop proves exact tight bounds (`<= 1152`).
+        let add_ok = validate(Module {
+            manifest: Manifest {
+                id: "sound.add_vec@1".parse::<KernelId>().unwrap(),
+                mode: Mode::Map,
+                requires: req,
+                inputs: vec![],
+                params: vec![Param {
+                    name: "w".into(),
+                    ty: Type::Float,
+                    default: Value::Float(1.0),
+                }],
+                outputs: vec![Port {
+                    name: "out".into(),
+                    ty: PortType {
+                        element: Type::Float,
+                        shape: Shape::Rows,
+                        schema: Schema::new(vec![Scalar::Float]),
+                    },
+                }],
+                memories: vec![],
+                budget: DEFAULT_BUDGET,
+            },
+            structs: vec![],
+            functions: vec![],
+            entry: Function {
+                name: "entry".into(),
+                args: vec![],
+                body: vec![
+                    Instruction {
+                        id: ValueId(0),
+                        ty: Type::Float,
+                        op: Op::Param(0),
+                    },
+                    Instruction {
+                        id: ValueId(1),
+                        ty: Type::Float,
+                        op: Op::Const(Value::Float(0.0)),
+                    },
+                    Instruction {
+                        id: ValueId(2),
+                        ty: Type::Float,
+                        op: Op::Const(Value::Float(2.0)),
+                    },
+                    Instruction {
+                        id: ValueId(3),
+                        ty: Type::Float,
+                        op: Op::Intrinsic(
+                            Intrinsic::Clamp,
+                            vec![ValueId(0), ValueId(1), ValueId(2)],
+                        ),
+                    },
+                    Instruction {
+                        id: ValueId(4),
+                        ty: Type::Vector(Scalar::Float, 2),
+                        op: Op::Construct(vec![ValueId(1), ValueId(1)]),
+                    },
+                    Instruction {
+                        id: ValueId(5),
+                        ty: Type::Vector(Scalar::Float, 2),
+                        op: Op::Loop {
+                            count: 576,
+                            bound: None,
+                            init: ValueId(4),
+                            until: None,
+                            body: Block {
+                                body: vec![
+                                    Instruction {
+                                        id: ValueId(6),
+                                        ty: Type::Vector(Scalar::Float, 2),
+                                        op: Op::Carried,
+                                    },
+                                    Instruction {
+                                        id: ValueId(7),
+                                        ty: Type::Float,
+                                        op: Op::Extract(ValueId(6), 0),
+                                    },
+                                    Instruction {
+                                        id: ValueId(8),
+                                        ty: Type::Float,
+                                        op: Op::Extract(ValueId(6), 1),
+                                    },
+                                    Instruction {
+                                        id: ValueId(9),
+                                        ty: Type::Float,
+                                        op: Op::Binary(BinaryOp::Add, ValueId(7), ValueId(3)),
+                                    },
+                                    Instruction {
+                                        id: ValueId(10),
+                                        ty: Type::Float,
+                                        op: Op::Binary(BinaryOp::Add, ValueId(8), ValueId(3)),
+                                    },
+                                    Instruction {
+                                        id: ValueId(11),
+                                        ty: Type::Vector(Scalar::Float, 2),
+                                        op: Op::Construct(vec![ValueId(9), ValueId(10)]),
+                                    },
+                                ],
+                                result: ValueId(11),
+                            },
+                        },
+                    },
+                    Instruction {
+                        id: ValueId(12),
+                        ty: Type::Float,
+                        op: Op::Extract(ValueId(5), 1),
+                    },
+                ],
+                results: vec![ValueId(12)],
+                bindings: vec![],
+            },
+            merge: None,
+            init: None,
+        })
+        .unwrap();
+        let add_ok_cert = prove_module(
+            &add_ok,
+            &ProofAssumptions::default(),
+            &[],
+            SaturateLimits::default(),
+        );
+        assert!(add_ok_cert.finite_output.is_proved(), "{add_ok_cert:?}");
+        let iv = add_ok_cert.output_bounds[0].scalars[0].interval;
+        assert!(
+            iv.lo >= 0.0 && iv.hi <= 1152.001,
+            "expected [0, 1152], got {:?}",
+            iv
+        );
+
+        // 2. Carried-independent additive loop that overflows f32::MAX must NOT prove finite.
+        let add_ovf = validate(Module {
+            manifest: Manifest {
+                id: "sound.add_ovf@1".parse::<KernelId>().unwrap(),
+                mode: Mode::Map,
+                requires: req,
+                inputs: vec![],
+                params: vec![Param {
+                    name: "s".into(),
+                    ty: Type::Float,
+                    default: Value::Float(1.0e36),
+                }],
+                outputs: vec![Port {
+                    name: "out".into(),
+                    ty: PortType {
+                        element: Type::Float,
+                        shape: Shape::Rows,
+                        schema: Schema::new(vec![Scalar::Float]),
+                    },
+                }],
+                memories: vec![],
+                budget: DEFAULT_BUDGET,
+            },
+            structs: vec![],
+            functions: vec![],
+            entry: Function {
+                name: "entry".into(),
+                args: vec![],
+                body: vec![
+                    Instruction {
+                        id: ValueId(0),
+                        ty: Type::Float,
+                        op: Op::Param(0),
+                    },
+                    Instruction {
+                        id: ValueId(1),
+                        ty: Type::Float,
+                        op: Op::Const(Value::Float(0.0)),
+                    },
+                    Instruction {
+                        id: ValueId(2),
+                        ty: Type::Float,
+                        op: Op::Const(Value::Float(1.0)),
+                    },
+                    Instruction {
+                        id: ValueId(3),
+                        ty: Type::Float,
+                        op: Op::Intrinsic(
+                            Intrinsic::Clamp,
+                            vec![ValueId(0), ValueId(1), ValueId(2)],
+                        ),
+                    },
+                    Instruction {
+                        id: ValueId(4),
+                        ty: Type::Float,
+                        op: Op::Const(Value::Float(1.0e36)),
+                    },
+                    Instruction {
+                        id: ValueId(5),
+                        ty: Type::Float,
+                        op: Op::Binary(BinaryOp::Mul, ValueId(3), ValueId(4)),
+                    },
+                    Instruction {
+                        id: ValueId(6),
+                        ty: Type::Float,
+                        op: Op::Loop {
+                            count: 1024,
+                            bound: None,
+                            init: ValueId(1),
+                            until: None,
+                            body: Block {
+                                body: vec![
+                                    Instruction {
+                                        id: ValueId(7),
+                                        ty: Type::Float,
+                                        op: Op::Carried,
+                                    },
+                                    Instruction {
+                                        id: ValueId(8),
+                                        ty: Type::Float,
+                                        op: Op::Binary(BinaryOp::Add, ValueId(7), ValueId(5)),
+                                    },
+                                ],
+                                result: ValueId(8),
+                            },
+                        },
+                    },
+                ],
+                results: vec![ValueId(6)],
+                bindings: vec![],
+            },
+            merge: None,
+            init: None,
+        })
+        .unwrap();
+        let add_ovf_cert = prove_module(
+            &add_ovf,
+            &ProofAssumptions::default(),
+            &[],
+            SaturateLimits::default(),
+        );
+        assert!(
+            !add_ovf_cert.finite_output.is_proved(),
+            "1024 * 1e36 exceeds f32::MAX and must not prove finite: {add_ovf_cert:?}"
+        );
+
+        // 3. Int loop stays finite within i32 range, and delayed int div-zero is still caught.
+        let int_div = validate(Module {
+            manifest: Manifest {
+                id: "sound.int_div@1".parse::<KernelId>().unwrap(),
+                mode: Mode::Map,
+                requires: req,
+                inputs: vec![],
+                params: vec![Param {
+                    name: "k".into(),
+                    ty: Type::Int,
+                    default: Value::Int(100),
+                }],
+                outputs: vec![Port {
+                    name: "out".into(),
+                    ty: PortType {
+                        element: Type::Int,
+                        shape: Shape::Rows,
+                        schema: Schema::new(vec![Scalar::Int]),
+                    },
+                }],
+                memories: vec![],
+                budget: DEFAULT_BUDGET,
+            },
+            structs: vec![],
+            functions: vec![],
+            entry: Function {
+                name: "entry".into(),
+                args: vec![],
+                body: vec![
+                    Instruction {
+                        id: ValueId(0),
+                        ty: Type::Int,
+                        op: Op::Param(0),
+                    },
+                    Instruction {
+                        id: ValueId(1),
+                        ty: Type::Int,
+                        op: Op::Const(Value::Int(0)),
+                    },
+                    Instruction {
+                        id: ValueId(2),
+                        ty: Type::Int,
+                        op: Op::Const(Value::Int(1000)),
+                    },
+                    Instruction {
+                        id: ValueId(3),
+                        ty: Type::Int,
+                        op: Op::Const(Value::Int(5000)),
+                    },
+                    Instruction {
+                        id: ValueId(4),
+                        ty: Type::Vector(Scalar::Int, 2),
+                        op: Op::Construct(vec![ValueId(1), ValueId(1)]),
+                    },
+                    Instruction {
+                        id: ValueId(5),
+                        ty: Type::Vector(Scalar::Int, 2),
+                        op: Op::Loop {
+                            count: 400,
+                            bound: None,
+                            init: ValueId(4),
+                            until: None,
+                            body: Block {
+                                body: vec![
+                                    Instruction {
+                                        id: ValueId(6),
+                                        ty: Type::Vector(Scalar::Int, 2),
+                                        op: Op::Carried,
+                                    },
+                                    Instruction {
+                                        id: ValueId(7),
+                                        ty: Type::Int,
+                                        op: Op::Extract(ValueId(6), 0),
+                                    },
+                                    Instruction {
+                                        id: ValueId(8),
+                                        ty: Type::Int,
+                                        op: Op::Extract(ValueId(6), 1),
+                                    },
+                                    Instruction {
+                                        id: ValueId(9),
+                                        ty: Type::Int,
+                                        op: Op::Binary(BinaryOp::Add, ValueId(7), ValueId(2)),
+                                    },
+                                    Instruction {
+                                        id: ValueId(10),
+                                        ty: Type::Int,
+                                        op: Op::Binary(BinaryOp::Sub, ValueId(9), ValueId(3)),
+                                    },
+                                    Instruction {
+                                        id: ValueId(11),
+                                        ty: Type::Int,
+                                        op: Op::Binary(BinaryOp::Div, ValueId(0), ValueId(10)),
+                                    },
+                                    Instruction {
+                                        id: ValueId(12),
+                                        ty: Type::Int,
+                                        op: Op::Binary(BinaryOp::Add, ValueId(8), ValueId(11)),
+                                    },
+                                    Instruction {
+                                        id: ValueId(13),
+                                        ty: Type::Vector(Scalar::Int, 2),
+                                        op: Op::Construct(vec![ValueId(9), ValueId(12)]),
+                                    },
+                                ],
+                                result: ValueId(13),
+                            },
+                        },
+                    },
+                    Instruction {
+                        id: ValueId(14),
+                        ty: Type::Int,
+                        op: Op::Extract(ValueId(5), 0),
+                    },
+                ],
+                results: vec![ValueId(14)],
+                bindings: vec![],
+            },
+            merge: None,
+            init: None,
+        })
+        .unwrap();
+        let int_cert = prove_module(
+            &int_div,
+            &ProofAssumptions::default(),
+            &[],
+            SaturateLimits::default(),
+        );
+        assert!(
+            int_cert.output_bounds[0].finite,
+            "int output bound must stay finite: {int_cert:?}"
+        );
+        assert!(
+            !int_cert.no_div_zero.is_proved(),
+            "delayed int div-zero at iter 5 must be detected: {int_cert:?}"
+        );
+
+        // 4. Clean Int loop (`loop 1000` with nonlinear `b = b * 2 + 1`) widens to finite i32 range.
+        let int_clean = validate(Module {
+            manifest: Manifest {
+                id: "sound.int_clean@1".parse::<KernelId>().unwrap(),
+                mode: Mode::Map,
+                requires: req,
+                inputs: vec![],
+                params: vec![Param {
+                    name: "seed".into(),
+                    ty: Type::Int,
+                    default: Value::Int(1),
+                }],
+                outputs: vec![Port {
+                    name: "out".into(),
+                    ty: PortType {
+                        element: Type::Int,
+                        shape: Shape::Rows,
+                        schema: Schema::new(vec![Scalar::Int]),
+                    },
+                }],
+                memories: vec![],
+                budget: DEFAULT_BUDGET,
+            },
+            structs: vec![],
+            functions: vec![],
+            entry: Function {
+                name: "entry".into(),
+                args: vec![],
+                body: vec![
+                    Instruction {
+                        id: ValueId(0),
+                        ty: Type::Int,
+                        op: Op::Param(0),
+                    },
+                    Instruction {
+                        id: ValueId(1),
+                        ty: Type::Int,
+                        op: Op::Const(Value::Int(2)),
+                    },
+                    Instruction {
+                        id: ValueId(2),
+                        ty: Type::Int,
+                        op: Op::Const(Value::Int(1)),
+                    },
+                    Instruction {
+                        id: ValueId(3),
+                        ty: Type::Int,
+                        op: Op::Loop {
+                            count: 1000,
+                            bound: None,
+                            init: ValueId(0),
+                            until: None,
+                            body: Block {
+                                body: vec![
+                                    Instruction {
+                                        id: ValueId(4),
+                                        ty: Type::Int,
+                                        op: Op::Carried,
+                                    },
+                                    Instruction {
+                                        id: ValueId(5),
+                                        ty: Type::Int,
+                                        op: Op::Binary(BinaryOp::Mul, ValueId(4), ValueId(1)),
+                                    },
+                                    Instruction {
+                                        id: ValueId(6),
+                                        ty: Type::Int,
+                                        op: Op::Binary(BinaryOp::Add, ValueId(5), ValueId(2)),
+                                    },
+                                ],
+                                result: ValueId(6),
+                            },
+                        },
+                    },
+                ],
+                results: vec![ValueId(3)],
+                bindings: vec![],
+            },
+            merge: None,
+            init: None,
+        })
+        .unwrap();
+        let int_clean_cert = prove_module(
+            &int_clean,
+            &ProofAssumptions::default(),
+            &[],
+            SaturateLimits::default(),
+        );
+        assert!(
+            int_clean_cert.finite_output.is_proved() && int_clean_cert.no_div_zero.is_proved(),
+            "nonlinear wrapping Int loop must stay finite within i32 range: {int_clean_cert:?}"
         );
     }
 }
