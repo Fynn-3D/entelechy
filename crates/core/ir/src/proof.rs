@@ -1364,32 +1364,7 @@ impl<'a> IntervalInterp<'a> {
                             return joined;
                         }
                         widened = if step == 3 {
-                            let w = widen_directional(&widened, &joined);
-                            // Sound post-widening pass checks body/until under the
-                            // widened state and expands any unstable scalar.
-                            if let Some(until_block) = until {
-                                let mut ue = env.clone();
-                                let _ = self.eval_block(
-                                    until_block,
-                                    args,
-                                    Some(&w),
-                                    Some(max_idx),
-                                    &mut ue,
-                                    ops,
-                                    types,
-                                );
-                            }
-                            let mut pe = env.clone();
-                            let post = self.eval_block(
-                                body,
-                                args,
-                                Some(&w),
-                                Some(max_idx),
-                                &mut pe,
-                                ops,
-                                types,
-                            );
-                            widen_post(&w, &post)
+                            widen_directional(&widened, &joined)
                         } else {
                             joined
                         };
@@ -1989,48 +1964,6 @@ fn widen_directional(prev: &AbsVal, joined: &AbsVal) -> AbsVal {
             )
         }
         _ => joined.clone(),
-    }
-}
-
-/// Incorporates a post-widening body pass so any scalar that still expands
-/// beyond `widened` or becomes non-finite is soundly widened.
-fn widen_post(widened: &AbsVal, post: &AbsVal) -> AbsVal {
-    match (widened, post) {
-        (AbsVal::Scalar(w), AbsVal::Scalar(p)) => {
-            if !w.iv.is_finite() || !p.iv.is_finite() {
-                return AbsVal::scalar(w.iv.join(p.iv));
-            }
-            let lo = if p.iv.lo < w.iv.lo {
-                if w.iv.lo <= -UNCONSTRAINED_FINITE {
-                    p.iv.lo
-                } else {
-                    -UNCONSTRAINED_FINITE
-                }
-            } else {
-                w.iv.lo
-            };
-            let hi = if p.iv.hi > w.iv.hi {
-                if w.iv.hi >= UNCONSTRAINED_FINITE {
-                    p.iv.hi
-                } else {
-                    UNCONSTRAINED_FINITE
-                }
-            } else {
-                w.iv.hi
-            };
-            AbsVal::scalar(Interval::range(lo, hi))
-        }
-        (AbsVal::Bool(a), AbsVal::Bool(b)) => {
-            if a == b {
-                AbsVal::Bool(*a)
-            } else {
-                AbsVal::Bool(AbsBool::Unknown)
-            }
-        }
-        (AbsVal::Aggregate(xs), AbsVal::Aggregate(ys)) if xs.len() == ys.len() => {
-            AbsVal::Aggregate(xs.iter().zip(ys).map(|(x, y)| widen_post(x, y)).collect())
-        }
-        _ => widened.join(post),
     }
 }
 
