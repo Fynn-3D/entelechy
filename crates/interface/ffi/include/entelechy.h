@@ -181,6 +181,24 @@ const uint8_t *entelechy_pack_capsule(EntelechySession *session, const char *sui
                                       const uint8_t *seed, size_t seed_len,
                                       const char *title, const char *parent_hash_hex,
                                       int include_sources, size_t *out_len);
+/* Compiles, certifies IR proofs, and prepares an unsigned `.entc` capsule bound
+ * to `author_pubkey_text` (`entpk1:<suite>:<hex>`) without a secret key. Writes
+ * byte length to `*out_len`, populates `entelechy_prepare_capsule_meta()`, and
+ * returns thread-local unsigned bytes, or NULL with entelechy_open_error(). */
+const uint8_t *entelechy_prepare_capsule(EntelechySession *session,
+                                         const char *author_pubkey_text,
+                                         const char *title, const char *parent_hash_hex,
+                                         int include_sources, size_t *out_len);
+/* Thread-local JSON metadata from the last successful entelechy_prepare_capsule
+ * call (`signing_digest`, `signing_ctx`, `world_hash`, `proofs`, `capabilities`,
+ * `unsigned_bytes`), or NULL when none is available. */
+const char *entelechy_prepare_capsule_meta(void);
+/* Attaches and verifies a detached Post-Quantum signature over an unsigned
+ * `.entc` capsule from entelechy_prepare_capsule, returning thread-local signed
+ * `.entc` bytes (length written to `*out_len`), or NULL on error. */
+const uint8_t *entelechy_seal_capsule(const uint8_t *unsigned_data, size_t unsigned_len,
+                                      const uint8_t *signature, size_t signature_len,
+                                      size_t *out_len);
 /* Compiles the `index`-th static, position-independent WebAssembly Kernel
  * module of a binary scene bundle (`len` bytes at `data`) for this
  * WebAssembly build's helper table, writing its byte length to `*out_len` and

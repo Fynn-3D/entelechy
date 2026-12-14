@@ -160,7 +160,7 @@ function host(instance) {
         free.push(at);
       }
     },
-    now: () => performance.now(),
+    now: () => performance.now() + (globalThis.__entReplayClockOffsetMs || 0),
     fetch(path, length, from, out, bytes) {
       const exports = instance().exports;
       const name = new TextDecoder().decode(new Uint8Array(exports.memory.buffer, path, length));
@@ -271,6 +271,7 @@ class EntelechyInPage {
     this.request = promising("entelechy_request");
     this.presenting = promising("entelechy_present");
     this.turn = promising("entelechy_play_turn");
+    this.play_frame = promising("entelechy_play_frame");
     this.files = exports.entelechy_files();
     this.session = 0;
     this.onclose = null;
@@ -606,6 +607,112 @@ class EntelechyInPage {
     }
   }
 
+  /// Compiles, certifies IR proofs, and prepares an unsigned `.entc` capsule
+  /// bound to `authorPubkey` (`entpk1:<suite>:<hex>`) without a secret key,
+  /// returning `{ unsignedBytes, meta }` where `meta.signing_digest` is the
+  /// 32-byte hex digest to sign under `meta.signing_ctx`.
+  prepareCapsule({ authorPubkey, title = "", parentHash = "", includeSources = true }) {
+    if (!this.session) throw new Error("no live session to prepare");
+    if (typeof this.x.entelechy_prepare_capsule !== "function") {
+      throw new Error("this WebAssembly build lacks entelechy_prepare_capsule");
+    }
+    const lenPtr = this.x.entelechy_alloc(4);
+    if (!lenPtr) throw new Error("out of WASM memory");
+    try {
+      return this.withText(String(authorPubkey || ""), (pkPtr) =>
+        this.withText(title || "", (titlePtr) =>
+          this.withText(parentHash || "", (parentPtr) => {
+            const outPtr = this.x.entelechy_prepare_capsule(
+              this.session,
+              pkPtr,
+              title ? titlePtr : 0,
+              parentHash ? parentPtr : 0,
+              includeSources ? 1 : 0,
+              lenPtr,
+            );
+            if (!outPtr) {
+              throw new Error(this.text(this.x.entelechy_open_error()) || "prepareCapsule failed");
+            }
+            const byteLen = new Uint32Array(this.x.memory.buffer, lenPtr, 1)[0];
+            const unsignedBytes = new Uint8Array(this.x.memory.buffer, outPtr, byteLen).slice();
+            const metaPtr =
+              typeof this.x.entelechy_prepare_capsule_meta === "function"
+                ? this.x.entelechy_prepare_capsule_meta()
+                : 0;
+            const meta = metaPtr ? JSON.parse(this.text(metaPtr)) : null;
+            return { unsignedBytes, meta };
+          }),
+        ),
+      );
+    } finally {
+      this.x.entelechy_free(lenPtr, 4);
+    }
+  }
+
+  /// Signs a 32-byte capsule `signingDigestHex` under `ctx` (`entelechy.capsule.v1`)
+  /// using the Post-Quantum keypair derived from `seedBytes`, returning the JSON
+  /// signature report plus `signatureBytes`.
+  signCapsuleDigest({ seedBytes, signingDigestHex, suite = "ml-dsa-65", ctx = "entelechy.capsule.v1" }) {
+    if (typeof this.x.entelechy_pq_sign_message !== "function") {
+      throw new Error("this WebAssembly build lacks entelechy_pq_sign_message");
+    }
+    const digestBytes = hexToBytes(signingDigestHex);
+    if (digestBytes.length !== 32) {
+      throw new Error(`signingDigestHex must decode to 32 bytes, got ${digestBytes.length}`);
+    }
+    const seed = seedBytes instanceof Uint8Array ? seedBytes : new Uint8Array(seedBytes);
+    const ctxBytes = this.encoder.encode(ctx);
+    return this.withText(suite, (suitePtr) =>
+      this.withBytes(seed, (seedPtr, seedLen) =>
+        this.withBytes(digestBytes, (msgPtr, msgLen) =>
+          this.withBytes(ctxBytes, (ctxPtr, ctxLen) => {
+            const outPtr = this.x.entelechy_pq_sign_message(
+              suitePtr,
+              seedPtr,
+              seedLen,
+              msgPtr,
+              msgLen,
+              ctxPtr,
+              ctxLen,
+            );
+            if (!outPtr) {
+              throw new Error(this.text(this.x.entelechy_open_error()) || "signCapsuleDigest failed");
+            }
+            const report = JSON.parse(this.text(outPtr));
+            return { ...report, signatureBytes: hexToBytes(report.signature_hex) };
+          }),
+        ),
+      ),
+    );
+  }
+
+  /// Attaches and verifies a detached Post-Quantum `signature` (`Uint8Array` or
+  /// hex string) over `unsignedBytes` from `prepareCapsule`, returning the final
+  /// signed `.entc` bytes.
+  sealCapsule(unsignedBytes, signature) {
+    if (typeof this.x.entelechy_seal_capsule !== "function") {
+      throw new Error("this WebAssembly build lacks entelechy_seal_capsule");
+    }
+    const rawUnsigned = unsignedBytes instanceof Uint8Array ? unsignedBytes : new Uint8Array(unsignedBytes);
+    const rawSig = typeof signature === "string" ? hexToBytes(signature) : signature instanceof Uint8Array ? signature : new Uint8Array(signature);
+    const lenPtr = this.x.entelechy_alloc(4);
+    if (!lenPtr) throw new Error("out of WASM memory");
+    try {
+      return this.withBytes(rawUnsigned, (uPtr, uLen) =>
+        this.withBytes(rawSig, (sPtr, sLen) => {
+          const outPtr = this.x.entelechy_seal_capsule(uPtr, uLen, sPtr, sLen, lenPtr);
+          if (!outPtr) {
+            throw new Error(this.text(this.x.entelechy_open_error()) || "sealCapsule failed");
+          }
+          const byteLen = new Uint32Array(this.x.memory.buffer, lenPtr, 1)[0];
+          return new Uint8Array(this.x.memory.buffer, outPtr, byteLen).slice();
+        }),
+      );
+    } finally {
+      this.x.entelechy_free(lenPtr, 4);
+    }
+  }
+
   /// Opens the scene the replay at `path` (among the files put) names,
   /// and plays it: see `EntelechyPlayer`.
   async openReplay(path, backend = "jit") {
@@ -615,6 +722,44 @@ class EntelechyInPage {
     );
     if (!this.session) throw new Error(this.text(this.x.entelechy_open_error()));
     await this.loaded();
+  }
+
+  /// Runs a native `.replay` script at `path` headlessly to completion on `backend`
+  /// (`gpu` | `jit` | `cpu`) and returns the parsed assertion report while keeping
+  /// the post-replay session open (`the scene is yours`) for optional frame capture.
+  async runReplay(path, { backend = "jit", window = [320, 180], scale = 1 } = {}) {
+    const w = Math.max(32, Number(window?.[0]) || 320);
+    const h = Math.max(18, Number(window?.[1]) || 180);
+    globalThis.__entReplayClockOffsetMs = 0;
+    try {
+      await this.openReplay(path, backend);
+      let guard = 0;
+      let runtimeErr = null;
+      while (this.x.entelechy_play_replaying(this.session) && guard < 10000) {
+        const code = await this.play_frame(this.session, w, h, scale, 0);
+        if (guard === 0) {
+          globalThis.__entReplayClockOffsetMs = 86_400_000;
+        }
+        if (code < 0) {
+          runtimeErr = this.text(this.x.entelechy_error(this.session)) || "Replay frame evaluation failed";
+          break;
+        }
+        if (code === 1) {
+          globalThis.__entReplayClockOffsetMs = 86_400_000 + guard * 1000;
+        }
+        guard++;
+      }
+      const rawSaid = this.text(this.x.entelechy_play_said(this.session));
+      const parsed = parseReplaySaid(rawSaid);
+      if (runtimeErr) {
+        parsed.passed = false;
+        parsed.failed_checks = Math.max(1, parsed.failed_checks);
+        parsed.failures.push(runtimeErr);
+      }
+      return { path, backend, ...parsed };
+    } finally {
+      globalThis.__entReplayClockOffsetMs = 0;
+    }
   }
 
   /// One request, answered in place; the same promise a connection's
@@ -698,6 +843,34 @@ class EntelechyInPage {
     this.session = 0;
     if (this.onclose) this.onclose();
   }
+
+  dispose() {
+    if (this.session) {
+      try {
+        this.x.entelechy_close(this.session);
+      } catch {}
+      this.session = 0;
+    }
+    if (this.files) {
+      try {
+        this.x.entelechy_files_free(this.files);
+      } catch {}
+      this.files = 0;
+    }
+  }
+}
+
+/// Lowercase/uppercase hex string to bytes.
+function hexToBytes(hex) {
+  const clean = String(hex || "").trim();
+  if (clean.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(clean)) {
+    throw new Error("invalid hex string");
+  }
+  const out = new Uint8Array(clean.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
 }
 
 /// Base64 to bytes.
@@ -990,7 +1163,66 @@ class Driver {
   }
 }
 
-globalThis.Entelechy = { EntelechyClient, EntelechyInPage, host, makeWebGlHost, Driver, decodePpm, decodeWords, placement, bytesOf };
+function parseReplaySaid(rawSaid) {
+  const clean = String(rawSaid || "").replace(/;\s*the scene is yours\s*$/m, "").trim();
+  const lines = clean
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const okM = /replay:\s*ok\s*\((\d+)\s+frames?,\s*(\d+)\s+checks?\)/i.exec(clean);
+  const failM = /replay:\s*(\d+)\s+of\s+(\d+)\s+checks?\s+failed/i.exec(clean);
+  const stopM = /replay stopped:\s*(.+)/i.exec(clean);
+  const passed = !!okM && !failM && !stopM;
+  const frames = okM ? Number(okM[1]) : 0;
+  const checks = okM ? Number(okM[2]) : failM ? Number(failM[2]) : 0;
+  const failedChecks = failM ? Number(failM[1]) : stopM ? 1 : passed ? 0 : 1;
+  const bodyLines = [];
+  let headerLine = "";
+  let afterHeader = false;
+  for (const ln of lines) {
+    if (!afterHeader && /^replay(\s+stopped)?:/i.test(ln)) {
+      afterHeader = true;
+      headerLine = ln;
+      continue;
+    }
+    if (afterHeader) bodyLines.push(ln);
+  }
+  let failures = [];
+  let shown = [];
+  if (passed) {
+    shown = bodyLines;
+  } else if (failM) {
+    const k = Math.min(bodyLines.length, Number(failM[1]) || 0);
+    shown = bodyLines.slice(0, bodyLines.length - k);
+    failures = bodyLines.slice(bodyLines.length - k);
+  } else if (stopM) {
+    failures = [headerLine, ...bodyLines].filter(Boolean);
+  } else {
+    failures = bodyLines.length ? bodyLines : lines;
+  }
+  return {
+    passed,
+    frames,
+    checks,
+    failed_checks: failedChecks,
+    failures,
+    shown,
+    summary: okM ? okM[0] : failM ? failM[0] : stopM ? stopM[0] : lines[lines.length - 1] || "",
+  };
+}
+
+globalThis.Entelechy = {
+  EntelechyClient,
+  EntelechyInPage,
+  host,
+  makeWebGlHost,
+  Driver,
+  decodePpm,
+  decodeWords,
+  placement,
+  bytesOf,
+  parseReplaySaid,
+};
 globalThis.entelechy_webgl ??= makeWebGlHost();
 
 function makeWebGlHost() {

@@ -1094,6 +1094,7 @@ fn format_capsule_trust_json(trust: &entelechy_session::capsule::CapsuleTrust) -
 
 thread_local! {
     static PQ_TEXT: RefCell<CString> = RefCell::new(CString::default());
+    static PREPARE_META: RefCell<CString> = RefCell::new(CString::default());
     static CAPSULE_WIRE: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -1608,6 +1609,198 @@ pub unsafe extern "C" fn entelechy_pack_capsule(
             fail(err)
         }
         Err(_) => fail("panic while packing .entc capsule".to_owned()),
+    }
+}
+
+#[cfg(feature = "full")]
+fn format_prepared_capsule_meta_json(
+    prepared: &entelechy_session::capsule::PreparedCapsule,
+    unsigned_bytes: usize,
+) -> String {
+    let cap = &prepared.capsule;
+    let trust = entelechy_session::capsule::CapsuleTrust {
+        suite: cap.suite,
+        author_pubkey: cap.author_pubkey.clone(),
+        author_fingerprint: cap.author_pubkey.fingerprint(),
+        world_hash: cap.world_hash,
+        parent_world_hash: cap.parent_world_hash,
+        title: cap.title.clone(),
+        ir_hashes: cap.ir_hashes.clone(),
+        capabilities: cap.capabilities.clone(),
+        max_budget: cap.max_budget,
+        proofs: cap.proofs.clone(),
+        packages: cap.packages.clone(),
+        forkable: !cap.sources.is_empty(),
+        source_count: cap.sources.len(),
+        sandboxed: false,
+    };
+    let mut json = format_capsule_trust_json(&trust);
+    if json.ends_with('}') {
+        json.pop();
+        json.push_str(",\"signing_digest\":");
+        push_json_str(&mut json, &prepared.signing_digest_hex());
+        json.push_str(",\"signing_ctx\":");
+        push_json_str(
+            &mut json,
+            std::str::from_utf8(entelechy_session::capsule::CAPSULE_SIGN_CTX)
+                .unwrap_or("entelechy.capsule.v1"),
+        );
+        json.push_str(&format!(",\"unsigned_bytes\":{unsigned_bytes}}}"));
+    }
+    json
+}
+
+/// Compiles, certifies IR proofs, and prepares an unsigned `.entc` World Capsule
+/// bound to `author_pubkey_text` (`entpk1:<suite>:<hex>`) without requiring any
+/// secret key. Writes the byte length to `*out_len`, populates the companion
+/// metadata JSON readable via `entelechy_prepare_capsule_meta()`, and returns a
+/// thread-local pointer to the unsigned capsule bytes (valid until the next
+/// capsule wire call on this thread), or NULL with `entelechy_open_error()` set.
+///
+/// # Safety
+/// `session` is a live session; `author_pubkey_text` is NUL-terminated; `title`
+/// and `parent_hash_hex` are NULL or NUL-terminated; `out_len` is writable.
+#[cfg(feature = "full")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn entelechy_prepare_capsule(
+    session: *mut EntelechySession,
+    author_pubkey_text: *const c_char,
+    title: *const c_char,
+    parent_hash_hex: *const c_char,
+    include_sources: c_int,
+    out_len: *mut usize,
+) -> *const u8 {
+    if !out_len.is_null() {
+        unsafe { *out_len = 0 };
+    }
+    PREPARE_META.with(|slot| *slot.borrow_mut() = CString::default());
+    let fail = |msg: String| -> *const u8 {
+        OPEN_ERROR.with(|slot| *slot.borrow_mut() = c_string(&msg));
+        std::ptr::null()
+    };
+    if out_len.is_null() {
+        return fail("out_len pointer is required".to_owned());
+    }
+    let Some(mut s) = (unsafe { enter(session) }) else {
+        return fail("entelechy_prepare_capsule needs a live session".to_owned());
+    };
+    let outcome = catch_unwind(AssertUnwindSafe(|| -> Result<(Vec<u8>, String), String> {
+        let pk_str = unsafe { text(author_pubkey_text) }
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .ok_or_else(|| "author_pubkey_text is required".to_owned())?;
+        let author_pubkey = entelechy_session::pq::PqPublicKey::decode_text(pk_str)?;
+        let title_opt = unsafe { text(title) }
+            .map(str::trim)
+            .filter(|t| !t.is_empty());
+        let parent_opt = match unsafe { text(parent_hash_hex) }
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+        {
+            Some(raw) => {
+                let clean = raw.strip_prefix("ent://").unwrap_or(raw);
+                let decoded = entelechy_session::pq::decode_hex(clean)?;
+                let arr: [u8; 32] = decoded
+                    .try_into()
+                    .map_err(|_| "parent_hash_hex must be 64 hex chars (32 bytes)".to_owned())?;
+                Some(arr)
+            }
+            None => None,
+        };
+        let prepared = s.session.prepare_capsule(
+            title_opt,
+            parent_opt,
+            include_sources != 0,
+            true,
+            Vec::new(),
+            &author_pubkey,
+        )?;
+        let unsigned = prepared.encode_unsigned();
+        let meta = format_prepared_capsule_meta_json(&prepared, unsigned.len());
+        Ok((unsigned, meta))
+    }));
+    match outcome {
+        Ok(Ok((bytes, meta))) => {
+            PREPARE_META.with(|slot| *slot.borrow_mut() = c_string(&meta));
+            CAPSULE_WIRE.with(|slot| {
+                let mut buf = slot.borrow_mut();
+                *buf = bytes;
+                unsafe { *out_len = buf.len() };
+                buf.as_ptr()
+            })
+        }
+        Ok(Err(err)) => {
+            s.error = c_string(&err);
+            fail(err)
+        }
+        Err(_) => fail("panic while preparing .entc capsule".to_owned()),
+    }
+}
+
+/// Returns the thread-local JSON metadata from the last successful
+/// `entelechy_prepare_capsule` call (`signing_digest`, `signing_ctx`,
+/// `world_hash`, `proofs`, `capabilities`, `unsigned_bytes`), or NULL if none.
+#[unsafe(no_mangle)]
+pub extern "C" fn entelechy_prepare_capsule_meta() -> *const c_char {
+    PREPARE_META.with(|slot| {
+        let s = slot.borrow();
+        if s.as_bytes().is_empty() {
+            std::ptr::null()
+        } else {
+            s.as_ptr()
+        }
+    })
+}
+
+/// Attaches a detached Post-Quantum `signature` to an unsigned `.entc` capsule
+/// from `entelechy_prepare_capsule`, runs full zero-trust structural and proof
+/// verification, writes the sealed byte length to `*out_len`, and returns a
+/// thread-local pointer to the signed `.entc` bytes, or NULL on error.
+///
+/// # Safety
+/// `unsigned_data` points to `unsigned_len` bytes; `signature` points to
+/// `signature_len` bytes; `out_len` is writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn entelechy_seal_capsule(
+    unsigned_data: *const u8,
+    unsigned_len: usize,
+    signature: *const u8,
+    signature_len: usize,
+    out_len: *mut usize,
+) -> *const u8 {
+    if !out_len.is_null() {
+        unsafe { *out_len = 0 };
+    }
+    let fail = |msg: String| -> *const u8 {
+        OPEN_ERROR.with(|slot| *slot.borrow_mut() = c_string(&msg));
+        std::ptr::null()
+    };
+    if out_len.is_null() {
+        return fail("out_len pointer is required".to_owned());
+    }
+    let outcome = catch_unwind(AssertUnwindSafe(|| -> Result<Vec<u8>, String> {
+        if unsigned_data.is_null() || unsigned_len == 0 {
+            return Err("unsigned capsule bytes are empty".to_owned());
+        }
+        if signature.is_null() || signature_len == 0 {
+            return Err("capsule signature bytes are empty".to_owned());
+        }
+        let unsigned = unsafe { std::slice::from_raw_parts(unsigned_data, unsigned_len) };
+        let sig = unsafe { std::slice::from_raw_parts(signature, signature_len) };
+        let sealed = entelechy_session::capsule::Capsule::seal_encoded(unsigned, sig)?;
+        let wire = sealed.encode();
+        let _ = entelechy_session::capsule::Capsule::verify(&wire)?;
+        Ok(wire)
+    }));
+    match outcome {
+        Ok(Ok(bytes)) => CAPSULE_WIRE.with(|slot| {
+            let mut buf = slot.borrow_mut();
+            *buf = bytes;
+            unsafe { *out_len = buf.len() };
+            buf.as_ptr()
+        }),
+        Ok(Err(err)) => fail(err),
+        Err(_) => fail("panic while sealing .entc capsule".to_owned()),
     }
 }
 
@@ -2845,6 +3038,98 @@ mod tests {
         assert!(!cap_ptr.is_null());
         assert!(cap_len > 128);
         let cap_bytes = unsafe { std::slice::from_raw_parts(cap_ptr, cap_len) }.to_vec();
+
+        // 5. Two-phase prepare -> client-side digest sign -> seal must be bit-identical
+        //    to one-shot `entelechy_pack_capsule`.
+        let pubkey_c = CString::new(expected_kp.public.encode_text()).unwrap();
+        let mut unsigned_len: usize = 0;
+        let unsigned_ptr = unsafe {
+            entelechy_prepare_capsule(
+                sess,
+                pubkey_c.as_ptr(),
+                title.as_ptr(),
+                std::ptr::null(),
+                1,
+                &mut unsigned_len,
+            )
+        };
+        assert!(!unsigned_ptr.is_null());
+        assert!(unsigned_len > 128);
+        let unsigned_bytes =
+            unsafe { std::slice::from_raw_parts(unsigned_ptr, unsigned_len) }.to_vec();
+        let meta_ptr = entelechy_prepare_capsule_meta();
+        assert!(!meta_ptr.is_null());
+        let meta_json = unsafe { CStr::from_ptr(meta_ptr) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let digest_marker = "\"signing_digest\":\"";
+        let d_start = meta_json.find(digest_marker).unwrap() + digest_marker.len();
+        let digest_hex = &meta_json[d_start..d_start + 64];
+        let digest_bytes = entelechy_session::pq::decode_hex(digest_hex).unwrap();
+        assert_eq!(digest_bytes.len(), 32);
+
+        let cap_ctx = entelechy_session::capsule::CAPSULE_SIGN_CTX;
+        let sig_ptr = unsafe {
+            entelechy_pq_sign_message(
+                suite.as_ptr(),
+                seed.as_ptr(),
+                seed.len(),
+                digest_bytes.as_ptr(),
+                digest_bytes.len(),
+                cap_ctx.as_ptr(),
+                cap_ctx.len(),
+            )
+        };
+        assert!(!sig_ptr.is_null());
+        let sig_json = unsafe { CStr::from_ptr(sig_ptr) }.to_str().unwrap();
+        let s_marker = "\"signature_hex\":\"";
+        let s_start = sig_json.find(s_marker).unwrap() + s_marker.len();
+        let s_end = sig_json[s_start..].find('"').unwrap() + s_start;
+        let sig_bytes = entelechy_session::pq::decode_hex(&sig_json[s_start..s_end]).unwrap();
+
+        let mut sealed_len: usize = 0;
+        let sealed_ptr = unsafe {
+            entelechy_seal_capsule(
+                unsigned_bytes.as_ptr(),
+                unsigned_bytes.len(),
+                sig_bytes.as_ptr(),
+                sig_bytes.len(),
+                &mut sealed_len,
+            )
+        };
+        assert!(!sealed_ptr.is_null());
+        let sealed_bytes = unsafe { std::slice::from_raw_parts(sealed_ptr, sealed_len) }.to_vec();
+        assert_eq!(sealed_bytes, cap_bytes);
+
+        // Tampered signature or double-sealing is rejected.
+        let mut bad_sig = sig_bytes.clone();
+        bad_sig[0] ^= 0xff;
+        let mut bad_len: usize = 0;
+        assert!(
+            unsafe {
+                entelechy_seal_capsule(
+                    unsigned_bytes.as_ptr(),
+                    unsigned_bytes.len(),
+                    bad_sig.as_ptr(),
+                    bad_sig.len(),
+                    &mut bad_len,
+                )
+            }
+            .is_null()
+        );
+        assert!(
+            unsafe {
+                entelechy_seal_capsule(
+                    sealed_bytes.as_ptr(),
+                    sealed_bytes.len(),
+                    sig_bytes.as_ptr(),
+                    sig_bytes.len(),
+                    &mut bad_len,
+                )
+            }
+            .is_null()
+        );
         unsafe { entelechy_close(sess) };
 
         let v_ptr = unsafe { entelechy_verify_capsule_json(cap_bytes.as_ptr(), cap_bytes.len()) };
