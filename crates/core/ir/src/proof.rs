@@ -205,11 +205,11 @@ impl Interval {
     }
 
     fn may_be_neg_inf(self) -> bool {
-        self.lo == f64::NEG_INFINITY || (self.may_be_inf && self.lo < 0.0)
+        self.lo == f64::NEG_INFINITY || (self.may_be_inf && self.lo < -(f32::MAX as f64))
     }
 
     fn may_be_pos_inf(self) -> bool {
-        self.hi == f64::INFINITY || (self.may_be_inf && self.hi > 0.0)
+        self.hi == f64::INFINITY || (self.may_be_inf && self.hi > f32::MAX as f64)
     }
 
     fn add(self, other: Self) -> Self {
