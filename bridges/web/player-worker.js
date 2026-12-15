@@ -59,7 +59,9 @@ function withText(text, use) {
 /// The pads as the page last saw them: what changed is handed to the play.
 function padsNow(seen) {
   const session = entelechy.session;
+  const active = new Set();
   for (const pad of seen) {
+    active.add(pad.index);
     const last = pads.get(pad.index) || { buttons: [], axes: [] };
     pad.buttons.forEach((pressed, at) => {
       const name = PAD_BUTTONS[at];
@@ -69,6 +71,16 @@ function padsNow(seen) {
       if (last.axes[at] !== pad.axes[at]) withText(name, (t) => x.entelechy_play_axis(session, t, pad.axes[at]));
     });
     pads.set(pad.index, pad);
+  }
+  for (const [idx, last] of pads.entries()) {
+    if (active.has(idx)) continue;
+    PAD_BUTTONS.forEach((name, at) => {
+      if (name && last.buttons[at]) withText(name, (t) => x.entelechy_play_pad(session, t, 0));
+    });
+    ["left_x", "left_y", "right_x", "right_y", "left_trigger", "right_trigger"].forEach((name, at) => {
+      if (last.axes[at]) withText(name, (t) => x.entelechy_play_axis(session, t, 0));
+    });
+    pads.delete(idx);
   }
   x.entelechy_play_pads(session, seen.length);
 }

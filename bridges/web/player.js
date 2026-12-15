@@ -16,6 +16,14 @@ const PAD_BUTTONS = [
   "south", "east", "west", "north", "left_shoulder", "right_shoulder", null, null,
   "select", "start", "left_thumb", "right_thumb", "up", "down", "left", "right",
 ];
+const PAD_AXES = ["left_x", "left_y", "right_x", "right_y", "left_trigger", "right_trigger"];
+function isUsableGamepad(pad) {
+  return Boolean(
+    pad &&
+    pad.connected !== false &&
+    (pad.mapping === "standard" || pad.buttons?.length > 0 || pad.axes?.length > 0)
+  );
+}
 
 /// A page's pointer button as the play's: 0 left, 1 right, 2 middle.
 const BUTTON = { 0: 0, 1: 2, 2: 1 };
@@ -380,33 +388,61 @@ class EntelechyPlayer {
   /// Hands the pads' buttons and axes to the play, where they changed,
   /// and how many are connected.
   pollPads() {
+    let rawPads;
+    try {
+      rawPads = navigator.getGamepads ? navigator.getGamepads() : [];
+    } catch {
+      return;
+    }
+    const active = new Set();
     let connected = 0;
-    for (const pad of navigator.getGamepads ? navigator.getGamepads() : []) {
-      if (!pad || pad.mapping !== "standard") continue;
+    for (const pad of rawPads || []) {
+      if (!isUsableGamepad(pad)) continue;
       connected += 1;
+      active.add(pad.index);
       const last = this.pads.get(pad.index) || { buttons: [], axes: [] };
-      const axis = (name, value, at) => {
-        if (last.axes[at] !== value) {
-          this.entelechy.withText(name, (text) => this.x.entelechy_play_axis(this.session, text, value));
-        }
-      };
-      pad.buttons.forEach((button, at) => {
+      const rawBtns = pad.buttons || [];
+      const rawAxes = pad.axes || [];
+      const buttons = [];
+      for (let at = 0; at < rawBtns.length; at++) {
+        const button = rawBtns[at];
+        const pressed = Boolean(button && (button.pressed || button.value > 0.5));
+        buttons.push(pressed);
         const name = PAD_BUTTONS[at];
-        if (name && last.buttons[at] !== button.pressed) {
-          this.entelechy.withText(name, (text) => this.x.entelechy_play_pad(this.session, text, button.pressed ? 1 : 0));
+        if (name && last.buttons[at] !== pressed) {
+          this.entelechy.withText(name, (text) => this.x.entelechy_play_pad(this.session, text, pressed ? 1 : 0));
         }
-      });
+      }
       // A page's stick reads down as positive; the play's up is.
-      axis("left_x", pad.axes[0] ?? 0, 0);
-      axis("left_y", -(pad.axes[1] ?? 0), 1);
-      axis("right_x", pad.axes[2] ?? 0, 2);
-      axis("right_y", -(pad.axes[3] ?? 0), 3);
-      axis("left_trigger", pad.buttons[6]?.value ?? 0, 4);
-      axis("right_trigger", pad.buttons[7]?.value ?? 0, 5);
-      this.pads.set(pad.index, {
-        buttons: pad.buttons.map((button) => button.pressed),
-        axes: [pad.axes[0] ?? 0, -(pad.axes[1] ?? 0), pad.axes[2] ?? 0, -(pad.axes[3] ?? 0), pad.buttons[6]?.value ?? 0, pad.buttons[7]?.value ?? 0],
-      });
+      const axes = [
+        Number.isFinite(rawAxes[0]) ? rawAxes[0] : 0,
+        Number.isFinite(rawAxes[1]) ? -rawAxes[1] : 0,
+        Number.isFinite(rawAxes[2]) ? rawAxes[2] : 0,
+        Number.isFinite(rawAxes[3]) ? -rawAxes[3] : 0,
+        Number.isFinite(rawBtns[6]?.value) ? rawBtns[6].value : 0,
+        Number.isFinite(rawBtns[7]?.value) ? rawBtns[7].value : 0,
+      ];
+      for (let at = 0; at < PAD_AXES.length; at++) {
+        if (last.axes[at] !== axes[at]) {
+          this.entelechy.withText(PAD_AXES[at], (text) => this.x.entelechy_play_axis(this.session, text, axes[at]));
+        }
+      }
+      this.pads.set(pad.index, { buttons, axes });
+    }
+    for (const [idx, last] of this.pads.entries()) {
+      if (active.has(idx)) continue;
+      for (let at = 0; at < PAD_BUTTONS.length; at++) {
+        const name = PAD_BUTTONS[at];
+        if (name && last.buttons[at]) {
+          this.entelechy.withText(name, (text) => this.x.entelechy_play_pad(this.session, text, 0));
+        }
+      }
+      for (let at = 0; at < PAD_AXES.length; at++) {
+        if (last.axes[at]) {
+          this.entelechy.withText(PAD_AXES[at], (text) => this.x.entelechy_play_axis(this.session, text, 0));
+        }
+      }
+      this.pads.delete(idx);
     }
     this.x.entelechy_play_pads(this.session, connected);
   }
@@ -818,13 +854,24 @@ class EntelechyWorkerPlayer {
     // The pads, read each time the page draws, handed over when they change.
     const poll = () => {
       const seen = [];
-      for (const pad of navigator.getGamepads ? navigator.getGamepads() : []) {
-        if (!pad || pad.mapping !== "standard") continue;
+      let rawPads = [];
+      try { rawPads = navigator.getGamepads ? navigator.getGamepads() : []; } catch {}
+      for (const pad of rawPads || []) {
+        if (!isUsableGamepad(pad)) continue;
+        const rawBtns = pad.buttons || [];
+        const rawAxes = pad.axes || [];
         seen.push({
           index: pad.index,
-          buttons: pad.buttons.map((button) => button.pressed),
+          buttons: Array.from(rawBtns, (button) => Boolean(button && (button.pressed || button.value > 0.5))),
           // A page's stick reads down as positive; the play's up is.
-          axes: [pad.axes[0] ?? 0, -(pad.axes[1] ?? 0), pad.axes[2] ?? 0, -(pad.axes[3] ?? 0), pad.buttons[6]?.value ?? 0, pad.buttons[7]?.value ?? 0],
+          axes: [
+            Number.isFinite(rawAxes[0]) ? rawAxes[0] : 0,
+            Number.isFinite(rawAxes[1]) ? -rawAxes[1] : 0,
+            Number.isFinite(rawAxes[2]) ? rawAxes[2] : 0,
+            Number.isFinite(rawAxes[3]) ? -rawAxes[3] : 0,
+            Number.isFinite(rawBtns[6]?.value) ? rawBtns[6].value : 0,
+            Number.isFinite(rawBtns[7]?.value) ? rawBtns[7].value : 0,
+          ],
         });
       }
       const now = JSON.stringify(seen);

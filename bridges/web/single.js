@@ -8,6 +8,14 @@ const PAD_BUTTONS = [
   "south", "east", "west", "north", "left_shoulder", "right_shoulder", null, null,
   "select", "start", "left_thumb", "right_thumb", "up", "down", "left", "right",
 ];
+const PAD_AXES = ["left_x", "left_y", "right_x", "right_y", "left_trigger", "right_trigger"];
+function isUsableGamepad(pad) {
+  return Boolean(
+    pad &&
+    pad.connected !== false &&
+    (pad.mapping === "standard" || pad.buttons?.length > 0 || pad.axes?.length > 0)
+  );
+}
 const BUTTON = { 0: 0, 1: 2, 2: 1 };
 const BLOCKS_AHEAD = 4;
 const AHEAD = "ahead";
@@ -821,15 +829,18 @@ class SinglePlayer {
 
   hasConnectedPad() {
     if (!navigator.getGamepads) return false;
-    for (const pad of navigator.getGamepads()) {
-      if (pad && pad.mapping === "standard") return true;
-    }
+    try {
+      for (const pad of navigator.getGamepads()) {
+        if (isUsableGamepad(pad)) return true;
+      }
+    } catch {}
     return false;
   }
 
   releaseAll() {
     this.downByCode.clear();
     this.swallowedButton = null;
+    this.pads.clear();
     this.hand(() => {
       if (this.x.entelechy_play_release) this.x.entelechy_play_release(this.session);
     });
@@ -846,7 +857,11 @@ class SinglePlayer {
         (typeof el.closest === "function" && el.closest("input, textarea, select, [contenteditable='true'], [contenteditable='']"))
       )
     );
-    window.addEventListener("gamepadconnected", () => this.wake(), { signal });
+    window.addEventListener("gamepadconnected", () => {
+      this.wake();
+      if (this.ready && !this.running) this.run();
+    }, { signal });
+    window.addEventListener("gamepaddisconnected", () => this.wake(), { signal });
     window.addEventListener("keydown", (event) => {
       if (editable(event.target) || editable(document.activeElement)) return;
       const text = written(event);
@@ -993,36 +1008,72 @@ class SinglePlayer {
   }
 
   pollPads() {
+    if (
+      typeof this.x.entelechy_play_pad !== "function" ||
+      typeof this.x.entelechy_play_axis !== "function" ||
+      typeof this.x.entelechy_play_pads !== "function"
+    ) {
+      return;
+    }
+    let rawPads;
+    try {
+      rawPads = navigator.getGamepads ? navigator.getGamepads() : [];
+    } catch {
+      return;
+    }
+    const active = new Set();
     let connected = 0;
-    for (const pad of navigator.getGamepads ? navigator.getGamepads() : []) {
-      if (!pad || pad.mapping !== "standard") continue;
+    let anyPressed = false;
+    for (const pad of rawPads || []) {
+      if (!isUsableGamepad(pad)) continue;
       connected += 1;
+      active.add(pad.index);
       const last = this.pads.get(pad.index) || { buttons: [], axes: [] };
-      const axis = (name, value, at) => {
-        if (last.axes[at] !== value) {
-          this.withText(name, (text) => this.x.entelechy_play_axis(this.session, text, value));
-        }
-      };
-      pad.buttons.forEach((button, at) => {
+      const rawBtns = pad.buttons || [];
+      const rawAxes = pad.axes || [];
+      const buttons = [];
+      for (let at = 0; at < rawBtns.length; at++) {
+        const button = rawBtns[at];
+        const pressed = Boolean(button && (button.pressed || button.value > 0.5));
+        buttons.push(pressed);
         const name = PAD_BUTTONS[at];
-        if (name && last.buttons[at] !== button.pressed) {
-          this.withText(name, (text) => this.x.entelechy_play_pad(this.session, text, button.pressed ? 1 : 0));
+        if (name && last.buttons[at] !== pressed) {
+          if (pressed) anyPressed = true;
+          this.withText(name, (text) => this.x.entelechy_play_pad(this.session, text, pressed ? 1 : 0));
         }
-      });
-      axis("left_x", pad.axes[0] ?? 0, 0);
-      axis("left_y", -(pad.axes[1] ?? 0), 1);
-      axis("right_x", pad.axes[2] ?? 0, 2);
-      axis("right_y", -(pad.axes[3] ?? 0), 3);
-      axis("left_trigger", pad.buttons[6]?.value ?? 0, 4);
-      axis("right_trigger", pad.buttons[7]?.value ?? 0, 5);
-      this.pads.set(pad.index, {
-        buttons: pad.buttons.map((button) => button.pressed),
-        axes: [
-          pad.axes[0] ?? 0, -(pad.axes[1] ?? 0),
-          pad.axes[2] ?? 0, -(pad.axes[3] ?? 0),
-          pad.buttons[6]?.value ?? 0, pad.buttons[7]?.value ?? 0,
-        ],
-      });
+      }
+      const axes = [
+        Number.isFinite(rawAxes[0]) ? rawAxes[0] : 0,
+        Number.isFinite(rawAxes[1]) ? -rawAxes[1] : 0,
+        Number.isFinite(rawAxes[2]) ? rawAxes[2] : 0,
+        Number.isFinite(rawAxes[3]) ? -rawAxes[3] : 0,
+        Number.isFinite(rawBtns[6]?.value) ? rawBtns[6].value : 0,
+        Number.isFinite(rawBtns[7]?.value) ? rawBtns[7].value : 0,
+      ];
+      for (let at = 0; at < PAD_AXES.length; at++) {
+        if (last.axes[at] !== axes[at]) {
+          this.withText(PAD_AXES[at], (text) => this.x.entelechy_play_axis(this.session, text, axes[at]));
+        }
+      }
+      this.pads.set(pad.index, { buttons, axes });
+    }
+    for (const [idx, last] of this.pads.entries()) {
+      if (active.has(idx)) continue;
+      for (let at = 0; at < PAD_BUTTONS.length; at++) {
+        const name = PAD_BUTTONS[at];
+        if (name && last.buttons[at]) {
+          this.withText(name, (text) => this.x.entelechy_play_pad(this.session, text, 0));
+        }
+      }
+      for (let at = 0; at < PAD_AXES.length; at++) {
+        if (last.axes[at]) {
+          this.withText(PAD_AXES[at], (text) => this.x.entelechy_play_axis(this.session, text, 0));
+        }
+      }
+      this.pads.delete(idx);
+    }
+    if (anyPressed && typeof this.startSound === "function") {
+      this.startSound().catch(() => {});
     }
     this.x.entelechy_play_pads(this.session, connected);
   }
