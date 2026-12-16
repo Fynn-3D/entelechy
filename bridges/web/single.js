@@ -17,7 +17,7 @@ function isUsableGamepad(pad) {
   );
 }
 const BUTTON = { 0: 0, 1: 2, 2: 1 };
-const BLOCKS_AHEAD = 4;
+const BLOCKS_AHEAD = 6;
 const AHEAD = "ahead";
 const RESTING = "resting";
 const IS_LE = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
@@ -86,27 +86,77 @@ const WORKLET = `
 class EntelechySound extends AudioWorkletProcessor {
   constructor() {
     super();
-    this.blocks = [];
-    this.at = 0;
-    this.port.onmessage = (event) => this.blocks.push(event.data);
+    this.capacity = Math.max(16384, Math.floor(sampleRate * 2));
+    this.maxAhead = Math.floor(sampleRate * 0.4);
+    this.left = new Float32Array(this.capacity);
+    this.right = new Float32Array(this.capacity);
+    this.head = 0;
+    this.fill = 0;
+    this.received = 0;
+    this.gen = 0;
+    this.quanta = 0;
+    this.lastL = 0;
+    this.lastR = 0;
+    this.port.onmessage = (event) => {
+      const msg = event.data;
+      if (!msg) return;
+      if (msg.clear) {
+        this.fill = 0;
+        this.head = 0;
+        this.received = 0;
+        this.lastL = 0;
+        this.lastR = 0;
+        if (typeof msg.gen === "number") this.gen = msg.gen;
+        return;
+      }
+      if (typeof msg.gen === "number" && msg.gen !== this.gen) return;
+      const samples = msg.samples;
+      const ch = msg.channels || 2;
+      const n = Math.floor(samples.length / ch);
+      if (!n) return;
+      this.received += n;
+      let tail = (this.head + this.fill) % this.capacity;
+      for (let i = 0; i < n; i++) {
+        const l = samples[i * ch];
+        const r = ch === 2 ? samples[i * 2 + 1] : l;
+        this.left[tail] = l;
+        this.right[tail] = r;
+        tail = tail + 1 === this.capacity ? 0 : tail + 1;
+      }
+      this.fill += n;
+      const limit = Math.min(this.capacity, this.maxAhead);
+      if (this.fill > limit) {
+        const over = this.fill - limit;
+        this.head = (this.head + over) % this.capacity;
+        this.fill = limit;
+      }
+    };
   }
   process(inputs, outputs) {
     const out = outputs[0];
-    const frames = out[0].length;
-    for (let i = 0; i < frames; i++) {
-      let left = 0, right = 0;
-      const block = this.blocks[0];
-      if (block) {
-        left = block.samples[this.at * block.channels];
-        right = block.channels === 2 ? block.samples[this.at * 2 + 1] : left;
-        if (++this.at * block.channels >= block.samples.length) { this.blocks.shift(); this.at = 0; }
-      }
-      out[0][i] = left;
-      if (out[1]) out[1][i] = right;
+    const outL = out[0];
+    const outR = out[1] || outL;
+    const frames = outL.length;
+    const take = Math.min(frames, this.fill);
+    for (let i = 0; i < take; i++) {
+      const l = this.left[this.head];
+      const r = this.right[this.head];
+      outL[i] = l;
+      if (outR !== outL) outR[i] = r;
+      this.lastL = l;
+      this.lastR = r;
+      this.head = this.head + 1 === this.capacity ? 0 : this.head + 1;
     }
-    let held = 0;
-    for (const block of this.blocks) held += block.samples.length / block.channels;
-    this.port.postMessage(held - this.at);
+    this.fill -= take;
+    for (let i = take; i < frames; i++) {
+      this.lastL *= 0.94;
+      this.lastR *= 0.94;
+      outL[i] = this.lastL;
+      if (outR !== outL) outR[i] = this.lastR;
+    }
+    if (++this.quanta % 4 === 0) {
+      this.port.postMessage({ fill: this.fill, received: this.received, at: currentTime, gen: this.gen });
+    }
     return true;
   }
 }
@@ -334,6 +384,10 @@ class SinglePlayer {
     this.audio = null;
     this.startingSound = null;
     this.held = 0;
+    this.audioPostedTotal = 0;
+    this.audioGen = 0;
+    this.audioMuted = false;
+    this.audioReport = { fill: 0, received: 0, at: 0 };
     this.ring = 0;
     this.said = [];
     this.onsaid = (line) => console.log(line);
@@ -900,6 +954,9 @@ class SinglePlayer {
           });
         }
       } else {
+        if (!this.audioMuted && this.audio?.context?.state === "suspended") {
+          this.audio.context.resume().catch(() => {});
+        }
         this.wake();
       }
     }, { signal });
@@ -916,6 +973,19 @@ class SinglePlayer {
       this.startSound().catch(() => {});
     }, { signal });
     const scale = () => window.devicePixelRatio || 1;
+    const canvasPoint = (event) => {
+      const rect = this.canvas.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        const maxX = Math.max(0, this.canvas.width - 1);
+        const maxY = Math.max(0, this.canvas.height - 1);
+        return [
+          Math.min(maxX, Math.max(0, (event.clientX - rect.left) * (this.canvas.width / rect.width))),
+          Math.min(maxY, Math.max(0, (event.clientY - rect.top) * (this.canvas.height / rect.height))),
+        ];
+      }
+      const s = scale();
+      return [event.offsetX * s, event.offsetY * s];
+    };
     const clampHeld = (dx, dy) => {
       const mostX = Math.max(0, this.canvas.width - 1);
       const mostY = Math.max(0, this.canvas.height - 1);
@@ -944,18 +1014,19 @@ class SinglePlayer {
         }
         return;
       }
-      const [x, y] = [event.offsetX * s, event.offsetY * s];
+      const [x, y] = canvasPoint(event);
       this.heldAt = [x, y];
       this.hand(() => this.x.entelechy_play_pointer(this.session, x, y));
     }, { signal });
     this.canvas.addEventListener("pointerdown", (event) => {
-      this.canvas.focus();
+      this.canvas.focus({ preventScroll: true });
       event.preventDefault();
       this.startSound().catch(() => {});
-      const s = scale();
-      this.heldAt = [event.offsetX * s, event.offsetY * s];
+      const [x, y] = canvasPoint(event);
+      this.heldAt = [x, y];
       const button = BUTTON[event.button] ?? 0;
-      if ((this.pointer === "lock" || this.pointer === "hold") && document.pointerLockElement !== this.canvas) {
+      const isTouch = event.pointerType === "touch";
+      if (!isTouch && (this.pointer === "lock" || this.pointer === "hold") && document.pointerLockElement !== this.canvas) {
         const swallow = this.pointer === "lock" && !this.lockFailedOnce;
         lockPointer(this.canvas, () => {
           this.lockFailedOnce = true;
@@ -971,17 +1042,27 @@ class SinglePlayer {
           this.canvas.setPointerCapture(event.pointerId);
         } catch {}
       }
+      if (this.pointer !== "lock" || isTouch) {
+        this.hand(() => this.x.entelechy_play_pointer(this.session, x, y));
+      }
       this.hand(() => this.x.entelechy_play_button(this.session, button, 1));
       if (this.ready && !this.running) this.run();
     }, { signal });
-    this.canvas.addEventListener("pointerup", (event) => {
+    const releasePointer = (event) => {
       const button = BUTTON[event.button] ?? 0;
       if (this.swallowedButton === button) {
         this.swallowedButton = null;
         return;
       }
+      if (event.type === "pointerup" && (this.pointer !== "lock" || event.pointerType === "touch")) {
+        const [x, y] = canvasPoint(event);
+        this.heldAt = [x, y];
+        this.hand(() => this.x.entelechy_play_pointer(this.session, x, y));
+      }
       this.hand(() => this.x.entelechy_play_button(this.session, button, 0));
-    }, { signal });
+    };
+    this.canvas.addEventListener("pointerup", releasePointer, { signal });
+    this.canvas.addEventListener("pointercancel", releasePointer, { signal });
     this.canvas.addEventListener("contextmenu", (event) => event.preventDefault(), { signal });
     this.canvas.addEventListener("wheel", (event) => {
       event.preventDefault();
@@ -1142,6 +1223,54 @@ class SinglePlayer {
     return this.inTurn(() => this.stepNow());
   }
 
+  audioRunning() {
+    return Boolean(this.audio && this.audio.context && this.audio.context.state === "running");
+  }
+
+  resetAudioQueue() {
+    this.audioGen += 1;
+    this.audioPostedTotal = 0;
+    this.held = 0;
+    this.audioReport = { fill: 0, received: 0, at: this.audio?.context?.currentTime || 0 };
+    if (this.audio?.node?.port) {
+      try {
+        this.audio.node.port.postMessage({ clear: true, gen: this.audioGen });
+      } catch {}
+    }
+  }
+
+  async setMuted(muted) {
+    this.audioMuted = Boolean(muted);
+    if (this.audioMuted) {
+      this.resetAudioQueue();
+      if (this.audio?.context && this.audio.context.state === "running") {
+        await this.audio.context.suspend().catch(() => {});
+      }
+      this.wake();
+      return;
+    }
+    await this.startSound(true).catch(() => {});
+    this.resetAudioQueue();
+    this.wake();
+  }
+
+  queuedAudioFrames() {
+    if (!this.audioRunning()) {
+      this.held = 0;
+      return 0;
+    }
+    const inFlight = Math.max(0, this.audioPostedTotal - this.audioReport.received);
+    const elapsed = this.audioReport.at > 0
+      ? Math.max(0, this.audio.context.currentTime - this.audioReport.at)
+      : 0;
+    const queued = Math.max(
+      0,
+      Math.round(this.audioReport.fill + inFlight - elapsed * this.audio.context.sampleRate),
+    );
+    this.held = queued;
+    return queued;
+  }
+
   async stepNow() {
     if (!this.session) {
       this.running = false;
@@ -1152,10 +1281,12 @@ class SinglePlayer {
     for (const hand of hands) hand();
     this.pollPads();
     this.say();
-    if (this.audio && this.ring && this.held + this.audio.context.sampleRate / 60 > this.ring) return AHEAD;
-    const rate = this.audio ? this.audio.context.sampleRate : 0;
+    const audioActive = this.audioRunning();
+    const queued = audioActive ? this.queuedAudioFrames() : 0;
+    if (audioActive && this.ring && queued + this.audio.context.sampleRate / 60 > this.ring) return AHEAD;
+    const rate = audioActive ? this.audio.context.sampleRate : 0;
     const scale = window.devicePixelRatio || 1;
-    this.x.entelechy_play_sound_queued(this.session, this.audio ? this.held : 0);
+    this.x.entelechy_play_sound_queued(this.session, queued);
     const framed = await this.frame(this.session, this.canvas.width, this.canvas.height, scale, rate);
     this.say();
     if (framed === 0) {
@@ -1275,33 +1406,66 @@ class SinglePlayer {
   }
 
   async play() {
-    if (!this.audio || !this.audio.node) return;
+    if (!this.audioRunning() || !this.audio.node) return;
     const field = this.x.entelechy_alloc(36);
     try {
       if ((await this.sound(this.session, field)) !== 0) return;
       const at = new Uint32Array(this.x.memory.buffer, field, 9);
       const [words, , , , count, stride] = at;
+      if (!count || !stride) return;
       const samples = new Float32Array(new Float32Array(this.x.memory.buffer, words, count * stride));
-      if (!this.ring) this.ring = Math.max(count, Math.floor(this.audio.context.sampleRate / 30), 64) * BLOCKS_AHEAD;
-      this.audio.node.port.postMessage({ samples, channels: stride }, [samples.buffer]);
+      if (!this.ring) {
+        this.ring = Math.max(count * BLOCKS_AHEAD, Math.floor(this.audio.context.sampleRate * 0.12), 4800);
+      }
+      this.audioPostedTotal += count;
+      this.audio.node.port.postMessage({ samples, channels: stride, gen: this.audioGen }, [samples.buffer]);
+      this.queuedAudioFrames();
     } finally {
       this.x.entelechy_free(field, 36);
     }
   }
 
-  async startSound() {
+  async startSound(force = false) {
+    if (!force && this.audioMuted) return;
     if (this.audio) {
-      if (this.audio.context.state === "suspended") await this.audio.context.resume();
+      if (this.audio.context.state === "suspended") {
+        await this.audio.context.resume();
+        this.resetAudioQueue();
+      }
       return;
     }
     if (this.startingSound) return this.startingSound;
     this.startingSound = (async () => {
-      const context = new AudioContext();
+      let context;
+      try {
+        context = new AudioContext({ latencyHint: "playback" });
+      } catch {
+        context = new AudioContext();
+      }
       try {
         await context.audioWorklet.addModule(WORKLET_URL);
         if (context.state === "suspended") await context.resume();
         const node = new AudioWorkletNode(context, "entelechy-sound", { outputChannelCount: [2] });
-        node.port.onmessage = (event) => (this.held = event.data);
+        this.audioGen += 1;
+        this.audioPostedTotal = 0;
+        this.audioReport = { fill: 0, received: 0, at: context.currentTime };
+        node.port.postMessage({ clear: true, gen: this.audioGen });
+        node.port.onmessage = (event) => {
+          const d = event.data;
+          if (d && typeof d === "object") {
+            if (typeof d.gen === "number" && d.gen !== this.audioGen) return;
+            this.audioReport = { fill: d.fill || 0, received: d.received || 0, at: d.at || context.currentTime };
+            this.queuedAudioFrames();
+          } else if (typeof d === "number") {
+            this.held = d;
+          }
+        };
+        context.addEventListener("statechange", () => {
+          if (this.audio?.context === context) {
+            this.resetAudioQueue();
+            this.wake();
+          }
+        });
         node.connect(context.destination);
         this.audio = { context, node };
         const described = `${context.sampleRate} Hz`;

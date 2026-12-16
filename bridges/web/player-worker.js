@@ -33,7 +33,10 @@ let requests = [];
 let pads = new Map();
 let sounding = null;
 let held = 0;
-// The samples the card may hold, as the Player's ring: four of the first
+let audioPostedTotal = 0;
+let audioGen = 0;
+let audioReport = { fill: 0, received: 0, atMs: 0 };
+// The samples the card may hold, as the Player's ring: six of the first
 // block (`BLOCKS_AHEAD`), set when it comes.
 let ring = 0;
 let failed = "";
@@ -41,7 +44,34 @@ let running = false;
 let shownFirst = false;
 
 /// The blocks the card holds at most, as the Player's ring.
-const BLOCKS_AHEAD = 4;
+const BLOCKS_AHEAD = 6;
+
+function audioRunning() {
+  return Boolean(sounding && sounding.running !== false);
+}
+
+function resetAudioQueue() {
+  audioGen += 1;
+  audioPostedTotal = 0;
+  held = 0;
+  audioReport = { fill: 0, received: 0, atMs: performance.now() };
+  if (sounding?.port) {
+    try {
+      sounding.port.postMessage({ clear: true, gen: audioGen });
+    } catch {}
+  }
+}
+
+function queuedAudioFrames() {
+  if (!audioRunning()) {
+    held = 0;
+    return 0;
+  }
+  const inFlight = Math.max(0, audioPostedTotal - audioReport.received);
+  const elapsedS = audioReport.atMs > 0 ? Math.max(0, (performance.now() - audioReport.atMs) / 1000) : 0;
+  held = Math.max(0, Math.round(audioReport.fill + inFlight - elapsedS * sounding.rate));
+  return held;
+}
 /// What a step answers when the card is still ahead: no frame was made.
 const AHEAD = "ahead";
 
@@ -105,10 +135,12 @@ async function step() {
   // With sound, the card sets the pace, as the Player's ring does: a
   // frame is made while its ring has room for a frame's worth at 60 Hz,
   // and asked again soon (`AHEAD`) while it has not.
-  if (sounding && ring && held + sounding.rate / 60 > ring) return AHEAD;
+  const audioActive = audioRunning();
+  const queued = audioActive ? queuedAudioFrames() : 0;
+  if (audioActive && ring && queued + sounding.rate / 60 > ring) return AHEAD;
   // What the card holds, which the frame's `queued()` reads.
-  x.entelechy_play_sound_queued(session, sounding ? held : 0);
-  const framed = await frame(session, size.width, size.height, size.scale, sounding ? sounding.rate : 0);
+  x.entelechy_play_sound_queued(session, queued);
+  const framed = await frame(session, size.width, size.height, size.scale, audioActive ? sounding.rate : 0);
   say();
   if (framed === 0) {
     await show();
@@ -144,16 +176,17 @@ async function show() {
 /// The frame's sound, to the card's worklet through the port the page
 /// handed over.
 async function play() {
-  if (!sounding) return;
+  if (!audioRunning()) return;
   const field = x.entelechy_alloc(36);
   try {
     if ((await sound(entelechy.session, field)) !== 0) return;
     const [words, , , , count, stride] = new Uint32Array(x.memory.buffer, field, 9);
+    if (!count || !stride) return;
     const samples = new Float32Array(new Float32Array(x.memory.buffer, words, count * stride));
-    // The block it is sized by is at least two frames' worth at 60 Hz,
-    // as the Player's: a first block that came short leaves room.
-    if (!ring) ring = Math.max(count, Math.floor(sounding.rate / 30), 64) * BLOCKS_AHEAD;
-    sounding.port.postMessage({ samples, channels: stride }, [samples.buffer]);
+    if (!ring) ring = Math.max(count * BLOCKS_AHEAD, Math.floor(sounding.rate * 0.12), 4800);
+    audioPostedTotal += count;
+    sounding.port.postMessage({ samples, channels: stride, gen: audioGen }, [samples.buffer]);
+    queuedAudioFrames();
   } finally {
     x.entelechy_free(field, 36);
   }
@@ -251,9 +284,29 @@ self.onmessage = ({ data }) => {
   else if (data.wheel) hands.push(() => x.entelechy_play_wheel(session(), data.wheel[0], data.wheel[1]));
   else if (data.pads) hands.push(() => padsNow(data.pads));
   else if (data.put) hands.push(() => entelechy.put(data.put, data.bytes));
+  else if (data.soundRunning !== undefined) {
+    if (sounding) {
+      sounding.running = Boolean(data.soundRunning);
+      resetAudioQueue();
+    }
+  }
   else if (data.sound) {
-    sounding = { port: data.sound, rate: data.rate };
-    sounding.port.onmessage = (event) => (held = event.data);
+    sounding = { port: data.sound, rate: data.rate, running: data.running !== false };
+    audioGen += 1;
+    audioPostedTotal = 0;
+    held = 0;
+    audioReport = { fill: 0, received: 0, atMs: performance.now() };
+    sounding.port.postMessage({ clear: true, gen: audioGen });
+    sounding.port.onmessage = (event) => {
+      const d = event.data;
+      if (d && typeof d === "object") {
+        if (typeof d.gen === "number" && d.gen !== audioGen) return;
+        audioReport = { fill: d.fill || 0, received: d.received || 0, atMs: performance.now() };
+        queuedAudioFrames();
+      } else if (typeof d === "number") {
+        held = d;
+      }
+    };
     hands.push(() => withText(`${data.rate} Hz`, (t) => x.entelechy_play_sound_opened(session(), t)));
   }
 };
