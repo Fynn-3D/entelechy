@@ -15,13 +15,16 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 mod packages;
+mod std_packages;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("verify") => verify(args.get(1).map(String::as_str) == Some("--all")),
         Some("packages") => {
-            let faults = packages::faults(&root().join("packages"));
+            let repo = root();
+            let mut faults = packages::faults(&repo.join("packages"));
+            faults.extend(std_packages::drift_faults(&repo));
             for fault in &faults {
                 eprintln!("{fault}");
             }
@@ -31,8 +34,18 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         }
+        Some("sync-std-packages") => match std_packages::sync(&root()) {
+            Ok(summary) => {
+                println!("{summary}");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        },
         _ => {
-            eprintln!("usage: cargo xtask verify [--all] | packages");
+            eprintln!("usage: cargo xtask verify [--all] | packages | sync-std-packages");
             ExitCode::FAILURE
         }
     }
@@ -648,9 +661,12 @@ fn replays(out: &Out, engine: bool) -> Result<(), String> {
     )
 }
 
-/// The repository's packages held to their names ([`packages`]).
+/// The repository's packages held to their names ([`packages`]) and their
+/// embedded standard archives held in lockstep ([`std_packages`]).
 fn named_packages(out: &Out) -> Result<(), String> {
-    let faults = packages::faults(Path::new("packages"));
+    let repo = root();
+    let mut faults = packages::faults(&repo.join("packages"));
+    faults.extend(std_packages::drift_faults(&repo));
     let mut file = out
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -660,7 +676,7 @@ fn named_packages(out: &Out) -> Result<(), String> {
     if faults.is_empty() {
         Ok(())
     } else {
-        Err(format!("{} fault(s) in the packages' names", faults.len()))
+        Err(format!("{} fault(s) in the packages", faults.len()))
     }
 }
 

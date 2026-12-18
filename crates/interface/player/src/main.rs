@@ -323,8 +323,18 @@ fn discover_packages(base: &[PathBuf], scene: Option<&Path>) -> Vec<PathBuf> {
             dirs.push(candidate);
         }
     };
+    let builtin_canon =
+        entelechy_session::builtin_std_packages_dir().and_then(|dir| dir.canonicalize().ok());
+    let mut deferred_builtin = Vec::new();
     for dir in base {
-        push(dir.clone());
+        let is_builtin = builtin_canon
+            .as_ref()
+            .is_some_and(|b| dir.canonicalize().ok().as_ref() == Some(b));
+        if is_builtin {
+            deferred_builtin.push(dir.clone());
+        } else {
+            push(dir.clone());
+        }
     }
     if let Ok(exe) = std::env::current_exe() {
         for anc in exe.ancestors().skip(1).take(4) {
@@ -344,6 +354,9 @@ fn discover_packages(base: &[PathBuf], scene: Option<&Path>) -> Vec<PathBuf> {
                 }
             }
         }
+    }
+    for dir in deferred_builtin {
+        push(dir);
     }
     dirs
 }

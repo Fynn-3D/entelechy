@@ -85,7 +85,7 @@ pub use multiverse::{
     UniverseStepResult, UniverseSummary, stage_grid,
 };
 #[cfg(feature = "documents")]
-pub use options::{SessionOptions, environment_packages};
+pub use options::{SessionOptions, builtin_std_packages_dir, environment_packages};
 pub use session::prove::EGraphOptimizeOutcome;
 pub use session::solve::{
     MultiverseSolveReport, SessionSolveRequest, SessionSolveResult, SolveCandidate,

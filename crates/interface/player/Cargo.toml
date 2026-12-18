@@ -5,6 +5,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.entelechy.run/en/"
+readme = "README.md"
+keywords.workspace = true
+categories.workspace = true
 
 [lib]
 # The crate has no doc tests, so `cargo test` skips the rustdoc pass.
@@ -56,11 +62,11 @@ name = "entelechy-runner"
 path = "src/runner.rs"
 
 [dependencies]
-entelechy-session = { path = "../../interface/session", default-features = false }
-entelechy-protocol = { path = "../../interface/protocol", optional = true }
-entelechy-kernel = { path = "../../core/kernel" }
-entelechy-gpu = { path = "../../backends/gpu", default-features = false }
-entelechy-graph = { path = "../../core/graph", default-features = false }
+entelechy-session = { version = "0.1.0", path = "../../interface/session", default-features = false }
+entelechy-protocol = { version = "0.1.0", path = "../../interface/protocol", optional = true }
+entelechy-kernel = { version = "0.1.0", path = "../../core/kernel" }
+entelechy-gpu = { version = "0.1.0", path = "../../backends/gpu", default-features = false }
+entelechy-graph = { version = "0.1.0", path = "../../core/graph", default-features = false }
 winit = "0.30.13"
 softbuffer = { version = "0.4", optional = true }
 cpal = "0.18"

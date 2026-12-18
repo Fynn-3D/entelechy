@@ -5,16 +5,21 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [lib]
 doctest = false
 
 [dependencies]
-entelechy-abi = { path = "../../core/abi" }
-entelechy-ir = { path = "../../core/ir" }
-entelechy-graph = { path = "../../core/graph", default-features = false }
-entelechy-formats = { path = "../formats" }
-entelechy-pq = { path = "../pq" }
+entelechy-abi = { version = "0.1.0", path = "../../core/abi" }
+entelechy-ir = { version = "0.1.0", path = "../../core/ir" }
+entelechy-graph = { version = "0.1.0", path = "../../core/graph", default-features = false }
+entelechy-formats = { version = "0.1.0", path = "../formats" }
+entelechy-pq = { version = "0.1.0", path = "../pq" }
 
 [lints]
 workspace = true

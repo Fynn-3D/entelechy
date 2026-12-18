@@ -3,7 +3,8 @@
 //! default, which answers as a backend with no device would, and nothing
 //! fails to compile.
 
-const TRAIT: &str = include_str!("../../../../core/rules/src/backend.rs");
+use std::path::Path;
+
 const WRAPPERS: [(&str, &str); 2] = [
     ("Remembered", include_str!("../../src/remember.rs")),
     ("Apart", include_str!("../../src/apart.rs")),
@@ -34,7 +35,12 @@ fn methods(source: &str, opening: &str) -> Vec<String> {
 
 #[test]
 fn every_wrapping_backend_passes_every_method_through() {
-    let declared = methods(TRAIT, "pub trait Backend");
+    let trait_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../core/rules/src/backend.rs");
+    let Ok(trait_source) = std::fs::read_to_string(&trait_path) else {
+        // Standalone packaged crate tests sit outside the full workspace.
+        return;
+    };
+    let declared = methods(&trait_source, "pub trait Backend");
     assert!(declared.len() > 20, "{declared:?}");
     for (wrapper, source) in WRAPPERS {
         let written = methods(source, &format!("impl Backend for {wrapper} {{"));

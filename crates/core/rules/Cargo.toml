@@ -5,14 +5,19 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [lib]
 # The crate has no doc tests, so `cargo test` skips the rustdoc pass.
 doctest = false
 
 [dependencies]
-entelechy-abi = { path = "../../core/abi" }
-entelechy-ir = { path = "../../core/ir" }
+entelechy-abi = { version = "0.1.0", path = "../../core/abi" }
+entelechy-ir = { version = "0.1.0", path = "../../core/ir" }
 
 [lints]
 workspace = true

@@ -5,12 +5,17 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [lib]
 doctest = false
 
 [dependencies]
-entelechy-ir = { path = "../../core/ir" }
+entelechy-ir = { version = "0.1.0", path = "../../core/ir" }
 
 [lints]
 workspace = true

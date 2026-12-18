@@ -5,6 +5,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [lib]
 # The crate has no doc tests, so `cargo test` skips the rustdoc pass.
@@ -20,18 +25,18 @@ default = ["full"]
 full = ["entelechy-session/documents", "entelechy-graph/specialize", "dep:entelechy-protocol"]
 
 [dependencies]
-entelechy-session = { path = "../../interface/session", default-features = false, features = ["jit", "gpu-all"] }
-entelechy-protocol = { path = "../../interface/protocol", optional = true }
-entelechy-abi = { path = "../../core/abi" }
-entelechy-ir = { path = "../../core/ir" }
-entelechy-graph = { path = "../../core/graph", default-features = false }
-entelechy-kernel = { path = "../../core/kernel" }
-entelechy-gpu = { path = "../../backends/gpu" }
+entelechy-session = { version = "0.1.0", path = "../../interface/session", default-features = false, features = ["jit", "gpu-all"] }
+entelechy-protocol = { version = "0.1.0", path = "../../interface/protocol", optional = true }
+entelechy-abi = { version = "0.1.0", path = "../../core/abi" }
+entelechy-ir = { version = "0.1.0", path = "../../core/ir" }
+entelechy-graph = { version = "0.1.0", path = "../../core/graph", default-features = false }
+entelechy-kernel = { version = "0.1.0", path = "../../core/kernel" }
+entelechy-gpu = { version = "0.1.0", path = "../../backends/gpu" }
 
 # Where Entelechy is WebAssembly, the program that loads it (a page) is the
 # host of the code the JIT writes.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-entelechy-jit = { path = "../../backends/jit", features = ["wasm-host"] }
+entelechy-jit = { version = "0.1.0", path = "../../backends/jit", features = ["wasm-host"] }
 
 # In a page, the canvas a picture is presented on is found by its id: the
 # page's element, or, in a worker, the OffscreenCanvas the page handed over.

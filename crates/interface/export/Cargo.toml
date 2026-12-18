@@ -5,6 +5,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.entelechy.run/en/"
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [lib]
 # The crate has no doc tests, so `cargo test` skips the rustdoc pass.
@@ -16,11 +22,11 @@ name = "entelechy-export"
 path = "src/main.rs"
 
 [dependencies]
-entelechy-capsule = { path = "../../interface/capsule" }
-entelechy-formats = { path = "../../interface/formats" }
-entelechy-host = { path = "../../core/host" }
-entelechy-import = { path = "../../interface/import" }
-entelechy-session = { path = "../../interface/session" }
+entelechy-capsule = { version = "0.1.0", path = "../../interface/capsule" }
+entelechy-formats = { version = "0.1.0", path = "../../interface/formats" }
+entelechy-host = { version = "0.1.0", path = "../../core/host" }
+entelechy-import = { version = "0.1.0", path = "../../interface/import" }
+entelechy-session = { version = "0.1.0", path = "../../interface/session" }
 serde_json = "1"
 
 [lints]

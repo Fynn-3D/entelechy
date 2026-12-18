@@ -54,11 +54,31 @@ impl Default for SessionOptions {
     }
 }
 
+/// Directory holding the built-in standard atom packages materialized under
+/// [`crate::capsule::transport::pkg_cache_dir`] for native document-enabled
+/// builds, or `None` when the package cache is disabled or on `wasm32`.
+pub fn builtin_std_packages_dir() -> Option<PathBuf> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if crate::capsule::transport::pkg_cache_disabled() {
+            return None;
+        }
+        let root = crate::capsule::transport::pkg_cache_dir();
+        Some(root.join(entelechy_std_packages::shelf_dir_name()))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        None
+    }
+}
+
 /// The package directories a front takes from where it runs: each
 /// `:`-separated `ENTELECHY_PACKAGES` directory, then the `packages` directory
-/// installed beside its executable's `bin` (a release's), when there is
-/// one. A front passes them to the session it opens; the session reads no
-/// environment of its own.
+/// installed beside its executable's `bin` (a release's), then verified
+/// packages installed in `<pkg_cache>/shelf`, and finally the built-in
+/// standard atom packages bundled with native builds when no release
+/// `packages` directory sits beside the executable. A front passes them to
+/// the session it opens; the session reads no environment of its own.
 pub fn environment_packages() -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = std::env::var_os("ENTELECHY_PACKAGES")
         .map(|dirs| std::env::split_paths(&dirs).collect())
@@ -67,13 +87,24 @@ pub fn environment_packages() -> Vec<PathBuf> {
         .ok()
         .and_then(|exe| Some(exe.parent()?.parent()?.join("packages")))
         .filter(|dir| dir.is_dir());
+    let has_installed = installed.is_some();
     dirs.extend(installed);
     if !crate::capsule::transport::pkg_cache_disabled() {
         let cached_shelf = crate::capsule::transport::pkg_shelf_dir();
         if cached_shelf.is_dir() && !dirs.contains(&cached_shelf) {
             dirs.push(cached_shelf);
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if !has_installed
+            && let Some(std_shelf) =
+                entelechy_std_packages::ensure_shelf(&crate::capsule::transport::pkg_cache_dir())
+            && !dirs.contains(&std_shelf)
+        {
+            dirs.push(std_shelf);
+        }
     }
+    #[cfg(target_arch = "wasm32")]
+    let _ = has_installed;
     dirs
 }
 

@@ -45,11 +45,12 @@ const YARDSTICKS: [&str; 3] = [
 ];
 
 /// Interface crates that take no external dependency.
-const PLAIN_INTERFACES: [&str; 4] = [
+const PLAIN_INTERFACES: [&str; 5] = [
     "entelechy-formats",
     "entelechy-documents",
     "entelechy-pq",
     "entelechy-capsule",
+    "entelechy-std-packages",
 ];
 
 /// The crates allowed `unsafe`: the JIT runs its code, the FFI reads a C

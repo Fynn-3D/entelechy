@@ -2200,6 +2200,85 @@ fn signed_entpkg_mounts_directly_caches_and_flows_into_entc_lineage() {
 }
 
 #[test]
+fn builtin_std_packages_resolve_without_env_and_respect_override() {
+    let entelechy = env!("CARGO_BIN_EXE_entelechy");
+    let dir = std::env::temp_dir().join(format!("entelechy-builtin-std-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let cache_dir = dir.join("pkg-cache");
+    let scene_dir = dir.join("scene");
+    std::fs::create_dir_all(&scene_dir).unwrap();
+    std::fs::write(
+        scene_dir.join("k.ent"),
+        "use \"random.entpkg\";\nuse \"geometry.entpkg\";\nkernel probe.check@1 {\n  requires { field.write; }\n  output result: Rows<Float>;\n  compute {\n    let h = hash_int(element(), 7);\n    let d = sd_sphere(vec3(0.0, 0.0, 0.0), 1.0);\n    return d + float(h & 1);\n  }\n}\n",
+    )
+    .unwrap();
+    let scene = scene_dir.join("scene.esn");
+    std::fs::write(
+        &scene,
+        "use \"k.ent\";\nnode n: probe.check@1 { domain = 4; }\noutput result <- n.result;\n",
+    )
+    .unwrap();
+
+    // 1. With ENTELECHY_PACKAGES unset and a fresh ENTELECHY_PKG_CACHE, built-in
+    //    standard atom packages resolve zero-config and materialize once.
+    let check = Command::new(entelechy)
+        .args(["check"])
+        .arg(&scene)
+        .env_remove("ENTELECHY_PACKAGES")
+        .env("ENTELECHY_PKG_CACHE", &cache_dir)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&check.stdout);
+    let stderr = String::from_utf8_lossy(&check.stderr);
+    assert!(
+        check.status.success(),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    let std_dir = std::fs::read_dir(&cache_dir)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.is_dir()
+                && path
+                    .file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with("std-"))
+        })
+        .expect("std shelf materialized under ENTELECHY_PKG_CACHE");
+    assert!(std_dir.join(".ready").is_file(), "std shelf ready marker");
+    assert!(std_dir.join("geometry.entpkg").is_file());
+    assert!(std_dir.join("random.entpkg").is_file());
+
+    // 2. Explicit ENTELECHY_PACKAGES overrides the built-in standard shelf.
+    let override_root = dir.join("override_pkgs");
+    let fake_geo = override_root.join("geometry.entpkg");
+    std::fs::create_dir_all(&fake_geo).unwrap();
+    std::fs::write(
+        fake_geo.join("package.esn"),
+        "package geometry@1 { language = 1; ir = 1; }\nuse \"k.ent\";\n",
+    )
+    .unwrap();
+    std::fs::write(
+        fake_geo.join("k.ent"),
+        "fn custom_override_only() -> Float { return 42.0; }\n",
+    )
+    .unwrap();
+    let overridden = Command::new(entelechy)
+        .args(["check"])
+        .arg(&scene)
+        .env("ENTELECHY_PACKAGES", &override_root)
+        .env("ENTELECHY_PKG_CACHE", &cache_dir)
+        .output()
+        .unwrap();
+    assert!(
+        !overridden.status.success(),
+        "explicit ENTELECHY_PACKAGES must shadow built-in geometry.entpkg"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn render_writes_a_png_per_frame_and_one_wav_of_every_block() {
     let entelechy = env!("CARGO_BIN_EXE_entelechy");
     let scenes =

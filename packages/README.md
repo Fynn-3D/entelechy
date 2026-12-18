@@ -55,7 +55,9 @@ one holds.
 A project's own packages are named by two words or more (`game_music`,
 `pals_island`), so they never meet these; a scene using one that declares
 one of these names writes it with the package's name before it,
-`random::fbm2`. `cargo xtask packages` holds the packages to all of this,
+`random::fbm2`. `cargo xtask packages` holds the packages to all of this
+and checks that the embedded archives in `crates/interface/std-packages`
+match `packages/*.entpkg` (updated with `cargo xtask sync-std-packages`),
 and `cargo xtask verify` runs it.
 
 ## Reaching a package
@@ -72,6 +74,11 @@ or by name, when `ENTELECHY_PACKAGES` lists the directory it is in:
 ```sh
 ENTELECHY_PACKAGES=/path/to/entelechy/packages entelechy run scene.esn
 ```
+
+Native builds of `entelechy` and `entelechy-player` also embed these
+standard atom packages as a zero-config fallback (`entelechy-std-packages`),
+while `ENTELECHY_PACKAGES` and a release's `packages/` directory always
+take precedence.
 
 A package names the packages it uses by name, `use "random.entpkg";`, and
 finds them beside itself. A directory is named for the package its

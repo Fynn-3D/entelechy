@@ -7,6 +7,11 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 rust-version = "1.93"
+repository = "https://github.com/Fynn-3D/entelechy"
+homepage = "https://entelechy.run"
+readme = "README.md"
+keywords = ["game-engine", "3d", "webgpu", "ai", "mcp"]
+categories = ["game-engines", "graphics", "simulation", "wasm", "development-tools"]
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
