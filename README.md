@@ -8,9 +8,18 @@
 <h3 align="center">A Differentiable, Content-Addressed, Proof-Carrying Runtime for Live Computation</h3>
 
 <p align="center">
+  <a href="https://crates.io/crates/entelechy"><img src="https://img.shields.io/crates/v/entelechy?style=flat-square&color=f59e0b" alt="Crates.io"></a>
+  <a href="https://github.com/Fynn-3D/entelechy/releases"><img src="https://img.shields.io/github/v/release/Fynn-3D/entelechy?style=flat-square&color=38bdf8" alt="GitHub Release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-94a3b8?style=flat-square" alt="MIT License"></a>
+</p>
+
+<p align="center">
   <a href="https://entelechy.run">Website</a> ·
+  <a href="https://entelechy.run/download">Download</a> ·
   <a href="https://play.entelechy.run">Playground</a> ·
   <a href="https://docs.entelechy.run">Documentation</a> ·
+  <a href="https://github.com/Fynn-3D/entelechy_demo">Demos</a> ·
+  <a href="https://github.com/entpkg">Packages</a> ·
   <a href="docs/REFERENCE.md">Reference</a> ·
   <a href="docs/PROTOCOL.md">Protocol</a> ·
   <a href="papers/README.md">Papers</a> ·
@@ -175,13 +184,33 @@ The authoritative operation table and syntax reference are generated directly fr
 
 ---
 
-## 6. Build & Quick Start
+## 6. Install, Build & Quick Start
+
+### Option A — Install via Cargo (`crates.io`)
+
+Install the CLI and live native GPU Player directly from [crates.io](https://crates.io/crates/entelechy) (all 20 official standard `.entpkg` atom packages are embedded via `entelechy-std-packages`, requiring zero manual `ENTELECHY_PACKAGES` setup):
+
+```sh
+cargo install entelechy entelechy-player
+# Optional asset interchange & standalone exporter tools:
+cargo install entelechy-import entelechy-export
+```
+
+### Option B — Prebuilt Release Binaries
+
+Download precompiled archives from [GitHub Releases](https://github.com/Fynn-3D/entelechy/releases) or [entelechy.run/download](https://entelechy.run/download) for **macOS (Apple Silicon)**, **Windows (x86_64)**, **Linux (x86_64)**, **Web / WebGPU**, and **WASI**. Every platform archive ships with the compiled binaries, all 20 official `packages/`, offline `docs/` (`REFERENCE.md`, `PROTOCOL.md`, `USAGE.md`, `DOCUMENTS.md`), and unified `SHA256SUMS.txt`.
+
+### Option C — Build from Source
 
 Requires Rust 1.93 or later. `cargo build --release` writes `entelechy`, `entelechy-player`, `entelechy-import`, and `entelechy-export` to `target/release/`:
 
 ```sh
 cargo build --release
+```
 
+### Quick Start
+
+```sh
 entelechy new hello                                          # scaffold .ent, .esn and .replay
 entelechy player hello/scene.esn                             # run interactively with live hot-swap
 entelechy mcp                                                # start native MCP server
@@ -198,7 +227,7 @@ entelechy help                                               # print live syntax
 
 ### Official Packages ([`packages/`](packages/README.md))
 
-Reusable primitive domains are packaged as `.entpkg` modules outside the Host, layered acyclicly and tested across backends:
+Reusable primitive domains are packaged as `.entpkg` modules outside the Host, layered acyclicly, tested across backends, and embedded directly into `entelechy` and `entelechy-player` via `entelechy-std-packages` (setting `ENTELECHY_PACKAGES` still takes precedence for local overrides or extra packages). Higher-level composed packages (such as 3A PBR sky/weather rendering, eroded terrain, and 3D GPU pyro fluids) live in the [`entpkg`](https://github.com/entpkg) organization.
 
 | Layer | Packages |
 | --- | --- |
@@ -209,6 +238,8 @@ Reusable primitive domains are packaged as `.entpkg` modules outside the Host, l
 | **Interaction** | [`text`](packages/text.entpkg/README.md) · [`ui`](packages/ui.entpkg/README.md) · [`controls`](packages/controls.entpkg/README.md) |
 
 ### Reference Programs ([`examples/`](examples/README.md))
+
+In-repo minimal reference scenes verified across backends (for larger standalone 3D showcases and live interactive worlds, see [`Fynn-3D/entelechy_demo`](https://github.com/Fynn-3D/entelechy_demo)):
 
 | Category | Examples |
 | --- | --- |
