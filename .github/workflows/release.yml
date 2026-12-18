@@ -25,7 +25,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14
+          - os: macos-15
             target: aarch64-apple-darwin
             archive: tar.gz
           - os: ubuntu-24.04
@@ -75,12 +75,8 @@ jobs:
             libxcb-xfixes0-dev
 
       - name: Build release binaries
-        run: |
-          cargo build --release --locked \
-            -p entelechy \
-            -p entelechy-player \
-            -p entelechy-import \
-            -p entelechy-export
+        shell: bash
+        run: cargo build --release --locked -p entelechy -p entelechy-player -p entelechy-import -p entelechy-export
 
       - name: Smoke check CLI version
         shell: bash
