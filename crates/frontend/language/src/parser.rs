@@ -216,6 +216,19 @@ pub fn parse(source: &str) -> Result<Kernel, ParseError> {
     }
 }
 
+/// How a block parsed as an arm of a statement-level `if` ends.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArmKind {
+    /// Statements alone; every path falls through to what follows the `if`.
+    Fall,
+    /// Exits early on some paths and falls through on others.
+    Partial,
+    /// Every path exits via `return` or `break` (or an exhaustive `if` of them).
+    Exit,
+    /// Ends in a bare tail value expression (not `return` or `break`).
+    Value,
+}
+
 struct Parser {
     tokens: Vec<Lexeme>,
     position: usize,
@@ -1679,17 +1692,17 @@ impl Parser {
         self.block_body_with(false).map(|(block, _)| block)
     }
 
-    /// A block's body after its `{`, through its `}`. With `effects`, a
-    /// body of statements alone (`{ emit(p); }`) is read too; the flag
-    /// returned marks it, and its result is an unread placeholder.
-    fn block_body_with(&mut self, effects: bool) -> Result<(Block, bool), ParseError> {
+    /// A block's body after its `{`, through its `}`. With `effects`, paths
+    /// may reach `}` without giving a value, ending in [`ExprKind::Fall`];
+    /// [`ArmKind`] tells the caller whether all, some, or no paths exit.
+    fn block_body_with(&mut self, effects: bool) -> Result<(Block, ArmKind), ParseError> {
         self.nested(|parser| {
             parser.deeper()?;
             parser.block_body_level(effects)
         })
     }
 
-    fn block_body_level(&mut self, effects: bool) -> Result<(Block, bool), ParseError> {
+    fn block_body_level(&mut self, effects: bool) -> Result<(Block, ArmKind), ParseError> {
         let mut lets = Vec::new();
         loop {
             if self.is_keyword("if") {
@@ -1697,43 +1710,189 @@ impl Parser {
                 let span = self.span();
                 self.next();
                 let condition = self.expr()?;
-                let (then, effect) = self.effects_block()?;
-                if effect {
-                    // An `if` of statements alone; the block goes on.
-                    let otherwise = self.effects_else()?;
-                    lets.push(Self::done(condition, then, otherwise, span));
-                    continue;
-                }
-                if self.is_keyword("else") {
-                    // An `if` with both arms is an expression, reusing
-                    // the arm read so far.
+                let (then, then_kind) = self.effects_block()?;
+                if then_kind == ArmKind::Value && self.is_keyword("else") {
+                    // An `if` whose first arm gives a bare value and has an
+                    // `else` is an expression (which may continue with `+`,
+                    // `.field`, or `;`), reusing the arm read so far.
                     self.read_ifs
                         .insert(saved, (condition, then, self.position));
                     self.position = saved;
                 } else {
-                    let (otherwise, fell) = self.block_body_with(effects)?;
-                    // In a block of statements alone, nothing after the
-                    // `if` gives its other paths a value: the block would
-                    // return on some paths and fall through on others.
-                    if fell {
+                    let mut arms = vec![(condition, then, then_kind, span)];
+                    let mut else_arm: Option<(Block, ArmKind, Span)> = None;
+                    while self.is_keyword("else") {
+                        let else_span = self.span();
+                        self.next();
+                        if self.is_keyword("if") {
+                            let if_span = self.span();
+                            self.next();
+                            let cond = self.expr()?;
+                            let (arm, kind) = self.effects_block()?;
+                            arms.push((cond, arm, kind, if_span));
+                        } else {
+                            let (arm, kind) = self.effects_block()?;
+                            else_arm = Some((arm, kind, else_span));
+                            break;
+                        }
+                    }
+
+                    let all_fall = arms.iter().all(|(_, _, kind, _)| *kind == ArmKind::Fall)
+                        && else_arm
+                            .as_ref()
+                            .is_none_or(|(_, kind, _)| *kind == ArmKind::Fall);
+                    if all_fall {
+                        // Statements alone on every path; the block goes on.
+                        let otherwise = else_arm.map_or_else(
+                            || Block {
+                                lets: Vec::new(),
+                                result: Self::fall(span),
+                            },
+                            |(block, ..)| block,
+                        );
+                        let expr = Self::fold_ifs(arms, otherwise);
+                        lets.push((
+                            Spanned {
+                                value: "_".to_owned(),
+                                span,
+                            },
+                            expr,
+                        ));
+                        continue;
+                    }
+
+                    let has_fall = arms
+                        .iter()
+                        .any(|(_, _, kind, _)| matches!(kind, ArmKind::Fall | ArmKind::Partial))
+                        || else_arm.as_ref().map_or(arms.len() > 1, |(_, kind, _)| {
+                            matches!(kind, ArmKind::Fall | ArmKind::Partial)
+                        });
+
+                    if !has_fall {
+                        if let Some((otherwise, else_kind, _)) = else_arm {
+                            // Every arm exits or gives a value with an `else`:
+                            // the block ends with this `if`.
+                            let all_exit =
+                                arms.iter().all(|(_, _, kind, _)| *kind == ArmKind::Exit)
+                                    && else_kind == ArmKind::Exit;
+                            let expr = Self::fold_ifs(arms, otherwise);
+                            self.expect_punct("}")?;
+                            return Ok((
+                                Block { lets, result: expr },
+                                if all_exit {
+                                    ArmKind::Exit
+                                } else {
+                                    ArmKind::Value
+                                },
+                            ));
+                        }
+                        // A single-arm guard (`if c { return x; } <rest>`):
+                        // the rest of the block is its other arm directly.
+                        let (condition, then, then_kind, span) = arms.pop().expect("one arm");
+                        let (otherwise, rest_kind) = self.block_body_with(effects)?;
+                        if matches!(rest_kind, ArmKind::Fall | ArmKind::Partial) {
+                            if then_kind == ArmKind::Value {
+                                return Err(ParseError {
+                                    span,
+                                    message: "this `if` gives a value on some paths only; write `return ...;` (or `break ...;` in a loop) to exit early, or end the statement with `;`".to_owned(),
+                                });
+                            }
+                            return Ok((
+                                Block {
+                                    lets,
+                                    result: Expr {
+                                        kind: ExprKind::If {
+                                            condition: Box::new(condition),
+                                            then: Box::new(then),
+                                            otherwise: Box::new(otherwise),
+                                        },
+                                        span,
+                                    },
+                                },
+                                ArmKind::Partial,
+                            ));
+                        }
+                        let kind = if then_kind == ArmKind::Exit && rest_kind == ArmKind::Exit {
+                            ArmKind::Exit
+                        } else {
+                            ArmKind::Value
+                        };
+                        return Ok((
+                            Block {
+                                lets,
+                                result: Expr {
+                                    kind: ExprKind::If {
+                                        condition: Box::new(condition),
+                                        then: Box::new(then),
+                                        otherwise: Box::new(otherwise),
+                                    },
+                                    span,
+                                },
+                            },
+                            kind,
+                        ));
+                    }
+
+                    // Some paths exit (`return` / `break`) and others fall
+                    // through: bare value arms are still refused, while
+                    // fallthrough paths continue into the rest of the block.
+                    for (index, (_, _, kind, arm_span)) in arms.iter().enumerate() {
+                        if *kind == ArmKind::Value {
+                            let message = if index == 0 {
+                                "this `if` gives a value on some paths only; write `return ...;` (or `break ...;` in a loop) to exit early, or end the statement with `;`"
+                            } else {
+                                "an `else if` after an `if` of statements is statements too: end what it gives with `;`, or `return` / `break` it"
+                            };
+                            return Err(ParseError {
+                                span: *arm_span,
+                                message: message.to_owned(),
+                            });
+                        }
+                    }
+                    if let Some((_, ArmKind::Value, else_span)) = &else_arm {
                         return Err(ParseError {
-                            span,
-                            message: "this `if` returns on some paths only, inside an `if` of statements, whose other paths go on past it: give it an `else` that returns too, or join the conditions into the outer `if` (`if a && b { return x; }`)".to_owned(),
+                            span: *else_span,
+                            message: "the `else` of an `if` of statements is statements too: end what it gives with `;`, or `return` / `break` it".to_owned(),
                         });
                     }
+                    let otherwise = else_arm.map_or_else(
+                        || Block {
+                            lets: Vec::new(),
+                            result: Self::fall(span),
+                        },
+                        |(block, ..)| block,
+                    );
+                    let branch_expr = Self::fold_ifs(arms, otherwise);
+                    let (after, after_kind) = self.block_body_with(effects)?;
+                    if after.lets.is_empty() && matches!(after.result.kind, ExprKind::Fall) {
+                        return Ok((
+                            Block {
+                                lets,
+                                result: branch_expr,
+                            },
+                            ArmKind::Partial,
+                        ));
+                    }
+                    let combined_kind = match after_kind {
+                        ArmKind::Fall | ArmKind::Partial => ArmKind::Partial,
+                        ArmKind::Exit => ArmKind::Exit,
+                        ArmKind::Value => ArmKind::Value,
+                    };
                     return Ok((
                         Block {
                             lets,
                             result: Expr {
-                                kind: ExprKind::If {
-                                    condition: Box::new(condition),
-                                    then: Box::new(then),
-                                    otherwise: Box::new(otherwise),
+                                kind: ExprKind::Guard {
+                                    branch: Box::new(Block {
+                                        lets: Vec::new(),
+                                        result: branch_expr,
+                                    }),
+                                    after: Box::new(after),
                                 },
                                 span,
                             },
                         },
-                        false,
+                        combined_kind,
                     ));
                 }
             }
@@ -1753,7 +1912,7 @@ impl Parser {
                 let result = self.expr()?;
                 self.expect_punct(";")?;
                 self.expect_punct("}")?;
-                return Ok((Block { lets, result }, false));
+                return Ok((Block { lets, result }, ArmKind::Exit));
             } else if self.is_keyword("break") {
                 // `break expr;` ends its block like `return` and stops
                 // the loop with that value.
@@ -1770,7 +1929,7 @@ impl Parser {
                             span,
                         },
                     },
-                    false,
+                    ArmKind::Exit,
                 ));
             } else if self.is_punct("}") {
                 if effects {
@@ -1779,9 +1938,9 @@ impl Parser {
                     return Ok((
                         Block {
                             lets,
-                            result: Self::nothing(span),
+                            result: Self::fall(span),
                         },
-                        true,
+                        ArmKind::Fall,
                     ));
                 }
                 return Err(self.error("a block must end with `return expr;` or a value"));
@@ -1801,80 +1960,55 @@ impl Parser {
                     continue;
                 }
                 self.expect_punct("}")?;
-                return Ok((Block { lets, result }, false));
+                return Ok((Block { lets, result }, ArmKind::Value));
             }
         }
     }
 
-    /// The unread result of a block of statements alone.
-    fn nothing(span: Span) -> Expr {
+    /// The fallthrough leaf of a statement-level `if` arm.
+    fn fall(span: Span) -> Expr {
         Expr {
-            kind: ExprKind::Int(0),
+            kind: ExprKind::Fall,
             span,
         }
     }
 
-    /// An `if` of statements, as the binding to `_` it is read as.
-    fn done(condition: Expr, then: Block, otherwise: Block, span: Span) -> (Spanned<String>, Expr) {
-        (
-            Spanned {
-                value: "_".to_owned(),
-                span,
-            },
-            Expr {
+    /// Folds an `if` / `else if` chain right-to-left over its final `otherwise`
+    /// block without recursing in the parser.
+    fn fold_ifs(mut arms: Vec<(Expr, Block, ArmKind, Span)>, mut otherwise: Block) -> Expr {
+        let (first_cond, first_then, _, first_span) = arms.remove(0);
+        for (condition, then, _, span) in arms.into_iter().rev() {
+            let expr = Expr {
                 kind: ExprKind::If {
                     condition: Box::new(condition),
                     then: Box::new(then),
                     otherwise: Box::new(otherwise),
                 },
                 span,
+            };
+            otherwise = Block {
+                lets: Vec::new(),
+                result: expr,
+            };
+        }
+        Expr {
+            kind: ExprKind::If {
+                condition: Box::new(first_cond),
+                then: Box::new(first_then),
+                otherwise: Box::new(otherwise),
             },
-        )
+            span: first_span,
+        }
     }
 
-    /// The first arm of an `if`: a block that may be statements alone.
-    fn effects_block(&mut self) -> Result<(Block, bool), ParseError> {
+    /// An arm of a statement-level `if`: a block that may be statements alone
+    /// or may exit early on some or all paths.
+    fn effects_block(&mut self) -> Result<(Block, ArmKind), ParseError> {
         if self.at_record() {
-            return Ok((self.block()?, false));
+            return Ok((self.block()?, ArmKind::Value));
         }
         self.expect_punct("{")?;
         self.block_body_with(true)
-    }
-
-    /// The `else` of an `if` of statements alone: absent, a block of
-    /// statements, or another such `if`.
-    fn effects_else(&mut self) -> Result<Block, ParseError> {
-        let span = self.span();
-        if !self.is_keyword("else") {
-            return Ok(Block {
-                lets: Vec::new(),
-                result: Self::nothing(span),
-            });
-        }
-        self.next();
-        if self.is_keyword("if") {
-            // The chain goes on as a block holding its own `if`.
-            self.next();
-            let condition = self.expr()?;
-            let (then, effect) = self.effects_block()?;
-            if !effect {
-                return Err(self.error(
-                    "an `else if` after an `if` of statements is statements too: end what it gives with `;`",
-                ));
-            }
-            let otherwise = self.effects_else()?;
-            return Ok(Block {
-                lets: vec![Self::done(condition, then, otherwise, span)],
-                result: Self::nothing(span),
-            });
-        }
-        let (block, effect) = self.effects_block()?;
-        if !effect {
-            return Err(self.error(
-                "the `else` of an `if` of statements is statements too: end what it gives with `;`",
-            ));
-        }
-        Ok(block)
     }
 
     fn expr(&mut self) -> Result<Expr, ParseError> {
@@ -2511,18 +2645,19 @@ mod tests {
         }
     }
 
-    /// A return on some paths only, inside an `if` of statements, is
-    /// refused where it is written, not read as a value on the others.
+    /// Nested partial early returns and breaks parse as structured `Guard`s
+    /// whose fallthrough paths run what follows, while bare values on partial
+    /// paths and blocks with no trailing fallback are still refused.
     #[test]
-    fn a_return_that_falls_through_a_block_of_statements_is_refused() {
-        let error = parse_document(
+    fn nested_partial_early_exits_parse_as_guards_and_bare_values_are_refused() {
+        let doc = parse_document(
             "kernel t.k@1 { requires { field.write; } output result: Rows<Int>; compute { let i = element(); if i > 1 { if i == 50 { return 1; } } return 7; } }",
         )
-        .unwrap_err();
-        assert!(
-            error.message.contains("returns on some paths only"),
-            "{error}"
-        );
+        .unwrap();
+        assert!(matches!(
+            doc.kernels[0].compute.result.kind,
+            ExprKind::Guard { .. }
+        ));
         let reserved = parse_document("fn f(until: Int) -> Int { return 1; }").unwrap_err();
         assert!(
             reserved
@@ -2534,12 +2669,59 @@ mod tests {
             "if i > 1 && i == 50 { return 1; } return 7;",
             "if i > 1 { if i == 50 { return 1; } else { return 7; } } return 7;",
             "if i > 1 { put(m, 0, i); } return 7;",
+            "if i > 1 { let k = i * 2; if k == 50 { return 1; } put(m, 0, k); } return 7;",
+            "if i > 1 { if i > 10 { if i == 50 { return 1; } } if i == 2 { return 2; } } return 7;",
+            "if i == 1 { return 1; } else if i == 2 { return 2; } return 7;",
+            "if i == 1 { put(m, 0, i); } else { return 2; } return 7;",
+            "if i == 1 { return 1; } else { put(m, 0, i); } return 7;",
+            "if i > 1 { if i == 5 { return 1; } } else if i == 0 { put(m, 0, 0); } else { if i == -1 { return -1; } } return 7;",
+            "return loop 8 with a = 0 { if a > 1 { if index() == 3 { break a; } put(m, 0, a); } a + 1 };",
         ] {
             let source = format!(
                 "kernel t.k@1 {{ requires {{ field.write; }} memory m: Rows<Int>; output result: Rows<Int>; scan with y = 0 {{ let i = element(); {written} }} }}"
             );
-            assert!(parse_document(&source).is_ok(), "{written}");
+            parse_document(&source).unwrap_or_else(|e| panic!("{written}: {e}"));
         }
+        // Missing fallback after a partial early exit is refused.
+        for missing_fallback in [
+            "if i > 1 { if i == 50 { return 1; } }",
+            "if i == 1 { return 1; } else if i == 2 { return 2; }",
+            "if i == 1 { put(m, 0, i); } else { return 2; }",
+        ] {
+            let source = format!(
+                "kernel t.k@1 {{ requires {{ field.write; }} memory m: Rows<Int>; output result: Rows<Int>; scan with y = 0 {{ let i = element(); {missing_fallback} }} }}"
+            );
+            let error = parse_document(&source).unwrap_err();
+            assert!(
+                error.message.contains("must end with"),
+                "{missing_fallback}: {error}"
+            );
+        }
+        // Bare values (not `return` / `break`) mixed with fallthrough are refused.
+        for bare in [
+            "if i > 1 { if i == 50 { 1 } } return 7;",
+            "if i > 1 { put(m, 0, i); } else if i == 0 { 5 } return 7;",
+            "if i > 1 { put(m, 0, i); } else { 5 } return 7;",
+            "if i > 1 { if i == 50 { return 1; } } else { 5 } return 7;",
+        ] {
+            let source = format!(
+                "kernel t.k@1 {{ requires {{ field.write; }} memory m: Rows<Int>; output result: Rows<Int>; scan with y = 0 {{ let i = element(); {bare} }} }}"
+            );
+            assert!(
+                parse_document(&source).is_err(),
+                "expected refusal for: {bare}"
+            );
+        }
+        // Deeply nested partial-exit `if`s parse in linear time.
+        let depth = 80;
+        let deep_source = format!(
+            "kernel t.k@1 {{ requires {{ field.write; }} output result: Rows<Int>; compute {{ let i = element(); {}return 1;{} return 0; }} }}",
+            "if i > 0 { ".repeat(depth),
+            " }".repeat(depth),
+        );
+        let started = std::time::Instant::now();
+        parse_document(&deep_source).unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
     }
 
     const GRAYSCALE: &str = r#"

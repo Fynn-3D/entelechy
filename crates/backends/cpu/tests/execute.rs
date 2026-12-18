@@ -1466,3 +1466,194 @@ fn every_case_run_twice_writes_the_same_words() {
         failures.join("\n")
     );
 }
+
+/// Nested partial early returns and breaks preserve exact short-circuiting
+/// (failing division in skipped tails never runs) and exact side-effect order
+/// (`put` and `emit` before/after inner guards).
+#[test]
+fn nested_partial_early_returns_and_breaks_execute_in_exact_order() {
+    // 1. Short-circuit safety + mixed `if / else if / else` + nested loop break & return.
+    let source = "kernel test.nested_exit@1 {
+        requires { field.write; }
+        output result: Rows<Int>;
+        fn classify(i: Int) -> Int {
+            if i > 0 {
+                let d = i - 2;
+                if i == 2 {
+                    return 200;
+                }
+                if i > 3 {
+                    if i == 5 {
+                        return 500;
+                    }
+                }
+                // `d` is 0 only when `i == 2`, which returned early above.
+                let safe = 100 / d;
+                if i == 4 {
+                    return 400 + safe;
+                }
+            } else if i == 0 {
+                return 1000;
+            }
+            // `i` is never 0, 2, 4, or 5 here.
+            return i * 10 + 100 / (i - 2);
+        }
+        compute {
+            let i = element();
+            let c = classify(i);
+            let lp = loop 8 with acc = 0 {
+                if index() > 0 {
+                    if index() == 2 && i % 2 == 0 {
+                        // Early break: skips `100 / 0` and stops the loop.
+                        break acc + 70;
+                    }
+                    if index() == 2 {
+                        // Early iteration return: skips `100 / 0`, loop continues.
+                        return acc + 30;
+                    }
+                }
+                // Would divide by zero on `index() == 2` if not skipped.
+                let guard = 10 / (index() - 2);
+                acc + 1 + (guard - guard)
+            };
+            return c * 1000 + lp;
+        }
+    }";
+    let module = compile(source).unwrap_or_else(|error| panic!("{error}"));
+    let mut host = Host::new(1 << 16);
+    let inv = Invocation {
+        inputs: vec![],
+        params: vec![],
+        domain: Domain::Rows(7),
+        context: Context::default(),
+    };
+    let mut scope = Scope::new(&mut host, granted());
+    let output = CpuBackend.execute(&module, &inv, &mut scope).unwrap()[0];
+    let got: Vec<i32> = (0..7)
+        .map(|i| host.element(output, i).unwrap()[0] as i32)
+        .collect();
+    // Expected `classify(i)`:
+    // i=0 -> 1000
+    // i=1 -> 1*10 + 100/(-1) = -90
+    // i=2 -> 200
+    // i=3 -> 3*10 + 100/1 = 130
+    // i=4 -> 400 + 100/2 = 450
+    // i=5 -> 500
+    // i=6 -> 6*10 + 100/4 = 85
+    // Expected `lp`:
+    // even i: idx 0 -> 1, idx 1 -> 2, idx 2 -> break 2+70 = 72
+    // odd i:  idx 0 -> 1, idx 1 -> 2, idx 2 -> return 32, idx 3..7 (+5) -> 37
+    let want: Vec<i32> = [1000, -90, 200, 130, 450, 500, 85]
+        .into_iter()
+        .enumerate()
+        .map(|(i, c)| c * 1000 + if i % 2 == 0 { 72 } else { 37 })
+        .collect();
+    assert_eq!(got, want, "{got:?}");
+
+    // 2. Exact `put` side-effect ordering across nested guards in `scan`.
+    let scan_src = "kernel test.scan_order@1 {
+        requires { field.read; field.write; }
+        input xs: Rows<Int>;
+        memory log: Rows<Int>;
+        output result: Rows<Int>;
+        scan over xs with acc = 0 {
+            let x = sample(xs);
+            if x > 0 {
+                put(log, 0, at(log, 0) + 1);
+                if x == 2 {
+                    put(log, 1, at(log, 1) + 10);
+                    return acc + 100;
+                }
+                put(log, 2, at(log, 2) + 100);
+            }
+            put(log, 3, at(log, 3) + 1000);
+            return acc + x;
+        }
+    }";
+    let scan_mod = compile(scan_src).unwrap_or_else(|error| panic!("{error}"));
+    let ints = |host: &mut Host, words: Vec<i32>| {
+        let n = words.len() as u32;
+        let raw: Vec<u32> = words.into_iter().map(|w| w as u32).collect();
+        let schema = entelechy_abi::Schema::new(vec![entelechy_abi::Scalar::Int]);
+        host.adopt(entelechy_abi::FieldData::from_storage(schema, Domain::Rows(n), raw).unwrap())
+            .unwrap()
+    };
+    let xs = ints(&mut host, vec![0, 2, 3, 2, -1]);
+    let log = ints(&mut host, vec![0, 0, 0, 0]);
+    let scan_inv = Invocation {
+        inputs: vec![xs, log],
+        params: vec![],
+        domain: Domain::Rows(5),
+        context: Context::default(),
+    };
+    let mut scope = Scope::new(&mut host, granted());
+    let outs = CpuBackend
+        .execute(&scan_mod, &scan_inv, &mut scope)
+        .unwrap();
+    let scan_vals: Vec<i32> = host
+        .data(outs[0])
+        .unwrap()
+        .values()
+        .iter()
+        .map(|w| *w as i32)
+        .collect();
+    let log_vals: Vec<i32> = host
+        .data(outs[1])
+        .unwrap()
+        .values()
+        .iter()
+        .map(|w| *w as i32)
+        .collect();
+    // x=0: skip outer if -> log[3]+=1000, acc=0
+    // x=2: log[0]+=1, inner hit -> log[1]+=10, return 100 (skips log[2] and log[3])
+    // x=3: log[0]+=1, inner miss -> log[2]+=100, fallthrough -> log[3]+=1000, acc=103
+    // x=2: log[0]+=1, inner hit -> log[1]+=10, return 203 (skips log[2] and log[3])
+    // x=-1: skip outer if -> log[3]+=1000, acc=202
+    assert_eq!(scan_vals, vec![0, 100, 103, 203, 202]);
+    assert_eq!(log_vals, vec![3, 20, 100, 3000]);
+
+    // 3. `scatter` + `emit` + nested partial return with integer-address struct.
+    let scatter_src = "kernel test.scatter_nested@1 {
+        requires { field.read; field.write; }
+        input xs: Rows<Int>;
+        input slots: Rows<Int>;
+        output result: Rows<Int>;
+        struct Put { at: Int; value: Int; }
+        scatter over xs into slots with sum {
+            let x = sample(xs);
+            if x > 0 {
+                emit(Put { at: 0, value: 1 });
+                if x == 2 {
+                    return Put { at: 1, value: 10 };
+                }
+                emit(Put { at: 2, value: 100 });
+            }
+            return Put { at: 3, value: 1000 };
+        }
+    }";
+    let scatter_mod = compile(scatter_src).unwrap_or_else(|error| panic!("{error}"));
+    let sxs = ints(&mut host, vec![0, 2, 3, 2]);
+    let slots = ints(&mut host, vec![0, 0, 0, 0]);
+    let scatter_inv = Invocation {
+        inputs: vec![sxs, slots],
+        params: vec![],
+        domain: Domain::Rows(4),
+        context: Context::default(),
+    };
+    let mut scope = Scope::new(&mut host, granted());
+    let out = CpuBackend
+        .execute(&scatter_mod, &scatter_inv, &mut scope)
+        .unwrap()[0];
+    let got_slots: Vec<i32> = host
+        .data(out)
+        .unwrap()
+        .values()
+        .iter()
+        .map(|w| *w as i32)
+        .collect();
+    // x=0: slot3 += 1000
+    // x=2: slot0 += 1, slot1 += 10 (skips slot2, slot3)
+    // x=3: slot0 += 1, slot2 += 100, slot3 += 1000
+    // x=2: slot0 += 1, slot1 += 10
+    assert_eq!(got_slots, vec![3, 20, 100, 2000]);
+}

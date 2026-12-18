@@ -122,6 +122,14 @@ impl Builder<'_> {
         id
     }
 
+    /// Retypes each written value in `ids` as `want`, searching the open
+    /// buffers and `blocks`.
+    pub(super) fn adapt_in(&mut self, ids: &[ValueId], want: Type, blocks: &mut [&mut IrBlock]) {
+        for id in ids {
+            self.retype(*id, want, blocks);
+        }
+    }
+
     /// Adapts the written values among `ids` to the scalar kind of the
     /// first unwritten one: `x + 0.1` beside a double, `x * 2` beside a
     /// float.

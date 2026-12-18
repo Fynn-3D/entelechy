@@ -2132,3 +2132,204 @@ fn a_group_refuses_exchanges_its_lanes_may_not_all_reach() {
         assert!(compile(&source).is_err(), "group {size}");
     }
 }
+
+#[test]
+fn nested_partial_early_returns_and_breaks_lower_cleanly() {
+    // Deeply nested partial early returns in `fn`, generic `fn`, arrays,
+    // structs, and `Double` written literals (`1e39`, `1`, `2`).
+    let module = compile(
+        "kernel t.nested@1 {
+            requires { field.write; }
+            struct Pair { a: Float; b: Int; }
+            output result: Rows<Double>;
+            fn pick<T>(cond: Bool, inner: Bool, x: T, y: T) -> T {
+                if cond {
+                    if inner {
+                        return x;
+                    }
+                }
+                return y;
+            }
+            fn arr_exit(i: Int) -> [Float; 16] {
+                if i > 0 {
+                    if i == 3 {
+                        return [1.0; 16];
+                    }
+                }
+                return [2.0; 16];
+            }
+            fn classify(i: Int) -> Double {
+                if i > 0 {
+                    let k = i * 2;
+                    if k == 4 {
+                        return 1e39;
+                    }
+                    if k > 10 {
+                        if i == 7 {
+                            return 7;
+                        }
+                    }
+                } else if i < -2 {
+                    return -2;
+                }
+                let arr = arr_exit(i);
+                let p = pick(i > 1, i == 2, Pair { a: arr[0], b: 1 }, Pair { a: 0.5, b: 0 });
+                let local = if i >= 0 {
+                    if i > 2 {
+                        if i == 3 { return 3; }
+                    }
+                    4.0d
+                } else {
+                    5.0d
+                };
+                return local + double(p.a) + double(p.b);
+            }
+            compute {
+                let i = element();
+                if i > 0 {
+                    if i == 1 {
+                        return 1;
+                    }
+                }
+                return classify(i);
+            }
+        }",
+    )
+    .unwrap_or_else(|error| panic!("{error}"));
+    let text = module.to_string();
+    assert!(text.contains("exited"), "{text}");
+
+    // Linear O(N) IR size: adding sequential nested partial guards before a
+    // heavy tail must not duplicate the tail.
+    let single = compile(
+        "kernel t.one@1 { requires { field.write; } output result: Rows<Int>;
+            compute {
+                let i = element();
+                if i > 0 { if i == 1 { return 1; } }
+                let t = i + 1 + 2 + 3 + 4 + 5 + 6 + 7 + 8;
+                return t * t;
+            } }",
+    )
+    .unwrap();
+    let many = compile(
+        "kernel t.many@1 { requires { field.write; } output result: Rows<Int>;
+            compute {
+                let i = element();
+                if i > 0 { if i == 1 { return 1; } }
+                if i > 1 { if i == 2 { return 2; } }
+                if i > 2 { if i == 3 { return 3; } }
+                if i > 3 { if i == 4 { return 4; } }
+                if i > 4 { if i == 5 { return 5; } }
+                if i > 5 { if i == 6 { return 6; } }
+                let t = i + 1 + 2 + 3 + 4 + 5 + 6 + 7 + 8;
+                return t * t;
+            } }",
+    )
+    .unwrap();
+    let single_size = entelechy_ir::flattened_instructions(&single);
+    let many_size = entelechy_ir::flattened_instructions(&many);
+    assert!(
+        many_size < single_size * 5,
+        "IR grew non-linearly: single={single_size}, many={many_size}"
+    );
+
+    // Multi-output record, scan + put, scatter + emit (integer address),
+    // merge, and loop with nested break + return all compile cleanly.
+    for source in [
+        "kernel t.multi@1 { requires { field.write; } output color: Image; output depth: Grid<Float>;
+            compute {
+                let uv = coord() / domain();
+                if uv.x < 0.5 {
+                    if uv.y < 0.5 { return { color: vec4(1.0, 0.0, 0.0, 1.0), depth: 0.1 }; }
+                }
+                return { color: vec4(0.0, 0.0, 1.0, 1.0), depth: 1.0 };
+            } }",
+        "kernel t.scan@1 { requires { field.read; field.write; } input xs: Rows<Int>; memory m: Rows<Int>; output result: Rows<Int>;
+            scan over xs with acc = 0 {
+                let x = sample(xs);
+                if x > 0 {
+                    put(m, 0, x);
+                    if x == 5 { return acc + 10; }
+                    put(m, 1, x);
+                }
+                return acc + x;
+            } }",
+        "kernel t.scatter@1 { requires { field.read; field.write; } input pts: Rows<IVec2>; input base: Grid<Float>; output result: Grid<Float>;
+            struct Splat { cell: IVec2; heat: Float; }
+            scatter over pts into base with max {
+                let p = sample(pts);
+                if p.x >= 0 {
+                    if p.y == 0 {
+                        emit(Splat { cell: p, heat: 2.0 });
+                        return Splat { cell: p, heat: 5.0 };
+                    }
+                    emit(Splat { cell: p, heat: 1.0 });
+                }
+                return Splat { cell: ivec2(-1, -1), heat: 0.0 };
+            } }",
+        "kernel t.reduce@1 { requires { field.read; field.write; } input xs: Rows<Int>; output result: Rows<Int>;
+            compute over xs { return sample(xs); }
+            merge(a, b) {
+                if a > 0 { if b > 0 { return a + b; } }
+                return max(a, b);
+            } }",
+        "kernel t.loop_break@1 { requires { field.write; } output result: Rows<Int>;
+            compute {
+                let i = element();
+                return loop 8 with acc = 0 {
+                    if acc > 1 {
+                        if index() == 3 { break acc * 10; }
+                        if index() == 4 { return acc + 100; }
+                    }
+                    acc + i + 1
+                };
+            } }",
+    ] {
+        compile(source).unwrap_or_else(|error| panic!("{source}\n{error}"));
+    }
+
+    // Type mismatches and invalid `break` inside nested partial exits are
+    // diagnosed with the offending path's span and context.
+    let (_, message) = semantic(
+        "kernel t.e1@1 { requires { field.write; } output result: Rows<Int>;
+            fn bad(a: Bool, b: Bool) -> Int { if a { if b { return 1.5; } } return 2; }
+            compute { return bad(true, true); } }",
+    );
+    assert!(
+        message.contains("function `bad` returns Int but this path gives Float"),
+        "{message}"
+    );
+    let (_, message) = semantic(
+        "kernel t.e2@1 { requires { field.write; } output result: Rows<Int>;
+            compute { let i = element(); if i > 0 { if i == 1 { return 1.5; } } return 2; } }",
+    );
+    assert!(
+        message.contains("output `result` needs an Int per element, but this path gives Float"),
+        "{message}"
+    );
+    let (_, message) = semantic(
+        "kernel t.e3@1 { requires { field.write; } output result: Rows<Int>;
+            compute { let i = element(); if i > 0 { if i == 1 { break 1; } } return 2; } }",
+    );
+    assert!(message.contains("gives a `loop` its value"), "{message}");
+    let (_, message) = semantic(
+        "kernel t.e4@1 { requires { field.write; } output result: Rows<Int>;
+            compute { return loop 4 with a = 0 { if a > 0 { if index() == 2 { break 1.5; } } a + 1 }; } }",
+    );
+    assert!(
+        message.contains("loop carries Int but `break` gives Float"),
+        "{message}"
+    );
+    // Group uniformity is still enforced across lane-varying nested partial exits.
+    let (_, message) = semantic(
+        "kernel t.e5@1 { requires { field.write; } output result: Rows<Int>;
+            group 8 {
+                if lane() > 0 { if lane() == 2 { return 1; } }
+                return exchange(lane(), 0);
+            } }",
+    );
+    assert!(
+        message.contains("by every lane of a group alike"),
+        "{message}"
+    );
+}

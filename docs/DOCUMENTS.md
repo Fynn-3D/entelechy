@@ -147,14 +147,15 @@ Inside `compute`, a body is `let` bindings and a result.
   divide when `n` is zero. `==` and `!=` compare scalars and whole
   vectors; `<` and the rest compare scalars.
 - **`if`.** `if c { a } else { b }` is an expression. Among a block's
-  statements, `if c { return a; }` with no `else` guards what follows.
-  An `if` whose arm is statements alone, `if hit { emit(p); }`, runs them
-  and the block goes on; its `else` or `else if` is statements too, and
-  `{ }` does nothing. It equals `let _ = if hit { emit(p); 0 } else { 0 };`,
-  so an arm giving a value beside one that does not is refused, and so
-  is a guard inside such an arm (`if a { if b { return x; } }`), which
-  would return on some paths and go on past the arm on others: join the
-  conditions, `if a && b { return x; }`, or give the inner `if` an `else`.
+  statements, `if c { return a; }` (or `break a;` in a `loop`) guards what
+  follows. An `if` whose arm is statements alone, `if hit { emit(p); }`,
+  runs them and the block goes on; `{ }` does nothing. Statement-level
+  `if` / `else if` / `else` chains may nest to any depth and exit early
+  via `return` (or `break` in a `loop`) on some paths while falling
+  through to the statements that follow on the rest; what follows is
+  emitted once and skipped on every early-exit path. An arm giving a bare
+  value beside a fallthrough arm (`if a { emit(p); } else { 5 }`) is
+  refused: end the statement with `;`, or exit with `return` / `break`.
 - **`match`.** `match i { 0 => a, 1 | 2 => { let x = ..; x }, 8..16 => c,
   16..=31 => d, _ => b }` on an `Int`. The `_` arm comes last;
   a range `..` stops before its end, `..=` takes it, at most 256 values;

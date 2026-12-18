@@ -952,6 +952,19 @@ pub enum ExprKind {
     /// `break expr;` in a loop body: the loop ends after this iteration
     /// with that value.
     Break(Box<Expr>),
+    /// Fallthrough of a statement-level `if` arm that gives no value:
+    /// execution continues past the `if`.
+    Fall,
+    /// A statement-level `if` whose branches may exit the enclosing block
+    /// early on some paths and fall through to `after` on the rest.
+    Guard {
+        /// The `if` / `else if` / `else` tree whose paths end in an early
+        /// exit (`return` or `break`) or [`ExprKind::Fall`].
+        branch: Box<Block>,
+        /// The rest of the enclosing block, run on paths that reach
+        /// [`ExprKind::Fall`].
+        after: Box<Block>,
+    },
     /// `loop count with name = init until done { body }`.
     Loop {
         /// The iteration count, an `Int` read once before the loop.

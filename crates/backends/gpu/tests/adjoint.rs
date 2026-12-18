@@ -2560,3 +2560,76 @@ kernel bounce.loss@1 {{
         assert_eq!(rt.host().used_words(), used_before, "{bname} leaked words");
     }
 }
+
+#[test]
+fn nested_partial_early_returns_match_cpu_gpu_and_adjoint() {
+    let src = r#"
+kernel ad.nested_return_gpu@1 {
+    requires { field.read; field.write; }
+    input x: Rows<Float>;
+    output result: Rows<Float>;
+    fn eval(v: Float) -> Float {
+        if v > 0.0 {
+            let s = v * v;
+            if v > 2.0 {
+                return s * 3.0 + 1.0;
+            }
+            if v > 1.0 {
+                return s + v * 2.0;
+            }
+        } else if v < -1.0 {
+            return -v * 5.0;
+        }
+        return v * 0.5 + 4.0;
+    }
+    compute {
+        return eval(sample(x));
+    }
+}
+"#;
+    let xs = [-2.0f32, -0.5, 0.5, 1.5, 3.0];
+    let want_fwd = [10.0f32, 3.75, 4.25, 5.25, 28.0];
+    let want_grad = [-5.0f32, 0.5, 0.5, 5.0, 18.0];
+    let dom = Domain::Rows(xs.len() as u32);
+    let mut cpu_fwd = None;
+    let mut cpu_grad = None;
+    for (bname, mut rt) in make_runtimes() {
+        let kv = publish_source(&mut rt, src);
+        let xh = alloc_f32_rows(&mut rt, &xs);
+        let inv = Invocation {
+            inputs: vec![xh],
+            params: vec![],
+            domain: dom,
+            context: Context::default(),
+        };
+        let out = rt.execute(&kv, &inv).unwrap()[0];
+        let got_fwd = read_f32s(&mut rt, out);
+        assert_close(&format!("{bname} fwd"), &got_fwd, &want_fwd, 1e-6);
+        if let Some(ref base) = cpu_fwd {
+            assert_eq!(&got_fwd, base, "{bname} forward must match CPU");
+        } else {
+            cpu_fwd = Some(got_fwd);
+        }
+
+        let cot = alloc_f32_rows(&mut rt, &[1.0; 5]);
+        let mut cache = AdjointCache::new();
+        let nid = NodeId::from("nested");
+        let gh = execute_adjoint_kernel(
+            &nid,
+            &kv,
+            AdjointTarget::Input(0),
+            &inv,
+            &[cot],
+            &mut cache,
+            &mut rt,
+        )
+        .unwrap();
+        let got_grad = read_f32s(&mut rt, gh);
+        assert_close(&format!("{bname} grad"), &got_grad, &want_grad, 1e-5);
+        if let Some(ref base) = cpu_grad {
+            assert_eq!(&got_grad, base, "{bname} grad must match CPU");
+        } else {
+            cpu_grad = Some(got_grad);
+        }
+    }
+}

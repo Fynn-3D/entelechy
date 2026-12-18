@@ -170,7 +170,8 @@ pub(crate) fn visit<'a, F: FnMut(&'a str, bool)>(expr: &'a Expr, seen: &mut F) {
         | ExprKind::Int(_)
         | ExprKind::Double(_)
         | ExprKind::Long(_)
-        | ExprKind::Bool(_) => {}
+        | ExprKind::Bool(_)
+        | ExprKind::Fall => {}
         ExprKind::Name(name) => seen(name.as_str(), false),
         ExprKind::Call(name, args) => {
             seen(name.as_str(), true);
@@ -215,6 +216,10 @@ pub(crate) fn visit<'a, F: FnMut(&'a str, bool)>(expr: &'a Expr, seen: &mut F) {
             visit(condition, seen);
             visit_block(then, seen);
             visit_block(otherwise, seen);
+        }
+        ExprKind::Guard { branch, after } => {
+            visit_block(branch, seen);
+            visit_block(after, seen);
         }
         ExprKind::Match {
             scrutinee,
@@ -265,7 +270,8 @@ fn visit_until<'a, F: FnMut(&'a str, bool) -> bool>(expr: &'a Expr, predicate: &
         | ExprKind::Int(_)
         | ExprKind::Double(_)
         | ExprKind::Long(_)
-        | ExprKind::Bool(_) => false,
+        | ExprKind::Bool(_)
+        | ExprKind::Fall => false,
         ExprKind::Name(name) => predicate(name.as_str(), false),
         ExprKind::Call(name, args) => {
             predicate(name.as_str(), true) || args.iter().any(|arg| visit_until(arg, predicate))
@@ -298,6 +304,9 @@ fn visit_until<'a, F: FnMut(&'a str, bool) -> bool>(expr: &'a Expr, predicate: &
             visit_until(condition, predicate)
                 || visit_block_until(then, predicate)
                 || visit_block_until(otherwise, predicate)
+        }
+        ExprKind::Guard { branch, after } => {
+            visit_block_until(branch, predicate) || visit_block_until(after, predicate)
         }
         ExprKind::Match {
             scrutinee,
@@ -385,6 +394,10 @@ fn expr(e: &Expr, rename: Renames<'_>) -> Expr {
             then: Box::new(block(then, rename)),
             otherwise: Box::new(block(otherwise, rename)),
         },
+        ExprKind::Guard { branch, after } => ExprKind::Guard {
+            branch: Box::new(block(branch, rename)),
+            after: Box::new(block(after, rename)),
+        },
         ExprKind::Match {
             scrutinee,
             arms,
@@ -419,7 +432,8 @@ fn expr(e: &Expr, rename: Renames<'_>) -> Expr {
         | ExprKind::Int(_)
         | ExprKind::Double(_)
         | ExprKind::Long(_)
-        | ExprKind::Bool(_) => e.kind.clone(),
+        | ExprKind::Bool(_)
+        | ExprKind::Fall => e.kind.clone(),
         // A name a rename maps is an enum's, as in `Mat.Air`.
         ExprKind::Name(name) => ExprKind::Name((rename.ty)(name).unwrap_or_else(|| name.clone())),
     };

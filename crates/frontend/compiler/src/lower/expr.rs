@@ -4,14 +4,52 @@
 use entelechy_ir::{
     BinaryOp, Block as IrBlock, MAX_BUDGET, MAX_LOOP_COUNT, Op, Type, UnaryOp, Value, ValueId,
 };
-use entelechy_language::{Block, Expr, ExprKind, Span};
+use entelechy_language::{Block, Expr, ExprKind, MatchArm, Span};
 
 use crate::CompileError;
 
 use super::declare::component_index;
-use super::{Builder, Local, semantic, subscript_element};
+use super::{Builder, ExitKind, ExitTarget, Local, semantic, subscript_element};
+
+/// Lowering parameters shared across every arm of one partial-exit `Guard`.
+#[derive(Clone, Copy)]
+struct PartialCtx {
+    value_ty: Type,
+    exit_pair: Type,
+    adapt: bool,
+    kind: ExitKind,
+    break_ctx: Option<(Type, Type)>,
+}
 
 impl Builder<'_> {
+    /// Lowers a block's tail expression against `target`, propagating the
+    /// enclosing exit target to `Guard`, `If`, and `Match` results.
+    pub(super) fn tail(
+        &mut self,
+        expr: &Expr,
+        target: ExitTarget,
+    ) -> Result<ValueId, CompileError> {
+        let id = match target {
+            ExitTarget::Break { carried, pair } => self.result_with_break(expr, carried, pair)?,
+            _ => match &expr.kind {
+                ExprKind::Guard { branch, after } => self.lower_guard(branch, after, target)?,
+                ExprKind::If {
+                    condition,
+                    then,
+                    otherwise,
+                } => self.lower_if(condition, then, otherwise, target)?,
+                ExprKind::Match {
+                    scrutinee,
+                    arms,
+                    otherwise,
+                } => self.lower_match(scrutinee, arms, otherwise.as_deref(), expr.span, target)?,
+                _ => self.value_here(expr)?,
+            },
+        };
+        self.places.entry(id).or_insert(expr.span);
+        Ok(id)
+    }
+
     /// Lowers an expression that must produce a plain value (not an image).
     pub(super) fn value(&mut self, expr: &Expr) -> Result<ValueId, CompileError> {
         let id = self.value_here(expr)?;
@@ -613,119 +651,24 @@ impl Builder<'_> {
                 condition,
                 then,
                 otherwise,
-            } => {
-                let condition_id = self.value(condition)?;
-                if self.ty(condition_id) != Type::Bool {
-                    return Err(semantic(
-                        condition.span,
-                        format!(
-                            "`if` needs a Bool condition, found {}",
-                            self.ty(condition_id)
-                        ),
-                    ));
-                }
-                let id = self.reserve(Type::Bool);
-                let mut then_block = self.nested(then)?;
-                let mut otherwise_block = self.nested(otherwise)?;
-                let results = [then_block.result, otherwise_block.result];
-                self.unify(&results, &mut [&mut then_block, &mut otherwise_block]);
-                let (a, b) = (self.ty(then_block.result), self.ty(otherwise_block.result));
-                if a != b {
-                    return Err(semantic(
-                        otherwise.result.span,
-                        format!(
-                            "`if` branches give {} and {}; they must agree",
-                            self.describe(a),
-                            self.describe(b)
-                        ),
-                    ));
-                }
-                Ok(self.place(
-                    id,
-                    a,
-                    Op::If {
-                        condition: condition_id,
-                        then: then_block,
-                        otherwise: otherwise_block,
-                    },
-                ))
-            }
+            } => self.lower_if(condition, then, otherwise, ExitTarget::Infer),
             ExprKind::Match {
                 scrutinee,
                 arms,
                 otherwise,
-            } => {
-                let scrutinee_id = self.value(scrutinee)?;
-                if self.ty(scrutinee_id) != Type::Int {
-                    return Err(semantic(
-                        scrutinee.span,
-                        format!(
-                            "`match` takes an Int, found {}",
-                            self.describe(self.ty(scrutinee_id))
-                        ),
-                    ));
-                }
-                let id = self.reserve(Type::Int);
-                let (arms, otherwise) = self.arms(arms, otherwise.as_deref(), expr.span)?;
-                let mut blocks = Vec::with_capacity(arms.len());
-                for (_, body) in &arms {
-                    blocks.push(self.nested(body)?);
-                }
-                let mut otherwise_block = self.nested(otherwise)?;
-                {
-                    let mut results: Vec<ValueId> =
-                        blocks.iter().map(|block| block.result).collect();
-                    results.push(otherwise_block.result);
-                    let mut all: Vec<&mut IrBlock> = blocks.iter_mut().collect();
-                    all.push(&mut otherwise_block);
-                    self.unify(&results, &mut all);
-                }
-                let mut lowered = Vec::with_capacity(arms.len());
-                let mut ty: Option<(Type, Span)> = None;
-                for ((values, body), block) in arms.into_iter().zip(blocks) {
-                    let arm_ty = self.ty(block.result);
-                    if let Some((first, _)) = ty
-                        && first != arm_ty
-                    {
-                        return Err(semantic(
-                            body.result.span,
-                            format!(
-                                "`match` arms give {} and {}; they must agree",
-                                self.describe(first),
-                                self.describe(arm_ty)
-                            ),
-                        ));
-                    }
-                    ty = Some((arm_ty, body.result.span));
-                    lowered.push((values, block));
-                }
-                let otherwise_ty = self.ty(otherwise_block.result);
-                if let Some((first, _)) = ty
-                    && first != otherwise_ty
-                {
-                    return Err(semantic(
-                        otherwise.result.span,
-                        format!(
-                            "`match` arms give {} and {}; they must agree",
-                            self.describe(first),
-                            self.describe(otherwise_ty)
-                        ),
-                    ));
-                }
-                Ok(self.place(
-                    id,
-                    otherwise_ty,
-                    Op::Match {
-                        scrutinee: scrutinee_id,
-                        arms: lowered,
-                        otherwise: otherwise_block,
-                    },
-                ))
-            }
+            } => self.lower_match(
+                scrutinee,
+                arms,
+                otherwise.as_deref(),
+                expr.span,
+                ExitTarget::Infer,
+            ),
             ExprKind::Break(_) => Err(semantic(
                 expr.span,
                 "`break` gives a `loop` its value; write it among a loop body's statements, as `if done { break x; }`",
             )),
+            ExprKind::Fall => Ok(self.emit(Type::Int, Op::Const(Value::Int(0)))),
+            ExprKind::Guard { branch, after } => self.lower_guard(branch, after, ExitTarget::Infer),
             ExprKind::Loop {
                 count,
                 name,
@@ -832,7 +775,14 @@ impl Builder<'_> {
                     };
                     let body_block = match pair {
                         None => {
-                            let body_block = self.nested(body)?;
+                            let body_block = self.nested_with(
+                                body,
+                                ExitTarget::Known {
+                                    ty: carried,
+                                    adapt: false,
+                                    kind: ExitKind::Loop,
+                                },
+                            )?;
                             let next = self.ty(body_block.result);
                             if next != carried {
                                 return Err(semantic(
@@ -1018,6 +968,9 @@ impl Builder<'_> {
                     },
                 ))
             }
+            ExprKind::Guard { branch, after } => {
+                self.lower_guard(branch, after, ExitTarget::Break { carried, pair })
+            }
             _ => {
                 let id = self.value(expr)?;
                 if self.ty(id) != carried {
@@ -1032,6 +985,432 @@ impl Builder<'_> {
                 }
                 let running = self.emit(Type::Bool, Op::Const(Value::Bool(false)));
                 Ok(self.emit(pair, Op::Construct(vec![id, running])))
+            }
+        }
+    }
+
+    fn lower_if(
+        &mut self,
+        condition: &Expr,
+        then: &Block,
+        otherwise: &Block,
+        target: ExitTarget,
+    ) -> Result<ValueId, CompileError> {
+        let condition_id = self.value(condition)?;
+        if self.ty(condition_id) != Type::Bool {
+            return Err(semantic(
+                condition.span,
+                format!(
+                    "`if` needs a Bool condition, found {}",
+                    self.ty(condition_id)
+                ),
+            ));
+        }
+        let id = self.reserve(Type::Bool);
+        let mut then_block = self.nested_with(then, target)?;
+        let mut otherwise_block = self.nested_with(otherwise, target)?;
+        let results = [then_block.result, otherwise_block.result];
+        self.unify(&results, &mut [&mut then_block, &mut otherwise_block]);
+        if let ExitTarget::Known {
+            ty, adapt: true, ..
+        } = target
+        {
+            self.adapt_in(&results, ty, &mut [&mut then_block, &mut otherwise_block]);
+        }
+        let (a, b) = (self.ty(then_block.result), self.ty(otherwise_block.result));
+        if a != b {
+            return Err(semantic(
+                otherwise.result.span,
+                format!(
+                    "`if` branches give {} and {}; they must agree",
+                    self.describe(a),
+                    self.describe(b)
+                ),
+            ));
+        }
+        Ok(self.place(
+            id,
+            a,
+            Op::If {
+                condition: condition_id,
+                then: then_block,
+                otherwise: otherwise_block,
+            },
+        ))
+    }
+
+    fn lower_match(
+        &mut self,
+        scrutinee: &Expr,
+        arms: &[MatchArm],
+        otherwise: Option<&Block>,
+        span: Span,
+        target: ExitTarget,
+    ) -> Result<ValueId, CompileError> {
+        let scrutinee_id = self.value(scrutinee)?;
+        if self.ty(scrutinee_id) != Type::Int {
+            return Err(semantic(
+                scrutinee.span,
+                format!(
+                    "`match` takes an Int, found {}",
+                    self.describe(self.ty(scrutinee_id))
+                ),
+            ));
+        }
+        let id = self.reserve(Type::Int);
+        let (arms, otherwise) = self.arms(arms, otherwise, span)?;
+        let mut blocks = Vec::with_capacity(arms.len());
+        for (_, body) in &arms {
+            blocks.push(self.nested_with(body, target)?);
+        }
+        let mut otherwise_block = self.nested_with(otherwise, target)?;
+        {
+            let mut results: Vec<ValueId> = blocks.iter().map(|block| block.result).collect();
+            results.push(otherwise_block.result);
+            let mut all: Vec<&mut IrBlock> = blocks.iter_mut().collect();
+            all.push(&mut otherwise_block);
+            self.unify(&results, &mut all);
+            if let ExitTarget::Known {
+                ty, adapt: true, ..
+            } = target
+            {
+                self.adapt_in(&results, ty, &mut all);
+            }
+        }
+        let mut lowered = Vec::with_capacity(arms.len());
+        let mut ty: Option<(Type, Span)> = None;
+        for ((values, body), block) in arms.into_iter().zip(blocks) {
+            let arm_ty = self.ty(block.result);
+            if let Some((first, _)) = ty
+                && first != arm_ty
+            {
+                return Err(semantic(
+                    body.result.span,
+                    format!(
+                        "`match` arms give {} and {}; they must agree",
+                        self.describe(first),
+                        self.describe(arm_ty)
+                    ),
+                ));
+            }
+            ty = Some((arm_ty, body.result.span));
+            lowered.push((values, block));
+        }
+        let otherwise_ty = self.ty(otherwise_block.result);
+        if let Some((first, _)) = ty
+            && first != otherwise_ty
+        {
+            return Err(semantic(
+                otherwise.result.span,
+                format!(
+                    "`match` arms give {} and {}; they must agree",
+                    self.describe(first),
+                    self.describe(otherwise_ty)
+                ),
+            ));
+        }
+        Ok(self.place(
+            id,
+            otherwise_ty,
+            Op::Match {
+                scrutinee: scrutinee_id,
+                arms: lowered,
+                otherwise: otherwise_block,
+            },
+        ))
+    }
+
+    /// Lowers a partial-exit statement `if` (`branch`) followed by the rest of
+    /// its enclosing block (`after`) to `(value, exited: Bool)` + one `Op::If`
+    /// dispatching to `after` only on fallthrough, keeping IR size O(N).
+    fn lower_guard(
+        &mut self,
+        branch: &Block,
+        after: &Block,
+        target: ExitTarget,
+    ) -> Result<ValueId, CompileError> {
+        let (value_ty, adapt, kind, break_ctx, after_target) = match target {
+            ExitTarget::Known { ty, adapt, kind } => (ty, adapt, kind, None, target),
+            ExitTarget::Break { carried, pair } => {
+                (pair, false, ExitKind::Loop, Some((carried, pair)), target)
+            }
+            ExitTarget::Infer => {
+                let ty = self.probe_guard_type(branch, after)?;
+                (
+                    ty,
+                    true,
+                    ExitKind::Inferred,
+                    None,
+                    ExitTarget::Known {
+                        ty,
+                        adapt: true,
+                        kind: ExitKind::Inferred,
+                    },
+                )
+            }
+        };
+        let exit_pair = self.exit_pair_type(value_ty);
+        let ctx = PartialCtx {
+            value_ty,
+            exit_pair,
+            adapt,
+            kind,
+            break_ctx,
+        };
+        let pair_id = self.lower_partial_block(branch, ctx)?;
+        let exited = self.emit(Type::Bool, Op::Extract(pair_id, 1));
+        let id = self.reserve(value_ty);
+        self.buffers.push(Vec::new());
+        let extracted = self.emit(value_ty, Op::Extract(pair_id, 0));
+        let then_body = self.buffers.pop().expect("the nested buffer is open");
+        let then_block = IrBlock {
+            body: then_body,
+            result: extracted,
+        };
+        self.buffers.push(Vec::new());
+        let after_result = self.block_with(after, after_target).and_then(|res| {
+            if ctx.break_ctx.is_some() {
+                return Ok(res);
+            }
+            let res = if ctx.adapt {
+                self.adapt(res, ctx.value_ty)
+            } else {
+                res
+            };
+            let actual = self.ty(res);
+            if actual != ctx.value_ty {
+                return Err(self.exit_type_error(
+                    after.result.span,
+                    ctx.value_ty,
+                    actual,
+                    ctx.kind,
+                ));
+            }
+            Ok(res)
+        });
+        let otherwise_body = self.buffers.pop().expect("the nested buffer is open");
+        let otherwise_block = IrBlock {
+            body: otherwise_body,
+            result: after_result?,
+        };
+        Ok(self.place(
+            id,
+            value_ty,
+            Op::If {
+                condition: exited,
+                then: then_block,
+                otherwise: otherwise_block,
+            },
+        ))
+    }
+
+    fn lower_partial_block(
+        &mut self,
+        block: &Block,
+        ctx: PartialCtx,
+    ) -> Result<ValueId, CompileError> {
+        self.scoped(block, |builder, result| {
+            builder.lower_partial_expr(result, ctx)
+        })
+    }
+
+    fn nested_partial(&mut self, block: &Block, ctx: PartialCtx) -> Result<IrBlock, CompileError> {
+        self.buffers.push(Vec::new());
+        let result = self.lower_partial_block(block, ctx);
+        let body = self.buffers.pop().expect("the nested buffer is open");
+        Ok(IrBlock {
+            body,
+            result: result?,
+        })
+    }
+
+    /// Lowers a branch of a partial-exit `Guard` to `(value, exited: Bool)`.
+    fn lower_partial_expr(
+        &mut self,
+        expr: &Expr,
+        ctx: PartialCtx,
+    ) -> Result<ValueId, CompileError> {
+        let id = match &expr.kind {
+            ExprKind::Fall => {
+                let zero = self.zero_value(ctx.value_ty);
+                let fell = self.emit(Type::Bool, Op::Const(Value::Bool(false)));
+                self.emit(ctx.exit_pair, Op::Construct(vec![zero, fell]))
+            }
+            ExprKind::If {
+                condition,
+                then,
+                otherwise,
+            } => {
+                let condition_id = self.value(condition)?;
+                if self.ty(condition_id) != Type::Bool {
+                    return Err(semantic(
+                        condition.span,
+                        format!(
+                            "`if` needs a Bool condition, found {}",
+                            self.ty(condition_id)
+                        ),
+                    ));
+                }
+                let id = self.reserve(ctx.exit_pair);
+                let then_block = self.nested_partial(then, ctx)?;
+                let otherwise_block = self.nested_partial(otherwise, ctx)?;
+                self.place(
+                    id,
+                    ctx.exit_pair,
+                    Op::If {
+                        condition: condition_id,
+                        then: then_block,
+                        otherwise: otherwise_block,
+                    },
+                )
+            }
+            ExprKind::Guard { branch, after } => {
+                let inner_pair = self.lower_partial_block(branch, ctx)?;
+                let exited = self.emit(Type::Bool, Op::Extract(inner_pair, 1));
+                let id = self.reserve(ctx.exit_pair);
+                let then_block = IrBlock {
+                    body: Vec::new(),
+                    result: inner_pair,
+                };
+                let otherwise_block = self.nested_partial(after, ctx)?;
+                self.place(
+                    id,
+                    ctx.exit_pair,
+                    Op::If {
+                        condition: exited,
+                        then: then_block,
+                        otherwise: otherwise_block,
+                    },
+                )
+            }
+            ExprKind::Break(value) => {
+                let Some((carried, break_pair)) = ctx.break_ctx else {
+                    return Err(semantic(
+                        expr.span,
+                        "`break` gives a `loop` its value; write it among a loop body's statements, as `if done { break x; }`",
+                    ));
+                };
+                let val = self.value(value)?;
+                let val = self.adapt(val, carried);
+                if self.ty(val) != carried {
+                    return Err(semantic(
+                        value.span,
+                        format!(
+                            "loop carries {} but `break` gives {}",
+                            self.describe(carried),
+                            self.describe(self.ty(val))
+                        ),
+                    ));
+                }
+                let stopped = self.emit(Type::Bool, Op::Const(Value::Bool(true)));
+                let break_val = self.emit(break_pair, Op::Construct(vec![val, stopped]));
+                let exited = self.emit(Type::Bool, Op::Const(Value::Bool(true)));
+                self.emit(ctx.exit_pair, Op::Construct(vec![break_val, exited]))
+            }
+            _ => {
+                let val = if let Some((carried, break_pair)) = ctx.break_ctx {
+                    self.result_with_break(expr, carried, break_pair)?
+                } else {
+                    let val = self.value(expr)?;
+                    let val = if ctx.adapt {
+                        self.adapt(val, ctx.value_ty)
+                    } else {
+                        val
+                    };
+                    let actual = self.ty(val);
+                    if actual != ctx.value_ty {
+                        return Err(self.exit_type_error(
+                            expr.span,
+                            ctx.value_ty,
+                            actual,
+                            ctx.kind,
+                        ));
+                    }
+                    val
+                };
+                let exited = self.emit(Type::Bool, Op::Const(Value::Bool(true)));
+                self.emit(ctx.exit_pair, Op::Construct(vec![val, exited]))
+            }
+        };
+        self.places.entry(id).or_insert(expr.span);
+        Ok(id)
+    }
+
+    /// Discovers the value type of a `Guard` when no enclosing target type is
+    /// declared (`scatter`, `if`-expression arm, `match` arm, `[each ...]`).
+    /// Runs once at the outermost `Guard` in a scratch buffer and rolls back
+    /// every temporary id before real lowering begins.
+    fn probe_guard_type(&mut self, branch: &Block, after: &Block) -> Result<Type, CompileError> {
+        let mark = self.types.len();
+        let mut candidate: Option<(Type, bool)> = None;
+        self.buffers.push(Vec::new());
+        let probed: Result<(), CompileError> = (|| {
+            self.probe_partial_block(branch, &mut candidate)?;
+            if !matches!(candidate, Some((_, false))) {
+                self.probe_partial_block(after, &mut candidate)?;
+            }
+            Ok(())
+        })();
+        self.buffers.pop();
+        self.forget_from(mark);
+        probed?;
+        Ok(candidate.expect("a guard has at least one value path").0)
+    }
+
+    fn probe_partial_block(
+        &mut self,
+        block: &Block,
+        candidate: &mut Option<(Type, bool)>,
+    ) -> Result<(), CompileError> {
+        if matches!(candidate, Some((_, false))) {
+            return Ok(());
+        }
+        self.scoped(block, |builder, result| {
+            builder.probe_partial_expr(result, candidate)?;
+            Ok(ValueId(0))
+        })
+        .map(|_| ())
+    }
+
+    fn probe_partial_expr(
+        &mut self,
+        expr: &Expr,
+        candidate: &mut Option<(Type, bool)>,
+    ) -> Result<(), CompileError> {
+        if matches!(candidate, Some((_, false))) {
+            return Ok(());
+        }
+        match &expr.kind {
+            ExprKind::Fall => Ok(()),
+            ExprKind::If {
+                then, otherwise, ..
+            } => {
+                self.probe_partial_block(then, candidate)?;
+                self.probe_partial_block(otherwise, candidate)
+            }
+            ExprKind::Guard { branch, after } => {
+                self.probe_partial_block(branch, candidate)?;
+                self.probe_partial_block(after, candidate)
+            }
+            ExprKind::Match {
+                arms, otherwise, ..
+            } => {
+                for arm in arms {
+                    self.probe_partial_block(&arm.body, candidate)?;
+                }
+                if let Some(otherwise) = otherwise {
+                    self.probe_partial_block(otherwise, candidate)?;
+                }
+                Ok(())
+            }
+            _ => {
+                let id = self.value(expr)?;
+                let ty = self.ty(id);
+                let written = self.is_written(id);
+                if !written || candidate.is_none() {
+                    *candidate = Some((ty, written));
+                }
+                Ok(())
             }
         }
     }
@@ -1182,6 +1561,7 @@ fn breaks(block: &Block) -> bool {
             } => {
                 arms.iter().any(|arm| breaks(&arm.body)) || otherwise.as_deref().is_some_and(breaks)
             }
+            ExprKind::Guard { branch, after } => breaks(branch) || breaks(after),
             _ => false,
         }
     }

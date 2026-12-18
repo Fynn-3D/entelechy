@@ -282,3 +282,55 @@ fn jit_matches_cpu_bit_identically_on_neural_live_loss_auto_adjoint() {
         "JIT and CPU auto-adjoint of neural_live.loss@1 must match bit-for-bit across all 289 weights"
     );
 }
+
+#[test]
+fn nested_partial_early_returns_match_cpu_jit_and_adjoint() {
+    let src = r#"
+kernel ad.nested_return@1 {
+    requires { field.read; field.write; }
+    input x: Rows<Float>;
+    output result: Rows<Float>;
+    fn eval(v: Float) -> Float {
+        if v > 0.0 {
+            let s = v * v;
+            if v > 2.0 {
+                return s * 3.0 + 1.0;
+            }
+            if v > 1.0 {
+                return s + v * 2.0;
+            }
+        } else if v < -1.0 {
+            return -v * 5.0;
+        }
+        return v * 0.5 + 4.0;
+    }
+    compute {
+        return eval(sample(x));
+    }
+}
+"#;
+    let module = compile(src).unwrap_or_else(|e| panic!("{e}"));
+    let xs = [-2.0f32, -0.5, 0.5, 1.5, 3.0];
+    let x_words: Vec<u32> = xs.iter().map(|v| v.to_bits()).collect();
+    let f_schema = Schema::new(vec![Scalar::Float]);
+    let dom = Domain::Rows(xs.len() as u32);
+    let fwd_in = vec![(f_schema.clone(), dom, x_words)];
+    let (fwd_cpu, fwd_jit) = run_on_both(&module, &fwd_in, Vec::new(), dom);
+    assert_eq!(
+        fwd_cpu, fwd_jit,
+        "forward CPU and JIT must be bit-identical"
+    );
+    let fwd_vals: Vec<f32> = fwd_cpu.iter().map(|&w| f32::from_bits(w)).collect();
+    // Analytic values:
+    // -2.0 -> 10.0; -0.5 -> 3.75; 0.5 -> 4.25; 1.5 -> 5.25; 3.0 -> 28.0
+    assert_eq!(fwd_vals, vec![10.0, 3.75, 4.25, 5.25, 28.0]);
+
+    let cot = vec![(f_schema, dom, vec![1.0f32.to_bits(); xs.len()])];
+    let adj = adjoint(&module, AdjointTarget::Input(0)).unwrap();
+    let (g_cpu, g_jit) = run_adjoint_both(&adj, &fwd_in, &cot, Vec::new(), dom);
+    assert_eq!(g_cpu, g_jit, "adjoint CPU and JIT must be bit-identical");
+    let grads: Vec<f32> = g_cpu.iter().map(|&w| f32::from_bits(w)).collect();
+    // Analytic derivatives d(eval)/dv:
+    // -2.0 -> -5.0; -0.5 -> 0.5; 0.5 -> 0.5; 1.5 -> 2*1.5 + 2 = 5.0; 3.0 -> 6*3.0 = 18.0
+    assert_eq!(grads, vec![-5.0, 0.5, 0.5, 5.0, 18.0]);
+}

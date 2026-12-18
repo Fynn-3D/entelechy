@@ -1471,7 +1471,7 @@ output sound <- apu.result to sound;
         s.sync();
 
         // Parse error inside a newly composed `use`d `.ent` file must report `broken.ent`, not `scene.esn`.
-        let bad_parse = "kernel demo.bad@1 {\n    requires { field.write; }\n    output result: Rows<Int>;\n    compute {\n        let i = element();\n        if i > 1 {\n            if i == 2 { return 1; }\n        }\n        return 0;\n    }\n}\n";
+        let bad_parse = "kernel demo.bad@1 {\n    requires { field.write; }\n    output result: Rows<Int>;\n    compute {\n        let i = element();\n        if i > 1 {\n            if i == 2 { 1 }\n        }\n        return 0;\n    }\n}\n";
         let scene_using =
             "use \"broken.ent\";\nnode n: demo.bad@1 { domain = 4; }\noutput result <- n.result;\n";
         let err = handle(

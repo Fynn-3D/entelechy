@@ -503,7 +503,22 @@ pub(crate) fn lower_placed(
                 },
             ));
         }
-        let mut result = builder.block(&kernel.compute)?;
+        let entry_target = if matches!(manifest.mode, Mode::Scatter { .. }) {
+            ExitTarget::Infer
+        } else if let Some(record) = shared.record {
+            ExitTarget::Known {
+                ty: Type::Struct(record),
+                adapt: false,
+                kind: ExitKind::MultiOutput,
+            }
+        } else {
+            ExitTarget::Known {
+                ty: expected,
+                adapt: true,
+                kind: ExitKind::Output,
+            }
+        };
+        let mut result = builder.block_with(&kernel.compute, entry_target)?;
         if shared.record.is_none() && !matches!(manifest.mode, Mode::Scatter { .. }) {
             result = builder.adapt(result, expected);
         }
@@ -564,7 +579,14 @@ pub(crate) fn lower_placed(
             }
             builder.args.push((decl.a.value.clone(), expected));
             builder.args.push((decl.b.value.clone(), expected));
-            let result = builder.block(&decl.body)?;
+            let result = builder.block_with(
+                &decl.body,
+                ExitTarget::Known {
+                    ty: expected,
+                    adapt: true,
+                    kind: ExitKind::Merge,
+                },
+            )?;
             let result = builder.adapt(result, expected);
             let actual = builder.ty(result);
             if actual != expected {
@@ -829,7 +851,14 @@ fn lower_function_body(
             resolve_type(&declaration.ret, structs)?
         }
     };
-    let result = builder.block(&declaration.body)?;
+    let result = builder.block_with(
+        &declaration.body,
+        ExitTarget::Known {
+            ty: ret,
+            adapt: true,
+            kind: ExitKind::Function,
+        },
+    )?;
     let result = builder.adapt(result, ret);
     let actual = builder.ty(result);
     if actual != ret {
@@ -858,6 +887,35 @@ fn lower_function_body(
 /// A template instance: its name, the input ports bound to its Field
 /// parameters, and its type parameters as the IR spells them.
 type Instance = (String, Vec<u32>, Vec<String>);
+
+/// Where an enclosing block's result is headed, for error wording when a
+/// nested early-exit path gives the wrong type.
+#[derive(Clone, Copy)]
+pub(super) enum ExitKind {
+    Function,
+    Output,
+    MultiOutput,
+    Merge,
+    Loop,
+    Inferred,
+}
+
+/// What a block's early-exit values are lowered against.
+#[derive(Clone, Copy)]
+pub(super) enum ExitTarget {
+    /// Known block result type (`fn`, `compute`, `scan`, `prefix`, `group`,
+    /// `merge`, or a non-breaking `loop` body).
+    Known {
+        ty: Type,
+        adapt: bool,
+        kind: ExitKind,
+    },
+    /// A `loop` body that may `break`, yielding `(carried, stopped)`.
+    Break { carried: Type, pair: Type },
+    /// A block whose result type is inferred from its own leaves (`scatter`,
+    /// `if`-expression arm, `match` arm, or `[each ...]`).
+    Infer,
+}
 
 /// What a name resolves to inside a block.
 #[derive(Clone)]
@@ -1182,6 +1240,114 @@ impl<'a> Builder<'a> {
         Type::Struct((table.len() - 1) as u32)
     }
 
+    /// The struct a partial-exit statement `if` yields, `(value, exited)`,
+    /// made once per value type.
+    pub(super) fn exit_pair_type(&self, value: Type) -> Type {
+        let name = format!("({}, exited)", self.describe(value));
+        if let Some(index) = self.shared.structs.find(&name) {
+            return Type::Struct(index);
+        }
+        let mut table = self.shared.structs.borrow_mut();
+        table.push(StructDef::record(
+            name,
+            vec![
+                Field {
+                    name: "value".into(),
+                    ty: value,
+                },
+                Field {
+                    name: "exited".into(),
+                    ty: Type::Bool,
+                },
+            ],
+        ));
+        Type::Struct((table.len() - 1) as u32)
+    }
+
+    /// Emits a zero placeholder value of `ty`, never emitting a constant
+    /// record (which the IR forbids). Arrays reuse one zero element.
+    pub(super) fn zero_value(&mut self, ty: Type) -> ValueId {
+        match ty {
+            Type::Struct(index) => {
+                let (element, fields) = {
+                    let table = self.structs();
+                    let def = &table[index as usize];
+                    (
+                        def.element.map(|elem| (elem, def.fields.len())),
+                        def.fields.iter().map(|f| f.ty).collect::<Vec<_>>(),
+                    )
+                };
+                if let Some((elem, count)) = element {
+                    let zero = self.zero_value(elem);
+                    return self.emit(ty, Op::Construct(vec![zero; count]));
+                }
+                let parts = fields
+                    .into_iter()
+                    .map(|field| self.zero_value(field))
+                    .collect();
+                self.emit(ty, Op::Construct(parts))
+            }
+            other => {
+                let value = { entelechy_ir::template(other, &self.structs()) };
+                self.emit(other, Op::Const(value))
+            }
+        }
+    }
+
+    /// Diagnostic when a path inside a partial-exit block yields `actual`
+    /// instead of `expected`.
+    pub(super) fn exit_type_error(
+        &self,
+        span: Span,
+        expected: Type,
+        actual: Type,
+        kind: ExitKind,
+    ) -> CompileError {
+        let message = match kind {
+            ExitKind::Function => format!(
+                "function `{}` returns {} but this path gives {}",
+                self.name,
+                self.describe(expected),
+                self.describe(actual)
+            ),
+            ExitKind::Output => format!(
+                "output `{}` needs {} per element, but this path gives {}",
+                self.manifest.outputs[0].name,
+                a(&self.describe(expected)),
+                self.describe(actual)
+            ),
+            ExitKind::MultiOutput => {
+                let named: Vec<String> = self
+                    .manifest
+                    .outputs
+                    .iter()
+                    .map(|port| format!("{}: ..", port.name))
+                    .collect();
+                format!(
+                    "a Kernel with several outputs gives them by name, `{{ {} }}`, but this path gives {}",
+                    named.join(", "),
+                    self.describe(actual)
+                )
+            }
+            ExitKind::Merge => format!(
+                "`merge` must give {} like `compute`, but this path gives {}",
+                a(&self.describe(expected)),
+                self.describe(actual)
+            ),
+            ExitKind::Loop => format!(
+                "loop carries {} but this path gives {}",
+                self.describe(expected),
+                self.describe(actual)
+            ),
+            ExitKind::Inferred => format!(
+                "`if` branches give {} and {}; they must agree",
+                self.describe(expected),
+                self.describe(actual)
+            ),
+        };
+        semantic(span, message)
+    }
+
     /// The struct table, borrowed for the Kernel's lifetime so a value
     /// read through it may be emitted at once.
     fn structs(&self) -> std::cell::Ref<'a, Vec<StructDef>> {
@@ -1195,8 +1361,17 @@ impl<'a> Builder<'a> {
 
     /// Lowers a block into a fresh buffer and returns it with its result.
     fn nested(&mut self, block: &Block) -> Result<IrBlock, CompileError> {
+        self.nested_with(block, ExitTarget::Infer)
+    }
+
+    /// Lowers a block into a fresh buffer against `target`.
+    pub(super) fn nested_with(
+        &mut self,
+        block: &Block,
+        target: ExitTarget,
+    ) -> Result<IrBlock, CompileError> {
         self.buffers.push(Vec::new());
-        let result = self.block(block);
+        let result = self.block_with(block, target);
         let body = self.buffers.pop().expect("the nested buffer is open");
         Ok(IrBlock {
             body,
@@ -1216,7 +1391,15 @@ impl<'a> Builder<'a> {
     }
 
     fn block(&mut self, block: &Block) -> Result<ValueId, CompileError> {
-        self.scoped(block, |builder, result| builder.value(result))
+        self.block_with(block, ExitTarget::Infer)
+    }
+
+    pub(super) fn block_with(
+        &mut self,
+        block: &Block,
+        target: ExitTarget,
+    ) -> Result<ValueId, CompileError> {
+        self.scoped(block, |builder, result| builder.tail(result, target))
     }
 
     /// Lowers a block's bindings in their own scope, then its result
