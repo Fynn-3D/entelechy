@@ -27,10 +27,15 @@ pub enum Target {
         /// The member.
         member: String,
     },
+    /// One or more top-level declarations identified by their own kind and
+    /// name: each replaces an existing matching declaration in place or is
+    /// added after the last of its kind.
+    Declarations,
 }
 
 /// One edit: the target's new text, the whole statement or member
-/// declaring exactly what the target names, or `None` to remove it. A
+/// declaring what the target names (or one or more top-level declarations
+/// for [`Target::Declarations`]), or `None` to remove a named target. A
 /// new target is added after the last of its kind.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Edit {
@@ -62,6 +67,7 @@ impl fmt::Display for Target {
         match self {
             Self::Statement { kind, name } => write!(f, "{} `{name}`", kind.keyword()),
             Self::Member { node, member } => write!(f, "`{member}` of node `{node}`"),
+            Self::Declarations => write!(f, "declarations"),
         }
     }
 }
@@ -77,36 +83,21 @@ pub fn edit(document: &str, edits: &[Edit]) -> Result<String, EditError> {
 }
 
 fn apply(text: &str, edit: &Edit) -> Result<String, String> {
+    if matches!(edit.target, Target::Declarations) {
+        let Some(fragment) = &edit.text else {
+            return Err(
+                "removal (`text`: null) must name the statement or node member to remove".into(),
+            );
+        };
+        return apply_declarations(text, fragment);
+    }
     let outline = outline(text).map_err(|e| format!("the document does not parse: {e}"))?;
     let fragment = match &edit.text {
         Some(fragment) => Some(declares(fragment, &edit.target)?),
         None => None,
     };
     match &edit.target {
-        Target::Statement { kind, name } => {
-            let at = find(&outline, *kind, name)?;
-            Ok(match (at, fragment) {
-                (Some(statement), Some(fragment)) => {
-                    // A text that begins with comment lines takes the
-                    // place of those right above the statement.
-                    let range = statement.range.clone();
-                    let line = text[..range.start].rfind('\n').map_or(0, |i| i + 1);
-                    let own_line = text[line..range.start].trim().is_empty();
-                    let above = comments_above(text, line);
-                    let start = if fragment.0.starts_with("//") && own_line && above < line {
-                        above
-                    } else {
-                        range.start
-                    };
-                    replace(text, start..range.end, fragment)
-                }
-                (Some(statement), None) => remove(text, statement.range.clone(), true),
-                (None, Some((fragment, _))) => add_statement(text, &outline, *kind, fragment),
-                (None, None) => {
-                    return Err(format!("there is no {} to remove", edit.target));
-                }
-            })
-        }
+        Target::Statement { kind, name } => apply_statement(text, &outline, *kind, name, fragment),
         Target::Member { node, member } => {
             let Some(statement) = find(&outline, StatementKind::Node, node)? else {
                 return Err(format!("there is no node `{node}`"));
@@ -130,7 +121,91 @@ fn apply(text: &str, edit: &Edit) -> Result<String, String> {
                 }
             })
         }
+        Target::Declarations => unreachable!("handled above"),
     }
+}
+
+fn apply_statement(
+    text: &str,
+    outline: &Outline,
+    kind: StatementKind,
+    name: &str,
+    fragment: Option<(&str, bool)>,
+) -> Result<String, String> {
+    let at = find(outline, kind, name)?;
+    Ok(match (at, fragment) {
+        (Some(statement), Some(fragment)) => {
+            // A text that begins with comment lines takes the
+            // place of those right above the statement.
+            let range = statement.range.clone();
+            let line = text[..range.start].rfind('\n').map_or(0, |i| i + 1);
+            let own_line = text[line..range.start].trim().is_empty();
+            let above = comments_above(text, line);
+            let start = if fragment.0.starts_with("//") && own_line && above < line {
+                above
+            } else {
+                range.start
+            };
+            replace(text, start..range.end, fragment)
+        }
+        (Some(statement), None) => remove(text, statement.range.clone(), true),
+        (None, Some((fragment, _))) => add_statement(text, outline, kind, fragment),
+        (None, None) => {
+            return Err(format!("there is no {} `{name}` to remove", kind.keyword()));
+        }
+    })
+}
+
+/// Upserts one or more top-level declarations from `fragment` in order: each
+/// replaces an existing declaration of the same kind and name in place, or
+/// is added after the last of its kind while preserving attached comments.
+fn apply_declarations(text: &str, fragment: &str) -> Result<String, String> {
+    let trimmed = fragment.trim();
+    let parsed =
+        outline(trimmed).map_err(|e| format!("the text for declarations does not parse: {e}"))?;
+    if parsed.statements.is_empty() {
+        return Err("the text for declarations declares no statements".into());
+    }
+    let mut current = text.to_owned();
+    let mut prev_bound = 0usize;
+    for (i, stmt) in parsed.statements.iter().enumerate() {
+        let line_start = trimmed[..stmt.range.start].rfind('\n').map_or(0, |k| k + 1);
+        let start = if line_start >= prev_bound
+            && trimmed[line_start..stmt.range.start].trim().is_empty()
+        {
+            comments_above_bounded(trimmed, line_start, prev_bound)
+        } else {
+            stmt.range.start
+        };
+        let next_start = parsed
+            .statements
+            .get(i + 1)
+            .map_or(trimmed.len(), |next| next.range.start);
+        let eol = line_end(trimmed, stmt.range.end);
+        let trailing_comment =
+            eol <= next_start && trimmed[stmt.range.end..eol].trim().starts_with("//");
+        let end = if trailing_comment {
+            eol
+        } else {
+            stmt.range.end
+        };
+        let piece = trimmed[start..end].trim();
+        prev_bound = if trimmed[end..].starts_with('\n') {
+            end + 1
+        } else {
+            end
+        };
+        let doc_outline =
+            outline(&current).map_err(|e| format!("the document does not parse: {e}"))?;
+        current = apply_statement(
+            &current,
+            &doc_outline,
+            stmt.kind,
+            &stmt.name,
+            Some((piece, trailing_comment)),
+        )?;
+    }
+    Ok(current)
 }
 
 /// The fragment, trimmed, when it is exactly one statement or member
@@ -177,6 +252,7 @@ fn declares<'a>(fragment: &'a str, target: &Target) -> Result<(&'a str, bool), S
                 _ => Err(format!("the text for {target} is not one member")),
             }
         }
+        Target::Declarations => unreachable!("declarations are handled in apply_declarations"),
     }
 }
 
@@ -272,9 +348,17 @@ fn remove(text: &str, range: Range<usize>, comments: bool) -> String {
 /// Where the comment lines right above the line starting at `line`
 /// begin, or `line` when there are none.
 fn comments_above(text: &str, line: usize) -> usize {
+    comments_above_bounded(text, line, 0)
+}
+
+/// Like [`comments_above`], stopping at `floor`.
+fn comments_above_bounded(text: &str, line: usize, floor: usize) -> usize {
     let mut start = line;
-    while start > 0 {
-        let above = text[..start - 1].rfind('\n').map_or(0, |i| i + 1);
+    while start > floor {
+        let above = text[..start - 1]
+            .rfind('\n')
+            .map_or(0, |i| i + 1)
+            .max(floor);
         if !text[above..start].trim_start().starts_with("//") {
             break;
         }

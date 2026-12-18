@@ -391,3 +391,72 @@ fn a_requirement_is_added_after_the_params_and_replaced_by_name() {
     .unwrap();
     assert!(again.contains("require small: size <= 32;\n"), "{again}");
 }
+
+#[test]
+fn declarations_upsert_replaces_existing_and_inserts_new_statements_with_comments() {
+    let kernel_doc = "use \"types.ent\";\n\n/// Old helper.\nfn boost(x: Float) -> Float { return x + 1.0; }\n\nkernel demo.run@1 {\n    requires { field.write; }\n    output result: Rows<Float>;\n    compute { return boost(1.0); }\n}\n";
+    let patch = Edit {
+        target: Target::Declarations,
+        text: Some(
+            "use \"mage.ent\";\n\n/// Updated helper.\nfn boost(x: Float) -> Float { return x * 2.0; } // doubled\n\n/// Brand new helper.\nfn extra() -> Float { return 4.0; }\n\nkernel demo.run@1 {\n    requires { field.write; }\n    output result: Rows<Float>;\n    compute { return boost(extra()); }\n}"
+                .into(),
+        ),
+    };
+    let edited = edit(kernel_doc, &[patch]).unwrap();
+    assert!(
+        edited.contains("use \"types.ent\";\nuse \"mage.ent\";\n"),
+        "{edited}"
+    );
+    assert!(!edited.contains("/// Old helper."), "{edited}");
+    assert!(
+        edited.contains(
+            "/// Updated helper.\nfn boost(x: Float) -> Float { return x * 2.0; } // doubled\n"
+        ),
+        "{edited}"
+    );
+    assert!(
+        edited.contains("/// Brand new helper.\nfn extra() -> Float { return 4.0; }\n"),
+        "{edited}"
+    );
+    assert!(
+        edited.contains("compute { return boost(extra()); }"),
+        "{edited}"
+    );
+}
+
+#[test]
+fn declarations_upsert_works_on_empty_doc_and_rejects_empty_or_null() {
+    let created = edit(
+        "",
+        &[Edit {
+            target: Target::Declarations,
+            text: Some("use \"types.ent\";\nparam n: Int = 4;".into()),
+        }],
+    )
+    .unwrap();
+    assert!(created.contains("use \"types.ent\";"), "{created}");
+    assert!(created.contains("param n: Int = 4;"), "{created}");
+
+    let err_null = edit(
+        SCENE,
+        &[Edit {
+            target: Target::Declarations,
+            text: None,
+        }],
+    )
+    .unwrap_err();
+    assert!(err_null.message.contains("must name"), "{err_null}");
+
+    let err_empty = edit(
+        SCENE,
+        &[Edit {
+            target: Target::Declarations,
+            text: Some("// just a comment".into()),
+        }],
+    )
+    .unwrap_err();
+    assert!(
+        err_empty.message.contains("declares no statements"),
+        "{err_empty}"
+    );
+}
