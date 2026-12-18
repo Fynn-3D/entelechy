@@ -1326,3 +1326,63 @@ output picture <- s.result;
     mcp.finish();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn idle_mcp_exposes_quickstart_onboarding_loop_via_instructions_resource_prompt_and_help() {
+    let mut mcp = McpProc::spawn(&[]);
+    let init = mcp.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "rookie-test", "version": "1.0" }
+        }),
+    );
+    let instructions = init["result"]["instructions"].as_str().unwrap();
+    assert!(instructions.contains("First-Time Quickstart"));
+    assert!(instructions.contains("mul_wrap"));
+    assert!(instructions.contains("pow(max(col, 0.0), 1.0 / 2.2)"));
+    assert!(!instructions.contains("pow(max(col, vec3(0.0))"));
+
+    // Idle status hint guides directly to `player({})`, `new`, and `quickstart`.
+    let status = mcp.call_tool("status", json!({}));
+    assert_eq!(status["structuredContent"]["mode"], "idle");
+    let hint = status["structuredContent"]["hint"].as_str().unwrap();
+    assert!(
+        hint.contains("player({})") && hint.contains("quickstart"),
+        "{hint}"
+    );
+
+    // `entelechy://quickstart` resource is readable right in idle mode.
+    let res_list = mcp.request("resources/list", json!({}));
+    let uris: Vec<&str> = res_list["result"]["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["uri"].as_str())
+        .collect();
+    assert_eq!(uris.first().copied(), Some("entelechy://quickstart"));
+    let qs_res = mcp.request("resources/read", json!({ "uri": "entelechy://quickstart" }));
+    let qs_text = qs_res["result"]["contents"][0]["text"].as_str().unwrap();
+    assert!(qs_text.contains("Three-Step Live Creation Loop") && qs_text.contains("mul_wrap"));
+
+    // `help({ name: "quickstart" })` works in idle mode too.
+    let qs_help = mcp.call_tool("help", json!({ "name": "quickstart" }));
+    assert_eq!(qs_help["structuredContent"]["name"], "quickstart");
+    assert_eq!(
+        qs_help["structuredContent"]["guide"].as_str().unwrap(),
+        qs_text
+    );
+
+    // `quickstart` prompt template is listed and renders with optional goal.
+    let prompt = mcp.request(
+        "prompts/get",
+        json!({ "name": "quickstart", "arguments": { "goal": "8-bit pixel fireball" } }),
+    );
+    let ptext = prompt["result"]["messages"][0]["content"]["text"]
+        .as_str()
+        .unwrap();
+    assert!(ptext.contains("8-bit pixel fireball") && ptext.contains("player({})"));
+
+    mcp.finish();
+}

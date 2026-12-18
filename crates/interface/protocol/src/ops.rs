@@ -984,13 +984,13 @@ pub fn operations() -> Vec<Operation> {
         ),
         op(
             "help",
-            "Entelechy's syntax and API, layer by layer: all of it, or one name in full.",
+            "Entelechy's syntax and API, layer by layer: all of it, `quickstart` for a compact starter guide, or one name in full.",
             vec![may(
                 "name",
                 Ty::Str,
-                "one builtin, form, capability, operation or replay step",
+                "`quickstart`, or one builtin, form, capability, operation or replay step",
             )],
-            "`reference`, the whole of it as one Markdown text, and `versions`; or with `name`, every item of that name in full. An unknown name is an error with `similar`",
+            "`reference`, the whole of it as one Markdown text, and `versions`; with `name: \"quickstart\"`, the compact `guide`; or with another `name`, every item of that name in full. An unknown name is an error with `similar`",
         ),
         op(
             "trace",

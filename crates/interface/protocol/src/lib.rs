@@ -5352,4 +5352,90 @@ kernel sibling.one@1 {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn quickstart_guide_templates_compile_and_run_cleanly_and_overflow_carries_wrap_hint() {
+        let (dir, mut session) = session("quickstart-verify");
+        session.sync();
+
+        let ans = handle(&mut session, &json!({ "op": "help", "name": "quickstart" })).unwrap();
+        let guide = ans["guide"].as_str().expect("quickstart guide text");
+        assert!(guide.contains("mul_wrap") && guide.contains("loop count with acc = init"));
+
+        // Extract every ```ent ... ``` / ```esn ... ``` pair from the guide and
+        // verify each compiles and evaluates cleanly in a real session.
+        let mut blocks: Vec<(&str, String)> = Vec::new();
+        let mut rest = guide;
+        while let Some(open) = rest.find("```") {
+            let after_open = &rest[open + 3..];
+            let Some(nl) = after_open.find('\n') else {
+                break;
+            };
+            let lang = after_open[..nl].trim();
+            let body_start = &after_open[nl + 1..];
+            let Some(close) = body_start.find("\n```") else {
+                break;
+            };
+            if lang == "ent" || lang == "esn" {
+                blocks.push((lang, body_start[..close].to_owned()));
+            }
+            rest = &body_start[close + 4..];
+        }
+        assert_eq!(
+            blocks.len(),
+            6,
+            "expected 3 paired (ent, esn) starter templates in quickstart"
+        );
+
+        let ent_paths = ["kernels/pic.ent", "kernels/game.ent", "kernels/audio.ent"];
+        for (pair_idx, pair) in blocks.chunks_exact(2).enumerate() {
+            assert_eq!(pair[0].0, "ent");
+            assert_eq!(pair[1].0, "esn");
+            let composed = handle(
+                &mut session,
+                &json!({
+                    "op": "compose",
+                    "documents": [
+                        { "path": ent_paths[pair_idx], "text": pair[0].1 },
+                        { "text": pair[1].1 }
+                    ]
+                }),
+            )
+            .unwrap_or_else(|e| panic!("quickstart template {pair_idx} failed to compose: {e}"));
+            assert_eq!(composed["written"], true);
+            handle(
+                &mut session,
+                &json!({ "op": "evaluate", "window": [32, 18], "time": 0.25 }),
+            )
+            .unwrap_or_else(|e| panic!("quickstart template {pair_idx} failed to evaluate: {e}"));
+        }
+
+        // Runtime integer overflow keeps its exact message and attaches a wrapping hint.
+        let overflow_scene = "node boom: kernel {\n\
+            requires { field.write; }\n\
+            output result: Rows<Int>;\n\
+            domain = 4;\n\
+            compute { return (element() + 1) * 2000000000; }\n\
+        }\n\
+        output result <- boom.result;\n";
+        handle(
+            &mut session,
+            &json!({ "op": "compose", "text": overflow_scene }),
+        )
+        .unwrap();
+        let err = handle(&mut session, &json!({ "op": "evaluate" })).unwrap_err();
+        assert!(
+            err["message"]
+                .as_str()
+                .unwrap()
+                .contains("integer overflow"),
+            "{err}"
+        );
+        assert!(
+            err["hint"].as_str().unwrap().contains("mul_wrap"),
+            "expected wrapping builtin hint on integer overflow: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -218,9 +218,162 @@ pub fn reference() -> String {
     out
 }
 
+/// Compact onboarding guide for first-time AI creators and MCP clients:
+/// core creation loop, essential `.ent`/`.esn` laws, and runnable minimal
+/// picture, interactive-game, and audio examples.
+pub fn quickstart() -> String {
+    r#"# Entelechy MCP Quickstart
+
+> Host is the world. Kernel is the law. Graph is the structure. AI is the creator.
+
+## 1. Three-Step Live Creation Loop
+
+1. **Start a live canvas**
+   - Instant zero-disk 60 FPS desktop window: `player({})`
+   - Disk project scaffold (`picture` | `game` | `sound`): `new({ dir: "my_app", kind: "picture" })`
+   - Open existing scene: `open({ scene: "path/to/scene.esn" })`
+2. **Compose atomically**
+   - Multi-file write: `compose({ documents: [{ path: "kernels/main.ent", text: "..." }, { text: "..." }] })`
+   - Declarative partial update (omit target key to upsert 1..N top-level `fn`/`struct`/`kernel`/`node` items): `compose({ path: "kernels/main.ent", edits: [{ text: "fn helper(...) -> Float { ... }" }] })`
+   - If a `compose` fails, it writes nothing and returns a staged `draft` id: pass `draft` back with patches for only the failing file(s).
+3. **See & iterate**
+   - `frame({})` evaluates and returns a native `image/png` plus `visual_diff`.
+   - `param({ name: value })` tweaks live parameters with zero recompile.
+   - `catalog({})` discovers reusable `.entpkg` packages (`random`, `controls`, `neural`, etc.) before writing primitives from scratch.
+   - `save({ dir: "my_app" })` persists a RAM stage; `export({ out: "app.html" })` ships standalone builds.
+
+### Top Starter Tools (out of the full toolset)
+`player`, `new`, `compose`, `frame`, `param`, `catalog`, `status`, `trace`, `help`, `save`, `export`.
+
+## 2. Six `.ent` Laws (Avoid Common GLSL/Rust Pitfalls)
+
+1. **Immutable `let` bindings**: No `mut`, no reassignment (`x = ...` / `x += ...`), no `const` (use `let`, `param`, or zero-arg `fn`).
+2. **Bounded functional loops**: No `for` or `while`. Write `loop count with acc = init [until cond] { next_acc }`, read `0..count-1` with `index()`, and exit early with `break val;`.
+3. **Nested early exits work natively**: Statement-level `if / else if / else` may nest to any depth and `return val;` (or `break val;` in a `loop`) on some paths while falling through to following statements on the rest.
+4. **Strict numeric types & vector constructors**: No implicit `Int`↔`Float` conversion (use `float(i)`, `int(x)`). Vectors take all components (`vec3(0.0, 0.0, 0.0)`—not `vec3(0.0)`), while scalars broadcast beside vectors in arithmetic and `max`/`min`/`clamp`/`mix`/`pow`.
+5. **Checked integer arithmetic**: Integer `+`, `-`, `*` fail the element on overflow. For hashes, PRNGs, or intentional wraparound, use `add_wrap`, `sub_wrap`, `mul_wrap`.
+6. **Explicit capabilities & sRGB**: Declare every capability in `requires { field.write; ... }` (`field.read` for `sample`/`at`, `time.read` for `time()`/`clock()`/`rate()`, `input.read` for `key()`/`pointer()`). `Image` outputs are Display-Referred sRGB in `[0..1]`: apply `pow(max(col, 0.0), 1.0 / 2.2)` when lighting linearly.
+
+## 3. Minimal Runnable Templates
+
+### Picture (`kernels/pic.ent` + `scene.esn`)
+```ent
+// kernels/pic.ent
+kernel demo.pic@1 {
+    requires { field.write; time.read; }
+    param speed: Float = 1.5;
+    output result: Image;
+    compute {
+        let uv = coord() / max(domain(), vec2(1.0, 1.0));
+        let wave = 0.5 + 0.5 * sin(uv.x * 6.28318 + time() * speed);
+        let linear = vec3(uv.x * wave, uv.y * 0.6, 0.85 - uv.y * 0.5);
+        let srgb = pow(max(linear, 0.0), 1.0 / 2.2);
+        return vec4(srgb, 1.0);
+    }
+}
+```
+```esn
+// scene.esn
+use "kernels/pic.ent";
+param speed: Float = 1.5;
+node pic: demo.pic@1 { speed = speed; domain = window(); }
+output result <- pic.result;
+```
+
+### Interactive Stateful Game (`<~` Feedback + `input.read` + `mul_wrap` + `loop`/`break`)
+```ent
+// kernels/game.ent
+fn hash_u(x: Int, y: Int) -> Int {
+    let h = add_wrap(mul_wrap(x, 374761393), mul_wrap(y, 668265263));
+    return (mul_wrap(h ^ (h >>> 13), 1274126177) >>> 1) & 0x7FFFFFFF;
+}
+
+kernel demo.step@1 {
+    requires { field.read; field.write; time.read; input.read; }
+    input prev: Rows<Vec4>;
+    output result: Rows<Vec4>;
+    compute {
+        let s = at(prev, 0);
+        let now = time();
+        let vx = float(int(key(39)) - int(key(37))) * 0.6;
+        let vy = float(int(key(40)) - int(key(38))) * 0.6;
+        let d = clamp(now - s.z, 0.0, 0.05);
+        return vec4(clamp(s.x + vx * d, 0.05, 0.95), clamp(s.y + vy * d, 0.05, 0.95), now, 1.0);
+    }
+}
+
+kernel demo.draw@1 {
+    requires { field.read; field.write; }
+    input state: Rows<Vec4>;
+    output result: Image;
+    compute {
+        let uv = coord() / max(domain(), vec2(1.0, 1.0));
+        let p = at(state, 0).xy;
+        let ring = loop 4 with hit = 0 {
+            let k = index();
+            let r = 0.04 + float(k) * 0.03;
+            if abs(length(uv - p) - r) < 0.008 {
+                if k == 0 { break 2; }
+                break 1;
+            }
+            hit
+        };
+        if ring == 2 { return vec4(1.0, 0.92, 0.55, 1.0); }
+        if ring == 1 { return vec4(0.30, 0.82, 1.0, 1.0); }
+        let grain = float(hash_u(icoord().x, icoord().y) % 16) * 0.003;
+        return vec4(0.06 + grain, 0.07 + grain, 0.12 + grain, 1.0);
+    }
+}
+```
+```esn
+// scene.esn
+use "kernels/game.ent";
+node init: Rows<Vec4> { domain = 1; value = vec4(0.5, 0.5, 0.0, 1.0); }
+node sim: demo.step@1 { prev <~ sim.result from init.result; domain = 1; }
+node view: demo.draw@1 { state <- sim.result; domain = window(); }
+output result <- view.result;
+```
+
+### Live Audio (`Rows<Float>` + `to sound`)
+```ent
+// kernels/audio.ent
+kernel demo.synth@1 {
+    requires { field.write; time.read; }
+    param pitch: Float = 220.0;
+    output result: Rows<Float>;
+    compute {
+        let hz = if rate() > 0.0 { rate() } else { 48000.0 };
+        let t = time() + float(element()) / hz;
+        return sin(t * pitch * 6.2831853) * 0.2;
+    }
+}
+```
+```esn
+// scene.esn
+use "kernels/audio.ent";
+node synth: demo.synth@1 { domain = 800; }
+output audio <- synth.result to sound;
+```
+
+## 4. Lookup & Debugging
+- Lookup any single builtin/form/op: `help({ name: "loop" })`, `help({ name: "mul_wrap" })`, `help({ name: "compose" })`.
+- Full language & API reference: `help({})` or resource `entelechy://reference`.
+- Diagnose NaNs/faults/values: `status`, `read({ node: "...", format: "summary" })`, `trace({ node: "...", at: [0, 0] })`.
+"#
+    .to_owned()
+}
+
 /// Every item named `name`, in full: a name may be a builtin, a form, a
-/// replay step and an operation at once (`window`, `reset`).
+/// replay step and an operation at once (`window`, `reset`). `quickstart`
+/// returns the compact onboarding guide for new MCP agents.
 pub fn named(name: &str) -> Result<Json, Json> {
+    if name == "quickstart" {
+        return Ok(json!({
+            "name": "quickstart",
+            "guide": quickstart(),
+            "versions": crate::versions(),
+        }));
+    }
     let all = items();
     let found: Vec<Json> = all
         .iter()

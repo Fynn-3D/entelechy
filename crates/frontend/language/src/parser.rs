@@ -132,6 +132,21 @@ fn read_document(source: &str) -> Result<(Document, Outline), ParseError> {
                 document.nodes.push(parser.node()?);
                 StatementKind::Node
             }
+            Token::Ident(word) if word == "const" => {
+                return Err(parser.error(
+                    "Entelechy has no `const` declaration; define a zero-argument `fn name() -> Type { return value; }` or a `param name: Type = value;`",
+                ));
+            }
+            Token::Ident(word)
+                if matches!(
+                    word.as_str(),
+                    "void" | "float" | "int" | "bool" | "vec2" | "vec3" | "vec4"
+                ) =>
+            {
+                return Err(parser.error(
+                    "declare functions with `fn name(arg: Type) -> ReturnType { ... }` (types are capitalized: `Float`, `Int`, `Bool`, `Vec2`, `Vec3`, `Vec4`)",
+                ));
+            }
             _ => {
                 return Err(parser.unexpected(
                     "`use`, `struct`, `type`, `fn`, `kernel`, `input`, `param`, `require`, `output`, or `node`",
@@ -1898,6 +1913,16 @@ impl Parser {
             }
             if self.is_keyword("let") {
                 self.next();
+                if self.is_keyword("mut")
+                    && matches!(
+                        self.tokens.get(self.position + 1).map(|l| &l.token),
+                        Some(Token::Ident(_)) | Some(Token::Punct("{"))
+                    )
+                {
+                    return Err(self.error(
+                        "`let` bindings are immutable (there is no `mut`); bind a new name with `let`, use an `if` expression, or carry state with `loop count with acc = init { next }`",
+                    ));
+                }
                 if self.is_punct("{") {
                     self.destructure(&mut lets)?;
                 } else {
@@ -1945,7 +1970,33 @@ impl Parser {
                 }
                 return Err(self.error("a block must end with `return expr;` or a value"));
             } else {
-                let result = self.expr()?;
+                let stmt_start = self.position;
+                let stmt_word = match self.peek() {
+                    Token::Ident(word) => Some(word.clone()),
+                    _ => None,
+                };
+                let stmt_span = self.span();
+                let result = match self.expr() {
+                    Ok(expr) => expr,
+                    Err(err) => {
+                        if let Some(hint) = Self::foreign_stmt_hint(stmt_word.as_deref(), stmt_span)
+                        {
+                            return Err(hint);
+                        }
+                        if self.is_punct("=")
+                            && self.position > stmt_start
+                            && matches!(
+                                self.tokens.get(self.position - 1).map(|l| &l.token),
+                                Some(Token::Punct("+" | "-" | "*" | "/"))
+                            )
+                        {
+                            return Err(self.error(
+                                "bindings are immutable (cannot reassign with `=` or compound assignment); bind a new name with `let`, use an `if` expression, or carry state with `loop count with acc = init { next }`",
+                            ));
+                        }
+                        return Err(err);
+                    }
+                };
                 // An expression followed by `;` is a statement for its effect
                 // (a `put`), bound to `_`; without one it is the block's value.
                 if self.eat_punct(";") {
@@ -1959,10 +2010,42 @@ impl Parser {
                     ));
                     continue;
                 }
+                if !self.is_punct("}") {
+                    if let Some(hint) = Self::foreign_stmt_hint(stmt_word.as_deref(), stmt_span)
+                        && stmt_start < self.position
+                    {
+                        return Err(hint);
+                    }
+                    if self.is_punct("=") {
+                        return Err(self.error(
+                            "bindings are immutable (cannot reassign with `=`); bind a new name with `let`, use an `if` expression, or carry state with `loop count with acc = init { next }`",
+                        ));
+                    }
+                }
                 self.expect_punct("}")?;
                 return Ok((Block { lets, result }, ArmKind::Value));
             }
         }
+    }
+
+    /// Targeted diagnostic when a statement fails to parse after starting with
+    /// an unfamiliar keyword from C/GLSL/Rust/JS (`for`, `while`, `const`, `var`).
+    /// Never called on valid expressions, so these words remain unreserved.
+    fn foreign_stmt_hint(word: Option<&str>, span: Span) -> Option<ParseError> {
+        let message = match word? {
+            "for" | "while" => {
+                "Entelechy uses bounded `loop count with acc = init [until cond] { next }` instead of `for`/`while` (read the iteration index with `index()`, exit early with `break val;`)"
+            }
+            "const" => {
+                "Entelechy has no `const`; use `let name = value;` inside a block or a zero-argument `fn name() -> Type { return value; }` at top level"
+            }
+            "var" => "bind values with immutable `let name = value;` (there is no `var`)",
+            _ => return None,
+        };
+        Some(ParseError {
+            span,
+            message: message.to_owned(),
+        })
     }
 
     /// The fallthrough leaf of a statement-level `if` arm.
@@ -3245,5 +3328,57 @@ mod document_tests {
         ))
         .unwrap();
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn unfamiliar_glsl_and_rust_habits_give_targeted_guidance_without_reserving_words() {
+        let block = |body: &str| {
+            parse_document(&format!(
+                "kernel t.k@1 {{ requires {{ field.write; }} output result: Rows<Int>; compute {{ {body} }} }}"
+            ))
+        };
+        for (body, expected) in [
+            ("let mut x = 1; return x;", "immutable (there is no `mut`)"),
+            (
+                "let x = 1; x = x + 1; return x;",
+                "cannot reassign with `=`",
+            ),
+            ("let x = 1; x += 1; return x;", "cannot reassign with `=`"),
+            ("for i in 0..8 { return i; }", "bounded `loop"),
+            (
+                "for (int i = 0; i < 8; i = i + 1) { return i; }",
+                "bounded `loop",
+            ),
+            ("while element() < 4 { return 1; }", "bounded `loop"),
+            ("const N = 4; return N;", "has no `const`"),
+            ("var x = 1; return x;", "immutable `let"),
+        ] {
+            let err = block(body).unwrap_err();
+            assert!(
+                err.message.contains(expected),
+                "body `{body}` gave `{}` (expected `{expected}`)",
+                err.message
+            );
+        }
+        for (doc, expected) in [
+            ("const PI = 3.14;", "has no `const` declaration"),
+            (
+                "float f(float x) { return x; }",
+                "declare functions with `fn",
+            ),
+            ("vec3 tint(vec3 c) { return c; }", "types are capitalized"),
+        ] {
+            let err = parse_document(doc).unwrap_err();
+            assert!(
+                err.message.contains(expected),
+                "doc `{doc}` gave `{}` (expected `{expected}`)",
+                err.message
+            );
+        }
+        // None of these words become reserved; valid uses keep parsing.
+        parse_document(
+            "fn for(while: Int) -> Int { let mut = while + 1; let const = mut; return const; }",
+        )
+        .unwrap();
     }
 }

@@ -29,12 +29,14 @@ pub const SERVER_TITLE: &str = "Entelechy Creation Engine";
 /// Concise system instructions delivered to MCP clients on `initialize`.
 pub const INSTRUCTIONS: &str = "\
 You are connected to a self-contained native Entelechy Engine MCP server (Host is the world; Kernel is the law; Graph is the structure; AI is the creator).\n\
-End-to-End Lifecycle (zero terminal needed): Call `new({ dir, kind: \"game\"|\"picture\"|\"sound\" })` to scaffold and open a new project from scratch; `player({ scene? })` to launch and auto-attach a live 60 FPS desktop `entelechy-player` window (omit `scene` for an empty zero-disk RAM stage); `organ({ list: true })` / `organ({ mount: \"<id or path>\" })` to mount a read-only native tool workbench (portable `.json` archive or local folder from `ENTELECHY_ORGANS`) over a clean writable in-memory overlay; `open({ scene, overlay? })` to open a warm local session or switch an attached live Player in place over its warm GPU backend; `save({ dir? })` to flush in-memory `publish`ed Kernels to disk; `attach` / `detach` to bridge a running Player; `import` to bring `.glb`/`.png`/`.wav`/`.mp3`/`.mid`/`.svg`/`.ttf`/`.ply`/`.safetensors` assets in; `replay` for deterministic verification; and `export` to ship standalone deliverables.\n\
-Atomic Hot-Swap (zero transient port mismatches): When changing interfaces across multiple Kernels or scene wiring at once, ALWAYS use EITHER `publish({ sources: [srcA, srcB, ...] })` (atomic in-memory multi-Kernel swap — all compile, prepare, and swap in one revision or none do) OR `compose({ documents: [{ path, text/edits }, ...] })` / `trial({ documents: [...], commit: true })` (atomic multi-file validation & write). In `edits`, omit the target key (`{ text: \"use ...; fn ...\" }`) to declaratively upsert 1..N top-level statements by their own kind and name without rewriting the whole file. If a `compose` is refused, the error returns a staged `draft` id holding all valid candidate files in memory—pass `draft` back with only the patched file(s) to retry atomically without resending unchanged files.\n\
+First-Time Quickstart (3 steps): (1) Call `player({})` for an instant zero-disk 60 FPS live desktop stage, OR `new({ dir, kind: \"picture\"|\"game\"|\"sound\" })` for a disk project, OR `open({ scene })` for an existing `.esn`. (2) Read `entelechy://quickstart` or call `help({ name: \"quickstart\" })` for copy-paste `.ent`/`.esn` skeletons, and `catalog({})` to discover reusable `.entpkg` packages (`random`, `controls`, `neural`, etc.) before writing primitives from scratch. (3) Iterate with `compose` + `frame` (native `image/png` + `visual_diff`) and `param`, then persist with `save` or ship with `export`.\n\
+Essential `.ent` / `.esn` Laws: (a) Bindings are immutable (`let x = ...;`, no `mut`, no `x = ...` reassignment, no `const`—use `let`, `param`, or zero-arg `fn`). (b) Iteration is bounded functional `loop count with acc = init [until cond] { next }` (no `for`/`while`; read `0..count-1` with `index()`, exit early with `break val;`). (c) Statement-level `if / else if / else` may nest to any depth and exit early with `return` (or `break` in `loop`) on some paths while falling through on others. (d) Strict `Int` vs `Float` (`float(i)`/`int(x)`); vector constructors take all components (`vec3(0.0, 0.0, 0.0)`, not `vec3(0.0)`), while scalars broadcast beside vectors; integer `+`/`-`/`*` trap on overflow—use `add_wrap`/`sub_wrap`/`mul_wrap` for hashes and PRNGs. (e) Declare capabilities in `requires { field.write; ... }` (`field.read`, `time.read`, `input.read`); state feedback uses `<~` (`prev <~ sim.result from init.result;`); audio outputs `Rows<Float>` routed `output audio <- synth.result to sound;`.\n\
+End-to-End Lifecycle (zero terminal needed): `new` scaffolds projects; `player({ scene? })` launches/reuses a live 60 FPS desktop window; `organ({ list: true })` / `organ({ mount })` mounts native tool workbenches over a clean RAM overlay; `open({ scene, overlay? })` opens or switches warm GPU sessions; `save({ dir? })` flushes RAM stages or live `publish`ed Kernels to disk; `attach` / `detach` bridges a running Player; `import` converts `.glb`/`.png`/`.wav`/`.mp3`/`.mid`/`.svg`/`.ttf`/`.ply`/`.safetensors`; `replay` runs deterministic tests; `export` ships `.html`/`.bundle`/`.app`/`.exe`/`.glb`/`.wav`/`.png`.\n\
+Atomic Hot-Swap (zero transient port mismatches): When changing interfaces across multiple Kernels or scene wiring at once, ALWAYS use EITHER `publish({ sources: [srcA, srcB, ...] })` (atomic in-memory multi-Kernel swap) OR `compose({ documents: [{ path, text/edits }, ...] })` / `trial({ documents: [...], commit: true })` (atomic multi-file validation & write). In `edits`, omit the target key (`{ text: \"use ...; fn ...\" }`) to declaratively upsert 1..N top-level statements by their own kind and name without rewriting the whole file. If a `compose` is refused, the error returns a staged `draft` id holding all valid candidate files in memory—pass `draft` back with only the patched file(s) to retry atomically.\n\
 Zero-Stall GPU Observability: Served/MCP GPU sessions automatically record asynchronous hardware `TIMESTAMP_QUERY` per-node timings with zero frame stalls. Call `status` anytime to inspect `last_frame.bottleneck`, `last_frame.device` (`source: \"gpu_timestamp\"`, `busy_ms`), per-node `last_frame.nodes[].gpu_millis` & `share_pct`, fusion `refused` reasons, `uploaded_bytes`/`downloaded_bytes`, and `memory.top` (Top-20 VRAM Field owners). Pass `measure: true` to `evaluate`/`frame` only when you need synchronous isolated device waits.\n\
 Change-Aware Continuous Visual Perception: Call `attention({ since, since_visual, watch_ms: 2500, include_frame: \"if_changed\", probe: true })` to wait reactively on an attached live Player until human camera orbits, clicks, Atom Pen circles, or scene frames change — returning gestures, pixel/Field probes, and a native `image/png` ONLY when something changed. `frame({ params?, steps?, if_changed?, universe? })` automatically computes quantitative `visual_diff` (`changed`, `mean_abs_diff`, `max_diff`, `changed_ratio`, `luma_mean`) against the prior capture and skips redundant PNG output when `if_changed: true`.\n\
 Differentiable IR, Neural Compute & Multiverse: Combine `grad` (exact single-frame or checkpointed multi-frame BPTT reverse-mode AD over `.ent` IR with `stop_grad`), `solve` (Multiverse × Adjoint global-local constraint & inverse-rendering solver), `prove` (compile-time interval/finiteness/equivalence proofs & E-Graph optimization), `universe` (CoW parallel universes & live split-screen Multiverse Stage), and `neural.entpkg` (HashGrid, Vec4/tiled linear layers, LoRA/attention, online GPU Adam, SIREN, and 100K+ tiled 3DGS splatting).\n\
-Core Contracts: (1) `Image` outputs are Display-Referred sRGB in [0..1] (apply pow(max(col, vec3(0.0)), vec3(1.0/2.2)) when lighting linearly). (2) Keep `@1` unchanged when hot-swapping via `publish` to preserve `<~` state. (3) Never invent `.ent`/`.esn` syntax—call `help` or `catalog` first.";
+Core Contracts: (1) `Image` outputs are Display-Referred sRGB in [0..1] (apply `pow(max(col, 0.0), 1.0 / 2.2)` when lighting linearly). (2) Keep `@1` unchanged when hot-swapping via `publish` to preserve `<~` state. (3) Never invent `.ent`/`.esn` syntax—call `help({ name: \"quickstart\" })`, `help({ name: \"...\" })`, or `catalog` first.";
 
 /// One MCP tool descriptor exposed by `tools/list`.
 #[derive(Clone, Debug)]
@@ -134,6 +136,15 @@ pub fn protocol_tools() -> Vec<ToolSpec> {
 pub fn default_prompts() -> Vec<PromptSpec> {
     vec![
         PromptSpec {
+            name: "quickstart",
+            description: "First-time Entelechy MCP onboarding guide: 3-step live creation loop, core `.ent`/`.esn` laws, and runnable picture/game/audio templates.",
+            arguments: vec![PromptArg {
+                name: "goal",
+                description: "Optional first creation goal (picture, interactive game, shader effect, or audio synth).",
+                required: false,
+            }],
+        },
+        PromptSpec {
             name: "create_scene",
             description: "Design and live-iterate an Entelechy .ent/.esn scene with visual verification.",
             arguments: vec![
@@ -203,11 +214,23 @@ pub fn render_prompt(name: &str, arguments: &Json) -> Result<Json, Json> {
             .filter(|s| !s.is_empty())
     };
     match name {
+        "quickstart" => {
+            let mut text = crate::help::quickstart();
+            if let Some(goal) = arg("goal") {
+                text.push_str(&format!(
+                    "\n## First Task\nApply the 3-step loop above right now to build: {goal}\n"
+                ));
+            }
+            Ok(json!({
+                "description": "Entelechy MCP quickstart onboarding guide",
+                "messages": [{ "role": "user", "content": { "type": "text", "text": text } }],
+            }))
+        }
         "create_scene" => {
             let goal = arg("goal").ok_or_else(|| json!({ "message": "`goal` is required" }))?;
             let open_step = match arg("scene") {
                 Some(path) => format!("1. Call `open({{ \"scene\": \"{path}\" }})` to load the live session.\n"),
-                None => "1. Call `status` to see whether a scene is already open (or `open` / `attach` to one).\n".to_owned(),
+                None => "1. Call `status` to check if a session is open; if idle, call `player({})` for an instant 60 FPS live RAM stage or `new({ \"dir\": \"...\", \"kind\": \"picture\"|\"game\"|\"sound\" })` for a disk project.\n".to_owned(),
             };
             let text = format!(
                 "Build this Entelechy creation: {goal}\n\n\
@@ -230,7 +253,7 @@ pub fn render_prompt(name: &str, arguments: &Json) -> Result<Json, Json> {
                 "Debug node `{node}` (symptom: {symptom}) using Entelechy's proprioception tools:\n\
                  1. Call `status` and `graph` to check for compiler/runtime faults, bindings, and extents.\n\
                  2. Call `read({{ \"node\": \"{node}\", \"format\": \"summary\" }})` to inspect min/max/mean/rms and any `first_nonfinite` coordinate.\n\
-                 3. Call `trace({{ \"node\": \"{node}\", \"at\": <coord> }})` on the suspicious coordinate (or `[0, 0]`) to see every binding and exact fault line.\n\
+                 3. Call `trace({{ \"node\": \"{node}\", \"at\": <coord> }})` on the suspicious coordinate (or `[0, 0]`) to see every binding and exact fault line (if `integer overflow` occurs in a hash/PRNG, replace `*`/`+`/`-` with `mul_wrap`/`add_wrap`/`sub_wrap`).\n\
                  4. Hot-fix the Kernel with `publish` and confirm with `read` + `frame`."
             );
             Ok(json!({

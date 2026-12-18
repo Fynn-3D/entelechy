@@ -36,7 +36,7 @@ const fn part(
 
 /// Every part of the envelope: what a request carries beside its
 /// operation's fields, what an answer carries, and what an error may.
-pub const PARTS: [Part; 25] = [
+pub const PARTS: [Part; 26] = [
     part(
         "op",
         "request",
@@ -171,6 +171,12 @@ pub const PARTS: [Part; 25] = [
         "error",
         "integer",
         "The frame a run failed at, counted from its first.",
+    ),
+    part(
+        "hint",
+        "error",
+        "string",
+        "Actionable guidance for resolving a runtime fault (for example wrapping integer builtins on overflow).",
     ),
 ];
 

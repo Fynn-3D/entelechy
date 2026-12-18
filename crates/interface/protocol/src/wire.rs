@@ -324,6 +324,14 @@ pub(crate) fn evaluation_error(error: &entelechy_graph::EvaluateError, frame: Op
     if let Some(frame) = frame {
         json["frame"] = json!(frame);
     }
+    if json["message"]
+        .as_str()
+        .is_some_and(|m| m.contains("integer overflow"))
+    {
+        json["hint"] = json!(
+            "integer `+`, `-`, `*` trap on overflow; use `add_wrap`, `sub_wrap`, or `mul_wrap` for intentional wrapping arithmetic (such as hashes or PRNGs)"
+        );
+    }
     json
 }
 

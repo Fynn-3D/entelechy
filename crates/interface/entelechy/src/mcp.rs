@@ -257,7 +257,7 @@ impl LocalMcpHost {
         match &mut self.target {
             Target::Idle => Err(json!({
                 "message": format!(
-                    "`{op}` needs an active session; call `open` with a `.esn` scene path or `attach` to a running `entelechy-player --serve --listen` address"
+                    "`{op}` needs an active session; call `player({{}})` for an instant live 60 FPS stage, `new({{ dir, kind }})` to scaffold a project, `open({{ scene }})` for an existing `.esn`, or `attach` for a running Player"
                 ),
             })),
             Target::Local(session) => {
@@ -301,7 +301,7 @@ impl LocalMcpHost {
                     .iter()
                     .map(|p| p.display().to_string())
                     .collect::<Vec<_>>(),
-                "hint": "Call `open` with a `.esn` scene path, `organ` to discover/mount a Creation Organ, or `attach` to a running `entelechy-player --serve --listen` address.",
+                "hint": "Call `player({})` for an instant live 60 FPS stage, `new({ dir, kind })` to scaffold a project, `open({ scene })` for an existing `.esn`, `organ({ list: true })` to mount a Creation Organ, or `attach` for a running Player. First time? Call `help({ name: \"quickstart\" })` or read `entelechy://quickstart`.",
             })),
             Target::Local(_) => {
                 let mut ans = self.dispatch_protocol("status", &status_payload)?;
@@ -1143,6 +1143,12 @@ impl McpHost for LocalMcpHost {
     fn resources(&self) -> Vec<ResourceSpec> {
         let mut list = vec![
             ResourceSpec {
+                uri: "entelechy://quickstart".into(),
+                name: "Entelechy MCP Quickstart".into(),
+                description: "Compact first-time onboarding guide: 3-step live creation loop, 6 core `.ent` laws, and runnable picture/game/audio skeletons.".into(),
+                mime_type: "text/markdown",
+            },
+            ResourceSpec {
                 uri: "entelechy://status".into(),
                 name: "Session Status".into(),
                 description: "Current Entelechy MCP session mode, backend, memory, and last frame timings.".into(),
@@ -1194,6 +1200,9 @@ impl McpHost for LocalMcpHost {
 
     fn read_resource(&mut self, uri: &str) -> Result<(String, &'static str), Json> {
         match uri {
+            "entelechy://quickstart" => {
+                Ok((entelechy_protocol::help::quickstart(), "text/markdown"))
+            }
             "entelechy://status" => {
                 let data = self.call_status(&json!({}))?;
                 let text = serde_json::to_string_pretty(&data).unwrap_or_else(|_| data.to_string());
