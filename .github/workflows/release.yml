@@ -1,0 +1,268 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing git tag to build and attach release assets to (e.g. v0.2.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  native:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            target: aarch64-apple-darwin
+            archive: tar.gz
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+    steps:
+      - name: Resolve tag
+        id: meta
+        shell: bash
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - name: Install Rust 1.93.1
+        uses: dtolnay/rust-toolchain@1.93.1
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Install Linux system libraries
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config \
+            libasound2-dev \
+            libudev-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxcursor-dev \
+            libxi-dev \
+            libxrandr-dev \
+            libxcb1-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev
+
+      - name: Build release binaries
+        run: |
+          cargo build --release --locked \
+            -p entelechy \
+            -p entelechy-player \
+            -p entelechy-import \
+            -p entelechy-export
+
+      - name: Smoke check CLI version
+        shell: bash
+        run: |
+          EXT=""
+          if [ "${{ runner.os }}" = "Windows" ]; then EXT=".exe"; fi
+          "./target/release/entelechy${EXT}" version
+
+      - name: Package tar.gz archive (Unix)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          NAME="entelechy-${TAG}-${{ matrix.target }}"
+          STAGE="dist/${NAME}"
+          mkdir -p "${STAGE}/bin" "${STAGE}/packages" "${STAGE}/docs"
+          for bin in entelechy entelechy-player entelechy-runner entelechy-import entelechy-export; do
+            cp "target/release/${bin}" "${STAGE}/bin/"
+          done
+          cp LICENSE README.md "${STAGE}/"
+          cp docs/*.md "${STAGE}/docs/"
+          rsync -a --exclude='.DS_Store' --exclude='tests' packages/ "${STAGE}/packages/"
+          COPYFILE_DISABLE=1 tar -czf "dist/${NAME}.tar.gz" -C dist "${NAME}"
+          rm -rf "${STAGE}"
+
+      - name: Package zip archive (Windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $Tag = "${{ steps.meta.outputs.tag }}"
+          $Name = "entelechy-$Tag-${{ matrix.target }}"
+          $Stage = "dist/$Name"
+          New-Item -ItemType Directory -Force -Path "$Stage/bin", "$Stage/packages", "$Stage/docs" | Out-Null
+          foreach ($bin in @("entelechy.exe", "entelechy-player.exe", "entelechy-runner.exe", "entelechy-import.exe", "entelechy-export.exe")) {
+            Copy-Item "target/release/$bin" "$Stage/bin/"
+          }
+          Copy-Item LICENSE, README.md "$Stage/"
+          Copy-Item docs/*.md "$Stage/docs/"
+          Get-ChildItem packages | ForEach-Object {
+            if ($_.PSIsContainer) {
+              $dest = Join-Path "$Stage/packages" $_.Name
+              New-Item -ItemType Directory -Force -Path $dest | Out-Null
+              Get-ChildItem $_.FullName | Where-Object { $_.Name -ne "tests" -and $_.Name -ne ".DS_Store" } | ForEach-Object {
+                Copy-Item $_.FullName -Destination $dest -Recurse -Force
+              }
+            } elseif ($_.Name -ne ".DS_Store") {
+              Copy-Item $_.FullName -Destination "$Stage/packages/"
+            }
+          }
+          Compress-Archive -Path $Stage -DestinationPath "dist/$Name.zip" -Force
+          Remove-Item -Recurse -Force $Stage
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: asset-${{ matrix.target }}
+          path: dist/*
+
+  web:
+    name: Build (web + wasm32-wasip1)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Resolve tag
+        id: meta
+        shell: bash
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - name: Install Rust 1.93.1 + WASM targets
+        uses: dtolnay/rust-toolchain@1.93.1
+        with:
+          targets: wasm32-wasip1,wasm32-unknown-unknown
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-web
+
+      - name: Install matching wasm-bindgen-cli
+        shell: bash
+        run: |
+          set -euo pipefail
+          WBG_VER=$(awk '/^name = "wasm-bindgen"$/{f=1; next} f && /^version = /{gsub(/"/, "", $3); print $3; exit}' Cargo.lock)
+          echo "Detected wasm-bindgen version: ${WBG_VER}"
+          URL="https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${WBG_VER}/wasm-bindgen-${WBG_VER}-x86_64-unknown-linux-musl.tar.gz"
+          mkdir -p "$HOME/.local/bin"
+          if curl -fsSL "$URL" | tar -xz -C /tmp; then
+            cp "/tmp/wasm-bindgen-${WBG_VER}-x86_64-unknown-linux-musl/wasm-bindgen" "$HOME/.local/bin/"
+          else
+            cargo install --locked wasm-bindgen-cli --version "${WBG_VER}"
+          fi
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Build WASI and WebGPU/WASM runtimes
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p entelechy --target wasm32-wasip1
+          cargo build --profile small --locked -p entelechy-ffi --target wasm32-unknown-unknown
+          wasm-bindgen --target web --keep-lld-exports --no-typescript \
+            --remove-name-section --remove-producers-section \
+            --out-dir target/page \
+            target/wasm32-unknown-unknown/small/entelechy_ffi.wasm
+          cargo build --profile small --locked -p entelechy-ffi --no-default-features --target wasm32-unknown-unknown
+          wasm-bindgen --target web --keep-lld-exports --no-typescript \
+            --remove-name-section --remove-producers-section \
+            --out-name entelechy_single \
+            --out-dir target/page \
+            target/wasm32-unknown-unknown/small/entelechy_ffi.wasm
+
+      - name: Package WASI binary and Web archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          mkdir -p dist
+          cp target/wasm32-wasip1/release/entelechy.wasm "dist/entelechy-${TAG}-wasm32-wasip1.wasm"
+          NAME="entelechy-${TAG}-web"
+          STAGE="dist/${NAME}"
+          mkdir -p "${STAGE}/target/page" "${STAGE}/bridges/web" "${STAGE}/packages" "${STAGE}/docs"
+          cp target/page/entelechy_ffi.js target/page/entelechy_ffi_bg.wasm \
+             target/page/entelechy_single.js target/page/entelechy_single_bg.wasm \
+             "${STAGE}/target/page/"
+          rsync -a --exclude='.DS_Store' --exclude='*.test.mjs' --exclude='test.html' --exclude='test.mjs' \
+            bridges/web/ "${STAGE}/bridges/web/"
+          rsync -a --exclude='.DS_Store' --exclude='tests' packages/ "${STAGE}/packages/"
+          cp docs/*.md "${STAGE}/docs/"
+          cp LICENSE README.md "${STAGE}/"
+          tar -czf "dist/${NAME}.tar.gz" -C dist "${NAME}"
+          rm -rf "${STAGE}"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: asset-web
+          path: dist/*
+
+  publish:
+    name: Publish release assets
+    needs: [native, web]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Resolve tag
+        id: meta
+        shell: bash
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum entelechy-* | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/* --repo "${GITHUB_REPOSITORY}" --clobber
+          else
+            gh release create "${TAG}" dist/* --repo "${GITHUB_REPOSITORY}" --title "Entelechy ${TAG}" --generate-notes
+          fi
