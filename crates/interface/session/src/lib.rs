@@ -90,6 +90,8 @@ pub use session::prove::EGraphOptimizeOutcome;
 pub use session::solve::{
     MultiverseSolveReport, SessionSolveRequest, SessionSolveResult, SolveCandidate,
 };
+#[cfg(feature = "documents")]
+pub use session::{ComposeDraft, DraftDocument};
 
 /// The world at one moment, taken for its caller to keep
 /// ([`Session::snapshot`]).

@@ -59,6 +59,8 @@ through:
 | `path` | error | string | The scene document a refused compose would have written, or the document a failed element's operation is written in. |
 | `written` | error | bool | Whether a compose wrote its document: false when refused. |
 | `text` | error | string | The document an `edits` compose made, which `line` counts in. |
+| `draft` | error | string | The staged draft id retained in memory when a refused compose held candidate documents; pass it back in `compose.draft` to patch only the failing document(s) and retry atomically. |
+| `draft_documents` | error | [string] | Relative paths of the candidate documents retained in the staged `draft`. |
 | `node` | error | string | The node an evaluation failed at. |
 | `port` | error | string | The state port whose migration failed. |
 | `migration` | error | string | The Kernel that failed to migrate that state. |
@@ -80,7 +82,7 @@ through:
 | `graph` |  | inputs, params, nodes, outputs (each with its `source`, and `to`: the Host device it is given to, or null), fonts (each font node: id, path, codes, its outputs and the inputs they are in), files (each files node: id, path, paths, its outputs and the inputs they are in), fields (each fields node: id, type, path, paths, its outputs and the inputs they are in) |
 | `document` | `version`?: string, `path`?: string, `list`?: bool, `all`?: bool, `include_published`?: bool | path, text, and version, which `compose`'s `expect` names; or project `documents` with `list` / `all` |
 | `history` | `since`?: integer | revision, frame (the frames committed since that revision), the changes after `since` and the attempts refused since, each with its origin |
-| `compose` | `text`?: string, `edits`?: [{node?: string, output?: string, param?: string, require?: string, input?: string, kernel?: string, struct?: string, type?: string, fn?: string, use?: string, member?: string, text: string \| null}], `expect`?: string, `path`?: string, `documents`?: [{path?: string, text?: string, edits?: [{node?: string, output?: string, param?: string, require?: string, input?: string, kernel?: string, struct?: string, type?: string, fn?: string, use?: string, member?: string, text: string \| null}], expect?: string}], `reset`?: bool \| string \| [string] | events, version, path (the scene), written; with `path` or `documents`, documents (each written document's path and version) |
+| `compose` | `text`?: string, `edits`?: [{node?: string, output?: string, param?: string, require?: string, input?: string, kernel?: string, struct?: string, type?: string, fn?: string, use?: string, member?: string, text: string \| null}], `expect`?: string, `path`?: string, `documents`?: [{path?: string, text?: string, edits?: [{node?: string, output?: string, param?: string, require?: string, input?: string, kernel?: string, struct?: string, type?: string, fn?: string, use?: string, member?: string, text: string \| null}], expect?: string}], `draft`?: string \| bool \| null, `reset`?: bool \| string \| [string] | events, version, path (the scene), written; with `path`, `documents` or `draft`, documents (each written document's path and version); with `draft: null` alone, `draft_cleared` and `written: false` |
 | `trial` | `text`?: string, `edits`?: [{node?: string, output?: string, param?: string, require?: string, input?: string, kernel?: string, struct?: string, type?: string, fn?: string, use?: string, member?: string, text: string \| null}], `expect`?: string, `path`?: string, `documents`?: [{path?: string, text?: string, edits?: [{node?: string, output?: string, param?: string, require?: string, input?: string, kernel?: string, struct?: string, type?: string, fn?: string, use?: string, member?: string, text: string \| null}], expect?: string}], `params`?: {param: value}, `branches`?: [{name: string, text?: string, edits?: [{node?: string, output?: string, param?: string, require?: string, input?: string, kernel?: string, struct?: string, type?: string, fn?: string, use?: string, member?: string, text: string \| null}], expect?: string, path?: string, documents?: [{path?: string, text?: string, edits?: [{node?: string, output?: string, param?: string, require?: string, input?: string, kernel?: string, struct?: string, type?: string, fn?: string, use?: string, member?: string, text: string \| null}], expect?: string}], params?: {param: value}, steps?: integer, dt?: number, fresh_state?: bool}], `select`?: string, `steps`?: integer, `dt`?: number, `fresh_state`?: bool, `measure`?: bool, `forbid_nonfinite`?: bool, `max_frame_ms`?: number, `forbid_download`?: bool, `read_outputs`?: [string], `include_png`?: bool, `commit`?: bool, `time`?: number, `rate`?: number, `queued`?: number, `pointer`?: [x, y], `down`?: bool, `buttons`?: [integer], `wheel`?: [x, y], `sticks`?: [[x, y]], `pads`?: integer, `keys`?: [integer], `window`?: [w, h], `scale`?: number | passed, committed, written, steps, gates, frame_ms, wall_ms, device_ms, uploaded_bytes, downloaded_bytes, timings, placements, outputs (summary, baseline diff, optional png), state_warning, fault (on compile/runtime failure), trace (auto-captured on fault or first nonfinite element); with `branches`, select, winner, passed_count, failed_count, ir_cache, and per-branch reports; when committed, version, events, documents, params |
 | `sync` |  | events |
 | `prepare` | `source`: string | id, manifest; or an error at a line and column |
@@ -236,20 +238,32 @@ document saved on disk whose own Kernels are refused does not replace
 the running scene either.
 
 The new text is `text`, whole, or `edits` of the document on disk, in
-order, each on the result of the one before. An edit names one
-statement by kind and name (`node`, `output`, `param`, `input`, `kernel`,
-`struct`, `type`, `fn`, or `use` with its path) or, with `member`, one
-member of a node's block, and gives its `text`: the statement or member
-whole, declaring what the edit names, or `null` to remove it. What
-exists is replaced; what does not is added after the last of its kind (a
-member laid out as its block is). Only those bytes change; every other
-statement, comment and blank line stays. A removed statement takes the
-comment lines right above it; a text ending in a comment takes the place
-of the comment that ended the line of what it replaces, and one beginning
-with comment lines the place of those right above it. An edit that cannot be made (a text
-declaring something else or more than one thing; nothing to remove)
+order, each on the result of the one before. An edit either names one
+statement by kind and name (`node`, `output`, `param`, `require`, `input`,
+`kernel`, `struct`, `type`, `fn`, or `use` with its path) or, with
+`member`, one member of a node's block, and gives its `text` (or `null`
+to remove it); or omits the target key and gives `text` containing one or
+more top-level declarations, upserting each in order by its own kind and
+name. What exists is replaced; what does not is added after the last of
+its kind (a member laid out as its block is). Only those bytes change;
+every other statement, comment and blank line stays. A removed statement
+takes the comment lines right above it; a text ending in a comment takes
+the place of the comment that ended the line of what it replaces, and one
+beginning with comment lines the place of those right above it. An edit
+that cannot be made (a named target whose text declares something else or
+more than one thing; nothing to remove; a targetless `null` removal)
 refuses the whole `compose`, naming the edit, and writes nothing; the
 result is then checked as any text is.
+
+When a `compose` is refused after resolving one or more candidate
+documents, the session retains those candidate documents in memory (leaving
+disk and the running scene untouched) and returns their `draft` id and
+`draft_documents` paths in the error. Passing `draft` (the id, or `true`
+for the active draft) back to `compose` merges only the patched file(s) on
+top of the staged draft—applying `edits` directly against staged draft
+texts—and retries atomically after verifying untouched files have not
+changed in the store. Passing `draft: null` (or `draft: false`) discards
+the active draft without writing.
 
 ```json
 {"op": "compose", "expect": "<version>", "edits": [

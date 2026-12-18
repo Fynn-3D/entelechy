@@ -36,7 +36,7 @@ const fn part(
 
 /// Every part of the envelope: what a request carries beside its
 /// operation's fields, what an answer carries, and what an error may.
-pub const PARTS: [Part; 23] = [
+pub const PARTS: [Part; 25] = [
     part(
         "op",
         "request",
@@ -135,6 +135,18 @@ pub const PARTS: [Part; 23] = [
         "error",
         "string",
         "The document an `edits` compose made, which `line` counts in.",
+    ),
+    part(
+        "draft",
+        "error",
+        "string",
+        "The staged draft id retained in memory when a refused compose held candidate documents; pass it back in `compose.draft` to patch only the failing document(s) and retry atomically.",
+    ),
+    part(
+        "draft_documents",
+        "error",
+        "[string]",
+        "Relative paths of the candidate documents retained in the staged `draft`.",
     ),
     part(
         "node",

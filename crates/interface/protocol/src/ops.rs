@@ -317,7 +317,7 @@ fn edit() -> Ty {
         needs(
             "text",
             Ty::Either(vec![Ty::Str, Ty::Null]),
-            "the new text; null removes it",
+            "the new text (or one or more top-level declarations when no target key is given); null removes a named target",
         ),
     ])
 }
@@ -596,13 +596,13 @@ pub fn operations() -> Vec<Operation> {
         ),
         op(
             "compose",
-            "Changes the scene: rewrites its document on disk (`document` and `status` name it), or with `path` or `documents` the scene's other documents too, once the texts are checked; answered once the scene stands. A refused text writes nothing and is an error: why, at `line` and `column`, the document's `version`, and for `edits` the `text` they made, which `line` counts in.",
+            "Changes the scene: rewrites its document on disk (`document` and `status` name it), or with `path` or `documents` the scene's other documents too, once the texts are checked; answered once the scene stands. A refused text writes nothing and is an error: why, at `line` and `column`, the document's `version`, for `edits` the `text` they made, and a staged `draft` id (with `draft_documents`) retaining candidate files in memory so you can pass `draft` back with patches for only the failing file(s).",
             vec![
                 may("text", Ty::Str, "the whole document; or `edits`"),
                 may(
                     "edits",
                     Ty::List(Box::new(edit())),
-                    "each names a statement, or a node's `member`, with its new `text` or null to remove it",
+                    "each names a statement or a node's `member` with its new `text` (or null to remove), or omits the target key to upsert one or more top-level declarations from `text` by their own kind and name",
                 ),
                 may(
                     "expect",
@@ -620,12 +620,17 @@ pub fn operations() -> Vec<Operation> {
                     "several documents changed as one: all checked together, all written or none",
                 ),
                 may(
+                    "draft",
+                    Ty::Either(vec![Ty::Str, Ty::Bool, Ty::Null]),
+                    "resume a refused compose's staged draft by its `draft` id (or `true` for the active draft) so you only send patches for the failing file(s); pass `null` or `false` to discard the active draft",
+                ),
+                may(
                     "reset",
                     Ty::Either(vec![Ty::Bool, Ty::Str, Ty::List(Box::new(Ty::Str))]),
                     "reset `<~` state right after syncing (`true` or `\"*\"` resets all state; a node name or list resets those nodes)",
                 ),
             ],
-            "events, version, path (the scene), written; with `path` or `documents`, documents (each written document's path and version)",
+            "events, version, path (the scene), written; with `path`, `documents` or `draft`, documents (each written document's path and version); with `draft: null` alone, `draft_cleared` and `written: false`",
         ),
         op(
             "trial",

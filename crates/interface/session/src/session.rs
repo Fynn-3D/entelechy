@@ -156,6 +156,29 @@ pub(super) enum Backing {
     Bundled(Box<bundled::BundledScene>),
 }
 
+/// One candidate document staged in memory after a refused `compose`.
+#[cfg(feature = "documents")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DraftDocument {
+    /// Canonical store path under the scene directory.
+    pub path: PathBuf,
+    /// Candidate document text retained for incremental retry.
+    pub text: String,
+    /// Version digest of the document in the store when staged, or empty if new.
+    pub base_version: String,
+}
+
+/// In-memory candidate documents retained from the most recent refused
+/// `compose`, enabling atomic retry by patching only the failing file(s).
+#[cfg(feature = "documents")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComposeDraft {
+    /// Content-derived token identifying this staged draft.
+    pub id: String,
+    /// Staged candidate documents keyed by canonical store path.
+    pub documents: BTreeMap<PathBuf, DraftDocument>,
+}
+
 #[cfg(feature = "documents")]
 pub(super) struct Docs {
     pub(super) scene: scene::Scene,
@@ -184,6 +207,9 @@ pub(super) struct Docs {
     pub(super) accepted: BTreeMap<PathBuf, String>,
     /// Mounted read-only organ metadata when running over a differential overlay.
     pub(super) organ: Option<crate::OrganInfo>,
+    /// Candidate documents retained in memory after a refused `compose` until
+    /// accepted, cleared, or replaced by another refusal.
+    pub(super) compose_draft: Option<ComposeDraft>,
 }
 
 /// A request's claim on the scene it wrote, from asked to landed.
@@ -200,6 +226,14 @@ pub(crate) enum Claim {
 impl Backing {
     #[cfg(feature = "documents")]
     pub(super) fn try_docs(&self) -> Option<&Docs> {
+        match self {
+            Self::Documents(docs) => Some(docs),
+            Self::Bundled(_) => None,
+        }
+    }
+
+    #[cfg(feature = "documents")]
+    pub(super) fn try_docs_mut(&mut self) -> Option<&mut Docs> {
         match self {
             Self::Documents(docs) => Some(docs),
             Self::Bundled(_) => None,

@@ -174,6 +174,7 @@ impl Session {
             chosen: None,
             accepted: BTreeMap::new(),
             organ: None,
+            compose_draft: None,
         }))
     }
 
@@ -1159,7 +1160,64 @@ impl Session {
         self.store()
             .write(&root, text.as_bytes())
             .map_err(|e| SessionError::Io(root, e))?;
+        self.backing.docs_mut().compose_draft = None;
         Ok(Ok(()))
+    }
+
+    /// Returns the staged candidate documents from the most recent refused
+    /// `compose`, if any.
+    pub fn compose_draft(&self) -> Option<&crate::ComposeDraft> {
+        self.backing.try_docs()?.compose_draft.as_ref()
+    }
+
+    /// Replaces the in-memory `compose` draft with `documents` (clearing it
+    /// when empty) and returns the stored draft with its content-derived id.
+    pub fn set_compose_draft(
+        &mut self,
+        documents: BTreeMap<PathBuf, crate::DraftDocument>,
+    ) -> Option<crate::ComposeDraft> {
+        let docs = self.backing.try_docs_mut()?;
+        if documents.is_empty() {
+            docs.compose_draft = None;
+            return None;
+        }
+        let mut combined = String::new();
+        for (path, doc) in &documents {
+            combined.push_str(&path.to_string_lossy());
+            combined.push('\0');
+            combined.push_str(&doc.base_version);
+            combined.push('\0');
+            combined.push_str(&doc.text);
+            combined.push('\0');
+        }
+        let id = format!("{:016x}", entelechy_documents::history::digest(&combined));
+        let draft = crate::ComposeDraft { id, documents };
+        docs.compose_draft = Some(draft.clone());
+        Some(draft)
+    }
+
+    /// Clears any staged `compose` draft, returning whether one was active.
+    pub fn clear_compose_draft(&mut self) -> bool {
+        let Some(docs) = self.backing.try_docs_mut() else {
+            return false;
+        };
+        docs.compose_draft.take().is_some()
+    }
+
+    /// Formats `path` relative to the scene directory when under it, matching
+    /// the path form accepted by `compose` and `document`.
+    pub fn relative_document_path(&self, path: &Path) -> String {
+        let Some(docs) = self.backing.try_docs() else {
+            return path.display().to_string();
+        };
+        let dir = docs.scene.root().parent().unwrap_or_else(|| Path::new("."));
+        let store = self.store();
+        let home = store.canonical(dir).unwrap_or_else(|_| store.whole(dir));
+        let rel = path
+            .strip_prefix(&home)
+            .or_else(|_| path.strip_prefix(dir))
+            .unwrap_or(path);
+        rel.to_string_lossy().replace('\\', "/")
     }
 
     /// Where `path`, spelled from the scene's directory or whole, lands as
@@ -1258,6 +1316,7 @@ impl Session {
         }
         let written: Vec<(PathBuf, String)> = others.into_iter().chain(scene).collect();
         let docs = self.backing.docs_mut();
+        docs.compose_draft = None;
         docs.history.documents(&written, docs.origin.clone());
         Ok(Ok(()))
     }

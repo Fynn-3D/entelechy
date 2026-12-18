@@ -2,10 +2,13 @@
 //! retiring Kernels, setting parameters. A publish is checked against the
 //! expected generation; a rejected change leaves the running version.
 
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
 use entelechy_kernel::{Expect, Generation};
 use serde_json::{Value as Json, json};
 
-use entelechy_session::Session;
+use entelechy_session::{ComposeDraft, DraftDocument, Session};
 
 use crate::request::Request;
 use crate::wire::{
@@ -28,6 +31,30 @@ pub(crate) fn compose_with(
     request: &Request,
     settle: bool,
 ) -> Result<Json, Json> {
+    if let Some(draft_field) = request.get("draft") {
+        let has_changes = ["text", "edits", "path", "documents", "expect"]
+            .iter()
+            .any(|k| request.get(k).is_some());
+        match draft_field {
+            Json::Null | Json::Bool(false) => {
+                let cleared = session.clear_compose_draft();
+                if !has_changes {
+                    return Ok(json!({
+                        "draft_cleared": cleared,
+                        "written": false,
+                    }));
+                }
+            }
+            Json::Bool(true) | Json::String(_) => {
+                return compose_documents(session, request, settle);
+            }
+            _ => {
+                return Err(failure(
+                    "`draft` takes a draft id string, `true` to resume the active draft, or `null`/`false` to discard it",
+                ));
+            }
+        }
+    }
     if request.get("documents").is_some() || request.get("path").is_some() {
         return compose_documents(session, request, settle);
     }
@@ -66,7 +93,8 @@ pub(crate) fn compose_with(
     // the session's watcher included, sees one version.
     // A refusal is an error, as a refused publish is: why and where, the
     // document untouched at its version, and for `edits` the text they
-    // made, which `line` counts in.
+    // made, which `line` counts in. Retain the candidate in the session's
+    // in-memory draft so the caller can patch only the failing declaration.
     if let Err(why) = session
         .write_scene(&text)
         .map_err(|e| failure(e.to_string()))?
@@ -77,6 +105,20 @@ pub(crate) fn compose_with(
         refused["written"] = json!(false);
         if request.get("edits").is_some() {
             refused["text"] = json!(text);
+        }
+        if let Ok(landed) = session.composable(&root) {
+            let mut staged = BTreeMap::new();
+            staged.insert(
+                landed.clone(),
+                DraftDocument {
+                    path: landed,
+                    text,
+                    base_version: current,
+                },
+            );
+            if let Some(draft) = session.set_compose_draft(staged) {
+                attach_draft_error(session, &mut refused, &draft);
+            }
         }
         return Err(refused);
     }
@@ -99,6 +141,16 @@ pub(crate) fn compose_with(
         out["reset"] = json!(true);
     }
     Ok(out)
+}
+
+fn attach_draft_error(session: &Session, refused: &mut Json, draft: &ComposeDraft) {
+    let docs: Vec<String> = draft
+        .documents
+        .keys()
+        .map(|path| session.relative_document_path(path))
+        .collect();
+    refused["draft"] = json!(draft.id);
+    refused["draft_documents"] = json!(docs);
 }
 
 /// One resolved document change prepared for `compose` or `trial`.
@@ -128,16 +180,34 @@ pub(crate) fn resolve_changes_from_value(
     value: &Json,
     allow_empty: bool,
 ) -> Result<Vec<StagedChange>, Json> {
+    let (changes, first_err) = resolve_changes_partial(session, value, allow_empty, None);
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(changes),
+    }
+}
+
+/// Resolves as many document changes as possible against `session` (and an
+/// optional staged [`ComposeDraft`] base for `edits`). Returns every document
+/// that resolved cleanly alongside the first refusal error, if any, so a
+/// multi-document `compose` can retain valid candidate files in its draft even
+/// when one sibling document's `edits` fail.
+fn resolve_changes_partial(
+    session: &Session,
+    value: &Json,
+    allow_empty: bool,
+    draft_base: Option<&BTreeMap<PathBuf, DraftDocument>>,
+) -> (Vec<StagedChange>, Option<Json>) {
     let has_any = ["text", "edits", "path", "documents", "expect"]
         .iter()
         .any(|k| value.get(*k).is_some());
     if !has_any && allow_empty {
-        return Ok(Vec::new());
+        return (Vec::new(), None);
     }
     let scene_name = session
         .root()
         .file_name()
-        .map(std::path::PathBuf::from)
+        .map(PathBuf::from)
         .unwrap_or_else(|| session.root().to_path_buf());
     let items: Vec<&serde_json::Map<String, Json>> = match value.get("documents") {
         Some(documents) => {
@@ -145,46 +215,70 @@ pub(crate) fn resolve_changes_from_value(
                 .iter()
                 .any(|key| value.get(*key).is_some())
             {
-                return Err(failure(
-                    "`documents` carries each document's own `path`, `text` or `edits`, and `expect`; they stand in each, not beside it",
-                ));
+                return (
+                    Vec::new(),
+                    Some(failure(
+                        "`documents` carries each document's own `path`, `text` or `edits`, and `expect`; they stand in each, not beside it",
+                    )),
+                );
             }
-            let list = documents
-                .as_array()
-                .ok_or_else(|| failure("`documents` is an array, one object a document"))?;
+            let Some(list) = documents.as_array() else {
+                return (
+                    Vec::new(),
+                    Some(failure("`documents` is an array, one object a document")),
+                );
+            };
             if list.is_empty() {
-                return Err(failure("`documents` names at least one document"));
+                return (
+                    Vec::new(),
+                    Some(failure("`documents` names at least one document")),
+                );
             }
-            list.iter()
-                .map(|item| {
-                    item.as_object()
-                        .ok_or_else(|| failure("each of `documents` is an object"))
-                })
-                .collect::<Result<_, _>>()?
+            let mut objs = Vec::with_capacity(list.len());
+            for item in list {
+                let Some(obj) = item.as_object() else {
+                    return (
+                        Vec::new(),
+                        Some(failure("each of `documents` is an object")),
+                    );
+                };
+                objs.push(obj);
+            }
+            objs
         }
-        None => vec![
-            value
-                .as_object()
-                .ok_or_else(|| failure("a request is an object"))?,
-        ],
+        None => match value.as_object() {
+            Some(obj) => vec![obj],
+            None => return (Vec::new(), Some(failure("a request is an object"))),
+        },
     };
     let mut changes = Vec::new();
+    let mut first_err: Option<Json> = None;
     for item in items {
-        let named = match item.get("path") {
-            None => scene_name.clone(),
-            Some(Json::String(path)) => std::path::PathBuf::from(path),
-            Some(_) => {
-                return Err(failure(
-                    "`path` is a document's path, from the scene's directory",
-                ));
+        let mut fail = |err: Json| {
+            if first_err.is_none() {
+                first_err = Some(err);
             }
         };
-        let (path, current) = session.composed_document(&named).map_err(|why| {
-            let mut refused = failure(why);
-            refused["path"] = json!(named.display().to_string());
-            refused["written"] = json!(false);
-            refused
-        })?;
+        let named = match item.get("path") {
+            None => scene_name.clone(),
+            Some(Json::String(path)) => PathBuf::from(path),
+            Some(_) => {
+                fail(failure(
+                    "`path` is a document's path, from the scene's directory",
+                ));
+                continue;
+            }
+        };
+        let (path, current) = match session.composed_document(&named) {
+            Ok(found) => found,
+            Err(why) => {
+                let mut refused = failure(why);
+                refused["path"] = json!(named.display().to_string());
+                refused["written"] = json!(false);
+                fail(refused);
+                continue;
+            }
+        };
         let version = current.as_deref().map(document_version).unwrap_or_default();
         let at_fault = |message: String| {
             let mut refused = failure(message);
@@ -194,11 +288,14 @@ pub(crate) fn resolve_changes_from_value(
             refused
         };
         if let Some(expect) = item.get("expect") {
-            let expect = expect
-                .as_str()
-                .ok_or_else(|| at_fault("`expect` is the `version` `document` answered".into()))?;
+            let Some(expect) = expect.as_str() else {
+                fail(at_fault(
+                    "`expect` is the `version` `document` answered".into(),
+                ));
+                continue;
+            };
             if version != expect {
-                return Err(at_fault(format!(
+                fail(at_fault(format!(
                     "`{}` is at version {}, not {expect}: it changed since it was read",
                     path.display(),
                     if version.is_empty() {
@@ -207,13 +304,15 @@ pub(crate) fn resolve_changes_from_value(
                         &version
                     }
                 )));
+                continue;
             }
         }
         let text = match (item.get("text"), item.get("edits")) {
             (Some(_), Some(_)) => {
-                return Err(at_fault(
+                fail(at_fault(
                     "a document takes `text` or `edits`, not both".into(),
                 ));
+                continue;
             }
             (None, Some(_))
                 if !matches!(
@@ -221,18 +320,44 @@ pub(crate) fn resolve_changes_from_value(
                     Some("ent" | "esn")
                 ) =>
             {
-                return Err(at_fault(
+                fail(at_fault(
                     "replays and data inputs are written whole, by `text`; `edits` name a scene's or a Kernel document's statements".into(),
                 ));
+                continue;
             }
-            (None, Some(edits)) => entelechy_scene::edit::edit(
-                current.as_deref().unwrap_or(""),
-                &edits_from_json(edits)?,
-            )
-            .map_err(|e| at_fault(e.to_string()))?,
+            (None, Some(edits)) => {
+                let parsed_edits = match edits_from_json(edits) {
+                    Ok(e) => e,
+                    Err(e) => {
+                        fail(e);
+                        continue;
+                    }
+                };
+                // When resuming a draft, apply `edits` on top of the staged draft
+                // version of this document so callers can patch even newly staged
+                // files without resending them whole.
+                let base_text = draft_base
+                    .and_then(|base| base.get(&path))
+                    .map(|doc| doc.text.as_str())
+                    .or(current.as_deref())
+                    .unwrap_or("");
+                match entelechy_scene::edit::edit(base_text, &parsed_edits) {
+                    Ok(edited) => edited,
+                    Err(e) => {
+                        fail(at_fault(e.to_string()));
+                        continue;
+                    }
+                }
+            }
             (Some(Json::String(text)), None) => text.clone(),
-            (Some(_), None) => return Err(at_fault("`text` is the document's whole text".into())),
-            (None, None) => return Err(at_fault("a document changes by `text` or `edits`".into())),
+            (Some(_), None) => {
+                fail(at_fault("`text` is the document's whole text".into()));
+                continue;
+            }
+            (None, None) => {
+                fail(at_fault("a document changes by `text` or `edits`".into()));
+                continue;
+            }
         };
         changes.push(StagedChange {
             path,
@@ -241,17 +366,125 @@ pub(crate) fn resolve_changes_from_value(
             edited: item.get("edits").is_some(),
         });
     }
-    Ok(changes)
+    (changes, first_err)
 }
 
-/// [`compose`] of documents of the scene other than its root, or of
-/// several at once: `path` names one (from the scene's directory), or
-/// `documents` lists each with its own `path` (none for the scene),
-/// `text` or `edits`, and `expect`. All are checked together before any
-/// is written, and all are written or none.
+/// [`compose`] of documents of the scene other than its root, of several at
+/// once, or resuming a staged `draft`: `path` names one (from the scene's
+/// directory), or `documents` lists each with its own `path` (none for the
+/// scene), `text` or `edits`, and `expect`. All are checked together before
+/// any is written, and all are written or none. When refused, candidate
+/// documents are retained in memory under a returned `draft` id so the caller
+/// can patch only the failing file(s) on retry.
 fn compose_documents(session: &mut Session, request: &Request, settle: bool) -> Result<Json, Json> {
-    let changes = resolve_changes(session, request, false)?;
-    let texts: Vec<(std::path::PathBuf, String)> = changes
+    let draft_base: Option<ComposeDraft> = match request.get("draft") {
+        Some(Json::Bool(true)) => match session.compose_draft().cloned() {
+            Some(draft) => Some(draft),
+            None => {
+                let mut err = failure("no compose draft is staged");
+                err["written"] = json!(false);
+                return Err(err);
+            }
+        },
+        Some(Json::String(want_id)) => match session.compose_draft().cloned() {
+            Some(draft) if draft.id == *want_id => Some(draft),
+            Some(draft) => {
+                let mut err = failure(format!("compose draft is `{}`, not `{want_id}`", draft.id));
+                err["written"] = json!(false);
+                attach_draft_error(session, &mut err, &draft);
+                return Err(err);
+            }
+            None => {
+                let mut err = failure(format!(
+                    "no compose draft is staged (requested `{want_id}`)"
+                ));
+                err["written"] = json!(false);
+                return Err(err);
+            }
+        },
+        _ => None,
+    };
+
+    let resuming = draft_base.is_some();
+    let base_map = draft_base.as_ref().map(|d| &d.documents);
+    let (resolved, resolve_err) =
+        resolve_changes_partial(session, request.json(), resuming, base_map);
+
+    if let Some(mut err) = resolve_err {
+        // Retain all cleanly resolved candidate documents (plus any prior draft
+        // entries) so a single bad edit in a multi-file batch never discards
+        // sibling files the caller already sent.
+        let mut staged: BTreeMap<PathBuf, DraftDocument> =
+            draft_base.map(|d| d.documents).unwrap_or_default();
+        for change in &resolved {
+            staged.insert(
+                change.path.clone(),
+                DraftDocument {
+                    path: change.path.clone(),
+                    text: change.text.clone(),
+                    base_version: change.version.clone(),
+                },
+            );
+        }
+        if !staged.is_empty()
+            && (resuming || resolved.len() > 1 || request.get("documents").is_some())
+            && let Some(saved) = session.set_compose_draft(staged)
+        {
+            attach_draft_error(session, &mut err, &saved);
+        }
+        return Err(err);
+    }
+
+    // Merge staged draft documents with the newly resolved patches while
+    // guarding against concurrent external modifications to untouched draft files.
+    let mut merged: Vec<StagedChange> = Vec::new();
+    if let Some(draft) = &draft_base {
+        for (path, doc) in &draft.documents {
+            if resolved.iter().any(|c| c.path == *path) {
+                continue;
+            }
+            let (_, current) = session.composed_document(path).map_err(|why| {
+                let mut refused = failure(why);
+                refused["path"] = json!(path.display().to_string());
+                refused["written"] = json!(false);
+                refused
+            })?;
+            let current_ver = current.as_deref().map(document_version).unwrap_or_default();
+            if current_ver != doc.base_version {
+                let mut refused = failure(format!(
+                    "`{}` changed in the store (version {}) since draft `{}` was staged (expected {}); re-read it or clear the draft with `draft: null`",
+                    path.display(),
+                    if current_ver.is_empty() {
+                        "none"
+                    } else {
+                        &current_ver
+                    },
+                    draft.id,
+                    if doc.base_version.is_empty() {
+                        "none (new)"
+                    } else {
+                        &doc.base_version
+                    }
+                ));
+                refused["path"] = json!(path.display().to_string());
+                refused["version"] = json!(current_ver);
+                refused["written"] = json!(false);
+                return Err(refused);
+            }
+            merged.push(StagedChange {
+                path: path.clone(),
+                text: doc.text.clone(),
+                version: doc.base_version.clone(),
+                edited: false,
+            });
+        }
+    }
+    merged.extend(resolved);
+    if merged.is_empty() {
+        return Err(failure("`compose` has no documents to write"));
+    }
+
+    let texts: Vec<(PathBuf, String)> = merged
         .iter()
         .map(|c| (c.path.clone(), c.text.clone()))
         .collect();
@@ -262,11 +495,25 @@ fn compose_documents(session: &mut Session, request: &Request, settle: bool) -> 
         let mut refused = diagnostic_json(&refusal.diagnostic);
         refused["path"] = json!(refusal.path.display().to_string());
         refused["written"] = json!(false);
-        if let Some(change) = changes.iter().find(|c| c.path == refusal.path) {
+        if let Some(change) = merged.iter().find(|c| c.path == refusal.path) {
             refused["version"] = json!(change.version);
             if change.edited {
                 refused["text"] = json!(change.text);
             }
+        }
+        let mut staged = BTreeMap::new();
+        for change in &merged {
+            staged.insert(
+                change.path.clone(),
+                DraftDocument {
+                    path: change.path.clone(),
+                    text: change.text.clone(),
+                    base_version: change.version.clone(),
+                },
+            );
+        }
+        if let Some(saved) = session.set_compose_draft(staged) {
+            attach_draft_error(session, &mut refused, &saved);
         }
         return Err(refused);
     }
@@ -287,7 +534,7 @@ fn compose_documents(session: &mut Session, request: &Request, settle: bool) -> 
         "version": scene,
         "path": root,
         "written": true,
-        "documents": changes.iter().map(|c| json!({ "path": c.path.display().to_string(), "version": document_version(&c.text) })).collect::<Vec<_>>(),
+        "documents": merged.iter().map(|c| json!({ "path": c.path.display().to_string(), "version": document_version(&c.text) })).collect::<Vec<_>>(),
     });
     if reset_applied {
         out["reset"] = json!(true);
@@ -375,29 +622,6 @@ fn edits_from_json(edits: &Json) -> Result<Vec<entelechy_scene::edit::Edit>, Jso
                     object.get(*key).map(|name| (*kind, name.as_str().unwrap_or("")))
                 })
                 .collect();
-            let [(kind, name)] = named.as_slice() else {
-                return Err(bad(
-                    "an edit names one thing: `node`, `output`, `param`, `require`, `input`, `kernel`, `struct`, `type`, `fn`, or `use`, and its name".into(),
-                ));
-            };
-            if name.is_empty() {
-                return Err(bad(format!("`{}` is a name", kind.keyword())));
-            }
-            let target = match object.get("member") {
-                None => Target::Statement {
-                    kind: *kind,
-                    name: (*name).to_owned(),
-                },
-                Some(member) if *kind == StatementKind::Node => Target::Member {
-                    node: (*name).to_owned(),
-                    member: member
-                        .as_str()
-                        .filter(|m| !m.is_empty())
-                        .ok_or_else(|| bad("`member` is a name".into()))?
-                        .to_owned(),
-                },
-                Some(_) => return Err(bad("only a node has members".into())),
-            };
             let text = match object.get("text") {
                 Some(Json::Null) => None,
                 Some(Json::String(text)) => Some(text.clone()),
@@ -405,6 +629,44 @@ fn edits_from_json(edits: &Json) -> Result<Vec<entelechy_scene::edit::Edit>, Jso
                 None => {
                     return Err(bad(
                         "`text` is what stands there from now on, or null to remove it".into(),
+                    ));
+                }
+            };
+            let target = match named.as_slice() {
+                [] => {
+                    if object.get("member").is_some() {
+                        return Err(bad("a `member` edit names its `node`".into()));
+                    }
+                    if text.is_none() {
+                        return Err(bad(
+                            "removal (`text`: null) must name the statement or node member to remove".into(),
+                        ));
+                    }
+                    Target::Declarations
+                }
+                [(kind, name)] => {
+                    if name.is_empty() {
+                        return Err(bad(format!("`{}` is a name", kind.keyword())));
+                    }
+                    match object.get("member") {
+                        None => Target::Statement {
+                            kind: *kind,
+                            name: (*name).to_owned(),
+                        },
+                        Some(member) if *kind == StatementKind::Node => Target::Member {
+                            node: (*name).to_owned(),
+                            member: member
+                                .as_str()
+                                .filter(|m| !m.is_empty())
+                                .ok_or_else(|| bad("`member` is a name".into()))?
+                                .to_owned(),
+                        },
+                        Some(_) => return Err(bad("only a node has members".into())),
+                    }
+                }
+                _ => {
+                    return Err(bad(
+                        "an edit names at most one target: `node`, `output`, `param`, `require`, `input`, `kernel`, `struct`, `type`, `fn`, or `use`".into(),
                     ));
                 }
             };

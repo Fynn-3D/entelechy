@@ -218,6 +218,7 @@ impl Session {
         match restored {
             Ok(report) => {
                 let docs = self.backing.docs_mut();
+                docs.compose_draft = None;
                 for id in &published {
                     if let Some(version) = self.runtime.kernel(id) {
                         docs.history.published(

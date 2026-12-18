@@ -5156,4 +5156,200 @@ kernel pair.prod@1 {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn refused_multi_document_compose_retains_draft_and_retries_with_single_file_edit() {
+        let (dir, mut session) = session("compose_draft_retry");
+        session.sync();
+
+        let doc_a = "fn base_val() -> Int { return 3; }\n";
+        let doc_b_broken = "\
+use \"a.ent\";
+fn helper() -> Int { return undefined_sym; }
+kernel draft.run@1 {
+    requires { field.write; }
+    output result: Rows<Int>;
+    compute { return base_val() + helper(); }
+}
+";
+        let scene_new = "\
+use \"kernels/b.ent\";
+node run: draft.run@1 { domain = 1; }
+output result <- run.result;
+";
+
+        // 1. Atomic multi-file compose fails in `kernels/b.ent`: nothing reaches disk,
+        //    but all three candidate documents stay staged in memory under `draft`.
+        let err = handle(
+            &mut session,
+            &json!({
+                "op": "compose",
+                "documents": [
+                    { "path": "kernels/a.ent", "text": doc_a },
+                    { "path": "kernels/b.ent", "text": doc_b_broken },
+                    { "text": scene_new }
+                ]
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(err["written"], false, "{err}");
+        assert!(!dir.join("kernels/a.ent").exists());
+        assert!(!dir.join("kernels/b.ent").exists());
+        let draft_id = err["draft"].as_str().expect("refusal carries draft id");
+        assert!(!draft_id.is_empty());
+        assert_eq!(
+            err["draft_documents"],
+            json!(["kernels/a.ent", "kernels/b.ent", "scene.esn"])
+        );
+
+        // 2. Patch ONLY `kernels/b.ent` using a declarative target-less upsert edit
+        //    directly on the staged draft text — no need to resend `a.ent` or `scene.esn`!
+        let ok = handle(
+            &mut session,
+            &json!({
+                "op": "compose",
+                "draft": draft_id,
+                "path": "kernels/b.ent",
+                "edits": [{
+                    "text": "fn extra() -> Int { return 4; }\nfn helper() -> Int { return extra(); }"
+                }]
+            }),
+        )
+        .unwrap();
+        assert_eq!(ok["written"], true, "{ok}");
+        assert!(dir.join("kernels/a.ent").exists());
+        assert!(dir.join("kernels/b.ent").exists());
+
+        let _ = handle(&mut session, &json!({ "op": "evaluate" })).unwrap();
+        let read = handle(
+            &mut session,
+            &json!({ "op": "read", "output": "result", "from": 0, "count": 1 }),
+        )
+        .unwrap();
+        assert_eq!(read["values"], json!([7]), "{read}");
+
+        // 3. Draft is automatically cleared once committed.
+        let gone =
+            handle(&mut session, &json!({ "op": "compose", "draft": draft_id })).unwrap_err();
+        assert!(
+            gone["message"]
+                .as_str()
+                .unwrap()
+                .contains("no compose draft is staged"),
+            "{gone}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refused_multi_document_compose_retains_valid_siblings_when_one_edit_fails() {
+        let (dir, mut session) = session("compose_draft_partial");
+        session.sync();
+
+        let good_kernel = "\
+kernel sibling.one@1 {
+    requires { field.write; }
+    output result: Rows<Int>;
+    compute { return 42; }
+}
+";
+        // `kernels/good.ent` resolves cleanly while `scene.esn` has a bad removal edit.
+        let err = handle(
+            &mut session,
+            &json!({
+                "op": "compose",
+                "documents": [
+                    { "path": "kernels/good.ent", "text": good_kernel },
+                    { "edits": [{ "node": "does_not_exist", "text": null }] }
+                ]
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(err["written"], false, "{err}");
+        assert!(!dir.join("kernels/good.ent").exists());
+        assert_eq!(err["draft_documents"], json!(["kernels/good.ent"]));
+
+        // Resume active draft via `draft: true` and send only the fixed scene edits.
+        let ok = handle(
+            &mut session,
+            &json!({
+                "op": "compose",
+                "draft": true,
+                "edits": [{
+                    "text": "use \"kernels/good.ent\";\nnode answer: sibling.one@1 { domain = 1; }\noutput result <- answer.result;"
+                }]
+            }),
+        )
+        .unwrap();
+        assert_eq!(ok["written"], true, "{ok}");
+        let _ = handle(&mut session, &json!({ "op": "evaluate" })).unwrap();
+        let read = handle(
+            &mut session,
+            &json!({ "op": "read", "output": "result", "from": 0, "count": 1 }),
+        )
+        .unwrap();
+        assert_eq!(read["values"], json!([42]), "{read}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compose_draft_guards_external_edits_isolates_plain_compose_and_clears() {
+        let (dir, mut session) = session("compose_draft_guards");
+        session.sync();
+
+        let err = handle(
+            &mut session,
+            &json!({
+                "op": "compose",
+                "documents": [
+                    { "path": "kernels/ok.ent", "text": "fn k() -> Int { return 1; }\n" },
+                    { "text": "use \"kernels/ok.ent\";\nnode broken: missing.k@1 {}\noutput result <- broken.result;\n" }
+                ]
+            }),
+        )
+        .unwrap_err();
+        let draft_id = err["draft"].as_str().unwrap().to_owned();
+
+        // Wrong draft id is refused and echoes the active draft id.
+        let wrong = handle(
+            &mut session,
+            &json!({ "op": "compose", "draft": "deadbeef" }),
+        )
+        .unwrap_err();
+        assert_eq!(wrong["draft"], draft_id, "{wrong}");
+
+        // External disk edit to a staged untouched file blocks stale draft resume.
+        let scene_path = dir.join("scene.esn");
+        let original = std::fs::read_to_string(&scene_path).unwrap();
+        std::fs::write(&scene_path, format!("// external edit\n{original}")).unwrap();
+        let stale = handle(
+            &mut session,
+            &json!({
+                "op": "compose",
+                "draft": draft_id,
+                "path": "kernels/ok.ent",
+                "text": "fn k() -> Int { return 2; }\n"
+            }),
+        )
+        .unwrap_err();
+        assert!(
+            stale["message"]
+                .as_str()
+                .unwrap()
+                .contains("changed in the store"),
+            "{stale}"
+        );
+
+        // Explicit discard with `draft: null` clears it cleanly.
+        let cleared = handle(&mut session, &json!({ "op": "compose", "draft": null })).unwrap();
+        assert_eq!(cleared["draft_cleared"], true);
+        assert_eq!(cleared["written"], false);
+        let cleared_again =
+            handle(&mut session, &json!({ "op": "compose", "draft": null })).unwrap();
+        assert_eq!(cleared_again["draft_cleared"], false);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
