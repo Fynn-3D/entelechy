@@ -16,9 +16,9 @@ categories.workspace = true
 doctest = false
 
 [dependencies]
-entelechy-rules = { version = "0.1.0", path = "../../core/rules" }
-entelechy-abi = { version = "0.1.0", path = "../../core/abi" }
-entelechy-ir = { version = "0.1.0", path = "../../core/ir" }
+entelechy-rules = { version = "0.2.0", path = "../../core/rules" }
+entelechy-abi = { version = "0.2.0", path = "../../core/abi" }
+entelechy-ir = { version = "0.2.0", path = "../../core/ir" }
 
 [lints]
 workspace = true

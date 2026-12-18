@@ -34,18 +34,18 @@ documents = [
 ]
 
 [dependencies]
-entelechy-compiler = { version = "0.1.0", path = "../../frontend/compiler", optional = true }
-entelechy-language = { version = "0.1.0", path = "../../frontend/language", optional = true }
-entelechy-ir = { version = "0.1.0", path = "../../core/ir", optional = true }
-entelechy-graph = { version = "0.1.0", path = "../../core/graph", optional = true }
-entelechy-scene = { version = "0.1.0", path = "../../frontend/scene", optional = true }
-entelechy-kernel = { version = "0.1.0", path = "../../core/kernel", optional = true }
-entelechy-rules = { version = "0.1.0", path = "../../core/rules", optional = true }
-entelechy-formats = { version = "0.1.0", path = "../../interface/formats", optional = true }
-entelechy-capsule = { version = "0.1.0", path = "../../interface/capsule", optional = true }
+entelechy-compiler = { version = "0.2.0", path = "../../frontend/compiler", optional = true }
+entelechy-language = { version = "0.2.0", path = "../../frontend/language", optional = true }
+entelechy-ir = { version = "0.2.0", path = "../../core/ir", optional = true }
+entelechy-graph = { version = "0.2.0", path = "../../core/graph", optional = true }
+entelechy-scene = { version = "0.2.0", path = "../../frontend/scene", optional = true }
+entelechy-kernel = { version = "0.2.0", path = "../../core/kernel", optional = true }
+entelechy-rules = { version = "0.2.0", path = "../../core/rules", optional = true }
+entelechy-formats = { version = "0.2.0", path = "../../interface/formats", optional = true }
+entelechy-capsule = { version = "0.2.0", path = "../../interface/capsule", optional = true }
 # A font node's font, read as the importer reads one; its other readers
 # (audio, models, pictures) left out.
-entelechy-import = { version = "0.1.0", path = "../../interface/import", default-features = false, optional = true }
+entelechy-import = { version = "0.2.0", path = "../../interface/import", default-features = false, optional = true }
 
 [lints]
 workspace = true

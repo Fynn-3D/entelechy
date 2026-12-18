@@ -16,11 +16,11 @@ categories.workspace = true
 doctest = false
 
 [dependencies]
-entelechy-abi = { version = "0.1.0", path = "../../core/abi" }
-entelechy-ir = { version = "0.1.0", path = "../../core/ir" }
-entelechy-language = { version = "0.1.0", path = "../../frontend/language" }
-entelechy-compiler = { version = "0.1.0", path = "../../frontend/compiler" }
-entelechy-graph = { version = "0.1.0", path = "../../core/graph" }
+entelechy-abi = { version = "0.2.0", path = "../../core/abi" }
+entelechy-ir = { version = "0.2.0", path = "../../core/ir" }
+entelechy-language = { version = "0.2.0", path = "../../frontend/language" }
+entelechy-compiler = { version = "0.2.0", path = "../../frontend/compiler" }
+entelechy-graph = { version = "0.2.0", path = "../../core/graph" }
 
 [lints]
 workspace = true

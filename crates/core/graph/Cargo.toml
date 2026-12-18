@@ -23,9 +23,9 @@ default = ["specialize"]
 specialize = []
 
 [dependencies]
-entelechy-kernel = { version = "0.1.0", path = "../../core/kernel" }
-entelechy-ir = { version = "0.1.0", path = "../../core/ir" }
-entelechy-abi = { version = "0.1.0", path = "../../core/abi" }
+entelechy-kernel = { version = "0.2.0", path = "../../core/kernel" }
+entelechy-ir = { version = "0.2.0", path = "../../core/ir" }
+entelechy-abi = { version = "0.2.0", path = "../../core/abi" }
 
 [lints]
 workspace = true

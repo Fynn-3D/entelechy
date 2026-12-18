@@ -15,11 +15,11 @@ categories.workspace = true
 doctest = false
 
 [dependencies]
-entelechy-abi = { version = "0.1.0", path = "../../core/abi" }
-entelechy-ir = { version = "0.1.0", path = "../../core/ir" }
-entelechy-graph = { version = "0.1.0", path = "../../core/graph", default-features = false }
-entelechy-formats = { version = "0.1.0", path = "../formats" }
-entelechy-pq = { version = "0.1.0", path = "../pq" }
+entelechy-abi = { version = "0.2.0", path = "../../core/abi" }
+entelechy-ir = { version = "0.2.0", path = "../../core/ir" }
+entelechy-graph = { version = "0.2.0", path = "../../core/graph", default-features = false }
+entelechy-formats = { version = "0.2.0", path = "../formats" }
+entelechy-pq = { version = "0.2.0", path = "../pq" }
 
 [lints]
 workspace = true

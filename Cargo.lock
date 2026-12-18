@@ -942,7 +942,7 @@ checksum = "66b7e2430c6dff6a955451e2cfc438f09cea1965a9d6f87f7e3b90decc014099"
 
 [[package]]
 name = "entelechy"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "entelechy-compiler",
  "entelechy-conformance",
@@ -961,14 +961,14 @@ dependencies = [
 
 [[package]]
 name = "entelechy-abi"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "entelechy-host",
 ]
 
 [[package]]
 name = "entelechy-capsule"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "entelechy-abi",
  "entelechy-formats",
@@ -979,7 +979,7 @@ dependencies = [
 
 [[package]]
 name = "entelechy-compiler"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "entelechy-ir",
  "entelechy-language",
@@ -987,7 +987,7 @@ dependencies = [
 
 [[package]]
 name = "entelechy-conformance"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "entelechy-abi",
  "entelechy-ir",
@@ -996,7 +996,7 @@ dependencies = [
 
 [[package]]
 name = "entelechy-cpu"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "entelechy-abi",
  "entelechy-compiler",
@@ -1007,7 +1007,7 @@ dependencies = [
 
 [[package]]
 name = "entelechy-documents"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "entelechy-capsule",
  "entelechy-compiler",
@@ -1023,7 +1023,7 @@ dependencies = [
 
 [[package]]
 name = "entelechy-export"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "entelechy-capsule",
  "entelechy-formats",
@@ -1035,7 +1035,7 @@ dependencies = [
 
 [[package]]
 name = "entelechy-ffi"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "entelechy-abi",
  "entelechy-gpu",
@@ -1053,14 +1053,14 @@ dependencies = [
 
 [[package]]
 name = "entelechy-formats"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "entelechy-host",
 ]
 
 [[package]]
 name = "entelechy-gpu"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "entelechy-abi",
  "entelechy-compiler",
@@ -1079,7 +1079,7 @@ dependencies = [
 
 [[package]]
 name = "entelechy-graph"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "entelechy-abi",
  "entelechy-ir",
@@ -1088,11 +1088,11 @@ dependencies = [
 
 [[package]]
 name = "entelechy-host"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "entelechy-import"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "entelechy-formats",
  "entelechy-host",
@@ -1104,14 +1104,14 @@ dependencies = [
 
 [[package]]
 name = "entelechy-ir"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "entelechy-abi",
 ]
 
 [[package]]
 name = "entelechy-jit"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",
@@ -1128,7 +1128,7 @@ dependencies = [
 
 [[package]]
 name = "entelechy-kernel"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "entelechy-abi",
  "entelechy-ir",
@@ -1137,14 +1137,14 @@ dependencies = [
 
 [[package]]
 name = "entelechy-language"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "entelechy-abi",
 ]
 
 [[package]]
 name = "entelechy-player"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arboard",
  "cpal",
@@ -1164,14 +1164,14 @@ dependencies = [
 
 [[package]]
 name = "entelechy-pq"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "entelechy-ir",
 ]
 
 [[package]]
 name = "entelechy-protocol"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "entelechy-compiler",
  "entelechy-formats",
@@ -1187,7 +1187,7 @@ dependencies = [
 
 [[package]]
 name = "entelechy-rules"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "entelechy-abi",
  "entelechy-ir",
@@ -1195,7 +1195,7 @@ dependencies = [
 
 [[package]]
 name = "entelechy-scene"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "entelechy-abi",
  "entelechy-compiler",
@@ -1206,7 +1206,7 @@ dependencies = [
 
 [[package]]
 name = "entelechy-session"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "entelechy-abi",
  "entelechy-capsule",
@@ -1230,7 +1230,7 @@ dependencies = [
 
 [[package]]
 name = "entelechy-std-packages"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "enumflags2"
@@ -4384,7 +4384,7 @@ checksum = "b9cc00251562a284751c9973bace760d86c0276c471b4be569fe6b068ee97a56"
 
 [[package]]
 name = "xtask"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "entelechy-capsule",
  "entelechy-documents",

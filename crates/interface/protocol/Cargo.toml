@@ -16,15 +16,15 @@ categories.workspace = true
 doctest = false
 
 [dependencies]
-entelechy-session = { version = "0.1.0", path = "../../interface/session" }
-entelechy-formats = { version = "0.1.0", path = "../../interface/formats" }
-entelechy-compiler = { version = "0.1.0", path = "../../frontend/compiler" }
-entelechy-graph = { version = "0.1.0", path = "../../core/graph" }
-entelechy-ir = { version = "0.1.0", path = "../../core/ir" }
-entelechy-language = { version = "0.1.0", path = "../../frontend/language" }
-entelechy-scene = { version = "0.1.0", path = "../../frontend/scene" }
-entelechy-kernel = { version = "0.1.0", path = "../../core/kernel" }
-entelechy-rules = { version = "0.1.0", path = "../../core/rules" }
+entelechy-session = { version = "0.2.0", path = "../../interface/session" }
+entelechy-formats = { version = "0.2.0", path = "../../interface/formats" }
+entelechy-compiler = { version = "0.2.0", path = "../../frontend/compiler" }
+entelechy-graph = { version = "0.2.0", path = "../../core/graph" }
+entelechy-ir = { version = "0.2.0", path = "../../core/ir" }
+entelechy-language = { version = "0.2.0", path = "../../frontend/language" }
+entelechy-scene = { version = "0.2.0", path = "../../frontend/scene" }
+entelechy-kernel = { version = "0.2.0", path = "../../core/kernel" }
+entelechy-rules = { version = "0.2.0", path = "../../core/rules" }
 serde_json = "1"
 
 [lints]

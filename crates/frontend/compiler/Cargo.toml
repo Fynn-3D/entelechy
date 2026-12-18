@@ -16,8 +16,8 @@ categories.workspace = true
 doctest = false
 
 [dependencies]
-entelechy-language = { version = "0.1.0", path = "../../frontend/language" }
-entelechy-ir = { version = "0.1.0", path = "../../core/ir" }
+entelechy-language = { version = "0.2.0", path = "../../frontend/language" }
+entelechy-ir = { version = "0.2.0", path = "../../core/ir" }
 
 [lints]
 workspace = true

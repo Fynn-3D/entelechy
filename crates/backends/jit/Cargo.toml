@@ -22,9 +22,9 @@ doctest = false
 wasm-host = []
 
 [dependencies]
-entelechy-rules = { version = "0.1.0", path = "../../core/rules" }
-entelechy-abi = { version = "0.1.0", path = "../../core/abi" }
-entelechy-ir = { version = "0.1.0", path = "../../core/ir" }
+entelechy-rules = { version = "0.2.0", path = "../../core/rules" }
+entelechy-abi = { version = "0.2.0", path = "../../core/abi" }
+entelechy-ir = { version = "0.2.0", path = "../../core/ir" }
 
 # Cranelift makes native code; on WebAssembly the JIT writes WebAssembly
 # itself.

@@ -25,9 +25,9 @@ dx12 = ["wgpu/dx12"]
 metal = ["wgpu/metal"]
 
 [dependencies]
-entelechy-rules = { version = "0.1.0", path = "../../core/rules" }
-entelechy-abi = { version = "0.1.0", path = "../../core/abi" }
-entelechy-ir = { version = "0.1.0", path = "../../core/ir" }
+entelechy-rules = { version = "0.2.0", path = "../../core/rules" }
+entelechy-abi = { version = "0.2.0", path = "../../core/abi" }
+entelechy-ir = { version = "0.2.0", path = "../../core/ir" }
 pollster = "0.4"
 
 # `std` keeps wgpu error scopes thread-local, so the preparation worker and

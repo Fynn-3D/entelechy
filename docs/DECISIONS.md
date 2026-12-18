@@ -865,3 +865,19 @@ two-stage Multiverse × Adjoint orchestration in
 [session solve](../crates/interface/session/src/session/solve.rs),
 zero-copy CoW helpers in [multiverse](../crates/interface/session/src/multiverse.rs),
 and protocol wiring in [protocol solve](../crates/interface/protocol/src/solve.rs).
+
+## Temporary browser WebGPU workarounds
+
+Two runtime guards exist strictly to work around browser WebGPU driver/compiler
+bugs and should be retired once upstream browsers fix them:
+
+- **Dynamic prefix passes on browser WebGPU (`GpuBackend::declines`).** Chrome's
+  WebGPU on Apple GPUs intermittently loses the device (Metal insufficient
+  memory) when executing prefix passes over counts that vary frame to frame;
+  browser sessions decline prefix passes on the GPU and run them on the CPU/JIT
+  instead ([`crates/backends/gpu/src/lib.rs`](../crates/backends/gpu/src/lib.rs)).
+- **Long runtime-counted builder loops (`entelechy_ir::carried_builders`).**
+  With Chrome WebGPU robustness enabled, a long builder holding a
+  runtime-counted loop miscomputes; `prepare_kernel` rewrites it as a loop
+  carrying its array before emitting WGSL
+  ([`crates/backends/gpu/src/prepare.rs`](../crates/backends/gpu/src/prepare.rs)).

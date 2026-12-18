@@ -31,8 +31,8 @@ models = ["dep:serde_json"]
 vector = ["dep:usvg"]
 
 [dependencies]
-entelechy-formats = { version = "0.1.0", path = "../../interface/formats" }
-entelechy-host = { version = "0.1.0", path = "../../core/host" }
+entelechy-formats = { version = "0.2.0", path = "../../interface/formats" }
+entelechy-host = { version = "0.2.0", path = "../../core/host" }
 serde_json = { version = "1", optional = true }
 # Lossy and compressed audio: a decoder is not worth writing again. Only
 # the interface layer and the two backends' machines take dependencies;

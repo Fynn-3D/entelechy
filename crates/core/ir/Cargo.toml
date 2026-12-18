@@ -16,7 +16,7 @@ categories.workspace = true
 doctest = false
 
 [dependencies]
-entelechy-abi = { version = "0.1.0", path = "../../core/abi" }
+entelechy-abi = { version = "0.2.0", path = "../../core/abi" }
 
 [lints]
 workspace = true
