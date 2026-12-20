@@ -1636,3 +1636,117 @@ fn pure_mcp_entc_v2_closed_loop_keygen_pack_live_fork_refold_unfold_and_no_sourc
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn capsule_pack_from_attached_memory_stage_works_end_to_end() {
+    use entelechy_session::Store;
+    use std::sync::Arc;
+
+    let dir = temp_dir("mcp-attached-capsule");
+    let key_path = dir.join("creator.pqkey");
+    let out_capsule = dir.join("nested/stage_world.entc");
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let addr = entelechy_protocol::listen(
+        "127.0.0.1:0",
+        tx,
+        entelechy_protocol::websocket::Origins::default(),
+    )
+    .expect("listen attached stage server");
+    let server_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_flag = Arc::clone(&server_stop);
+    let server_thread = std::thread::spawn(move || {
+        let base = Arc::new(entelechy_session::Disk::default());
+        let kept = Arc::new(entelechy_session::Kept::new(base));
+        let stage = PathBuf::from("__stage_capsule_test__/scene.esn");
+        kept.write(
+            &stage,
+            b"kernel stage.void@1 {\n requires { field.write; }\n output result: Image;\n compute { return vec4(0.0, 0.0, 0.0, 1.0); }\n}\nnode p: stage.void@1 { domain = vec2(4, 4); }\noutput result <- p.result;\n",
+        )
+        .unwrap();
+        let runtime = entelechy_session::Warm::open("cpu", entelechy_session::Limits::default())
+            .unwrap()
+            .runtime();
+        let mut session = entelechy_session::Session::open_in(kept, &stage, None, runtime);
+        session.sync();
+        while !stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
+            match rx.recv_timeout(std::time::Duration::from_millis(20)) {
+                Ok(incoming) => {
+                    let _ = entelechy_protocol::answer(&mut session, incoming);
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    });
+
+    let mut mcp = McpProc::spawn(&[]);
+    mcp.request(
+        "initialize",
+        json!({ "protocolVersion": "2025-06-18", "capabilities": {} }),
+    );
+    mcp.notify("notifications/initialized");
+
+    let kg = mcp.call_tool(
+        "capsule",
+        json!({ "action": "keygen", "out": key_path.to_str().unwrap() }),
+    );
+    assert!(kg.get("isError").is_none(), "keygen failed: {kg}");
+
+    let attached = mcp.call_tool("attach", json!({ "address": addr.to_string() }));
+    assert!(
+        attached.get("isError").is_none(),
+        "attach failed: {attached}"
+    );
+
+    let composed = mcp.call_tool(
+        "compose",
+        json!({
+            "documents": [
+                {
+                    "path": "kernels/glow.ent",
+                    "text": "kernel stage.glow@1 {\n    requires { field.write; }\n    output result: Image;\n    compute { return vec4(0.2, 0.8, 0.95, 1.0); }\n}\n"
+                },
+                {
+                    "text": "use \"kernels/glow.ent\";\nnode pic: stage.glow@1 { domain = vec2(8, 8); }\noutput result <- pic.result;\n"
+                }
+            ]
+        }),
+    );
+    assert!(
+        composed.get("isError").is_none(),
+        "compose failed: {composed}"
+    );
+
+    let packed = mcp.call_tool(
+        "capsule",
+        json!({
+            "action": "pack",
+            "key": key_path.to_str().unwrap(),
+            "out": out_capsule.to_str().unwrap(),
+            "title": "Attached Stage Glow",
+            "include_sources": true,
+            "include_proofs": true,
+        }),
+    );
+    assert!(
+        packed.get("isError").is_none(),
+        "attached capsule pack failed: {packed}"
+    );
+    let sc = &packed["structuredContent"];
+    assert_eq!(sc["verified"], true);
+    assert_eq!(sc["zero_trust"], true);
+    assert_eq!(sc["capsule"]["title"], "Attached Stage Glow");
+    assert_eq!(sc["capsule"]["forkable"], true);
+    assert_eq!(sc["capsule"]["source_count"], 2);
+    assert!(out_capsule.is_file());
+
+    let ver = mcp.call_tool("verify", json!({ "target": out_capsule.to_str().unwrap() }));
+    assert!(ver.get("isError").is_none(), "verify failed: {ver}");
+    assert_eq!(ver["structuredContent"]["verified"], true);
+
+    mcp.finish();
+    server_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = server_thread.join();
+    let _ = std::fs::remove_dir_all(&dir);
+}

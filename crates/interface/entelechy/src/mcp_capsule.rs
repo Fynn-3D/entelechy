@@ -396,12 +396,29 @@ impl LocalMcpHost {
                         .unwrap_or("scene.esn");
                     let root_clean =
                         clean_source_path(root_rel).map_err(|m| json!({ "message": m }))?;
-                    let base_dir = std::env::temp_dir()
-                        .join(format!("entelechy-mcp-pack-{}", std::process::id()));
+                    let memory_backed = snap
+                        .get("memory_backed")
+                        .and_then(Json::as_bool)
+                        .unwrap_or(true);
+                    let disk_home = (!memory_backed)
+                        .then(|| {
+                            snap.get("root")
+                                .and_then(Json::as_str)
+                                .and_then(|s| Path::new(s).parent())
+                                .filter(|p| p.is_dir())
+                                .map(Path::to_path_buf)
+                        })
+                        .flatten();
+                    let base_dir = disk_home.unwrap_or_else(|| PathBuf::from("__mcp_pack__"));
                     let kept = Arc::new(Kept::new(self.base_options.store()));
+                    let mut written_docs = 0usize;
                     if let Some(arr) = snap.get("documents").and_then(Json::as_array) {
                         for doc in arr {
-                            let Some(rel) = doc.get("relative").and_then(Json::as_str) else {
+                            let Some(rel) = doc
+                                .get("path")
+                                .or_else(|| doc.get("relative"))
+                                .and_then(Json::as_str)
+                            else {
                                 continue;
                             };
                             let Some(text) = doc.get("text").and_then(Json::as_str) else {
@@ -412,11 +429,21 @@ impl LocalMcpHost {
                             let dest = base_dir.join(&clean);
                             Store::write(kept.as_ref(), &dest, text.as_bytes())
                                 .map_err(|e| json!({ "message": format!("{clean}: {e}") }))?;
+                            written_docs += 1;
                         }
+                    }
+                    if written_docs == 0 {
+                        return Err(json!({
+                            "message": "attached session returned no packable source documents (cannot pack a read-only `--no-source` capsule)",
+                        }));
                     }
                     if let Some(arr) = snap.get("editable_inputs").and_then(Json::as_array) {
                         for doc in arr {
-                            let Some(rel) = doc.get("relative").and_then(Json::as_str) else {
+                            let Some(rel) = doc
+                                .get("path")
+                                .or_else(|| doc.get("relative"))
+                                .and_then(Json::as_str)
+                            else {
                                 continue;
                             };
                             let Some(text) = doc.get("text").and_then(Json::as_str) else {
