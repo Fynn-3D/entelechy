@@ -60,6 +60,7 @@ fn main() -> ExitCode {
         Some("trace") => trace(&args[1..]),
         Some("keygen") => entelechy::pq_cmd::keygen(&args[1..]),
         Some("capsule") => entelechy::pq_cmd::capsule(&args[1..]),
+        Some("unfold") => entelechy::pq_cmd::unfold(&args[1..]),
         Some("verify") => entelechy::pq_cmd::verify(&args[1..]),
         Some("install") => entelechy::pq_cmd::install(&args[1..]),
         Some("attest") => entelechy::pq_cmd::attest(&args[1..]),
@@ -977,17 +978,38 @@ fn serve(args: &[String]) -> Result<(), String> {
         }
     }
     // Allowances come from whoever started the server, never from a
-    // client.
-    let mut session = options.open("jit")?;
+    // client. When the target is a `.entc` capsule (`local`, `ent://`, or
+    // `http(s)://`), verify and mount it under zero-trust bounds (auto-forking
+    // signed sources into an in-memory CoW overlay when forkable).
+    let capsule_target = options
+        .scene
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned())
+        .filter(|s| entelechy_session::capsule::transport::WorldUri::is_capsule_target(s));
+    let mut session = if let Some(target) = capsule_target {
+        let opened = entelechy_session::capsule::open_capsule_target(
+            &target,
+            &options,
+            "jit",
+            entelechy_session::capsule::CapsuleForkMode::Auto,
+        )?;
+        for warning in &opened.warnings {
+            eprintln!("warning: {warning}");
+        }
+        opened.session
+    } else {
+        let mut session = options.open("jit")?;
+        // Reads are held to the scene's documents' directories and the
+        // allowances.
+        session.restrict_reads()?;
+        report_events(&session.sync());
+        session
+    };
     let _watch = entelechy_session::watch::watch(session.progress());
     // What only shows is shown from the processor while the device's
     // compiler builds it.
     session.show_while_building(true);
     session.set_window(window);
-    // Reads are held to the scene's documents' directories and the
-    // allowances.
-    session.restrict_reads()?;
-    report_events(&session.sync());
     session.set_background(true);
     if session.runtime().has_device() {
         session.set_clocked(true);

@@ -270,23 +270,31 @@ impl Session {
     /// The scene's font nodes, every level's: each the externals its
     /// glyphs, outlines and metrics are in, and where its codes come from.
     pub fn fonts(&self) -> &[entelechy_scene::FontNode] {
-        &self.backing.docs().scene.files().fonts
+        self.backing
+            .try_docs()
+            .map_or(&[], |docs| &docs.scene.files().fonts)
     }
 
     /// The outputs the scene gives Host devices (`to sound`, `to pointer`,
     /// ...), one a device.
     pub fn devices(&self) -> &[entelechy_scene::Present] {
-        &self.backing.docs().scene.files().presented
+        self.backing
+            .try_docs()
+            .map_or(&[], |docs| &docs.scene.files().presented)
     }
 
     /// The scene's files nodes, at every level.
     pub fn file_nodes(&self) -> &[entelechy_scene::FilesNode] {
-        &self.backing.docs().scene.files().file_nodes
+        self.backing
+            .try_docs()
+            .map_or(&[], |docs| &docs.scene.files().file_nodes)
     }
 
     /// The scene's fields nodes, at every level.
     pub fn field_nodes(&self) -> &[entelechy_scene::FieldsNode] {
-        &self.backing.docs().scene.files().field_nodes
+        self.backing
+            .try_docs()
+            .map_or(&[], |docs| &docs.scene.files().field_nodes)
     }
 
     /// The scene document (empty path for compiled bundle/capsule sessions).
@@ -301,9 +309,10 @@ impl Session {
     /// before a scene loads, which holds any name.
     pub fn param_type(&mut self, name: &str) -> Result<Option<String>, String> {
         self.settle_lowering();
-        self.backing
-            .docs()
-            .scene
+        let Some(docs) = self.backing.try_docs() else {
+            return Ok(None);
+        };
+        docs.scene
             .declared_param(name)
             .map(|param| param.map(|param| param.ty.to_string()))
     }

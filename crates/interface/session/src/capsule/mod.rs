@@ -336,6 +336,169 @@ pub fn materialize_fork_overlay(
     Ok((kept, root_scene))
 }
 
+/// How [`open_capsule_target`] and [`open_verified_capsule_session`] should
+/// mount a verified `.entc` World Capsule into a live [`Session`].
+#[cfg(feature = "documents")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CapsuleForkMode {
+    /// If the capsule carries signed sources, open them in a zero-disk-touch
+    /// in-memory Copy-on-Write [`crate::Kept`] overlay (ready for live editing,
+    /// `compose`, `publish`, `trial`, `grad`, and re-folding with parent
+    /// lineage); fall back to the compiled zero-trust [`Bundle`] if the capsule
+    /// is `--no-source` or if a live source fork needs an uninstalled package
+    /// or baked binary asset.
+    Auto,
+    /// Always open the compiled zero-trust [`Bundle`] directly (read-only
+    /// playback / inspection without recompiling sources).
+    BundleOnly,
+    /// Require signed sources and mount them into a live in-memory overlay;
+    /// return an error when the capsule is `--no-source` or fails to load.
+    RequireFork,
+}
+
+/// A live [`Session`] opened from a verified Post-Quantum `.entc` capsule.
+#[cfg(feature = "documents")]
+pub struct OpenedCapsuleSession {
+    /// Live session (either forked into an in-memory `Kept` overlay or running
+    /// the compiled zero-trust `Bundle` directly).
+    pub session: Session,
+    /// Verified Post-Quantum provenance, capability manifest, proofs, and
+    /// `.entpkg` dependency lineage of the source capsule.
+    pub trust: CapsuleTrust,
+    /// `true` when opened as a writable in-memory CoW overlay forked from the
+    /// capsule's signed sources (`session.forked_from()` carries the parent
+    /// `world_hash`); `false` when running the compiled bundle directly.
+    pub forked_overlay: bool,
+    /// Non-fatal diagnostics (for example, an `Auto` fallback from source fork
+    /// to compiled bundle when an optional package is not installed locally).
+    pub warnings: Vec<String>,
+}
+
+/// Fetches, verifies, enforces [`SandboxPolicy::zero_trust`], caches in the
+/// local `ent://` CAS, and opens a `.entc` capsule (local file, `ent://<hash>`,
+/// or `http(s)://...`) into a live [`Session`].
+#[cfg(feature = "documents")]
+pub fn open_capsule_target(
+    target: &str,
+    options: &crate::SessionOptions,
+    default_backend: &str,
+    fork_mode: CapsuleForkMode,
+) -> Result<OpenedCapsuleSession, String> {
+    let uri = transport::WorldUri::parse(target)?;
+    let bytes = match transport::fetch_capsule(&uri)? {
+        transport::FetchOutcome::Ready(bytes) => bytes,
+        transport::FetchOutcome::PaymentRequired(challenge) => return Err(challenge.summary()),
+    };
+    let verified = Capsule::verify(&bytes)?;
+    let _ = transport::cache_put(&verified, &bytes);
+    open_verified_capsule_session(verified, options, default_backend, fork_mode)
+}
+
+/// Enforces [`SandboxPolicy::zero_trust`] on an already-verified
+/// [`VerifiedCapsule`] and opens it into a live [`Session`] according to
+/// `fork_mode`.
+#[cfg(feature = "documents")]
+pub fn open_verified_capsule_session(
+    mut verified: VerifiedCapsule,
+    options: &crate::SessionOptions,
+    default_backend: &str,
+    fork_mode: CapsuleForkMode,
+) -> Result<OpenedCapsuleSession, String> {
+    let policy = SandboxPolicy::zero_trust();
+    let clamped = enforce_limits(&policy, &mut verified, options.limits)?;
+    let backend = options.backend.as_deref().unwrap_or(default_backend);
+
+    let wants_fork = match fork_mode {
+        CapsuleForkMode::BundleOnly => false,
+        CapsuleForkMode::Auto => !verified.sources.is_empty(),
+        CapsuleForkMode::RequireFork => {
+            if verified.sources.is_empty() {
+                return Err(format!(
+                    "capsule `{}` (ent://{}) was packed with `--no-source` and carries no signed source documents to fork",
+                    verified.trust.title,
+                    verified.trust.world_hash_short()
+                ));
+            }
+            true
+        }
+    };
+
+    let mut warnings = Vec::new();
+    if wants_fork {
+        let fork_attempt = (|| -> Result<Session, String> {
+            let mut fork_opts = options.clone();
+            fork_opts.limits = clamped;
+            // Untrusted capsules never inherit ambient filesystem/clipboard
+            // allowances from the caller's environment.
+            fork_opts.allow.clear();
+            let (kept, root_scene) = materialize_fork_overlay(
+                &verified.sources,
+                verified.trust.world_hash,
+                Some(&verified.trust.title),
+                fork_opts.store(),
+            )?;
+            fork_opts.scene = Some(root_scene);
+            let runtime = Session::runtime_for(backend, clamped)?;
+            let mut session = fork_opts.open_over_in(runtime, kept)?;
+            session.start_from_nothing_saved();
+            session.set_forked_from(Some(verified.trust.world_hash));
+            session.restrict_reads()?;
+            let events = session.sync();
+            let mut rejections = Vec::new();
+            for event in &events {
+                match event {
+                    crate::Event::SceneRejected(err) => rejections.push(err.to_string()),
+                    crate::Event::Rejected { path, error } => {
+                        rejections.push(format!("{}: {error}", path.display()));
+                    }
+                    _ => {}
+                }
+            }
+            if !rejections.is_empty() {
+                return Err(rejections.join("; "));
+            }
+            if session.graph().is_none() {
+                return Err("forked capsule scene did not load".to_owned());
+            }
+            Ok(session)
+        })();
+
+        match fork_attempt {
+            Ok(session) => {
+                return Ok(OpenedCapsuleSession {
+                    session,
+                    trust: verified.trust,
+                    forked_overlay: true,
+                    warnings,
+                });
+            }
+            Err(why) if fork_mode == CapsuleForkMode::RequireFork => return Err(why),
+            Err(why) => {
+                warnings.push(format!(
+                    "opened compiled zero-trust bundle (read-only) because live source fork failed: {why}"
+                ));
+            }
+        }
+    }
+
+    let trust = verified.trust.clone();
+    let loaded = Session::open_verified_capsule(
+        verified,
+        backend,
+        clamped,
+        entelechy_gpu::Wait::blocking(),
+        false,
+        &policy,
+    )?;
+    warnings.extend(loaded.said);
+    Ok(OpenedCapsuleSession {
+        session: loaded.session,
+        trust,
+        forked_overlay: false,
+        warnings,
+    })
+}
+
 #[cfg(feature = "documents")]
 fn sanitize_fork_slug(raw: &str) -> String {
     raw.chars()
@@ -762,5 +925,64 @@ output main <- img.out;
         tampered[20] ^= 0x01;
         assert!(Capsule::seal_encoded(&tampered, &sig).is_err());
         assert!(Capsule::seal_encoded(&sealed, &sig).is_err());
+    }
+
+    #[test]
+    fn open_verified_capsule_session_auto_forks_editable_overlay_and_handles_no_source() {
+        let mut src_session = sample_scene_session();
+        let kp = PqKeyPair::from_seed(SuiteId::MlDsa65, &[0x55; 48]);
+
+        // 1. Forkable capsule opens directly into an editable in-memory overlay with parent lineage.
+        let forkable_wire = src_session
+            .pack_capsule(Some("Forkable Capsule"), None, true, true, Vec::new(), &kp)
+            .expect("pack forkable")
+            .encode();
+        let verified = Capsule::verify(&forkable_wire).expect("verify forkable");
+        let parent_hash = verified.trust.world_hash;
+        let opts = crate::SessionOptions::default();
+
+        let mut opened =
+            open_verified_capsule_session(verified, &opts, "cpu", CapsuleForkMode::Auto)
+                .expect("open auto fork");
+        assert!(opened.forked_overlay);
+        assert!(opened.warnings.is_empty());
+        assert_eq!(opened.session.forked_from(), Some(parent_hash));
+        assert!(opened.session.graph().is_some());
+
+        // Re-packing the forked overlay automatically inherits parent_world_hash!
+        let child = opened
+            .session
+            .pack_capsule(Some("Child Capsule"), None, true, true, Vec::new(), &kp)
+            .expect("pack child");
+        let child_verified = Capsule::verify(&child.encode()).expect("verify child");
+        assert_eq!(child_verified.trust.parent_world_hash, Some(parent_hash));
+
+        // 2. BundleOnly mode opens compiled bundle read-only without forking.
+        let verified_ro = Capsule::verify(&forkable_wire).expect("verify ro");
+        let opened_ro =
+            open_verified_capsule_session(verified_ro, &opts, "cpu", CapsuleForkMode::BundleOnly)
+                .expect("open bundle only");
+        assert!(!opened_ro.forked_overlay);
+        assert_eq!(opened_ro.session.forked_from(), None);
+        assert!(opened_ro.session.capsule_trust().is_some());
+
+        // 3. `--no-source` capsule opens cleanly in Auto (read-only bundle) and refuses RequireFork.
+        let nosrc_wire = src_session
+            .pack_capsule(Some("Closed Capsule"), None, false, true, Vec::new(), &kp)
+            .expect("pack no-source")
+            .encode();
+        let verified_ns = Capsule::verify(&nosrc_wire).expect("verify no-source");
+        let opened_ns =
+            open_verified_capsule_session(verified_ns, &opts, "cpu", CapsuleForkMode::Auto)
+                .expect("open no-source auto");
+        assert!(!opened_ns.forked_overlay);
+        assert!(opened_ns.session.capsule_trust().is_some());
+
+        let verified_ns2 = Capsule::verify(&nosrc_wire).expect("verify no-source 2");
+        let err =
+            open_verified_capsule_session(verified_ns2, &opts, "cpu", CapsuleForkMode::RequireFork)
+                .err()
+                .expect("require fork must refuse --no-source");
+        assert!(err.contains("--no-source"), "unexpected error: {err}");
     }
 }

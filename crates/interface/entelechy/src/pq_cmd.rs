@@ -1,20 +1,60 @@
 //! CLI handlers for Post-Quantum Entelechy World Protocol (`PQ-EWP`) commands:
-//! `keygen`, `capsule`, `verify`, and `attest`.
+//! `keygen`, `capsule`, `unfold`, `verify`, `install`, and `attest`.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use entelechy_session::capsule::attest::{
     ExecutionAttestation, attest_replay, verify_replay_attestation,
 };
 use entelechy_session::capsule::transport::{
-    FetchOutcome, PackageUri, WorldUri, cache_put, fetch_capsule, fetch_package, pkg_cache_put,
+    FetchOutcome, PackageUri, WorldUri, cache_put, fetch_capsule, fetch_package, pkg_cache_get,
+    pkg_cache_put,
 };
 use entelechy_session::capsule::{
-    Capsule, PackageArchive, SandboxPolicy, is_capsule_bytes, is_package_archive_bytes,
+    Capsule, CapsuleTrust, PackageArchive, SandboxPolicy, clean_source_path, is_capsule_bytes,
+    is_package_archive_bytes,
 };
 use entelechy_session::pq::{PqKeyPair, SuiteId, decode_hex, encode_hex};
 use entelechy_session::{Event, Limits, Session, SessionOptions, Wait};
+
+/// Writes `bytes` to `path` atomically via a sibling temporary file and rename
+/// so in-place `.entc` re-folds never leave half-written files on disk.
+pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("capsule.entc");
+    let tmp = path.with_file_name(format!(".{file_name}.tmp-{}-{nanos}", std::process::id()));
+    std::fs::write(&tmp, bytes).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("{}: {err}", path.display()));
+    }
+    Ok(())
+}
+
+/// Parses a 64-character hex parent `world_hash` (with or without `ent://` prefix).
+pub fn parse_parent_world_hash(raw: &str) -> Result<[u8; 32], String> {
+    let cleaned = raw.trim().strip_prefix("ent://").unwrap_or(raw.trim());
+    let decoded = decode_hex(cleaned).map_err(|e| format!("invalid parent hash `{raw}`: {e}"))?;
+    if decoded.len() != 32 {
+        return Err(format!(
+            "parent hash must be a 64-character hex world hash, got {} bytes",
+            decoded.len()
+        ));
+    }
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(&decoded);
+    Ok(arr)
+}
 
 /// Runs `entelechy keygen [--suite <name>] [--out <file.pqkey>]`.
 pub fn keygen(args: &[String]) -> Result<(), String> {
@@ -111,18 +151,7 @@ pub fn capsule(args: &[String]) -> Result<(), String> {
                 let hex = iter
                     .next()
                     .ok_or_else(|| "--parent needs a 64-character hex world hash".to_owned())?;
-                let cleaned = hex.strip_prefix("ent://").unwrap_or(hex);
-                let raw = decode_hex(cleaned)
-                    .map_err(|e| format!("invalid --parent hash `{hex}`: {e}"))?;
-                if raw.len() != 32 {
-                    return Err(format!(
-                        "--parent must be a 64-character hex world hash, got {} bytes",
-                        raw.len()
-                    ));
-                }
-                let mut arr = [0u8; 32];
-                arr.copy_from_slice(&raw);
-                parent_hash = Some(arr);
+                parent_hash = Some(parse_parent_world_hash(hex)?);
             }
             "--title" => {
                 let t = iter
@@ -182,10 +211,7 @@ pub fn capsule(args: &[String]) -> Result<(), String> {
     let verified = Capsule::verify(&encoded)?;
 
     let out = out_path.unwrap_or_else(|| default_capsule_out(&scene));
-    if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-    }
-    std::fs::write(&out, &encoded).map_err(|e| format!("{}: {e}", out.display()))?;
+    write_bytes_atomic(&out, &encoded)?;
 
     let cached_at = if store_in_cache {
         Some(cache_put(&verified, &encoded)?)
@@ -760,6 +786,312 @@ pub fn install(args: &[String]) -> Result<(), String> {
         println!("use:          {use_stmt}");
     }
     Ok(())
+}
+
+/// Result of verifying and unfolding a signed `.entc` World Capsule into a
+/// local project directory.
+#[derive(Clone, Debug)]
+pub struct UnfoldReport {
+    /// Destination directory where the signed project sources were materialized.
+    pub dir: PathBuf,
+    /// Root `.esn` scene document path inside `dir`.
+    pub root_scene: PathBuf,
+    /// Relative paths of every materialized source file (root scene first).
+    pub files: Vec<String>,
+    /// Verified Post-Quantum provenance, proof certificates, and `.entpkg` lineage.
+    pub trust: CapsuleTrust,
+    /// Whether the capsule also passes [`SandboxPolicy::zero_trust`] bounds.
+    pub zero_trust_passed: bool,
+    /// Human-readable zero-trust verdict (`"passed"` or refusal reason).
+    pub zero_trust_note: String,
+    /// Package names from `trust.packages` already available locally.
+    pub installed_packages: Vec<String>,
+    /// Package URIs from `trust.packages` not yet found locally (`name@ed entpkg://...`).
+    pub missing_packages: Vec<String>,
+    /// Path in the local `ent://` CAS when `--cache` was requested.
+    pub cached_path: Option<PathBuf>,
+}
+
+/// Fetches, verifies, and unfolds a forkable `.entc` World Capsule (local path,
+/// `ent://<world_hash>`, or `http(s)://...`) into a local project directory.
+pub fn unfold_capsule(
+    target: &str,
+    out_dir: Option<&Path>,
+    overwrite: bool,
+    store_in_cache: bool,
+) -> Result<UnfoldReport, String> {
+    let uri = WorldUri::parse(target)?;
+    let bytes = match fetch_capsule(&uri)? {
+        FetchOutcome::Ready(bytes) => bytes,
+        FetchOutcome::PaymentRequired(challenge) => return Err(challenge.summary()),
+    };
+    if !is_capsule_bytes(&bytes) {
+        return Err(format!(
+            "`{target}` is not an Entelechy `.entc` World Capsule"
+        ));
+    }
+    let mut verified = Capsule::verify(&bytes)?;
+    let cached_path = if store_in_cache {
+        Some(cache_put(&verified, &bytes)?)
+    } else {
+        None
+    };
+
+    let policy = SandboxPolicy::zero_trust();
+    let (zero_trust_passed, zero_trust_note) =
+        match entelechy_session::capsule::enforce_limits(&policy, &mut verified, Limits::default())
+        {
+            Ok(_) => (true, "passed".to_owned()),
+            Err(why) => (false, why),
+        };
+
+    if !verified.trust.forkable || verified.sources.is_empty() {
+        return Err(format!(
+            "capsule `{}` (ent://{}) was packed with `--no-source` and carries no signed source documents to unfold; run `entelechy verify` to inspect its manifest or `entelechy player` to run it",
+            verified.trust.title,
+            verified.trust.world_hash_short()
+        ));
+    }
+
+    let dir = out_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| default_unfold_dir(&verified.trust.title, target));
+    let existed = dir.exists();
+    if existed {
+        if !dir.is_dir() {
+            return Err(format!("{} exists and is not a directory", dir.display()));
+        }
+        let non_empty = std::fs::read_dir(&dir)
+            .map_err(|e| format!("{}: {e}", dir.display()))?
+            .next()
+            .is_some();
+        if non_empty && !overwrite {
+            return Err(format!(
+                "{} already exists and is not empty; pass `--overwrite` or choose a new `--out` directory",
+                dir.display()
+            ));
+        }
+    } else {
+        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+
+    let canonical_dir =
+        std::fs::canonicalize(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let materialized = (|| -> Result<(PathBuf, Vec<String>), String> {
+        let mut files = Vec::with_capacity(verified.sources.len());
+        let mut root_scene = None;
+        for (idx, (rel, text)) in verified.sources.iter().enumerate() {
+            let clean = clean_source_path(rel)?;
+            let dest = dir.join(&clean);
+            let parent = dest
+                .parent()
+                .ok_or_else(|| format!("invalid unfold path `{clean}`"))?;
+            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+            let canonical_parent =
+                std::fs::canonicalize(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+            if !canonical_parent.starts_with(&canonical_dir) {
+                return Err(format!(
+                    "refused to unfold `{clean}` outside destination `{}`",
+                    dir.display()
+                ));
+            }
+            std::fs::write(&dest, text.as_bytes())
+                .map_err(|e| format!("{}: {e}", dest.display()))?;
+            if idx == 0 {
+                root_scene = Some(dest);
+            }
+            files.push(clean);
+        }
+        let root_scene =
+            root_scene.ok_or_else(|| "capsule sources had no root scene".to_owned())?;
+        Ok((root_scene, files))
+    })();
+
+    let (root_scene, files) = match materialized {
+        Ok(done) => done,
+        Err(err) => {
+            if !existed {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+            return Err(err);
+        }
+    };
+
+    let store = SessionOptions::from_environment().store();
+    let mut installed_packages = Vec::new();
+    let mut missing_packages = Vec::new();
+    for pkg in &verified.trust.packages {
+        let pkg_dir_name = format!("{}.entpkg", pkg.name);
+        let available = store.packages().iter().any(|root| {
+            let manifest = root.join(&pkg_dir_name).join("package.esn");
+            store.read(&manifest).is_ok()
+        }) || pkg_cache_get(&pkg.pkg_hash).ok().flatten().is_some();
+        if available {
+            installed_packages.push(format!("{}@{}", pkg.name, pkg.edition));
+        } else {
+            missing_packages.push(format!("{}@{} {}", pkg.name, pkg.edition, pkg.uri()));
+        }
+    }
+
+    Ok(UnfoldReport {
+        dir,
+        root_scene,
+        files,
+        trust: verified.trust,
+        zero_trust_passed,
+        zero_trust_note,
+        installed_packages,
+        missing_packages,
+        cached_path,
+    })
+}
+
+/// Runs `entelechy unfold <world.entc|ent://hash|http(s)://...> [--out <dir>] [--overwrite] [--cache] [--json]`.
+pub fn unfold(args: &[String]) -> Result<(), String> {
+    let mut target: Option<String> = None;
+    let mut out_dir: Option<PathBuf> = None;
+    let mut overwrite = false;
+    let mut store_in_cache = false;
+    let mut as_json = false;
+
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--out" => {
+                let path = iter
+                    .next()
+                    .ok_or_else(|| "--out needs a directory path".to_owned())?;
+                out_dir = Some(PathBuf::from(path));
+            }
+            "--overwrite" => overwrite = true,
+            "--cache" => store_in_cache = true,
+            "--json" => as_json = true,
+            other if !other.starts_with("--") => {
+                if target.is_some() {
+                    return Err(format!("unfold takes one target, found extra `{other}`"));
+                }
+                target = Some(other.to_owned());
+            }
+            other => return Err(format!("unexpected argument `{other}`")),
+        }
+    }
+
+    let target = target.ok_or_else(|| {
+        "unfold needs a `<world.entc>`, `ent://<hash>`, or `http(s)://...` target".to_owned()
+    })?;
+    let report = unfold_capsule(&target, out_dir.as_deref(), overwrite, store_in_cache)?;
+    let t = &report.trust;
+    let refold_cmd = format!(
+        "entelechy capsule {} --key <creator.pqkey> --parent {} --out <child.entc>",
+        report.root_scene.display(),
+        t.world_hash_hex()
+    );
+
+    if as_json {
+        let packages_json: Vec<serde_json::Value> = t
+            .packages
+            .iter()
+            .map(|p| {
+                serde_json::json!({
+                    "name": p.name,
+                    "edition": p.edition,
+                    "pkg_hash": p.pkg_hash_hex(),
+                    "uri": p.uri(),
+                    "author_fingerprint": p.author_fingerprint(),
+                })
+            })
+            .collect();
+        let mut obj = serde_json::json!({
+            "kind": "capsule_unfold",
+            "verified": true,
+            "dir": report.dir.display().to_string(),
+            "root_scene": report.root_scene.display().to_string(),
+            "files": report.files,
+            "file_count": report.files.len(),
+            "title": t.title,
+            "suite": t.suite.name(),
+            "standard": t.suite.standard(),
+            "author_fingerprint": t.author_fingerprint,
+            "world_hash": t.world_hash_hex(),
+            "uri": format!("ent://{}", t.world_hash_hex()),
+            "parent_world_hash": t.parent_world_hash_hex(),
+            "ir_modules": t.ir_hashes.len(),
+            "proof_count": t.proofs.len(),
+            "packages": packages_json,
+            "installed_packages": report.installed_packages,
+            "missing_packages": report.missing_packages,
+            "zero_trust": report.zero_trust_passed,
+            "zero_trust_note": report.zero_trust_note,
+            "refold_command": refold_cmd,
+        });
+        if let Some(c) = &report.cached_path {
+            obj["cached_path"] = serde_json::json!(c.display().to_string());
+        }
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&obj).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!("VERIFIED & UNFOLDED PQ WORLD CAPSULE");
+        println!("title:       {}", t.title);
+        println!("suite:       {} ({})", t.suite.name(), t.suite.standard());
+        println!("author:      {}", t.author_fingerprint);
+        println!("world-hash:  {}", t.world_hash_hex());
+        println!("uri:         ent://{}", t.world_hash_hex());
+        if let Some(parent) = t.parent_world_hash_hex() {
+            println!("parent:      ent://{parent}");
+        }
+        println!("zero-trust:  {}", report.zero_trust_note);
+        println!("dir:         {}", report.dir.display());
+        println!("root:        {}", report.root_scene.display());
+        println!("files:       {}", report.files.len());
+        for f in &report.files {
+            println!("  {f}");
+        }
+        if !report.installed_packages.is_empty() {
+            println!(
+                "packages:    {} (installed)",
+                report.installed_packages.join(", ")
+            );
+        }
+        if !report.missing_packages.is_empty() {
+            println!("missing-pkg: {}", report.missing_packages.join(", "));
+        }
+        if let Some(c) = &report.cached_path {
+            println!("cached:      {}", c.display());
+        }
+        println!("next-refold: {refold_cmd}");
+    }
+    Ok(())
+}
+
+fn default_unfold_dir(title: &str, target: &str) -> PathBuf {
+    let raw = if !title.trim().is_empty() {
+        title
+    } else {
+        Path::new(target)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("unfolded-world")
+    };
+    let slug: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>()
+        .trim_matches('-')
+        .to_owned();
+    let slug = if slug.is_empty() {
+        "unfolded-world".to_owned()
+    } else {
+        slug
+    };
+    PathBuf::from(slug)
 }
 
 fn format_list(items: &[String]) -> String {

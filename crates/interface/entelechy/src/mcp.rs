@@ -48,6 +48,7 @@ pub fn run(config: Config) -> Result<(), String> {
         default_window: config.window,
         target: Target::Idle,
         last_frame: None,
+        active_capsule: None,
         #[cfg(not(target_arch = "wasm32"))]
         launched_player: None,
     };
@@ -56,9 +57,10 @@ pub fn run(config: Config) -> Result<(), String> {
         let (client, _) = RemoteClient::connect(&address)?;
         host.target = Target::Attached(client);
     } else if let Some(scene) = &config.options.scene {
-        let session =
+        let (session, origin) =
             open_local_session(&config.options, &config.organ_dirs, scene, config.window)?;
         host.target = Target::Local(Box::new(session));
+        host.active_capsule = origin;
     }
 
     let stdin = std::io::stdin();
@@ -80,7 +82,26 @@ fn open_local_session(
     organ_dirs: &[PathBuf],
     scene: &Path,
     window: Option<([f32; 2], f32)>,
-) -> Result<Session, String> {
+) -> Result<(Session, Option<ActiveCapsuleOrigin>), String> {
+    let scene_str = scene.to_string_lossy();
+    if entelechy_session::capsule::transport::WorldUri::is_capsule_target(&scene_str) {
+        let opened = entelechy_session::capsule::open_capsule_target(
+            &scene_str,
+            options,
+            "jit",
+            entelechy_session::capsule::CapsuleForkMode::Auto,
+        )?;
+        let mut session = opened.session;
+        session.set_window(window);
+        if session.runtime().has_device() {
+            session.set_clocked(true);
+        }
+        let origin = ActiveCapsuleOrigin {
+            local_path: crate::mcp_capsule::local_capsule_path(&scene_str),
+            title: opened.trust.title.clone(),
+        };
+        return Ok((session, Some(origin)));
+    }
     let is_json_organ = scene
         .extension()
         .and_then(|e| e.to_str())
@@ -108,7 +129,7 @@ fn open_local_session(
     if session.runtime().has_device() {
         session.set_clocked(true);
     }
-    Ok(session)
+    Ok((session, None))
 }
 
 /// Active backend target driven by [`LocalMcpHost`].
@@ -228,6 +249,14 @@ pub(crate) struct PerceptualFrame {
     luma_mean: f64,
 }
 
+/// Provenance hint remembered when a local MCP session was opened from (or
+/// packed into) a `.entc` capsule, enabling atomic in-place re-fold defaults.
+#[derive(Clone, Debug)]
+pub(crate) struct ActiveCapsuleOrigin {
+    pub(crate) local_path: Option<PathBuf>,
+    pub(crate) title: String,
+}
+
 /// Stateful MCP host implementing [`McpHost`] for the `entelechy mcp` CLI.
 pub struct LocalMcpHost {
     pub(crate) base_options: SessionOptions,
@@ -235,6 +264,7 @@ pub struct LocalMcpHost {
     pub(crate) default_window: Option<([f32; 2], f32)>,
     pub(crate) target: Target,
     pub(crate) last_frame: Option<PerceptualFrame>,
+    pub(crate) active_capsule: Option<ActiveCapsuleOrigin>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) launched_player: Option<std::process::Child>,
 }
@@ -248,6 +278,7 @@ impl LocalMcpHost {
             default_window: window,
             target: Target::Idle,
             last_frame: None,
+            active_capsule: None,
             #[cfg(not(target_arch = "wasm32"))]
             launched_player: None,
         }
@@ -397,6 +428,12 @@ impl LocalMcpHost {
         if let Some(organ) = status.get("organ").filter(|v| !v.is_null()) {
             summary.insert("organ".to_owned(), organ.clone());
         }
+        if let Some(capsule) = status.get("capsule").filter(|v| !v.is_null()) {
+            summary.insert("capsule".to_owned(), capsule.clone());
+        }
+        if let Some(forked_from) = status.get("forked_from").filter(|v| !v.is_null()) {
+            summary.insert("forked_from".to_owned(), forked_from.clone());
+        }
         if status.get("failing").and_then(Json::as_bool) == Some(true) {
             summary.insert("failing".to_owned(), json!(true));
         }
@@ -447,7 +484,7 @@ impl LocalMcpHost {
         let overlay = args.get("overlay").and_then(Json::as_bool).unwrap_or(false);
 
         if !force_local && let Target::Attached(remote) = &mut self.target {
-            let local_only: Vec<&str> = ["backend", "window", "scale", "library", "fusion"]
+            let local_only: Vec<&str> = ["backend", "window", "scale", "library", "fusion", "fork"]
                 .into_iter()
                 .filter(|k| args.get(*k).is_some())
                 .collect();
@@ -526,6 +563,41 @@ impl LocalMcpHost {
             None => self.default_window,
         };
 
+        let is_capsule = entelechy_session::capsule::transport::WorldUri::is_capsule_target(scene);
+        if is_capsule {
+            let fork_mode = match args.get("fork").and_then(Json::as_bool) {
+                Some(true) => entelechy_session::capsule::CapsuleForkMode::RequireFork,
+                Some(false) => entelechy_session::capsule::CapsuleForkMode::BundleOnly,
+                None => entelechy_session::capsule::CapsuleForkMode::Auto,
+            };
+            let opened =
+                entelechy_session::capsule::open_capsule_target(scene, &opts, "jit", fork_mode)
+                    .map_err(|m| json!({ "message": m }))?;
+            let mut session = opened.session;
+            session.set_window(window);
+            if session.runtime().has_device() {
+                session.set_clocked(true);
+            }
+            let cap_json =
+                crate::mcp_capsule::capsule_trust_json(&opened.trust, Some(opened.forked_overlay));
+            self.target = Target::Local(Box::new(session));
+            self.last_frame = None;
+            self.active_capsule = Some(ActiveCapsuleOrigin {
+                local_path: crate::mcp_capsule::local_capsule_path(scene),
+                title: opened.trust.title.clone(),
+            });
+            let summary = self.compact_session_summary(None)?;
+            let mut out = serde_json::Map::new();
+            out.insert("mode".to_owned(), json!("local"));
+            out.insert("opened".to_owned(), json!(scene));
+            out.insert("capsule".to_owned(), cap_json);
+            if !opened.warnings.is_empty() {
+                out.insert("warnings".to_owned(), json!(opened.warnings));
+            }
+            out.insert("summary".to_owned(), summary);
+            return Ok(Json::Object(out));
+        }
+
         let is_json_organ = Path::new(scene)
             .extension()
             .and_then(|e| e.to_str())
@@ -571,6 +643,7 @@ impl LocalMcpHost {
             .collect();
         self.target = Target::Local(Box::new(session));
         self.last_frame = None;
+        self.active_capsule = None;
         let summary = self.compact_session_summary(None)?;
         let mut out = serde_json::Map::new();
         out.insert("mode".to_owned(), json!("local"));
@@ -596,6 +669,7 @@ impl LocalMcpHost {
             RemoteClient::connect(address).map_err(|m| json!({ "message": m }))?;
         self.target = Target::Attached(client);
         self.last_frame = None;
+        self.active_capsule = None;
         let summary = self.compact_session_summary(Some(initial_status))?;
         Ok(json!({
             "mode": "attached",
@@ -616,6 +690,7 @@ impl LocalMcpHost {
             .unwrap_or(false);
         self.target = Target::Idle;
         self.last_frame = None;
+        self.active_capsule = None;
         #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
         let mut closed_player = false;
         #[cfg(not(target_arch = "wasm32"))]
@@ -1005,13 +1080,14 @@ impl McpHost for LocalMcpHost {
         let mut tools = vec![
             ToolSpec {
                 name: "open",
-                title: "Open Scene",
-                description: "Open or switch to a scene. When attached to a live `entelechy-player --serve` window, switches that desktop window in place over its warm GPU backend (accepting `.esn`, `.replay`, `.ent`, or a project folder). When idle/local (or with `local: true`), opens a persistent warm local session. Returns a compact `summary` (scene, outputs, declared `params`).".into(),
+                title: "Open Scene or Capsule",
+                description: "Open or switch to a scene or Post-Quantum `.entc` World Capsule. When attached to a live `entelechy-player --serve` window, switches that desktop window in place over its warm GPU backend (accepting `.esn`, `.entc`, `ent://<hash>`, `.replay`, `.ent`, or a project folder). When idle/local (or with `local: true`), opens a persistent warm local session; for a forkable `.entc` (or `ent://` / `http(s)://` capsule), verifies it under zero-trust bounds and mounts its signed sources into a zero-disk-touch writable CoW overlay ready for live editing and re-folding (`capsule`). Returns a compact `summary` (scene, outputs, declared `params`, and capsule provenance).".into(),
                 input_schema: json!({
                     "type": "object",
                     "properties": {
-                        "scene": { "type": "string", "description": "Path to a `.esn` scene file (or `.replay`, `.ent`, `.json` organ, or project folder)." },
-                        "overlay": { "type": "boolean", "description": "Mount the scene read-only under a writable in-memory overlay so disk files stay untouched." },
+                        "scene": { "type": "string", "description": "Path to a `.esn` scene, `.entc` capsule, `ent://<world_hash>`, `http(s)://...` capsule URL, `.replay`, `.ent`, `.json` organ, or project folder." },
+                        "fork": { "type": "boolean", "description": "For `.entc` / `ent://` capsules: omit for automatic mode (forks signed sources into a live writable overlay, falling back to read-only bundle for `--no-source` capsules); pass `true` to require a live fork or `false` to run the compiled bundle read-only." },
+                        "overlay": { "type": "boolean", "description": "Mount a `.esn` scene read-only under a writable in-memory overlay so disk files stay untouched." },
                         "local": { "type": "boolean", "description": "When attached to a live Player, pass `true` to open a separate local headless session instead of switching the Player window." },
                         "backend": { "type": "string", "enum": ["jit", "gpu", "cpu"], "description": "Execution backend for a local session (defaults to CLI `--backend` or `jit`)." },
                         "window": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2, "description": "Default logical window size [width, height] for a local session." },
@@ -1113,6 +1189,7 @@ impl McpHost for LocalMcpHost {
             },
         ];
         tools.extend(crate::mcp_tools::delivery_tools());
+        tools.push(crate::mcp_capsule::capsule_tool());
         tools
     }
 
@@ -1131,6 +1208,7 @@ impl McpHost for LocalMcpHost {
             "replay" => self.call_replay(arguments),
             "import" => self.call_import(arguments),
             "export" => self.call_export(arguments),
+            "capsule" => self.call_capsule(arguments),
             "status" => self.call_status(arguments),
             "help" => self.call_help(arguments),
             "catalog" => self.call_catalog(arguments),

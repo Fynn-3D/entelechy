@@ -150,8 +150,8 @@ fn idle_mode_serves_handshake_tools_resources_prompts_check_and_inspect() {
     }
     for required in [
         "open", "attach", "detach", "frame", "check", "inspect", "new", "player", "replay",
-        "import", "export", "publish", "compose", "evaluate", "read", "trace", "grad", "universe",
-        "prove", "solve", "help", "catalog", "param",
+        "import", "export", "capsule", "publish", "compose", "evaluate", "read", "trace", "grad",
+        "universe", "prove", "solve", "help", "catalog", "param",
     ] {
         assert!(
             tools.iter().any(|t| t["name"] == required),
@@ -1385,4 +1385,254 @@ fn idle_mcp_exposes_quickstart_onboarding_loop_via_instructions_resource_prompt_
     assert!(ptext.contains("8-bit pixel fireball") && ptext.contains("player({})"));
 
     mcp.finish();
+}
+
+#[test]
+fn pure_mcp_entc_v2_closed_loop_keygen_pack_live_fork_refold_unfold_and_no_source() {
+    let dir = temp_dir("entc_v2_loop");
+    let key_path = dir.join("creator.pqkey");
+    let proj_dir = dir.join("seed_world");
+    let v1_path = dir.join("world_v1.entc");
+    let v2_path = dir.join("world_v2.entc");
+    let nosrc_path = dir.join("closed.entc");
+    let unfold_dir = dir.join("unfolded");
+
+    let mut mcp = McpProc::spawn(&["--backend", "cpu"]);
+    mcp.request(
+        "initialize",
+        json!({ "protocolVersion": "2025-06-18", "capabilities": {} }),
+    );
+    mcp.notify("notifications/initialized");
+
+    // 1. Generate a PQ creator key via MCP without leaking any secret bytes.
+    let kg = mcp.call_tool(
+        "capsule",
+        json!({
+            "action": "keygen",
+            "suite": "ml-dsa-65",
+            "out": key_path.to_str().unwrap(),
+        }),
+    );
+    assert!(kg.get("isError").is_none(), "keygen failed: {kg}");
+    let kg_sc = &kg["structuredContent"];
+    assert_eq!(kg_sc["ok"], true);
+    assert_eq!(kg_sc["suite"], "ml-dsa-65");
+    assert!(kg_sc["fingerprint"].as_str().unwrap().starts_with("pq:"));
+    assert!(!kg.to_string().contains("secret-key"));
+    assert!(key_path.is_file());
+
+    // 2. Scaffold a minimal project, pack & PQ-sign v1.entc (with sources + proofs).
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    std::fs::write(proj_dir.join("paint.ent"), KERNEL_RED).unwrap();
+    std::fs::write(proj_dir.join("scene.esn"), SCENE_SRC).unwrap();
+
+    let open_src = mcp.call_tool(
+        "open",
+        json!({ "scene": proj_dir.join("scene.esn").to_str().unwrap(), "backend": "cpu" }),
+    );
+    assert!(
+        open_src.get("isError").is_none(),
+        "open src failed: {open_src}"
+    );
+
+    let pack_v1 = mcp.call_tool(
+        "capsule",
+        json!({
+            "action": "pack",
+            "key": key_path.to_str().unwrap(),
+            "out": v1_path.to_str().unwrap(),
+            "title": "Crimson Origin",
+        }),
+    );
+    assert!(
+        pack_v1.get("isError").is_none(),
+        "pack v1 failed: {pack_v1}"
+    );
+    let v1_sc = &pack_v1["structuredContent"];
+    assert_eq!(v1_sc["verified"], true);
+    assert_eq!(v1_sc["zero_trust"], true);
+    assert_eq!(v1_sc["capsule"]["title"], "Crimson Origin");
+    assert_eq!(v1_sc["capsule"]["forkable"], true);
+    let v1_hash = v1_sc["capsule"]["world_hash"].as_str().unwrap().to_owned();
+
+    // Also pack a `--no-source` executable capsule for read-only verification below.
+    let pack_ns = mcp.call_tool(
+        "capsule",
+        json!({
+            "action": "pack",
+            "key": key_path.to_str().unwrap(),
+            "out": nosrc_path.to_str().unwrap(),
+            "title": "Closed Origin",
+            "include_sources": false,
+        }),
+    );
+    assert!(
+        pack_ns.get("isError").is_none(),
+        "pack ns failed: {pack_ns}"
+    );
+    assert_eq!(pack_ns["structuredContent"]["capsule"]["forkable"], false);
+
+    // 3. Detach and delete the original source directory: v1.entc is now the ONLY file!
+    mcp.call_tool("detach", json!({}));
+    std::fs::remove_dir_all(&proj_dir).unwrap();
+
+    // 4. Open v1.entc directly via MCP -> auto-forks into a zero-disk writable CoW overlay!
+    let opened_v1 = mcp.call_tool(
+        "open",
+        json!({ "scene": v1_path.to_str().unwrap(), "backend": "cpu" }),
+    );
+    assert!(
+        opened_v1.get("isError").is_none(),
+        "open v1.entc failed: {opened_v1}"
+    );
+    let ov1 = &opened_v1["structuredContent"];
+    assert_eq!(ov1["capsule"]["forked_overlay"], true);
+    assert_eq!(ov1["capsule"]["world_hash"], v1_hash);
+    assert_eq!(ov1["summary"]["forked_from"], format!("ent://{v1_hash}"));
+
+    // Live frame renders red from the forked .entc!
+    let f1 = mcp.call_tool("frame", json!({}));
+    assert!(f1.get("isError").is_none(), "frame v1 failed: {f1}");
+    assert!(
+        f1["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["type"] == "image")
+    );
+
+    // 5. Hot-swap live law on the forked .entc overlay (red -> green) and fold into child v2.entc!
+    let pub_green = mcp.call_tool("publish", json!({ "source": KERNEL_GREEN }));
+    assert!(
+        pub_green.get("isError").is_none(),
+        "publish green failed: {pub_green}"
+    );
+
+    let pack_v2 = mcp.call_tool(
+        "capsule",
+        json!({
+            "action": "pack",
+            "key": key_path.to_str().unwrap(),
+            "out": v2_path.to_str().unwrap(),
+            "title": "Emerald Child",
+        }),
+    );
+    assert!(
+        pack_v2.get("isError").is_none(),
+        "pack v2 failed: {pack_v2}"
+    );
+    let v2_sc = &pack_v2["structuredContent"];
+    assert_eq!(v2_sc["verified"], true);
+    assert_eq!(v2_sc["capsule"]["parent_world_hash"], v1_hash);
+    let v2_hash = v2_sc["capsule"]["world_hash"].as_str().unwrap().to_owned();
+    assert_ne!(v2_hash, v1_hash);
+
+    // Verify v2.entc via MCP verify tool.
+    let ver_v2 = mcp.call_tool("verify", json!({ "target": v2_path.to_str().unwrap() }));
+    assert!(
+        ver_v2.get("isError").is_none(),
+        "verify v2 failed: {ver_v2}"
+    );
+    assert_eq!(ver_v2["structuredContent"]["parent_world_hash"], v1_hash);
+
+    // 6. Unfold v2.entc to disk via MCP and verify the green kernel was folded into sources!
+    let unfolded = mcp.call_tool(
+        "capsule",
+        json!({
+            "action": "unfold",
+            "target": v2_path.to_str().unwrap(),
+            "out": unfold_dir.to_str().unwrap(),
+        }),
+    );
+    assert!(
+        unfolded.get("isError").is_none(),
+        "unfold v2 failed: {unfolded}"
+    );
+    let u_sc = &unfolded["structuredContent"];
+    assert_eq!(u_sc["ok"], true);
+    let root_scene = PathBuf::from(u_sc["root_scene"].as_str().unwrap());
+    assert!(root_scene.is_file());
+    let unfolded_kernel = std::fs::read_to_string(unfold_dir.join("paint.ent")).unwrap();
+    assert!(
+        unfolded_kernel.contains("vec4(0.0, 1.0, 0.0, 1.0)"),
+        "unfolded kernel must carry hot-swapped green law: {unfolded_kernel}"
+    );
+    let chk = mcp.call_tool("check", json!({ "paths": [root_scene.to_str().unwrap()] }));
+    assert_eq!(chk["structuredContent"]["ok"], true);
+
+    // 7. `--no-source` capsule opens cleanly in read-only bundle mode and renders frames,
+    //    while refusing explicit `fork: true` and `unfold`.
+    let opened_ns = mcp.call_tool(
+        "open",
+        json!({ "scene": nosrc_path.to_str().unwrap(), "backend": "cpu" }),
+    );
+    assert!(
+        opened_ns.get("isError").is_none(),
+        "open nosrc failed: {opened_ns}"
+    );
+    assert_eq!(
+        opened_ns["structuredContent"]["capsule"]["forked_overlay"],
+        false
+    );
+    let f_ns = mcp.call_tool("frame", json!({}));
+    assert!(f_ns.get("isError").is_none(), "frame nosrc failed: {f_ns}");
+
+    let refuse_fork = mcp.call_tool(
+        "open",
+        json!({ "scene": nosrc_path.to_str().unwrap(), "backend": "cpu", "fork": true }),
+    );
+    assert_eq!(refuse_fork["isError"], true);
+
+    let refuse_unfold = mcp.call_tool(
+        "capsule",
+        json!({
+            "action": "unfold",
+            "target": nosrc_path.to_str().unwrap(),
+            "out": dir.join("should_not_exist").to_str().unwrap(),
+        }),
+    );
+    assert_eq!(refuse_unfold["isError"], true);
+    assert!(!dir.join("should_not_exist").exists());
+
+    mcp.finish();
+
+    // 8. CLI `entelechy mcp <world_v2.entc>` boots directly into the live forked overlay,
+    //    and CLI `entelechy unfold <world_v2.entc> --out ... --json` works cleanly too!
+    let mut mcp_cli = McpProc::spawn(&["--backend", "cpu", v2_path.to_str().unwrap()]);
+    mcp_cli.request(
+        "initialize",
+        json!({ "protocolVersion": "2025-06-18", "capabilities": {} }),
+    );
+    mcp_cli.notify("notifications/initialized");
+    let st_cli = mcp_cli.call_tool("status", json!({}));
+    assert_eq!(st_cli["structuredContent"]["loaded"], true);
+    assert_eq!(
+        st_cli["structuredContent"]["forked_from"],
+        format!("ent://{v2_hash}")
+    );
+    mcp_cli.finish();
+
+    let cli_unfold_dir = dir.join("cli_unfolded");
+    let cli_out = Command::new(env!("CARGO_BIN_EXE_entelechy"))
+        .args([
+            "unfold",
+            v2_path.to_str().unwrap(),
+            "--out",
+            cli_unfold_dir.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run entelechy unfold");
+    assert!(
+        cli_out.status.success(),
+        "cli unfold failed: {}",
+        String::from_utf8_lossy(&cli_out.stderr)
+    );
+    let cli_json: Json = serde_json::from_slice(&cli_out.stdout).expect("unfold json");
+    assert_eq!(cli_json["verified"], true);
+    assert_eq!(cli_json["world_hash"], v2_hash);
+    assert_eq!(cli_json["parent_world_hash"], v1_hash);
+    assert!(cli_unfold_dir.join("scene.esn").is_file());
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

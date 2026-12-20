@@ -18,13 +18,18 @@ impl Session {
     /// request's channel while it is answered), returning the previous
     /// one. Records carry it.
     pub fn act_for(&mut self, origin: crate::Origin) -> crate::Origin {
-        std::mem::replace(&mut self.backing.docs_mut().origin, origin)
+        match self.backing.try_docs_mut() {
+            Some(docs) => std::mem::replace(&mut docs.origin, origin),
+            None => origin,
+        }
     }
 
     /// Records the next scene loaded as the current request's change (a
     /// `compose`, a param that resizes the graph).
     pub fn claim_scene(&mut self) {
-        self.backing.docs_mut().claim = super::Claim::Asked;
+        if let Some(docs) = self.backing.try_docs_mut() {
+            docs.claim = super::Claim::Asked;
+        }
     }
 
     /// The world's position: its revision (moved by every change but

@@ -247,6 +247,8 @@ the nodes that waited for the device, and the busiest nodes on it). Every other 
 entelechy keygen --suite ml-dsa-65 --out creator.pqkey
 entelechy capsule examples/life/scene.esn --key creator.pqkey --out life.entc --cache
 entelechy verify life.entc
+entelechy unfold life.entc --out ./life-fork
+entelechy mcp life.entc
 entelechy player life.entc
 entelechy attest examples/life/tests/blinker.replay --key creator.pqkey --out blinker.entattest
 entelechy verify blinker.entattest --replay examples/life/tests/blinker.replay --backend cpu
@@ -261,9 +263,16 @@ certificates (pass `--no-proofs` to omit). `entelechy verify` checks the
 Post-Quantum signature, validates every embedded IR module, re-derives
 `world_hash`, `IrHash` list, capabilities, work budget, and every embedded IR
 proof certificate against the signed header, and reports zero-trust sandbox
-compatibility. Remote `http(s)://` capsule fetches support a protocol-agnostic
-HTTP 402 hook via `ENTELECHY_402_HELPER` without embedding wallets or payment
-SDKs.
+compatibility. `entelechy unfold` verifies any forkable `.entc` (local path,
+`ent://<hash>`, or `http(s)://...`) and materializes its signed sources into a
+clean local project directory for offline editing or re-folding with `--parent`.
+Passing a `.entc` capsule or `ent://<hash>` directly to `entelechy mcp` (or the
+MCP `open` tool) verifies it under zero-trust bounds and auto-forks signed
+sources into an in-memory Copy-on-Write overlay for live editing, `frame`
+capture, and atomic child re-signing via the MCP `capsule` tool (`pack` /
+`unfold` / `keygen`). Remote `http(s)://` capsule fetches support a
+protocol-agnostic HTTP 402 hook via `ENTELECHY_402_HELPER` without embedding
+wallets or payment SDKs.
 
 ## Replay tests
 

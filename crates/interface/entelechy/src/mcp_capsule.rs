@@ -1,0 +1,541 @@
+//! Post-Quantum `.entc` World Capsule lifecycle tool for `entelechy mcp`:
+//! `pack` (fold & PQ-sign the live session or an explicit `.esn` scene into a
+//! verified `.entc v2` capsule with automatic parent lineage), `unfold` (verify
+//! and materialize a forkable `.entc` into a local project directory), and
+//! `keygen` (generate an offline 0600 `.pqkey` creator keypair without ever
+//! returning secret key bytes in tool output).
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use serde_json::{Value as Json, json};
+
+use entelechy_protocol::mcp::ToolSpec;
+use entelechy_session::capsule::transport::{WorldUri, cache_put};
+use entelechy_session::capsule::{Capsule, CapsuleTrust, SandboxPolicy, clean_source_path};
+use entelechy_session::pq::{PqKeyPair, SuiteId};
+use entelechy_session::{Event, Kept, Limits, Session, Store, Wait};
+
+use crate::mcp::{ActiveCapsuleOrigin, LocalMcpHost, Target};
+use crate::pq_cmd::{parse_parent_world_hash, unfold_capsule, write_bytes_atomic};
+
+/// MCP tool specification for the `capsule` lifecycle tool.
+pub(crate) fn capsule_tool() -> ToolSpec {
+    ToolSpec {
+        name: "capsule",
+        title: "Pack, Unfold & Sign PQ World Capsules",
+        description: "Close the Post-Quantum `.entc v2` World Capsule lifecycle over MCP: `action: \"pack\"` folds & NIST PQ-signs the live session (including in-memory `compose`/`publish` hot-swaps on a forked `.entc` overlay or an attached live Player, automatically chaining `parent_world_hash`) or an explicit `scene` path into a self-verified `.entc` capsule; `action: \"unfold\"` verifies and materializes a forkable `.entc` (local path, `ent://<hash>`, or `http(s)://...`) into a local project directory; `action: \"keygen\"` generates a 0600 `.pqkey` creator keypair without echoing secret bytes. Use `open({ scene: \"world.entc\" })` to open/fork a `.entc` live in memory and `verify` to inspect provenance.".into(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["pack", "unfold", "keygen"],
+                    "description": "Operation: `pack` (fold & sign `.entc`), `unfold` (verify & extract `.entc` sources to disk), or `keygen` (generate `.pqkey`)."
+                },
+                "key": {
+                    "type": "string",
+                    "description": "For `pack`: path to the Post-Quantum creator `.pqkey` signing key file."
+                },
+                "out": {
+                    "type": "string",
+                    "description": "Output path: `.entc` file for `pack` (defaults to the active local `.entc` path for atomic in-place re-fold or `<scene>.entc`), destination directory for `unfold`, or `.pqkey` file for `keygen`."
+                },
+                "scene": {
+                    "type": "string",
+                    "description": "For `pack`: optional `.esn` scene file to pack offline without disturbing the active live session. Omit to fold the active live session."
+                },
+                "title": {
+                    "type": "string",
+                    "description": "For `pack`: optional human-readable world title (defaults to active capsule title or graph name)."
+                },
+                "parent": {
+                    "type": "string",
+                    "description": "For `pack`: optional parent `world_hash` (`64-hex` or `ent://<hash>`). Automatically inherited from `forked_from` when re-folding a forked `.entc`."
+                },
+                "include_sources": {
+                    "type": "boolean",
+                    "description": "For `pack`: embed signed project sources so the capsule remains forkable/unfoldable (default true)."
+                },
+                "include_proofs": {
+                    "type": "boolean",
+                    "description": "For `pack`: automatically certify and embed compile-time IR interval/finiteness/reduction proofs (default true)."
+                },
+                "cache": {
+                    "type": "boolean",
+                    "description": "For `pack` or `unfold`: also store the verified `.entc` in the local `ent://<world_hash>` content-addressed cache (default false)."
+                },
+                "target": {
+                    "type": "string",
+                    "description": "For `unfold`: `.entc` path, `ent://<world_hash>`, or `http(s)://...` URL."
+                },
+                "overwrite": {
+                    "type": "boolean",
+                    "description": "For `unfold`: allow writing into an existing non-empty directory (default false)."
+                },
+                "open": {
+                    "type": "boolean",
+                    "description": "For `unfold`: open the unfolded root `.esn` scene immediately after extracting (default false)."
+                },
+                "suite": {
+                    "type": "string",
+                    "enum": ["ml-dsa-65", "slh-dsa-128s", "slh-dsa-128f"],
+                    "description": "For `keygen`: Post-Quantum signature suite (default `ml-dsa-65`, NIST FIPS 204)."
+                }
+            },
+            "required": ["action"],
+            "additionalProperties": false
+        }),
+    }
+}
+
+/// Formats verified [`CapsuleTrust`] metadata cleanly for MCP JSON responses.
+pub(crate) fn capsule_trust_json(trust: &CapsuleTrust, forked_overlay: Option<bool>) -> Json {
+    let packages: Vec<Json> = trust
+        .packages
+        .iter()
+        .map(|p| {
+            json!({
+                "name": p.name,
+                "edition": p.edition,
+                "pkg_hash": p.pkg_hash_hex(),
+                "uri": p.uri(),
+                "author_fingerprint": p.author_fingerprint(),
+            })
+        })
+        .collect();
+    let mut out = json!({
+        "title": trust.title,
+        "suite": trust.suite.name(),
+        "standard": trust.suite.standard(),
+        "author_fingerprint": trust.author_fingerprint,
+        "world_hash": trust.world_hash_hex(),
+        "uri": format!("ent://{}", trust.world_hash_hex()),
+        "parent_world_hash": trust.parent_world_hash_hex(),
+        "capabilities": trust.capabilities,
+        "max_budget": trust.max_budget,
+        "ir_modules": trust.ir_hashes.len(),
+        "proof_count": trust.proofs.len(),
+        "packages": packages,
+        "forkable": trust.forkable,
+        "source_count": trust.source_count,
+        "sandboxed": trust.sandboxed,
+    });
+    if let Some(forked) = forked_overlay {
+        out["forked_overlay"] = json!(forked);
+    }
+    out
+}
+
+impl LocalMcpHost {
+    pub(crate) fn call_capsule(&mut self, args: &Json) -> Result<Json, Json> {
+        let Some(action) = args.get("action").and_then(Json::as_str) else {
+            return Err(json!({
+                "message": "`capsule` requires `action`: \"pack\", \"unfold\", or \"keygen\"",
+            }));
+        };
+        match action {
+            "pack" => self.call_capsule_pack(args),
+            "unfold" => self.call_capsule_unfold(args),
+            "keygen" => self.call_capsule_keygen(args),
+            other => Err(json!({
+                "message": format!("unknown `capsule` action `{other}` (expected \"pack\", \"unfold\", or \"keygen\")"),
+            })),
+        }
+    }
+
+    fn call_capsule_keygen(&self, args: &Json) -> Result<Json, Json> {
+        let Some(out_str) = args
+            .get("out")
+            .and_then(Json::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Err(json!({
+                "message": "`capsule` action `keygen` requires `out` ending in `.pqkey`",
+            }));
+        };
+        let out_path = PathBuf::from(out_str);
+        if out_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_none_or(|e| !e.eq_ignore_ascii_case("pqkey"))
+        {
+            return Err(json!({
+                "message": format!("`out` for keygen must end with `.pqkey`, found `{out_str}`"),
+            }));
+        }
+        let suite_name = args
+            .get("suite")
+            .and_then(Json::as_str)
+            .unwrap_or("ml-dsa-65");
+        let suite = SuiteId::parse(suite_name).ok_or_else(|| {
+            json!({
+                "message": format!(
+                    "unknown PQ suite `{suite_name}` (expected ml-dsa-65, slh-dsa-128s, or slh-dsa-128f)"
+                ),
+            })
+        })?;
+
+        let kp = PqKeyPair::generate(suite).map_err(|m| json!({ "message": m }))?;
+        let encoded = kp.encode_keyfile();
+        write_bytes_atomic(&out_path, encoded.as_bytes()).map_err(|m| json!({ "message": m }))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&out_path, std::fs::Permissions::from_mode(0o600));
+        }
+
+        Ok(json!({
+            "ok": true,
+            "action": "keygen",
+            "suite": kp.suite.name(),
+            "standard": kp.suite.standard(),
+            "fingerprint": kp.public.fingerprint(),
+            "public_key": kp.public.encode_text(),
+            "path": out_path.display().to_string(),
+        }))
+    }
+
+    fn call_capsule_unfold(&mut self, args: &Json) -> Result<Json, Json> {
+        let Some(target) = args
+            .get("target")
+            .and_then(Json::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Err(json!({
+                "message": "`capsule` action `unfold` requires string `target` (`.entc` path, `ent://<hash>`, or `http(s)://...`)",
+            }));
+        };
+        let out_dir = args
+            .get("out")
+            .and_then(Json::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let overwrite = args
+            .get("overwrite")
+            .and_then(Json::as_bool)
+            .unwrap_or(false);
+        let store_in_cache = args.get("cache").and_then(Json::as_bool).unwrap_or(false);
+        let should_open = args.get("open").and_then(Json::as_bool).unwrap_or(false);
+
+        let report = unfold_capsule(target, out_dir.as_deref(), overwrite, store_in_cache)
+            .map_err(|m| json!({ "message": m }))?;
+
+        let mut out = json!({
+            "ok": true,
+            "action": "unfold",
+            "dir": report.dir.display().to_string(),
+            "root_scene": report.root_scene.display().to_string(),
+            "files": report.files,
+            "file_count": report.files.len(),
+            "capsule": capsule_trust_json(&report.trust, None),
+            "installed_packages": report.installed_packages,
+            "missing_packages": report.missing_packages,
+            "zero_trust": report.zero_trust_passed,
+            "zero_trust_note": report.zero_trust_note,
+        });
+        if let Some(c) = &report.cached_path {
+            out["cached_path"] = json!(c.display().to_string());
+        }
+        if should_open {
+            let opened = self.call_open(&json!({
+                "scene": report.root_scene.display().to_string(),
+            }))?;
+            out["opened"] = opened;
+        }
+        Ok(out)
+    }
+
+    fn call_capsule_pack(&mut self, args: &Json) -> Result<Json, Json> {
+        let Some(key_str) = args
+            .get("key")
+            .and_then(Json::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Err(json!({
+                "message": "`capsule` action `pack` requires `key` path to a `.pqkey` file",
+            }));
+        };
+        let key_path = PathBuf::from(key_str);
+        let key_text = std::fs::read_to_string(&key_path)
+            .map_err(|e| json!({ "message": format!("{}: {e}", key_path.display()) }))?;
+        let keypair = PqKeyPair::decode_keyfile(&key_text)
+            .map_err(|e| json!({ "message": format!("{}: {e}", key_path.display()) }))?;
+
+        let explicit_scene = args
+            .get("scene")
+            .and_then(Json::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let explicit_title = args
+            .get("title")
+            .and_then(Json::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let explicit_parent = match args
+            .get("parent")
+            .and_then(Json::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => Some(parse_parent_world_hash(raw).map_err(|m| json!({ "message": m }))?),
+            None => None,
+        };
+        let include_sources = args
+            .get("include_sources")
+            .and_then(Json::as_bool)
+            .unwrap_or(true);
+        let include_proofs = args
+            .get("include_proofs")
+            .and_then(Json::as_bool)
+            .unwrap_or(true);
+        let store_in_cache = args.get("cache").and_then(Json::as_bool).unwrap_or(false);
+        let explicit_out = args
+            .get("out")
+            .and_then(Json::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+
+        let (encoded, resolved_out, from_live_local) = if let Some(scene_path) = explicit_scene {
+            let under = self.base_options.store();
+            let built = Session::build("cpu", Limits::default(), Wait::blocking())
+                .map_err(|why| json!({ "message": format!("{}: {why}", scene_path.display()) }))?;
+            let mut session = Session::open_in(under, &scene_path, None, built.runtime);
+            session.start_from_nothing_saved();
+            let events = session.sync();
+            for event in &events {
+                match event {
+                    Event::SceneRejected(error) => {
+                        return Err(
+                            json!({ "message": format!("{}: {error}", scene_path.display()) }),
+                        );
+                    }
+                    Event::Rejected { path, error } => {
+                        return Err(json!({ "message": format!("{}: {error}", path.display()) }));
+                    }
+                    _ => {}
+                }
+            }
+            if session.graph().is_none() {
+                return Err(json!({
+                    "message": format!("{}: scene did not load", scene_path.display()),
+                }));
+            }
+            let cap = session
+                .pack_capsule(
+                    explicit_title.as_deref(),
+                    explicit_parent,
+                    include_sources,
+                    include_proofs,
+                    Vec::new(),
+                    &keypair,
+                )
+                .map_err(|m| json!({ "message": m }))?;
+            let out = explicit_out.unwrap_or_else(|| default_out_for_scene(&scene_path));
+            (cap.encode(), out, false)
+        } else {
+            let default_title = explicit_title.or_else(|| {
+                self.active_capsule
+                    .as_ref()
+                    .map(|origin| origin.title.clone())
+            });
+            match &mut self.target {
+                Target::Idle => {
+                    return Err(json!({
+                        "message": "`capsule` action `pack` needs an active session (call `open` or `new` first) or an explicit `scene` path",
+                    }));
+                }
+                Target::Local(session) => {
+                    if session.capsule_trust().is_some() && session.forked_from().is_none() {
+                        return Err(json!({
+                            "message": "active session is a read-only compiled capsule bundle (not forked); pass `scene` or open a forkable `.entc` without `fork: false` to pack edits",
+                        }));
+                    }
+                    let cap = session
+                        .pack_capsule(
+                            default_title.as_deref(),
+                            explicit_parent,
+                            include_sources,
+                            include_proofs,
+                            Vec::new(),
+                            &keypair,
+                        )
+                        .map_err(|m| json!({ "message": m }))?;
+                    let out = explicit_out
+                        .or_else(|| {
+                            self.active_capsule
+                                .as_ref()
+                                .and_then(|o| o.local_path.clone())
+                        })
+                        .unwrap_or_else(|| default_out_for_scene(session.root()));
+                    (cap.encode(), out, true)
+                }
+                Target::Attached(remote) => {
+                    let snap = remote.send(
+                        "document",
+                        &json!({ "all": true, "include_published": true }),
+                    )?;
+                    let status = remote.send("status", &json!({}))?;
+                    let inherited_parent = match status.get("forked_from").and_then(Json::as_str) {
+                        Some(raw) => Some(
+                            parse_parent_world_hash(raw).map_err(|m| json!({ "message": m }))?,
+                        ),
+                        None => None,
+                    };
+                    let parent = explicit_parent.or(inherited_parent);
+                    let root_rel = snap
+                        .get("root_relative")
+                        .and_then(Json::as_str)
+                        .unwrap_or("scene.esn");
+                    let root_clean =
+                        clean_source_path(root_rel).map_err(|m| json!({ "message": m }))?;
+                    let base_dir = std::env::temp_dir()
+                        .join(format!("entelechy-mcp-pack-{}", std::process::id()));
+                    let kept = Arc::new(Kept::new(self.base_options.store()));
+                    if let Some(arr) = snap.get("documents").and_then(Json::as_array) {
+                        for doc in arr {
+                            let Some(rel) = doc.get("relative").and_then(Json::as_str) else {
+                                continue;
+                            };
+                            let Some(text) = doc.get("text").and_then(Json::as_str) else {
+                                continue;
+                            };
+                            let clean =
+                                clean_source_path(rel).map_err(|m| json!({ "message": m }))?;
+                            let dest = base_dir.join(&clean);
+                            Store::write(kept.as_ref(), &dest, text.as_bytes())
+                                .map_err(|e| json!({ "message": format!("{clean}: {e}") }))?;
+                        }
+                    }
+                    if let Some(arr) = snap.get("editable_inputs").and_then(Json::as_array) {
+                        for doc in arr {
+                            let Some(rel) = doc.get("relative").and_then(Json::as_str) else {
+                                continue;
+                            };
+                            let Some(text) = doc.get("text").and_then(Json::as_str) else {
+                                continue;
+                            };
+                            let clean =
+                                clean_source_path(rel).map_err(|m| json!({ "message": m }))?;
+                            let dest = base_dir.join(&clean);
+                            Store::write(kept.as_ref(), &dest, text.as_bytes())
+                                .map_err(|e| json!({ "message": format!("{clean}: {e}") }))?;
+                        }
+                    }
+                    let root_path = base_dir.join(&root_clean);
+                    let built = Session::build("cpu", Limits::default(), Wait::blocking())
+                        .map_err(|m| json!({ "message": m }))?;
+                    let mut tmp_session = Session::open_in(kept, &root_path, None, built.runtime);
+                    tmp_session.start_from_nothing_saved();
+                    let events = tmp_session.sync();
+                    for event in &events {
+                        match event {
+                            Event::SceneRejected(err) => {
+                                return Err(json!({ "message": err.to_string() }));
+                            }
+                            Event::Rejected { path, error } => {
+                                return Err(
+                                    json!({ "message": format!("{}: {error}", path.display()) }),
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                    let cap = tmp_session
+                        .pack_capsule(
+                            default_title.as_deref(),
+                            parent,
+                            include_sources,
+                            include_proofs,
+                            Vec::new(),
+                            &keypair,
+                        )
+                        .map_err(|m| json!({ "message": m }))?;
+                    let out = explicit_out.unwrap_or_else(|| {
+                        let root_str = snap
+                            .get("root")
+                            .and_then(Json::as_str)
+                            .unwrap_or("world.esn");
+                        default_out_for_scene(Path::new(root_str))
+                    });
+                    (cap.encode(), out, false)
+                }
+            }
+        };
+
+        // Self-verify the signed wire bytes before touching disk.
+        let mut verified = Capsule::verify(&encoded).map_err(|m| json!({ "message": m }))?;
+        let policy = SandboxPolicy::zero_trust();
+        let (zero_trust_passed, zero_trust_note) = match entelechy_session::capsule::enforce_limits(
+            &policy,
+            &mut verified,
+            Limits::default(),
+        ) {
+            Ok(_) => (true, "passed".to_owned()),
+            Err(why) => (false, why),
+        };
+
+        write_bytes_atomic(&resolved_out, &encoded).map_err(|m| json!({ "message": m }))?;
+        let cached_path = if store_in_cache {
+            Some(cache_put(&verified, &encoded).map_err(|m| json!({ "message": m }))?)
+        } else {
+            None
+        };
+
+        // Chain lineage forward on live local sessions so subsequent edits
+        // naturally reference the newly sealed world hash as their parent.
+        if from_live_local && let Target::Local(session) = &mut self.target {
+            session.set_forked_from(Some(verified.trust.world_hash));
+            self.active_capsule = Some(ActiveCapsuleOrigin {
+                local_path: Some(resolved_out.clone()),
+                title: verified.trust.title.clone(),
+            });
+        }
+
+        let mut out = json!({
+            "ok": true,
+            "action": "pack",
+            "verified": true,
+            "out": resolved_out.display().to_string(),
+            "bytes": encoded.len(),
+            "zero_trust": zero_trust_passed,
+            "zero_trust_note": zero_trust_note,
+            "capsule": capsule_trust_json(&verified.trust, None),
+        });
+        if let Some(c) = &cached_path {
+            out["cached_path"] = json!(c.display().to_string());
+        }
+        Ok(out)
+    }
+}
+
+/// Returns `Some(local_path)` when `target` names a local `.entc` file path
+/// (as opposed to a remote `http(s)://` URL or `ent://` URI).
+pub(crate) fn local_capsule_path(target: &str) -> Option<PathBuf> {
+    match WorldUri::parse(target).ok()? {
+        WorldUri::Local(path) => Some(path),
+        WorldUri::Ent { .. } | WorldUri::Http(_) => None,
+    }
+}
+
+fn default_out_for_scene(scene: &Path) -> PathBuf {
+    let stem = scene
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| *s != "scene")
+        .or_else(|| {
+            scene
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+        })
+        .unwrap_or("world");
+    PathBuf::from(format!("{stem}.entc"))
+}

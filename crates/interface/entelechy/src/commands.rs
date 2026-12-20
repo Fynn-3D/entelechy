@@ -715,6 +715,35 @@ creator key. With --cache, stores the verified capsule in the local
             passes: false,
         },
         Command {
+            name: "unfold",
+            args: "<world.entc|ent://hash|http(s)://...>",
+            summary: "Verify and unfold a forkable `.entc` World Capsule into a local project directory.",
+            doc: "\
+Fetch a Post-Quantum `.entc` World Capsule (local file, `ent://<world_hash>`,
+or `http(s)://` URL), verify its NIST Post-Quantum signature, embedded IR
+modules, `world_hash`, capabilities, budget, and IR safety proofs, and
+materialize its signed project sources into a clean local directory ready for
+editing, Git workflows, or re-folding as a child capsule (`--parent`). Refuses
+`--no-source` capsules and path traversal.",
+            flags: vec![
+                valued(
+                    "--out",
+                    "<dir>",
+                    "Destination directory (defaults to a slug derived from the capsule title).",
+                ),
+                switch(
+                    "--overwrite",
+                    "Allow unfolding into an existing non-empty directory.",
+                ),
+                switch(
+                    "--cache",
+                    "Also store the verified capsule in the local `ent://` content-addressed cache.",
+                ),
+                switch("--json", "Emit structured JSON instead of human-readable lines."),
+            ],
+            passes: false,
+        },
+        Command {
             name: "verify",
             args: "<world.entc|pkg.entpkg|ent://hash|entpkg://hash|http(s)://...|file.entattest>",
             summary: "Verify a PQ World Capsule, Capability Package archive, or Execution Attestation.",
