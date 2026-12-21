@@ -233,25 +233,29 @@ the system's pointer over the window, pointing with what it gives `to
 pointer_tip`. A gamepad is
 keys too: the D-pad and left stick are the arrows, South Z, East X,
 Start Enter, Select Escape. F12 (or Cmd/Ctrl+`\` or the edge pill)
-toggles the unified, draggable, resizable, and 4-way dockable (`left`,
-`bottom`, `right`, `float`, via header icons, magnetic edge drag, or `:dock`)
-3-tab Studio Inspector (with draggable scrollbars): `GRAPH` (Houdini-style
-interactive 3-mode visual Node Graph — `nebula` spiral constellation, `ring`
-concentric orbits, and `flow` left-to-right DAG — with pan, cursor zoom,
+toggles the unified, draggable, resizable, 2-pane split-dockable (`left`,
+`bottom`, `right` share the window cleanly without occluding the live scene,
+`float` overlays freely, plus full-window Maximize via the header icon,
+header double-click, or `:dock max`) 3-tab Studio Inspector (with draggable
+scrollbars): `GRAPH` (Houdini-style interactive 3-mode visual Node Graph —
+`nebula` spiral constellation, `ring` concentric orbits, and `flow`
+left-to-right DAG — with pan, cursor zoom into pure celestial Star-LOD with
+on-hover tooltip pills, living dataflow pulse comets & star breathing,
 single-node drag, subgraph folding, AI live publish pulse, and double-click
-GPU preview flag, fused with a contextual Parameter Pane that shows a selected
-node's bound live parameters, kernel defaults, ports, generation and `[pv]`
-toggle or all scene-level parameters when the canvas background is clicked;
-auto-splits side-by-side when bottom-docked), `DEBUG` (F10 — upgraded FPS,
-CPU/GPU/Wait telemetry, clickable GPU node hotspot bars, VRAM map, and direct
-F6 Preview node picker with `all`/`img` filter), and `SESSION` (F1 or
-Cmd/Ctrl+K — unified Human × AI co-creation stream combining the Creation
-Protocol / MCP door, clickable AI op timeline with concrete payloads, published
-kernel generations, code previews and copy, and clean command / raw JSON input
-with on-typing autocomplete, `Tab` catalog & inline ghost completion). Hotkeys
-F2/F3 (Multiverse stage), F4 (Atom Pen), F5 (reset), F6 (preview), and
-F7/F8/F9 (step/pause) remain available directly on the keyboard and in
-`SESSION`. Every other key is the scene's.
+GPU preview flag, fused via a draggable splitter with a contextual Parameter
+Pane that shows a selected node's bound live parameters, kernel defaults,
+ports, generation and `[pv]` toggle or all scene-level parameters when the
+canvas background is clicked; auto-splits side-by-side when bottom-docked or
+maximized), `DEBUG` (F10 — upgraded FPS, CPU/GPU/Wait telemetry, clickable
+GPU node hotspot bars, VRAM map, and direct F6 Preview node picker with
+`all`/`img` filter), and `SESSION` (F1 or Cmd/Ctrl+K — unified Human × AI
+co-creation stream combining the Creation Protocol / MCP door, clickable AI op
+timeline with concrete payloads, published kernel generations, code previews
+and copy, and clean command / raw JSON input with on-typing autocomplete,
+`Tab` catalog & inline ghost completion). Hotkeys F2/F3 (Multiverse stage),
+F4 (Atom Pen), F5 (reset), F6 (preview), and F7/F8/F9 (step/pause) remain
+available directly on the keyboard and in `SESSION`. Every other key is the
+scene's.
 
 ## Post-Quantum World Capsules and Attestations
 
