@@ -233,13 +233,14 @@ the system's pointer over the window, pointing with what it gives `to
 pointer_tip`. A gamepad is
 keys too: the D-pad and left stick are the arrows, South Z, East X,
 Start Enter, Select Escape. F12 (or Cmd/Ctrl+`\` or the edge pill)
-toggles the unified, draggable, resizable, 2-pane split-dockable (`left`,
-`bottom`, `right` share the window cleanly without occluding the live scene,
-`float` overlays freely, plus full-window Maximize via the header icon,
-header double-click, or `:dock max`) 3-tab Studio Inspector (with draggable
-scrollbars): `GRAPH` (Houdini-style interactive 3-mode visual Node Graph —
-`nebula` spiral constellation, `ring` concentric orbits, and `flow`
-left-to-right DAG — with pan, cursor zoom into pure celestial Star-LOD with
+toggles the unified, draggable, resizable, 2-pane split-dockable (`bottom`
+by default, plus `left` and `right` sharing the window cleanly without
+occluding the live scene, `float` overlaying freely, and full-window Maximize
+via the header icon, header double-click, or `:dock max`) 3-tab Studio
+Inspector (with draggable scrollbars): `GRAPH` (Houdini-style interactive
+4-mode visual Node Graph — `nebula` spiral constellation, `ring` concentric
+orbits, `flow` left-to-right DAG, and `seed` bottom-to-top Living Seed
+vertical DAG — with pan, cursor zoom into pure celestial Star-LOD with
 on-hover tooltip pills, living dataflow pulse comets & star breathing,
 single-node drag, subgraph folding, AI live publish pulse, and double-click
 GPU preview flag, fused via a draggable splitter with a contextual Parameter

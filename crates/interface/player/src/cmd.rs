@@ -76,18 +76,18 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "inspector",
-        usage: "inspector [graph|debug|session|nebula|ring|flow|right|left|bottom|float]",
+        usage: "inspector [graph|debug|session|nebula|ring|flow|seed|bottom|right|left|float]",
         summary: "toggle, switch tab/graph layout, or dock/float Studio Inspector (f12)",
     },
     CommandSpec {
         name: "graph",
-        usage: "graph [nebula|ring|flow|fit]",
+        usage: "graph [nebula|ring|flow|seed|fit]",
         summary: "open Houdini Graph+Params tab or switch visual layout mode",
     },
     CommandSpec {
         name: "dock",
-        usage: "dock [right|left|bottom|float|max]",
-        summary: "dock the Studio Inspector to right/left/bottom, float, or maximize",
+        usage: "dock [bottom|right|left|float|max]",
+        summary: "dock the Studio Inspector to bottom/right/left, float, or maximize",
     },
     CommandSpec {
         name: "fork",
@@ -1241,16 +1241,17 @@ impl CommandPalette {
                 const ITEMS: &[(&str, &str)] = &[
                     (
                         "graph",
-                        "Houdini 3-mode Node Graph + contextual live params",
+                        "Houdini 4-mode Node Graph + contextual live params",
                     ),
                     ("nebula", "spiral constellation graph layout"),
                     ("ring", "concentric topological ring graph layout"),
                     ("flow", "left-to-right DAG flow graph layout"),
+                    ("seed", "bottom-to-top Living Seed vertical DAG layout"),
                     ("debug", "upgraded F10 telemetry, hotspots & node preview"),
                     ("session", "human × AI co-creation stream, MCP door & cmd"),
+                    ("bottom", "dock Inspector to bottom edge (default)"),
                     ("right", "dock Inspector to right edge"),
                     ("left", "dock Inspector to left edge"),
-                    ("bottom", "dock Inspector to bottom edge"),
                     ("float", "detach Inspector as a movable floating panel"),
                     ("max", "toggle full-window maximized Studio Inspector"),
                 ];
@@ -1271,6 +1272,7 @@ impl CommandPalette {
                     ("nebula", "spiral constellation graph layout"),
                     ("ring", "concentric topological ring graph layout"),
                     ("flow", "left-to-right DAG flow graph layout"),
+                    ("seed", "bottom-to-top Living Seed vertical DAG layout"),
                     ("fit", "frame whole graph in viewport"),
                 ];
                 MODES
@@ -1287,9 +1289,9 @@ impl CommandPalette {
             }
             "dock" => {
                 const DOCKS: &[(&str, &str)] = &[
+                    ("bottom", "dock Inspector to bottom edge (default)"),
                     ("right", "dock Inspector to right edge"),
                     ("left", "dock Inspector to left edge"),
-                    ("bottom", "dock Inspector to bottom edge"),
                     ("float", "detach Inspector as a movable floating panel"),
                     ("max", "toggle full-window maximized Studio Inspector"),
                 ];

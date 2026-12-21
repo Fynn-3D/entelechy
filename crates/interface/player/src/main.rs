@@ -49,9 +49,9 @@ usage:
       or PageUp/PageDown to flip stage pages across 32+ worlds, double-click or
       press F2 to toggle grid vs fullscreen, F3 to toggle live vs frozen
       background tiles, F12 or Cmd/Ctrl+\\ (or the edge pill) to toggle the
-      draggable/dockable 3-tab Studio Inspector (GRAPH with nebula/ring/flow
-      constellation + Houdini contextual node & scene params, DEBUG with FPS,
-      clickable GPU hotspots, VRAM & Preview picker, and SESSION with Human x
+      draggable/dockable 3-tab Studio Inspector (default bottom-docked; GRAPH
+      with nebula/ring/flow/seed layouts + Houdini contextual node & scene
+      params, DEBUG with FPS, clickable GPU hotspots, VRAM & Preview picker, and SESSION with Human x
       AI live stream, MCP door & command/JSON console), F10 to jump to DEBUG,
       and F1 or Cmd/Ctrl+K/P to jump to SESSION). Without <scene.esn> or
       --replay, open an empty resting stage; Cmd+O (Ctrl+O elsewhere, when

@@ -7,12 +7,12 @@
 //! translucent Obsidian + Solar-Gold glass surface with zero external GUI
 //! dependencies (`0` bytes in standalone `entelechy-runner`):
 //!
-//! - **GRAPH** (Houdini Network × Parameter Pane): interactive 3-mode visual
-//!   node graph (`nebula`, `ring`, `flow`) with pan, cursor zoom, single-node
-//!   drag, subgraph folding, AI live pulse, and double-click GPU preview flag.
-//!   Clicking any node scopes the parameter pane to that node's bound live
-//!   parameters, kernel manifest defaults, ports, generation, and `[pv]`
-//!   toggle; clicking empty canvas returns to all scene-level parameters.
+//! - **GRAPH** (Houdini Network × Parameter Pane): interactive 4-mode visual
+//!   node graph (`nebula`, `ring`, `flow`, `seed`) with pan, cursor zoom,
+//!   single-node drag, subgraph folding, AI live pulse, and double-click GPU
+//!   preview flag. Clicking any node scopes the parameter pane to that node's
+//!   bound live parameters, kernel manifest defaults, ports, generation, and
+//!   `[pv]` toggle; clicking empty canvas returns to all scene-level parameters.
 //! - **DEBUG** (upgraded F10 + F6): live FPS & CPU/GPU/Wait/Present metrics,
 //!   clickable GPU per-node hotspot bars, Host/GPU VRAM map, and direct Node
 //!   Preview picker with `all`/`img` filter.
@@ -67,12 +67,12 @@ const PEN_SWATCH_RGB: [u32; 4] = [0x00FF_4B5C, 0x00FF_B000, 0x0038_D8FF, 0x003F_
 /// Docking placement of the collapsible Studio Inspector panel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum InspectorDock {
-    /// Full-height drawer docked to the right edge (default).
-    #[default]
+    /// Full-height drawer docked to the right edge.
     Right,
     /// Full-height drawer docked to the left edge.
     Left,
-    /// Full-width drawer docked to the bottom edge.
+    /// Full-width drawer docked to the bottom edge (default).
+    #[default]
     Bottom,
     /// Freely movable, corner-resizable floating panel.
     Float,
@@ -145,8 +145,8 @@ impl InspectorTab {
     /// Parses a tab name from `:inspector <tab>`.
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "graph" | "nodes" | "node" | "nebula" | "ring" | "flow" | "param" | "params" | "g"
-            | "p" => Some(Self::Graph),
+            "graph" | "nodes" | "node" | "nebula" | "ring" | "flow" | "seed" | "rise" | "up"
+            | "houdini" | "param" | "params" | "g" | "p" => Some(Self::Graph),
             "debug" | "dbg" | "hud" | "f10" | "perf" | "d" => Some(Self::Debug),
             "session" | "live" | "proto" | "protocol" | "mcp" | "serve" | "cmd" | "console"
             | "cli" | "s" | "c" => Some(Self::Session),
@@ -525,7 +525,7 @@ impl Default for Inspector {
         Self {
             open: false,
             tab: InspectorTab::Graph,
-            dock: InspectorDock::Right,
+            dock: InspectorDock::Bottom,
             maximized: false,
             side_w_logical: 364.0,
             bottom_h_logical: None,
@@ -650,11 +650,11 @@ impl Inspector {
             }
             InspectorDock::Bottom => {
                 let max_h = ((win_h as f32) * 0.72) as u32;
-                let default_h = ((win_h as f32) * 0.38).round() as u32;
+                let default_h = ((win_h as f32) * 0.40).round() as u32;
                 let desired = self
                     .bottom_h_logical
                     .map(|lh| (lh * s as f32).round() as u32)
-                    .unwrap_or(default_h);
+                    .unwrap_or_else(|| default_h.max(192 * s));
                 let h = desired.clamp(180 * s, max_h.max(180 * s)).min(win_h);
                 (0, win_h.saturating_sub(h), win_w, h)
             }
@@ -739,7 +739,7 @@ impl Inspector {
         self.graph.mode()
     }
 
-    /// Switches the `GRAPH` visual layout mode (`nebula`, `ring`, `flow`) and opens `GRAPH`.
+    /// Switches the `GRAPH` visual layout mode (`nebula`, `ring`, `flow`, `seed`) and opens `GRAPH`.
     pub fn set_graph_mode(&mut self, mode: GraphLayoutMode) {
         self.open = true;
         self.tab = InspectorTab::Graph;
@@ -4319,8 +4319,8 @@ impl Inspector {
         let input_y = body_y + body_h.saturating_sub(input_h + 4 * s);
         let stream_y = bar_y + bar_h + 4 * s;
         let avail_h = input_y.saturating_sub(stream_y + 4 * s);
-        let tray_hdr_h = 12 * s;
-        let sug_row_h = 13 * s;
+        let tray_hdr_h = 10 * s;
+        let sug_row_h = 11 * s;
 
         let popup_active = show_popup && !self.cmd_suggestions.is_empty();
         let selected_ev = if popup_active {
@@ -4331,11 +4331,25 @@ impl Inspector {
                 .cloned()
         };
         let row_h = 12 * s;
+        let side_by_side = width >= 560 * s && (popup_active || selected_ev.is_some());
+        let col_gap = 8 * s;
+        let (stream_x, stream_w, side_x, side_w) = if side_by_side {
+            let sw = inner_w.saturating_sub(col_gap) * 52 / 100;
+            let rw = inner_w.saturating_sub(sw + col_gap);
+            (pad_x, sw, pad_x + sw + col_gap, rw)
+        } else {
+            (pad_x, inner_w, pad_x, inner_w)
+        };
+
         let min_stream_h = 4 * row_h + 8 * s;
-        let max_detail_h = avail_h.saturating_sub(min_stream_h + 4 * s);
+        let max_detail_h = if side_by_side {
+            avail_h
+        } else {
+            avail_h.saturating_sub(min_stream_h + 4 * s)
+        };
         let max_detail_lines =
             ((max_detail_h.saturating_sub(22 * s)) / (10 * s)).clamp(2, 8) as usize;
-        let detail_cols = (inner_w.saturating_sub(10 * s) / char_w).max(12) as usize;
+        let detail_cols = (side_w.saturating_sub(10 * s) / char_w).max(12) as usize;
         let detail_wrapped: Vec<String> = selected_ev
             .as_ref()
             .map(|ev| {
@@ -4363,12 +4377,23 @@ impl Inspector {
             })
             .unwrap_or_default();
         let detail_h = if selected_ev.is_some() {
-            (22 + detail_wrapped.len().max(1) as u32 * 10) * s
+            if side_by_side {
+                avail_h
+            } else {
+                (22 + detail_wrapped.len().max(1) as u32 * 10) * s
+            }
         } else {
             0
         };
 
-        let (stream_h, tray_h) = if popup_active {
+        let (stream_h, tray_h) = if side_by_side {
+            let th = if popup_active {
+                avail_h.saturating_sub(tray_hdr_h)
+            } else {
+                0
+            };
+            (avail_h, th)
+        } else if popup_active {
             let max_rows = self.cmd_suggestions.len().min(8) as u32;
             let desired_tray = max_rows * sug_row_h + 4 * s;
             let max_tray = avail_h.saturating_sub(tray_hdr_h + 36 * s);
@@ -4386,15 +4411,23 @@ impl Inspector {
         let visible_rows = (stream_h.saturating_sub(4 * s) / row_h).max(1) as usize;
         self.layout.visible_cmd_lines = visible_rows;
 
-        hud::fill_rect_argb(panel, pad_x, stream_y, inner_w, stream_h, CARD_BG);
-        hud::stroke_rect_argb(panel, pad_x, stream_y, inner_w, stream_h, s, BORDER_SUBTLE);
+        hud::fill_rect_argb(panel, stream_x, stream_y, stream_w, stream_h, CARD_BG);
+        hud::stroke_rect_argb(
+            panel,
+            stream_x,
+            stream_y,
+            stream_w,
+            stream_h,
+            s,
+            BORDER_SUBTLE,
+        );
 
         enum VisualStreamRow {
             Console { kind: ConsoleLineKind, text: String },
             Protocol(usize),
         }
 
-        let text_cols = (inner_w.saturating_sub(14 * s) / char_w).max(8) as usize;
+        let text_cols = (stream_w.saturating_sub(14 * s) / char_w).max(8) as usize;
         let mut visual_rows: Vec<VisualStreamRow> = Vec::with_capacity(self.stream.len());
         for (entry_idx, entry) in self.stream.iter().enumerate() {
             match entry {
@@ -4419,7 +4452,7 @@ impl Inspector {
                 panel,
                 ox,
                 oy,
-                pad_x + inner_w.saturating_sub(5 * s),
+                stream_x + stream_w.saturating_sub(5 * s),
                 stream_y + 3 * s,
                 stream_h.saturating_sub(6 * s),
                 total_rows,
@@ -4431,9 +4464,9 @@ impl Inspector {
             );
         }
         let row_w = if stream_has_sb {
-            inner_w.saturating_sub(9 * s)
+            stream_w.saturating_sub(9 * s)
         } else {
-            inner_w.saturating_sub(2 * s)
+            stream_w.saturating_sub(2 * s)
         };
 
         let row_end = total_rows.saturating_sub(self.cmd_scroll_from_bottom.min(total_rows));
@@ -4449,14 +4482,22 @@ impl Inspector {
                         ConsoleLineKind::Ok => EMERALD,
                         ConsoleLineKind::Err => CRIMSON,
                     };
-                    hud::draw_text_argb(panel, text, pad_x + 5 * s, y + 2 * s, s, text_cols, col);
+                    hud::draw_text_argb(
+                        panel,
+                        text,
+                        stream_x + 5 * s,
+                        y + 2 * s,
+                        s,
+                        text_cols,
+                        col,
+                    );
                 }
                 &VisualStreamRow::Protocol(entry_idx) => {
                     let Some(StreamEntry::Protocol(ev)) = self.stream.get(entry_idx) else {
                         continue;
                     };
                     let rect = Rect {
-                        x: ox + pad_x + s,
+                        x: ox + stream_x + s,
                         y: oy + y,
                         w: row_w,
                         h: row_h.saturating_sub(s),
@@ -4472,16 +4513,16 @@ impl Inspector {
                     } else {
                         HEADER_BG
                     };
-                    hud::fill_rect_argb(panel, pad_x + s, y, row_w, row_h.saturating_sub(s), bg);
+                    hud::fill_rect_argb(panel, stream_x + s, y, row_w, row_h.saturating_sub(s), bg);
                     hud::fill_rect_argb(
                         panel,
-                        pad_x + s,
+                        stream_x + s,
                         y,
                         2 * s,
                         row_h.saturating_sub(s),
                         if ev.ok { EMERALD } else { CRIMSON },
                     );
-                    let badge_x = pad_x + 5 * s;
+                    let badge_x = stream_x + 5 * s;
                     hud::draw_text_argb(
                         panel,
                         "ai",
@@ -4494,7 +4535,7 @@ impl Inspector {
 
                     let right_meta = format!("{} {:.1}ms", short_from(&ev.from), ev.elapsed_ms);
                     let right_w = (right_meta.len() as u32 * char_w).min(row_w / 2);
-                    let right_x = pad_x + s + row_w.saturating_sub(right_w + 3 * s);
+                    let right_x = stream_x + s + row_w.saturating_sub(right_w + 3 * s);
                     hud::draw_text_argb(
                         panel,
                         &right_meta,
@@ -4538,12 +4579,12 @@ impl Inspector {
             y += row_h;
         }
         let stream_rect = Rect {
-            x: ox + pad_x,
+            x: ox + stream_x,
             y: oy + stream_y,
             w: if stream_has_sb {
-                inner_w.saturating_sub(8 * s)
+                stream_w.saturating_sub(8 * s)
             } else {
-                inner_w
+                stream_w
             },
             h: stream_h,
         };
@@ -4551,19 +4592,23 @@ impl Inspector {
 
         // ---- 2a. Selected AI Event Detail Card (when inspecting a protocol row) ----
         if let Some(ev) = selected_ev {
-            let dy = stream_y + stream_h + 4 * s;
-            hud::fill_rect_argb(panel, pad_x, dy, inner_w, detail_h, HEADER_BG);
+            let dy = if side_by_side {
+                stream_y
+            } else {
+                stream_y + stream_h + 4 * s
+            };
+            hud::fill_rect_argb(panel, side_x, dy, side_w, detail_h, HEADER_BG);
             hud::stroke_rect_argb(
                 panel,
-                pad_x,
+                side_x,
                 dy,
-                inner_w,
+                side_w,
                 detail_h,
                 s,
                 if ev.ok { BORDER_GOLD } else { CRIMSON },
             );
             let copy_w = (4 * cell_w + 8) * s;
-            let copy_x = pad_x + inner_w.saturating_sub(copy_w + 4 * s);
+            let copy_x = side_x + side_w.saturating_sub(copy_w + 4 * s);
             self.draw_button(
                 panel,
                 ox,
@@ -4591,18 +4636,18 @@ impl Inspector {
                     ev.seq, ev.op, ev.detail, ev.elapsed_ms
                 )
             };
-            let hdr_cols = (copy_x.saturating_sub(pad_x + 8 * s) / char_w).max(6) as usize;
-            hud::draw_text_argb(panel, &hdr, pad_x + 5 * s, dy + 4 * s, s, hdr_cols, GOLD);
+            let hdr_cols = (copy_x.saturating_sub(side_x + 8 * s) / char_w).max(6) as usize;
+            hud::draw_text_argb(panel, &hdr, side_x + 5 * s, dy + 4 * s, s, hdr_cols, GOLD);
             let mut ly = dy + 17 * s;
             for line in &detail_wrapped {
                 if !ev.ok {
-                    hud::draw_text_argb(panel, line, pad_x + 5 * s, ly, s, detail_cols, CRIMSON);
+                    hud::draw_text_argb(panel, line, side_x + 5 * s, ly, s, detail_cols, CRIMSON);
                 } else if let Some(code) = line.strip_prefix("> ") {
-                    hud::draw_text_argb(panel, ">", pad_x + 5 * s, ly, s, 1, CYAN);
+                    hud::draw_text_argb(panel, ">", side_x + 5 * s, ly, s, 1, CYAN);
                     hud::draw_text_argb(
                         panel,
                         code,
-                        pad_x + 5 * s + 2 * char_w,
+                        side_x + 5 * s + 2 * char_w,
                         ly,
                         s,
                         detail_cols.saturating_sub(2).max(4),
@@ -4620,7 +4665,7 @@ impl Inspector {
                     } else {
                         TEXT
                     };
-                    hud::draw_text_argb(panel, line, pad_x + 5 * s, ly, s, detail_cols, ink);
+                    hud::draw_text_argb(panel, line, side_x + 5 * s, ly, s, detail_cols, ink);
                 }
                 ly += 10 * s;
             }
@@ -4629,7 +4674,11 @@ impl Inspector {
         // ---- 2b. On-Demand Live Autocomplete Popup (shown while typing or Tab) ----
         let is_json = self.cmd_input.trim_start().starts_with('{');
         if popup_active {
-            let tray_hdr_y = stream_y + stream_h + 4 * s;
+            let tray_hdr_y = if side_by_side {
+                stream_y
+            } else {
+                stream_y + stream_h + 4 * s
+            };
             let trimmed_cmd = self.cmd_input.trim_start_matches(':').trim_start();
             let (tray_title, tray_ink) = if is_json {
                 (
@@ -4653,13 +4702,13 @@ impl Inspector {
             };
             let tray_hint = "tab · click";
             let hint_w = (tray_hint.len() as u32) * char_w;
-            let hint_x = pad_x + inner_w.saturating_sub(hint_w);
-            let title_cols = (hint_x.saturating_sub(pad_x + 4 * s) / char_w).max(6) as usize;
+            let hint_x = side_x + side_w.saturating_sub(hint_w);
+            let title_cols = (hint_x.saturating_sub(side_x + 4 * s) / char_w).max(6) as usize;
             hud::draw_text_argb(
                 panel,
                 &tray_title,
-                pad_x,
-                tray_hdr_y + 2 * s,
+                side_x,
+                tray_hdr_y + s,
                 s,
                 title_cols,
                 tray_ink,
@@ -4668,19 +4717,19 @@ impl Inspector {
                 panel,
                 tray_hint,
                 hint_x,
-                tray_hdr_y + 2 * s,
+                tray_hdr_y + s,
                 s,
                 tray_hint.len(),
                 MUTED,
             );
 
             let tray_y = tray_hdr_y + tray_hdr_h;
-            hud::fill_rect_argb(panel, pad_x, tray_y, inner_w, tray_h, HEADER_BG);
+            hud::fill_rect_argb(panel, side_x, tray_y, side_w, tray_h, HEADER_BG);
             hud::stroke_rect_argb(
                 panel,
-                pad_x,
+                side_x,
                 tray_y,
-                inner_w,
+                side_w,
                 tray_h,
                 s,
                 if is_json { CYAN } else { BORDER_GOLD },
@@ -4705,7 +4754,7 @@ impl Inspector {
                     panel,
                     ox,
                     oy,
-                    pad_x + inner_w.saturating_sub(5 * s),
+                    side_x + side_w.saturating_sub(5 * s),
                     tray_y + 3 * s,
                     tray_h.saturating_sub(6 * s),
                     total_sugs,
@@ -4718,9 +4767,9 @@ impl Inspector {
             }
 
             let row_inner_w = if sug_has_sb {
-                inner_w.saturating_sub(9 * s)
+                side_w.saturating_sub(9 * s)
             } else {
-                inner_w.saturating_sub(2 * s)
+                side_w.saturating_sub(2 * s)
             };
             let total_cols = (row_inner_w.saturating_sub(12 * s) / char_w).max(14) as usize;
             let max_primary = if is_json {
@@ -4734,15 +4783,15 @@ impl Inspector {
                 .max()
                 .unwrap_or(10);
             let primary_cols = longest_primary.clamp(10, max_primary);
-            let detail_x = pad_x + 8 * s + (primary_cols as u32 + 2) * char_w;
+            let detail_x = side_x + 8 * s + (primary_cols as u32 + 2) * char_w;
             let detail_cols =
-                (pad_x + row_inner_w.saturating_sub(3 * s)).saturating_sub(detail_x) / char_w;
+                (side_x + row_inner_w.saturating_sub(3 * s)).saturating_sub(detail_x) / char_w;
 
             let mut ry = tray_y + 2 * s;
             for idx in start..end {
                 let sug = &self.cmd_suggestions[idx];
                 let row_rect = Rect {
-                    x: ox + pad_x + s,
+                    x: ox + side_x + s,
                     y: oy + ry,
                     w: row_inner_w,
                     h: sug_row_h.saturating_sub(s),
@@ -4761,7 +4810,7 @@ impl Inspector {
                 if bg != 0 {
                     hud::fill_rect_argb(
                         panel,
-                        pad_x + s,
+                        side_x + s,
                         ry,
                         row_inner_w,
                         sug_row_h.saturating_sub(s),
@@ -4771,7 +4820,7 @@ impl Inspector {
                 if is_sel {
                     hud::fill_rect_argb(
                         panel,
-                        pad_x + s,
+                        side_x + s,
                         ry,
                         2 * s,
                         sug_row_h.saturating_sub(s),
@@ -4789,8 +4838,8 @@ impl Inspector {
                 hud::draw_text_argb(
                     panel,
                     &sug.primary,
-                    pad_x + 7 * s,
-                    ry + 3 * s,
+                    side_x + 7 * s,
+                    ry + 2 * s,
                     s,
                     primary_cols,
                     primary_ink,
@@ -4800,7 +4849,7 @@ impl Inspector {
                         panel,
                         &sug.detail,
                         detail_x,
-                        ry + 3 * s,
+                        ry + 2 * s,
                         s,
                         detail_cols as usize,
                         detail_ink,
@@ -5601,8 +5650,8 @@ mod tests {
         );
         assert!(insp.is_open());
         let drawer = insp.render_panel(&session, &info, 1280, 720, 2);
-        assert_eq!(drawer.height, 720);
-        assert!(drawer.origin.unwrap().0 > 0);
+        assert_eq!(drawer.width, 1280);
+        assert!(drawer.origin.unwrap().1 > 0);
         assert_eq!(
             insp.on_mouse_button(40.0, 200.0, true, true, &mut session, &info.protocol),
             InspectorAction::PassThrough
@@ -5636,7 +5685,7 @@ mod tests {
             ..Default::default()
         };
         let panel = insp.render_panel(&session, &info, 1280, 720, 2);
-        assert_eq!(panel.height, 720);
+        assert_eq!(panel.width, 1280);
 
         // Clicking node `n` in Preview Picker emits SelectPreviewNode(Some("n")).
         let node_rect = insp
@@ -6149,11 +6198,15 @@ mod tests {
             ..Default::default()
         };
         insp.open_tab(InspectorTab::Debug);
-        assert_eq!(insp.dock(), InspectorDock::Right);
+        assert_eq!(insp.dock(), InspectorDock::Bottom);
 
-        // 1. Click geometric dock buttons: Left -> Bottom -> Float -> Right.
-        let p_right = insp.render_panel(&session, &info, 1280, 720, 1);
-        assert_eq!(p_right.origin.map(|(x, _)| x + p_right.width), Some(1280));
+        // 1. Default Bottom dock splits DEBUG into 2 columns; click Left -> Bottom -> Float -> Right.
+        let p_bot_init = insp.render_panel(&session, &info, 1280, 720, 1);
+        assert_eq!(p_bot_init.width, 1280);
+        assert_eq!(
+            p_bot_init.origin.map(|(_, y)| y + p_bot_init.height),
+            Some(720)
+        );
         let left_btn = insp
             .layout
             .hits
@@ -6295,11 +6348,12 @@ mod tests {
         assert_eq!(InspectorTab::parse("nebula"), Some(InspectorTab::Graph));
         assert_eq!(insp.graph_mode(), GraphLayoutMode::Nebula);
 
-        // 1. Switch visual layouts via toolbar buttons: nebula -> ring -> flow.
+        // 1. Switch visual layouts via toolbar buttons: nebula -> ring -> flow -> seed -> nebula.
         let _ = insp.render_panel(&session, &info, 1280, 720, 1);
         for mode in [
             GraphLayoutMode::Ring,
             GraphLayoutMode::Flow,
+            GraphLayoutMode::Seed,
             GraphLayoutMode::Nebula,
         ] {
             let btn = insp

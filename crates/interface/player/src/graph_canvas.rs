@@ -1,13 +1,14 @@
-//! Native 3-mode visual Node Graph canvas (`nebula`, `ring`, `flow`) and
+//! Native 4-mode visual Node Graph canvas (`nebula`, `ring`, `flow`, `seed`) and
 //! Houdini-style node-to-parameter inspector queries for the Player Studio
 //! Inspector.
 //!
 //! Layout algorithms (sunflower golden-angle spiral + spatial-grid cluster
 //! force solver + differential spiral arm twist for `nebula`; concentric
 //! topological rings for `ring`; barycenter-sorted left-to-right DAG flow for
-//! `flow`) mirror Entelechy's self-hosted `graphview` organ and Web Studio
-//! constellation view while rendering directly into the Player's `hud::Panel`
-//! with zero external UI dependencies.
+//! `flow`; bottom-to-top Living Seed vertical network for `seed`) mirror
+//! Entelechy's self-hosted `graphview` organ and Web Studio constellation view
+//! while rendering directly into the Player's `hud::Panel` with zero external
+//! UI dependencies.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Weak};
@@ -27,18 +28,24 @@ pub enum GraphLayoutMode {
     Ring,
     /// Barycenter-sorted left-to-right DAG dataflow with dot grid.
     Flow,
+    /// Bottom-to-top Living Seed vertical DAG network (inputs/roots at bottom,
+    /// outputs blooming upward, vertical S-curve ports).
+    Seed,
 }
 
 impl GraphLayoutMode {
     /// All supported layout modes in toolbar display order.
-    pub const ALL: [Self; 3] = [Self::Nebula, Self::Ring, Self::Flow];
+    pub const ALL: [Self; 4] = [Self::Nebula, Self::Ring, Self::Flow, Self::Seed];
 
-    /// Parses a command argument (`nebula`, `ring`, `flow`, `lr`, ...).
+    /// Parses a command argument (`nebula`, `ring`, `flow`, `seed`, `up`, `rise`, ...).
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "nebula" | "cosmos" | "galaxy" | "n" => Some(Self::Nebula),
             "ring" | "orbit" | "radial" | "o" => Some(Self::Ring),
-            "flow" | "lr" | "river" | "dag" | "tree" => Some(Self::Flow),
+            "flow" | "lr" | "river" | "dag" => Some(Self::Flow),
+            "seed" | "rise" | "up" | "bt" | "vert" | "vertical" | "houdini" | "tree" => {
+                Some(Self::Seed)
+            }
             _ => None,
         }
     }
@@ -49,6 +56,7 @@ impl GraphLayoutMode {
             Self::Nebula => "nebula",
             Self::Ring => "ring",
             Self::Flow => "flow",
+            Self::Seed => "seed",
         }
     }
 }
@@ -1155,7 +1163,8 @@ impl GraphCanvas {
         }
         ai_active_sig ^= ai_active_count;
 
-        let star_lod = self.mode != GraphLayoutMode::Flow && self.zoom < 0.56;
+        let star_lod = matches!(self.mode, GraphLayoutMode::Nebula | GraphLayoutMode::Ring)
+            && self.zoom < 0.56;
         let timings_sig = if star_lod || gpu_timings.is_empty() {
             0
         } else {
@@ -1268,7 +1277,7 @@ impl GraphCanvas {
             .map(|(k, _)| k.as_str())
             .collect();
         let bg = match self.mode {
-            GraphLayoutMode::Flow => FLOW_BG,
+            GraphLayoutMode::Flow | GraphLayoutMode::Seed => FLOW_BG,
             GraphLayoutMode::Nebula | GraphLayoutMode::Ring => COSMOS_BG,
         };
         self.static_cache.local_hits.clear();
@@ -1296,9 +1305,9 @@ impl GraphCanvas {
             )
         };
 
-        // 1. Backdrop (Deep Cosmos + Bilinear Quarter-Res Nebula Clouds + Starfield OR Flow Dot-Grid).
+        // 1. Backdrop (Deep Cosmos + Bilinear Quarter-Res Nebula Clouds + Starfield OR Dot-Grid).
         match self.mode {
-            GraphLayoutMode::Flow => {
+            GraphLayoutMode::Flow | GraphLayoutMode::Seed => {
                 hud::reset_panel(&mut self.static_cache.panel, vw, vh, bg, false, None);
                 let panel = &mut self.static_cache.panel;
                 let step = (24.0 * eff_scale).max(10.0 * sf);
@@ -1531,26 +1540,33 @@ impl GraphCanvas {
             };
 
             if e.from_idx == e.to_idx {
-                let (x1, y1) = to_screen(a.x + a.w * 0.72, a.y);
-                let (x2, y2) = to_screen(a.x + a.w * 0.28, a.y);
-                let arch = (24.0 * eff_scale).clamp(10.0 * sf, 38.0 * sf);
-                let c1 = (x1 + arch * 0.6, y1 - arch);
-                let c2 = (x2 - arch * 0.6, y2 - arch);
-                if cubic_intersects_clip((x1, y1), c1, c2, (x2, y2), clip, thickness + 6.0 * sf) {
-                    draw_cubic_bezier(
-                        panel,
-                        clip,
+                let (p0, c1, c2, p3) = if self.mode == GraphLayoutMode::Seed {
+                    // Right-side `<~` loop so top-center / bottom-center vertical ports stay unobstructed.
+                    let (x1, y1) = to_screen(a.x + a.w, a.y + a.h * 0.25);
+                    let (x2, y2) = to_screen(a.x + a.w, a.y + a.h * 0.75);
+                    let bow = (24.0 * eff_scale).clamp(10.0 * sf, 38.0 * sf);
+                    (
                         (x1, y1),
-                        c1,
-                        c2,
+                        (x1 + bow, y1 - bow * 0.35),
+                        (x2 + bow, y2 + bow * 0.35),
                         (x2, y2),
-                        col,
-                        thickness,
-                        true,
-                    );
+                    )
+                } else {
+                    let (x1, y1) = to_screen(a.x + a.w * 0.72, a.y);
+                    let (x2, y2) = to_screen(a.x + a.w * 0.28, a.y);
+                    let arch = (24.0 * eff_scale).clamp(10.0 * sf, 38.0 * sf);
+                    (
+                        (x1, y1),
+                        (x1 + arch * 0.6, y1 - arch),
+                        (x2 - arch * 0.6, y2 - arch),
+                        (x2, y2),
+                    )
+                };
+                if cubic_intersects_clip(p0, c1, c2, p3, clip, thickness + 6.0 * sf) {
+                    draw_cubic_bezier(panel, clip, p0, c1, c2, p3, col, thickness, true);
                     if show_pulse {
                         self.static_cache.pulses.push(CachedEdgePulse {
-                            curve: PulseCurve::Cubic((x1, y1), c1, c2, (x2, y2)),
+                            curve: PulseCurve::Cubic(p0, c1, c2, p3),
                             rgb: pulse_rgb,
                             bright: pulse_bright,
                             speed: pulse_speed,
@@ -1676,6 +1692,46 @@ impl GraphCanvas {
                         }
                     }
                 }
+                GraphLayoutMode::Seed => {
+                    // Bottom-to-top Living Seed vertical network: wires rise from producer top
+                    // port into consumer bottom port, with `<~` feedback sweeping right cleanly.
+                    let (x1, y1) = to_screen(a.x + a.w * 0.5, a.y);
+                    let (x2, y2) = to_screen(b.x + b.w * 0.5, b.y + b.h);
+                    let rise = y1 - y2;
+                    let back = rise <= 6.0 * eff_scale;
+                    let (c1, c2) = if back {
+                        let swing = (52.0 * eff_scale) + (x2 - x1).abs() * 0.22 + rise.abs() * 0.16;
+                        let reach = (28.0 * eff_scale).max(rise.abs() * 0.35);
+                        ((x1 + swing, y1 - reach), (x2 + swing, y2 + reach))
+                    } else {
+                        let reach = (22.0 * eff_scale).max(rise * 0.48);
+                        ((x1, y1 - reach), (x2, y2 + reach))
+                    };
+                    if cubic_intersects_clip((x1, y1), c1, c2, (x2, y2), clip, thickness + 6.0 * sf)
+                    {
+                        draw_cubic_bezier(
+                            panel,
+                            clip,
+                            (x1, y1),
+                            c1,
+                            c2,
+                            (x2, y2),
+                            col,
+                            thickness,
+                            e.state,
+                        );
+                        if show_pulse {
+                            self.static_cache.pulses.push(CachedEdgePulse {
+                                curve: PulseCurve::Cubic((x1, y1), c1, c2, (x2, y2)),
+                                rgb: pulse_rgb,
+                                bright: pulse_bright,
+                                speed: pulse_speed,
+                                phase: e.phase,
+                                dual: dual_pulse,
+                            });
+                        }
+                    }
+                }
             }
         }
 
@@ -1685,7 +1741,8 @@ impl GraphCanvas {
         let text_scale = if eff_scale >= 1.35 * sf { s } else { s.min(1) };
         self.static_cache.text_scale = text_scale;
         let t_char_w = cell_w * text_scale;
-        let star_lod = self.mode != GraphLayoutMode::Flow && self.zoom < 0.56;
+        let star_lod = matches!(self.mode, GraphLayoutMode::Nebula | GraphLayoutMode::Ring)
+            && self.zoom < 0.56;
 
         for it in &self.items {
             let (sx0, sy0) = to_screen(it.x, it.y);
@@ -1858,6 +1915,35 @@ impl GraphCanvas {
                 (accent & 0x00FF_FFFF) | 0x6600_0000
             };
             stroke_clipped_rect(panel, clip, rx0, ry0, rx1, ry1, s as i32, border);
+
+            // Subtle Houdini-style top/bottom port connector pips in vertical Seed layout.
+            if self.mode == GraphLayoutMode::Seed {
+                let port_w = (4 * s) as i32;
+                let half_h = s as i32;
+                let mid_x = (rx0 + rx1 - port_w) / 2;
+                if it.kind != GraphNodeKind::Input {
+                    fill_clipped_rect(
+                        panel,
+                        clip,
+                        mid_x,
+                        ry1 - half_h,
+                        mid_x + port_w,
+                        ry1 + half_h,
+                        border,
+                    );
+                }
+                if it.kind != GraphNodeKind::Output {
+                    fill_clipped_rect(
+                        panel,
+                        clip,
+                        mid_x,
+                        ry0 - half_h,
+                        mid_x + port_w,
+                        ry0 + half_h,
+                        accent,
+                    );
+                }
+            }
 
             // Tiny status indicator pips on top-right corner (pv = Emerald, state <~ = Gold).
             let mut pip_x = rx1 - (5 * s) as i32;
@@ -2501,6 +2587,27 @@ fn compute_positions(items: &mut [GraphItem], edges: &[GraphEdge], mode: GraphLa
             let mid_x = (cur_x - col_gap).max(0.0) * 0.5;
             for it in items.iter_mut() {
                 it.base_x -= mid_x;
+            }
+        }
+        GraphLayoutMode::Seed => {
+            // Bottom-to-top vertical Living Seed DAG: rank 0 roots at the bottom,
+            // higher ranks rising upward symmetrically to outputs crowning the top.
+            let col_gap = 24.0f32;
+            let row_gap = 46.0f32;
+            let total_h =
+                ranks.len() as f32 * CARD_H + ranks.len().saturating_sub(1) as f32 * row_gap;
+            let mut cur_y = total_h * 0.5 - CARD_H;
+            for &rk in &ranks {
+                let ids = &order_by_rank[&rk];
+                let row_w: f32 = ids.iter().map(|&i| items[i].w).sum::<f32>()
+                    + ids.len().saturating_sub(1) as f32 * col_gap;
+                let mut cur_x = -row_w * 0.5;
+                for &i in ids {
+                    items[i].base_x = cur_x;
+                    items[i].base_y = cur_y;
+                    cur_x += items[i].w + col_gap;
+                }
+                cur_y -= CARD_H + row_gap;
             }
         }
     }
@@ -3479,6 +3586,44 @@ mod tests {
         assert_eq!(found.map(|h| h.id.as_str()), Some(hit.id.as_str()));
         canvas.pan_by(24.0, -16.0, 1);
         canvas.zoom_at(180.0, 120.0, 1.0, 1);
+        // Verify bottom-to-top Seed ordering: input/init sits lower (larger Y) than out:result.
+        canvas.set_mode(GraphLayoutMode::Seed);
+        canvas.render_into(
+            &mut panel,
+            &session,
+            0,
+            0,
+            360,
+            240,
+            1,
+            Some("sim"),
+            &[],
+            1.5,
+        );
+        let init_y = canvas
+            .items()
+            .iter()
+            .find(|i| i.id == "init")
+            .expect("init node")
+            .y;
+        let out_y = canvas
+            .items()
+            .iter()
+            .find(|i| i.id == "out:result")
+            .expect("out:result node")
+            .y;
+        assert!(
+            init_y > out_y,
+            "Seed mode should rise bottom-to-top (init.y={init_y} > out.y={out_y})"
+        );
+        assert_eq!(GraphLayoutMode::parse("seed"), Some(GraphLayoutMode::Seed));
+        assert_eq!(GraphLayoutMode::parse("up"), Some(GraphLayoutMode::Seed));
+        assert_eq!(GraphLayoutMode::parse("rise"), Some(GraphLayoutMode::Seed));
+        assert_eq!(
+            GraphLayoutMode::parse("houdini"),
+            Some(GraphLayoutMode::Seed)
+        );
+
         // Zooming far out in Nebula mode transitions nodes into celestial stars while keeping hits clickable.
         canvas.set_mode(GraphLayoutMode::Nebula);
         for _ in 0..8 {
