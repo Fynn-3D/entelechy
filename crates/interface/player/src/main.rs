@@ -48,10 +48,11 @@ usage:
       Cmd/Ctrl+1..9 to route keyboard/pointer/gamepad/audio focus, Cmd/Ctrl+[/]
       or PageUp/PageDown to flip stage pages across 32+ worlds, double-click or
       press F2 to toggle grid vs fullscreen, F3 to toggle live vs frozen
-      background tiles, F12 or Cmd/Ctrl+\\ (or the top-right pill) to toggle the
-      unified Studio Inspector drawer, F10 to jump to its upgraded DEBUG tab
-      (FPS, GPU node hotspots, VRAM, Preview picker, Atom Pen & Stage controls),
-      and F1 or Cmd/Ctrl+K/P to jump to its persistent CMD console). Without <scene.esn> or
+      background tiles, F12 or Cmd/Ctrl+\\ (or the edge pill) to toggle the
+      draggable/dockable 3-tab Studio Inspector (PARAMS, DEBUG, SESSION), F10
+      to jump to DEBUG (FPS, clickable GPU node hotspots, VRAM, Preview
+      picker), and F1 or Cmd/Ctrl+K/P to jump to SESSION (Human x AI live
+      stream, MCP door, and command / JSON console)). Without <scene.esn> or
       --replay, open an empty resting stage; Cmd+O (Ctrl+O elsewhere, when
       --folder is not set) chooses a .esn scene or .replay file, and dropping
       a .esn, .replay, .ent or project folder onto the window switches to it
