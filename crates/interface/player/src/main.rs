@@ -49,7 +49,9 @@ usage:
       or PageUp/PageDown to flip stage pages across 32+ worlds, double-click or
       press F2 to toggle grid vs fullscreen, F3 to toggle live vs frozen
       background tiles, F1 or Cmd/Ctrl+K/P to summon the interactive command
-      palette). Without <scene.esn> or
+      palette, F12 or Cmd/Ctrl+\\ (or the top-right pill) to toggle the
+      collapsible Studio Inspector drawer with live Params, Protocol/MCP stream,
+      and persistent CMD console). Without <scene.esn> or
       --replay, open an empty resting stage; Cmd+O (Ctrl+O elsewhere, when
       --folder is not set) chooses a .esn scene or .replay file, and dropping
       a .esn, .replay, .ent or project folder onto the window switches to it
@@ -1136,9 +1138,21 @@ impl StageEnv {
 struct PendingOpen {
     id: Json,
     requested: String,
+    from: String,
+    started_at: Instant,
     title: String,
     kind: &'static str,
     reply: entelechy_protocol::Reply,
+}
+
+struct ProtocolTap {
+    op: String,
+    from: String,
+    detail: String,
+    touched_params: Vec<String>,
+    started_at: Instant,
+    original_reply: entelechy_protocol::Reply,
+    rx: Receiver<String>,
 }
 
 struct DevHooks {
@@ -1147,10 +1161,170 @@ struct DevHooks {
     loading: Option<PendingLoad>,
     pending_open: Option<PendingOpen>,
     requests: Option<Receiver<entelechy_protocol::Incoming>>,
+    requests_tx: Option<std::sync::mpsc::Sender<entelechy_protocol::Incoming>>,
+    stdio_serving: bool,
+    origins: Vec<String>,
+    protocol_taps: Vec<ProtocolTap>,
     deferred: VecDeque<entelechy_protocol::Incoming>,
     answers: entelechy_protocol::Answers,
     folder: Vec<String>,
     folder_allow: Vec<String>,
+}
+
+fn summarize_protocol_request(
+    incoming: &entelechy_protocol::Incoming,
+) -> (String, String, Vec<String>) {
+    let Ok((_, req)) = incoming.parsed.as_ref() else {
+        return (
+            "invalid".to_owned(),
+            "malformed json".to_owned(),
+            Vec::new(),
+        );
+    };
+    let op = req
+        .get("op")
+        .and_then(Json::as_str)
+        .unwrap_or("unknown")
+        .to_owned();
+    let mut touched = Vec::new();
+    let detail = match op.as_str() {
+        "param" => {
+            if let Some(name) = req.get("name").and_then(Json::as_str) {
+                touched.push(name.to_owned());
+                match req.get("value") {
+                    Some(v) => format!("{name}={v}"),
+                    None => name.to_owned(),
+                }
+            } else if let Some(obj) = req.get("params").and_then(Json::as_object) {
+                for k in obj.keys() {
+                    touched.push(k.clone());
+                }
+                format!("{} params", obj.len())
+            } else {
+                String::new()
+            }
+        }
+        "publish" => req
+            .get("path")
+            .and_then(Json::as_str)
+            .map(str::to_owned)
+            .or_else(|| {
+                req.get("sources")
+                    .and_then(Json::as_array)
+                    .map(|a| format!("{} sources", a.len()))
+            })
+            .unwrap_or_default(),
+        "compose" => req
+            .get("documents")
+            .and_then(Json::as_array)
+            .map(|a| format!("{} docs", a.len()))
+            .unwrap_or_else(|| "scene".to_owned()),
+        "open" => req
+            .get("scene")
+            .or_else(|| req.get("organ"))
+            .and_then(Json::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        "read" | "write" | "trace" | "pin" | "unpin" => req
+            .get("node")
+            .and_then(Json::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        "universe" => req
+            .get("action")
+            .and_then(Json::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        _ => String::new(),
+    };
+    (op, detail, touched)
+}
+
+fn summarize_protocol_envelope(line: &str) -> (bool, String) {
+    let Ok(val) = serde_json::from_str::<Json>(line) else {
+        return (false, line.trim().to_owned());
+    };
+    if let Some(err) = val.get("error") {
+        let msg = err
+            .get("message")
+            .and_then(Json::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| err.to_string());
+        return (false, msg);
+    }
+    let Some(ok) = val.get("ok") else {
+        return (true, "ok".to_owned());
+    };
+    if let Some(s) = ok.as_str() {
+        return (true, s.to_owned());
+    }
+    if let Some(obj) = ok.as_object() {
+        if let Some(msg) = obj.get("message").and_then(Json::as_str) {
+            return (true, msg.to_owned());
+        }
+        if let Some(scene) = obj.get("scene").and_then(Json::as_str) {
+            let loaded = obj.get("loaded").and_then(Json::as_bool).unwrap_or(true);
+            return (true, format!("scene={scene} loaded={loaded}"));
+        }
+        let keys: Vec<&str> = obj.keys().take(5).map(String::as_str).collect();
+        if keys.is_empty() {
+            return (true, "ok".to_owned());
+        }
+        return (true, format!("ok ({})", keys.join(", ")));
+    }
+    (true, ok.to_string())
+}
+
+fn drain_protocol_taps(runner: &mut WindowRunner<DevHooks>) {
+    let mut i = 0;
+    let mut woke = false;
+    while i < runner.hooks.protocol_taps.len() {
+        let mut done = false;
+        loop {
+            match runner.hooks.protocol_taps[i].rx.try_recv() {
+                Ok(line) if line.is_empty() => {
+                    runner.hooks.protocol_taps[i].original_reply.send(line);
+                    done = true;
+                }
+                Ok(line) => {
+                    let (ok, summary) = summarize_protocol_envelope(&line);
+                    let elapsed_ms = runner.hooks.protocol_taps[i]
+                        .started_at
+                        .elapsed()
+                        .as_secs_f32()
+                        * 1000.0;
+                    let op = runner.hooks.protocol_taps[i].op.clone();
+                    let from = runner.hooks.protocol_taps[i].from.clone();
+                    let detail = runner.hooks.protocol_taps[i].detail.clone();
+                    let touched = runner.hooks.protocol_taps[i].touched_params.clone();
+                    runner.hooks.protocol_taps[i].original_reply.send(line);
+                    runner
+                        .inspector
+                        .push_protocol_event(op, from, detail, ok, summary, elapsed_ms);
+                    if ok {
+                        for name in touched {
+                            runner.inspector.mark_param_touched(name);
+                        }
+                    }
+                    woke = true;
+                    done = true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    done = true;
+                    break;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+            }
+        }
+        if done {
+            runner.hooks.protocol_taps.remove(i);
+        } else {
+            i += 1;
+        }
+    }
+    if woke {
+        runner.play.wake();
+    }
 }
 
 impl DevHooks {
@@ -1399,17 +1573,36 @@ impl WindowHooks for DevHooks {
                                 &runner.session.overlay_relative_paths(),
                             );
                         }
+                        let elapsed_ms = opened.started_at.elapsed().as_secs_f32() * 1000.0;
+                        let summary = format!("opened {} ({})", opened.title, opened.kind);
                         opened
                             .reply
                             .send(entelechy_protocol::envelope(&opened.id, Ok(answer)));
+                        runner.inspector.push_protocol_event(
+                            "open",
+                            opened.from,
+                            opened.requested,
+                            true,
+                            summary,
+                            elapsed_ms,
+                        );
                     }
                 }
                 Ok(Err(why)) => {
                     if let Some(opened) = runner.hooks.pending_open.take() {
+                        let elapsed_ms = opened.started_at.elapsed().as_secs_f32() * 1000.0;
                         opened.reply.send(entelechy_protocol::envelope(
                             &opened.id,
                             Err(json!({ "message": &why })),
                         ));
+                        runner.inspector.push_protocol_event(
+                            "open",
+                            opened.from,
+                            opened.requested,
+                            false,
+                            why.clone(),
+                            elapsed_ms,
+                        );
                     }
                     runner.hooks.empty_stage = true;
                     runner.hooks.loading = None;
@@ -1458,20 +1651,36 @@ impl WindowHooks for DevHooks {
             let mut served = ServedRunner(runner);
             answers.poll(&mut served)
         };
-        while let Some(incoming) = pending.pop_front() {
+        drain_protocol_taps(runner);
+        while let Some(mut incoming) = pending.pop_front() {
             if incoming.op() == Some("open") {
                 if answers.is_waiting() {
                     pending.push_front(incoming);
                     runner.hooks.deferred = pending;
                     break;
                 }
+                let open_from = incoming.from.clone();
+                let open_started = Instant::now();
                 let Ok((id, request)) = incoming.parsed.as_ref() else {
                     continue;
                 };
                 if let Err(error) = entelechy_protocol::ops::check(request) {
+                    let msg = error
+                        .get("message")
+                        .and_then(Json::as_str)
+                        .unwrap_or("invalid open request")
+                        .to_owned();
                     incoming
                         .reply
                         .send(entelechy_protocol::envelope(id, Err(error)));
+                    runner.inspector.push_protocol_event(
+                        "open",
+                        open_from,
+                        "",
+                        false,
+                        msg,
+                        open_started.elapsed().as_secs_f32() * 1000.0,
+                    );
                     continue;
                 }
                 let organ_req = request
@@ -1546,6 +1755,8 @@ impl WindowHooks for DevHooks {
                         runner.hooks.pending_open = Some(PendingOpen {
                             id: id.clone(),
                             requested,
+                            from: open_from,
+                            started_at: open_started,
                             title,
                             kind,
                             reply: incoming.reply,
@@ -1558,8 +1769,16 @@ impl WindowHooks for DevHooks {
                     Err(why) => {
                         incoming.reply.send(entelechy_protocol::envelope(
                             id,
-                            Err(json!({ "message": why })),
+                            Err(json!({ "message": &why })),
                         ));
+                        runner.inspector.push_protocol_event(
+                            "open",
+                            open_from,
+                            requested,
+                            false,
+                            why,
+                            open_started.elapsed().as_secs_f32() * 1000.0,
+                        );
                         continue;
                     }
                 }
@@ -1570,10 +1789,27 @@ impl WindowHooks for DevHooks {
             if incoming.op() == Some("universe") {
                 universe_changed = true;
             }
+            let (tap_op, tap_detail, tap_params) = summarize_protocol_request(&incoming);
+            let tap_from = incoming.from.clone();
+            let (tap_tx, tap_rx) = channel();
+            let original_reply = std::mem::replace(
+                &mut incoming.reply,
+                entelechy_protocol::Reply::Connection(tap_tx),
+            );
+            runner.hooks.protocol_taps.push(ProtocolTap {
+                op: tap_op,
+                from: tap_from,
+                detail: tap_detail,
+                touched_params: tap_params,
+                started_at: Instant::now(),
+                original_reply,
+                rx: tap_rx,
+            });
             let mut served = ServedRunner(runner);
             quit |= answers.answer(&mut served, incoming);
         }
         runner.hooks.answers = answers;
+        drain_protocol_taps(runner);
         if composed && runner.hooks.empty_stage && runner.session.graph().is_some() {
             runner.hooks.empty_stage = false;
             runner.play.set_stage_card(None);
@@ -1720,6 +1956,76 @@ impl WindowHooks for DevHooks {
         play.say(msg.clone());
         Ok(msg)
     }
+
+    fn protocol_status(&self) -> entelechy_player::inspector::ProtocolStatus {
+        entelechy_player::inspector::ProtocolStatus {
+            serving: self.stage.serve || self.requests.is_some(),
+            listen_addr: self.stage.listen_bound.clone(),
+            stdio: self.stdio_serving,
+        }
+    }
+
+    fn start_serve(
+        &mut self,
+        addr: Option<String>,
+        session: &mut Session,
+        play: &mut Play,
+    ) -> Result<String, String> {
+        if let Some(existing) = &self.stage.listen_bound {
+            return Ok(format!(
+                "already listening on {existing} · entelechy mcp --attach {existing}"
+            ));
+        }
+        let sender = if let Some(tx) = &self.requests_tx {
+            tx.clone()
+        } else {
+            let (tx, rx) = channel();
+            self.requests = Some(rx);
+            self.requests_tx = Some(tx.clone());
+            tx
+        };
+        let origins = entelechy_protocol::websocket::Origins::with(self.origins.clone());
+        let bound = match addr {
+            Some(explicit) => entelechy_protocol::listen(&explicit, sender, origins)
+                .map_err(|e| format!("cannot listen on {explicit}: {e}"))?,
+            None => entelechy_protocol::listen("127.0.0.1:7788", sender.clone(), origins.clone())
+                .or_else(|_| entelechy_protocol::listen("127.0.0.1:0", sender, origins))
+                .map_err(|e| format!("cannot start protocol listener: {e}"))?,
+        };
+        let bound_str = bound.to_string();
+        self.stage.serve = true;
+        self.stage.listen_bound = Some(bound_str.clone());
+        play.set_always_clocked(session, true);
+        if self.empty_stage {
+            play.set_stage_card(Some(self.stage.empty_card(None)));
+        }
+        let msg = format!("listening on {bound_str} · entelechy mcp --attach {bound_str}");
+        eprintln!("{msg}");
+        Ok(msg)
+    }
+
+    fn run_protocol_json(
+        &mut self,
+        line: &str,
+        session: &mut Session,
+        play: &mut Play,
+        view: View,
+        displayed: Option<entelechy_kernel::Handle>,
+    ) -> Result<(String, bool, String), String> {
+        let op = serde_json::from_str::<Json>(line)
+            .ok()
+            .and_then(|v| v.get("op").and_then(Json::as_str).map(str::to_owned))
+            .unwrap_or_else(|| "json".to_owned());
+        session.set_window(Some((view.window, view.scale)));
+        let (response, _) =
+            entelechy_protocol::respond_line_with_play(session, play, view, displayed, line);
+        let (ok, summary) = summarize_protocol_envelope(&response);
+        Ok((op, ok, summary))
+    }
+
+    fn backend_name(&self) -> &str {
+        self.stage.backend_name
+    }
 }
 
 struct ServedRunner<'a>(&'a mut WindowRunner<DevHooks>);
@@ -1860,6 +2166,8 @@ fn main() -> ExitCode {
     };
 
     let mut requests = None;
+    let mut requests_tx = None;
+    let mut stdio_serving = false;
     let mut listen_bound = None;
     let interactive_banner = entelechy_session::banner::should_print();
     if options.serve {
@@ -1879,10 +2187,12 @@ fn main() -> ExitCode {
                 }
             }
         }
+        requests_tx = Some(sender.clone());
         if let Err(error) = entelechy_protocol::stdin_into(sender) {
             eprintln!("error: cannot read standard input: {error}");
             return ExitCode::FAILURE;
         }
+        stdio_serving = true;
         requests = Some(receiver);
         if !interactive_banner {
             eprintln!("serving the creation protocol on stdin/stdout");
@@ -2021,6 +2331,10 @@ fn main() -> ExitCode {
         loading,
         pending_open: None,
         requests,
+        requests_tx,
+        stdio_serving,
+        origins: options.origins,
+        protocol_taps: Vec::new(),
         deferred: VecDeque::new(),
         answers: entelechy_protocol::Answers::new(),
         folder: options.folder,
@@ -2033,6 +2347,11 @@ fn main() -> ExitCode {
         audio_allowed: !options.no_audio,
     };
     let mut runner = WindowRunner::new(session, play, display, gamepad, config, hooks);
+    if options.serve {
+        runner
+            .inspector
+            .open_tab(entelechy_player::inspector::InspectorTab::Protocol);
+    }
     runner.say();
     runner.run()
 }
@@ -2176,5 +2495,70 @@ mod tests {
             resolve_spec_target(&ent),
             Ok(Target::Capsule { ref spec, .. }) if spec == &ent
         ));
+    }
+
+    #[test]
+    fn summarizes_protocol_requests_and_hot_starts_serve() {
+        let (tx, _rx) = channel();
+        let incoming = entelechy_protocol::Incoming::new(
+            r#"{"id":1,"op":"param","name":"gain","value":2.5}"#,
+            entelechy_protocol::Reply::Connection(tx),
+            false,
+            "socket 1".into(),
+        );
+        let (op, detail, touched) = summarize_protocol_request(&incoming);
+        assert_eq!(op, "param");
+        assert_eq!(detail, "gain=2.5");
+        assert_eq!(touched, vec!["gain".to_owned()]);
+
+        let (ok, sum) =
+            summarize_protocol_envelope(r#"{"id":1,"ok":{"scene":"demo","loaded":true}}"#);
+        assert!(ok);
+        assert!(sum.contains("demo"));
+        let (ok_err, sum_err) =
+            summarize_protocol_envelope(r#"{"id":1,"error":{"message":"bad param"}}"#);
+        assert!(!ok_err);
+        assert_eq!(sum_err, "bad param");
+
+        // Hot-starting `:serve 127.0.0.1:0` binds a live TCP/WS listener on the fly.
+        let (warm, _, _) = Warm::open_for_window(
+            "jit",
+            entelechy_session::Limits::default(),
+            entelechy_gpu::Wait::blocking(),
+        )
+        .unwrap();
+        let stage = StageEnv {
+            warm: Arc::new(warm),
+            backend_name: "jit",
+            base_options: entelechy_session::SessionOptions::default(),
+            organ_dirs: Vec::new(),
+            serve: false,
+            listen_bound: None,
+            show_while_building: false,
+        };
+        let (mut session, mut play) = stage.open_empty(false).unwrap();
+        let mut hooks = DevHooks {
+            stage,
+            empty_stage: true,
+            loading: None,
+            pending_open: None,
+            requests: None,
+            requests_tx: None,
+            stdio_serving: false,
+            origins: Vec::new(),
+            protocol_taps: Vec::new(),
+            deferred: VecDeque::new(),
+            answers: entelechy_protocol::Answers::new(),
+            folder: Vec::new(),
+            folder_allow: Vec::new(),
+        };
+        assert!(!hooks.protocol_status().serving);
+        let started = hooks
+            .start_serve(Some("127.0.0.1:0".into()), &mut session, &mut play)
+            .expect("hot-start protocol listener");
+        assert!(started.contains("entelechy mcp --attach 127.0.0.1:"));
+        let st = hooks.protocol_status();
+        assert!(st.serving);
+        assert!(st.attach_command().is_some());
     }
 }

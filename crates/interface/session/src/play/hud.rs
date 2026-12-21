@@ -67,6 +67,12 @@ const GLYPHS: &[(char, Glyph)] = &[
     ('"', [0x0A, 0x0A, 0x00, 0x00, 0x00, 0x00, 0x00]),
     ('[', [0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E]),
     (']', [0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E]),
+    ('{', [0x06, 0x08, 0x08, 0x10, 0x08, 0x08, 0x06]),
+    ('}', [0x0C, 0x02, 0x02, 0x01, 0x02, 0x02, 0x0C]),
+    ('\\', [0x00, 0x10, 0x08, 0x04, 0x02, 0x01, 0x00]),
+    ('$', [0x04, 0x0F, 0x14, 0x0E, 0x05, 0x1E, 0x04]),
+    ('&', [0x0C, 0x12, 0x14, 0x08, 0x15, 0x12, 0x0D]),
+    ('^', [0x04, 0x0A, 0x11, 0x00, 0x00, 0x00, 0x00]),
     ('!', [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04]),
     ('?', [0x0E, 0x11, 0x01, 0x06, 0x04, 0x00, 0x04]),
     (';', [0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x04, 0x08]),
@@ -1669,6 +1675,151 @@ pub fn draw_stroke_keyed(
                 su,
                 ink,
             );
+        }
+    }
+}
+
+/// Dimensions `(advance_x, line_h)` of one HUD bitmap glyph cell at scale 1.
+pub const fn glyph_cell() -> (u32, u32) {
+    CELL
+}
+
+/// Fills a rectangle in an alpha-keyed [`Panel`] (`0xAARRGGBB`) with `argb`.
+pub fn fill_rect_argb(panel: &mut Panel, x: u32, y: u32, w: u32, h: u32, argb: u32) {
+    if panel.width == 0 || panel.height == 0 || w == 0 || h == 0 {
+        return;
+    }
+    let x1 = x.saturating_add(w).min(panel.width);
+    let y1 = y.saturating_add(h).min(panel.height);
+    for row in y..y1 {
+        let start = (row * panel.width + x) as usize;
+        let end = (row * panel.width + x1) as usize;
+        if let Some(slice) = panel.pixels.get_mut(start..end) {
+            slice.fill(argb);
+        }
+    }
+}
+
+/// Draws a 1-`thickness` rectangle border in an alpha-keyed [`Panel`] (`0xAARRGGBB`).
+pub fn stroke_rect_argb(
+    panel: &mut Panel,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    thickness: u32,
+    argb: u32,
+) {
+    let t = thickness.max(1);
+    if w == 0 || h == 0 {
+        return;
+    }
+    fill_rect_argb(panel, x, y, w, t.min(h), argb);
+    fill_rect_argb(
+        panel,
+        x,
+        y.saturating_add(h.saturating_sub(t)),
+        w,
+        t.min(h),
+        argb,
+    );
+    fill_rect_argb(panel, x, y, t.min(w), h, argb);
+    fill_rect_argb(
+        panel,
+        x.saturating_add(w.saturating_sub(t)),
+        y,
+        t.min(w),
+        h,
+        argb,
+    );
+}
+
+/// Draws ASCII HUD text into an alpha-keyed [`Panel`] (`0xAARRGGBB`), clipping at
+/// `max_cols` characters (adding `..` when truncated and `max_cols >= 3`).
+pub fn draw_text_argb(
+    panel: &mut Panel,
+    text: &str,
+    x: u32,
+    y: u32,
+    scale: u32,
+    max_cols: usize,
+    argb: u32,
+) {
+    if panel.width == 0 || panel.height == 0 || max_cols == 0 {
+        return;
+    }
+    let s = scale.max(1);
+    let chars = truncate_chars(text, max_cols);
+    for (column, c) in chars.iter().enumerate() {
+        let Some((_, glyph)) = GLYPHS.iter().find(|(name, _)| name == c) else {
+            continue;
+        };
+        for (row, bits) in glyph.iter().enumerate() {
+            for bit in 0..5 {
+                if bits & (0x10 >> bit) == 0 {
+                    continue;
+                }
+                let px = x.saturating_add((column as u32 * CELL.0 + bit) * s);
+                let py = y.saturating_add(row as u32 * s);
+                fill_rect_argb(panel, px, py, s, s, argb);
+            }
+        }
+    }
+}
+
+/// Composites an alpha-keyed `src` panel (`0xAARRGGBB`) over an alpha-keyed `dst`
+/// panel using Porter-Duff `source-over`, preserving straight alpha for the GPU
+/// presenter.
+pub fn stamp_panel_alpha(dst: &mut Panel, src: &Panel) {
+    if dst.width == 0 || dst.height == 0 || src.width == 0 || src.height == 0 {
+        return;
+    }
+    let (ox, oy) = if src.centered {
+        (
+            dst.width.saturating_sub(src.width) / 2,
+            dst.height.saturating_sub(src.height) / 2,
+        )
+    } else {
+        src.origin.unwrap_or((0, 0))
+    };
+    let w = src.width.min(dst.width.saturating_sub(ox));
+    let h = src.height.min(dst.height.saturating_sub(oy));
+    for y in 0..h {
+        let src_row = (y * src.width) as usize;
+        let dst_row = ((oy + y) * dst.width + ox) as usize;
+        for x in 0..w {
+            let sw = src.pixels[src_row + x as usize];
+            let sa = sw >> 24;
+            if sa == 0 {
+                continue;
+            }
+            if sa == 255 {
+                dst.pixels[dst_row + x as usize] = sw;
+                continue;
+            }
+            let dw = dst.pixels[dst_row + x as usize];
+            let da = dw >> 24;
+            if da == 0 {
+                dst.pixels[dst_row + x as usize] = sw;
+                continue;
+            }
+            let inv = 255 - sa;
+            let out_a = sa + (da * inv + 127) / 255;
+            if out_a == 0 {
+                continue;
+            }
+            let sr = (sw >> 16) & 0xFF;
+            let sg = (sw >> 8) & 0xFF;
+            let sb = sw & 0xFF;
+            let dr = (dw >> 16) & 0xFF;
+            let dg = (dw >> 8) & 0xFF;
+            let db = dw & 0xFF;
+            let da_inv = (da * inv + 127) / 255;
+            let r = (sr * sa + dr * da_inv + out_a / 2) / out_a;
+            let g = (sg * sa + dg * da_inv + out_a / 2) / out_a;
+            let b = (sb * sa + db * da_inv + out_a / 2) / out_a;
+            dst.pixels[dst_row + x as usize] =
+                (out_a.min(255) << 24) | (r.min(255) << 16) | (g.min(255) << 8) | b.min(255);
         }
     }
 }

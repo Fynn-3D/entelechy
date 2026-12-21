@@ -1,0 +1,3042 @@
+//! Collapsible right-docked Studio Inspector drawer (`F12`, `Cmd/Ctrl+\`, or
+//! top-right toggle pill) for `entelechy-player`.
+//!
+//! Brings Web Studio's three core live inspection surfaces to the native GPU
+//! window with zero external GUI dependencies — composited directly through the
+//! existing alpha-keyed `hud::Panel` overlay pass (`0` bytes in standalone
+//! `entelechy-runner`):
+//!
+//! - **PARAMS**: live scene parameter inspector with mouse drag scrubbing,
+//!   wheel nudging, bool toggle, per-component vector editing, RGB color
+//!   swatches, inline numeric typing, reset-to-default, and emerald flash when
+//!   modified by an external AI agent.
+//! - **PROTOCOL**: live Creation Protocol / MCP status, one-click runtime
+//!   `start serve` (`127.0.0.1:7788`), one-click `copy mcp` attach command, and
+//!   a scrollable live timeline of every incoming op with source, latency, and
+//!   expandable result detail.
+//! - **CMD**: persistent interactive console supporting every `cmd.rs` command
+//!   plus raw JSON Creation Protocol lines (`{"op":"status"}`), history, tab
+//!   completion, and scrollable color-coded output that stays open while you
+//!   interact with the scene.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::time::{Duration, Instant};
+
+use entelechy_kernel::Value;
+use entelechy_session::Session;
+use entelechy_session::play::hud;
+
+const MAX_PROTOCOL_EVENTS: usize = 96;
+const MAX_CONSOLE_LINES: usize = 160;
+const MAX_CMD_HISTORY: usize = 64;
+const AI_TOUCH_FLASH: Duration = Duration::from_millis(2500);
+
+// Obsidian Glass + Solar-Gold palette (8-bit straight alpha `0xAARRGGBB`).
+const GLASS_BG: u32 = 0xE20A_0B10;
+const PILL_BG: u32 = 0xD80C_0E15;
+const HEADER_BG: u32 = 0xEB10_121A;
+const CARD_BG: u32 = 0xE613_1620;
+const ROW_HOVER_BG: u32 = 0xE81C_1F2B;
+const ROW_SEL_BG: u32 = 0xEE22_1C0E;
+const INPUT_BG: u32 = 0xF414_1823;
+const TRACK_BG: u32 = 0xFF1D_212E;
+const TRACK_FILL: u32 = 0xFFFF_B000;
+const TRACK_FILL_AI: u32 = 0xFF56_E39F;
+const BORDER_GOLD: u32 = 0xCCFF_B000;
+const BORDER_SUBTLE: u32 = 0xCC28_2C3A;
+const DIVIDER: u32 = 0xFF23_2734;
+const GOLD: u32 = 0xFFFF_B000;
+const IVORY: u32 = 0xFFFF_F6E0;
+const TEXT: u32 = 0xFFD8_DCE6;
+const MUTED: u32 = 0xFF83_8A9C;
+const EMERALD: u32 = 0xFF56_E39F;
+const EMERALD_BG: u32 = 0xEC0E_261A;
+const CRIMSON: u32 = 0xFFFF_7B72;
+const CRIMSON_BG: u32 = 0xEC29_0F11;
+const CYAN: u32 = 0xFF68_D4F8;
+const BTN_BG: u32 = 0xFF1A_1E2A;
+const BTN_HOVER_BG: u32 = 0xFF26_2B3B;
+const BTN_GOLD_BG: u32 = 0xFF2B_220D;
+
+/// Active tab inside the collapsible Inspector drawer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum InspectorTab {
+    /// Live declared scene parameters with direct manipulation.
+    #[default]
+    Params,
+    /// Live Creation Protocol / MCP connection state & op stream.
+    Protocol,
+    /// Persistent command & JSON protocol console.
+    Cmd,
+}
+
+impl InspectorTab {
+    /// Short lowercase tab label.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Params => "params",
+            Self::Protocol => "protocol",
+            Self::Cmd => "cmd",
+        }
+    }
+
+    /// Parses a tab name from `:inspector <tab>`.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "param" | "params" | "p" => Some(Self::Params),
+            "proto" | "protocol" | "mcp" | "serve" => Some(Self::Protocol),
+            "cmd" | "console" | "cli" | "c" => Some(Self::Cmd),
+            _ => None,
+        }
+    }
+}
+
+/// Live Creation Protocol / MCP server state displayed in the Inspector.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProtocolStatus {
+    /// Whether the Creation Protocol server is active (`--serve` or hot-started).
+    pub serving: bool,
+    /// Bound TCP/WebSocket listen address (`127.0.0.1:7788`), when listening.
+    pub listen_addr: Option<String>,
+    /// Whether stdin/stdout JSON-lines serving is active.
+    pub stdio: bool,
+}
+
+impl ProtocolStatus {
+    /// Returns the exact CLI command to attach an MCP client to this Player.
+    pub fn attach_command(&self) -> Option<String> {
+        self.listen_addr
+            .as_ref()
+            .map(|addr| format!("entelechy mcp --attach {addr}"))
+    }
+}
+
+/// One captured Creation Protocol request/response event for the `PROTOCOL` tab.
+#[derive(Clone, Debug)]
+pub struct ProtocolEvent {
+    /// Monotonic event sequence number.
+    pub seq: u64,
+    /// Operation name (`publish`, `compose`, `param`, `frame`, `open`, ...).
+    pub op: String,
+    /// Transport source (`socket 1`, `websocket 2`, `stdin`, `cmd`).
+    pub from: String,
+    /// Short target/argument summary (`sky.ent`, `gain=2.0`, ...).
+    pub detail: String,
+    /// Whether the operation succeeded (`ok`) or returned an error.
+    pub ok: bool,
+    /// Compact human-readable result or error message.
+    pub summary: String,
+    /// Wall-clock duration in milliseconds.
+    pub elapsed_ms: f32,
+}
+
+/// Visual tone for one line in the persistent `CMD` console log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConsoleLineKind {
+    /// User-entered command echo (`: ...`).
+    Prompt,
+    /// Standard informational output line.
+    Info,
+    /// Success confirmation line.
+    Ok,
+    /// Error diagnostic line.
+    Err,
+}
+
+#[derive(Clone, Debug)]
+struct ConsoleLine {
+    kind: ConsoleLineKind,
+    text: String,
+}
+
+/// Per-frame runtime context passed into [`Inspector::render_panel`].
+#[derive(Clone, Debug, Default)]
+pub struct InspectorFrameInfo {
+    /// Short scene or capsule display title.
+    pub title: String,
+    /// Active backend name (`gpu`, `jit`, `cpu`).
+    pub backend: String,
+    /// Smoothed frame time in milliseconds, when available.
+    pub frame_ms: Option<f32>,
+    /// Whether the scene clock is currently paused.
+    pub paused: bool,
+    /// Whether the F10 telemetry HUD is currently enabled.
+    pub hud_on: bool,
+    /// Live Creation Protocol status.
+    pub protocol: ProtocolStatus,
+}
+
+/// Host-level action emitted by mouse/keyboard interaction with the Inspector.
+#[derive(Clone, Debug, PartialEq)]
+pub enum InspectorAction {
+    /// Event occurred outside the Inspector; forward normally to the scene.
+    PassThrough,
+    /// Event was consumed inside the Inspector; do not forward to the scene.
+    Consumed,
+    /// Toggle scene clock pause.
+    TogglePause,
+    /// Reset committed `<~` state on active universe.
+    ResetState,
+    /// Toggle F10 telemetry HUD.
+    ToggleHud,
+    /// Fork the currently loaded PQ capsule into an editable live overlay.
+    ForkCapsule,
+    /// Hot-start the local Creation Protocol / MCP listener (`addr` defaults to `127.0.0.1:7788`).
+    StartServe(Option<String>),
+    /// Copy the `entelechy mcp --attach <host:port>` command to the system clipboard.
+    CopyAttachCommand(String),
+    /// Execute a command or raw JSON protocol line entered in the `CMD` console.
+    SubmitCommand(String),
+    /// A scene parameter was changed directly through the `PARAMS` tab.
+    ParamChanged {
+        /// Parameter name.
+        name: String,
+        /// Newly committed value.
+        value: Value,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Rect {
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+}
+
+impl Rect {
+    fn contains(self, px: u32, py: u32) -> bool {
+        px >= self.x
+            && py >= self.y
+            && px < self.x.saturating_add(self.w)
+            && py < self.y.saturating_add(self.h)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum HitTarget {
+    ToggleCollapsed,
+    Tab(InspectorTab),
+    ActionPause,
+    ActionReset,
+    ActionHud,
+    ActionFork,
+    StartServe,
+    CopyMcp,
+    ClearProtocol,
+    SelectProtocolEvent(u64),
+    ParamToggleBool(String),
+    ParamReset(String),
+    ParamScrub {
+        name: String,
+        component: Option<usize>,
+    },
+    ParamEditBox,
+    CmdInputBox,
+    CmdClear,
+    DrawerBody,
+}
+
+#[derive(Clone, Debug, Default)]
+struct InspectorLayout {
+    bounds: Option<Rect>,
+    /// Hit zones in priority order (most specific first).
+    hits: Vec<(Rect, HitTarget)>,
+    scale: u32,
+    visible_param_rows: usize,
+    visible_protocol_rows: usize,
+    visible_cmd_lines: usize,
+}
+
+impl InspectorLayout {
+    fn hit_test(&self, px: u32, py: u32) -> Option<&HitTarget> {
+        for (rect, target) in &self.hits {
+            if rect.contains(px, py) {
+                return Some(target);
+            }
+        }
+        None
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ScrubDrag {
+    name: String,
+    component: Option<usize>,
+    start_x: f64,
+    start_value: Value,
+    moved: bool,
+}
+
+#[derive(Clone, Debug)]
+struct ParamInlineEdit {
+    name: String,
+    component: Option<usize>,
+    input: String,
+    cursor: usize,
+}
+
+/// Interactive collapsible Studio Inspector drawer owned by [`crate::window::WindowRunner`].
+#[derive(Debug)]
+pub struct Inspector {
+    open: bool,
+    tab: InspectorTab,
+    revision: u64,
+    layout: InspectorLayout,
+    hover_pos: Option<(u32, u32)>,
+    // Params tab state
+    param_scroll: usize,
+    scrub: Option<ScrubDrag>,
+    param_edit: Option<ParamInlineEdit>,
+    param_ai_touch: BTreeMap<String, Instant>,
+    // Protocol tab state
+    protocol_events: VecDeque<ProtocolEvent>,
+    protocol_seq: u64,
+    protocol_ok_count: u64,
+    protocol_err_count: u64,
+    protocol_scroll: usize,
+    selected_event: Option<u64>,
+    // CMD console tab state
+    cmd_focused: bool,
+    cmd_input: String,
+    cmd_cursor: usize,
+    cmd_history: Vec<String>,
+    cmd_history_pos: Option<usize>,
+    cmd_lines: VecDeque<ConsoleLine>,
+    cmd_scroll_from_bottom: usize,
+}
+
+impl Default for Inspector {
+    fn default() -> Self {
+        let mut lines = VecDeque::with_capacity(MAX_CONSOLE_LINES);
+        lines.push_back(ConsoleLine {
+            kind: ConsoleLineKind::Info,
+            text:
+                "studio console ready · type cmd (help, trust, param, serve) or {\"op\":\"status\"}"
+                    .to_owned(),
+        });
+        Self {
+            open: false,
+            tab: InspectorTab::Params,
+            revision: 1,
+            layout: InspectorLayout::default(),
+            hover_pos: None,
+            param_scroll: 0,
+            scrub: None,
+            param_edit: None,
+            param_ai_touch: BTreeMap::new(),
+            protocol_events: VecDeque::with_capacity(MAX_PROTOCOL_EVENTS),
+            protocol_seq: 0,
+            protocol_ok_count: 0,
+            protocol_err_count: 0,
+            protocol_scroll: 0,
+            selected_event: None,
+            cmd_focused: false,
+            cmd_input: String::new(),
+            cmd_cursor: 0,
+            cmd_history: Vec::new(),
+            cmd_history_pos: None,
+            cmd_lines: lines,
+            cmd_scroll_from_bottom: 0,
+        }
+    }
+}
+
+impl Inspector {
+    /// Whether the right-docked Inspector drawer is currently expanded.
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    /// Active Inspector tab.
+    pub fn active_tab(&self) -> InspectorTab {
+        self.tab
+    }
+
+    /// Whether the Inspector currently owns keyboard focus (CMD input or inline
+    /// parameter text editor).
+    pub fn wants_keyboard(&self) -> bool {
+        self.open && (self.cmd_focused || self.param_edit.is_some())
+    }
+
+    /// Whether an active parameter scrub drag is in progress.
+    pub fn is_scrubbing(&self) -> bool {
+        self.scrub.is_some()
+    }
+
+    /// Monotonic visual revision counter (used to avoid redundant GPU uploads).
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Whether any AI-touched param flash timer is still active (requiring a
+    /// redraw once it expires).
+    pub fn has_active_flash(&self) -> bool {
+        let now = Instant::now();
+        self.param_ai_touch
+            .values()
+            .any(|t| now.duration_since(*t) < AI_TOUCH_FLASH)
+    }
+
+    /// Prunes expired AI-touch flashes and bumps revision when the visual state
+    /// changes.
+    pub fn tick(&mut self) {
+        if self.param_ai_touch.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let before = self.param_ai_touch.len();
+        self.param_ai_touch
+            .retain(|_, at| now.duration_since(*at) < AI_TOUCH_FLASH);
+        if self.param_ai_touch.len() != before {
+            self.bump();
+        }
+    }
+
+    /// Toggles the Inspector drawer open or collapsed.
+    pub fn toggle(&mut self) {
+        if self.open {
+            self.close();
+        } else {
+            self.open = true;
+            if self.tab == InspectorTab::Cmd {
+                self.cmd_focused = true;
+            }
+            self.bump();
+        }
+    }
+
+    /// Expands the Inspector drawer onto `tab`.
+    pub fn open_tab(&mut self, tab: InspectorTab) {
+        self.open = true;
+        self.tab = tab;
+        self.param_edit = None;
+        self.scrub = None;
+        self.cmd_focused = tab == InspectorTab::Cmd;
+        self.bump();
+    }
+
+    /// Collapses the Inspector drawer and releases keyboard/drag captures.
+    pub fn close(&mut self) {
+        if self.open || self.cmd_focused || self.param_edit.is_some() || self.scrub.is_some() {
+            self.open = false;
+            self.cmd_focused = false;
+            self.param_edit = None;
+            self.scrub = None;
+            self.bump();
+        }
+    }
+
+    /// Releases keyboard focus back to the 3D scene while keeping the drawer open.
+    pub fn blur_keyboard(&mut self) {
+        if self.cmd_focused || self.param_edit.is_some() {
+            self.cmd_focused = false;
+            self.param_edit = None;
+            self.bump();
+        }
+    }
+
+    /// Clears transient drag/edit state after a scene switch.
+    pub fn on_scene_switch(&mut self) {
+        self.param_scroll = 0;
+        self.scrub = None;
+        self.param_edit = None;
+        self.param_ai_touch.clear();
+        self.bump();
+    }
+
+    /// Highlights a parameter row briefly when changed over the Creation Protocol.
+    pub fn mark_param_touched(&mut self, name: impl Into<String>) {
+        self.param_ai_touch.insert(name.into(), Instant::now());
+        self.bump();
+    }
+
+    /// Records a completed Creation Protocol operation into the `PROTOCOL` feed.
+    pub fn push_protocol_event(
+        &mut self,
+        op: impl Into<String>,
+        from: impl Into<String>,
+        detail: impl Into<String>,
+        ok: bool,
+        summary: impl Into<String>,
+        elapsed_ms: f32,
+    ) {
+        self.protocol_seq = self.protocol_seq.wrapping_add(1);
+        if ok {
+            self.protocol_ok_count += 1;
+        } else {
+            self.protocol_err_count += 1;
+        }
+        let ev = ProtocolEvent {
+            seq: self.protocol_seq,
+            op: op.into(),
+            from: from.into(),
+            detail: detail.into(),
+            ok,
+            summary: summary.into(),
+            elapsed_ms,
+        };
+        self.protocol_events.push_front(ev);
+        while self.protocol_events.len() > MAX_PROTOCOL_EVENTS {
+            self.protocol_events.pop_back();
+        }
+        self.bump();
+    }
+
+    /// Returns captured protocol events (newest first).
+    pub fn protocol_events(&self) -> &VecDeque<ProtocolEvent> {
+        &self.protocol_events
+    }
+
+    /// Appends a line to the persistent `CMD` console output log.
+    pub fn push_console_line(&mut self, kind: ConsoleLineKind, text: impl Into<String>) {
+        let raw = text.into();
+        for piece in raw.lines() {
+            self.cmd_lines.push_back(ConsoleLine {
+                kind,
+                text: piece.to_owned(),
+            });
+            while self.cmd_lines.len() > MAX_CONSOLE_LINES {
+                self.cmd_lines.pop_front();
+            }
+        }
+        self.cmd_scroll_from_bottom = 0;
+        self.bump();
+    }
+
+    /// Returns the `CMD` console output lines (oldest first).
+    pub fn console_lines(&self) -> impl Iterator<Item = (&str, ConsoleLineKind)> {
+        self.cmd_lines.iter().map(|l| (l.text.as_str(), l.kind))
+    }
+
+    /// Whether physical pixel `(px, py)` falls inside the visible Inspector UI
+    /// (either the collapsed top-right pill or the expanded right drawer).
+    pub fn contains_point(&self, px: f64, py: f64) -> bool {
+        let Some(bounds) = self.layout.bounds else {
+            return false;
+        };
+        if px < 0.0 || py < 0.0 {
+            return false;
+        }
+        bounds.contains(px as u32, py as u32)
+    }
+
+    /// Handles pointer movement (updates hover feedback and active param scrubs).
+    pub fn on_cursor_moved(
+        &mut self,
+        px: f64,
+        py: f64,
+        shift: bool,
+        session: &mut Session,
+    ) -> InspectorAction {
+        let ux = px.max(0.0) as u32;
+        let uy = py.max(0.0) as u32;
+
+        if let Some(mut drag) = self.scrub.take() {
+            let scale = self.layout.scale.max(1) as f64;
+            let dx_logical = (px - drag.start_x) / scale;
+            if dx_logical.abs() >= 3.0 {
+                drag.moved = true;
+            }
+            let action = if drag.moved {
+                if let Some(next_val) =
+                    scrub_value(&drag.start_value, drag.component, dx_logical, shift)
+                    && session.set_param(&drag.name, next_val.clone()).is_ok()
+                {
+                    self.bump();
+                    InspectorAction::ParamChanged {
+                        name: drag.name.clone(),
+                        value: next_val,
+                    }
+                } else {
+                    InspectorAction::Consumed
+                }
+            } else {
+                InspectorAction::Consumed
+            };
+            self.scrub = Some(drag);
+            return action;
+        }
+
+        let inside = self.contains_point(px, py);
+        let next_hover = inside.then_some((ux, uy));
+        if next_hover != self.hover_pos {
+            let prev_target = self
+                .hover_pos
+                .and_then(|(x, y)| self.layout.hit_test(x, y))
+                .cloned();
+            let next_target = next_hover
+                .and_then(|(x, y)| self.layout.hit_test(x, y))
+                .cloned();
+            self.hover_pos = next_hover;
+            if prev_target != next_target {
+                self.bump();
+            }
+        }
+        if inside {
+            InspectorAction::Consumed
+        } else {
+            InspectorAction::PassThrough
+        }
+    }
+
+    /// Handles mouse button press/release in physical window coordinates.
+    pub fn on_mouse_button(
+        &mut self,
+        px: f64,
+        py: f64,
+        pressed: bool,
+        is_left: bool,
+        session: &mut Session,
+        protocol: &ProtocolStatus,
+    ) -> InspectorAction {
+        if !pressed {
+            if is_left && let Some(drag) = self.scrub.take() {
+                // Short click without dragging opens inline numeric editor for precision typing.
+                if !drag.moved {
+                    let cur = current_param_value(session, &drag.name)
+                        .unwrap_or_else(|| drag.start_value.clone());
+                    let text = format_edit_value(&cur, drag.component);
+                    let cursor = text.chars().count();
+                    self.param_edit = Some(ParamInlineEdit {
+                        name: drag.name,
+                        component: drag.component,
+                        input: text,
+                        cursor,
+                    });
+                    self.cmd_focused = false;
+                }
+                self.bump();
+                return InspectorAction::Consumed;
+            }
+            return if self.contains_point(px, py) {
+                InspectorAction::Consumed
+            } else {
+                InspectorAction::PassThrough
+            };
+        }
+
+        if !self.contains_point(px, py) {
+            if self.wants_keyboard() {
+                self.blur_keyboard();
+            }
+            return InspectorAction::PassThrough;
+        }
+
+        if !is_left {
+            return InspectorAction::Consumed;
+        }
+
+        let ux = px.max(0.0) as u32;
+        let uy = py.max(0.0) as u32;
+        let Some(target) = self.layout.hit_test(ux, uy).cloned() else {
+            return InspectorAction::Consumed;
+        };
+
+        // Clicking outside the inline param editor commits/closes it cleanly.
+        if !matches!(target, HitTarget::ParamEditBox) && self.param_edit.is_some() {
+            self.param_edit = None;
+            self.bump();
+        }
+        if !matches!(target, HitTarget::CmdInputBox) && self.cmd_focused {
+            self.cmd_focused = false;
+            self.bump();
+        }
+
+        match target {
+            HitTarget::ToggleCollapsed => {
+                self.toggle();
+                InspectorAction::Consumed
+            }
+            HitTarget::Tab(tab) => {
+                self.tab = tab;
+                self.cmd_focused = tab == InspectorTab::Cmd;
+                self.bump();
+                InspectorAction::Consumed
+            }
+            HitTarget::ActionPause => InspectorAction::TogglePause,
+            HitTarget::ActionReset => InspectorAction::ResetState,
+            HitTarget::ActionHud => InspectorAction::ToggleHud,
+            HitTarget::ActionFork => InspectorAction::ForkCapsule,
+            HitTarget::StartServe => InspectorAction::StartServe(None),
+            HitTarget::CopyMcp => match protocol.attach_command() {
+                Some(cmd) => InspectorAction::CopyAttachCommand(cmd),
+                None => InspectorAction::Consumed,
+            },
+            HitTarget::ClearProtocol => {
+                self.protocol_events.clear();
+                self.protocol_scroll = 0;
+                self.selected_event = None;
+                self.bump();
+                InspectorAction::Consumed
+            }
+            HitTarget::SelectProtocolEvent(seq) => {
+                self.selected_event = if self.selected_event == Some(seq) {
+                    None
+                } else {
+                    Some(seq)
+                };
+                self.bump();
+                InspectorAction::Consumed
+            }
+            HitTarget::ParamToggleBool(name) => {
+                let next = match current_param_value(session, &name) {
+                    Some(Value::Bool(b)) => Value::Bool(!b),
+                    _ => Value::Bool(true),
+                };
+                if session.set_param(&name, next.clone()).is_ok() {
+                    self.bump();
+                    InspectorAction::ParamChanged { name, value: next }
+                } else {
+                    InspectorAction::Consumed
+                }
+            }
+            HitTarget::ParamReset(name) => {
+                let default_val = session.graph().and_then(|g| {
+                    g.params
+                        .iter()
+                        .find(|p| p.name == name)
+                        .map(|p| p.default.clone())
+                });
+                if let Some(val) = default_val
+                    && session.set_param(&name, val.clone()).is_ok()
+                {
+                    self.bump();
+                    InspectorAction::ParamChanged { name, value: val }
+                } else {
+                    InspectorAction::Consumed
+                }
+            }
+            HitTarget::ParamScrub { name, component } => {
+                if let Some(cur) = current_param_value(session, &name) {
+                    self.scrub = Some(ScrubDrag {
+                        name,
+                        component,
+                        start_x: px,
+                        start_value: cur,
+                        moved: false,
+                    });
+                    self.bump();
+                }
+                InspectorAction::Consumed
+            }
+            HitTarget::ParamEditBox => InspectorAction::Consumed,
+            HitTarget::CmdInputBox => {
+                self.cmd_focused = true;
+                self.bump();
+                InspectorAction::Consumed
+            }
+            HitTarget::CmdClear => {
+                self.cmd_lines.clear();
+                self.cmd_scroll_from_bottom = 0;
+                self.bump();
+                InspectorAction::Consumed
+            }
+            HitTarget::DrawerBody => InspectorAction::Consumed,
+        }
+    }
+
+    /// Handles mouse wheel scrolling when the pointer is over the Inspector.
+    pub fn on_wheel(
+        &mut self,
+        px: f64,
+        py: f64,
+        delta_y: f32,
+        shift: bool,
+        session: &mut Session,
+    ) -> InspectorAction {
+        if !self.open || !self.contains_point(px, py) {
+            return InspectorAction::PassThrough;
+        }
+        let ux = px.max(0.0) as u32;
+        let uy = py.max(0.0) as u32;
+        let steps = if delta_y > 0.0 {
+            1i32
+        } else if delta_y < 0.0 {
+            -1i32
+        } else {
+            return InspectorAction::Consumed;
+        };
+
+        // When hovering directly over a numeric param chip, wheel nudges its value!
+        if self.tab == InspectorTab::Params
+            && let Some(HitTarget::ParamScrub { name, component }) =
+                self.layout.hit_test(ux, uy).cloned()
+            && let Some(cur) = current_param_value(session, &name)
+            && let Some(next_val) = nudge_value(&cur, component, steps, shift)
+            && session.set_param(&name, next_val.clone()).is_ok()
+        {
+            self.bump();
+            return InspectorAction::ParamChanged {
+                name,
+                value: next_val,
+            };
+        }
+
+        match self.tab {
+            InspectorTab::Params => {
+                let total = session.graph().map(|g| g.params.len()).unwrap_or(0);
+                let max_scroll = total.saturating_sub(self.layout.visible_param_rows.max(1));
+                if steps > 0 {
+                    self.param_scroll = self.param_scroll.saturating_sub(1);
+                } else {
+                    self.param_scroll = (self.param_scroll + 1).min(max_scroll);
+                }
+                self.bump();
+            }
+            InspectorTab::Protocol => {
+                let total = self.protocol_events.len();
+                let max_scroll = total.saturating_sub(self.layout.visible_protocol_rows.max(1));
+                if steps > 0 {
+                    self.protocol_scroll = self.protocol_scroll.saturating_sub(1);
+                } else {
+                    self.protocol_scroll = (self.protocol_scroll + 1).min(max_scroll);
+                }
+                self.bump();
+            }
+            InspectorTab::Cmd => {
+                let total = self.cmd_lines.len();
+                let max_scroll = total.saturating_sub(self.layout.visible_cmd_lines.max(1));
+                if steps > 0 {
+                    self.cmd_scroll_from_bottom = (self.cmd_scroll_from_bottom + 2).min(max_scroll);
+                } else {
+                    self.cmd_scroll_from_bottom = self.cmd_scroll_from_bottom.saturating_sub(2);
+                }
+                self.bump();
+            }
+        }
+        InspectorAction::Consumed
+    }
+
+    /// Handles keyboard input while [`Self::wants_keyboard`] is true.
+    pub fn on_key(
+        &mut self,
+        key_name: &str,
+        text: Option<&str>,
+        shortcut: bool,
+        session: &mut Session,
+        cmd_palette: &crate::cmd::CommandPalette,
+        clipboard_text: Option<String>,
+    ) -> InspectorAction {
+        if !self.wants_keyboard() {
+            return InspectorAction::PassThrough;
+        }
+
+        // Inline parameter numeric/vector editor.
+        if self.param_edit.is_some() {
+            return self.handle_param_edit_key(key_name, text, shortcut, session);
+        }
+
+        // Persistent CMD console input bar.
+        match key_name {
+            "Escape" => {
+                self.cmd_focused = false;
+                self.bump();
+                InspectorAction::Consumed
+            }
+            "Enter" => {
+                let line = self.cmd_input.trim().to_owned();
+                self.cmd_input.clear();
+                self.cmd_cursor = 0;
+                self.cmd_history_pos = None;
+                self.bump();
+                if line.is_empty() {
+                    return InspectorAction::Consumed;
+                }
+                if self.cmd_history.last().map(String::as_str) != Some(line.as_str()) {
+                    self.cmd_history.push(line.clone());
+                    if self.cmd_history.len() > MAX_CMD_HISTORY {
+                        self.cmd_history.remove(0);
+                    }
+                }
+                let echo = if line.starts_with('{') || line.starts_with(':') {
+                    line.clone()
+                } else {
+                    format!(": {line}")
+                };
+                self.push_console_line(ConsoleLineKind::Prompt, echo);
+                InspectorAction::SubmitCommand(line)
+            }
+            "Tab" => {
+                if !self.cmd_input.trim_start().starts_with('{')
+                    && let Some(comp) = cmd_palette.complete_input(&self.cmd_input, session)
+                {
+                    self.cmd_input = comp;
+                    self.cmd_cursor = self.cmd_input.chars().count();
+                    self.bump();
+                }
+                InspectorAction::Consumed
+            }
+            "Backspace" => {
+                backspace_at(&mut self.cmd_input, &mut self.cmd_cursor);
+                self.cmd_history_pos = None;
+                self.bump();
+                InspectorAction::Consumed
+            }
+            "Delete" => {
+                delete_at(&mut self.cmd_input, self.cmd_cursor);
+                self.cmd_history_pos = None;
+                self.bump();
+                InspectorAction::Consumed
+            }
+            "ArrowLeft" => {
+                self.cmd_cursor = self.cmd_cursor.saturating_sub(1);
+                self.bump();
+                InspectorAction::Consumed
+            }
+            "ArrowRight" => {
+                self.cmd_cursor = (self.cmd_cursor + 1).min(self.cmd_input.chars().count());
+                self.bump();
+                InspectorAction::Consumed
+            }
+            "Home" => {
+                self.cmd_cursor = 0;
+                self.bump();
+                InspectorAction::Consumed
+            }
+            "End" => {
+                self.cmd_cursor = self.cmd_input.chars().count();
+                self.bump();
+                InspectorAction::Consumed
+            }
+            "ArrowUp" => {
+                if !self.cmd_history.is_empty() {
+                    let next = match self.cmd_history_pos {
+                        None => self.cmd_history.len() - 1,
+                        Some(0) => 0,
+                        Some(i) => i - 1,
+                    };
+                    self.cmd_history_pos = Some(next);
+                    self.cmd_input = self.cmd_history[next].clone();
+                    self.cmd_cursor = self.cmd_input.chars().count();
+                    self.bump();
+                }
+                InspectorAction::Consumed
+            }
+            "ArrowDown" => {
+                if let Some(pos) = self.cmd_history_pos {
+                    if pos + 1 < self.cmd_history.len() {
+                        let next = pos + 1;
+                        self.cmd_history_pos = Some(next);
+                        self.cmd_input = self.cmd_history[next].clone();
+                    } else {
+                        self.cmd_history_pos = None;
+                        self.cmd_input.clear();
+                    }
+                    self.cmd_cursor = self.cmd_input.chars().count();
+                    self.bump();
+                }
+                InspectorAction::Consumed
+            }
+            _ if shortcut && key_name.eq_ignore_ascii_case("u") => {
+                self.cmd_input.clear();
+                self.cmd_cursor = 0;
+                self.cmd_history_pos = None;
+                self.bump();
+                InspectorAction::Consumed
+            }
+            _ if shortcut && key_name.eq_ignore_ascii_case("v") => {
+                if let Some(pasted) = clipboard_text {
+                    let single_line = pasted.replace(['\r', '\n'], " ");
+                    insert_at(&mut self.cmd_input, &mut self.cmd_cursor, &single_line);
+                    self.cmd_history_pos = None;
+                    self.bump();
+                }
+                InspectorAction::Consumed
+            }
+            _ if !shortcut => {
+                if let Some(typed) = text {
+                    insert_at(&mut self.cmd_input, &mut self.cmd_cursor, typed);
+                    self.cmd_history_pos = None;
+                    self.bump();
+                }
+                InspectorAction::Consumed
+            }
+            _ => InspectorAction::Consumed,
+        }
+    }
+
+    /// Inserts committed IME text into whichever Inspector input box is focused.
+    pub fn insert_ime_text(&mut self, text: &str) -> bool {
+        if let Some(edit) = &mut self.param_edit {
+            insert_at(&mut edit.input, &mut edit.cursor, text);
+            self.bump();
+            return true;
+        }
+        if self.open && self.cmd_focused {
+            insert_at(&mut self.cmd_input, &mut self.cmd_cursor, text);
+            self.cmd_history_pos = None;
+            self.bump();
+            return true;
+        }
+        false
+    }
+
+    fn handle_param_edit_key(
+        &mut self,
+        key_name: &str,
+        text: Option<&str>,
+        shortcut: bool,
+        session: &mut Session,
+    ) -> InspectorAction {
+        let Some(mut edit) = self.param_edit.take() else {
+            return InspectorAction::Consumed;
+        };
+        match key_name {
+            "Escape" => {
+                self.bump();
+                InspectorAction::Consumed
+            }
+            "Enter" => {
+                let raw = edit.input.trim();
+                let next_val = if let Some(comp) = edit.component {
+                    current_param_value(session, &edit.name)
+                        .and_then(|cur| replace_component(&cur, comp, raw))
+                } else {
+                    crate::cmd::parse_param_value(session, &edit.name, raw).ok()
+                };
+                if let Some(val) = next_val
+                    && session.set_param(&edit.name, val.clone()).is_ok()
+                {
+                    self.bump();
+                    InspectorAction::ParamChanged {
+                        name: edit.name,
+                        value: val,
+                    }
+                } else {
+                    self.push_console_line(
+                        ConsoleLineKind::Err,
+                        format!("invalid value `{raw}` for param `{}`", edit.name),
+                    );
+                    self.bump();
+                    InspectorAction::Consumed
+                }
+            }
+            "Backspace" => {
+                backspace_at(&mut edit.input, &mut edit.cursor);
+                self.param_edit = Some(edit);
+                self.bump();
+                InspectorAction::Consumed
+            }
+            "Delete" => {
+                delete_at(&mut edit.input, edit.cursor);
+                self.param_edit = Some(edit);
+                self.bump();
+                InspectorAction::Consumed
+            }
+            "ArrowLeft" => {
+                edit.cursor = edit.cursor.saturating_sub(1);
+                self.param_edit = Some(edit);
+                self.bump();
+                InspectorAction::Consumed
+            }
+            "ArrowRight" => {
+                edit.cursor = (edit.cursor + 1).min(edit.input.chars().count());
+                self.param_edit = Some(edit);
+                self.bump();
+                InspectorAction::Consumed
+            }
+            _ if shortcut && key_name.eq_ignore_ascii_case("u") => {
+                edit.input.clear();
+                edit.cursor = 0;
+                self.param_edit = Some(edit);
+                self.bump();
+                InspectorAction::Consumed
+            }
+            _ if !shortcut => {
+                if let Some(typed) = text {
+                    insert_at(&mut edit.input, &mut edit.cursor, typed);
+                }
+                self.param_edit = Some(edit);
+                self.bump();
+                InspectorAction::Consumed
+            }
+            _ => {
+                self.param_edit = Some(edit);
+                InspectorAction::Consumed
+            }
+        }
+    }
+
+    /// Renders either the subtle collapsed top-right toggle pill or the full
+    /// translucent right-docked Inspector drawer, recording exact hit rects.
+    pub fn render_panel(
+        &mut self,
+        session: &Session,
+        info: &InspectorFrameInfo,
+        win_w: u32,
+        win_h: u32,
+        scale: u32,
+    ) -> hud::Panel {
+        self.layout.hits.clear();
+        self.layout.bounds = None;
+        let s = scale.max(1);
+        self.layout.scale = s;
+        if win_w < 80 * s || win_h < 60 * s {
+            return hud::Panel::default();
+        }
+
+        if !self.open {
+            return self.render_collapsed_pill(info, win_w, s);
+        }
+        self.render_drawer(session, info, win_w, win_h, s)
+    }
+
+    fn render_collapsed_pill(
+        &mut self,
+        info: &InspectorFrameInfo,
+        win_w: u32,
+        s: u32,
+    ) -> hud::Panel {
+        let (cell_w, _) = hud::glyph_cell();
+        let label = match &info.protocol.listen_addr {
+            Some(addr) => {
+                let port = addr.rsplit(':').next().unwrap_or(addr.as_str());
+                format!("< live :{port}")
+            }
+            None if info.protocol.serving => "< live · stdio".to_owned(),
+            None => "< studio".to_owned(),
+        };
+        let pad_x = 8 * s;
+        let dot_space = if info.protocol.serving { 8 * s } else { 0 };
+        let w = (pad_x * 2 + dot_space + label.len() as u32 * cell_w * s).min(win_w);
+        let h = 17 * s;
+        let margin = 8 * s;
+        let ox = win_w.saturating_sub(w + margin);
+        let oy = margin;
+
+        let bounds = Rect { x: ox, y: oy, w, h };
+        self.layout.bounds = Some(bounds);
+        self.layout.hits.push((bounds, HitTarget::ToggleCollapsed));
+
+        let hovered = self
+            .hover_pos
+            .is_some_and(|(hx, hy)| bounds.contains(hx, hy));
+        let bg = if hovered { ROW_SEL_BG } else { PILL_BG };
+        let border = if hovered || info.protocol.serving {
+            BORDER_GOLD
+        } else {
+            BORDER_SUBTLE
+        };
+
+        let mut panel = hud::Panel {
+            width: w,
+            height: h,
+            pixels: vec![bg; (w as usize).saturating_mul(h as usize)],
+            centered: false,
+            origin: Some((ox, oy)),
+        };
+        hud::stroke_rect_argb(&mut panel, 0, 0, w, h, s, border);
+        let mut tx = pad_x;
+        if info.protocol.serving {
+            hud::fill_rect_argb(&mut panel, tx, 6 * s, 5 * s, 5 * s, EMERALD);
+            tx += dot_space;
+        }
+        let text_col = if hovered { IVORY } else { GOLD };
+        hud::draw_text_argb(&mut panel, &label, tx, 5 * s, s, label.len(), text_col);
+        panel
+    }
+
+    fn render_drawer(
+        &mut self,
+        session: &Session,
+        info: &InspectorFrameInfo,
+        win_w: u32,
+        win_h: u32,
+        s: u32,
+    ) -> hud::Panel {
+        let (cell_w, _) = hud::glyph_cell();
+        let char_w = cell_w * s;
+        let max_w = ((win_w as f32) * 0.46) as u32;
+        let width = (340 * s).min(max_w.max(220 * s)).min(win_w);
+        let height = win_h;
+        let ox = win_w.saturating_sub(width);
+        let oy = 0;
+
+        let drawer_rect = Rect {
+            x: ox,
+            y: oy,
+            w: width,
+            h: height,
+        };
+        self.layout.bounds = Some(drawer_rect);
+
+        let mut panel = hud::Panel {
+            width,
+            height,
+            pixels: vec![GLASS_BG; (width as usize).saturating_mul(height as usize)],
+            centered: false,
+            origin: Some((ox, oy)),
+        };
+        // Left Solar-Gold glass seam.
+        hud::fill_rect_argb(&mut panel, 0, 0, s, height, BORDER_GOLD);
+
+        let pad_x = 10 * s;
+        let inner_w = width.saturating_sub(pad_x * 2);
+        let max_cols = (inner_w / char_w).max(12) as usize;
+
+        // ---- Header band (Row 1: title + timing + collapse; Row 2: badges + actions) ----
+        let header_h = 38 * s;
+        hud::fill_rect_argb(
+            &mut panel,
+            s,
+            0,
+            width.saturating_sub(s),
+            header_h,
+            HEADER_BG,
+        );
+
+        // Collapse button `[>]` at top-right.
+        let close_w = 24 * s;
+        let close_h = 13 * s;
+        let close_x = width.saturating_sub(pad_x + close_w);
+        let close_y = 4 * s;
+        self.draw_button(
+            &mut panel,
+            ox,
+            oy,
+            close_x,
+            close_y,
+            close_w,
+            close_h,
+            ">",
+            s,
+            false,
+            HitTarget::ToggleCollapsed,
+        );
+
+        let title = if info.title.is_empty() {
+            session
+                .graph()
+                .map(|g| g.name.as_str())
+                .unwrap_or("entelechy")
+        } else {
+            info.title.as_str()
+        };
+        let timing = if info.paused {
+            "paused".to_owned()
+        } else if let Some(ms) = info.frame_ms {
+            format!("{} {:.1}ms", info.backend, ms)
+        } else {
+            info.backend.clone()
+        };
+        let header_line = format!("{title} · {timing}");
+        let header_cols = ((close_x.saturating_sub(pad_x + 4 * s)) / char_w).max(6) as usize;
+        hud::draw_text_argb(
+            &mut panel,
+            &header_line,
+            pad_x,
+            7 * s,
+            s,
+            header_cols,
+            IVORY,
+        );
+
+        // Row 2: Capsule trust / lineage badge + quick buttons [pause] [reset] [hud] [fork].
+        let row2_y = 21 * s;
+        let mut bx = pad_x;
+        let btn_h = 13 * s;
+        let pause_lbl = if info.paused { "play" } else { "pause" };
+        let pause_w = (pause_lbl.len() as u32 * cell_w + 8) * s;
+        self.draw_button(
+            &mut panel,
+            ox,
+            oy,
+            bx,
+            row2_y,
+            pause_w,
+            btn_h,
+            pause_lbl,
+            s,
+            info.paused,
+            HitTarget::ActionPause,
+        );
+        bx += pause_w + 4 * s;
+
+        let reset_w = (5 * cell_w + 8) * s;
+        self.draw_button(
+            &mut panel,
+            ox,
+            oy,
+            bx,
+            row2_y,
+            reset_w,
+            btn_h,
+            "reset",
+            s,
+            false,
+            HitTarget::ActionReset,
+        );
+        bx += reset_w + 4 * s;
+
+        let hud_w = (3 * cell_w + 8) * s;
+        self.draw_button(
+            &mut panel,
+            ox,
+            oy,
+            bx,
+            row2_y,
+            hud_w,
+            btn_h,
+            "hud",
+            s,
+            info.hud_on,
+            HitTarget::ActionHud,
+        );
+        bx += hud_w + 4 * s;
+
+        if let Some(trust) = session.capsule_trust() {
+            if trust.forkable {
+                let fork_w = (4 * cell_w + 8) * s;
+                self.draw_button(
+                    &mut panel,
+                    ox,
+                    oy,
+                    bx,
+                    row2_y,
+                    fork_w,
+                    btn_h,
+                    "fork",
+                    s,
+                    true,
+                    HitTarget::ActionFork,
+                );
+                bx += fork_w + 5 * s;
+            }
+            let avail_cols = (width.saturating_sub(bx + pad_x) / char_w) as usize;
+            if avail_cols >= 6 {
+                let fp = &trust.author_fingerprint;
+                hud::draw_text_argb(&mut panel, fp, bx, row2_y + 3 * s, s, avail_cols, EMERALD);
+            }
+        } else if let Some(parent_bytes) = session.forked_from() {
+            let avail_cols = (width.saturating_sub(bx + pad_x) / char_w) as usize;
+            if avail_cols >= 8 {
+                let badge = format!(
+                    "fork:{:02x}{:02x}{:02x}{:02x}",
+                    parent_bytes[0], parent_bytes[1], parent_bytes[2], parent_bytes[3]
+                );
+                hud::draw_text_argb(&mut panel, &badge, bx, row2_y + 3 * s, s, avail_cols, GOLD);
+            }
+        }
+
+        hud::fill_rect_argb(&mut panel, s, header_h, width.saturating_sub(s), s, DIVIDER);
+
+        // ---- Tab strip: PARAMS | PROTOCOL | CMD ----
+        let tab_y = header_h + s;
+        let tab_h = 18 * s;
+        let param_count = session.graph().map(|g| g.params.len()).unwrap_or(0);
+        let tabs = [
+            (InspectorTab::Params, format!("params({param_count})")),
+            (
+                InspectorTab::Protocol,
+                if info.protocol.serving {
+                    format!("protocol({})", self.protocol_events.len())
+                } else {
+                    "protocol".to_owned()
+                },
+            ),
+            (InspectorTab::Cmd, "cmd".to_owned()),
+        ];
+        let tab_w = width.saturating_sub(s) / 3;
+        for (idx, (tab, lbl)) in tabs.iter().enumerate() {
+            let tx = s + idx as u32 * tab_w;
+            let tw = if idx == 2 {
+                width.saturating_sub(tx)
+            } else {
+                tab_w
+            };
+            let rect = Rect {
+                x: ox + tx,
+                y: oy + tab_y,
+                w: tw,
+                h: tab_h,
+            };
+            let active = self.tab == *tab;
+            let hovered = self.hover_pos.is_some_and(|(hx, hy)| rect.contains(hx, hy));
+            let bg = if active {
+                ROW_SEL_BG
+            } else if hovered {
+                ROW_HOVER_BG
+            } else {
+                HEADER_BG
+            };
+            hud::fill_rect_argb(&mut panel, tx, tab_y, tw, tab_h, bg);
+            if active {
+                hud::fill_rect_argb(
+                    &mut panel,
+                    tx,
+                    tab_y + tab_h.saturating_sub(2 * s),
+                    tw,
+                    2 * s,
+                    GOLD,
+                );
+            }
+            let text_w = (lbl.len() as u32 * cell_w * s).min(tw.saturating_sub(4 * s));
+            let text_x = tx + tw.saturating_sub(text_w) / 2;
+            let ink = if active {
+                GOLD
+            } else if hovered {
+                IVORY
+            } else {
+                MUTED
+            };
+            hud::draw_text_argb(
+                &mut panel,
+                lbl,
+                text_x,
+                tab_y + 5 * s,
+                s,
+                (tw / char_w).max(3) as usize,
+                ink,
+            );
+            self.layout.hits.push((rect, HitTarget::Tab(*tab)));
+        }
+        hud::fill_rect_argb(
+            &mut panel,
+            s,
+            tab_y + tab_h,
+            width.saturating_sub(s),
+            s,
+            DIVIDER,
+        );
+
+        // ---- Active tab body ----
+        let body_y = tab_y + tab_h + s;
+        let footer_h = 14 * s;
+        let body_h = height.saturating_sub(body_y + footer_h);
+        match self.tab {
+            InspectorTab::Params => {
+                self.render_params_tab(&mut panel, session, ox, oy, body_y, body_h, width, s);
+            }
+            InspectorTab::Protocol => {
+                self.render_protocol_tab(&mut panel, info, ox, oy, body_y, body_h, width, s);
+            }
+            InspectorTab::Cmd => {
+                self.render_cmd_tab(&mut panel, ox, oy, body_y, body_h, width, s);
+            }
+        }
+
+        // ---- Bottom footer hint strip ----
+        let footer_y = height.saturating_sub(footer_h);
+        hud::fill_rect_argb(&mut panel, s, footer_y, width.saturating_sub(s), s, DIVIDER);
+        hud::fill_rect_argb(
+            &mut panel,
+            s,
+            footer_y + s,
+            width.saturating_sub(s),
+            footer_h.saturating_sub(s),
+            HEADER_BG,
+        );
+        let footer = match self.tab {
+            InspectorTab::Params => {
+                if self.param_edit.is_some() {
+                    "type value · enter apply · esc cancel"
+                } else {
+                    "drag/wheel scrub · click type · shift fine · f12 hide"
+                }
+            }
+            InspectorTab::Protocol => "click row inspect · wheel scroll · f12 hide",
+            InspectorTab::Cmd => {
+                if self.cmd_focused {
+                    "enter run · tab complete · up/down hist · esc scene"
+                } else {
+                    "click input to type cmd or json · f12 hide"
+                }
+            }
+        };
+        hud::draw_text_argb(
+            &mut panel,
+            footer,
+            pad_x,
+            footer_y + 4 * s,
+            s,
+            max_cols,
+            MUTED,
+        );
+
+        // Catch-all drawer body hit rect goes last so specific controls win.
+        self.layout.hits.push((drawer_rect, HitTarget::DrawerBody));
+        panel
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_params_tab(
+        &mut self,
+        panel: &mut hud::Panel,
+        session: &Session,
+        ox: u32,
+        oy: u32,
+        body_y: u32,
+        body_h: u32,
+        width: u32,
+        s: u32,
+    ) {
+        let (cell_w, _) = hud::glyph_cell();
+        let char_w = cell_w * s;
+        let pad_x = 10 * s;
+        let inner_w = width.saturating_sub(pad_x * 2);
+        let max_cols = (inner_w / char_w).max(12) as usize;
+
+        let Some(graph) = session.graph() else {
+            hud::draw_text_argb(
+                panel,
+                "no scene loaded",
+                pad_x,
+                body_y + 10 * s,
+                s,
+                max_cols,
+                MUTED,
+            );
+            return;
+        };
+        if graph.params.is_empty() {
+            hud::draw_text_argb(
+                panel,
+                "no declared graph params",
+                pad_x,
+                body_y + 10 * s,
+                s,
+                max_cols,
+                MUTED,
+            );
+            hud::draw_text_argb(
+                panel,
+                "add `param gain: Float = 1.0;` in .esn",
+                pad_x,
+                body_y + 24 * s,
+                s,
+                max_cols,
+                MUTED,
+            );
+            return;
+        }
+
+        let overrides = session.params();
+        let now = Instant::now();
+        let row_h = 30 * s;
+        let visible = (body_h / row_h).max(1) as usize;
+        self.layout.visible_param_rows = visible;
+        let total = graph.params.len();
+        let start = self.param_scroll.min(total.saturating_sub(visible));
+        let end = (start + visible).min(total);
+
+        let mut y = body_y + 4 * s;
+        for param in &graph.params[start..end] {
+            let val = overrides.get(&param.name).unwrap_or(&param.default);
+            let is_overridden = overrides.contains_key(&param.name);
+            let is_ai_flash = self
+                .param_ai_touch
+                .get(&param.name)
+                .is_some_and(|at| now.duration_since(*at) < AI_TOUCH_FLASH);
+
+            let card_h = row_h.saturating_sub(4 * s);
+            hud::fill_rect_argb(panel, pad_x, y, inner_w, card_h, CARD_BG);
+            if is_ai_flash {
+                hud::fill_rect_argb(panel, pad_x, y, 2 * s, card_h, EMERALD);
+            } else if is_overridden {
+                hud::fill_rect_argb(panel, pad_x, y, 2 * s, card_h, GOLD);
+            }
+
+            // Line 1: param name + optional color swatch + optional [r] reset button.
+            let name_x = pad_x + 6 * s;
+            let line1_y = y + 3 * s;
+            let mut right_edge = pad_x + inner_w - 4 * s;
+            if is_overridden {
+                let rw = 16 * s;
+                let rx = right_edge.saturating_sub(rw);
+                self.draw_button(
+                    panel,
+                    ox,
+                    oy,
+                    rx,
+                    y + 2 * s,
+                    rw,
+                    10 * s,
+                    "r",
+                    s,
+                    false,
+                    HitTarget::ParamReset(param.name.clone()),
+                );
+                right_edge = rx.saturating_sub(4 * s);
+            }
+
+            // Optional live RGB color swatch for normalized Vec3/Vec4 params.
+            if let Some(swatch_rgb) = vec_color_swatch(val) {
+                let sw = 10 * s;
+                let sx = right_edge.saturating_sub(sw);
+                hud::fill_rect_argb(panel, sx, line1_y, sw, 7 * s, 0xFF00_0000 | swatch_rgb);
+                hud::stroke_rect_argb(panel, sx, line1_y, sw, 7 * s, s, BORDER_SUBTLE);
+                right_edge = sx.saturating_sub(4 * s);
+            }
+
+            let ty_str = param.ty.to_string();
+            let ty_w = (ty_str.len() as u32 * cell_w * s).min(64 * s);
+            let ty_x = right_edge.saturating_sub(ty_w);
+            hud::draw_text_argb(panel, &ty_str, ty_x, line1_y, s, ty_str.len(), MUTED);
+
+            let name_cols = (ty_x.saturating_sub(name_x + 4 * s) / char_w).max(4) as usize;
+            let name_ink = if is_ai_flash {
+                EMERALD
+            } else if is_overridden {
+                GOLD
+            } else {
+                IVORY
+            };
+            hud::draw_text_argb(panel, &param.name, name_x, line1_y, s, name_cols, name_ink);
+
+            // Line 2: interactive control (Bool toggle / scalar scrub bar / vector component chips).
+            let ctrl_y = y + 13 * s;
+            let ctrl_h = 11 * s;
+            let ctrl_w = inner_w.saturating_sub(10 * s);
+
+            if let Some(edit) = &self.param_edit
+                && edit.name == param.name
+            {
+                let edit_rect = Rect {
+                    x: ox + name_x,
+                    y: oy + ctrl_y,
+                    w: ctrl_w,
+                    h: ctrl_h,
+                };
+                hud::fill_rect_argb(panel, name_x, ctrl_y, ctrl_w, ctrl_h, INPUT_BG);
+                hud::stroke_rect_argb(panel, name_x, ctrl_y, ctrl_w, ctrl_h, s, GOLD);
+                let label_prefix = edit
+                    .component
+                    .map(|c| format!("{}: ", component_label(c)))
+                    .unwrap_or_default();
+                let shown = format!("{label_prefix}{}", edit.input);
+                let cols = (ctrl_w.saturating_sub(6 * s) / char_w).max(4) as usize;
+                hud::draw_text_argb(
+                    panel,
+                    &shown,
+                    name_x + 3 * s,
+                    ctrl_y + 2 * s,
+                    s,
+                    cols,
+                    IVORY,
+                );
+                let caret_col = (label_prefix.len() + edit.cursor).min(cols);
+                let caret_x = name_x + 3 * s + caret_col as u32 * char_w;
+                if caret_x + 2 * s < name_x + ctrl_w {
+                    hud::fill_rect_argb(panel, caret_x, ctrl_y + s, 2 * s, 9 * s, GOLD);
+                }
+                self.layout.hits.push((edit_rect, HitTarget::ParamEditBox));
+            } else {
+                match val {
+                    Value::Bool(b) => {
+                        let pill_w = 42 * s;
+                        let rect = Rect {
+                            x: ox + name_x,
+                            y: oy + ctrl_y,
+                            w: pill_w,
+                            h: ctrl_h,
+                        };
+                        let bg = if *b { EMERALD_BG } else { BTN_BG };
+                        let border = if *b { EMERALD } else { BORDER_SUBTLE };
+                        let ink = if *b { EMERALD } else { MUTED };
+                        hud::fill_rect_argb(panel, name_x, ctrl_y, pill_w, ctrl_h, bg);
+                        hud::stroke_rect_argb(panel, name_x, ctrl_y, pill_w, ctrl_h, s, border);
+                        let lbl = if *b { "true" } else { "false" };
+                        hud::draw_text_argb(panel, lbl, name_x + 6 * s, ctrl_y + 2 * s, s, 5, ink);
+                        self.layout
+                            .hits
+                            .push((rect, HitTarget::ParamToggleBool(param.name.clone())));
+                    }
+                    Value::Float(f) => {
+                        self.render_scalar_scrub(
+                            panel,
+                            ox,
+                            oy,
+                            name_x,
+                            ctrl_y,
+                            ctrl_w,
+                            ctrl_h,
+                            &param.name,
+                            format_float(*f),
+                            scalar_fill_ratio(*f as f64, &param.default),
+                            is_ai_flash,
+                            s,
+                        );
+                    }
+                    Value::Double(d) => {
+                        self.render_scalar_scrub(
+                            panel,
+                            ox,
+                            oy,
+                            name_x,
+                            ctrl_y,
+                            ctrl_w,
+                            ctrl_h,
+                            &param.name,
+                            format_float(*d as f32),
+                            scalar_fill_ratio(*d, &param.default),
+                            is_ai_flash,
+                            s,
+                        );
+                    }
+                    Value::Int(i) => {
+                        self.render_scalar_scrub(
+                            panel,
+                            ox,
+                            oy,
+                            name_x,
+                            ctrl_y,
+                            ctrl_w,
+                            ctrl_h,
+                            &param.name,
+                            format!("{i}"),
+                            scalar_fill_ratio(*i as f64, &param.default),
+                            is_ai_flash,
+                            s,
+                        );
+                    }
+                    Value::Vec2(v) => {
+                        self.render_vec_chips(
+                            panel,
+                            ox,
+                            oy,
+                            name_x,
+                            ctrl_y,
+                            ctrl_w,
+                            ctrl_h,
+                            &param.name,
+                            &v.iter().map(|x| format_float(*x)).collect::<Vec<_>>(),
+                            is_ai_flash,
+                            s,
+                        );
+                    }
+                    Value::Vec3(v) => {
+                        self.render_vec_chips(
+                            panel,
+                            ox,
+                            oy,
+                            name_x,
+                            ctrl_y,
+                            ctrl_w,
+                            ctrl_h,
+                            &param.name,
+                            &v.iter().map(|x| format_float(*x)).collect::<Vec<_>>(),
+                            is_ai_flash,
+                            s,
+                        );
+                    }
+                    Value::Vec4(v) => {
+                        self.render_vec_chips(
+                            panel,
+                            ox,
+                            oy,
+                            name_x,
+                            ctrl_y,
+                            ctrl_w,
+                            ctrl_h,
+                            &param.name,
+                            &v.iter().map(|x| format_float(*x)).collect::<Vec<_>>(),
+                            is_ai_flash,
+                            s,
+                        );
+                    }
+                    Value::IVec2(v) => {
+                        self.render_vec_chips(
+                            panel,
+                            ox,
+                            oy,
+                            name_x,
+                            ctrl_y,
+                            ctrl_w,
+                            ctrl_h,
+                            &param.name,
+                            &v.iter().map(|x| x.to_string()).collect::<Vec<_>>(),
+                            is_ai_flash,
+                            s,
+                        );
+                    }
+                    Value::IVec3(v) => {
+                        self.render_vec_chips(
+                            panel,
+                            ox,
+                            oy,
+                            name_x,
+                            ctrl_y,
+                            ctrl_w,
+                            ctrl_h,
+                            &param.name,
+                            &v.iter().map(|x| x.to_string()).collect::<Vec<_>>(),
+                            is_ai_flash,
+                            s,
+                        );
+                    }
+                    Value::IVec4(v) => {
+                        self.render_vec_chips(
+                            panel,
+                            ox,
+                            oy,
+                            name_x,
+                            ctrl_y,
+                            ctrl_w,
+                            ctrl_h,
+                            &param.name,
+                            &v.iter().map(|x| x.to_string()).collect::<Vec<_>>(),
+                            is_ai_flash,
+                            s,
+                        );
+                    }
+                    other => {
+                        let shown = format!("{other}");
+                        let cols = (ctrl_w / char_w).max(6) as usize;
+                        hud::draw_text_argb(panel, &shown, name_x, ctrl_y + 2 * s, s, cols, TEXT);
+                    }
+                }
+            }
+            y += row_h;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_scalar_scrub(
+        &mut self,
+        panel: &mut hud::Panel,
+        ox: u32,
+        oy: u32,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        name: &str,
+        value_text: String,
+        ratio: f32,
+        ai_flash: bool,
+        s: u32,
+    ) {
+        let (cell_w, _) = hud::glyph_cell();
+        let char_w = cell_w * s;
+        let rect = Rect {
+            x: ox + x,
+            y: oy + y,
+            w,
+            h,
+        };
+        let active = self
+            .scrub
+            .as_ref()
+            .is_some_and(|d| d.name == name && d.component.is_none());
+        let hovered = self.hover_pos.is_some_and(|(hx, hy)| rect.contains(hx, hy));
+
+        hud::fill_rect_argb(panel, x, y, w, h, TRACK_BG);
+        let fill_w = ((w.saturating_sub(2 * s) as f32) * ratio.clamp(0.0, 1.0)) as u32;
+        if fill_w > 0 {
+            let fill_col = if ai_flash {
+                TRACK_FILL_AI & 0x00FF_FFFF | 0x5800_0000
+            } else {
+                (TRACK_FILL & 0x00FF_FFFF) | 0x4400_0000
+            };
+            hud::fill_rect_argb(
+                panel,
+                x + s,
+                y + s,
+                fill_w,
+                h.saturating_sub(2 * s),
+                fill_col,
+            );
+            // Crisp progress tip bar.
+            let tip_x = (x + s + fill_w).saturating_sub(2 * s).max(x + s);
+            hud::fill_rect_argb(
+                panel,
+                tip_x,
+                y + s,
+                2 * s,
+                h.saturating_sub(2 * s),
+                if ai_flash { TRACK_FILL_AI } else { GOLD },
+            );
+        }
+        let border = if active {
+            GOLD
+        } else if hovered {
+            BORDER_GOLD
+        } else {
+            BORDER_SUBTLE
+        };
+        hud::stroke_rect_argb(panel, x, y, w, h, s, border);
+        let cols = (w.saturating_sub(8 * s) / char_w).max(4) as usize;
+        hud::draw_text_argb(panel, &value_text, x + 4 * s, y + 2 * s, s, cols, IVORY);
+        self.layout.hits.push((
+            rect,
+            HitTarget::ParamScrub {
+                name: name.to_owned(),
+                component: None,
+            },
+        ));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_vec_chips(
+        &mut self,
+        panel: &mut hud::Panel,
+        ox: u32,
+        oy: u32,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        name: &str,
+        values: &[String],
+        ai_flash: bool,
+        s: u32,
+    ) {
+        let count = values.len().max(1) as u32;
+        let gap = 3 * s;
+        let chip_w = w.saturating_sub(gap * (count - 1)) / count;
+        let (cell_w, _) = hud::glyph_cell();
+        let char_w = cell_w * s;
+        for (idx, val_str) in values.iter().enumerate() {
+            let cx = x + idx as u32 * (chip_w + gap);
+            let rect = Rect {
+                x: ox + cx,
+                y: oy + y,
+                w: chip_w,
+                h,
+            };
+            let active = self
+                .scrub
+                .as_ref()
+                .is_some_and(|d| d.name == name && d.component == Some(idx));
+            let hovered = self.hover_pos.is_some_and(|(hx, hy)| rect.contains(hx, hy));
+            hud::fill_rect_argb(panel, cx, y, chip_w, h, TRACK_BG);
+            let border = if active {
+                GOLD
+            } else if ai_flash {
+                EMERALD
+            } else if hovered {
+                BORDER_GOLD
+            } else {
+                BORDER_SUBTLE
+            };
+            hud::stroke_rect_argb(panel, cx, y, chip_w, h, s, border);
+            let label = format!("{}:{}", component_label(idx), val_str);
+            let cols = (chip_w.saturating_sub(4 * s) / char_w).max(3) as usize;
+            hud::draw_text_argb(panel, &label, cx + 2 * s, y + 2 * s, s, cols, IVORY);
+            self.layout.hits.push((
+                rect,
+                HitTarget::ParamScrub {
+                    name: name.to_owned(),
+                    component: Some(idx),
+                },
+            ));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_protocol_tab(
+        &mut self,
+        panel: &mut hud::Panel,
+        info: &InspectorFrameInfo,
+        ox: u32,
+        oy: u32,
+        body_y: u32,
+        body_h: u32,
+        width: u32,
+        s: u32,
+    ) {
+        let (cell_w, _) = hud::glyph_cell();
+        let char_w = cell_w * s;
+        let pad_x = 10 * s;
+        let inner_w = width.saturating_sub(pad_x * 2);
+        let max_cols = (inner_w / char_w).max(12) as usize;
+
+        // Top connection / hot-serve card.
+        let card_y = body_y + 5 * s;
+        let card_h = if info.protocol.serving {
+            46 * s
+        } else {
+            36 * s
+        };
+        hud::fill_rect_argb(panel, pad_x, card_y, inner_w, card_h, CARD_BG);
+        hud::stroke_rect_argb(
+            panel,
+            pad_x,
+            card_y,
+            inner_w,
+            card_h,
+            s,
+            if info.protocol.serving {
+                EMERALD
+            } else {
+                BORDER_SUBTLE
+            },
+        );
+
+        let dot_col = if info.protocol.serving {
+            EMERALD
+        } else {
+            MUTED
+        };
+        hud::fill_rect_argb(panel, pad_x + 6 * s, card_y + 6 * s, 5 * s, 5 * s, dot_col);
+        let status_txt = match &info.protocol.listen_addr {
+            Some(addr) => format!("live · {addr}"),
+            None if info.protocol.serving => "live · stdin/stdout".to_owned(),
+            None => "protocol offline".to_owned(),
+        };
+        hud::draw_text_argb(
+            panel,
+            &status_txt,
+            pad_x + 15 * s,
+            card_y + 5 * s,
+            s,
+            max_cols.saturating_sub(3),
+            if info.protocol.serving { IVORY } else { MUTED },
+        );
+
+        if info.protocol.serving {
+            let mut bx = pad_x + 6 * s;
+            let by = card_y + 16 * s;
+            if let Some(cmd) = info.protocol.attach_command() {
+                let copy_w = (8 * cell_w + 10) * s;
+                self.draw_button(
+                    panel,
+                    ox,
+                    oy,
+                    bx,
+                    by,
+                    copy_w,
+                    12 * s,
+                    "copy mcp",
+                    s,
+                    true,
+                    HitTarget::CopyMcp,
+                );
+                bx += copy_w + 5 * s;
+                let clear_w = (5 * cell_w + 8) * s;
+                self.draw_button(
+                    panel,
+                    ox,
+                    oy,
+                    bx,
+                    by,
+                    clear_w,
+                    12 * s,
+                    "clear",
+                    s,
+                    false,
+                    HitTarget::ClearProtocol,
+                );
+                hud::draw_text_argb(
+                    panel,
+                    &cmd,
+                    pad_x + 6 * s,
+                    card_y + 33 * s,
+                    s,
+                    max_cols.saturating_sub(2),
+                    CYAN,
+                );
+            } else {
+                let start_w = (12 * cell_w + 10) * s;
+                self.draw_button(
+                    panel,
+                    ox,
+                    oy,
+                    bx,
+                    by,
+                    start_w,
+                    12 * s,
+                    "listen :7788",
+                    s,
+                    true,
+                    HitTarget::StartServe,
+                );
+                bx += start_w + 5 * s;
+                let clear_w = (5 * cell_w + 8) * s;
+                self.draw_button(
+                    panel,
+                    ox,
+                    oy,
+                    bx,
+                    by,
+                    clear_w,
+                    12 * s,
+                    "clear",
+                    s,
+                    false,
+                    HitTarget::ClearProtocol,
+                );
+                hud::draw_text_argb(
+                    panel,
+                    "stdio active · click listen for mcp attach",
+                    pad_x + 6 * s,
+                    card_y + 33 * s,
+                    s,
+                    max_cols.saturating_sub(2),
+                    MUTED,
+                );
+            }
+        } else {
+            let start_w = (16 * cell_w + 10) * s;
+            self.draw_button(
+                panel,
+                ox,
+                oy,
+                pad_x + 6 * s,
+                card_y + 17 * s,
+                start_w,
+                13 * s,
+                "start serve :7788",
+                s,
+                true,
+                HitTarget::StartServe,
+            );
+        }
+
+        // Counters bar.
+        let stats_y = card_y + card_h + 5 * s;
+        let stats_txt = format!(
+            "ops {} · ok {} · err {}",
+            self.protocol_seq, self.protocol_ok_count, self.protocol_err_count
+        );
+        hud::draw_text_argb(panel, &stats_txt, pad_x, stats_y, s, max_cols, MUTED);
+
+        // Optional selected event detail tray pinned at bottom of body.
+        let selected_ev = self
+            .selected_event
+            .and_then(|seq| self.protocol_events.iter().find(|e| e.seq == seq))
+            .cloned();
+        let detail_h = if selected_ev.is_some() { 34 * s } else { 0 };
+        let list_y = stats_y + 12 * s;
+        let list_h = body_y
+            .saturating_add(body_h)
+            .saturating_sub(list_y + detail_h + 2 * s);
+        let row_h = 15 * s;
+        let visible = (list_h / row_h).max(1) as usize;
+        self.layout.visible_protocol_rows = visible;
+
+        if self.protocol_events.is_empty() {
+            hud::draw_text_argb(
+                panel,
+                "waiting for protocol ops...",
+                pad_x,
+                list_y + 6 * s,
+                s,
+                max_cols,
+                MUTED,
+            );
+        } else {
+            let total = self.protocol_events.len();
+            let start = self.protocol_scroll.min(total.saturating_sub(visible));
+            let end = (start + visible).min(total);
+            let mut y = list_y;
+            for ev in self.protocol_events.iter().skip(start).take(end - start) {
+                let rect = Rect {
+                    x: ox + pad_x,
+                    y: oy + y,
+                    w: inner_w,
+                    h: row_h.saturating_sub(s),
+                };
+                let is_sel = self.selected_event == Some(ev.seq);
+                let hovered = self.hover_pos.is_some_and(|(hx, hy)| rect.contains(hx, hy));
+                let bg = if is_sel {
+                    ROW_SEL_BG
+                } else if hovered {
+                    ROW_HOVER_BG
+                } else if !ev.ok {
+                    CRIMSON_BG
+                } else {
+                    CARD_BG
+                };
+                hud::fill_rect_argb(panel, pad_x, y, inner_w, row_h.saturating_sub(s), bg);
+                let dot = if ev.ok { EMERALD } else { CRIMSON };
+                hud::fill_rect_argb(panel, pad_x + 4 * s, y + 5 * s, 4 * s, 4 * s, dot);
+
+                let right_meta = format!("{} {:.1}ms", short_from(&ev.from), ev.elapsed_ms);
+                let right_w = (right_meta.len() as u32 * char_w).min(inner_w / 2);
+                let right_x = pad_x + inner_w.saturating_sub(right_w + 4 * s);
+                hud::draw_text_argb(
+                    panel,
+                    &right_meta,
+                    right_x,
+                    y + 4 * s,
+                    s,
+                    right_meta.len(),
+                    MUTED,
+                );
+
+                let left_txt = if ev.detail.is_empty() {
+                    ev.op.clone()
+                } else {
+                    format!("{} {}", ev.op, ev.detail)
+                };
+                let left_x = pad_x + 12 * s;
+                let left_cols = (right_x.saturating_sub(left_x + 4 * s) / char_w).max(4) as usize;
+                hud::draw_text_argb(
+                    panel,
+                    &left_txt,
+                    left_x,
+                    y + 4 * s,
+                    s,
+                    left_cols,
+                    if ev.ok { IVORY } else { CRIMSON },
+                );
+                self.layout
+                    .hits
+                    .push((rect, HitTarget::SelectProtocolEvent(ev.seq)));
+                y += row_h;
+            }
+        }
+
+        if let Some(ev) = selected_ev {
+            let dy = body_y + body_h - detail_h;
+            hud::fill_rect_argb(
+                panel,
+                pad_x,
+                dy,
+                inner_w,
+                detail_h.saturating_sub(2 * s),
+                HEADER_BG,
+            );
+            hud::stroke_rect_argb(
+                panel,
+                pad_x,
+                dy,
+                inner_w,
+                detail_h.saturating_sub(2 * s),
+                s,
+                if ev.ok { BORDER_GOLD } else { CRIMSON },
+            );
+            let hdr = format!(
+                "#{} {} · {} · {:.1}ms",
+                ev.seq, ev.op, ev.from, ev.elapsed_ms
+            );
+            hud::draw_text_argb(
+                panel,
+                &hdr,
+                pad_x + 5 * s,
+                dy + 4 * s,
+                s,
+                max_cols.saturating_sub(2),
+                GOLD,
+            );
+            let msg = if ev.summary.is_empty() {
+                if ev.ok { "ok" } else { "error" }
+            } else {
+                ev.summary.as_str()
+            };
+            hud::draw_text_argb(
+                panel,
+                msg,
+                pad_x + 5 * s,
+                dy + 16 * s,
+                s,
+                max_cols.saturating_sub(2),
+                if ev.ok { TEXT } else { CRIMSON },
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_cmd_tab(
+        &mut self,
+        panel: &mut hud::Panel,
+        ox: u32,
+        oy: u32,
+        body_y: u32,
+        body_h: u32,
+        width: u32,
+        s: u32,
+    ) {
+        let (cell_w, _) = hud::glyph_cell();
+        let char_w = cell_w * s;
+        let pad_x = 10 * s;
+        let inner_w = width.saturating_sub(pad_x * 2);
+
+        // Top mini toolbar (`[clear]` + hint).
+        let bar_y = body_y + 4 * s;
+        let clear_w = (5 * cell_w + 8) * s;
+        let clear_x = pad_x + inner_w.saturating_sub(clear_w);
+        self.draw_button(
+            panel,
+            ox,
+            oy,
+            clear_x,
+            bar_y,
+            clear_w,
+            11 * s,
+            "clear",
+            s,
+            false,
+            HitTarget::CmdClear,
+        );
+        let hint_cols = (clear_x.saturating_sub(pad_x + 4 * s) / char_w).max(6) as usize;
+        hud::draw_text_argb(
+            panel,
+            "cmd or {\"op\":...}",
+            pad_x,
+            bar_y + 2 * s,
+            s,
+            hint_cols,
+            MUTED,
+        );
+
+        // Sticky input box at bottom of body.
+        let input_h = 18 * s;
+        let input_y = body_y + body_h.saturating_sub(input_h + 4 * s);
+        let log_y = bar_y + 14 * s;
+        let log_h = input_y.saturating_sub(log_y + 4 * s);
+        let line_h = 11 * s;
+        let visible = (log_h / line_h).max(1) as usize;
+        self.layout.visible_cmd_lines = visible;
+
+        hud::fill_rect_argb(panel, pad_x, log_y, inner_w, log_h, CARD_BG);
+        hud::stroke_rect_argb(panel, pad_x, log_y, inner_w, log_h, s, BORDER_SUBTLE);
+
+        let total = self.cmd_lines.len();
+        let end = total.saturating_sub(self.cmd_scroll_from_bottom.min(total));
+        let start = end.saturating_sub(visible);
+        let log_cols = (inner_w.saturating_sub(8 * s) / char_w).max(8) as usize;
+        let mut y = log_y + 3 * s;
+        for line in self.cmd_lines.iter().skip(start).take(end - start) {
+            let col = match line.kind {
+                ConsoleLineKind::Prompt => GOLD,
+                ConsoleLineKind::Info => TEXT,
+                ConsoleLineKind::Ok => EMERALD,
+                ConsoleLineKind::Err => CRIMSON,
+            };
+            hud::draw_text_argb(panel, &line.text, pad_x + 4 * s, y, s, log_cols, col);
+            y += line_h;
+        }
+
+        // Input box.
+        let input_rect = Rect {
+            x: ox + pad_x,
+            y: oy + input_y,
+            w: inner_w,
+            h: input_h,
+        };
+        hud::fill_rect_argb(panel, pad_x, input_y, inner_w, input_h, INPUT_BG);
+        hud::stroke_rect_argb(
+            panel,
+            pad_x,
+            input_y,
+            inner_w,
+            input_h,
+            s,
+            if self.cmd_focused {
+                GOLD
+            } else {
+                BORDER_SUBTLE
+            },
+        );
+        let prompt_y = input_y + 5 * s;
+        hud::draw_text_argb(panel, ":", pad_x + 5 * s, prompt_y, s, 1, GOLD);
+        let text_x = pad_x + 13 * s;
+        let input_cols = (inner_w.saturating_sub(18 * s) / char_w).max(6) as usize;
+        let chars: Vec<char> = self.cmd_input.chars().collect();
+        let cursor = self.cmd_cursor.min(chars.len());
+        let scroll = if cursor >= input_cols {
+            cursor + 1 - input_cols
+        } else {
+            0
+        };
+        let shown: String = chars[scroll..(scroll + input_cols).min(chars.len())]
+            .iter()
+            .collect();
+        if shown.is_empty() && !self.cmd_focused {
+            hud::draw_text_argb(
+                panel,
+                "type command...",
+                text_x,
+                prompt_y,
+                s,
+                input_cols,
+                MUTED,
+            );
+        } else {
+            hud::draw_text_argb(panel, &shown, text_x, prompt_y, s, input_cols, IVORY);
+        }
+        if self.cmd_focused {
+            let caret_col = cursor.saturating_sub(scroll);
+            let caret_x = text_x + caret_col as u32 * char_w;
+            if caret_x + 2 * s < pad_x + inner_w {
+                hud::fill_rect_argb(
+                    panel,
+                    caret_x,
+                    prompt_y.saturating_sub(s),
+                    2 * s,
+                    9 * s,
+                    GOLD,
+                );
+            }
+        }
+        self.layout.hits.push((input_rect, HitTarget::CmdInputBox));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_button(
+        &mut self,
+        panel: &mut hud::Panel,
+        ox: u32,
+        oy: u32,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        label: &str,
+        s: u32,
+        accent: bool,
+        target: HitTarget,
+    ) {
+        let (cell_w, _) = hud::glyph_cell();
+        let rect = Rect {
+            x: ox + x,
+            y: oy + y,
+            w,
+            h,
+        };
+        let hovered = self.hover_pos.is_some_and(|(hx, hy)| rect.contains(hx, hy));
+        let bg = if accent {
+            if hovered { ROW_SEL_BG } else { BTN_GOLD_BG }
+        } else if hovered {
+            BTN_HOVER_BG
+        } else {
+            BTN_BG
+        };
+        let border = if accent || hovered {
+            BORDER_GOLD
+        } else {
+            BORDER_SUBTLE
+        };
+        let ink = if accent {
+            GOLD
+        } else if hovered {
+            IVORY
+        } else {
+            TEXT
+        };
+        hud::fill_rect_argb(panel, x, y, w, h, bg);
+        hud::stroke_rect_argb(panel, x, y, w, h, s, border);
+        let text_w = (label.len() as u32 * cell_w * s).min(w.saturating_sub(2 * s));
+        let tx = x + w.saturating_sub(text_w) / 2;
+        let ty = y + h.saturating_sub(7 * s) / 2;
+        hud::draw_text_argb(panel, label, tx, ty, s, label.len(), ink);
+        self.layout.hits.push((rect, target));
+    }
+
+    fn bump(&mut self) {
+        self.revision = self.revision.wrapping_add(1).max(1);
+    }
+}
+
+fn current_param_value(session: &Session, name: &str) -> Option<Value> {
+    if let Some(v) = session.params().get(name) {
+        return Some(v.clone());
+    }
+    session
+        .graph()?
+        .params
+        .iter()
+        .find(|p| p.name == name)
+        .map(|p| p.default.clone())
+}
+
+fn component_label(idx: usize) -> char {
+    match idx {
+        0 => 'x',
+        1 => 'y',
+        2 => 'z',
+        _ => 'w',
+    }
+}
+
+fn format_float(v: f32) -> String {
+    if !v.is_finite() {
+        return "0".to_owned();
+    }
+    let abs = v.abs();
+    if abs >= 100.0 {
+        format!("{v:.1}")
+    } else if abs >= 10.0 {
+        format!("{v:.2}")
+    } else {
+        let s = format!("{v:.3}");
+        let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+        if trimmed == "-0" || trimmed.is_empty() {
+            "0".to_owned()
+        } else {
+            trimmed.to_owned()
+        }
+    }
+}
+
+fn format_edit_value(val: &Value, component: Option<usize>) -> String {
+    match (val, component) {
+        (Value::Float(f), _) => format_float(*f),
+        (Value::Double(d), _) => format_float(*d as f32),
+        (Value::Int(i), _) => i.to_string(),
+        (Value::Vec2(v), Some(i)) if i < 2 => format_float(v[i]),
+        (Value::Vec3(v), Some(i)) if i < 3 => format_float(v[i]),
+        (Value::Vec4(v), Some(i)) if i < 4 => format_float(v[i]),
+        (Value::IVec2(v), Some(i)) if i < 2 => v[i].to_string(),
+        (Value::IVec3(v), Some(i)) if i < 3 => v[i].to_string(),
+        (Value::IVec4(v), Some(i)) if i < 4 => v[i].to_string(),
+        _ => format!("{val}"),
+    }
+}
+
+fn vec_color_swatch(val: &Value) -> Option<u32> {
+    let rgb = match val {
+        Value::Vec3([r, g, b]) | Value::Vec4([r, g, b, _])
+            if (0.0..=1.0).contains(r) && (0.0..=1.0).contains(g) && (0.0..=1.0).contains(b) =>
+        {
+            (*r, *g, *b)
+        }
+        _ => return None,
+    };
+    let to_u8 = |c: f32| (c.clamp(0.0, 1.0) * 255.0).round() as u32;
+    Some((to_u8(rgb.0) << 16) | (to_u8(rgb.1) << 8) | to_u8(rgb.2))
+}
+
+fn scalar_fill_ratio(cur: f64, default: &Value) -> f32 {
+    let def = match default {
+        Value::Float(f) => *f as f64,
+        Value::Double(d) => *d,
+        Value::Int(i) => *i as f64,
+        _ => 1.0,
+    };
+    let span = if def.abs() <= 1.0 && (0.0..=1.0).contains(&cur) {
+        1.0
+    } else {
+        (def.abs() * 2.0).max(cur.abs()).max(1.0)
+    };
+    if cur < 0.0 {
+        ((cur + span) / (2.0 * span)).clamp(0.0, 1.0) as f32
+    } else {
+        (cur / span).clamp(0.0, 1.0) as f32
+    }
+}
+
+fn scrub_float(start: f32, dx_logical: f64, shift: bool) -> f32 {
+    let base_speed = (start.abs() as f64).max(1.0) * 0.005;
+    let speed = if shift { base_speed * 0.1 } else { base_speed };
+    let next = start as f64 + dx_logical * speed;
+    (next * 1000.0).round() as f32 / 1000.0
+}
+
+fn scrub_int(start: i32, dx_logical: f64, shift: bool) -> i32 {
+    let px_per_step = if shift { 16.0 } else { 6.0 };
+    let delta = (dx_logical / px_per_step).round() as i32;
+    start.saturating_add(delta)
+}
+
+fn scrub_value(
+    start: &Value,
+    component: Option<usize>,
+    dx_logical: f64,
+    shift: bool,
+) -> Option<Value> {
+    match (start, component) {
+        (Value::Float(f), None) => Some(Value::Float(scrub_float(*f, dx_logical, shift))),
+        (Value::Double(d), None) => Some(Value::Double(
+            scrub_float(*d as f32, dx_logical, shift) as f64
+        )),
+        (Value::Int(i), None) => Some(Value::Int(scrub_int(*i, dx_logical, shift))),
+        (Value::Vec2(v), Some(idx)) if idx < 2 => {
+            let mut next = *v;
+            next[idx] = scrub_float(next[idx], dx_logical, shift);
+            Some(Value::Vec2(next))
+        }
+        (Value::Vec3(v), Some(idx)) if idx < 3 => {
+            let mut next = *v;
+            next[idx] = scrub_float(next[idx], dx_logical, shift);
+            Some(Value::Vec3(next))
+        }
+        (Value::Vec4(v), Some(idx)) if idx < 4 => {
+            let mut next = *v;
+            next[idx] = scrub_float(next[idx], dx_logical, shift);
+            Some(Value::Vec4(next))
+        }
+        (Value::IVec2(v), Some(idx)) if idx < 2 => {
+            let mut next = *v;
+            next[idx] = scrub_int(next[idx], dx_logical, shift);
+            Some(Value::IVec2(next))
+        }
+        (Value::IVec3(v), Some(idx)) if idx < 3 => {
+            let mut next = *v;
+            next[idx] = scrub_int(next[idx], dx_logical, shift);
+            Some(Value::IVec3(next))
+        }
+        (Value::IVec4(v), Some(idx)) if idx < 4 => {
+            let mut next = *v;
+            next[idx] = scrub_int(next[idx], dx_logical, shift);
+            Some(Value::IVec4(next))
+        }
+        _ => None,
+    }
+}
+
+fn nudge_value(cur: &Value, component: Option<usize>, steps: i32, shift: bool) -> Option<Value> {
+    let f_step = |v: f32| {
+        let base = if v.abs() >= 10.0 {
+            0.5
+        } else if v.abs() >= 2.0 {
+            0.1
+        } else {
+            0.05
+        };
+        let d = if shift { base * 0.1 } else { base } * steps as f32;
+        ((v + d) * 1000.0).round() / 1000.0
+    };
+    match (cur, component) {
+        (Value::Float(f), None) => Some(Value::Float(f_step(*f))),
+        (Value::Double(d), None) => Some(Value::Double(f_step(*d as f32) as f64)),
+        (Value::Int(i), None) => Some(Value::Int(i.saturating_add(steps))),
+        (Value::Vec2(v), Some(idx)) if idx < 2 => {
+            let mut next = *v;
+            next[idx] = f_step(next[idx]);
+            Some(Value::Vec2(next))
+        }
+        (Value::Vec3(v), Some(idx)) if idx < 3 => {
+            let mut next = *v;
+            next[idx] = f_step(next[idx]);
+            Some(Value::Vec3(next))
+        }
+        (Value::Vec4(v), Some(idx)) if idx < 4 => {
+            let mut next = *v;
+            next[idx] = f_step(next[idx]);
+            Some(Value::Vec4(next))
+        }
+        (Value::IVec2(v), Some(idx)) if idx < 2 => {
+            let mut next = *v;
+            next[idx] = next[idx].saturating_add(steps);
+            Some(Value::IVec2(next))
+        }
+        (Value::IVec3(v), Some(idx)) if idx < 3 => {
+            let mut next = *v;
+            next[idx] = next[idx].saturating_add(steps);
+            Some(Value::IVec3(next))
+        }
+        (Value::IVec4(v), Some(idx)) if idx < 4 => {
+            let mut next = *v;
+            next[idx] = next[idx].saturating_add(steps);
+            Some(Value::IVec4(next))
+        }
+        _ => None,
+    }
+}
+
+fn replace_component(cur: &Value, idx: usize, raw: &str) -> Option<Value> {
+    match cur {
+        Value::Vec2(v) if idx < 2 => {
+            let mut next = *v;
+            next[idx] = raw.parse().ok()?;
+            Some(Value::Vec2(next))
+        }
+        Value::Vec3(v) if idx < 3 => {
+            let mut next = *v;
+            next[idx] = raw.parse().ok()?;
+            Some(Value::Vec3(next))
+        }
+        Value::Vec4(v) if idx < 4 => {
+            let mut next = *v;
+            next[idx] = raw.parse().ok()?;
+            Some(Value::Vec4(next))
+        }
+        Value::IVec2(v) if idx < 2 => {
+            let mut next = *v;
+            next[idx] = raw.parse().ok()?;
+            Some(Value::IVec2(next))
+        }
+        Value::IVec3(v) if idx < 3 => {
+            let mut next = *v;
+            next[idx] = raw.parse().ok()?;
+            Some(Value::IVec3(next))
+        }
+        Value::IVec4(v) if idx < 4 => {
+            let mut next = *v;
+            next[idx] = raw.parse().ok()?;
+            Some(Value::IVec4(next))
+        }
+        _ => None,
+    }
+}
+
+fn short_from(from: &str) -> String {
+    if let Some(n) = from.strip_prefix("websocket ") {
+        format!("ws{n}")
+    } else if let Some(n) = from.strip_prefix("socket ") {
+        format!("s{n}")
+    } else {
+        from.to_owned()
+    }
+}
+
+fn byte_index_at(s: &str, char_pos: usize) -> usize {
+    s.char_indices()
+        .nth(char_pos)
+        .map(|(i, _)| i)
+        .unwrap_or(s.len())
+}
+
+fn insert_at(buf: &mut String, cursor: &mut usize, text: &str) {
+    let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+    if clean.is_empty() {
+        return;
+    }
+    let idx = byte_index_at(buf, *cursor);
+    buf.insert_str(idx, &clean);
+    *cursor += clean.chars().count();
+}
+
+fn backspace_at(buf: &mut String, cursor: &mut usize) {
+    if *cursor == 0 {
+        return;
+    }
+    let end = byte_index_at(buf, *cursor);
+    let start = byte_index_at(buf, *cursor - 1);
+    buf.replace_range(start..end, "");
+    *cursor -= 1;
+}
+
+fn delete_at(buf: &mut String, cursor: usize) {
+    let len = buf.chars().count();
+    if cursor >= len {
+        return;
+    }
+    let start = byte_index_at(buf, cursor);
+    let end = byte_index_at(buf, cursor + 1);
+    buf.replace_range(start..end, "");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    fn make_param_session() -> Session {
+        use entelechy_session::Store;
+        let mem = Arc::new(entelechy_session::Memory::default());
+        let root = PathBuf::from("/virtual/inspector_test/scene.esn");
+        let kern = PathBuf::from("/virtual/inspector_test/kernels/k.ent");
+        mem.write(
+            &kern,
+            b"kernel insp.k@1 {\n\
+              requires { field.write; }\n\
+              param gain: Float = 1.0;\n\
+              param enabled: Bool = true;\n\
+              param tint: Vec3 = vec3(0.2, 0.6, 0.9);\n\
+              output out: Image;\n\
+              compute {\n\
+                  let s = select(0.0, gain, enabled);\n\
+                  return vec4(tint * s, 1.0);\n\
+              }\n\
+            }\n",
+        )
+        .unwrap();
+        mem.write(
+            &root,
+            b"use \"kernels/k.ent\";\n\
+              param gain: Float = 1.0;\n\
+              param enabled: Bool = true;\n\
+              param tint: Vec3 = vec3(0.2, 0.6, 0.9);\n\
+              node n: insp.k@1 { domain = vec2(4, 4); gain = gain; enabled = enabled; tint = tint; }\n\
+              output main <- n.out;\n",
+        )
+        .unwrap();
+        let built = Session::build(
+            "cpu",
+            entelechy_session::Limits::default(),
+            entelechy_session::Wait::blocking(),
+        )
+        .unwrap();
+        let mut session = Session::open_in(mem, &root, None, built.runtime);
+        let _ = session.sync();
+        assert!(
+            session.graph().is_some(),
+            "test scene failed to load: {:?}",
+            session.why_no_scene()
+        );
+        session
+    }
+
+    #[test]
+    fn collapsed_pill_toggles_drawer_and_isolates_clicks() {
+        let mut session = make_param_session();
+        let mut insp = Inspector::default();
+        let info = InspectorFrameInfo {
+            title: "demo".into(),
+            backend: "gpu".into(),
+            frame_ms: Some(1.4),
+            paused: false,
+            hud_on: false,
+            protocol: ProtocolStatus::default(),
+        };
+        assert!(!insp.is_open());
+        let pill = insp.render_panel(&session, &info, 1280, 720, 2);
+        assert!(pill.width > 0 && pill.height > 0);
+        let (ox, oy) = pill.origin.expect("pill origin");
+        // Click outside pill passes through to the 3D scene.
+        assert_eq!(
+            insp.on_mouse_button(10.0, 10.0, true, true, &mut session, &info.protocol),
+            InspectorAction::PassThrough
+        );
+        // Click inside pill opens drawer!
+        assert_eq!(
+            insp.on_mouse_button(
+                (ox + 8) as f64,
+                (oy + 8) as f64,
+                true,
+                true,
+                &mut session,
+                &info.protocol
+            ),
+            InspectorAction::Consumed
+        );
+        assert!(insp.is_open());
+
+        let drawer = insp.render_panel(&session, &info, 1280, 720, 2);
+        assert_eq!(drawer.height, 720);
+        assert!(drawer.origin.unwrap().0 > 0);
+        // Left viewport still passes through while drawer is open!
+        assert_eq!(
+            insp.on_mouse_button(40.0, 200.0, true, true, &mut session, &info.protocol),
+            InspectorAction::PassThrough
+        );
+    }
+
+    #[test]
+    fn params_tab_scrubs_toggles_and_resets_live_params() {
+        let mut session = make_param_session();
+        let mut insp = Inspector::default();
+        insp.open_tab(InspectorTab::Params);
+        let info = InspectorFrameInfo {
+            title: "demo".into(),
+            backend: "cpu".into(),
+            ..Default::default()
+        };
+        let _ = insp.render_panel(&session, &info, 1280, 720, 2);
+
+        // Locate the `gain` scrub bar and drag rightward.
+        let gain_rect = insp
+            .layout
+            .hits
+            .iter()
+            .find_map(|(r, t)| match t {
+                HitTarget::ParamScrub {
+                    name,
+                    component: None,
+                } if name == "gain" => Some(*r),
+                _ => None,
+            })
+            .expect("gain scrub hit rect");
+        let start_x = (gain_rect.x + 12) as f64;
+        let cy = (gain_rect.y + 4) as f64;
+        assert_eq!(
+            insp.on_mouse_button(start_x, cy, true, true, &mut session, &info.protocol),
+            InspectorAction::Consumed
+        );
+        let moved = insp.on_cursor_moved(start_x + 200.0, cy, false, &mut session);
+        assert!(matches!(moved, InspectorAction::ParamChanged { ref name, .. } if name == "gain"));
+        let updated = match session.params().get("gain") {
+            Some(Value::Float(f)) => *f,
+            other => panic!("expected Float gain, got {other:?}"),
+        };
+        assert!(updated > 1.0, "expected scrubbed gain > 1.0, got {updated}");
+        assert_eq!(
+            insp.on_mouse_button(
+                start_x + 200.0,
+                cy,
+                false,
+                true,
+                &mut session,
+                &info.protocol
+            ),
+            InspectorAction::Consumed
+        );
+
+        // Toggle `enabled` Bool param directly by click.
+        let bool_rect = insp
+            .layout
+            .hits
+            .iter()
+            .find_map(|(r, t)| match t {
+                HitTarget::ParamToggleBool(name) if name == "enabled" => Some(*r),
+                _ => None,
+            })
+            .expect("enabled bool hit rect");
+        let toggled = insp.on_mouse_button(
+            (bool_rect.x + 6) as f64,
+            (bool_rect.y + 4) as f64,
+            true,
+            true,
+            &mut session,
+            &info.protocol,
+        );
+        assert_eq!(
+            toggled,
+            InspectorAction::ParamChanged {
+                name: "enabled".into(),
+                value: Value::Bool(false),
+            }
+        );
+    }
+
+    #[test]
+    fn protocol_and_cmd_tabs_emit_serve_copy_and_json_actions() {
+        let mut session = make_param_session();
+        let mut insp = Inspector::default();
+        insp.open_tab(InspectorTab::Protocol);
+        let offline = InspectorFrameInfo::default();
+        let _ = insp.render_panel(&session, &offline, 1280, 720, 2);
+        let serve_rect = insp
+            .layout
+            .hits
+            .iter()
+            .find_map(|(r, t)| matches!(t, HitTarget::StartServe).then_some(*r))
+            .expect("start serve button");
+        assert_eq!(
+            insp.on_mouse_button(
+                (serve_rect.x + 8) as f64,
+                (serve_rect.y + 4) as f64,
+                true,
+                true,
+                &mut session,
+                &offline.protocol,
+            ),
+            InspectorAction::StartServe(None)
+        );
+
+        // Once serving, copy mcp emits exact `entelechy mcp --attach` command.
+        let online = InspectorFrameInfo {
+            protocol: ProtocolStatus {
+                serving: true,
+                listen_addr: Some("127.0.0.1:7788".into()),
+                stdio: false,
+            },
+            ..Default::default()
+        };
+        insp.push_protocol_event("publish", "socket 1", "k.ent", true, "ok", 1.2);
+        let _ = insp.render_panel(&session, &online, 1280, 720, 2);
+        let copy_rect = insp
+            .layout
+            .hits
+            .iter()
+            .find_map(|(r, t)| matches!(t, HitTarget::CopyMcp).then_some(*r))
+            .expect("copy mcp button");
+        assert_eq!(
+            insp.on_mouse_button(
+                (copy_rect.x + 8) as f64,
+                (copy_rect.y + 4) as f64,
+                true,
+                true,
+                &mut session,
+                &online.protocol,
+            ),
+            InspectorAction::CopyAttachCommand("entelechy mcp --attach 127.0.0.1:7788".into())
+        );
+
+        // CMD tab accepts raw JSON protocol lines and keeps drawer open.
+        insp.open_tab(InspectorTab::Cmd);
+        assert!(insp.wants_keyboard());
+        let pal = crate::cmd::CommandPalette::default();
+        insp.on_key(
+            "",
+            Some("{\"op\":\"status\"}"),
+            false,
+            &mut session,
+            &pal,
+            None,
+        );
+        let submitted = insp.on_key("Enter", None, false, &mut session, &pal, None);
+        assert_eq!(
+            submitted,
+            InspectorAction::SubmitCommand("{\"op\":\"status\"}".into())
+        );
+        assert!(
+            insp.is_open(),
+            "CMD console stays open after running commands"
+        );
+    }
+
+    #[test]
+    fn inline_param_edit_reset_and_console_serve_roundtrip() {
+        let mut session = make_param_session();
+        let mut play = entelechy_session::play::Play::new(|| 0.0);
+        let mut pal = crate::cmd::CommandPalette::default();
+        let mut insp = Inspector::default();
+        insp.open_tab(InspectorTab::Params);
+        let info = InspectorFrameInfo::default();
+        let _ = insp.render_panel(&session, &info, 1280, 720, 2);
+
+        // Quick click without dragging on `tint` component 0 (`x`) opens inline editor.
+        let tint_x = insp
+            .layout
+            .hits
+            .iter()
+            .find_map(|(r, t)| match t {
+                HitTarget::ParamScrub {
+                    name,
+                    component: Some(0),
+                } if name == "tint" => Some(*r),
+                _ => None,
+            })
+            .expect("tint.x chip rect");
+        let cx = (tint_x.x + 6) as f64;
+        let cy = (tint_x.y + 4) as f64;
+        insp.on_mouse_button(cx, cy, true, true, &mut session, &info.protocol);
+        insp.on_mouse_button(cx, cy, false, true, &mut session, &info.protocol);
+        assert!(
+            insp.wants_keyboard(),
+            "short click opens inline numeric editor"
+        );
+        // Clear & type `0.75`, then commit with Enter.
+        insp.on_key("u", None, true, &mut session, &pal, None);
+        insp.on_key("", Some("0.75"), false, &mut session, &pal, None);
+        let res = insp.on_key("Enter", None, false, &mut session, &pal, None);
+        assert_eq!(
+            res,
+            InspectorAction::ParamChanged {
+                name: "tint".into(),
+                value: Value::Vec3([0.75, 0.6, 0.9]),
+            }
+        );
+
+        // Re-render and click `[r]` reset pill on `tint` to restore default `[0.2, 0.6, 0.9]`.
+        let _ = insp.render_panel(&session, &info, 1280, 720, 2);
+        let reset_rect = insp
+            .layout
+            .hits
+            .iter()
+            .find_map(|(r, t)| match t {
+                HitTarget::ParamReset(name) if name == "tint" => Some(*r),
+                _ => None,
+            })
+            .expect("tint reset button");
+        let reset_res = insp.on_mouse_button(
+            (reset_rect.x + 4) as f64,
+            (reset_rect.y + 4) as f64,
+            true,
+            true,
+            &mut session,
+            &info.protocol,
+        );
+        assert_eq!(
+            reset_res,
+            InspectorAction::ParamChanged {
+                name: "tint".into(),
+                value: Value::Vec3([0.2, 0.6, 0.9]),
+            }
+        );
+
+        // Console execution routes `:serve`, `:inspector`, and raw JSON cleanly.
+        let serve_exec = pal.execute_for_console("serve 7799", &mut session, &mut play);
+        assert_eq!(
+            serve_exec.outcome,
+            crate::cmd::CommandOutcome::StartServe(Some("127.0.0.1:7799".into()))
+        );
+        let insp_exec = pal.execute_for_console("inspector protocol", &mut session, &mut play);
+        assert_eq!(
+            insp_exec.outcome,
+            crate::cmd::CommandOutcome::Inspector(Some("protocol".into()))
+        );
+        let json_exec = pal.execute_for_console("{\"op\":\"status\"}", &mut session, &mut play);
+        assert_eq!(
+            json_exec.outcome,
+            crate::cmd::CommandOutcome::ProtocolJson("{\"op\":\"status\"}".into())
+        );
+    }
+}

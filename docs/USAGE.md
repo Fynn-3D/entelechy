@@ -239,7 +239,11 @@ touching scene pixels (C cycles ink color, Z/right-click undoes, X/Shift+F4
 clears), F5 resets state, F6 cycles the preview
 through the nodes, F8 holds the scene's time and F9 or F7 steps it, F10
 shows the frame's data (`frame`, `cpu`, `wait`, `gpu`, nodes, memory,
-the nodes that waited for the device, and the busiest nodes on it). Every other key is the scene's.
+the nodes that waited for the device, and the busiest nodes on it), and F12
+(or Cmd/Ctrl+`\` or the top-right pill) toggles the collapsible Studio
+Inspector drawer with live `PARAMS` scrubbing/toggling, `PROTOCOL` / MCP live
+stream & one-click `:serve` hot-start, and a persistent `CMD` / JSON protocol
+console. Every other key is the scene's.
 
 ## Post-Quantum World Capsules and Attestations
 

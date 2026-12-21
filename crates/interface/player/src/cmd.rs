@@ -170,6 +170,16 @@ const COMMANDS: &[CommandSpec] = &[
         summary: "toggle native Atom Pen viewport annotations (f4)",
     },
     CommandSpec {
+        name: "serve",
+        usage: "serve [host:port|port]",
+        summary: "start local Creation Protocol / MCP listener (default 127.0.0.1:7788)",
+    },
+    CommandSpec {
+        name: "inspector",
+        usage: "inspector [params|protocol|cmd]",
+        summary: "toggle or jump to the collapsible side inspector drawer (f12)",
+    },
+    CommandSpec {
         name: "help",
         usage: "help [command]",
         summary: "show command palette reference",
@@ -199,8 +209,25 @@ pub enum CommandOutcome {
         /// Optional human-readable world title override.
         title: Option<String>,
     },
+    /// Start the live Creation Protocol / MCP TCP+WebSocket server on `addr`
+    /// (defaulting to `127.0.0.1:7788` when `None`).
+    StartServe(Option<String>),
+    /// Toggle or switch tab on the collapsible side Inspector Drawer.
+    Inspector(Option<String>),
+    /// Execute a raw JSON Creation Protocol line (`{"op": ...}`).
+    ProtocolJson(String),
     /// Close the Player window cleanly.
     Quit,
+}
+
+/// Structured output returned when executing a command inside the persistent
+/// Inspector `CMD` console rather than the ephemeral `F1` popup.
+#[derive(Clone, Debug)]
+pub struct ConsoleExecution {
+    /// Formatted console lines `(text, is_error)` produced by the command.
+    pub lines: Vec<(String, bool)>,
+    /// Any host-level side effect that `WindowRunner` should execute next.
+    pub outcome: CommandOutcome,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -550,7 +577,17 @@ impl CommandPalette {
         session: &mut Session,
         play: &mut Play,
     ) -> CommandOutcome {
-        let trimmed = raw.trim().trim_start_matches(':').trim();
+        let trimmed = raw.trim();
+        if trimmed.starts_with('{') {
+            self.open = false;
+            self.input.clear();
+            self.cursor = 0;
+            self.output_rows = None;
+            self.feedback = None;
+            self.bump();
+            return CommandOutcome::ProtocolJson(trimmed.to_owned());
+        }
+        let trimmed = trimmed.trim_start_matches(':').trim();
         if trimmed.is_empty() {
             self.close();
             return CommandOutcome::Handled;
@@ -618,6 +655,24 @@ impl CommandPalette {
                 self.bump();
                 CommandOutcome::PackCapsule { out, key, title }
             }
+            Ok(DispatchResult::StartServe(addr)) => {
+                self.open = false;
+                self.input.clear();
+                self.cursor = 0;
+                self.output_rows = None;
+                self.feedback = None;
+                self.bump();
+                CommandOutcome::StartServe(addr)
+            }
+            Ok(DispatchResult::Inspector(tab)) => {
+                self.open = false;
+                self.input.clear();
+                self.cursor = 0;
+                self.output_rows = None;
+                self.feedback = None;
+                self.bump();
+                CommandOutcome::Inspector(tab)
+            }
             Ok(DispatchResult::Quit) => {
                 self.open = false;
                 self.bump();
@@ -630,6 +685,108 @@ impl CommandPalette {
                 CommandOutcome::Handled
             }
         }
+    }
+
+    /// Executes a command line for the persistent Inspector `CMD` console without
+    /// opening or closing the `F1` floating command palette.
+    pub fn execute_for_console(
+        &mut self,
+        raw: &str,
+        session: &mut Session,
+        play: &mut Play,
+    ) -> ConsoleExecution {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return ConsoleExecution {
+                lines: Vec::new(),
+                outcome: CommandOutcome::Handled,
+            };
+        }
+        if trimmed.starts_with('{') {
+            return ConsoleExecution {
+                lines: Vec::new(),
+                outcome: CommandOutcome::ProtocolJson(trimmed.to_owned()),
+            };
+        }
+        let clean = trimmed.trim_start_matches(':').trim();
+        if clean.is_empty() {
+            return ConsoleExecution {
+                lines: Vec::new(),
+                outcome: CommandOutcome::Handled,
+            };
+        }
+        let tokens = tokenize(clean);
+        let Some(cmd_raw) = tokens.first() else {
+            return ConsoleExecution {
+                lines: Vec::new(),
+                outcome: CommandOutcome::Handled,
+            };
+        };
+        let cmd = cmd_raw.to_ascii_lowercase();
+        let args = &tokens[1..];
+        match self.dispatch(&cmd, args, session, play) {
+            Ok(DispatchResult::Done(msg)) => ConsoleExecution {
+                lines: vec![(msg, false)],
+                outcome: CommandOutcome::Handled,
+            },
+            Ok(DispatchResult::Inspect { banner, rows }) => {
+                let mut lines = Vec::with_capacity(rows.len() + 1);
+                lines.push((banner, false));
+                for row in rows {
+                    let line = if row.detail.is_empty() {
+                        format!("  {}", row.primary)
+                    } else {
+                        format!("  {} · {}", row.primary, row.detail)
+                    };
+                    lines.push((line, false));
+                }
+                ConsoleExecution {
+                    lines,
+                    outcome: CommandOutcome::Handled,
+                }
+            }
+            Ok(DispatchResult::OpenPath(path)) => ConsoleExecution {
+                lines: vec![(format!("opening {}...", path.display()), false)],
+                outcome: CommandOutcome::OpenPath(path),
+            },
+            Ok(DispatchResult::ForkCapsule(name)) => ConsoleExecution {
+                lines: vec![("forking capsule into live overlay...".into(), false)],
+                outcome: CommandOutcome::ForkCapsule(name),
+            },
+            Ok(DispatchResult::PackCapsule { out, key, title }) => ConsoleExecution {
+                lines: vec![(format!("signing capsule -> {}...", out.display()), false)],
+                outcome: CommandOutcome::PackCapsule { out, key, title },
+            },
+            Ok(DispatchResult::StartServe(addr)) => ConsoleExecution {
+                lines: Vec::new(),
+                outcome: CommandOutcome::StartServe(addr),
+            },
+            Ok(DispatchResult::Inspector(tab)) => ConsoleExecution {
+                lines: Vec::new(),
+                outcome: CommandOutcome::Inspector(tab),
+            },
+            Ok(DispatchResult::Quit) => ConsoleExecution {
+                lines: vec![("closing player...".into(), false)],
+                outcome: CommandOutcome::Quit,
+            },
+            Err(err) => ConsoleExecution {
+                lines: vec![(err, true)],
+                outcome: CommandOutcome::Handled,
+            },
+        }
+    }
+
+    /// Computes a tab completion for `input` using the live command and scene
+    /// suggestion table (shared with the Inspector `CMD` console).
+    pub fn complete_input(&self, input: &str, session: &Session) -> Option<String> {
+        let mut probe = Self {
+            input: input.to_owned(),
+            ..Self::default()
+        };
+        let rows = probe.suggestions(session);
+        let first = rows.first()?;
+        probe.input.clear();
+        first.completion.clone()
     }
 
     /// Renders the active command bar panel, or active toast pill if closed.
@@ -1149,6 +1306,21 @@ impl CommandPalette {
                 }))
             }
             "pen" | "f4" => self.cmd_pen(args, session, play),
+            "serve" | "listen" | "mcp" => {
+                let addr = args.first().map(|raw| {
+                    let s = raw.trim();
+                    if s.chars().all(|c| c.is_ascii_digit()) && !s.is_empty() {
+                        format!("127.0.0.1:{s}")
+                    } else {
+                        s.to_owned()
+                    }
+                });
+                Ok(DispatchResult::StartServe(addr))
+            }
+            "inspector" | "studio" | "f12" => {
+                let tab = args.first().map(|s| s.to_ascii_lowercase());
+                Ok(DispatchResult::Inspector(tab))
+            }
             "help" | "?" => self.cmd_help(args),
             "quit" | "q" => Ok(DispatchResult::Quit),
             other => Err(format!("unknown command `{other}` (try `help`)")),
@@ -2096,13 +2268,15 @@ enum DispatchResult {
         key: PathBuf,
         title: Option<String>,
     },
+    StartServe(Option<String>),
+    Inspector(Option<String>),
     Quit,
 }
 
 fn command_completion(name: &str) -> String {
     match name {
         "ls" | "tree" | "grid" | "live" | "frozen" | "mem" | "pause" | "reset" | "hud"
-        | "trust" | "help" | "quit" => name.to_owned(),
+        | "trust" | "serve" | "inspector" | "help" | "quit" => name.to_owned(),
         _ => format!("{name} "),
     }
 }
@@ -2185,7 +2359,8 @@ pub fn tokenize(input: &str) -> Vec<String> {
     out
 }
 
-fn parse_param_value(session: &Session, name: &str, raw: &str) -> Result<Value, String> {
+/// Parses a user-supplied literal for declared parameter `name` against `session`.
+pub fn parse_param_value(session: &Session, name: &str, raw: &str) -> Result<Value, String> {
     let s = raw.trim();
     let parsed = if s.eq_ignore_ascii_case("true") {
         Value::Bool(true)

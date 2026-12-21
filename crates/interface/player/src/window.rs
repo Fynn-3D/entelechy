@@ -173,6 +173,40 @@ pub trait WindowHooks: Sized {
     ) -> Result<String, String> {
         Err("signing PQ capsules is unavailable in standalone runner mode".into())
     }
+
+    /// Current live Creation Protocol / MCP server status for the Inspector.
+    fn protocol_status(&self) -> crate::inspector::ProtocolStatus {
+        crate::inspector::ProtocolStatus::default()
+    }
+
+    /// Hot-starts the local Creation Protocol / MCP listener on `addr`
+    /// (defaulting to `127.0.0.1:7788` when `None`).
+    fn start_serve(
+        &mut self,
+        _addr: Option<String>,
+        _session: &mut Session,
+        _play: &mut Play,
+    ) -> Result<String, String> {
+        Err("protocol serving is unavailable in standalone runner mode".into())
+    }
+
+    /// Executes a single raw JSON Creation Protocol request line from the
+    /// Inspector `CMD` console, returning `(op_name, ok, summary_text)`.
+    fn run_protocol_json(
+        &mut self,
+        _line: &str,
+        _session: &mut Session,
+        _play: &mut Play,
+        _view: View,
+        _displayed: Option<entelechy_kernel::Handle>,
+    ) -> Result<(String, bool, String), String> {
+        Err("creation protocol is unavailable in standalone runner mode".into())
+    }
+
+    /// Short active backend name (`gpu`, `jit`, `cpu`) for the Inspector header.
+    fn backend_name(&self) -> &str {
+        "native"
+    }
 }
 
 /// Live window state driving `Session` + `Play` over `winit`.
@@ -225,11 +259,23 @@ pub struct WindowRunner<H> {
     stage_badge_labels: Vec<String>,
     /// Interactive tmux/Vim-style command palette (`F1`, `Cmd/Ctrl+K`, `Cmd/Ctrl+P`).
     cmd: crate::cmd::CommandPalette,
+    /// Collapsible right-docked Studio Inspector drawer (`F12`, `Cmd/Ctrl+\`).
+    pub inspector: crate::inspector::Inspector,
     /// Cached single-universe command bar / toast overlay panel.
     cmd_overlay: Option<(CmdOverlayKey, hud::Panel)>,
-    /// Cached fullscreen alpha-keyed Atom Pen + HUD composite overlay for
-    /// single-universe mode (allocated only while Atom Pen is active or strokes exist).
+    /// Cached Inspector collapsed pill or expanded right drawer panel.
+    inspector_overlay: Option<(InspectorOverlayKey, hud::Panel)>,
+    /// Monotonic revision bumped whenever `inspector_overlay` pixels change.
+    inspector_overlay_rev: u64,
+    /// Cached fullscreen alpha-keyed Atom Pen + HUD + Inspector composite overlay for
+    /// single-universe mode (allocated only when multiple overlays or pen strokes exist).
     pen_overlay: Option<(PenOverlayKey, hud::Panel)>,
+    /// Monotonic revision bumped whenever `pen_overlay` pixels change.
+    pen_overlay_rev: u64,
+    /// Smoothed frame time in milliseconds (updated at ~4 Hz for Inspector header).
+    inspector_frame_ms: Option<f32>,
+    /// Last time `inspector_frame_ms` was sampled.
+    inspector_ms_tick: Option<Instant>,
     /// Locked `(image_placement, output_size)` while actively dragging an Atom
     /// Pen stroke so strokes never jump across Multiverse tile boundaries.
     pen_drag: Option<(Placement, (u32, u32))>,
@@ -246,6 +292,8 @@ struct StageOverlayKey {
     footer: Option<String>,
     cmd_rev: u64,
     pen_rev: u64,
+    insp_rev: u64,
+    insp_open: bool,
     mark_label: Option<(i32, i32, u8, String)>,
 }
 
@@ -261,6 +309,24 @@ struct CmdOverlayKey {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+struct InspectorOverlayKey {
+    width: u32,
+    height: u32,
+    scale: u32,
+    insp_rev: u64,
+    open: bool,
+    paused: bool,
+    hud_on: bool,
+    serving: bool,
+    listen_addr: Option<String>,
+    ms_tenths: Option<u32>,
+    scene_name: String,
+    param_count: usize,
+    overrides_sig: u64,
+    capsule_sig: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct PenOverlayKey {
     width: u32,
     height: u32,
@@ -270,6 +336,8 @@ struct PenOverlayKey {
     universe: Option<String>,
     cmd_rev: u64,
     has_cmd: bool,
+    insp_rev: u64,
+    has_insp: bool,
     hud_sig: Option<(u32, u32, u64)>,
     mark_label: Option<(i32, i32, u8, String)>,
 }
@@ -335,8 +403,14 @@ impl<H: WindowHooks> WindowRunner<H> {
             stage_badge_tick: None,
             stage_badge_labels: Vec::new(),
             cmd: crate::cmd::CommandPalette::default(),
+            inspector: crate::inspector::Inspector::default(),
             cmd_overlay: None,
+            inspector_overlay: None,
+            inspector_overlay_rev: 0,
             pen_overlay: None,
+            pen_overlay_rev: 0,
+            inspector_frame_ms: None,
+            inspector_ms_tick: None,
             pen_drag: None,
             pen_cursor_applied: false,
         }
@@ -680,11 +754,19 @@ impl<H: WindowHooks> WindowRunner<H> {
         self.reconcile_audio_before_frame();
         let view = self.view();
         self.refresh_cmd_overlay(view);
+        let insp_rev_before = self.inspector_overlay_rev;
+        self.refresh_inspector_overlay(view);
+        let insp_changed = self.inspector_overlay_rev != insp_rev_before;
+        let eval_start = Instant::now();
         let frame = self.play.frame(&mut self.session, view);
         self.say();
         match frame {
             Frame::Wait => {
-                if self.play.panel().is_some() && self.show_blank_overlay() {
+                if self.last_output.is_some() && (insp_changed || self.cmd_overlay.is_some()) {
+                    if let Some(output) = self.last_output {
+                        let _ = self.show(output);
+                    }
+                } else if self.play.panel().is_some() && self.show_blank_overlay() {
                     self.loading_presented = true;
                 }
                 None
@@ -695,6 +777,18 @@ impl<H: WindowHooks> WindowRunner<H> {
                 None
             }
             Frame::Shown(shown) => {
+                let elapsed_ms = eval_start.elapsed().as_secs_f32() * 1000.0;
+                let now = Instant::now();
+                if self
+                    .inspector_ms_tick
+                    .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(250))
+                {
+                    self.inspector_ms_tick = Some(now);
+                    self.inspector_frame_ms = Some(match self.inspector_frame_ms {
+                        Some(prev) => prev * 0.65 + elapsed_ms * 0.35,
+                        None => elapsed_ms,
+                    });
+                }
                 self.last_output = Some(shown.picture);
                 // Feed or synchronize audio before swapchain presentation so
                 // VSync or display waits never delay the sound ring.
@@ -808,6 +902,7 @@ impl<H: WindowHooks> WindowRunner<H> {
         }
 
         self.cmd.tick_toast();
+        self.refresh_inspector_overlay(view);
         let stage_st = self.session.stage_status();
         let dormant_tag = if stage_st.dormant_count > 0 {
             format!(" · {}z", stage_st.dormant_count)
@@ -896,6 +991,8 @@ impl<H: WindowHooks> WindowRunner<H> {
             footer: Some(footer.clone()),
             cmd_rev,
             pen_rev,
+            insp_rev: self.inspector_overlay_rev,
+            insp_open: self.inspector.is_open(),
             mark_label: stage_mark_sig,
         };
         let needs_rebuild = self
@@ -995,6 +1092,9 @@ impl<H: WindowHooks> WindowRunner<H> {
                     );
                     hud::stamp_panel_keyed(&mut panel, &pill);
                 }
+            }
+            if let Some((_, insp_panel)) = &self.inspector_overlay {
+                hud::stamp_panel_alpha(&mut panel, insp_panel);
             }
             if let Some(cmd_panel) = self.cmd.render_panel(&self.session, win_w, win_h, scale_px) {
                 hud::stamp_panel_keyed(&mut panel, &cmd_panel);
@@ -1168,6 +1268,8 @@ impl<H: WindowHooks> WindowRunner<H> {
         self.stage_badge_tick = None;
         self.stage_badge_labels.clear();
         self.cmd_overlay = None;
+        self.inspector_overlay = None;
+        self.inspector.on_scene_switch();
         self.pen_overlay = None;
         self.pen_drag = None;
         self.audio = None;
@@ -1230,6 +1332,99 @@ impl<H: WindowHooks> WindowRunner<H> {
         }
     }
 
+    fn refresh_inspector_overlay(&mut self, view: View) {
+        if self.play.is_standalone() {
+            self.inspector_overlay = None;
+            return;
+        }
+        self.inspector.tick();
+        let (win_w, win_h) = match &self.window {
+            Some(window) => {
+                let s = window.inner_size();
+                (s.width.max(1), s.height.max(1))
+            }
+            None => (
+                view.window[0].round().max(1.0) as u32,
+                view.window[1].round().max(1.0) as u32,
+            ),
+        };
+        let scale_px = view.scale.round().max(1.0) as u32;
+        let proto = self.hooks.protocol_status();
+        let scene_name = self
+            .session
+            .capsule_trust()
+            .map(|t| t.title.clone())
+            .or_else(|| self.session.graph().map(|g| g.name.clone()))
+            .unwrap_or_else(|| "entelechy".to_owned());
+        let param_count = self.session.graph().map(|g| g.params.len()).unwrap_or(0);
+        let mut overrides_sig = 0xcbf2_9ce4_8422_2325u64 ^ (self.session.params().len() as u64);
+        for (k, v) in self.session.params() {
+            for b in k.bytes() {
+                overrides_sig ^= u64::from(b);
+                overrides_sig = overrides_sig.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            for b in format!("{v}").bytes() {
+                overrides_sig ^= u64::from(b);
+                overrides_sig = overrides_sig.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        let capsule_sig = self
+            .session
+            .capsule_trust()
+            .map(|t| u64::from_le_bytes(t.world_hash[..8].try_into().unwrap_or([0; 8])))
+            .or_else(|| {
+                self.session
+                    .forked_from()
+                    .map(|h| u64::from_le_bytes(h[..8].try_into().unwrap_or([0; 8])) ^ 1)
+            })
+            .unwrap_or(0);
+        let ms_tenths = if self.inspector.is_open() {
+            self.inspector_frame_ms.map(|m| (m * 10.0).round() as u32)
+        } else {
+            None
+        };
+        let key = InspectorOverlayKey {
+            width: win_w,
+            height: win_h,
+            scale: scale_px,
+            insp_rev: self.inspector.revision(),
+            open: self.inspector.is_open(),
+            paused: self.play.paused(),
+            hud_on: self.play.hud(),
+            serving: proto.serving,
+            listen_addr: proto.listen_addr.clone(),
+            ms_tenths,
+            scene_name: scene_name.clone(),
+            param_count,
+            overrides_sig,
+            capsule_sig,
+        };
+        if self
+            .inspector_overlay
+            .as_ref()
+            .is_some_and(|(k, _)| *k == key)
+        {
+            return;
+        }
+        let info = crate::inspector::InspectorFrameInfo {
+            title: scene_name,
+            backend: self.hooks.backend_name().to_owned(),
+            frame_ms: self.inspector_frame_ms,
+            paused: self.play.paused(),
+            hud_on: self.play.hud(),
+            protocol: proto,
+        };
+        let panel = self
+            .inspector
+            .render_panel(&self.session, &info, win_w, win_h, scale_px);
+        if panel.width == 0 || panel.height == 0 {
+            self.inspector_overlay = None;
+        } else {
+            self.inspector_overlay_rev = self.inspector_overlay_rev.wrapping_add(1).max(1);
+            self.inspector_overlay = Some((key, panel));
+        }
+    }
+
     fn active_universe_name(&self) -> Option<String> {
         self.session
             .stage_status()
@@ -1273,7 +1468,13 @@ impl<H: WindowHooks> WindowRunner<H> {
         let need_pen = self.play.pen_active()
             || self.play.attention().has_strokes_for(active_u.as_deref())
             || mark_label_sig.is_some();
-        if !need_pen {
+        let has_insp = self.inspector_overlay.is_some();
+        let has_hud = self.play.panel().is_some();
+        let has_cmd = self.cmd_overlay.is_some();
+        // When only a single layer (e.g. Inspector pill/drawer alone) is visible,
+        // skip the fullscreen composite buffer and upload only that compact panel!
+        let need_composite = need_pen || (has_insp && (has_hud || has_cmd));
+        if !need_composite {
             self.pen_overlay = None;
             return;
         }
@@ -1289,7 +1490,9 @@ impl<H: WindowHooks> WindowRunner<H> {
             pen_rev: self.play.pen_revision(),
             universe: active_u.clone(),
             cmd_rev: self.cmd.revision(),
-            has_cmd: self.cmd_overlay.is_some(),
+            has_cmd,
+            insp_rev: self.inspector_overlay_rev,
+            has_insp,
             hud_sig,
             mark_label: mark_label_sig,
         };
@@ -1374,16 +1577,21 @@ impl<H: WindowHooks> WindowRunner<H> {
         if let Some(hud_panel) = self.play.panel() {
             hud::stamp_panel_keyed(&mut panel, hud_panel);
         }
+        if let Some((_, insp_panel)) = &self.inspector_overlay {
+            hud::stamp_panel_alpha(&mut panel, insp_panel);
+        }
         if let Some((_, cmd_panel)) = &self.cmd_overlay {
             hud::stamp_panel_keyed(&mut panel, cmd_panel);
         }
+        self.pen_overlay_rev = self.pen_overlay_rev.wrapping_add(1).max(1);
         self.pen_overlay = Some((key, panel));
     }
 
     fn overlay<'a>(
         play: &'a Play,
         cmd_panel: Option<&'a hud::Panel>,
-        pen_panel: Option<&'a hud::Panel>,
+        insp_panel: Option<(&'a hud::Panel, u64)>,
+        pen_panel: Option<(&'a hud::Panel, u64)>,
     ) -> Option<Overlay<'a>> {
         let reticle = play.active_reticle().map(|m| Reticle {
             x: m.x,
@@ -1391,7 +1599,7 @@ impl<H: WindowHooks> WindowRunner<H> {
             radius: m.radius,
             alpha: m.alpha,
         });
-        if let Some(panel) = pen_panel {
+        if let Some((panel, rev)) = pen_panel {
             return Some(Overlay {
                 pixels: &panel.pixels,
                 width: panel.width,
@@ -1400,7 +1608,22 @@ impl<H: WindowHooks> WindowRunner<H> {
                 origin: Some((0, 0)),
                 keyed: true,
                 reticle,
-                revision: None,
+                revision: Some(rev),
+            });
+        }
+        if let Some((panel, rev)) = insp_panel
+            && cmd_panel.is_none()
+            && play.panel().is_none()
+        {
+            return Some(Overlay {
+                pixels: &panel.pixels,
+                width: panel.width,
+                height: panel.height,
+                centered: false,
+                origin: panel.origin,
+                keyed: true,
+                reticle,
+                revision: Some(rev),
             });
         }
         let panel = cmd_panel.or_else(|| play.panel());
@@ -1445,7 +1668,12 @@ impl<H: WindowHooks> WindowRunner<H> {
             let overlay = Self::overlay(
                 &self.play,
                 self.cmd_overlay.as_ref().map(|(_, p)| p),
-                self.pen_overlay.as_ref().map(|(_, p)| p),
+                self.inspector_overlay
+                    .as_ref()
+                    .map(|(_, p)| (p, self.inspector_overlay_rev)),
+                self.pen_overlay
+                    .as_ref()
+                    .map(|(_, p)| (p, self.pen_overlay_rev)),
             );
             window.pre_present_notify();
             return display
@@ -1471,7 +1699,12 @@ impl<H: WindowHooks> WindowRunner<H> {
             let overlay = Self::overlay(
                 &self.play,
                 self.cmd_overlay.as_ref().map(|(_, p)| p),
-                self.pen_overlay.as_ref().map(|(_, p)| p),
+                self.inspector_overlay
+                    .as_ref()
+                    .map(|(_, p)| (p, self.inspector_overlay_rev)),
+                self.pen_overlay
+                    .as_ref()
+                    .map(|(_, p)| (p, self.pen_overlay_rev)),
             );
             if let Some(output) = self.last_output
                 && let Some((device, width, height, encoding)) = self.session.on_device(output)
@@ -1522,7 +1755,12 @@ impl<H: WindowHooks> WindowRunner<H> {
                 let overlay = Self::overlay(
                     &self.play,
                     self.cmd_overlay.as_ref().map(|(_, p)| p),
-                    self.pen_overlay.as_ref().map(|(_, p)| p),
+                    self.inspector_overlay
+                        .as_ref()
+                        .map(|(_, p)| (p, self.inspector_overlay_rev)),
+                    self.pen_overlay
+                        .as_ref()
+                        .map(|(_, p)| (p, self.pen_overlay_rev)),
                 );
                 window.pre_present_notify();
                 match display.present(
@@ -1654,6 +1892,8 @@ impl<H: WindowHooks> WindowRunner<H> {
             .or_else(|| self.play.panel())
         {
             hud::stamp(panel, &mut buffer, size.width, size.height);
+        } else if let Some((_, insp_panel)) = &self.inspector_overlay {
+            hud::stamp_keyed(insp_panel, &mut buffer, size.width, size.height);
         }
         let _ = buffer.present();
         Some(placement)
@@ -1754,6 +1994,236 @@ impl<H: WindowHooks> WindowRunner<H> {
             }
         }
     }
+
+    fn request_ui_redraw(&mut self) {
+        self.play.wake();
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+    }
+
+    fn execute_command_outcome(
+        &mut self,
+        outcome: crate::cmd::CommandOutcome,
+        from_console: bool,
+        event_loop: &ActiveEventLoop,
+    ) {
+        use crate::inspector::ConsoleLineKind;
+        match outcome {
+            crate::cmd::CommandOutcome::Handled => {
+                self.stop_sound_worker();
+                self.stage_badge_tick = None;
+                self.update_title();
+                self.request_ui_redraw();
+            }
+            crate::cmd::CommandOutcome::OpenPath(path) => {
+                let view = self.view();
+                if self
+                    .hooks
+                    .open_path(path, &mut self.session, &mut self.play, view)
+                {
+                    self.after_scene_switch();
+                } else {
+                    self.say();
+                }
+            }
+            crate::cmd::CommandOutcome::ForkCapsule(name) => {
+                let view = self.view();
+                if self
+                    .hooks
+                    .fork_capsule(name, &mut self.session, &mut self.play, view)
+                {
+                    self.after_scene_switch();
+                } else {
+                    self.say();
+                }
+            }
+            crate::cmd::CommandOutcome::PackCapsule { out, key, title } => {
+                match self
+                    .hooks
+                    .pack_capsule(out, key, title, &mut self.session, &mut self.play)
+                {
+                    Ok(msg) => {
+                        if from_console {
+                            self.inspector.push_console_line(ConsoleLineKind::Ok, &msg);
+                        }
+                        self.cmd.show_toast(msg, false);
+                        self.say();
+                        self.request_ui_redraw();
+                    }
+                    Err(err) => {
+                        if from_console {
+                            self.inspector.push_console_line(ConsoleLineKind::Err, &err);
+                        }
+                        self.cmd.show_toast(err, true);
+                        self.say();
+                        self.request_ui_redraw();
+                    }
+                }
+            }
+            crate::cmd::CommandOutcome::StartServe(addr) => {
+                match self
+                    .hooks
+                    .start_serve(addr, &mut self.session, &mut self.play)
+                {
+                    Ok(msg) => {
+                        if from_console {
+                            self.inspector.push_console_line(ConsoleLineKind::Ok, &msg);
+                        }
+                        self.cmd.show_toast(msg, false);
+                        self.update_title();
+                        self.request_ui_redraw();
+                    }
+                    Err(err) => {
+                        if from_console {
+                            self.inspector.push_console_line(ConsoleLineKind::Err, &err);
+                        }
+                        self.cmd.show_toast(err, true);
+                        self.request_ui_redraw();
+                    }
+                }
+            }
+            crate::cmd::CommandOutcome::Inspector(tab) => {
+                if let Some(raw) = tab
+                    && let Some(parsed) = crate::inspector::InspectorTab::parse(&raw)
+                {
+                    self.inspector.open_tab(parsed);
+                } else {
+                    self.inspector.toggle();
+                }
+                self.request_ui_redraw();
+            }
+            crate::cmd::CommandOutcome::ProtocolJson(line) => {
+                let view = self.view();
+                let displayed = self.last_output;
+                let started = Instant::now();
+                match self.hooks.run_protocol_json(
+                    &line,
+                    &mut self.session,
+                    &mut self.play,
+                    view,
+                    displayed,
+                ) {
+                    Ok((op, ok, summary)) => {
+                        let ms = started.elapsed().as_secs_f32() * 1000.0;
+                        self.inspector
+                            .push_protocol_event(&op, "cmd", "", ok, &summary, ms);
+                        if from_console {
+                            self.inspector.push_console_line(
+                                if ok {
+                                    ConsoleLineKind::Ok
+                                } else {
+                                    ConsoleLineKind::Err
+                                },
+                                &summary,
+                            );
+                        } else {
+                            self.cmd.show_toast(summary, !ok);
+                        }
+                        self.stop_sound_worker();
+                        self.update_title();
+                        self.request_ui_redraw();
+                    }
+                    Err(err) => {
+                        if from_console {
+                            self.inspector.push_console_line(ConsoleLineKind::Err, &err);
+                        } else {
+                            self.cmd.show_toast(err, true);
+                        }
+                        self.request_ui_redraw();
+                    }
+                }
+            }
+            crate::cmd::CommandOutcome::Quit => {
+                let _ = self.confirm();
+                event_loop.exit();
+            }
+        }
+    }
+
+    fn handle_inspector_action(
+        &mut self,
+        action: crate::inspector::InspectorAction,
+        event_loop: &ActiveEventLoop,
+    ) -> bool {
+        use crate::inspector::{ConsoleLineKind, InspectorAction};
+        use entelechy_session::Clipboard;
+        match action {
+            InspectorAction::PassThrough => false,
+            InspectorAction::Consumed => {
+                self.request_ui_redraw();
+                true
+            }
+            InspectorAction::TogglePause => {
+                let next = !self.play.paused();
+                self.play.pause(next);
+                self.request_ui_redraw();
+                true
+            }
+            InspectorAction::ResetState => {
+                self.session.reset_state();
+                self.cmd.show_toast("state reset", false);
+                self.request_ui_redraw();
+                true
+            }
+            InspectorAction::ToggleHud => {
+                let next = !self.play.hud();
+                self.play.set_hud(&mut self.session, next);
+                self.request_ui_redraw();
+                true
+            }
+            InspectorAction::ForkCapsule => {
+                self.execute_command_outcome(
+                    crate::cmd::CommandOutcome::ForkCapsule(None),
+                    false,
+                    event_loop,
+                );
+                true
+            }
+            InspectorAction::StartServe(addr) => {
+                self.execute_command_outcome(
+                    crate::cmd::CommandOutcome::StartServe(addr),
+                    false,
+                    event_loop,
+                );
+                true
+            }
+            InspectorAction::CopyAttachCommand(cmd) => {
+                let mut clip = SystemClipboard;
+                match clip.put(&cmd) {
+                    Ok(()) => {
+                        self.cmd.show_toast(format!("copied: {cmd}"), false);
+                    }
+                    Err(err) => {
+                        self.cmd.show_toast(err, true);
+                    }
+                }
+                self.request_ui_redraw();
+                true
+            }
+            InspectorAction::ParamChanged { .. } => {
+                self.request_ui_redraw();
+                true
+            }
+            InspectorAction::SubmitCommand(line) => {
+                let exec = self
+                    .cmd
+                    .execute_for_console(&line, &mut self.session, &mut self.play);
+                for (text, is_err) in exec.lines {
+                    self.inspector.push_console_line(
+                        if is_err {
+                            ConsoleLineKind::Err
+                        } else {
+                            ConsoleLineKind::Info
+                        },
+                        text,
+                    );
+                }
+                self.execute_command_outcome(exec.outcome, true, event_loop);
+                true
+            }
+        }
+    }
 }
 
 impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
@@ -1843,6 +2313,21 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                     self.play.pen_move_at(pt);
                     return;
                 }
+                if !self.play.is_standalone()
+                    && self.held.is_none()
+                    && !self.cmd.is_open()
+                    && !self.play.pen_active()
+                {
+                    let action = self.inspector.on_cursor_moved(
+                        position.x,
+                        position.y,
+                        self.modifiers.shift_key(),
+                        &mut self.session,
+                    );
+                    if self.handle_inspector_action(action, event_loop) {
+                        return;
+                    }
+                }
                 if self.held.is_none()
                     && self.pointer_mode != PointerMode::Lock
                     && !self.play.pen_active()
@@ -1872,6 +2357,20 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                 if !held && button == MouseButton::Left && self.pen_drag.take().is_some() {
                     let _ = self.play.pen_end();
                     return;
+                }
+                if !self.play.is_standalone() && self.held.is_none() && !self.play.pen_active() {
+                    let proto = self.hooks.protocol_status();
+                    let action = self.inspector.on_mouse_button(
+                        self.cursor.0,
+                        self.cursor.1,
+                        held,
+                        button == MouseButton::Left,
+                        &mut self.session,
+                        &proto,
+                    );
+                    if self.handle_inspector_action(action, event_loop) {
+                        return;
+                    }
                 }
                 if !self.play.is_standalone() && self.play.pen_active() {
                     match (button, held) {
@@ -1996,6 +2495,18 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                         MouseScrollDelta::LineDelta(x, y) => (x, y),
                         MouseScrollDelta::PixelDelta(p) => (p.x as f32 / 40.0, p.y as f32 / 40.0),
                     };
+                    if !self.play.is_standalone() && self.held.is_none() {
+                        let action = self.inspector.on_wheel(
+                            self.cursor.0,
+                            self.cursor.1,
+                            y,
+                            self.modifiers.shift_key(),
+                            &mut self.session,
+                        );
+                        if self.handle_inspector_action(action, event_loop) {
+                            return;
+                        }
+                    }
                     self.play.wheel(x, y);
                 }
             }
@@ -2025,6 +2536,8 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                 if self.cmd.is_open() {
                     self.cmd.insert_text(&text);
                     self.play.wake();
+                } else if self.inspector.insert_ime_text(&text) {
+                    self.request_ui_redraw();
                 } else if !self.play.pen_active() {
                     self.play.typed(&text);
                 }
@@ -2050,6 +2563,24 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                     Key::Character(text) => Some(text.to_string()),
                     _ => None,
                 };
+
+                // Toggle collapsible side Studio Inspector drawer (`F12` or `Cmd/Ctrl+\`).
+                let is_inspector_toggle = !self.play.is_standalone()
+                    && down
+                    && !repeat
+                    && key_name
+                        .as_deref()
+                        .is_some_and(|n| n == "F12" || (shortcut && n == "\\"));
+                if is_inspector_toggle {
+                    if !self.inspector.is_open() {
+                        self.swallowed_button = None;
+                        self.let_go();
+                        self.play.release_all();
+                    }
+                    self.inspector.toggle();
+                    self.request_ui_redraw();
+                    return;
+                }
 
                 // Summon / toggle interactive Command Palette (`F1`, `Cmd/Ctrl+K`, `Cmd/Ctrl+P`).
                 let is_cmd_toggle = !self.play.is_standalone()
@@ -2086,62 +2617,7 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                         }
                         "Enter" => {
                             let outcome = self.cmd.submit(&mut self.session, &mut self.play);
-                            match outcome {
-                                crate::cmd::CommandOutcome::Handled => {
-                                    self.stop_sound_worker();
-                                    self.stage_badge_tick = None;
-                                    self.update_title();
-                                    self.play.wake();
-                                }
-                                crate::cmd::CommandOutcome::OpenPath(path) => {
-                                    let view = self.view();
-                                    if self.hooks.open_path(
-                                        path,
-                                        &mut self.session,
-                                        &mut self.play,
-                                        view,
-                                    ) {
-                                        self.after_scene_switch();
-                                    } else {
-                                        self.say();
-                                    }
-                                }
-                                crate::cmd::CommandOutcome::ForkCapsule(name) => {
-                                    let view = self.view();
-                                    if self.hooks.fork_capsule(
-                                        name,
-                                        &mut self.session,
-                                        &mut self.play,
-                                        view,
-                                    ) {
-                                        self.after_scene_switch();
-                                    } else {
-                                        self.say();
-                                    }
-                                }
-                                crate::cmd::CommandOutcome::PackCapsule { out, key, title } => {
-                                    match self.hooks.pack_capsule(
-                                        out,
-                                        key,
-                                        title,
-                                        &mut self.session,
-                                        &mut self.play,
-                                    ) {
-                                        Ok(msg) => {
-                                            self.cmd.show_toast(msg, false);
-                                            self.say();
-                                        }
-                                        Err(err) => {
-                                            self.cmd.show_toast(err, true);
-                                            self.say();
-                                        }
-                                    }
-                                }
-                                crate::cmd::CommandOutcome::Quit => {
-                                    let _ = self.confirm();
-                                    event_loop.exit();
-                                }
-                            }
+                            self.execute_command_outcome(outcome, false, event_loop);
                         }
                         "Tab" => {
                             self.cmd.complete(&self.session);
@@ -2191,6 +2667,37 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                         }
                         _ => {}
                     }
+                    return;
+                }
+
+                // While the Inspector owns keyboard focus (CMD console or inline param editor),
+                // route keystrokes exclusively to it so nothing leaks into the running scene.
+                if self.inspector.wants_keyboard() {
+                    if !down {
+                        return;
+                    }
+                    let name = key_name.as_deref().unwrap_or("");
+                    let paste = if shortcut && name.eq_ignore_ascii_case("v") {
+                        use entelechy_session::Clipboard;
+                        let mut clip = SystemClipboard;
+                        clip.text()
+                    } else {
+                        None
+                    };
+                    let typed = if self.composing {
+                        None
+                    } else {
+                        text.as_deref()
+                    };
+                    let action = self.inspector.on_key(
+                        name,
+                        typed,
+                        shortcut,
+                        &mut self.session,
+                        &self.cmd,
+                        paste,
+                    );
+                    let _ = self.handle_inspector_action(action, event_loop);
                     return;
                 }
 
@@ -2511,10 +3018,15 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                 }
                 return;
             }
-            if self.cmd.tick_toast() {
+            if self.cmd.tick_toast() || self.inspector.has_active_flash() {
                 event_loop.set_control_flow(ControlFlow::WaitUntil(
                     Instant::now() + Duration::from_millis(100),
                 ));
+                if self.inspector.has_active_flash()
+                    && let Some(window) = &self.window
+                {
+                    window.request_redraw();
+                }
                 return;
             }
             if self.cmd_overlay.is_some() {
