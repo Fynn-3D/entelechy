@@ -1401,6 +1401,7 @@ impl GraphCanvas {
         let text_scale = if eff_scale >= 1.35 * sf { s } else { s.min(1) };
         let t_char_w = cell_w * text_scale;
         let star_lod = self.mode != GraphLayoutMode::Flow && self.zoom < 0.56;
+        let mut star_tooltips: Vec<(f32, f32, f32, String, u32, u32)> = Vec::new();
 
         for it in &self.items {
             let (sx0, sy0) = to_screen(it.x, it.y);
@@ -1475,44 +1476,25 @@ impl GraphCanvas {
                     sf,
                 );
 
-                // Floating crisp label under bright/focused stars.
-                let show_lbl = is_sel
-                    || is_hov
-                    || is_pv
-                    || is_ai
-                    || self.zoom >= 0.36
-                    || matches!(it.kind, GraphNodeKind::Output | GraphNodeKind::Subgraph);
-                if show_lbl {
-                    let lbl_cols = it.label.chars().count().min(14);
-                    let lw = lbl_cols as u32 * t_char_w;
-                    let lx = (star_cx.round() as i32 - (lw / 2) as i32)
-                        .clamp(clip.x0 + 2, (clip.x1 - lw as i32 - 2).max(clip.x0));
-                    let ly = (star_cy + base_r * 1.45 + 2.0 * sf).round() as i32;
-                    if ly >= clip.y0 && ly + (8 * text_scale) as i32 <= clip.y1 {
-                        if is_sel || is_hov {
-                            fill_clipped_rect(
-                                panel,
-                                clip,
-                                lx - 2 * text_scale as i32,
-                                ly - text_scale as i32,
-                                lx + lw as i32 + 2 * text_scale as i32,
-                                ly + (8 * text_scale) as i32,
-                                0xD80A_0C14,
-                            );
-                        }
-                        let lbl_col = if is_sel || is_ai {
-                            GOLD
-                        } else if is_pv {
-                            EMERALD
-                        } else if is_hov {
-                            IVORY
-                        } else {
-                            TEXT
-                        };
-                        hud::draw_text_argb(
-                            panel, &it.label, lx as u32, ly as u32, text_scale, lbl_cols, lbl_col,
-                        );
-                    }
+                // Pure starry sky at rest: show crisp floating pill ONLY for hovered/selected/AI star
+                // in Pass 4 on top of all stars (zero patchy half-labeled clutter!).
+                if is_hov || is_sel || is_ai {
+                    let lbl_col = if is_sel || is_ai { GOLD } else { IVORY };
+                    let border_col = if is_sel || is_ai {
+                        GOLD
+                    } else if is_pv {
+                        EMERALD
+                    } else {
+                        accent
+                    };
+                    star_tooltips.push((
+                        star_cx,
+                        star_cy,
+                        base_r,
+                        it.label.clone(),
+                        lbl_col,
+                        border_col,
+                    ));
                 }
                 continue;
             }
@@ -1634,16 +1616,18 @@ impl GraphCanvas {
             // Text rendering when card is large enough and inside clip bounds.
             let card_w_u = (rx1 - rx0).max(0) as u32;
             let card_h_u = (ry1 - ry0).max(0) as u32;
+            let tx_i = rx0 + stripe_w + (3 * s) as i32;
+            let ty1_i = ry0 + (4 * s) as i32;
+            let right_limit = rx1.min(clip.x1) - (3 * s) as i32;
             if card_w_u >= t_char_w * 3
                 && card_h_u >= 11 * text_scale
-                && rx0 >= clip.x0
-                && ry0 >= clip.y0
-                && rx1 <= clip.x1
-                && ry1 <= clip.y1
+                && tx_i >= clip.x0
+                && right_limit > tx_i + t_char_w as i32
+                && ty1_i >= clip.y0
+                && ty1_i + (8 * text_scale) as i32 <= clip.y1
             {
-                let tx = (rx0 + stripe_w + (3 * s) as i32) as u32;
-                let avail_cols =
-                    (card_w_u.saturating_sub(stripe_w as u32 + 10 * s) / t_char_w).max(2) as usize;
+                let tx = tx_i as u32;
+                let avail_cols = ((right_limit - tx_i) as u32 / t_char_w).max(2) as usize;
                 let title_col = if is_sel || is_ai {
                     GOLD
                 } else if is_pv || is_hov {
@@ -1655,12 +1639,16 @@ impl GraphCanvas {
                     panel,
                     &it.label,
                     tx,
-                    (ry0 + (4 * s) as i32) as u32,
+                    ty1_i as u32,
                     text_scale,
                     avail_cols,
                     title_col,
                 );
-                if card_h_u >= 21 * text_scale {
+                let ty2_i = ry0 + (14 * text_scale) as i32;
+                if card_h_u >= 21 * text_scale
+                    && ty2_i >= clip.y0
+                    && ty2_i + (8 * text_scale) as i32 <= clip.y1
+                {
                     let sub_txt =
                         if let Some((_, ms)) = gpu_timings.iter().find(|(n, _)| n == &it.id) {
                             format!("{:.2}ms · {}", ms, it.sub)
@@ -1671,12 +1659,60 @@ impl GraphCanvas {
                         panel,
                         &sub_txt,
                         tx,
-                        (ry0 + (14 * text_scale) as i32) as u32,
+                        ty2_i as u32,
                         text_scale,
                         avail_cols,
                         if is_pv { EMERALD } else { MUTED },
                     );
                 }
+            }
+        }
+
+        // 4. Pass 4: Crisp topmost floating pill badges for hovered/selected/AI stars in Star-LOD.
+        for (star_cx, star_cy, base_r, label, lbl_col, border_col) in star_tooltips {
+            let lbl_cols = label.chars().count().min(20);
+            let pad_h = 4 * text_scale;
+            let pad_v = 2 * text_scale;
+            let lw = lbl_cols as u32 * t_char_w;
+            let pill_w = lw + pad_h * 2;
+            let pill_h = 7 * text_scale + pad_v * 2;
+            let px = (star_cx.round() as i32 - (pill_w / 2) as i32).clamp(
+                clip.x0 + 2 * s as i32,
+                (clip.x1 - pill_w as i32 - 2 * s as i32).max(clip.x0),
+            );
+            let mut py = (star_cy + base_r * 1.65 + 4.0 * sf).round() as i32;
+            if py + pill_h as i32 + 2 * s as i32 > clip.y1 {
+                py = (star_cy - base_r * 1.65 - pill_h as f32 - 4.0 * sf).round() as i32;
+            }
+            if py >= clip.y0 && py + pill_h as i32 <= clip.y1 && px + pill_w as i32 <= clip.x1 {
+                fill_clipped_rect(
+                    panel,
+                    clip,
+                    px,
+                    py,
+                    px + pill_w as i32,
+                    py + pill_h as i32,
+                    0xF00B_0E18,
+                );
+                stroke_clipped_rect(
+                    panel,
+                    clip,
+                    px,
+                    py,
+                    px + pill_w as i32,
+                    py + pill_h as i32,
+                    text_scale as i32,
+                    (border_col & 0x00FF_FFFF) | 0xCC00_0000,
+                );
+                hud::draw_text_argb(
+                    panel,
+                    &label,
+                    (px as u32) + pad_h,
+                    (py as u32) + pad_v,
+                    text_scale,
+                    lbl_cols,
+                    lbl_col,
+                );
             }
         }
     }
