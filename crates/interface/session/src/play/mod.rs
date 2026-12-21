@@ -11,7 +11,71 @@ pub mod hud;
 pub mod pad;
 
 use entelechy_graph::{NodeId, Report};
+use entelechy_ir::{Shape, Type};
 use entelechy_kernel::{Context, Handle, InputState};
+
+/// Visual classification of a graph node's primary previewable output port.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreviewKind {
+    /// 2D RGBA pixel image (`Image` / `Grid<Vec4>`).
+    Image,
+    /// 2D non-pixel grid (e.g. `Grid<Float>` heightmap, depth, or mask).
+    Grid,
+    /// 3D voxel/SDF volume (`Volume<T>`).
+    Volume,
+    /// 1D buffer (`Line<T>`).
+    Line,
+    /// Unknown or unresolved kernel output.
+    Other,
+}
+
+impl PreviewKind {
+    /// Short lowercase badge shown beside a node in the Inspector `DEBUG` picker.
+    pub fn tag(self) -> &'static str {
+        match self {
+            Self::Image => "img",
+            Self::Grid => "2d",
+            Self::Volume => "3d",
+            Self::Line => "1d",
+            Self::Other => "",
+        }
+    }
+}
+
+/// Resolves the best output port name and [`PreviewKind`] for previewing `node`
+/// inside `session`, preferring any 2D `Image` output port over a hardcoded
+/// `"result"` fallback.
+pub fn preview_port_and_kind(session: &Session, node: &NodeId) -> (String, PreviewKind) {
+    let Some(graph) = session.graph() else {
+        return ("result".to_owned(), PreviewKind::Other);
+    };
+    let Some(n) = graph.nodes.iter().find(|n| &n.id == node) else {
+        return ("result".to_owned(), PreviewKind::Other);
+    };
+    let Some(kv) = session.runtime().kernel(&n.kernel) else {
+        return ("result".to_owned(), PreviewKind::Other);
+    };
+    let ports = &kv.manifest().outputs;
+    if let Some(p) = ports
+        .iter()
+        .find(|p| p.shape() == Shape::Grid && p.element() == Type::Vec4)
+    {
+        return (p.name.clone(), PreviewKind::Image);
+    }
+    if let Some(p) = ports.iter().find(|p| p.shape() == Shape::Grid) {
+        return (p.name.clone(), PreviewKind::Grid);
+    }
+    if let Some(p) = ports.iter().find(|p| p.shape() == Shape::Volume) {
+        return (p.name.clone(), PreviewKind::Volume);
+    }
+    if let Some(p) = ports.iter().find(|p| p.shape() == Shape::Rows) {
+        return (p.name.clone(), PreviewKind::Line);
+    }
+    if let Some(p) = ports.first() {
+        return (p.name.clone(), PreviewKind::Other);
+    }
+    ("result".to_owned(), PreviewKind::Other)
+}
 
 pub use entelechy_rules::placement::{Placement, placement};
 pub use pad::{Pad, PadAxis, PadButton};
@@ -1263,13 +1327,18 @@ impl Play {
                 self.said
                     .extend(report.refused.iter().map(ToString::to_string));
                 // A preview let go cold is made again to be shown.
-                if let Some(node) = &self.preview {
-                    let _ = session.warm(node, "result");
+                let preview_port = self
+                    .preview
+                    .as_ref()
+                    .map(|node| preview_port_and_kind(session, node).0);
+                if let (Some(node), Some(port)) = (&self.preview, &preview_port) {
+                    let _ = session.warm(node, port);
                 }
                 let picture = self
                     .preview
                     .as_ref()
-                    .and_then(|node| session.cached(node, "result"))
+                    .zip(preview_port.as_deref())
+                    .and_then(|(node, port)| session.cached(node, port))
                     .unwrap_or_else(|| displayed(session, &report));
                 let sound = sound(session, &report);
                 self.fault_place = None;
