@@ -646,6 +646,8 @@ impl Inspector {
             InspectorTab::Graph => {
                 if self.param_edit.is_some() {
                     "type value · enter apply · esc cancel"
+                } else if self.graph_params_collapsed {
+                    "click node · mid-drag pan · click edge rail params · wheel zoom"
                 } else if self.graph.selected().is_some() {
                     "click bg params · mid-drag pan · dbl-click pv · wheel zoom"
                 } else {

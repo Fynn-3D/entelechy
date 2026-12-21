@@ -81,8 +81,8 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "graph",
-        usage: "graph [nebula|ring|flow|seed|fit]",
-        summary: "open Houdini Graph+Params tab or switch visual layout mode",
+        usage: "graph [nebula|ring|flow|seed|fit|params]",
+        summary: "open Houdini Graph+Params tab, switch layout, or fold/unfold param pane",
     },
     CommandSpec {
         name: "dock",
@@ -1289,6 +1289,10 @@ impl CommandPalette {
                     ("flow", "left-to-right DAG flow graph layout"),
                     ("seed", "bottom-to-top Living Seed vertical DAG layout"),
                     ("fit", "frame whole graph in viewport"),
+                    (
+                        "params",
+                        "fold or unfold the contextual Parameter Pane to the edge",
+                    ),
                 ];
                 MODES
                     .iter()
@@ -1599,10 +1603,13 @@ impl CommandPalette {
                 Ok(DispatchResult::Inspector(target))
             }
             "graph" | "nebula" => {
-                let target = args
-                    .first()
-                    .map(|s| s.to_ascii_lowercase())
-                    .or_else(|| Some("graph".to_owned()));
+                let target = match args.first().map(|s| s.to_ascii_lowercase()) {
+                    Some(ref s) if s == "params" || s == "param" => {
+                        Some("toggle-params".to_owned())
+                    }
+                    Some(other) => Some(other),
+                    None => Some("graph".to_owned()),
+                };
                 Ok(DispatchResult::Inspector(target))
             }
             "help" | "?" => self.cmd_help(args),

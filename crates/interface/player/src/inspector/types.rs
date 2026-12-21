@@ -321,6 +321,7 @@ pub(super) struct SplitterDrag {
     pub(super) start_py: f64,
     pub(super) start_ratio: f32,
     pub(super) span_px: f64,
+    pub(super) moved: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -337,6 +338,7 @@ pub(super) enum HitTarget {
     GraphSplitter {
         wide: bool,
     },
+    ToggleGraphParams,
     GraphLayout(GraphLayoutMode),
     GraphFit,
     GraphToggleGroups,

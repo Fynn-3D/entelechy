@@ -26,15 +26,22 @@ impl Inspector {
         let ux = px.max(0.0) as u32;
         let uy = py.max(0.0) as u32;
 
-        if let Some(sp) = self.splitter_drag {
+        if let Some(mut sp) = self.splitter_drag {
+            let s = self.layout.scale.max(1) as f64;
             let delta = if sp.wide {
                 px - sp.start_px
             } else {
                 py - sp.start_py
             };
-            let span = sp.span_px.max(120.0);
-            self.graph_split_ratio = (sp.start_ratio + (delta / span) as f32).clamp(0.22, 0.80);
-            self.bump();
+            if !sp.moved && delta.abs() / s >= 3.0 {
+                sp.moved = true;
+            }
+            if sp.moved {
+                let span = sp.span_px.max(120.0);
+                self.graph_split_ratio = (sp.start_ratio + (delta / span) as f32).clamp(0.22, 0.80);
+                self.bump();
+            }
+            self.splitter_drag = Some(sp);
             return InspectorAction::Consumed;
         }
 
@@ -221,8 +228,22 @@ impl Inspector {
                 self.bump_canvas();
                 return InspectorAction::Consumed;
             }
-            if is_left && self.splitter_drag.take().is_some() {
-                self.bump();
+            if is_left && let Some(sp) = self.splitter_drag.take() {
+                if !sp.moved {
+                    let now = Instant::now();
+                    let is_double = self
+                        .last_splitter_click
+                        .is_some_and(|at| now.duration_since(at) <= Duration::from_millis(360));
+                    if is_double {
+                        self.last_splitter_click = None;
+                        self.toggle_graph_params();
+                    } else {
+                        self.last_splitter_click = Some(now);
+                        self.bump();
+                    }
+                } else {
+                    self.bump();
+                }
                 return InspectorAction::Consumed;
             }
             if is_left && self.panel_resize.take().is_some() {
@@ -493,8 +514,13 @@ impl Inspector {
                     start_py: py,
                     start_ratio: self.graph_split_ratio,
                     span_px: self.layout.graph_split_span.max(120) as f64,
+                    moved: false,
                 });
                 self.bump();
+                InspectorAction::Consumed
+            }
+            HitTarget::ToggleGraphParams => {
+                self.toggle_graph_params();
                 InspectorAction::Consumed
             }
             HitTarget::GraphLayout(mode) => {

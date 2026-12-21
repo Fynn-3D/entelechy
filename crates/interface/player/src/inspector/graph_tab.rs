@@ -33,7 +33,36 @@ impl Inspector {
         let full_w = width.saturating_sub(pad_x * 2);
         let wide = width >= 560 * s;
 
-        let (gx, gy, gw, gh, px, py, pw, ph) = if wide {
+        let (gx, gy, gw, gh, param_pane) = if self.graph_params_collapsed {
+            if wide {
+                let rail_w = 16 * s;
+                let rail_gap = 4 * s;
+                let gw = full_w.saturating_sub(rail_w + rail_gap).max(48 * s);
+                let rail_x = pad_x + gw + rail_gap;
+                let rail_y = body_y + 4 * s;
+                let rail_h = body_h.saturating_sub(8 * s);
+                self.render_collapsed_params_rail(
+                    panel, session, info, ox, oy, rail_x, rail_y, rail_w, rail_h, true, s,
+                );
+                (
+                    pad_x,
+                    body_y + 4 * s,
+                    gw,
+                    body_h.saturating_sub(8 * s),
+                    None,
+                )
+            } else {
+                let rail_h = 14 * s;
+                let rail_gap = 4 * s;
+                let gy = body_y + 4 * s;
+                let gh = body_h.saturating_sub(rail_h + rail_gap + 6 * s).max(48 * s);
+                let rail_y = gy + gh + rail_gap;
+                self.render_collapsed_params_rail(
+                    panel, session, info, ox, oy, pad_x, rail_y, full_w, rail_h, false, s,
+                );
+                (pad_x, gy, full_w, gh, None)
+            }
+        } else if wide {
             let split_gap = 10 * s;
             let usable_w = full_w.saturating_sub(split_gap);
             self.layout.graph_split_span = usable_w;
@@ -83,10 +112,7 @@ impl Inspector {
                 body_y + 4 * s,
                 gw,
                 body_h.saturating_sub(8 * s),
-                px,
-                body_y + 4 * s,
-                pw,
-                body_h.saturating_sub(8 * s),
+                Some((px, body_y + 4 * s, pw, body_h.saturating_sub(8 * s))),
             )
         } else {
             let split_gap = 9 * s;
@@ -135,7 +161,7 @@ impl Inspector {
                 .push((split_rect, HitTarget::GraphSplitter { wide: false }));
             let py = gy + gh + split_gap;
             let ph = body_y.saturating_add(body_h).saturating_sub(py + 2 * s);
-            (pad_x, gy, full_w, gh, pad_x, py, full_w, ph)
+            (pad_x, gy, full_w, gh, Some((pad_x, py, full_w, ph)))
         };
 
         // ---- 1. Graph Canvas Toolbar: [nebula | ring | flow | seed] ... [grp] [fit] ----
@@ -222,8 +248,129 @@ impl Inspector {
             ));
         }
 
-        // ---- 3. Houdini Contextual Parameter Pane (selected node OR scene global) ----
-        self.render_houdini_param_pane(panel, session, info, ox, oy, px, py, pw, ph, s);
+        // ---- 3. Houdini Contextual Parameter Pane (when unfolded) ----
+        if let Some((px, py, pw, ph)) = param_pane {
+            self.render_houdini_param_pane(panel, session, info, ox, oy, px, py, pw, ph, wide, s);
+        } else {
+            self.layout.param_total_count = 0;
+            self.layout.visible_param_rows = 0;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_collapsed_params_rail(
+        &mut self,
+        panel: &mut hud::Panel,
+        session: &Session,
+        info: &InspectorFrameInfo,
+        ox: u32,
+        oy: u32,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        wide: bool,
+        s: u32,
+    ) {
+        let pal = self.theme.palette();
+        let (cell_w, _) = hud::glyph_cell();
+        let char_w = cell_w * s;
+        let rect = Rect {
+            x: ox + x,
+            y: oy + y,
+            w,
+            h,
+        };
+        let hovered = self.hover_pos.is_some_and(|(hx, hy)| rect.contains(hx, hy));
+        let sel = self.graph.selected();
+        let param_count = session.graph().map(|g| g.params.len()).unwrap_or(0);
+        let mod_count = session.params().len();
+        let has_focus = sel.is_some() || mod_count > 0;
+
+        let bg = if hovered {
+            pal.row_sel_bg
+        } else if has_focus {
+            pal.header_bg
+        } else {
+            pal.card_bg
+        };
+        let border = if hovered || sel.is_some() {
+            pal.accent
+        } else if mod_count > 0 {
+            pal.border_accent
+        } else {
+            pal.border_subtle
+        };
+        hud::fill_rect_argb(panel, x, y, w, h, bg);
+        hud::stroke_rect_argb(panel, x, y, w, h, s, border);
+        if wide {
+            hud::fill_rect_argb(panel, x, y, 2 * s, h, border);
+            // Status pip at top of vertical rail (accent = node selected/mod, ok = pv active).
+            if has_focus || info.preview_node.is_some() {
+                let dot_col = if sel.is_some() || mod_count > 0 {
+                    pal.accent
+                } else {
+                    pal.ok
+                };
+                hud::fill_rect_argb(
+                    panel,
+                    x + w.saturating_sub(4 * s) / 2,
+                    y + 5 * s,
+                    4 * s,
+                    4 * s,
+                    dot_col,
+                );
+            }
+            let glyph_x = x + w.saturating_sub(char_w) / 2;
+            let ink = if hovered || sel.is_some() {
+                pal.accent
+            } else {
+                pal.ivory
+            };
+            if h >= 80 * s {
+                let letters = ["<", "p", "a", "r", "a", "m"];
+                let step = 10 * s;
+                let total_h = letters.len() as u32 * step;
+                let start_y = y + h.saturating_sub(total_h) / 2;
+                for (i, ch) in letters.iter().enumerate() {
+                    let c = if i == 0 {
+                        ink
+                    } else if hovered {
+                        pal.ivory
+                    } else {
+                        pal.muted
+                    };
+                    hud::draw_text_argb(panel, ch, glyph_x, start_y + i as u32 * step, s, 1, c);
+                }
+            } else {
+                let cy = y + h.saturating_sub(7 * s) / 2;
+                hud::draw_text_argb(panel, "<", glyph_x, cy, s, 1, ink);
+            }
+        } else {
+            hud::fill_rect_argb(panel, x, y, w, 2 * s, border);
+            let lbl = if let Some(id) = sel {
+                let clean = id
+                    .trim_start_matches("grp:")
+                    .trim_start_matches("in:")
+                    .trim_start_matches("out:");
+                format!("^ {clean} · params")
+            } else if mod_count > 0 {
+                format!("^ params ({param_count}) · {mod_count} mod")
+            } else {
+                format!("^ params ({param_count})")
+            };
+            let ink = if hovered || sel.is_some() {
+                pal.accent
+            } else {
+                pal.ivory
+            };
+            let ty = y + h.saturating_sub(7 * s) / 2;
+            let right_x = x + w.saturating_sub(char_w + 6 * s);
+            hud::draw_text_argb(panel, "^", right_x, ty, s, 1, ink);
+            let cols = (right_x.saturating_sub(x + 8 * s) / char_w).max(6) as usize;
+            hud::draw_text_argb(panel, &lbl, x + 6 * s, ty, s, cols, ink);
+        }
+        self.layout.hits.push((rect, HitTarget::ToggleGraphParams));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -238,6 +385,7 @@ impl Inspector {
         pane_y: u32,
         pane_w: u32,
         pane_h: u32,
+        wide: bool,
         s: u32,
     ) {
         let pal = self.theme.palette();
@@ -245,6 +393,23 @@ impl Inspector {
         let char_w = cell_w * s;
         let max_cols = (pane_w / char_w).max(10) as usize;
         let pane_bottom = pane_y.saturating_add(pane_h);
+        let fold_glyph = if wide { ">" } else { "v" };
+        let fold_w = 14 * s;
+        let hdr_h = 13 * s;
+        let fold_x = pane_x + pane_w.saturating_sub(fold_w);
+        self.draw_button(
+            panel,
+            ox,
+            oy,
+            fold_x,
+            pane_y,
+            fold_w,
+            hdr_h,
+            fold_glyph,
+            s,
+            false,
+            HitTarget::ToggleGraphParams,
+        );
 
         let Some(graph) = session.graph() else {
             self.layout.param_total_count = 0;
@@ -252,9 +417,9 @@ impl Inspector {
                 panel,
                 "no scene loaded",
                 pane_x,
-                pane_y + 6 * s,
+                pane_y + 3 * s,
                 s,
-                max_cols,
+                (fold_x.saturating_sub(pane_x + 4 * s) / char_w).max(6) as usize,
                 pal.muted,
             );
             return;
@@ -268,12 +433,11 @@ impl Inspector {
         let mut list_y = pane_y;
         let overrides = session.params();
 
-        // Contextual Header Strip (Node Identity + [pv]/[expand]/[all] OR Scene Params + [reset all])
+        // Contextual Header Strip (Node Identity + [pv]/[expand]/[all]/[>] OR Scene Params + [reset all]/[>])
         let scoped_params: Vec<&entelechy_graph::GraphParam> = if let Some(ref detail) =
             selected_detail
         {
-            let hdr_h = 13 * s;
-            let mut right_edge = pane_x + pane_w;
+            let mut right_edge = fold_x.saturating_sub(3 * s);
 
             let all_w = (3 * cell_w + 8) * s;
             let all_x = right_edge.saturating_sub(all_w);
@@ -404,8 +568,7 @@ impl Inspector {
                 .iter()
                 .filter(|p| overrides.contains_key(&p.name))
                 .count();
-            let hdr_h = 12 * s;
-            let mut right_edge = pane_x + pane_w;
+            let mut right_edge = fold_x.saturating_sub(3 * s);
             if overridden_count > 0 {
                 let rst_w = (9 * cell_w + 8) * s;
                 let rst_x = right_edge.saturating_sub(rst_w);

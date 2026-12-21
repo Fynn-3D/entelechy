@@ -1145,6 +1145,129 @@ fn houdini_graph_tab_selects_node_scopes_params_switches_layouts_and_double_clic
         &info.protocol,
     );
     assert!(insp.graph_split_ratio > sp_before + 0.05);
+
+    // 5. Folding the Parameter Pane to the edge expands the Node Graph canvas in both
+    // wide (right edge rail) and narrow (bottom edge bar) layouts, and clicking the edge
+    // rail restores the full Parameter Pane.
+    assert!(!insp.is_graph_params_collapsed());
+    let cv_before_fold = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| matches!(t, HitTarget::GraphCanvas).then_some(*r))
+        .expect("graph canvas before fold");
+    let fold_btn = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| matches!(t, HitTarget::ToggleGraphParams).then_some(*r))
+        .expect("wide param fold button");
+    assert_eq!(
+        insp.on_mouse_button(
+            (fold_btn.x + 4) as f64,
+            (fold_btn.y + 4) as f64,
+            true,
+            InspectorMouseButton::Left,
+            &mut session,
+            &info.protocol,
+        ),
+        InspectorAction::Consumed
+    );
+    assert!(insp.is_graph_params_collapsed());
+    let _ = insp.render_panel(&session, &info, 1280, 720, 1);
+    let cv_folded_wide = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| matches!(t, HitTarget::GraphCanvas).then_some(*r))
+        .expect("graph canvas folded wide");
+    assert!(
+        cv_folded_wide.w > cv_before_fold.w + 250,
+        "folding param pane to right edge must expand graph canvas width ({} vs {})",
+        cv_folded_wide.w,
+        cv_before_fold.w
+    );
+    let edge_rail = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| matches!(t, HitTarget::ToggleGraphParams).then_some(*r))
+        .expect("collapsed right edge rail");
+    assert!(edge_rail.x > cv_folded_wide.x + cv_folded_wide.w);
+    let _ = insp.on_mouse_button(
+        (edge_rail.x + 4) as f64,
+        (edge_rail.y + 40) as f64,
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &info.protocol,
+    );
+    assert!(!insp.is_graph_params_collapsed());
+
+    // Narrow side dock folds to a horizontal bottom edge bar expanding graph height.
+    insp.set_dock(InspectorDock::Right);
+    let _ = insp.render_panel(&session, &info, 1280, 720, 1);
+    let cv_narrow_open = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| matches!(t, HitTarget::GraphCanvas).then_some(*r))
+        .expect("narrow graph canvas open");
+    // Double-clicking the splitter toggles fold too.
+    let sp_narrow = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| matches!(t, HitTarget::GraphSplitter { wide: false }).then_some(*r))
+        .expect("narrow graph/params splitter");
+    for _ in 0..2 {
+        let _ = insp.on_mouse_button(
+            (sp_narrow.x + 20) as f64,
+            (sp_narrow.y + 2) as f64,
+            true,
+            InspectorMouseButton::Left,
+            &mut session,
+            &info.protocol,
+        );
+        let _ = insp.on_mouse_button(
+            (sp_narrow.x + 20) as f64,
+            (sp_narrow.y + 2) as f64,
+            false,
+            InspectorMouseButton::Left,
+            &mut session,
+            &info.protocol,
+        );
+    }
+    assert!(insp.is_graph_params_collapsed());
+    let _ = insp.render_panel(&session, &info, 1280, 720, 1);
+    let cv_narrow_folded = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| matches!(t, HitTarget::GraphCanvas).then_some(*r))
+        .expect("narrow graph canvas folded");
+    assert!(
+        cv_narrow_folded.h > cv_narrow_open.h + 150,
+        "folding param pane to bottom edge must expand graph canvas height ({} vs {})",
+        cv_narrow_folded.h,
+        cv_narrow_open.h
+    );
+    let bot_bar = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| matches!(t, HitTarget::ToggleGraphParams).then_some(*r))
+        .expect("collapsed bottom edge bar");
+    assert!(bot_bar.y > cv_narrow_folded.y + cv_narrow_folded.h);
+    let _ = insp.on_mouse_button(
+        (bot_bar.x + 20) as f64,
+        (bot_bar.y + 4) as f64,
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &info.protocol,
+    );
+    assert!(!insp.is_graph_params_collapsed());
 }
 
 #[test]

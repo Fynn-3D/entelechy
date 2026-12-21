@@ -2484,6 +2484,10 @@ impl<H: WindowHooks> WindowRunner<H> {
                         self.inspector
                             .open_tab(crate::inspector::InspectorTab::Graph);
                         self.inspector.fit_graph();
+                    } else if raw.eq_ignore_ascii_case("toggle-params") {
+                        self.inspector
+                            .open_tab(crate::inspector::InspectorTab::Graph);
+                        self.inspector.toggle_graph_params();
                     } else if raw.eq_ignore_ascii_case("max")
                         || raw.eq_ignore_ascii_case("maximize")
                         || raw.eq_ignore_ascii_case("full")

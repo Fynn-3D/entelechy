@@ -60,6 +60,8 @@ pub struct Inspector {
     panel_resize: Option<PanelResize>,
     splitter_drag: Option<SplitterDrag>,
     graph_split_ratio: f32,
+    graph_params_collapsed: bool,
+    last_splitter_click: Option<Instant>,
     last_header_click: Option<Instant>,
     last_graph_wheel: Option<Instant>,
     last_win: (u32, u32),
@@ -127,6 +129,8 @@ impl Default for Inspector {
             panel_resize: None,
             splitter_drag: None,
             graph_split_ratio: 0.54,
+            graph_params_collapsed: false,
+            last_splitter_click: None,
             last_header_click: None,
             last_graph_wheel: None,
             last_win: (1280, 720),
@@ -203,6 +207,30 @@ impl Inspector {
         self.theme = next;
         self.bump();
         next
+    }
+
+    /// Whether the Houdini contextual Parameter Pane inside the `GRAPH` tab is
+    /// currently folded to the panel edge so the Node Graph fills the full drawer.
+    pub fn is_graph_params_collapsed(&self) -> bool {
+        self.graph_params_collapsed
+    }
+
+    /// Folds or unfolds the contextual Parameter Pane inside the `GRAPH` tab.
+    pub fn toggle_graph_params(&mut self) {
+        self.set_graph_params_collapsed(!self.graph_params_collapsed);
+    }
+
+    /// Explicitly sets whether the `GRAPH` Parameter Pane is folded to the edge.
+    pub fn set_graph_params_collapsed(&mut self, collapsed: bool) {
+        if self.graph_params_collapsed != collapsed {
+            self.graph_params_collapsed = collapsed;
+            if collapsed {
+                self.param_edit = None;
+                self.scrub = None;
+                self.splitter_drag = None;
+            }
+            self.bump();
+        }
     }
 
     /// Whether the Studio Inspector is currently maximized to fill the window.
