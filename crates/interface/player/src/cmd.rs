@@ -30,6 +30,66 @@ struct CommandSpec {
 
 const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
+        name: "param",
+        usage: "param [name [value]]",
+        summary: "list or live-set declared scene parameters",
+    },
+    CommandSpec {
+        name: "open",
+        usage: "open <path|world.entc|ent://hash|url>",
+        summary: "open a .esn scene, .entc PQ capsule, ent:// hash, URL, or replay",
+    },
+    CommandSpec {
+        name: "debug",
+        usage: "debug",
+        summary: "open unified Inspector DEBUG tab (telemetry, preview, pen, stage)",
+    },
+    CommandSpec {
+        name: "serve",
+        usage: "serve [host:port|port]",
+        summary: "start local Creation Protocol / MCP listener (default 127.0.0.1:7788)",
+    },
+    CommandSpec {
+        name: "trust",
+        usage: "trust",
+        summary: "inspect Post-Quantum capsule signature, WorldHash, capabilities, and sandbox",
+    },
+    CommandSpec {
+        name: "mem",
+        usage: "mem",
+        summary: "show Host, GPU, and Multiverse CoW memory map",
+    },
+    CommandSpec {
+        name: "pause",
+        usage: "pause",
+        summary: "toggle scene clock pause (f8)",
+    },
+    CommandSpec {
+        name: "reset",
+        usage: "reset",
+        summary: "reset committed <~ state on active universe (f5)",
+    },
+    CommandSpec {
+        name: "pen",
+        usage: "pen [on|off|undo|clear|all|color]",
+        summary: "toggle native Atom Pen viewport annotations (f4)",
+    },
+    CommandSpec {
+        name: "inspector",
+        usage: "inspector [params|debug|proto|cmd]",
+        summary: "toggle or jump to the collapsible Studio Inspector drawer (f12)",
+    },
+    CommandSpec {
+        name: "fork",
+        usage: "fork [name] [from] [k=v...]",
+        summary: "CoW-fork a universe, or fork a PQ capsule into a live editable world",
+    },
+    CommandSpec {
+        name: "capsule",
+        usage: "capsule <out.entc> <key.pqkey> [title]",
+        summary: "sign active world into a PQ .entc capsule (auto-links fork parent + IR proofs)",
+    },
+    CommandSpec {
         name: "ls",
         usage: "ls [prefix]",
         summary: "list all universes with page, frame, hash, and sleep state",
@@ -38,11 +98,6 @@ const COMMANDS: &[CommandSpec] = &[
         name: "focus",
         usage: "focus <branch|slot>",
         summary: "jump to a universe (auto-flips stage page if off-screen)",
-    },
-    CommandSpec {
-        name: "fork",
-        usage: "fork [name] [from] [k=v...]",
-        summary: "CoW-fork a universe, or fork a PQ capsule into a live editable world",
     },
     CommandSpec {
         name: "spawn",
@@ -125,61 +180,6 @@ const COMMANDS: &[CommandSpec] = &[
         summary: "inspect multiverse DAG nodes and CoW sharing ratio",
     },
     CommandSpec {
-        name: "param",
-        usage: "param [name [value]]",
-        summary: "list or live-set declared scene parameters",
-    },
-    CommandSpec {
-        name: "mem",
-        usage: "mem",
-        summary: "show Host, GPU, and Multiverse CoW memory map",
-    },
-    CommandSpec {
-        name: "open",
-        usage: "open <path|world.entc|ent://hash|url>",
-        summary: "open a .esn scene, .entc PQ capsule, ent:// hash, URL, or replay",
-    },
-    CommandSpec {
-        name: "trust",
-        usage: "trust",
-        summary: "inspect Post-Quantum capsule signature, WorldHash, capabilities, and sandbox",
-    },
-    CommandSpec {
-        name: "capsule",
-        usage: "capsule <out.entc> <key.pqkey> [title]",
-        summary: "sign active world into a PQ .entc capsule (auto-links fork parent + IR proofs)",
-    },
-    CommandSpec {
-        name: "pause",
-        usage: "pause",
-        summary: "toggle scene clock pause (f8)",
-    },
-    CommandSpec {
-        name: "reset",
-        usage: "reset",
-        summary: "reset committed <~ state on active universe (f5)",
-    },
-    CommandSpec {
-        name: "debug",
-        usage: "debug",
-        summary: "open the unified Inspector DEBUG tab (upgraded F10 telemetry, preview, pen, stage)",
-    },
-    CommandSpec {
-        name: "pen",
-        usage: "pen [on|off|undo|clear|all|color]",
-        summary: "toggle native Atom Pen viewport annotations (f4)",
-    },
-    CommandSpec {
-        name: "serve",
-        usage: "serve [host:port|port]",
-        summary: "start local Creation Protocol / MCP listener (default 127.0.0.1:7788)",
-    },
-    CommandSpec {
-        name: "inspector",
-        usage: "inspector [params|debug|proto|cmd]",
-        summary: "toggle or jump to the collapsible Studio Inspector drawer (f12)",
-    },
-    CommandSpec {
         name: "help",
         usage: "help [command]",
         summary: "show command palette reference",
@@ -228,6 +228,22 @@ pub struct ConsoleExecution {
     pub lines: Vec<(String, bool)>,
     /// Any host-level side effect that `WindowRunner` should execute next.
     pub outcome: CommandOutcome,
+}
+
+/// One live command or argument completion suggestion shared with the Inspector
+/// `CMD` console.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommandSuggestion {
+    /// Left-aligned command usage, argument name, or JSON template.
+    pub primary: String,
+    /// Right-aligned concise summary or live value hint.
+    pub detail: String,
+    /// Text inserted into the input box on `Tab` / click.
+    pub completion: Option<String>,
+    /// Command executed immediately when clicked or submitted with empty input.
+    pub quick_exec: Option<String>,
+    /// Whether this item represents an active branch or overridden parameter.
+    pub active: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -776,17 +792,32 @@ impl CommandPalette {
         }
     }
 
-    /// Computes a tab completion for `input` using the live command and scene
-    /// suggestion table (shared with the Inspector `CMD` console).
-    pub fn complete_input(&self, input: &str, session: &Session) -> Option<String> {
-        let mut probe = Self {
+    /// Returns live command, argument, branch, parameter, or JSON protocol
+    /// suggestions matching `input` against `session`.
+    pub fn suggest(&self, input: &str, session: &Session) -> Vec<CommandSuggestion> {
+        let probe = Self {
             input: input.to_owned(),
             ..Self::default()
         };
-        let rows = probe.suggestions(session);
-        let first = rows.first()?;
-        probe.input.clear();
-        first.completion.clone()
+        probe
+            .suggestions(session)
+            .into_iter()
+            .map(|r| CommandSuggestion {
+                primary: r.primary,
+                detail: r.detail,
+                completion: r.completion,
+                quick_exec: r.quick_exec,
+                active: r.active,
+            })
+            .collect()
+    }
+
+    /// Computes a tab completion for `input` using the live command and scene
+    /// suggestion table (shared with the Inspector `CMD` console).
+    pub fn complete_input(&self, input: &str, session: &Session) -> Option<String> {
+        self.suggest(input, session)
+            .into_iter()
+            .find_map(|row| row.completion)
     }
 
     /// Renders the active command bar panel, or active toast pill if closed.
@@ -889,6 +920,46 @@ impl CommandPalette {
     }
 
     fn suggestions(&self, session: &Session) -> Vec<PaletteRow> {
+        let raw_trimmed = self.input.trim_start();
+        // Raw JSON Creation Protocol templates when typing `{...}`.
+        if raw_trimmed.starts_with('{') {
+            const JSON_TEMPLATES: &[(&str, &str)] = &[
+                (r#"{"op":"status"}"#, "session, gpu timings & memory"),
+                (r#"{"op":"graph"}"#, "nodes, ports & declared params"),
+                (r#"{"op":"kernels"}"#, "published kernel generations"),
+                (
+                    r#"{"op":"evaluate","measure":true}"#,
+                    "measure per-node gpu ms",
+                ),
+                (
+                    r#"{"op":"attention","probe":true}"#,
+                    "probe viewport focus & pixel",
+                ),
+                (r#"{"op":"document","list":true}"#, "list scene documents"),
+                (
+                    r#"{"op":"param","name":"","value":0}"#,
+                    "set a declared param",
+                ),
+            ];
+            let needle = raw_trimmed.to_ascii_lowercase();
+            let mut out = Vec::new();
+            for (tpl, summary) in JSON_TEMPLATES {
+                if needle == "{"
+                    || tpl.to_ascii_lowercase().contains(&needle)
+                    || summary.to_ascii_lowercase().contains(&needle)
+                {
+                    out.push(PaletteRow {
+                        primary: (*tpl).to_owned(),
+                        detail: (*summary).to_owned(),
+                        completion: Some((*tpl).to_owned()),
+                        quick_exec: (!tpl.contains(r#""name":"""#)).then(|| (*tpl).to_owned()),
+                        active: false,
+                    });
+                }
+            }
+            return out;
+        }
+
         let raw = self.input.trim_start_matches(':');
         let trimmed_start = raw.trim_start();
         let has_space = trimmed_start.contains(char::is_whitespace);
@@ -924,20 +995,30 @@ impl CommandPalette {
                     primary: spec.usage.to_owned(),
                     detail: spec.summary.to_owned(),
                     completion: Some(command_completion(spec.name)),
-                    quick_exec: None,
+                    quick_exec: is_zero_arg_command(spec.name).then(|| spec.name.to_owned()),
                     active: false,
                 });
             }
             return out;
         }
 
-        // Single token (no space yet): match both branches (instant jump!) and commands.
+        // Single token (no space yet): prefix matches first, then substring matches.
         if !has_space {
             let needle = trimmed_start.to_ascii_lowercase();
-            let mut out = Vec::new();
+            let mut prefix_out = Vec::new();
+            let mut fuzzy_out = Vec::new();
             for (name, detail, is_focused) in &branches {
-                if name.to_ascii_lowercase().contains(&needle) {
-                    out.push(PaletteRow {
+                let low = name.to_ascii_lowercase();
+                if low.starts_with(&needle) {
+                    prefix_out.push(PaletteRow {
+                        primary: format!("focus {name}"),
+                        detail: detail.clone(),
+                        completion: Some(format!("focus {name}")),
+                        quick_exec: Some(format!("focus {name}")),
+                        active: *is_focused,
+                    });
+                } else if low.contains(&needle) {
+                    fuzzy_out.push(PaletteRow {
                         primary: format!("focus {name}"),
                         detail: detail.clone(),
                         completion: Some(format!("focus {name}")),
@@ -947,20 +1028,23 @@ impl CommandPalette {
                 }
             }
             for spec in COMMANDS {
-                if spec.name.starts_with(&needle)
-                    || spec.usage.to_ascii_lowercase().contains(&needle)
+                let row = PaletteRow {
+                    primary: spec.usage.to_owned(),
+                    detail: spec.summary.to_owned(),
+                    completion: Some(command_completion(spec.name)),
+                    quick_exec: is_zero_arg_command(spec.name).then(|| spec.name.to_owned()),
+                    active: false,
+                };
+                if spec.name.starts_with(&needle) {
+                    prefix_out.push(row);
+                } else if spec.usage.to_ascii_lowercase().contains(&needle)
                     || spec.summary.to_ascii_lowercase().contains(&needle)
                 {
-                    out.push(PaletteRow {
-                        primary: spec.usage.to_owned(),
-                        detail: spec.summary.to_owned(),
-                        completion: Some(command_completion(spec.name)),
-                        quick_exec: None,
-                        active: false,
-                    });
+                    fuzzy_out.push(row);
                 }
             }
-            return out;
+            prefix_out.extend(fuzzy_out);
+            return prefix_out;
         }
 
         // Argument-aware completion after command name.
@@ -983,6 +1067,8 @@ impl CommandPalette {
         match cmd.as_str() {
             "focus" | "checkout" | "co" | "drop" | "rm" | "merge" | "diff" | "sleep" | "save"
             | "step" => {
+                let safe_quick =
+                    matches!(cmd.as_str(), "focus" | "checkout" | "co" | "sleep" | "diff");
                 let mut out = Vec::new();
                 if cmd == "step" && "all".starts_with(&needle) && prefix_tokens.len() == 1 {
                     out.push(PaletteRow {
@@ -1000,18 +1086,19 @@ impl CommandPalette {
                         } else {
                             format!("{base} {name}")
                         };
+                        let quick_exec = safe_quick.then(|| comp.clone());
                         out.push(PaletteRow {
                             primary: name.clone(),
                             detail: detail.clone(),
                             completion: Some(comp),
-                            quick_exec: None,
+                            quick_exec,
                             active: *is_focused,
                         });
                     }
                 }
                 out
             }
-            "pen" => [
+            "pen" if prefix_tokens.len() == 1 => [
                 ("on", "arm Atom Pen mode (f4)"),
                 ("off", "disarm Atom Pen, keep strokes"),
                 ("undo", "remove latest stroke on active universe"),
@@ -1048,7 +1135,7 @@ impl CommandPalette {
                         primary: format!("layout {opt}"),
                         detail: detail.to_owned(),
                         completion: Some(format!("layout {opt}")),
-                        quick_exec: None,
+                        quick_exec: Some(format!("layout {opt}")),
                         active: false,
                     }
                 })
@@ -1062,7 +1149,7 @@ impl CommandPalette {
                             primary: format!("page {opt}"),
                             detail: detail.to_owned(),
                             completion: Some(format!("page {opt}")),
-                            quick_exec: None,
+                            quick_exec: Some(format!("page {opt}")),
                             active: false,
                         });
                     }
@@ -1074,7 +1161,7 @@ impl CommandPalette {
                             primary: format!("page {p}"),
                             detail: format!("jump to page {p}/{}", stage.total_pages),
                             completion: Some(format!("page {p}")),
-                            quick_exec: None,
+                            quick_exec: Some(format!("page {p}")),
                             active: p == stage.page + 1,
                         });
                     }
@@ -1084,21 +1171,26 @@ impl CommandPalette {
             "stage" => {
                 let mut out = Vec::new();
                 if prefix_tokens.len() == 1 {
-                    for (sub, detail, comp) in [
-                        ("all", "mount all universes across pages", "stage all"),
-                        ("add", "append a branch to stage", "stage add "),
-                        ("rm", "remove a branch from stage", "stage rm "),
-                        ("focus", "focus a branch on stage", "stage focus "),
-                        ("live", "run unfocused tiles live", "stage live"),
-                        ("frozen", "hold unfocused tiles frozen", "stage frozen"),
-                        ("clear", "return to single universe", "stage clear"),
+                    for (sub, detail, comp, quick) in [
+                        ("all", "mount all universes across pages", "stage all", true),
+                        ("add", "append a branch to stage", "stage add ", false),
+                        ("rm", "remove a branch from stage", "stage rm ", false),
+                        ("focus", "focus a branch on stage", "stage focus ", false),
+                        ("live", "run unfocused tiles live", "stage live", true),
+                        (
+                            "frozen",
+                            "hold unfocused tiles frozen",
+                            "stage frozen",
+                            true,
+                        ),
+                        ("clear", "return to single universe", "stage clear", true),
                     ] {
                         if sub.starts_with(&needle) {
                             out.push(PaletteRow {
                                 primary: format!("stage {sub}"),
                                 detail: detail.to_owned(),
                                 completion: Some(comp.to_owned()),
-                                quick_exec: None,
+                                quick_exec: quick.then(|| comp.to_owned()),
                                 active: false,
                             });
                         }
@@ -1116,7 +1208,7 @@ impl CommandPalette {
                                 primary: format!("stage {ns}"),
                                 detail: "mount every branch in namespace".to_owned(),
                                 completion: Some(format!("stage {ns}")),
-                                quick_exec: None,
+                                quick_exec: Some(format!("stage {ns}")),
                                 active: false,
                             });
                         }
@@ -1135,21 +1227,111 @@ impl CommandPalette {
                 }
                 out
             }
+            "inspector" | "studio" => {
+                const TABS: &[(&str, &str)] = &[
+                    ("params", "live scene parameters"),
+                    ("debug", "upgraded F10 telemetry, preview, pen & stage"),
+                    ("proto", "live Creation Protocol / MCP stream"),
+                    ("cmd", "persistent command & JSON console"),
+                ];
+                TABS.iter()
+                    .filter(|(t, _)| t.starts_with(&needle))
+                    .map(|(t, d)| PaletteRow {
+                        primary: format!("inspector {t}"),
+                        detail: (*d).to_owned(),
+                        completion: Some(format!("inspector {t}")),
+                        quick_exec: Some(format!("inspector {t}")),
+                        active: false,
+                    })
+                    .collect()
+            }
+            "serve" | "listen" | "mcp" => {
+                const PORTS: &[(&str, &str)] = &[
+                    ("7788", "default local TCP/WS Creation Protocol port"),
+                    ("127.0.0.1:7788", "explicit loopback bind"),
+                    ("127.0.0.1:0", "auto-pick free ephemeral port"),
+                ];
+                PORTS
+                    .iter()
+                    .filter(|(p, _)| p.contains(&needle))
+                    .map(|(p, d)| PaletteRow {
+                        primary: format!("serve {p}"),
+                        detail: (*d).to_owned(),
+                        completion: Some(format!("serve {p}")),
+                        quick_exec: Some(format!("serve {p}")),
+                        active: false,
+                    })
+                    .collect()
+            }
+            "help" if prefix_tokens.len() == 1 => COMMANDS
+                .iter()
+                .filter(|s| s.name.starts_with(&needle) || s.summary.contains(&needle))
+                .map(|s| PaletteRow {
+                    primary: format!("help {}", s.name),
+                    detail: s.summary.to_owned(),
+                    completion: Some(format!("help {}", s.name)),
+                    quick_exec: Some(format!("help {}", s.name)),
+                    active: false,
+                })
+                .collect(),
             "param" => {
                 let mut out = Vec::new();
                 if let Some(graph) = session.graph() {
                     let overrides = session.params();
-                    for p in &graph.params {
-                        if p.name.to_ascii_lowercase().contains(&needle) {
+                    if prefix_tokens.len() >= 2 {
+                        let target = prefix_tokens[1].as_str();
+                        if let Some(p) = graph.params.iter().find(|p| p.name == target) {
+                            let cur = overrides.get(&p.name).unwrap_or(&p.default);
+                            if matches!(p.default, Value::Bool(_)) {
+                                for opt in ["true", "false"] {
+                                    if opt.starts_with(&needle) {
+                                        let is_cur = format!("{cur}") == opt;
+                                        out.push(PaletteRow {
+                                            primary: format!("param {} {opt}", p.name),
+                                            detail: if is_cur {
+                                                "Bool · current".to_owned()
+                                            } else {
+                                                "Bool".to_owned()
+                                            },
+                                            completion: Some(format!("param {} {opt}", p.name)),
+                                            quick_exec: Some(format!("param {} {opt}", p.name)),
+                                            active: is_cur,
+                                        });
+                                    }
+                                }
+                            } else {
+                                let def_str = format!("{}", p.default);
+                                let cur_str = format!("{cur}");
+                                out.push(PaletteRow {
+                                    primary: format!("param {} {def_str}", p.name),
+                                    detail: format!("{} · default (cur {cur_str})", p.ty),
+                                    completion: Some(format!("param {} {def_str}", p.name)),
+                                    quick_exec: Some(format!("param {} {def_str}", p.name)),
+                                    active: overrides.contains_key(&p.name),
+                                });
+                            }
+                        }
+                    } else {
+                        let mut prefix_rows = Vec::new();
+                        let mut fuzzy_rows = Vec::new();
+                        for p in &graph.params {
+                            let low = p.name.to_ascii_lowercase();
                             let val = overrides.get(&p.name).unwrap_or(&p.default);
-                            out.push(PaletteRow {
+                            let row = PaletteRow {
                                 primary: p.name.clone(),
                                 detail: format!("{} = {val}", p.ty),
                                 completion: Some(format!("param {} ", p.name)),
                                 quick_exec: None,
                                 active: overrides.contains_key(&p.name),
-                            });
+                            };
+                            if low.starts_with(&needle) {
+                                prefix_rows.push(row);
+                            } else if low.contains(&needle) {
+                                fuzzy_rows.push(row);
+                            }
                         }
+                        prefix_rows.extend(fuzzy_rows);
+                        out = prefix_rows;
                     }
                 }
                 out
@@ -2263,6 +2445,24 @@ enum DispatchResult {
     StartServe(Option<String>),
     Inspector(Option<String>),
     Quit,
+}
+
+fn is_zero_arg_command(name: &str) -> bool {
+    matches!(
+        name,
+        "ls" | "tree"
+            | "grid"
+            | "live"
+            | "frozen"
+            | "mem"
+            | "pause"
+            | "reset"
+            | "debug"
+            | "trust"
+            | "serve"
+            | "help"
+            | "quit"
+    )
 }
 
 fn command_completion(name: &str) -> String {

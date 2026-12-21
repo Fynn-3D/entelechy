@@ -279,7 +279,10 @@ enum HitTarget {
     },
     ParamEditBox,
     CmdInputBox,
+    CmdHelp,
     CmdClear,
+    CmdLogArea,
+    CmdSuggestionRow(usize),
     DrawerBody,
 }
 
@@ -293,6 +296,7 @@ struct InspectorLayout {
     visible_debug_nodes: usize,
     visible_protocol_rows: usize,
     visible_cmd_lines: usize,
+    visible_cmd_suggestions: usize,
 }
 
 impl InspectorLayout {
@@ -353,6 +357,10 @@ pub struct Inspector {
     cmd_history_pos: Option<usize>,
     cmd_lines: VecDeque<ConsoleLine>,
     cmd_scroll_from_bottom: usize,
+    cmd_selected: usize,
+    cmd_suggest_scroll: usize,
+    cmd_navigated: bool,
+    cmd_suggestions: Vec<crate::cmd::CommandSuggestion>,
 }
 
 impl Default for Inspector {
@@ -360,7 +368,7 @@ impl Default for Inspector {
         let mut lines = VecDeque::with_capacity(MAX_CONSOLE_LINES);
         lines.push_back(ConsoleLine {
             kind: ConsoleLineKind::Info,
-            text: "studio console · type cmd (help, trust, param, serve, debug) or {\"op\":\"status\"}"
+            text: "studio console · pick below, tab complete, or type {\"op\":\"status\"}"
                 .to_owned(),
         });
         Self {
@@ -387,6 +395,10 @@ impl Default for Inspector {
             cmd_history_pos: None,
             cmd_lines: lines,
             cmd_scroll_from_bottom: 0,
+            cmd_selected: 0,
+            cmd_suggest_scroll: 0,
+            cmd_navigated: false,
+            cmd_suggestions: Vec::new(),
         }
     }
 }
@@ -506,6 +518,10 @@ impl Inspector {
         self.scrub = None;
         self.param_edit = None;
         self.param_ai_touch.clear();
+        self.cmd_selected = 0;
+        self.cmd_suggest_scroll = 0;
+        self.cmd_navigated = false;
+        self.cmd_suggestions.clear();
         self.bump();
     }
 
@@ -699,7 +715,15 @@ impl Inspector {
             self.param_edit = None;
             self.bump();
         }
-        if !matches!(target, HitTarget::CmdInputBox) && self.cmd_focused {
+        if !matches!(
+            target,
+            HitTarget::CmdInputBox
+                | HitTarget::CmdSuggestionRow(_)
+                | HitTarget::CmdHelp
+                | HitTarget::CmdClear
+                | HitTarget::CmdLogArea
+        ) && self.cmd_focused
+        {
             self.cmd_focused = false;
             self.bump();
         }
@@ -795,14 +819,83 @@ impl Inspector {
                 self.bump();
                 InspectorAction::Consumed
             }
+            HitTarget::CmdHelp => {
+                self.cmd_focused = true;
+                self.submit_cmd_line("help".to_owned())
+            }
             HitTarget::CmdClear => {
                 self.cmd_lines.clear();
                 self.cmd_scroll_from_bottom = 0;
+                self.cmd_focused = true;
                 self.bump();
                 InspectorAction::Consumed
             }
+            HitTarget::CmdLogArea => {
+                self.cmd_focused = true;
+                self.bump();
+                InspectorAction::Consumed
+            }
+            HitTarget::CmdSuggestionRow(idx) => {
+                self.cmd_focused = true;
+                if let Some(sug) = self.cmd_suggestions.get(idx).cloned() {
+                    self.apply_cmd_suggestion(&sug, true)
+                } else {
+                    self.bump();
+                    InspectorAction::Consumed
+                }
+            }
             HitTarget::DrawerBody => InspectorAction::Consumed,
         }
+    }
+
+    fn reset_cmd_selection(&mut self) {
+        self.cmd_selected = 0;
+        self.cmd_suggest_scroll = 0;
+        self.cmd_navigated = false;
+    }
+
+    fn submit_cmd_line(&mut self, raw: String) -> InspectorAction {
+        let line = raw.trim().to_owned();
+        self.cmd_input.clear();
+        self.cmd_cursor = 0;
+        self.cmd_history_pos = None;
+        self.reset_cmd_selection();
+        self.bump();
+        if line.is_empty() {
+            return InspectorAction::Consumed;
+        }
+        if self.cmd_history.last().map(String::as_str) != Some(line.as_str()) {
+            self.cmd_history.push(line.clone());
+            if self.cmd_history.len() > MAX_CMD_HISTORY {
+                self.cmd_history.remove(0);
+            }
+        }
+        let echo = if line.starts_with('{') || line.starts_with(':') {
+            line.clone()
+        } else {
+            format!(": {line}")
+        };
+        self.push_console_line(ConsoleLineKind::Prompt, echo);
+        InspectorAction::SubmitCommand(line)
+    }
+
+    fn apply_cmd_suggestion(
+        &mut self,
+        sug: &crate::cmd::CommandSuggestion,
+        execute_quick: bool,
+    ) -> InspectorAction {
+        if execute_quick && let Some(exec) = &sug.quick_exec {
+            return self.submit_cmd_line(exec.clone());
+        }
+        if let Some(comp) = &sug.completion {
+            self.cmd_input = comp.clone();
+            self.cmd_cursor = self.cmd_input.chars().count();
+            self.cmd_history_pos = None;
+            self.reset_cmd_selection();
+            self.cmd_focused = true;
+            self.bump();
+        }
+        InspectorAction::Consumed
     }
 
     /// Handles mouse wheel scrolling when the pointer is over the Inspector.
@@ -873,12 +966,24 @@ impl Inspector {
                 self.bump();
             }
             InspectorTab::Cmd => {
-                let total = self.cmd_lines.len();
-                let max_scroll = total.saturating_sub(self.layout.visible_cmd_lines.max(1));
-                if steps > 0 {
-                    self.cmd_scroll_from_bottom = (self.cmd_scroll_from_bottom + 2).min(max_scroll);
+                if matches!(self.layout.hit_test(ux, uy), Some(HitTarget::CmdLogArea)) {
+                    let total = self.cmd_lines.len();
+                    let max_scroll = total.saturating_sub(self.layout.visible_cmd_lines.max(1));
+                    if steps > 0 {
+                        self.cmd_scroll_from_bottom =
+                            (self.cmd_scroll_from_bottom + 2).min(max_scroll);
+                    } else {
+                        self.cmd_scroll_from_bottom = self.cmd_scroll_from_bottom.saturating_sub(2);
+                    }
                 } else {
-                    self.cmd_scroll_from_bottom = self.cmd_scroll_from_bottom.saturating_sub(2);
+                    let total = self.cmd_suggestions.len();
+                    let max_scroll =
+                        total.saturating_sub(self.layout.visible_cmd_suggestions.max(1));
+                    if steps > 0 {
+                        self.cmd_suggest_scroll = self.cmd_suggest_scroll.saturating_sub(1);
+                    } else {
+                        self.cmd_suggest_scroll = (self.cmd_suggest_scroll + 1).min(max_scroll);
+                    }
                 }
                 self.bump();
             }
@@ -911,47 +1016,41 @@ impl Inspector {
                 InspectorAction::Consumed
             }
             "Enter" => {
-                let line = self.cmd_input.trim().to_owned();
-                self.cmd_input.clear();
-                self.cmd_cursor = 0;
-                self.cmd_history_pos = None;
-                self.bump();
-                if line.is_empty() {
+                let suggestions = cmd_palette.suggest(&self.cmd_input, session);
+                let sel = self.cmd_selected.min(suggestions.len().saturating_sub(1));
+                if self.cmd_input.trim().is_empty() {
+                    if let Some(sug) = suggestions.get(sel) {
+                        return self.apply_cmd_suggestion(sug, true);
+                    }
                     return InspectorAction::Consumed;
                 }
-                if self.cmd_history.last().map(String::as_str) != Some(line.as_str()) {
-                    self.cmd_history.push(line.clone());
-                    if self.cmd_history.len() > MAX_CMD_HISTORY {
-                        self.cmd_history.remove(0);
-                    }
+                if self.cmd_navigated
+                    && let Some(sug) = suggestions.get(sel)
+                {
+                    return self.apply_cmd_suggestion(sug, true);
                 }
-                let echo = if line.starts_with('{') || line.starts_with(':') {
-                    line.clone()
-                } else {
-                    format!(": {line}")
-                };
-                self.push_console_line(ConsoleLineKind::Prompt, echo);
-                InspectorAction::SubmitCommand(line)
+                let line = self.cmd_input.clone();
+                self.submit_cmd_line(line)
             }
             "Tab" => {
-                if !self.cmd_input.trim_start().starts_with('{')
-                    && let Some(comp) = cmd_palette.complete_input(&self.cmd_input, session)
-                {
-                    self.cmd_input = comp;
-                    self.cmd_cursor = self.cmd_input.chars().count();
-                    self.bump();
+                let suggestions = cmd_palette.suggest(&self.cmd_input, session);
+                let sel = self.cmd_selected.min(suggestions.len().saturating_sub(1));
+                if let Some(sug) = suggestions.get(sel).or_else(|| suggestions.first()) {
+                    return self.apply_cmd_suggestion(sug, false);
                 }
                 InspectorAction::Consumed
             }
             "Backspace" => {
                 backspace_at(&mut self.cmd_input, &mut self.cmd_cursor);
                 self.cmd_history_pos = None;
+                self.reset_cmd_selection();
                 self.bump();
                 InspectorAction::Consumed
             }
             "Delete" => {
                 delete_at(&mut self.cmd_input, self.cmd_cursor);
                 self.cmd_history_pos = None;
+                self.reset_cmd_selection();
                 self.bump();
                 InspectorAction::Consumed
             }
@@ -961,7 +1060,18 @@ impl Inspector {
                 InspectorAction::Consumed
             }
             "ArrowRight" => {
-                self.cmd_cursor = (self.cmd_cursor + 1).min(self.cmd_input.chars().count());
+                let len = self.cmd_input.chars().count();
+                if self.cmd_cursor == len && !self.cmd_input.is_empty() {
+                    let suggestions = cmd_palette.suggest(&self.cmd_input, session);
+                    let sel = self.cmd_selected.min(suggestions.len().saturating_sub(1));
+                    if let Some(sug) = suggestions.get(sel)
+                        && let Some(comp) = &sug.completion
+                        && ghost_suffix(&self.cmd_input, comp).is_some()
+                    {
+                        return self.apply_cmd_suggestion(sug, false);
+                    }
+                }
+                self.cmd_cursor = (self.cmd_cursor + 1).min(len);
                 self.bump();
                 InspectorAction::Consumed
             }
@@ -976,15 +1086,41 @@ impl Inspector {
                 InspectorAction::Consumed
             }
             "ArrowUp" => {
-                if !self.cmd_history.is_empty() {
-                    let next = match self.cmd_history_pos {
-                        None => self.cmd_history.len() - 1,
-                        Some(0) => 0,
-                        Some(i) => i - 1,
-                    };
+                if let Some(pos) = self.cmd_history_pos {
+                    let next = pos.saturating_sub(1);
                     self.cmd_history_pos = Some(next);
                     self.cmd_input = self.cmd_history[next].clone();
                     self.cmd_cursor = self.cmd_input.chars().count();
+                    self.reset_cmd_selection();
+                    self.bump();
+                    return InspectorAction::Consumed;
+                }
+                let suggestions = cmd_palette.suggest(&self.cmd_input, session);
+                if (suggestions.is_empty()
+                    || (self.cmd_input.is_empty() && self.cmd_selected == 0 && !self.cmd_navigated))
+                    && !self.cmd_history.is_empty()
+                {
+                    let last = self.cmd_history.len() - 1;
+                    self.cmd_history_pos = Some(last);
+                    self.cmd_input = self.cmd_history[last].clone();
+                    self.cmd_cursor = self.cmd_input.chars().count();
+                    self.reset_cmd_selection();
+                    self.bump();
+                    return InspectorAction::Consumed;
+                }
+                if !suggestions.is_empty() {
+                    let vis = self.layout.visible_cmd_suggestions.max(1);
+                    if self.cmd_selected > 0 {
+                        self.cmd_selected -= 1;
+                        if self.cmd_selected < self.cmd_suggest_scroll {
+                            self.cmd_suggest_scroll = self.cmd_selected;
+                        }
+                    } else {
+                        self.cmd_selected = suggestions.len() - 1;
+                        self.cmd_suggest_scroll = self.cmd_selected.saturating_sub(vis - 1);
+                    }
+                    self.cmd_navigated = true;
+                    self.cmd_suggestions = suggestions;
                     self.bump();
                 }
                 InspectorAction::Consumed
@@ -1000,6 +1136,24 @@ impl Inspector {
                         self.cmd_input.clear();
                     }
                     self.cmd_cursor = self.cmd_input.chars().count();
+                    self.reset_cmd_selection();
+                    self.bump();
+                    return InspectorAction::Consumed;
+                }
+                let suggestions = cmd_palette.suggest(&self.cmd_input, session);
+                if !suggestions.is_empty() {
+                    let vis = self.layout.visible_cmd_suggestions.max(1);
+                    if self.cmd_selected + 1 < suggestions.len() {
+                        self.cmd_selected += 1;
+                        if self.cmd_selected >= self.cmd_suggest_scroll + vis {
+                            self.cmd_suggest_scroll = self.cmd_selected + 1 - vis;
+                        }
+                    } else {
+                        self.cmd_selected = 0;
+                        self.cmd_suggest_scroll = 0;
+                    }
+                    self.cmd_navigated = true;
+                    self.cmd_suggestions = suggestions;
                     self.bump();
                 }
                 InspectorAction::Consumed
@@ -1008,6 +1162,7 @@ impl Inspector {
                 self.cmd_input.clear();
                 self.cmd_cursor = 0;
                 self.cmd_history_pos = None;
+                self.reset_cmd_selection();
                 self.bump();
                 InspectorAction::Consumed
             }
@@ -1016,6 +1171,7 @@ impl Inspector {
                     let single_line = pasted.replace(['\r', '\n'], " ");
                     insert_at(&mut self.cmd_input, &mut self.cmd_cursor, &single_line);
                     self.cmd_history_pos = None;
+                    self.reset_cmd_selection();
                     self.bump();
                 }
                 InspectorAction::Consumed
@@ -1024,6 +1180,7 @@ impl Inspector {
                 if let Some(typed) = text {
                     insert_at(&mut self.cmd_input, &mut self.cmd_cursor, typed);
                     self.cmd_history_pos = None;
+                    self.reset_cmd_selection();
                     self.bump();
                 }
                 InspectorAction::Consumed
@@ -1042,6 +1199,7 @@ impl Inspector {
         if self.open && self.cmd_focused {
             insert_at(&mut self.cmd_input, &mut self.cmd_cursor, text);
             self.cmd_history_pos = None;
+            self.reset_cmd_selection();
             self.bump();
             return true;
         }
@@ -1553,7 +1711,7 @@ impl Inspector {
                 self.render_protocol_tab(&mut panel, info, ox, oy, body_y, body_h, width, s);
             }
             InspectorTab::Cmd => {
-                self.render_cmd_tab(&mut panel, ox, oy, body_y, body_h, width, s);
+                self.render_cmd_tab(&mut panel, session, ox, oy, body_y, body_h, width, s);
             }
         }
 
@@ -1580,9 +1738,9 @@ impl Inspector {
             InspectorTab::Protocol => "click row inspect · wheel scroll · f12 hide",
             InspectorTab::Cmd => {
                 if self.cmd_focused {
-                    "enter run · tab complete · up/down hist · esc scene"
+                    "enter run · tab/right fill · up/dn pick · esc scene"
                 } else {
-                    "click input to type cmd or json · f12 hide"
+                    "click command or input · cmd+k focus · f12 hide"
                 }
             }
         };
@@ -2738,6 +2896,7 @@ impl Inspector {
     fn render_cmd_tab(
         &mut self,
         panel: &mut hud::Panel,
+        session: &Session,
         ox: u32,
         oy: u32,
         body_y: u32,
@@ -2750,9 +2909,35 @@ impl Inspector {
         let pad_x = 10 * s;
         let inner_w = width.saturating_sub(pad_x * 2);
 
+        // Refresh live command / argument / JSON suggestions against current session.
+        self.cmd_suggestions =
+            crate::cmd::CommandPalette::default().suggest(&self.cmd_input, session);
+        if self.cmd_suggestions.is_empty() {
+            self.cmd_selected = 0;
+            self.cmd_suggest_scroll = 0;
+        } else {
+            self.cmd_selected = self.cmd_selected.min(self.cmd_suggestions.len() - 1);
+        }
+
+        // ---- Top console micro-toolbar ----
         let bar_y = body_y + 4 * s;
         let clear_w = (5 * cell_w + 8) * s;
+        let help_w = (4 * cell_w + 8) * s;
         let clear_x = pad_x + inner_w.saturating_sub(clear_w);
+        let help_x = clear_x.saturating_sub(help_w + 4 * s);
+        self.draw_button(
+            panel,
+            ox,
+            oy,
+            help_x,
+            bar_y,
+            help_w,
+            11 * s,
+            "help",
+            s,
+            false,
+            HitTarget::CmdHelp,
+        );
         self.draw_button(
             panel,
             ox,
@@ -2766,34 +2951,66 @@ impl Inspector {
             false,
             HitTarget::CmdClear,
         );
-        let hint_cols = (clear_x.saturating_sub(pad_x + 4 * s) / char_w).max(6) as usize;
-        hud::draw_text_argb(
-            panel,
-            "cmd or {\"op\":...}",
-            pad_x,
-            bar_y + 2 * s,
-            s,
-            hint_cols,
-            MUTED,
-        );
+        let hdr_label = if self.cmd_lines.len() > 1 {
+            format!("console · {}", self.cmd_lines.len())
+        } else {
+            "console · cmd / json".to_owned()
+        };
+        let hint_cols = (help_x.saturating_sub(pad_x + 4 * s) / char_w).max(6) as usize;
+        hud::draw_text_argb(panel, &hdr_label, pad_x, bar_y + 2 * s, s, hint_cols, MUTED);
 
+        // ---- Vertical split: compact output log + live autocomplete catalog + bottom input ----
         let input_h = 18 * s;
         let input_y = body_y + body_h.saturating_sub(input_h + 4 * s);
         let log_y = bar_y + 14 * s;
-        let log_h = input_y.saturating_sub(log_y + 4 * s);
+        let avail_h = input_y.saturating_sub(log_y + 4 * s);
+        let tray_hdr_h = 12 * s;
+        let row_h = 13 * s;
+
+        let (log_h, tray_h) = if self.cmd_suggestions.is_empty() {
+            let empty_tray = 18 * s;
+            let lh = avail_h.saturating_sub(tray_hdr_h + empty_tray + 4 * s);
+            (lh, empty_tray)
+        } else if self.cmd_lines.len() <= 1 {
+            // Fresh/cleared console: keep log compact so full command catalog breathes.
+            let lh = (28 * s).min(avail_h / 4);
+            let th = avail_h.saturating_sub(lh + tray_hdr_h + 4 * s);
+            (lh, th)
+        } else {
+            // Active console output: balance scrollable output and live completion tray.
+            let min_tray = (row_h * 5 + 6 * s).min(avail_h / 2);
+            let desired_log = (avail_h * 44 / 100).max(52 * s);
+            let lh = desired_log.min(avail_h.saturating_sub(tray_hdr_h + min_tray + 4 * s));
+            let th = avail_h.saturating_sub(lh + tray_hdr_h + 4 * s);
+            (lh, th)
+        };
+
+        // ---- 1. Output log ----
         let line_h = 11 * s;
-        let visible = (log_h / line_h).max(1) as usize;
-        self.layout.visible_cmd_lines = visible;
+        let visible_log = (log_h.saturating_sub(4 * s) / line_h).max(1) as usize;
+        self.layout.visible_cmd_lines = visible_log;
 
         hud::fill_rect_argb(panel, pad_x, log_y, inner_w, log_h, CARD_BG);
         hud::stroke_rect_argb(panel, pad_x, log_y, inner_w, log_h, s, BORDER_SUBTLE);
+        let log_rect = Rect {
+            x: ox + pad_x,
+            y: oy + log_y,
+            w: inner_w,
+            h: log_h,
+        };
+        self.layout.hits.push((log_rect, HitTarget::CmdLogArea));
 
-        let total = self.cmd_lines.len();
-        let end = total.saturating_sub(self.cmd_scroll_from_bottom.min(total));
-        let start = end.saturating_sub(visible);
-        let log_cols = (inner_w.saturating_sub(8 * s) / char_w).max(8) as usize;
+        let total_log = self.cmd_lines.len();
+        let log_end = total_log.saturating_sub(self.cmd_scroll_from_bottom.min(total_log));
+        let log_start = log_end.saturating_sub(visible_log);
+        let log_cols = (inner_w.saturating_sub(10 * s) / char_w).max(8) as usize;
         let mut y = log_y + 3 * s;
-        for line in self.cmd_lines.iter().skip(start).take(end - start) {
+        for line in self
+            .cmd_lines
+            .iter()
+            .skip(log_start)
+            .take(log_end - log_start)
+        {
             let col = match line.kind {
                 ConsoleLineKind::Prompt => GOLD,
                 ConsoleLineKind::Info => TEXT,
@@ -2803,7 +3020,222 @@ impl Inspector {
             hud::draw_text_argb(panel, &line.text, pad_x + 4 * s, y, s, log_cols, col);
             y += line_h;
         }
+        if total_log > visible_log && log_h > 8 * s {
+            let track_h = log_h.saturating_sub(6 * s);
+            let thumb_h = ((visible_log as u32 * track_h) / total_log as u32).max(8 * s);
+            let max_sc = total_log.saturating_sub(visible_log).max(1);
+            let top_frac = max_sc.saturating_sub(self.cmd_scroll_from_bottom.min(max_sc));
+            let thumb_y = log_y
+                + 3 * s
+                + ((top_frac as u32 * track_h.saturating_sub(thumb_h)) / max_sc as u32);
+            hud::fill_rect_argb(
+                panel,
+                pad_x + inner_w.saturating_sub(3 * s),
+                thumb_y,
+                2 * s,
+                thumb_h,
+                BORDER_GOLD,
+            );
+        }
 
+        // ---- 2. Live Command Catalog & Autocomplete Tray ----
+        let tray_hdr_y = log_y + log_h + 4 * s;
+        let is_json = self.cmd_input.trim_start().starts_with('{');
+        let trimmed_cmd = self.cmd_input.trim_start_matches(':').trim_start();
+        let (tray_title, tray_ink) = if is_json {
+            (
+                format!("protocol json · {}", self.cmd_suggestions.len()),
+                CYAN,
+            )
+        } else if trimmed_cmd.is_empty() {
+            (format!("commands · {}", self.cmd_suggestions.len()), GOLD)
+        } else if trimmed_cmd.contains(char::is_whitespace) {
+            let first = trimmed_cmd.split_whitespace().next().unwrap_or("");
+            if first.eq_ignore_ascii_case("param") {
+                (format!("params · {}", self.cmd_suggestions.len()), GOLD)
+            } else {
+                (
+                    format!("{first} args · {}", self.cmd_suggestions.len()),
+                    GOLD,
+                )
+            }
+        } else {
+            (format!("matches · {}", self.cmd_suggestions.len()), GOLD)
+        };
+        let tray_hint = "tab · click";
+        let hint_w = (tray_hint.len() as u32) * char_w;
+        let hint_x = pad_x + inner_w.saturating_sub(hint_w);
+        let title_cols = (hint_x.saturating_sub(pad_x + 4 * s) / char_w).max(6) as usize;
+        hud::draw_text_argb(
+            panel,
+            &tray_title,
+            pad_x,
+            tray_hdr_y + 2 * s,
+            s,
+            title_cols,
+            tray_ink,
+        );
+        hud::draw_text_argb(
+            panel,
+            tray_hint,
+            hint_x,
+            tray_hdr_y + 2 * s,
+            s,
+            tray_hint.len(),
+            MUTED,
+        );
+
+        let tray_y = tray_hdr_y + tray_hdr_h;
+        hud::fill_rect_argb(panel, pad_x, tray_y, inner_w, tray_h, CARD_BG);
+        hud::stroke_rect_argb(
+            panel,
+            pad_x,
+            tray_y,
+            inner_w,
+            tray_h,
+            s,
+            if is_json { CYAN } else { BORDER_SUBTLE },
+        );
+
+        let visible_sugs = (tray_h.saturating_sub(4 * s) / row_h).max(1) as usize;
+        self.layout.visible_cmd_suggestions = visible_sugs;
+
+        if self.cmd_suggestions.is_empty() {
+            let empty_msg = if is_json {
+                "press enter to send raw json protocol op"
+            } else {
+                "no completion · press enter to execute"
+            };
+            hud::draw_text_argb(
+                panel,
+                empty_msg,
+                pad_x + 6 * s,
+                tray_y + 5 * s,
+                s,
+                log_cols,
+                MUTED,
+            );
+        } else {
+            let total_sugs = self.cmd_suggestions.len();
+            if self.cmd_selected < self.cmd_suggest_scroll {
+                self.cmd_suggest_scroll = self.cmd_selected;
+            } else if self.cmd_selected >= self.cmd_suggest_scroll + visible_sugs {
+                self.cmd_suggest_scroll = self.cmd_selected + 1 - visible_sugs;
+            }
+            let max_sc = total_sugs.saturating_sub(visible_sugs);
+            self.cmd_suggest_scroll = self.cmd_suggest_scroll.min(max_sc);
+            let start = self.cmd_suggest_scroll;
+            let end = (start + visible_sugs).min(total_sugs);
+
+            // Compute a razor-sharp aligned column split across visible rows.
+            let total_cols = (inner_w.saturating_sub(14 * s) / char_w).max(16) as usize;
+            let max_primary = if is_json {
+                (total_cols * 62 / 100).max(18)
+            } else {
+                (total_cols * 46 / 100).max(12)
+            };
+            let longest_primary = self.cmd_suggestions[start..end]
+                .iter()
+                .map(|r| r.primary.chars().count())
+                .max()
+                .unwrap_or(10);
+            let primary_cols = longest_primary.clamp(10, max_primary);
+            let detail_x = pad_x + 8 * s + (primary_cols as u32 + 2) * char_w;
+            let detail_cols =
+                (pad_x + inner_w.saturating_sub(6 * s)).saturating_sub(detail_x) / char_w;
+
+            let mut ry = tray_y + 2 * s;
+            for idx in start..end {
+                let sug = &self.cmd_suggestions[idx];
+                let row_rect = Rect {
+                    x: ox + pad_x + s,
+                    y: oy + ry,
+                    w: inner_w.saturating_sub(2 * s),
+                    h: row_h.saturating_sub(s),
+                };
+                let is_sel = idx == self.cmd_selected;
+                let hovered = self
+                    .hover_pos
+                    .is_some_and(|(hx, hy)| row_rect.contains(hx, hy));
+                let bg = if is_sel {
+                    ROW_SEL_BG
+                } else if hovered {
+                    ROW_HOVER_BG
+                } else {
+                    0
+                };
+                if bg != 0 {
+                    hud::fill_rect_argb(
+                        panel,
+                        pad_x + s,
+                        ry,
+                        inner_w.saturating_sub(2 * s),
+                        row_h.saturating_sub(s),
+                        bg,
+                    );
+                }
+                if is_sel {
+                    hud::fill_rect_argb(
+                        panel,
+                        pad_x + s,
+                        ry,
+                        2 * s,
+                        row_h.saturating_sub(s),
+                        if is_json { CYAN } else { GOLD },
+                    );
+                }
+                let primary_ink = if is_sel {
+                    if is_json { CYAN } else { GOLD }
+                } else if sug.active {
+                    EMERALD
+                } else {
+                    IVORY
+                };
+                let detail_ink = if is_sel || hovered { TEXT } else { MUTED };
+                hud::draw_text_argb(
+                    panel,
+                    &sug.primary,
+                    pad_x + 7 * s,
+                    ry + 3 * s,
+                    s,
+                    primary_cols,
+                    primary_ink,
+                );
+                if detail_cols >= 4 && !sug.detail.is_empty() {
+                    hud::draw_text_argb(
+                        panel,
+                        &sug.detail,
+                        detail_x,
+                        ry + 3 * s,
+                        s,
+                        detail_cols as usize,
+                        detail_ink,
+                    );
+                }
+                self.layout
+                    .hits
+                    .push((row_rect, HitTarget::CmdSuggestionRow(idx)));
+                ry += row_h;
+            }
+            if total_sugs > visible_sugs && tray_h > 8 * s {
+                let track_h = tray_h.saturating_sub(6 * s);
+                let thumb_h = ((visible_sugs as u32 * track_h) / total_sugs as u32).max(8 * s);
+                let thumb_y = tray_y
+                    + 3 * s
+                    + ((self.cmd_suggest_scroll as u32 * track_h.saturating_sub(thumb_h))
+                        / max_sc.max(1) as u32);
+                hud::fill_rect_argb(
+                    panel,
+                    pad_x + inner_w.saturating_sub(3 * s),
+                    thumb_y,
+                    2 * s,
+                    thumb_h,
+                    BORDER_GOLD,
+                );
+            }
+        }
+
+        // ---- 3. Bottom Sticky Input Box with Inline Ghost Completion ----
         let input_rect = Rect {
             x: ox + pad_x,
             y: oy + input_y,
@@ -2819,13 +3251,21 @@ impl Inspector {
             input_h,
             s,
             if self.cmd_focused {
-                GOLD
+                if is_json { CYAN } else { GOLD }
             } else {
                 BORDER_SUBTLE
             },
         );
         let prompt_y = input_y + 5 * s;
-        hud::draw_text_argb(panel, ":", pad_x + 5 * s, prompt_y, s, 1, GOLD);
+        hud::draw_text_argb(
+            panel,
+            if is_json { ">" } else { ":" },
+            pad_x + 5 * s,
+            prompt_y,
+            s,
+            1,
+            if is_json { CYAN } else { GOLD },
+        );
         let text_x = pad_x + 13 * s;
         let input_cols = (inner_w.saturating_sub(18 * s) / char_w).max(6) as usize;
         let chars: Vec<char> = self.cmd_input.chars().collect();
@@ -2841,7 +3281,7 @@ impl Inspector {
         if shown.is_empty() && !self.cmd_focused {
             hud::draw_text_argb(
                 panel,
-                "type command...",
+                "type cmd, param, or {\"op\":...}",
                 text_x,
                 prompt_y,
                 s,
@@ -2849,7 +3289,29 @@ impl Inspector {
                 MUTED,
             );
         } else {
-            hud::draw_text_argb(panel, &shown, text_x, prompt_y, s, input_cols, IVORY);
+            hud::draw_text_argb(
+                panel,
+                &shown,
+                text_x,
+                prompt_y,
+                s,
+                input_cols,
+                if is_json { CYAN } else { IVORY },
+            );
+            // Inline ghost completion suffix when caret is at end of non-empty input.
+            if cursor == chars.len()
+                && !self.cmd_input.is_empty()
+                && let Some(sug) = self.cmd_suggestions.get(self.cmd_selected)
+                && let Some(comp) = &sug.completion
+                && let Some(ghost) = ghost_suffix(&self.cmd_input, comp)
+            {
+                let used_cols = chars.len().saturating_sub(scroll);
+                let rem_cols = input_cols.saturating_sub(used_cols);
+                if rem_cols > 0 {
+                    let ghost_x = text_x + used_cols as u32 * char_w;
+                    hud::draw_text_argb(panel, &ghost, ghost_x, prompt_y, s, rem_cols, MUTED);
+                }
+            }
         }
         if self.cmd_focused {
             let caret_col = cursor.saturating_sub(scroll);
@@ -2861,7 +3323,7 @@ impl Inspector {
                     prompt_y.saturating_sub(s),
                     2 * s,
                     9 * s,
-                    GOLD,
+                    if is_json { CYAN } else { GOLD },
                 );
             }
         }
@@ -3169,6 +3631,19 @@ fn replace_component(cur: &Value, idx: usize, raw: &str) -> Option<Value> {
             Some(Value::IVec4(next))
         }
         _ => None,
+    }
+}
+
+fn ghost_suffix(input: &str, completion: &str) -> Option<String> {
+    let clean = input.trim_start_matches(':');
+    if clean.is_empty() || completion.len() <= clean.len() {
+        return None;
+    }
+    let prefix = completion.get(..clean.len())?;
+    if prefix.eq_ignore_ascii_case(clean) {
+        Some(completion[clean.len()..].to_owned())
+    } else {
+        None
     }
 }
 
@@ -3519,5 +3994,133 @@ mod tests {
         );
         assert_eq!(InspectorTab::parse("debug"), Some(InspectorTab::Debug));
         assert_eq!(InspectorTab::parse("f10"), Some(InspectorTab::Debug));
+    }
+
+    #[test]
+    fn cmd_tab_lists_commands_autocompletes_params_ghosts_and_json_templates() {
+        let mut session = make_param_session();
+        let pal = crate::cmd::CommandPalette::default();
+        let mut insp = Inspector::default();
+        let info = InspectorFrameInfo {
+            title: "demo".into(),
+            backend: "gpu".into(),
+            ..Default::default()
+        };
+
+        // Opening CMD immediately surfaces the live command catalog.
+        insp.open_tab(InspectorTab::Cmd);
+        assert!(insp.wants_keyboard());
+        let _ = insp.render_panel(&session, &info, 1280, 720, 2);
+        assert!(
+            insp.cmd_suggestions.len() >= 20,
+            "expected full command catalog, got {}",
+            insp.cmd_suggestions.len()
+        );
+
+        // Clicking a zero-arg command (`ls`) executes it directly.
+        let ls_rect = insp
+            .layout
+            .hits
+            .iter()
+            .find_map(|(r, t)| match t {
+                HitTarget::CmdSuggestionRow(i)
+                    if insp
+                        .cmd_suggestions
+                        .get(*i)
+                        .and_then(|s| s.quick_exec.as_deref())
+                        == Some("ls") =>
+                {
+                    Some(*r)
+                }
+                _ => None,
+            })
+            .expect("ls command row hit rect");
+        assert_eq!(
+            insp.on_mouse_button(
+                (ls_rect.x + 8) as f64,
+                (ls_rect.y + 4) as f64,
+                true,
+                true,
+                &mut session,
+                &info.protocol,
+            ),
+            InspectorAction::SubmitCommand("ls".into())
+        );
+        assert!(
+            insp.wants_keyboard(),
+            "clicking suggestion keeps CMD focused"
+        );
+
+        // Typing `pa` filters prefix matches (`param`, `pause`) and ArrowRight accepts ghost `param `.
+        assert_eq!(
+            insp.on_key("p", Some("p"), false, &mut session, &pal, None),
+            InspectorAction::Consumed
+        );
+        assert_eq!(
+            insp.on_key("a", Some("a"), false, &mut session, &pal, None),
+            InspectorAction::Consumed
+        );
+        let _ = insp.render_panel(&session, &info, 1280, 720, 2);
+        assert_eq!(
+            insp.cmd_suggestions
+                .first()
+                .and_then(|s| s.completion.as_deref()),
+            Some("param ")
+        );
+        assert_eq!(
+            insp.on_key("ArrowRight", None, false, &mut session, &pal, None),
+            InspectorAction::Consumed
+        );
+        assert_eq!(insp.cmd_input, "param ");
+
+        // Now live scene params (`gain`, `enabled`, `tint`) are listed; ArrowDown + Tab picks `enabled `.
+        let _ = insp.render_panel(&session, &info, 1280, 720, 2);
+        assert!(
+            insp.cmd_suggestions.iter().any(|s| s.primary == "gain"),
+            "expected live param `gain` in suggestions"
+        );
+        assert!(
+            insp.cmd_suggestions.iter().any(|s| s.primary == "enabled"),
+            "expected live param `enabled` in suggestions"
+        );
+        assert_eq!(
+            insp.on_key("ArrowDown", None, false, &mut session, &pal, None),
+            InspectorAction::Consumed
+        );
+        assert_eq!(
+            insp.on_key("Tab", None, false, &mut session, &pal, None),
+            InspectorAction::Consumed
+        );
+        assert_eq!(insp.cmd_input, "param enabled ");
+
+        // Bool param value suggestions (`true` / `false`) execute on Enter after ArrowDown.
+        let _ = insp.render_panel(&session, &info, 1280, 720, 2);
+        assert_eq!(insp.cmd_suggestions.len(), 2);
+        assert_eq!(
+            insp.on_key("ArrowDown", None, false, &mut session, &pal, None),
+            InspectorAction::Consumed
+        );
+        assert_eq!(
+            insp.on_key("Enter", None, false, &mut session, &pal, None),
+            InspectorAction::SubmitCommand("param enabled false".into())
+        );
+
+        // Typing `{` shows live JSON Creation Protocol templates; Enter after ArrowDown runs one.
+        assert_eq!(
+            insp.on_key("{", Some("{"), false, &mut session, &pal, None),
+            InspectorAction::Consumed
+        );
+        let _ = insp.render_panel(&session, &info, 1280, 720, 2);
+        assert!(
+            insp.cmd_suggestions
+                .iter()
+                .any(|s| s.primary == r#"{"op":"status"}"#),
+            "expected JSON status template"
+        );
+        assert_eq!(
+            insp.on_key("Tab", None, false, &mut session, &pal, None),
+            InspectorAction::Consumed
+        );
+        assert_eq!(insp.cmd_input, r#"{"op":"status"}"#);
     }
 }
