@@ -244,6 +244,8 @@ pub struct InspectorFrameInfo {
     pub stage_branch: String,
     /// Total live universes in the Multiverse DAG.
     pub stage_worlds: usize,
+    /// Continuous animation clock in seconds for living dataflow pulses and star breathing.
+    pub anim_time: f32,
 }
 
 /// Host-level action emitted by mouse/keyboard interaction with the Inspector.
@@ -818,6 +820,11 @@ impl Inspector {
     /// Whether the upgraded `DEBUG` telemetry tab is currently visible.
     pub fn wants_debug_telemetry(&self) -> bool {
         self.open && self.tab == InspectorTab::Debug
+    }
+
+    /// Whether the living `GRAPH` dataflow breathing animation should tick.
+    pub fn wants_graph_animation(&self) -> bool {
+        self.open && self.tab == InspectorTab::Graph
     }
 
     /// Whether the Inspector currently owns keyboard focus (CMD input or inline
@@ -3400,6 +3407,7 @@ impl Inspector {
                 s,
                 info.preview_node.as_deref(),
                 &info.stats.busiest_nodes,
+                info.anim_time,
             );
             hud::stroke_rect_argb(panel, gx, cv_y, gw, cv_h, s, BORDER_SUBTLE);
             self.layout.hits.push((

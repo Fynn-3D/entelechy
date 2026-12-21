@@ -322,6 +322,7 @@ struct InspectorOverlayKey {
     listen_addr: Option<String>,
     ms_tenths: Option<u32>,
     debug_tick: u64,
+    graph_tick: u64,
     preview_node: Option<String>,
     pen_active: bool,
     pen_color_idx: u8,
@@ -1423,6 +1424,11 @@ impl<H: WindowHooks> WindowRunner<H> {
         } else {
             0
         };
+        let graph_tick = if self.inspector.wants_graph_animation() && !self.play.paused() {
+            (clock() * 24.0) as u64
+        } else {
+            0
+        };
         let preview_node = self.play.preview_node().map(ToString::to_string);
         let pen_active = self.play.pen_active();
         let pen_color_idx = match self.play.pen_color() {
@@ -1445,6 +1451,7 @@ impl<H: WindowHooks> WindowRunner<H> {
             listen_addr: proto.listen_addr.clone(),
             ms_tenths,
             debug_tick,
+            graph_tick,
             preview_node: preview_node.clone(),
             pen_active,
             pen_color_idx,
@@ -1474,6 +1481,11 @@ impl<H: WindowHooks> WindowRunner<H> {
             pen_color_idx,
             stage_branch,
             stage_worlds,
+            anim_time: if self.play.paused() {
+                self.play.time() as f32
+            } else {
+                clock() as f32
+            },
         };
         let panel = self
             .inspector
@@ -3194,6 +3206,15 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
             if mark_alive || had_mark_label {
                 event_loop.set_control_flow(ControlFlow::WaitUntil(
                     Instant::now() + Duration::from_millis(16),
+                ));
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+                return;
+            }
+            if self.inspector.wants_graph_animation() && !self.play.paused() {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(
+                    Instant::now() + Duration::from_millis(40),
                 ));
                 if let Some(window) = &self.window {
                     window.request_redraw();

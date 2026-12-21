@@ -965,6 +965,7 @@ impl GraphCanvas {
         s: u32,
         preview_node: Option<&str>,
         gpu_timings: &[(String, f64)],
+        time_s: f32,
     ) {
         self.viewport = (vx, vy, vw, vh);
         self.hits.clear();
@@ -1030,10 +1031,19 @@ impl GraphCanvas {
                 }
             }
             GraphLayoutMode::Nebula | GraphLayoutMode::Ring => {
-                // Soft galaxy core radial glow.
+                // Soft breathing galaxy core radial glow.
+                let core_breath = 0.88 + 0.16 * (time_s * 1.35).sin();
                 let (core_x, core_y) = to_screen(0.0, 0.0);
                 let core_r = (210.0 * eff_scale).clamp(64.0 * sf, 280.0 * sf);
-                draw_radial_glow(panel, clip, core_x, core_y, core_r, (104, 132, 248), 0.14);
+                draw_radial_glow(
+                    panel,
+                    clip,
+                    core_x,
+                    core_y,
+                    core_r,
+                    (104, 132, 248),
+                    0.14 * core_breath,
+                );
                 draw_radial_glow(
                     panel,
                     clip,
@@ -1041,7 +1051,7 @@ impl GraphCanvas {
                     core_y - core_r * 0.1,
                     core_r * 0.72,
                     (146, 68, 178),
-                    0.09,
+                    0.09 * core_breath,
                 );
 
                 // Per-cluster soft nebula wisps (capped stride for <0.2ms speed).
@@ -1170,22 +1180,70 @@ impl GraphCanvas {
                 (1.0 * sf).max(1.0)
             };
 
+            let pulse_rgb = if e.state {
+                (255, 196, 56)
+            } else if ai_edge {
+                (86, 236, 168)
+            } else if is_in {
+                (82, 212, 255)
+            } else if is_out {
+                (255, 194, 52)
+            } else {
+                (148, 182, 255)
+            };
+            let show_pulse = focus_id.is_none() || is_connected || e.state || ai_edge;
+            let base_phase = edge_phase(&e.from, &e.to);
+            let pulse_speed = if ai_edge {
+                0.92
+            } else if is_connected {
+                0.62
+            } else if e.state {
+                0.44
+            } else {
+                0.30
+            };
+            let pulse_t = (time_s * pulse_speed + base_phase).rem_euclid(1.0);
+            let dual_pulse = is_connected || ai_edge;
+            let pulse_bright = if is_connected || ai_edge {
+                1.0
+            } else if e.state {
+                0.85
+            } else {
+                0.56
+            };
+
             if e.from == e.to {
-                // Crisp Solar-Gold `<~` self-loop arc above the state node.
+                // Crisp Solar-Gold `<~` self-loop arc above the state node with breathing heartbeat comet.
                 let (x1, y1) = to_screen(a.x + a.w * 0.72, a.y);
                 let (x2, y2) = to_screen(a.x + a.w * 0.28, a.y);
                 let arch = (24.0 * eff_scale).clamp(10.0 * sf, 38.0 * sf);
+                let c1 = (x1 + arch * 0.6, y1 - arch);
+                let c2 = (x2 - arch * 0.6, y2 - arch);
                 draw_cubic_bezier(
                     panel,
                     clip,
                     (x1, y1),
-                    (x1 + arch * 0.6, y1 - arch),
-                    (x2 - arch * 0.6, y2 - arch),
+                    c1,
+                    c2,
                     (x2, y2),
                     col,
                     thickness,
                     true,
                 );
+                if show_pulse {
+                    draw_cubic_pulse(
+                        panel,
+                        clip,
+                        (x1, y1),
+                        c1,
+                        c2,
+                        (x2, y2),
+                        pulse_t,
+                        pulse_rgb,
+                        pulse_bright,
+                        sf,
+                    );
+                }
                 continue;
             }
 
@@ -1205,6 +1263,32 @@ impl GraphCanvas {
                         thickness,
                         e.state,
                     );
+                    if show_pulse {
+                        draw_quad_pulse(
+                            panel,
+                            clip,
+                            (ax, ay),
+                            (qx, qy),
+                            (bx, by),
+                            pulse_t,
+                            pulse_rgb,
+                            pulse_bright,
+                            sf,
+                        );
+                        if dual_pulse {
+                            draw_quad_pulse(
+                                panel,
+                                clip,
+                                (ax, ay),
+                                (qx, qy),
+                                (bx, by),
+                                (pulse_t + 0.5).fract(),
+                                pulse_rgb,
+                                pulse_bright * 0.82,
+                                sf,
+                            );
+                        }
+                    }
                 }
                 GraphLayoutMode::Ring => {
                     let (ax, ay) = to_screen(a.x + a.w * 0.5, a.y + a.h * 0.5);
@@ -1224,6 +1308,32 @@ impl GraphCanvas {
                         thickness,
                         e.state,
                     );
+                    if show_pulse {
+                        draw_quad_pulse(
+                            panel,
+                            clip,
+                            (ax, ay),
+                            (qx, qy),
+                            (bx, by),
+                            pulse_t,
+                            pulse_rgb,
+                            pulse_bright,
+                            sf,
+                        );
+                        if dual_pulse {
+                            draw_quad_pulse(
+                                panel,
+                                clip,
+                                (ax, ay),
+                                (qx, qy),
+                                (bx, by),
+                                (pulse_t + 0.5).fract(),
+                                pulse_rgb,
+                                pulse_bright * 0.82,
+                                sf,
+                            );
+                        }
+                    }
                 }
                 GraphLayoutMode::Flow => {
                     let (x1, y1) = to_screen(a.x + a.w, a.y + a.h * 0.5);
@@ -1240,17 +1350,47 @@ impl GraphCanvas {
                     } else {
                         0.0
                     };
+                    let c1 = (x1 + reach, y1 + dip);
+                    let c2 = (x2 - reach, y2 + dip);
                     draw_cubic_bezier(
                         panel,
                         clip,
                         (x1, y1),
-                        (x1 + reach, y1 + dip),
-                        (x2 - reach, y2 + dip),
+                        c1,
+                        c2,
                         (x2, y2),
                         col,
                         thickness,
                         e.state,
                     );
+                    if show_pulse {
+                        draw_cubic_pulse(
+                            panel,
+                            clip,
+                            (x1, y1),
+                            c1,
+                            c2,
+                            (x2, y2),
+                            pulse_t,
+                            pulse_rgb,
+                            pulse_bright,
+                            sf,
+                        );
+                        if dual_pulse {
+                            draw_cubic_pulse(
+                                panel,
+                                clip,
+                                (x1, y1),
+                                c1,
+                                c2,
+                                (x2, y2),
+                                (pulse_t + 0.5).fract(),
+                                pulse_rgb,
+                                pulse_bright * 0.82,
+                                sf,
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -1320,6 +1460,8 @@ impl GraphCanvas {
                     ((accent >> 8) & 0xFF) as u8,
                     (accent & 0xFF) as u8,
                 );
+                let star_breath =
+                    0.82 + 0.22 * (time_s * 1.9 + str_phase(&it.id) * std::f32::consts::TAU).sin();
                 draw_celestial_star(
                     panel,
                     clip,
@@ -1329,6 +1471,7 @@ impl GraphCanvas {
                     rgb,
                     is_sel || is_hov || is_pv || is_ai,
                     major,
+                    star_breath,
                     sf,
                 );
 
@@ -1403,11 +1546,20 @@ impl GraphCanvas {
                 });
             }
 
-            if is_sel || is_pv || is_ai {
+            if is_sel || is_pv || is_ai || it.has_memory {
                 let glow_rgb = if is_pv && !is_sel {
                     (86, 227, 159)
                 } else {
                     (255, 176, 0)
+                };
+                let card_breath =
+                    0.78 + 0.28 * (time_s * 2.2 + str_phase(&it.id) * std::f32::consts::TAU).sin();
+                let base_int = if is_sel || is_ai {
+                    0.24
+                } else if is_pv {
+                    0.18
+                } else {
+                    0.10
                 };
                 draw_radial_glow(
                     panel,
@@ -1416,7 +1568,7 @@ impl GraphCanvas {
                     sy0 + sh * 0.5,
                     (sw.max(sh) * 0.72).max(20.0 * sf),
                     glow_rgb,
-                    if is_sel || is_ai { 0.24 } else { 0.16 },
+                    base_int * card_breath,
                 );
             }
 
@@ -1981,6 +2133,26 @@ fn screen_add_pixel(
     panel.pixels[idx] = (da << 24) | (r << 16) | (g << 8) | b;
 }
 
+fn str_phase(s: &str) -> f32 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for b in s.bytes() {
+        h = fnv1a_step(h, b);
+    }
+    ((h >> 32) as u32 % 10_000) as f32 / 10_000.0
+}
+
+fn edge_phase(from: &str, to: &str) -> f32 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for b in from.bytes() {
+        h = fnv1a_step(h, b);
+    }
+    h = fnv1a_step(h, b'>');
+    for b in to.bytes() {
+        h = fnv1a_step(h, b);
+    }
+    ((h >> 32) as u32 % 10_000) as f32 / 10_000.0
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_celestial_star(
     panel: &mut hud::Panel,
@@ -1991,10 +2163,11 @@ fn draw_celestial_star(
     rgb: (u8, u8, u8),
     focused: bool,
     major: bool,
+    breath: f32,
     sf: f32,
 ) {
-    // 1. Soft colored nebula corona.
-    let corona_r = (r * if focused { 5.2 } else { 3.9 }).max(11.0 * sf);
+    // 1. Soft breathing colored nebula corona.
+    let corona_r = (r * if focused { 5.2 } else { 3.9 } * (0.94 + 0.08 * breath)).max(11.0 * sf);
     draw_radial_glow(
         panel,
         clip,
@@ -2002,24 +2175,25 @@ fn draw_celestial_star(
         cy,
         corona_r,
         rgb,
-        if focused {
+        (if focused {
             0.44
         } else if major {
             0.30
         } else {
             0.22
-        },
+        }) * breath,
     );
 
     // 2. Crisp 4-point optical diffraction spikes (plus delicate diagonal rays on major stars).
-    let spike_len = (r * if focused {
-        3.1
-    } else if major {
-        2.5
-    } else {
-        1.9
-    })
-    .max(5.0 * sf);
+    let spike_len =
+        (r * if focused {
+            3.1
+        } else if major {
+            2.5
+        } else {
+            1.9
+        } * (0.90 + 0.14 * breath))
+            .max(5.0 * sf);
     let spike_steps = spike_len.ceil() as i32;
     let inv = 1.0 / spike_steps.max(1) as f32;
     let ix = cx.round() as i32;
@@ -2231,6 +2405,116 @@ fn draw_aa_segment(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn draw_comet_bead(
+    panel: &mut hud::Panel,
+    clip: ClipRect,
+    x: f32,
+    y: f32,
+    rgb: (u8, u8, u8),
+    intensity: f32,
+    head: bool,
+    sf: f32,
+) {
+    let ix = x.round() as i32;
+    let iy = y.round() as i32;
+    if ix < clip.x0 - 8 || ix > clip.x1 + 8 || iy < clip.y0 - 8 || iy > clip.y1 + 8 {
+        return;
+    }
+    if head {
+        draw_radial_glow(
+            panel,
+            clip,
+            x,
+            y,
+            (4.8 * sf).max(3.5),
+            rgb,
+            (0.62 * intensity).min(0.85),
+        );
+        let core_a = (intensity.clamp(0.0, 1.0) * 255.0) as u32;
+        let core = (core_a << 24) | 0x00FF_FAEC;
+        blend_pixel(panel, ix, iy, clip, core);
+        if sf >= 1.5 {
+            blend_pixel(panel, ix + 1, iy, clip, core);
+            blend_pixel(panel, ix, iy + 1, clip, core);
+            blend_pixel(panel, ix + 1, iy + 1, clip, core);
+        }
+    } else {
+        let a = (intensity.clamp(0.0, 1.0) * 210.0) as u32;
+        if a < 8 {
+            return;
+        }
+        let col = (a << 24) | (u32::from(rgb.0) << 16) | (u32::from(rgb.1) << 8) | u32::from(rgb.2);
+        blend_pixel(panel, ix, iy, clip, col);
+        if sf >= 1.5 {
+            let soft = ((a / 2) << 24) | (col & 0x00FF_FFFF);
+            blend_pixel(panel, ix + 1, iy, clip, soft);
+            blend_pixel(panel, ix, iy + 1, clip, soft);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_quad_pulse(
+    panel: &mut hud::Panel,
+    clip: ClipRect,
+    p0: (f32, f32),
+    p1: (f32, f32),
+    p2: (f32, f32),
+    head_t: f32,
+    rgb: (u8, u8, u8),
+    bright: f32,
+    sf: f32,
+) {
+    let trail_len = 0.16f32;
+    let samples = 7usize;
+    for k in 0..samples {
+        let frac = k as f32 / (samples - 1) as f32;
+        let t = head_t - (1.0 - frac) * trail_len;
+        if !(0.0..=1.0).contains(&t) {
+            continue;
+        }
+        let u = 1.0 - t;
+        let x = u * u * p0.0 + 2.0 * u * t * p1.0 + t * t * p2.0;
+        let y = u * u * p0.1 + 2.0 * u * t * p1.1 + t * t * p2.1;
+        let edge_fade = (t * 8.0).min(1.0) * ((1.0 - t) * 8.0).min(1.0);
+        let intensity = bright * frac * frac * edge_fade;
+        draw_comet_bead(panel, clip, x, y, rgb, intensity, k + 1 == samples, sf);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_cubic_pulse(
+    panel: &mut hud::Panel,
+    clip: ClipRect,
+    p0: (f32, f32),
+    p1: (f32, f32),
+    p2: (f32, f32),
+    p3: (f32, f32),
+    head_t: f32,
+    rgb: (u8, u8, u8),
+    bright: f32,
+    sf: f32,
+) {
+    let trail_len = 0.16f32;
+    let samples = 7usize;
+    for k in 0..samples {
+        let frac = k as f32 / (samples - 1) as f32;
+        let t = head_t - (1.0 - frac) * trail_len;
+        if !(0.0..=1.0).contains(&t) {
+            continue;
+        }
+        let u = 1.0 - t;
+        let u2 = u * u;
+        let t2 = t * t;
+        let x = u2 * u * p0.0 + 3.0 * u2 * t * p1.0 + 3.0 * u * t2 * p2.0 + t2 * t * p3.0;
+        let y = u2 * u * p0.1 + 3.0 * u2 * t * p1.1 + 3.0 * u * t2 * p2.1 + t2 * t * p3.1;
+        let edge_fade = (t * 8.0).min(1.0) * ((1.0 - t) * 8.0).min(1.0);
+        let intensity = bright * frac * frac * edge_fade;
+        draw_comet_bead(panel, clip, x, y, rgb, intensity, k + 1 == samples, sf);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_quad_bezier(
     panel: &mut hud::Panel,
     clip: ClipRect,
@@ -2365,6 +2649,7 @@ mod tests {
                 1,
                 Some("sim"),
                 &[("sim".into(), 0.42)],
+                1.25,
             );
             assert!(
                 canvas.items().len() >= 3,
@@ -2399,7 +2684,18 @@ mod tests {
             canvas.zoom_at(180.0, 120.0, -1.0, 1);
         }
         assert!(canvas.zoom < 0.56);
-        canvas.render_into(&mut panel, &session, 0, 0, 360, 240, 1, Some("sim"), &[]);
+        canvas.render_into(
+            &mut panel,
+            &session,
+            0,
+            0,
+            360,
+            240,
+            1,
+            Some("sim"),
+            &[],
+            2.5,
+        );
         assert!(
             canvas.hits.len() >= 3,
             "celestial star LOD should keep generous clickable hit rects for every star"
