@@ -488,6 +488,9 @@ pub struct Play {
     /// rendering the legacy top-left F10 text panel (used by the unified
     /// Studio Inspector `DEBUG` tab).
     telemetry_active: bool,
+    /// Latest per-frame execution, resolution, clock/tick, offload, and budget
+    /// telemetry captured when `hud || telemetry_active`.
+    last_telemetry: hud::FrameTelemetry,
     /// Monotonic counter advanced whenever a rendered frame actually changes
     /// visually (new evaluation work, state commit, scene/kernel edit, or input).
     visual_seq: u64,
@@ -552,6 +555,7 @@ impl Play {
             attention: attention::Attention::new(now),
             keep_clocked: false,
             telemetry_active: false,
+            last_telemetry: hud::FrameTelemetry::default(),
             visual_seq: 0,
             visual_reason: "init",
         }
@@ -682,7 +686,14 @@ impl Play {
     /// Structured timing and per-node GPU/wait telemetry snapshot for the
     /// unified Studio Inspector `DEBUG` tab.
     pub fn stats_snapshot(&self) -> hud::StatsSnapshot {
-        self.stats.snapshot()
+        let mut snap = self.stats.snapshot();
+        let mut frame = self.last_telemetry.clone();
+        frame.scene_time_s = self.time();
+        frame.downloads = self.downloads;
+        frame.present_path = self.path.clone();
+        frame.sound_desc = self.sound.clone();
+        snap.frame = frame;
+        snap
     }
 
     /// Snapshot of currently held pointer, keyboard, and gamepad inputs
@@ -748,6 +759,9 @@ impl Play {
             return;
         }
         self.telemetry_active = on;
+        if on {
+            self.resting = false;
+        }
         session.set_clocked(self.hud || self.keep_clocked || self.telemetry_active);
     }
 
@@ -1343,6 +1357,10 @@ impl Play {
                 let sound = sound(session, &report);
                 self.fault_place = None;
                 let frame_index = session.eval_frames;
+                self.last_telemetry.frame_count = frame_index;
+                if self.hud || self.telemetry_active {
+                    self.capture_frame_telemetry(session, &report, picture, &context, frame_index);
+                }
                 self.attention
                     .sync_frame(frame_index, view.window, view.scale, self.shown_size);
                 let mark_alive = self.attention.expire_mark(begun);
@@ -1795,6 +1813,63 @@ impl Play {
     #[cfg(not(feature = "documents"))]
     fn replay_frame(&mut self, _session: &mut Session) -> Replayed {
         Replayed::Not
+    }
+
+    fn capture_frame_telemetry(
+        &mut self,
+        session: &Session,
+        report: &Report,
+        shown: Handle,
+        context: &Context,
+        frame_count: u64,
+    ) {
+        let host = session.runtime().host();
+        let output_size = host.image_size(shown).unwrap_or((0, 0));
+        let fused_nodes: usize = report
+            .fused
+            .iter()
+            .map(|(_, absorbed)| absorbed.len())
+            .sum();
+        let mut routed_count = 0usize;
+        let mut routed_backend = String::new();
+        let mut routed_bytes = 0u64;
+        for placed in &report.placements {
+            if placed.routed.is_some() {
+                if routed_count == 0 {
+                    routed_backend = placed.backend.to_owned();
+                }
+                routed_count += 1;
+                routed_bytes += placed.uploaded + placed.downloaded;
+            } else {
+                routed_bytes += placed.uploaded;
+            }
+        }
+        if routed_count == 0 {
+            routed_bytes = 0;
+        }
+        self.last_telemetry = hud::FrameTelemetry {
+            scene_time_s: context.time,
+            frame_count,
+            window_size: (
+                context.window[0].round().max(0.0) as u32,
+                context.window[1].round().max(0.0) as u32,
+            ),
+            window_scale: context.scale.round().max(1.0) as u32,
+            output_size,
+            ran_nodes: report.executed.len(),
+            reused_nodes: report.reused.len(),
+            fused_nodes,
+            async_pending: report.pending.len(),
+            let_go: report.let_go,
+            routed_count,
+            routed_backend,
+            routed_bytes,
+            mem_used_bytes: host.used_words() as u64 * 4,
+            mem_budget_bytes: host.budget_words() as u64 * 4,
+            downloads: self.downloads,
+            present_path: self.path.clone(),
+            sound_desc: self.sound.clone(),
+        };
     }
 
     /// Updates the F10 panel: groups laid left to right as the window has room,

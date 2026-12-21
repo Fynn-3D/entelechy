@@ -48,12 +48,40 @@ impl Inspector {
         let body_bottom = body_y.saturating_add(body_h);
         let mut y = body_y + 5 * s;
 
-        // 1. Telemetry summary card (Upgraded F10 frame + GPU/CPU/Wait + Memory).
-        let card1_h = 46 * s;
+        // 1. Telemetry summary card (full upgraded F10: FPS/GPU, clock/tick,
+        //    CPU/Wait/Present, window/output/downloads, scheduler ran/reused/fused,
+        //    Host/GPU memory budget & audio clock).
+        let card1_h = 68 * s;
         hud::fill_rect_argb(panel, left_x, y, left_w, card1_h, pal.card_bg);
         hud::stroke_rect_argb(panel, left_x, y, left_w, card1_h, s, pal.border_subtle);
 
         let st = &info.stats;
+        let fr = &st.frame;
+        let inner_x = left_x + 6 * s;
+        let inner_right = left_x + left_w.saturating_sub(6 * s);
+
+        // Row 1: FPS + GPU ms (left) | scene clock `t` + paused state (right)
+        let row1_y = y + 4 * s;
+        let clock_tag = if info.paused {
+            format!("t {:.1}s paused", fr.scene_time_s)
+        } else {
+            format!("t {:.1}s", fr.scene_time_s)
+        };
+        let clock_w = clock_tag.len() as u32 * char_w;
+        let clock_x = inner_right.saturating_sub(clock_w);
+        hud::draw_text_argb(
+            panel,
+            &clock_tag,
+            clock_x,
+            row1_y,
+            s,
+            clock_tag.len(),
+            if info.paused {
+                pal.accent
+            } else {
+                pal.secondary
+            },
+        );
         let fps_str = if st.fps >= 1.0 {
             format!("{:.0} fps ({:.1}ms)", st.fps, st.interval_ms)
         } else if let Some(ms) = info.frame_ms {
@@ -65,32 +93,142 @@ impl Inspector {
             .gpu_ms
             .map(|g| format!("gpu {:.2}ms", g))
             .unwrap_or_else(|| format!("{} clocked", info.backend));
+        let row1_cols = (clock_x.saturating_sub(inner_x + 4 * s) / char_w).max(6) as usize;
         hud::draw_text_argb(
             panel,
             &format!("{fps_str} · {gpu_str}"),
-            left_x + 6 * s,
-            y + 5 * s,
+            inner_x,
+            row1_y,
             s,
-            left_cols.saturating_sub(2),
+            row1_cols,
             pal.accent,
         );
 
+        // Row 2: CPU / Wait / Present timings (left) | evaluated tick counter (right)
+        let row2_y = y + 16 * s;
+        let tick_tag = format!("tick {}", fr.frame_count);
+        let tick_w = tick_tag.len() as u32 * char_w;
+        let tick_x = inner_right.saturating_sub(tick_w);
+        hud::draw_text_argb(
+            panel,
+            &tick_tag,
+            tick_x,
+            row2_y,
+            s,
+            tick_tag.len(),
+            pal.ivory,
+        );
         let timing_row = format!(
-            "cpu {:.2}ms · wait {:.2}ms · pres {:.1}ms",
+            "cpu {:.2} · wait {:.2} · pres {:.1}ms",
             st.cpu_ms, st.wait_ms, st.present_ms
+        );
+        let row2_cols = (tick_x.saturating_sub(inner_x + 4 * s) / char_w).max(6) as usize;
+        hud::draw_text_argb(panel, &timing_row, inner_x, row2_y, s, row2_cols, pal.text);
+
+        // Row 3: Viewport `win` + rendered `out` resolution (left) | readbacks `dl` + path (right)
+        let row3_y = y + 28 * s;
+        let path_short = if fr.present_path.contains("device") {
+            "dev"
+        } else if fr.present_path.contains("blit") {
+            "blit"
+        } else if fr.present_path.contains("maximized") {
+            "max"
+        } else {
+            info.backend.as_str()
+        };
+        let dl_tag = format!("dl {} · {path_short}", fr.downloads);
+        let dl_w = dl_tag.len() as u32 * char_w;
+        let dl_x = inner_right.saturating_sub(dl_w);
+        hud::draw_text_argb(
+            panel,
+            &dl_tag,
+            dl_x,
+            row3_y,
+            s,
+            dl_tag.len(),
+            if fr.downloads > 0 { pal.err } else { pal.muted },
+        );
+        let res_row = if fr.window_size.0 > 0 && fr.output_size.0 > 0 {
+            format!(
+                "win {}x{} x{} · out {}x{}",
+                fr.window_size.0,
+                fr.window_size.1,
+                fr.window_scale.max(1),
+                fr.output_size.0,
+                fr.output_size.1
+            )
+        } else if fr.window_size.0 > 0 {
+            format!(
+                "win {}x{} x{}",
+                fr.window_size.0,
+                fr.window_size.1,
+                fr.window_scale.max(1)
+            )
+        } else {
+            format!("backend {}", info.backend)
+        };
+        let row3_cols = (dl_x.saturating_sub(inner_x + 4 * s) / char_w).max(6) as usize;
+        hud::draw_text_argb(panel, &res_row, inner_x, row3_y, s, row3_cols, pal.ivory);
+
+        // Row 4: Graph scheduler stats (ran / reused / fused / async) + offloaded backend
+        let row4_y = y + 40 * s;
+        let off_tag = if fr.routed_count > 0 {
+            format!(
+                "off {} {} ({})",
+                fr.routed_count,
+                fr.routed_backend,
+                fmt_bytes(fr.routed_bytes)
+            )
+        } else {
+            String::new()
+        };
+        let row4_limit = if !off_tag.is_empty() {
+            let ow = off_tag.len() as u32 * char_w;
+            let ox_r = inner_right.saturating_sub(ow);
+            hud::draw_text_argb(panel, &off_tag, ox_r, row4_y, s, off_tag.len(), pal.accent);
+            ox_r.saturating_sub(inner_x + 4 * s)
+        } else {
+            inner_right.saturating_sub(inner_x)
+        };
+        let async_tag = if fr.async_pending > 0 {
+            format!(" · async {}", fr.async_pending)
+        } else {
+            String::new()
+        };
+        let sched_row = format!(
+            "ran {} · reuse {} · fuse {}{async_tag}",
+            fr.ran_nodes, fr.reused_nodes, fr.fused_nodes
         );
         hud::draw_text_argb(
             panel,
-            &timing_row,
-            left_x + 6 * s,
-            y + 18 * s,
+            &sched_row,
+            inner_x,
+            row4_y,
             s,
-            left_cols.saturating_sub(2),
+            (row4_limit / char_w).max(6) as usize,
             pal.text,
         );
 
+        // Row 5: Host/GPU VRAM, budget %, field/node census, eviction & audio state
+        let row5_y = y + 52 * s;
         let mem = session.memory_map();
         let nodes_n = session.graph().map(|g| g.nodes.len()).unwrap_or(0);
+        let pct_tag = if fr.mem_budget_bytes > 0 {
+            let pct = (fr.mem_used_bytes * 100) / fr.mem_budget_bytes;
+            format!(" ({pct}%)")
+        } else {
+            String::new()
+        };
+        let evict_tag = if fr.let_go > 0 {
+            format!(" · letgo {}", fr.let_go)
+        } else {
+            String::new()
+        };
+        let snd_tag = if fr.sound_desc.is_some() {
+            " · snd"
+        } else {
+            ""
+        };
         let stage_tag = if info.stage_worlds > 1 {
             let br = if info.stage_branch.is_empty() {
                 "main"
@@ -102,7 +240,7 @@ impl Inspector {
             String::new()
         };
         let mem_row = format!(
-            "host {} · gpu {} · {}f · {}n{stage_tag}",
+            "host {}{pct_tag} · gpu {} · {}f · {}n{evict_tag}{snd_tag}{stage_tag}",
             fmt_bytes(mem.census.host),
             fmt_bytes(mem.census.device),
             mem.census.fields,
@@ -111,13 +249,13 @@ impl Inspector {
         hud::draw_text_argb(
             panel,
             &mem_row,
-            left_x + 6 * s,
-            y + 31 * s,
+            inner_x,
+            row5_y,
             s,
             left_cols.saturating_sub(2),
-            pal.muted,
+            if fr.let_go > 0 { pal.err } else { pal.muted },
         );
-        y += card1_h + 6 * s;
+        y += card1_h + 5 * s;
 
         // 2. GPU Node Hotspots (visual accent heat bars).
         hud::draw_text_argb(panel, "gpu hotspots", left_x, y, s, left_cols, pal.accent);
@@ -227,11 +365,15 @@ impl Inspector {
                     .push((rect, HitTarget::SelectPreviewNode(click_target)));
                 y += row_h;
             }
-            if let Some((w_node, w_ms)) = st.wait_nodes.first()
-                && *w_ms >= 0.05
-                && y + 11 * s <= body_bottom
-            {
-                let wtxt = format!("wait bottleneck: {w_node} {w_ms:.2}ms");
+            let top_wait = st.wait_nodes.first().filter(|(_, ms)| *ms >= 0.05);
+            if (top_wait.is_some() || st.wait_after_ms >= 0.05) && y + 11 * s <= body_bottom {
+                let wtxt = match top_wait {
+                    Some((w_node, w_ms)) if st.wait_after_ms >= 0.05 => {
+                        format!("wait: {w_node} {w_ms:.2}ms · end {:.2}ms", st.wait_after_ms)
+                    }
+                    Some((w_node, w_ms)) => format!("wait bottleneck: {w_node} {w_ms:.2}ms"),
+                    None => format!("wait frame end: {:.2}ms", st.wait_after_ms),
+                };
                 hud::draw_text_argb(panel, &wtxt, left_x + 2 * s, y + s, s, left_cols, pal.err);
                 y += 11 * s;
             }

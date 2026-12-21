@@ -142,8 +142,28 @@ fn debug_tab_renders_gpu_hotspots_and_preview_picker() {
             present_ms: 14.0,
             between_ms: 0.04,
             busiest_nodes: vec![("n".into(), 1.85)],
-            wait_nodes: Vec::new(),
-            wait_after_ms: 0.0,
+            wait_nodes: vec![("n".into(), 0.12)],
+            wait_after_ms: 0.08,
+            frame: hud::FrameTelemetry {
+                scene_time_s: 12.4,
+                frame_count: 742,
+                window_size: (1536, 864),
+                window_scale: 2,
+                output_size: (1280, 720),
+                ran_nodes: 14,
+                reused_nodes: 38,
+                fused_nodes: 6,
+                async_pending: 0,
+                let_go: 0,
+                routed_count: 0,
+                routed_backend: String::new(),
+                routed_bytes: 0,
+                mem_used_bytes: 96 * 1024 * 1024,
+                mem_budget_bytes: 2048 * 1024 * 1024,
+                downloads: 0,
+                present_path: "presented on the device".into(),
+                sound_desc: Some("48000 Hz stereo".into()),
+            },
         },
         stage_branch: "main".into(),
         stage_worlds: 1,
@@ -193,6 +213,27 @@ fn debug_tab_renders_gpu_hotspots_and_preview_picker() {
         InspectorAction::Consumed
     );
     assert!(insp.debug_preview_images_only);
+
+    // End-to-end check: Play with telemetry active populates clock `t`, tick, win/out, and scheduler stats.
+    let mut play = entelechy_session::play::Play::new(|| 4.5);
+    play.set_telemetry_active(&mut session, true);
+    let view = entelechy_session::play::View {
+        window: [1280.0, 720.0],
+        scale: 2.0,
+        rate: 0.0,
+        queued: 0,
+    };
+    let _ = play.frame(&mut session, view);
+    let snap = play.stats_snapshot();
+    assert!(
+        snap.frame.frame_count >= 1,
+        "expected frame tick count >= 1"
+    );
+    assert_eq!(snap.frame.window_size, (1280, 720));
+    assert_eq!(snap.frame.window_scale, 2);
+    assert_eq!(snap.frame.output_size, (4, 4));
+    assert!(snap.frame.ran_nodes >= 1);
+    assert!(snap.frame.mem_budget_bytes > 0);
 }
 
 #[test]
@@ -1335,6 +1376,7 @@ fn benchmark_retina_ui_paths() {
                 .collect(),
             wait_nodes: Vec::new(),
             wait_after_ms: 0.0,
+            frame: hud::FrameTelemetry::default(),
         },
         stage_branch: "main".into(),
         stage_worlds: 1,

@@ -2318,6 +2318,48 @@ fn smooth(average: &mut f64, sample: Duration) {
     };
 }
 
+/// Per-frame execution, resolution, budget, and offload telemetry captured
+/// alongside [`Stats`] when F10 / Inspector `DEBUG` telemetry is active.
+#[derive(Clone, Debug, Default)]
+pub struct FrameTelemetry {
+    /// Scene simulation clock in seconds (`context.time`, pauses on `F8`, steps on `F7`/`F9`).
+    pub scene_time_s: f64,
+    /// Monotonic evaluated frame / tick counter (`session.eval_frames`).
+    pub frame_count: u64,
+    /// Scene viewport dimensions `(width, height)` passed to `window()` in physical pixels.
+    pub window_size: (u32, u32),
+    /// Window DPI scale factor (`1`, `2`, ...).
+    pub window_scale: u32,
+    /// Rendered output (or previewed node) image dimensions `(width, height)`.
+    pub output_size: (u32, u32),
+    /// Nodes actually evaluated this frame.
+    pub ran_nodes: usize,
+    /// Nodes reused from cache this frame.
+    pub reused_nodes: usize,
+    /// Nodes absorbed by kernel fusion this frame.
+    pub fused_nodes: usize,
+    /// Pending asynchronous GPU/compute nodes.
+    pub async_pending: usize,
+    /// Fields evicted to stay inside Host memory budget this frame.
+    pub let_go: usize,
+    /// Number of nodes routed off the primary backend (e.g. GPU -> CPU).
+    pub routed_count: usize,
+    /// Name of the offloaded backend when `routed_count > 0`.
+    pub routed_backend: String,
+    /// Total upload + download transfer bytes for routed nodes this frame.
+    pub routed_bytes: u64,
+    /// Host pool bytes currently in use (`used_words * 4`).
+    pub mem_used_bytes: u64,
+    /// Configured Host pool budget in bytes (`budget_words * 4`).
+    pub mem_budget_bytes: u64,
+    /// Total GPU-to-CPU picture readbacks (`0` on zero-copy device presentation).
+    pub downloads: u64,
+    /// Short presentation path description (`presented on the device`, `downloaded and blitted`, ...).
+    pub present_path: String,
+    /// Opened hardware audio device description, when sound output is active.
+    pub sound_desc: Option<String>,
+}
+
 /// Structured snapshot of [`Stats`] for the native Studio Inspector `DEBUG` tab.
 #[derive(Clone, Debug, Default)]
 pub struct StatsSnapshot {
@@ -2341,6 +2383,8 @@ pub struct StatsSnapshot {
     pub wait_nodes: Vec<(String, f64)>,
     /// Wait time at the end of the frame not attributable to a single node.
     pub wait_after_ms: f64,
+    /// Per-frame clock/tick, resolution, scheduler, offload, budget, and audio telemetry.
+    pub frame: FrameTelemetry,
 }
 
 impl Stats {
@@ -2366,6 +2410,7 @@ impl Stats {
             busiest_nodes,
             wait_nodes,
             wait_after_ms: self.wait_after,
+            frame: FrameTelemetry::default(),
         }
     }
 
