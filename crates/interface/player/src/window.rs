@@ -429,15 +429,35 @@ impl<H: WindowHooks> WindowRunner<H> {
         self.last_output
     }
 
-    /// Current physical window dimensions, scale factor, and audio queue state.
+    /// Physical 2-pane split viewport reserved for the live 3D scene (full
+    /// window when Inspector is collapsed or floating, side/top pane when
+    /// docked, empty `0x0` when Inspector is maximized).
+    fn scene_viewport(&self, win_w: u32, win_h: u32, scale_px: u32) -> Placement {
+        if self.play.is_standalone() {
+            return Placement {
+                x: 0,
+                y: 0,
+                width: win_w,
+                height: win_h,
+            };
+        }
+        self.inspector.scene_viewport(win_w, win_h, scale_px)
+    }
+
+    /// Current physical scene viewport dimensions, scale factor, and audio queue state.
     pub fn view(&self) -> View {
         let (window, scale) = match &self.window {
             Some(window) => {
                 let size = window.inner_size();
-                (
-                    [size.width as f32, size.height as f32],
-                    window.scale_factor() as f32,
-                )
+                let scale = window.scale_factor() as f32;
+                let scale_px = scale.round().max(1.0) as u32;
+                let vp = self.scene_viewport(size.width, size.height, scale_px);
+                let dims = if vp.width > 0 && vp.height > 0 {
+                    [vp.width as f32, vp.height as f32]
+                } else {
+                    [size.width as f32, size.height as f32]
+                };
+                (dims, scale)
             }
             None => {
                 let (w, h) = self.requested.unwrap_or(DEFAULT_WINDOW);
@@ -772,7 +792,10 @@ impl<H: WindowHooks> WindowRunner<H> {
             Frame::Wait => {
                 if self.last_output.is_some() && (insp_changed || self.cmd_overlay.is_some()) {
                     if let Some(output) = self.last_output {
-                        let _ = self.show(output);
+                        let (placement, _, _) = self.show(output);
+                        if placement.is_some() {
+                            self.play.landed(placement, self.last_size);
+                        }
                     }
                 } else if self.play.panel().is_some() && self.show_blank_overlay() {
                     self.loading_presented = true;
@@ -835,15 +858,21 @@ impl<H: WindowHooks> WindowRunner<H> {
                 view.window[1].round().max(1.0) as u32,
             ),
         };
+        let scale_px_stage = view.scale.round().max(1.0) as u32;
+        let stage_vp = self.scene_viewport(win_w, win_h, scale_px_stage);
         let (focused_ctx, base_ctx, sync_due) = self.play.take_stage_contexts(view);
-        let stage_frame = self.session.evaluate_stage_frame_with_sync(
+        let mut stage_frame = self.session.evaluate_stage_frame_with_sync(
             &focused_ctx,
             &base_ctx,
-            win_w,
-            win_h,
+            stage_vp.width.max(1),
+            stage_vp.height.max(1),
             view.scale,
             sync_due,
         );
+        for t in &mut stage_frame.tiles {
+            t.cell.x = t.cell.x.saturating_add(stage_vp.x);
+            t.cell.y = t.cell.y.saturating_add(stage_vp.y);
+        }
 
         // Route audio exclusively from the focused universe.
         if let Some(audio) = &mut self.audio {
@@ -1724,10 +1753,16 @@ impl<H: WindowHooks> WindowRunner<H> {
             let place = self.play.placement();
             self.refresh_pen_overlay(size.width, size.height, scale_px, place);
         }
+        let vp_opt = self.window.as_ref().map(|w| {
+            let size = w.inner_size();
+            let scale_px = w.scale_factor().round().max(1.0) as u32;
+            self.scene_viewport(size.width, size.height, scale_px)
+        });
         if let (Some(window), Some(presenter), Some(display)) =
             (&self.window, &mut self.presenter, &self.display)
         {
             let size = window.inner_size();
+            let vp = vp_opt.unwrap_or_default();
             let overlay = Self::overlay(
                 &self.play,
                 self.cmd_overlay.as_ref().map(|(_, p)| p),
@@ -1738,16 +1773,19 @@ impl<H: WindowHooks> WindowRunner<H> {
                     .as_ref()
                     .map(|(_, p)| (p, self.pen_overlay_rev)),
             );
-            if let Some(output) = self.last_output
+            if vp.width > 0
+                && vp.height > 0
+                && let Some(output) = self.last_output
                 && let Some((device, width, height, encoding)) = self.session.on_device(output)
             {
                 window.pre_present_notify();
-                if let Ok(placement) = display.present(
+                if let Ok(placement) = display.present_in(
                     presenter,
                     device,
                     width,
                     height,
                     encoding,
+                    vp,
                     size.width,
                     size.height,
                     overlay,
@@ -1773,16 +1811,28 @@ impl<H: WindowHooks> WindowRunner<H> {
             .map(|(w, (_, width, height, _))| {
                 let size = w.inner_size();
                 let scale_px = w.scale_factor().round().max(1.0) as u32;
-                let place = play::placement(width, height, size.width, size.height);
-                (size, scale_px, place)
+                let vp = self.scene_viewport(size.width, size.height, scale_px);
+                let place = if vp.width > 0 && vp.height > 0 {
+                    entelechy_gpu::present::placement_in(width, height, vp)
+                } else {
+                    Placement::default()
+                };
+                (size, scale_px, vp, place)
             });
-        if let Some((size, scale_px, place)) = dev_dims {
+        if let Some((size, scale_px, _, place)) = dev_dims {
             self.refresh_pen_overlay(size.width, size.height, scale_px, place);
         }
+        let show_vp = dev_dims.map(|(_, _, vp, _)| vp);
         if let (Some(window), Some(presenter)) = (&self.window, &mut self.presenter)
             && let Some((device, width, height, encoding)) = self.session.on_device(output)
         {
             let size = window.inner_size();
+            let vp = show_vp.unwrap_or(Placement {
+                x: 0,
+                y: 0,
+                width: size.width,
+                height: size.height,
+            });
             if let Some(display) = &self.display {
                 let overlay = Self::overlay(
                     &self.play,
@@ -1795,12 +1845,18 @@ impl<H: WindowHooks> WindowRunner<H> {
                         .map(|(_, p)| (p, self.pen_overlay_rev)),
                 );
                 window.pre_present_notify();
-                match display.present(
+                if vp.width == 0 || vp.height == 0 {
+                    let _ = display.present_blank(presenter, size.width, size.height, overlay);
+                    self.last_size = (width, height);
+                    return (Some(Placement::default()), "inspector maximized", false);
+                }
+                match display.present_in(
                     presenter,
                     device,
                     width,
                     height,
                     encoding,
+                    vp,
                     size.width,
                     size.height,
                     overlay,
@@ -1878,12 +1934,18 @@ impl<H: WindowHooks> WindowRunner<H> {
                 window.scale_factor().round().max(1.0) as u32,
             )
         };
-        let planned_place = play::placement(
-            self.last_size.0,
-            self.last_size.1,
-            win_size.width,
-            win_size.height,
-        );
+        let vp = self.scene_viewport(win_size.width, win_size.height, scale_px);
+        let planned_place = if vp.width > 0 && vp.height > 0 {
+            let inner = play::placement(self.last_size.0, self.last_size.1, vp.width, vp.height);
+            Placement {
+                x: vp.x.saturating_add(inner.x),
+                y: vp.y.saturating_add(inner.y),
+                width: inner.width,
+                height: inner.height,
+            }
+        } else {
+            Placement::default()
+        };
         self.refresh_pen_overlay(win_size.width, win_size.height, scale_px, planned_place);
         let (Some(window), Some(surface)) = (&self.window, &mut self.surface) else {
             return None;
@@ -1900,18 +1962,24 @@ impl<H: WindowHooks> WindowRunner<H> {
         let Ok(mut buffer) = surface.buffer_mut() else {
             return None;
         };
+        buffer.fill(0);
         let pixels = self
             .last_frame
             .as_ref()
             .map_or(&[][..], entelechy_kernel::Image::pixels);
-        let placement = play::present(
-            pixels,
-            self.last_size.0,
-            self.last_size.1,
-            size.width,
-            size.height,
-            &mut buffer,
-        );
+        let placement = if vp.width > 0 && vp.height > 0 {
+            play::present_into(
+                pixels,
+                self.last_size.0,
+                self.last_size.1,
+                vp,
+                size.width,
+                size.height,
+                &mut buffer,
+            )
+        } else {
+            Placement::default()
+        };
         if let Some(mark) = self.play.active_reticle() {
             hud::stamp_reticle(mark, &mut buffer, size.width, size.height);
         }
@@ -2149,6 +2217,11 @@ impl<H: WindowHooks> WindowRunner<H> {
                         self.inspector
                             .open_tab(crate::inspector::InspectorTab::Graph);
                         self.inspector.fit_graph();
+                    } else if raw.eq_ignore_ascii_case("max")
+                        || raw.eq_ignore_ascii_case("maximize")
+                        || raw.eq_ignore_ascii_case("full")
+                    {
+                        self.inspector.toggle_maximize();
                     } else if let Some(mode) = crate::graph_canvas::GraphLayoutMode::parse(&raw) {
                         self.inspector.set_graph_mode(mode);
                     } else if let Some(dock) = crate::inspector::InspectorDock::parse(&raw) {

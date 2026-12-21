@@ -86,8 +86,8 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "dock",
-        usage: "dock [right|left|bottom|float]",
-        summary: "dock the Studio Inspector to right/left/bottom or float freely",
+        usage: "dock [right|left|bottom|float|max]",
+        summary: "dock the Studio Inspector to right/left/bottom, float, or maximize",
     },
     CommandSpec {
         name: "fork",
@@ -1252,6 +1252,7 @@ impl CommandPalette {
                     ("left", "dock Inspector to left edge"),
                     ("bottom", "dock Inspector to bottom edge"),
                     ("float", "detach Inspector as a movable floating panel"),
+                    ("max", "toggle full-window maximized Studio Inspector"),
                 ];
                 ITEMS
                     .iter()
@@ -1290,6 +1291,7 @@ impl CommandPalette {
                     ("left", "dock Inspector to left edge"),
                     ("bottom", "dock Inspector to bottom edge"),
                     ("float", "detach Inspector as a movable floating panel"),
+                    ("max", "toggle full-window maximized Studio Inspector"),
                 ];
                 DOCKS
                     .iter()

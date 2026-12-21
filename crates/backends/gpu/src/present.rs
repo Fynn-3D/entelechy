@@ -409,6 +409,54 @@ impl Display {
         }
     }
 
+    /// Presents an image resident on the device into an explicit sub-rectangle
+    /// `viewport` of the window (for docked split-screen workbenches), keeping
+    /// the image's aspect ratio inside `viewport` while still compositing
+    /// `overlay` over the full window surface.
+    #[allow(clippy::too_many_arguments)]
+    pub fn present_in(
+        &self,
+        presenter: &mut Presenter,
+        device: &(dyn Any + Send + Sync),
+        width: u32,
+        height: u32,
+        encoding: Encoding,
+        viewport: Placement,
+        window_width: u32,
+        window_height: u32,
+        overlay: Option<Overlay<'_>>,
+    ) -> Result<Option<Placement>, String> {
+        match (&self.0, &mut presenter.0) {
+            (DisplayDriver::Wgpu(d), PresenterDriver::Wgpu(p)) => d.present_in(
+                p,
+                device,
+                width,
+                height,
+                encoding,
+                viewport,
+                window_width,
+                window_height,
+                overlay,
+            ),
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            (DisplayDriver::WebGl(d), PresenterDriver::WebGl(p)) => {
+                let _ = viewport;
+                d.present(
+                    p,
+                    device,
+                    width,
+                    height,
+                    encoding,
+                    window_width,
+                    window_height,
+                    overlay,
+                )
+            }
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            _ => Err("presenter belongs to a different GPU driver".to_string()),
+        }
+    }
+
     /// Draws a pure black frame with `overlay` over its top-left corner (or
     /// centered when `overlay.centered` is true) when no output image is
     /// resident yet. Returns `Ok(true)` when a surface frame was presented.
@@ -631,6 +679,40 @@ impl WgpuDisplay {
             width,
             height,
             placement,
+            window_width,
+            window_height,
+            overlay,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn present_in(
+        &self,
+        presenter: &mut WgpuPresenter,
+        device: &(dyn Any + Send + Sync),
+        width: u32,
+        height: u32,
+        encoding: Encoding,
+        viewport: Placement,
+        window_width: u32,
+        window_height: u32,
+        overlay: Option<Overlay<'_>>,
+    ) -> Result<Option<Placement>, String> {
+        let enc = encoding_code(encoding)?;
+        let image = device
+            .downcast_ref::<DeviceImage>()
+            .ok_or_else(|| "image is resident on a different backend".to_string())?;
+        let buffer = image.buffer.as_ref().ok_or_else(|| {
+            "resident compressed texture cannot be presented directly without unpacking".to_string()
+        })?;
+        let placed = placement_in(width, height, viewport);
+        self.present_buffer(
+            presenter,
+            Some((image.id, buffer)),
+            enc,
+            width,
+            height,
+            placed,
             window_width,
             window_height,
             overlay,

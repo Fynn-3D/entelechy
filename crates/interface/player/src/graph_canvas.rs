@@ -405,7 +405,7 @@ impl GraphCanvas {
         } else {
             1.0 / 1.14
         };
-        self.zoom = (self.zoom * factor).clamp(0.28, 2.4);
+        self.zoom = (self.zoom * factor).clamp(0.16, 2.4);
         let new_scale = (self.zoom * s).max(0.05);
         self.cam_x = wx - (lx as f32 - cx) / new_scale;
         self.cam_y = wy - (ly as f32 - cy) / new_scale;
@@ -1255,22 +1255,19 @@ impl GraphCanvas {
             }
         }
 
-        // 3. Node cards (multi-LOD: luminous stars when zoomed far out, crisp labeled cards up close).
+        // 3. Node rendering: true celestial stars with diffraction spikes when zoomed out
+        // in Nebula/Ring mode, smoothly resolving into crisp labeled cards up close.
         let (cell_w, _) = hud::glyph_cell();
         let text_scale = if eff_scale >= 1.35 * sf { s } else { s.min(1) };
         let t_char_w = cell_w * text_scale;
+        let star_lod = self.mode != GraphLayoutMode::Flow && self.zoom < 0.56;
 
         for it in &self.items {
             let (sx0, sy0) = to_screen(it.x, it.y);
             let sw = (it.w * eff_scale).max(10.0 * sf);
             let sh = (it.h * eff_scale).max(10.0 * sf);
-            let rx0 = sx0.round() as i32;
-            let ry0 = sy0.round() as i32;
-            let rx1 = (sx0 + sw).round() as i32;
-            let ry1 = (sy0 + sh).round() as i32;
-            if rx1 <= clip.x0 || rx0 >= clip.x1 || ry1 <= clip.y0 || ry0 >= clip.y1 {
-                continue;
-            }
+            let star_cx = sx0 + sw * 0.5;
+            let star_cy = sy0 + sh * 0.5;
 
             let is_sel = self.selected.as_deref() == Some(it.id.as_str());
             let is_hov = self.hovered.as_deref() == Some(it.id.as_str());
@@ -1289,6 +1286,101 @@ impl GraphCanvas {
                     GraphNodeKind::Node => INDIGO,
                 }
             };
+
+            if star_lod {
+                let major = is_sel
+                    || is_hov
+                    || is_pv
+                    || is_ai
+                    || it.has_memory
+                    || matches!(it.kind, GraphNodeKind::Output | GraphNodeKind::Subgraph);
+                let base_r =
+                    ((3.4 + (self.zoom / 0.56) * 2.2) * sf) * if major { 1.28 } else { 1.0 };
+                let hit_half = (base_r * 2.2).max(9.0 * sf).round() as i32;
+                let hx0 = (star_cx.round() as i32 - hit_half).max(clip.x0);
+                let hy0 = (star_cy.round() as i32 - hit_half).max(clip.y0);
+                let hx1 = (star_cx.round() as i32 + hit_half).min(clip.x1);
+                let hy1 = (star_cy.round() as i32 + hit_half).min(clip.y1);
+                if hx1 <= hx0 || hy1 <= hy0 {
+                    continue;
+                }
+                self.hits.push(GraphHit {
+                    id: it.id.clone(),
+                    kind: it.kind,
+                    rect: (
+                        hx0 as u32,
+                        hy0 as u32,
+                        (hx1 - hx0) as u32,
+                        (hy1 - hy0) as u32,
+                    ),
+                });
+
+                let rgb = (
+                    ((accent >> 16) & 0xFF) as u8,
+                    ((accent >> 8) & 0xFF) as u8,
+                    (accent & 0xFF) as u8,
+                );
+                draw_celestial_star(
+                    panel,
+                    clip,
+                    star_cx,
+                    star_cy,
+                    base_r,
+                    rgb,
+                    is_sel || is_hov || is_pv || is_ai,
+                    major,
+                    sf,
+                );
+
+                // Floating crisp label under bright/focused stars.
+                let show_lbl = is_sel
+                    || is_hov
+                    || is_pv
+                    || is_ai
+                    || self.zoom >= 0.36
+                    || matches!(it.kind, GraphNodeKind::Output | GraphNodeKind::Subgraph);
+                if show_lbl {
+                    let lbl_cols = it.label.chars().count().min(14);
+                    let lw = lbl_cols as u32 * t_char_w;
+                    let lx = (star_cx.round() as i32 - (lw / 2) as i32)
+                        .clamp(clip.x0 + 2, (clip.x1 - lw as i32 - 2).max(clip.x0));
+                    let ly = (star_cy + base_r * 1.45 + 2.0 * sf).round() as i32;
+                    if ly >= clip.y0 && ly + (8 * text_scale) as i32 <= clip.y1 {
+                        if is_sel || is_hov {
+                            fill_clipped_rect(
+                                panel,
+                                clip,
+                                lx - 2 * text_scale as i32,
+                                ly - text_scale as i32,
+                                lx + lw as i32 + 2 * text_scale as i32,
+                                ly + (8 * text_scale) as i32,
+                                0xD80A_0C14,
+                            );
+                        }
+                        let lbl_col = if is_sel || is_ai {
+                            GOLD
+                        } else if is_pv {
+                            EMERALD
+                        } else if is_hov {
+                            IVORY
+                        } else {
+                            TEXT
+                        };
+                        hud::draw_text_argb(
+                            panel, &it.label, lx as u32, ly as u32, text_scale, lbl_cols, lbl_col,
+                        );
+                    }
+                }
+                continue;
+            }
+
+            let rx0 = sx0.round() as i32;
+            let ry0 = sy0.round() as i32;
+            let rx1 = (sx0 + sw).round() as i32;
+            let ry1 = (sy0 + sh).round() as i32;
+            if rx1 <= clip.x0 || rx0 >= clip.x1 || ry1 <= clip.y0 || ry0 >= clip.y1 {
+                continue;
+            }
 
             let fill = if is_sel {
                 CARD_FILL_SEL
@@ -1889,6 +1981,108 @@ fn screen_add_pixel(
     panel.pixels[idx] = (da << 24) | (r << 16) | (g << 8) | b;
 }
 
+#[allow(clippy::too_many_arguments)]
+fn draw_celestial_star(
+    panel: &mut hud::Panel,
+    clip: ClipRect,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    rgb: (u8, u8, u8),
+    focused: bool,
+    major: bool,
+    sf: f32,
+) {
+    // 1. Soft colored nebula corona.
+    let corona_r = (r * if focused { 5.2 } else { 3.9 }).max(11.0 * sf);
+    draw_radial_glow(
+        panel,
+        clip,
+        cx,
+        cy,
+        corona_r,
+        rgb,
+        if focused {
+            0.44
+        } else if major {
+            0.30
+        } else {
+            0.22
+        },
+    );
+
+    // 2. Crisp 4-point optical diffraction spikes (plus delicate diagonal rays on major stars).
+    let spike_len = (r * if focused {
+        3.1
+    } else if major {
+        2.5
+    } else {
+        1.9
+    })
+    .max(5.0 * sf);
+    let spike_steps = spike_len.ceil() as i32;
+    let inv = 1.0 / spike_steps.max(1) as f32;
+    let ix = cx.round() as i32;
+    let iy = cy.round() as i32;
+    for d in 1..=spike_steps {
+        let t = 1.0 - d as f32 * inv;
+        let falloff = t * t * if focused { 0.95 } else { 0.72 };
+        let col = (((falloff * 235.0) as u32) << 24)
+            | (u32::from(rgb.0.saturating_add(45)) << 16)
+            | (u32::from(rgb.1.saturating_add(45)) << 8)
+            | u32::from(rgb.2.saturating_add(45));
+        blend_pixel(panel, ix - d, iy, clip, col);
+        blend_pixel(panel, ix + d, iy, clip, col);
+        blend_pixel(panel, ix, iy - d, clip, col);
+        blend_pixel(panel, ix, iy + d, clip, col);
+        if major && d <= (spike_steps * 6 / 10).max(2) {
+            let diag_col = (((falloff * 145.0) as u32) << 24)
+                | (u32::from(rgb.0) << 16)
+                | (u32::from(rgb.1) << 8)
+                | u32::from(rgb.2);
+            blend_pixel(panel, ix - d, iy - d, clip, diag_col);
+            blend_pixel(panel, ix + d, iy - d, clip, diag_col);
+            blend_pixel(panel, ix - d, iy + d, clip, diag_col);
+            blend_pixel(panel, ix + d, iy + d, clip, diag_col);
+        }
+    }
+
+    // 3. Luminous colored star disc + incandescent ivory-white core.
+    let disc_r = r.max(2.0 * sf);
+    let core_r = (disc_r * 0.56).max(1.1 * sf);
+    let rad = disc_r.ceil() as i32 + 1;
+    let rgb_u = (u32::from(rgb.0) << 16) | (u32::from(rgb.1) << 8) | u32::from(rgb.2);
+    for oy in -rad..=rad {
+        for ox in -rad..=rad {
+            let px = ix + ox;
+            let py = iy + oy;
+            let d = (px as f32 - cx).hypot(py as f32 - cy);
+            if d <= core_r {
+                blend_pixel(panel, px, py, clip, 0xFFFF_FAEC);
+            } else if d <= disc_r + 0.8 {
+                let w = ((disc_r + 0.8 - d) / (disc_r - core_r + 0.8)).clamp(0.0, 1.0);
+                let a = (w * 245.0) as u32;
+                if a >= 8 {
+                    blend_pixel(panel, px, py, clip, (a << 24) | rgb_u);
+                }
+            }
+        }
+    }
+
+    // 4. Crisp orbital ring when selected, hovered, previewed, or AI-touched.
+    if focused {
+        let ring_r = (disc_r * 1.9 + 2.5 * sf).max(6.0 * sf);
+        let segs = 28usize;
+        let ring_col = 0xCC00_0000 | rgb_u;
+        for i in 0..segs {
+            let a = std::f32::consts::TAU * i as f32 / segs as f32;
+            let px = (cx + a.cos() * ring_r).round() as i32;
+            let py = (cy + a.sin() * ring_r).round() as i32;
+            blend_pixel(panel, px, py, clip, ring_col);
+        }
+    }
+}
+
 fn draw_radial_glow(
     panel: &mut hud::Panel,
     clip: ClipRect,
@@ -2199,6 +2393,16 @@ mod tests {
         assert_eq!(found.map(|h| h.id.as_str()), Some(hit.id.as_str()));
         canvas.pan_by(24.0, -16.0, 1);
         canvas.zoom_at(180.0, 120.0, 1.0, 1);
-        assert!(canvas.cam_x.is_finite() && canvas.cam_y.is_finite() && canvas.zoom.is_finite());
+        // Zooming far out in Nebula mode transitions nodes into celestial stars while keeping hits clickable.
+        canvas.set_mode(GraphLayoutMode::Nebula);
+        for _ in 0..8 {
+            canvas.zoom_at(180.0, 120.0, -1.0, 1);
+        }
+        assert!(canvas.zoom < 0.56);
+        canvas.render_into(&mut panel, &session, 0, 0, 360, 240, 1, Some("sim"), &[]);
+        assert!(
+            canvas.hits.len() >= 3,
+            "celestial star LOD should keep generous clickable hit rects for every star"
+        );
     }
 }
