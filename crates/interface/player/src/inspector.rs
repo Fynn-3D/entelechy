@@ -819,11 +819,14 @@ impl Inspector {
                 None => InspectorAction::Consumed,
             },
             HitTarget::SelectProtocolEvent(seq) => {
-                self.selected_event = if self.selected_event == Some(seq) {
-                    None
+                if self.selected_event == Some(seq) {
+                    self.selected_event = None;
                 } else {
-                    Some(seq)
-                };
+                    self.selected_event = Some(seq);
+                    self.cmd_catalog_forced = false;
+                    self.cmd_popup_dismissed = true;
+                    self.cmd_navigated = false;
+                }
                 self.bump();
                 InspectorAction::Consumed
             }
@@ -839,8 +842,9 @@ impl Inspector {
                     } else {
                         format!(" {}", ev.detail)
                     };
+                    let sep = if msg.contains('\n') { "\n" } else { ": " };
                     let text = format!(
-                        "#{} {}{} ({}, {:.1}ms): {}",
+                        "#{} {}{} ({}, {:.1}ms){sep}{}",
                         ev.seq, ev.op, detail, ev.from, ev.elapsed_ms, msg
                     );
                     InspectorAction::CopyText(text)
@@ -2872,6 +2876,11 @@ impl Inspector {
                 .and_then(|seq| self.protocol_events.iter().find(|e| e.seq == seq))
                 .cloned()
         };
+        let row_h = 12 * s;
+        let min_stream_h = 4 * row_h + 8 * s;
+        let max_detail_h = avail_h.saturating_sub(min_stream_h + 4 * s);
+        let max_detail_lines =
+            ((max_detail_h.saturating_sub(22 * s)) / (10 * s)).clamp(2, 8) as usize;
         let detail_cols = (inner_w.saturating_sub(10 * s) / char_w).max(12) as usize;
         let detail_wrapped: Vec<String> = selected_ev
             .as_ref()
@@ -2881,9 +2890,22 @@ impl Inspector {
                 } else {
                     ev.summary.as_str()
                 };
-                let mut lines = wrap_text_cols(msg, detail_cols, "");
-                lines.truncate(3);
-                lines
+                let mut all_lines = Vec::new();
+                for logical in msg.lines() {
+                    let cont = if logical.starts_with("> ") { "  " } else { "" };
+                    all_lines.extend(wrap_text_cols(logical, detail_cols, cont));
+                }
+                if all_lines.is_empty() {
+                    all_lines.push(if ev.ok { "ok" } else { "error" }.to_owned());
+                }
+                if all_lines.len() > max_detail_lines && max_detail_lines >= 2 {
+                    let hidden = all_lines.len() - (max_detail_lines - 1);
+                    all_lines.truncate(max_detail_lines - 1);
+                    all_lines.push(format!("... +{hidden} more · [copy]"));
+                } else {
+                    all_lines.truncate(max_detail_lines);
+                }
+                all_lines
             })
             .unwrap_or_default();
         let detail_h = if selected_ev.is_some() {
@@ -2907,7 +2929,6 @@ impl Inspector {
         };
 
         // ---- 1. Unified Human × AI Co-Creation Stream ----
-        let row_h = 12 * s;
         let visible_rows = (stream_h.saturating_sub(4 * s) / row_h).max(1) as usize;
         self.layout.visible_cmd_lines = visible_rows;
 
@@ -3091,23 +3112,51 @@ impl Inspector {
                 false,
                 HitTarget::CopyProtocolEvent(ev.seq),
             );
-            let hdr = format!(
-                "#{} {} · {} · {:.1}ms",
-                ev.seq, ev.op, ev.from, ev.elapsed_ms
-            );
+            let hdr = if ev.detail.is_empty() {
+                format!(
+                    "#{} {} · {} · {:.1}ms",
+                    ev.seq,
+                    ev.op,
+                    short_from(&ev.from),
+                    ev.elapsed_ms
+                )
+            } else {
+                format!(
+                    "#{} {} {} · {:.1}ms",
+                    ev.seq, ev.op, ev.detail, ev.elapsed_ms
+                )
+            };
             let hdr_cols = (copy_x.saturating_sub(pad_x + 8 * s) / char_w).max(6) as usize;
             hud::draw_text_argb(panel, &hdr, pad_x + 5 * s, dy + 4 * s, s, hdr_cols, GOLD);
             let mut ly = dy + 17 * s;
             for line in &detail_wrapped {
-                hud::draw_text_argb(
-                    panel,
-                    line,
-                    pad_x + 5 * s,
-                    ly,
-                    s,
-                    detail_cols,
-                    if ev.ok { TEXT } else { CRIMSON },
-                );
+                if !ev.ok {
+                    hud::draw_text_argb(panel, line, pad_x + 5 * s, ly, s, detail_cols, CRIMSON);
+                } else if let Some(code) = line.strip_prefix("> ") {
+                    hud::draw_text_argb(panel, ">", pad_x + 5 * s, ly, s, 1, CYAN);
+                    hud::draw_text_argb(
+                        panel,
+                        code,
+                        pad_x + 5 * s + 2 * char_w,
+                        ly,
+                        s,
+                        detail_cols.saturating_sub(2).max(4),
+                        IVORY,
+                    );
+                } else {
+                    let ink = if line.starts_with("... +") {
+                        MUTED
+                    } else if line.starts_with("published:")
+                        || line.starts_with("written:")
+                        || line.starts_with("set ")
+                        || line.starts_with("opened ")
+                    {
+                        EMERALD
+                    } else {
+                        TEXT
+                    };
+                    hud::draw_text_argb(panel, line, pad_x + 5 * s, ly, s, detail_cols, ink);
+                }
                 ly += 10 * s;
             }
         }
@@ -4434,13 +4483,15 @@ mod tests {
         // 3. Unified SESSION stream interleaves AI protocol rows + multi-line detail + `[copy]`.
         insp.open_tab(InspectorTab::Session);
         insp.push_protocol_event(
-            "status",
+            "compose",
             "socket 1",
-            "",
+            "kernels/game.ent, scene.esn",
             true,
-            "backend=gpu frame=120 nodes=15 world=ent://0123456789abcdef0123456789abcdef0123456789abcdef",
-            0.8,
+            "written: kernels/game.ent, scene.esn\npublished: dodge.step@1 g7\n> kernel dodge.step@1() -> vec4\n> node sim = dodge.step@1();",
+            12.4,
         );
+        // Simulate Tab catalog being open before clicking the AI row; clicking must dismiss popup and reveal detail.
+        insp.cmd_catalog_forced = true;
         let _ = insp.render_panel(&session, &info, 1280, 720, 2);
         let ev_row = insp
             .layout
@@ -4461,6 +4512,10 @@ mod tests {
         );
         assert_eq!(insp.selected_event, Some(1));
         assert!(
+            !insp.cmd_catalog_forced,
+            "clicking AI row dismisses autocomplete popup to reveal detail card"
+        );
+        assert!(
             insp.wants_keyboard(),
             "clicking AI row keeps session focused"
         );
@@ -4480,7 +4535,10 @@ mod tests {
                 &mut session,
                 &info.protocol,
             ),
-            InspectorAction::CopyText(ref s) if s.contains("#1 status") && s.contains("ent://")
+            InspectorAction::CopyText(ref s)
+                if s.contains("#1 compose kernels/game.ent, scene.esn")
+                    && s.contains("published: dodge.step@1 g7")
+                    && s.contains("> kernel dodge.step@1")
         ));
 
         // 4. Long CMD output wraps cleanly into multiple visual lines.

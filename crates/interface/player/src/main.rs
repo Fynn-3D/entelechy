@@ -1149,10 +1149,18 @@ struct ProtocolTap {
     op: String,
     from: String,
     detail: String,
+    req_preview: String,
     touched_params: Vec<String>,
     started_at: Instant,
     original_reply: entelechy_protocol::Reply,
     rx: Receiver<String>,
+}
+
+struct ProtocolRequestSummary {
+    op: String,
+    detail: String,
+    req_preview: String,
+    touched_params: Vec<String>,
 }
 
 struct DevHooks {
@@ -1171,28 +1179,238 @@ struct DevHooks {
     folder_allow: Vec<String>,
 }
 
-fn summarize_protocol_request(
-    incoming: &entelechy_protocol::Incoming,
-) -> (String, String, Vec<String>) {
-    let Ok((_, req)) = incoming.parsed.as_ref() else {
-        return (
-            "invalid".to_owned(),
-            "malformed json".to_owned(),
-            Vec::new(),
-        );
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let trimmed = s.trim();
+    let count = trimmed.chars().count();
+    if count <= max_chars {
+        return trimmed.to_owned();
+    }
+    let keep = max_chars.saturating_sub(3);
+    let mut out: String = trimmed.chars().take(keep).collect();
+    out.push_str("...");
+    out
+}
+
+fn short_doc_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some(rest) = trimmed.strip_prefix("ent://") {
+        let short: String = rest.chars().take(10).collect();
+        return if rest.chars().count() > 10 {
+            format!("ent://{short}..")
+        } else {
+            format!("ent://{short}")
+        };
+    }
+    let normalized = trimmed.replace('\\', "/");
+    let parts: Vec<&str> = normalized.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.len() >= 2 {
+        let parent = parts[parts.len() - 2];
+        let leaf = parts[parts.len() - 1];
+        if matches!(
+            parent,
+            "kernels" | "graphs" | "shaders" | "assets" | "tests" | "packages"
+        ) {
+            return format!("{parent}/{leaf}");
+        }
+        if leaf == "scene.esn" {
+            let clean_parent = parent
+                .split_once('-')
+                .filter(|(pid, rest)| {
+                    !pid.is_empty() && pid.chars().all(|c| c.is_ascii_digit()) && !rest.is_empty()
+                })
+                .map(|(_, rest)| rest)
+                .unwrap_or(parent);
+            return format!("{clean_parent}/{leaf}");
+        }
+    }
+    parts.last().copied().unwrap_or(trimmed).to_owned()
+}
+
+fn compact_json_val(v: &Json) -> String {
+    match v {
+        Json::Null => "null".to_owned(),
+        Json::Bool(b) => b.to_string(),
+        Json::Number(n) => {
+            if let Some(f) = n.as_f64() {
+                if n.is_i64() || n.is_u64() {
+                    n.to_string()
+                } else {
+                    let s = format!("{f:.3}");
+                    s.trim_end_matches('0').trim_end_matches('.').to_owned()
+                }
+            } else {
+                n.to_string()
+            }
+        }
+        Json::String(s) => {
+            if s.len() > 96 {
+                let lines = s.lines().count();
+                if lines > 1 {
+                    format!("<{lines}L>")
+                } else {
+                    format!("<{}B>", s.len())
+                }
+            } else if s.contains('\n') {
+                format!("\"{}\"", truncate_chars(s.lines().next().unwrap_or(""), 28))
+            } else {
+                format!("\"{}\"", truncate_chars(s, 28))
+            }
+        }
+        Json::Array(arr) => {
+            if arr.len() <= 4
+                && arr
+                    .iter()
+                    .all(|x| matches!(x, Json::Number(_) | Json::Bool(_) | Json::Null))
+            {
+                let items: Vec<String> = arr.iter().map(compact_json_val).collect();
+                format!("[{}]", items.join(","))
+            } else {
+                format!("[{}]", arr.len())
+            }
+        }
+        Json::Object(obj) => format!("{{{} keys}}", obj.len()),
+    }
+}
+
+fn extract_kernel_ids(src: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    for line in src.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("//") {
+            continue;
+        }
+        let rest = trimmed
+            .strip_prefix("kernel ")
+            .or_else(|| trimmed.strip_prefix("pub kernel "));
+        if let Some(rest) = rest {
+            let id: String = rest
+                .trim_start()
+                .chars()
+                .take_while(|c| !c.is_whitespace() && *c != '(' && *c != '{' && *c != ':')
+                .collect();
+            if !id.is_empty() && !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+    }
+    ids
+}
+
+fn extract_code_preview(src: &str, max_lines: usize) -> Vec<String> {
+    if max_lines == 0 {
+        return Vec::new();
+    }
+    let mut structural = Vec::new();
+    let mut fallback = Vec::new();
+    for raw in src.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with("//") {
+            continue;
+        }
+        if fallback.len() < max_lines {
+            fallback.push(format!("> {}", truncate_chars(trimmed, 72)));
+        }
+        if structural.len() < max_lines
+            && [
+                "kernel ", "fn ", "param ", "node ", "output ", "to ", "struct ", "use ",
+            ]
+            .iter()
+            .any(|prefix| trimmed.starts_with(prefix))
+        {
+            structural.push(format!("> {}", truncate_chars(trimmed, 72)));
+        }
+    }
+    if !structural.is_empty() {
+        structural
+    } else {
+        fallback
+    }
+}
+
+fn summarize_edits(edits: &[Json]) -> (String, Vec<String>) {
+    let mut labels = Vec::new();
+    let mut preview = Vec::new();
+    for edit in edits {
+        let Some(obj) = edit.as_object() else {
+            continue;
+        };
+        let label = if let Some(t) = obj.get("target").and_then(Json::as_str) {
+            t.to_owned()
+        } else if let Some(name) = obj.get("kernel").and_then(Json::as_str) {
+            format!("kernel {name}")
+        } else if let Some(name) = obj.get("fn").and_then(Json::as_str) {
+            format!("fn {name}")
+        } else if let Some(name) = obj.get("node").and_then(Json::as_str) {
+            format!("node {name}")
+        } else if let Some(name) = obj.get("param").and_then(Json::as_str) {
+            format!("param {name}")
+        } else if let Some(name) = obj.get("name").and_then(Json::as_str) {
+            let kind = obj.get("kind").and_then(Json::as_str).unwrap_or("edit");
+            format!("{kind} {name}")
+        } else if let Some(op) = obj
+            .get("op")
+            .or_else(|| obj.get("action"))
+            .and_then(Json::as_str)
+        {
+            op.to_owned()
+        } else {
+            "patch".to_owned()
+        };
+        let body = obj
+            .get("text")
+            .or_else(|| obj.get("replace"))
+            .or_else(|| obj.get("with"))
+            .or_else(|| obj.get("source"))
+            .and_then(Json::as_str);
+        if preview.len() < 4 {
+            match body {
+                Some(src) => {
+                    let lines = src.lines().count();
+                    let first = src
+                        .lines()
+                        .map(str::trim)
+                        .find(|l| !l.is_empty() && !l.starts_with("//"))
+                        .unwrap_or("");
+                    if first.is_empty() {
+                        preview.push(format!("edit {label} ({lines}L)"));
+                    } else {
+                        preview.push(format!(
+                            "edit {label} ({lines}L): {}",
+                            truncate_chars(first, 56)
+                        ));
+                    }
+                }
+                None => preview.push(format!("edit {label}")),
+            }
+        }
+        labels.push(label);
+    }
+    let compact = if labels.len() > 2 {
+        format!("{}, {} +{}", labels[0], labels[1], labels.len() - 2)
+    } else {
+        labels.join(", ")
     };
+    (compact, preview)
+}
+
+fn summarize_protocol_request_json(req: &Json) -> ProtocolRequestSummary {
     let op = req
         .get("op")
         .and_then(Json::as_str)
         .unwrap_or("unknown")
         .to_owned();
     let mut touched = Vec::new();
+    let mut preview_lines: Vec<String> = Vec::new();
+
     let detail = match op.as_str() {
         "param" => {
             if let Some(name) = req.get("name").and_then(Json::as_str) {
                 touched.push(name.to_owned());
                 match req.get("value") {
-                    Some(v) => format!("{name}={v}"),
+                    Some(v) => format!("{name}={}", compact_json_val(v)),
                     None => name.to_owned(),
                 }
             } else if let Some(obj) = req
@@ -1200,91 +1418,776 @@ fn summarize_protocol_request(
                 .or_else(|| req.get("params"))
                 .and_then(Json::as_object)
             {
-                let mut names = Vec::new();
-                for k in obj.keys() {
+                let mut pairs = Vec::new();
+                for (k, v) in obj {
                     touched.push(k.clone());
-                    if names.len() < 3 {
-                        names.push(k.as_str());
-                    }
+                    pairs.push(format!("{k}={}", compact_json_val(v)));
                 }
-                if obj.len() > 3 {
-                    format!("{} params ({}, ...)", obj.len(), names.join(", "))
+                if pairs.len() > 2 {
+                    preview_lines.push(format!("params: {}", pairs.join(", ")));
+                    format!("{}, {} +{}", pairs[0], pairs[1], pairs.len() - 2)
                 } else {
-                    format!("{} params ({})", obj.len(), names.join(", "))
+                    pairs.join(", ")
                 }
             } else {
                 String::new()
             }
         }
-        "publish" => req
-            .get("path")
-            .and_then(Json::as_str)
-            .map(str::to_owned)
-            .or_else(|| {
-                req.get("sources")
-                    .and_then(Json::as_array)
-                    .map(|a| format!("{} sources", a.len()))
-            })
-            .unwrap_or_default(),
-        "compose" => req
-            .get("documents")
-            .and_then(Json::as_array)
-            .map(|a| format!("{} docs", a.len()))
-            .unwrap_or_else(|| "scene".to_owned()),
+        "publish" => {
+            if let Some(src) = req.get("source").and_then(Json::as_str) {
+                let ids = extract_kernel_ids(src);
+                let lines = src.lines().count();
+                preview_lines.extend(extract_code_preview(src, 4));
+                if ids.is_empty() {
+                    format!("({lines}L)")
+                } else if ids.len() <= 2 {
+                    format!("{} ({lines}L)", ids.join(", "))
+                } else {
+                    format!("{} +{} ({lines}L)", ids[0], ids.len() - 1)
+                }
+            } else if let Some(sources) = req.get("sources").and_then(Json::as_array) {
+                let mut all_ids = Vec::new();
+                let mut total_lines = 0usize;
+                for item in sources {
+                    if let Some(src) = item
+                        .as_str()
+                        .or_else(|| item.get("source").and_then(Json::as_str))
+                    {
+                        total_lines += src.lines().count();
+                        all_ids.extend(extract_kernel_ids(src));
+                        if preview_lines.len() < 4 {
+                            let rem = 4 - preview_lines.len();
+                            preview_lines.extend(extract_code_preview(src, rem.min(2)));
+                        }
+                    }
+                }
+                if all_ids.is_empty() {
+                    format!("{} sources ({total_lines}L)", sources.len())
+                } else if all_ids.len() <= 2 {
+                    format!("{} ({total_lines}L)", all_ids.join(", "))
+                } else {
+                    format!(
+                        "{}, {} +{} ({total_lines}L)",
+                        all_ids[0],
+                        all_ids[1],
+                        all_ids.len() - 2
+                    )
+                }
+            } else {
+                req.get("path")
+                    .and_then(Json::as_str)
+                    .map(short_doc_path)
+                    .unwrap_or_default()
+            }
+        }
+        "compose" => {
+            let is_draft = matches!(req.get("draft"), Some(Json::Bool(true) | Json::String(_)));
+            let draft_prefix = if is_draft { "draft " } else { "" };
+            if let Some(docs) = req.get("documents").and_then(Json::as_array) {
+                let mut names = Vec::new();
+                let mut doc_sizes = Vec::new();
+                let mut snippets = Vec::new();
+                for doc in docs {
+                    let path = doc
+                        .get("path")
+                        .and_then(Json::as_str)
+                        .map(short_doc_path)
+                        .unwrap_or_else(|| "doc".to_owned());
+                    names.push(path.clone());
+                    if let Some(text) = doc.get("text").and_then(Json::as_str) {
+                        doc_sizes.push(format!("{path} ({}L)", text.lines().count()));
+                        if snippets.len() < 4 {
+                            let rem = 4 - snippets.len();
+                            snippets.extend(extract_code_preview(text, rem.min(2)));
+                        }
+                    } else if let Some(edits) = doc.get("edits").and_then(Json::as_array) {
+                        let (lbl, ep) = summarize_edits(edits);
+                        doc_sizes.push(format!("{path} [{lbl}]"));
+                        for line in ep {
+                            if snippets.len() < 4 {
+                                snippets.push(line);
+                            }
+                        }
+                    } else {
+                        doc_sizes.push(path);
+                    }
+                }
+                if !doc_sizes.is_empty() {
+                    preview_lines.push(format!("docs: {}", doc_sizes.join(", ")));
+                }
+                preview_lines.extend(snippets);
+                let short_list = if names.len() > 2 {
+                    format!("{}, {} +{}", names[0], names[1], names.len() - 2)
+                } else {
+                    names.join(", ")
+                };
+                format!("{draft_prefix}{short_list}")
+            } else {
+                let target = req
+                    .get("path")
+                    .and_then(Json::as_str)
+                    .map(short_doc_path)
+                    .unwrap_or_else(|| "scene.esn".to_owned());
+                if let Some(edits) = req.get("edits").and_then(Json::as_array) {
+                    let (lbl, ep) = summarize_edits(edits);
+                    preview_lines.extend(ep);
+                    if lbl.is_empty() {
+                        format!("{draft_prefix}{target}")
+                    } else {
+                        format!("{draft_prefix}{target} [{lbl}]")
+                    }
+                } else if let Some(text) = req.get("text").and_then(Json::as_str) {
+                    let lines = text.lines().count();
+                    preview_lines.extend(extract_code_preview(text, 4));
+                    format!("{draft_prefix}{target} ({lines}L)")
+                } else if matches!(req.get("draft"), Some(Json::Null | Json::Bool(false))) {
+                    "clear draft".to_owned()
+                } else {
+                    format!("{draft_prefix}{target}")
+                }
+            }
+        }
+        "universe" => {
+            let action = req.get("action").and_then(Json::as_str).unwrap_or("");
+            let name = req
+                .get("name")
+                .or_else(|| req.get("target"))
+                .or_else(|| req.get("branch"))
+                .and_then(Json::as_str);
+            let mut parts = Vec::new();
+            if !action.is_empty() {
+                parts.push(action.to_owned());
+            }
+            if let Some(n) = name {
+                parts.push(n.to_owned());
+            } else if action == "diff"
+                && let (Some(a), Some(b)) = (
+                    req.get("a").and_then(Json::as_str),
+                    req.get("b").and_then(Json::as_str),
+                )
+            {
+                parts.push(format!("{a}..{b}"));
+            } else if action == "step"
+                && let Some(steps) = req.get("steps").and_then(Json::as_u64)
+            {
+                parts.push(format!("{steps}"));
+            } else if action == "stage"
+                && let Some(mode) = req
+                    .get("mode")
+                    .or_else(|| req.get("layout"))
+                    .and_then(Json::as_str)
+            {
+                parts.push(mode.to_owned());
+            }
+
+            if let Some(docs) = req.get("documents").and_then(Json::as_array) {
+                let mut doc_sizes = Vec::new();
+                let mut snippets = Vec::new();
+                if let Some(scene_txt) = req.get("text").and_then(Json::as_str) {
+                    doc_sizes.push(format!("scene.esn ({}L)", scene_txt.lines().count()));
+                    snippets.extend(extract_code_preview(scene_txt, 2));
+                }
+                for doc in docs {
+                    let p = doc
+                        .get("path")
+                        .and_then(Json::as_str)
+                        .map(short_doc_path)
+                        .unwrap_or_else(|| "doc".to_owned());
+                    if let Some(t) = doc.get("text").and_then(Json::as_str) {
+                        doc_sizes.push(format!("{p} ({}L)", t.lines().count()));
+                        if snippets.len() < 4 {
+                            let rem = 4 - snippets.len();
+                            snippets.extend(extract_code_preview(t, rem.min(2)));
+                        }
+                    }
+                }
+                if !doc_sizes.is_empty() {
+                    parts.push(format!("({} docs)", doc_sizes.len()));
+                    preview_lines.push(format!("docs: {}", doc_sizes.join(", ")));
+                }
+                preview_lines.extend(snippets);
+            } else if let Some(scene_txt) = req.get("text").and_then(Json::as_str) {
+                parts.push(format!("({}L)", scene_txt.lines().count()));
+                preview_lines.extend(extract_code_preview(scene_txt, 4));
+            } else if let Some(scene_path) = req.get("scene").and_then(Json::as_str) {
+                parts.push(short_doc_path(scene_path));
+            }
+            if let Some(params) = req.get("params").and_then(Json::as_object)
+                && !params.is_empty()
+            {
+                let pairs: Vec<String> = params
+                    .iter()
+                    .take(4)
+                    .map(|(k, v)| format!("{k}={}", compact_json_val(v)))
+                    .collect();
+                preview_lines.push(format!("params: {}", pairs.join(", ")));
+            }
+            parts.join(" ")
+        }
+        "attention" => {
+            let mut parts = Vec::new();
+            if let Some(mark) = req.get("mark") {
+                if mark.is_null() || mark.as_bool() == Some(false) {
+                    parts.push("clear mark".to_owned());
+                } else if let Some(label) = mark.get("label").and_then(Json::as_str) {
+                    parts.push(format!("mark \"{}\"", truncate_chars(label, 20)));
+                    if let Some(uv) = mark.get("uv").and_then(Json::as_array)
+                        && uv.len() == 2
+                    {
+                        preview_lines.push(format!(
+                            "mark: \"{label}\" @ uv({},{})",
+                            compact_json_val(&uv[0]),
+                            compact_json_val(&uv[1])
+                        ));
+                    }
+                } else {
+                    parts.push("mark".to_owned());
+                }
+            }
+            if req.get("probe").is_some_and(|p| p != &Json::Bool(false)) {
+                if let Some(uv) = req.get("uv").and_then(Json::as_array)
+                    && uv.len() == 2
+                {
+                    parts.push(format!(
+                        "probe {},{}",
+                        compact_json_val(&uv[0]),
+                        compact_json_val(&uv[1])
+                    ));
+                } else {
+                    parts.push("probe".to_owned());
+                }
+            }
+            if req.get("crop").is_some_and(|c| c != &Json::Bool(false)) {
+                parts.push("crop".to_owned());
+            }
+            if req.get("clear_strokes").and_then(Json::as_bool) == Some(true) {
+                parts.push("clear strokes".to_owned());
+            }
+            if let Some(inc) = req.get("include_frame")
+                && (inc.as_bool() == Some(true) || inc.as_str().is_some())
+            {
+                parts.push("frame".to_owned());
+            }
+            if parts.is_empty() {
+                if let Some(w) = req.get("watch_ms").and_then(Json::as_u64)
+                    && w > 0
+                {
+                    format!("watch {w}ms")
+                } else {
+                    "peek".to_owned()
+                }
+            } else {
+                parts.join(" · ")
+            }
+        }
         "open" => req
             .get("scene")
             .or_else(|| req.get("organ"))
             .and_then(Json::as_str)
-            .unwrap_or("")
-            .to_owned(),
-        "read" | "write" | "trace" | "pin" | "unpin" => req
-            .get("node")
+            .map(short_doc_path)
+            .unwrap_or_default(),
+        "evaluate" => {
+            let mut parts = Vec::new();
+            if let Some(steps) = req.get("steps").and_then(Json::as_u64) {
+                parts.push(format!("steps={steps}"));
+            }
+            if let Some(t) = req.get("t").and_then(Json::as_f64) {
+                parts.push(format!("t={t:.2}s"));
+            }
+            if req.get("measure").and_then(Json::as_bool) == Some(true) {
+                parts.push("measure".to_owned());
+            }
+            if let Some(u) = req.get("universe").and_then(Json::as_str) {
+                parts.push(format!("@{u}"));
+            }
+            parts.join(" ")
+        }
+        "capsule" => {
+            let action = req.get("action").and_then(Json::as_str).unwrap_or("");
+            let target = req
+                .get("out")
+                .or_else(|| req.get("path"))
+                .or_else(|| req.get("target"))
+                .and_then(Json::as_str)
+                .map(short_doc_path)
+                .unwrap_or_default();
+            if target.is_empty() {
+                action.to_owned()
+            } else {
+                format!("{action} {target}")
+            }
+        }
+        "document" => req
+            .get("path")
+            .and_then(Json::as_str)
+            .map(short_doc_path)
+            .unwrap_or_else(|| "scene.esn".to_owned()),
+        "kernel" | "retire" | "prepare" | "prove" => req
+            .get("id")
+            .or_else(|| req.get("kernel"))
             .and_then(Json::as_str)
             .unwrap_or("")
             .to_owned(),
-        "universe" => req
-            .get("action")
+        "read" | "write" | "trace" | "pin" | "unpin" | "reset" => {
+            let node = req.get("node").and_then(Json::as_str).unwrap_or("");
+            let port = req.get("port").and_then(Json::as_str);
+            match (node, port) {
+                ("", _) => String::new(),
+                (n, Some(p)) if !p.is_empty() && p != "result" => format!("{n}.{p}"),
+                (n, _) => n.to_owned(),
+            }
+        }
+        "pause" => {
+            if let Some(p) = req.get("paused").and_then(Json::as_bool) {
+                if p { "pause" } else { "resume" }.to_owned()
+            } else if let Some(s) = req.get("step").and_then(Json::as_i64) {
+                format!("step {s:+}")
+            } else {
+                String::new()
+            }
+        }
+        "catalog" => req
+            .get("query")
+            .or_else(|| req.get("package"))
             .and_then(Json::as_str)
             .unwrap_or("")
             .to_owned(),
+        "save" | "export" | "import" | "replay" | "verify" => req
+            .get("out")
+            .or_else(|| req.get("dir"))
+            .or_else(|| req.get("path"))
+            .or_else(|| req.get("target"))
+            .and_then(Json::as_str)
+            .map(short_doc_path)
+            .unwrap_or_default(),
         _ => String::new(),
     };
-    (op, detail, touched)
+
+    ProtocolRequestSummary {
+        op,
+        detail,
+        req_preview: preview_lines.join("\n"),
+        touched_params: touched,
+    }
 }
 
-fn summarize_protocol_envelope(line: &str) -> (bool, String) {
+fn summarize_protocol_request(incoming: &entelechy_protocol::Incoming) -> ProtocolRequestSummary {
+    let Ok((_, req)) = incoming.parsed.as_ref() else {
+        return ProtocolRequestSummary {
+            op: "invalid".to_owned(),
+            detail: "malformed json".to_owned(),
+            req_preview: String::new(),
+            touched_params: Vec::new(),
+        };
+    };
+    summarize_protocol_request_json(req)
+}
+
+fn extract_published_from_events(obj: &serde_json::Map<String, Json>) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(events) = obj.get("events").and_then(Json::as_array) else {
+        return out;
+    };
+    for ev in events {
+        let Some(kind) = ev.get("kind").and_then(Json::as_str) else {
+            continue;
+        };
+        if kind == "published"
+            && let Some(id) = ev
+                .get("id")
+                .or_else(|| ev.get("kernel"))
+                .and_then(Json::as_str)
+        {
+            if let Some(generation) = ev.get("generation").and_then(Json::as_u64) {
+                out.push(format!("{id} g{generation}"));
+            } else {
+                out.push(id.to_owned());
+            }
+        }
+    }
+    out
+}
+
+fn format_generic_object(obj: &serde_json::Map<String, Json>) -> String {
+    let mut parts = Vec::new();
+    for (k, v) in obj {
+        if matches!(
+            k.as_str(),
+            "png_base64" | "image_base64" | "bytes_base64" | "data_base64"
+        ) {
+            if let Some(s) = v.as_str() {
+                let kb = (s.len() * 3 / 4) / 1024;
+                parts.push(format!("{k}=<{kb}KB>"));
+            }
+            continue;
+        }
+        if k == "events"
+            && let Some(arr) = v.as_array()
+            && arr.is_empty()
+        {
+            continue;
+        }
+        parts.push(format!("{k}={}", compact_json_val(v)));
+        if parts.len() >= 5 {
+            break;
+        }
+    }
+    if parts.is_empty() {
+        "ok".to_owned()
+    } else {
+        parts.join(" · ")
+    }
+}
+
+fn summarize_protocol_envelope(op: &str, line: &str, req_preview: &str) -> (bool, String) {
     let Ok(val) = serde_json::from_str::<Json>(line) else {
         return (false, line.trim().to_owned());
     };
     if let Some(err) = val.get("error") {
+        let mut lines = Vec::new();
         let msg = err
             .get("message")
             .and_then(Json::as_str)
             .map(str::to_owned)
             .unwrap_or_else(|| err.to_string());
-        return (false, msg);
+        if let Some(path) = err.get("path").and_then(Json::as_str) {
+            let loc = match (
+                err.get("line").and_then(Json::as_u64),
+                err.get("column").and_then(Json::as_u64),
+            ) {
+                (Some(l), Some(c)) => format!("{}:{l}:{c}", short_doc_path(path)),
+                (Some(l), None) => format!("{}:{l}", short_doc_path(path)),
+                _ => short_doc_path(path),
+            };
+            lines.push(format!("{loc}: {msg}"));
+        } else {
+            lines.push(msg);
+        }
+        if let Some(hint) = err.get("hint").and_then(Json::as_str)
+            && !hint.is_empty()
+        {
+            lines.push(format!("hint: {hint}"));
+        }
+        if !req_preview.is_empty() {
+            lines.push(req_preview.to_owned());
+        }
+        return (false, lines.join("\n"));
     }
     let Some(ok) = val.get("ok") else {
         return (true, "ok".to_owned());
     };
+    let mut lines: Vec<String> = Vec::new();
     if let Some(s) = ok.as_str() {
-        return (true, s.to_owned());
+        lines.push(s.to_owned());
+    } else if let Some(obj) = ok.as_object() {
+        match op {
+            "compose" => {
+                if obj.get("draft_cleared").and_then(Json::as_bool) == Some(true) {
+                    lines.push("draft cleared".to_owned());
+                } else {
+                    let written_docs: Vec<String> = obj
+                        .get("documents")
+                        .and_then(Json::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|d| d.get("path").and_then(Json::as_str))
+                                .map(short_doc_path)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let prefix = if obj.get("written").and_then(Json::as_bool) == Some(true) {
+                        "written"
+                    } else if obj.get("draft").is_some() {
+                        "draft"
+                    } else {
+                        "composed"
+                    };
+                    if !written_docs.is_empty() {
+                        lines.push(format!("{prefix}: {}", written_docs.join(", ")));
+                    } else if let Some(path) = obj.get("path").and_then(Json::as_str) {
+                        lines.push(format!("{prefix}: {}", short_doc_path(path)));
+                    }
+                    let published = extract_published_from_events(obj);
+                    if !published.is_empty() {
+                        lines.push(format!("published: {}", published.join(", ")));
+                    }
+                    if obj.get("reset").and_then(Json::as_bool) == Some(true) {
+                        lines.push("state reset".to_owned());
+                    }
+                }
+            }
+            "publish" => {
+                if let Some(list) = obj.get("published").and_then(Json::as_array) {
+                    let entries: Vec<String> = list
+                        .iter()
+                        .filter_map(|item| {
+                            let id = item.get("id").and_then(Json::as_str)?;
+                            let generation = item.get("generation").and_then(Json::as_u64);
+                            Some(match generation {
+                                Some(g) => format!("{id} g{g}"),
+                                None => id.to_owned(),
+                            })
+                        })
+                        .collect();
+                    lines.push(format!(
+                        "published ({}): {}",
+                        entries.len(),
+                        entries.join(", ")
+                    ));
+                } else if let Some(id) = obj.get("id").and_then(Json::as_str) {
+                    let generation = obj.get("generation").and_then(Json::as_u64);
+                    let lbl = match generation {
+                        Some(g) => format!("{id} g{g}"),
+                        None => id.to_owned(),
+                    };
+                    lines.push(format!("published: {lbl}"));
+                }
+                if let Some(kept) = obj.get("keeps").and_then(Json::as_array)
+                    && !kept.is_empty()
+                {
+                    let names: Vec<&str> = kept.iter().filter_map(Json::as_str).collect();
+                    if !names.is_empty() {
+                        lines.push(format!("keeps state: {}", names.join(", ")));
+                    }
+                }
+            }
+            "param" => {
+                if let Some(name) = obj.get("name").and_then(Json::as_str) {
+                    let v = obj
+                        .get("value")
+                        .map(compact_json_val)
+                        .unwrap_or_else(|| "?".to_owned());
+                    lines.push(format!("set {name} = {v}"));
+                } else if let Some(values) = obj.get("values").and_then(Json::as_object) {
+                    let pairs: Vec<String> = values
+                        .iter()
+                        .map(|(k, v)| format!("{k}={}", compact_json_val(v)))
+                        .collect();
+                    lines.push(format!("set {}", pairs.join(", ")));
+                }
+                let published = extract_published_from_events(obj);
+                if !published.is_empty() {
+                    lines.push(format!("published: {}", published.join(", ")));
+                }
+            }
+            "universe" => {
+                let action = obj
+                    .get("action")
+                    .and_then(Json::as_str)
+                    .unwrap_or("universe");
+                let mut head_parts = vec![action.to_owned()];
+                if let Some(branch) = obj
+                    .get("branch")
+                    .or_else(|| obj.get("target"))
+                    .and_then(Json::as_str)
+                {
+                    head_parts.push(branch.to_owned());
+                }
+                if let Some(u) = obj.get("universe").and_then(Json::as_object) {
+                    if let Some(id) = u.get("id").and_then(Json::as_str) {
+                        head_parts.push(id.to_owned());
+                    }
+                    if let Some(h) = u.get("world_hash").and_then(Json::as_str) {
+                        let short: String = h.chars().take(8).collect();
+                        if !short.is_empty() {
+                            head_parts.push(format!("#{short}"));
+                        }
+                    }
+                }
+                if obj.get("checked_out").and_then(Json::as_bool) == Some(true) {
+                    head_parts.push("active".to_owned());
+                }
+                if obj.get("staged").and_then(Json::as_bool) == Some(true) {
+                    head_parts.push("staged".to_owned());
+                }
+                if let Some(head) = obj.get("head").and_then(Json::as_object)
+                    && let Some(b) = head.get("branch").and_then(Json::as_str)
+                {
+                    head_parts.push(format!("head={b}"));
+                }
+                if let Some(list) = obj.get("universes").and_then(Json::as_array) {
+                    let branches: Vec<&str> = list
+                        .iter()
+                        .filter_map(|u| u.get("branch").and_then(Json::as_str))
+                        .take(5)
+                        .collect();
+                    if !branches.is_empty() {
+                        head_parts.push(format!("{} worlds ({})", list.len(), branches.join(", ")));
+                    }
+                }
+                lines.push(head_parts.join(" · "));
+            }
+            "attention" => {
+                let mut parts = Vec::new();
+                if let Some(mark) = obj.get("mark").and_then(Json::as_object) {
+                    let lbl = mark.get("label").and_then(Json::as_str).unwrap_or("");
+                    if let Some(uv) = mark.get("uv").and_then(Json::as_array)
+                        && uv.len() == 2
+                    {
+                        parts.push(format!(
+                            "mark \"{}\" @ ({},{})",
+                            truncate_chars(lbl, 24),
+                            compact_json_val(&uv[0]),
+                            compact_json_val(&uv[1])
+                        ));
+                    } else if !lbl.is_empty() {
+                        parts.push(format!("mark \"{}\"", truncate_chars(lbl, 24)));
+                    }
+                }
+                if let Some(probe) = obj.get("probe").and_then(Json::as_object) {
+                    let hex = probe.get("hex").and_then(Json::as_str).unwrap_or("");
+                    if let Some(px) = probe.get("pixel").and_then(Json::as_array)
+                        && px.len() == 2
+                    {
+                        parts.push(format!(
+                            "probe ({},{}) {hex}",
+                            compact_json_val(&px[0]),
+                            compact_json_val(&px[1])
+                        ));
+                    } else if !hex.is_empty() {
+                        parts.push(format!("probe {hex}"));
+                    }
+                }
+                if let Some(frame) = obj.get("frame").and_then(Json::as_object)
+                    && let (Some(w), Some(h)) = (
+                        frame.get("width").and_then(Json::as_u64),
+                        frame.get("height").and_then(Json::as_u64),
+                    )
+                {
+                    parts.push(format!("frame {w}x{h}"));
+                }
+                if let Some(cleared) = obj.get("strokes_cleared").and_then(Json::as_u64) {
+                    parts.push(format!("cleared {cleared} strokes"));
+                } else if let Some(strokes) = obj.get("strokes").and_then(Json::as_array)
+                    && !strokes.is_empty()
+                {
+                    parts.push(format!("{} strokes", strokes.len()));
+                }
+                if let Some(u) = obj.get("universe").and_then(Json::as_str) {
+                    parts.push(format!("@{u}"));
+                }
+                if parts.is_empty() {
+                    let focused = obj.get("focused").and_then(Json::as_bool).unwrap_or(false);
+                    parts.push(if focused {
+                        "focused · no changes".to_owned()
+                    } else {
+                        "idle".to_owned()
+                    });
+                }
+                lines.push(parts.join(" · "));
+            }
+            "status" => {
+                let mut parts = Vec::new();
+                if let Some(scene) = obj.get("scene").and_then(Json::as_str) {
+                    parts.push(short_doc_path(scene));
+                }
+                if let Some(backend) = obj.get("backend").and_then(Json::as_str) {
+                    parts.push(backend.to_owned());
+                }
+                if let Some(frame) = obj.get("frame").and_then(Json::as_u64) {
+                    parts.push(format!("f{frame}"));
+                }
+                if let Some(nodes) = obj.get("nodes").and_then(Json::as_u64) {
+                    parts.push(format!("{nodes}n"));
+                }
+                if let Some(kernels) = obj.get("kernels").and_then(Json::as_u64) {
+                    parts.push(format!("{kernels}k"));
+                }
+                if let Some(h) = obj.get("world_hash").and_then(Json::as_str) {
+                    let short: String = h.chars().take(8).collect();
+                    if !short.is_empty() {
+                        parts.push(format!("#{short}"));
+                    }
+                }
+                if !parts.is_empty() {
+                    lines.push(parts.join(" · "));
+                }
+            }
+            "graph" => {
+                let mut parts = Vec::new();
+                if let Some(name) = obj.get("name").and_then(Json::as_str) {
+                    parts.push(name.to_owned());
+                }
+                if let Some(nodes) = obj.get("nodes").and_then(Json::as_array) {
+                    let ids: Vec<&str> = nodes
+                        .iter()
+                        .filter_map(|n| n.get("id").and_then(Json::as_str))
+                        .take(5)
+                        .collect();
+                    parts.push(format!("{} nodes ({})", nodes.len(), ids.join(", ")));
+                }
+                if let Some(params) = obj.get("params").and_then(Json::as_array) {
+                    parts.push(format!("{} params", params.len()));
+                }
+                if !parts.is_empty() {
+                    lines.push(parts.join(" · "));
+                }
+            }
+            "kernels" => {
+                if let Some(list) = obj.get("kernels").and_then(Json::as_array) {
+                    let ids: Vec<String> = list
+                        .iter()
+                        .filter_map(|k| {
+                            let id = k.get("id").and_then(Json::as_str)?;
+                            let generation = k.get("generation").and_then(Json::as_u64);
+                            Some(match generation {
+                                Some(g) => format!("{id} g{g}"),
+                                None => id.to_owned(),
+                            })
+                        })
+                        .take(5)
+                        .collect();
+                    lines.push(format!("{} kernels: {}", list.len(), ids.join(", ")));
+                }
+            }
+            "pause" => {
+                let paused = obj.get("paused").and_then(Json::as_bool).unwrap_or(false);
+                if let Some(t) = obj.get("time").and_then(Json::as_f64) {
+                    lines.push(format!("paused={paused} · t={t:.2}s"));
+                } else {
+                    lines.push(format!("paused={paused}"));
+                }
+            }
+            "document" => {
+                let path = obj
+                    .get("path")
+                    .and_then(Json::as_str)
+                    .map(short_doc_path)
+                    .unwrap_or_else(|| "scene.esn".to_owned());
+                if let Some(text) = obj.get("text").and_then(Json::as_str) {
+                    lines.push(format!("{path} ({}L)", text.lines().count()));
+                    lines.extend(extract_code_preview(text, 3));
+                } else {
+                    lines.push(path);
+                }
+            }
+            _ => {
+                if let Some(msg) = obj.get("message").and_then(Json::as_str) {
+                    lines.push(msg.to_owned());
+                } else if let Some(scene) = obj.get("scene").and_then(Json::as_str) {
+                    let loaded = obj.get("loaded").and_then(Json::as_bool).unwrap_or(true);
+                    lines.push(format!("scene={} loaded={loaded}", short_doc_path(scene)));
+                } else {
+                    lines.push(format_generic_object(obj));
+                }
+            }
+        }
+        if lines.is_empty() {
+            lines.push(format_generic_object(obj));
+        }
+    } else {
+        lines.push(compact_json_val(ok));
     }
-    if let Some(obj) = ok.as_object() {
-        if let Some(msg) = obj.get("message").and_then(Json::as_str) {
-            return (true, msg.to_owned());
+
+    if !req_preview.is_empty() {
+        for piece in req_preview.lines() {
+            if !lines.iter().any(|existing| existing == piece) {
+                lines.push(piece.to_owned());
+            }
         }
-        if let Some(scene) = obj.get("scene").and_then(Json::as_str) {
-            let loaded = obj.get("loaded").and_then(Json::as_bool).unwrap_or(true);
-            return (true, format!("scene={scene} loaded={loaded}"));
-        }
-        let keys: Vec<&str> = obj.keys().take(5).map(String::as_str).collect();
-        if keys.is_empty() {
-            return (true, "ok".to_owned());
-        }
-        return (true, format!("ok ({})", keys.join(", ")));
     }
-    (true, ok.to_string())
+
+    (true, lines.join("\n"))
 }
 
 fn drain_protocol_taps(runner: &mut WindowRunner<DevHooks>) {
@@ -1299,7 +2202,6 @@ fn drain_protocol_taps(runner: &mut WindowRunner<DevHooks>) {
                     done = true;
                 }
                 Ok(line) => {
-                    let (ok, summary) = summarize_protocol_envelope(&line);
                     let elapsed_ms = runner.hooks.protocol_taps[i]
                         .started_at
                         .elapsed()
@@ -1308,7 +2210,9 @@ fn drain_protocol_taps(runner: &mut WindowRunner<DevHooks>) {
                     let op = runner.hooks.protocol_taps[i].op.clone();
                     let from = runner.hooks.protocol_taps[i].from.clone();
                     let detail = runner.hooks.protocol_taps[i].detail.clone();
+                    let req_preview = runner.hooks.protocol_taps[i].req_preview.clone();
                     let touched = runner.hooks.protocol_taps[i].touched_params.clone();
+                    let (ok, summary) = summarize_protocol_envelope(&op, &line, &req_preview);
                     runner.hooks.protocol_taps[i].original_reply.send(line);
                     runner
                         .inspector
@@ -1801,7 +2705,7 @@ impl WindowHooks for DevHooks {
             if incoming.op() == Some("universe") {
                 universe_changed = true;
             }
-            let (tap_op, tap_detail, tap_params) = summarize_protocol_request(&incoming);
+            let req_sum = summarize_protocol_request(&incoming);
             let tap_from = incoming.from.clone();
             let (tap_tx, tap_rx) = channel();
             let original_reply = std::mem::replace(
@@ -1809,10 +2713,11 @@ impl WindowHooks for DevHooks {
                 entelechy_protocol::Reply::Connection(tap_tx),
             );
             runner.hooks.protocol_taps.push(ProtocolTap {
-                op: tap_op,
+                op: req_sum.op,
                 from: tap_from,
-                detail: tap_detail,
-                touched_params: tap_params,
+                detail: req_sum.detail,
+                req_preview: req_sum.req_preview,
+                touched_params: req_sum.touched_params,
                 started_at: Instant::now(),
                 original_reply,
                 rx: tap_rx,
@@ -2024,15 +2929,21 @@ impl WindowHooks for DevHooks {
         view: View,
         displayed: Option<entelechy_kernel::Handle>,
     ) -> Result<(String, bool, String), String> {
-        let op = serde_json::from_str::<Json>(line)
+        let req_sum = serde_json::from_str::<Json>(line)
             .ok()
-            .and_then(|v| v.get("op").and_then(Json::as_str).map(str::to_owned))
-            .unwrap_or_else(|| "json".to_owned());
+            .map(|v| summarize_protocol_request_json(&v))
+            .unwrap_or(ProtocolRequestSummary {
+                op: "json".to_owned(),
+                detail: String::new(),
+                req_preview: String::new(),
+                touched_params: Vec::new(),
+            });
         session.set_window(Some((view.window, view.scale)));
         let (response, _) =
             entelechy_protocol::respond_line_with_play(session, play, view, displayed, line);
-        let (ok, summary) = summarize_protocol_envelope(&response);
-        Ok((op, ok, summary))
+        let (ok, summary) =
+            summarize_protocol_envelope(&req_sum.op, &response, &req_sum.req_preview);
+        Ok((req_sum.op, ok, summary))
     }
 
     fn backend_name(&self) -> &str {
@@ -2518,10 +3429,10 @@ mod tests {
             false,
             "socket 1".into(),
         );
-        let (op, detail, touched) = summarize_protocol_request(&incoming);
-        assert_eq!(op, "param");
-        assert_eq!(detail, "gain=2.5");
-        assert_eq!(touched, vec!["gain".to_owned()]);
+        let single = summarize_protocol_request(&incoming);
+        assert_eq!(single.op, "param");
+        assert_eq!(single.detail, "gain=2.5");
+        assert_eq!(single.touched_params, vec!["gain".to_owned()]);
 
         let (tx_b, _rx_b) = channel();
         let batch_in = entelechy_protocol::Incoming::new(
@@ -2530,19 +3441,90 @@ mod tests {
             false,
             "socket 1".into(),
         );
-        let (b_op, b_detail, b_touched) = summarize_protocol_request(&batch_in);
-        assert_eq!(b_op, "param");
-        assert!(b_detail.starts_with("2 params ("));
-        assert_eq!(b_touched.len(), 2);
+        let batch = summarize_protocol_request(&batch_in);
+        assert_eq!(batch.op, "param");
+        assert!(batch.detail.contains("iso=38") && batch.detail.contains("radius=24"));
+        assert_eq!(batch.touched_params.len(), 2);
 
-        let (ok, sum) =
-            summarize_protocol_envelope(r#"{"id":1,"ok":{"scene":"demo","loaded":true}}"#);
-        assert!(ok);
-        assert!(sum.contains("demo"));
-        let (ok_err, sum_err) =
-            summarize_protocol_envelope(r#"{"id":1,"error":{"message":"bad param"}}"#);
+        // Publish extracts concrete kernel ID, line count, and code excerpt.
+        let (tx_p, _rx_p) = channel();
+        let pub_in = entelechy_protocol::Incoming::new(
+            r#"{"id":3,"op":"publish","source":"kernel surface.shade@1(uv: vec2) -> vec4 {\n  return vec4(1.0, 0.8, 0.2, 1.0);\n}"}"#,
+            entelechy_protocol::Reply::Connection(tx_p),
+            false,
+            "socket 1".into(),
+        );
+        let pub_req = summarize_protocol_request(&pub_in);
+        assert_eq!(pub_req.op, "publish");
+        assert_eq!(pub_req.detail, "surface.shade@1 (3L)");
+        assert!(pub_req.req_preview.contains("> kernel surface.shade@1"));
+        let (pub_ok, pub_sum) = summarize_protocol_envelope(
+            &pub_req.op,
+            r#"{"id":3,"ok":{"id":"surface.shade@1","generation":4}}"#,
+            &pub_req.req_preview,
+        );
+        assert!(pub_ok);
+        assert!(pub_sum.contains("published: surface.shade@1 g4"));
+        assert!(pub_sum.contains("> kernel surface.shade@1"));
+
+        // Compose extracts written files, published kernels/generations, and code preview.
+        let (tx_c, _rx_c) = channel();
+        let comp_in = entelechy_protocol::Incoming::new(
+            r#"{"id":4,"op":"compose","documents":[{"path":"kernels/game.ent","text":"kernel dodge.step@1() -> vec4 {\n  return vec4(0.0);\n}"},{"path":"scene.esn","text":"param speed: f32 = 1.5;\nnode sim = dodge.step@1();"}]}"#,
+            entelechy_protocol::Reply::Connection(tx_c),
+            false,
+            "socket 1".into(),
+        );
+        let comp_req = summarize_protocol_request(&comp_in);
+        assert_eq!(comp_req.detail, "kernels/game.ent, scene.esn");
+        assert!(comp_req.req_preview.contains("kernels/game.ent (3L)"));
+        let (comp_ok, comp_sum) = summarize_protocol_envelope(
+            &comp_req.op,
+            r#"{"id":4,"ok":{"written":true,"documents":[{"path":"/tmp/38452-ram_cosmos/kernels/game.ent"},{"path":"/tmp/38452-ram_cosmos/scene.esn"}],"events":[{"kind":"published","id":"dodge.step@1","generation":7}]}}"#,
+            &comp_req.req_preview,
+        );
+        assert!(comp_ok);
+        assert!(comp_sum.contains("written: kernels/game.ent, ram_cosmos/scene.esn"));
+        assert!(comp_sum.contains("published: dodge.step@1 g7"));
+        assert!(comp_sum.contains("> kernel dodge.step@1"));
+
+        // Universe spawn + attention produce concrete semantic summaries (no bare JSON keys).
+        let (tx_u, _rx_u) = channel();
+        let uni_in = entelechy_protocol::Incoming::new(
+            r#"{"id":5,"op":"universe","action":"spawn","name":"ram_cosmos","checkout":true,"text":"param glow: f32 = 1.0;"}"#,
+            entelechy_protocol::Reply::Connection(tx_u),
+            false,
+            "socket 1".into(),
+        );
+        let uni_req = summarize_protocol_request(&uni_in);
+        assert!(uni_req.detail.starts_with("spawn ram_cosmos"));
+        let (uni_ok, uni_sum) = summarize_protocol_envelope(
+            &uni_req.op,
+            r#"{"id":5,"ok":{"action":"spawn","branch":"ram_cosmos","checked_out":true,"universe":{"id":"u2","world_hash":"deadbeefcafebabe"}}}"#,
+            &uni_req.req_preview,
+        );
+        assert!(uni_ok);
+        assert!(uni_sum.contains("spawn · ram_cosmos · u2 · #deadbeef · active"));
+        assert!(uni_sum.contains("> param glow: f32 = 1.0;"));
+
+        let (att_ok, att_sum) = summarize_protocol_envelope(
+            "attention",
+            r##"{"id":6,"ok":{"mark":{"label":"core","uv":[0.5,0.5]},"probe":{"pixel":[640,360],"hex":"#E8B84B"},"frame":{"width":1280,"height":720,"png_base64":"AAAA"}}}"##,
+            "",
+        );
+        assert!(att_ok);
+        assert!(att_sum.contains("mark \"core\""));
+        assert!(att_sum.contains("probe (640,360) #E8B84B"));
+        assert!(att_sum.contains("frame 1280x720"));
+        assert!(!att_sum.contains("png_base64"));
+
+        let (ok_err, sum_err) = summarize_protocol_envelope(
+            "publish",
+            r#"{"id":7,"error":{"message":"bad param","path":"kernels/game.ent","line":14}}"#,
+            "",
+        );
         assert!(!ok_err);
-        assert_eq!(sum_err, "bad param");
+        assert_eq!(sum_err, "kernels/game.ent:14: bad param");
 
         // Hot-starting `:serve 127.0.0.1:0` binds a live TCP/WS listener on the fly.
         let (warm, _, _) = Warm::open_for_window(
