@@ -323,13 +323,8 @@ struct InspectorOverlayKey {
     preview_node: Option<String>,
     pen_active: bool,
     pen_color_idx: u8,
-    pen_strokes: usize,
-    stage_grid: bool,
-    stage_live: bool,
     stage_branch: String,
     stage_worlds: usize,
-    stage_page: usize,
-    stage_total_pages: usize,
     scene_name: String,
     param_count: usize,
     overrides_sig: u64,
@@ -1404,21 +1399,9 @@ impl<H: WindowHooks> WindowRunner<H> {
             play::attention::PenColor::Cyan => 2,
             play::attention::PenColor::Emerald => 3,
         };
-        let active_u = self.active_universe_name();
-        let pen_strokes = self
-            .play
-            .attention()
-            .strokes()
-            .iter()
-            .filter(|s| s.matches_universe(active_u.as_deref()))
-            .count();
         let st = self.session.stage_status();
-        let stage_grid = st.active;
-        let stage_live = st.background == entelechy_session::StageBackground::Live;
         let stage_branch = st.focused_branch.unwrap_or_else(|| "main".to_owned());
         let stage_worlds = st.total_branches.max(1);
-        let stage_page = st.page;
-        let stage_total_pages = st.total_pages.max(1);
         let key = InspectorOverlayKey {
             width: win_w,
             height: win_h,
@@ -1433,13 +1416,8 @@ impl<H: WindowHooks> WindowRunner<H> {
             preview_node: preview_node.clone(),
             pen_active,
             pen_color_idx,
-            pen_strokes,
-            stage_grid,
-            stage_live,
             stage_branch: stage_branch.clone(),
             stage_worlds,
-            stage_page,
-            stage_total_pages,
             scene_name: scene_name.clone(),
             param_count,
             overrides_sig,
@@ -1462,13 +1440,8 @@ impl<H: WindowHooks> WindowRunner<H> {
             preview_node,
             pen_active,
             pen_color_idx,
-            pen_strokes,
-            stage_grid,
-            stage_live,
             stage_branch,
             stage_worlds,
-            stage_page,
-            stage_total_pages,
         };
         let panel = self
             .inspector
@@ -2207,104 +2180,6 @@ impl<H: WindowHooks> WindowRunner<H> {
         match action {
             InspectorAction::PassThrough => false,
             InspectorAction::Consumed => {
-                self.request_ui_redraw();
-                true
-            }
-            InspectorAction::TogglePause => {
-                let next = !self.play.paused();
-                self.play.pause(next);
-                self.sync_audio_pause();
-                self.request_ui_redraw();
-                true
-            }
-            InspectorAction::StepFrame(delta) => {
-                self.play.step(delta);
-                self.sync_audio_pause();
-                self.request_ui_redraw();
-                true
-            }
-            InspectorAction::ResetState => {
-                self.session.reset_state();
-                self.cmd.show_toast("state reset", false);
-                self.request_ui_redraw();
-                true
-            }
-            InspectorAction::TogglePen => {
-                let on = self.play.toggle_pen();
-                self.pen_drag = None;
-                if on {
-                    self.swallowed_button = None;
-                    self.let_go();
-                    self.play.release_all();
-                }
-                self.request_ui_redraw();
-                true
-            }
-            InspectorAction::SetPenColor(idx) => {
-                use play::attention::PenColor;
-                let col = match idx {
-                    0 => PenColor::Crimson,
-                    1 => PenColor::Gold,
-                    2 => PenColor::Cyan,
-                    _ => PenColor::Emerald,
-                };
-                self.play.set_pen_color(col);
-                self.request_ui_redraw();
-                true
-            }
-            InspectorAction::PenUndo => {
-                let u = self.active_universe_name();
-                if self.play.pen_undo(u.as_deref()) {
-                    self.cmd.show_toast("pen: undone latest stroke", false);
-                }
-                self.request_ui_redraw();
-                true
-            }
-            InspectorAction::PenClear => {
-                let u = self.active_universe_name();
-                let mut n = self.play.pen_clear(u.as_deref());
-                if n == 0 {
-                    n = self.play.pen_clear(None);
-                }
-                self.pen_drag = None;
-                self.cmd
-                    .show_toast(format!("pen: cleared {n} stroke(s)"), false);
-                self.request_ui_redraw();
-                true
-            }
-            InspectorAction::ToggleStageGrid => {
-                self.session.stage_toggle_enabled();
-                self.stop_sound_worker();
-                self.update_title();
-                self.request_ui_redraw();
-                true
-            }
-            InspectorAction::ToggleStageBackground => {
-                self.session.stage_toggle_background();
-                self.request_ui_redraw();
-                true
-            }
-            InspectorAction::StagePageDelta(delta) => {
-                let res = if delta < 0 {
-                    self.session.stage_page_prev()
-                } else {
-                    self.session.stage_page_next()
-                };
-                if let Ok(st) = res {
-                    self.stop_sound_worker();
-                    self.stage_badge_tick = None;
-                    self.update_title();
-                    self.cmd.show_toast(
-                        format!(
-                            "page {}/{} · {} ({} dormant)",
-                            st.page + 1,
-                            st.total_pages,
-                            st.focused_branch.as_deref().unwrap_or("main"),
-                            st.dormant_count
-                        ),
-                        false,
-                    );
-                }
                 self.request_ui_redraw();
                 true
             }

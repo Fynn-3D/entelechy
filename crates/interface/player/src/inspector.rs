@@ -178,20 +178,10 @@ pub struct InspectorFrameInfo {
     pub pen_active: bool,
     /// Active Atom Pen ink color index (`0=crimson, 1=gold, 2=cyan, 3=emerald`).
     pub pen_color_idx: u8,
-    /// Number of committed Atom Pen strokes on the active universe.
-    pub pen_strokes: usize,
-    /// Whether Multiverse split-screen grid (`F2`) is enabled.
-    pub stage_grid: bool,
-    /// Whether background Multiverse tiles run live (`true`) or frozen (`false`, `F3`).
-    pub stage_live: bool,
     /// Active Multiverse branch label.
     pub stage_branch: String,
     /// Total live universes in the Multiverse DAG.
     pub stage_worlds: usize,
-    /// Zero-based active stage page index.
-    pub stage_page: usize,
-    /// Total Multiverse stage pages (`>= 1`).
-    pub stage_total_pages: usize,
 }
 
 /// Host-level action emitted by mouse/keyboard interaction with the Inspector.
@@ -201,26 +191,6 @@ pub enum InspectorAction {
     PassThrough,
     /// Event was consumed inside the Inspector; do not forward to the scene.
     Consumed,
-    /// Toggle scene clock pause (`F8`).
-    TogglePause,
-    /// Step scene clock by `frames` (`-1` = F7, `+1` = F9).
-    StepFrame(i32),
-    /// Reset committed `<~` state on active universe (`F5`).
-    ResetState,
-    /// Toggle Atom Pen annotation mode (`F4`).
-    TogglePen,
-    /// Select Atom Pen ink color (`0=crimson, 1=gold, 2=cyan, 3=emerald`).
-    SetPenColor(u8),
-    /// Undo latest Atom Pen stroke.
-    PenUndo,
-    /// Clear Atom Pen strokes on active universe.
-    PenClear,
-    /// Toggle Multiverse split-screen grid vs fullscreen (`F2`).
-    ToggleStageGrid,
-    /// Toggle Multiverse background tiles live vs frozen (`F3`).
-    ToggleStageBackground,
-    /// Flip Multiverse stage page (`-1` = previous, `+1` = next).
-    StagePageDelta(i32),
     /// Directly preview a specific graph node, or `None` for final output (upgraded `F6`).
     SelectPreviewNode(Option<String>),
     /// Fork the currently loaded PQ capsule into an editable live overlay.
@@ -295,19 +265,7 @@ struct ScrollbarDrag {
 enum HitTarget {
     ToggleCollapsed,
     Tab(InspectorTab),
-    ActionStepBack,
-    ActionPause,
-    ActionStepForward,
-    ActionReset,
-    ActionPen,
     ActionFork,
-    PenSwatch(u8),
-    PenUndo,
-    PenClear,
-    StageGrid,
-    StageLive,
-    StagePagePrev,
-    StagePageNext,
     TogglePreviewFilter,
     SelectPreviewNode(Option<String>),
     StartServe,
@@ -828,19 +786,7 @@ impl Inspector {
                 self.bump();
                 InspectorAction::Consumed
             }
-            HitTarget::ActionStepBack => InspectorAction::StepFrame(-1),
-            HitTarget::ActionPause => InspectorAction::TogglePause,
-            HitTarget::ActionStepForward => InspectorAction::StepFrame(1),
-            HitTarget::ActionReset => InspectorAction::ResetState,
-            HitTarget::ActionPen => InspectorAction::TogglePen,
             HitTarget::ActionFork => InspectorAction::ForkCapsule,
-            HitTarget::PenSwatch(idx) => InspectorAction::SetPenColor(idx),
-            HitTarget::PenUndo => InspectorAction::PenUndo,
-            HitTarget::PenClear => InspectorAction::PenClear,
-            HitTarget::StageGrid => InspectorAction::ToggleStageGrid,
-            HitTarget::StageLive => InspectorAction::ToggleStageBackground,
-            HitTarget::StagePagePrev => InspectorAction::StagePageDelta(-1),
-            HitTarget::StagePageNext => InspectorAction::StagePageDelta(1),
             HitTarget::TogglePreviewFilter => {
                 self.debug_preview_images_only = !self.debug_preview_images_only;
                 self.debug_preview_scroll = 0;
@@ -1665,8 +1611,8 @@ impl Inspector {
         let inner_w = width.saturating_sub(pad_x * 2);
         let max_cols = (inner_w / char_w).max(12) as usize;
 
-        // ---- Header band (Row 1: title + timing + collapse; Row 2: unified F4/F5/F7/F8/F9 transport) ----
-        let header_h = 38 * s;
+        // ---- Single-row Minimalist Header: title · timing [+ contextual fork] [>] ----
+        let header_h = 22 * s;
         hud::fill_rect_argb(
             &mut panel,
             s,
@@ -1676,7 +1622,7 @@ impl Inspector {
             HEADER_BG,
         );
 
-        let close_w = 22 * s;
+        let close_w = 20 * s;
         let close_h = 13 * s;
         let close_x = width.saturating_sub(pad_x + close_w);
         let close_y = 4 * s;
@@ -1693,6 +1639,28 @@ impl Inspector {
             false,
             HitTarget::ToggleCollapsed,
         );
+
+        let mut header_right = close_x.saturating_sub(4 * s);
+        if let Some(trust) = session.capsule_trust()
+            && trust.forkable
+        {
+            let fork_w = (4 * cell_w + 8) * s;
+            let fork_x = header_right.saturating_sub(fork_w);
+            self.draw_button(
+                &mut panel,
+                ox,
+                oy,
+                fork_x,
+                close_y,
+                fork_w,
+                close_h,
+                "fork",
+                s,
+                true,
+                HitTarget::ActionFork,
+            );
+            header_right = fork_x.saturating_sub(5 * s);
+        }
 
         let title = if info.title.is_empty() {
             session
@@ -1716,8 +1684,20 @@ impl Inspector {
         } else {
             info.backend.clone()
         };
-        let header_line = format!("{title} · {timing}");
-        let header_cols = ((close_x.saturating_sub(pad_x + 4 * s)) / char_w).max(6) as usize;
+        let tag = if let Some(prev) = &info.preview_node {
+            format!(" · pv:{prev}")
+        } else if info.pen_active {
+            " · pen".to_owned()
+        } else if let Some(parent_bytes) = session.forked_from() {
+            format!(
+                " · fork:{:02x}{:02x}{:02x}{:02x}",
+                parent_bytes[0], parent_bytes[1], parent_bytes[2], parent_bytes[3]
+            )
+        } else {
+            String::new()
+        };
+        let header_line = format!("{title} · {timing}{tag}");
+        let header_cols = (header_right.saturating_sub(pad_x) / char_w).max(6) as usize;
         hud::draw_text_argb(
             &mut panel,
             &header_line,
@@ -1727,138 +1707,6 @@ impl Inspector {
             header_cols,
             IVORY,
         );
-
-        // Row 2: Unified Minimalist Transport strip ([<] [pause/play] [>] [rst] [pen] + badge).
-        let row2_y = 21 * s;
-        let mut bx = pad_x;
-        let btn_h = 13 * s;
-
-        let step_w = 18 * s;
-        self.draw_button(
-            &mut panel,
-            ox,
-            oy,
-            bx,
-            row2_y,
-            step_w,
-            btn_h,
-            "<",
-            s,
-            false,
-            HitTarget::ActionStepBack,
-        );
-        bx += step_w + 3 * s;
-
-        let pause_lbl = if info.paused { "play" } else { "pause" };
-        let pause_w = (pause_lbl.len() as u32 * cell_w + 8) * s;
-        self.draw_button(
-            &mut panel,
-            ox,
-            oy,
-            bx,
-            row2_y,
-            pause_w,
-            btn_h,
-            pause_lbl,
-            s,
-            info.paused,
-            HitTarget::ActionPause,
-        );
-        bx += pause_w + 3 * s;
-
-        self.draw_button(
-            &mut panel,
-            ox,
-            oy,
-            bx,
-            row2_y,
-            step_w,
-            btn_h,
-            ">",
-            s,
-            false,
-            HitTarget::ActionStepForward,
-        );
-        bx += step_w + 4 * s;
-
-        let rst_w = (3 * cell_w + 8) * s;
-        self.draw_button(
-            &mut panel,
-            ox,
-            oy,
-            bx,
-            row2_y,
-            rst_w,
-            btn_h,
-            "rst",
-            s,
-            false,
-            HitTarget::ActionReset,
-        );
-        bx += rst_w + 4 * s;
-
-        let pen_w = (3 * cell_w + 8) * s;
-        self.draw_button(
-            &mut panel,
-            ox,
-            oy,
-            bx,
-            row2_y,
-            pen_w,
-            btn_h,
-            "pen",
-            s,
-            info.pen_active,
-            HitTarget::ActionPen,
-        );
-        bx += pen_w + 4 * s;
-
-        if let Some(trust) = session.capsule_trust() {
-            if trust.forkable {
-                let fork_w = (4 * cell_w + 8) * s;
-                self.draw_button(
-                    &mut panel,
-                    ox,
-                    oy,
-                    bx,
-                    row2_y,
-                    fork_w,
-                    btn_h,
-                    "fork",
-                    s,
-                    true,
-                    HitTarget::ActionFork,
-                );
-                bx += fork_w + 5 * s;
-            }
-            let avail_cols = (width.saturating_sub(bx + pad_x) / char_w) as usize;
-            if avail_cols >= 6 {
-                hud::draw_text_argb(
-                    &mut panel,
-                    &trust.author_fingerprint,
-                    bx,
-                    row2_y + 3 * s,
-                    s,
-                    avail_cols,
-                    EMERALD,
-                );
-            }
-        } else if let Some(parent_bytes) = session.forked_from() {
-            let avail_cols = (width.saturating_sub(bx + pad_x) / char_w) as usize;
-            if avail_cols >= 8 {
-                let badge = format!(
-                    "fork:{:02x}{:02x}{:02x}{:02x}",
-                    parent_bytes[0], parent_bytes[1], parent_bytes[2], parent_bytes[3]
-                );
-                hud::draw_text_argb(&mut panel, &badge, bx, row2_y + 3 * s, s, avail_cols, GOLD);
-            }
-        } else if let Some(prev) = &info.preview_node {
-            let avail_cols = (width.saturating_sub(bx + pad_x) / char_w) as usize;
-            if avail_cols >= 6 {
-                let badge = format!("pv:{prev}");
-                hud::draw_text_argb(&mut panel, &badge, bx, row2_y + 3 * s, s, avail_cols, CYAN);
-            }
-        }
 
         hud::fill_rect_argb(&mut panel, s, header_h, width.saturating_sub(s), s, DIVIDER);
 
@@ -1980,7 +1828,7 @@ impl Inspector {
                     "drag/wheel scrub · click type · shift fine · f12 hide"
                 }
             }
-            InspectorTab::Debug => "click node to preview · f10/f12 toggle · cmd+k cmd",
+            InspectorTab::Debug => "click node/hotspot · f4 pen · f5 rst · f8 pause · f12",
             InspectorTab::Protocol => "click row inspect · wheel scroll · f12 hide",
             InspectorTab::Cmd => {
                 if self.cmd_popup_visible() {
@@ -2070,8 +1918,18 @@ impl Inspector {
 
         let mem = session.memory_map();
         let nodes_n = session.graph().map(|g| g.nodes.len()).unwrap_or(0);
+        let stage_tag = if info.stage_worlds > 1 {
+            let br = if info.stage_branch.is_empty() {
+                "main"
+            } else {
+                info.stage_branch.as_str()
+            };
+            format!(" · {br}({}w)", info.stage_worlds)
+        } else {
+            String::new()
+        };
         let mem_row = format!(
-            "host {} · gpu {} · {}f · {}n",
+            "host {} · gpu {} · {}f · {}n{stage_tag}",
             fmt_bytes(mem.census.host),
             fmt_bytes(mem.census.device),
             mem.census.fields,
@@ -2194,191 +2052,9 @@ impl Inspector {
                 y += 11 * s;
             }
         }
-        y += 5 * s;
+        y += 6 * s;
 
-        // 3. Unified Controls card: Atom Pen (F4) + Multiverse Stage (F2 / F3).
-        let tools_h = 36 * s;
-        if y + tools_h <= body_bottom {
-            hud::fill_rect_argb(panel, pad_x, y, inner_w, tools_h, CARD_BG);
-            hud::stroke_rect_argb(panel, pad_x, y, inner_w, tools_h, s, BORDER_SUBTLE);
-
-            // Row A: Pen + 4 color swatches + undo + clr.
-            let ry1 = y + 4 * s;
-            let mut bx = pad_x + 5 * s;
-            let pen_lbl = if info.pen_active { "pen:on" } else { "pen" };
-            let pen_w = (pen_lbl.len() as u32 * cell_w + 8) * s;
-            self.draw_button(
-                panel,
-                ox,
-                oy,
-                bx,
-                ry1,
-                pen_w,
-                12 * s,
-                pen_lbl,
-                s,
-                info.pen_active,
-                HitTarget::ActionPen,
-            );
-            bx += pen_w + 5 * s;
-
-            for (idx, rgb) in PEN_SWATCH_RGB.iter().enumerate() {
-                let sw = 11 * s;
-                let rect = Rect {
-                    x: ox + bx,
-                    y: oy + ry1,
-                    w: sw,
-                    h: 12 * s,
-                };
-                hud::fill_rect_argb(panel, bx, ry1, sw, 12 * s, 0xFF00_0000 | *rgb);
-                let border = if info.pen_color_idx as usize == idx {
-                    IVORY
-                } else {
-                    BORDER_SUBTLE
-                };
-                hud::stroke_rect_argb(panel, bx, ry1, sw, 12 * s, s, border);
-                self.layout
-                    .hits
-                    .push((rect, HitTarget::PenSwatch(idx as u8)));
-                bx += sw + 3 * s;
-            }
-            bx += 2 * s;
-
-            let undo_w = (4 * cell_w + 6) * s;
-            self.draw_button(
-                panel,
-                ox,
-                oy,
-                bx,
-                ry1,
-                undo_w,
-                12 * s,
-                "undo",
-                s,
-                false,
-                HitTarget::PenUndo,
-            );
-            bx += undo_w + 3 * s;
-
-            let clr_w = (3 * cell_w + 6) * s;
-            self.draw_button(
-                panel,
-                ox,
-                oy,
-                bx,
-                ry1,
-                clr_w,
-                12 * s,
-                "clr",
-                s,
-                false,
-                HitTarget::PenClear,
-            );
-            bx += clr_w + 4 * s;
-            if info.pen_strokes > 0 {
-                let cnt = format!("{}s", info.pen_strokes);
-                let rem = (pad_x + inner_w).saturating_sub(bx) / char_w;
-                if rem >= 2 {
-                    hud::draw_text_argb(panel, &cnt, bx, ry1 + 2 * s, s, rem as usize, MUTED);
-                }
-            }
-
-            // Row B: Multiverse Stage Grid (F2) + Live/Hold (F3) + Branch info.
-            let ry2 = y + 20 * s;
-            let mut sx = pad_x + 5 * s;
-            let grid_lbl = if info.stage_grid { "grid:on" } else { "grid" };
-            let grid_w = (grid_lbl.len() as u32 * cell_w + 8) * s;
-            self.draw_button(
-                panel,
-                ox,
-                oy,
-                sx,
-                ry2,
-                grid_w,
-                12 * s,
-                grid_lbl,
-                s,
-                info.stage_grid,
-                HitTarget::StageGrid,
-            );
-            sx += grid_w + 4 * s;
-
-            let live_lbl = if info.stage_live {
-                "bg:live"
-            } else {
-                "bg:hold"
-            };
-            let live_w = (live_lbl.len() as u32 * cell_w + 8) * s;
-            self.draw_button(
-                panel,
-                ox,
-                oy,
-                sx,
-                ry2,
-                live_w,
-                12 * s,
-                live_lbl,
-                s,
-                !info.stage_live,
-                HitTarget::StageLive,
-            );
-            sx += live_w + 6 * s;
-
-            let mut right_limit = pad_x + inner_w.saturating_sub(4 * s);
-            if info.stage_total_pages > 1 {
-                let arrow_w = 13 * s;
-                let next_x = right_limit.saturating_sub(arrow_w);
-                self.draw_button(
-                    panel,
-                    ox,
-                    oy,
-                    next_x,
-                    ry2,
-                    arrow_w,
-                    12 * s,
-                    ">",
-                    s,
-                    false,
-                    HitTarget::StagePageNext,
-                );
-                let pg_txt = format!("p{}/{}", info.stage_page + 1, info.stage_total_pages);
-                let pg_w = (pg_txt.len() as u32) * char_w;
-                let pg_x = next_x.saturating_sub(pg_w + 3 * s);
-                hud::draw_text_argb(panel, &pg_txt, pg_x, ry2 + 2 * s, s, pg_txt.len(), GOLD);
-                let prev_x = pg_x.saturating_sub(arrow_w + 3 * s);
-                self.draw_button(
-                    panel,
-                    ox,
-                    oy,
-                    prev_x,
-                    ry2,
-                    arrow_w,
-                    12 * s,
-                    "<",
-                    s,
-                    false,
-                    HitTarget::StagePagePrev,
-                );
-                right_limit = prev_x.saturating_sub(4 * s);
-            }
-
-            let stage_txt = format!(
-                "{} · {}w",
-                if info.stage_branch.is_empty() {
-                    "main"
-                } else {
-                    info.stage_branch.as_str()
-                },
-                info.stage_worlds.max(1)
-            );
-            let srem = right_limit.saturating_sub(sx) / char_w;
-            if srem >= 4 {
-                hud::draw_text_argb(panel, &stage_txt, sx, ry2 + 2 * s, s, srem as usize, MUTED);
-            }
-            y += tools_h + 6 * s;
-        }
-
-        // 4. Direct Graph Node Preview Picker (upgraded F6 with img/all filter + scrollbar).
+        // 3. Direct Graph Node Preview Picker (upgraded F6 with img/all filter + scrollbar).
         if y + 20 * s > body_bottom {
             return;
         }
@@ -4416,7 +4092,7 @@ mod tests {
     }
 
     #[test]
-    fn debug_tab_renders_gpu_hotspots_pen_stage_and_preview_picker() {
+    fn debug_tab_renders_gpu_hotspots_and_preview_picker() {
         let mut session = make_param_session();
         let mut insp = Inspector::default();
         insp.open_tab(InspectorTab::Debug);
@@ -4437,7 +4113,6 @@ mod tests {
                 wait_nodes: Vec::new(),
                 wait_after_ms: 0.0,
             },
-            stage_live: true,
             stage_branch: "main".into(),
             stage_worlds: 1,
             ..Default::default()
@@ -4467,43 +4142,25 @@ mod tests {
             InspectorAction::SelectPreviewNode(Some("n".into()))
         );
 
-        // Clicking Pen color swatch #1 emits SetPenColor(1).
-        let sw_rect = insp
+        // Clicking the `all/img` filter button toggles image-only filtering.
+        let filter_rect = insp
             .layout
             .hits
             .iter()
-            .find_map(|(r, t)| matches!(t, HitTarget::PenSwatch(1)).then_some(*r))
-            .expect("pen swatch 1 rect");
+            .find_map(|(r, t)| matches!(t, HitTarget::TogglePreviewFilter).then_some(*r))
+            .expect("preview filter button rect");
         assert_eq!(
             insp.on_mouse_button(
-                (sw_rect.x + 4) as f64,
-                (sw_rect.y + 4) as f64,
+                (filter_rect.x + 4) as f64,
+                (filter_rect.y + 4) as f64,
                 true,
                 true,
                 &mut session,
                 &info.protocol
             ),
-            InspectorAction::SetPenColor(1)
+            InspectorAction::Consumed
         );
-
-        // Clicking Stage grid button emits ToggleStageGrid.
-        let grid_rect = insp
-            .layout
-            .hits
-            .iter()
-            .find_map(|(r, t)| matches!(t, HitTarget::StageGrid).then_some(*r))
-            .expect("stage grid button rect");
-        assert_eq!(
-            insp.on_mouse_button(
-                (grid_rect.x + 4) as f64,
-                (grid_rect.y + 4) as f64,
-                true,
-                true,
-                &mut session,
-                &info.protocol
-            ),
-            InspectorAction::ToggleStageGrid
-        );
+        assert!(insp.debug_preview_images_only);
     }
 
     #[test]
@@ -4852,7 +4509,7 @@ mod tests {
         assert_eq!(session.params().get("gain"), Some(&Value::Float(1.0)));
         assert_eq!(session.params().get("enabled"), Some(&Value::Bool(true)));
 
-        // 2. DEBUG clickable GPU hotspot toggles preview + Multiverse page flippers work.
+        // 2. DEBUG clickable GPU hotspot toggles preview.
         insp.open_tab(InspectorTab::Debug);
         let dbg_info = InspectorFrameInfo {
             title: "demo".into(),
@@ -4862,8 +4519,6 @@ mod tests {
                 ..Default::default()
             },
             stage_worlds: 6,
-            stage_page: 0,
-            stage_total_pages: 3,
             ..Default::default()
         };
         let _ = insp.render_panel(&session, &dbg_info, 1280, 720, 2);
@@ -4890,23 +4545,6 @@ mod tests {
                 &dbg_info.protocol,
             ),
             InspectorAction::SelectPreviewNode(Some("n".into()))
-        );
-        let pg_next = insp
-            .layout
-            .hits
-            .iter()
-            .find_map(|(r, t)| matches!(t, HitTarget::StagePageNext).then_some(*r))
-            .expect("stage page next button");
-        assert_eq!(
-            insp.on_mouse_button(
-                (pg_next.x + 4) as f64,
-                (pg_next.y + 4) as f64,
-                true,
-                true,
-                &mut session,
-                &dbg_info.protocol,
-            ),
-            InspectorAction::StagePageDelta(1)
         );
 
         // 3. PROTO multi-line wrapped detail + one-click `[copy]`.

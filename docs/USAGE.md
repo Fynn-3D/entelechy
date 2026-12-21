@@ -233,17 +233,17 @@ the system's pointer over the window, pointing with what it gives `to
 pointer_tip`. A gamepad is
 keys too: the D-pad and left stick are the arrows, South Z, East X,
 Start Enter, Select Escape. F12 (or Cmd/Ctrl+`\` or the top-right pill)
-toggles the unified right-docked Studio Inspector drawer managing all
-developer controls in one Minimalist Soul panel (with draggable scrollbars):
-`PARAMS` (drag/wheel/inline live parameters with AI flash and reset-all),
-`DEBUG` (F10 — upgraded FPS, CPU/GPU/Wait telemetry, clickable GPU node
-hotspot bars, VRAM map, direct F6 Preview node picker with `all`/`img` filter,
-F4 Atom Pen ink controls, and F2/F3 Multiverse Stage controls), `PROTO`
-(Creation Protocol / MCP live stream, wrapped detail copy & one-click `:serve`
-hot-start), and `CMD` (F1 or Cmd/Ctrl+K — clean wrapped console with on-typing
-command/param/JSON autocomplete popup, `Tab` catalog & inline ghost completion).
-F5/F7/F8/F9 (also in the drawer header) reset, step, and pause time. Every
-other key is the scene's.
+toggles the unified right-docked Studio Inspector drawer (with draggable
+scrollbars): `PARAMS` (drag/wheel/inline live parameters with AI flash and
+reset-all), `DEBUG` (F10 — upgraded FPS, CPU/GPU/Wait telemetry, clickable
+GPU node hotspot bars, VRAM map, and direct F6 Preview node picker with
+`all`/`img` filter), `PROTO` (Creation Protocol / MCP live stream, wrapped
+detail copy & one-click `:serve` hot-start), and `CMD` (F1 or Cmd/Ctrl+K —
+clean wrapped console with on-typing command/param/JSON autocomplete popup,
+`Tab` catalog & inline ghost completion). Hotkeys F2/F3 (Multiverse stage),
+F4 (Atom Pen), F5 (reset), F6 (preview), and F7/F8/F9 (step/pause) remain
+available directly on the keyboard and in `CMD`. Every other key is the
+scene's.
 
 ## Post-Quantum World Capsules and Attestations
 
