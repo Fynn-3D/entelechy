@@ -232,18 +232,16 @@ gives `to sound` the sound card plays, and what it gives `to pointer` is
 the system's pointer over the window, pointing with what it gives `to
 pointer_tip`. A gamepad is
 keys too: the D-pad and left stick are the arrows, South Z, East X,
-Start Enter, Select Escape. F1 (or Cmd/Ctrl+K) opens the command palette,
-F2/F3 switch Multiverse split-screen grid and live/frozen background tiles,
-F4 arms the viewport Atom Pen to circle regions for `attention` without
-touching scene pixels (C cycles ink color, Z/right-click undoes, X/Shift+F4
-clears), F5 resets state, F6 cycles the preview
-through the nodes, F8 holds the scene's time and F9 or F7 steps it, F10
-shows the frame's data (`frame`, `cpu`, `wait`, `gpu`, nodes, memory,
-the nodes that waited for the device, and the busiest nodes on it), and F12
-(or Cmd/Ctrl+`\` or the top-right pill) toggles the collapsible Studio
-Inspector drawer with live `PARAMS` scrubbing/toggling, `PROTOCOL` / MCP live
-stream & one-click `:serve` hot-start, and a persistent `CMD` / JSON protocol
-console. Every other key is the scene's.
+Start Enter, Select Escape. F12 (or Cmd/Ctrl+`\` or the top-right pill)
+toggles the unified right-docked Studio Inspector drawer managing all
+developer controls in one Minimalist Soul panel: `PARAMS` (drag/wheel/inline
+live parameters with AI flash), `DEBUG` (F10 — upgraded FPS, CPU/GPU/Wait
+telemetry, GPU node hotspot bars, VRAM map, direct F6 Preview node picker,
+F4 Atom Pen ink controls, and F2/F3 Multiverse Stage toggles), `PROTO`
+(Creation Protocol / MCP live stream & one-click `:serve` hot-start), and
+`CMD` (F1 or Cmd/Ctrl+K — persistent command & raw JSON protocol console).
+F5/F7/F8/F9 (also in the drawer header) reset, step, and pause time. Every
+other key is the scene's.
 
 ## Post-Quantum World Capsules and Attestations
 

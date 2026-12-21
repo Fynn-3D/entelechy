@@ -420,6 +420,10 @@ pub struct Play {
     /// Keep asynchronous GPU frame clocking active even when the F10 HUD is hidden
     /// (for example in `--serve` sessions attached by an AI agent).
     keep_clocked: bool,
+    /// Collects full per-node GPU/wait telemetry into [`Self::stats`] without
+    /// rendering the legacy top-left F10 text panel (used by the unified
+    /// Studio Inspector `DEBUG` tab).
+    telemetry_active: bool,
     /// Monotonic counter advanced whenever a rendered frame actually changes
     /// visually (new evaluation work, state commit, scene/kernel edit, or input).
     visual_seq: u64,
@@ -483,6 +487,7 @@ impl Play {
             pointer_refused: None,
             attention: attention::Attention::new(now),
             keep_clocked: false,
+            telemetry_active: false,
             visual_seq: 0,
             visual_reason: "init",
         }
@@ -585,6 +590,37 @@ impl Play {
         self.preview.as_ref()
     }
 
+    /// Directly selects a specific graph node to preview, or `None` to return
+    /// to the scene's final output (superseding blind F6 stepping).
+    pub fn set_preview_node(&mut self, session: &mut Session, target: Option<NodeId>) {
+        self.resting = false;
+        if self.preview == target {
+            return;
+        }
+        if let Some(old) = self.preview.take() {
+            session.unpin(&old);
+        }
+        if let Some(next) = target {
+            session.pin(next.clone());
+            self.preview = Some(next);
+        }
+        let view = self
+            .preview
+            .as_ref()
+            .map_or("output".to_string(), ToString::to_string);
+        self.said.push(format!("previewing {view}"));
+        self.attention.on_preview(
+            self.preview.as_ref().map(ToString::to_string),
+            (self.clock)(),
+        );
+    }
+
+    /// Structured timing and per-node GPU/wait telemetry snapshot for the
+    /// unified Studio Inspector `DEBUG` tab.
+    pub fn stats_snapshot(&self) -> hud::StatsSnapshot {
+        self.stats.snapshot()
+    }
+
     /// Snapshot of currently held pointer, keyboard, and gamepad inputs
     /// without one-shot wheel or text-typing impulses, for an offloaded
     /// real-time sound worker.
@@ -631,14 +667,24 @@ impl Play {
         self.panel = None;
         self.panel_cache = None;
         self.resting = false;
-        session.set_clocked(on || self.keep_clocked);
+        session.set_clocked(on || self.keep_clocked || self.telemetry_active);
     }
 
     /// Keeps asynchronous GPU hardware timestamp clocking enabled even while
     /// the F10 HUD overlay is hidden (e.g. for live `--serve` AI telemetry).
     pub fn set_always_clocked(&mut self, session: &mut Session, on: bool) {
         self.keep_clocked = on;
-        session.set_clocked(self.hud || self.keep_clocked);
+        session.set_clocked(self.hud || self.keep_clocked || self.telemetry_active);
+    }
+
+    /// Enables or disables live per-node GPU telemetry collection into
+    /// [`Self::stats_snapshot`] without showing the legacy top-left F10 HUD.
+    pub fn set_telemetry_active(&mut self, session: &mut Session, on: bool) {
+        if self.telemetry_active == on {
+            return;
+        }
+        self.telemetry_active = on;
+        session.set_clocked(self.hud || self.keep_clocked || self.telemetry_active);
     }
 
     /// Monotonic visual-change sequence number; stays constant while resting.
@@ -1281,13 +1327,13 @@ impl Play {
                 );
                 self.stats.record(
                     std::time::Duration::from_secs_f64(working.max(0.0)),
-                    if self.hud {
+                    if self.hud || self.telemetry_active {
                         session.frame_device_time()
                     } else {
                         None
                     },
                 );
-                if self.hud
+                if (self.hud || self.telemetry_active)
                     && let Some(times) = session.device_times()
                 {
                     self.stats.told(&times);

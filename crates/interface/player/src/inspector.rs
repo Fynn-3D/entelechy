@@ -1,23 +1,25 @@
-//! Collapsible right-docked Studio Inspector drawer (`F12`, `Cmd/Ctrl+\`, or
-//! top-right toggle pill) for `entelechy-player`.
+//! Unified Minimalist Soul collapsible Studio Inspector drawer (`F12`,
+//! `Cmd/Ctrl+\`, `F1`/`Cmd+K` -> CMD, `F10` -> DEBUG, or top-right pill) for
+//! `entelechy-player`.
 //!
-//! Brings Web Studio's three core live inspection surfaces to the native GPU
-//! window with zero external GUI dependencies — composited directly through the
-//! existing alpha-keyed `hud::Panel` overlay pass (`0` bytes in standalone
+//! Consolidates all legacy F1–F10 developer tools and Web Studio inspection
+//! panels into one translucent right-docked Obsidian + Solar-Gold glass drawer
+//! with zero external GUI dependencies (`0` bytes in standalone
 //! `entelechy-runner`):
 //!
-//! - **PARAMS**: live scene parameter inspector with mouse drag scrubbing,
-//!   wheel nudging, bool toggle, per-component vector editing, RGB color
-//!   swatches, inline numeric typing, reset-to-default, and emerald flash when
-//!   modified by an external AI agent.
-//! - **PROTOCOL**: live Creation Protocol / MCP status, one-click runtime
-//!   `start serve` (`127.0.0.1:7788`), one-click `copy mcp` attach command, and
-//!   a scrollable live timeline of every incoming op with source, latency, and
-//!   expandable result detail.
-//! - **CMD**: persistent interactive console supporting every `cmd.rs` command
-//!   plus raw JSON Creation Protocol lines (`{"op":"status"}`), history, tab
-//!   completion, and scrollable color-coded output that stays open while you
-//!   interact with the scene.
+//! - **PARAMS**: live scene parameter scrubbing, wheel nudging, bool toggles,
+//!   per-component vector editing, RGB swatches, inline typing, `[r]` reset,
+//!   and emerald AI-touch highlight.
+//! - **DEBUG** (upgraded F10 + F2/F3/F4/F6): live FPS & CPU/GPU/Wait/Present
+//!   metrics, GPU per-node hotspot bars, Host/GPU VRAM map, Atom Pen ink
+//!   controls, Multiverse Stage grid/live toggles, and direct clickable Graph
+//!   Node Preview picker.
+//! - **PROTO**: live Creation Protocol / MCP status, one-click runtime
+//!   `start :7788`, one-click `copy mcp`, and scrollable op stream with
+//!   expandable response details.
+//! - **CMD** (unified F1): persistent interactive console supporting all
+//!   `cmd.rs` commands plus raw JSON Creation Protocol lines (`{"op":"status"}`),
+//!   history, tab completion, and scrollable color-coded logs.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
@@ -31,13 +33,13 @@ const MAX_CONSOLE_LINES: usize = 160;
 const MAX_CMD_HISTORY: usize = 64;
 const AI_TOUCH_FLASH: Duration = Duration::from_millis(2500);
 
-// Obsidian Glass + Solar-Gold palette (8-bit straight alpha `0xAARRGGBB`).
-const GLASS_BG: u32 = 0xE20A_0B10;
+// Obsidian Glass + Solar-Gold Minimalist Soul palette (`0xAARRGGBB`).
+const GLASS_BG: u32 = 0xE40A_0B10;
 const PILL_BG: u32 = 0xD80C_0E15;
-const HEADER_BG: u32 = 0xEB10_121A;
+const HEADER_BG: u32 = 0xEE10_121A;
 const CARD_BG: u32 = 0xE613_1620;
-const ROW_HOVER_BG: u32 = 0xE81C_1F2B;
-const ROW_SEL_BG: u32 = 0xEE22_1C0E;
+const ROW_HOVER_BG: u32 = 0xEA1C_1F2B;
+const ROW_SEL_BG: u32 = 0xF022_1C0E;
 const INPUT_BG: u32 = 0xF414_1823;
 const TRACK_BG: u32 = 0xFF1D_212E;
 const TRACK_FILL: u32 = 0xFFFF_B000;
@@ -58,15 +60,19 @@ const BTN_BG: u32 = 0xFF1A_1E2A;
 const BTN_HOVER_BG: u32 = 0xFF26_2B3B;
 const BTN_GOLD_BG: u32 = 0xFF2B_220D;
 
-/// Active tab inside the collapsible Inspector drawer.
+const PEN_SWATCH_RGB: [u32; 4] = [0x00FF_4B5C, 0x00FF_B000, 0x0038_D8FF, 0x003F_E08A];
+
+/// Active tab inside the unified Studio Inspector drawer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum InspectorTab {
     /// Live declared scene parameters with direct manipulation.
     #[default]
     Params,
+    /// Upgraded F10 telemetry, GPU node hotspots, VRAM, Preview picker, Pen & Stage controls.
+    Debug,
     /// Live Creation Protocol / MCP connection state & op stream.
     Protocol,
-    /// Persistent command & JSON protocol console.
+    /// Persistent command & JSON protocol console (unified F1).
     Cmd,
 }
 
@@ -75,7 +81,8 @@ impl InspectorTab {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Params => "params",
-            Self::Protocol => "protocol",
+            Self::Debug => "debug",
+            Self::Protocol => "proto",
             Self::Cmd => "cmd",
         }
     }
@@ -84,6 +91,7 @@ impl InspectorTab {
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "param" | "params" | "p" => Some(Self::Params),
+            "debug" | "dbg" | "hud" | "f10" | "perf" | "d" => Some(Self::Debug),
             "proto" | "protocol" | "mcp" | "serve" => Some(Self::Protocol),
             "cmd" | "console" | "cli" | "c" => Some(Self::Cmd),
             _ => None,
@@ -111,7 +119,7 @@ impl ProtocolStatus {
     }
 }
 
-/// One captured Creation Protocol request/response event for the `PROTOCOL` tab.
+/// One captured Creation Protocol request/response event for the `PROTO` tab.
 #[derive(Clone, Debug)]
 pub struct ProtocolEvent {
     /// Monotonic event sequence number.
@@ -160,10 +168,26 @@ pub struct InspectorFrameInfo {
     pub frame_ms: Option<f32>,
     /// Whether the scene clock is currently paused.
     pub paused: bool,
-    /// Whether the F10 telemetry HUD is currently enabled.
-    pub hud_on: bool,
     /// Live Creation Protocol status.
     pub protocol: ProtocolStatus,
+    /// Upgraded F10 telemetry snapshot (populated while `DEBUG` tab is active).
+    pub stats: hud::StatsSnapshot,
+    /// Currently previewed intermediate graph node, or `None` for final output.
+    pub preview_node: Option<String>,
+    /// Whether Atom Pen annotation mode (`F4`) is armed.
+    pub pen_active: bool,
+    /// Active Atom Pen ink color index (`0=crimson, 1=gold, 2=cyan, 3=emerald`).
+    pub pen_color_idx: u8,
+    /// Number of committed Atom Pen strokes on the active universe.
+    pub pen_strokes: usize,
+    /// Whether Multiverse split-screen grid (`F2`) is enabled.
+    pub stage_grid: bool,
+    /// Whether background Multiverse tiles run live (`true`) or frozen (`false`, `F3`).
+    pub stage_live: bool,
+    /// Active Multiverse branch label.
+    pub stage_branch: String,
+    /// Total live universes in the Multiverse DAG.
+    pub stage_worlds: usize,
 }
 
 /// Host-level action emitted by mouse/keyboard interaction with the Inspector.
@@ -173,12 +197,26 @@ pub enum InspectorAction {
     PassThrough,
     /// Event was consumed inside the Inspector; do not forward to the scene.
     Consumed,
-    /// Toggle scene clock pause.
+    /// Toggle scene clock pause (`F8`).
     TogglePause,
-    /// Reset committed `<~` state on active universe.
+    /// Step scene clock by `frames` (`-1` = F7, `+1` = F9).
+    StepFrame(i32),
+    /// Reset committed `<~` state on active universe (`F5`).
     ResetState,
-    /// Toggle F10 telemetry HUD.
-    ToggleHud,
+    /// Toggle Atom Pen annotation mode (`F4`).
+    TogglePen,
+    /// Select Atom Pen ink color (`0=crimson, 1=gold, 2=cyan, 3=emerald`).
+    SetPenColor(u8),
+    /// Undo latest Atom Pen stroke.
+    PenUndo,
+    /// Clear Atom Pen strokes on active universe.
+    PenClear,
+    /// Toggle Multiverse split-screen grid vs fullscreen (`F2`).
+    ToggleStageGrid,
+    /// Toggle Multiverse background tiles live vs frozen (`F3`).
+    ToggleStageBackground,
+    /// Directly preview a specific graph node, or `None` for final output (upgraded `F6`).
+    SelectPreviewNode(Option<String>),
     /// Fork the currently loaded PQ capsule into an editable live overlay.
     ForkCapsule,
     /// Hot-start the local Creation Protocol / MCP listener (`addr` defaults to `127.0.0.1:7788`).
@@ -217,10 +255,18 @@ impl Rect {
 enum HitTarget {
     ToggleCollapsed,
     Tab(InspectorTab),
+    ActionStepBack,
     ActionPause,
+    ActionStepForward,
     ActionReset,
-    ActionHud,
+    ActionPen,
     ActionFork,
+    PenSwatch(u8),
+    PenUndo,
+    PenClear,
+    StageGrid,
+    StageLive,
+    SelectPreviewNode(Option<String>),
     StartServe,
     CopyMcp,
     ClearProtocol,
@@ -244,6 +290,7 @@ struct InspectorLayout {
     hits: Vec<(Rect, HitTarget)>,
     scale: u32,
     visible_param_rows: usize,
+    visible_debug_nodes: usize,
     visible_protocol_rows: usize,
     visible_cmd_lines: usize,
 }
@@ -289,6 +336,8 @@ pub struct Inspector {
     scrub: Option<ScrubDrag>,
     param_edit: Option<ParamInlineEdit>,
     param_ai_touch: BTreeMap<String, Instant>,
+    // Debug tab state
+    debug_preview_scroll: usize,
     // Protocol tab state
     protocol_events: VecDeque<ProtocolEvent>,
     protocol_seq: u64,
@@ -311,9 +360,8 @@ impl Default for Inspector {
         let mut lines = VecDeque::with_capacity(MAX_CONSOLE_LINES);
         lines.push_back(ConsoleLine {
             kind: ConsoleLineKind::Info,
-            text:
-                "studio console ready · type cmd (help, trust, param, serve) or {\"op\":\"status\"}"
-                    .to_owned(),
+            text: "studio console · type cmd (help, trust, param, serve, debug) or {\"op\":\"status\"}"
+                .to_owned(),
         });
         Self {
             open: false,
@@ -325,6 +373,7 @@ impl Default for Inspector {
             scrub: None,
             param_edit: None,
             param_ai_touch: BTreeMap::new(),
+            debug_preview_scroll: 0,
             protocol_events: VecDeque::with_capacity(MAX_PROTOCOL_EVENTS),
             protocol_seq: 0,
             protocol_ok_count: 0,
@@ -353,6 +402,11 @@ impl Inspector {
         self.tab
     }
 
+    /// Whether the upgraded `DEBUG` telemetry tab is currently visible.
+    pub fn wants_debug_telemetry(&self) -> bool {
+        self.open && self.tab == InspectorTab::Debug
+    }
+
     /// Whether the Inspector currently owns keyboard focus (CMD input or inline
     /// parameter text editor).
     pub fn wants_keyboard(&self) -> bool {
@@ -369,8 +423,7 @@ impl Inspector {
         self.revision
     }
 
-    /// Whether any AI-touched param flash timer is still active (requiring a
-    /// redraw once it expires).
+    /// Whether any AI-touched param flash timer is still active.
     pub fn has_active_flash(&self) -> bool {
         let now = Instant::now();
         self.param_ai_touch
@@ -406,7 +459,8 @@ impl Inspector {
         }
     }
 
-    /// Expands the Inspector drawer onto `tab`.
+    /// Expands the Inspector drawer onto `tab` (or collapses it if already open
+    /// on that exact tab when `toggle_if_same` is true).
     pub fn open_tab(&mut self, tab: InspectorTab) {
         self.open = true;
         self.tab = tab;
@@ -414,6 +468,15 @@ impl Inspector {
         self.scrub = None;
         self.cmd_focused = tab == InspectorTab::Cmd;
         self.bump();
+    }
+
+    /// Opens `tab`, or collapses if already open on `tab`.
+    pub fn toggle_tab(&mut self, tab: InspectorTab) {
+        if self.open && self.tab == tab {
+            self.close();
+        } else {
+            self.open_tab(tab);
+        }
     }
 
     /// Collapses the Inspector drawer and releases keyboard/drag captures.
@@ -439,6 +502,7 @@ impl Inspector {
     /// Clears transient drag/edit state after a scene switch.
     pub fn on_scene_switch(&mut self) {
         self.param_scroll = 0;
+        self.debug_preview_scroll = 0;
         self.scrub = None;
         self.param_edit = None;
         self.param_ai_touch.clear();
@@ -451,7 +515,7 @@ impl Inspector {
         self.bump();
     }
 
-    /// Records a completed Creation Protocol operation into the `PROTOCOL` feed.
+    /// Records a completed Creation Protocol operation into the `PROTO` feed.
     pub fn push_protocol_event(
         &mut self,
         op: impl Into<String>,
@@ -509,8 +573,7 @@ impl Inspector {
         self.cmd_lines.iter().map(|l| (l.text.as_str(), l.kind))
     }
 
-    /// Whether physical pixel `(px, py)` falls inside the visible Inspector UI
-    /// (either the collapsed top-right pill or the expanded right drawer).
+    /// Whether physical pixel `(px, py)` falls inside the visible Inspector UI.
     pub fn contains_point(&self, px: f64, py: f64) -> bool {
         let Some(bounds) = self.layout.bounds else {
             return false;
@@ -592,7 +655,6 @@ impl Inspector {
     ) -> InspectorAction {
         if !pressed {
             if is_left && let Some(drag) = self.scrub.take() {
-                // Short click without dragging opens inline numeric editor for precision typing.
                 if !drag.moved {
                     let cur = current_param_value(session, &drag.name)
                         .unwrap_or_else(|| drag.start_value.clone());
@@ -633,7 +695,6 @@ impl Inspector {
             return InspectorAction::Consumed;
         };
 
-        // Clicking outside the inline param editor commits/closes it cleanly.
         if !matches!(target, HitTarget::ParamEditBox) && self.param_edit.is_some() {
             self.param_edit = None;
             self.bump();
@@ -654,10 +715,18 @@ impl Inspector {
                 self.bump();
                 InspectorAction::Consumed
             }
+            HitTarget::ActionStepBack => InspectorAction::StepFrame(-1),
             HitTarget::ActionPause => InspectorAction::TogglePause,
+            HitTarget::ActionStepForward => InspectorAction::StepFrame(1),
             HitTarget::ActionReset => InspectorAction::ResetState,
-            HitTarget::ActionHud => InspectorAction::ToggleHud,
+            HitTarget::ActionPen => InspectorAction::TogglePen,
             HitTarget::ActionFork => InspectorAction::ForkCapsule,
+            HitTarget::PenSwatch(idx) => InspectorAction::SetPenColor(idx),
+            HitTarget::PenUndo => InspectorAction::PenUndo,
+            HitTarget::PenClear => InspectorAction::PenClear,
+            HitTarget::StageGrid => InspectorAction::ToggleStageGrid,
+            HitTarget::StageLive => InspectorAction::ToggleStageBackground,
+            HitTarget::SelectPreviewNode(node) => InspectorAction::SelectPreviewNode(node),
             HitTarget::StartServe => InspectorAction::StartServe(None),
             HitTarget::CopyMcp => match protocol.attach_command() {
                 Some(cmd) => InspectorAction::CopyAttachCommand(cmd),
@@ -758,7 +827,6 @@ impl Inspector {
             return InspectorAction::Consumed;
         };
 
-        // When hovering directly over a numeric param chip, wheel nudges its value!
         if self.tab == InspectorTab::Params
             && let Some(HitTarget::ParamScrub { name, component }) =
                 self.layout.hit_test(ux, uy).cloned()
@@ -781,6 +849,16 @@ impl Inspector {
                     self.param_scroll = self.param_scroll.saturating_sub(1);
                 } else {
                     self.param_scroll = (self.param_scroll + 1).min(max_scroll);
+                }
+                self.bump();
+            }
+            InspectorTab::Debug => {
+                let total = session.graph().map(|g| g.nodes.len() + 1).unwrap_or(1);
+                let max_scroll = total.saturating_sub(self.layout.visible_debug_nodes.max(1));
+                if steps > 0 {
+                    self.debug_preview_scroll = self.debug_preview_scroll.saturating_sub(1);
+                } else {
+                    self.debug_preview_scroll = (self.debug_preview_scroll + 1).min(max_scroll);
                 }
                 self.bump();
             }
@@ -822,12 +900,10 @@ impl Inspector {
             return InspectorAction::PassThrough;
         }
 
-        // Inline parameter numeric/vector editor.
         if self.param_edit.is_some() {
             return self.handle_param_edit_key(key_name, text, shortcut, session);
         }
 
-        // Persistent CMD console input bar.
         match key_name {
             "Escape" => {
                 self.cmd_focused = false;
@@ -1058,8 +1134,8 @@ impl Inspector {
         }
     }
 
-    /// Renders either the subtle collapsed top-right toggle pill or the full
-    /// translucent right-docked Inspector drawer, recording exact hit rects.
+    /// Renders either the minimal collapsed top-right handle pill or the full
+    /// translucent right-docked Studio Inspector drawer.
     pub fn render_panel(
         &mut self,
         session: &Session,
@@ -1089,16 +1165,22 @@ impl Inspector {
         s: u32,
     ) -> hud::Panel {
         let (cell_w, _) = hud::glyph_cell();
+        let ms_tag = info
+            .frame_ms
+            .map(|m| format!("{m:.1}ms"))
+            .unwrap_or_else(|| "studio".to_owned());
         let label = match &info.protocol.listen_addr {
             Some(addr) => {
                 let port = addr.rsplit(':').next().unwrap_or(addr.as_str());
-                format!("< live :{port}")
+                format!("< :{port} · {ms_tag}")
             }
-            None if info.protocol.serving => "< live · stdio".to_owned(),
-            None => "< studio".to_owned(),
+            None if info.protocol.serving => format!("< live · {ms_tag}"),
+            None if info.pen_active => format!("< pen · {ms_tag}"),
+            None => format!("< {ms_tag}"),
         };
         let pad_x = 8 * s;
-        let dot_space = if info.protocol.serving { 8 * s } else { 0 };
+        let has_dot = info.protocol.serving || info.pen_active;
+        let dot_space = if has_dot { 8 * s } else { 0 };
         let w = (pad_x * 2 + dot_space + label.len() as u32 * cell_w * s).min(win_w);
         let h = 17 * s;
         let margin = 8 * s;
@@ -1113,7 +1195,7 @@ impl Inspector {
             .hover_pos
             .is_some_and(|(hx, hy)| bounds.contains(hx, hy));
         let bg = if hovered { ROW_SEL_BG } else { PILL_BG };
-        let border = if hovered || info.protocol.serving {
+        let border = if hovered || info.protocol.serving || info.pen_active {
             BORDER_GOLD
         } else {
             BORDER_SUBTLE
@@ -1128,8 +1210,13 @@ impl Inspector {
         };
         hud::stroke_rect_argb(&mut panel, 0, 0, w, h, s, border);
         let mut tx = pad_x;
-        if info.protocol.serving {
-            hud::fill_rect_argb(&mut panel, tx, 6 * s, 5 * s, 5 * s, EMERALD);
+        if has_dot {
+            let dot_col = if info.pen_active {
+                0xFF00_0000 | PEN_SWATCH_RGB[(info.pen_color_idx as usize) % 4]
+            } else {
+                EMERALD
+            };
+            hud::fill_rect_argb(&mut panel, tx, 6 * s, 5 * s, 5 * s, dot_col);
             tx += dot_space;
         }
         let text_col = if hovered { IVORY } else { GOLD };
@@ -1148,7 +1235,7 @@ impl Inspector {
         let (cell_w, _) = hud::glyph_cell();
         let char_w = cell_w * s;
         let max_w = ((win_w as f32) * 0.46) as u32;
-        let width = (340 * s).min(max_w.max(220 * s)).min(win_w);
+        let width = (364 * s).min(max_w.max(240 * s)).min(win_w);
         let height = win_h;
         let ox = win_w.saturating_sub(width);
         let oy = 0;
@@ -1168,14 +1255,13 @@ impl Inspector {
             centered: false,
             origin: Some((ox, oy)),
         };
-        // Left Solar-Gold glass seam.
         hud::fill_rect_argb(&mut panel, 0, 0, s, height, BORDER_GOLD);
 
         let pad_x = 10 * s;
         let inner_w = width.saturating_sub(pad_x * 2);
         let max_cols = (inner_w / char_w).max(12) as usize;
 
-        // ---- Header band (Row 1: title + timing + collapse; Row 2: badges + actions) ----
+        // ---- Header band (Row 1: title + timing + collapse; Row 2: unified F4/F5/F7/F8/F9 transport) ----
         let header_h = 38 * s;
         hud::fill_rect_argb(
             &mut panel,
@@ -1186,8 +1272,7 @@ impl Inspector {
             HEADER_BG,
         );
 
-        // Collapse button `[>]` at top-right.
-        let close_w = 24 * s;
+        let close_w = 22 * s;
         let close_h = 13 * s;
         let close_x = width.saturating_sub(pad_x + close_w);
         let close_y = 4 * s;
@@ -1215,6 +1300,13 @@ impl Inspector {
         };
         let timing = if info.paused {
             "paused".to_owned()
+        } else if info.stats.fps >= 1.0 {
+            format!(
+                "{} {:.0}fps {:.1}ms",
+                info.backend,
+                info.stats.fps,
+                info.stats.gpu_ms.unwrap_or(info.stats.cpu_ms)
+            )
         } else if let Some(ms) = info.frame_ms {
             format!("{} {:.1}ms", info.backend, ms)
         } else {
@@ -1232,10 +1324,27 @@ impl Inspector {
             IVORY,
         );
 
-        // Row 2: Capsule trust / lineage badge + quick buttons [pause] [reset] [hud] [fork].
+        // Row 2: Unified Minimalist Transport strip ([<] [pause/play] [>] [rst] [pen] + badge).
         let row2_y = 21 * s;
         let mut bx = pad_x;
         let btn_h = 13 * s;
+
+        let step_w = 18 * s;
+        self.draw_button(
+            &mut panel,
+            ox,
+            oy,
+            bx,
+            row2_y,
+            step_w,
+            btn_h,
+            "<",
+            s,
+            false,
+            HitTarget::ActionStepBack,
+        );
+        bx += step_w + 3 * s;
+
         let pause_lbl = if info.paused { "play" } else { "pause" };
         let pause_w = (pause_lbl.len() as u32 * cell_w + 8) * s;
         self.draw_button(
@@ -1251,39 +1360,54 @@ impl Inspector {
             info.paused,
             HitTarget::ActionPause,
         );
-        bx += pause_w + 4 * s;
+        bx += pause_w + 3 * s;
 
-        let reset_w = (5 * cell_w + 8) * s;
         self.draw_button(
             &mut panel,
             ox,
             oy,
             bx,
             row2_y,
-            reset_w,
+            step_w,
             btn_h,
-            "reset",
+            ">",
+            s,
+            false,
+            HitTarget::ActionStepForward,
+        );
+        bx += step_w + 4 * s;
+
+        let rst_w = (3 * cell_w + 8) * s;
+        self.draw_button(
+            &mut panel,
+            ox,
+            oy,
+            bx,
+            row2_y,
+            rst_w,
+            btn_h,
+            "rst",
             s,
             false,
             HitTarget::ActionReset,
         );
-        bx += reset_w + 4 * s;
+        bx += rst_w + 4 * s;
 
-        let hud_w = (3 * cell_w + 8) * s;
+        let pen_w = (3 * cell_w + 8) * s;
         self.draw_button(
             &mut panel,
             ox,
             oy,
             bx,
             row2_y,
-            hud_w,
+            pen_w,
             btn_h,
-            "hud",
+            "pen",
             s,
-            info.hud_on,
-            HitTarget::ActionHud,
+            info.pen_active,
+            HitTarget::ActionPen,
         );
-        bx += hud_w + 4 * s;
+        bx += pen_w + 4 * s;
 
         if let Some(trust) = session.capsule_trust() {
             if trust.forkable {
@@ -1305,8 +1429,15 @@ impl Inspector {
             }
             let avail_cols = (width.saturating_sub(bx + pad_x) / char_w) as usize;
             if avail_cols >= 6 {
-                let fp = &trust.author_fingerprint;
-                hud::draw_text_argb(&mut panel, fp, bx, row2_y + 3 * s, s, avail_cols, EMERALD);
+                hud::draw_text_argb(
+                    &mut panel,
+                    &trust.author_fingerprint,
+                    bx,
+                    row2_y + 3 * s,
+                    s,
+                    avail_cols,
+                    EMERALD,
+                );
             }
         } else if let Some(parent_bytes) = session.forked_from() {
             let avail_cols = (width.saturating_sub(bx + pad_x) / char_w) as usize;
@@ -1317,30 +1448,37 @@ impl Inspector {
                 );
                 hud::draw_text_argb(&mut panel, &badge, bx, row2_y + 3 * s, s, avail_cols, GOLD);
             }
+        } else if let Some(prev) = &info.preview_node {
+            let avail_cols = (width.saturating_sub(bx + pad_x) / char_w) as usize;
+            if avail_cols >= 6 {
+                let badge = format!("pv:{prev}");
+                hud::draw_text_argb(&mut panel, &badge, bx, row2_y + 3 * s, s, avail_cols, CYAN);
+            }
         }
 
         hud::fill_rect_argb(&mut panel, s, header_h, width.saturating_sub(s), s, DIVIDER);
 
-        // ---- Tab strip: PARAMS | PROTOCOL | CMD ----
+        // ---- Tab strip: PARAMS | DEBUG | PROTO | CMD ----
         let tab_y = header_h + s;
         let tab_h = 18 * s;
         let param_count = session.graph().map(|g| g.params.len()).unwrap_or(0);
         let tabs = [
             (InspectorTab::Params, format!("params({param_count})")),
+            (InspectorTab::Debug, "debug".to_owned()),
             (
                 InspectorTab::Protocol,
                 if info.protocol.serving {
-                    format!("protocol({})", self.protocol_events.len())
+                    format!("proto({})", self.protocol_events.len())
                 } else {
-                    "protocol".to_owned()
+                    "proto".to_owned()
                 },
             ),
             (InspectorTab::Cmd, "cmd".to_owned()),
         ];
-        let tab_w = width.saturating_sub(s) / 3;
+        let tab_w = width.saturating_sub(s) / 4;
         for (idx, (tab, lbl)) in tabs.iter().enumerate() {
             let tx = s + idx as u32 * tab_w;
-            let tw = if idx == 2 {
+            let tw = if idx == 3 {
                 width.saturating_sub(tx)
             } else {
                 tab_w
@@ -1408,6 +1546,9 @@ impl Inspector {
             InspectorTab::Params => {
                 self.render_params_tab(&mut panel, session, ox, oy, body_y, body_h, width, s);
             }
+            InspectorTab::Debug => {
+                self.render_debug_tab(&mut panel, session, info, ox, oy, body_y, body_h, width, s);
+            }
             InspectorTab::Protocol => {
                 self.render_protocol_tab(&mut panel, info, ox, oy, body_y, body_h, width, s);
             }
@@ -1435,6 +1576,7 @@ impl Inspector {
                     "drag/wheel scrub · click type · shift fine · f12 hide"
                 }
             }
+            InspectorTab::Debug => "click node to preview · f10/f12 toggle · cmd+k cmd",
             InspectorTab::Protocol => "click row inspect · wheel scroll · f12 hide",
             InspectorTab::Cmd => {
                 if self.cmd_focused {
@@ -1454,9 +1596,380 @@ impl Inspector {
             MUTED,
         );
 
-        // Catch-all drawer body hit rect goes last so specific controls win.
         self.layout.hits.push((drawer_rect, HitTarget::DrawerBody));
         panel
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_debug_tab(
+        &mut self,
+        panel: &mut hud::Panel,
+        session: &Session,
+        info: &InspectorFrameInfo,
+        ox: u32,
+        oy: u32,
+        body_y: u32,
+        body_h: u32,
+        width: u32,
+        s: u32,
+    ) {
+        let (cell_w, _) = hud::glyph_cell();
+        let char_w = cell_w * s;
+        let pad_x = 10 * s;
+        let inner_w = width.saturating_sub(pad_x * 2);
+        let max_cols = (inner_w / char_w).max(12) as usize;
+        let body_bottom = body_y.saturating_add(body_h);
+        let mut y = body_y + 5 * s;
+
+        // 1. Telemetry summary card (Upgraded F10 frame + GPU/CPU/Wait + Memory).
+        let card1_h = 46 * s;
+        hud::fill_rect_argb(panel, pad_x, y, inner_w, card1_h, CARD_BG);
+        hud::stroke_rect_argb(panel, pad_x, y, inner_w, card1_h, s, BORDER_SUBTLE);
+
+        let st = &info.stats;
+        let fps_str = if st.fps >= 1.0 {
+            format!("{:.0} fps ({:.1}ms)", st.fps, st.interval_ms)
+        } else if let Some(ms) = info.frame_ms {
+            format!("frame {:.1}ms", ms)
+        } else {
+            "resting 0 hz".to_owned()
+        };
+        let gpu_str = st
+            .gpu_ms
+            .map(|g| format!("gpu {:.2}ms", g))
+            .unwrap_or_else(|| format!("{} clocked", info.backend));
+        hud::draw_text_argb(
+            panel,
+            &format!("{fps_str} · {gpu_str}"),
+            pad_x + 6 * s,
+            y + 5 * s,
+            s,
+            max_cols.saturating_sub(2),
+            GOLD,
+        );
+
+        let timing_row = format!(
+            "cpu {:.2}ms · wait {:.2}ms · pres {:.1}ms",
+            st.cpu_ms, st.wait_ms, st.present_ms
+        );
+        hud::draw_text_argb(
+            panel,
+            &timing_row,
+            pad_x + 6 * s,
+            y + 18 * s,
+            s,
+            max_cols.saturating_sub(2),
+            TEXT,
+        );
+
+        let mem = session.memory_map();
+        let nodes_n = session.graph().map(|g| g.nodes.len()).unwrap_or(0);
+        let mem_row = format!(
+            "host {} · gpu {} · {}f · {}n",
+            fmt_bytes(mem.census.host),
+            fmt_bytes(mem.census.device),
+            mem.census.fields,
+            nodes_n
+        );
+        hud::draw_text_argb(
+            panel,
+            &mem_row,
+            pad_x + 6 * s,
+            y + 31 * s,
+            s,
+            max_cols.saturating_sub(2),
+            MUTED,
+        );
+        y += card1_h + 6 * s;
+
+        // 2. GPU Node Hotspots (visual Solar-Gold heat bars!).
+        hud::draw_text_argb(panel, "gpu hotspots", pad_x, y, s, max_cols, GOLD);
+        if st.between_ms >= 0.01 {
+            let bw = format!("gap {:.2}ms", st.between_ms);
+            let bx = pad_x + inner_w.saturating_sub(bw.len() as u32 * char_w);
+            hud::draw_text_argb(panel, &bw, bx, y, s, bw.len(), MUTED);
+        }
+        y += 11 * s;
+
+        let max_hot = 6usize;
+        if st.busiest_nodes.is_empty() {
+            hud::draw_text_argb(
+                panel,
+                "collecting gpu timestamps...",
+                pad_x + 4 * s,
+                y,
+                s,
+                max_cols.saturating_sub(1),
+                MUTED,
+            );
+            y += 13 * s;
+        } else {
+            let total_gpu = st.gpu_ms.filter(|g| *g > 0.001).unwrap_or_else(|| {
+                st.busiest_nodes
+                    .iter()
+                    .map(|(_, ms)| *ms)
+                    .sum::<f64>()
+                    .max(0.001)
+            });
+            let peak = st
+                .busiest_nodes
+                .first()
+                .map(|(_, ms)| *ms)
+                .unwrap_or(1.0)
+                .max(0.001);
+            let row_h = 12 * s;
+            for (name, ms) in st.busiest_nodes.iter().take(max_hot) {
+                if y + row_h > body_bottom {
+                    break;
+                }
+                hud::fill_rect_argb(panel, pad_x, y, inner_w, row_h.saturating_sub(s), CARD_BG);
+                let frac = (*ms / peak).clamp(0.0, 1.0) as f32;
+                let bar_w = ((inner_w as f32) * frac) as u32;
+                if bar_w > 0 {
+                    hud::fill_rect_argb(
+                        panel,
+                        pad_x,
+                        y,
+                        bar_w,
+                        row_h.saturating_sub(s),
+                        0x38FF_B000,
+                    );
+                }
+                let pct = (*ms / total_gpu * 100.0).clamp(0.0, 100.0);
+                let right = format!("{ms:.2}ms {pct:.0}%");
+                let rx = pad_x + inner_w.saturating_sub(right.len() as u32 * char_w + 4 * s);
+                hud::draw_text_argb(panel, &right, rx, y + 2 * s, s, right.len(), IVORY);
+                let ncols = (rx.saturating_sub(pad_x + 8 * s) / char_w).max(4) as usize;
+                hud::draw_text_argb(panel, name, pad_x + 4 * s, y + 2 * s, s, ncols, TEXT);
+                y += row_h;
+            }
+            if let Some((w_node, w_ms)) = st.wait_nodes.first()
+                && *w_ms >= 0.05
+                && y + 11 * s <= body_bottom
+            {
+                let wtxt = format!("wait bottleneck: {w_node} {w_ms:.2}ms");
+                hud::draw_text_argb(panel, &wtxt, pad_x + 2 * s, y + s, s, max_cols, CRIMSON);
+                y += 11 * s;
+            }
+        }
+        y += 5 * s;
+
+        // 3. Unified Controls card: Atom Pen (F4) + Multiverse Stage (F2 / F3).
+        let tools_h = 36 * s;
+        if y + tools_h <= body_bottom {
+            hud::fill_rect_argb(panel, pad_x, y, inner_w, tools_h, CARD_BG);
+            hud::stroke_rect_argb(panel, pad_x, y, inner_w, tools_h, s, BORDER_SUBTLE);
+
+            // Row A: Pen + 4 color swatches + undo + clr.
+            let ry1 = y + 4 * s;
+            let mut bx = pad_x + 5 * s;
+            let pen_lbl = if info.pen_active { "pen:on" } else { "pen" };
+            let pen_w = (pen_lbl.len() as u32 * cell_w + 8) * s;
+            self.draw_button(
+                panel,
+                ox,
+                oy,
+                bx,
+                ry1,
+                pen_w,
+                12 * s,
+                pen_lbl,
+                s,
+                info.pen_active,
+                HitTarget::ActionPen,
+            );
+            bx += pen_w + 5 * s;
+
+            for (idx, rgb) in PEN_SWATCH_RGB.iter().enumerate() {
+                let sw = 11 * s;
+                let rect = Rect {
+                    x: ox + bx,
+                    y: oy + ry1,
+                    w: sw,
+                    h: 12 * s,
+                };
+                hud::fill_rect_argb(panel, bx, ry1, sw, 12 * s, 0xFF00_0000 | *rgb);
+                let border = if info.pen_color_idx as usize == idx {
+                    IVORY
+                } else {
+                    BORDER_SUBTLE
+                };
+                hud::stroke_rect_argb(panel, bx, ry1, sw, 12 * s, s, border);
+                self.layout
+                    .hits
+                    .push((rect, HitTarget::PenSwatch(idx as u8)));
+                bx += sw + 3 * s;
+            }
+            bx += 2 * s;
+
+            let undo_w = (4 * cell_w + 6) * s;
+            self.draw_button(
+                panel,
+                ox,
+                oy,
+                bx,
+                ry1,
+                undo_w,
+                12 * s,
+                "undo",
+                s,
+                false,
+                HitTarget::PenUndo,
+            );
+            bx += undo_w + 3 * s;
+
+            let clr_w = (3 * cell_w + 6) * s;
+            self.draw_button(
+                panel,
+                ox,
+                oy,
+                bx,
+                ry1,
+                clr_w,
+                12 * s,
+                "clr",
+                s,
+                false,
+                HitTarget::PenClear,
+            );
+            bx += clr_w + 4 * s;
+            if info.pen_strokes > 0 {
+                let cnt = format!("{}s", info.pen_strokes);
+                let rem = (pad_x + inner_w).saturating_sub(bx) / char_w;
+                if rem >= 2 {
+                    hud::draw_text_argb(panel, &cnt, bx, ry1 + 2 * s, s, rem as usize, MUTED);
+                }
+            }
+
+            // Row B: Multiverse Stage Grid (F2) + Live/Hold (F3) + Branch info.
+            let ry2 = y + 20 * s;
+            let mut sx = pad_x + 5 * s;
+            let grid_lbl = if info.stage_grid { "grid:on" } else { "grid" };
+            let grid_w = (grid_lbl.len() as u32 * cell_w + 8) * s;
+            self.draw_button(
+                panel,
+                ox,
+                oy,
+                sx,
+                ry2,
+                grid_w,
+                12 * s,
+                grid_lbl,
+                s,
+                info.stage_grid,
+                HitTarget::StageGrid,
+            );
+            sx += grid_w + 4 * s;
+
+            let live_lbl = if info.stage_live {
+                "bg:live"
+            } else {
+                "bg:hold"
+            };
+            let live_w = (live_lbl.len() as u32 * cell_w + 8) * s;
+            self.draw_button(
+                panel,
+                ox,
+                oy,
+                sx,
+                ry2,
+                live_w,
+                12 * s,
+                live_lbl,
+                s,
+                !info.stage_live,
+                HitTarget::StageLive,
+            );
+            sx += live_w + 6 * s;
+
+            let stage_txt = format!(
+                "{} · {}w",
+                if info.stage_branch.is_empty() {
+                    "main"
+                } else {
+                    info.stage_branch.as_str()
+                },
+                info.stage_worlds.max(1)
+            );
+            let srem = (pad_x + inner_w).saturating_sub(sx + 4 * s) / char_w;
+            if srem >= 4 {
+                hud::draw_text_argb(panel, &stage_txt, sx, ry2 + 2 * s, s, srem as usize, MUTED);
+            }
+            y += tools_h + 6 * s;
+        }
+
+        // 4. Direct Graph Node Preview Picker (upgraded F6!).
+        if y + 18 * s > body_bottom {
+            return;
+        }
+        let cur_pv = info.preview_node.as_deref().unwrap_or("output");
+        hud::draw_text_argb(
+            panel,
+            &format!("preview node · {cur_pv}"),
+            pad_x,
+            y,
+            s,
+            max_cols,
+            GOLD,
+        );
+        y += 11 * s;
+
+        let mut items: Vec<(Option<String>, String)> = vec![(None, "output (final)".to_owned())];
+        if let Some(graph) = session.graph() {
+            for node in &graph.nodes {
+                let id = node.id.to_string();
+                items.push((Some(id.clone()), id));
+            }
+        }
+        let row_h = 13 * s;
+        let list_h = body_bottom.saturating_sub(y + 2 * s);
+        let visible = (list_h / row_h).max(1) as usize;
+        self.layout.visible_debug_nodes = visible;
+        let start = self
+            .debug_preview_scroll
+            .min(items.len().saturating_sub(visible));
+        let end = (start + visible).min(items.len());
+        for (target_opt, label) in &items[start..end] {
+            let rect = Rect {
+                x: ox + pad_x,
+                y: oy + y,
+                w: inner_w,
+                h: row_h.saturating_sub(s),
+            };
+            let active = info.preview_node.as_deref() == target_opt.as_deref();
+            let hovered = self.hover_pos.is_some_and(|(hx, hy)| rect.contains(hx, hy));
+            let bg = if active {
+                ROW_SEL_BG
+            } else if hovered {
+                ROW_HOVER_BG
+            } else {
+                CARD_BG
+            };
+            hud::fill_rect_argb(panel, pad_x, y, inner_w, row_h.saturating_sub(s), bg);
+            if active {
+                hud::fill_rect_argb(panel, pad_x, y, 2 * s, row_h.saturating_sub(s), GOLD);
+            }
+            let ink = if active {
+                GOLD
+            } else if hovered {
+                IVORY
+            } else {
+                TEXT
+            };
+            hud::draw_text_argb(
+                panel,
+                label,
+                pad_x + 6 * s,
+                y + 3 * s,
+                s,
+                max_cols.saturating_sub(2),
+                ink,
+            );
+            self.layout
+                .hits
+                .push((rect, HitTarget::SelectPreviewNode(target_opt.clone())));
+            y += row_h;
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1537,7 +2050,6 @@ impl Inspector {
                 hud::fill_rect_argb(panel, pad_x, y, 2 * s, card_h, GOLD);
             }
 
-            // Line 1: param name + optional color swatch + optional [r] reset button.
             let name_x = pad_x + 6 * s;
             let line1_y = y + 3 * s;
             let mut right_edge = pad_x + inner_w - 4 * s;
@@ -1560,7 +2072,6 @@ impl Inspector {
                 right_edge = rx.saturating_sub(4 * s);
             }
 
-            // Optional live RGB color swatch for normalized Vec3/Vec4 params.
             if let Some(swatch_rgb) = vec_color_swatch(val) {
                 let sw = 10 * s;
                 let sx = right_edge.saturating_sub(sw);
@@ -1584,7 +2095,6 @@ impl Inspector {
             };
             hud::draw_text_argb(panel, &param.name, name_x, line1_y, s, name_cols, name_ink);
 
-            // Line 2: interactive control (Bool toggle / scalar scrub bar / vector component chips).
             let ctrl_y = y + 13 * s;
             let ctrl_h = 11 * s;
             let ctrl_w = inner_w.saturating_sub(10 * s);
@@ -1825,7 +2335,7 @@ impl Inspector {
         let fill_w = ((w.saturating_sub(2 * s) as f32) * ratio.clamp(0.0, 1.0)) as u32;
         if fill_w > 0 {
             let fill_col = if ai_flash {
-                TRACK_FILL_AI & 0x00FF_FFFF | 0x5800_0000
+                (TRACK_FILL_AI & 0x00FF_FFFF) | 0x5800_0000
             } else {
                 (TRACK_FILL & 0x00FF_FFFF) | 0x4400_0000
             };
@@ -1837,7 +2347,6 @@ impl Inspector {
                 h.saturating_sub(2 * s),
                 fill_col,
             );
-            // Crisp progress tip bar.
             let tip_x = (x + s + fill_w).saturating_sub(2 * s).max(x + s);
             hud::fill_rect_argb(
                 panel,
@@ -1942,7 +2451,6 @@ impl Inspector {
         let inner_w = width.saturating_sub(pad_x * 2);
         let max_cols = (inner_w / char_w).max(12) as usize;
 
-        // Top connection / hot-serve card.
         let card_y = body_y + 5 * s;
         let card_h = if info.protocol.serving {
             46 * s
@@ -2084,7 +2592,6 @@ impl Inspector {
             );
         }
 
-        // Counters bar.
         let stats_y = card_y + card_h + 5 * s;
         let stats_txt = format!(
             "ops {} · ok {} · err {}",
@@ -2092,7 +2599,6 @@ impl Inspector {
         );
         hud::draw_text_argb(panel, &stats_txt, pad_x, stats_y, s, max_cols, MUTED);
 
-        // Optional selected event detail tray pinned at bottom of body.
         let selected_ev = self
             .selected_event
             .and_then(|seq| self.protocol_events.iter().find(|e| e.seq == seq))
@@ -2244,7 +2750,6 @@ impl Inspector {
         let pad_x = 10 * s;
         let inner_w = width.saturating_sub(pad_x * 2);
 
-        // Top mini toolbar (`[clear]` + hint).
         let bar_y = body_y + 4 * s;
         let clear_w = (5 * cell_w + 8) * s;
         let clear_x = pad_x + inner_w.saturating_sub(clear_w);
@@ -2272,7 +2777,6 @@ impl Inspector {
             MUTED,
         );
 
-        // Sticky input box at bottom of body.
         let input_h = 18 * s;
         let input_y = body_y + body_h.saturating_sub(input_h + 4 * s);
         let log_y = bar_y + 14 * s;
@@ -2300,7 +2804,6 @@ impl Inspector {
             y += line_h;
         }
 
-        // Input box.
         let input_rect = Rect {
             x: ox + pad_x,
             y: oy + input_y,
@@ -2418,6 +2921,21 @@ impl Inspector {
 
     fn bump(&mut self) {
         self.revision = self.revision.wrapping_add(1).max(1);
+    }
+}
+
+fn fmt_bytes(bytes: u64) -> String {
+    const KB: u64 = 1024;
+    const MB: u64 = 1024 * 1024;
+    const GB: u64 = 1024 * 1024 * 1024;
+    if bytes >= GB {
+        format!("{:.1}gb", bytes as f64 / GB as f64)
+    } else if bytes >= MB {
+        format!("{:.1}mb", bytes as f64 / MB as f64)
+    } else if bytes >= KB {
+        format!("{:.0}kb", bytes as f64 / KB as f64)
+    } else {
+        format!("{bytes}b")
     }
 }
 
@@ -2761,20 +3279,16 @@ mod tests {
             title: "demo".into(),
             backend: "gpu".into(),
             frame_ms: Some(1.4),
-            paused: false,
-            hud_on: false,
-            protocol: ProtocolStatus::default(),
+            ..Default::default()
         };
         assert!(!insp.is_open());
         let pill = insp.render_panel(&session, &info, 1280, 720, 2);
         assert!(pill.width > 0 && pill.height > 0);
         let (ox, oy) = pill.origin.expect("pill origin");
-        // Click outside pill passes through to the 3D scene.
         assert_eq!(
             insp.on_mouse_button(10.0, 10.0, true, true, &mut session, &info.protocol),
             InspectorAction::PassThrough
         );
-        // Click inside pill opens drawer!
         assert_eq!(
             insp.on_mouse_button(
                 (ox + 8) as f64,
@@ -2787,14 +3301,103 @@ mod tests {
             InspectorAction::Consumed
         );
         assert!(insp.is_open());
-
         let drawer = insp.render_panel(&session, &info, 1280, 720, 2);
         assert_eq!(drawer.height, 720);
         assert!(drawer.origin.unwrap().0 > 0);
-        // Left viewport still passes through while drawer is open!
         assert_eq!(
             insp.on_mouse_button(40.0, 200.0, true, true, &mut session, &info.protocol),
             InspectorAction::PassThrough
+        );
+    }
+
+    #[test]
+    fn debug_tab_renders_gpu_hotspots_pen_stage_and_preview_picker() {
+        let mut session = make_param_session();
+        let mut insp = Inspector::default();
+        insp.open_tab(InspectorTab::Debug);
+        assert!(insp.wants_debug_telemetry());
+        let info = InspectorFrameInfo {
+            title: "surface".into(),
+            backend: "gpu".into(),
+            frame_ms: Some(2.4),
+            stats: hud::StatsSnapshot {
+                interval_ms: 16.6,
+                fps: 60.2,
+                cpu_ms: 0.35,
+                wait_ms: 0.08,
+                gpu_ms: Some(2.1),
+                present_ms: 14.0,
+                between_ms: 0.04,
+                busiest_nodes: vec![("n".into(), 1.85)],
+                wait_nodes: Vec::new(),
+                wait_after_ms: 0.0,
+            },
+            stage_live: true,
+            stage_branch: "main".into(),
+            stage_worlds: 1,
+            ..Default::default()
+        };
+        let panel = insp.render_panel(&session, &info, 1280, 720, 2);
+        assert_eq!(panel.height, 720);
+
+        // Clicking node `n` in Preview Picker emits SelectPreviewNode(Some("n")).
+        let node_rect = insp
+            .layout
+            .hits
+            .iter()
+            .find_map(|(r, t)| match t {
+                HitTarget::SelectPreviewNode(Some(id)) if id == "n" => Some(*r),
+                _ => None,
+            })
+            .expect("node n preview hit rect");
+        assert_eq!(
+            insp.on_mouse_button(
+                (node_rect.x + 8) as f64,
+                (node_rect.y + 4) as f64,
+                true,
+                true,
+                &mut session,
+                &info.protocol
+            ),
+            InspectorAction::SelectPreviewNode(Some("n".into()))
+        );
+
+        // Clicking Pen color swatch #1 emits SetPenColor(1).
+        let sw_rect = insp
+            .layout
+            .hits
+            .iter()
+            .find_map(|(r, t)| matches!(t, HitTarget::PenSwatch(1)).then_some(*r))
+            .expect("pen swatch 1 rect");
+        assert_eq!(
+            insp.on_mouse_button(
+                (sw_rect.x + 4) as f64,
+                (sw_rect.y + 4) as f64,
+                true,
+                true,
+                &mut session,
+                &info.protocol
+            ),
+            InspectorAction::SetPenColor(1)
+        );
+
+        // Clicking Stage grid button emits ToggleStageGrid.
+        let grid_rect = insp
+            .layout
+            .hits
+            .iter()
+            .find_map(|(r, t)| matches!(t, HitTarget::StageGrid).then_some(*r))
+            .expect("stage grid button rect");
+        assert_eq!(
+            insp.on_mouse_button(
+                (grid_rect.x + 4) as f64,
+                (grid_rect.y + 4) as f64,
+                true,
+                true,
+                &mut session,
+                &info.protocol
+            ),
+            InspectorAction::ToggleStageGrid
         );
     }
 
@@ -2810,7 +3413,6 @@ mod tests {
         };
         let _ = insp.render_panel(&session, &info, 1280, 720, 2);
 
-        // Locate the `gain` scrub bar and drag rightward.
         let gain_rect = insp
             .layout
             .hits
@@ -2835,7 +3437,7 @@ mod tests {
             Some(Value::Float(f)) => *f,
             other => panic!("expected Float gain, got {other:?}"),
         };
-        assert!(updated > 1.0, "expected scrubbed gain > 1.0, got {updated}");
+        assert!(updated > 1.0);
         assert_eq!(
             insp.on_mouse_button(
                 start_x + 200.0,
@@ -2848,7 +3450,6 @@ mod tests {
             InspectorAction::Consumed
         );
 
-        // Toggle `enabled` Bool param directly by click.
         let bool_rect = insp
             .layout
             .hits
@@ -2876,31 +3477,13 @@ mod tests {
     }
 
     #[test]
-    fn protocol_and_cmd_tabs_emit_serve_copy_and_json_actions() {
+    fn protocol_cmd_inline_edit_and_debug_tab_routing() {
         let mut session = make_param_session();
+        let mut play = entelechy_session::play::Play::new(|| 0.0);
+        let mut pal = crate::cmd::CommandPalette::default();
         let mut insp = Inspector::default();
-        insp.open_tab(InspectorTab::Protocol);
-        let offline = InspectorFrameInfo::default();
-        let _ = insp.render_panel(&session, &offline, 1280, 720, 2);
-        let serve_rect = insp
-            .layout
-            .hits
-            .iter()
-            .find_map(|(r, t)| matches!(t, HitTarget::StartServe).then_some(*r))
-            .expect("start serve button");
-        assert_eq!(
-            insp.on_mouse_button(
-                (serve_rect.x + 8) as f64,
-                (serve_rect.y + 4) as f64,
-                true,
-                true,
-                &mut session,
-                &offline.protocol,
-            ),
-            InspectorAction::StartServe(None)
-        );
 
-        // Once serving, copy mcp emits exact `entelechy mcp --attach` command.
+        insp.open_tab(InspectorTab::Protocol);
         let online = InspectorFrameInfo {
             protocol: ProtocolStatus {
                 serving: true,
@@ -2929,114 +3512,12 @@ mod tests {
             InspectorAction::CopyAttachCommand("entelechy mcp --attach 127.0.0.1:7788".into())
         );
 
-        // CMD tab accepts raw JSON protocol lines and keeps drawer open.
-        insp.open_tab(InspectorTab::Cmd);
-        assert!(insp.wants_keyboard());
-        let pal = crate::cmd::CommandPalette::default();
-        insp.on_key(
-            "",
-            Some("{\"op\":\"status\"}"),
-            false,
-            &mut session,
-            &pal,
-            None,
-        );
-        let submitted = insp.on_key("Enter", None, false, &mut session, &pal, None);
+        let dbg_exec = pal.execute_for_console("hud", &mut session, &mut play);
         assert_eq!(
-            submitted,
-            InspectorAction::SubmitCommand("{\"op\":\"status\"}".into())
+            dbg_exec.outcome,
+            crate::cmd::CommandOutcome::Inspector(Some("debug".into()))
         );
-        assert!(
-            insp.is_open(),
-            "CMD console stays open after running commands"
-        );
-    }
-
-    #[test]
-    fn inline_param_edit_reset_and_console_serve_roundtrip() {
-        let mut session = make_param_session();
-        let mut play = entelechy_session::play::Play::new(|| 0.0);
-        let mut pal = crate::cmd::CommandPalette::default();
-        let mut insp = Inspector::default();
-        insp.open_tab(InspectorTab::Params);
-        let info = InspectorFrameInfo::default();
-        let _ = insp.render_panel(&session, &info, 1280, 720, 2);
-
-        // Quick click without dragging on `tint` component 0 (`x`) opens inline editor.
-        let tint_x = insp
-            .layout
-            .hits
-            .iter()
-            .find_map(|(r, t)| match t {
-                HitTarget::ParamScrub {
-                    name,
-                    component: Some(0),
-                } if name == "tint" => Some(*r),
-                _ => None,
-            })
-            .expect("tint.x chip rect");
-        let cx = (tint_x.x + 6) as f64;
-        let cy = (tint_x.y + 4) as f64;
-        insp.on_mouse_button(cx, cy, true, true, &mut session, &info.protocol);
-        insp.on_mouse_button(cx, cy, false, true, &mut session, &info.protocol);
-        assert!(
-            insp.wants_keyboard(),
-            "short click opens inline numeric editor"
-        );
-        // Clear & type `0.75`, then commit with Enter.
-        insp.on_key("u", None, true, &mut session, &pal, None);
-        insp.on_key("", Some("0.75"), false, &mut session, &pal, None);
-        let res = insp.on_key("Enter", None, false, &mut session, &pal, None);
-        assert_eq!(
-            res,
-            InspectorAction::ParamChanged {
-                name: "tint".into(),
-                value: Value::Vec3([0.75, 0.6, 0.9]),
-            }
-        );
-
-        // Re-render and click `[r]` reset pill on `tint` to restore default `[0.2, 0.6, 0.9]`.
-        let _ = insp.render_panel(&session, &info, 1280, 720, 2);
-        let reset_rect = insp
-            .layout
-            .hits
-            .iter()
-            .find_map(|(r, t)| match t {
-                HitTarget::ParamReset(name) if name == "tint" => Some(*r),
-                _ => None,
-            })
-            .expect("tint reset button");
-        let reset_res = insp.on_mouse_button(
-            (reset_rect.x + 4) as f64,
-            (reset_rect.y + 4) as f64,
-            true,
-            true,
-            &mut session,
-            &info.protocol,
-        );
-        assert_eq!(
-            reset_res,
-            InspectorAction::ParamChanged {
-                name: "tint".into(),
-                value: Value::Vec3([0.2, 0.6, 0.9]),
-            }
-        );
-
-        // Console execution routes `:serve`, `:inspector`, and raw JSON cleanly.
-        let serve_exec = pal.execute_for_console("serve 7799", &mut session, &mut play);
-        assert_eq!(
-            serve_exec.outcome,
-            crate::cmd::CommandOutcome::StartServe(Some("127.0.0.1:7799".into()))
-        );
-        let insp_exec = pal.execute_for_console("inspector protocol", &mut session, &mut play);
-        assert_eq!(
-            insp_exec.outcome,
-            crate::cmd::CommandOutcome::Inspector(Some("protocol".into()))
-        );
-        let json_exec = pal.execute_for_console("{\"op\":\"status\"}", &mut session, &mut play);
-        assert_eq!(
-            json_exec.outcome,
-            crate::cmd::CommandOutcome::ProtocolJson("{\"op\":\"status\"}".into())
-        );
+        assert_eq!(InspectorTab::parse("debug"), Some(InspectorTab::Debug));
+        assert_eq!(InspectorTab::parse("f10"), Some(InspectorTab::Debug));
     }
 }

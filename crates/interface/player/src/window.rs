@@ -316,10 +316,16 @@ struct InspectorOverlayKey {
     insp_rev: u64,
     open: bool,
     paused: bool,
-    hud_on: bool,
     serving: bool,
     listen_addr: Option<String>,
     ms_tenths: Option<u32>,
+    debug_tick: u64,
+    preview_node: Option<String>,
+    pen_active: bool,
+    pen_color_idx: u8,
+    pen_strokes: usize,
+    stage_grid: bool,
+    stage_live: bool,
     scene_name: String,
     param_count: usize,
     overrides_sig: u64,
@@ -1338,6 +1344,8 @@ impl<H: WindowHooks> WindowRunner<H> {
             return;
         }
         self.inspector.tick();
+        self.play
+            .set_telemetry_active(&mut self.session, self.inspector.wants_debug_telemetry());
         let (win_w, win_h) = match &self.window {
             Some(window) => {
                 let s = window.inner_size();
@@ -1378,11 +1386,31 @@ impl<H: WindowHooks> WindowRunner<H> {
                     .map(|h| u64::from_le_bytes(h[..8].try_into().unwrap_or([0; 8])) ^ 1)
             })
             .unwrap_or(0);
-        let ms_tenths = if self.inspector.is_open() {
-            self.inspector_frame_ms.map(|m| (m * 10.0).round() as u32)
+        let ms_tenths = self.inspector_frame_ms.map(|m| (m * 10.0).round() as u32);
+        let debug_tick = if self.inspector.wants_debug_telemetry() {
+            (clock() * 4.0) as u64
         } else {
-            None
+            0
         };
+        let preview_node = self.play.preview_node().map(ToString::to_string);
+        let pen_active = self.play.pen_active();
+        let pen_color_idx = match self.play.pen_color() {
+            play::attention::PenColor::Crimson => 0,
+            play::attention::PenColor::Gold => 1,
+            play::attention::PenColor::Cyan => 2,
+            play::attention::PenColor::Emerald => 3,
+        };
+        let active_u = self.active_universe_name();
+        let pen_strokes = self
+            .play
+            .attention()
+            .strokes()
+            .iter()
+            .filter(|s| s.matches_universe(active_u.as_deref()))
+            .count();
+        let st = self.session.stage_status();
+        let stage_grid = st.active;
+        let stage_live = st.background == entelechy_session::StageBackground::Live;
         let key = InspectorOverlayKey {
             width: win_w,
             height: win_h,
@@ -1390,10 +1418,16 @@ impl<H: WindowHooks> WindowRunner<H> {
             insp_rev: self.inspector.revision(),
             open: self.inspector.is_open(),
             paused: self.play.paused(),
-            hud_on: self.play.hud(),
             serving: proto.serving,
             listen_addr: proto.listen_addr.clone(),
             ms_tenths,
+            debug_tick,
+            preview_node: preview_node.clone(),
+            pen_active,
+            pen_color_idx,
+            pen_strokes,
+            stage_grid,
+            stage_live,
             scene_name: scene_name.clone(),
             param_count,
             overrides_sig,
@@ -1411,8 +1445,16 @@ impl<H: WindowHooks> WindowRunner<H> {
             backend: self.hooks.backend_name().to_owned(),
             frame_ms: self.inspector_frame_ms,
             paused: self.play.paused(),
-            hud_on: self.play.hud(),
             protocol: proto,
+            stats: self.play.stats_snapshot(),
+            preview_node,
+            pen_active,
+            pen_color_idx,
+            pen_strokes,
+            stage_grid,
+            stage_live,
+            stage_branch: st.focused_branch.unwrap_or_else(|| "main".to_owned()),
+            stage_worlds: st.total_branches.max(1),
         };
         let panel = self
             .inspector
@@ -2157,6 +2199,13 @@ impl<H: WindowHooks> WindowRunner<H> {
             InspectorAction::TogglePause => {
                 let next = !self.play.paused();
                 self.play.pause(next);
+                self.sync_audio_pause();
+                self.request_ui_redraw();
+                true
+            }
+            InspectorAction::StepFrame(delta) => {
+                self.play.step(delta);
+                self.sync_audio_pause();
                 self.request_ui_redraw();
                 true
             }
@@ -2166,9 +2215,70 @@ impl<H: WindowHooks> WindowRunner<H> {
                 self.request_ui_redraw();
                 true
             }
-            InspectorAction::ToggleHud => {
-                let next = !self.play.hud();
-                self.play.set_hud(&mut self.session, next);
+            InspectorAction::TogglePen => {
+                let on = self.play.toggle_pen();
+                self.pen_drag = None;
+                if on {
+                    self.swallowed_button = None;
+                    self.let_go();
+                    self.play.release_all();
+                }
+                self.request_ui_redraw();
+                true
+            }
+            InspectorAction::SetPenColor(idx) => {
+                use play::attention::PenColor;
+                let col = match idx {
+                    0 => PenColor::Crimson,
+                    1 => PenColor::Gold,
+                    2 => PenColor::Cyan,
+                    _ => PenColor::Emerald,
+                };
+                self.play.set_pen_color(col);
+                self.request_ui_redraw();
+                true
+            }
+            InspectorAction::PenUndo => {
+                let u = self.active_universe_name();
+                if self.play.pen_undo(u.as_deref()) {
+                    self.cmd.show_toast("pen: undone latest stroke", false);
+                }
+                self.request_ui_redraw();
+                true
+            }
+            InspectorAction::PenClear => {
+                let u = self.active_universe_name();
+                let mut n = self.play.pen_clear(u.as_deref());
+                if n == 0 {
+                    n = self.play.pen_clear(None);
+                }
+                self.pen_drag = None;
+                self.cmd
+                    .show_toast(format!("pen: cleared {n} stroke(s)"), false);
+                self.request_ui_redraw();
+                true
+            }
+            InspectorAction::ToggleStageGrid => {
+                self.session.stage_toggle_enabled();
+                self.stop_sound_worker();
+                self.update_title();
+                self.request_ui_redraw();
+                true
+            }
+            InspectorAction::ToggleStageBackground => {
+                self.session.stage_toggle_background();
+                self.request_ui_redraw();
+                true
+            }
+            InspectorAction::SelectPreviewNode(node_opt) => {
+                let target = node_opt.and_then(|id| {
+                    self.session
+                        .graph()
+                        .and_then(|g| g.nodes.iter().find(|n| n.id.to_string() == id))
+                        .map(|n| n.id.clone())
+                });
+                self.play.set_preview_node(&mut self.session, target);
+                self.say();
                 self.request_ui_redraw();
                 true
             }
@@ -2316,7 +2426,7 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                 if !self.play.is_standalone()
                     && self.held.is_none()
                     && !self.cmd.is_open()
-                    && !self.play.pen_active()
+                    && self.pen_drag.is_none()
                 {
                     let action = self.inspector.on_cursor_moved(
                         position.x,
@@ -2358,7 +2468,7 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                     let _ = self.play.pen_end();
                     return;
                 }
-                if !self.play.is_standalone() && self.held.is_none() && !self.play.pen_active() {
+                if !self.play.is_standalone() && self.held.is_none() && self.pen_drag.is_none() {
                     let proto = self.hooks.protocol_status();
                     let action = self.inspector.on_mouse_button(
                         self.cursor.0,
@@ -2564,7 +2674,7 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                     _ => None,
                 };
 
-                // Toggle collapsible side Studio Inspector drawer (`F12` or `Cmd/Ctrl+\`).
+                // Toggle collapsible Studio Inspector drawer (`F12` or `Cmd/Ctrl+\`).
                 let is_inspector_toggle = !self.play.is_standalone()
                     && down
                     && !repeat
@@ -2582,7 +2692,26 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                     return;
                 }
 
-                // Summon / toggle interactive Command Palette (`F1`, `Cmd/Ctrl+K`, `Cmd/Ctrl+P`).
+                // Unified `F10`: open/toggle the upgraded `DEBUG` tab inside the Inspector
+                // (replacing the legacy top-left F10 text HUD).
+                let is_debug_toggle = !self.play.is_standalone()
+                    && down
+                    && !repeat
+                    && key_name.as_deref() == Some("F10");
+                if is_debug_toggle {
+                    if !self.inspector.is_open() {
+                        self.swallowed_button = None;
+                        self.let_go();
+                        self.play.release_all();
+                    }
+                    self.inspector
+                        .toggle_tab(crate::inspector::InspectorTab::Debug);
+                    self.request_ui_redraw();
+                    return;
+                }
+
+                // Unified `F1` / `Cmd/Ctrl+K` / `Cmd/Ctrl+P`: open/toggle the persistent `CMD`
+                // tab inside the Inspector with keyboard focused (replacing the separate F1 modal).
                 let is_cmd_toggle = !self.play.is_standalone()
                     && down
                     && !repeat
@@ -2594,13 +2723,15 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                 if is_cmd_toggle {
                     if self.cmd.is_open() {
                         self.cmd.close();
-                    } else {
+                    }
+                    if !self.inspector.is_open() {
                         self.swallowed_button = None;
                         self.let_go();
                         self.play.release_all();
-                        self.cmd.open();
                     }
-                    self.play.wake();
+                    self.inspector
+                        .toggle_tab(crate::inspector::InspectorTab::Cmd);
+                    self.request_ui_redraw();
                     return;
                 }
 

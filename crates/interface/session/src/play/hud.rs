@@ -2069,7 +2069,57 @@ fn smooth(average: &mut f64, sample: Duration) {
     };
 }
 
+/// Structured snapshot of [`Stats`] for the native Studio Inspector `DEBUG` tab.
+#[derive(Clone, Debug, Default)]
+pub struct StatsSnapshot {
+    /// Smoothed frame-to-frame interval in milliseconds.
+    pub interval_ms: f64,
+    /// Instantaneous FPS derived from `interval_ms`.
+    pub fps: f64,
+    /// Smoothed CPU evaluation time (excluding device waits) in milliseconds.
+    pub cpu_ms: f64,
+    /// Smoothed CPU-side wait for the device in milliseconds.
+    pub wait_ms: f64,
+    /// Smoothed GPU busy time from hardware timestamps, when clocked.
+    pub gpu_ms: Option<f64>,
+    /// Smoothed presentation + vsync time in milliseconds.
+    pub present_ms: f64,
+    /// Average time spent on the device between nodes in milliseconds.
+    pub between_ms: f64,
+    /// Busiest GPU nodes sorted descending by average milliseconds.
+    pub busiest_nodes: Vec<(String, f64)>,
+    /// Nodes that waited longest for the device, sorted descending.
+    pub wait_nodes: Vec<(String, f64)>,
+    /// Wait time at the end of the frame not attributable to a single node.
+    pub wait_after_ms: f64,
+}
+
 impl Stats {
+    /// Returns a structured telemetry snapshot for visual debugging panels.
+    pub fn snapshot(&self) -> StatsSnapshot {
+        let mut busiest_nodes = self.nodes.clone();
+        busiest_nodes.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let mut wait_nodes = self.waits.clone();
+        wait_nodes.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let fps = if self.interval > 0.01 {
+            1000.0 / self.interval
+        } else {
+            0.0
+        };
+        StatsSnapshot {
+            interval_ms: self.interval,
+            fps,
+            cpu_ms: self.cpu,
+            wait_ms: self.wait,
+            gpu_ms: self.gpu,
+            present_ms: self.present,
+            between_ms: self.between,
+            busiest_nodes,
+            wait_nodes,
+            wait_after_ms: self.wait_after,
+        }
+    }
+
     /// Marks a frame's start; the time since the last one is its interval.
     pub fn begin(&mut self, now: f64) {
         self.now = now;

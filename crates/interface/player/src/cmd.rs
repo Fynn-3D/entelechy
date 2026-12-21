@@ -160,9 +160,9 @@ const COMMANDS: &[CommandSpec] = &[
         summary: "reset committed <~ state on active universe (f5)",
     },
     CommandSpec {
-        name: "hud",
-        usage: "hud",
-        summary: "toggle F10 timing telemetry HUD",
+        name: "debug",
+        usage: "debug",
+        summary: "open the unified Inspector DEBUG tab (upgraded F10 telemetry, preview, pen, stage)",
     },
     CommandSpec {
         name: "pen",
@@ -176,8 +176,8 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "inspector",
-        usage: "inspector [params|protocol|cmd]",
-        summary: "toggle or jump to the collapsible side inspector drawer (f12)",
+        usage: "inspector [params|debug|proto|cmd]",
+        summary: "toggle or jump to the collapsible Studio Inspector drawer (f12)",
     },
     CommandSpec {
         name: "help",
@@ -1296,15 +1296,7 @@ impl CommandPalette {
                 session.reset_state();
                 Ok(DispatchResult::Done("state reset".into()))
             }
-            "hud" => {
-                let next = !play.hud();
-                play.set_hud(session, next);
-                Ok(DispatchResult::Done(if next {
-                    "telemetry hud on".into()
-                } else {
-                    "telemetry hud off".into()
-                }))
-            }
+            "hud" | "debug" | "f10" => Ok(DispatchResult::Inspector(Some("debug".into()))),
             "pen" | "f4" => self.cmd_pen(args, session, play),
             "serve" | "listen" | "mcp" => {
                 let addr = args.first().map(|raw| {
@@ -2275,8 +2267,8 @@ enum DispatchResult {
 
 fn command_completion(name: &str) -> String {
     match name {
-        "ls" | "tree" | "grid" | "live" | "frozen" | "mem" | "pause" | "reset" | "hud"
-        | "trust" | "serve" | "inspector" | "help" | "quit" => name.to_owned(),
+        "ls" | "tree" | "grid" | "live" | "frozen" | "mem" | "pause" | "reset" | "debug"
+        | "hud" | "trust" | "serve" | "inspector" | "help" | "quit" => name.to_owned(),
         _ => format!("{name} "),
     }
 }

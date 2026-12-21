@@ -48,10 +48,10 @@ usage:
       Cmd/Ctrl+1..9 to route keyboard/pointer/gamepad/audio focus, Cmd/Ctrl+[/]
       or PageUp/PageDown to flip stage pages across 32+ worlds, double-click or
       press F2 to toggle grid vs fullscreen, F3 to toggle live vs frozen
-      background tiles, F1 or Cmd/Ctrl+K/P to summon the interactive command
-      palette, F12 or Cmd/Ctrl+\\ (or the top-right pill) to toggle the
-      collapsible Studio Inspector drawer with live Params, Protocol/MCP stream,
-      and persistent CMD console). Without <scene.esn> or
+      background tiles, F12 or Cmd/Ctrl+\\ (or the top-right pill) to toggle the
+      unified Studio Inspector drawer, F10 to jump to its upgraded DEBUG tab
+      (FPS, GPU node hotspots, VRAM, Preview picker, Atom Pen & Stage controls),
+      and F1 or Cmd/Ctrl+K/P to jump to its persistent CMD console). Without <scene.esn> or
       --replay, open an empty resting stage; Cmd+O (Ctrl+O elsewhere, when
       --folder is not set) chooses a .esn scene or .replay file, and dropping
       a .esn, .replay, .ent or project folder onto the window switches to it
@@ -1195,11 +1195,23 @@ fn summarize_protocol_request(
                     Some(v) => format!("{name}={v}"),
                     None => name.to_owned(),
                 }
-            } else if let Some(obj) = req.get("params").and_then(Json::as_object) {
+            } else if let Some(obj) = req
+                .get("values")
+                .or_else(|| req.get("params"))
+                .and_then(Json::as_object)
+            {
+                let mut names = Vec::new();
                 for k in obj.keys() {
                     touched.push(k.clone());
+                    if names.len() < 3 {
+                        names.push(k.as_str());
+                    }
                 }
-                format!("{} params", obj.len())
+                if obj.len() > 3 {
+                    format!("{} params ({}, ...)", obj.len(), names.join(", "))
+                } else {
+                    format!("{} params ({})", obj.len(), names.join(", "))
+                }
             } else {
                 String::new()
             }
@@ -2510,6 +2522,18 @@ mod tests {
         assert_eq!(op, "param");
         assert_eq!(detail, "gain=2.5");
         assert_eq!(touched, vec!["gain".to_owned()]);
+
+        let (tx_b, _rx_b) = channel();
+        let batch_in = entelechy_protocol::Incoming::new(
+            r#"{"id":2,"op":"param","values":{"iso":38,"radius":24}}"#,
+            entelechy_protocol::Reply::Connection(tx_b),
+            false,
+            "socket 1".into(),
+        );
+        let (b_op, b_detail, b_touched) = summarize_protocol_request(&batch_in);
+        assert_eq!(b_op, "param");
+        assert!(b_detail.starts_with("2 params ("));
+        assert_eq!(b_touched.len(), 2);
 
         let (ok, sum) =
             summarize_protocol_envelope(r#"{"id":1,"ok":{"scene":"demo","loaded":true}}"#);
