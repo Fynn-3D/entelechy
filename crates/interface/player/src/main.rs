@@ -49,10 +49,11 @@ usage:
       or PageUp/PageDown to flip stage pages across 32+ worlds, double-click or
       press F2 to toggle grid vs fullscreen, F3 to toggle live vs frozen
       background tiles, F12 or Cmd/Ctrl+\\ (or the edge pill) to toggle the
-      draggable/dockable 3-tab Studio Inspector (PARAMS, DEBUG, SESSION), F10
-      to jump to DEBUG (FPS, clickable GPU node hotspots, VRAM, Preview
-      picker), and F1 or Cmd/Ctrl+K/P to jump to SESSION (Human x AI live
-      stream, MCP door, and command / JSON console)). Without <scene.esn> or
+      draggable/dockable 3-tab Studio Inspector (GRAPH with nebula/ring/flow
+      constellation + Houdini contextual node & scene params, DEBUG with FPS,
+      clickable GPU hotspots, VRAM & Preview picker, and SESSION with Human x
+      AI live stream, MCP door & command/JSON console), F10 to jump to DEBUG,
+      and F1 or Cmd/Ctrl+K/P to jump to SESSION). Without <scene.esn> or
       --replay, open an empty resting stage; Cmd+O (Ctrl+O elsewhere, when
       --folder is not set) chooses a .esn scene or .replay file, and dropping
       a .esn, .replay, .ent or project folder onto the window switches to it
@@ -2191,6 +2192,39 @@ fn summarize_protocol_envelope(op: &str, line: &str, req_preview: &str) -> (bool
     (true, lines.join("\n"))
 }
 
+fn extract_touched_kernels_from_envelope(line: &str) -> Vec<String> {
+    let Ok(val) = serde_json::from_str::<Json>(line) else {
+        return Vec::new();
+    };
+    let Some(obj) = val.get("ok").and_then(Json::as_object) else {
+        return Vec::new();
+    };
+    let mut ids = Vec::new();
+    if let Some(id) = obj.get("id").and_then(Json::as_str) {
+        ids.push(id.to_owned());
+    }
+    if let Some(list) = obj.get("published").and_then(Json::as_array) {
+        for item in list {
+            if let Some(id) = item.get("id").and_then(Json::as_str) {
+                ids.push(id.to_owned());
+            }
+        }
+    }
+    if let Some(events) = obj.get("events").and_then(Json::as_array) {
+        for ev in events {
+            if ev.get("kind").and_then(Json::as_str) == Some("published")
+                && let Some(id) = ev
+                    .get("id")
+                    .or_else(|| ev.get("kernel"))
+                    .and_then(Json::as_str)
+            {
+                ids.push(id.to_owned());
+            }
+        }
+    }
+    ids
+}
+
 fn drain_protocol_taps(runner: &mut WindowRunner<DevHooks>) {
     let mut i = 0;
     let mut woke = false;
@@ -2214,6 +2248,11 @@ fn drain_protocol_taps(runner: &mut WindowRunner<DevHooks>) {
                     let req_preview = runner.hooks.protocol_taps[i].req_preview.clone();
                     let touched = runner.hooks.protocol_taps[i].touched_params.clone();
                     let (ok, summary) = summarize_protocol_envelope(&op, &line, &req_preview);
+                    let touched_kernels = if ok && (op == "publish" || op == "compose") {
+                        extract_touched_kernels_from_envelope(&line)
+                    } else {
+                        Vec::new()
+                    };
                     runner.hooks.protocol_taps[i].original_reply.send(line);
                     runner
                         .inspector
@@ -2221,6 +2260,9 @@ fn drain_protocol_taps(runner: &mut WindowRunner<DevHooks>) {
                     if ok {
                         for name in touched {
                             runner.inspector.mark_param_touched(name);
+                        }
+                        for kid in touched_kernels {
+                            runner.inspector.mark_kernel_touched(kid);
                         }
                     }
                     woke = true;

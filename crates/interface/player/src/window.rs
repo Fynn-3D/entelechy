@@ -2145,7 +2145,13 @@ impl<H: WindowHooks> WindowRunner<H> {
             }
             crate::cmd::CommandOutcome::Inspector(arg) => {
                 if let Some(raw) = arg {
-                    if let Some(dock) = crate::inspector::InspectorDock::parse(&raw) {
+                    if raw.eq_ignore_ascii_case("fit") {
+                        self.inspector
+                            .open_tab(crate::inspector::InspectorTab::Graph);
+                        self.inspector.fit_graph();
+                    } else if let Some(mode) = crate::graph_canvas::GraphLayoutMode::parse(&raw) {
+                        self.inspector.set_graph_mode(mode);
+                    } else if let Some(dock) = crate::inspector::InspectorDock::parse(&raw) {
                         self.inspector.set_dock(dock);
                     } else if let Some(parsed) = crate::inspector::InspectorTab::parse(&raw) {
                         self.inspector.open_tab(parsed);

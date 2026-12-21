@@ -1,25 +1,25 @@
-//! Unified Minimalist Soul collapsible Studio Inspector drawer (`F12`,
-//! `Cmd/Ctrl+\`, `F1`/`Cmd+K` -> CMD, `F10` -> DEBUG, or top-right pill) for
-//! `entelechy-player`.
+//! Unified Minimalist Soul collapsible, draggable, and 4-way dockable Studio
+//! Inspector (`F12`, `Cmd/Ctrl+\`, `F1`/`Cmd+K` -> `SESSION`, `F10` -> `DEBUG`,
+//! or edge pill) for `entelechy-player`.
 //!
-//! Consolidates all legacy F1–F10 developer tools and Web Studio inspection
-//! panels into one translucent right-docked Obsidian + Solar-Gold glass drawer
-//! with zero external GUI dependencies (`0` bytes in standalone
-//! `entelechy-runner`):
+//! Consolidates the Houdini-style live Node Graph + Contextual Parameter Pane,
+//! upgraded F10 telemetry, and Human × AI co-creation console into one
+//! translucent Obsidian + Solar-Gold glass surface with zero external GUI
+//! dependencies (`0` bytes in standalone `entelechy-runner`):
 //!
-//! - **PARAMS**: live scene parameter scrubbing, wheel nudging, bool toggles,
-//!   per-component vector editing, RGB swatches, inline typing, `[r]` reset,
-//!   and emerald AI-touch highlight.
-//! - **DEBUG** (upgraded F10 + F2/F3/F4/F6): live FPS & CPU/GPU/Wait/Present
-//!   metrics, GPU per-node hotspot bars, Host/GPU VRAM map, Atom Pen ink
-//!   controls, Multiverse Stage grid/live toggles, and direct clickable Graph
-//!   Node Preview picker.
-//! - **PROTO**: live Creation Protocol / MCP status, one-click runtime
-//!   `start :7788`, one-click `copy mcp`, and scrollable op stream with
-//!   expandable response details.
-//! - **CMD** (unified F1): persistent interactive console supporting all
-//!   `cmd.rs` commands plus raw JSON Creation Protocol lines (`{"op":"status"}`),
-//!   history, tab completion, and scrollable color-coded logs.
+//! - **GRAPH** (Houdini Network × Parameter Pane): interactive 3-mode visual
+//!   node graph (`nebula`, `ring`, `flow`) with pan, cursor zoom, single-node
+//!   drag, subgraph folding, AI live pulse, and double-click GPU preview flag.
+//!   Clicking any node scopes the parameter pane to that node's bound live
+//!   parameters, kernel manifest defaults, ports, generation, and `[pv]`
+//!   toggle; clicking empty canvas returns to all scene-level parameters.
+//! - **DEBUG** (upgraded F10 + F6): live FPS & CPU/GPU/Wait/Present metrics,
+//!   clickable GPU per-node hotspot bars, Host/GPU VRAM map, and direct Node
+//!   Preview picker with `all`/`img` filter.
+//! - **SESSION** (unified Human × AI co-creation stream): live Creation
+//!   Protocol / MCP door, clickable AI op stream with concrete multi-line
+//!   payloads & code excerpts, and persistent command / raw JSON console with
+//!   on-typing autocomplete and inline ghost completions.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
@@ -27,6 +27,8 @@ use std::time::{Duration, Instant};
 use entelechy_kernel::Value;
 use entelechy_session::Session;
 use entelechy_session::play::hud;
+
+use crate::graph_canvas::{GraphCanvas, GraphLayoutMode, GraphNodeKind};
 
 const MAX_PROTOCOL_EVENTS: usize = 96;
 const MAX_CONSOLE_LINES: usize = 160;
@@ -120,9 +122,10 @@ pub enum InspectorCursor {
 /// Active tab inside the unified 3-tab Studio Inspector drawer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum InspectorTab {
-    /// Live declared scene parameters with direct manipulation.
+    /// Houdini-style 3-mode Node Graph (`nebula`, `ring`, `flow`) fused with
+    /// contextual node & scene live parameters.
     #[default]
-    Params,
+    Graph,
     /// Upgraded F10 telemetry, clickable GPU node hotspots, VRAM, and F6 Preview picker.
     Debug,
     /// Unified Human × AI co-creation stream (MCP/Creation Protocol door + live timeline + CMD/JSON input).
@@ -133,7 +136,7 @@ impl InspectorTab {
     /// Short lowercase tab label.
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Params => "params",
+            Self::Graph => "graph",
             Self::Debug => "debug",
             Self::Session => "session",
         }
@@ -142,7 +145,8 @@ impl InspectorTab {
     /// Parses a tab name from `:inspector <tab>`.
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "param" | "params" | "p" => Some(Self::Params),
+            "graph" | "nodes" | "node" | "nebula" | "ring" | "flow" | "param" | "params" | "g"
+            | "p" => Some(Self::Graph),
             "debug" | "dbg" | "hud" | "f10" | "perf" | "d" => Some(Self::Debug),
             "session" | "live" | "proto" | "protocol" | "mcp" | "serve" | "cmd" | "console"
             | "cli" | "s" | "c" => Some(Self::Session),
@@ -345,6 +349,16 @@ struct PanelResize {
     start_h_logical: f32,
 }
 
+#[derive(Clone, Debug)]
+struct GraphDrag {
+    node_id: Option<String>,
+    start_px: f64,
+    start_py: f64,
+    last_px: f64,
+    last_py: f64,
+    moved: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum HitTarget {
     ToggleCollapsed,
@@ -353,6 +367,12 @@ enum HitTarget {
     ResizeEdge(ResizeEdge),
     Tab(InspectorTab),
     ActionFork,
+    GraphCanvas,
+    GraphLayout(GraphLayoutMode),
+    GraphFit,
+    GraphToggleGroups,
+    GraphSelectNode(Option<String>),
+    GraphExpandGroup(String),
     TogglePreviewFilter,
     SelectPreviewNode(Option<String>),
     StartServe,
@@ -384,6 +404,7 @@ struct InspectorLayout {
     scrollbars: Vec<ScrollbarMetrics>,
     scale: u32,
     visible_param_rows: usize,
+    param_total_count: usize,
     visible_debug_nodes: usize,
     debug_preview_count: usize,
     visible_cmd_lines: usize,
@@ -438,7 +459,10 @@ pub struct Inspector {
     layout: InspectorLayout,
     hover_pos: Option<(u32, u32)>,
     scroll_drag: Option<ScrollbarDrag>,
-    // Params tab state
+    // Graph + Houdini Params tab state
+    graph: GraphCanvas,
+    graph_drag: Option<GraphDrag>,
+    last_preview_node: Option<String>,
     param_scroll: usize,
     scrub: Option<ScrubDrag>,
     param_edit: Option<ParamInlineEdit>,
@@ -480,7 +504,7 @@ impl Default for Inspector {
         stream.push_back(StreamEntry::Console(greeting));
         Self {
             open: false,
-            tab: InspectorTab::Params,
+            tab: InspectorTab::Graph,
             dock: InspectorDock::Right,
             side_w_logical: 364.0,
             bottom_h_logical: None,
@@ -494,6 +518,9 @@ impl Default for Inspector {
             layout: InspectorLayout::default(),
             hover_pos: None,
             scroll_drag: None,
+            graph: GraphCanvas::default(),
+            graph_drag: None,
+            last_preview_node: None,
             param_scroll: 0,
             scrub: None,
             param_edit: None,
@@ -539,12 +566,45 @@ impl Inspector {
         self.dock
     }
 
+    /// Active visual layout mode inside the `GRAPH` tab (`Nebula`, `Ring`, or `Flow`).
+    pub fn graph_mode(&self) -> GraphLayoutMode {
+        self.graph.mode()
+    }
+
+    /// Switches the `GRAPH` visual layout mode (`nebula`, `ring`, `flow`) and opens `GRAPH`.
+    pub fn set_graph_mode(&mut self, mode: GraphLayoutMode) {
+        self.open = true;
+        self.tab = InspectorTab::Graph;
+        self.cmd_focused = false;
+        self.graph.set_mode(mode);
+        self.bump();
+    }
+
+    /// Re-frames the whole Node Graph inside its canvas viewport.
+    pub fn fit_graph(&mut self) {
+        self.graph.request_fit();
+        self.bump();
+    }
+
+    /// Currently selected visible node ID in the Houdini Graph inspector, or
+    /// `None` when inspecting scene-level global parameters.
+    pub fn selected_graph_node(&self) -> Option<&str> {
+        self.graph.selected()
+    }
+
+    /// Pulses node stars matching `kernel_id` when AI publishes or composes a kernel.
+    pub fn mark_kernel_touched(&mut self, kernel_id: impl Into<String>) {
+        self.graph.mark_kernel_touched(kernel_id);
+        self.bump();
+    }
+
     /// Switches the Inspector docking placement and ensures the panel is open.
     pub fn set_dock(&mut self, dock: InspectorDock) {
         self.open = true;
         self.dock = dock;
         self.panel_drag = None;
         self.panel_resize = None;
+        self.graph.request_fit();
         if self.tab == InspectorTab::Session {
             self.cmd_focused = true;
         }
@@ -560,7 +620,7 @@ impl Inspector {
                 ResizeEdge::BottomRight => InspectorCursor::ResizeNWSE,
             };
         }
-        if self.panel_drag.is_some() {
+        if self.panel_drag.is_some() || self.graph_drag.is_some() {
             return InspectorCursor::Grabbing;
         }
         if !self.open {
@@ -575,7 +635,7 @@ impl Inspector {
             }
             Some(HitTarget::ResizeEdge(ResizeEdge::Top)) => InspectorCursor::ResizeNS,
             Some(HitTarget::ResizeEdge(ResizeEdge::BottomRight)) => InspectorCursor::ResizeNWSE,
-            Some(HitTarget::HeaderDrag) => InspectorCursor::Grab,
+            Some(HitTarget::HeaderDrag | HitTarget::GraphCanvas) => InspectorCursor::Grab,
             _ => InspectorCursor::Default,
         }
     }
@@ -591,9 +651,9 @@ impl Inspector {
         self.open && (self.cmd_focused || self.param_edit.is_some())
     }
 
-    /// Whether an active parameter scrub or scrollbar drag is in progress.
+    /// Whether an active parameter scrub, graph drag, or scrollbar drag is in progress.
     pub fn is_scrubbing(&self) -> bool {
-        self.scrub.is_some() || self.scroll_drag.is_some()
+        self.scrub.is_some() || self.scroll_drag.is_some() || self.graph_drag.is_some()
     }
 
     fn cmd_popup_visible(&self) -> bool {
@@ -605,25 +665,28 @@ impl Inspector {
         self.revision
     }
 
-    /// Whether any AI-touched param flash timer is still active.
+    /// Whether any AI-touched param or node flash timer is still active.
     pub fn has_active_flash(&self) -> bool {
         let now = Instant::now();
-        self.param_ai_touch
-            .values()
-            .any(|t| now.duration_since(*t) < AI_TOUCH_FLASH)
+        self.graph.has_active_flash()
+            || self
+                .param_ai_touch
+                .values()
+                .any(|t| now.duration_since(*t) < AI_TOUCH_FLASH)
     }
 
     /// Prunes expired AI-touch flashes and bumps revision when the visual state
     /// changes.
     pub fn tick(&mut self) {
-        if self.param_ai_touch.is_empty() {
-            return;
+        let mut changed = self.graph.tick();
+        if !self.param_ai_touch.is_empty() {
+            let now = Instant::now();
+            let before = self.param_ai_touch.len();
+            self.param_ai_touch
+                .retain(|_, at| now.duration_since(*at) < AI_TOUCH_FLASH);
+            changed |= self.param_ai_touch.len() != before;
         }
-        let now = Instant::now();
-        let before = self.param_ai_touch.len();
-        self.param_ai_touch
-            .retain(|_, at| now.duration_since(*at) < AI_TOUCH_FLASH);
-        if self.param_ai_touch.len() != before {
+        if changed {
             self.bump();
         }
     }
@@ -670,6 +733,7 @@ impl Inspector {
             || self.scroll_drag.is_some()
             || self.panel_drag.is_some()
             || self.panel_resize.is_some()
+            || self.graph_drag.is_some()
         {
             self.open = false;
             self.cmd_focused = false;
@@ -678,6 +742,7 @@ impl Inspector {
             self.scroll_drag = None;
             self.panel_drag = None;
             self.panel_resize = None;
+            self.graph_drag = None;
             self.cmd_catalog_forced = false;
             self.cmd_popup_dismissed = false;
             self.bump();
@@ -694,14 +759,15 @@ impl Inspector {
         }
     }
 
-    /// Cancels any active parameter scrub, scrollbar drag, or panel drag/resize
-    /// (e.g. on window focus loss).
+    /// Cancels any active parameter scrub, scrollbar drag, graph drag, or panel
+    /// drag/resize (e.g. on window focus loss).
     pub fn cancel_drags(&mut self) {
         let mut changed = false;
         changed |= self.scrub.take().is_some();
         changed |= self.scroll_drag.take().is_some();
         changed |= self.panel_drag.take().is_some();
         changed |= self.panel_resize.take().is_some();
+        changed |= self.graph_drag.take().is_some();
         if changed {
             self.bump();
         }
@@ -715,6 +781,8 @@ impl Inspector {
         self.scroll_drag = None;
         self.panel_drag = None;
         self.panel_resize = None;
+        self.graph_drag = None;
+        self.graph.on_scene_switch();
         self.param_edit = None;
         self.param_ai_touch.clear();
         self.cmd_selected = 0;
@@ -892,6 +960,30 @@ impl Inspector {
             return InspectorAction::Consumed;
         }
 
+        if let Some(mut drag) = self.graph_drag.take() {
+            let s = self.layout.scale.max(1);
+            if !drag.moved {
+                let d_logical = (px - drag.start_px).hypot(py - drag.start_py) / s as f64;
+                if d_logical >= 4.0 {
+                    drag.moved = true;
+                }
+            }
+            if drag.moved {
+                let dx = px - drag.last_px;
+                let dy = py - drag.last_py;
+                if let Some(id) = &drag.node_id {
+                    self.graph.drag_node_by(id, dx, dy, s);
+                } else {
+                    self.graph.pan_by(dx, dy, s);
+                }
+                self.bump();
+            }
+            drag.last_px = px;
+            drag.last_py = py;
+            self.graph_drag = Some(drag);
+            return InspectorAction::Consumed;
+        }
+
         if let Some(drag) = self.scroll_drag {
             self.apply_scrollbar_drag(drag, py);
             return InspectorAction::Consumed;
@@ -925,7 +1017,20 @@ impl Inspector {
 
         let inside = self.contains_point(px, py);
         let next_hover = inside.then_some((ux, uy));
-        if next_hover != self.hover_pos {
+        let mut graph_hover_changed = false;
+        if self.open && self.tab == InspectorTab::Graph {
+            let hit_node = if let (Some(bounds), Some((hx, hy))) = (self.layout.bounds, next_hover)
+                && matches!(self.layout.hit_test(hx, hy), Some(HitTarget::GraphCanvas))
+            {
+                let lx = hx.saturating_sub(bounds.x);
+                let ly = hy.saturating_sub(bounds.y);
+                self.graph.hit_test_node(lx, ly).map(|h| h.id.clone())
+            } else {
+                None
+            };
+            graph_hover_changed = self.graph.set_hovered(hit_node);
+        }
+        if next_hover != self.hover_pos || graph_hover_changed {
             let prev_target = self
                 .hover_pos
                 .and_then(|(x, y)| self.layout.hit_test(x, y))
@@ -934,7 +1039,7 @@ impl Inspector {
                 .and_then(|(x, y)| self.layout.hit_test(x, y))
                 .cloned();
             self.hover_pos = next_hover;
-            if prev_target != next_target {
+            if prev_target != next_target || graph_hover_changed {
                 self.bump();
             }
         }
@@ -963,6 +1068,54 @@ impl Inspector {
             if is_left && let Some(drag) = self.panel_drag.take() {
                 if drag.moved {
                     self.dock = drag.snap_preview.unwrap_or(InspectorDock::Float);
+                    self.graph.request_fit();
+                }
+                self.bump();
+                return InspectorAction::Consumed;
+            }
+            if is_left && let Some(drag) = self.graph_drag.take() {
+                if !drag.moved {
+                    match drag.node_id {
+                        Some(id) => {
+                            let is_double = self.graph.record_click(&id);
+                            if let Some(pfx) = id.strip_prefix("grp:") {
+                                if is_double {
+                                    self.graph.expand_group(pfx);
+                                } else {
+                                    self.graph.select(Some(id));
+                                }
+                                self.param_scroll = 0;
+                            } else if id.starts_with("out:") {
+                                self.graph.select(Some(id));
+                                self.param_scroll = 0;
+                                if is_double {
+                                    self.bump();
+                                    return InspectorAction::SelectPreviewNode(None);
+                                }
+                            } else if id.starts_with("in:") {
+                                self.graph.select(Some(id));
+                                self.param_scroll = 0;
+                            } else {
+                                self.graph.select(Some(id.clone()));
+                                self.param_scroll = 0;
+                                if is_double {
+                                    let next_pv =
+                                        if self.last_preview_node.as_deref() == Some(id.as_str()) {
+                                            None
+                                        } else {
+                                            Some(id)
+                                        };
+                                    self.bump();
+                                    return InspectorAction::SelectPreviewNode(next_pv);
+                                }
+                            }
+                        }
+                        None => {
+                            self.graph.clear_click_history();
+                            self.graph.select(None);
+                            self.param_scroll = 0;
+                        }
+                    }
                 }
                 self.bump();
                 return InspectorAction::Consumed;
@@ -1046,6 +1199,7 @@ impl Inspector {
                 self.dock = dock;
                 self.panel_drag = None;
                 self.panel_resize = None;
+                self.graph.request_fit();
                 self.bump();
                 InspectorAction::Consumed
             }
@@ -1101,6 +1255,51 @@ impl Inspector {
                 InspectorAction::Consumed
             }
             HitTarget::ActionFork => InspectorAction::ForkCapsule,
+            HitTarget::GraphCanvas => {
+                let hit_id = self.layout.bounds.and_then(|b| {
+                    let lx = ux.saturating_sub(b.x);
+                    let ly = uy.saturating_sub(b.y);
+                    self.graph.hit_test_node(lx, ly).map(|h| h.id.clone())
+                });
+                self.graph_drag = Some(GraphDrag {
+                    node_id: hit_id,
+                    start_px: px,
+                    start_py: py,
+                    last_px: px,
+                    last_py: py,
+                    moved: false,
+                });
+                self.bump();
+                InspectorAction::Consumed
+            }
+            HitTarget::GraphLayout(mode) => {
+                self.graph.set_mode(mode);
+                self.bump();
+                InspectorAction::Consumed
+            }
+            HitTarget::GraphFit => {
+                self.graph.request_fit();
+                self.bump();
+                InspectorAction::Consumed
+            }
+            HitTarget::GraphToggleGroups => {
+                self.graph.toggle_all_groups();
+                self.param_scroll = 0;
+                self.bump();
+                InspectorAction::Consumed
+            }
+            HitTarget::GraphSelectNode(node_opt) => {
+                self.graph.select(node_opt);
+                self.param_scroll = 0;
+                self.bump();
+                InspectorAction::Consumed
+            }
+            HitTarget::GraphExpandGroup(pfx) => {
+                self.graph.expand_group(&pfx);
+                self.param_scroll = 0;
+                self.bump();
+                InspectorAction::Consumed
+            }
             HitTarget::TogglePreviewFilter => {
                 self.debug_preview_images_only = !self.debug_preview_images_only;
                 self.debug_preview_scroll = 0;
@@ -1381,23 +1580,37 @@ impl Inspector {
             return InspectorAction::Consumed;
         };
 
-        if self.tab == InspectorTab::Params
-            && let Some(HitTarget::ParamScrub { name, component }) =
+        if self.tab == InspectorTab::Graph {
+            if matches!(self.layout.hit_test(ux, uy), Some(HitTarget::GraphCanvas))
+                && let Some(bounds) = self.layout.bounds
+            {
+                let lx = (px - bounds.x as f64).max(0.0);
+                let ly = (py - bounds.y as f64).max(0.0);
+                self.graph.zoom_at(lx, ly, steps as f32, self.layout.scale);
+                self.bump();
+                return InspectorAction::Consumed;
+            }
+            if let Some(HitTarget::ParamScrub { name, component }) =
                 self.layout.hit_test(ux, uy).cloned()
-            && let Some(cur) = current_param_value(session, &name)
-            && let Some(next_val) = nudge_value(&cur, component, steps, shift)
-            && session.set_param(&name, next_val.clone()).is_ok()
-        {
-            self.bump();
-            return InspectorAction::ParamChanged {
-                name,
-                value: next_val,
-            };
+                && let Some(cur) = current_param_value(session, &name)
+                && let Some(next_val) = nudge_value(&cur, component, steps, shift)
+                && session.set_param(&name, next_val.clone()).is_ok()
+            {
+                self.bump();
+                return InspectorAction::ParamChanged {
+                    name,
+                    value: next_val,
+                };
+            }
         }
 
         match self.tab {
-            InspectorTab::Params => {
-                let total = session.graph().map(|g| g.params.len()).unwrap_or(0);
+            InspectorTab::Graph => {
+                let total = if self.layout.param_total_count > 0 {
+                    self.layout.param_total_count
+                } else {
+                    session.graph().map(|g| g.params.len()).unwrap_or(0)
+                };
                 let max_scroll = total.saturating_sub(self.layout.visible_param_rows.max(1));
                 if steps > 0 {
                     self.param_scroll = self.param_scroll.saturating_sub(1);
@@ -1804,6 +2017,7 @@ impl Inspector {
         let s = scale.max(1);
         self.layout.scale = s;
         self.last_win = (win_w, win_h);
+        self.last_preview_node = info.preview_node.clone();
         if win_w < 80 * s || win_h < 60 * s {
             return hud::Panel::default();
         }
@@ -2237,18 +2451,23 @@ impl Inspector {
 
         hud::fill_rect_argb(&mut panel, chrome_x, header_h, chrome_w, s, DIVIDER);
 
-        // ---- Tab strip: PARAMS | DEBUG | SESSION ----
+        // ---- Tab strip: GRAPH | DEBUG | SESSION ----
         let tab_y = header_h + s;
         let tab_h = 18 * s;
         hud::fill_rect_argb(&mut panel, chrome_x, tab_y, chrome_w, tab_h, HEADER_BG);
-        let param_count = session.graph().map(|g| g.params.len()).unwrap_or(0);
+        let node_count = session.graph().map(|g| g.nodes.len()).unwrap_or(0);
+        let graph_lbl = if node_count > 0 {
+            format!("graph({node_count})")
+        } else {
+            "graph".to_owned()
+        };
         let session_lbl = if self.protocol_seq > 0 {
             format!("session({})", self.protocol_seq)
         } else {
             "session".to_owned()
         };
         let tabs = [
-            (InspectorTab::Params, format!("params({param_count})")),
+            (InspectorTab::Graph, graph_lbl),
             (InspectorTab::Debug, "debug".to_owned()),
             (InspectorTab::Session, session_lbl),
         ];
@@ -2325,8 +2544,8 @@ impl Inspector {
         };
         let body_h = height.saturating_sub(body_y + footer_h + bottom_inset);
         match self.tab {
-            InspectorTab::Params => {
-                self.render_params_tab(&mut panel, session, ox, oy, body_y, body_h, width, s);
+            InspectorTab::Graph => {
+                self.render_graph_tab(&mut panel, session, info, ox, oy, body_y, body_h, width, s);
             }
             InspectorTab::Debug => {
                 self.render_debug_tab(&mut panel, session, info, ox, oy, body_y, body_h, width, s);
@@ -2350,11 +2569,13 @@ impl Inspector {
             HEADER_BG,
         );
         let footer = match self.tab {
-            InspectorTab::Params => {
+            InspectorTab::Graph => {
                 if self.param_edit.is_some() {
                     "type value · enter apply · esc cancel"
+                } else if self.graph.selected().is_some() {
+                    "click bg scene params · dbl-click node pv · wheel zoom"
                 } else {
-                    "drag/wheel scrub · click type · drag header dock/float"
+                    "click node inspect · dbl-click pv · drag pan · wheel zoom"
                 }
             }
             InspectorTab::Debug => "click node/hotspot · drag header dock/float · f12",
@@ -2792,10 +3013,11 @@ impl Inspector {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn render_params_tab(
+    fn render_graph_tab(
         &mut self,
         panel: &mut hud::Panel,
         session: &Session,
+        info: &InspectorFrameInfo,
         ox: u32,
         oy: u32,
         body_y: u32,
@@ -2804,95 +3026,446 @@ impl Inspector {
         s: u32,
     ) {
         let (cell_w, _) = hud::glyph_cell();
+        let pad_x = 8 * s;
+        let full_w = width.saturating_sub(pad_x * 2);
+        let wide = width >= 560 * s;
+
+        let (gx, gy, gw, gh, px, py, pw, ph) = if wide {
+            let split_gap = 9 * s;
+            let gw = full_w.saturating_sub(split_gap) * 58 / 100;
+            let pw = full_w.saturating_sub(gw + split_gap);
+            let gx = pad_x;
+            let px = gx + gw + split_gap;
+            let div_x = gx + gw + 4 * s;
+            hud::fill_rect_argb(
+                panel,
+                div_x,
+                body_y + 4 * s,
+                s,
+                body_h.saturating_sub(8 * s),
+                DIVIDER,
+            );
+            (
+                gx,
+                body_y + 4 * s,
+                gw,
+                body_h.saturating_sub(8 * s),
+                px,
+                body_y + 4 * s,
+                pw,
+                body_h.saturating_sub(8 * s),
+            )
+        } else {
+            let has_params = session.graph().is_some_and(|g| !g.params.is_empty());
+            let has_sel = self.graph.selected().is_some();
+            let graph_pct = if has_params || has_sel { 48 } else { 72 };
+            let total_h = body_h.saturating_sub(8 * s);
+            let gh = (total_h * graph_pct / 100).clamp(110 * s, total_h.saturating_sub(72 * s));
+            let gy = body_y + 4 * s;
+            let div_y = gy + gh + 3 * s;
+            hud::fill_rect_argb(panel, pad_x, div_y, full_w, s, DIVIDER);
+            let py = div_y + 4 * s;
+            let ph = body_y.saturating_add(body_h).saturating_sub(py + 2 * s);
+            (pad_x, gy, full_w, gh, pad_x, py, full_w, ph)
+        };
+
+        // ---- 1. Graph Canvas Toolbar: [nebula | ring | flow] ... [grp] [fit] ----
+        let bar_h = 13 * s;
+        let mut bx = gx;
+        for mode in GraphLayoutMode::ALL {
+            let lbl = mode.label();
+            let bw = (lbl.len() as u32 * cell_w + 8) * s;
+            self.draw_button(
+                panel,
+                ox,
+                oy,
+                bx,
+                gy,
+                bw,
+                bar_h,
+                lbl,
+                s,
+                self.graph.mode() == mode,
+                HitTarget::GraphLayout(mode),
+            );
+            bx += bw + 3 * s;
+        }
+        let fit_w = (3 * cell_w + 8) * s;
+        let fit_x = gx + gw.saturating_sub(fit_w);
+        self.draw_button(
+            panel,
+            ox,
+            oy,
+            fit_x,
+            gy,
+            fit_w,
+            bar_h,
+            "fit",
+            s,
+            false,
+            HitTarget::GraphFit,
+        );
+        self.graph.sync_layout(session);
+        if self.graph.foldable_count() > 0 {
+            let grp_w = (3 * cell_w + 8) * s;
+            let grp_x = fit_x.saturating_sub(grp_w + 3 * s);
+            self.draw_button(
+                panel,
+                ox,
+                oy,
+                grp_x,
+                gy,
+                grp_w,
+                bar_h,
+                "grp",
+                s,
+                self.graph.has_collapsed_groups(),
+                HitTarget::GraphToggleGroups,
+            );
+        }
+
+        // ---- 2. Interactive 3-Mode Graph Canvas ----
+        let cv_y = gy + bar_h + 3 * s;
+        let cv_h = gh.saturating_sub(bar_h + 3 * s);
+        if cv_h >= 24 * s && gw >= 24 * s {
+            self.graph.render_into(
+                panel,
+                session,
+                gx,
+                cv_y,
+                gw,
+                cv_h,
+                s,
+                info.preview_node.as_deref(),
+                &info.stats.busiest_nodes,
+            );
+            hud::stroke_rect_argb(panel, gx, cv_y, gw, cv_h, s, BORDER_SUBTLE);
+            self.layout.hits.push((
+                Rect {
+                    x: ox + gx,
+                    y: oy + cv_y,
+                    w: gw,
+                    h: cv_h,
+                },
+                HitTarget::GraphCanvas,
+            ));
+        }
+
+        // ---- 3. Houdini Contextual Parameter Pane (selected node OR scene global) ----
+        self.render_houdini_param_pane(panel, session, info, ox, oy, px, py, pw, ph, s);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_houdini_param_pane(
+        &mut self,
+        panel: &mut hud::Panel,
+        session: &Session,
+        info: &InspectorFrameInfo,
+        ox: u32,
+        oy: u32,
+        pane_x: u32,
+        pane_y: u32,
+        pane_w: u32,
+        pane_h: u32,
+        s: u32,
+    ) {
+        let (cell_w, _) = hud::glyph_cell();
         let char_w = cell_w * s;
-        let pad_x = 10 * s;
-        let inner_w = width.saturating_sub(pad_x * 2);
-        let max_cols = (inner_w / char_w).max(12) as usize;
+        let max_cols = (pane_w / char_w).max(10) as usize;
+        let pane_bottom = pane_y.saturating_add(pane_h);
 
         let Some(graph) = session.graph() else {
+            self.layout.param_total_count = 0;
             hud::draw_text_argb(
                 panel,
                 "no scene loaded",
-                pad_x,
-                body_y + 10 * s,
+                pane_x,
+                pane_y + 6 * s,
                 s,
                 max_cols,
                 MUTED,
             );
             return;
         };
-        if graph.params.is_empty() {
-            hud::draw_text_argb(
-                panel,
-                "no declared graph params",
-                pad_x,
-                body_y + 10 * s,
-                s,
-                max_cols,
-                MUTED,
-            );
-            hud::draw_text_argb(
-                panel,
-                "add `param gain: Float = 1.0;` in .esn",
-                pad_x,
-                body_y + 24 * s,
-                s,
-                max_cols,
-                MUTED,
-            );
-            return;
-        }
 
+        let selected_detail = self.graph.selected().and_then(|id| {
+            self.graph
+                .inspect_node(session, id, &info.stats.busiest_nodes)
+        });
+
+        let mut list_y = pane_y;
         let overrides = session.params();
-        let now = Instant::now();
-        let overridden_count = graph
-            .params
-            .iter()
-            .filter(|p| overrides.contains_key(&p.name))
-            .count();
-        let mut list_y = body_y + 4 * s;
-        let mut list_h = body_h.saturating_sub(8 * s);
-        if overridden_count > 0 {
-            let rst_w = (9 * cell_w + 8) * s;
-            let rst_x = pad_x + inner_w.saturating_sub(rst_w);
+
+        // Contextual Header Strip (Node Identity + [pv]/[expand]/[all] OR Scene Params + [reset all])
+        let scoped_params: Vec<&entelechy_graph::GraphParam> = if let Some(ref detail) =
+            selected_detail
+        {
+            let hdr_h = 13 * s;
+            let mut right_edge = pane_x + pane_w;
+
+            let all_w = (3 * cell_w + 8) * s;
+            let all_x = right_edge.saturating_sub(all_w);
             self.draw_button(
                 panel,
                 ox,
                 oy,
-                rst_x,
+                all_x,
                 list_y,
-                rst_w,
-                11 * s,
-                "reset all",
+                all_w,
+                hdr_h,
+                "all",
                 s,
                 false,
-                HitTarget::ParamResetAll,
+                HitTarget::GraphSelectNode(None),
             );
-            let mod_lbl = format!("{overridden_count} modified");
-            let mod_cols = (rst_x.saturating_sub(pad_x + 4 * s) / char_w).max(6) as usize;
-            hud::draw_text_argb(panel, &mod_lbl, pad_x, list_y + 2 * s, s, mod_cols, GOLD);
-            list_y += 15 * s;
-            list_h = body_y.saturating_add(body_h).saturating_sub(list_y + 4 * s);
+            right_edge = all_x.saturating_sub(3 * s);
+
+            match detail.kind {
+                GraphNodeKind::Node => {
+                    let is_pv = info.preview_node.as_deref() == Some(detail.id.as_str());
+                    let pv_lbl = if is_pv { "pv*" } else { "pv" };
+                    let pv_w = (pv_lbl.len() as u32 * cell_w + 8) * s;
+                    let pv_x = right_edge.saturating_sub(pv_w);
+                    let target = if is_pv { None } else { Some(detail.id.clone()) };
+                    self.draw_button(
+                        panel,
+                        ox,
+                        oy,
+                        pv_x,
+                        list_y,
+                        pv_w,
+                        hdr_h,
+                        pv_lbl,
+                        s,
+                        is_pv,
+                        HitTarget::SelectPreviewNode(target),
+                    );
+                    right_edge = pv_x.saturating_sub(4 * s);
+                }
+                GraphNodeKind::Subgraph => {
+                    if let Some(pfx) = detail.id.strip_prefix("grp:") {
+                        let exp_w = (6 * cell_w + 8) * s;
+                        let exp_x = right_edge.saturating_sub(exp_w);
+                        self.draw_button(
+                            panel,
+                            ox,
+                            oy,
+                            exp_x,
+                            list_y,
+                            exp_w,
+                            hdr_h,
+                            "expand",
+                            s,
+                            true,
+                            HitTarget::GraphExpandGroup(pfx.to_owned()),
+                        );
+                        right_edge = exp_x.saturating_sub(4 * s);
+                    }
+                }
+                GraphNodeKind::Output => {
+                    let is_final = info.preview_node.is_none();
+                    let pv_w = (3 * cell_w + 8) * s;
+                    let pv_x = right_edge.saturating_sub(pv_w);
+                    self.draw_button(
+                        panel,
+                        ox,
+                        oy,
+                        pv_x,
+                        list_y,
+                        pv_w,
+                        hdr_h,
+                        "out",
+                        s,
+                        is_final,
+                        HitTarget::SelectPreviewNode(None),
+                    );
+                    right_edge = pv_x.saturating_sub(4 * s);
+                }
+                GraphNodeKind::Input => {}
+            }
+
+            let title = match detail.kind {
+                GraphNodeKind::Node => {
+                    let k_tag = match (&detail.kernel, detail.generation) {
+                        (Some(k), Some(g)) => format!(" · {k} g{g}"),
+                        (Some(k), None) => format!(" · {k}"),
+                        _ => String::new(),
+                    };
+                    let ms_tag = detail
+                        .gpu_ms
+                        .map(|ms| format!(" · {ms:.2}ms"))
+                        .unwrap_or_default();
+                    format!("{}{k_tag}{ms_tag}", detail.id)
+                }
+                GraphNodeKind::Subgraph => {
+                    format!(
+                        "{} ({} nodes)",
+                        detail.id.trim_start_matches("grp:"),
+                        detail.child_nodes.len()
+                    )
+                }
+                GraphNodeKind::Input => format!("input · {}", detail.id.trim_start_matches("in:")),
+                GraphNodeKind::Output => {
+                    format!("output · {}", detail.id.trim_start_matches("out:"))
+                }
+            };
+            let title_cols = (right_edge.saturating_sub(pane_x + 2 * s) / char_w).max(6) as usize;
+            hud::draw_text_argb(panel, &title, pane_x, list_y + 3 * s, s, title_cols, GOLD);
+            list_y += hdr_h + 4 * s;
+
+            graph
+                .params
+                .iter()
+                .filter(|p| detail.graph_params.iter().any(|gp| gp == &p.name))
+                .collect()
+        } else {
+            let overridden_count = graph
+                .params
+                .iter()
+                .filter(|p| overrides.contains_key(&p.name))
+                .count();
+            let hdr_h = 12 * s;
+            let mut right_edge = pane_x + pane_w;
+            if overridden_count > 0 {
+                let rst_w = (9 * cell_w + 8) * s;
+                let rst_x = right_edge.saturating_sub(rst_w);
+                self.draw_button(
+                    panel,
+                    ox,
+                    oy,
+                    rst_x,
+                    list_y,
+                    rst_w,
+                    hdr_h,
+                    "reset all",
+                    s,
+                    false,
+                    HitTarget::ParamResetAll,
+                );
+                right_edge = rst_x.saturating_sub(4 * s);
+            }
+            let lbl = if overridden_count > 0 {
+                format!(
+                    "scene params ({}) · {overridden_count} mod",
+                    graph.params.len()
+                )
+            } else {
+                format!("scene params ({})", graph.params.len())
+            };
+            let hdr_cols = (right_edge.saturating_sub(pane_x) / char_w).max(6) as usize;
+            hud::draw_text_argb(panel, &lbl, pane_x, list_y + 2 * s, s, hdr_cols, GOLD);
+            list_y += hdr_h + 4 * s;
+
+            graph.params.iter().collect()
+        };
+
+        let total = scoped_params.len();
+        self.layout.param_total_count = total;
+
+        // Reserve space at the bottom for compact node wiring / literal params when inspecting a node.
+        let mut info_lines: Vec<(String, u32)> = Vec::new();
+        if let Some(ref detail) = selected_detail {
+            if !detail.literal_params.is_empty() {
+                let joined: Vec<String> = detail
+                    .literal_params
+                    .iter()
+                    .take(4)
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect();
+                info_lines.push((format!("law: {}", joined.join("  ")), TEXT));
+            }
+            if !detail.inputs.is_empty() {
+                let joined: Vec<String> = detail
+                    .inputs
+                    .iter()
+                    .take(4)
+                    .map(|(port, src, is_st)| {
+                        let arrow = if *is_st { "<~" } else { "<-" };
+                        format!("{port} {arrow} {src}")
+                    })
+                    .collect();
+                info_lines.push((
+                    format!("in: {}", joined.join(", ")),
+                    if detail.is_state_holder { GOLD } else { CYAN },
+                ));
+            }
+            if !detail.outputs.is_empty() {
+                info_lines.push((format!("out: {}", detail.outputs.join(", ")), EMERALD));
+            }
+            if !detail.child_nodes.is_empty() {
+                let preview: Vec<&str> = detail
+                    .child_nodes
+                    .iter()
+                    .take(5)
+                    .map(String::as_str)
+                    .collect();
+                let more = if detail.child_nodes.len() > 5 {
+                    format!(" +{}", detail.child_nodes.len() - 5)
+                } else {
+                    String::new()
+                };
+                info_lines.push((format!("nodes: {}{more}", preview.join(", ")), MUTED));
+            }
+        }
+        let info_h = if info_lines.is_empty() {
+            0
+        } else {
+            (info_lines.len().min(3) as u32 * 10 + 4) * s
+        };
+
+        if total == 0 {
+            self.layout.visible_param_rows = 1;
+            let mut y = list_y;
+            if selected_detail.is_none() {
+                hud::draw_text_argb(
+                    panel,
+                    "no scene params · click a node to inspect",
+                    pane_x,
+                    y + 2 * s,
+                    s,
+                    max_cols,
+                    MUTED,
+                );
+            } else if info_lines.is_empty() {
+                hud::draw_text_argb(
+                    panel,
+                    "no bound params on this node",
+                    pane_x,
+                    y + 2 * s,
+                    s,
+                    max_cols,
+                    MUTED,
+                );
+            } else {
+                for (line, col) in &info_lines {
+                    if y + 10 * s > pane_bottom {
+                        break;
+                    }
+                    hud::draw_text_argb(panel, line, pane_x, y + s, s, max_cols, *col);
+                    y += 10 * s;
+                }
+            }
+            return;
         }
 
+        let list_h = pane_bottom.saturating_sub(list_y + info_h + 2 * s);
         let row_h = 30 * s;
         let visible = (list_h / row_h).max(1) as usize;
         self.layout.visible_param_rows = visible;
-        let total = graph.params.len();
         let start = self.param_scroll.min(total.saturating_sub(visible));
         let end = (start + visible).min(total);
         let has_sb = total > visible;
         let card_w = if has_sb {
-            inner_w.saturating_sub(7 * s)
+            pane_w.saturating_sub(7 * s)
         } else {
-            inner_w
+            pane_w
         };
         if has_sb {
             self.draw_scrollbar(
                 panel,
                 ox,
                 oy,
-                pad_x + inner_w.saturating_sub(4 * s),
+                pane_x + pane_w.saturating_sub(4 * s),
                 list_y,
                 list_h,
                 total,
@@ -2904,8 +3477,9 @@ impl Inspector {
             );
         }
 
+        let now = Instant::now();
         let mut y = list_y;
-        for param in &graph.params[start..end] {
+        for param in &scoped_params[start..end] {
             let val = overrides.get(&param.name).unwrap_or(&param.default);
             let is_overridden = overrides.contains_key(&param.name);
             let is_ai_flash = self
@@ -2914,16 +3488,16 @@ impl Inspector {
                 .is_some_and(|at| now.duration_since(*at) < AI_TOUCH_FLASH);
 
             let card_h = row_h.saturating_sub(4 * s);
-            hud::fill_rect_argb(panel, pad_x, y, card_w, card_h, CARD_BG);
+            hud::fill_rect_argb(panel, pane_x, y, card_w, card_h, CARD_BG);
             if is_ai_flash {
-                hud::fill_rect_argb(panel, pad_x, y, 2 * s, card_h, EMERALD);
+                hud::fill_rect_argb(panel, pane_x, y, 2 * s, card_h, EMERALD);
             } else if is_overridden {
-                hud::fill_rect_argb(panel, pad_x, y, 2 * s, card_h, GOLD);
+                hud::fill_rect_argb(panel, pane_x, y, 2 * s, card_h, GOLD);
             }
 
-            let name_x = pad_x + 6 * s;
+            let name_x = pane_x + 6 * s;
             let line1_y = y + 3 * s;
-            let mut right_edge = pad_x + card_w - 4 * s;
+            let mut right_edge = pane_x + card_w - 4 * s;
             if is_overridden {
                 let rw = 16 * s;
                 let rx = right_edge.saturating_sub(rw);
@@ -3169,6 +3743,18 @@ impl Inspector {
                 }
             }
             y += row_h;
+        }
+
+        // Compact node law / wiring summary lines below the bound param sliders.
+        if !info_lines.is_empty() {
+            let mut iy = pane_bottom.saturating_sub(info_h);
+            for (line, col) in info_lines.iter().take(3) {
+                if iy + 9 * s > pane_bottom {
+                    break;
+                }
+                hud::draw_text_argb(panel, line, pane_x, iy + s, s, max_cols, *col);
+                iy += 10 * s;
+            }
         }
     }
 
@@ -4734,7 +5320,7 @@ mod tests {
     fn params_tab_scrubs_toggles_and_resets_live_params() {
         let mut session = make_param_session();
         let mut insp = Inspector::default();
-        insp.open_tab(InspectorTab::Params);
+        insp.open_tab(InspectorTab::Graph);
         let info = InspectorFrameInfo {
             title: "demo".into(),
             backend: "cpu".into(),
@@ -5052,7 +5638,7 @@ mod tests {
         // 1. PARAMS `reset all` appears when modified and resets every overridden param.
         session.set_param("gain", Value::Float(3.5)).unwrap();
         session.set_param("enabled", Value::Bool(false)).unwrap();
-        insp.open_tab(InspectorTab::Params);
+        insp.open_tab(InspectorTab::Graph);
         let info = InspectorFrameInfo {
             title: "demo".into(),
             backend: "gpu".into(),
@@ -5328,5 +5914,137 @@ mod tests {
         );
         let p_after = insp.render_panel(&session, &info, 1280, 720, 1);
         assert!(p_after.width > p_before.width + 60);
+    }
+
+    #[test]
+    fn houdini_graph_tab_selects_node_scopes_params_switches_layouts_and_double_click_previews() {
+        let mut session = make_param_session();
+        let mut insp = Inspector::default();
+        let info = InspectorFrameInfo {
+            title: "demo".into(),
+            backend: "gpu".into(),
+            ..Default::default()
+        };
+        insp.open_tab(InspectorTab::Graph);
+        assert_eq!(InspectorTab::parse("params"), Some(InspectorTab::Graph));
+        assert_eq!(InspectorTab::parse("nebula"), Some(InspectorTab::Graph));
+        assert_eq!(insp.graph_mode(), GraphLayoutMode::Nebula);
+
+        // 1. Switch visual layouts via toolbar buttons: nebula -> ring -> flow.
+        let _ = insp.render_panel(&session, &info, 1280, 720, 1);
+        for mode in [
+            GraphLayoutMode::Ring,
+            GraphLayoutMode::Flow,
+            GraphLayoutMode::Nebula,
+        ] {
+            let btn = insp
+                .layout
+                .hits
+                .iter()
+                .find_map(|(r, t)| {
+                    matches!(t, HitTarget::GraphLayout(m) if *m == mode).then_some(*r)
+                })
+                .expect("layout mode button");
+            assert_eq!(
+                insp.on_mouse_button(
+                    (btn.x + 4) as f64,
+                    (btn.y + 4) as f64,
+                    true,
+                    true,
+                    &mut session,
+                    &info.protocol,
+                ),
+                InspectorAction::Consumed
+            );
+            assert_eq!(insp.graph_mode(), mode);
+            let _ = insp.render_panel(&session, &info, 1280, 720, 1);
+        }
+
+        // 2. Click node `n` on the graph canvas -> selects `n` and surfaces its bound params + `[pv]`.
+        let bounds = insp.layout.bounds.expect("drawer bounds");
+        let node_hit = insp
+            .graph
+            .items()
+            .iter()
+            .find(|i| i.id == "n")
+            .expect("node `n` laid out");
+        let _ = node_hit;
+        let cv_rect = insp
+            .layout
+            .hits
+            .iter()
+            .find_map(|(r, t)| matches!(t, HitTarget::GraphCanvas).then_some(*r))
+            .expect("graph canvas hit rect");
+        // Find screen coords of node `n` via hit_test_node scanning canvas.
+        let mut found_pt = None;
+        'scan: for ly in (cv_rect.y - bounds.y)..(cv_rect.y - bounds.y + cv_rect.h) {
+            for lx in (cv_rect.x - bounds.x)..(cv_rect.x - bounds.x + cv_rect.w) {
+                if let Some(h) = insp.graph.hit_test_node(lx, ly)
+                    && h.id == "n"
+                {
+                    found_pt = Some(((bounds.x + lx) as f64, (bounds.y + ly) as f64));
+                    break 'scan;
+                }
+            }
+        }
+        let (nx, ny) = found_pt.expect("rendered hit box for node `n`");
+        let _ = insp.on_mouse_button(nx, ny, true, true, &mut session, &info.protocol);
+        let _ = insp.on_mouse_button(nx, ny, false, true, &mut session, &info.protocol);
+        assert_eq!(insp.selected_graph_node(), Some("n"));
+
+        // Re-render in Bottom dock (wide 2-column Graph + Houdini Params split).
+        insp.set_dock(InspectorDock::Bottom);
+        let _ = insp.render_panel(&session, &info, 1280, 720, 1);
+        assert!(
+            insp.layout.hits.iter().any(|(_, t)| matches!(
+                t,
+                HitTarget::ParamScrub { name, component: None } if name == "gain"
+            )),
+            "selected node `n` exposes its live `gain` param"
+        );
+        assert!(
+            insp.layout.hits.iter().any(|(_, t)| matches!(
+                t,
+                HitTarget::SelectPreviewNode(Some(id)) if id == "n"
+            )),
+            "selected node `n` exposes its `[pv]` preview button"
+        );
+
+        // 3. Clicking empty canvas returns to Scene Global Params; then double-clicking `n`
+        // emits the Houdini Display Flag preview action.
+        let bounds2 = insp.layout.bounds.expect("bottom bounds");
+        let cv2 = insp
+            .layout
+            .hits
+            .iter()
+            .find_map(|(r, t)| matches!(t, HitTarget::GraphCanvas).then_some(*r))
+            .expect("bottom graph canvas");
+        let empty_x = (cv2.x + 3) as f64;
+        let empty_y = (cv2.y + 3) as f64;
+        let _ = insp.on_mouse_button(empty_x, empty_y, true, true, &mut session, &info.protocol);
+        let _ = insp.on_mouse_button(empty_x, empty_y, false, true, &mut session, &info.protocol);
+        assert_eq!(
+            insp.selected_graph_node(),
+            None,
+            "clicking empty graph background returns to scene-level params"
+        );
+        let mut found2 = None;
+        'scan2: for ly in (cv2.y - bounds2.y)..(cv2.y - bounds2.y + cv2.h) {
+            for lx in (cv2.x - bounds2.x)..(cv2.x - bounds2.x + cv2.w) {
+                if let Some(h) = insp.graph.hit_test_node(lx, ly)
+                    && h.id == "n"
+                {
+                    found2 = Some(((bounds2.x + lx) as f64, (bounds2.y + ly) as f64));
+                    break 'scan2;
+                }
+            }
+        }
+        let (nx2, ny2) = found2.expect("rendered hit box for node `n` in bottom dock");
+        let _ = insp.on_mouse_button(nx2, ny2, true, true, &mut session, &info.protocol);
+        let first_click = insp.on_mouse_button(nx2, ny2, false, true, &mut session, &info.protocol);
+        assert_eq!(first_click, InspectorAction::Consumed);
+        let _ = insp.on_mouse_button(nx2, ny2, true, true, &mut session, &info.protocol);
+        let dbl = insp.on_mouse_button(nx2, ny2, false, true, &mut session, &info.protocol);
+        assert_eq!(dbl, InspectorAction::SelectPreviewNode(Some("n".into())));
     }
 }

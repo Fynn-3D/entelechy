@@ -76,8 +76,13 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "inspector",
-        usage: "inspector [params|debug|session|right|left|bottom|float]",
-        summary: "toggle, switch tab, or dock/float the Studio Inspector (f12)",
+        usage: "inspector [graph|debug|session|nebula|ring|flow|right|left|bottom|float]",
+        summary: "toggle, switch tab/graph layout, or dock/float Studio Inspector (f12)",
+    },
+    CommandSpec {
+        name: "graph",
+        usage: "graph [nebula|ring|flow|fit]",
+        summary: "open Houdini Graph+Params tab or switch visual layout mode",
     },
     CommandSpec {
         name: "dock",
@@ -1234,7 +1239,13 @@ impl CommandPalette {
             }
             "inspector" | "studio" => {
                 const ITEMS: &[(&str, &str)] = &[
-                    ("params", "live scene parameters"),
+                    (
+                        "graph",
+                        "Houdini 3-mode Node Graph + contextual live params",
+                    ),
+                    ("nebula", "spiral constellation graph layout"),
+                    ("ring", "concentric topological ring graph layout"),
+                    ("flow", "left-to-right DAG flow graph layout"),
                     ("debug", "upgraded F10 telemetry, hotspots & node preview"),
                     ("session", "human × AI co-creation stream, MCP door & cmd"),
                     ("right", "dock Inspector to right edge"),
@@ -1250,6 +1261,25 @@ impl CommandPalette {
                         detail: (*d).to_owned(),
                         completion: Some(format!("inspector {t}")),
                         quick_exec: Some(format!("inspector {t}")),
+                        active: false,
+                    })
+                    .collect()
+            }
+            "graph" | "nebula" => {
+                const MODES: &[(&str, &str)] = &[
+                    ("nebula", "spiral constellation graph layout"),
+                    ("ring", "concentric topological ring graph layout"),
+                    ("flow", "left-to-right DAG flow graph layout"),
+                    ("fit", "frame whole graph in viewport"),
+                ];
+                MODES
+                    .iter()
+                    .filter(|(t, _)| t.starts_with(&needle))
+                    .map(|(t, d)| PaletteRow {
+                        primary: format!("graph {t}"),
+                        detail: (*d).to_owned(),
+                        completion: Some(format!("graph {t}")),
+                        quick_exec: Some(format!("graph {t}")),
                         active: false,
                     })
                     .collect()
@@ -1521,6 +1551,13 @@ impl CommandPalette {
             }
             "inspector" | "studio" | "dock" | "f12" => {
                 let target = args.first().map(|s| s.to_ascii_lowercase());
+                Ok(DispatchResult::Inspector(target))
+            }
+            "graph" | "nebula" => {
+                let target = args
+                    .first()
+                    .map(|s| s.to_ascii_lowercase())
+                    .or_else(|| Some("graph".to_owned()));
                 Ok(DispatchResult::Inspector(target))
             }
             "help" | "?" => self.cmd_help(args),
@@ -2496,7 +2533,9 @@ fn is_zero_arg_command(name: &str) -> bool {
 fn command_completion(name: &str) -> String {
     match name {
         "ls" | "tree" | "grid" | "live" | "frozen" | "mem" | "pause" | "reset" | "debug"
-        | "hud" | "trust" | "serve" | "inspector" | "dock" | "help" | "quit" => name.to_owned(),
+        | "hud" | "trust" | "serve" | "inspector" | "graph" | "dock" | "help" | "quit" => {
+            name.to_owned()
+        }
         _ => format!("{name} "),
     }
 }
