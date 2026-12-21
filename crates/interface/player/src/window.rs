@@ -281,6 +281,8 @@ pub struct WindowRunner<H> {
     pen_drag: Option<(Placement, (u32, u32))>,
     /// Whether the OS crosshair cursor is currently applied for Atom Pen mode.
     pen_cursor_applied: bool,
+    /// Currently applied OS pointer cursor override for Inspector drag/resize handles.
+    inspector_cursor: crate::inspector::InspectorCursor,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -418,6 +420,7 @@ impl<H: WindowHooks> WindowRunner<H> {
             inspector_ms_tick: None,
             pen_drag: None,
             pen_cursor_applied: false,
+            inspector_cursor: crate::inspector::InspectorCursor::Default,
         }
     }
 
@@ -1933,6 +1936,29 @@ impl<H: WindowHooks> WindowRunner<H> {
         None
     }
 
+    fn sync_inspector_cursor(&mut self) {
+        if self.play.is_standalone() || self.play.pen_active() {
+            return;
+        }
+        let want = self.inspector.cursor_hint();
+        if want == self.inspector_cursor {
+            return;
+        }
+        self.inspector_cursor = want;
+        let Some(window) = &self.window else {
+            return;
+        };
+        let icon = match want {
+            crate::inspector::InspectorCursor::Default => CursorIcon::Default,
+            crate::inspector::InspectorCursor::Grab => CursorIcon::Grab,
+            crate::inspector::InspectorCursor::Grabbing => CursorIcon::Grabbing,
+            crate::inspector::InspectorCursor::ResizeEW => CursorIcon::EwResize,
+            crate::inspector::InspectorCursor::ResizeNS => CursorIcon::NsResize,
+            crate::inspector::InspectorCursor::ResizeNWSE => CursorIcon::NwseResize,
+        };
+        window.set_cursor(icon);
+    }
+
     fn wear(&mut self, event_loop: &ActiveEventLoop) {
         if !self.play.is_standalone() && self.play.pen_active() {
             if !self.pen_cursor_applied
@@ -1945,11 +1971,16 @@ impl<H: WindowHooks> WindowRunner<H> {
         }
         if self.pen_cursor_applied {
             self.pen_cursor_applied = false;
+            self.inspector_cursor = crate::inspector::InspectorCursor::Default;
             if self.pointer_look.is_none()
                 && let Some(window) = &self.window
             {
                 window.set_cursor(CursorIcon::Default);
             }
+        }
+        self.sync_inspector_cursor();
+        if self.inspector_cursor != crate::inspector::InspectorCursor::Default {
+            return;
         }
         let (Some(window), Some(look)) = (&self.window, self.pointer_look.take()) else {
             return;
@@ -2112,11 +2143,15 @@ impl<H: WindowHooks> WindowRunner<H> {
                     }
                 }
             }
-            crate::cmd::CommandOutcome::Inspector(tab) => {
-                if let Some(raw) = tab
-                    && let Some(parsed) = crate::inspector::InspectorTab::parse(&raw)
-                {
-                    self.inspector.open_tab(parsed);
+            crate::cmd::CommandOutcome::Inspector(arg) => {
+                if let Some(raw) = arg {
+                    if let Some(dock) = crate::inspector::InspectorDock::parse(&raw) {
+                        self.inspector.set_dock(dock);
+                    } else if let Some(parsed) = crate::inspector::InspectorTab::parse(&raw) {
+                        self.inspector.open_tab(parsed);
+                    } else {
+                        self.inspector.toggle();
+                    }
                 } else {
                     self.inspector.toggle();
                 }
@@ -2366,6 +2401,7 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                         self.modifiers.shift_key(),
                         &mut self.session,
                     );
+                    self.sync_inspector_cursor();
                     if self.handle_inspector_action(action, event_loop) {
                         return;
                     }
@@ -2411,6 +2447,7 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                         &mut self.session,
                         &proto,
                     );
+                    self.sync_inspector_cursor();
                     if self.handle_inspector_action(action, event_loop) {
                         return;
                     }

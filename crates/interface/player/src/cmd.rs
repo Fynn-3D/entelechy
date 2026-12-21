@@ -76,8 +76,13 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "inspector",
-        usage: "inspector [params|debug|session]",
-        summary: "toggle or jump to the collapsible Studio Inspector drawer (f12)",
+        usage: "inspector [params|debug|session|right|left|bottom|float]",
+        summary: "toggle, switch tab, or dock/float the Studio Inspector (f12)",
+    },
+    CommandSpec {
+        name: "dock",
+        usage: "dock [right|left|bottom|float]",
+        summary: "dock the Studio Inspector to right/left/bottom or float freely",
     },
     CommandSpec {
         name: "fork",
@@ -1228,18 +1233,42 @@ impl CommandPalette {
                 out
             }
             "inspector" | "studio" => {
-                const TABS: &[(&str, &str)] = &[
+                const ITEMS: &[(&str, &str)] = &[
                     ("params", "live scene parameters"),
                     ("debug", "upgraded F10 telemetry, hotspots & node preview"),
                     ("session", "human × AI co-creation stream, MCP door & cmd"),
+                    ("right", "dock Inspector to right edge"),
+                    ("left", "dock Inspector to left edge"),
+                    ("bottom", "dock Inspector to bottom edge"),
+                    ("float", "detach Inspector as a movable floating panel"),
                 ];
-                TABS.iter()
+                ITEMS
+                    .iter()
                     .filter(|(t, _)| t.starts_with(&needle))
                     .map(|(t, d)| PaletteRow {
                         primary: format!("inspector {t}"),
                         detail: (*d).to_owned(),
                         completion: Some(format!("inspector {t}")),
                         quick_exec: Some(format!("inspector {t}")),
+                        active: false,
+                    })
+                    .collect()
+            }
+            "dock" => {
+                const DOCKS: &[(&str, &str)] = &[
+                    ("right", "dock Inspector to right edge"),
+                    ("left", "dock Inspector to left edge"),
+                    ("bottom", "dock Inspector to bottom edge"),
+                    ("float", "detach Inspector as a movable floating panel"),
+                ];
+                DOCKS
+                    .iter()
+                    .filter(|(t, _)| t.starts_with(&needle))
+                    .map(|(t, d)| PaletteRow {
+                        primary: format!("dock {t}"),
+                        detail: (*d).to_owned(),
+                        completion: Some(format!("dock {t}")),
+                        quick_exec: Some(format!("dock {t}")),
                         active: false,
                     })
                     .collect()
@@ -1490,9 +1519,9 @@ impl CommandPalette {
                 });
                 Ok(DispatchResult::StartServe(addr))
             }
-            "inspector" | "studio" | "f12" => {
-                let tab = args.first().map(|s| s.to_ascii_lowercase());
-                Ok(DispatchResult::Inspector(tab))
+            "inspector" | "studio" | "dock" | "f12" => {
+                let target = args.first().map(|s| s.to_ascii_lowercase());
+                Ok(DispatchResult::Inspector(target))
             }
             "help" | "?" => self.cmd_help(args),
             "quit" | "q" => Ok(DispatchResult::Quit),
@@ -2467,7 +2496,7 @@ fn is_zero_arg_command(name: &str) -> bool {
 fn command_completion(name: &str) -> String {
     match name {
         "ls" | "tree" | "grid" | "live" | "frozen" | "mem" | "pause" | "reset" | "debug"
-        | "hud" | "trust" | "serve" | "inspector" | "help" | "quit" => name.to_owned(),
+        | "hud" | "trust" | "serve" | "inspector" | "dock" | "help" | "quit" => name.to_owned(),
         _ => format!("{name} "),
     }
 }

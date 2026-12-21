@@ -62,6 +62,61 @@ const BTN_GOLD_BG: u32 = 0xFF2B_220D;
 
 const PEN_SWATCH_RGB: [u32; 4] = [0x00FF_4B5C, 0x00FF_B000, 0x0038_D8FF, 0x003F_E08A];
 
+/// Docking placement of the collapsible Studio Inspector panel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum InspectorDock {
+    /// Full-height drawer docked to the right edge (default).
+    #[default]
+    Right,
+    /// Full-height drawer docked to the left edge.
+    Left,
+    /// Full-width drawer docked to the bottom edge.
+    Bottom,
+    /// Freely movable, corner-resizable floating panel.
+    Float,
+}
+
+impl InspectorDock {
+    /// Parses a command argument (`right`, `left`, `bottom`, `float`, ...).
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "right" | "r" => Some(Self::Right),
+            "left" | "l" => Some(Self::Left),
+            "bottom" | "bot" | "b" => Some(Self::Bottom),
+            "float" | "floating" | "free" | "window" | "f" => Some(Self::Float),
+            _ => None,
+        }
+    }
+
+    /// Short lowercase label for UI hints and commands.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Right => "right",
+            Self::Left => "left",
+            Self::Bottom => "bottom",
+            Self::Float => "float",
+        }
+    }
+}
+
+/// Desired OS pointer cursor while hovering or dragging Inspector handles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum InspectorCursor {
+    /// Normal pointer cursor.
+    #[default]
+    Default,
+    /// Hovering over the draggable Inspector header bar.
+    Grab,
+    /// Actively dragging the Inspector panel.
+    Grabbing,
+    /// Hovering or dragging a horizontal (left/right) resize edge.
+    ResizeEW,
+    /// Hovering or dragging a vertical (top) resize edge.
+    ResizeNS,
+    /// Hovering or dragging a floating corner resize grip.
+    ResizeNWSE,
+}
+
 /// Active tab inside the unified 3-tab Studio Inspector drawer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum InspectorTab {
@@ -263,9 +318,39 @@ struct ScrollbarDrag {
     inverted: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResizeEdge {
+    Left,
+    Right,
+    Top,
+    BottomRight,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PanelDrag {
+    start_px: f64,
+    start_py: f64,
+    grab_offset_x: f64,
+    grab_offset_y: f64,
+    moved: bool,
+    snap_preview: Option<InspectorDock>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PanelResize {
+    edge: ResizeEdge,
+    start_px: f64,
+    start_py: f64,
+    start_w_logical: f32,
+    start_h_logical: f32,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum HitTarget {
     ToggleCollapsed,
+    SetDock(InspectorDock),
+    HeaderDrag,
+    ResizeEdge(ResizeEdge),
     Tab(InspectorTab),
     ActionFork,
     TogglePreviewFilter,
@@ -334,11 +419,21 @@ struct ParamInlineEdit {
     cursor: usize,
 }
 
-/// Interactive collapsible Studio Inspector drawer owned by [`crate::window::WindowRunner`].
+/// Interactive collapsible, draggable, and multi-dockable Studio Inspector
+/// owned by [`crate::window::WindowRunner`].
 #[derive(Debug)]
 pub struct Inspector {
     open: bool,
     tab: InspectorTab,
+    dock: InspectorDock,
+    side_w_logical: f32,
+    bottom_h_logical: Option<f32>,
+    float_w_logical: f32,
+    float_h_logical: f32,
+    float_pos_logical: Option<(f32, f32)>,
+    panel_drag: Option<PanelDrag>,
+    panel_resize: Option<PanelResize>,
+    last_win: (u32, u32),
     revision: u64,
     layout: InspectorLayout,
     hover_pos: Option<(u32, u32)>,
@@ -386,6 +481,15 @@ impl Default for Inspector {
         Self {
             open: false,
             tab: InspectorTab::Params,
+            dock: InspectorDock::Right,
+            side_w_logical: 364.0,
+            bottom_h_logical: None,
+            float_w_logical: 384.0,
+            float_h_logical: 460.0,
+            float_pos_logical: None,
+            panel_drag: None,
+            panel_resize: None,
+            last_win: (1280, 720),
             revision: 1,
             layout: InspectorLayout::default(),
             hover_pos: None,
@@ -428,6 +532,52 @@ impl Inspector {
     /// Active Inspector tab.
     pub fn active_tab(&self) -> InspectorTab {
         self.tab
+    }
+
+    /// Current docking placement (`Right`, `Left`, `Bottom`, or `Float`).
+    pub fn dock(&self) -> InspectorDock {
+        self.dock
+    }
+
+    /// Switches the Inspector docking placement and ensures the panel is open.
+    pub fn set_dock(&mut self, dock: InspectorDock) {
+        self.open = true;
+        self.dock = dock;
+        self.panel_drag = None;
+        self.panel_resize = None;
+        if self.tab == InspectorTab::Session {
+            self.cmd_focused = true;
+        }
+        self.bump();
+    }
+
+    /// Desired OS pointer cursor for the current hover or drag state.
+    pub fn cursor_hint(&self) -> InspectorCursor {
+        if let Some(resize) = self.panel_resize {
+            return match resize.edge {
+                ResizeEdge::Left | ResizeEdge::Right => InspectorCursor::ResizeEW,
+                ResizeEdge::Top => InspectorCursor::ResizeNS,
+                ResizeEdge::BottomRight => InspectorCursor::ResizeNWSE,
+            };
+        }
+        if self.panel_drag.is_some() {
+            return InspectorCursor::Grabbing;
+        }
+        if !self.open {
+            return InspectorCursor::Default;
+        }
+        let Some((hx, hy)) = self.hover_pos else {
+            return InspectorCursor::Default;
+        };
+        match self.layout.hit_test(hx, hy) {
+            Some(HitTarget::ResizeEdge(ResizeEdge::Left | ResizeEdge::Right)) => {
+                InspectorCursor::ResizeEW
+            }
+            Some(HitTarget::ResizeEdge(ResizeEdge::Top)) => InspectorCursor::ResizeNS,
+            Some(HitTarget::ResizeEdge(ResizeEdge::BottomRight)) => InspectorCursor::ResizeNWSE,
+            Some(HitTarget::HeaderDrag) => InspectorCursor::Grab,
+            _ => InspectorCursor::Default,
+        }
     }
 
     /// Whether the upgraded `DEBUG` telemetry tab is currently visible.
@@ -518,12 +668,16 @@ impl Inspector {
             || self.param_edit.is_some()
             || self.scrub.is_some()
             || self.scroll_drag.is_some()
+            || self.panel_drag.is_some()
+            || self.panel_resize.is_some()
         {
             self.open = false;
             self.cmd_focused = false;
             self.param_edit = None;
             self.scrub = None;
             self.scroll_drag = None;
+            self.panel_drag = None;
+            self.panel_resize = None;
             self.cmd_catalog_forced = false;
             self.cmd_popup_dismissed = false;
             self.bump();
@@ -540,9 +694,15 @@ impl Inspector {
         }
     }
 
-    /// Cancels any active parameter scrub or scrollbar drag (e.g. on window focus loss).
+    /// Cancels any active parameter scrub, scrollbar drag, or panel drag/resize
+    /// (e.g. on window focus loss).
     pub fn cancel_drags(&mut self) {
-        if self.scrub.take().is_some() || self.scroll_drag.take().is_some() {
+        let mut changed = false;
+        changed |= self.scrub.take().is_some();
+        changed |= self.scroll_drag.take().is_some();
+        changed |= self.panel_drag.take().is_some();
+        changed |= self.panel_resize.take().is_some();
+        if changed {
             self.bump();
         }
     }
@@ -553,6 +713,8 @@ impl Inspector {
         self.debug_preview_scroll = 0;
         self.scrub = None;
         self.scroll_drag = None;
+        self.panel_drag = None;
+        self.panel_resize = None;
         self.param_edit = None;
         self.param_ai_touch.clear();
         self.cmd_selected = 0;
@@ -652,7 +814,7 @@ impl Inspector {
         bounds.contains(px as u32, py as u32)
     }
 
-    /// Handles pointer movement (updates hover feedback and active param scrubs).
+    /// Handles pointer movement (updates hover feedback, panel drag/resize, and param scrubs).
     pub fn on_cursor_moved(
         &mut self,
         px: f64,
@@ -662,6 +824,73 @@ impl Inspector {
     ) -> InspectorAction {
         let ux = px.max(0.0) as u32;
         let uy = py.max(0.0) as u32;
+
+        if let Some(resize) = self.panel_resize {
+            let s = self.layout.scale.max(1) as f64;
+            let (win_w, win_h) = self.last_win;
+            let win_w_l = (win_w as f64 / s).max(320.0) as f32;
+            let win_h_l = (win_h as f64 / s).max(240.0) as f32;
+            let dx = ((px - resize.start_px) / s) as f32;
+            let dy = ((py - resize.start_py) / s) as f32;
+            match resize.edge {
+                ResizeEdge::Left => {
+                    let max_w = (win_w_l * 0.65).max(240.0);
+                    self.side_w_logical = (resize.start_w_logical - dx).clamp(240.0, max_w);
+                }
+                ResizeEdge::Right => {
+                    let max_w = (win_w_l * 0.65).max(240.0);
+                    self.side_w_logical = (resize.start_w_logical + dx).clamp(240.0, max_w);
+                }
+                ResizeEdge::Top => {
+                    let max_h = (win_h_l * 0.72).max(180.0);
+                    self.bottom_h_logical = Some((resize.start_h_logical - dy).clamp(180.0, max_h));
+                }
+                ResizeEdge::BottomRight => {
+                    let max_w = (win_w_l - 16.0).max(280.0);
+                    let max_h = (win_h_l - 16.0).max(200.0);
+                    self.float_w_logical = (resize.start_w_logical + dx).clamp(280.0, max_w);
+                    self.float_h_logical = (resize.start_h_logical + dy).clamp(200.0, max_h);
+                }
+            }
+            self.bump();
+            return InspectorAction::Consumed;
+        }
+
+        if let Some(mut drag) = self.panel_drag {
+            let s = self.layout.scale.max(1) as f64;
+            if !drag.moved {
+                let d_logical = (px - drag.start_px).hypot(py - drag.start_py) / s;
+                if d_logical >= 5.0 {
+                    drag.moved = true;
+                }
+            }
+            if drag.moved {
+                let (win_w, win_h) = self.last_win;
+                let fw_px =
+                    (self.float_w_logical as f64 * s).min((win_w as f64 - 16.0 * s).max(200.0));
+                let fh_px =
+                    (self.float_h_logical as f64 * s).min((win_h as f64 - 16.0 * s).max(160.0));
+                let max_x = (win_w as f64 - fw_px).max(0.0);
+                let max_y = (win_h as f64 - fh_px).max(0.0);
+                let nx = (px - drag.grab_offset_x).clamp(0.0, max_x);
+                let ny = (py - drag.grab_offset_y).clamp(0.0, max_y);
+                self.float_pos_logical = Some(((nx / s) as f32, (ny / s) as f32));
+
+                let snap_margin = 44.0 * s;
+                drag.snap_preview = if px <= snap_margin {
+                    Some(InspectorDock::Left)
+                } else if px >= (win_w as f64 - snap_margin).max(snap_margin) {
+                    Some(InspectorDock::Right)
+                } else if py >= (win_h as f64 - snap_margin).max(snap_margin) {
+                    Some(InspectorDock::Bottom)
+                } else {
+                    None
+                };
+                self.bump();
+            }
+            self.panel_drag = Some(drag);
+            return InspectorAction::Consumed;
+        }
 
         if let Some(drag) = self.scroll_drag {
             self.apply_scrollbar_drag(drag, py);
@@ -727,6 +956,17 @@ impl Inspector {
         protocol: &ProtocolStatus,
     ) -> InspectorAction {
         if !pressed {
+            if is_left && self.panel_resize.take().is_some() {
+                self.bump();
+                return InspectorAction::Consumed;
+            }
+            if is_left && let Some(drag) = self.panel_drag.take() {
+                if drag.moved {
+                    self.dock = drag.snap_preview.unwrap_or(InspectorDock::Float);
+                }
+                self.bump();
+                return InspectorAction::Consumed;
+            }
             if is_left && self.scroll_drag.take().is_some() {
                 self.bump();
                 return InspectorAction::Consumed;
@@ -787,6 +1027,9 @@ impl Inspector {
                 | HitTarget::CopyProtocolEvent(_)
                 | HitTarget::CopyMcp
                 | HitTarget::StartServe
+                | HitTarget::SetDock(_)
+                | HitTarget::HeaderDrag
+                | HitTarget::ResizeEdge(_)
                 | HitTarget::Scrollbar(ScrollKind::SessionStream | ScrollKind::CmdSuggestions)
         ) && self.cmd_focused
         {
@@ -797,6 +1040,58 @@ impl Inspector {
         match target {
             HitTarget::ToggleCollapsed => {
                 self.toggle();
+                InspectorAction::Consumed
+            }
+            HitTarget::SetDock(dock) => {
+                self.dock = dock;
+                self.panel_drag = None;
+                self.panel_resize = None;
+                self.bump();
+                InspectorAction::Consumed
+            }
+            HitTarget::HeaderDrag => {
+                let s = self.layout.scale.max(1) as f64;
+                let bounds = self.layout.bounds.unwrap_or(Rect {
+                    x: 0,
+                    y: 0,
+                    w: (self.float_w_logical as f64 * s) as u32,
+                    h: (self.float_h_logical as f64 * s) as u32,
+                });
+                let fw_px = (self.float_w_logical as f64 * s)
+                    .min((self.last_win.0 as f64 - 16.0 * s).max(200.0));
+                let grab_offset_x = if self.dock == InspectorDock::Float {
+                    (px - bounds.x as f64).clamp(16.0 * s, (fw_px - 16.0 * s).max(16.0 * s))
+                } else {
+                    let frac = ((px - bounds.x as f64) / bounds.w.max(1) as f64).clamp(0.08, 0.92);
+                    (frac * fw_px).clamp(20.0 * s, (fw_px - 20.0 * s).max(20.0 * s))
+                };
+                let grab_offset_y = (py - bounds.y as f64).clamp(4.0 * s, 18.0 * s);
+                self.panel_drag = Some(PanelDrag {
+                    start_px: px,
+                    start_py: py,
+                    grab_offset_x,
+                    grab_offset_y,
+                    moved: false,
+                    snap_preview: None,
+                });
+                self.bump();
+                InspectorAction::Consumed
+            }
+            HitTarget::ResizeEdge(edge) => {
+                let s = self.layout.scale.max(1) as f32;
+                let (cur_w, cur_h) = self
+                    .layout
+                    .bounds
+                    .map(|b| (b.w as f32 / s, b.h as f32 / s))
+                    .unwrap_or((self.float_w_logical, self.float_h_logical));
+                self.panel_resize = Some(PanelResize {
+                    edge,
+                    start_px: px,
+                    start_py: py,
+                    start_w_logical: cur_w,
+                    start_h_logical: cur_h,
+                });
+                self.bump();
                 InspectorAction::Consumed
             }
             HitTarget::Tab(tab) => {
@@ -1508,12 +1803,13 @@ impl Inspector {
         self.layout.bounds = None;
         let s = scale.max(1);
         self.layout.scale = s;
+        self.last_win = (win_w, win_h);
         if win_w < 80 * s || win_h < 60 * s {
             return hud::Panel::default();
         }
 
         if !self.open {
-            return self.render_collapsed_pill(info, win_w, s);
+            return self.render_collapsed_pill(info, win_w, win_h, s);
         }
         self.render_drawer(session, info, win_w, win_h, s)
     }
@@ -1522,6 +1818,7 @@ impl Inspector {
         &mut self,
         info: &InspectorFrameInfo,
         win_w: u32,
+        win_h: u32,
         s: u32,
     ) -> hud::Panel {
         let (cell_w, _) = hud::glyph_cell();
@@ -1529,14 +1826,19 @@ impl Inspector {
             .frame_ms
             .map(|m| format!("{m:.1}ms"))
             .unwrap_or_else(|| "studio".to_owned());
-        let label = match &info.protocol.listen_addr {
+        let core = match &info.protocol.listen_addr {
             Some(addr) => {
                 let port = addr.rsplit(':').next().unwrap_or(addr.as_str());
-                format!("< :{port} · {ms_tag}")
+                format!(":{port} · {ms_tag}")
             }
-            None if info.protocol.serving => format!("< live · {ms_tag}"),
-            None if info.pen_active => format!("< pen · {ms_tag}"),
-            None => format!("< {ms_tag}"),
+            None if info.protocol.serving => format!("live · {ms_tag}"),
+            None if info.pen_active => format!("pen · {ms_tag}"),
+            None => ms_tag,
+        };
+        let label = match self.dock {
+            InspectorDock::Left => format!("{core} >"),
+            InspectorDock::Bottom => format!("^ {core}"),
+            InspectorDock::Right | InspectorDock::Float => format!("< {core}"),
         };
         let pad_x = 8 * s;
         let has_dot = info.protocol.serving || info.pen_active;
@@ -1544,8 +1846,16 @@ impl Inspector {
         let w = (pad_x * 2 + dot_space + label.len() as u32 * cell_w * s).min(win_w);
         let h = 17 * s;
         let margin = 8 * s;
-        let ox = win_w.saturating_sub(w + margin);
-        let oy = margin;
+        let (ox, oy) = match self.dock {
+            InspectorDock::Left => (margin, margin),
+            InspectorDock::Bottom => (
+                win_w.saturating_sub(w + margin),
+                win_h.saturating_sub(h + margin),
+            ),
+            InspectorDock::Right | InspectorDock::Float => {
+                (win_w.saturating_sub(w + margin), margin)
+            }
+        };
 
         let bounds = Rect { x: ox, y: oy, w, h };
         self.layout.bounds = Some(bounds);
@@ -1594,11 +1904,61 @@ impl Inspector {
     ) -> hud::Panel {
         let (cell_w, _) = hud::glyph_cell();
         let char_w = cell_w * s;
-        let max_w = ((win_w as f32) * 0.46) as u32;
-        let width = (364 * s).min(max_w.max(240 * s)).min(win_w);
-        let height = win_h;
-        let ox = win_w.saturating_sub(width);
-        let oy = 0;
+        let active_drag = self.panel_drag.filter(|d| d.moved);
+        let visual_dock = if active_drag.is_some() {
+            InspectorDock::Float
+        } else {
+            self.dock
+        };
+
+        let (ox, oy, width, height) = match visual_dock {
+            InspectorDock::Right => {
+                let max_w = ((win_w as f32) * 0.65) as u32;
+                let w = ((self.side_w_logical * s as f32).round() as u32)
+                    .clamp(240 * s, max_w.max(240 * s))
+                    .min(win_w);
+                (win_w.saturating_sub(w), 0, w, win_h)
+            }
+            InspectorDock::Left => {
+                let max_w = ((win_w as f32) * 0.65) as u32;
+                let w = ((self.side_w_logical * s as f32).round() as u32)
+                    .clamp(240 * s, max_w.max(240 * s))
+                    .min(win_w);
+                (0, 0, w, win_h)
+            }
+            InspectorDock::Bottom => {
+                let max_h = ((win_h as f32) * 0.72) as u32;
+                let default_h = ((win_h as f32) * 0.36).round() as u32;
+                let desired = self
+                    .bottom_h_logical
+                    .map(|lh| (lh * s as f32).round() as u32)
+                    .unwrap_or(default_h);
+                let h = desired.clamp(180 * s, max_h.max(180 * s)).min(win_h);
+                (0, win_h.saturating_sub(h), win_w, h)
+            }
+            InspectorDock::Float => {
+                let max_w = win_w.saturating_sub(16 * s).max(240 * s).min(win_w);
+                let max_h = win_h.saturating_sub(16 * s).max(200 * s).min(win_h);
+                let w = ((self.float_w_logical * s as f32).round() as u32)
+                    .clamp(280 * s, max_w)
+                    .min(win_w);
+                let h = ((self.float_h_logical * s as f32).round() as u32)
+                    .clamp(200 * s, max_h)
+                    .min(win_h);
+                let (fx, fy) = self
+                    .float_pos_logical
+                    .map(|(lx, ly)| {
+                        (
+                            (lx * s as f32).round().max(0.0) as u32,
+                            (ly * s as f32).round().max(0.0) as u32,
+                        )
+                    })
+                    .unwrap_or_else(|| (win_w.saturating_sub(w + 24 * s), 28 * s));
+                let cx = fx.min(win_w.saturating_sub(w));
+                let cy = fy.min(win_h.saturating_sub(h));
+                (cx, cy, w, h)
+            }
+        };
 
         let drawer_rect = Rect {
             x: ox,
@@ -1608,6 +1968,58 @@ impl Inspector {
         };
         self.layout.bounds = Some(drawer_rect);
 
+        // Register resize handles FIRST (highest hit-test priority).
+        if active_drag.is_none() {
+            let edge_t = 6 * s;
+            match visual_dock {
+                InspectorDock::Right => {
+                    self.layout.hits.push((
+                        Rect {
+                            x: ox,
+                            y: oy,
+                            w: edge_t,
+                            h: height,
+                        },
+                        HitTarget::ResizeEdge(ResizeEdge::Left),
+                    ));
+                }
+                InspectorDock::Left => {
+                    self.layout.hits.push((
+                        Rect {
+                            x: ox + width.saturating_sub(edge_t),
+                            y: oy,
+                            w: edge_t,
+                            h: height,
+                        },
+                        HitTarget::ResizeEdge(ResizeEdge::Right),
+                    ));
+                }
+                InspectorDock::Bottom => {
+                    self.layout.hits.push((
+                        Rect {
+                            x: ox,
+                            y: oy,
+                            w: width,
+                            h: edge_t,
+                        },
+                        HitTarget::ResizeEdge(ResizeEdge::Top),
+                    ));
+                }
+                InspectorDock::Float => {
+                    let grip = 14 * s;
+                    self.layout.hits.push((
+                        Rect {
+                            x: ox + width.saturating_sub(grip),
+                            y: oy + height.saturating_sub(grip),
+                            w: grip,
+                            h: grip,
+                        },
+                        HitTarget::ResizeEdge(ResizeEdge::BottomRight),
+                    ));
+                }
+            }
+        }
+
         let mut panel = hud::Panel {
             width,
             height,
@@ -1615,27 +2027,69 @@ impl Inspector {
             centered: false,
             origin: Some((ox, oy)),
         };
-        hud::fill_rect_argb(&mut panel, 0, 0, s, height, BORDER_GOLD);
+
+        let border_col = if active_drag.is_some() || self.panel_resize.is_some() {
+            GOLD
+        } else {
+            BORDER_GOLD
+        };
+        match visual_dock {
+            InspectorDock::Right => {
+                hud::fill_rect_argb(&mut panel, 0, 0, s, height, border_col);
+            }
+            InspectorDock::Left => {
+                hud::fill_rect_argb(
+                    &mut panel,
+                    width.saturating_sub(s),
+                    0,
+                    s,
+                    height,
+                    border_col,
+                );
+            }
+            InspectorDock::Bottom => {
+                hud::fill_rect_argb(&mut panel, 0, 0, width, s, border_col);
+            }
+            InspectorDock::Float => {
+                hud::stroke_rect_argb(&mut panel, 0, 0, width, height, s, border_col);
+            }
+        }
 
         let pad_x = 10 * s;
         let inner_w = width.saturating_sub(pad_x * 2);
         let max_cols = (inner_w / char_w).max(12) as usize;
+        let (chrome_x, chrome_w) = match visual_dock {
+            InspectorDock::Right => (s, width.saturating_sub(s)),
+            InspectorDock::Left => (0, width.saturating_sub(s)),
+            InspectorDock::Bottom => (0, width),
+            InspectorDock::Float => (s, width.saturating_sub(2 * s)),
+        };
+        let top_inset = match visual_dock {
+            InspectorDock::Bottom | InspectorDock::Float => s,
+            InspectorDock::Right | InspectorDock::Left => 0,
+        };
 
-        // ---- Single-row Minimalist Header: title · timing [+ contextual fork] [>] ----
+        // ---- Single-row Minimalist Draggable Header: [::] title · timing [L|B|R|F] [collapse] ----
         let header_h = 22 * s;
         hud::fill_rect_argb(
             &mut panel,
-            s,
-            0,
-            width.saturating_sub(s),
-            header_h,
+            chrome_x,
+            top_inset,
+            chrome_w,
+            header_h.saturating_sub(top_inset),
             HEADER_BG,
         );
 
-        let close_w = 20 * s;
+        let close_w = 18 * s;
         let close_h = 13 * s;
         let close_x = width.saturating_sub(pad_x + close_w);
         let close_y = 4 * s;
+        let close_glyph = match visual_dock {
+            InspectorDock::Right => ">",
+            InspectorDock::Left => "<",
+            InspectorDock::Bottom => "v",
+            InspectorDock::Float => "-",
+        };
         self.draw_button(
             &mut panel,
             ox,
@@ -1644,13 +2098,42 @@ impl Inspector {
             close_y,
             close_w,
             close_h,
-            ">",
+            close_glyph,
             s,
             false,
             HitTarget::ToggleCollapsed,
         );
 
-        let mut header_right = close_x.saturating_sub(4 * s);
+        // Compact 4-way geometric dock selector: Left | Bottom | Right | Float
+        let dock_btn_w = 13 * s;
+        let dock_gap = 2 * s;
+        let dock_modes = [
+            InspectorDock::Left,
+            InspectorDock::Bottom,
+            InspectorDock::Right,
+            InspectorDock::Float,
+        ];
+        let mut cursor_right = close_x.saturating_sub(4 * s);
+        for &mode in dock_modes.iter().rev() {
+            let bx = cursor_right.saturating_sub(dock_btn_w);
+            let is_active = self.dock == mode && active_drag.is_none();
+            let is_snap = active_drag.and_then(|d| d.snap_preview) == Some(mode);
+            self.draw_dock_button(
+                &mut panel,
+                ox,
+                oy,
+                bx,
+                close_y,
+                dock_btn_w,
+                close_h,
+                mode,
+                is_active || is_snap,
+                s,
+            );
+            cursor_right = bx.saturating_sub(dock_gap);
+        }
+
+        let mut header_right = cursor_right.saturating_sub(4 * s);
         if let Some(trust) = session.capsule_trust()
             && trust.forkable
         {
@@ -1672,57 +2155,92 @@ impl Inspector {
             header_right = fork_x.saturating_sub(5 * s);
         }
 
-        let title = if info.title.is_empty() {
-            session
-                .graph()
-                .map(|g| g.name.as_str())
-                .unwrap_or("entelechy")
+        // Subtle 2x3 drag-grip dots on the far left of the header bar.
+        let grip_col = if active_drag.is_some() { GOLD } else { MUTED };
+        for row in 0..3u32 {
+            for col in 0..2u32 {
+                hud::fill_rect_argb(
+                    &mut panel,
+                    pad_x + col * 3 * s,
+                    6 * s + row * 3 * s,
+                    s,
+                    s,
+                    grip_col,
+                );
+            }
+        }
+        let title_x = pad_x + 9 * s;
+        let header_cols = (header_right.saturating_sub(title_x) / char_w).max(6) as usize;
+        if let Some(drag) = active_drag {
+            let snap_txt = match drag.snap_preview {
+                Some(target) => format!("snap -> dock {}", target.label()),
+                None => "drag to edge to dock · release to float".to_owned(),
+            };
+            hud::draw_text_argb(&mut panel, &snap_txt, title_x, 7 * s, s, header_cols, GOLD);
         } else {
-            info.title.as_str()
-        };
-        let timing = if info.paused {
-            "paused".to_owned()
-        } else if info.stats.fps >= 1.0 {
-            format!(
-                "{} {:.0}fps {:.1}ms",
-                info.backend,
-                info.stats.fps,
-                info.stats.gpu_ms.unwrap_or(info.stats.cpu_ms)
-            )
-        } else if let Some(ms) = info.frame_ms {
-            format!("{} {:.1}ms", info.backend, ms)
-        } else {
-            info.backend.clone()
-        };
-        let tag = if let Some(prev) = &info.preview_node {
-            format!(" · pv:{prev}")
-        } else if info.pen_active {
-            " · pen".to_owned()
-        } else if let Some(parent_bytes) = session.forked_from() {
-            format!(
-                " · fork:{:02x}{:02x}{:02x}{:02x}",
-                parent_bytes[0], parent_bytes[1], parent_bytes[2], parent_bytes[3]
-            )
-        } else {
-            String::new()
-        };
-        let header_line = format!("{title} · {timing}{tag}");
-        let header_cols = (header_right.saturating_sub(pad_x) / char_w).max(6) as usize;
-        hud::draw_text_argb(
-            &mut panel,
-            &header_line,
-            pad_x,
-            7 * s,
-            s,
-            header_cols,
-            IVORY,
-        );
+            let title = if info.title.is_empty() {
+                session
+                    .graph()
+                    .map(|g| g.name.as_str())
+                    .unwrap_or("entelechy")
+            } else {
+                info.title.as_str()
+            };
+            let timing = if info.paused {
+                "paused".to_owned()
+            } else if info.stats.fps >= 1.0 {
+                format!(
+                    "{} {:.0}fps {:.1}ms",
+                    info.backend,
+                    info.stats.fps,
+                    info.stats.gpu_ms.unwrap_or(info.stats.cpu_ms)
+                )
+            } else if let Some(ms) = info.frame_ms {
+                format!("{} {:.1}ms", info.backend, ms)
+            } else {
+                info.backend.clone()
+            };
+            let tag = if let Some(prev) = &info.preview_node {
+                format!(" · pv:{prev}")
+            } else if info.pen_active {
+                " · pen".to_owned()
+            } else if let Some(parent_bytes) = session.forked_from() {
+                format!(
+                    " · fork:{:02x}{:02x}{:02x}{:02x}",
+                    parent_bytes[0], parent_bytes[1], parent_bytes[2], parent_bytes[3]
+                )
+            } else {
+                String::new()
+            };
+            let header_line = format!("{title} · {timing}{tag}");
+            hud::draw_text_argb(
+                &mut panel,
+                &header_line,
+                title_x,
+                7 * s,
+                s,
+                header_cols,
+                IVORY,
+            );
+        }
 
-        hud::fill_rect_argb(&mut panel, s, header_h, width.saturating_sub(s), s, DIVIDER);
+        // Push HeaderDrag AFTER header buttons so buttons take click priority.
+        self.layout.hits.push((
+            Rect {
+                x: ox + chrome_x,
+                y: oy + top_inset,
+                w: chrome_w,
+                h: header_h.saturating_sub(top_inset),
+            },
+            HitTarget::HeaderDrag,
+        ));
+
+        hud::fill_rect_argb(&mut panel, chrome_x, header_h, chrome_w, s, DIVIDER);
 
         // ---- Tab strip: PARAMS | DEBUG | SESSION ----
         let tab_y = header_h + s;
         let tab_h = 18 * s;
+        hud::fill_rect_argb(&mut panel, chrome_x, tab_y, chrome_w, tab_h, HEADER_BG);
         let param_count = session.graph().map(|g| g.params.len()).unwrap_or(0);
         let session_lbl = if self.protocol_seq > 0 {
             format!("session({})", self.protocol_seq)
@@ -1734,11 +2252,12 @@ impl Inspector {
             (InspectorTab::Debug, "debug".to_owned()),
             (InspectorTab::Session, session_lbl),
         ];
-        let tab_w = width.saturating_sub(s) / 3;
+        let compact_tabs = chrome_w >= 520 * s;
+        let tab_w = if compact_tabs { 116 * s } else { chrome_w / 3 };
         for (idx, (tab, lbl)) in tabs.iter().enumerate() {
-            let tx = s + idx as u32 * tab_w;
-            let tw = if idx == 2 {
-                width.saturating_sub(tx)
+            let tx = chrome_x + idx as u32 * tab_w;
+            let tw = if !compact_tabs && idx == 2 {
+                (chrome_x + chrome_w).saturating_sub(tx)
             } else {
                 tab_w
             };
@@ -1794,19 +2313,17 @@ impl Inspector {
             );
             self.layout.hits.push((rect, HitTarget::Tab(*tab)));
         }
-        hud::fill_rect_argb(
-            &mut panel,
-            s,
-            tab_y + tab_h,
-            width.saturating_sub(s),
-            s,
-            DIVIDER,
-        );
+        hud::fill_rect_argb(&mut panel, chrome_x, tab_y + tab_h, chrome_w, s, DIVIDER);
 
         // ---- Active tab body ----
         let body_y = tab_y + tab_h + s;
         let footer_h = 14 * s;
-        let body_h = height.saturating_sub(body_y + footer_h);
+        let bottom_inset = if visual_dock == InspectorDock::Float {
+            s
+        } else {
+            0
+        };
+        let body_h = height.saturating_sub(body_y + footer_h + bottom_inset);
         match self.tab {
             InspectorTab::Params => {
                 self.render_params_tab(&mut panel, session, ox, oy, body_y, body_h, width, s);
@@ -1822,13 +2339,13 @@ impl Inspector {
         }
 
         // ---- Bottom footer hint strip ----
-        let footer_y = height.saturating_sub(footer_h);
-        hud::fill_rect_argb(&mut panel, s, footer_y, width.saturating_sub(s), s, DIVIDER);
+        let footer_y = height.saturating_sub(footer_h + bottom_inset);
+        hud::fill_rect_argb(&mut panel, chrome_x, footer_y, chrome_w, s, DIVIDER);
         hud::fill_rect_argb(
             &mut panel,
-            s,
+            chrome_x,
             footer_y + s,
-            width.saturating_sub(s),
+            chrome_w,
             footer_h.saturating_sub(s),
             HEADER_BG,
         );
@@ -1837,19 +2354,24 @@ impl Inspector {
                 if self.param_edit.is_some() {
                     "type value · enter apply · esc cancel"
                 } else {
-                    "drag/wheel scrub · click type · shift fine · f12 hide"
+                    "drag/wheel scrub · click type · drag header dock/float"
                 }
             }
-            InspectorTab::Debug => "click node/hotspot · f4 pen · f5 rst · f8 pause · f12",
+            InspectorTab::Debug => "click node/hotspot · drag header dock/float · f12",
             InspectorTab::Session => {
                 if self.cmd_popup_visible() {
                     "enter run · tab/right fill · up/dn pick · esc hide"
                 } else if self.cmd_focused {
                     "type cmd or { json · tab catalog · click ai row · esc"
                 } else {
-                    "click input or ai row · cmd+k focus · f12 hide"
+                    "click input or ai row · drag header dock/float · f12"
                 }
             }
+        };
+        let footer_cols = if visual_dock == InspectorDock::Float {
+            (chrome_w.saturating_sub(pad_x + 14 * s) / char_w).max(8) as usize
+        } else {
+            max_cols
         };
         hud::draw_text_argb(
             &mut panel,
@@ -1857,9 +2379,38 @@ impl Inspector {
             pad_x,
             footer_y + 4 * s,
             s,
-            max_cols,
+            footer_cols,
             MUTED,
         );
+
+        // Subtle diagonal bottom-right resize grip on Float panels.
+        if visual_dock == InspectorDock::Float {
+            let grip_col = if self.panel_resize.is_some() {
+                GOLD
+            } else {
+                BORDER_GOLD
+            };
+            for i in 0..4u32 {
+                hud::fill_rect_argb(
+                    &mut panel,
+                    width.saturating_sub((4 + i * 2) * s),
+                    height.saturating_sub((4 + (3 - i) * 2) * s),
+                    s,
+                    s,
+                    grip_col,
+                );
+            }
+            for i in 0..2u32 {
+                hud::fill_rect_argb(
+                    &mut panel,
+                    width.saturating_sub((4 + i * 2) * s),
+                    height.saturating_sub((4 + (1 - i) * 2) * s),
+                    s,
+                    s,
+                    grip_col,
+                );
+            }
+        }
 
         self.layout.hits.push((drawer_rect, HitTarget::DrawerBody));
         panel
@@ -1881,15 +2432,33 @@ impl Inspector {
         let (cell_w, _) = hud::glyph_cell();
         let char_w = cell_w * s;
         let pad_x = 10 * s;
-        let inner_w = width.saturating_sub(pad_x * 2);
-        let max_cols = (inner_w / char_w).max(12) as usize;
+        let full_w = width.saturating_sub(pad_x * 2);
+        let wide = width >= 560 * s;
+        let col_gap = 12 * s;
+        let left_x = pad_x;
+        let left_w = if wide {
+            full_w.saturating_sub(col_gap) * 52 / 100
+        } else {
+            full_w
+        };
+        let right_x = if wide {
+            left_x + left_w + col_gap
+        } else {
+            pad_x
+        };
+        let right_w = if wide {
+            full_w.saturating_sub(left_w + col_gap)
+        } else {
+            full_w
+        };
+        let left_cols = (left_w / char_w).max(12) as usize;
         let body_bottom = body_y.saturating_add(body_h);
         let mut y = body_y + 5 * s;
 
         // 1. Telemetry summary card (Upgraded F10 frame + GPU/CPU/Wait + Memory).
         let card1_h = 46 * s;
-        hud::fill_rect_argb(panel, pad_x, y, inner_w, card1_h, CARD_BG);
-        hud::stroke_rect_argb(panel, pad_x, y, inner_w, card1_h, s, BORDER_SUBTLE);
+        hud::fill_rect_argb(panel, left_x, y, left_w, card1_h, CARD_BG);
+        hud::stroke_rect_argb(panel, left_x, y, left_w, card1_h, s, BORDER_SUBTLE);
 
         let st = &info.stats;
         let fps_str = if st.fps >= 1.0 {
@@ -1906,10 +2475,10 @@ impl Inspector {
         hud::draw_text_argb(
             panel,
             &format!("{fps_str} · {gpu_str}"),
-            pad_x + 6 * s,
+            left_x + 6 * s,
             y + 5 * s,
             s,
-            max_cols.saturating_sub(2),
+            left_cols.saturating_sub(2),
             GOLD,
         );
 
@@ -1920,10 +2489,10 @@ impl Inspector {
         hud::draw_text_argb(
             panel,
             &timing_row,
-            pad_x + 6 * s,
+            left_x + 6 * s,
             y + 18 * s,
             s,
-            max_cols.saturating_sub(2),
+            left_cols.saturating_sub(2),
             TEXT,
         );
 
@@ -1949,19 +2518,19 @@ impl Inspector {
         hud::draw_text_argb(
             panel,
             &mem_row,
-            pad_x + 6 * s,
+            left_x + 6 * s,
             y + 31 * s,
             s,
-            max_cols.saturating_sub(2),
+            left_cols.saturating_sub(2),
             MUTED,
         );
         y += card1_h + 6 * s;
 
         // 2. GPU Node Hotspots (visual Solar-Gold heat bars!).
-        hud::draw_text_argb(panel, "gpu hotspots", pad_x, y, s, max_cols, GOLD);
+        hud::draw_text_argb(panel, "gpu hotspots", left_x, y, s, left_cols, GOLD);
         if st.between_ms >= 0.01 {
             let bw = format!("gap {:.2}ms", st.between_ms);
-            let bx = pad_x + inner_w.saturating_sub(bw.len() as u32 * char_w);
+            let bx = left_x + left_w.saturating_sub(bw.len() as u32 * char_w);
             hud::draw_text_argb(panel, &bw, bx, y, s, bw.len(), MUTED);
         }
         y += 11 * s;
@@ -1971,10 +2540,10 @@ impl Inspector {
             hud::draw_text_argb(
                 panel,
                 "collecting gpu timestamps...",
-                pad_x + 4 * s,
+                left_x + 4 * s,
                 y,
                 s,
-                max_cols.saturating_sub(1),
+                left_cols.saturating_sub(1),
                 MUTED,
             );
             y += 13 * s;
@@ -1998,9 +2567,9 @@ impl Inspector {
                     break;
                 }
                 let rect = Rect {
-                    x: ox + pad_x,
+                    x: ox + left_x,
                     y: oy + y,
-                    w: inner_w,
+                    w: left_w,
                     h: row_h.saturating_sub(s),
                 };
                 let is_pv = info.preview_node.as_deref() == Some(name.as_str());
@@ -2012,13 +2581,13 @@ impl Inspector {
                 } else {
                     CARD_BG
                 };
-                hud::fill_rect_argb(panel, pad_x, y, inner_w, row_h.saturating_sub(s), bg);
+                hud::fill_rect_argb(panel, left_x, y, left_w, row_h.saturating_sub(s), bg);
                 let frac = (*ms / peak).clamp(0.0, 1.0) as f32;
-                let bar_w = ((inner_w as f32) * frac) as u32;
+                let bar_w = ((left_w as f32) * frac) as u32;
                 if bar_w > 0 {
                     hud::fill_rect_argb(
                         panel,
-                        pad_x,
+                        left_x,
                         y,
                         bar_w,
                         row_h.saturating_sub(s),
@@ -2026,17 +2595,17 @@ impl Inspector {
                     );
                 }
                 if is_pv {
-                    hud::fill_rect_argb(panel, pad_x, y, 2 * s, row_h.saturating_sub(s), GOLD);
+                    hud::fill_rect_argb(panel, left_x, y, 2 * s, row_h.saturating_sub(s), GOLD);
                 }
                 let pct = (*ms / total_gpu * 100.0).clamp(0.0, 100.0);
                 let right = format!("{ms:.2}ms {pct:.0}%");
-                let rx = pad_x + inner_w.saturating_sub(right.len() as u32 * char_w + 4 * s);
+                let rx = left_x + left_w.saturating_sub(right.len() as u32 * char_w + 4 * s);
                 hud::draw_text_argb(panel, &right, rx, y + 2 * s, s, right.len(), IVORY);
-                let ncols = (rx.saturating_sub(pad_x + 8 * s) / char_w).max(4) as usize;
+                let ncols = (rx.saturating_sub(left_x + 8 * s) / char_w).max(4) as usize;
                 hud::draw_text_argb(
                     panel,
                     name,
-                    pad_x + 5 * s,
+                    left_x + 5 * s,
                     y + 2 * s,
                     s,
                     ncols,
@@ -2059,14 +2628,14 @@ impl Inspector {
                 && y + 11 * s <= body_bottom
             {
                 let wtxt = format!("wait bottleneck: {w_node} {w_ms:.2}ms");
-                hud::draw_text_argb(panel, &wtxt, pad_x + 2 * s, y + s, s, max_cols, CRIMSON);
+                hud::draw_text_argb(panel, &wtxt, left_x + 2 * s, y + s, s, left_cols, CRIMSON);
                 y += 11 * s;
             }
         }
-        y += 6 * s;
+        let mut py = if wide { body_y + 5 * s } else { y + 6 * s };
 
-        // 3. Direct Graph Node Preview Picker (upgraded F6 with img/all filter + scrollbar).
-        if y + 20 * s > body_bottom {
+        // 3. Direct Graph Node Preview Picker (side column when wide, stacked when narrow).
+        if py + 20 * s > body_bottom {
             return;
         }
         let mut all_nodes: Vec<(Option<String>, String, entelechy_session::play::PreviewKind)> =
@@ -2108,13 +2677,13 @@ impl Inspector {
             format!("all:{total_nodes}")
         };
         let filter_w = (filter_lbl.len() as u32 * cell_w + 8) * s;
-        let filter_x = pad_x + inner_w.saturating_sub(filter_w);
+        let filter_x = right_x + right_w.saturating_sub(filter_w);
         self.draw_button(
             panel,
             ox,
             oy,
             filter_x,
-            y.saturating_sub(s),
+            py.saturating_sub(s),
             filter_w,
             11 * s,
             &filter_lbl,
@@ -2123,29 +2692,29 @@ impl Inspector {
             HitTarget::TogglePreviewFilter,
         );
         let cur_pv = info.preview_node.as_deref().unwrap_or("output");
-        let hdr_cols = (filter_x.saturating_sub(pad_x + 4 * s) / char_w).max(6) as usize;
+        let hdr_cols = (filter_x.saturating_sub(right_x + 4 * s) / char_w).max(6) as usize;
         hud::draw_text_argb(
             panel,
             &format!("preview · {cur_pv}"),
-            pad_x,
-            y + s,
+            right_x,
+            py + s,
             s,
             hdr_cols,
             GOLD,
         );
-        y += 13 * s;
+        py += 13 * s;
 
         let row_h = 13 * s;
-        let list_y = y;
+        let list_y = py;
         let list_h = body_bottom.saturating_sub(list_y + 2 * s);
         let visible = (list_h / row_h).max(1) as usize;
         self.layout.visible_debug_nodes = visible;
         self.layout.debug_preview_count = items.len();
         let has_sb = items.len() > visible;
         let row_w = if has_sb {
-            inner_w.saturating_sub(7 * s)
+            right_w.saturating_sub(7 * s)
         } else {
-            inner_w
+            right_w
         };
         let start = self
             .debug_preview_scroll
@@ -2155,7 +2724,7 @@ impl Inspector {
                 panel,
                 ox,
                 oy,
-                pad_x + inner_w.saturating_sub(4 * s),
+                right_x + right_w.saturating_sub(4 * s),
                 list_y,
                 list_h,
                 items.len(),
@@ -2169,8 +2738,8 @@ impl Inspector {
         let end = (start + visible).min(items.len());
         for (target_opt, label, kind) in &items[start..end] {
             let rect = Rect {
-                x: ox + pad_x,
-                y: oy + y,
+                x: ox + right_x,
+                y: oy + py,
                 w: row_w,
                 h: row_h.saturating_sub(s),
             };
@@ -2183,9 +2752,9 @@ impl Inspector {
             } else {
                 CARD_BG
             };
-            hud::fill_rect_argb(panel, pad_x, y, row_w, row_h.saturating_sub(s), bg);
+            hud::fill_rect_argb(panel, right_x, py, row_w, row_h.saturating_sub(s), bg);
             if active {
-                hud::fill_rect_argb(panel, pad_x, y, 2 * s, row_h.saturating_sub(s), GOLD);
+                hud::fill_rect_argb(panel, right_x, py, 2 * s, row_h.saturating_sub(s), GOLD);
             }
             let tag = if target_opt.is_none() {
                 "out"
@@ -2203,8 +2772,8 @@ impl Inspector {
                 _ => MUTED,
             };
             if !tag.is_empty() {
-                let tx = pad_x + row_w.saturating_sub(tag_w);
-                hud::draw_text_argb(panel, tag, tx, y + 3 * s, s, tag.len(), tag_ink);
+                let tx = right_x + row_w.saturating_sub(tag_w);
+                hud::draw_text_argb(panel, tag, tx, py + 3 * s, s, tag.len(), tag_ink);
             }
             let ink = if active {
                 GOLD
@@ -2214,11 +2783,11 @@ impl Inspector {
                 TEXT
             };
             let lbl_cols = (row_w.saturating_sub(10 * s + tag_w) / char_w).max(4) as usize;
-            hud::draw_text_argb(panel, label, pad_x + 6 * s, y + 3 * s, s, lbl_cols, ink);
+            hud::draw_text_argb(panel, label, right_x + 6 * s, py + 3 * s, s, lbl_cols, ink);
             self.layout
                 .hits
                 .push((rect, HitTarget::SelectPreviewNode(target_opt.clone())));
-            y += row_h;
+            py += row_h;
         }
     }
 
@@ -3516,6 +4085,74 @@ impl Inspector {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn draw_dock_button(
+        &mut self,
+        panel: &mut hud::Panel,
+        ox: u32,
+        oy: u32,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        mode: InspectorDock,
+        active: bool,
+        s: u32,
+    ) {
+        let rect = Rect {
+            x: ox + x,
+            y: oy + y,
+            w,
+            h,
+        };
+        let hovered = self.hover_pos.is_some_and(|(hx, hy)| rect.contains(hx, hy));
+        let bg = if active {
+            if hovered { ROW_SEL_BG } else { BTN_GOLD_BG }
+        } else if hovered {
+            BTN_HOVER_BG
+        } else {
+            BTN_BG
+        };
+        let border = if active || hovered {
+            BORDER_GOLD
+        } else {
+            BORDER_SUBTLE
+        };
+        let ink = if active {
+            GOLD
+        } else if hovered {
+            IVORY
+        } else {
+            MUTED
+        };
+        hud::fill_rect_argb(panel, x, y, w, h, bg);
+        hud::stroke_rect_argb(panel, x, y, w, h, s, border);
+
+        // Minimalist 7x7 geometric dock icon inside the 13x13 button.
+        let ix = x + 3 * s;
+        let iy = y + 3 * s;
+        let iw = 7 * s;
+        let ih = 7 * s;
+        hud::stroke_rect_argb(panel, ix, iy, iw, ih, s, ink);
+        match mode {
+            InspectorDock::Left => {
+                hud::fill_rect_argb(panel, ix + s, iy + s, 2 * s, 5 * s, ink);
+            }
+            InspectorDock::Bottom => {
+                hud::fill_rect_argb(panel, ix + s, iy + 4 * s, 5 * s, 2 * s, ink);
+            }
+            InspectorDock::Right => {
+                hud::fill_rect_argb(panel, ix + 4 * s, iy + s, 2 * s, 5 * s, ink);
+            }
+            InspectorDock::Float => {
+                hud::fill_rect_argb(panel, ix + 2 * s, iy + 2 * s, 4 * s, 4 * s, bg);
+                hud::stroke_rect_argb(panel, ix + 2 * s, iy + 2 * s, 4 * s, 4 * s, s, ink);
+                hud::fill_rect_argb(panel, ix + 2 * s, iy + 2 * s, 4 * s, s, ink);
+            }
+        }
+        self.layout.hits.push((rect, HitTarget::SetDock(mode)));
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn draw_button(
         &mut self,
         panel: &mut hud::Panel,
@@ -4549,5 +5186,147 @@ mod tests {
         );
         assert!(wrapped.len() >= 3);
         assert!(wrapped[1].starts_with("  "));
+    }
+
+    #[test]
+    fn inspector_supports_dock_buttons_magnetic_header_drag_and_edge_resize() {
+        let mut session = make_param_session();
+        let mut insp = Inspector::default();
+        let info = InspectorFrameInfo {
+            title: "demo".into(),
+            backend: "gpu".into(),
+            ..Default::default()
+        };
+        insp.open_tab(InspectorTab::Debug);
+        assert_eq!(insp.dock(), InspectorDock::Right);
+
+        // 1. Click geometric dock buttons: Left -> Bottom -> Float -> Right.
+        let p_right = insp.render_panel(&session, &info, 1280, 720, 1);
+        assert_eq!(p_right.origin.map(|(x, _)| x + p_right.width), Some(1280));
+        let left_btn = insp
+            .layout
+            .hits
+            .iter()
+            .find_map(|(r, t)| matches!(t, HitTarget::SetDock(InspectorDock::Left)).then_some(*r))
+            .expect("dock left button");
+        assert_eq!(
+            insp.on_mouse_button(
+                (left_btn.x + 4) as f64,
+                (left_btn.y + 4) as f64,
+                true,
+                true,
+                &mut session,
+                &info.protocol,
+            ),
+            InspectorAction::Consumed
+        );
+        assert_eq!(insp.dock(), InspectorDock::Left);
+        let p_left = insp.render_panel(&session, &info, 1280, 720, 1);
+        assert_eq!(p_left.origin, Some((0, 0)));
+
+        let bot_btn = insp
+            .layout
+            .hits
+            .iter()
+            .find_map(|(r, t)| matches!(t, HitTarget::SetDock(InspectorDock::Bottom)).then_some(*r))
+            .expect("dock bottom button");
+        let _ = insp.on_mouse_button(
+            (bot_btn.x + 4) as f64,
+            (bot_btn.y + 4) as f64,
+            true,
+            true,
+            &mut session,
+            &info.protocol,
+        );
+        assert_eq!(insp.dock(), InspectorDock::Bottom);
+        let p_bot = insp.render_panel(&session, &info, 1280, 720, 1);
+        assert_eq!(p_bot.width, 1280);
+        assert_eq!(p_bot.origin.map(|(_, y)| y + p_bot.height), Some(720));
+
+        // Wide Bottom dock splits DEBUG into 2 columns so preview nodes stay clickable.
+        let pv_hit = insp
+            .layout
+            .hits
+            .iter()
+            .find(|(_, t)| matches!(t, HitTarget::SelectPreviewNode(Some(_))));
+        assert!(
+            pv_hit.is_some(),
+            "bottom dock DEBUG keeps preview picker visible"
+        );
+
+        // 2. Dragging header into the middle transitions smoothly to Float.
+        let hdr = insp
+            .layout
+            .hits
+            .iter()
+            .find_map(|(r, t)| matches!(t, HitTarget::HeaderDrag).then_some(*r))
+            .expect("header drag zone");
+        let _ = insp.on_mouse_button(
+            (hdr.x + 40) as f64,
+            (hdr.y + 8) as f64,
+            true,
+            true,
+            &mut session,
+            &info.protocol,
+        );
+        assert_eq!(insp.cursor_hint(), InspectorCursor::Grabbing);
+        let _ = insp.on_cursor_moved(520.0, 220.0, false, &mut session);
+        let _ = insp.on_mouse_button(520.0, 220.0, false, true, &mut session, &info.protocol);
+        assert_eq!(insp.dock(), InspectorDock::Float);
+        let p_float = insp.render_panel(&session, &info, 1280, 720, 1);
+        assert!(p_float.width < 1280 && p_float.height < 720);
+
+        // 3. Dragging header near the right edge magnetically snaps back to Right.
+        let hdr_f = insp
+            .layout
+            .hits
+            .iter()
+            .find_map(|(r, t)| matches!(t, HitTarget::HeaderDrag).then_some(*r))
+            .expect("float header drag zone");
+        let _ = insp.on_mouse_button(
+            (hdr_f.x + 30) as f64,
+            (hdr_f.y + 8) as f64,
+            true,
+            true,
+            &mut session,
+            &info.protocol,
+        );
+        let _ = insp.on_cursor_moved(1265.0, 180.0, false, &mut session);
+        let _ = insp.on_mouse_button(1265.0, 180.0, false, true, &mut session, &info.protocol);
+        assert_eq!(insp.dock(), InspectorDock::Right);
+
+        // 4. Dragging the left resize edge of Right dock widens the drawer cleanly.
+        let p_before = insp.render_panel(&session, &info, 1280, 720, 1);
+        let edge = insp
+            .layout
+            .hits
+            .iter()
+            .find_map(|(r, t)| matches!(t, HitTarget::ResizeEdge(ResizeEdge::Left)).then_some(*r))
+            .expect("right dock left resize edge");
+        let _ = insp.on_mouse_button(
+            (edge.x + 2) as f64,
+            (edge.y + 100) as f64,
+            true,
+            true,
+            &mut session,
+            &info.protocol,
+        );
+        assert_eq!(insp.cursor_hint(), InspectorCursor::ResizeEW);
+        let _ = insp.on_cursor_moved(
+            (edge.x - 80) as f64,
+            (edge.y + 100) as f64,
+            false,
+            &mut session,
+        );
+        let _ = insp.on_mouse_button(
+            (edge.x - 80) as f64,
+            (edge.y + 100) as f64,
+            false,
+            true,
+            &mut session,
+            &info.protocol,
+        );
+        let p_after = insp.render_panel(&session, &info, 1280, 720, 1);
+        assert!(p_after.width > p_before.width + 60);
     }
 }
