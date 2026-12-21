@@ -62,18 +62,16 @@ const BTN_GOLD_BG: u32 = 0xFF2B_220D;
 
 const PEN_SWATCH_RGB: [u32; 4] = [0x00FF_4B5C, 0x00FF_B000, 0x0038_D8FF, 0x003F_E08A];
 
-/// Active tab inside the unified Studio Inspector drawer.
+/// Active tab inside the unified 3-tab Studio Inspector drawer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum InspectorTab {
     /// Live declared scene parameters with direct manipulation.
     #[default]
     Params,
-    /// Upgraded F10 telemetry, GPU node hotspots, VRAM, Preview picker, Pen & Stage controls.
+    /// Upgraded F10 telemetry, clickable GPU node hotspots, VRAM, and F6 Preview picker.
     Debug,
-    /// Live Creation Protocol / MCP connection state & op stream.
-    Protocol,
-    /// Persistent command & JSON protocol console (unified F1).
-    Cmd,
+    /// Unified Human × AI co-creation stream (MCP/Creation Protocol door + live timeline + CMD/JSON input).
+    Session,
 }
 
 impl InspectorTab {
@@ -82,8 +80,7 @@ impl InspectorTab {
         match self {
             Self::Params => "params",
             Self::Debug => "debug",
-            Self::Protocol => "proto",
-            Self::Cmd => "cmd",
+            Self::Session => "session",
         }
     }
 
@@ -92,8 +89,8 @@ impl InspectorTab {
         match raw.trim().to_ascii_lowercase().as_str() {
             "param" | "params" | "p" => Some(Self::Params),
             "debug" | "dbg" | "hud" | "f10" | "perf" | "d" => Some(Self::Debug),
-            "proto" | "protocol" | "mcp" | "serve" => Some(Self::Protocol),
-            "cmd" | "console" | "cli" | "c" => Some(Self::Cmd),
+            "session" | "live" | "proto" | "protocol" | "mcp" | "serve" | "cmd" | "console"
+            | "cli" | "s" | "c" => Some(Self::Session),
             _ => None,
         }
     }
@@ -155,6 +152,12 @@ pub enum ConsoleLineKind {
 struct ConsoleLine {
     kind: ConsoleLineKind,
     text: String,
+}
+
+#[derive(Clone, Debug)]
+enum StreamEntry {
+    Console(ConsoleLine),
+    Protocol(ProtocolEvent),
 }
 
 /// Per-frame runtime context passed into [`Inspector::render_panel`].
@@ -235,8 +238,7 @@ impl Rect {
 enum ScrollKind {
     Params,
     DebugNodes,
-    Protocol,
-    CmdLog,
+    SessionStream,
     CmdSuggestions,
 }
 
@@ -270,7 +272,6 @@ enum HitTarget {
     SelectPreviewNode(Option<String>),
     StartServe,
     CopyMcp,
-    ClearProtocol,
     SelectProtocolEvent(u64),
     CopyProtocolEvent(u64),
     ParamToggleBool(String),
@@ -300,7 +301,6 @@ struct InspectorLayout {
     visible_param_rows: usize,
     visible_debug_nodes: usize,
     debug_preview_count: usize,
-    visible_protocol_rows: usize,
     visible_cmd_lines: usize,
     total_cmd_visual_lines: usize,
     visible_cmd_suggestions: usize,
@@ -351,14 +351,13 @@ pub struct Inspector {
     // Debug tab state
     debug_preview_scroll: usize,
     debug_preview_images_only: bool,
-    // Protocol tab state
+    // Unified Session tab state (AI Protocol + Human Console co-creation stream)
     protocol_events: VecDeque<ProtocolEvent>,
     protocol_seq: u64,
     protocol_ok_count: u64,
     protocol_err_count: u64,
-    protocol_scroll: usize,
     selected_event: Option<u64>,
-    // CMD console tab state
+    stream: VecDeque<StreamEntry>,
     cmd_focused: bool,
     cmd_input: String,
     cmd_cursor: usize,
@@ -376,11 +375,14 @@ pub struct Inspector {
 
 impl Default for Inspector {
     fn default() -> Self {
-        let mut lines = VecDeque::with_capacity(MAX_CONSOLE_LINES);
-        lines.push_back(ConsoleLine {
+        let greeting = ConsoleLine {
             kind: ConsoleLineKind::Info,
-            text: "studio console · type cmd, { json, or press tab for catalog".to_owned(),
-        });
+            text: "human × ai session · type cmd, { json, or press tab".to_owned(),
+        };
+        let mut lines = VecDeque::with_capacity(MAX_CONSOLE_LINES);
+        lines.push_back(greeting.clone());
+        let mut stream = VecDeque::with_capacity(MAX_CONSOLE_LINES + MAX_PROTOCOL_EVENTS);
+        stream.push_back(StreamEntry::Console(greeting));
         Self {
             open: false,
             tab: InspectorTab::Params,
@@ -398,8 +400,8 @@ impl Default for Inspector {
             protocol_seq: 0,
             protocol_ok_count: 0,
             protocol_err_count: 0,
-            protocol_scroll: 0,
             selected_event: None,
+            stream,
             cmd_focused: false,
             cmd_input: String::new(),
             cmd_cursor: 0,
@@ -482,7 +484,7 @@ impl Inspector {
             self.close();
         } else {
             self.open = true;
-            if self.tab == InspectorTab::Cmd {
+            if self.tab == InspectorTab::Session {
                 self.cmd_focused = true;
             }
             self.bump();
@@ -496,7 +498,7 @@ impl Inspector {
         self.tab = tab;
         self.param_edit = None;
         self.scrub = None;
-        self.cmd_focused = tab == InspectorTab::Cmd;
+        self.cmd_focused = tab == InspectorTab::Session;
         self.bump();
     }
 
@@ -568,7 +570,7 @@ impl Inspector {
         self.bump();
     }
 
-    /// Records a completed Creation Protocol operation into the `PROTO` feed.
+    /// Records a completed Creation Protocol operation into the unified `SESSION` stream.
     pub fn push_protocol_event(
         &mut self,
         op: impl Into<String>,
@@ -584,15 +586,23 @@ impl Inspector {
         } else {
             self.protocol_err_count += 1;
         }
+        let from = from.into();
         let ev = ProtocolEvent {
             seq: self.protocol_seq,
             op: op.into(),
-            from: from.into(),
+            from: from.clone(),
             detail: detail.into(),
             ok,
             summary: summary.into(),
             elapsed_ms,
         };
+        if from != "cmd" {
+            self.stream.push_back(StreamEntry::Protocol(ev.clone()));
+            while self.stream.len() > MAX_CONSOLE_LINES + MAX_PROTOCOL_EVENTS {
+                self.stream.pop_front();
+            }
+            self.cmd_scroll_from_bottom = 0;
+        }
         self.protocol_events.push_front(ev);
         while self.protocol_events.len() > MAX_PROTOCOL_EVENTS {
             self.protocol_events.pop_back();
@@ -605,16 +615,21 @@ impl Inspector {
         &self.protocol_events
     }
 
-    /// Appends a line to the persistent `CMD` console output log.
+    /// Appends a line to the unified `SESSION` stream.
     pub fn push_console_line(&mut self, kind: ConsoleLineKind, text: impl Into<String>) {
         let raw = text.into();
         for piece in raw.lines() {
-            self.cmd_lines.push_back(ConsoleLine {
+            let line = ConsoleLine {
                 kind,
                 text: piece.to_owned(),
-            });
+            };
+            self.cmd_lines.push_back(line.clone());
             while self.cmd_lines.len() > MAX_CONSOLE_LINES {
                 self.cmd_lines.pop_front();
+            }
+            self.stream.push_back(StreamEntry::Console(line));
+            while self.stream.len() > MAX_CONSOLE_LINES + MAX_PROTOCOL_EVENTS {
+                self.stream.pop_front();
             }
         }
         self.cmd_scroll_from_bottom = 0;
@@ -768,7 +783,11 @@ impl Inspector {
                 | HitTarget::CmdHelp
                 | HitTarget::CmdClear
                 | HitTarget::CmdLogArea
-                | HitTarget::Scrollbar(ScrollKind::CmdLog | ScrollKind::CmdSuggestions)
+                | HitTarget::SelectProtocolEvent(_)
+                | HitTarget::CopyProtocolEvent(_)
+                | HitTarget::CopyMcp
+                | HitTarget::StartServe
+                | HitTarget::Scrollbar(ScrollKind::SessionStream | ScrollKind::CmdSuggestions)
         ) && self.cmd_focused
         {
             self.cmd_focused = false;
@@ -782,7 +801,7 @@ impl Inspector {
             }
             HitTarget::Tab(tab) => {
                 self.tab = tab;
-                self.cmd_focused = tab == InspectorTab::Cmd;
+                self.cmd_focused = tab == InspectorTab::Session;
                 self.bump();
                 InspectorAction::Consumed
             }
@@ -799,13 +818,6 @@ impl Inspector {
                 Some(cmd) => InspectorAction::CopyAttachCommand(cmd),
                 None => InspectorAction::Consumed,
             },
-            HitTarget::ClearProtocol => {
-                self.protocol_events.clear();
-                self.protocol_scroll = 0;
-                self.selected_event = None;
-                self.bump();
-                InspectorAction::Consumed
-            }
             HitTarget::SelectProtocolEvent(seq) => {
                 self.selected_event = if self.selected_event == Some(seq) {
                     None
@@ -914,6 +926,9 @@ impl Inspector {
             }
             HitTarget::CmdClear => {
                 self.cmd_lines.clear();
+                self.protocol_events.clear();
+                self.stream.clear();
+                self.selected_event = None;
                 self.cmd_scroll_from_bottom = 0;
                 self.cmd_focused = true;
                 self.bump();
@@ -983,8 +998,7 @@ impl Inspector {
         let slot = match drag.kind {
             ScrollKind::Params => &mut self.param_scroll,
             ScrollKind::DebugNodes => &mut self.debug_preview_scroll,
-            ScrollKind::Protocol => &mut self.protocol_scroll,
-            ScrollKind::CmdLog => &mut self.cmd_scroll_from_bottom,
+            ScrollKind::SessionStream => &mut self.cmd_scroll_from_bottom,
             ScrollKind::CmdSuggestions => &mut self.cmd_suggest_scroll,
         };
         if *slot != next {
@@ -1107,17 +1121,7 @@ impl Inspector {
                 }
                 self.bump();
             }
-            InspectorTab::Protocol => {
-                let total = self.protocol_events.len();
-                let max_scroll = total.saturating_sub(self.layout.visible_protocol_rows.max(1));
-                if steps > 0 {
-                    self.protocol_scroll = self.protocol_scroll.saturating_sub(1);
-                } else {
-                    self.protocol_scroll = (self.protocol_scroll + 1).min(max_scroll);
-                }
-                self.bump();
-            }
-            InspectorTab::Cmd => {
+            InspectorTab::Session => {
                 let on_suggestions = self.cmd_popup_visible()
                     && matches!(
                         self.layout.hit_test(ux, uy),
@@ -1136,7 +1140,7 @@ impl Inspector {
                         self.cmd_suggest_scroll = (self.cmd_suggest_scroll + 1).min(max_scroll);
                     }
                 } else {
-                    let total = self.layout.total_cmd_visual_lines.max(self.cmd_lines.len());
+                    let total = self.layout.total_cmd_visual_lines.max(self.stream.len());
                     let max_scroll = total.saturating_sub(self.layout.visible_cmd_lines.max(1));
                     if steps > 0 {
                         self.cmd_scroll_from_bottom =
@@ -1175,6 +1179,8 @@ impl Inspector {
                     self.cmd_catalog_forced = false;
                     self.cmd_popup_dismissed = true;
                     self.cmd_navigated = false;
+                } else if self.selected_event.is_some() {
+                    self.selected_event = None;
                 } else {
                     self.cmd_focused = false;
                 }
@@ -1710,27 +1716,24 @@ impl Inspector {
 
         hud::fill_rect_argb(&mut panel, s, header_h, width.saturating_sub(s), s, DIVIDER);
 
-        // ---- Tab strip: PARAMS | DEBUG | PROTO | CMD ----
+        // ---- Tab strip: PARAMS | DEBUG | SESSION ----
         let tab_y = header_h + s;
         let tab_h = 18 * s;
         let param_count = session.graph().map(|g| g.params.len()).unwrap_or(0);
+        let session_lbl = if self.protocol_seq > 0 {
+            format!("session({})", self.protocol_seq)
+        } else {
+            "session".to_owned()
+        };
         let tabs = [
             (InspectorTab::Params, format!("params({param_count})")),
             (InspectorTab::Debug, "debug".to_owned()),
-            (
-                InspectorTab::Protocol,
-                if info.protocol.serving {
-                    format!("proto({})", self.protocol_events.len())
-                } else {
-                    "proto".to_owned()
-                },
-            ),
-            (InspectorTab::Cmd, "cmd".to_owned()),
+            (InspectorTab::Session, session_lbl),
         ];
-        let tab_w = width.saturating_sub(s) / 4;
+        let tab_w = width.saturating_sub(s) / 3;
         for (idx, (tab, lbl)) in tabs.iter().enumerate() {
             let tx = s + idx as u32 * tab_w;
-            let tw = if idx == 3 {
+            let tw = if idx == 2 {
                 width.saturating_sub(tx)
             } else {
                 tab_w
@@ -1761,8 +1764,14 @@ impl Inspector {
                     GOLD,
                 );
             }
-            let text_w = (lbl.len() as u32 * cell_w * s).min(tw.saturating_sub(4 * s));
-            let text_x = tx + tw.saturating_sub(text_w) / 2;
+            let show_dot = *tab == InspectorTab::Session && info.protocol.serving;
+            let dot_w = if show_dot { 7 * s } else { 0 };
+            let text_w = (lbl.len() as u32 * cell_w * s).min(tw.saturating_sub(4 * s + dot_w));
+            let total_w = dot_w + text_w;
+            let start_x = tx + tw.saturating_sub(total_w) / 2;
+            if show_dot {
+                hud::fill_rect_argb(&mut panel, start_x, tab_y + 7 * s, 4 * s, 4 * s, EMERALD);
+            }
             let ink = if active {
                 GOLD
             } else if hovered {
@@ -1773,10 +1782,10 @@ impl Inspector {
             hud::draw_text_argb(
                 &mut panel,
                 lbl,
-                text_x,
+                start_x + dot_w,
                 tab_y + 5 * s,
                 s,
-                (tw / char_w).max(3) as usize,
+                (tw.saturating_sub(dot_w) / char_w).max(3) as usize,
                 ink,
             );
             self.layout.hits.push((rect, HitTarget::Tab(*tab)));
@@ -1801,11 +1810,10 @@ impl Inspector {
             InspectorTab::Debug => {
                 self.render_debug_tab(&mut panel, session, info, ox, oy, body_y, body_h, width, s);
             }
-            InspectorTab::Protocol => {
-                self.render_protocol_tab(&mut panel, info, ox, oy, body_y, body_h, width, s);
-            }
-            InspectorTab::Cmd => {
-                self.render_cmd_tab(&mut panel, session, ox, oy, body_y, body_h, width, s);
+            InspectorTab::Session => {
+                self.render_session_tab(
+                    &mut panel, session, info, ox, oy, body_y, body_h, width, s,
+                );
             }
         }
 
@@ -1829,14 +1837,13 @@ impl Inspector {
                 }
             }
             InspectorTab::Debug => "click node/hotspot · f4 pen · f5 rst · f8 pause · f12",
-            InspectorTab::Protocol => "click row inspect · wheel scroll · f12 hide",
-            InspectorTab::Cmd => {
+            InspectorTab::Session => {
                 if self.cmd_popup_visible() {
                     "enter run · tab/right fill · up/dn pick · esc hide"
                 } else if self.cmd_focused {
-                    "type cmd or { json · tab catalog · up hist · esc scene"
+                    "type cmd or { json · tab catalog · click ai row · esc"
                 } else {
-                    "click input to type · cmd+k focus · f12 hide"
+                    "click input or ai row · cmd+k focus · f12 hide"
                 }
             }
         };
@@ -2725,9 +2732,10 @@ impl Inspector {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn render_protocol_tab(
+    fn render_session_tab(
         &mut self,
         panel: &mut hud::Panel,
+        session: &Session,
         info: &InspectorFrameInfo,
         ox: u32,
         oy: u32,
@@ -2740,27 +2748,82 @@ impl Inspector {
         let char_w = cell_w * s;
         let pad_x = 10 * s;
         let inner_w = width.saturating_sub(pad_x * 2);
-        let max_cols = (inner_w / char_w).max(12) as usize;
 
-        let card_y = body_y + 5 * s;
-        let card_h = if info.protocol.serving {
-            46 * s
-        } else {
-            36 * s
-        };
-        hud::fill_rect_argb(panel, pad_x, card_y, inner_w, card_h, CARD_BG);
-        hud::stroke_rect_argb(
-            panel,
-            pad_x,
-            card_y,
-            inner_w,
-            card_h,
-            s,
-            if info.protocol.serving {
-                EMERALD
+        let show_popup = self.cmd_popup_visible();
+        if show_popup {
+            self.cmd_suggestions =
+                crate::cmd::CommandPalette::default().suggest(&self.cmd_input, session);
+            if self.cmd_suggestions.is_empty() {
+                self.cmd_selected = 0;
+                self.cmd_suggest_scroll = 0;
             } else {
-                BORDER_SUBTLE
-            },
+                self.cmd_selected = self.cmd_selected.min(self.cmd_suggestions.len() - 1);
+            }
+        } else {
+            self.cmd_suggestions.clear();
+            self.cmd_selected = 0;
+            self.cmd_suggest_scroll = 0;
+            self.layout.visible_cmd_suggestions = 0;
+        }
+
+        // ---- Top single-row Co-Creation Door toolbar: [● :7788] ... [copy mcp / serve :7788] [?] [clr] ----
+        let bar_y = body_y + 4 * s;
+        let bar_h = 12 * s;
+        let clr_w = (3 * cell_w + 8) * s;
+        let help_w = (cell_w + 8) * s;
+        let clr_x = pad_x + inner_w.saturating_sub(clr_w);
+        let help_x = clr_x.saturating_sub(help_w + 3 * s);
+        self.draw_button(
+            panel,
+            ox,
+            oy,
+            help_x,
+            bar_y,
+            help_w,
+            bar_h,
+            "?",
+            s,
+            false,
+            HitTarget::CmdHelp,
+        );
+        self.draw_button(
+            panel,
+            ox,
+            oy,
+            clr_x,
+            bar_y,
+            clr_w,
+            bar_h,
+            "clr",
+            s,
+            false,
+            HitTarget::CmdClear,
+        );
+
+        let door_btn_right = help_x.saturating_sub(4 * s);
+        let (door_label, door_target) = if info.protocol.serving {
+            if info.protocol.attach_command().is_some() {
+                ("copy mcp", HitTarget::CopyMcp)
+            } else {
+                ("listen", HitTarget::StartServe)
+            }
+        } else {
+            ("serve :7788", HitTarget::StartServe)
+        };
+        let door_w = (door_label.len() as u32 * cell_w + 8) * s;
+        let door_x = door_btn_right.saturating_sub(door_w);
+        self.draw_button(
+            panel,
+            ox,
+            oy,
+            door_x,
+            bar_y,
+            door_w,
+            bar_h,
+            door_label,
+            s,
+            true,
+            door_target,
         );
 
         let dot_col = if info.protocol.serving {
@@ -2768,132 +2831,47 @@ impl Inspector {
         } else {
             MUTED
         };
-        hud::fill_rect_argb(panel, pad_x + 6 * s, card_y + 6 * s, 5 * s, 5 * s, dot_col);
+        hud::fill_rect_argb(panel, pad_x, bar_y + 4 * s, 4 * s, 4 * s, dot_col);
         let status_txt = match &info.protocol.listen_addr {
-            Some(addr) => format!("live · {addr}"),
-            None if info.protocol.serving => "live · stdin/stdout".to_owned(),
-            None => "protocol offline".to_owned(),
+            Some(addr) => {
+                let port = addr.rsplit(':').next().unwrap_or(addr.as_str());
+                if self.protocol_seq > 0 {
+                    format!(":{port} · {}ai", self.protocol_seq)
+                } else {
+                    format!(":{port}")
+                }
+            }
+            None if info.protocol.serving => "stdio".to_owned(),
+            None => "offline".to_owned(),
         };
+        let status_x = pad_x + 8 * s;
+        let status_cols = (door_x.saturating_sub(status_x + 4 * s) / char_w).max(4) as usize;
         hud::draw_text_argb(
             panel,
             &status_txt,
-            pad_x + 15 * s,
-            card_y + 5 * s,
+            status_x,
+            bar_y + 2 * s,
             s,
-            max_cols.saturating_sub(3),
+            status_cols,
             if info.protocol.serving { IVORY } else { MUTED },
         );
 
-        if info.protocol.serving {
-            let mut bx = pad_x + 6 * s;
-            let by = card_y + 16 * s;
-            if let Some(cmd) = info.protocol.attach_command() {
-                let copy_w = (8 * cell_w + 10) * s;
-                self.draw_button(
-                    panel,
-                    ox,
-                    oy,
-                    bx,
-                    by,
-                    copy_w,
-                    12 * s,
-                    "copy mcp",
-                    s,
-                    true,
-                    HitTarget::CopyMcp,
-                );
-                bx += copy_w + 5 * s;
-                let clear_w = (5 * cell_w + 8) * s;
-                self.draw_button(
-                    panel,
-                    ox,
-                    oy,
-                    bx,
-                    by,
-                    clear_w,
-                    12 * s,
-                    "clear",
-                    s,
-                    false,
-                    HitTarget::ClearProtocol,
-                );
-                hud::draw_text_argb(
-                    panel,
-                    &cmd,
-                    pad_x + 6 * s,
-                    card_y + 33 * s,
-                    s,
-                    max_cols.saturating_sub(2),
-                    CYAN,
-                );
-            } else {
-                let start_w = (12 * cell_w + 10) * s;
-                self.draw_button(
-                    panel,
-                    ox,
-                    oy,
-                    bx,
-                    by,
-                    start_w,
-                    12 * s,
-                    "listen :7788",
-                    s,
-                    true,
-                    HitTarget::StartServe,
-                );
-                bx += start_w + 5 * s;
-                let clear_w = (5 * cell_w + 8) * s;
-                self.draw_button(
-                    panel,
-                    ox,
-                    oy,
-                    bx,
-                    by,
-                    clear_w,
-                    12 * s,
-                    "clear",
-                    s,
-                    false,
-                    HitTarget::ClearProtocol,
-                );
-                hud::draw_text_argb(
-                    panel,
-                    "stdio active · click listen for mcp attach",
-                    pad_x + 6 * s,
-                    card_y + 33 * s,
-                    s,
-                    max_cols.saturating_sub(2),
-                    MUTED,
-                );
-            }
+        // ---- Vertical budget: unified stream + optional detail OR typing popup + sticky input ----
+        let input_h = 18 * s;
+        let input_y = body_y + body_h.saturating_sub(input_h + 4 * s);
+        let stream_y = bar_y + bar_h + 4 * s;
+        let avail_h = input_y.saturating_sub(stream_y + 4 * s);
+        let tray_hdr_h = 12 * s;
+        let sug_row_h = 13 * s;
+
+        let popup_active = show_popup && !self.cmd_suggestions.is_empty();
+        let selected_ev = if popup_active {
+            None
         } else {
-            let start_w = (16 * cell_w + 10) * s;
-            self.draw_button(
-                panel,
-                ox,
-                oy,
-                pad_x + 6 * s,
-                card_y + 17 * s,
-                start_w,
-                13 * s,
-                "start serve :7788",
-                s,
-                true,
-                HitTarget::StartServe,
-            );
-        }
-
-        let stats_y = card_y + card_h + 5 * s;
-        let stats_txt = format!(
-            "ops {} · ok {} · err {}",
-            self.protocol_seq, self.protocol_ok_count, self.protocol_err_count
-        );
-        hud::draw_text_argb(panel, &stats_txt, pad_x, stats_y, s, max_cols, MUTED);
-
-        let selected_ev = self
-            .selected_event
-            .and_then(|seq| self.protocol_events.iter().find(|e| e.seq == seq))
-            .cloned();
+            self.selected_event
+                .and_then(|seq| self.protocol_events.iter().find(|e| e.seq == seq))
+                .cloned()
+        };
         let detail_cols = (inner_w.saturating_sub(10 * s) / char_w).max(12) as usize;
         let detail_wrapped: Vec<String> = selected_ev
             .as_ref()
@@ -2913,125 +2891,188 @@ impl Inspector {
         } else {
             0
         };
-        let list_y = stats_y + 12 * s;
-        let list_h = body_y
-            .saturating_add(body_h)
-            .saturating_sub(list_y + detail_h + 2 * s);
-        let row_h = 15 * s;
-        let visible = (list_h / row_h).max(1) as usize;
-        self.layout.visible_protocol_rows = visible;
 
-        if self.protocol_events.is_empty() {
-            hud::draw_text_argb(
-                panel,
-                "waiting for protocol ops...",
-                pad_x,
-                list_y + 6 * s,
-                s,
-                max_cols,
-                MUTED,
-            );
+        let (stream_h, tray_h) = if popup_active {
+            let max_rows = self.cmd_suggestions.len().min(8) as u32;
+            let desired_tray = max_rows * sug_row_h + 4 * s;
+            let max_tray = avail_h.saturating_sub(tray_hdr_h + 36 * s);
+            let th = desired_tray.min(max_tray).max(sug_row_h + 4 * s);
+            let sh = avail_h.saturating_sub(tray_hdr_h + th + 4 * s);
+            (sh, th)
+        } else if detail_h > 0 {
+            let sh = avail_h.saturating_sub(detail_h + 4 * s);
+            (sh, 0)
         } else {
-            let total = self.protocol_events.len();
-            let start = self.protocol_scroll.min(total.saturating_sub(visible));
-            let end = (start + visible).min(total);
-            let has_sb = total > visible;
-            let row_w = if has_sb {
-                inner_w.saturating_sub(7 * s)
-            } else {
-                inner_w
-            };
-            if has_sb {
-                self.draw_scrollbar(
-                    panel,
-                    ox,
-                    oy,
-                    pad_x + inner_w.saturating_sub(4 * s),
-                    list_y,
-                    list_h,
-                    total,
-                    visible,
-                    start,
-                    false,
-                    ScrollKind::Protocol,
-                    s,
-                );
-            }
-            let mut y = list_y;
-            for ev in self.protocol_events.iter().skip(start).take(end - start) {
-                let rect = Rect {
-                    x: ox + pad_x,
-                    y: oy + y,
-                    w: row_w,
-                    h: row_h.saturating_sub(s),
-                };
-                let is_sel = self.selected_event == Some(ev.seq);
-                let hovered = self.hover_pos.is_some_and(|(hx, hy)| rect.contains(hx, hy));
-                let bg = if is_sel {
-                    ROW_SEL_BG
-                } else if hovered {
-                    ROW_HOVER_BG
-                } else if !ev.ok {
-                    CRIMSON_BG
-                } else {
-                    CARD_BG
-                };
-                hud::fill_rect_argb(panel, pad_x, y, row_w, row_h.saturating_sub(s), bg);
-                let dot = if ev.ok { EMERALD } else { CRIMSON };
-                hud::fill_rect_argb(panel, pad_x + 4 * s, y + 5 * s, 4 * s, 4 * s, dot);
+            (avail_h, 0)
+        };
 
-                let right_meta = format!("{} {:.1}ms", short_from(&ev.from), ev.elapsed_ms);
-                let right_w = (right_meta.len() as u32 * char_w).min(row_w / 2);
-                let right_x = pad_x + row_w.saturating_sub(right_w + 4 * s);
-                hud::draw_text_argb(
-                    panel,
-                    &right_meta,
-                    right_x,
-                    y + 4 * s,
-                    s,
-                    right_meta.len(),
-                    MUTED,
-                );
+        // ---- 1. Unified Human × AI Co-Creation Stream ----
+        let row_h = 12 * s;
+        let visible_rows = (stream_h.saturating_sub(4 * s) / row_h).max(1) as usize;
+        self.layout.visible_cmd_lines = visible_rows;
 
-                let left_txt = if ev.detail.is_empty() {
-                    ev.op.clone()
-                } else {
-                    format!("{} {}", ev.op, ev.detail)
-                };
-                let left_x = pad_x + 12 * s;
-                let left_cols = (right_x.saturating_sub(left_x + 4 * s) / char_w).max(4) as usize;
-                hud::draw_text_argb(
-                    panel,
-                    &left_txt,
-                    left_x,
-                    y + 4 * s,
-                    s,
-                    left_cols,
-                    if ev.ok { IVORY } else { CRIMSON },
-                );
-                self.layout
-                    .hits
-                    .push((rect, HitTarget::SelectProtocolEvent(ev.seq)));
-                y += row_h;
-            }
+        hud::fill_rect_argb(panel, pad_x, stream_y, inner_w, stream_h, CARD_BG);
+        hud::stroke_rect_argb(panel, pad_x, stream_y, inner_w, stream_h, s, BORDER_SUBTLE);
+
+        enum VisualStreamRow {
+            Console { kind: ConsoleLineKind, text: String },
+            Protocol(ProtocolEvent),
         }
 
-        if let Some(ev) = selected_ev {
-            let dy = body_y + body_h - detail_h;
-            hud::fill_rect_argb(
+        let text_cols = (inner_w.saturating_sub(14 * s) / char_w).max(8) as usize;
+        let mut visual_rows: Vec<VisualStreamRow> = Vec::with_capacity(self.stream.len());
+        for entry in &self.stream {
+            match entry {
+                StreamEntry::Console(line) => {
+                    for wrapped in wrap_text_cols(&line.text, text_cols, "  ") {
+                        visual_rows.push(VisualStreamRow::Console {
+                            kind: line.kind,
+                            text: wrapped,
+                        });
+                    }
+                }
+                StreamEntry::Protocol(ev) => {
+                    visual_rows.push(VisualStreamRow::Protocol(ev.clone()));
+                }
+            }
+        }
+        let total_rows = visual_rows.len();
+        self.layout.total_cmd_visual_lines = total_rows;
+        let stream_has_sb = total_rows > visible_rows;
+        if stream_has_sb {
+            self.draw_scrollbar(
                 panel,
-                pad_x,
-                dy,
-                inner_w,
-                detail_h.saturating_sub(2 * s),
-                HEADER_BG,
+                ox,
+                oy,
+                pad_x + inner_w.saturating_sub(5 * s),
+                stream_y + 3 * s,
+                stream_h.saturating_sub(6 * s),
+                total_rows,
+                visible_rows,
+                self.cmd_scroll_from_bottom,
+                true,
+                ScrollKind::SessionStream,
+                s,
             );
+        }
+        let row_w = if stream_has_sb {
+            inner_w.saturating_sub(9 * s)
+        } else {
+            inner_w.saturating_sub(2 * s)
+        };
+
+        let row_end = total_rows.saturating_sub(self.cmd_scroll_from_bottom.min(total_rows));
+        let row_start = row_end.saturating_sub(visible_rows);
+        let mut y = stream_y + 2 * s;
+        for row in visual_rows.iter().skip(row_start).take(row_end - row_start) {
+            match row {
+                VisualStreamRow::Console { kind, text } => {
+                    let col = match kind {
+                        ConsoleLineKind::Prompt if text.starts_with('{') => CYAN,
+                        ConsoleLineKind::Prompt => GOLD,
+                        ConsoleLineKind::Info => TEXT,
+                        ConsoleLineKind::Ok => EMERALD,
+                        ConsoleLineKind::Err => CRIMSON,
+                    };
+                    hud::draw_text_argb(panel, text, pad_x + 5 * s, y + 2 * s, s, text_cols, col);
+                }
+                VisualStreamRow::Protocol(ev) => {
+                    let rect = Rect {
+                        x: ox + pad_x + s,
+                        y: oy + y,
+                        w: row_w,
+                        h: row_h.saturating_sub(s),
+                    };
+                    let is_sel = self.selected_event == Some(ev.seq);
+                    let hovered = self.hover_pos.is_some_and(|(hx, hy)| rect.contains(hx, hy));
+                    let bg = if is_sel {
+                        ROW_SEL_BG
+                    } else if hovered {
+                        ROW_HOVER_BG
+                    } else if !ev.ok {
+                        CRIMSON_BG
+                    } else {
+                        HEADER_BG
+                    };
+                    hud::fill_rect_argb(panel, pad_x + s, y, row_w, row_h.saturating_sub(s), bg);
+                    hud::fill_rect_argb(
+                        panel,
+                        pad_x + s,
+                        y,
+                        2 * s,
+                        row_h.saturating_sub(s),
+                        if ev.ok { EMERALD } else { CRIMSON },
+                    );
+                    let badge_x = pad_x + 5 * s;
+                    hud::draw_text_argb(
+                        panel,
+                        "ai",
+                        badge_x,
+                        y + 2 * s,
+                        s,
+                        2,
+                        if ev.ok { CYAN } else { CRIMSON },
+                    );
+
+                    let right_meta = format!("{} {:.1}ms", short_from(&ev.from), ev.elapsed_ms);
+                    let right_w = (right_meta.len() as u32 * char_w).min(row_w / 2);
+                    let right_x = pad_x + s + row_w.saturating_sub(right_w + 3 * s);
+                    hud::draw_text_argb(
+                        panel,
+                        &right_meta,
+                        right_x,
+                        y + 2 * s,
+                        s,
+                        right_meta.len(),
+                        MUTED,
+                    );
+
+                    let left_txt = if ev.detail.is_empty() {
+                        ev.op.clone()
+                    } else {
+                        format!("{} {}", ev.op, ev.detail)
+                    };
+                    let left_x = badge_x + 3 * char_w;
+                    let left_cols =
+                        (right_x.saturating_sub(left_x + 4 * s) / char_w).max(4) as usize;
+                    hud::draw_text_argb(
+                        panel,
+                        &left_txt,
+                        left_x,
+                        y + 2 * s,
+                        s,
+                        left_cols,
+                        if ev.ok { IVORY } else { CRIMSON },
+                    );
+                    self.layout
+                        .hits
+                        .push((rect, HitTarget::SelectProtocolEvent(ev.seq)));
+                }
+            }
+            y += row_h;
+        }
+        let stream_rect = Rect {
+            x: ox + pad_x,
+            y: oy + stream_y,
+            w: if stream_has_sb {
+                inner_w.saturating_sub(8 * s)
+            } else {
+                inner_w
+            },
+            h: stream_h,
+        };
+        self.layout.hits.push((stream_rect, HitTarget::CmdLogArea));
+
+        // ---- 2a. Selected AI Event Detail Card (when inspecting a protocol row) ----
+        if let Some(ev) = selected_ev {
+            let dy = stream_y + stream_h + 4 * s;
+            hud::fill_rect_argb(panel, pad_x, dy, inner_w, detail_h, HEADER_BG);
             hud::stroke_rect_argb(
                 panel,
                 pad_x,
                 dy,
                 inner_w,
-                detail_h.saturating_sub(2 * s),
+                detail_h,
                 s,
                 if ev.ok { BORDER_GOLD } else { CRIMSON },
             );
@@ -3070,171 +3111,11 @@ impl Inspector {
                 ly += 10 * s;
             }
         }
-    }
 
-    #[allow(clippy::too_many_arguments)]
-    fn render_cmd_tab(
-        &mut self,
-        panel: &mut hud::Panel,
-        session: &Session,
-        ox: u32,
-        oy: u32,
-        body_y: u32,
-        body_h: u32,
-        width: u32,
-        s: u32,
-    ) {
-        let (cell_w, _) = hud::glyph_cell();
-        let char_w = cell_w * s;
-        let pad_x = 10 * s;
-        let inner_w = width.saturating_sub(pad_x * 2);
-
-        let show_popup = self.cmd_popup_visible();
-        if show_popup {
-            self.cmd_suggestions =
-                crate::cmd::CommandPalette::default().suggest(&self.cmd_input, session);
-            if self.cmd_suggestions.is_empty() {
-                self.cmd_selected = 0;
-                self.cmd_suggest_scroll = 0;
-            } else {
-                self.cmd_selected = self.cmd_selected.min(self.cmd_suggestions.len() - 1);
-            }
-        } else {
-            self.cmd_suggestions.clear();
-            self.cmd_selected = 0;
-            self.cmd_suggest_scroll = 0;
-            self.layout.visible_cmd_suggestions = 0;
-        }
-
-        // ---- Top console micro-toolbar ----
-        let bar_y = body_y + 4 * s;
-        let clear_w = (5 * cell_w + 8) * s;
-        let help_w = (4 * cell_w + 8) * s;
-        let clear_x = pad_x + inner_w.saturating_sub(clear_w);
-        let help_x = clear_x.saturating_sub(help_w + 4 * s);
-        self.draw_button(
-            panel,
-            ox,
-            oy,
-            help_x,
-            bar_y,
-            help_w,
-            11 * s,
-            "help",
-            s,
-            false,
-            HitTarget::CmdHelp,
-        );
-        self.draw_button(
-            panel,
-            ox,
-            oy,
-            clear_x,
-            bar_y,
-            clear_w,
-            11 * s,
-            "clear",
-            s,
-            false,
-            HitTarget::CmdClear,
-        );
-        let hdr_label = if self.cmd_lines.len() > 1 {
-            format!("console · {}", self.cmd_lines.len())
-        } else {
-            "console · cmd / json".to_owned()
-        };
-        let hint_cols = (help_x.saturating_sub(pad_x + 4 * s) / char_w).max(6) as usize;
-        hud::draw_text_argb(panel, &hdr_label, pad_x, bar_y + 2 * s, s, hint_cols, MUTED);
-
-        // ---- Layout: full-height clean console when idle; auto-sized popup when typing ----
-        let input_h = 18 * s;
-        let input_y = body_y + body_h.saturating_sub(input_h + 4 * s);
-        let log_y = bar_y + 14 * s;
-        let avail_h = input_y.saturating_sub(log_y + 4 * s);
-        let tray_hdr_h = 12 * s;
-        let row_h = 13 * s;
-
-        let popup_active = show_popup && !self.cmd_suggestions.is_empty();
-        let (log_h, tray_h) = if popup_active {
-            let max_rows = self.cmd_suggestions.len().min(8) as u32;
-            let desired_tray = max_rows * row_h + 4 * s;
-            let max_tray = avail_h.saturating_sub(tray_hdr_h + 34 * s);
-            let th = desired_tray.min(max_tray).max(row_h + 4 * s);
-            let lh = avail_h.saturating_sub(tray_hdr_h + th + 4 * s);
-            (lh, th)
-        } else {
-            (avail_h, 0)
-        };
-
-        // ---- 1. Output log (full-height when idle, wrapped cleanly with draggable scrollbar) ----
-        let line_h = 11 * s;
-        let visible_log = (log_h.saturating_sub(4 * s) / line_h).max(1) as usize;
-        self.layout.visible_cmd_lines = visible_log;
-
-        hud::fill_rect_argb(panel, pad_x, log_y, inner_w, log_h, CARD_BG);
-        hud::stroke_rect_argb(panel, pad_x, log_y, inner_w, log_h, s, BORDER_SUBTLE);
-
-        let log_cols = (inner_w.saturating_sub(14 * s) / char_w).max(8) as usize;
-        let mut visual_lines: Vec<(ConsoleLineKind, String)> =
-            Vec::with_capacity(self.cmd_lines.len());
-        for line in &self.cmd_lines {
-            for wrapped in wrap_text_cols(&line.text, log_cols, "  ") {
-                visual_lines.push((line.kind, wrapped));
-            }
-        }
-        let total_log = visual_lines.len();
-        self.layout.total_cmd_visual_lines = total_log;
-        let log_has_sb = total_log > visible_log;
-        if log_has_sb {
-            self.draw_scrollbar(
-                panel,
-                ox,
-                oy,
-                pad_x + inner_w.saturating_sub(5 * s),
-                log_y + 3 * s,
-                log_h.saturating_sub(6 * s),
-                total_log,
-                visible_log,
-                self.cmd_scroll_from_bottom,
-                true,
-                ScrollKind::CmdLog,
-                s,
-            );
-        }
-        let log_rect = Rect {
-            x: ox + pad_x,
-            y: oy + log_y,
-            w: if log_has_sb {
-                inner_w.saturating_sub(8 * s)
-            } else {
-                inner_w
-            },
-            h: log_h,
-        };
-        self.layout.hits.push((log_rect, HitTarget::CmdLogArea));
-
-        let log_end = total_log.saturating_sub(self.cmd_scroll_from_bottom.min(total_log));
-        let log_start = log_end.saturating_sub(visible_log);
-        let mut y = log_y + 3 * s;
-        for (kind, text) in visual_lines
-            .iter()
-            .skip(log_start)
-            .take(log_end - log_start)
-        {
-            let col = match kind {
-                ConsoleLineKind::Prompt => GOLD,
-                ConsoleLineKind::Info => TEXT,
-                ConsoleLineKind::Ok => EMERALD,
-                ConsoleLineKind::Err => CRIMSON,
-            };
-            hud::draw_text_argb(panel, text, pad_x + 4 * s, y, s, log_cols, col);
-            y += line_h;
-        }
-
-        // ---- 2. On-Demand Live Autocomplete Popup (shown while typing or Tab) ----
+        // ---- 2b. On-Demand Live Autocomplete Popup (shown while typing or Tab) ----
         let is_json = self.cmd_input.trim_start().starts_with('{');
         if popup_active {
-            let tray_hdr_y = log_y + log_h + 4 * s;
+            let tray_hdr_y = stream_y + stream_h + 4 * s;
             let trimmed_cmd = self.cmd_input.trim_start_matches(':').trim_start();
             let (tray_title, tray_ink) = if is_json {
                 (
@@ -3291,7 +3172,7 @@ impl Inspector {
                 if is_json { CYAN } else { BORDER_GOLD },
             );
 
-            let visible_sugs = (tray_h.saturating_sub(4 * s) / row_h).max(1) as usize;
+            let visible_sugs = (tray_h.saturating_sub(4 * s) / sug_row_h).max(1) as usize;
             self.layout.visible_cmd_suggestions = visible_sugs;
 
             let total_sugs = self.cmd_suggestions.len();
@@ -3350,7 +3231,7 @@ impl Inspector {
                     x: ox + pad_x + s,
                     y: oy + ry,
                     w: row_inner_w,
-                    h: row_h.saturating_sub(s),
+                    h: sug_row_h.saturating_sub(s),
                 };
                 let is_sel = idx == self.cmd_selected;
                 let hovered = self
@@ -3369,7 +3250,7 @@ impl Inspector {
                         pad_x + s,
                         ry,
                         row_inner_w,
-                        row_h.saturating_sub(s),
+                        sug_row_h.saturating_sub(s),
                         bg,
                     );
                 }
@@ -3379,7 +3260,7 @@ impl Inspector {
                         pad_x + s,
                         ry,
                         2 * s,
-                        row_h.saturating_sub(s),
+                        sug_row_h.saturating_sub(s),
                         if is_json { CYAN } else { GOLD },
                     );
                 }
@@ -3414,7 +3295,7 @@ impl Inspector {
                 self.layout
                     .hits
                     .push((row_rect, HitTarget::CmdSuggestionRow(idx)));
-                ry += row_h;
+                ry += sug_row_h;
             }
         }
 
@@ -4245,7 +4126,7 @@ mod tests {
         let mut pal = crate::cmd::CommandPalette::default();
         let mut insp = Inspector::default();
 
-        insp.open_tab(InspectorTab::Protocol);
+        insp.open_tab(InspectorTab::Session);
         let online = InspectorFrameInfo {
             protocol: ProtocolStatus {
                 serving: true,
@@ -4281,6 +4162,9 @@ mod tests {
         );
         assert_eq!(InspectorTab::parse("debug"), Some(InspectorTab::Debug));
         assert_eq!(InspectorTab::parse("f10"), Some(InspectorTab::Debug));
+        assert_eq!(InspectorTab::parse("session"), Some(InspectorTab::Session));
+        assert_eq!(InspectorTab::parse("proto"), Some(InspectorTab::Session));
+        assert_eq!(InspectorTab::parse("cmd"), Some(InspectorTab::Session));
     }
 
     #[test]
@@ -4294,8 +4178,8 @@ mod tests {
             ..Default::default()
         };
 
-        // Opening CMD keeps the console clean when input is empty (popup hidden).
-        insp.open_tab(InspectorTab::Cmd);
+        // Opening SESSION keeps the stream clean when input is empty (popup hidden).
+        insp.open_tab(InspectorTab::Session);
         assert!(insp.wants_keyboard());
         let _ = insp.render_panel(&session, &info, 1280, 720, 2);
         assert!(!insp.cmd_popup_visible());
@@ -4438,7 +4322,7 @@ mod tests {
             backend: "gpu".into(),
             ..Default::default()
         };
-        insp.open_tab(InspectorTab::Cmd);
+        insp.open_tab(InspectorTab::Session);
         for i in 0..40 {
             insp.push_console_line(ConsoleLineKind::Info, format!("line {i}"));
         }
@@ -4448,8 +4332,8 @@ mod tests {
             .scrollbars
             .iter()
             .copied()
-            .find(|m| m.kind == ScrollKind::CmdLog)
-            .expect("CMD log scrollbar");
+            .find(|m| m.kind == ScrollKind::SessionStream)
+            .expect("SESSION stream scrollbar");
         assert_eq!(insp.cmd_scroll_from_bottom, 0);
         // Click near top of scrollbar track -> jumps scroll toward top of log!
         let click_x = (sb.track.x + sb.track.w / 2) as f64;
@@ -4547,8 +4431,8 @@ mod tests {
             InspectorAction::SelectPreviewNode(Some("n".into()))
         );
 
-        // 3. PROTO multi-line wrapped detail + one-click `[copy]`.
-        insp.open_tab(InspectorTab::Protocol);
+        // 3. Unified SESSION stream interleaves AI protocol rows + multi-line detail + `[copy]`.
+        insp.open_tab(InspectorTab::Session);
         insp.push_protocol_event(
             "status",
             "socket 1",
@@ -4557,14 +4441,36 @@ mod tests {
             "backend=gpu frame=120 nodes=15 world=ent://0123456789abcdef0123456789abcdef0123456789abcdef",
             0.8,
         );
-        insp.selected_event = Some(1);
+        let _ = insp.render_panel(&session, &info, 1280, 720, 2);
+        let ev_row = insp
+            .layout
+            .hits
+            .iter()
+            .find_map(|(r, t)| matches!(t, HitTarget::SelectProtocolEvent(1)).then_some(*r))
+            .expect("ai protocol row in session stream");
+        assert_eq!(
+            insp.on_mouse_button(
+                (ev_row.x + 8) as f64,
+                (ev_row.y + 4) as f64,
+                true,
+                true,
+                &mut session,
+                &info.protocol,
+            ),
+            InspectorAction::Consumed
+        );
+        assert_eq!(insp.selected_event, Some(1));
+        assert!(
+            insp.wants_keyboard(),
+            "clicking AI row keeps session focused"
+        );
         let _ = insp.render_panel(&session, &info, 1280, 720, 2);
         let copy_ev = insp
             .layout
             .hits
             .iter()
             .find_map(|(r, t)| matches!(t, HitTarget::CopyProtocolEvent(1)).then_some(*r))
-            .expect("proto copy detail button");
+            .expect("session detail copy button");
         assert!(matches!(
             insp.on_mouse_button(
                 (copy_ev.x + 4) as f64,

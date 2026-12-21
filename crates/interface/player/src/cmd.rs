@@ -76,7 +76,7 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "inspector",
-        usage: "inspector [params|debug|proto|cmd]",
+        usage: "inspector [params|debug|session]",
         summary: "toggle or jump to the collapsible Studio Inspector drawer (f12)",
     },
     CommandSpec {
@@ -1230,9 +1230,8 @@ impl CommandPalette {
             "inspector" | "studio" => {
                 const TABS: &[(&str, &str)] = &[
                     ("params", "live scene parameters"),
-                    ("debug", "upgraded F10 telemetry, preview, pen & stage"),
-                    ("proto", "live Creation Protocol / MCP stream"),
-                    ("cmd", "persistent command & JSON console"),
+                    ("debug", "upgraded F10 telemetry, hotspots & node preview"),
+                    ("session", "human × AI co-creation stream, MCP door & cmd"),
                 ];
                 TABS.iter()
                     .filter(|(t, _)| t.starts_with(&needle))

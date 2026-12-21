@@ -2362,7 +2362,7 @@ fn main() -> ExitCode {
     if options.serve {
         runner
             .inspector
-            .open_tab(entelechy_player::inspector::InspectorTab::Protocol);
+            .open_tab(entelechy_player::inspector::InspectorTab::Session);
     }
     runner.say();
     runner.run()

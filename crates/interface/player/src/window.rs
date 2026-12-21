@@ -2665,7 +2665,7 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                         self.play.release_all();
                     }
                     self.inspector
-                        .toggle_tab(crate::inspector::InspectorTab::Cmd);
+                        .toggle_tab(crate::inspector::InspectorTab::Session);
                     self.request_ui_redraw();
                     return;
                 }
