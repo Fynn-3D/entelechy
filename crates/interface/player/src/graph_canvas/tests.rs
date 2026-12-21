@@ -1,6 +1,10 @@
-use super::*;
 use std::path::PathBuf;
 use std::sync::Arc;
+
+use entelechy_session::Session;
+use entelechy_session::play::hud;
+
+use super::*;
 
 fn make_graph_session() -> Session {
     use entelechy_session::Store;
@@ -110,6 +114,56 @@ fn lays_out_all_four_visual_modes_all_themes_and_extracts_houdini_node_params() 
         "Soul and Blender themes should paint distinct graph backdrops"
     );
 
+    // L0 Backdrop Cache must NOT rebuild when only hovered/selected/preview/timings change.
+    canvas.set_mode(GraphLayoutMode::Nebula);
+    canvas.render_into(
+        &mut panel,
+        &session,
+        0,
+        0,
+        360,
+        240,
+        1,
+        None,
+        &[],
+        1.25,
+        InspectorTheme::Void,
+    );
+    let rebuilds_after_initial = canvas.backdrop_rebuilds();
+    canvas.set_hovered(Some("sim".into()));
+    canvas.render_into(
+        &mut panel,
+        &session,
+        0,
+        0,
+        360,
+        240,
+        1,
+        Some("sim"),
+        &[("sim".into(), 0.55)],
+        1.30,
+        InspectorTheme::Void,
+    );
+    canvas.select(Some("init".into()));
+    canvas.render_into(
+        &mut panel,
+        &session,
+        0,
+        0,
+        360,
+        240,
+        1,
+        Some("init"),
+        &[("init".into(), 0.21)],
+        1.35,
+        InspectorTheme::Void,
+    );
+    assert_eq!(
+        canvas.backdrop_rebuilds(),
+        rebuilds_after_initial,
+        "hovering, selecting, previewing, and timing refreshes must reuse L0 Backdrop Cache"
+    );
+
     // Houdini node inspection extracts both `node.params` (`gain`) AND `node.domain` (`side`)
     // plus the unbound kernel manifest default (`damp`).
     let detail = canvas
@@ -121,9 +175,14 @@ fn lays_out_all_four_visual_modes_all_themes_and_extracts_houdini_node_params() 
     assert_eq!(detail.gpu_ms, Some(0.42));
     assert!(detail.is_state_holder);
 
-    // Hit-testing a rendered node card finds it, and pan/zoom stay finite.
-    let hit = canvas.hits.first().cloned().expect("rendered node hit");
-    let found = canvas.hit_test_node(hit.rect.0 + 2, hit.rect.1 + 2);
+    // Zero-alloc hit-testing maps panel coords through viewport origin into canvas-local hits.
+    let hit = canvas
+        .local_hits()
+        .first()
+        .cloned()
+        .expect("rendered node hit");
+    let (vx, vy, _, _) = canvas.viewport();
+    let found = canvas.hit_test_node(vx + hit.rect.0 + 2, vy + hit.rect.1 + 2);
     assert_eq!(found.map(|h| h.id.as_str()), Some(hit.id.as_str()));
     canvas.pan_by(24.0, -16.0, 1);
     canvas.zoom_at(180.0, 120.0, 1.0, 1);
@@ -187,7 +246,7 @@ fn lays_out_all_four_visual_modes_all_themes_and_extracts_houdini_node_params() 
         InspectorTheme::Anime,
     );
     assert!(
-        canvas.hits.len() >= 3,
+        canvas.local_hits().len() >= 3,
         "celestial star LOD should keep generous clickable hit rects for every star"
     );
 }

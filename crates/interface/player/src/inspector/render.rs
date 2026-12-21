@@ -59,6 +59,30 @@ impl Inspector {
         self.render_drawer(panel, session, info, win_w, win_h, s);
     }
 
+    /// Fast-path canvas-only repaint: when only the inner `GRAPH` canvas changed
+    /// (pan, zoom, single-node drag, or node hover) while outer chrome, tabs,
+    /// splitter, and parameter pane stayed identical, repaints solely the graph
+    /// viewport in place and returns the tight dirty panel row band `(y0, y1)`
+    /// for partial GPU upload.
+    pub fn render_graph_canvas_only(
+        &mut self,
+        panel: &mut hud::Panel,
+        session: &Session,
+        info: &InspectorFrameInfo,
+    ) -> Option<(u32, u32)> {
+        if !self.open || self.tab != InspectorTab::Graph {
+            return None;
+        }
+        self.graph.render_cached_viewport(
+            panel,
+            session,
+            info.preview_node.as_deref(),
+            &info.stats.busiest_nodes,
+            info.anim_time,
+            self.theme,
+        )
+    }
+
     /// Fast-path 24 Hz living dataflow update: when only `anim_time` changed
     /// on the active `GRAPH` tab, repaints solely the cached graph canvas
     /// animation layer in place without re-rendering chrome, buttons, text, or

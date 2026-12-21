@@ -1,0 +1,1255 @@
+//! 3-tier pixel-cached rendering pipeline for the 4-mode Node Graph canvas:
+//!
+//! - **L0 Backdrop Cache**: bilinear quarter-res nebula glow + parallax
+//!   starfield (or Flow/Seed dot grid), invariant to hover, selection, preview
+//!   flag, AI flash, and GPU timing refreshes.
+//! - **L1 Static Graph Cache**: edges (analytical Bezier for hero wires,
+//!   zero-`sqrt` Xiaolin-Wu fast lines for dense mega-graphs) + cards/stars,
+//!   rebuilt cleanly over L0 via `copy_from_slice`.
+//! - **L2 Dynamic Layer (24 Hz)**: living directional dataflow comets, galaxy
+//!   core & star breathing twinkles, and topmost Star-LOD tooltip pills.
+
+use std::collections::{HashMap, HashSet};
+use std::time::Instant;
+
+use entelechy_session::Session;
+use entelechy_session::play::hud;
+
+use crate::theme::InspectorTheme;
+
+use super::layout::fnv1a_step;
+use super::raster::{
+    ClipRect, accum_nebula_glow, blend_pixel, composite_nebula_backdrop, cubic_intersects_clip,
+    draw_celestial_star, draw_cubic_bezier, draw_cubic_pulse, draw_quad_bezier, draw_quad_pulse,
+    draw_radial_glow, draw_radial_glow_step, fill_clipped_rect, quad_intersects_clip,
+    stroke_clipped_rect,
+};
+use super::{
+    AI_NODE_FLASH, BackdropKey, CachedEdgePulse, CachedStarTooltip, CachedTwinkle, GraphCanvas,
+    GraphHit, GraphLayoutMode, GraphNodeKind, MAX_AMBIENT_PULSES, MAX_AMBIENT_TWINKLES, PulseCurve,
+    StaticLayerKey,
+};
+
+impl GraphCanvas {
+    /// Renders the interactive 4-mode Node Graph into panel-local viewport `(vx, vy, vw, vh)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_into(
+        &mut self,
+        panel: &mut hud::Panel,
+        session: &Session,
+        vx: u32,
+        vy: u32,
+        vw: u32,
+        vh: u32,
+        s: u32,
+        preview_node: Option<&str>,
+        gpu_timings: &[(String, f64)],
+        time_s: f32,
+        theme: InspectorTheme,
+    ) {
+        self.viewport = (vx, vy, vw, vh);
+        if vw < 24 * s || vh < 24 * s {
+            self.static_cache.local_hits.clear();
+            self.invalidate_caches();
+            return;
+        }
+        self.sync_layout(session);
+
+        if self.needs_fit {
+            self.fit_to_viewport(vw, vh, s);
+            self.needs_fit = false;
+        }
+
+        let now = Instant::now();
+        let mut ai_active_count = 0u64;
+        let mut ai_active_sig = 0xcbf2_9ce4_8422_2325u64;
+        for (k, at) in &self.ai_kernel_flash {
+            if now.duration_since(*at) < AI_NODE_FLASH {
+                ai_active_count += 1;
+                for b in k.bytes() {
+                    ai_active_sig = fnv1a_step(ai_active_sig, b);
+                }
+                ai_active_sig = fnv1a_step(ai_active_sig, 0xFF);
+            }
+        }
+        ai_active_sig ^= ai_active_count;
+
+        let star_lod = matches!(self.mode, GraphLayoutMode::Nebula | GraphLayoutMode::Ring)
+            && self.zoom < 0.56;
+        let timings_sig = if star_lod || gpu_timings.is_empty() {
+            0
+        } else {
+            let mut h = 0xcbf2_9ce4_8422_2325u64 ^ (gpu_timings.len() as u64);
+            for (n, ms) in gpu_timings {
+                for b in n.bytes() {
+                    h = fnv1a_step(h, b);
+                }
+                let q = (*ms * 100.0).round() as u32;
+                for b in q.to_le_bytes() {
+                    h = fnv1a_step(h, b);
+                }
+            }
+            h
+        };
+
+        let backdrop = BackdropKey {
+            vw,
+            vh,
+            scale: s,
+            mode: self.mode,
+            theme,
+            layout_sig: self.layout_sig,
+            drag_rev: self.drag_rev,
+            cam_x_bits: self.cam_x.to_bits(),
+            cam_y_bits: self.cam_y.to_bits(),
+            zoom_bits: self.zoom.to_bits(),
+        };
+        let key = StaticLayerKey {
+            backdrop,
+            selected: self.selected.clone(),
+            hovered: self.hovered.clone(),
+            preview_node: preview_node.map(str::to_owned),
+            ai_active_sig,
+            timings_sig,
+        };
+
+        if self.static_cache.key.as_ref() != Some(&key) {
+            self.rebuild_static_layer(vw, vh, s, preview_node, gpu_timings, now, theme, key);
+        }
+
+        self.blit_static_layer(panel, vx, vy);
+        self.render_dynamic_layer(panel, vx, vy, vw, vh, s, time_s);
+    }
+
+    /// Fast-path canvas-only repaint into the last rendered viewport `(vx, vy, vw, vh)`:
+    /// updates L0/L1/L2 in place without re-rendering outer Inspector chrome or
+    /// parameters, returning the dirty panel row band `(y0, y1)` for partial GPU upload.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_cached_viewport(
+        &mut self,
+        panel: &mut hud::Panel,
+        session: &Session,
+        preview_node: Option<&str>,
+        gpu_timings: &[(String, f64)],
+        time_s: f32,
+        theme: InspectorTheme,
+    ) -> Option<(u32, u32)> {
+        let (vx, vy, vw, vh) = self.viewport;
+        let s = self.static_cache.scale.max(1);
+        if vw < 24 * s
+            || vh < 24 * s
+            || vx.saturating_add(vw) > panel.width
+            || vy.saturating_add(vh) > panel.height
+        {
+            return None;
+        }
+        self.render_into(
+            panel,
+            session,
+            vx,
+            vy,
+            vw,
+            vh,
+            s,
+            preview_node,
+            gpu_timings,
+            time_s,
+            theme,
+        );
+        hud::stroke_rect_argb(panel, vx, vy, vw, vh, s, theme.palette().border_subtle);
+        Some((vy, vy.saturating_add(vh).min(panel.height)))
+    }
+
+    /// Fast-path 24 Hz living dataflow update: blits the cached static graph
+    /// backdrop/wires/cards and paints only live comets, star twinkles, and
+    /// topmost tooltips directly into `panel` at the last rendered viewport.
+    /// Returns the dirty panel row band `(y0, y1)` when updated, or `None` if
+    /// no matching static layer cache is resident.
+    pub fn render_animation_only(&self, panel: &mut hud::Panel, time_s: f32) -> Option<(u32, u32)> {
+        self.static_cache.key.as_ref()?;
+        let (vx, vy, vw, vh) = self.viewport;
+        if vw == 0
+            || vh == 0
+            || self.static_cache.panel.width != vw
+            || self.static_cache.panel.height != vh
+            || vx.saturating_add(vw) > panel.width
+            || vy.saturating_add(vh) > panel.height
+        {
+            return None;
+        }
+        let s = self.static_cache.scale.max(1);
+        let pal = self.static_cache.theme.palette();
+        self.blit_static_layer(panel, vx, vy);
+        self.render_dynamic_layer(panel, vx, vy, vw, vh, s, time_s);
+        hud::stroke_rect_argb(panel, vx, vy, vw, vh, s, pal.border_subtle);
+        Some((vy, vy.saturating_add(vh).min(panel.height)))
+    }
+
+    fn blit_static_layer(&self, dst: &mut hud::Panel, vx: u32, vy: u32) {
+        let src = &self.static_cache.panel;
+        if src.width == 0 || src.height == 0 || dst.width == 0 || dst.height == 0 {
+            return;
+        }
+        let w = src.width.min(dst.width.saturating_sub(vx)) as usize;
+        let h = src.height.min(dst.height.saturating_sub(vy)) as usize;
+        if w == 0 || h == 0 {
+            return;
+        }
+        let src_stride = src.width as usize;
+        let dst_stride = dst.width as usize;
+        let vx_us = vx as usize;
+        let vy_us = vy as usize;
+        for row in 0..h {
+            let s0 = row * src_stride;
+            let d0 = (vy_us + row) * dst_stride + vx_us;
+            dst.pixels[d0..d0 + w].copy_from_slice(&src.pixels[s0..s0 + w]);
+        }
+    }
+
+    /// Rebuilds the L0 backdrop cache (dot-grid or quarter-res bilinear nebula
+    /// glow + parallax starfield) only when camera, viewport, layout, or theme changes.
+    fn rebuild_backdrop_layer(
+        &mut self,
+        vw: u32,
+        vh: u32,
+        s: u32,
+        theme: InspectorTheme,
+        bkey: BackdropKey,
+    ) {
+        let pal = theme.palette();
+        let bg = match self.mode {
+            GraphLayoutMode::Flow | GraphLayoutMode::Seed => pal.flow_bg,
+            GraphLayoutMode::Nebula | GraphLayoutMode::Ring => pal.cosmos_bg,
+        };
+        let clip = ClipRect {
+            x0: 0,
+            y0: 0,
+            x1: vw as i32,
+            y1: vh as i32,
+        };
+        let sf = s as f32;
+        let cx = vw as f32 * 0.5;
+        let cy = vh as f32 * 0.5;
+        let eff_scale = (self.zoom * sf).max(0.05);
+        let to_screen = |wx: f32, wy: f32| -> (f32, f32) {
+            (
+                cx + (wx - self.cam_x) * eff_scale,
+                cy + (wy - self.cam_y) * eff_scale,
+            )
+        };
+        self.static_cache.core_glow = None;
+
+        match self.mode {
+            GraphLayoutMode::Flow | GraphLayoutMode::Seed => {
+                hud::reset_panel(
+                    &mut self.static_cache.backdrop_panel,
+                    vw,
+                    vh,
+                    bg,
+                    false,
+                    None,
+                );
+                let panel = &mut self.static_cache.backdrop_panel;
+                let step = (24.0 * eff_scale).max(10.0 * sf);
+                if step >= 8.0 {
+                    let ox = (cx - self.cam_x * eff_scale).rem_euclid(step);
+                    let oy = (cy - self.cam_y * eff_scale).rem_euclid(step);
+                    let mut gx = ox;
+                    while gx < vw as f32 {
+                        let ix = gx as i32;
+                        let mut gy = oy;
+                        while gy < vh as f32 {
+                            blend_pixel(panel, ix, gy as i32, clip, pal.grid_dot);
+                            gy += step;
+                        }
+                        gx += step;
+                    }
+                }
+            }
+            GraphLayoutMode::Nebula | GraphLayoutMode::Ring => {
+                let div: u32 = if s >= 2 { 4 } else { 2 };
+                let nw = vw.div_ceil(div) as usize + 1;
+                let nh = vh.div_ceil(div) as usize + 1;
+                self.static_cache.nebula_acc.resize(nw * nh, [0, 0, 0]);
+                self.static_cache.nebula_acc.fill([0, 0, 0]);
+
+                let (core_x, core_y) = to_screen(0.0, 0.0);
+                let core_r = (210.0 * eff_scale).clamp(64.0 * sf, 280.0 * sf);
+                accum_nebula_glow(
+                    &mut self.static_cache.nebula_acc,
+                    nw,
+                    nh,
+                    div,
+                    core_x,
+                    core_y,
+                    core_r,
+                    pal.core_rgb1,
+                    0.13,
+                );
+                accum_nebula_glow(
+                    &mut self.static_cache.nebula_acc,
+                    nw,
+                    nh,
+                    div,
+                    core_x + core_r * 0.14,
+                    core_y - core_r * 0.1,
+                    core_r * 0.72,
+                    pal.core_rgb2,
+                    0.085,
+                );
+                let pulse_core_r = (core_r * 0.45).min(130.0 * sf);
+                if core_x + pulse_core_r > 0.0
+                    && core_x - pulse_core_r < vw as f32
+                    && core_y + pulse_core_r > 0.0
+                    && core_y - pulse_core_r < vh as f32
+                {
+                    self.static_cache.core_glow = Some((core_x, core_y, pulse_core_r));
+                }
+
+                let stride = (self.items.len() / 16).max(1);
+                for it in self.items.iter().step_by(stride) {
+                    let (sx, sy) = to_screen(it.x + it.w * 0.5, it.y + it.h * 0.5);
+                    let r = (76.0 * eff_scale).clamp(28.0 * sf, 120.0 * sf);
+                    if sx + r < 0.0 || sx - r > vw as f32 || sy + r < 0.0 || sy - r > vh as f32 {
+                        continue;
+                    }
+                    let rgb = match it.kind {
+                        GraphNodeKind::Input => pal.wisp_input,
+                        GraphNodeKind::Output => pal.wisp_output,
+                        GraphNodeKind::Subgraph => pal.wisp_accent,
+                        GraphNodeKind::Node if it.is_image => pal.wisp_image,
+                        GraphNodeKind::Node => pal.wisp_normal,
+                    };
+                    accum_nebula_glow(
+                        &mut self.static_cache.nebula_acc,
+                        nw,
+                        nh,
+                        div,
+                        sx,
+                        sy,
+                        r,
+                        rgb,
+                        0.09,
+                    );
+                }
+
+                composite_nebula_backdrop(
+                    &mut self.static_cache.backdrop_panel,
+                    vw,
+                    vh,
+                    bg,
+                    &self.static_cache.nebula_acc,
+                    nw,
+                    div,
+                );
+
+                // Deterministic parallax starfield.
+                let panel = &mut self.static_cache.backdrop_panel;
+                let px_off = -self.cam_x * eff_scale * 0.12;
+                let py_off = -self.cam_y * eff_scale * 0.12;
+                let cell = 64.0 * sf;
+                let c0x = (-px_off / cell).floor() as i32 - 1;
+                let c1x = ((vw as f32 - px_off) / cell).ceil() as i32 + 1;
+                let c0y = (-py_off / cell).floor() as i32 - 1;
+                let c1y = ((vh as f32 - py_off) / cell).ceil() as i32 + 1;
+                for gx in c0x..=c1x {
+                    for gy in c0y..=c1y {
+                        let h0 = gx
+                            .wrapping_mul(374_761_393)
+                            .wrapping_add(gy.wrapping_mul(668_265_263));
+                        let h1 = (h0 ^ (h0 >> 13)).wrapping_mul(1_274_126_177);
+                        let u = ((h1 ^ (h1 >> 16)) as u32) as f32 / 4_294_967_296.0;
+                        if u > 0.58 {
+                            continue;
+                        }
+                        let hx = ((h1.wrapping_mul(2_246_822_519_u32 as i32) as u32) % 1000) as f32
+                            / 1000.0;
+                        let hy = ((h1.wrapping_mul(3_266_489_917_u32 as i32) as u32) % 1000) as f32
+                            / 1000.0;
+                        let sx = (px_off + (gx as f32 + hx) * cell) as i32;
+                        let sy = (py_off + (gy as f32 + hy) * cell) as i32;
+                        if u < 0.11 {
+                            let halo = pal.star_halo_col;
+                            blend_pixel(panel, sx - 1, sy, clip, halo);
+                            blend_pixel(panel, sx + 1, sy, clip, halo);
+                            blend_pixel(panel, sx, sy - 1, clip, halo);
+                            blend_pixel(panel, sx, sy + 1, clip, halo);
+                            blend_pixel(panel, sx, sy, clip, 0xD200_0000 | pal.star_bg_rgb);
+                        } else {
+                            let alpha = ((0.18 + u * 0.42) * 255.0) as u32;
+                            blend_pixel(panel, sx, sy, clip, (alpha << 24) | pal.star_bg_rgb);
+                        }
+                    }
+                }
+            }
+        }
+        self.static_cache.backdrop_rebuilds = self.static_cache.backdrop_rebuilds.wrapping_add(1);
+        self.static_cache.backdrop_key = Some(bkey);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rebuild_static_layer(
+        &mut self,
+        vw: u32,
+        vh: u32,
+        s: u32,
+        preview_node: Option<&str>,
+        gpu_timings: &[(String, f64)],
+        now: Instant,
+        theme: InspectorTheme,
+        key: StaticLayerKey,
+    ) {
+        // 1. Reuse or rebuild L0 backdrop (zero recompute on hover/select/preview/timings).
+        if self.static_cache.backdrop_key.as_ref() != Some(&key.backdrop) {
+            self.rebuild_backdrop_layer(vw, vh, s, theme, key.backdrop.clone());
+        }
+        let dst = &mut self.static_cache.panel;
+        let src = &self.static_cache.backdrop_panel;
+        dst.width = vw;
+        dst.height = vh;
+        dst.centered = false;
+        dst.origin = None;
+        dst.pixels.resize(src.pixels.len(), 0);
+        dst.pixels.copy_from_slice(&src.pixels);
+
+        let pal = theme.palette();
+        let active_ai_kernels: HashSet<&str> = self
+            .ai_kernel_flash
+            .iter()
+            .filter(|(_, at)| now.duration_since(**at) < AI_NODE_FLASH)
+            .map(|(k, _)| k.as_str())
+            .collect();
+        self.static_cache.local_hits.clear();
+        self.static_cache.pulses.clear();
+        self.static_cache.twinkles.clear();
+        self.static_cache.tooltips.clear();
+        self.static_cache.scale = s;
+        self.static_cache.theme = theme;
+
+        let clip = ClipRect {
+            x0: 0,
+            y0: 0,
+            x1: vw as i32,
+            y1: vh as i32,
+        };
+
+        let sf = s as f32;
+        let cx = vw as f32 * 0.5;
+        let cy = vh as f32 * 0.5;
+        let eff_scale = (self.zoom * sf).max(0.05);
+        let to_screen = |wx: f32, wy: f32| -> (f32, f32) {
+            (
+                cx + (wx - self.cam_x) * eff_scale,
+                cy + (wy - self.cam_y) * eff_scale,
+            )
+        };
+        let panel = &mut self.static_cache.panel;
+
+        if self.items.is_empty() {
+            let msg = "no graph loaded";
+            let (cell_w, _) = hud::glyph_cell();
+            let mw = msg.len() as u32 * cell_w * s;
+            hud::draw_text_argb(
+                panel,
+                msg,
+                vw.saturating_sub(mw) / 2,
+                vh / 2,
+                s,
+                msg.len(),
+                pal.muted,
+            );
+            self.static_cache.text_scale = s;
+            self.static_cache.key = Some(key);
+            return;
+        }
+
+        let focus_id = self.selected.as_deref().or(self.hovered.as_deref());
+        let star_lod = matches!(self.mode, GraphLayoutMode::Nebula | GraphLayoutMode::Ring)
+            && self.zoom < 0.56;
+        let dense_edges = self.edges.len() > 60;
+        let ambient_pulse_stride = (self.edges.len() / MAX_AMBIENT_PULSES).max(1);
+
+        // 2. Anti-aliased Bezier edges + cache visible edge curves for 24 Hz living pulses.
+        for (edge_idx, e) in self.edges.iter().enumerate() {
+            let (Some(a), Some(b)) = (self.items.get(e.from_idx), self.items.get(e.to_idx)) else {
+                continue;
+            };
+            let is_in = focus_id == Some(e.to.as_str());
+            let is_out = focus_id == Some(e.from.as_str());
+            let is_connected = is_in || is_out;
+            let ai_edge = (!a.kernel.is_empty() && active_ai_kernels.contains(a.kernel.as_str()))
+                || (!b.kernel.is_empty() && active_ai_kernels.contains(b.kernel.as_str()));
+            let hero_edge = is_connected || e.state || ai_edge;
+
+            let col = if e.state {
+                if is_connected || focus_id.is_none() {
+                    pal.wire_state
+                } else {
+                    pal.wire_state_dim
+                }
+            } else if ai_edge {
+                pal.wire_ai
+            } else if is_in {
+                pal.wire_in
+            } else if is_out {
+                pal.wire_out
+            } else if focus_id.is_some() {
+                pal.wire_dim
+            } else {
+                pal.wire_normal
+            };
+
+            let thickness = if hero_edge || e.count > 1 {
+                (1.4 * sf).max(1.0)
+            } else {
+                (1.0 * sf).max(1.0)
+            };
+            let fast_wire = (dense_edges || star_lod) && !hero_edge;
+
+            let pulse_rgb = if e.state {
+                pal.pulse_state
+            } else if ai_edge {
+                pal.pulse_ai
+            } else if is_in {
+                pal.pulse_in
+            } else if is_out {
+                pal.pulse_out
+            } else {
+                pal.pulse_normal
+            };
+            let show_pulse =
+                hero_edge || (focus_id.is_none() && edge_idx % ambient_pulse_stride == 0);
+            let pulse_speed = if ai_edge {
+                0.92
+            } else if is_connected {
+                0.62
+            } else if e.state {
+                0.44
+            } else {
+                0.30
+            };
+            let dual_pulse = is_connected || ai_edge;
+            let pulse_bright = if is_connected || ai_edge {
+                1.0
+            } else if e.state {
+                0.85
+            } else {
+                0.56
+            };
+
+            if e.from_idx == e.to_idx {
+                let (p0, c1, c2, p3) = if self.mode == GraphLayoutMode::Seed {
+                    let (x1, y1) = to_screen(a.x + a.w, a.y + a.h * 0.25);
+                    let (x2, y2) = to_screen(a.x + a.w, a.y + a.h * 0.75);
+                    let bow = (24.0 * eff_scale).clamp(10.0 * sf, 38.0 * sf);
+                    (
+                        (x1, y1),
+                        (x1 + bow, y1 - bow * 0.35),
+                        (x2 + bow, y2 + bow * 0.35),
+                        (x2, y2),
+                    )
+                } else {
+                    let (x1, y1) = to_screen(a.x + a.w * 0.72, a.y);
+                    let (x2, y2) = to_screen(a.x + a.w * 0.28, a.y);
+                    let arch = (24.0 * eff_scale).clamp(10.0 * sf, 38.0 * sf);
+                    (
+                        (x1, y1),
+                        (x1 + arch * 0.6, y1 - arch),
+                        (x2 - arch * 0.6, y2 - arch),
+                        (x2, y2),
+                    )
+                };
+                if cubic_intersects_clip(p0, c1, c2, p3, clip, thickness + 6.0 * sf) {
+                    draw_cubic_bezier(panel, clip, p0, c1, c2, p3, col, thickness, true, false);
+                    if show_pulse {
+                        self.static_cache.pulses.push(CachedEdgePulse {
+                            curve: PulseCurve::Cubic(p0, c1, c2, p3),
+                            rgb: pulse_rgb,
+                            bright: pulse_bright,
+                            speed: pulse_speed,
+                            phase: e.phase,
+                            dual: false,
+                        });
+                    }
+                }
+                continue;
+            }
+
+            match self.mode {
+                GraphLayoutMode::Nebula => {
+                    let (ax, ay) = to_screen(a.x + a.w * 0.5, a.y + a.h * 0.5);
+                    let (bx, by) = to_screen(b.x + b.w * 0.5, b.y + b.h * 0.5);
+                    let qx = (ax + bx) * 0.5 + (ay - by) * 0.18;
+                    let qy = (ay + by) * 0.5 + (bx - ax) * 0.18;
+                    if quad_intersects_clip(
+                        (ax, ay),
+                        (qx, qy),
+                        (bx, by),
+                        clip,
+                        thickness + 6.0 * sf,
+                    ) {
+                        draw_quad_bezier(
+                            panel,
+                            clip,
+                            (ax, ay),
+                            (qx, qy),
+                            (bx, by),
+                            col,
+                            thickness,
+                            e.state,
+                            fast_wire,
+                        );
+                        if show_pulse {
+                            self.static_cache.pulses.push(CachedEdgePulse {
+                                curve: PulseCurve::Quad((ax, ay), (qx, qy), (bx, by)),
+                                rgb: pulse_rgb,
+                                bright: pulse_bright,
+                                speed: pulse_speed,
+                                phase: e.phase,
+                                dual: dual_pulse,
+                            });
+                        }
+                    }
+                }
+                GraphLayoutMode::Ring => {
+                    let (ax, ay) = to_screen(a.x + a.w * 0.5, a.y + a.h * 0.5);
+                    let (bx, by) = to_screen(b.x + b.w * 0.5, b.y + b.h * 0.5);
+                    let (ox, oy) = to_screen(0.0, 0.0);
+                    let mx = (ax + bx) * 0.5;
+                    let my = (ay + by) * 0.5;
+                    let qx = ox + (mx - ox) * 0.82;
+                    let qy = oy + (my - oy) * 0.82;
+                    if quad_intersects_clip(
+                        (ax, ay),
+                        (qx, qy),
+                        (bx, by),
+                        clip,
+                        thickness + 6.0 * sf,
+                    ) {
+                        draw_quad_bezier(
+                            panel,
+                            clip,
+                            (ax, ay),
+                            (qx, qy),
+                            (bx, by),
+                            col,
+                            thickness,
+                            e.state,
+                            fast_wire,
+                        );
+                        if show_pulse {
+                            self.static_cache.pulses.push(CachedEdgePulse {
+                                curve: PulseCurve::Quad((ax, ay), (qx, qy), (bx, by)),
+                                rgb: pulse_rgb,
+                                bright: pulse_bright,
+                                speed: pulse_speed,
+                                phase: e.phase,
+                                dual: dual_pulse,
+                            });
+                        }
+                    }
+                }
+                GraphLayoutMode::Flow => {
+                    let (x1, y1) = to_screen(a.x + a.w, a.y + a.h * 0.5);
+                    let (x2, y2) = to_screen(b.x, b.y + b.h * 0.5);
+                    let ahead = x2 - x1;
+                    let back = ahead <= 6.0 * eff_scale;
+                    let reach = if back {
+                        (56.0 * eff_scale) + ahead.abs() * 0.24
+                    } else {
+                        (28.0 * eff_scale).max(ahead * 0.48)
+                    };
+                    let dip = if back {
+                        (48.0 * eff_scale) + (y2 - y1).abs() * 0.2
+                    } else {
+                        0.0
+                    };
+                    let c1 = (x1 + reach, y1 + dip);
+                    let c2 = (x2 - reach, y2 + dip);
+                    if cubic_intersects_clip((x1, y1), c1, c2, (x2, y2), clip, thickness + 6.0 * sf)
+                    {
+                        draw_cubic_bezier(
+                            panel,
+                            clip,
+                            (x1, y1),
+                            c1,
+                            c2,
+                            (x2, y2),
+                            col,
+                            thickness,
+                            e.state,
+                            fast_wire,
+                        );
+                        if show_pulse {
+                            self.static_cache.pulses.push(CachedEdgePulse {
+                                curve: PulseCurve::Cubic((x1, y1), c1, c2, (x2, y2)),
+                                rgb: pulse_rgb,
+                                bright: pulse_bright,
+                                speed: pulse_speed,
+                                phase: e.phase,
+                                dual: dual_pulse,
+                            });
+                        }
+                    }
+                }
+                GraphLayoutMode::Seed => {
+                    let (x1, y1) = to_screen(a.x + a.w * 0.5, a.y);
+                    let (x2, y2) = to_screen(b.x + b.w * 0.5, b.y + b.h);
+                    let rise = y1 - y2;
+                    let back = rise <= 6.0 * eff_scale;
+                    let (c1, c2) = if back {
+                        let swing = (52.0 * eff_scale) + (x2 - x1).abs() * 0.22 + rise.abs() * 0.16;
+                        let reach = (28.0 * eff_scale).max(rise.abs() * 0.35);
+                        ((x1 + swing, y1 - reach), (x2 + swing, y2 + reach))
+                    } else {
+                        let reach = (22.0 * eff_scale).max(rise * 0.48);
+                        ((x1, y1 - reach), (x2, y2 + reach))
+                    };
+                    if cubic_intersects_clip((x1, y1), c1, c2, (x2, y2), clip, thickness + 6.0 * sf)
+                    {
+                        draw_cubic_bezier(
+                            panel,
+                            clip,
+                            (x1, y1),
+                            c1,
+                            c2,
+                            (x2, y2),
+                            col,
+                            thickness,
+                            e.state,
+                            fast_wire,
+                        );
+                        if show_pulse {
+                            self.static_cache.pulses.push(CachedEdgePulse {
+                                curve: PulseCurve::Cubic((x1, y1), c1, c2, (x2, y2)),
+                                rgb: pulse_rgb,
+                                bright: pulse_bright,
+                                speed: pulse_speed,
+                                phase: e.phase,
+                                dual: dual_pulse,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Node rendering: true celestial stars with diffraction spikes in Star-LOD,
+        // smoothly resolving into crisp labeled cards up close (with O(1) GPU timing lookup).
+        let timings_map: HashMap<&str, f64> = if !star_lod && !gpu_timings.is_empty() {
+            gpu_timings
+                .iter()
+                .map(|(name, ms)| (name.as_str(), *ms))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+        let (cell_w, _) = hud::glyph_cell();
+        let text_scale = if eff_scale >= 1.35 * sf { s } else { s.min(1) };
+        self.static_cache.text_scale = text_scale;
+        let t_char_w = cell_w * text_scale;
+        let twinkle_stride = (self.items.len() / MAX_AMBIENT_TWINKLES).max(1);
+
+        for (item_idx, it) in self.items.iter().enumerate() {
+            let (sx0, sy0) = to_screen(it.x, it.y);
+            let sw = (it.w * eff_scale).max(10.0 * sf);
+            let sh = (it.h * eff_scale).max(10.0 * sf);
+            let star_cx = sx0 + sw * 0.5;
+            let star_cy = sy0 + sh * 0.5;
+
+            let is_sel = self.selected.as_deref() == Some(it.id.as_str());
+            let is_hov = self.hovered.as_deref() == Some(it.id.as_str());
+            let is_pv = preview_node == Some(it.id.as_str());
+            let is_ai = !it.kernel.is_empty() && active_ai_kernels.contains(it.kernel.as_str());
+
+            let accent = if is_sel || is_ai {
+                pal.accent
+            } else if is_pv {
+                pal.ok
+            } else {
+                match it.kind {
+                    GraphNodeKind::Input => pal.node_input,
+                    GraphNodeKind::Output => pal.node_output,
+                    GraphNodeKind::Subgraph => pal.accent,
+                    GraphNodeKind::Node => pal.node_normal,
+                }
+            };
+
+            if star_lod {
+                let major = is_sel
+                    || is_hov
+                    || is_pv
+                    || is_ai
+                    || it.has_memory
+                    || matches!(it.kind, GraphNodeKind::Output | GraphNodeKind::Subgraph);
+                let base_r =
+                    ((3.4 + (self.zoom / 0.56) * 2.2) * sf) * if major { 1.28 } else { 1.0 };
+                let hit_half = (base_r * 2.2).max(9.0 * sf).round() as i32;
+                let hx0 = (star_cx.round() as i32 - hit_half).max(clip.x0);
+                let hy0 = (star_cy.round() as i32 - hit_half).max(clip.y0);
+                let hx1 = (star_cx.round() as i32 + hit_half).min(clip.x1);
+                let hy1 = (star_cy.round() as i32 + hit_half).min(clip.y1);
+                if hx1 <= hx0 || hy1 <= hy0 {
+                    continue;
+                }
+                self.static_cache.local_hits.push(GraphHit {
+                    id: it.id.clone(),
+                    kind: it.kind,
+                    rect: (
+                        hx0 as u32,
+                        hy0 as u32,
+                        (hx1 - hx0) as u32,
+                        (hy1 - hy0) as u32,
+                    ),
+                });
+
+                let rgb = (
+                    ((accent >> 16) & 0xFF) as u8,
+                    ((accent >> 8) & 0xFF) as u8,
+                    (accent & 0xFF) as u8,
+                );
+                let focused = is_sel || is_hov || is_pv || is_ai;
+                draw_celestial_star(
+                    panel, clip, star_cx, star_cy, base_r, rgb, focused, major, 0.92, sf,
+                );
+                if focused || major || item_idx % twinkle_stride == 0 {
+                    self.static_cache.twinkles.push(CachedTwinkle {
+                        x: star_cx,
+                        y: star_cy,
+                        radius: (base_r * if focused { 3.2 } else { 2.4 }).max(7.0 * sf),
+                        rgb,
+                        intensity: if focused {
+                            0.24
+                        } else if major {
+                            0.16
+                        } else {
+                            0.11
+                        },
+                        phase: it.phase,
+                        speed: 1.9,
+                    });
+                }
+
+                if is_hov || is_sel || is_ai {
+                    let lbl_col = if is_sel || is_ai {
+                        pal.accent
+                    } else {
+                        pal.ivory
+                    };
+                    let border_col = if is_sel || is_ai {
+                        pal.accent
+                    } else if is_pv {
+                        pal.ok
+                    } else {
+                        accent
+                    };
+                    self.static_cache.tooltips.push(CachedStarTooltip {
+                        cx: star_cx,
+                        cy: star_cy,
+                        base_r,
+                        label: it.label.clone(),
+                        lbl_col,
+                        border_col,
+                    });
+                }
+                continue;
+            }
+
+            let rx0 = sx0.round() as i32;
+            let ry0 = sy0.round() as i32;
+            let rx1 = (sx0 + sw).round() as i32;
+            let ry1 = (sy0 + sh).round() as i32;
+            if rx1 <= clip.x0 || rx0 >= clip.x1 || ry1 <= clip.y0 || ry0 >= clip.y1 {
+                continue;
+            }
+
+            let fill = if is_sel {
+                pal.graph_card_sel
+            } else if is_hov {
+                pal.graph_card_hover
+            } else {
+                pal.graph_card_fill
+            };
+
+            let hx0 = rx0.max(clip.x0) as u32;
+            let hy0 = ry0.max(clip.y0) as u32;
+            let hx1 = rx1.min(clip.x1) as u32;
+            let hy1 = ry1.min(clip.y1) as u32;
+            if hx1 > hx0 && hy1 > hy0 {
+                self.static_cache.local_hits.push(GraphHit {
+                    id: it.id.clone(),
+                    kind: it.kind,
+                    rect: (hx0, hy0, hx1 - hx0, hy1 - hy0),
+                });
+            }
+
+            if is_sel || is_pv || is_ai || it.has_memory {
+                let glow_rgb = if is_pv && !is_sel {
+                    pal.wisp_image
+                } else {
+                    pal.wisp_accent
+                };
+                let glow_r = (sw.max(sh) * 0.72).max(20.0 * sf);
+                let base_int = if is_sel || is_ai {
+                    0.22
+                } else if is_pv {
+                    0.16
+                } else {
+                    0.09
+                };
+                draw_radial_glow(panel, clip, star_cx, star_cy, glow_r, glow_rgb, base_int);
+                if is_sel || is_pv || is_ai || item_idx % twinkle_stride == 0 {
+                    self.static_cache.twinkles.push(CachedTwinkle {
+                        x: star_cx,
+                        y: star_cy,
+                        radius: glow_r * 0.62,
+                        rgb: glow_rgb,
+                        intensity: base_int * 0.45,
+                        phase: it.phase,
+                        speed: 2.2,
+                    });
+                }
+            }
+
+            // Fill clipped card body + left semantic stripe + border.
+            fill_clipped_rect(panel, clip, rx0, ry0, rx1, ry1, fill);
+            let stripe_w = (2 * s).max(1) as i32;
+            fill_clipped_rect(
+                panel,
+                clip,
+                rx0,
+                ry0,
+                (rx0 + stripe_w).min(rx1),
+                ry1,
+                accent,
+            );
+            let border = if is_sel || is_pv || is_ai || is_hov {
+                accent
+            } else {
+                (accent & 0x00FF_FFFF) | 0x6600_0000
+            };
+            stroke_clipped_rect(panel, clip, rx0, ry0, rx1, ry1, s as i32, border);
+
+            // Subtle Houdini-style top/bottom port connector pips in vertical Seed layout.
+            if self.mode == GraphLayoutMode::Seed {
+                let port_w = (4 * s) as i32;
+                let half_h = s as i32;
+                let mid_x = (rx0 + rx1 - port_w) / 2;
+                if it.kind != GraphNodeKind::Input {
+                    fill_clipped_rect(
+                        panel,
+                        clip,
+                        mid_x,
+                        ry1 - half_h,
+                        mid_x + port_w,
+                        ry1 + half_h,
+                        border,
+                    );
+                }
+                if it.kind != GraphNodeKind::Output {
+                    fill_clipped_rect(
+                        panel,
+                        clip,
+                        mid_x,
+                        ry0 - half_h,
+                        mid_x + port_w,
+                        ry0 + half_h,
+                        accent,
+                    );
+                }
+            }
+
+            // Tiny status indicator pips on top-right corner (pv = ok, state <~ = accent).
+            let mut pip_x = rx1 - (5 * s) as i32;
+            let pip_y = ry0 + (4 * s) as i32;
+            let pip_sz = (3 * s) as i32;
+            if is_pv && pip_x > rx0 + stripe_w {
+                fill_clipped_rect(
+                    panel,
+                    clip,
+                    pip_x,
+                    pip_y,
+                    pip_x + pip_sz,
+                    pip_y + pip_sz,
+                    pal.ok,
+                );
+                pip_x -= (5 * s) as i32;
+            }
+            if it.has_memory && pip_x > rx0 + stripe_w {
+                fill_clipped_rect(
+                    panel,
+                    clip,
+                    pip_x,
+                    pip_y,
+                    pip_x + pip_sz,
+                    pip_y + pip_sz,
+                    pal.accent,
+                );
+                pip_x -= (5 * s) as i32;
+            }
+            if it.is_image && it.kind == GraphNodeKind::Node && !is_pv && pip_x > rx0 + stripe_w {
+                fill_clipped_rect(
+                    panel,
+                    clip,
+                    pip_x,
+                    pip_y,
+                    pip_x + pip_sz,
+                    pip_y + pip_sz,
+                    (pal.ok & 0x00FF_FFFF) | 0x9900_0000,
+                );
+            }
+
+            // Text rendering when card is large enough and inside clip bounds.
+            let card_w_u = (rx1 - rx0).max(0) as u32;
+            let card_h_u = (ry1 - ry0).max(0) as u32;
+            let tx_i = rx0 + stripe_w + (3 * s) as i32;
+            let ty1_i = ry0 + (4 * s) as i32;
+            let right_limit = rx1.min(clip.x1) - (3 * s) as i32;
+            if card_w_u >= t_char_w * 3
+                && card_h_u >= 11 * text_scale
+                && tx_i >= clip.x0
+                && right_limit > tx_i + t_char_w as i32
+                && ty1_i >= clip.y0
+                && ty1_i + (8 * text_scale) as i32 <= clip.y1
+            {
+                let tx = tx_i as u32;
+                let avail_cols = ((right_limit - tx_i) as u32 / t_char_w).max(2) as usize;
+                let title_col = if is_sel || is_ai {
+                    pal.accent
+                } else if is_pv || is_hov {
+                    pal.ivory
+                } else {
+                    pal.text
+                };
+                hud::draw_text_argb(
+                    panel,
+                    &it.label,
+                    tx,
+                    ty1_i as u32,
+                    text_scale,
+                    avail_cols,
+                    title_col,
+                );
+                let ty2_i = ry0 + (14 * text_scale) as i32;
+                if card_h_u >= 21 * text_scale
+                    && ty2_i >= clip.y0
+                    && ty2_i + (8 * text_scale) as i32 <= clip.y1
+                {
+                    let sub_col = if is_pv { pal.ok } else { pal.muted };
+                    if let Some(&ms) = timings_map.get(it.id.as_str()) {
+                        let sub_txt = format!("{:.2}ms · {}", ms, it.sub);
+                        hud::draw_text_argb(
+                            panel,
+                            &sub_txt,
+                            tx,
+                            ty2_i as u32,
+                            text_scale,
+                            avail_cols,
+                            sub_col,
+                        );
+                    } else {
+                        hud::draw_text_argb(
+                            panel,
+                            &it.sub,
+                            tx,
+                            ty2_i as u32,
+                            text_scale,
+                            avail_cols,
+                            sub_col,
+                        );
+                    }
+                }
+            }
+        }
+
+        self.static_cache.key = Some(key);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_dynamic_layer(
+        &self,
+        panel: &mut hud::Panel,
+        vx: u32,
+        vy: u32,
+        vw: u32,
+        vh: u32,
+        s: u32,
+        time_s: f32,
+    ) {
+        let pal = self.static_cache.theme.palette();
+        let clip = ClipRect {
+            x0: vx as i32,
+            y0: vy as i32,
+            x1: (vx + vw) as i32,
+            y1: (vy + vh) as i32,
+        };
+        let ox = vx as f32;
+        let oy = vy as f32;
+        let sf = s as f32;
+
+        // 1. Gentle cosmic galaxy core breathing shimmer (coarse block step, <0.03ms).
+        if let Some((cx, cy, core_r)) = self.static_cache.core_glow {
+            let breath = 0.5 + 0.5 * (time_s * 1.35).sin();
+            if breath > 0.05 {
+                draw_radial_glow_step(
+                    panel,
+                    clip,
+                    ox + cx,
+                    oy + cy,
+                    core_r,
+                    pal.core_pulse_rgb,
+                    0.05 * breath,
+                    4,
+                );
+            }
+        }
+
+        // 2. Living directional dataflow pulse comets gliding along visible wires.
+        for p in &self.static_cache.pulses {
+            let pulse_t = (time_s * p.speed + p.phase).rem_euclid(1.0);
+            match p.curve {
+                PulseCurve::Quad(p0, p1, p2) => {
+                    let q0 = (p0.0 + ox, p0.1 + oy);
+                    let q1 = (p1.0 + ox, p1.1 + oy);
+                    let q2 = (p2.0 + ox, p2.1 + oy);
+                    draw_quad_pulse(panel, clip, q0, q1, q2, pulse_t, p.rgb, p.bright, sf);
+                    if p.dual {
+                        draw_quad_pulse(
+                            panel,
+                            clip,
+                            q0,
+                            q1,
+                            q2,
+                            (pulse_t + 0.5).fract(),
+                            p.rgb,
+                            p.bright * 0.82,
+                            sf,
+                        );
+                    }
+                }
+                PulseCurve::Cubic(p0, p1, p2, p3) => {
+                    let c0 = (p0.0 + ox, p0.1 + oy);
+                    let c1 = (p1.0 + ox, p1.1 + oy);
+                    let c2 = (p2.0 + ox, p2.1 + oy);
+                    let c3 = (p3.0 + ox, p3.1 + oy);
+                    draw_cubic_pulse(panel, clip, c0, c1, c2, c3, pulse_t, p.rgb, p.bright, sf);
+                    if p.dual {
+                        draw_cubic_pulse(
+                            panel,
+                            clip,
+                            c0,
+                            c1,
+                            c2,
+                            c3,
+                            (pulse_t + 0.5).fract(),
+                            p.rgb,
+                            p.bright * 0.82,
+                            sf,
+                        );
+                    }
+                }
+            }
+        }
+
+        // 3. Subtle star twinkling & focused-node breathing halo accents.
+        for tw in &self.static_cache.twinkles {
+            let wave = 0.5 + 0.5 * (time_s * tw.speed + tw.phase * std::f32::consts::TAU).sin();
+            let intensity = tw.intensity * wave;
+            if intensity > 0.015 {
+                let step = if tw.radius > 28.0 { 2 } else { 1 };
+                draw_radial_glow_step(
+                    panel,
+                    clip,
+                    ox + tw.x,
+                    oy + tw.y,
+                    tw.radius,
+                    tw.rgb,
+                    intensity,
+                    step,
+                );
+            }
+        }
+
+        // 4. Crisp topmost floating pill badges for hovered/selected/AI stars in Star-LOD.
+        if !self.static_cache.tooltips.is_empty() {
+            let (cell_w, _) = hud::glyph_cell();
+            let text_scale = self.static_cache.text_scale.max(1);
+            let t_char_w = cell_w * text_scale;
+            for tip in &self.static_cache.tooltips {
+                let star_cx = ox + tip.cx;
+                let star_cy = oy + tip.cy;
+                let lbl_cols = tip.label.chars().count().min(20);
+                let pad_h = 4 * text_scale;
+                let pad_v = 2 * text_scale;
+                let lw = lbl_cols as u32 * t_char_w;
+                let pill_w = lw + pad_h * 2;
+                let pill_h = 7 * text_scale + pad_v * 2;
+                let px = (star_cx.round() as i32 - (pill_w / 2) as i32).clamp(
+                    clip.x0 + 2 * s as i32,
+                    (clip.x1 - pill_w as i32 - 2 * s as i32).max(clip.x0),
+                );
+                let mut py = (star_cy + tip.base_r * 1.65 + 4.0 * sf).round() as i32;
+                if py + pill_h as i32 + 2 * s as i32 > clip.y1 {
+                    py = (star_cy - tip.base_r * 1.65 - pill_h as f32 - 4.0 * sf).round() as i32;
+                }
+                if py >= clip.y0 && py + pill_h as i32 <= clip.y1 && px + pill_w as i32 <= clip.x1 {
+                    fill_clipped_rect(
+                        panel,
+                        clip,
+                        px,
+                        py,
+                        px + pill_w as i32,
+                        py + pill_h as i32,
+                        pal.tooltip_bg,
+                    );
+                    stroke_clipped_rect(
+                        panel,
+                        clip,
+                        px,
+                        py,
+                        px + pill_w as i32,
+                        py + pill_h as i32,
+                        text_scale as i32,
+                        (tip.border_col & 0x00FF_FFFF) | 0xCC00_0000,
+                    );
+                    hud::draw_text_argb(
+                        panel,
+                        &tip.label,
+                        (px as u32) + pad_h,
+                        (py as u32) + pad_v,
+                        text_scale,
+                        lbl_cols,
+                        tip.lbl_col,
+                    );
+                }
+            }
+        }
+    }
+
+    fn fit_to_viewport(&mut self, vw: u32, vh: u32, s: u32) {
+        if self.items.is_empty() || vw == 0 || vh == 0 {
+            self.cam_x = 0.0;
+            self.cam_y = 0.0;
+            self.zoom = 1.0;
+            return;
+        }
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for it in &self.items {
+            min_x = min_x.min(it.x);
+            min_y = min_y.min(it.y);
+            max_x = max_x.max(it.x + it.w);
+            max_y = max_y.max(it.y + it.h);
+        }
+        let bw = (max_x - min_x).max(120.0);
+        let bh = (max_y - min_y).max(80.0);
+        let pad = 24.0 * s as f32;
+        let avail_w = (vw as f32 - pad * 2.0).max(40.0) / s.max(1) as f32;
+        let avail_h = (vh as f32 - pad * 2.0).max(40.0) / s.max(1) as f32;
+        self.cam_x = (min_x + max_x) * 0.5;
+        self.cam_y = (min_y + max_y) * 0.5;
+        self.zoom = (avail_w / bw).min(avail_h / bh).clamp(0.32, 1.35);
+    }
+}

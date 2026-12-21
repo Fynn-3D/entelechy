@@ -292,6 +292,12 @@ pub struct WindowRunner<H> {
     /// Timestamp of the last completed game frame evaluation (used to pace
     /// heavy live games during active UI pan/zoom/resize gestures).
     last_game_eval: Option<Instant>,
+    /// Smoothed wall-clock total frame cost including GPU `show()` present wait
+    /// (captures Metal swapchain backpressure missed by CPU submit time alone).
+    last_full_frame_ms: Option<f32>,
+    /// Last seen `inspector.revision()` to distinguish user UI interactions from
+    /// passive 24 Hz graph pulse ticks.
+    last_insp_user_rev: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -324,7 +330,7 @@ struct InspectorStaticKey {
     width: u32,
     height: u32,
     scale: u32,
-    insp_rev: u64,
+    chrome_rev: u64,
     theme: crate::theme::InspectorTheme,
     open: bool,
     paused: bool,
@@ -346,6 +352,7 @@ struct InspectorStaticKey {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct InspectorOverlayKey {
     base: InspectorStaticKey,
+    canvas_rev: u64,
     graph_tick: u64,
 }
 
@@ -516,6 +523,8 @@ impl<H: WindowHooks> WindowRunner<H> {
             inspector_cursor: crate::inspector::InspectorCursor::Default,
             frozen_resize_dims: None,
             last_game_eval: None,
+            last_full_frame_ms: None,
+            last_insp_user_rev: 0,
         }
     }
 
@@ -882,6 +891,8 @@ impl<H: WindowHooks> WindowRunner<H> {
         let view = self.view();
         let cmd_changed = self.refresh_cmd_overlay(view);
         let insp_rev_before = self.inspector_overlay_rev;
+        let insp_user_changed = self.inspector.revision() != self.last_insp_user_rev;
+        self.last_insp_user_rev = self.inspector.revision();
         self.refresh_inspector_overlay(view);
         let insp_changed = self.inspector_overlay_rev != insp_rev_before;
 
@@ -889,11 +900,12 @@ impl<H: WindowHooks> WindowRunner<H> {
         // 1. When maximized on GRAPH and the 3D viewport is 100% occluded (not
         //    replaying, not serving, no active audio), pace invisible scene
         //    ticks to ~4 Hz so mega-graphs pan/zoom at locked display Hz.
-        // 2. During pure UI geometry gestures (graph pan/zoom, dock drag/resize,
-        //    splitter/scrollbar drag — never live parameter scrubbing) alongside
-        //    a heavy (>5 ms) live game, immediately present the cached GPU scene
-        //    image + fresh Inspector overlay between ~12 Hz game frames so UI
-        //    drag never blocks behind multi-node GPU queue latency.
+        // 2. For heavy scenes (large node graphs >=24 nodes, or >4 ms CPU/GPU
+        //    or >8 ms full present frame time including Metal swapchain wait),
+        //    prioritize pure UI geometry gestures (pan/zoom/drag/resize) and
+        //    user UI clicks/hovers immediately on the cached GPU picture
+        //    instead of blocking behind a heavy 3D GPU frame — while keeping
+        //    live parameter scrubbing and idle playback 100% unthrottled.
         if let Some(output) = self.last_output {
             let max_graph_occluded = self.inspector.is_maximized()
                 && self.inspector.active_tab() == crate::inspector::InspectorTab::Graph
@@ -903,13 +915,26 @@ impl<H: WindowHooks> WindowRunner<H> {
                 && self
                     .last_game_eval
                     .is_some_and(|t| t.elapsed() < Duration::from_millis(250));
-            let gesture_ui_priority = (insp_changed || cmd_changed)
+            let node_count = self.session.graph().map_or(0, |g| g.nodes.len());
+            let gpu_ms = self.play.stats_snapshot().gpu_ms.unwrap_or(0.0) as f32;
+            let heavy_scene = node_count >= 24
+                || self.inspector_frame_ms.is_some_and(|ms| ms > 4.0)
+                || self.last_full_frame_ms.is_some_and(|ms| ms > 8.0)
+                || gpu_ms > 4.0;
+            let gesture_ui_priority = heavy_scene
+                && (insp_changed || cmd_changed)
                 && self.inspector.is_ui_gesture_active()
-                && self.inspector_frame_ms.is_some_and(|ms| ms > 5.0)
                 && self
                     .last_game_eval
-                    .is_some_and(|t| t.elapsed() < Duration::from_millis(80));
-            if max_graph_occluded || gesture_ui_priority {
+                    .is_some_and(|t| t.elapsed() < Duration::from_millis(75));
+            let interact_ui_priority = heavy_scene
+                && insp_user_changed
+                && self.inspector.is_open()
+                && !self.inspector.is_param_scrubbing()
+                && self
+                    .last_game_eval
+                    .is_some_and(|t| t.elapsed() < Duration::from_millis(50));
+            if max_graph_occluded || gesture_ui_priority || interact_ui_priority {
                 let (placement, _, _) = self.show(output);
                 if placement.is_some() {
                     self.play.landed(placement, self.last_size);
@@ -945,9 +970,13 @@ impl<H: WindowHooks> WindowRunner<H> {
                 let elapsed_ms = eval_start.elapsed().as_secs_f32() * 1000.0;
                 let now = Instant::now();
                 self.last_game_eval = Some(now);
-                if self
-                    .inspector_ms_tick
-                    .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(250))
+                // Pace header ms badge updates to 1 Hz and freeze during active
+                // UI gestures so minor decimal jitter never busts the 24 Hz
+                // partial-row overlay upload cache.
+                if !self.inspector.is_ui_gesture_active()
+                    && self
+                        .inspector_ms_tick
+                        .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(1))
                 {
                     self.inspector_ms_tick = Some(now);
                     self.inspector_frame_ms = Some(match self.inspector_frame_ms {
@@ -961,6 +990,11 @@ impl<H: WindowHooks> WindowRunner<H> {
                 self.sync_audio_after_frame(view, shown.sound);
                 let presenting = clock();
                 let (placement, path, downloaded) = self.show(shown.picture);
+                let full_ms = eval_start.elapsed().as_secs_f32() * 1000.0;
+                self.last_full_frame_ms = Some(match self.last_full_frame_ms {
+                    Some(prev) => prev * 0.70 + full_ms * 0.30,
+                    None => full_ms,
+                });
                 self.play.placed(
                     placement,
                     self.last_size,
@@ -1445,6 +1479,7 @@ impl<H: WindowHooks> WindowRunner<H> {
         self.inspector_dirty_rows = None;
         self.frozen_resize_dims = None;
         self.last_game_eval = None;
+        self.last_full_frame_ms = None;
         self.inspector.on_scene_switch();
         self.pen_overlay = None;
         self.pen_drag = None;
@@ -1583,7 +1618,7 @@ impl<H: WindowHooks> WindowRunner<H> {
                 width: win_w,
                 height: win_h,
                 scale: scale_px,
-                insp_rev: self.inspector.revision(),
+                chrome_rev: self.inspector.chrome_revision(),
                 theme: self.inspector.theme(),
                 open: self.inspector.is_open(),
                 paused: self.play.paused(),
@@ -1601,6 +1636,7 @@ impl<H: WindowHooks> WindowRunner<H> {
                 overrides_sig,
                 capsule_sig,
             },
+            canvas_rev: self.inspector.canvas_revision(),
             graph_tick,
         };
         if self
@@ -1616,11 +1652,12 @@ impl<H: WindowHooks> WindowRunner<H> {
             clock() as f32
         };
 
-        // Fast-path 24 Hz living dataflow tick: when only `graph_tick` advanced,
-        // update only the cached graph canvas region in place without rebuilding
-        // chrome, text, or parameters, and emit a tight partial GPU row band.
+        // Fast-path 1 (24 Hz living dataflow tick): only `graph_tick` advanced;
+        // update only the cached graph canvas animation layer in place with a
+        // tight partial GPU row band.
         if let Some((prev_key, panel)) = &mut self.inspector_overlay
             && prev_key.base == key.base
+            && prev_key.canvas_rev == key.canvas_rev
             && prev_key.graph_tick != key.graph_tick
             && let Some(dirty) = self.inspector.render_graph_animation_only(panel, anim_time)
         {
@@ -1628,6 +1665,30 @@ impl<H: WindowHooks> WindowRunner<H> {
             self.inspector_overlay_rev = self.inspector_overlay_rev.wrapping_add(1).max(1);
             self.inspector_dirty_rows = Some(dirty);
             return;
+        }
+
+        // Fast-path 2 (pure graph canvas interaction: pan, zoom, node drag, star hover):
+        // outer chrome, tabs, splitter, and parameter pane are untouched; repaint
+        // solely the graph canvas viewport in place and upload only its dirty rows.
+        if let Some((prev_key, panel)) = &mut self.inspector_overlay
+            && prev_key.base == key.base
+            && prev_key.canvas_rev != key.canvas_rev
+        {
+            let info = crate::inspector::InspectorFrameInfo {
+                preview_node: self.play.preview_node().map(ToString::to_string),
+                stats: self.play.stats_snapshot(),
+                anim_time,
+                ..Default::default()
+            };
+            if let Some(dirty) =
+                self.inspector
+                    .render_graph_canvas_only(panel, &self.session, &info)
+            {
+                *prev_key = key;
+                self.inspector_overlay_rev = self.inspector_overlay_rev.wrapping_add(1).max(1);
+                self.inspector_dirty_rows = Some(dirty);
+                return;
+            }
         }
 
         let scene_name = self

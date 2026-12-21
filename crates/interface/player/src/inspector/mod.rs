@@ -6,40 +6,33 @@
 //! upgraded F10 telemetry, and Human × AI co-creation console into one
 //! translucent multi-theme (`soul`, `void`, `anime`, `blender`) glass surface
 //! with zero external GUI dependencies (`0` bytes in standalone
-//! `entelechy-runner`):
-//!
-//! - **GRAPH** (Houdini Network × Parameter Pane): interactive 4-mode visual
-//!   node graph (`nebula`, `ring`, `flow`, `seed`) with left/middle-mouse pan,
-//!   cursor zoom, single-node drag, subgraph folding, AI live pulse, and
-//!   double-click GPU preview flag. Clicking any node scopes the parameter pane
-//!   to that node's bound live parameters, kernel manifest defaults, ports,
-//!   generation, and `[pv]` toggle; clicking empty canvas returns to all
-//!   scene-level parameters.
-//! - **DEBUG** (upgraded F10 + F6): live FPS & CPU/GPU/Wait/Present metrics,
-//!   clickable GPU per-node hotspot bars, Host/GPU VRAM map, and direct Node
-//!   Preview picker with `all`/`img` filter.
-//! - **SESSION** (unified Human × AI co-creation stream): live Creation
-//!   Protocol / MCP door, clickable AI op stream with concrete multi-line
-//!   payloads & code excerpts, and persistent command / raw JSON console with
-//!   on-typing autocomplete and inline ghost completions.
+//! `entelechy-runner`).
 
 mod debug_tab;
 mod graph_tab;
 mod helpers;
 mod input;
+mod keyboard;
 mod render;
 mod session_tab;
 #[cfg(test)]
 mod tests;
+mod types;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
-use entelechy_kernel::Value;
-use entelechy_session::play::hud;
-
 use crate::graph_canvas::{GraphCanvas, GraphLayoutMode};
 pub use crate::theme::InspectorTheme;
+use types::{
+    ConsoleLine, GraphDrag, HitTarget, InspectorLayout, PanelDrag, PanelResize, ParamInlineEdit,
+    Rect, ResizeEdge, ScrollKind, ScrollbarDrag, ScrollbarMetrics, ScrubDrag, SplitterDrag,
+    StreamEntry,
+};
+pub use types::{
+    ConsoleLineKind, InspectorAction, InspectorCursor, InspectorDock, InspectorFrameInfo,
+    InspectorMouseButton, InspectorTab, ProtocolEvent, ProtocolStatus,
+};
 
 const MAX_PROTOCOL_EVENTS: usize = 96;
 const MAX_CONSOLE_LINES: usize = 160;
@@ -48,411 +41,6 @@ const AI_TOUCH_FLASH: Duration = Duration::from_millis(2500);
 const GRAPH_WHEEL_COOLDOWN: Duration = Duration::from_millis(120);
 
 const PEN_SWATCH_RGB: [u32; 4] = [0x00FF_4B5C, 0x00FF_B000, 0x0038_D8FF, 0x003F_E08A];
-
-/// Mouse button classification forwarded from the window loop into [`Inspector::on_mouse_button`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum InspectorMouseButton {
-    /// Primary left mouse button (select, drag node, click controls, scrub params).
-    Left,
-    /// Middle mouse button / scroll-wheel click (pure graph canvas pan anywhere, Houdini/Blender style).
-    Middle,
-    /// Secondary right mouse button.
-    Right,
-}
-
-/// Docking placement of the collapsible Studio Inspector panel.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum InspectorDock {
-    /// Full-height drawer docked to the right edge.
-    Right,
-    /// Full-height drawer docked to the left edge.
-    Left,
-    /// Full-width drawer docked to the bottom edge (default).
-    #[default]
-    Bottom,
-    /// Freely movable, corner-resizable floating panel.
-    Float,
-}
-
-impl InspectorDock {
-    /// Parses a command argument (`right`, `left`, `bottom`, `float`, ...).
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "right" | "r" => Some(Self::Right),
-            "left" | "l" => Some(Self::Left),
-            "bottom" | "bot" | "b" => Some(Self::Bottom),
-            "float" | "floating" | "free" | "window" | "f" => Some(Self::Float),
-            _ => None,
-        }
-    }
-
-    /// Short lowercase label for UI hints and commands.
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Right => "right",
-            Self::Left => "left",
-            Self::Bottom => "bottom",
-            Self::Float => "float",
-        }
-    }
-}
-
-/// Desired OS pointer cursor while hovering or dragging Inspector handles.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum InspectorCursor {
-    /// Normal pointer cursor.
-    #[default]
-    Default,
-    /// Hovering over the draggable Inspector header bar or graph canvas.
-    Grab,
-    /// Actively dragging the Inspector panel or panning/dragging the graph.
-    Grabbing,
-    /// Hovering or dragging a horizontal (left/right) resize edge.
-    ResizeEW,
-    /// Hovering or dragging a vertical (top) resize edge.
-    ResizeNS,
-    /// Hovering or dragging a floating corner resize grip.
-    ResizeNWSE,
-}
-
-/// Active tab inside the unified 3-tab Studio Inspector drawer.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum InspectorTab {
-    /// Houdini-style 4-mode Node Graph (`nebula`, `ring`, `flow`, `seed`) fused
-    /// with contextual node & scene live parameters.
-    #[default]
-    Graph,
-    /// Upgraded F10 telemetry, clickable GPU node hotspots, VRAM, and F6 Preview picker.
-    Debug,
-    /// Unified Human × AI co-creation stream (MCP/Creation Protocol door + live timeline + CMD/JSON input).
-    Session,
-}
-
-impl InspectorTab {
-    /// Short lowercase tab label.
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Graph => "graph",
-            Self::Debug => "debug",
-            Self::Session => "session",
-        }
-    }
-
-    /// Parses a tab name from `:inspector <tab>`.
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "graph" | "nodes" | "node" | "nebula" | "ring" | "flow" | "seed" | "rise" | "up"
-            | "houdini" | "param" | "params" | "g" | "p" => Some(Self::Graph),
-            "debug" | "dbg" | "hud" | "f10" | "perf" | "d" => Some(Self::Debug),
-            "session" | "live" | "proto" | "protocol" | "mcp" | "serve" | "cmd" | "console"
-            | "cli" | "s" | "c" => Some(Self::Session),
-            _ => None,
-        }
-    }
-}
-
-/// Live Creation Protocol / MCP server state displayed in the Inspector.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ProtocolStatus {
-    /// Whether the Creation Protocol server is active (`--serve` or hot-started).
-    pub serving: bool,
-    /// Bound TCP/WebSocket listen address (`127.0.0.1:7788`), when listening.
-    pub listen_addr: Option<String>,
-    /// Whether stdin/stdout JSON-lines serving is active.
-    pub stdio: bool,
-}
-
-impl ProtocolStatus {
-    /// Returns the exact CLI command to attach an MCP client to this Player.
-    pub fn attach_command(&self) -> Option<String> {
-        self.listen_addr
-            .as_ref()
-            .map(|addr| format!("entelechy mcp --attach {addr}"))
-    }
-}
-
-/// One captured Creation Protocol request/response event for the `SESSION` tab.
-#[derive(Clone, Debug)]
-pub struct ProtocolEvent {
-    /// Monotonic event sequence number.
-    pub seq: u64,
-    /// Operation name (`publish`, `compose`, `param`, `frame`, `open`, ...).
-    pub op: String,
-    /// Transport source (`socket 1`, `websocket 2`, `stdin`, `cmd`).
-    pub from: String,
-    /// Short target/argument summary (`sky.ent`, `gain=2.0`, ...).
-    pub detail: String,
-    /// Whether the operation succeeded (`ok`) or returned an error.
-    pub ok: bool,
-    /// Compact human-readable result or error message.
-    pub summary: String,
-    /// Wall-clock duration in milliseconds.
-    pub elapsed_ms: f32,
-}
-
-/// Visual tone for one line in the persistent `SESSION` console log.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ConsoleLineKind {
-    /// User-entered command echo (`: ...`).
-    Prompt,
-    /// Standard informational output line.
-    Info,
-    /// Success confirmation line.
-    Ok,
-    /// Error diagnostic line.
-    Err,
-}
-
-#[derive(Clone, Debug)]
-struct ConsoleLine {
-    kind: ConsoleLineKind,
-    text: String,
-}
-
-#[derive(Clone, Debug)]
-enum StreamEntry {
-    Console(ConsoleLine),
-    Protocol(ProtocolEvent),
-}
-
-/// Per-frame runtime context passed into [`Inspector::render_panel`].
-#[derive(Clone, Debug, Default)]
-pub struct InspectorFrameInfo {
-    /// Short scene or capsule display title.
-    pub title: String,
-    /// Active backend name (`gpu`, `jit`, `cpu`).
-    pub backend: String,
-    /// Smoothed frame time in milliseconds, when available.
-    pub frame_ms: Option<f32>,
-    /// Whether the scene clock is currently paused.
-    pub paused: bool,
-    /// Live Creation Protocol status.
-    pub protocol: ProtocolStatus,
-    /// Upgraded F10 telemetry snapshot (populated while `DEBUG` tab is active).
-    pub stats: hud::StatsSnapshot,
-    /// Currently previewed intermediate graph node, or `None` for final output.
-    pub preview_node: Option<String>,
-    /// Whether Atom Pen annotation mode (`F4`) is armed.
-    pub pen_active: bool,
-    /// Active Atom Pen ink color index (`0=crimson, 1=gold, 2=cyan, 3=emerald`).
-    pub pen_color_idx: u8,
-    /// Active Multiverse branch label.
-    pub stage_branch: String,
-    /// Total live universes in the Multiverse DAG.
-    pub stage_worlds: usize,
-    /// Continuous animation clock in seconds for living dataflow pulses and star breathing.
-    pub anim_time: f32,
-}
-
-/// Host-level action emitted by mouse/keyboard interaction with the Inspector.
-#[derive(Clone, Debug, PartialEq)]
-pub enum InspectorAction {
-    /// Event occurred outside the Inspector; forward normally to the scene.
-    PassThrough,
-    /// Event was consumed inside the Inspector; do not forward to the scene.
-    Consumed,
-    /// Directly preview a specific graph node, or `None` for final output (upgraded `F6`).
-    SelectPreviewNode(Option<String>),
-    /// Fork the currently loaded PQ capsule into an editable live overlay.
-    ForkCapsule,
-    /// Hot-start the local Creation Protocol / MCP listener (`addr` defaults to `127.0.0.1:7788`).
-    StartServe(Option<String>),
-    /// Copy the `entelechy mcp --attach <host:port>` command to the system clipboard.
-    CopyAttachCommand(String),
-    /// Copy arbitrary Inspector text (e.g. a `SESSION` event summary) to the clipboard.
-    CopyText(String),
-    /// Execute a command or raw JSON protocol line entered in the `SESSION` console.
-    SubmitCommand(String),
-    /// A scene parameter was changed directly through the `GRAPH` param pane.
-    ParamChanged {
-        /// Parameter name.
-        name: String,
-        /// Newly committed value.
-        value: Value,
-    },
-    /// All overridden scene parameters were reset to their declared defaults.
-    ParamsReset(usize),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Rect {
-    x: u32,
-    y: u32,
-    w: u32,
-    h: u32,
-}
-
-impl Rect {
-    fn contains(self, px: u32, py: u32) -> bool {
-        px >= self.x
-            && py >= self.y
-            && px < self.x.saturating_add(self.w)
-            && py < self.y.saturating_add(self.h)
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ScrollKind {
-    Params,
-    DebugNodes,
-    SessionStream,
-    CmdSuggestions,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct ScrollbarMetrics {
-    kind: ScrollKind,
-    track: Rect,
-    thumb_y: u32,
-    thumb_h: u32,
-    max_scroll: usize,
-    inverted: bool,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct ScrollbarDrag {
-    kind: ScrollKind,
-    grab_offset_y: f64,
-    track_y: u32,
-    track_h: u32,
-    thumb_h: u32,
-    max_scroll: usize,
-    inverted: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ResizeEdge {
-    Left,
-    Right,
-    Top,
-    BottomRight,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct PanelDrag {
-    start_px: f64,
-    start_py: f64,
-    grab_offset_x: f64,
-    grab_offset_y: f64,
-    moved: bool,
-    snap_preview: Option<InspectorDock>,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct PanelResize {
-    edge: ResizeEdge,
-    start_px: f64,
-    start_py: f64,
-    start_w_logical: f32,
-    start_h_logical: f32,
-}
-
-#[derive(Clone, Debug)]
-struct GraphDrag {
-    node_id: Option<String>,
-    middle_pan: bool,
-    start_px: f64,
-    start_py: f64,
-    last_px: f64,
-    last_py: f64,
-    moved: bool,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct SplitterDrag {
-    wide: bool,
-    start_px: f64,
-    start_py: f64,
-    start_ratio: f32,
-    span_px: f64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum HitTarget {
-    ToggleCollapsed,
-    ToggleMaximize,
-    CycleTheme,
-    SetDock(InspectorDock),
-    HeaderDrag,
-    ResizeEdge(ResizeEdge),
-    Tab(InspectorTab),
-    ActionFork,
-    GraphCanvas,
-    GraphSplitter {
-        wide: bool,
-    },
-    GraphLayout(GraphLayoutMode),
-    GraphFit,
-    GraphToggleGroups,
-    GraphSelectNode(Option<String>),
-    GraphExpandGroup(String),
-    TogglePreviewFilter,
-    SelectPreviewNode(Option<String>),
-    StartServe,
-    CopyMcp,
-    SelectProtocolEvent(u64),
-    CopyProtocolEvent(u64),
-    ParamToggleBool(String),
-    ParamReset(String),
-    ParamResetAll,
-    ParamScrub {
-        name: String,
-        component: Option<usize>,
-    },
-    ParamEditBox,
-    CmdInputBox,
-    CmdHelp,
-    CmdClear,
-    CmdLogArea,
-    CmdSuggestionRow(usize),
-    Scrollbar(ScrollKind),
-    DrawerBody,
-}
-
-#[derive(Clone, Debug, Default)]
-struct InspectorLayout {
-    bounds: Option<Rect>,
-    /// Hit zones in priority order (most specific first).
-    hits: Vec<(Rect, HitTarget)>,
-    scrollbars: Vec<ScrollbarMetrics>,
-    scale: u32,
-    graph_split_span: u32,
-    visible_param_rows: usize,
-    param_total_count: usize,
-    visible_debug_nodes: usize,
-    debug_preview_count: usize,
-    visible_cmd_lines: usize,
-    total_cmd_visual_lines: usize,
-    visible_cmd_suggestions: usize,
-}
-
-impl InspectorLayout {
-    fn hit_test(&self, px: u32, py: u32) -> Option<&HitTarget> {
-        for (rect, target) in &self.hits {
-            if rect.contains(px, py) {
-                return Some(target);
-            }
-        }
-        None
-    }
-}
-
-#[derive(Clone, Debug)]
-struct ScrubDrag {
-    name: String,
-    component: Option<usize>,
-    start_x: f64,
-    start_value: Value,
-    moved: bool,
-}
-
-#[derive(Clone, Debug)]
-struct ParamInlineEdit {
-    name: String,
-    component: Option<usize>,
-    input: String,
-    cursor: usize,
-}
 
 /// Interactive collapsible, draggable, and multi-dockable Studio Inspector
 /// owned by [`crate::window::WindowRunner`].
@@ -476,6 +64,8 @@ pub struct Inspector {
     last_graph_wheel: Option<Instant>,
     last_win: (u32, u32),
     revision: u64,
+    chrome_revision: u64,
+    canvas_revision: u64,
     layout: InspectorLayout,
     hover_pos: Option<(u32, u32)>,
     scroll_drag: Option<ScrollbarDrag>,
@@ -541,6 +131,8 @@ impl Default for Inspector {
             last_graph_wheel: None,
             last_win: (1280, 720),
             revision: 1,
+            chrome_revision: 1,
+            canvas_revision: 1,
             layout: InspectorLayout::default(),
             hover_pos: None,
             scroll_drag: None,
@@ -619,13 +211,16 @@ impl Inspector {
     }
 
     /// Whether the user is actively dragging a docked panel's resize edge.
-    /// Used by the window loop to defer `domain = window()` GPU Field
-    /// reallocation until resize release so large games stay stutter-free.
     pub fn is_resizing_dock(&self) -> bool {
         self.open
             && self.panel_resize.is_some()
             && self.dock != InspectorDock::Float
             && !self.maximized
+    }
+
+    /// Whether the user is actively scrubbing a live scene parameter slider.
+    pub fn is_param_scrubbing(&self) -> bool {
+        self.scrub.is_some()
     }
 
     /// Whether a pure UI-geometry gesture is actively in flight (graph pan or
@@ -643,8 +238,7 @@ impl Inspector {
                 .is_some_and(|at| at.elapsed() < GRAPH_WHEEL_COOLDOWN)
     }
 
-    /// Toggles full-window maximized Studio mode (expanding the panel to fill
-    /// the whole window or restoring the prior docked/floating split).
+    /// Toggles full-window maximized Studio mode.
     pub fn toggle_maximize(&mut self) {
         self.open = true;
         self.maximized = !self.maximized;
@@ -732,10 +326,7 @@ impl Inspector {
     }
 
     /// Returns the 2-pane split viewport rectangle reserved for the live 3D
-    /// scene inside `(win_w, win_h)`. When docked (`Left`, `Right`, `Bottom`),
-    /// the scene occupies the clean remaining pane with zero occlusion; when
-    /// `Float` or collapsed, the scene spans the full window; when maximized,
-    /// returns an empty `0x0` placement.
+    /// scene inside `(win_w, win_h)`.
     pub fn scene_viewport(
         &self,
         win_w: u32,
@@ -787,7 +378,7 @@ impl Inspector {
         self.graph.mode()
     }
 
-    /// Switches the `GRAPH` visual layout mode (`nebula`, `ring`, `flow`, `seed`) and opens `GRAPH`.
+    /// Switches the `GRAPH` visual layout mode and opens `GRAPH`.
     pub fn set_graph_mode(&mut self, mode: GraphLayoutMode) {
         self.open = true;
         self.tab = InspectorTab::Graph;
@@ -802,8 +393,7 @@ impl Inspector {
         self.bump();
     }
 
-    /// Currently selected visible node ID in the Houdini Graph inspector, or
-    /// `None` when inspecting scene-level global parameters.
+    /// Currently selected visible node ID in the Houdini Graph inspector.
     pub fn selected_graph_node(&self) -> Option<&str> {
         self.graph.selected()
     }
@@ -811,7 +401,7 @@ impl Inspector {
     /// Pulses node stars matching `kernel_id` when AI publishes or composes a kernel.
     pub fn mark_kernel_touched(&mut self, kernel_id: impl Into<String>) {
         self.graph.mark_kernel_touched(kernel_id);
-        self.bump();
+        self.bump_canvas();
     }
 
     /// Switches the Inspector docking placement and ensures the panel is open.
@@ -875,8 +465,7 @@ impl Inspector {
         self.open && self.tab == InspectorTab::Graph
     }
 
-    /// Whether the Inspector currently owns keyboard focus (CMD input or inline
-    /// parameter text editor).
+    /// Whether the Inspector currently owns keyboard focus.
     pub fn wants_keyboard(&self) -> bool {
         self.open && (self.cmd_focused || self.param_edit.is_some())
     }
@@ -893,9 +482,20 @@ impl Inspector {
         (!self.cmd_input.is_empty() && !self.cmd_popup_dismissed) || self.cmd_catalog_forced
     }
 
-    /// Monotonic visual revision counter (used to avoid redundant GPU uploads).
+    /// Monotonic visual revision counter covering all Inspector & Graph changes.
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// Monotonic revision counter bumped only when outer chrome/tabs/params change
+    /// (unchanged during pure graph canvas pan/zoom/node-drag/hover).
+    pub fn chrome_revision(&self) -> u64 {
+        self.chrome_revision
+    }
+
+    /// Monotonic revision counter bumped when the inner `GRAPH` canvas changes.
+    pub fn canvas_revision(&self) -> u64 {
+        self.canvas_revision
     }
 
     /// Whether any AI-touched param or node flash timer is still active.
@@ -908,19 +508,21 @@ impl Inspector {
                 .any(|t| now.duration_since(*t) < AI_TOUCH_FLASH)
     }
 
-    /// Prunes expired AI-touch flashes and bumps revision when the visual state
-    /// changes.
+    /// Prunes expired AI-touch flashes and bumps revisions when visual state changes.
     pub fn tick(&mut self) {
-        let mut changed = self.graph.tick();
+        let graph_changed = self.graph.tick();
+        let mut param_changed = false;
         if !self.param_ai_touch.is_empty() {
             let now = Instant::now();
             let before = self.param_ai_touch.len();
             self.param_ai_touch
                 .retain(|_, at| now.duration_since(*at) < AI_TOUCH_FLASH);
-            changed |= self.param_ai_touch.len() != before;
+            param_changed = self.param_ai_touch.len() != before;
         }
-        if changed {
+        if param_changed {
             self.bump();
+        } else if graph_changed {
+            self.bump_canvas();
         }
     }
 
@@ -993,8 +595,7 @@ impl Inspector {
         }
     }
 
-    /// Cancels any active parameter scrub, scrollbar drag, graph drag, or panel
-    /// drag/resize (e.g. on window focus loss).
+    /// Cancels any active drags (e.g. on window focus loss).
     pub fn cancel_drags(&mut self) {
         let mut changed = false;
         changed |= self.scrub.take().is_some();
@@ -1121,5 +722,12 @@ impl Inspector {
 
     pub(super) fn bump(&mut self) {
         self.revision = self.revision.wrapping_add(1).max(1);
+        self.chrome_revision = self.chrome_revision.wrapping_add(1).max(1);
+        self.canvas_revision = self.canvas_revision.wrapping_add(1).max(1);
+    }
+
+    pub(super) fn bump_canvas(&mut self) {
+        self.revision = self.revision.wrapping_add(1).max(1);
+        self.canvas_revision = self.canvas_revision.wrapping_add(1).max(1);
     }
 }

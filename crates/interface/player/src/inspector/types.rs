@@ -1,0 +1,411 @@
+//! Public and internal data types for the collapsible Studio Inspector.
+
+use entelechy_kernel::Value;
+use entelechy_session::play::hud;
+
+use crate::graph_canvas::GraphLayoutMode;
+
+/// Mouse button classification forwarded from the window loop into [`super::Inspector::on_mouse_button`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InspectorMouseButton {
+    /// Primary left mouse button (select, drag node, click controls, scrub params).
+    Left,
+    /// Middle mouse button / scroll-wheel click (pure graph canvas pan anywhere, Houdini/Blender style).
+    Middle,
+    /// Secondary right mouse button.
+    Right,
+}
+
+/// Docking placement of the collapsible Studio Inspector panel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum InspectorDock {
+    /// Full-height drawer docked to the right edge.
+    Right,
+    /// Full-height drawer docked to the left edge.
+    Left,
+    /// Full-width drawer docked to the bottom edge (default).
+    #[default]
+    Bottom,
+    /// Freely movable, corner-resizable floating panel.
+    Float,
+}
+
+impl InspectorDock {
+    /// Parses a command argument (`right`, `left`, `bottom`, `float`, ...).
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "right" | "r" => Some(Self::Right),
+            "left" | "l" => Some(Self::Left),
+            "bottom" | "bot" | "b" => Some(Self::Bottom),
+            "float" | "floating" | "free" | "window" | "f" => Some(Self::Float),
+            _ => None,
+        }
+    }
+
+    /// Short lowercase label for UI hints and commands.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Right => "right",
+            Self::Left => "left",
+            Self::Bottom => "bottom",
+            Self::Float => "float",
+        }
+    }
+}
+
+/// Desired OS pointer cursor while hovering or dragging Inspector handles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum InspectorCursor {
+    /// Normal pointer cursor.
+    #[default]
+    Default,
+    /// Hovering over the draggable Inspector header bar or graph canvas.
+    Grab,
+    /// Actively dragging the Inspector panel or panning/dragging the graph.
+    Grabbing,
+    /// Hovering or dragging a horizontal (left/right) resize edge.
+    ResizeEW,
+    /// Hovering or dragging a vertical (top) resize edge.
+    ResizeNS,
+    /// Hovering or dragging a floating corner resize grip.
+    ResizeNWSE,
+}
+
+/// Active tab inside the unified 3-tab Studio Inspector drawer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum InspectorTab {
+    /// Houdini-style 4-mode Node Graph (`nebula`, `ring`, `flow`, `seed`) fused
+    /// with contextual node & scene live parameters.
+    #[default]
+    Graph,
+    /// Upgraded F10 telemetry, clickable GPU node hotspots, VRAM, and F6 Preview picker.
+    Debug,
+    /// Unified Human × AI co-creation stream (MCP/Creation Protocol door + live timeline + CMD/JSON input).
+    Session,
+}
+
+impl InspectorTab {
+    /// Short lowercase tab label.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Graph => "graph",
+            Self::Debug => "debug",
+            Self::Session => "session",
+        }
+    }
+
+    /// Parses a tab name from `:inspector <tab>`.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "graph" | "nodes" | "node" | "nebula" | "ring" | "flow" | "seed" | "rise" | "up"
+            | "houdini" | "param" | "params" | "g" | "p" => Some(Self::Graph),
+            "debug" | "dbg" | "hud" | "f10" | "perf" | "d" => Some(Self::Debug),
+            "session" | "live" | "proto" | "protocol" | "mcp" | "serve" | "cmd" | "console"
+            | "cli" | "s" | "c" => Some(Self::Session),
+            _ => None,
+        }
+    }
+}
+
+/// Live Creation Protocol / MCP server state displayed in the Inspector.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProtocolStatus {
+    /// Whether the Creation Protocol server is active (`--serve` or hot-started).
+    pub serving: bool,
+    /// Bound TCP/WebSocket listen address (`127.0.0.1:7788`), when listening.
+    pub listen_addr: Option<String>,
+    /// Whether stdin/stdout JSON-lines serving is active.
+    pub stdio: bool,
+}
+
+impl ProtocolStatus {
+    /// Returns the exact CLI command to attach an MCP client to this Player.
+    pub fn attach_command(&self) -> Option<String> {
+        self.listen_addr
+            .as_ref()
+            .map(|addr| format!("entelechy mcp --attach {addr}"))
+    }
+}
+
+/// One captured Creation Protocol request/response event for the `SESSION` tab.
+#[derive(Clone, Debug)]
+pub struct ProtocolEvent {
+    /// Monotonic event sequence number.
+    pub seq: u64,
+    /// Operation name (`publish`, `compose`, `param`, `frame`, `open`, ...).
+    pub op: String,
+    /// Transport source (`socket 1`, `websocket 2`, `stdin`, `cmd`).
+    pub from: String,
+    /// Short target/argument summary (`sky.ent`, `gain=2.0`, ...).
+    pub detail: String,
+    /// Whether the operation succeeded (`ok`) or returned an error.
+    pub ok: bool,
+    /// Compact human-readable result or error message.
+    pub summary: String,
+    /// Wall-clock duration in milliseconds.
+    pub elapsed_ms: f32,
+}
+
+/// Visual tone for one line in the persistent `SESSION` console log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConsoleLineKind {
+    /// User-entered command echo (`: ...`).
+    Prompt,
+    /// Standard informational output line.
+    Info,
+    /// Success confirmation line.
+    Ok,
+    /// Error diagnostic line.
+    Err,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct ConsoleLine {
+    pub(super) kind: ConsoleLineKind,
+    pub(super) text: String,
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum StreamEntry {
+    Console(ConsoleLine),
+    Protocol(ProtocolEvent),
+}
+
+/// Per-frame runtime context passed into [`super::Inspector::render_panel`].
+#[derive(Clone, Debug, Default)]
+pub struct InspectorFrameInfo {
+    /// Short scene or capsule display title.
+    pub title: String,
+    /// Active backend name (`gpu`, `jit`, `cpu`).
+    pub backend: String,
+    /// Smoothed frame time in milliseconds, when available.
+    pub frame_ms: Option<f32>,
+    /// Whether the scene clock is currently paused.
+    pub paused: bool,
+    /// Live Creation Protocol status.
+    pub protocol: ProtocolStatus,
+    /// Upgraded F10 telemetry snapshot (populated while `DEBUG` tab is active).
+    pub stats: hud::StatsSnapshot,
+    /// Currently previewed intermediate graph node, or `None` for final output.
+    pub preview_node: Option<String>,
+    /// Whether Atom Pen annotation mode (`F4`) is armed.
+    pub pen_active: bool,
+    /// Active Atom Pen ink color index (`0=crimson, 1=gold, 2=cyan, 3=emerald`).
+    pub pen_color_idx: u8,
+    /// Active Multiverse branch label.
+    pub stage_branch: String,
+    /// Total live universes in the Multiverse DAG.
+    pub stage_worlds: usize,
+    /// Continuous animation clock in seconds for living dataflow pulses and star breathing.
+    pub anim_time: f32,
+}
+
+/// Host-level action emitted by mouse/keyboard interaction with the Inspector.
+#[derive(Clone, Debug, PartialEq)]
+pub enum InspectorAction {
+    /// Event occurred outside the Inspector; forward normally to the scene.
+    PassThrough,
+    /// Event was consumed inside the Inspector; do not forward to the scene.
+    Consumed,
+    /// Directly preview a specific graph node, or `None` for final output (upgraded `F6`).
+    SelectPreviewNode(Option<String>),
+    /// Fork the currently loaded PQ capsule into an editable live overlay.
+    ForkCapsule,
+    /// Hot-start the local Creation Protocol / MCP listener (`addr` defaults to `127.0.0.1:7788`).
+    StartServe(Option<String>),
+    /// Copy the `entelechy mcp --attach <host:port>` command to the system clipboard.
+    CopyAttachCommand(String),
+    /// Copy arbitrary Inspector text (e.g. a `SESSION` event summary) to the clipboard.
+    CopyText(String),
+    /// Execute a command or raw JSON protocol line entered in the `SESSION` console.
+    SubmitCommand(String),
+    /// A scene parameter was changed directly through the `GRAPH` param pane.
+    ParamChanged {
+        /// Parameter name.
+        name: String,
+        /// Newly committed value.
+        value: Value,
+    },
+    /// All overridden scene parameters were reset to their declared defaults.
+    ParamsReset(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Rect {
+    pub(super) x: u32,
+    pub(super) y: u32,
+    pub(super) w: u32,
+    pub(super) h: u32,
+}
+
+impl Rect {
+    pub(super) fn contains(self, px: u32, py: u32) -> bool {
+        px >= self.x
+            && py >= self.y
+            && px < self.x.saturating_add(self.w)
+            && py < self.y.saturating_add(self.h)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ScrollKind {
+    Params,
+    DebugNodes,
+    SessionStream,
+    CmdSuggestions,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ScrollbarMetrics {
+    pub(super) kind: ScrollKind,
+    pub(super) track: Rect,
+    pub(super) thumb_y: u32,
+    pub(super) thumb_h: u32,
+    pub(super) max_scroll: usize,
+    pub(super) inverted: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ScrollbarDrag {
+    pub(super) kind: ScrollKind,
+    pub(super) grab_offset_y: f64,
+    pub(super) track_y: u32,
+    pub(super) track_h: u32,
+    pub(super) thumb_h: u32,
+    pub(super) max_scroll: usize,
+    pub(super) inverted: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ResizeEdge {
+    Left,
+    Right,
+    Top,
+    BottomRight,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PanelDrag {
+    pub(super) start_px: f64,
+    pub(super) start_py: f64,
+    pub(super) grab_offset_x: f64,
+    pub(super) grab_offset_y: f64,
+    pub(super) moved: bool,
+    pub(super) snap_preview: Option<InspectorDock>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PanelResize {
+    pub(super) edge: ResizeEdge,
+    pub(super) start_px: f64,
+    pub(super) start_py: f64,
+    pub(super) start_w_logical: f32,
+    pub(super) start_h_logical: f32,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct GraphDrag {
+    pub(super) node_id: Option<String>,
+    pub(super) middle_pan: bool,
+    pub(super) start_px: f64,
+    pub(super) start_py: f64,
+    pub(super) last_px: f64,
+    pub(super) last_py: f64,
+    pub(super) moved: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SplitterDrag {
+    pub(super) wide: bool,
+    pub(super) start_px: f64,
+    pub(super) start_py: f64,
+    pub(super) start_ratio: f32,
+    pub(super) span_px: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum HitTarget {
+    ToggleCollapsed,
+    ToggleMaximize,
+    CycleTheme,
+    SetDock(InspectorDock),
+    HeaderDrag,
+    ResizeEdge(ResizeEdge),
+    Tab(InspectorTab),
+    ActionFork,
+    GraphCanvas,
+    GraphSplitter {
+        wide: bool,
+    },
+    GraphLayout(GraphLayoutMode),
+    GraphFit,
+    GraphToggleGroups,
+    GraphSelectNode(Option<String>),
+    GraphExpandGroup(String),
+    TogglePreviewFilter,
+    SelectPreviewNode(Option<String>),
+    StartServe,
+    CopyMcp,
+    SelectProtocolEvent(u64),
+    CopyProtocolEvent(u64),
+    ParamToggleBool(String),
+    ParamReset(String),
+    ParamResetAll,
+    ParamScrub {
+        name: String,
+        component: Option<usize>,
+    },
+    ParamEditBox,
+    CmdInputBox,
+    CmdHelp,
+    CmdClear,
+    CmdLogArea,
+    CmdSuggestionRow(usize),
+    Scrollbar(ScrollKind),
+    DrawerBody,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct InspectorLayout {
+    pub(super) bounds: Option<Rect>,
+    /// Hit zones in priority order (most specific first).
+    pub(super) hits: Vec<(Rect, HitTarget)>,
+    pub(super) scrollbars: Vec<ScrollbarMetrics>,
+    pub(super) scale: u32,
+    pub(super) graph_split_span: u32,
+    pub(super) visible_param_rows: usize,
+    pub(super) param_total_count: usize,
+    pub(super) visible_debug_nodes: usize,
+    pub(super) debug_preview_count: usize,
+    pub(super) visible_cmd_lines: usize,
+    pub(super) total_cmd_visual_lines: usize,
+    pub(super) visible_cmd_suggestions: usize,
+}
+
+impl InspectorLayout {
+    pub(super) fn hit_test(&self, px: u32, py: u32) -> Option<&HitTarget> {
+        for (rect, target) in &self.hits {
+            if rect.contains(px, py) {
+                return Some(target);
+            }
+        }
+        None
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct ScrubDrag {
+    pub(super) name: String,
+    pub(super) component: Option<usize>,
+    pub(super) start_x: f64,
+    pub(super) start_value: Value,
+    pub(super) moved: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct ParamInlineEdit {
+    pub(super) name: String,
+    pub(super) component: Option<usize>,
+    pub(super) input: String,
+    pub(super) cursor: usize,
+}

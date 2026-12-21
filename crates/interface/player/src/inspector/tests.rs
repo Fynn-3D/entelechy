@@ -1359,7 +1359,20 @@ fn benchmark_retina_ui_paths() {
     }
     let max_pan_ms = t0.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
 
-    // Verify bit-for-bit parity between `render_graph_animation_only` and full `render_into_panel`.
+    // Verify bit-for-bit parity between `render_graph_canvas_only` (pan/hover fast path)
+    // and full `render_into_panel`, as well as `render_graph_animation_only`.
+    insp.graph.pan_by(7.0, -5.0, 2);
+    info.anim_time = 2.08;
+    let canvas_dirty = insp
+        .render_graph_canvas_only(&mut reused, &session, &info)
+        .expect("cached graph canvas-only fast path");
+    assert!(canvas_dirty.0 < canvas_dirty.1 && canvas_dirty.1 <= reused.height);
+    let full_after_pan = insp.render_panel(&session, &info, 2560, 1440, 2);
+    assert_eq!(
+        reused.pixels, full_after_pan.pixels,
+        "canvas-only pan fast path must be bit-identical to full render"
+    );
+
     info.anim_time = 2.16;
     let dirty = insp
         .render_graph_animation_only(&mut reused, info.anim_time)
@@ -1426,7 +1439,7 @@ fn benchmark_retina_ui_paths() {
     }
     let session_ms = t5.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
 
-    // 5. Large-game 150-node (~300 edges) Retina 2560x1440 pan & 24 Hz anim tick.
+    // 5. Large-game 150-node (~300 edges) Retina 2560x1440 canvas-only pan, L0-cached hover, & 24 Hz anim.
     let mega_session = make_dense_graph_session(150);
     let mut mega_insp = Inspector::default();
     mega_insp.open_tab(InspectorTab::Graph);
@@ -1437,9 +1450,27 @@ fn benchmark_retina_ui_paths() {
     for i in 0..iters {
         mega_insp.graph.pan_by(5.0, -3.0, 2);
         info.anim_time = 5.0 + i as f32 * 0.04;
-        mega_insp.render_into_panel(&mut reused, &mega_session, &info, 2560, 1440, 2);
+        let band = mega_insp.render_graph_canvas_only(&mut reused, &mega_session, &info);
+        assert!(band.is_some());
     }
     let mega150_pan_ms = t6.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
+
+    let rebuilds_before_hover = mega_insp.graph.backdrop_rebuilds();
+    let t_hov = Instant::now();
+    for i in 0..iters {
+        let target = format!("n{}", (i as usize * 7) % 148);
+        mega_insp.graph.set_hovered(Some(target));
+        info.anim_time = 5.5 + i as f32 * 0.04;
+        let band = mega_insp.render_graph_canvas_only(&mut reused, &mega_session, &info);
+        assert!(band.is_some());
+    }
+    let mega150_hover_ms = t_hov.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
+    assert_eq!(
+        mega_insp.graph.backdrop_rebuilds(),
+        rebuilds_before_hover,
+        "hovering across 150-node stars must achieve 100% L0 Backdrop Cache hit rate"
+    );
+
     let t7 = Instant::now();
     for i in 0..iters {
         info.anim_time = 6.0 + i as f32 * 0.04;
@@ -1452,6 +1483,7 @@ fn benchmark_retina_ui_paths() {
         "[UI PERF] max_card_pan={max_pan_ms:.2}ms | max_card_anim={max_anim_ms:.2}ms | \
          max_star_pan={star_pan_ms:.2}ms | dock_anim={dock_anim_ms:.2}ms | \
          debug={debug_ms:.2}ms | session={session_ms:.2}ms | \
-         mega150_pan={mega150_pan_ms:.2}ms | mega150_anim={mega150_anim_ms:.2}ms"
+         mega150_pan={mega150_pan_ms:.2}ms | mega150_hover={mega150_hover_ms:.2}ms | \
+         mega150_anim={mega150_anim_ms:.2}ms"
     );
 }

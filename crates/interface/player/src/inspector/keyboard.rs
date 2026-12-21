@@ -1,0 +1,398 @@
+//! Keyboard navigation, `SESSION` command/JSON autocomplete, history recall,
+//! inline numeric parameter editing, and IME text commit handling.
+
+use entelechy_session::Session;
+
+use super::helpers::{
+    backspace_at, current_param_value, delete_at, ghost_suffix, insert_at, replace_component,
+};
+use super::{ConsoleLineKind, Inspector, InspectorAction, MAX_CMD_HISTORY};
+
+impl Inspector {
+    pub(super) fn reset_cmd_selection(&mut self) {
+        self.cmd_selected = 0;
+        self.cmd_suggest_scroll = 0;
+        self.cmd_navigated = false;
+        self.cmd_popup_dismissed = false;
+    }
+
+    pub(super) fn submit_cmd_line(&mut self, raw: String) -> InspectorAction {
+        let line = raw.trim().to_owned();
+        self.cmd_input.clear();
+        self.cmd_cursor = 0;
+        self.cmd_history_pos = None;
+        self.cmd_catalog_forced = false;
+        self.reset_cmd_selection();
+        self.bump();
+        if line.is_empty() {
+            return InspectorAction::Consumed;
+        }
+        if self.cmd_history.last().map(String::as_str) != Some(line.as_str()) {
+            self.cmd_history.push(line.clone());
+            if self.cmd_history.len() > MAX_CMD_HISTORY {
+                self.cmd_history.remove(0);
+            }
+        }
+        let echo = if line.starts_with('{') || line.starts_with(':') {
+            line.clone()
+        } else {
+            format!(": {line}")
+        };
+        self.push_console_line(ConsoleLineKind::Prompt, echo);
+        InspectorAction::SubmitCommand(line)
+    }
+
+    pub(super) fn apply_cmd_suggestion(
+        &mut self,
+        sug: &crate::cmd::CommandSuggestion,
+        execute_quick: bool,
+    ) -> InspectorAction {
+        if execute_quick && let Some(exec) = &sug.quick_exec {
+            return self.submit_cmd_line(exec.clone());
+        }
+        if let Some(comp) = &sug.completion {
+            self.cmd_input = comp.clone();
+            self.cmd_cursor = self.cmd_input.chars().count();
+            self.cmd_history_pos = None;
+            self.cmd_catalog_forced = false;
+            self.reset_cmd_selection();
+            self.cmd_focused = true;
+            self.bump();
+        }
+        InspectorAction::Consumed
+    }
+
+    /// Handles keyboard input while [`Self::wants_keyboard`] is true.
+    pub fn on_key(
+        &mut self,
+        key_name: &str,
+        text: Option<&str>,
+        shortcut: bool,
+        session: &mut Session,
+        cmd_palette: &crate::cmd::CommandPalette,
+        clipboard_text: Option<String>,
+    ) -> InspectorAction {
+        if !self.wants_keyboard() {
+            return InspectorAction::PassThrough;
+        }
+
+        if self.param_edit.is_some() {
+            return self.handle_param_edit_key(key_name, text, shortcut, session);
+        }
+
+        match key_name {
+            "Escape" => {
+                if self.cmd_popup_visible() {
+                    self.cmd_catalog_forced = false;
+                    self.cmd_popup_dismissed = true;
+                    self.cmd_navigated = false;
+                } else if self.selected_event.is_some() {
+                    self.selected_event = None;
+                } else {
+                    self.cmd_focused = false;
+                }
+                self.bump();
+                InspectorAction::Consumed
+            }
+            "Enter" => {
+                if self.cmd_input.trim().is_empty() {
+                    if self.cmd_catalog_forced {
+                        let suggestions = cmd_palette.suggest(&self.cmd_input, session);
+                        let sel = self.cmd_selected.min(suggestions.len().saturating_sub(1));
+                        if let Some(sug) = suggestions.get(sel) {
+                            return self.apply_cmd_suggestion(sug, true);
+                        }
+                    }
+                    return InspectorAction::Consumed;
+                }
+                if self.cmd_navigated && self.cmd_popup_visible() {
+                    let suggestions = cmd_palette.suggest(&self.cmd_input, session);
+                    let sel = self.cmd_selected.min(suggestions.len().saturating_sub(1));
+                    if let Some(sug) = suggestions.get(sel) {
+                        return self.apply_cmd_suggestion(sug, true);
+                    }
+                }
+                let line = self.cmd_input.clone();
+                self.submit_cmd_line(line)
+            }
+            "Tab" => {
+                if self.cmd_input.is_empty() && !self.cmd_catalog_forced {
+                    self.cmd_catalog_forced = true;
+                    self.cmd_popup_dismissed = false;
+                    self.cmd_selected = 0;
+                    self.cmd_suggest_scroll = 0;
+                    self.cmd_navigated = true;
+                    self.cmd_suggestions = cmd_palette.suggest(&self.cmd_input, session);
+                    self.bump();
+                    return InspectorAction::Consumed;
+                }
+                let suggestions = cmd_palette.suggest(&self.cmd_input, session);
+                let sel = self.cmd_selected.min(suggestions.len().saturating_sub(1));
+                if let Some(sug) = suggestions.get(sel).or_else(|| suggestions.first()) {
+                    return self.apply_cmd_suggestion(sug, false);
+                }
+                InspectorAction::Consumed
+            }
+            "Backspace" => {
+                backspace_at(&mut self.cmd_input, &mut self.cmd_cursor);
+                self.cmd_history_pos = None;
+                if self.cmd_input.is_empty() {
+                    self.cmd_catalog_forced = false;
+                }
+                self.reset_cmd_selection();
+                self.bump();
+                InspectorAction::Consumed
+            }
+            "Delete" => {
+                delete_at(&mut self.cmd_input, self.cmd_cursor);
+                self.cmd_history_pos = None;
+                if self.cmd_input.is_empty() {
+                    self.cmd_catalog_forced = false;
+                }
+                self.reset_cmd_selection();
+                self.bump();
+                InspectorAction::Consumed
+            }
+            "ArrowLeft" => {
+                self.cmd_cursor = self.cmd_cursor.saturating_sub(1);
+                self.bump();
+                InspectorAction::Consumed
+            }
+            "ArrowRight" => {
+                let len = self.cmd_input.chars().count();
+                if self.cmd_cursor == len && self.cmd_popup_visible() && !self.cmd_input.is_empty()
+                {
+                    let suggestions = cmd_palette.suggest(&self.cmd_input, session);
+                    let sel = self.cmd_selected.min(suggestions.len().saturating_sub(1));
+                    if let Some(sug) = suggestions.get(sel)
+                        && let Some(comp) = &sug.completion
+                        && ghost_suffix(&self.cmd_input, comp).is_some()
+                    {
+                        return self.apply_cmd_suggestion(sug, false);
+                    }
+                }
+                self.cmd_cursor = (self.cmd_cursor + 1).min(len);
+                self.bump();
+                InspectorAction::Consumed
+            }
+            "Home" => {
+                self.cmd_cursor = 0;
+                self.bump();
+                InspectorAction::Consumed
+            }
+            "End" => {
+                self.cmd_cursor = self.cmd_input.chars().count();
+                self.bump();
+                InspectorAction::Consumed
+            }
+            "ArrowUp" => {
+                if self.cmd_popup_visible() && self.cmd_history_pos.is_none() {
+                    let suggestions = cmd_palette.suggest(&self.cmd_input, session);
+                    if !suggestions.is_empty() {
+                        let vis = self.layout.visible_cmd_suggestions.max(1);
+                        if self.cmd_selected > 0 {
+                            self.cmd_selected -= 1;
+                            if self.cmd_selected < self.cmd_suggest_scroll {
+                                self.cmd_suggest_scroll = self.cmd_selected;
+                            }
+                        } else {
+                            self.cmd_selected = suggestions.len() - 1;
+                            self.cmd_suggest_scroll = self.cmd_selected.saturating_sub(vis - 1);
+                        }
+                        self.cmd_navigated = true;
+                        self.cmd_suggestions = suggestions;
+                        self.bump();
+                        return InspectorAction::Consumed;
+                    }
+                }
+                if !self.cmd_history.is_empty() {
+                    let next = match self.cmd_history_pos {
+                        None => self.cmd_history.len() - 1,
+                        Some(0) => 0,
+                        Some(i) => i - 1,
+                    };
+                    self.cmd_history_pos = Some(next);
+                    self.cmd_input = self.cmd_history[next].clone();
+                    self.cmd_cursor = self.cmd_input.chars().count();
+                    self.cmd_catalog_forced = false;
+                    self.cmd_selected = 0;
+                    self.cmd_suggest_scroll = 0;
+                    self.cmd_navigated = false;
+                    self.cmd_popup_dismissed = true;
+                    self.bump();
+                }
+                InspectorAction::Consumed
+            }
+            "ArrowDown" => {
+                if let Some(pos) = self.cmd_history_pos {
+                    if pos + 1 < self.cmd_history.len() {
+                        let next = pos + 1;
+                        self.cmd_history_pos = Some(next);
+                        self.cmd_input = self.cmd_history[next].clone();
+                        self.cmd_popup_dismissed = true;
+                    } else {
+                        self.cmd_history_pos = None;
+                        self.cmd_input.clear();
+                        self.cmd_popup_dismissed = false;
+                    }
+                    self.cmd_cursor = self.cmd_input.chars().count();
+                    self.cmd_selected = 0;
+                    self.cmd_suggest_scroll = 0;
+                    self.cmd_navigated = false;
+                    self.bump();
+                    return InspectorAction::Consumed;
+                }
+                if self.cmd_popup_visible() {
+                    let suggestions = cmd_palette.suggest(&self.cmd_input, session);
+                    if !suggestions.is_empty() {
+                        let vis = self.layout.visible_cmd_suggestions.max(1);
+                        if self.cmd_selected + 1 < suggestions.len() {
+                            self.cmd_selected += 1;
+                            if self.cmd_selected >= self.cmd_suggest_scroll + vis {
+                                self.cmd_suggest_scroll = self.cmd_selected + 1 - vis;
+                            }
+                        } else {
+                            self.cmd_selected = 0;
+                            self.cmd_suggest_scroll = 0;
+                        }
+                        self.cmd_navigated = true;
+                        self.cmd_suggestions = suggestions;
+                        self.bump();
+                    }
+                }
+                InspectorAction::Consumed
+            }
+            _ if shortcut && key_name.eq_ignore_ascii_case("u") => {
+                self.cmd_input.clear();
+                self.cmd_cursor = 0;
+                self.cmd_history_pos = None;
+                self.reset_cmd_selection();
+                self.bump();
+                InspectorAction::Consumed
+            }
+            _ if shortcut && key_name.eq_ignore_ascii_case("v") => {
+                if let Some(pasted) = clipboard_text {
+                    let single_line = pasted.replace(['\r', '\n'], " ");
+                    insert_at(&mut self.cmd_input, &mut self.cmd_cursor, &single_line);
+                    self.cmd_history_pos = None;
+                    self.reset_cmd_selection();
+                    self.bump();
+                }
+                InspectorAction::Consumed
+            }
+            _ if !shortcut => {
+                if let Some(typed) = text {
+                    insert_at(&mut self.cmd_input, &mut self.cmd_cursor, typed);
+                    self.cmd_history_pos = None;
+                    self.reset_cmd_selection();
+                    self.bump();
+                }
+                InspectorAction::Consumed
+            }
+            _ => InspectorAction::Consumed,
+        }
+    }
+
+    /// Inserts committed IME text into whichever Inspector input box is focused.
+    pub fn insert_ime_text(&mut self, text: &str) -> bool {
+        if let Some(edit) = &mut self.param_edit {
+            insert_at(&mut edit.input, &mut edit.cursor, text);
+            self.bump();
+            return true;
+        }
+        if self.open && self.cmd_focused {
+            insert_at(&mut self.cmd_input, &mut self.cmd_cursor, text);
+            self.cmd_history_pos = None;
+            self.reset_cmd_selection();
+            self.bump();
+            return true;
+        }
+        false
+    }
+
+    fn handle_param_edit_key(
+        &mut self,
+        key_name: &str,
+        text: Option<&str>,
+        shortcut: bool,
+        session: &mut Session,
+    ) -> InspectorAction {
+        let Some(mut edit) = self.param_edit.take() else {
+            return InspectorAction::Consumed;
+        };
+        match key_name {
+            "Escape" => {
+                self.bump();
+                InspectorAction::Consumed
+            }
+            "Enter" => {
+                let raw = edit.input.trim();
+                let next_val = if let Some(comp) = edit.component {
+                    current_param_value(session, &edit.name)
+                        .and_then(|cur| replace_component(&cur, comp, raw))
+                } else {
+                    crate::cmd::parse_param_value(session, &edit.name, raw).ok()
+                };
+                if let Some(val) = next_val
+                    && session.set_param(&edit.name, val.clone()).is_ok()
+                {
+                    self.bump();
+                    InspectorAction::ParamChanged {
+                        name: edit.name,
+                        value: val,
+                    }
+                } else {
+                    self.push_console_line(
+                        ConsoleLineKind::Err,
+                        format!("invalid value `{raw}` for param `{}`", edit.name),
+                    );
+                    self.bump();
+                    InspectorAction::Consumed
+                }
+            }
+            "Backspace" => {
+                backspace_at(&mut edit.input, &mut edit.cursor);
+                self.param_edit = Some(edit);
+                self.bump();
+                InspectorAction::Consumed
+            }
+            "Delete" => {
+                delete_at(&mut edit.input, edit.cursor);
+                self.param_edit = Some(edit);
+                self.bump();
+                InspectorAction::Consumed
+            }
+            "ArrowLeft" => {
+                edit.cursor = edit.cursor.saturating_sub(1);
+                self.param_edit = Some(edit);
+                self.bump();
+                InspectorAction::Consumed
+            }
+            "ArrowRight" => {
+                edit.cursor = (edit.cursor + 1).min(edit.input.chars().count());
+                self.param_edit = Some(edit);
+                self.bump();
+                InspectorAction::Consumed
+            }
+            _ if shortcut && key_name.eq_ignore_ascii_case("u") => {
+                edit.input.clear();
+                edit.cursor = 0;
+                self.param_edit = Some(edit);
+                self.bump();
+                InspectorAction::Consumed
+            }
+            _ if !shortcut => {
+                if let Some(typed) = text {
+                    insert_at(&mut edit.input, &mut edit.cursor, typed);
+                }
+                self.param_edit = Some(edit);
+                self.bump();
+                InspectorAction::Consumed
+            }
+            _ => {
+                self.param_edit = Some(edit);
+                InspectorAction::Consumed
+            }
+        }
+    }
+}
