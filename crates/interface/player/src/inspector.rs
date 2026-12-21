@@ -188,6 +188,10 @@ pub struct InspectorFrameInfo {
     pub stage_branch: String,
     /// Total live universes in the Multiverse DAG.
     pub stage_worlds: usize,
+    /// Zero-based active stage page index.
+    pub stage_page: usize,
+    /// Total Multiverse stage pages (`>= 1`).
+    pub stage_total_pages: usize,
 }
 
 /// Host-level action emitted by mouse/keyboard interaction with the Inspector.
@@ -215,6 +219,8 @@ pub enum InspectorAction {
     ToggleStageGrid,
     /// Toggle Multiverse background tiles live vs frozen (`F3`).
     ToggleStageBackground,
+    /// Flip Multiverse stage page (`-1` = previous, `+1` = next).
+    StagePageDelta(i32),
     /// Directly preview a specific graph node, or `None` for final output (upgraded `F6`).
     SelectPreviewNode(Option<String>),
     /// Fork the currently loaded PQ capsule into an editable live overlay.
@@ -223,6 +229,8 @@ pub enum InspectorAction {
     StartServe(Option<String>),
     /// Copy the `entelechy mcp --attach <host:port>` command to the system clipboard.
     CopyAttachCommand(String),
+    /// Copy arbitrary Inspector text (e.g. a `PROTO` event summary) to the clipboard.
+    CopyText(String),
     /// Execute a command or raw JSON protocol line entered in the `CMD` console.
     SubmitCommand(String),
     /// A scene parameter was changed directly through the `PARAMS` tab.
@@ -232,6 +240,8 @@ pub enum InspectorAction {
         /// Newly committed value.
         value: Value,
     },
+    /// All overridden scene parameters were reset to their declared defaults.
+    ParamsReset(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -296,14 +306,18 @@ enum HitTarget {
     PenClear,
     StageGrid,
     StageLive,
+    StagePagePrev,
+    StagePageNext,
     TogglePreviewFilter,
     SelectPreviewNode(Option<String>),
     StartServe,
     CopyMcp,
     ClearProtocol,
     SelectProtocolEvent(u64),
+    CopyProtocolEvent(u64),
     ParamToggleBool(String),
     ParamReset(String),
+    ParamResetAll,
     ParamScrub {
         name: String,
         component: Option<usize>,
@@ -330,6 +344,7 @@ struct InspectorLayout {
     debug_preview_count: usize,
     visible_protocol_rows: usize,
     visible_cmd_lines: usize,
+    total_cmd_visual_lines: usize,
     visible_cmd_suggestions: usize,
 }
 
@@ -561,6 +576,13 @@ impl Inspector {
             self.cmd_focused = false;
             self.param_edit = None;
             self.cmd_catalog_forced = false;
+            self.bump();
+        }
+    }
+
+    /// Cancels any active parameter scrub or scrollbar drag (e.g. on window focus loss).
+    pub fn cancel_drags(&mut self) {
+        if self.scrub.take().is_some() || self.scroll_drag.take().is_some() {
             self.bump();
         }
     }
@@ -817,6 +839,8 @@ impl Inspector {
             HitTarget::PenClear => InspectorAction::PenClear,
             HitTarget::StageGrid => InspectorAction::ToggleStageGrid,
             HitTarget::StageLive => InspectorAction::ToggleStageBackground,
+            HitTarget::StagePagePrev => InspectorAction::StagePageDelta(-1),
+            HitTarget::StagePageNext => InspectorAction::StagePageDelta(1),
             HitTarget::TogglePreviewFilter => {
                 self.debug_preview_images_only = !self.debug_preview_images_only;
                 self.debug_preview_scroll = 0;
@@ -845,6 +869,27 @@ impl Inspector {
                 self.bump();
                 InspectorAction::Consumed
             }
+            HitTarget::CopyProtocolEvent(seq) => {
+                if let Some(ev) = self.protocol_events.iter().find(|e| e.seq == seq) {
+                    let msg = if ev.summary.is_empty() {
+                        if ev.ok { "ok" } else { "error" }
+                    } else {
+                        ev.summary.as_str()
+                    };
+                    let detail = if ev.detail.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" {}", ev.detail)
+                    };
+                    let text = format!(
+                        "#{} {}{} ({}, {:.1}ms): {}",
+                        ev.seq, ev.op, detail, ev.from, ev.elapsed_ms, msg
+                    );
+                    InspectorAction::CopyText(text)
+                } else {
+                    InspectorAction::Consumed
+                }
+            }
             HitTarget::ParamToggleBool(name) => {
                 let next = match current_param_value(session, &name) {
                     Some(Value::Bool(b)) => Value::Bool(!b),
@@ -869,6 +914,31 @@ impl Inspector {
                 {
                     self.bump();
                     InspectorAction::ParamChanged { name, value: val }
+                } else {
+                    InspectorAction::Consumed
+                }
+            }
+            HitTarget::ParamResetAll => {
+                let to_reset: Vec<(String, Value)> = session
+                    .graph()
+                    .map(|g| {
+                        let overrides = session.params();
+                        g.params
+                            .iter()
+                            .filter(|p| overrides.contains_key(&p.name))
+                            .map(|p| (p.name.clone(), p.default.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut count = 0usize;
+                for (name, val) in to_reset {
+                    if session.set_param(&name, val).is_ok() {
+                        count += 1;
+                    }
+                }
+                if count > 0 {
+                    self.bump();
+                    InspectorAction::ParamsReset(count)
                 } else {
                     InspectorAction::Consumed
                 }
@@ -1120,7 +1190,7 @@ impl Inspector {
                         self.cmd_suggest_scroll = (self.cmd_suggest_scroll + 1).min(max_scroll);
                     }
                 } else {
-                    let total = self.cmd_lines.len();
+                    let total = self.layout.total_cmd_visual_lines.max(self.cmd_lines.len());
                     let max_scroll = total.saturating_sub(self.layout.visible_cmd_lines.max(1));
                     if steps > 0 {
                         self.cmd_scroll_from_bottom =
@@ -2058,7 +2128,22 @@ impl Inspector {
                 if y + row_h > body_bottom {
                     break;
                 }
-                hud::fill_rect_argb(panel, pad_x, y, inner_w, row_h.saturating_sub(s), CARD_BG);
+                let rect = Rect {
+                    x: ox + pad_x,
+                    y: oy + y,
+                    w: inner_w,
+                    h: row_h.saturating_sub(s),
+                };
+                let is_pv = info.preview_node.as_deref() == Some(name.as_str());
+                let hovered = self.hover_pos.is_some_and(|(hx, hy)| rect.contains(hx, hy));
+                let bg = if is_pv {
+                    ROW_SEL_BG
+                } else if hovered {
+                    ROW_HOVER_BG
+                } else {
+                    CARD_BG
+                };
+                hud::fill_rect_argb(panel, pad_x, y, inner_w, row_h.saturating_sub(s), bg);
                 let frac = (*ms / peak).clamp(0.0, 1.0) as f32;
                 let bar_w = ((inner_w as f32) * frac) as u32;
                 if bar_w > 0 {
@@ -2068,15 +2153,36 @@ impl Inspector {
                         y,
                         bar_w,
                         row_h.saturating_sub(s),
-                        0x38FF_B000,
+                        if is_pv { 0x52FF_B000 } else { 0x38FF_B000 },
                     );
+                }
+                if is_pv {
+                    hud::fill_rect_argb(panel, pad_x, y, 2 * s, row_h.saturating_sub(s), GOLD);
                 }
                 let pct = (*ms / total_gpu * 100.0).clamp(0.0, 100.0);
                 let right = format!("{ms:.2}ms {pct:.0}%");
                 let rx = pad_x + inner_w.saturating_sub(right.len() as u32 * char_w + 4 * s);
                 hud::draw_text_argb(panel, &right, rx, y + 2 * s, s, right.len(), IVORY);
                 let ncols = (rx.saturating_sub(pad_x + 8 * s) / char_w).max(4) as usize;
-                hud::draw_text_argb(panel, name, pad_x + 4 * s, y + 2 * s, s, ncols, TEXT);
+                hud::draw_text_argb(
+                    panel,
+                    name,
+                    pad_x + 5 * s,
+                    y + 2 * s,
+                    s,
+                    ncols,
+                    if is_pv {
+                        GOLD
+                    } else if hovered {
+                        IVORY
+                    } else {
+                        TEXT
+                    },
+                );
+                let click_target = if is_pv { None } else { Some(name.clone()) };
+                self.layout
+                    .hits
+                    .push((rect, HitTarget::SelectPreviewNode(click_target)));
                 y += row_h;
             }
             if let Some((w_node, w_ms)) = st.wait_nodes.first()
@@ -2218,6 +2324,44 @@ impl Inspector {
             );
             sx += live_w + 6 * s;
 
+            let mut right_limit = pad_x + inner_w.saturating_sub(4 * s);
+            if info.stage_total_pages > 1 {
+                let arrow_w = 13 * s;
+                let next_x = right_limit.saturating_sub(arrow_w);
+                self.draw_button(
+                    panel,
+                    ox,
+                    oy,
+                    next_x,
+                    ry2,
+                    arrow_w,
+                    12 * s,
+                    ">",
+                    s,
+                    false,
+                    HitTarget::StagePageNext,
+                );
+                let pg_txt = format!("p{}/{}", info.stage_page + 1, info.stage_total_pages);
+                let pg_w = (pg_txt.len() as u32) * char_w;
+                let pg_x = next_x.saturating_sub(pg_w + 3 * s);
+                hud::draw_text_argb(panel, &pg_txt, pg_x, ry2 + 2 * s, s, pg_txt.len(), GOLD);
+                let prev_x = pg_x.saturating_sub(arrow_w + 3 * s);
+                self.draw_button(
+                    panel,
+                    ox,
+                    oy,
+                    prev_x,
+                    ry2,
+                    arrow_w,
+                    12 * s,
+                    "<",
+                    s,
+                    false,
+                    HitTarget::StagePagePrev,
+                );
+                right_limit = prev_x.saturating_sub(4 * s);
+            }
+
             let stage_txt = format!(
                 "{} · {}w",
                 if info.stage_branch.is_empty() {
@@ -2227,7 +2371,7 @@ impl Inspector {
                 },
                 info.stage_worlds.max(1)
             );
-            let srem = (pad_x + inner_w).saturating_sub(sx + 4 * s) / char_w;
+            let srem = right_limit.saturating_sub(sx) / char_w;
             if srem >= 4 {
                 hud::draw_text_argb(panel, &stage_txt, sx, ry2 + 2 * s, s, srem as usize, MUTED);
             }
@@ -2445,8 +2589,38 @@ impl Inspector {
 
         let overrides = session.params();
         let now = Instant::now();
+        let overridden_count = graph
+            .params
+            .iter()
+            .filter(|p| overrides.contains_key(&p.name))
+            .count();
+        let mut list_y = body_y + 4 * s;
+        let mut list_h = body_h.saturating_sub(8 * s);
+        if overridden_count > 0 {
+            let rst_w = (9 * cell_w + 8) * s;
+            let rst_x = pad_x + inner_w.saturating_sub(rst_w);
+            self.draw_button(
+                panel,
+                ox,
+                oy,
+                rst_x,
+                list_y,
+                rst_w,
+                11 * s,
+                "reset all",
+                s,
+                false,
+                HitTarget::ParamResetAll,
+            );
+            let mod_lbl = format!("{overridden_count} modified");
+            let mod_cols = (rst_x.saturating_sub(pad_x + 4 * s) / char_w).max(6) as usize;
+            hud::draw_text_argb(panel, &mod_lbl, pad_x, list_y + 2 * s, s, mod_cols, GOLD);
+            list_y += 15 * s;
+            list_h = body_y.saturating_add(body_h).saturating_sub(list_y + 4 * s);
+        }
+
         let row_h = 30 * s;
-        let visible = (body_h / row_h).max(1) as usize;
+        let visible = (list_h / row_h).max(1) as usize;
         self.layout.visible_param_rows = visible;
         let total = graph.params.len();
         let start = self.param_scroll.min(total.saturating_sub(visible));
@@ -2463,8 +2637,8 @@ impl Inspector {
                 ox,
                 oy,
                 pad_x + inner_w.saturating_sub(4 * s),
-                body_y + 4 * s,
-                body_h.saturating_sub(8 * s),
+                list_y,
+                list_h,
                 total,
                 visible,
                 start,
@@ -2474,7 +2648,7 @@ impl Inspector {
             );
         }
 
-        let mut y = body_y + 4 * s;
+        let mut y = list_y;
         for param in &graph.params[start..end] {
             let val = overrides.get(&param.name).unwrap_or(&param.default);
             let is_overridden = overrides.contains_key(&param.name);
@@ -3044,7 +3218,25 @@ impl Inspector {
             .selected_event
             .and_then(|seq| self.protocol_events.iter().find(|e| e.seq == seq))
             .cloned();
-        let detail_h = if selected_ev.is_some() { 34 * s } else { 0 };
+        let detail_cols = (inner_w.saturating_sub(10 * s) / char_w).max(12) as usize;
+        let detail_wrapped: Vec<String> = selected_ev
+            .as_ref()
+            .map(|ev| {
+                let msg = if ev.summary.is_empty() {
+                    if ev.ok { "ok" } else { "error" }
+                } else {
+                    ev.summary.as_str()
+                };
+                let mut lines = wrap_text_cols(msg, detail_cols, "");
+                lines.truncate(3);
+                lines
+            })
+            .unwrap_or_default();
+        let detail_h = if selected_ev.is_some() {
+            (22 + detail_wrapped.len().max(1) as u32 * 10) * s
+        } else {
+            0
+        };
         let list_y = stats_y + 12 * s;
         let list_h = body_y
             .saturating_add(body_h)
@@ -3167,33 +3359,40 @@ impl Inspector {
                 s,
                 if ev.ok { BORDER_GOLD } else { CRIMSON },
             );
+            let copy_w = (4 * cell_w + 8) * s;
+            let copy_x = pad_x + inner_w.saturating_sub(copy_w + 4 * s);
+            self.draw_button(
+                panel,
+                ox,
+                oy,
+                copy_x,
+                dy + 3 * s,
+                copy_w,
+                11 * s,
+                "copy",
+                s,
+                false,
+                HitTarget::CopyProtocolEvent(ev.seq),
+            );
             let hdr = format!(
                 "#{} {} · {} · {:.1}ms",
                 ev.seq, ev.op, ev.from, ev.elapsed_ms
             );
-            hud::draw_text_argb(
-                panel,
-                &hdr,
-                pad_x + 5 * s,
-                dy + 4 * s,
-                s,
-                max_cols.saturating_sub(2),
-                GOLD,
-            );
-            let msg = if ev.summary.is_empty() {
-                if ev.ok { "ok" } else { "error" }
-            } else {
-                ev.summary.as_str()
-            };
-            hud::draw_text_argb(
-                panel,
-                msg,
-                pad_x + 5 * s,
-                dy + 16 * s,
-                s,
-                max_cols.saturating_sub(2),
-                if ev.ok { TEXT } else { CRIMSON },
-            );
+            let hdr_cols = (copy_x.saturating_sub(pad_x + 8 * s) / char_w).max(6) as usize;
+            hud::draw_text_argb(panel, &hdr, pad_x + 5 * s, dy + 4 * s, s, hdr_cols, GOLD);
+            let mut ly = dy + 17 * s;
+            for line in &detail_wrapped {
+                hud::draw_text_argb(
+                    panel,
+                    line,
+                    pad_x + 5 * s,
+                    ly,
+                    s,
+                    detail_cols,
+                    if ev.ok { TEXT } else { CRIMSON },
+                );
+                ly += 10 * s;
+            }
         }
     }
 
@@ -3291,7 +3490,7 @@ impl Inspector {
             (avail_h, 0)
         };
 
-        // ---- 1. Output log (full-height when idle, scrollable with draggable scrollbar) ----
+        // ---- 1. Output log (full-height when idle, wrapped cleanly with draggable scrollbar) ----
         let line_h = 11 * s;
         let visible_log = (log_h.saturating_sub(4 * s) / line_h).max(1) as usize;
         self.layout.visible_cmd_lines = visible_log;
@@ -3299,7 +3498,16 @@ impl Inspector {
         hud::fill_rect_argb(panel, pad_x, log_y, inner_w, log_h, CARD_BG);
         hud::stroke_rect_argb(panel, pad_x, log_y, inner_w, log_h, s, BORDER_SUBTLE);
 
-        let total_log = self.cmd_lines.len();
+        let log_cols = (inner_w.saturating_sub(14 * s) / char_w).max(8) as usize;
+        let mut visual_lines: Vec<(ConsoleLineKind, String)> =
+            Vec::with_capacity(self.cmd_lines.len());
+        for line in &self.cmd_lines {
+            for wrapped in wrap_text_cols(&line.text, log_cols, "  ") {
+                visual_lines.push((line.kind, wrapped));
+            }
+        }
+        let total_log = visual_lines.len();
+        self.layout.total_cmd_visual_lines = total_log;
         let log_has_sb = total_log > visible_log;
         if log_has_sb {
             self.draw_scrollbar(
@@ -3331,21 +3539,19 @@ impl Inspector {
 
         let log_end = total_log.saturating_sub(self.cmd_scroll_from_bottom.min(total_log));
         let log_start = log_end.saturating_sub(visible_log);
-        let log_cols = (inner_w.saturating_sub(12 * s) / char_w).max(8) as usize;
         let mut y = log_y + 3 * s;
-        for line in self
-            .cmd_lines
+        for (kind, text) in visual_lines
             .iter()
             .skip(log_start)
             .take(log_end - log_start)
         {
-            let col = match line.kind {
+            let col = match kind {
                 ConsoleLineKind::Prompt => GOLD,
                 ConsoleLineKind::Info => TEXT,
                 ConsoleLineKind::Ok => EMERALD,
                 ConsoleLineKind::Err => CRIMSON,
             };
-            hud::draw_text_argb(panel, &line.text, pad_x + 4 * s, y, s, log_cols, col);
+            hud::draw_text_argb(panel, text, pad_x + 4 * s, y, s, log_cols, col);
             y += line_h;
         }
 
@@ -4007,6 +4213,50 @@ fn replace_component(cur: &Value, idx: usize, raw: &str) -> Option<Value> {
     }
 }
 
+fn wrap_text_cols(text: &str, max_cols: usize, cont_indent: &str) -> Vec<String> {
+    let limit = max_cols.max(8);
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= limit {
+        return vec![text.to_owned()];
+    }
+    let indent_len = cont_indent.chars().count();
+    let cont_limit = limit.saturating_sub(indent_len).max(4);
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    let mut first = true;
+    while pos < chars.len() {
+        let cap = if first { limit } else { cont_limit };
+        let remaining = chars.len() - pos;
+        let take = if remaining <= cap {
+            remaining
+        } else {
+            let window = &chars[pos..pos + cap];
+            window
+                .iter()
+                .rposition(|c| c.is_whitespace())
+                .filter(|&ws| ws >= cap / 2)
+                .map(|ws| ws + 1)
+                .unwrap_or(cap)
+        };
+        let chunk: String = chars[pos..pos + take].iter().collect();
+        let trimmed = chunk.trim_end();
+        if first {
+            out.push(trimmed.to_owned());
+            first = false;
+        } else {
+            out.push(format!("{cont_indent}{}", trimmed.trim_start()));
+        }
+        pos += take;
+        while pos < chars.len() && chars[pos].is_whitespace() && take < remaining {
+            pos += 1;
+        }
+    }
+    if out.is_empty() {
+        out.push(String::new());
+    }
+    out
+}
+
 fn ghost_suffix(input: &str, completion: &str) -> Option<String> {
     let clean = input.trim_start_matches(':');
     if clean.is_empty() || completion.len() <= clean.len() {
@@ -4565,5 +4815,137 @@ mod tests {
             InspectorAction::Consumed
         );
         assert!(!insp.is_scrubbing());
+    }
+
+    #[test]
+    fn soul_loop_hotspot_click_reset_all_proto_copy_and_wrap() {
+        let mut session = make_param_session();
+        let mut insp = Inspector::default();
+
+        // 1. PARAMS `reset all` appears when modified and resets every overridden param.
+        session.set_param("gain", Value::Float(3.5)).unwrap();
+        session.set_param("enabled", Value::Bool(false)).unwrap();
+        insp.open_tab(InspectorTab::Params);
+        let info = InspectorFrameInfo {
+            title: "demo".into(),
+            backend: "gpu".into(),
+            ..Default::default()
+        };
+        let _ = insp.render_panel(&session, &info, 1280, 720, 2);
+        let rst_all = insp
+            .layout
+            .hits
+            .iter()
+            .find_map(|(r, t)| matches!(t, HitTarget::ParamResetAll).then_some(*r))
+            .expect("reset all button");
+        assert_eq!(
+            insp.on_mouse_button(
+                (rst_all.x + 6) as f64,
+                (rst_all.y + 4) as f64,
+                true,
+                true,
+                &mut session,
+                &info.protocol,
+            ),
+            InspectorAction::ParamsReset(2)
+        );
+        assert_eq!(session.params().get("gain"), Some(&Value::Float(1.0)));
+        assert_eq!(session.params().get("enabled"), Some(&Value::Bool(true)));
+
+        // 2. DEBUG clickable GPU hotspot toggles preview + Multiverse page flippers work.
+        insp.open_tab(InspectorTab::Debug);
+        let dbg_info = InspectorFrameInfo {
+            title: "demo".into(),
+            backend: "gpu".into(),
+            stats: hud::StatsSnapshot {
+                busiest_nodes: vec![("n".into(), 2.2)],
+                ..Default::default()
+            },
+            stage_worlds: 6,
+            stage_page: 0,
+            stage_total_pages: 3,
+            ..Default::default()
+        };
+        let _ = insp.render_panel(&session, &dbg_info, 1280, 720, 2);
+        let hot_hits: Vec<Rect> = insp
+            .layout
+            .hits
+            .iter()
+            .filter_map(|(r, t)| match t {
+                HitTarget::SelectPreviewNode(Some(id)) if id == "n" => Some(*r),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            hot_hits.len() >= 2,
+            "expected both hotspot row and preview picker row for node `n`"
+        );
+        assert_eq!(
+            insp.on_mouse_button(
+                (hot_hits[0].x + 6) as f64,
+                (hot_hits[0].y + 4) as f64,
+                true,
+                true,
+                &mut session,
+                &dbg_info.protocol,
+            ),
+            InspectorAction::SelectPreviewNode(Some("n".into()))
+        );
+        let pg_next = insp
+            .layout
+            .hits
+            .iter()
+            .find_map(|(r, t)| matches!(t, HitTarget::StagePageNext).then_some(*r))
+            .expect("stage page next button");
+        assert_eq!(
+            insp.on_mouse_button(
+                (pg_next.x + 4) as f64,
+                (pg_next.y + 4) as f64,
+                true,
+                true,
+                &mut session,
+                &dbg_info.protocol,
+            ),
+            InspectorAction::StagePageDelta(1)
+        );
+
+        // 3. PROTO multi-line wrapped detail + one-click `[copy]`.
+        insp.open_tab(InspectorTab::Protocol);
+        insp.push_protocol_event(
+            "status",
+            "socket 1",
+            "",
+            true,
+            "backend=gpu frame=120 nodes=15 world=ent://0123456789abcdef0123456789abcdef0123456789abcdef",
+            0.8,
+        );
+        insp.selected_event = Some(1);
+        let _ = insp.render_panel(&session, &info, 1280, 720, 2);
+        let copy_ev = insp
+            .layout
+            .hits
+            .iter()
+            .find_map(|(r, t)| matches!(t, HitTarget::CopyProtocolEvent(1)).then_some(*r))
+            .expect("proto copy detail button");
+        assert!(matches!(
+            insp.on_mouse_button(
+                (copy_ev.x + 4) as f64,
+                (copy_ev.y + 4) as f64,
+                true,
+                true,
+                &mut session,
+                &info.protocol,
+            ),
+            InspectorAction::CopyText(ref s) if s.contains("#1 status") && s.contains("ent://")
+        ));
+
+        // 4. Long CMD output wraps cleanly into multiple visual lines.
+        let wrapped = wrap_text_cols(
+            "ent://0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            30,
+            "  ",
+        );
+        assert!(wrapped.len() >= 3);
+        assert!(wrapped[1].starts_with("  "));
     }
 }

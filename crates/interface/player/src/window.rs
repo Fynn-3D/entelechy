@@ -326,6 +326,10 @@ struct InspectorOverlayKey {
     pen_strokes: usize,
     stage_grid: bool,
     stage_live: bool,
+    stage_branch: String,
+    stage_worlds: usize,
+    stage_page: usize,
+    stage_total_pages: usize,
     scene_name: String,
     param_count: usize,
     overrides_sig: u64,
@@ -1411,6 +1415,10 @@ impl<H: WindowHooks> WindowRunner<H> {
         let st = self.session.stage_status();
         let stage_grid = st.active;
         let stage_live = st.background == entelechy_session::StageBackground::Live;
+        let stage_branch = st.focused_branch.unwrap_or_else(|| "main".to_owned());
+        let stage_worlds = st.total_branches.max(1);
+        let stage_page = st.page;
+        let stage_total_pages = st.total_pages.max(1);
         let key = InspectorOverlayKey {
             width: win_w,
             height: win_h,
@@ -1428,6 +1436,10 @@ impl<H: WindowHooks> WindowRunner<H> {
             pen_strokes,
             stage_grid,
             stage_live,
+            stage_branch: stage_branch.clone(),
+            stage_worlds,
+            stage_page,
+            stage_total_pages,
             scene_name: scene_name.clone(),
             param_count,
             overrides_sig,
@@ -1453,8 +1465,10 @@ impl<H: WindowHooks> WindowRunner<H> {
             pen_strokes,
             stage_grid,
             stage_live,
-            stage_branch: st.focused_branch.unwrap_or_else(|| "main".to_owned()),
-            stage_worlds: st.total_branches.max(1),
+            stage_branch,
+            stage_worlds,
+            stage_page,
+            stage_total_pages,
         };
         let panel = self
             .inspector
@@ -2270,6 +2284,30 @@ impl<H: WindowHooks> WindowRunner<H> {
                 self.request_ui_redraw();
                 true
             }
+            InspectorAction::StagePageDelta(delta) => {
+                let res = if delta < 0 {
+                    self.session.stage_page_prev()
+                } else {
+                    self.session.stage_page_next()
+                };
+                if let Ok(st) = res {
+                    self.stop_sound_worker();
+                    self.stage_badge_tick = None;
+                    self.update_title();
+                    self.cmd.show_toast(
+                        format!(
+                            "page {}/{} · {} ({} dormant)",
+                            st.page + 1,
+                            st.total_pages,
+                            st.focused_branch.as_deref().unwrap_or("main"),
+                            st.dormant_count
+                        ),
+                        false,
+                    );
+                }
+                self.request_ui_redraw();
+                true
+            }
             InspectorAction::SelectPreviewNode(node_opt) => {
                 let target = node_opt.and_then(|id| {
                     self.session
@@ -2311,7 +2349,26 @@ impl<H: WindowHooks> WindowRunner<H> {
                 self.request_ui_redraw();
                 true
             }
+            InspectorAction::CopyText(text) => {
+                let mut clip = SystemClipboard;
+                match clip.put(&text) {
+                    Ok(()) => {
+                        self.cmd.show_toast("copied to clipboard", false);
+                    }
+                    Err(err) => {
+                        self.cmd.show_toast(err, true);
+                    }
+                }
+                self.request_ui_redraw();
+                true
+            }
             InspectorAction::ParamChanged { .. } => {
+                self.request_ui_redraw();
+                true
+            }
+            InspectorAction::ParamsReset(count) => {
+                self.cmd
+                    .show_toast(format!("reset {count} param(s)"), false);
                 self.request_ui_redraw();
                 true
             }
@@ -2452,6 +2509,7 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                     if self.pen_drag.take().is_some() {
                         let _ = self.play.pen_end();
                     }
+                    self.inspector.cancel_drags();
                     self.swallowed_button = None;
                     self.let_go();
                     self.play.release_all();
@@ -2600,7 +2658,7 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                if !self.cmd.is_open() && !self.play.pen_active() {
+                if !self.cmd.is_open() {
                     let (x, y) = match delta {
                         MouseScrollDelta::LineDelta(x, y) => (x, y),
                         MouseScrollDelta::PixelDelta(p) => (p.x as f32 / 40.0, p.y as f32 / 40.0),
@@ -2617,7 +2675,9 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                             return;
                         }
                     }
-                    self.play.wheel(x, y);
+                    if !self.play.pen_active() {
+                        self.play.wheel(x, y);
+                    }
                 }
             }
             WindowEvent::ModifiersChanged(modifiers) => {
