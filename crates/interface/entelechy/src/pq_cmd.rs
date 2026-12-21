@@ -22,6 +22,18 @@ use entelechy_session::{Event, Limits, Session, SessionOptions, Wait};
 /// Writes `bytes` to `path` atomically via a sibling temporary file and rename
 /// so in-place `.entc` re-folds never leave half-written files on disk.
 pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    write_bytes_atomic_with_mode(path, bytes, false)
+}
+
+/// Writes sensitive key material (`bytes`) to `path` atomically, creating the
+/// temporary file with mode `0o600` on Unix before writing any secret bytes.
+pub fn write_secret_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    write_bytes_atomic_with_mode(path, bytes, true)
+}
+
+fn write_bytes_atomic_with_mode(path: &Path, bytes: &[u8], secret: bool) -> Result<(), String> {
+    use std::io::Write;
+
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     }
@@ -32,8 +44,42 @@ pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("capsule.entc");
-    let tmp = path.with_file_name(format!(".{file_name}.tmp-{}-{nanos}", std::process::id()));
-    std::fs::write(&tmp, bytes).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    let pid = std::process::id();
+    let mut attempt = 0u32;
+    let (tmp, mut file) = loop {
+        let candidate = path.with_file_name(format!(".{file_name}.tmp-{pid}-{nanos}-{attempt}"));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        if secret {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
+            Ok(f) => break (candidate, f),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && attempt < 64 => {
+                attempt += 1;
+            }
+            Err(err) => return Err(format!("{}: {err}", candidate.display())),
+        }
+    };
+    let write_res = (|| -> Result<(), String> {
+        #[cfg(unix)]
+        if secret {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("{}: {e}", tmp.display()))?;
+        }
+        file.write_all(bytes)
+            .and_then(|()| file.flush())
+            .map_err(|e| format!("{}: {e}", tmp.display()))?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
     if let Err(err) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("{}: {err}", path.display()));
@@ -95,16 +141,7 @@ pub fn keygen(args: &[String]) -> Result<(), String> {
     let kp = PqKeyPair::generate(suite)?;
     let encoded = kp.encode_keyfile();
     if let Some(path) = out {
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-        }
-        std::fs::write(&path, encoded.as_bytes())
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-        }
+        write_secret_bytes_atomic(&path, encoded.as_bytes())?;
         println!("suite:       {} ({})", kp.suite.name(), kp.suite.standard());
         println!("fingerprint: {}", kp.public.fingerprint());
         println!("public-key:  {}", kp.public.encode_text());
@@ -895,6 +932,20 @@ pub fn unfold_capsule(
                     dir.display()
                 ));
             }
+            if let Ok(meta) = std::fs::symlink_metadata(&dest) {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "refused to overwrite symlink `{clean}` inside destination `{}`",
+                        dir.display()
+                    ));
+                }
+                if meta.is_dir() {
+                    return Err(format!(
+                        "refused to overwrite directory `{clean}` inside destination `{}`",
+                        dir.display()
+                    ));
+                }
+            }
             std::fs::write(&dest, text.as_bytes())
                 .map_err(|e| format!("{}: {e}", dest.display()))?;
             if idx == 0 {
@@ -1099,5 +1150,95 @@ fn format_list(items: &[String]) -> String {
         " (none)".to_owned()
     } else {
         format!(" {}", items.join(", "))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_secret_bytes_atomic_sets_restricted_mode() {
+        let base = std::env::temp_dir().join(format!(
+            "entelechy-pq-secret-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let key_file = base.join("creator.pqkey");
+        write_secret_bytes_atomic(&key_file, b"secret-key-material").expect("write secret");
+        assert_eq!(std::fs::read(&key_file).unwrap(), b"secret-key-material");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&key_file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "secret key file must have 0600 permissions");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unfold_overwrite_refuses_symlink_target_escape() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!(
+            "entelechy-unfold-symlink-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let src_dir = base.join("src");
+        let out_dir = base.join("out");
+        let outside = base.join("outside.txt");
+        let cap_path = base.join("world.entc");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&out_dir).unwrap();
+        std::fs::write(&outside, b"ORIGINAL-OUTSIDE").unwrap();
+        std::fs::write(
+            src_dir.join("scene.esn"),
+            concat!(
+                "kernel sym.k@1 {\n",
+                "    requires { field.write; }\n",
+                "    output out: Image;\n",
+                "    compute { return vec4(0.1, 0.2, 0.3, 1.0); }\n",
+                "}\n",
+                "node n: sym.k@1 { domain = vec2(4, 4); }\n",
+                "output main <- n.out;\n",
+            ),
+        )
+        .unwrap();
+
+        let kp = PqKeyPair::from_seed(SuiteId::MlDsa65, &[0x33; 48]);
+        let built = Session::build("cpu", Limits::default(), Wait::blocking()).unwrap();
+        let mut session = Session::open_in(
+            Arc::new(entelechy_session::Disk::default()),
+            &src_dir.join("scene.esn"),
+            None,
+            built.runtime,
+        );
+        let _ = session.sync();
+        let cap = session
+            .pack_capsule(Some("Symlink Guard"), None, true, true, Vec::new(), &kp)
+            .unwrap();
+        write_bytes_atomic(&cap_path, &cap.encode()).unwrap();
+
+        // Plant a symlink at `out/scene.esn` pointing outside `out/`.
+        symlink(&outside, out_dir.join("scene.esn")).unwrap();
+        let err = unfold_capsule(cap_path.to_str().unwrap(), Some(&out_dir), true, false)
+            .expect_err("unfold --overwrite must refuse symlink target");
+        assert!(
+            err.contains("symlink"),
+            "expected symlink refusal error, got: {err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&outside).unwrap(),
+            "ORIGINAL-OUTSIDE",
+            "outside target must remain untouched"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -99,6 +99,8 @@ fn open_local_session(
         let origin = ActiveCapsuleOrigin {
             local_path: crate::mcp_capsule::local_capsule_path(&scene_str),
             title: opened.trust.title.clone(),
+            world_hash: Some(opened.trust.world_hash),
+            attached_root: None,
         };
         return Ok((session, Some(origin)));
     }
@@ -249,12 +251,15 @@ pub(crate) struct PerceptualFrame {
     luma_mean: f64,
 }
 
-/// Provenance hint remembered when a local MCP session was opened from (or
-/// packed into) a `.entc` capsule, enabling atomic in-place re-fold defaults.
+/// Provenance hint remembered when a local or attached MCP session was opened
+/// from (or packed into) a `.entc` capsule, enabling atomic in-place re-fold
+/// defaults and continuous parent lineage chaining across consecutive packs.
 #[derive(Clone, Debug)]
 pub(crate) struct ActiveCapsuleOrigin {
     pub(crate) local_path: Option<PathBuf>,
     pub(crate) title: String,
+    pub(crate) world_hash: Option<[u8; 32]>,
+    pub(crate) attached_root: Option<String>,
 }
 
 /// Stateful MCP host implementing [`McpHost`] for the `entelechy mcp` CLI.
@@ -484,7 +489,7 @@ impl LocalMcpHost {
         let overlay = args.get("overlay").and_then(Json::as_bool).unwrap_or(false);
 
         if !force_local && let Target::Attached(remote) = &mut self.target {
-            let local_only: Vec<&str> = ["backend", "window", "scale", "library", "fusion", "fork"]
+            let local_only: Vec<&str> = ["backend", "window", "scale", "library", "fusion"]
                 .into_iter()
                 .filter(|k| args.get(*k).is_some())
                 .collect();
@@ -501,7 +506,35 @@ impl LocalMcpHost {
             if overlay {
                 open_payload["overlay"] = json!(true);
             }
+            if let Some(fork) = args.get("fork").and_then(Json::as_bool) {
+                open_payload["fork"] = json!(fork);
+            }
             let remote_ans = remote.send("open", &open_payload)?;
+            self.last_frame = None;
+            if entelechy_session::capsule::transport::WorldUri::is_capsule_target(scene) {
+                let title = remote_ans
+                    .get("title")
+                    .and_then(Json::as_str)
+                    .unwrap_or("untitled-world")
+                    .to_owned();
+                let world_hash = remote_ans
+                    .get("capsule")
+                    .and_then(|c| c.get("world_hash"))
+                    .and_then(Json::as_str)
+                    .and_then(|h| crate::pq_cmd::parse_parent_world_hash(h).ok());
+                let attached_root = remote_ans
+                    .get("scene")
+                    .and_then(Json::as_str)
+                    .map(str::to_owned);
+                self.active_capsule = Some(ActiveCapsuleOrigin {
+                    local_path: crate::mcp_capsule::local_capsule_path(scene),
+                    title,
+                    world_hash,
+                    attached_root,
+                });
+            } else {
+                self.active_capsule = None;
+            }
             let summary = self.compact_session_summary(None)?;
             let mut out = serde_json::Map::new();
             out.insert("mode".to_owned(), json!("attached"));
@@ -518,6 +551,12 @@ impl LocalMcpHost {
             }
             if let Some(kind) = remote_ans.get("kind") {
                 out.insert("kind".to_owned(), kind.clone());
+            }
+            if let Some(capsule) = remote_ans.get("capsule") {
+                out.insert("capsule".to_owned(), capsule.clone());
+            }
+            if let Some(warnings) = remote_ans.get("warnings") {
+                out.insert("warnings".to_owned(), warnings.clone());
             }
             if let Some(organ) = remote_ans.get("organ") {
                 out.insert("organ".to_owned(), organ.clone());
@@ -585,6 +624,8 @@ impl LocalMcpHost {
             self.active_capsule = Some(ActiveCapsuleOrigin {
                 local_path: crate::mcp_capsule::local_capsule_path(scene),
                 title: opened.trust.title.clone(),
+                world_hash: Some(opened.trust.world_hash),
+                attached_root: None,
             });
             let summary = self.compact_session_summary(None)?;
             let mut out = serde_json::Map::new();

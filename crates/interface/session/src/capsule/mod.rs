@@ -316,11 +316,30 @@ pub fn materialize_fork_overlay(
             "this capsule does not carry signed source documents and cannot be forked".into(),
         );
     }
-    let slug = fork_name
+    let hash_tag = encode_hex(&parent_world_hash[..6]);
+    let base_slug = fork_name
         .map(sanitize_fork_slug)
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| format!("fork-{}", encode_hex(&parent_world_hash[..6])));
-    let root_dir = std::env::temp_dir().join("entelechy-fork").join(slug);
+        .map(|s| format!("{s}-{hash_tag}"))
+        .unwrap_or_else(|| format!("fork-{hash_tag}"));
+    let fork_root = std::env::temp_dir().join("entelechy-fork");
+    // Ensure the virtual overlay root never collides with pre-existing files
+    // on disk (which `Kept` would otherwise expose through its underlying store).
+    let mut root_dir = fork_root.join(&base_slug);
+    if root_dir.exists() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let mut salt = 0u32;
+        loop {
+            let candidate = fork_root.join(format!("{base_slug}-{nanos}-{salt}"));
+            if !candidate.exists() {
+                root_dir = candidate;
+                break;
+            }
+            salt = salt.wrapping_add(1);
+        }
+    }
     let kept = Arc::new(crate::Kept::new(under));
     let mut root_scene = None;
     for (idx, (rel, text)) in sources.iter().enumerate() {
@@ -984,5 +1003,46 @@ output main <- img.out;
                 .err()
                 .expect("require fork must refuse --no-source");
         assert!(err.contains("--no-source"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn materialize_fork_overlay_avoids_disk_collision_and_binds_world_hash() {
+        let parent = sha256(b"collision-guard-parent");
+        let hash_tag = encode_hex(&parent[..6]);
+        let decoy = std::env::temp_dir()
+            .join("entelechy-fork")
+            .join(format!("same-title-{hash_tag}"));
+        std::fs::create_dir_all(&decoy).expect("create decoy dir");
+        std::fs::write(decoy.join("secret.txt"), b"should-not-leak").expect("write decoy file");
+
+        let sources = vec![(
+            "scene.esn".to_owned(),
+            "kernel k@1 { requires { field.write; } output out: Image; compute { return vec4(1.0); } }\nnode n: k@1 { domain = vec2(2, 2); }\noutput main <- n.out;\n"
+                .to_owned(),
+        )];
+        let under = Arc::new(crate::Disk::default());
+        let (kept, root_scene) =
+            materialize_fork_overlay(&sources, parent, Some("Same Title"), under)
+                .expect("materialize overlay");
+        let root_dir = root_scene.parent().expect("overlay root dir");
+        assert!(
+            root_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.contains(&hash_tag)),
+            "virtual root should carry world_hash tag: {}",
+            root_dir.display()
+        );
+        assert_ne!(
+            root_dir,
+            decoy.as_path(),
+            "virtual root must sidestep pre-existing disk directory"
+        );
+        assert!(
+            kept.read(&root_dir.join("secret.txt")).is_err(),
+            "decoy disk file must not bleed into forked overlay"
+        );
+
+        let _ = std::fs::remove_dir_all(&decoy);
     }
 }

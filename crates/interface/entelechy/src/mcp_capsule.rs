@@ -17,7 +17,9 @@ use entelechy_session::pq::{PqKeyPair, SuiteId};
 use entelechy_session::{Event, Kept, Limits, Session, Store, Wait};
 
 use crate::mcp::{ActiveCapsuleOrigin, LocalMcpHost, Target};
-use crate::pq_cmd::{parse_parent_world_hash, unfold_capsule, write_bytes_atomic};
+use crate::pq_cmd::{
+    parse_parent_world_hash, unfold_capsule, write_bytes_atomic, write_secret_bytes_atomic,
+};
 
 /// MCP tool specification for the `capsule` lifecycle tool.
 pub(crate) fn capsule_tool() -> ToolSpec {
@@ -179,12 +181,8 @@ impl LocalMcpHost {
 
         let kp = PqKeyPair::generate(suite).map_err(|m| json!({ "message": m }))?;
         let encoded = kp.encode_keyfile();
-        write_bytes_atomic(&out_path, encoded.as_bytes()).map_err(|m| json!({ "message": m }))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&out_path, std::fs::Permissions::from_mode(0o600));
-        }
+        write_secret_bytes_atomic(&out_path, encoded.as_bytes())
+            .map_err(|m| json!({ "message": m }))?;
 
         Ok(json!({
             "ok": true,
@@ -303,7 +301,13 @@ impl LocalMcpHost {
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
 
-        let (encoded, resolved_out, from_live_local) = if let Some(scene_path) = explicit_scene {
+        enum PackOrigin {
+            OfflineScene,
+            LiveLocal,
+            Attached { root: String },
+        }
+
+        let (encoded, resolved_out, origin_kind) = if let Some(scene_path) = explicit_scene {
             let under = self.base_options.store();
             let built = Session::build("cpu", Limits::default(), Wait::blocking())
                 .map_err(|why| json!({ "message": format!("{}: {why}", scene_path.display()) }))?;
@@ -339,8 +343,9 @@ impl LocalMcpHost {
                 )
                 .map_err(|m| json!({ "message": m }))?;
             let out = explicit_out.unwrap_or_else(|| default_out_for_scene(&scene_path));
-            (cap.encode(), out, false)
+            (cap.encode(), out, PackOrigin::OfflineScene)
         } else {
+            let explicit_title_was_given = explicit_title.is_some();
             let default_title = explicit_title.or_else(|| {
                 self.active_capsule
                     .as_ref()
@@ -375,7 +380,7 @@ impl LocalMcpHost {
                                 .and_then(|o| o.local_path.clone())
                         })
                         .unwrap_or_else(|| default_out_for_scene(session.root()));
-                    (cap.encode(), out, true)
+                    (cap.encode(), out, PackOrigin::LiveLocal)
                 }
                 Target::Attached(remote) => {
                     let snap = remote.send(
@@ -383,32 +388,38 @@ impl LocalMcpHost {
                         &json!({ "all": true, "include_published": true }),
                     )?;
                     let status = remote.send("status", &json!({}))?;
+                    let root_str = snap
+                        .get("root")
+                        .and_then(Json::as_str)
+                        .unwrap_or("world.esn")
+                        .to_owned();
+                    let same_attached_origin = self
+                        .active_capsule
+                        .as_ref()
+                        .filter(|o| o.attached_root.as_deref() == Some(root_str.as_str()));
+                    let chained_parent = same_attached_origin.and_then(|o| o.world_hash);
                     let inherited_parent = match status.get("forked_from").and_then(Json::as_str) {
                         Some(raw) => Some(
                             parse_parent_world_hash(raw).map_err(|m| json!({ "message": m }))?,
                         ),
                         None => None,
                     };
-                    let parent = explicit_parent.or(inherited_parent);
+                    let parent = explicit_parent.or(chained_parent).or(inherited_parent);
+                    let effective_title = default_title
+                        .filter(|_| explicit_title_was_given || same_attached_origin.is_some());
                     let root_rel = snap
                         .get("root_relative")
                         .and_then(Json::as_str)
                         .unwrap_or("scene.esn");
                     let root_clean =
                         clean_source_path(root_rel).map_err(|m| json!({ "message": m }))?;
-                    let memory_backed = snap
-                        .get("memory_backed")
-                        .and_then(Json::as_bool)
-                        .unwrap_or(true);
-                    let disk_home = (!memory_backed)
-                        .then(|| {
-                            snap.get("root")
-                                .and_then(Json::as_str)
-                                .and_then(|s| Path::new(s).parent())
-                                .filter(|p| p.is_dir())
-                                .map(Path::to_path_buf)
-                        })
-                        .flatten();
+                    // Preserve the on-disk scene directory whenever it actually exists
+                    // on disk (including `--overlay` sessions over local projects) so
+                    // sibling binary assets and fonts resolve cleanly under `Kept`.
+                    let disk_home = Path::new(&root_str)
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
+                        .map(Path::to_path_buf);
                     let base_dir = disk_home.unwrap_or_else(|| PathBuf::from("__mcp_pack__"));
                     let kept = Arc::new(Kept::new(self.base_options.store()));
                     let mut written_docs = 0usize;
@@ -475,9 +486,14 @@ impl LocalMcpHost {
                             _ => {}
                         }
                     }
+                    if tmp_session.graph().is_none() {
+                        return Err(json!({
+                            "message": "attached session scene did not load for capsule packing",
+                        }));
+                    }
                     let cap = tmp_session
                         .pack_capsule(
-                            default_title.as_deref(),
+                            effective_title.as_deref(),
                             parent,
                             include_sources,
                             include_proofs,
@@ -485,14 +501,10 @@ impl LocalMcpHost {
                             &keypair,
                         )
                         .map_err(|m| json!({ "message": m }))?;
-                    let out = explicit_out.unwrap_or_else(|| {
-                        let root_str = snap
-                            .get("root")
-                            .and_then(Json::as_str)
-                            .unwrap_or("world.esn");
-                        default_out_for_scene(Path::new(root_str))
-                    });
-                    (cap.encode(), out, false)
+                    let out = explicit_out
+                        .or_else(|| same_attached_origin.and_then(|o| o.local_path.clone()))
+                        .unwrap_or_else(|| default_out_for_scene(Path::new(&root_str)));
+                    (cap.encode(), out, PackOrigin::Attached { root: root_str })
                 }
             }
         };
@@ -516,14 +528,29 @@ impl LocalMcpHost {
             None
         };
 
-        // Chain lineage forward on live local sessions so subsequent edits
-        // naturally reference the newly sealed world hash as their parent.
-        if from_live_local && let Target::Local(session) = &mut self.target {
-            session.set_forked_from(Some(verified.trust.world_hash));
-            self.active_capsule = Some(ActiveCapsuleOrigin {
-                local_path: Some(resolved_out.clone()),
-                title: verified.trust.title.clone(),
-            });
+        // Chain lineage forward on live local and attached sessions so subsequent
+        // edits naturally reference the newly sealed world hash as their parent.
+        match origin_kind {
+            PackOrigin::LiveLocal => {
+                if let Target::Local(session) = &mut self.target {
+                    session.set_forked_from(Some(verified.trust.world_hash));
+                    self.active_capsule = Some(ActiveCapsuleOrigin {
+                        local_path: Some(resolved_out.clone()),
+                        title: verified.trust.title.clone(),
+                        world_hash: Some(verified.trust.world_hash),
+                        attached_root: None,
+                    });
+                }
+            }
+            PackOrigin::Attached { root } => {
+                self.active_capsule = Some(ActiveCapsuleOrigin {
+                    local_path: Some(resolved_out.clone()),
+                    title: verified.trust.title.clone(),
+                    world_hash: Some(verified.trust.world_hash),
+                    attached_root: Some(root),
+                });
+            }
+            PackOrigin::OfflineScene => {}
         }
 
         let mut out = json!({

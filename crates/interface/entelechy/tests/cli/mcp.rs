@@ -1692,6 +1692,12 @@ fn capsule_pack_from_attached_memory_stage_works_end_to_end() {
         json!({ "action": "keygen", "out": key_path.to_str().unwrap() }),
     );
     assert!(kg.get("isError").is_none(), "keygen failed: {kg}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "MCP keygen must write 0600 keyfile");
+    }
 
     let attached = mcp.call_tool("attach", json!({ "address": addr.to_string() }));
     assert!(
@@ -1740,10 +1746,42 @@ fn capsule_pack_from_attached_memory_stage_works_end_to_end() {
     assert_eq!(sc["capsule"]["forkable"], true);
     assert_eq!(sc["capsule"]["source_count"], 2);
     assert!(out_capsule.is_file());
+    let v1_hash = sc["capsule"]["world_hash"].as_str().unwrap().to_owned();
+
+    // Hot-swap law on the attached session and re-fold WITHOUT `out` or `parent`:
+    // it must atomically overwrite `out_capsule` and chain `parent_world_hash = v1_hash`!
+    let pub_v2 = mcp.call_tool(
+        "publish",
+        json!({
+            "source": "kernel stage.glow@1 {\n    requires { field.write; }\n    output result: Image;\n    compute { return vec4(0.95, 0.35, 0.15, 1.0); }\n}"
+        }),
+    );
+    assert!(
+        pub_v2.get("isError").is_none(),
+        "attached publish failed: {pub_v2}"
+    );
+    let packed_v2 = mcp.call_tool(
+        "capsule",
+        json!({
+            "action": "pack",
+            "key": key_path.to_str().unwrap(),
+        }),
+    );
+    assert!(
+        packed_v2.get("isError").is_none(),
+        "attached re-fold pack failed: {packed_v2}"
+    );
+    let sc2 = &packed_v2["structuredContent"];
+    assert_eq!(sc2["verified"], true);
+    assert_eq!(sc2["out"], out_capsule.to_str().unwrap());
+    assert_eq!(sc2["capsule"]["title"], "Attached Stage Glow");
+    assert_eq!(sc2["capsule"]["parent_world_hash"], v1_hash);
+    assert_ne!(sc2["capsule"]["world_hash"], v1_hash);
 
     let ver = mcp.call_tool("verify", json!({ "target": out_capsule.to_str().unwrap() }));
     assert!(ver.get("isError").is_none(), "verify failed: {ver}");
     assert_eq!(ver["structuredContent"]["verified"], true);
+    assert_eq!(ver["structuredContent"]["parent_world_hash"], v1_hash);
 
     mcp.finish();
     server_stop.store(true, std::sync::atomic::Ordering::Relaxed);

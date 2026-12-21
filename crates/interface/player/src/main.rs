@@ -138,7 +138,10 @@ enum Target {
     Scene(PathBuf),
     OverlayScene(PathBuf),
     Organ(String),
-    Capsule(String),
+    Capsule {
+        spec: String,
+        fork_mode: Option<entelechy_session::capsule::CapsuleForkMode>,
+    },
     ForkedCapsule {
         sources: Vec<(String, String)>,
         parent_world_hash: [u8; 32],
@@ -170,7 +173,7 @@ impl Target {
                     .unwrap_or(spec);
                 Some(label.to_owned())
             }
-            Self::Capsule(spec) => {
+            Self::Capsule { spec, .. } => {
                 if let Some(rest) = spec.strip_prefix("ent://") {
                     let short = &rest[..rest.len().min(12)];
                     return Some(format!("ent://{short}"));
@@ -244,7 +247,10 @@ fn resolve_spec_target(raw: &str) -> Result<Target, String> {
         {
             return Err(format!("{trimmed}: capsule file does not exist"));
         }
-        return Ok(Target::Capsule(trimmed.to_owned()));
+        return Ok(Target::Capsule {
+            spec: trimmed.to_owned(),
+            fork_mode: None,
+        });
     }
     resolve_path_target(Path::new(trimmed))
 }
@@ -253,7 +259,10 @@ fn resolve_path_target(path: &Path) -> Result<Target, String> {
     if let Some(raw) = path.to_str()
         && entelechy_session::capsule::transport::WorldUri::is_remote_or_ent(raw)
     {
-        return Ok(Target::Capsule(raw.trim().to_owned()));
+        return Ok(Target::Capsule {
+            spec: raw.trim().to_owned(),
+            fork_mode: None,
+        });
     }
     if !path.exists() {
         return Err(format!("{}: path does not exist", path.display()));
@@ -266,7 +275,10 @@ fn resolve_path_target(path: &Path) -> Result<Target, String> {
         .and_then(|e| e.to_str())
         .unwrap_or_default();
     if ext.eq_ignore_ascii_case("entc") {
-        return Ok(Target::Capsule(path.display().to_string()));
+        return Ok(Target::Capsule {
+            spec: path.display().to_string(),
+            fork_mode: None,
+        });
     }
     if ext.eq_ignore_ascii_case("replay") {
         return load_replay_file(path).map(Target::Replay);
@@ -506,7 +518,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
                 options.session.scene = None;
                 options.organ = Some(spec);
             }
-            Target::Capsule(spec) => {
+            Target::Capsule { spec, .. } => {
                 options.session.scene = None;
                 options.capsule = Some(spec);
             }
@@ -573,12 +585,24 @@ fn empty_stage_prompt() -> &'static str {
     }
 }
 
+struct OpenedCapsuleInfo {
+    trust: entelechy_session::capsule::CapsuleTrust,
+    forked_overlay: bool,
+    warnings: Vec<String>,
+}
+
 struct LoadedScene {
     session: Session,
     play: Play,
     from_cli: bool,
     initial_size: Option<(u32, u32)>,
     label: Option<PathBuf>,
+    capsule_opened: Option<OpenedCapsuleInfo>,
+}
+
+struct CapsuleLoadTarget {
+    spec: String,
+    fork_mode: Option<entelechy_session::capsule::CapsuleForkMode>,
 }
 
 struct PendingLoad {
@@ -677,7 +701,7 @@ impl StageEnv {
         let mut forked_from = None;
         let store: Arc<dyn Store> = match target {
             Target::EmptyStage => unreachable!("empty stage uses open_empty"),
-            Target::Capsule(_) => unreachable!("capsule uses spawn_capsule_load"),
+            Target::Capsule { .. } => unreachable!("capsule uses spawn_capsule_load"),
             Target::Scene(path) => {
                 session_options.packages =
                     discover_packages(&session_options.packages, Some(&path));
@@ -756,16 +780,23 @@ impl StageEnv {
 
     fn spawn_capsule_load(
         &self,
-        spec: String,
+        capsule: CapsuleLoadTarget,
         title: String,
         from_cli: bool,
         keep_hud: bool,
         warm_view: View,
         label: Option<PathBuf>,
     ) -> Result<PendingLoad, String> {
+        let CapsuleLoadTarget { spec, fork_mode } = capsule;
         let warm = Arc::clone(&self.warm);
         let serve = self.serve;
+        let base_options = self.base_options.clone();
         let requested_limits = self.base_options.limits;
+        let effective_fork_mode = fork_mode.unwrap_or(if serve {
+            entelechy_session::capsule::CapsuleForkMode::Auto
+        } else {
+            entelechy_session::capsule::CapsuleForkMode::BundleOnly
+        });
         let progress = Progress::default();
         let fusing = Arc::new(AtomicBool::new(false));
         let fusing_worker = Arc::clone(&fusing);
@@ -804,17 +835,112 @@ impl StageEnv {
                         &mut verified,
                         requested_limits,
                     )?;
+                    let trust = verified.trust.clone();
+                    let wants_fork = match effective_fork_mode {
+                        entelechy_session::capsule::CapsuleForkMode::BundleOnly => false,
+                        entelechy_session::capsule::CapsuleForkMode::Auto => {
+                            !verified.sources.is_empty()
+                        }
+                        entelechy_session::capsule::CapsuleForkMode::RequireFork => {
+                            if verified.sources.is_empty() {
+                                return Err(format!(
+                                    "capsule `{}` (ent://{}) was packed with `--no-source` and carries no signed source documents to fork",
+                                    trust.title,
+                                    trust.world_hash_short()
+                                ));
+                            }
+                            true
+                        }
+                    };
+
+                    let mut warnings = Vec::new();
+                    let mut forked_overlay = false;
+                    let mut forked_session: Option<Session> = None;
+
+                    if wants_fork {
+                        let fork_attempt = (|| -> Result<Session, String> {
+                            let mut fork_opts = base_options.clone();
+                            fork_opts.limits = clamped;
+                            fork_opts.allow.clear();
+                            fork_opts.packages = discover_packages(&fork_opts.packages, None);
+                            let (kept, root_scene) =
+                                entelechy_session::capsule::materialize_fork_overlay(
+                                    &verified.sources,
+                                    trust.world_hash,
+                                    Some(&trust.title),
+                                    fork_opts.store(),
+                                )?;
+                            fork_opts.scene = Some(root_scene);
+                            let runtime = warm.runtime_with_limits(clamped);
+                            let mut session = fork_opts.open_over_in(runtime, kept)?;
+                            session.start_from_nothing_saved();
+                            session.set_forked_from(Some(trust.world_hash));
+                            session.restrict_reads()?;
+                            let events = session.sync();
+                            let mut rejections = Vec::new();
+                            for event in &events {
+                                match event {
+                                    entelechy_session::Event::SceneRejected(err) => {
+                                        rejections.push(err.to_string());
+                                    }
+                                    entelechy_session::Event::Rejected { path, error } => {
+                                        rejections.push(format!("{}: {error}", path.display()));
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if !rejections.is_empty() {
+                                return Err(rejections.join("; "));
+                            }
+                            if session.graph().is_none() {
+                                return Err("forked capsule scene did not load".to_owned());
+                            }
+                            Ok(session)
+                        })();
+                        match fork_attempt {
+                            Ok(s) => {
+                                forked_overlay = true;
+                                forked_session = Some(s);
+                            }
+                            Err(why)
+                                if effective_fork_mode
+                                    == entelechy_session::capsule::CapsuleForkMode::RequireFork =>
+                            {
+                                return Err(why);
+                            }
+                            Err(why) => {
+                                warnings.push(format!(
+                                    "opened compiled zero-trust bundle (read-only) because live source fork failed: {why}"
+                                ));
+                            }
+                        }
+                    }
+
+                    let mut session = if let Some(s) = forked_session {
+                        s
+                    } else {
+                        let runtime = warm.runtime_with_limits(clamped);
+                        let (session, said) = Session::open_capsule_on(runtime, verified, false)?;
+                        for line in said {
+                            eprintln!("{line}");
+                        }
+                        session
+                    };
+
+                    let mode_tag = if forked_overlay {
+                        "live CoW fork"
+                    } else {
+                        "read-only bundle"
+                    };
                     let trust_summary = format!(
-                        "verified PQ capsule `{}` {} · ent://{}",
-                        verified.trust.title,
-                        verified.trust.badge_label(),
-                        verified.trust.world_hash_short()
+                        "verified PQ capsule `{}` {} ({mode_tag}) · ent://{}",
+                        trust.title,
+                        trust.badge_label(),
+                        trust.world_hash_short()
                     );
                     eprintln!("{trust_summary}");
-                    let runtime = warm.runtime_with_limits(clamped);
-                    let (mut session, said) = Session::open_capsule_on(runtime, verified, false)?;
-                    for line in said {
-                        eprintln!("{line}");
+                    for warning in &warnings {
+                        eprintln!("warning: {warning}");
                     }
                     if aborted_worker.load(Ordering::Acquire) {
                         return Err("aborted".into());
@@ -845,6 +971,11 @@ impl StageEnv {
                         from_cli,
                         initial_size,
                         label,
+                        capsule_opened: Some(OpenedCapsuleInfo {
+                            trust,
+                            forked_overlay,
+                            warnings,
+                        }),
                     })
                 })();
                 if !aborted_worker.load(Ordering::Acquire) {
@@ -876,8 +1007,15 @@ impl StageEnv {
         } else {
             format!("Multiverse ({} worlds)", extra_scenes.len() + 1)
         };
-        if let Target::Capsule(spec) = target {
-            return self.spawn_capsule_load(spec, title, from_cli, keep_hud, warm_view, label);
+        if let Target::Capsule { spec, fork_mode } = target {
+            return self.spawn_capsule_load(
+                CapsuleLoadTarget { spec, fork_mode },
+                title,
+                from_cli,
+                keep_hud,
+                warm_view,
+                label,
+            );
         }
         let (mut session, replay_to_run) = self.prepare_session(target, from_cli)?;
         let serve = self.serve;
@@ -980,6 +1118,7 @@ impl StageEnv {
                     from_cli,
                     initial_size,
                     label,
+                    capsule_opened: None,
                 }));
             })
             .map_err(|e| format!("cannot start loader thread: {e}"))?;
@@ -1015,8 +1154,14 @@ struct DevHooks {
 }
 
 impl DevHooks {
-    fn apply_loaded(runner: &mut WindowRunner<Self>, mut loaded: LoadedScene) {
-        if !loaded.session.capsule_trust().is_some_and(|t| t.sandboxed) {
+    fn apply_loaded(
+        runner: &mut WindowRunner<Self>,
+        mut loaded: LoadedScene,
+    ) -> Option<OpenedCapsuleInfo> {
+        let capsule_opened = loaded.capsule_opened.take();
+        let sandboxed = loaded.session.capsule_trust().is_some_and(|t| t.sandboxed)
+            || capsule_opened.as_ref().is_some_and(|c| c.trust.sandboxed);
+        if !sandboxed {
             loaded.session.give_clipboard(Box::new(SystemClipboard));
         }
         if let Some(path) = &loaded.label {
@@ -1035,6 +1180,7 @@ impl DevHooks {
                 runner.fit_initial_output(width, height);
             }
         }
+        capsule_opened
     }
 
     fn switch_target_checked(
@@ -1048,7 +1194,7 @@ impl DevHooks {
         let kind = match &target {
             Target::Replay(_) => "replay",
             Target::Organ(_) | Target::OverlayScene(_) => "organ",
-            Target::Capsule(_) => "capsule",
+            Target::Capsule { .. } => "capsule",
             Target::ForkedCapsule { .. } => "fork",
             Target::Scene(_) | Target::EmptyStage => "scene",
         };
@@ -1190,7 +1336,7 @@ impl WindowHooks for DevHooks {
             }
             match loading.receiver.try_recv() {
                 Ok(Ok(loaded)) => {
-                    Self::apply_loaded(runner, loaded);
+                    let capsule_opened = Self::apply_loaded(runner, loaded);
                     if let Some(opened) = runner.hooks.pending_open.take() {
                         let mut answer = json!({
                             "opened": opened.requested,
@@ -1200,7 +1346,38 @@ impl WindowHooks for DevHooks {
                             "loaded": runner.session.graph().is_some(),
                             "refused": runner.session.why_no_scene(),
                         });
-                        if let Some(trust) = runner.session.capsule_trust() {
+                        if let Some(info) = capsule_opened {
+                            let trust = &info.trust;
+                            if !info.forked_overlay {
+                                answer["scene"] =
+                                    json!(format!("ent://{}", trust.world_hash_hex()));
+                            } else {
+                                answer["kind"] = json!("fork");
+                                answer["forked_from"] =
+                                    json!(format!("ent://{}", trust.world_hash_hex()));
+                            }
+                            answer["title"] = json!(trust.title);
+                            answer["capsule"] = json!({
+                                "title": trust.title,
+                                "suite": trust.suite.name(),
+                                "standard": trust.suite.standard(),
+                                "author_fingerprint": trust.author_fingerprint,
+                                "world_hash": trust.world_hash_hex(),
+                                "uri": format!("ent://{}", trust.world_hash_hex()),
+                                "parent_world_hash": trust.parent_world_hash_hex(),
+                                "capabilities": trust.capabilities,
+                                "max_budget": trust.max_budget,
+                                "ir_modules": trust.ir_hashes.len(),
+                                "proof_count": trust.proofs.len(),
+                                "forkable": trust.forkable,
+                                "source_count": trust.source_count,
+                                "sandboxed": trust.sandboxed,
+                                "forked_overlay": info.forked_overlay,
+                            });
+                            if !info.warnings.is_empty() {
+                                answer["warnings"] = json!(info.warnings);
+                            }
+                        } else if let Some(trust) = runner.session.capsule_trust() {
                             answer["scene"] = json!(format!("ent://{}", trust.world_hash_hex()));
                             answer["title"] = json!(trust.title);
                             answer["capsule"] = json!({
@@ -1311,23 +1488,40 @@ impl WindowHooks for DevHooks {
                     .get("overlay")
                     .and_then(Json::as_bool)
                     .unwrap_or(false);
+                let fork_req = request.get("fork").and_then(Json::as_bool).map(|want| {
+                    if want {
+                        entelechy_session::capsule::CapsuleForkMode::RequireFork
+                    } else {
+                        entelechy_session::capsule::CapsuleForkMode::BundleOnly
+                    }
+                });
                 let (requested, target_res) = if let Some(organ) = organ_req {
                     (organ.to_owned(), Ok(Target::Organ(organ.to_owned())))
                 } else if let Some(scene) = scene_req {
-                    let target = if overlay_req {
-                        let p = Path::new(scene);
-                        if p.is_dir()
-                            || p.extension()
-                                .and_then(|e| e.to_str())
-                                .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+                    let target =
+                        if entelechy_session::capsule::transport::WorldUri::is_capsule_target(scene)
                         {
-                            Ok(Target::Organ(scene.to_owned()))
+                            resolve_spec_target(scene).map(|t| match t {
+                                Target::Capsule { spec, .. } => Target::Capsule {
+                                    spec,
+                                    fork_mode: fork_req,
+                                },
+                                other => other,
+                            })
+                        } else if overlay_req {
+                            let p = Path::new(scene);
+                            if p.is_dir()
+                                || p.extension()
+                                    .and_then(|e| e.to_str())
+                                    .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+                            {
+                                Ok(Target::Organ(scene.to_owned()))
+                            } else {
+                                Ok(Target::OverlayScene(p.to_path_buf()))
+                            }
                         } else {
-                            Ok(Target::OverlayScene(p.to_path_buf()))
-                        }
-                    } else {
-                        resolve_spec_target(scene)
-                    };
+                            resolve_spec_target(scene)
+                        };
                     (scene.to_owned(), target)
                 } else {
                     incoming.reply.send(entelechy_protocol::envelope(
@@ -1509,6 +1703,7 @@ impl WindowHooks for DevHooks {
         let verified = entelechy_session::capsule::Capsule::verify(&wire)?;
         entelechy_session::Store::write(&disk, &out, &wire)
             .map_err(|e| format!("{}: {e}", out.display()))?;
+        session.set_forked_from(Some(verified.trust.world_hash));
         let _ = entelechy_session::capsule::transport::cache_put(&verified, &wire);
         let parent_note = verified
             .trust
@@ -1714,7 +1909,10 @@ fn main() -> ExitCode {
         &options.session.scene,
     ) {
         (Some(organ), _, _, _) => Target::Organ(organ.clone()),
-        (None, Some(capsule), _, _) => Target::Capsule(capsule.clone()),
+        (None, Some(capsule), _, _) => Target::Capsule {
+            spec: capsule.clone(),
+            fork_mode: None,
+        },
         (None, None, Some(replay), _) => Target::Replay(replay.clone()),
         (None, None, None, Some(scene)) => Target::Scene(scene.clone()),
         (None, None, None, None) => Target::EmptyStage,
@@ -1728,7 +1926,7 @@ fn main() -> ExitCode {
                 entelechy_session::banner::stage_label(path)
             }
             Target::Organ(spec) => format!("organ · {spec}"),
-            Target::Capsule(spec) => format!("pq capsule · {spec}"),
+            Target::Capsule { spec, .. } => format!("pq capsule · {spec}"),
             Target::ForkedCapsule { title, .. } => format!("fork · {title}"),
             Target::Replay(replay) => entelechy_session::banner::stage_label(&replay.scene),
         }
@@ -1976,7 +2174,7 @@ mod tests {
 
         assert!(matches!(
             resolve_spec_target(&ent),
-            Ok(Target::Capsule(ref s)) if s == &ent
+            Ok(Target::Capsule { ref spec, .. }) if spec == &ent
         ));
     }
 }

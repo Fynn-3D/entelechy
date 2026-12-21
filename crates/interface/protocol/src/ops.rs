@@ -970,6 +970,11 @@ pub fn operations() -> Vec<Operation> {
                     Ty::Bool,
                     "mount `scene` read-only under a writable in-memory overlay so disk files stay untouched",
                 ),
+                may(
+                    "fork",
+                    Ty::Bool,
+                    "for `.entc` / `ent://` capsules: omit for automatic mode (forks signed sources into a writable CoW overlay when serving, falling back to read-only bundle); pass `true` to require a live fork or `false` to open the compiled bundle read-only",
+                ),
             ],
             "opened, scene, title, kind, loaded, refused, optional capsule provenance, and optional organ metadata (Player only; refused on headless `serve`)",
         ),

@@ -662,6 +662,7 @@ impl LocalMcpHost {
             .collect();
         self.target = Target::Local(Box::new(session));
         self.last_frame = None;
+        self.active_capsule = None;
         let summary = self.compact_session_summary(None)?;
         let mut out = serde_json::Map::new();
         out.insert("mode".to_owned(), json!("local"));
@@ -969,6 +970,7 @@ impl LocalMcpHost {
             }
             // Existing attachment is dead; fall through and launch a fresh Player.
             self.target = Target::Idle;
+            self.active_capsule = None;
         }
 
         let exe = find_beside("player");
