@@ -548,6 +548,18 @@ impl<H: WindowHooks> WindowRunner<H> {
         self.inspector.scene_viewport(win_w, win_h, scale_px)
     }
 
+    fn stage_viewport(&self, win_w: u32, win_h: u32, scale_px: u32) -> Placement {
+        if self.play.is_standalone() {
+            return Placement {
+                x: 0,
+                y: 0,
+                width: win_w,
+                height: win_h,
+            };
+        }
+        self.inspector.stage_viewport(win_w, win_h, scale_px)
+    }
+
     /// Current physical scene viewport dimensions, scale factor, and audio queue state.
     pub fn view(&self) -> View {
         let (window, scale) = match &self.window {
@@ -1028,7 +1040,7 @@ impl<H: WindowHooks> WindowRunner<H> {
             ),
         };
         let scale_px_stage = view.scale.round().max(1.0) as u32;
-        let stage_vp = self.scene_viewport(win_w, win_h, scale_px_stage);
+        let stage_vp = self.stage_viewport(win_w, win_h, scale_px_stage);
         let (focused_ctx, base_ctx, sync_due) = self.play.take_stage_contexts(view);
         let mut stage_frame = self.session.evaluate_stage_frame_with_sync(
             &focused_ctx,

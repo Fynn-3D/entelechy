@@ -327,6 +327,11 @@ impl Inspector {
 
     /// Returns the 2-pane split viewport rectangle reserved for the live 3D
     /// scene inside `(win_w, win_h)`.
+    ///
+    /// When docked to the bottom edge, the top pane preserves the window's
+    /// natural aspect ratio centered horizontally so fixed-height 3D render
+    /// pipelines (`width = tall * (w.x / w.y)`) never get squashed into
+    /// ultra-wide strips that distort camera FOV and double GPU pixel counts.
     pub fn scene_viewport(
         &self,
         win_w: u32,
@@ -363,14 +368,51 @@ impl Inspector {
                 width: win_w.saturating_sub(w),
                 height: win_h,
             },
-            InspectorDock::Bottom => entelechy_session::play::Placement {
+            InspectorDock::Bottom => {
+                let avail_h = win_h.saturating_sub(h);
+                if avail_h == 0 {
+                    return entelechy_session::play::Placement::default();
+                }
+                let fit_w = ((u64::from(win_w) * u64::from(avail_h) + u64::from(win_h) / 2)
+                    / u64::from(win_h))
+                .clamp(1, u64::from(win_w)) as u32;
+                let fit_x = win_w.saturating_sub(fit_w) / 2;
+                entelechy_session::play::Placement {
+                    x: fit_x,
+                    y: 0,
+                    width: fit_w,
+                    height: avail_h,
+                }
+            }
+            InspectorDock::Float => full,
+        }
+    }
+
+    /// Returns the full unobstructed pane rectangle for multi-universe Stage
+    /// tile grids (`Bottom` dock keeps full horizontal span so side-by-side
+    /// universe tiles fill the whole top band).
+    pub fn stage_viewport(
+        &self,
+        win_w: u32,
+        win_h: u32,
+        scale: u32,
+    ) -> entelechy_session::play::Placement {
+        if self.open
+            && !self.maximized
+            && self.dock == InspectorDock::Bottom
+            && self.panel_drag.filter(|d| d.moved).is_none()
+            && win_w > 0
+            && win_h > 0
+        {
+            let (_, _, _, h) = self.drawer_rect(win_w, win_h, scale);
+            return entelechy_session::play::Placement {
                 x: 0,
                 y: 0,
                 width: win_w,
                 height: win_h.saturating_sub(h),
-            },
-            InspectorDock::Float => full,
+            };
         }
+        self.scene_viewport(win_w, win_h, scale)
     }
 
     /// Active visual layout mode inside the `GRAPH` tab (`Nebula`, `Ring`, `Flow`, or `Seed`).

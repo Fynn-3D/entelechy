@@ -1036,6 +1036,15 @@ fn houdini_graph_tab_selects_node_scopes_params_switches_layouts_and_double_clic
     let vp_bot = insp.scene_viewport(1280, 720, 1);
     assert_eq!(vp_bot.y, 0);
     assert!(vp_bot.height > 0 && vp_bot.height < 720);
+    assert!(vp_bot.x > 0 && vp_bot.width < 1280);
+    let native_aspect = 1280.0_f32 / 720.0;
+    let bot_aspect = vp_bot.width as f32 / vp_bot.height as f32;
+    assert!(
+        (bot_aspect - native_aspect).abs() < 0.02,
+        "Bottom dock scene_viewport must preserve native window aspect ratio ({bot_aspect} vs {native_aspect})"
+    );
+    let stage_bot = insp.stage_viewport(1280, 720, 1);
+    assert_eq!((stage_bot.x, stage_bot.width), (0, 1280));
 
     insp.set_dock(InspectorDock::Float);
     let vp_float = insp.scene_viewport(1280, 720, 1);
