@@ -1,0 +1,193 @@
+use super::*;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+fn make_graph_session() -> Session {
+    use entelechy_session::Store;
+    let mem = Arc::new(entelechy_session::Memory::default());
+    let root = PathBuf::from("/virtual/graph_canvas_test/scene.esn");
+    let kern = PathBuf::from("/virtual/graph_canvas_test/kernels/sim.ent");
+    mem.write(
+        &kern,
+        b"kernel gc.init@1 {\n\
+          requires { field.write; }\n\
+          output result: Image;\n\
+          compute { return vec4(0.1, 0.2, 0.3, 1.0); }\n\
+        }\n\
+        kernel gc.sim@1 {\n\
+          requires { field.read; field.write; }\n\
+          input prev: Image;\n\
+          param gain: Float = 1.0;\n\
+          param damp: Float = 0.95;\n\
+          output result: Image;\n\
+          compute { return sample(prev) * gain * damp; }\n\
+        }\n",
+    )
+    .unwrap();
+    mem.write(
+        &root,
+        b"use \"kernels/sim.ent\";\n\
+          param gain: Float = 1.5;\n\
+          param side: Int = 8;\n\
+          node init: gc.init@1 { domain = vec2(side, side); }\n\
+          node sim: gc.sim@1 { prev <~ sim.result from init.result; gain = gain; domain = vec2(side, side); }\n\
+          output result <- sim.result;\n",
+    )
+    .unwrap();
+    let built = Session::build(
+        "cpu",
+        entelechy_session::Limits::default(),
+        entelechy_session::Wait::blocking(),
+    )
+    .unwrap();
+    let mut session = Session::open_in(mem, &root, None, built.runtime);
+    let events = session.sync();
+    assert!(
+        session.graph().is_some(),
+        "graph test scene failed: {:?} ({events:?})",
+        session.why_no_scene()
+    );
+    session
+}
+
+#[test]
+fn lays_out_all_four_visual_modes_all_themes_and_extracts_houdini_node_params() {
+    let session = make_graph_session();
+    let mut canvas = GraphCanvas::default();
+    let mut panel = hud::Panel {
+        width: 360,
+        height: 240,
+        pixels: vec![0xFF00_0000; 360 * 240],
+        centered: false,
+        origin: Some((0, 0)),
+    };
+
+    for mode in GraphLayoutMode::ALL {
+        canvas.set_mode(mode);
+        canvas.render_into(
+            &mut panel,
+            &session,
+            0,
+            0,
+            360,
+            240,
+            1,
+            Some("sim"),
+            &[("sim".into(), 0.42)],
+            1.25,
+            InspectorTheme::Soul,
+        );
+        assert!(
+            canvas.items().len() >= 3,
+            "mode {mode:?} should render init, sim, and out:result"
+        );
+        assert!(
+            canvas.edges().iter().any(|e| e.state),
+            "mode {mode:?} should carry `<~` state edge"
+        );
+    }
+
+    // All 4 theme skins render distinctly and invalidate static cache cleanly.
+    let mut first_pixels = Vec::new();
+    for theme in InspectorTheme::ALL {
+        canvas.render_into(
+            &mut panel,
+            &session,
+            0,
+            0,
+            360,
+            240,
+            1,
+            Some("sim"),
+            &[],
+            1.25,
+            theme,
+        );
+        first_pixels.push((theme, panel.pixels[0]));
+    }
+    assert_ne!(
+        first_pixels[0].1, first_pixels[3].1,
+        "Soul and Blender themes should paint distinct graph backdrops"
+    );
+
+    // Houdini node inspection extracts both `node.params` (`gain`) AND `node.domain` (`side`)
+    // plus the unbound kernel manifest default (`damp`).
+    let detail = canvas
+        .inspect_node(&session, "sim", &[("sim".into(), 0.42)])
+        .expect("sim node detail");
+    assert!(detail.graph_params.contains(&"gain".to_owned()));
+    assert!(detail.graph_params.contains(&"side".to_owned()));
+    assert!(detail.literal_params.iter().any(|(k, _)| k == "damp"));
+    assert_eq!(detail.gpu_ms, Some(0.42));
+    assert!(detail.is_state_holder);
+
+    // Hit-testing a rendered node card finds it, and pan/zoom stay finite.
+    let hit = canvas.hits.first().cloned().expect("rendered node hit");
+    let found = canvas.hit_test_node(hit.rect.0 + 2, hit.rect.1 + 2);
+    assert_eq!(found.map(|h| h.id.as_str()), Some(hit.id.as_str()));
+    canvas.pan_by(24.0, -16.0, 1);
+    canvas.zoom_at(180.0, 120.0, 1.0, 1);
+
+    // Verify bottom-to-top Seed ordering: input/init sits lower (larger Y) than out:result.
+    canvas.set_mode(GraphLayoutMode::Seed);
+    canvas.render_into(
+        &mut panel,
+        &session,
+        0,
+        0,
+        360,
+        240,
+        1,
+        Some("sim"),
+        &[],
+        1.5,
+        InspectorTheme::Void,
+    );
+    let init_y = canvas
+        .items()
+        .iter()
+        .find(|i| i.id == "init")
+        .expect("init node")
+        .y;
+    let out_y = canvas
+        .items()
+        .iter()
+        .find(|i| i.id == "out:result")
+        .expect("out:result node")
+        .y;
+    assert!(
+        init_y > out_y,
+        "Seed mode should rise bottom-to-top (init.y={init_y} > out.y={out_y})"
+    );
+    assert_eq!(GraphLayoutMode::parse("seed"), Some(GraphLayoutMode::Seed));
+    assert_eq!(GraphLayoutMode::parse("up"), Some(GraphLayoutMode::Seed));
+    assert_eq!(GraphLayoutMode::parse("rise"), Some(GraphLayoutMode::Seed));
+    assert_eq!(
+        GraphLayoutMode::parse("houdini"),
+        Some(GraphLayoutMode::Seed)
+    );
+
+    // Zooming far out in Nebula mode transitions nodes into celestial stars while keeping hits clickable.
+    canvas.set_mode(GraphLayoutMode::Nebula);
+    for _ in 0..8 {
+        canvas.zoom_at(180.0, 120.0, -1.0, 1);
+    }
+    assert!(canvas.zoom < 0.56);
+    canvas.render_into(
+        &mut panel,
+        &session,
+        0,
+        0,
+        360,
+        240,
+        1,
+        Some("sim"),
+        &[],
+        2.5,
+        InspectorTheme::Anime,
+    );
+    assert!(
+        canvas.hits.len() >= 3,
+        "celestial star LOD should keep generous clickable hit rects for every star"
+    );
+}

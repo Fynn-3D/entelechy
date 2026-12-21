@@ -1,0 +1,990 @@
+//! `GRAPH` tab rendering: 4-mode interactive Node Graph canvas (`nebula`,
+//! `ring`, `flow`, `seed`) paired with the Houdini-style contextual parameter
+//! pane (live scrubbers, vector chips, color swatches, inline numeric edit).
+
+use std::time::Instant;
+
+use entelechy_kernel::Value;
+use entelechy_session::Session;
+use entelechy_session::play::hud;
+
+use crate::graph_canvas::{GraphLayoutMode, GraphNodeKind};
+
+use super::helpers::{component_label, format_float, scalar_fill_ratio, vec_color_swatch};
+use super::{AI_TOUCH_FLASH, HitTarget, Inspector, InspectorFrameInfo, Rect, ScrollKind};
+
+impl Inspector {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn render_graph_tab(
+        &mut self,
+        panel: &mut hud::Panel,
+        session: &Session,
+        info: &InspectorFrameInfo,
+        ox: u32,
+        oy: u32,
+        body_y: u32,
+        body_h: u32,
+        width: u32,
+        s: u32,
+    ) {
+        let pal = self.theme.palette();
+        let (cell_w, _) = hud::glyph_cell();
+        let pad_x = 8 * s;
+        let full_w = width.saturating_sub(pad_x * 2);
+        let wide = width >= 560 * s;
+
+        let (gx, gy, gw, gh, px, py, pw, ph) = if wide {
+            let split_gap = 10 * s;
+            let usable_w = full_w.saturating_sub(split_gap);
+            self.layout.graph_split_span = usable_w;
+            let gw = ((usable_w as f32 * self.graph_split_ratio).round() as u32)
+                .clamp(160 * s, usable_w.saturating_sub(150 * s).max(160 * s));
+            let pw = usable_w.saturating_sub(gw);
+            let gx = pad_x;
+            let px = gx + gw + split_gap;
+            let div_x = gx + gw + 4 * s;
+            let split_rect = Rect {
+                x: ox + gx + gw + s,
+                y: oy + body_y + 4 * s,
+                w: split_gap.saturating_sub(2 * s).max(6 * s),
+                h: body_h.saturating_sub(8 * s),
+            };
+            let split_hot = self.splitter_drag.is_some()
+                || self
+                    .hover_pos
+                    .is_some_and(|(hx, hy)| split_rect.contains(hx, hy));
+            hud::fill_rect_argb(
+                panel,
+                div_x,
+                body_y + 4 * s,
+                s,
+                body_h.saturating_sub(8 * s),
+                if split_hot { pal.accent } else { pal.divider },
+            );
+            let grip_h = (22 * s).min(body_h / 3);
+            let grip_y = body_y + body_h.saturating_sub(grip_h) / 2;
+            hud::fill_rect_argb(
+                panel,
+                div_x.saturating_sub(s),
+                grip_y,
+                3 * s,
+                grip_h,
+                if split_hot {
+                    pal.accent
+                } else {
+                    pal.border_accent
+                },
+            );
+            self.layout
+                .hits
+                .push((split_rect, HitTarget::GraphSplitter { wide: true }));
+            (
+                gx,
+                body_y + 4 * s,
+                gw,
+                body_h.saturating_sub(8 * s),
+                px,
+                body_y + 4 * s,
+                pw,
+                body_h.saturating_sub(8 * s),
+            )
+        } else {
+            let split_gap = 9 * s;
+            let total_h = body_h.saturating_sub(8 * s + split_gap);
+            self.layout.graph_split_span = total_h;
+            let min_g = 96 * s;
+            let min_p = 76 * s;
+            let gh = ((total_h as f32 * self.graph_split_ratio).round() as u32)
+                .clamp(min_g, total_h.saturating_sub(min_p).max(min_g));
+            let gy = body_y + 4 * s;
+            let div_y = gy + gh + 4 * s;
+            let split_rect = Rect {
+                x: ox + pad_x,
+                y: oy + gy + gh + s,
+                w: full_w,
+                h: split_gap.saturating_sub(2 * s).max(6 * s),
+            };
+            let split_hot = self.splitter_drag.is_some()
+                || self
+                    .hover_pos
+                    .is_some_and(|(hx, hy)| split_rect.contains(hx, hy));
+            hud::fill_rect_argb(
+                panel,
+                pad_x,
+                div_y,
+                full_w,
+                s,
+                if split_hot { pal.accent } else { pal.divider },
+            );
+            let grip_w = (26 * s).min(full_w / 3);
+            let grip_x = pad_x + full_w.saturating_sub(grip_w) / 2;
+            hud::fill_rect_argb(
+                panel,
+                grip_x,
+                div_y.saturating_sub(s),
+                grip_w,
+                3 * s,
+                if split_hot {
+                    pal.accent
+                } else {
+                    pal.border_accent
+                },
+            );
+            self.layout
+                .hits
+                .push((split_rect, HitTarget::GraphSplitter { wide: false }));
+            let py = gy + gh + split_gap;
+            let ph = body_y.saturating_add(body_h).saturating_sub(py + 2 * s);
+            (pad_x, gy, full_w, gh, pad_x, py, full_w, ph)
+        };
+
+        // ---- 1. Graph Canvas Toolbar: [nebula | ring | flow | seed] ... [grp] [fit] ----
+        let bar_h = 13 * s;
+        let mut bx = gx;
+        for mode in GraphLayoutMode::ALL {
+            let lbl = mode.label();
+            let bw = (lbl.len() as u32 * cell_w + 8) * s;
+            self.draw_button(
+                panel,
+                ox,
+                oy,
+                bx,
+                gy,
+                bw,
+                bar_h,
+                lbl,
+                s,
+                self.graph.mode() == mode,
+                HitTarget::GraphLayout(mode),
+            );
+            bx += bw + 3 * s;
+        }
+        let fit_w = (3 * cell_w + 8) * s;
+        let fit_x = gx + gw.saturating_sub(fit_w);
+        self.draw_button(
+            panel,
+            ox,
+            oy,
+            fit_x,
+            gy,
+            fit_w,
+            bar_h,
+            "fit",
+            s,
+            false,
+            HitTarget::GraphFit,
+        );
+        self.graph.sync_layout(session);
+        if self.graph.foldable_count() > 0 {
+            let grp_w = (3 * cell_w + 8) * s;
+            let grp_x = fit_x.saturating_sub(grp_w + 3 * s);
+            self.draw_button(
+                panel,
+                ox,
+                oy,
+                grp_x,
+                gy,
+                grp_w,
+                bar_h,
+                "grp",
+                s,
+                self.graph.has_collapsed_groups(),
+                HitTarget::GraphToggleGroups,
+            );
+        }
+
+        // ---- 2. Interactive 4-Mode Graph Canvas ----
+        let cv_y = gy + bar_h + 3 * s;
+        let cv_h = gh.saturating_sub(bar_h + 3 * s);
+        if cv_h >= 24 * s && gw >= 24 * s {
+            self.graph.render_into(
+                panel,
+                session,
+                gx,
+                cv_y,
+                gw,
+                cv_h,
+                s,
+                info.preview_node.as_deref(),
+                &info.stats.busiest_nodes,
+                info.anim_time,
+                self.theme,
+            );
+            hud::stroke_rect_argb(panel, gx, cv_y, gw, cv_h, s, pal.border_subtle);
+            self.layout.hits.push((
+                Rect {
+                    x: ox + gx,
+                    y: oy + cv_y,
+                    w: gw,
+                    h: cv_h,
+                },
+                HitTarget::GraphCanvas,
+            ));
+        }
+
+        // ---- 3. Houdini Contextual Parameter Pane (selected node OR scene global) ----
+        self.render_houdini_param_pane(panel, session, info, ox, oy, px, py, pw, ph, s);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_houdini_param_pane(
+        &mut self,
+        panel: &mut hud::Panel,
+        session: &Session,
+        info: &InspectorFrameInfo,
+        ox: u32,
+        oy: u32,
+        pane_x: u32,
+        pane_y: u32,
+        pane_w: u32,
+        pane_h: u32,
+        s: u32,
+    ) {
+        let pal = self.theme.palette();
+        let (cell_w, _) = hud::glyph_cell();
+        let char_w = cell_w * s;
+        let max_cols = (pane_w / char_w).max(10) as usize;
+        let pane_bottom = pane_y.saturating_add(pane_h);
+
+        let Some(graph) = session.graph() else {
+            self.layout.param_total_count = 0;
+            hud::draw_text_argb(
+                panel,
+                "no scene loaded",
+                pane_x,
+                pane_y + 6 * s,
+                s,
+                max_cols,
+                pal.muted,
+            );
+            return;
+        };
+
+        let selected_detail = self.graph.selected().and_then(|id| {
+            self.graph
+                .inspect_node(session, id, &info.stats.busiest_nodes)
+        });
+
+        let mut list_y = pane_y;
+        let overrides = session.params();
+
+        // Contextual Header Strip (Node Identity + [pv]/[expand]/[all] OR Scene Params + [reset all])
+        let scoped_params: Vec<&entelechy_graph::GraphParam> = if let Some(ref detail) =
+            selected_detail
+        {
+            let hdr_h = 13 * s;
+            let mut right_edge = pane_x + pane_w;
+
+            let all_w = (3 * cell_w + 8) * s;
+            let all_x = right_edge.saturating_sub(all_w);
+            self.draw_button(
+                panel,
+                ox,
+                oy,
+                all_x,
+                list_y,
+                all_w,
+                hdr_h,
+                "all",
+                s,
+                false,
+                HitTarget::GraphSelectNode(None),
+            );
+            right_edge = all_x.saturating_sub(3 * s);
+
+            match detail.kind {
+                GraphNodeKind::Node => {
+                    let is_pv = info.preview_node.as_deref() == Some(detail.id.as_str());
+                    let pv_lbl = if is_pv { "pv*" } else { "pv" };
+                    let pv_w = (pv_lbl.len() as u32 * cell_w + 8) * s;
+                    let pv_x = right_edge.saturating_sub(pv_w);
+                    let target = if is_pv { None } else { Some(detail.id.clone()) };
+                    self.draw_button(
+                        panel,
+                        ox,
+                        oy,
+                        pv_x,
+                        list_y,
+                        pv_w,
+                        hdr_h,
+                        pv_lbl,
+                        s,
+                        is_pv,
+                        HitTarget::SelectPreviewNode(target),
+                    );
+                    right_edge = pv_x.saturating_sub(4 * s);
+                }
+                GraphNodeKind::Subgraph => {
+                    if let Some(pfx) = detail.id.strip_prefix("grp:") {
+                        let exp_w = (6 * cell_w + 8) * s;
+                        let exp_x = right_edge.saturating_sub(exp_w);
+                        self.draw_button(
+                            panel,
+                            ox,
+                            oy,
+                            exp_x,
+                            list_y,
+                            exp_w,
+                            hdr_h,
+                            "expand",
+                            s,
+                            true,
+                            HitTarget::GraphExpandGroup(pfx.to_owned()),
+                        );
+                        right_edge = exp_x.saturating_sub(4 * s);
+                    }
+                }
+                GraphNodeKind::Output => {
+                    let is_final = info.preview_node.is_none();
+                    let pv_w = (3 * cell_w + 8) * s;
+                    let pv_x = right_edge.saturating_sub(pv_w);
+                    self.draw_button(
+                        panel,
+                        ox,
+                        oy,
+                        pv_x,
+                        list_y,
+                        pv_w,
+                        hdr_h,
+                        "out",
+                        s,
+                        is_final,
+                        HitTarget::SelectPreviewNode(None),
+                    );
+                    right_edge = pv_x.saturating_sub(4 * s);
+                }
+                GraphNodeKind::Input => {}
+            }
+
+            let title = match detail.kind {
+                GraphNodeKind::Node => {
+                    let k_tag = match (&detail.kernel, detail.generation) {
+                        (Some(k), Some(g)) => format!(" · {k} g{g}"),
+                        (Some(k), None) => format!(" · {k}"),
+                        _ => String::new(),
+                    };
+                    let ms_tag = detail
+                        .gpu_ms
+                        .map(|ms| format!(" · {ms:.2}ms"))
+                        .unwrap_or_default();
+                    format!("{}{k_tag}{ms_tag}", detail.id)
+                }
+                GraphNodeKind::Subgraph => {
+                    format!(
+                        "{} ({} nodes)",
+                        detail.id.trim_start_matches("grp:"),
+                        detail.child_nodes.len()
+                    )
+                }
+                GraphNodeKind::Input => format!("input · {}", detail.id.trim_start_matches("in:")),
+                GraphNodeKind::Output => {
+                    format!("output · {}", detail.id.trim_start_matches("out:"))
+                }
+            };
+            let title_cols = (right_edge.saturating_sub(pane_x + 2 * s) / char_w).max(6) as usize;
+            hud::draw_text_argb(
+                panel,
+                &title,
+                pane_x,
+                list_y + 3 * s,
+                s,
+                title_cols,
+                pal.accent,
+            );
+            list_y += hdr_h + 4 * s;
+
+            graph
+                .params
+                .iter()
+                .filter(|p| detail.graph_params.iter().any(|gp| gp == &p.name))
+                .collect()
+        } else {
+            let overridden_count = graph
+                .params
+                .iter()
+                .filter(|p| overrides.contains_key(&p.name))
+                .count();
+            let hdr_h = 12 * s;
+            let mut right_edge = pane_x + pane_w;
+            if overridden_count > 0 {
+                let rst_w = (9 * cell_w + 8) * s;
+                let rst_x = right_edge.saturating_sub(rst_w);
+                self.draw_button(
+                    panel,
+                    ox,
+                    oy,
+                    rst_x,
+                    list_y,
+                    rst_w,
+                    hdr_h,
+                    "reset all",
+                    s,
+                    false,
+                    HitTarget::ParamResetAll,
+                );
+                right_edge = rst_x.saturating_sub(4 * s);
+            }
+            let lbl = if overridden_count > 0 {
+                format!(
+                    "scene params ({}) · {overridden_count} mod",
+                    graph.params.len()
+                )
+            } else {
+                format!("scene params ({})", graph.params.len())
+            };
+            let hdr_cols = (right_edge.saturating_sub(pane_x) / char_w).max(6) as usize;
+            hud::draw_text_argb(panel, &lbl, pane_x, list_y + 2 * s, s, hdr_cols, pal.accent);
+            list_y += hdr_h + 4 * s;
+
+            graph.params.iter().collect()
+        };
+
+        let total = scoped_params.len();
+        self.layout.param_total_count = total;
+
+        // Reserve space at the bottom for compact node wiring / literal params when inspecting a node.
+        let mut info_lines: Vec<(String, u32)> = Vec::new();
+        if let Some(ref detail) = selected_detail {
+            if !detail.literal_params.is_empty() {
+                let joined: Vec<String> = detail
+                    .literal_params
+                    .iter()
+                    .take(4)
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect();
+                info_lines.push((format!("law: {}", joined.join("  ")), pal.text));
+            }
+            if !detail.inputs.is_empty() {
+                let joined: Vec<String> = detail
+                    .inputs
+                    .iter()
+                    .take(4)
+                    .map(|(port, src, is_st)| {
+                        let arrow = if *is_st { "<~" } else { "<-" };
+                        format!("{port} {arrow} {src}")
+                    })
+                    .collect();
+                info_lines.push((
+                    format!("in: {}", joined.join(", ")),
+                    if detail.is_state_holder {
+                        pal.accent
+                    } else {
+                        pal.secondary
+                    },
+                ));
+            }
+            if !detail.outputs.is_empty() {
+                info_lines.push((format!("out: {}", detail.outputs.join(", ")), pal.ok));
+            }
+            if !detail.child_nodes.is_empty() {
+                let preview: Vec<&str> = detail
+                    .child_nodes
+                    .iter()
+                    .take(5)
+                    .map(String::as_str)
+                    .collect();
+                let more = if detail.child_nodes.len() > 5 {
+                    format!(" +{}", detail.child_nodes.len() - 5)
+                } else {
+                    String::new()
+                };
+                info_lines.push((format!("nodes: {}{more}", preview.join(", ")), pal.muted));
+            }
+        }
+        let info_h = if info_lines.is_empty() {
+            0
+        } else {
+            (info_lines.len().min(3) as u32 * 10 + 4) * s
+        };
+
+        if total == 0 {
+            self.layout.visible_param_rows = 1;
+            let mut y = list_y;
+            if selected_detail.is_none() {
+                hud::draw_text_argb(
+                    panel,
+                    "no scene params · click a node to inspect",
+                    pane_x,
+                    y + 2 * s,
+                    s,
+                    max_cols,
+                    pal.muted,
+                );
+            } else if info_lines.is_empty() {
+                hud::draw_text_argb(
+                    panel,
+                    "no bound params on this node",
+                    pane_x,
+                    y + 2 * s,
+                    s,
+                    max_cols,
+                    pal.muted,
+                );
+            } else {
+                for (line, col) in &info_lines {
+                    if y + 10 * s > pane_bottom {
+                        break;
+                    }
+                    hud::draw_text_argb(panel, line, pane_x, y + s, s, max_cols, *col);
+                    y += 10 * s;
+                }
+            }
+            return;
+        }
+
+        let list_h = pane_bottom.saturating_sub(list_y + info_h + 2 * s);
+        let row_h = 30 * s;
+        let visible = (list_h / row_h).max(1) as usize;
+        self.layout.visible_param_rows = visible;
+        let start = self.param_scroll.min(total.saturating_sub(visible));
+        let end = (start + visible).min(total);
+        let has_sb = total > visible;
+        let card_w = if has_sb {
+            pane_w.saturating_sub(7 * s)
+        } else {
+            pane_w
+        };
+        if has_sb {
+            self.draw_scrollbar(
+                panel,
+                ox,
+                oy,
+                pane_x + pane_w.saturating_sub(4 * s),
+                list_y,
+                list_h,
+                total,
+                visible,
+                start,
+                false,
+                ScrollKind::Params,
+                s,
+            );
+        }
+
+        let now = Instant::now();
+        let mut y = list_y;
+        for param in &scoped_params[start..end] {
+            let val = overrides.get(&param.name).unwrap_or(&param.default);
+            let is_overridden = overrides.contains_key(&param.name);
+            let is_ai_flash = self
+                .param_ai_touch
+                .get(&param.name)
+                .is_some_and(|at| now.duration_since(*at) < AI_TOUCH_FLASH);
+
+            let card_h = row_h.saturating_sub(4 * s);
+            hud::fill_rect_argb(panel, pane_x, y, card_w, card_h, pal.card_bg);
+            if is_ai_flash {
+                hud::fill_rect_argb(panel, pane_x, y, 2 * s, card_h, pal.ok);
+            } else if is_overridden {
+                hud::fill_rect_argb(panel, pane_x, y, 2 * s, card_h, pal.accent);
+            }
+
+            let name_x = pane_x + 6 * s;
+            let line1_y = y + 3 * s;
+            let mut right_edge = pane_x + card_w - 4 * s;
+            if is_overridden {
+                let rw = 16 * s;
+                let rx = right_edge.saturating_sub(rw);
+                self.draw_button(
+                    panel,
+                    ox,
+                    oy,
+                    rx,
+                    y + 2 * s,
+                    rw,
+                    10 * s,
+                    "r",
+                    s,
+                    false,
+                    HitTarget::ParamReset(param.name.clone()),
+                );
+                right_edge = rx.saturating_sub(4 * s);
+            }
+
+            if let Some(swatch_rgb) = vec_color_swatch(val) {
+                let sw = 10 * s;
+                let sx = right_edge.saturating_sub(sw);
+                hud::fill_rect_argb(panel, sx, line1_y, sw, 7 * s, 0xFF00_0000 | swatch_rgb);
+                hud::stroke_rect_argb(panel, sx, line1_y, sw, 7 * s, s, pal.border_subtle);
+                right_edge = sx.saturating_sub(4 * s);
+            }
+
+            let ty_str = param.ty.to_string();
+            let ty_w = (ty_str.len() as u32 * cell_w * s).min(64 * s);
+            let ty_x = right_edge.saturating_sub(ty_w);
+            hud::draw_text_argb(panel, &ty_str, ty_x, line1_y, s, ty_str.len(), pal.muted);
+
+            let name_cols = (ty_x.saturating_sub(name_x + 4 * s) / char_w).max(4) as usize;
+            let name_ink = if is_ai_flash {
+                pal.ok
+            } else if is_overridden {
+                pal.accent
+            } else {
+                pal.ivory
+            };
+            hud::draw_text_argb(panel, &param.name, name_x, line1_y, s, name_cols, name_ink);
+
+            let ctrl_y = y + 13 * s;
+            let ctrl_h = 11 * s;
+            let ctrl_w = card_w.saturating_sub(10 * s);
+
+            if let Some(edit) = &self.param_edit
+                && edit.name == param.name
+            {
+                let edit_rect = Rect {
+                    x: ox + name_x,
+                    y: oy + ctrl_y,
+                    w: ctrl_w,
+                    h: ctrl_h,
+                };
+                hud::fill_rect_argb(panel, name_x, ctrl_y, ctrl_w, ctrl_h, pal.input_bg);
+                hud::stroke_rect_argb(panel, name_x, ctrl_y, ctrl_w, ctrl_h, s, pal.accent);
+                let label_prefix = edit
+                    .component
+                    .map(|c| format!("{}: ", component_label(c)))
+                    .unwrap_or_default();
+                let shown = format!("{label_prefix}{}", edit.input);
+                let cols = (ctrl_w.saturating_sub(6 * s) / char_w).max(4) as usize;
+                hud::draw_text_argb(
+                    panel,
+                    &shown,
+                    name_x + 3 * s,
+                    ctrl_y + 2 * s,
+                    s,
+                    cols,
+                    pal.ivory,
+                );
+                let caret_col = (label_prefix.len() + edit.cursor).min(cols);
+                let caret_x = name_x + 3 * s + caret_col as u32 * char_w;
+                if caret_x + 2 * s < name_x + ctrl_w {
+                    hud::fill_rect_argb(panel, caret_x, ctrl_y + s, 2 * s, 9 * s, pal.accent);
+                }
+                self.layout.hits.push((edit_rect, HitTarget::ParamEditBox));
+            } else {
+                match val {
+                    Value::Bool(b) => {
+                        let pill_w = 42 * s;
+                        let rect = Rect {
+                            x: ox + name_x,
+                            y: oy + ctrl_y,
+                            w: pill_w,
+                            h: ctrl_h,
+                        };
+                        let bg = if *b { pal.ok_bg } else { pal.btn_bg };
+                        let border = if *b { pal.ok } else { pal.border_subtle };
+                        let ink = if *b { pal.ok } else { pal.muted };
+                        hud::fill_rect_argb(panel, name_x, ctrl_y, pill_w, ctrl_h, bg);
+                        hud::stroke_rect_argb(panel, name_x, ctrl_y, pill_w, ctrl_h, s, border);
+                        let lbl = if *b { "true" } else { "false" };
+                        hud::draw_text_argb(panel, lbl, name_x + 6 * s, ctrl_y + 2 * s, s, 5, ink);
+                        self.layout
+                            .hits
+                            .push((rect, HitTarget::ParamToggleBool(param.name.clone())));
+                    }
+                    Value::Float(f) => {
+                        self.render_scalar_scrub(
+                            panel,
+                            ox,
+                            oy,
+                            name_x,
+                            ctrl_y,
+                            ctrl_w,
+                            ctrl_h,
+                            &param.name,
+                            format_float(*f),
+                            scalar_fill_ratio(*f as f64, &param.default),
+                            is_ai_flash,
+                            s,
+                        );
+                    }
+                    Value::Double(d) => {
+                        self.render_scalar_scrub(
+                            panel,
+                            ox,
+                            oy,
+                            name_x,
+                            ctrl_y,
+                            ctrl_w,
+                            ctrl_h,
+                            &param.name,
+                            format_float(*d as f32),
+                            scalar_fill_ratio(*d, &param.default),
+                            is_ai_flash,
+                            s,
+                        );
+                    }
+                    Value::Int(i) => {
+                        self.render_scalar_scrub(
+                            panel,
+                            ox,
+                            oy,
+                            name_x,
+                            ctrl_y,
+                            ctrl_w,
+                            ctrl_h,
+                            &param.name,
+                            format!("{i}"),
+                            scalar_fill_ratio(*i as f64, &param.default),
+                            is_ai_flash,
+                            s,
+                        );
+                    }
+                    Value::Vec2(v) => {
+                        self.render_vec_chips(
+                            panel,
+                            ox,
+                            oy,
+                            name_x,
+                            ctrl_y,
+                            ctrl_w,
+                            ctrl_h,
+                            &param.name,
+                            &v.iter().map(|x| format_float(*x)).collect::<Vec<_>>(),
+                            is_ai_flash,
+                            s,
+                        );
+                    }
+                    Value::Vec3(v) => {
+                        self.render_vec_chips(
+                            panel,
+                            ox,
+                            oy,
+                            name_x,
+                            ctrl_y,
+                            ctrl_w,
+                            ctrl_h,
+                            &param.name,
+                            &v.iter().map(|x| format_float(*x)).collect::<Vec<_>>(),
+                            is_ai_flash,
+                            s,
+                        );
+                    }
+                    Value::Vec4(v) => {
+                        self.render_vec_chips(
+                            panel,
+                            ox,
+                            oy,
+                            name_x,
+                            ctrl_y,
+                            ctrl_w,
+                            ctrl_h,
+                            &param.name,
+                            &v.iter().map(|x| format_float(*x)).collect::<Vec<_>>(),
+                            is_ai_flash,
+                            s,
+                        );
+                    }
+                    Value::IVec2(v) => {
+                        self.render_vec_chips(
+                            panel,
+                            ox,
+                            oy,
+                            name_x,
+                            ctrl_y,
+                            ctrl_w,
+                            ctrl_h,
+                            &param.name,
+                            &v.iter().map(|x| x.to_string()).collect::<Vec<_>>(),
+                            is_ai_flash,
+                            s,
+                        );
+                    }
+                    Value::IVec3(v) => {
+                        self.render_vec_chips(
+                            panel,
+                            ox,
+                            oy,
+                            name_x,
+                            ctrl_y,
+                            ctrl_w,
+                            ctrl_h,
+                            &param.name,
+                            &v.iter().map(|x| x.to_string()).collect::<Vec<_>>(),
+                            is_ai_flash,
+                            s,
+                        );
+                    }
+                    Value::IVec4(v) => {
+                        self.render_vec_chips(
+                            panel,
+                            ox,
+                            oy,
+                            name_x,
+                            ctrl_y,
+                            ctrl_w,
+                            ctrl_h,
+                            &param.name,
+                            &v.iter().map(|x| x.to_string()).collect::<Vec<_>>(),
+                            is_ai_flash,
+                            s,
+                        );
+                    }
+                    other => {
+                        let shown = format!("{other}");
+                        let cols = (ctrl_w / char_w).max(6) as usize;
+                        hud::draw_text_argb(
+                            panel,
+                            &shown,
+                            name_x,
+                            ctrl_y + 2 * s,
+                            s,
+                            cols,
+                            pal.text,
+                        );
+                    }
+                }
+            }
+            y += row_h;
+        }
+
+        // Compact node law / wiring summary lines below the bound param sliders.
+        if !info_lines.is_empty() {
+            let mut iy = pane_bottom.saturating_sub(info_h);
+            for (line, col) in info_lines.iter().take(3) {
+                if iy + 9 * s > pane_bottom {
+                    break;
+                }
+                hud::draw_text_argb(panel, line, pane_x, iy + s, s, max_cols, *col);
+                iy += 10 * s;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_scalar_scrub(
+        &mut self,
+        panel: &mut hud::Panel,
+        ox: u32,
+        oy: u32,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        name: &str,
+        value_text: String,
+        ratio: f32,
+        ai_flash: bool,
+        s: u32,
+    ) {
+        let pal = self.theme.palette();
+        let (cell_w, _) = hud::glyph_cell();
+        let char_w = cell_w * s;
+        let rect = Rect {
+            x: ox + x,
+            y: oy + y,
+            w,
+            h,
+        };
+        let active = self
+            .scrub
+            .as_ref()
+            .is_some_and(|d| d.name == name && d.component.is_none());
+        let hovered = self.hover_pos.is_some_and(|(hx, hy)| rect.contains(hx, hy));
+
+        hud::fill_rect_argb(panel, x, y, w, h, pal.track_bg);
+        let fill_w = ((w.saturating_sub(2 * s) as f32) * ratio.clamp(0.0, 1.0)) as u32;
+        if fill_w > 0 {
+            let fill_col = if ai_flash {
+                (pal.track_fill_ai & 0x00FF_FFFF) | 0x5800_0000
+            } else {
+                (pal.track_fill & 0x00FF_FFFF) | 0x4400_0000
+            };
+            hud::fill_rect_argb(
+                panel,
+                x + s,
+                y + s,
+                fill_w,
+                h.saturating_sub(2 * s),
+                fill_col,
+            );
+            let tip_x = (x + s + fill_w).saturating_sub(2 * s).max(x + s);
+            hud::fill_rect_argb(
+                panel,
+                tip_x,
+                y + s,
+                2 * s,
+                h.saturating_sub(2 * s),
+                if ai_flash {
+                    pal.track_fill_ai
+                } else {
+                    pal.accent
+                },
+            );
+        }
+        let border = if active {
+            pal.accent
+        } else if hovered {
+            pal.border_accent
+        } else {
+            pal.border_subtle
+        };
+        hud::stroke_rect_argb(panel, x, y, w, h, s, border);
+        let cols = (w.saturating_sub(8 * s) / char_w).max(4) as usize;
+        hud::draw_text_argb(panel, &value_text, x + 4 * s, y + 2 * s, s, cols, pal.ivory);
+        self.layout.hits.push((
+            rect,
+            HitTarget::ParamScrub {
+                name: name.to_owned(),
+                component: None,
+            },
+        ));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_vec_chips(
+        &mut self,
+        panel: &mut hud::Panel,
+        ox: u32,
+        oy: u32,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        name: &str,
+        values: &[String],
+        ai_flash: bool,
+        s: u32,
+    ) {
+        let pal = self.theme.palette();
+        let count = values.len().max(1) as u32;
+        let gap = 3 * s;
+        let chip_w = w.saturating_sub(gap * (count - 1)) / count;
+        let (cell_w, _) = hud::glyph_cell();
+        let char_w = cell_w * s;
+        for (idx, val_str) in values.iter().enumerate() {
+            let cx = x + idx as u32 * (chip_w + gap);
+            let rect = Rect {
+                x: ox + cx,
+                y: oy + y,
+                w: chip_w,
+                h,
+            };
+            let active = self
+                .scrub
+                .as_ref()
+                .is_some_and(|d| d.name == name && d.component == Some(idx));
+            let hovered = self.hover_pos.is_some_and(|(hx, hy)| rect.contains(hx, hy));
+            hud::fill_rect_argb(panel, cx, y, chip_w, h, pal.track_bg);
+            let border = if active {
+                pal.accent
+            } else if ai_flash {
+                pal.ok
+            } else if hovered {
+                pal.border_accent
+            } else {
+                pal.border_subtle
+            };
+            hud::stroke_rect_argb(panel, cx, y, chip_w, h, s, border);
+            let label = format!("{}:{}", component_label(idx), val_str);
+            let cols = (chip_w.saturating_sub(4 * s) / char_w).max(3) as usize;
+            hud::draw_text_argb(panel, &label, cx + 2 * s, y + 2 * s, s, cols, pal.ivory);
+            self.layout.hits.push((
+                rect,
+                HitTarget::ParamScrub {
+                    name: name.to_owned(),
+                    component: Some(idx),
+                },
+            ));
+        }
+    }
+}

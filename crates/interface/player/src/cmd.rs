@@ -90,6 +90,11 @@ const COMMANDS: &[CommandSpec] = &[
         summary: "dock the Studio Inspector to bottom/right/left, float, or maximize",
     },
     CommandSpec {
+        name: "theme",
+        usage: "theme [soul|void|anime|blender]",
+        summary: "switch Studio Inspector & Node Graph skin (soul, void, anime, blender)",
+    },
+    CommandSpec {
         name: "fork",
         usage: "fork [name] [from] [k=v...]",
         summary: "CoW-fork a universe, or fork a PQ capsule into a live editable world",
@@ -1254,6 +1259,16 @@ impl CommandPalette {
                     ("left", "dock Inspector to left edge"),
                     ("float", "detach Inspector as a movable floating panel"),
                     ("max", "toggle full-window maximized Studio Inspector"),
+                    ("soul", "Obsidian Glass + Solar-Gold theme skin"),
+                    ("void", "Abyssal Black + Royal Ultraviolet Amethyst skin"),
+                    (
+                        "anime",
+                        "Jet-Black Ink + Neon Sakura-Crimson & Cyber-Cyan skin",
+                    ),
+                    (
+                        "blender",
+                        "Blender 4.x Studio Slate + Selection Orange skin",
+                    ),
                 ];
                 ITEMS
                     .iter()
@@ -1303,6 +1318,25 @@ impl CommandPalette {
                         detail: (*d).to_owned(),
                         completion: Some(format!("dock {t}")),
                         quick_exec: Some(format!("dock {t}")),
+                        active: false,
+                    })
+                    .collect()
+            }
+            "theme" | "skin" => {
+                const THEMES: &[(&str, &str)] = &[
+                    ("soul", "Obsidian Glass + Solar-Gold (default)"),
+                    ("void", "Abyssal Void-Black + Royal Ultraviolet Amethyst"),
+                    ("anime", "Jet-Black Ink + Neon Sakura-Crimson & Cyber-Cyan"),
+                    ("blender", "Blender 4.x Studio Slate + Selection Orange"),
+                ];
+                THEMES
+                    .iter()
+                    .filter(|(t, _)| t.starts_with(&needle))
+                    .map(|(t, d)| PaletteRow {
+                        primary: format!("theme {t}"),
+                        detail: (*d).to_owned(),
+                        completion: Some(format!("theme {t}")),
+                        quick_exec: Some(format!("theme {t}")),
                         active: false,
                     })
                     .collect()
@@ -1555,6 +1589,13 @@ impl CommandPalette {
             }
             "inspector" | "studio" | "dock" | "f12" => {
                 let target = args.first().map(|s| s.to_ascii_lowercase());
+                Ok(DispatchResult::Inspector(target))
+            }
+            "theme" | "skin" => {
+                let target = args
+                    .first()
+                    .map(|s| s.to_ascii_lowercase())
+                    .or_else(|| Some("theme".to_owned()));
                 Ok(DispatchResult::Inspector(target))
             }
             "graph" | "nebula" => {

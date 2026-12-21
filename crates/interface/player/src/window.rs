@@ -286,6 +286,12 @@ pub struct WindowRunner<H> {
     pen_cursor_applied: bool,
     /// Currently applied OS pointer cursor override for Inspector drag/resize handles.
     inspector_cursor: crate::inspector::InspectorCursor,
+    /// Frozen scene dimensions held while actively dragging a docked panel's
+    /// resize edge so `domain = window()` GPU Fields do not reallocate mid-drag.
+    frozen_resize_dims: Option<[f32; 2]>,
+    /// Timestamp of the last completed game frame evaluation (used to pace
+    /// heavy live games during active UI pan/zoom/resize gestures).
+    last_game_eval: Option<Instant>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -319,6 +325,7 @@ struct InspectorStaticKey {
     height: u32,
     scale: u32,
     insp_rev: u64,
+    theme: crate::theme::InspectorTheme,
     open: bool,
     paused: bool,
     serving: bool,
@@ -507,6 +514,8 @@ impl<H: WindowHooks> WindowRunner<H> {
             pen_drag: None,
             pen_cursor_applied: false,
             inspector_cursor: crate::inspector::InspectorCursor::Default,
+            frozen_resize_dims: None,
+            last_game_eval: None,
         }
     }
 
@@ -537,11 +546,15 @@ impl<H: WindowHooks> WindowRunner<H> {
                 let size = window.inner_size();
                 let scale = window.scale_factor() as f32;
                 let scale_px = scale.round().max(1.0) as u32;
-                let vp = self.scene_viewport(size.width, size.height, scale_px);
-                let dims = if vp.width > 0 && vp.height > 0 {
-                    [vp.width as f32, vp.height as f32]
+                let dims = if let Some(frozen) = self.frozen_resize_dims {
+                    frozen
                 } else {
-                    [size.width as f32, size.height as f32]
+                    let vp = self.scene_viewport(size.width, size.height, scale_px);
+                    if vp.width > 0 && vp.height > 0 {
+                        [vp.width as f32, vp.height as f32]
+                    } else {
+                        [size.width as f32, size.height as f32]
+                    }
                 };
                 (dims, scale)
             }
@@ -871,6 +884,40 @@ impl<H: WindowHooks> WindowRunner<H> {
         let insp_rev_before = self.inspector_overlay_rev;
         self.refresh_inspector_overlay(view);
         let insp_changed = self.inspector_overlay_rev != insp_rev_before;
+
+        // Decoupled UI-priority presentation for heavy live games:
+        // 1. When maximized on GRAPH and the 3D viewport is 100% occluded (not
+        //    replaying, not serving, no active audio), pace invisible scene
+        //    ticks to ~4 Hz so mega-graphs pan/zoom at locked display Hz.
+        // 2. During pure UI geometry gestures (graph pan/zoom, dock drag/resize,
+        //    splitter/scrollbar drag — never live parameter scrubbing) alongside
+        //    a heavy (>5 ms) live game, immediately present the cached GPU scene
+        //    image + fresh Inspector overlay between ~12 Hz game frames so UI
+        //    drag never blocks behind multi-node GPU queue latency.
+        if let Some(output) = self.last_output {
+            let max_graph_occluded = self.inspector.is_maximized()
+                && self.inspector.active_tab() == crate::inspector::InspectorTab::Graph
+                && !self.play.replaying()
+                && !self.hooks.is_serving()
+                && self.audio.is_none()
+                && self
+                    .last_game_eval
+                    .is_some_and(|t| t.elapsed() < Duration::from_millis(250));
+            let gesture_ui_priority = (insp_changed || cmd_changed)
+                && self.inspector.is_ui_gesture_active()
+                && self.inspector_frame_ms.is_some_and(|ms| ms > 5.0)
+                && self
+                    .last_game_eval
+                    .is_some_and(|t| t.elapsed() < Duration::from_millis(80));
+            if max_graph_occluded || gesture_ui_priority {
+                let (placement, _, _) = self.show(output);
+                if placement.is_some() {
+                    self.play.landed(placement, self.last_size);
+                }
+                return None;
+            }
+        }
+
         let eval_start = Instant::now();
         let frame = self.play.frame(&mut self.session, view);
         self.say();
@@ -897,6 +944,7 @@ impl<H: WindowHooks> WindowRunner<H> {
             Frame::Shown(shown) => {
                 let elapsed_ms = eval_start.elapsed().as_secs_f32() * 1000.0;
                 let now = Instant::now();
+                self.last_game_eval = Some(now);
                 if self
                     .inspector_ms_tick
                     .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(250))
@@ -1395,6 +1443,8 @@ impl<H: WindowHooks> WindowRunner<H> {
         self.cmd_overlay = None;
         self.inspector_overlay = None;
         self.inspector_dirty_rows = None;
+        self.frozen_resize_dims = None;
+        self.last_game_eval = None;
         self.inspector.on_scene_switch();
         self.pen_overlay = None;
         self.pen_drag = None;
@@ -1534,6 +1584,7 @@ impl<H: WindowHooks> WindowRunner<H> {
                 height: win_h,
                 scale: scale_px,
                 insp_rev: self.inspector.revision(),
+                theme: self.inspector.theme(),
                 open: self.inspector.is_open(),
                 paused: self.play.paused(),
                 serving: proto.serving,
@@ -2365,6 +2416,15 @@ impl<H: WindowHooks> WindowRunner<H> {
                         || raw.eq_ignore_ascii_case("full")
                     {
                         self.inspector.toggle_maximize();
+                    } else if raw.eq_ignore_ascii_case("theme") || raw.eq_ignore_ascii_case("skin")
+                    {
+                        let next = self.inspector.cycle_theme();
+                        self.cmd
+                            .show_toast(format!("theme: {}", next.label()), false);
+                    } else if let Some(theme) = crate::theme::InspectorTheme::parse(&raw) {
+                        self.inspector.set_theme(theme);
+                        self.cmd
+                            .show_toast(format!("theme: {}", theme.label()), false);
                     } else if let Some(mode) = crate::graph_canvas::GraphLayoutMode::parse(&raw) {
                         self.inspector.set_graph_mode(mode);
                     } else if let Some(dock) = crate::inspector::InspectorDock::parse(&raw) {
@@ -2649,6 +2709,7 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                         let _ = self.play.pen_end();
                     }
                     self.inspector.cancel_drags();
+                    self.frozen_resize_dims = None;
                     self.swallowed_button = None;
                     self.let_go();
                     self.play.release_all();
@@ -2667,14 +2728,41 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                 }
                 if !self.play.is_standalone() && self.held.is_none() && self.pen_drag.is_none() {
                     let proto = self.hooks.protocol_status();
+                    let was_resizing = self.inspector.is_resizing_dock();
+                    let pre_resize_dims = if !was_resizing && held {
+                        self.window.as_ref().map(|w| {
+                            let s = w.inner_size();
+                            let spx = w.scale_factor().round().max(1.0) as u32;
+                            let vp = self.scene_viewport(s.width, s.height, spx);
+                            if vp.width > 0 && vp.height > 0 {
+                                [vp.width as f32, vp.height as f32]
+                            } else {
+                                [s.width as f32, s.height as f32]
+                            }
+                        })
+                    } else {
+                        None
+                    };
+                    let insp_btn = match button {
+                        MouseButton::Left => crate::inspector::InspectorMouseButton::Left,
+                        MouseButton::Middle => crate::inspector::InspectorMouseButton::Middle,
+                        _ => crate::inspector::InspectorMouseButton::Right,
+                    };
                     let action = self.inspector.on_mouse_button(
                         self.cursor.0,
                         self.cursor.1,
                         held,
-                        button == MouseButton::Left,
+                        insp_btn,
                         &mut self.session,
                         &proto,
                     );
+                    if self.inspector.is_resizing_dock() {
+                        if !was_resizing {
+                            self.frozen_resize_dims = pre_resize_dims;
+                        }
+                    } else if self.frozen_resize_dims.is_some() {
+                        self.frozen_resize_dims = None;
+                    }
                     self.sync_inspector_cursor();
                     if self.handle_inspector_action(action, event_loop) {
                         return;

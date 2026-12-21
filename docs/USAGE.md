@@ -237,10 +237,13 @@ toggles the unified, draggable, resizable, 2-pane split-dockable (`bottom`
 by default, plus `left` and `right` sharing the window cleanly without
 occluding the live scene, `float` overlaying freely, and full-window Maximize
 via the header icon, header double-click, or `:dock max`) 3-tab Studio
-Inspector (with draggable scrollbars): `GRAPH` (Houdini-style interactive
+Inspector (with 4 theme skins — `soul`, `void`, `anime`, `blender` — switched
+via the header swatch button or `:theme <name>`, plus draggable scrollbars):
+`GRAPH` (Houdini-style interactive
 4-mode visual Node Graph — `nebula` spiral constellation, `ring` concentric
 orbits, `flow` left-to-right DAG, and `seed` bottom-to-top Living Seed
-vertical DAG — with pan, cursor zoom into pure celestial Star-LOD with
+vertical DAG — with left-drag or anywhere middle-mouse pan, cursor zoom into
+pure celestial Star-LOD with
 on-hover tooltip pills, living dataflow pulse comets & star breathing,
 single-node drag, subgraph folding, AI live publish pulse, and double-click
 GPU preview flag, fused via a draggable splitter with a contextual Parameter

@@ -10,13 +10,30 @@
 //! while rendering directly into the Player's `hud::Panel` with zero external
 //! UI dependencies.
 
+mod layout;
+mod raster;
+#[cfg(test)]
+mod tests;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
-use entelechy_graph::{Binding, DomainExpr, DomainSpec, Graph, Node, ParamValue, Source};
+use entelechy_graph::{Binding, Graph, ParamValue, Source};
 use entelechy_session::Session;
 use entelechy_session::play::{PreviewKind, hud};
+
+use crate::theme::InspectorTheme;
+use layout::{
+    collect_node_graph_params, compute_positions, edge_phase, fnv1a_step, short_kernel_name,
+    str_phase, subgraph_prefix,
+};
+use raster::{
+    ClipRect, accum_nebula_glow, blend_pixel, composite_nebula_backdrop, cubic_intersects_clip,
+    draw_celestial_star, draw_cubic_bezier, draw_cubic_pulse, draw_quad_bezier, draw_quad_pulse,
+    draw_radial_glow, draw_radial_glow_step, fill_clipped_rect, quad_intersects_clip,
+    stroke_clipped_rect,
+};
 
 /// Visual layout mode for the native Node Graph canvas.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -170,24 +187,10 @@ pub struct GraphHit {
     pub rect: (u32, u32, u32, u32),
 }
 
-const CARD_H: f32 = 34.0;
+pub(super) const CARD_H: f32 = 34.0;
 const AI_NODE_FLASH: Duration = Duration::from_millis(2400);
-
-// Palette matching Entelechy Obsidian / Solar-Gold / Web Studio Nebula
-const COSMOS_BG: u32 = 0xF503_040A;
-const FLOW_BG: u32 = 0xF507_080D;
-const CARD_FILL: u32 = 0xEE0D_101B;
-const CARD_FILL_HOVER: u32 = 0xF515_1A2B;
-const CARD_FILL_SEL: u32 = 0xFA1E_1912;
-const BORDER_SUBTLE: u32 = 0xCC28_2C3A;
-const GOLD: u32 = 0xFFFF_B000;
-const IVORY: u32 = 0xFFFF_F6E0;
-const TEXT: u32 = 0xFFD8_DCE6;
-const MUTED: u32 = 0xFF83_8A9C;
-const CYAN: u32 = 0xFF38_BDF8;
-const INDIGO: u32 = 0xFF8D_A2FF;
-const VIOLET: u32 = 0xFFD9_77F8;
-const EMERALD: u32 = 0xFF56_E39F;
+const MAX_AMBIENT_PULSES: usize = 42;
+const MAX_AMBIENT_TWINKLES: usize = 28;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct StaticLayerKey {
@@ -195,6 +198,7 @@ struct StaticLayerKey {
     vh: u32,
     scale: u32,
     mode: GraphLayoutMode,
+    theme: InspectorTheme,
     layout_sig: u64,
     drag_rev: u64,
     cam_x_bits: u32,
@@ -259,9 +263,10 @@ struct StaticLayerCache {
     core_glow: Option<(f32, f32, f32)>,
     scale: u32,
     text_scale: u32,
+    theme: InspectorTheme,
 }
 
-/// Stateful interactive 3-mode visual Node Graph canvas owned by [`crate::inspector::Inspector`].
+/// Stateful interactive 4-mode visual Node Graph canvas owned by [`crate::inspector::Inspector`].
 #[derive(Debug)]
 pub struct GraphCanvas {
     mode: GraphLayoutMode,
@@ -327,7 +332,7 @@ impl Default for GraphCanvas {
 }
 
 impl GraphCanvas {
-    /// Active visual layout mode (`Nebula`, `Ring`, or `Flow`).
+    /// Active visual layout mode (`Nebula`, `Ring`, `Flow`, or `Seed`).
     pub fn mode(&self) -> GraphLayoutMode {
         self.mode
     }
@@ -371,6 +376,11 @@ impl GraphCanvas {
     /// Schedules framing the whole graph cleanly inside the viewport on next render.
     pub fn request_fit(&mut self) {
         self.needs_fit = true;
+    }
+
+    /// Current camera world-space center `(cam_x, cam_y)`.
+    pub fn camera_center(&self) -> (f32, f32) {
+        (self.cam_x, self.cam_y)
     }
 
     /// Number of foldable dotted-prefix subgraphs (e.g. `kept.*`, `raster.*`).
@@ -658,7 +668,6 @@ impl GraphCanvas {
             }
         }
         if full_sig == self.layout_sig && !self.items.is_empty() {
-            // Keep drag offsets applied cleanly.
             for it in &mut self.items {
                 if let Some(&(ox, oy)) = self.node_offsets.get(&(self.mode, it.id.clone())) {
                     it.x = it.base_x + ox;
@@ -1120,7 +1129,7 @@ impl GraphCanvas {
         }
     }
 
-    /// Renders the interactive 3-mode Node Graph into panel-local viewport `(vx, vy, vw, vh)`.
+    /// Renders the interactive 4-mode Node Graph into panel-local viewport `(vx, vy, vw, vh)`.
     #[allow(clippy::too_many_arguments)]
     pub fn render_into(
         &mut self,
@@ -1134,6 +1143,7 @@ impl GraphCanvas {
         preview_node: Option<&str>,
         gpu_timings: &[(String, f64)],
         time_s: f32,
+        theme: InspectorTheme,
     ) {
         self.viewport = (vx, vy, vw, vh);
         self.hits.clear();
@@ -1143,7 +1153,6 @@ impl GraphCanvas {
         }
         self.sync_layout(session);
 
-        // Auto-frame the whole constellation neatly when requested.
         if self.needs_fit {
             self.fit_to_viewport(vw, vh, s);
             self.needs_fit = false;
@@ -1186,6 +1195,7 @@ impl GraphCanvas {
             vh,
             scale: s,
             mode: self.mode,
+            theme,
             layout_sig: self.layout_sig,
             drag_rev: self.drag_rev,
             cam_x_bits: self.cam_x.to_bits(),
@@ -1199,7 +1209,7 @@ impl GraphCanvas {
         };
 
         if self.static_cache.key.as_ref() != Some(&key) {
-            self.rebuild_static_layer(vw, vh, s, preview_node, gpu_timings, now, key);
+            self.rebuild_static_layer(vw, vh, s, preview_node, gpu_timings, now, theme, key);
         }
 
         self.blit_static_layer(panel, vx, vy);
@@ -1232,9 +1242,10 @@ impl GraphCanvas {
             return None;
         }
         let s = self.static_cache.scale.max(1);
+        let pal = self.static_cache.theme.palette();
         self.blit_static_layer(panel, vx, vy);
         self.render_dynamic_layer(panel, vx, vy, vw, vh, s, time_s);
-        hud::stroke_rect_argb(panel, vx, vy, vw, vh, s, BORDER_SUBTLE);
+        hud::stroke_rect_argb(panel, vx, vy, vw, vh, s, pal.border_subtle);
         Some((vy, vy.saturating_add(vh).min(panel.height)))
     }
 
@@ -1268,8 +1279,10 @@ impl GraphCanvas {
         preview_node: Option<&str>,
         gpu_timings: &[(String, f64)],
         now: Instant,
+        theme: InspectorTheme,
         key: StaticLayerKey,
     ) {
+        let pal = theme.palette();
         let active_ai_kernels: HashSet<&str> = self
             .ai_kernel_flash
             .iter()
@@ -1277,8 +1290,8 @@ impl GraphCanvas {
             .map(|(k, _)| k.as_str())
             .collect();
         let bg = match self.mode {
-            GraphLayoutMode::Flow | GraphLayoutMode::Seed => FLOW_BG,
-            GraphLayoutMode::Nebula | GraphLayoutMode::Ring => COSMOS_BG,
+            GraphLayoutMode::Flow | GraphLayoutMode::Seed => pal.flow_bg,
+            GraphLayoutMode::Nebula | GraphLayoutMode::Ring => pal.cosmos_bg,
         };
         self.static_cache.local_hits.clear();
         self.static_cache.pulses.clear();
@@ -1286,6 +1299,7 @@ impl GraphCanvas {
         self.static_cache.tooltips.clear();
         self.static_cache.core_glow = None;
         self.static_cache.scale = s;
+        self.static_cache.theme = theme;
 
         let clip = ClipRect {
             x0: 0,
@@ -1319,7 +1333,7 @@ impl GraphCanvas {
                         let ix = gx as i32;
                         let mut gy = oy;
                         while gy < vh as f32 {
-                            blend_pixel(panel, ix, gy as i32, clip, 0x26C4_CEF5);
+                            blend_pixel(panel, ix, gy as i32, clip, pal.grid_dot);
                             gy += step;
                         }
                         gx += step;
@@ -1327,9 +1341,6 @@ impl GraphCanvas {
                 }
             }
             GraphLayoutMode::Nebula | GraphLayoutMode::Ring => {
-                // Accumulate all soft nebula clouds at 1/4 res (HiDPI) or 1/2 res (1x)
-                // in L2 cache, then composite smoothly with bilinear interpolation in
-                // one single write pass (no redundant clear + 16x fewer glow ops).
                 let div: u32 = if s >= 2 { 4 } else { 2 };
                 let nw = vw.div_ceil(div) as usize + 1;
                 let nh = vh.div_ceil(div) as usize + 1;
@@ -1346,7 +1357,7 @@ impl GraphCanvas {
                     core_x,
                     core_y,
                     core_r,
-                    (104, 132, 248),
+                    pal.core_rgb1,
                     0.13,
                 );
                 accum_nebula_glow(
@@ -1357,7 +1368,7 @@ impl GraphCanvas {
                     core_x + core_r * 0.14,
                     core_y - core_r * 0.1,
                     core_r * 0.72,
-                    (146, 68, 178),
+                    pal.core_rgb2,
                     0.085,
                 );
                 let pulse_core_r = (core_r * 0.45).min(130.0 * sf);
@@ -1379,14 +1390,14 @@ impl GraphCanvas {
                     let ai_hot =
                         !it.kernel.is_empty() && active_ai_kernels.contains(it.kernel.as_str());
                     let rgb = if ai_hot || self.selected.as_deref() == Some(it.id.as_str()) {
-                        (255, 176, 0)
+                        pal.wisp_accent
                     } else {
                         match it.kind {
-                            GraphNodeKind::Input => (56, 189, 248),
-                            GraphNodeKind::Output => (185, 86, 224),
-                            GraphNodeKind::Subgraph => (255, 176, 0),
-                            GraphNodeKind::Node if it.is_image => (64, 210, 148),
-                            GraphNodeKind::Node => (96, 126, 240),
+                            GraphNodeKind::Input => pal.wisp_input,
+                            GraphNodeKind::Output => pal.wisp_output,
+                            GraphNodeKind::Subgraph => pal.wisp_accent,
+                            GraphNodeKind::Node if it.is_image => pal.wisp_image,
+                            GraphNodeKind::Node => pal.wisp_normal,
                         }
                     };
                     accum_nebula_glow(
@@ -1438,15 +1449,15 @@ impl GraphCanvas {
                         let sx = (px_off + (gx as f32 + hx) * cell) as i32;
                         let sy = (py_off + (gy as f32 + hy) * cell) as i32;
                         if u < 0.11 {
-                            let halo = 0x2EA5_BEFF;
+                            let halo = pal.star_halo_col;
                             blend_pixel(panel, sx - 1, sy, clip, halo);
                             blend_pixel(panel, sx + 1, sy, clip, halo);
                             blend_pixel(panel, sx, sy - 1, clip, halo);
                             blend_pixel(panel, sx, sy + 1, clip, halo);
-                            blend_pixel(panel, sx, sy, clip, 0xD2EB_F0FF);
+                            blend_pixel(panel, sx, sy, clip, 0xD200_0000 | pal.star_bg_rgb);
                         } else {
                             let alpha = ((0.18 + u * 0.42) * 255.0) as u32;
-                            blend_pixel(panel, sx, sy, clip, (alpha << 24) | 0x00CD_D7FA);
+                            blend_pixel(panel, sx, sy, clip, (alpha << 24) | pal.star_bg_rgb);
                         }
                     }
                 }
@@ -1465,7 +1476,7 @@ impl GraphCanvas {
                 vh / 2,
                 s,
                 msg.len(),
-                MUTED,
+                pal.muted,
             );
             self.static_cache.text_scale = s;
             self.static_cache.key = Some(key);
@@ -1473,9 +1484,13 @@ impl GraphCanvas {
         }
 
         let focus_id = self.selected.as_deref().or(self.hovered.as_deref());
+        let star_lod = matches!(self.mode, GraphLayoutMode::Nebula | GraphLayoutMode::Ring)
+            && self.zoom < 0.56;
+        let dense_edges = self.edges.len() > 60;
+        let ambient_pulse_stride = (self.edges.len() / MAX_AMBIENT_PULSES).max(1);
 
         // 2. Anti-aliased Bezier edges + cache visible edge curves for 24 Hz living pulses.
-        for e in &self.edges {
+        for (edge_idx, e) in self.edges.iter().enumerate() {
             let (Some(a), Some(b)) = (self.items.get(e.from_idx), self.items.get(e.to_idx)) else {
                 continue;
             };
@@ -1484,43 +1499,48 @@ impl GraphCanvas {
             let is_connected = is_in || is_out;
             let ai_edge = (!a.kernel.is_empty() && active_ai_kernels.contains(a.kernel.as_str()))
                 || (!b.kernel.is_empty() && active_ai_kernels.contains(b.kernel.as_str()));
+            let hero_edge = is_connected || e.state || ai_edge;
 
             let col = if e.state {
                 if is_connected || focus_id.is_none() {
-                    0xD8FF_B000
+                    pal.wire_state
                 } else {
-                    0x40D8_9A28
+                    pal.wire_state_dim
                 }
             } else if ai_edge {
-                0xE856_E39F
+                pal.wire_ai
             } else if is_in {
-                0xE838_BDF8
+                pal.wire_in
             } else if is_out {
-                0xE8FF_B000
+                pal.wire_out
             } else if focus_id.is_some() {
-                0x284B_5A88
+                pal.wire_dim
             } else {
-                0x885C_72B8
+                pal.wire_normal
             };
 
-            let thickness = if is_connected || e.state || e.count > 1 {
+            let thickness = if hero_edge || e.count > 1 {
                 (1.4 * sf).max(1.0)
             } else {
                 (1.0 * sf).max(1.0)
             };
+            // On large 60-200+ node games (or zoomed-out Star-LOD), render ambient wires via
+            // zero-sqrt Xiaolin-Wu fast lines so panning stays <2ms while hero wires keep full polish.
+            let fast_wire = (dense_edges || star_lod) && !hero_edge;
 
             let pulse_rgb = if e.state {
-                (255, 196, 56)
+                pal.pulse_state
             } else if ai_edge {
-                (86, 236, 168)
+                pal.pulse_ai
             } else if is_in {
-                (82, 212, 255)
+                pal.pulse_in
             } else if is_out {
-                (255, 194, 52)
+                pal.pulse_out
             } else {
-                (148, 182, 255)
+                pal.pulse_normal
             };
-            let show_pulse = focus_id.is_none() || is_connected || e.state || ai_edge;
+            let show_pulse =
+                hero_edge || (focus_id.is_none() && edge_idx % ambient_pulse_stride == 0);
             let pulse_speed = if ai_edge {
                 0.92
             } else if is_connected {
@@ -1541,7 +1561,6 @@ impl GraphCanvas {
 
             if e.from_idx == e.to_idx {
                 let (p0, c1, c2, p3) = if self.mode == GraphLayoutMode::Seed {
-                    // Right-side `<~` loop so top-center / bottom-center vertical ports stay unobstructed.
                     let (x1, y1) = to_screen(a.x + a.w, a.y + a.h * 0.25);
                     let (x2, y2) = to_screen(a.x + a.w, a.y + a.h * 0.75);
                     let bow = (24.0 * eff_scale).clamp(10.0 * sf, 38.0 * sf);
@@ -1563,7 +1582,7 @@ impl GraphCanvas {
                     )
                 };
                 if cubic_intersects_clip(p0, c1, c2, p3, clip, thickness + 6.0 * sf) {
-                    draw_cubic_bezier(panel, clip, p0, c1, c2, p3, col, thickness, true);
+                    draw_cubic_bezier(panel, clip, p0, c1, c2, p3, col, thickness, true, false);
                     if show_pulse {
                         self.static_cache.pulses.push(CachedEdgePulse {
                             curve: PulseCurve::Cubic(p0, c1, c2, p3),
@@ -1600,6 +1619,7 @@ impl GraphCanvas {
                             col,
                             thickness,
                             e.state,
+                            fast_wire,
                         );
                         if show_pulse {
                             self.static_cache.pulses.push(CachedEdgePulse {
@@ -1637,6 +1657,7 @@ impl GraphCanvas {
                             col,
                             thickness,
                             e.state,
+                            fast_wire,
                         );
                         if show_pulse {
                             self.static_cache.pulses.push(CachedEdgePulse {
@@ -1679,6 +1700,7 @@ impl GraphCanvas {
                             col,
                             thickness,
                             e.state,
+                            fast_wire,
                         );
                         if show_pulse {
                             self.static_cache.pulses.push(CachedEdgePulse {
@@ -1719,6 +1741,7 @@ impl GraphCanvas {
                             col,
                             thickness,
                             e.state,
+                            fast_wire,
                         );
                         if show_pulse {
                             self.static_cache.pulses.push(CachedEdgePulse {
@@ -1741,10 +1764,9 @@ impl GraphCanvas {
         let text_scale = if eff_scale >= 1.35 * sf { s } else { s.min(1) };
         self.static_cache.text_scale = text_scale;
         let t_char_w = cell_w * text_scale;
-        let star_lod = matches!(self.mode, GraphLayoutMode::Nebula | GraphLayoutMode::Ring)
-            && self.zoom < 0.56;
+        let twinkle_stride = (self.items.len() / MAX_AMBIENT_TWINKLES).max(1);
 
-        for it in &self.items {
+        for (item_idx, it) in self.items.iter().enumerate() {
             let (sx0, sy0) = to_screen(it.x, it.y);
             let sw = (it.w * eff_scale).max(10.0 * sf);
             let sh = (it.h * eff_scale).max(10.0 * sf);
@@ -1757,15 +1779,15 @@ impl GraphCanvas {
             let is_ai = !it.kernel.is_empty() && active_ai_kernels.contains(it.kernel.as_str());
 
             let accent = if is_sel || is_ai {
-                GOLD
+                pal.accent
             } else if is_pv {
-                EMERALD
+                pal.ok
             } else {
                 match it.kind {
-                    GraphNodeKind::Input => CYAN,
-                    GraphNodeKind::Output => VIOLET,
-                    GraphNodeKind::Subgraph => GOLD,
-                    GraphNodeKind::Node => INDIGO,
+                    GraphNodeKind::Input => pal.node_input,
+                    GraphNodeKind::Output => pal.node_output,
+                    GraphNodeKind::Subgraph => pal.accent,
+                    GraphNodeKind::Node => pal.node_normal,
                 }
             };
 
@@ -1806,28 +1828,34 @@ impl GraphCanvas {
                 draw_celestial_star(
                     panel, clip, star_cx, star_cy, base_r, rgb, focused, major, 0.92, sf,
                 );
-                self.static_cache.twinkles.push(CachedTwinkle {
-                    x: star_cx,
-                    y: star_cy,
-                    radius: (base_r * if focused { 3.2 } else { 2.4 }).max(7.0 * sf),
-                    rgb,
-                    intensity: if focused {
-                        0.24
-                    } else if major {
-                        0.16
-                    } else {
-                        0.11
-                    },
-                    phase: it.phase,
-                    speed: 1.9,
-                });
+                if focused || major || item_idx % twinkle_stride == 0 {
+                    self.static_cache.twinkles.push(CachedTwinkle {
+                        x: star_cx,
+                        y: star_cy,
+                        radius: (base_r * if focused { 3.2 } else { 2.4 }).max(7.0 * sf),
+                        rgb,
+                        intensity: if focused {
+                            0.24
+                        } else if major {
+                            0.16
+                        } else {
+                            0.11
+                        },
+                        phase: it.phase,
+                        speed: 1.9,
+                    });
+                }
 
                 if is_hov || is_sel || is_ai {
-                    let lbl_col = if is_sel || is_ai { GOLD } else { IVORY };
+                    let lbl_col = if is_sel || is_ai {
+                        pal.accent
+                    } else {
+                        pal.ivory
+                    };
                     let border_col = if is_sel || is_ai {
-                        GOLD
+                        pal.accent
                     } else if is_pv {
-                        EMERALD
+                        pal.ok
                     } else {
                         accent
                     };
@@ -1852,11 +1880,11 @@ impl GraphCanvas {
             }
 
             let fill = if is_sel {
-                CARD_FILL_SEL
+                pal.graph_card_sel
             } else if is_hov {
-                CARD_FILL_HOVER
+                pal.graph_card_hover
             } else {
-                CARD_FILL
+                pal.graph_card_fill
             };
 
             let hx0 = rx0.max(clip.x0) as u32;
@@ -1873,9 +1901,9 @@ impl GraphCanvas {
 
             if is_sel || is_pv || is_ai || it.has_memory {
                 let glow_rgb = if is_pv && !is_sel {
-                    (86, 227, 159)
+                    pal.wisp_image
                 } else {
-                    (255, 176, 0)
+                    pal.wisp_accent
                 };
                 let glow_r = (sw.max(sh) * 0.72).max(20.0 * sf);
                 let base_int = if is_sel || is_ai {
@@ -1886,15 +1914,17 @@ impl GraphCanvas {
                     0.09
                 };
                 draw_radial_glow(panel, clip, star_cx, star_cy, glow_r, glow_rgb, base_int);
-                self.static_cache.twinkles.push(CachedTwinkle {
-                    x: star_cx,
-                    y: star_cy,
-                    radius: glow_r * 0.62,
-                    rgb: glow_rgb,
-                    intensity: base_int * 0.45,
-                    phase: it.phase,
-                    speed: 2.2,
-                });
+                if is_sel || is_pv || is_ai || item_idx % twinkle_stride == 0 {
+                    self.static_cache.twinkles.push(CachedTwinkle {
+                        x: star_cx,
+                        y: star_cy,
+                        radius: glow_r * 0.62,
+                        rgb: glow_rgb,
+                        intensity: base_int * 0.45,
+                        phase: it.phase,
+                        speed: 2.2,
+                    });
+                }
             }
 
             // Fill clipped card body + left semantic stripe + border.
@@ -1945,7 +1975,7 @@ impl GraphCanvas {
                 }
             }
 
-            // Tiny status indicator pips on top-right corner (pv = Emerald, state <~ = Gold).
+            // Tiny status indicator pips on top-right corner (pv = ok, state <~ = accent).
             let mut pip_x = rx1 - (5 * s) as i32;
             let pip_y = ry0 + (4 * s) as i32;
             let pip_sz = (3 * s) as i32;
@@ -1957,7 +1987,7 @@ impl GraphCanvas {
                     pip_y,
                     pip_x + pip_sz,
                     pip_y + pip_sz,
-                    EMERALD,
+                    pal.ok,
                 );
                 pip_x -= (5 * s) as i32;
             }
@@ -1969,7 +1999,7 @@ impl GraphCanvas {
                     pip_y,
                     pip_x + pip_sz,
                     pip_y + pip_sz,
-                    GOLD,
+                    pal.accent,
                 );
                 pip_x -= (5 * s) as i32;
             }
@@ -1981,7 +2011,7 @@ impl GraphCanvas {
                     pip_y,
                     pip_x + pip_sz,
                     pip_y + pip_sz,
-                    0x9956_E39F,
+                    (pal.ok & 0x00FF_FFFF) | 0x9900_0000,
                 );
             }
 
@@ -2001,11 +2031,11 @@ impl GraphCanvas {
                 let tx = tx_i as u32;
                 let avail_cols = ((right_limit - tx_i) as u32 / t_char_w).max(2) as usize;
                 let title_col = if is_sel || is_ai {
-                    GOLD
+                    pal.accent
                 } else if is_pv || is_hov {
-                    IVORY
+                    pal.ivory
                 } else {
-                    TEXT
+                    pal.text
                 };
                 hud::draw_text_argb(
                     panel,
@@ -2021,6 +2051,7 @@ impl GraphCanvas {
                     && ty2_i >= clip.y0
                     && ty2_i + (8 * text_scale) as i32 <= clip.y1
                 {
+                    let sub_col = if is_pv { pal.ok } else { pal.muted };
                     if let Some((_, ms)) = gpu_timings.iter().find(|(n, _)| n == &it.id) {
                         let sub_txt = format!("{:.2}ms · {}", ms, it.sub);
                         hud::draw_text_argb(
@@ -2030,7 +2061,7 @@ impl GraphCanvas {
                             ty2_i as u32,
                             text_scale,
                             avail_cols,
-                            if is_pv { EMERALD } else { MUTED },
+                            sub_col,
                         );
                     } else {
                         hud::draw_text_argb(
@@ -2040,7 +2071,7 @@ impl GraphCanvas {
                             ty2_i as u32,
                             text_scale,
                             avail_cols,
-                            if is_pv { EMERALD } else { MUTED },
+                            sub_col,
                         );
                     }
                 }
@@ -2061,6 +2092,7 @@ impl GraphCanvas {
         s: u32,
         time_s: f32,
     ) {
+        let pal = self.static_cache.theme.palette();
         let clip = ClipRect {
             x0: vx as i32,
             y0: vy as i32,
@@ -2081,7 +2113,7 @@ impl GraphCanvas {
                     ox + cx,
                     oy + cy,
                     core_r,
-                    (118, 142, 255),
+                    pal.core_pulse_rgb,
                     0.05 * breath,
                     4,
                 );
@@ -2184,7 +2216,7 @@ impl GraphCanvas {
                         py,
                         px + pill_w as i32,
                         py + pill_h as i32,
-                        0xF00B_0E18,
+                        pal.tooltip_bg,
                     );
                     stroke_clipped_rect(
                         panel,
@@ -2235,1416 +2267,5 @@ impl GraphCanvas {
         self.cam_x = (min_x + max_x) * 0.5;
         self.cam_y = (min_y + max_y) * 0.5;
         self.zoom = (avail_w / bw).min(avail_h / bh).clamp(0.32, 1.35);
-    }
-}
-
-/// Collects every `GraphParam` name referenced by a single node's `params` or `domain`.
-fn collect_node_graph_params(node: &Node, declared: &HashSet<&str>, out: &mut HashSet<String>) {
-    for val in node.params.values() {
-        if let ParamValue::Graph(name) = val
-            && declared.contains(name.as_str())
-        {
-            out.insert(name.clone());
-        }
-    }
-    if let Some(DomainSpec::Expr(expr)) = &node.domain {
-        collect_domain_params(expr, declared, out);
-    }
-}
-
-fn collect_domain_params(expr: &DomainExpr, declared: &HashSet<&str>, out: &mut HashSet<String>) {
-    match expr {
-        DomainExpr::Name(name) => {
-            if declared.contains(name.as_str()) {
-                out.insert(name.clone());
-            }
-        }
-        DomainExpr::Vector(items) | DomainExpr::Call(_, items) => {
-            for item in items {
-                collect_domain_params(item, declared, out);
-            }
-        }
-        DomainExpr::Neg(inner) => collect_domain_params(inner, declared, out),
-        DomainExpr::Binary(_, lhs, rhs) => {
-            collect_domain_params(lhs, declared, out);
-            collect_domain_params(rhs, declared, out);
-        }
-        DomainExpr::Int(_)
-        | DomainExpr::Float(_)
-        | DomainExpr::Count(_)
-        | DomainExpr::Size(_)
-        | DomainExpr::Value(_, _)
-        | DomainExpr::Context(_) => {}
-    }
-}
-
-fn subgraph_prefix(node_id: &str) -> Option<&str> {
-    let idx = node_id.find('.')?;
-    (idx > 0).then_some(&node_id[..idx])
-}
-
-fn short_kernel_name(kernel: &str) -> String {
-    let no_ver = kernel.split('@').next().unwrap_or(kernel);
-    no_ver.rsplit('.').next().unwrap_or(no_ver).to_owned()
-}
-
-fn fnv1a_step(hash: u64, byte: u8) -> u64 {
-    (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
-}
-
-/// Deterministic PRNG matching Web Studio's `seededRand(1)` for reproducible constellations.
-struct SeededRng(u32);
-
-impl SeededRng {
-    fn next_f64(&mut self) -> f64 {
-        self.0 = self.0.wrapping_add(0x6d2b_79f5);
-        let mut t = self.0;
-        t = (t ^ (t >> 15)).wrapping_mul(t | 1);
-        t ^= t.wrapping_add((t ^ (t >> 7)).wrapping_mul(t | 61));
-        f64::from(t ^ (t >> 14)) / 4_294_967_296.0
-    }
-}
-
-/// Computes world-space positions for all 3 layout modes (`Nebula`, `Ring`, `Flow`).
-fn compute_positions(items: &mut [GraphItem], edges: &[GraphEdge], mode: GraphLayoutMode) {
-    let n = items.len();
-    if n == 0 {
-        return;
-    }
-    let idx_of: HashMap<String, usize> = items
-        .iter()
-        .enumerate()
-        .map(|(i, it)| (it.id.clone(), i))
-        .collect();
-
-    // Group and 2-pass barycenter-order layers by topological rank.
-    let mut order_by_rank: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    for (idx, it) in items.iter().enumerate() {
-        order_by_rank.entry(it.rank).or_default().push(idx);
-    }
-    let ranks: Vec<usize> = order_by_rank.keys().copied().collect();
-    let mut place = vec![0usize; n];
-    for &rk in &ranks {
-        for (k, &idx) in order_by_rank[&rk].iter().enumerate() {
-            place[idx] = k;
-        }
-    }
-    for _ in 0..2 {
-        for &rk in &ranks {
-            let arr = order_by_rank.get_mut(&rk).expect("rank present");
-            arr.sort_by(|&ia, &ib| {
-                let avg = |target: usize| -> f64 {
-                    let mut sum = 0.0;
-                    let mut cnt = 0usize;
-                    for e in edges {
-                        if !e.state
-                            && idx_of.get(e.to.as_str()) == Some(&target)
-                            && let Some(&src) = idx_of.get(e.from.as_str())
-                        {
-                            sum += place[src] as f64;
-                            cnt += 1;
-                        }
-                    }
-                    if cnt > 0 {
-                        sum / cnt as f64
-                    } else {
-                        place[target] as f64
-                    }
-                };
-                avg(ia)
-                    .partial_cmp(&avg(ib))
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-            for (k, &idx) in arr.iter().enumerate() {
-                place[idx] = k;
-            }
-        }
-    }
-
-    match mode {
-        GraphLayoutMode::Nebula => {
-            let mut rng = SeededRng(1);
-            let mut by_layer: Vec<usize> = (0..n).collect();
-            by_layer.sort_by_key(|&i| (items[i].rank, i));
-            let mut x = vec![0.0f64; n];
-            let mut y = vec![0.0f64; n];
-            for (k, &i) in by_layer.iter().enumerate() {
-                let rad = 76.0 * ((k as f64) + 0.5).sqrt();
-                let ang = (k as f64) * 2.399_963_2;
-                x[i] = rad * ang.cos();
-                y[i] = rad * ang.sin();
-            }
-            let links: Vec<(usize, usize, f64)> = edges
-                .iter()
-                .filter_map(|e| {
-                    let ia = *idx_of.get(e.from.as_str())?;
-                    let ib = *idx_of.get(e.to.as_str())?;
-                    (ia != ib).then_some((ia, ib, if e.state { 0.35 } else { 1.0 }))
-                })
-                .collect();
-
-            let spring_l = 148.0;
-            let cell = 340.0;
-            let steps = 220usize;
-            let mut fx = vec![0.0f64; n];
-            let mut fy = vec![0.0f64; n];
-            let mut grid: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
-
-            for step in 0..steps {
-                let heat = 52.0 * (1.0 - step as f64 / steps as f64) + 2.0;
-                fx.fill(0.0);
-                fy.fill(0.0);
-                grid.clear();
-                for i in 0..n {
-                    let key = ((x[i] / cell).floor() as i32, (y[i] / cell).floor() as i32);
-                    grid.entry(key).or_default().push(i);
-                }
-                for (&(cx, cy), ids) in &grid {
-                    for dx_c in -1..=1 {
-                        for dy_c in -1..=1 {
-                            let Some(nb) = grid.get(&(cx + dx_c, cy + dy_c)) else {
-                                continue;
-                            };
-                            for &i in ids {
-                                for &j in nb {
-                                    if j <= i {
-                                        continue;
-                                    }
-                                    let mut dx = x[i] - x[j];
-                                    let mut dy = y[i] - y[j];
-                                    let mut d2 = dx * dx + dy * dy;
-                                    if d2 < 1.0 {
-                                        dx = rng.next_f64() * 2.0 - 1.0;
-                                        dy = rng.next_f64() * 2.0 - 1.0;
-                                        d2 = 1.0;
-                                    }
-                                    if d2 > cell * cell {
-                                        continue;
-                                    }
-                                    let f = (spring_l * spring_l) / d2;
-                                    fx[i] += dx * f;
-                                    fy[i] += dy * f;
-                                    fx[j] -= dx * f;
-                                    fy[j] -= dy * f;
-                                }
-                            }
-                        }
-                    }
-                }
-                for &(ia, ib, w) in &links {
-                    let dx = x[ib] - x[ia];
-                    let dy = y[ib] - y[ia];
-                    let d = dx.hypot(dy).max(1.0);
-                    let f = (w * d) / spring_l;
-                    fx[ia] += dx * f;
-                    fy[ia] += dy * f;
-                    fx[ib] -= dx * f;
-                    fy[ib] -= dy * f;
-                }
-                for i in 0..n {
-                    fx[i] -= x[i] * 0.024;
-                    fy[i] -= y[i] * 0.024;
-                    let m = fx[i].hypot(fy[i]).max(1.0);
-                    let step_s = m.min(heat) / m;
-                    x[i] += fx[i] * step_s;
-                    y[i] += fy[i] * step_s;
-                }
-            }
-
-            // Differential spiral arm rotation.
-            let far = (0..n).fold(1.0f64, |acc, i| acc.max(x[i].hypot(y[i])));
-            for i in 0..n {
-                let rad = x[i].hypot(y[i]);
-                let ang = y[i].atan2(x[i]) + 2.1 * (rad / far).powf(1.3);
-                x[i] = rad * ang.cos();
-                y[i] = rad * ang.sin();
-            }
-
-            // Non-overlap box push-apart.
-            for _ in 0..70 {
-                let mut moved = false;
-                for i in 0..n {
-                    for j in (i + 1)..n {
-                        let ox =
-                            (f64::from(items[i].w + items[j].w)) * 0.5 + 16.0 - (x[i] - x[j]).abs();
-                        let oy = f64::from(CARD_H) + 16.0 - (y[i] - y[j]).abs();
-                        if ox <= 0.0 || oy <= 0.0 {
-                            continue;
-                        }
-                        moved = true;
-                        if ox * 0.38 < oy {
-                            let sx = if x[i] >= x[j] { 1.0 } else { -1.0 };
-                            x[i] += sx * ox * 0.5;
-                            x[j] -= sx * ox * 0.5;
-                        } else {
-                            let sy = if y[i] >= y[j] { 1.0 } else { -1.0 };
-                            y[i] += sy * oy * 0.5;
-                            y[j] -= sy * oy * 0.5;
-                        }
-                    }
-                }
-                if !moved {
-                    break;
-                }
-            }
-
-            let cx = x.iter().sum::<f64>() / n as f64;
-            let cy = y.iter().sum::<f64>() / n as f64;
-            for i in 0..n {
-                items[i].base_x = (x[i] - cx) as f32 - items[i].w * 0.5;
-                items[i].base_y = (y[i] - cy) as f32 - CARD_H * 0.5;
-            }
-        }
-        GraphLayoutMode::Ring => {
-            let mut radius = 0.0f64;
-            let mut angles: HashMap<usize, f64> = HashMap::new();
-            let gx = 24.0;
-            let gy = 44.0;
-            for &rk in &ranks {
-                let ids = &order_by_rank[&rk];
-                let circum: f64 = ids.iter().map(|&i| f64::from(items[i].w) + gx).sum();
-                let need = circum / std::f64::consts::TAU;
-                let max_w = ids
-                    .iter()
-                    .map(|&i| f64::from(items[i].w))
-                    .fold(80.0f64, f64::max);
-                let step = max_w * 0.68 + gy;
-                radius = if radius > 0.0 || ids.len() > 1 {
-                    (radius + step).max(need)
-                } else {
-                    need
-                };
-
-                let mut want: Vec<(f64, usize)> = ids
-                    .iter()
-                    .enumerate()
-                    .map(|(k, &i)| {
-                        let mut sin_s = 0.0;
-                        let mut cos_s = 0.0;
-                        let mut cnt = 0usize;
-                        for e in edges {
-                            if !e.state
-                                && idx_of.get(e.to.as_str()) == Some(&i)
-                                && let Some(&src) = idx_of.get(e.from.as_str())
-                                && let Some(&a) = angles.get(&src)
-                            {
-                                sin_s += a.sin();
-                                cos_s += a.cos();
-                                cnt += 1;
-                            }
-                        }
-                        if cnt == 0 {
-                            (
-                                std::f64::consts::TAU * k as f64 / ids.len().max(1) as f64,
-                                i,
-                            )
-                        } else {
-                            let mut a = sin_s.atan2(cos_s);
-                            if a < 0.0 {
-                                a += std::f64::consts::TAU;
-                            }
-                            (a, i)
-                        }
-                    })
-                    .collect();
-                want.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-                let gaps: Vec<f64> = want
-                    .iter()
-                    .map(|&(_, i)| (f64::from(items[i].w) + gx) / radius.max(1.0))
-                    .collect();
-                let mut angs: Vec<f64> = want.iter().map(|&(a, _)| a).collect();
-                for _ in 0..(angs.len() * 2) {
-                    for k in 1..angs.len() {
-                        let least = (gaps[k - 1] + gaps[k]) * 0.5;
-                        if angs[k] - angs[k - 1] < least {
-                            angs[k] = angs[k - 1] + least;
-                        }
-                    }
-                }
-                for (k, &(_, i)) in want.iter().enumerate() {
-                    let a = angs[k];
-                    angles.insert(i, a);
-                    items[i].base_x = (a.sin() * radius) as f32 - items[i].w * 0.5;
-                    items[i].base_y = (-a.cos() * radius) as f32 - CARD_H * 0.5;
-                }
-            }
-        }
-        GraphLayoutMode::Flow => {
-            let mut cur_x = 0.0f32;
-            let col_gap = 58.0f32;
-            let row_gap = 18.0f32;
-            for &rk in &ranks {
-                let ids = &order_by_rank[&rk];
-                let col_w = ids.iter().map(|&i| items[i].w).fold(92.0f32, f32::max);
-                let total_h =
-                    ids.len() as f32 * CARD_H + ids.len().saturating_sub(1) as f32 * row_gap;
-                for (k, &i) in ids.iter().enumerate() {
-                    items[i].base_x = cur_x;
-                    items[i].base_y = -total_h * 0.5 + k as f32 * (CARD_H + row_gap);
-                }
-                cur_x += col_w + col_gap;
-            }
-            let mid_x = (cur_x - col_gap).max(0.0) * 0.5;
-            for it in items.iter_mut() {
-                it.base_x -= mid_x;
-            }
-        }
-        GraphLayoutMode::Seed => {
-            // Bottom-to-top vertical Living Seed DAG: rank 0 roots at the bottom,
-            // higher ranks rising upward symmetrically to outputs crowning the top.
-            let col_gap = 24.0f32;
-            let row_gap = 46.0f32;
-            let total_h =
-                ranks.len() as f32 * CARD_H + ranks.len().saturating_sub(1) as f32 * row_gap;
-            let mut cur_y = total_h * 0.5 - CARD_H;
-            for &rk in &ranks {
-                let ids = &order_by_rank[&rk];
-                let row_w: f32 = ids.iter().map(|&i| items[i].w).sum::<f32>()
-                    + ids.len().saturating_sub(1) as f32 * col_gap;
-                let mut cur_x = -row_w * 0.5;
-                for &i in ids {
-                    items[i].base_x = cur_x;
-                    items[i].base_y = cur_y;
-                    cur_x += items[i].w + col_gap;
-                }
-                cur_y -= CARD_H + row_gap;
-            }
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct ClipRect {
-    x0: i32,
-    y0: i32,
-    x1: i32,
-    y1: i32,
-}
-
-#[inline]
-const fn div255(x: u32) -> u32 {
-    let t = x + 128;
-    (t + (t >> 8)) >> 8
-}
-
-#[inline]
-const fn blend_word(dst: u32, src: u32) -> u32 {
-    let a = src >> 24;
-    if a == 0 {
-        return dst;
-    }
-    if a == 255 {
-        return src;
-    }
-    let inv = 255 - a;
-    let r = div255(((src >> 16) & 0xFF) * a + ((dst >> 16) & 0xFF) * inv);
-    let g = div255(((src >> 8) & 0xFF) * a + ((dst >> 8) & 0xFF) * inv);
-    let b = div255((src & 0xFF) * a + (dst & 0xFF) * inv);
-    let da = dst >> 24;
-    let oa = a + div255(da * inv);
-    let oa_c = if oa > 255 { 255 } else { oa };
-    (oa_c << 24) | (r << 16) | (g << 8) | b
-}
-
-#[inline]
-const fn screen_add_word(dst: u32, sr: u32, sg: u32, sb: u32) -> u32 {
-    let da = dst & 0xFF00_0000;
-    let dr = (dst >> 16) & 0xFF;
-    let dg = (dst >> 8) & 0xFF;
-    let db = dst & 0xFF;
-    let r = dr + div255(sr * (255 - dr));
-    let g = dg + div255(sg * (255 - dg));
-    let b = db + div255(sb * (255 - db));
-    da | (r << 16) | (g << 8) | b
-}
-
-#[inline]
-fn blend_pixel(panel: &mut hud::Panel, x: i32, y: i32, clip: ClipRect, src: u32) {
-    if x < clip.x0 || y < clip.y0 || x >= clip.x1 || y >= clip.y1 {
-        return;
-    }
-    let ux = x as u32;
-    let uy = y as u32;
-    if ux >= panel.width || uy >= panel.height {
-        return;
-    }
-    let idx = (uy as usize) * (panel.width as usize) + (ux as usize);
-    panel.pixels[idx] = blend_word(panel.pixels[idx], src);
-}
-
-#[inline]
-fn quad_intersects_clip(
-    p0: (f32, f32),
-    p1: (f32, f32),
-    p2: (f32, f32),
-    clip: ClipRect,
-    pad: f32,
-) -> bool {
-    let min_x = p0.0.min(p1.0).min(p2.0) - pad;
-    let max_x = p0.0.max(p1.0).max(p2.0) + pad;
-    let min_y = p0.1.min(p1.1).min(p2.1) - pad;
-    let max_y = p0.1.max(p1.1).max(p2.1) + pad;
-    max_x >= clip.x0 as f32
-        && min_x <= clip.x1 as f32
-        && max_y >= clip.y0 as f32
-        && min_y <= clip.y1 as f32
-}
-
-#[inline]
-fn cubic_intersects_clip(
-    p0: (f32, f32),
-    p1: (f32, f32),
-    p2: (f32, f32),
-    p3: (f32, f32),
-    clip: ClipRect,
-    pad: f32,
-) -> bool {
-    let min_x = p0.0.min(p1.0).min(p2.0).min(p3.0) - pad;
-    let max_x = p0.0.max(p1.0).max(p2.0).max(p3.0) + pad;
-    let min_y = p0.1.min(p1.1).min(p2.1).min(p3.1) - pad;
-    let max_y = p0.1.max(p1.1).max(p2.1).max(p3.1) + pad;
-    max_x >= clip.x0 as f32
-        && min_x <= clip.x1 as f32
-        && max_y >= clip.y0 as f32
-        && min_y <= clip.y1 as f32
-}
-
-fn str_phase(s: &str) -> f32 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for b in s.bytes() {
-        h = fnv1a_step(h, b);
-    }
-    ((h >> 32) as u32 % 10_000) as f32 / 10_000.0
-}
-
-fn edge_phase(from: &str, to: &str) -> f32 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for b in from.bytes() {
-        h = fnv1a_step(h, b);
-    }
-    h = fnv1a_step(h, b'>');
-    for b in to.bytes() {
-        h = fnv1a_step(h, b);
-    }
-    ((h >> 32) as u32 % 10_000) as f32 / 10_000.0
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_celestial_star(
-    panel: &mut hud::Panel,
-    clip: ClipRect,
-    cx: f32,
-    cy: f32,
-    r: f32,
-    rgb: (u8, u8, u8),
-    focused: bool,
-    major: bool,
-    breath: f32,
-    sf: f32,
-) {
-    // 1. Soft colored nebula corona.
-    let corona_r = (r * if focused { 5.2 } else { 3.9 } * (0.94 + 0.08 * breath)).max(11.0 * sf);
-    draw_radial_glow(
-        panel,
-        clip,
-        cx,
-        cy,
-        corona_r,
-        rgb,
-        (if focused {
-            0.44
-        } else if major {
-            0.30
-        } else {
-            0.22
-        }) * breath,
-    );
-
-    // 2. Crisp 4-point optical diffraction spikes (plus delicate diagonal rays on major stars).
-    let spike_len =
-        (r * if focused {
-            3.1
-        } else if major {
-            2.5
-        } else {
-            1.9
-        } * (0.90 + 0.14 * breath))
-            .max(5.0 * sf);
-    let spike_steps = spike_len.ceil() as i32;
-    let inv = 1.0 / spike_steps.max(1) as f32;
-    let ix = cx.round() as i32;
-    let iy = cy.round() as i32;
-    let spike_rgb = (u32::from(rgb.0.saturating_add(45)) << 16)
-        | (u32::from(rgb.1.saturating_add(45)) << 8)
-        | u32::from(rgb.2.saturating_add(45));
-    let rgb_u = (u32::from(rgb.0) << 16) | (u32::from(rgb.1) << 8) | u32::from(rgb.2);
-    let spike_scale = if focused { 0.95 * 235.0 } else { 0.72 * 235.0 };
-    let diag_scale = if focused { 0.95 * 145.0 } else { 0.72 * 145.0 };
-    let diag_max = (spike_steps * 6 / 10).max(2);
-    for d in 1..=spike_steps {
-        let t = 1.0 - d as f32 * inv;
-        let t2 = t * t;
-        let col = (((t2 * spike_scale) as u32) << 24) | spike_rgb;
-        blend_pixel(panel, ix - d, iy, clip, col);
-        blend_pixel(panel, ix + d, iy, clip, col);
-        blend_pixel(panel, ix, iy - d, clip, col);
-        blend_pixel(panel, ix, iy + d, clip, col);
-        if major && d <= diag_max {
-            let diag_col = (((t2 * diag_scale) as u32) << 24) | rgb_u;
-            blend_pixel(panel, ix - d, iy - d, clip, diag_col);
-            blend_pixel(panel, ix + d, iy - d, clip, diag_col);
-            blend_pixel(panel, ix - d, iy + d, clip, diag_col);
-            blend_pixel(panel, ix + d, iy + d, clip, diag_col);
-        }
-    }
-
-    // 3. Luminous colored star disc + incandescent ivory-white core (squared distance fast-path).
-    let disc_r = r.max(2.0 * sf);
-    let core_r = (disc_r * 0.56).max(1.1 * sf);
-    let outer_r = disc_r + 0.8;
-    let core_r2 = core_r * core_r;
-    let outer_r2 = outer_r * outer_r;
-    let inv_rim = 1.0 / (outer_r - core_r).max(0.001);
-    let rad = outer_r.ceil() as i32;
-    let x0 = (ix - rad).max(clip.x0).max(0);
-    let x1 = (ix + rad).min(clip.x1 - 1).min(panel.width as i32 - 1);
-    let y0 = (iy - rad).max(clip.y0).max(0);
-    let y1 = (iy + rad).min(clip.y1 - 1).min(panel.height as i32 - 1);
-    let stride = panel.width as usize;
-    for py in y0..=y1 {
-        let dy = py as f32 - cy;
-        let dy2 = dy * dy;
-        let row_base = (py as usize) * stride;
-        for px in x0..=x1 {
-            let dx = px as f32 - cx;
-            let d2 = dx * dx + dy2;
-            if d2 <= core_r2 {
-                panel.pixels[row_base + px as usize] = 0xFFFF_FAEC;
-            } else if d2 < outer_r2 {
-                let w = ((outer_r - d2.sqrt()) * inv_rim).clamp(0.0, 1.0);
-                let a = (w * 245.0) as u32;
-                if a >= 8 {
-                    let idx = row_base + px as usize;
-                    panel.pixels[idx] = blend_word(panel.pixels[idx], (a << 24) | rgb_u);
-                }
-            }
-        }
-    }
-
-    // 4. Crisp orbital ring when selected, hovered, previewed, or AI-touched (rotation recurrence).
-    if focused {
-        let ring_r = (disc_r * 1.9 + 2.5 * sf).max(6.0 * sf);
-        let segs = 28usize;
-        let step_ang = std::f32::consts::TAU / segs as f32;
-        let (ds, dc) = step_ang.sin_cos();
-        let mut rx = ring_r;
-        let mut ry = 0.0f32;
-        let ring_col = 0xCC00_0000 | rgb_u;
-        for _ in 0..segs {
-            blend_pixel(
-                panel,
-                (cx + rx).round() as i32,
-                (cy + ry).round() as i32,
-                clip,
-                ring_col,
-            );
-            let nx = rx * dc - ry * ds;
-            let ny = rx * ds + ry * dc;
-            rx = nx;
-            ry = ny;
-        }
-    }
-}
-
-fn draw_radial_glow(
-    panel: &mut hud::Panel,
-    clip: ClipRect,
-    cx: f32,
-    cy: f32,
-    radius: f32,
-    rgb: (u8, u8, u8),
-    intensity: f32,
-) {
-    let step = if radius > 160.0 {
-        4
-    } else if radius > 64.0 {
-        2
-    } else {
-        1
-    };
-    draw_radial_glow_step(panel, clip, cx, cy, radius, rgb, intensity, step);
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_radial_glow_step(
-    panel: &mut hud::Panel,
-    clip: ClipRect,
-    cx: f32,
-    cy: f32,
-    radius: f32,
-    rgb: (u8, u8, u8),
-    intensity: f32,
-    step: i32,
-) {
-    if radius <= 2.0 || intensity <= 0.005 || panel.width == 0 || panel.height == 0 {
-        return;
-    }
-    let pw = panel.width as i32;
-    let ph = panel.height as i32;
-    let x_min = clip.x0.max(0);
-    let y_min = clip.y0.max(0);
-    let x_max = clip.x1.min(pw);
-    let y_max = clip.y1.min(ph);
-    let y0 = ((cy - radius).floor() as i32).max(y_min);
-    let y1 = ((cy + radius).ceil() as i32).min(y_max);
-    let x0_all = ((cx - radius).floor() as i32).max(x_min);
-    let x1_all = ((cx + radius).ceil() as i32).min(x_max);
-    if x0_all >= x1_all || y0 >= y1 {
-        return;
-    }
-    let r2 = radius * radius;
-    let inv_r2 = 1.0 / r2;
-    let br = f32::from(rgb.0) * intensity;
-    let bg = f32::from(rgb.1) * intensity;
-    let bb = f32::from(rgb.2) * intensity;
-    let stride = panel.width as usize;
-    let step = step.max(1);
-    let half_step = (step as f32) * 0.5;
-
-    let mut y = y0;
-    while y < y1 {
-        let dy = y as f32 + half_step - cy;
-        let dy2 = dy * dy;
-        let rem = r2 - dy2;
-        if rem <= 0.0 {
-            y += step;
-            continue;
-        }
-        let chord = rem.sqrt();
-        let rx0 = ((cx - chord).floor() as i32).max(x0_all);
-        let rx1 = ((cx + chord).ceil() as i32).min(x1_all);
-        if rx0 >= rx1 {
-            y += step;
-            continue;
-        }
-        if step == 1 {
-            let row = &mut panel.pixels[(y as usize) * stride..];
-            for x in rx0..rx1 {
-                let dx = x as f32 + 0.5 - cx;
-                let t = 1.0 - (dx * dx + dy2) * inv_r2;
-                if t > 0.0 {
-                    let w = t * t;
-                    let sr = (br * w) as u32;
-                    let sg = (bg * w) as u32;
-                    let sb = (bb * w) as u32;
-                    if (sr | sg | sb) != 0 {
-                        let ux = x as usize;
-                        row[ux] = screen_add_word(row[ux], sr.min(255), sg.min(255), sb.min(255));
-                    }
-                }
-            }
-        } else {
-            let y_end = (y + step).min(y1);
-            let mut x = rx0;
-            while x < rx1 {
-                let dx = x as f32 + half_step - cx;
-                let t = 1.0 - (dx * dx + dy2) * inv_r2;
-                if t > 0.0 {
-                    let w = t * t;
-                    let sr = (br * w) as u32;
-                    let sg = (bg * w) as u32;
-                    let sb = (bb * w) as u32;
-                    if (sr | sg | sb) != 0 {
-                        let sr = sr.min(255);
-                        let sg = sg.min(255);
-                        let sb = sb.min(255);
-                        let x_end = (x + step).min(rx1);
-                        for by in y..y_end {
-                            let row = &mut panel.pixels[(by as usize) * stride..];
-                            for bx in x..x_end {
-                                let ux = bx as usize;
-                                row[ux] = screen_add_word(row[ux], sr, sg, sb);
-                            }
-                        }
-                    }
-                }
-                x += step;
-            }
-        }
-        y += step;
-    }
-}
-
-fn fill_clipped_rect(
-    panel: &mut hud::Panel,
-    clip: ClipRect,
-    x0: i32,
-    y0: i32,
-    x1: i32,
-    y1: i32,
-    col: u32,
-) {
-    let cx0 = x0.max(clip.x0);
-    let cy0 = y0.max(clip.y0);
-    let cx1 = x1.min(clip.x1);
-    let cy1 = y1.min(clip.y1);
-    if cx0 >= cx1 || cy0 >= cy1 {
-        return;
-    }
-    hud::fill_rect_argb(
-        panel,
-        cx0 as u32,
-        cy0 as u32,
-        (cx1 - cx0) as u32,
-        (cy1 - cy0) as u32,
-        col,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn stroke_clipped_rect(
-    panel: &mut hud::Panel,
-    clip: ClipRect,
-    x0: i32,
-    y0: i32,
-    x1: i32,
-    y1: i32,
-    t: i32,
-    col: u32,
-) {
-    let t = t.max(1);
-    fill_clipped_rect(panel, clip, x0, y0, x1, y0 + t, col);
-    fill_clipped_rect(panel, clip, x0, y1 - t, x1, y1, col);
-    fill_clipped_rect(panel, clip, x0, y0, x0 + t, y1, col);
-    fill_clipped_rect(panel, clip, x1 - t, y0, x1, y1, col);
-}
-
-fn draw_aa_segment(
-    panel: &mut hud::Panel,
-    clip: ClipRect,
-    p0: (f32, f32),
-    p1: (f32, f32),
-    col: u32,
-    thickness: f32,
-) {
-    let dx = p1.0 - p0.0;
-    let dy = p1.1 - p0.1;
-    let len2 = dx * dx + dy * dy;
-    if len2 < 0.0625 || panel.width == 0 || panel.height == 0 {
-        return;
-    }
-    let half = (thickness * 0.5).max(0.5);
-    let outer = half + 0.65;
-    let x_min = clip.x0.max(0);
-    let y_min = clip.y0.max(0);
-    let x_max = clip.x1.min(panel.width as i32);
-    let y_max = clip.y1.min(panel.height as i32);
-    let bx0 = ((p0.0.min(p1.0) - outer).floor() as i32).max(x_min);
-    let bx1 = ((p0.0.max(p1.0) + outer).ceil() as i32).min(x_max - 1);
-    let by0 = ((p0.1.min(p1.1) - outer).floor() as i32).max(y_min);
-    let by1 = ((p0.1.max(p1.1) + outer).ceil() as i32).min(y_max - 1);
-    if bx0 > bx1 || by0 > by1 {
-        return;
-    }
-
-    let base_a_u = col >> 24;
-    if base_a_u < 6 {
-        return;
-    }
-    let base_a = base_a_u as f32;
-    let rgb = col & 0x00FF_FFFF;
-    let inner = (half - 0.55).max(0.0);
-    let outer2 = outer * outer;
-    let inner2 = inner * inner;
-    let inv_aa = 1.0 / (outer - inner).max(0.001);
-    let inv_len2 = 1.0 / len2;
-    let stride = panel.width as usize;
-
-    // Scan once per pixel along the segment's major axis (zero overdraw, zero `hypot`).
-    if dx.abs() >= dy.abs() {
-        let (ax, ay, bx, by) = if p0.0 <= p1.0 {
-            (p0.0, p0.1, p1.0, p1.1)
-        } else {
-            (p1.0, p1.1, p0.0, p0.1)
-        };
-        let sdx = bx - ax;
-        let slope = if sdx > 1e-4 { (by - ay) / sdx } else { 0.0 };
-        let span = (outer * (1.0 + slope * slope).sqrt()).ceil() as i32;
-        for ix in bx0..=bx1 {
-            let fxp = ix as f32 + 0.5;
-            let yc = ay + (fxp - ax).clamp(0.0, sdx) * slope;
-            let y_lo = (yc.floor() as i32 - span).max(by0);
-            let y_hi = (yc.ceil() as i32 + span).min(by1);
-            let px = fxp - p0.0;
-            let px_dx = px * dx;
-            for iy in y_lo..=y_hi {
-                let py = iy as f32 + 0.5 - p0.1;
-                let proj = ((px_dx + py * dy) * inv_len2).clamp(0.0, 1.0);
-                let rx = px - dx * proj;
-                let ry = py - dy * proj;
-                let d2 = rx * rx + ry * ry;
-                if d2 >= outer2 {
-                    continue;
-                }
-                let a = if d2 <= inner2 {
-                    base_a_u
-                } else {
-                    (((outer - d2.sqrt()) * inv_aa) * base_a) as u32
-                };
-                if a >= 6 {
-                    let idx = (iy as usize) * stride + (ix as usize);
-                    panel.pixels[idx] = blend_word(panel.pixels[idx], (a << 24) | rgb);
-                }
-            }
-        }
-    } else {
-        let (ax, ay, bx, by) = if p0.1 <= p1.1 {
-            (p0.0, p0.1, p1.0, p1.1)
-        } else {
-            (p1.0, p1.1, p0.0, p0.1)
-        };
-        let sdy = by - ay;
-        let inv_slope = if sdy > 1e-4 { (bx - ax) / sdy } else { 0.0 };
-        let span = (outer * (1.0 + inv_slope * inv_slope).sqrt()).ceil() as i32;
-        for iy in by0..=by1 {
-            let fyp = iy as f32 + 0.5;
-            let xc = ax + (fyp - ay).clamp(0.0, sdy) * inv_slope;
-            let x_lo = (xc.floor() as i32 - span).max(bx0);
-            let x_hi = (xc.ceil() as i32 + span).min(bx1);
-            let py = fyp - p0.1;
-            let py_dy = py * dy;
-            let row_base = (iy as usize) * stride;
-            for ix in x_lo..=x_hi {
-                let px = ix as f32 + 0.5 - p0.0;
-                let proj = ((px * dx + py_dy) * inv_len2).clamp(0.0, 1.0);
-                let rx = px - dx * proj;
-                let ry = py - dy * proj;
-                let d2 = rx * rx + ry * ry;
-                if d2 >= outer2 {
-                    continue;
-                }
-                let a = if d2 <= inner2 {
-                    base_a_u
-                } else {
-                    (((outer - d2.sqrt()) * inv_aa) * base_a) as u32
-                };
-                if a >= 6 {
-                    let idx = row_base + (ix as usize);
-                    panel.pixels[idx] = blend_word(panel.pixels[idx], (a << 24) | rgb);
-                }
-            }
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn accum_nebula_glow(
-    acc: &mut [[u8; 3]],
-    nw: usize,
-    nh: usize,
-    div: u32,
-    cx: f32,
-    cy: f32,
-    radius: f32,
-    rgb: (u8, u8, u8),
-    intensity: f32,
-) {
-    if radius <= 2.0 || intensity <= 0.004 || nw == 0 || nh == 0 {
-        return;
-    }
-    let inv_div = 1.0 / div as f32;
-    let gcx = cx * inv_div;
-    let gcy = cy * inv_div;
-    let gr = radius * inv_div;
-    let r2 = gr * gr;
-    let inv_r2 = 1.0 / r2.max(1e-4);
-    let y0 = ((gcy - gr).floor() as i32).max(0) as usize;
-    let y1 = ((gcy + gr).ceil() as i32 + 1).min(nh as i32).max(0) as usize;
-    let x0_all = ((gcx - gr).floor() as i32).max(0) as usize;
-    let x1_all = ((gcx + gr).ceil() as i32 + 1).min(nw as i32).max(0) as usize;
-    if x0_all >= x1_all || y0 >= y1 {
-        return;
-    }
-    let br = f32::from(rgb.0) * intensity;
-    let bg = f32::from(rgb.1) * intensity;
-    let bb = f32::from(rgb.2) * intensity;
-    for gy in y0..y1 {
-        let dy = gy as f32 - gcy;
-        let dy2 = dy * dy;
-        let rem = r2 - dy2;
-        if rem <= 0.0 {
-            continue;
-        }
-        let chord = rem.sqrt();
-        let rx0 = ((gcx - chord).floor() as i32).max(x0_all as i32) as usize;
-        let rx1 = ((gcx + chord).ceil() as i32 + 1).min(x1_all as i32) as usize;
-        let row = &mut acc[gy * nw..gy * nw + nw];
-        for (gx, slot) in row.iter_mut().enumerate().take(rx1).skip(rx0) {
-            let dx = gx as f32 - gcx;
-            let t = 1.0 - (dx * dx + dy2) * inv_r2;
-            if t > 0.0 {
-                let w = t * t;
-                let sr = (br * w) as u32;
-                let sg = (bg * w) as u32;
-                let sb = (bb * w) as u32;
-                if (sr | sg | sb) != 0 {
-                    let dr = u32::from(slot[0]);
-                    let dg = u32::from(slot[1]);
-                    let db = u32::from(slot[2]);
-                    slot[0] = (dr + div255(sr.min(255) * (255 - dr))).min(255) as u8;
-                    slot[1] = (dg + div255(sg.min(255) * (255 - dg))).min(255) as u8;
-                    slot[2] = (db + div255(sb.min(255) * (255 - db))).min(255) as u8;
-                }
-            }
-        }
-    }
-}
-
-fn composite_nebula_backdrop(
-    panel: &mut hud::Panel,
-    vw: u32,
-    vh: u32,
-    bg: u32,
-    acc: &[[u8; 3]],
-    nw: usize,
-    div: u32,
-) {
-    let len = (vw as usize).saturating_mul(vh as usize);
-    panel.width = vw;
-    panel.height = vh;
-    panel.centered = false;
-    panel.origin = None;
-    panel.pixels.resize(len, bg);
-
-    let bg_a = bg & 0xFF00_0000;
-    let bg_r = (bg >> 16) & 0xFF;
-    let bg_g = (bg >> 8) & 0xFF;
-    let bg_b = bg & 0xFF;
-    let inv_bg_r = 255 - bg_r;
-    let inv_bg_g = 255 - bg_g;
-    let inv_bg_b = 255 - bg_b;
-
-    let stride = vw as usize;
-    let div_us = div as usize;
-    let shift = if div == 4 { 4u32 } else { 2u32 };
-    let cells_x = (vw as usize).div_ceil(div_us);
-    let cells_y = (vh as usize).div_ceil(div_us);
-
-    for gy in 0..cells_y {
-        let y0 = gy * div_us;
-        let y1 = (y0 + div_us).min(vh as usize);
-        let row0 = gy * nw;
-        let row1 = (gy + 1) * nw;
-        for gx in 0..cells_x {
-            let x0 = gx * div_us;
-            let x1 = (x0 + div_us).min(vw as usize);
-            let c00 = acc[row0 + gx];
-            let c10 = acc[row0 + gx + 1];
-            let c01 = acc[row1 + gx];
-            let c11 = acc[row1 + gx + 1];
-
-            // Fast-path pure deep-space tiles with zero glow.
-            if (c00[0]
-                | c00[1]
-                | c00[2]
-                | c10[0]
-                | c10[1]
-                | c10[2]
-                | c01[0]
-                | c01[1]
-                | c01[2]
-                | c11[0]
-                | c11[1]
-                | c11[2])
-                == 0
-            {
-                for py in y0..y1 {
-                    let base = py * stride;
-                    panel.pixels[base + x0..base + x1].fill(bg);
-                }
-                continue;
-            }
-
-            for (ly, py) in (y0..y1).enumerate() {
-                let wy1 = ly as u32;
-                let wy0 = div - wy1;
-                let base = py * stride;
-                let dst_row = &mut panel.pixels[base + x0..base + x1];
-                for (lx, dst_px) in dst_row.iter_mut().enumerate() {
-                    let wx1 = lx as u32;
-                    let wx0 = div - wx1;
-                    let w00 = wx0 * wy0;
-                    let w10 = wx1 * wy0;
-                    let w01 = wx0 * wy1;
-                    let w11 = wx1 * wy1;
-                    let sr = (u32::from(c00[0]) * w00
-                        + u32::from(c10[0]) * w10
-                        + u32::from(c01[0]) * w01
-                        + u32::from(c11[0]) * w11)
-                        >> shift;
-                    let sg = (u32::from(c00[1]) * w00
-                        + u32::from(c10[1]) * w10
-                        + u32::from(c01[1]) * w01
-                        + u32::from(c11[1]) * w11)
-                        >> shift;
-                    let sb = (u32::from(c00[2]) * w00
-                        + u32::from(c10[2]) * w10
-                        + u32::from(c01[2]) * w01
-                        + u32::from(c11[2]) * w11)
-                        >> shift;
-                    let r = bg_r + div255(sr * inv_bg_r);
-                    let g = bg_g + div255(sg * inv_bg_g);
-                    let b = bg_b + div255(sb * inv_bg_b);
-                    *dst_px = bg_a | (r << 16) | (g << 8) | b;
-                }
-            }
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_comet_bead(
-    panel: &mut hud::Panel,
-    clip: ClipRect,
-    x: f32,
-    y: f32,
-    rgb: (u8, u8, u8),
-    intensity: f32,
-    head: bool,
-    sf: f32,
-) {
-    let ix = x.round() as i32;
-    let iy = y.round() as i32;
-    if ix < clip.x0 - 8 || ix > clip.x1 + 8 || iy < clip.y0 - 8 || iy > clip.y1 + 8 {
-        return;
-    }
-    if head {
-        draw_radial_glow_step(
-            panel,
-            clip,
-            x,
-            y,
-            (4.8 * sf).max(3.5),
-            rgb,
-            (0.62 * intensity).min(0.85),
-            1,
-        );
-        let core_a = (intensity.clamp(0.0, 1.0) * 255.0) as u32;
-        let core = (core_a << 24) | 0x00FF_FAEC;
-        blend_pixel(panel, ix, iy, clip, core);
-        if sf >= 1.5 {
-            blend_pixel(panel, ix + 1, iy, clip, core);
-            blend_pixel(panel, ix, iy + 1, clip, core);
-            blend_pixel(panel, ix + 1, iy + 1, clip, core);
-        }
-    } else {
-        let a = (intensity.clamp(0.0, 1.0) * 210.0) as u32;
-        if a < 8 {
-            return;
-        }
-        let col = (a << 24) | (u32::from(rgb.0) << 16) | (u32::from(rgb.1) << 8) | u32::from(rgb.2);
-        blend_pixel(panel, ix, iy, clip, col);
-        if sf >= 1.5 {
-            let soft = ((a / 2) << 24) | (col & 0x00FF_FFFF);
-            blend_pixel(panel, ix + 1, iy, clip, soft);
-            blend_pixel(panel, ix, iy + 1, clip, soft);
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_quad_pulse(
-    panel: &mut hud::Panel,
-    clip: ClipRect,
-    p0: (f32, f32),
-    p1: (f32, f32),
-    p2: (f32, f32),
-    head_t: f32,
-    rgb: (u8, u8, u8),
-    bright: f32,
-    sf: f32,
-) {
-    let trail_len = 0.16f32;
-    let samples = 7usize;
-    for k in 0..samples {
-        let frac = k as f32 / (samples - 1) as f32;
-        let t = head_t - (1.0 - frac) * trail_len;
-        if !(0.0..=1.0).contains(&t) {
-            continue;
-        }
-        let u = 1.0 - t;
-        let x = u * u * p0.0 + 2.0 * u * t * p1.0 + t * t * p2.0;
-        let y = u * u * p0.1 + 2.0 * u * t * p1.1 + t * t * p2.1;
-        let edge_fade = (t * 8.0).min(1.0) * ((1.0 - t) * 8.0).min(1.0);
-        let intensity = bright * frac * frac * edge_fade;
-        draw_comet_bead(panel, clip, x, y, rgb, intensity, k + 1 == samples, sf);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_cubic_pulse(
-    panel: &mut hud::Panel,
-    clip: ClipRect,
-    p0: (f32, f32),
-    p1: (f32, f32),
-    p2: (f32, f32),
-    p3: (f32, f32),
-    head_t: f32,
-    rgb: (u8, u8, u8),
-    bright: f32,
-    sf: f32,
-) {
-    let trail_len = 0.16f32;
-    let samples = 7usize;
-    for k in 0..samples {
-        let frac = k as f32 / (samples - 1) as f32;
-        let t = head_t - (1.0 - frac) * trail_len;
-        if !(0.0..=1.0).contains(&t) {
-            continue;
-        }
-        let u = 1.0 - t;
-        let u2 = u * u;
-        let t2 = t * t;
-        let x = u2 * u * p0.0 + 3.0 * u2 * t * p1.0 + 3.0 * u * t2 * p2.0 + t2 * t * p3.0;
-        let y = u2 * u * p0.1 + 3.0 * u2 * t * p1.1 + 3.0 * u * t2 * p2.1 + t2 * t * p3.1;
-        let edge_fade = (t * 8.0).min(1.0) * ((1.0 - t) * 8.0).min(1.0);
-        let intensity = bright * frac * frac * edge_fade;
-        draw_comet_bead(panel, clip, x, y, rgb, intensity, k + 1 == samples, sf);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_quad_bezier(
-    panel: &mut hud::Panel,
-    clip: ClipRect,
-    p0: (f32, f32),
-    p1: (f32, f32),
-    p2: (f32, f32),
-    col: u32,
-    thickness: f32,
-    dashed: bool,
-) {
-    if !quad_intersects_clip(p0, p1, p2, clip, thickness + 2.0) {
-        return;
-    }
-    let approx =
-        ((p1.0 - p0.0).abs() + (p1.1 - p0.1).abs()) + ((p2.0 - p1.0).abs() + (p2.1 - p1.1).abs());
-    let segs = ((approx / 22.0).ceil() as usize).clamp(6, 20);
-    let inv = 1.0 / segs as f32;
-    let mut prev = p0;
-    for i in 1..=segs {
-        let t = i as f32 * inv;
-        let u = 1.0 - t;
-        let x = u * u * p0.0 + 2.0 * u * t * p1.0 + t * t * p2.0;
-        let y = u * u * p0.1 + 2.0 * u * t * p1.1 + t * t * p2.1;
-        if !dashed || (i % 3 != 0) {
-            draw_aa_segment(panel, clip, prev, (x, y), col, thickness);
-        }
-        prev = (x, y);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_cubic_bezier(
-    panel: &mut hud::Panel,
-    clip: ClipRect,
-    p0: (f32, f32),
-    p1: (f32, f32),
-    p2: (f32, f32),
-    p3: (f32, f32),
-    col: u32,
-    thickness: f32,
-    dashed: bool,
-) {
-    if !cubic_intersects_clip(p0, p1, p2, p3, clip, thickness + 2.0) {
-        return;
-    }
-    let approx = ((p1.0 - p0.0).abs() + (p1.1 - p0.1).abs())
-        + ((p2.0 - p1.0).abs() + (p2.1 - p1.1).abs())
-        + ((p3.0 - p2.0).abs() + (p3.1 - p2.1).abs());
-    let segs = ((approx / 22.0).ceil() as usize).clamp(8, 22);
-    let inv = 1.0 / segs as f32;
-    let mut prev = p0;
-    for i in 1..=segs {
-        let t = i as f32 * inv;
-        let u = 1.0 - t;
-        let u2 = u * u;
-        let t2 = t * t;
-        let x = u2 * u * p0.0 + 3.0 * u2 * t * p1.0 + 3.0 * u * t2 * p2.0 + t2 * t * p3.0;
-        let y = u2 * u * p0.1 + 3.0 * u2 * t * p1.1 + 3.0 * u * t2 * p2.1 + t2 * t * p3.1;
-        if !dashed || (i % 3 != 0) {
-            draw_aa_segment(panel, clip, prev, (x, y), col, thickness);
-        }
-        prev = (x, y);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::path::PathBuf;
-    use std::sync::Arc;
-
-    fn make_graph_session() -> Session {
-        use entelechy_session::Store;
-        let mem = Arc::new(entelechy_session::Memory::default());
-        let root = PathBuf::from("/virtual/graph_canvas_test/scene.esn");
-        let kern = PathBuf::from("/virtual/graph_canvas_test/kernels/sim.ent");
-        mem.write(
-            &kern,
-            b"kernel gc.init@1 {\n\
-              requires { field.write; }\n\
-              output result: Image;\n\
-              compute { return vec4(0.1, 0.2, 0.3, 1.0); }\n\
-            }\n\
-            kernel gc.sim@1 {\n\
-              requires { field.read; field.write; }\n\
-              input prev: Image;\n\
-              param gain: Float = 1.0;\n\
-              param damp: Float = 0.95;\n\
-              output result: Image;\n\
-              compute { return sample(prev) * gain * damp; }\n\
-            }\n",
-        )
-        .unwrap();
-        mem.write(
-            &root,
-            b"use \"kernels/sim.ent\";\n\
-              param gain: Float = 1.5;\n\
-              param side: Int = 8;\n\
-              node init: gc.init@1 { domain = vec2(side, side); }\n\
-              node sim: gc.sim@1 { prev <~ sim.result from init.result; gain = gain; domain = vec2(side, side); }\n\
-              output result <- sim.result;\n",
-        )
-        .unwrap();
-        let built = Session::build(
-            "cpu",
-            entelechy_session::Limits::default(),
-            entelechy_session::Wait::blocking(),
-        )
-        .unwrap();
-        let mut session = Session::open_in(mem, &root, None, built.runtime);
-        let events = session.sync();
-        assert!(
-            session.graph().is_some(),
-            "graph test scene failed: {:?} ({events:?})",
-            session.why_no_scene()
-        );
-        session
-    }
-
-    #[test]
-    fn lays_out_all_three_visual_modes_and_extracts_houdini_node_params() {
-        let session = make_graph_session();
-        let mut canvas = GraphCanvas::default();
-        let mut panel = hud::Panel {
-            width: 360,
-            height: 240,
-            pixels: vec![0xFF00_0000; 360 * 240],
-            centered: false,
-            origin: Some((0, 0)),
-        };
-
-        for mode in GraphLayoutMode::ALL {
-            canvas.set_mode(mode);
-            canvas.render_into(
-                &mut panel,
-                &session,
-                0,
-                0,
-                360,
-                240,
-                1,
-                Some("sim"),
-                &[("sim".into(), 0.42)],
-                1.25,
-            );
-            assert!(
-                canvas.items().len() >= 3,
-                "mode {mode:?} should render init, sim, and out:result"
-            );
-            assert!(
-                canvas.edges().iter().any(|e| e.state),
-                "mode {mode:?} should carry `<~` state edge"
-            );
-        }
-
-        // Houdini node inspection extracts both `node.params` (`gain`) AND `node.domain` (`side`)
-        // plus the unbound kernel manifest default (`damp`).
-        let detail = canvas
-            .inspect_node(&session, "sim", &[("sim".into(), 0.42)])
-            .expect("sim node detail");
-        assert!(detail.graph_params.contains(&"gain".to_owned()));
-        assert!(detail.graph_params.contains(&"side".to_owned()));
-        assert!(detail.literal_params.iter().any(|(k, _)| k == "damp"));
-        assert_eq!(detail.gpu_ms, Some(0.42));
-        assert!(detail.is_state_holder);
-
-        // Hit-testing a rendered node card finds it, and pan/zoom stay finite.
-        let hit = canvas.hits.first().cloned().expect("rendered node hit");
-        let found = canvas.hit_test_node(hit.rect.0 + 2, hit.rect.1 + 2);
-        assert_eq!(found.map(|h| h.id.as_str()), Some(hit.id.as_str()));
-        canvas.pan_by(24.0, -16.0, 1);
-        canvas.zoom_at(180.0, 120.0, 1.0, 1);
-        // Verify bottom-to-top Seed ordering: input/init sits lower (larger Y) than out:result.
-        canvas.set_mode(GraphLayoutMode::Seed);
-        canvas.render_into(
-            &mut panel,
-            &session,
-            0,
-            0,
-            360,
-            240,
-            1,
-            Some("sim"),
-            &[],
-            1.5,
-        );
-        let init_y = canvas
-            .items()
-            .iter()
-            .find(|i| i.id == "init")
-            .expect("init node")
-            .y;
-        let out_y = canvas
-            .items()
-            .iter()
-            .find(|i| i.id == "out:result")
-            .expect("out:result node")
-            .y;
-        assert!(
-            init_y > out_y,
-            "Seed mode should rise bottom-to-top (init.y={init_y} > out.y={out_y})"
-        );
-        assert_eq!(GraphLayoutMode::parse("seed"), Some(GraphLayoutMode::Seed));
-        assert_eq!(GraphLayoutMode::parse("up"), Some(GraphLayoutMode::Seed));
-        assert_eq!(GraphLayoutMode::parse("rise"), Some(GraphLayoutMode::Seed));
-        assert_eq!(
-            GraphLayoutMode::parse("houdini"),
-            Some(GraphLayoutMode::Seed)
-        );
-
-        // Zooming far out in Nebula mode transitions nodes into celestial stars while keeping hits clickable.
-        canvas.set_mode(GraphLayoutMode::Nebula);
-        for _ in 0..8 {
-            canvas.zoom_at(180.0, 120.0, -1.0, 1);
-        }
-        assert!(canvas.zoom < 0.56);
-        canvas.render_into(
-            &mut panel,
-            &session,
-            0,
-            0,
-            360,
-            240,
-            1,
-            Some("sim"),
-            &[],
-            2.5,
-        );
-        assert!(
-            canvas.hits.len() >= 3,
-            "celestial star LOD should keep generous clickable hit rects for every star"
-        );
     }
 }

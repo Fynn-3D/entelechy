@@ -10,4 +10,5 @@ pub mod graph_canvas;
 pub mod inspector;
 pub mod pointer;
 pub mod sound_worker;
+pub mod theme;
 pub mod window;
