@@ -239,6 +239,11 @@ pub struct Overlay<'a> {
     /// Optional monotonic content revision. When `Some`, [`Display`] skips
     /// per-frame full-pixel hashing and only uploads when `(width, height, rev)` changes.
     pub revision: Option<u64>,
+    /// Optional dirty row range `(y0, y1)` within `0..height` for incremental GPU
+    /// uploads. Honored only when the previous upload had identical `(width, height)`
+    /// and the immediately preceding monotonic `revision`; otherwise falls back to
+    /// a full buffer upload automatically.
+    pub dirty_rows: Option<(u32, u32)>,
 }
 
 /// One resident GPU image drawn into a sub-rectangle of the window by
@@ -907,20 +912,39 @@ impl WgpuDisplay {
             None => (o.width, o.height, false, hash_overlay_pixels(o.pixels)),
         };
         if presenter.overlay_key != Some(key) {
-            presenter.overlay_scratch.clear();
+            let (src_words, dst_offset_bytes) = if let Some((start_px, end_px)) =
+                partial_upload_word_range(
+                    presenter.overlay_key,
+                    o.width,
+                    o.height,
+                    o.revision,
+                    o.dirty_rows,
+                    o.pixels.len(),
+                ) {
+                (&o.pixels[start_px..end_px], (start_px * 4) as u64)
+            } else {
+                (o.pixels, 0u64)
+            };
+
+            let upload_bytes = src_words.len() * 4;
             if presenter.overlay_scratch.capacity() > byte_len.saturating_mul(4)
                 && byte_len < 65_536
             {
+                presenter.overlay_scratch.clear();
                 presenter.overlay_scratch.shrink_to(byte_len);
             }
-            presenter.overlay_scratch.reserve(byte_len);
-            for &p in o.pixels {
-                presenter
-                    .overlay_scratch
-                    .extend_from_slice(&p.to_le_bytes());
+            presenter.overlay_scratch.resize(upload_bytes, 0);
+            for (dst, &p) in presenter.overlay_scratch[..upload_bytes]
+                .chunks_exact_mut(4)
+                .zip(src_words)
+            {
+                dst.copy_from_slice(&p.to_le_bytes());
             }
-            self.queue
-                .write_buffer(&presenter.overlay, 0, &presenter.overlay_scratch);
+            self.queue.write_buffer(
+                &presenter.overlay,
+                dst_offset_bytes,
+                &presenter.overlay_scratch[..upload_bytes],
+            );
             presenter.overlay_key = Some(key);
         }
     }
@@ -1217,6 +1241,39 @@ pub(crate) fn encoding_code(encoding: Encoding) -> Result<f32, String> {
             "pixel encoding `{other}` cannot be presented directly on the GPU"
         )),
     }
+}
+
+/// Computes a sound partial `(start_word, end_word)` upload window when
+/// `dirty_rows` applies to an already-resident overlay of identical dimensions
+/// and the immediately preceding monotonic `revision`.
+fn partial_upload_word_range(
+    prev_key: Option<(u32, u32, bool, u64)>,
+    width: u32,
+    height: u32,
+    revision: Option<u64>,
+    dirty_rows: Option<(u32, u32)>,
+    total_words: usize,
+) -> Option<(usize, usize)> {
+    let (y0, y1) = dirty_rows?;
+    let (pw, ph, prev_is_rev, prev_rev) = prev_key?;
+    let rev = revision?;
+    if !prev_is_rev
+        || pw != width
+        || ph != height
+        || prev_rev.wrapping_add(1).max(1) != rev
+        || width == 0
+        || height == 0
+    {
+        return None;
+    }
+    let cy0 = y0.min(height);
+    let cy1 = y1.min(height);
+    if cy0 >= cy1 {
+        return None;
+    }
+    let start_px = (cy0 as usize).saturating_mul(width as usize);
+    let end_px = ((cy1 as usize).saturating_mul(width as usize)).min(total_words);
+    (start_px < end_px).then_some((start_px, end_px))
 }
 
 /// Fast 64-bit content digest over `0x00RRGGBB` overlay words so steady-state
@@ -1750,5 +1807,42 @@ mod tests {
                 "byte {i}: got {g}, expected {e} (all={got:?})"
             );
         }
+    }
+
+    #[test]
+    fn partial_overlay_upload_requires_matching_geometry_and_consecutive_revision() {
+        let prev = Some((100, 80, true, 10));
+        assert_eq!(
+            partial_upload_word_range(prev, 100, 80, Some(11), Some((10, 50)), 8000),
+            Some((1000, 5000)),
+            "consecutive revision on same size uploads only the dirty row band"
+        );
+        assert_eq!(
+            partial_upload_word_range(prev, 100, 80, Some(12), Some((10, 50)), 8000),
+            None,
+            "skipped revision must fall back to full upload so intermediate chrome edits are never dropped"
+        );
+        assert_eq!(
+            partial_upload_word_range(prev, 120, 80, Some(11), Some((10, 50)), 9600),
+            None,
+            "resized overlay must fall back to full upload"
+        );
+        assert_eq!(
+            partial_upload_word_range(
+                Some((100, 80, true, u64::MAX)),
+                100,
+                80,
+                Some(1),
+                Some((0, 10)),
+                8000
+            ),
+            Some((0, 1000)),
+            "wrapping revision 0->1 stays consecutive"
+        );
+        assert_eq!(
+            partial_upload_word_range(None, 100, 80, Some(1), Some((10, 50)), 8000),
+            None,
+            "initial or post-grow upload must always be full"
+        );
     }
 }

@@ -565,6 +565,7 @@ pub unsafe extern "C" fn entelechy_play_present(
                 keyed: false,
                 reticle,
                 revision: None,
+                dirty_rows: None,
             }),
             None => reticle.map(|reticle| entelechy_gpu::present::Overlay {
                 pixels: &[],
@@ -575,6 +576,7 @@ pub unsafe extern "C" fn entelechy_play_present(
                 keyed: false,
                 reticle: Some(reticle),
                 revision: None,
+                dirty_rows: None,
             }),
         };
         match s.present_on(&canvas, picture, overlay) {

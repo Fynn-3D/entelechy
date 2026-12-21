@@ -81,6 +81,44 @@ const GLYPHS: &[(char, Glyph)] = &[
     ('\u{00B7}', [0x00, 0x00, 0x00, 0x0C, 0x0C, 0x00, 0x00]),
 ];
 
+const MIDDLE_DOT_GLYPH: Glyph = [0x00, 0x00, 0x00, 0x0C, 0x0C, 0x00, 0x00];
+
+const fn build_ascii_glyph_lut() -> [Option<Glyph>; 128] {
+    let mut lut = [None; 128];
+    let mut i = 0;
+    while i < GLYPHS.len() {
+        let (ch, glyph) = GLYPHS[i];
+        let code = ch as u32;
+        if code < 128 {
+            lut[code as usize] = Some(glyph);
+        }
+        i += 1;
+    }
+    lut
+}
+
+/// O(1) lookup table for ASCII bitmap glyphs (lowercase normalized).
+const ASCII_GLYPHS: [Option<Glyph>; 128] = build_ascii_glyph_lut();
+
+#[inline]
+fn lookup_glyph(c: char) -> Option<Glyph> {
+    let lower = c.to_ascii_lowercase();
+    let code = lower as u32;
+    if code < 128 {
+        ASCII_GLYPHS[code as usize]
+    } else if lower == '\u{00B7}' {
+        Some(MIDDLE_DOT_GLYPH)
+    } else {
+        None
+    }
+}
+
+#[inline]
+const fn div255_round(x: u32) -> u32 {
+    let t = x + 128;
+    (t + (t >> 8)) >> 8
+}
+
 /// Bold geometric lowercase letters for the `entelechy` display wordmark
 /// (13 rows tall, high bit leftmost of `width` columns).
 const WORDMARK_GLYPHS: &[(char, u32, [u8; 13])] = &[
@@ -294,18 +332,127 @@ fn draw_at(
     scale: u32,
     color: u32,
 ) {
-    for (column, c) in chars.iter().enumerate() {
-        let Some((_, glyph)) = GLYPHS.iter().find(|(name, _)| name == c) else {
+    let stride = width as usize;
+    if stride == 0 {
+        return;
+    }
+    let height = (pixels.len() / stride) as u32;
+    let s = scale.max(1);
+    for (column, &c) in chars.iter().enumerate() {
+        let Some(glyph) = lookup_glyph(c) else {
             continue;
         };
-        for (row, bits) in glyph.iter().enumerate() {
-            for bit in 0..5 {
-                if bits & (0x10 >> bit) == 0 {
-                    continue;
+        let gx = left.saturating_add((column as u32) * CELL.0 * s);
+        blit_glyph_raw(pixels, width, height, gx, top, s, &glyph, color);
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn blit_glyph_raw(
+    pixels: &mut [u32],
+    width: u32,
+    height: u32,
+    gx: u32,
+    gy: u32,
+    s: u32,
+    glyph: &Glyph,
+    color: u32,
+) {
+    if gx >= width || gy >= height {
+        return;
+    }
+    let stride = width as usize;
+    let fully_inside = gx.saturating_add(5 * s) <= width && gy.saturating_add(7 * s) <= height;
+    if fully_inside {
+        if s == 1 {
+            let base_x = gx as usize;
+            let mut row_off = (gy as usize) * stride + base_x;
+            for &bits in glyph {
+                if bits != 0 {
+                    if bits & 0x10 != 0 {
+                        pixels[row_off] = color;
+                    }
+                    if bits & 0x08 != 0 {
+                        pixels[row_off + 1] = color;
+                    }
+                    if bits & 0x04 != 0 {
+                        pixels[row_off + 2] = color;
+                    }
+                    if bits & 0x02 != 0 {
+                        pixels[row_off + 3] = color;
+                    }
+                    if bits & 0x01 != 0 {
+                        pixels[row_off + 4] = color;
+                    }
                 }
-                let x0 = left + (column as u32 * CELL.0 + bit) * scale;
-                let y0 = top + row as u32 * scale;
-                fill_rect(pixels, width, x0, y0, scale, scale, color);
+                row_off += stride;
+            }
+            return;
+        }
+        if s == 2 {
+            let base_x = gx as usize;
+            let mut row_off = (gy as usize) * stride + base_x;
+            for &bits in glyph {
+                if bits != 0 {
+                    let row2 = row_off + stride;
+                    for bit in 0..5usize {
+                        if bits & (0x10 >> bit) != 0 {
+                            let dx = bit * 2;
+                            pixels[row_off + dx] = color;
+                            pixels[row_off + dx + 1] = color;
+                            pixels[row2 + dx] = color;
+                            pixels[row2 + dx + 1] = color;
+                        }
+                    }
+                }
+                row_off += stride * 2;
+            }
+            return;
+        }
+        let s_us = s as usize;
+        let base_x = gx as usize;
+        let mut base_y = gy as usize;
+        for &bits in glyph {
+            if bits != 0 {
+                for bit in 0..5usize {
+                    if bits & (0x10 >> bit) != 0 {
+                        let x0 = base_x + bit * s_us;
+                        let x1 = x0 + s_us;
+                        for dy in 0..s_us {
+                            let r = (base_y + dy) * stride;
+                            pixels[r + x0..r + x1].fill(color);
+                        }
+                    }
+                }
+            }
+            base_y += s_us;
+        }
+        return;
+    }
+
+    // Partially clipped glyph fallback.
+    for (row, &bits) in glyph.iter().enumerate() {
+        if bits == 0 {
+            continue;
+        }
+        let y0 = gy.saturating_add(row as u32 * s);
+        let y1 = y0.saturating_add(s).min(height);
+        if y0 >= y1 {
+            continue;
+        }
+        for bit in 0..5u32 {
+            if bits & (0x10 >> bit) == 0 {
+                continue;
+            }
+            let x0 = gx.saturating_add(bit * s);
+            let x1 = x0.saturating_add(s).min(width);
+            if x0 >= x1 {
+                continue;
+            }
+            for py in y0..y1 {
+                let r = (py as usize) * stride;
+                pixels[r + x0 as usize..r + x1 as usize].fill(color);
             }
         }
     }
@@ -1684,19 +1831,42 @@ pub const fn glyph_cell() -> (u32, u32) {
     CELL
 }
 
+/// Resizes `panel`'s pixel buffer in place and clears it with `fill`,
+/// reusing its existing heap capacity to avoid repeated large allocations.
+pub fn reset_panel(
+    panel: &mut Panel,
+    width: u32,
+    height: u32,
+    fill: u32,
+    centered: bool,
+    origin: Option<(u32, u32)>,
+) {
+    let len = (width as usize).saturating_mul(height as usize);
+    panel.width = width;
+    panel.height = height;
+    panel.centered = centered;
+    panel.origin = origin;
+    panel.pixels.resize(len, fill);
+    panel.pixels.fill(fill);
+}
+
 /// Fills a rectangle in an alpha-keyed [`Panel`] (`0xAARRGGBB`) with `argb`.
 pub fn fill_rect_argb(panel: &mut Panel, x: u32, y: u32, w: u32, h: u32, argb: u32) {
     if panel.width == 0 || panel.height == 0 || w == 0 || h == 0 {
         return;
     }
-    let x1 = x.saturating_add(w).min(panel.width);
-    let y1 = y.saturating_add(h).min(panel.height);
-    for row in y..y1 {
-        let start = (row * panel.width + x) as usize;
-        let end = (row * panel.width + x1) as usize;
-        if let Some(slice) = panel.pixels.get_mut(start..end) {
-            slice.fill(argb);
-        }
+    let stride = panel.width as usize;
+    let max_h = (panel.pixels.len() / stride).min(panel.height as usize) as u32;
+    let x0 = x.min(panel.width) as usize;
+    let x1 = x.saturating_add(w).min(panel.width) as usize;
+    let y0 = y.min(max_h) as usize;
+    let y1 = y.saturating_add(h).min(max_h) as usize;
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    for row in y0..y1 {
+        let base = row * stride;
+        panel.pixels[base + x0..base + x1].fill(argb);
     }
 }
 
@@ -1735,7 +1905,7 @@ pub fn stroke_rect_argb(
 }
 
 /// Draws ASCII HUD text into an alpha-keyed [`Panel`] (`0xAARRGGBB`), clipping at
-/// `max_cols` characters (adding `..` when truncated and `max_cols >= 3`).
+/// `max_cols` characters (adding `...` when truncated).
 pub fn draw_text_argb(
     panel: &mut Panel,
     text: &str,
@@ -1745,23 +1915,87 @@ pub fn draw_text_argb(
     max_cols: usize,
     argb: u32,
 ) {
-    if panel.width == 0 || panel.height == 0 || max_cols == 0 {
+    if panel.width == 0 || panel.height == 0 || max_cols == 0 || text.is_empty() {
+        return;
+    }
+    if x >= panel.width || y >= panel.height {
         return;
     }
     let s = scale.max(1);
-    let chars = truncate_chars(text, max_cols);
-    for (column, c) in chars.iter().enumerate() {
-        let Some((_, glyph)) = GLYPHS.iter().find(|(name, _)| name == c) else {
-            continue;
-        };
-        for (row, bits) in glyph.iter().enumerate() {
-            for bit in 0..5 {
-                if bits & (0x10 >> bit) == 0 {
-                    continue;
+    let stride = panel.width as usize;
+    let height = (panel.pixels.len() / stride).min(panel.height as usize) as u32;
+    let advance = CELL.0 * s;
+
+    // Fast zero-allocation streaming truncation matching `truncate_chars`.
+    let truncated = if text.is_ascii() {
+        text.len() > max_cols
+    } else {
+        text.chars().nth(max_cols).is_some()
+    };
+    let keep = if truncated {
+        max_cols.saturating_sub(3)
+    } else {
+        max_cols
+    };
+    let mut cx = x;
+    if text.is_ascii() {
+        for &b in text.as_bytes().iter().take(keep) {
+            if cx >= panel.width {
+                return;
+            }
+            let lower = b.to_ascii_lowercase() as usize;
+            if let Some(ref glyph) = ASCII_GLYPHS[lower] {
+                blit_glyph_raw(
+                    &mut panel.pixels,
+                    panel.width,
+                    height,
+                    cx,
+                    y,
+                    s,
+                    glyph,
+                    argb,
+                );
+            }
+            cx = cx.saturating_add(advance);
+        }
+    } else {
+        for c in text.chars().take(keep) {
+            if cx >= panel.width {
+                return;
+            }
+            if let Some(ref glyph) = lookup_glyph(c) {
+                blit_glyph_raw(
+                    &mut panel.pixels,
+                    panel.width,
+                    height,
+                    cx,
+                    y,
+                    s,
+                    glyph,
+                    argb,
+                );
+            }
+            cx = cx.saturating_add(advance);
+        }
+    }
+    if truncated {
+        let dot = ASCII_GLYPHS[b'.' as usize].as_ref();
+        if let Some(glyph) = dot {
+            for _ in 0..3 {
+                if cx >= panel.width {
+                    break;
                 }
-                let px = x.saturating_add((column as u32 * CELL.0 + bit) * s);
-                let py = y.saturating_add(row as u32 * s);
-                fill_rect_argb(panel, px, py, s, s, argb);
+                blit_glyph_raw(
+                    &mut panel.pixels,
+                    panel.width,
+                    height,
+                    cx,
+                    y,
+                    s,
+                    glyph,
+                    argb,
+                );
+                cx = cx.saturating_add(advance);
             }
         }
     }
@@ -1782,29 +2016,35 @@ pub fn stamp_panel_alpha(dst: &mut Panel, src: &Panel) {
     } else {
         src.origin.unwrap_or((0, 0))
     };
-    let w = src.width.min(dst.width.saturating_sub(ox));
-    let h = src.height.min(dst.height.saturating_sub(oy));
+    let w = src.width.min(dst.width.saturating_sub(ox)) as usize;
+    let h = src.height.min(dst.height.saturating_sub(oy)) as usize;
+    let src_stride = src.width as usize;
+    let dst_stride = dst.width as usize;
+    let ox_us = ox as usize;
+    let oy_us = oy as usize;
     for y in 0..h {
-        let src_row = (y * src.width) as usize;
-        let dst_row = ((oy + y) * dst.width + ox) as usize;
-        for x in 0..w {
-            let sw = src.pixels[src_row + x as usize];
+        let src_base = y * src_stride;
+        let dst_base = (oy_us + y) * dst_stride + ox_us;
+        let src_row = &src.pixels[src_base..src_base + w];
+        let dst_row = &mut dst.pixels[dst_base..dst_base + w];
+        for (dw_slot, &sw) in dst_row.iter_mut().zip(src_row) {
             let sa = sw >> 24;
             if sa == 0 {
                 continue;
             }
             if sa == 255 {
-                dst.pixels[dst_row + x as usize] = sw;
+                *dw_slot = sw;
                 continue;
             }
-            let dw = dst.pixels[dst_row + x as usize];
+            let dw = *dw_slot;
             let da = dw >> 24;
             if da == 0 {
-                dst.pixels[dst_row + x as usize] = sw;
+                *dw_slot = sw;
                 continue;
             }
             let inv = 255 - sa;
-            let out_a = sa + (da * inv + 127) / 255;
+            let da_inv = div255_round(da * inv);
+            let out_a = sa + da_inv;
             if out_a == 0 {
                 continue;
             }
@@ -1814,12 +2054,11 @@ pub fn stamp_panel_alpha(dst: &mut Panel, src: &Panel) {
             let dr = (dw >> 16) & 0xFF;
             let dg = (dw >> 8) & 0xFF;
             let db = dw & 0xFF;
-            let da_inv = (da * inv + 127) / 255;
-            let r = (sr * sa + dr * da_inv + out_a / 2) / out_a;
-            let g = (sg * sa + dg * da_inv + out_a / 2) / out_a;
-            let b = (sb * sa + db * da_inv + out_a / 2) / out_a;
-            dst.pixels[dst_row + x as usize] =
-                (out_a.min(255) << 24) | (r.min(255) << 16) | (g.min(255) << 8) | b.min(255);
+            let half = out_a >> 1;
+            let r = (sr * sa + dr * da_inv + half) / out_a;
+            let g = (sg * sa + dg * da_inv + half) / out_a;
+            let b = (sb * sa + db * da_inv + half) / out_a;
+            *dw_slot = (out_a.min(255) << 24) | (r.min(255) << 16) | (g.min(255) << 8) | b.min(255);
         }
     }
 }
@@ -1838,14 +2077,19 @@ pub fn stamp_panel_keyed(dst: &mut Panel, src: &Panel) {
     } else {
         src.origin.unwrap_or((0, 0))
     };
-    let w = src.width.min(dst.width.saturating_sub(ox));
-    let h = src.height.min(dst.height.saturating_sub(oy));
+    let w = src.width.min(dst.width.saturating_sub(ox)) as usize;
+    let h = src.height.min(dst.height.saturating_sub(oy)) as usize;
+    let src_stride = src.width as usize;
+    let dst_stride = dst.width as usize;
+    let ox_us = ox as usize;
+    let oy_us = oy as usize;
     for y in 0..h {
-        let src_row = (y * src.width) as usize;
-        let dst_row = ((oy + y) * dst.width + ox) as usize;
-        for x in 0..w {
-            dst.pixels[dst_row + x as usize] =
-                0xFF00_0000 | (src.pixels[src_row + x as usize] & 0x00FF_FFFF);
+        let src_base = y * src_stride;
+        let dst_base = (oy_us + y) * dst_stride + ox_us;
+        let src_row = &src.pixels[src_base..src_base + w];
+        let dst_row = &mut dst.pixels[dst_base..dst_base + w];
+        for (dst_px, &src_px) in dst_row.iter_mut().zip(src_row) {
+            *dst_px = 0xFF00_0000 | (src_px & 0x00FF_FFFF);
         }
     }
 }
@@ -1855,26 +2099,31 @@ pub fn stamp_panel_keyed(dst: &mut Panel, src: &Panel) {
 /// alpha-blend smoothly) into a CPU-blitted framebuffer.
 pub fn stamp_keyed(panel: &Panel, frame: &mut [u32], frame_width: u32, frame_height: u32) {
     let (ox, oy) = panel.origin.unwrap_or((0, 0));
-    let w = panel.width.min(frame_width.saturating_sub(ox));
-    let h = panel.height.min(frame_height.saturating_sub(oy));
+    let w = panel.width.min(frame_width.saturating_sub(ox)) as usize;
+    let h = panel.height.min(frame_height.saturating_sub(oy)) as usize;
+    let src_stride = panel.width as usize;
+    let dst_stride = frame_width as usize;
+    let ox_us = ox as usize;
+    let oy_us = oy as usize;
     for y in 0..h {
-        let src_row = (y * panel.width) as usize;
-        let dst_row = ((oy + y) * frame_width + ox) as usize;
-        for x in 0..w {
-            let word = panel.pixels[src_row + x as usize];
+        let src_base = y * src_stride;
+        let dst_base = (oy_us + y) * dst_stride + ox_us;
+        let src_row = &panel.pixels[src_base..src_base + w];
+        let dst_row = &mut frame[dst_base..dst_base + w];
+        for (dst_px, &word) in dst_row.iter_mut().zip(src_row) {
             let alpha = word >> 24;
             if alpha == 0 {
                 continue;
             }
             if alpha == 255 {
-                frame[dst_row + x as usize] = word & 0x00FF_FFFF;
+                *dst_px = word & 0x00FF_FFFF;
             } else {
                 let inv = 255 - alpha;
-                let dst = frame[dst_row + x as usize];
-                let r = (((word >> 16) & 0xFF) * alpha + ((dst >> 16) & 0xFF) * inv + 127) / 255;
-                let g = (((word >> 8) & 0xFF) * alpha + ((dst >> 8) & 0xFF) * inv + 127) / 255;
-                let b = ((word & 0xFF) * alpha + (dst & 0xFF) * inv + 127) / 255;
-                frame[dst_row + x as usize] = (r << 16) | (g << 8) | b;
+                let dst = *dst_px;
+                let r = div255_round(((word >> 16) & 0xFF) * alpha + ((dst >> 16) & 0xFF) * inv);
+                let g = div255_round(((word >> 8) & 0xFF) * alpha + ((dst >> 8) & 0xFF) * inv);
+                let b = div255_round((word & 0xFF) * alpha + (dst & 0xFF) * inv);
+                *dst_px = (r << 16) | (g << 8) | b;
             }
         }
     }

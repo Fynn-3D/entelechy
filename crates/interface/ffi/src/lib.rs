@@ -459,6 +459,7 @@ impl Held {
                 keyed: true,
                 reticle: None,
                 revision: Some(self.stage_overlay_rev),
+                dirty_rows: None,
             });
         let display = self.display.as_ref().expect("display present");
         let (_, presenter) = self.presenter.as_mut().expect("just made");

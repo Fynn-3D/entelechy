@@ -267,6 +267,9 @@ pub struct WindowRunner<H> {
     inspector_overlay: Option<(InspectorOverlayKey, hud::Panel)>,
     /// Monotonic revision bumped whenever `inspector_overlay` pixels change.
     inspector_overlay_rev: u64,
+    /// Optional dirty row range `(y0, y1)` for the most recent `inspector_overlay`
+    /// update (populated by the 24 Hz living graph animation fast path).
+    inspector_dirty_rows: Option<(u32, u32)>,
     /// Cached fullscreen alpha-keyed Atom Pen + HUD + Inspector composite overlay for
     /// single-universe mode (allocated only when multiple overlays or pen strokes exist).
     pen_overlay: Option<(PenOverlayKey, hud::Panel)>,
@@ -310,8 +313,8 @@ struct CmdOverlayKey {
     total_branches: usize,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct InspectorOverlayKey {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct InspectorStaticKey {
     width: u32,
     height: u32,
     scale: u32,
@@ -319,19 +322,94 @@ struct InspectorOverlayKey {
     open: bool,
     paused: bool,
     serving: bool,
-    listen_addr: Option<String>,
+    listen_sig: u64,
     ms_tenths: Option<u32>,
     debug_tick: u64,
-    graph_tick: u64,
-    preview_node: Option<String>,
+    preview_sig: u64,
     pen_active: bool,
     pen_color_idx: u8,
-    stage_branch: String,
+    stage_branch_sig: u64,
     stage_worlds: usize,
-    scene_name: String,
+    scene_sig: u64,
     param_count: usize,
     overrides_sig: u64,
     capsule_sig: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct InspectorOverlayKey {
+    base: InspectorStaticKey,
+    graph_tick: u64,
+}
+
+#[inline]
+fn fnv_bytes(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+#[inline]
+fn fnv_opt_str(s: Option<&str>) -> u64 {
+    match s {
+        Some(text) => fnv_bytes(0xcbf2_9ce4_8422_2325u64 ^ 1, text.as_bytes()),
+        None => 0,
+    }
+}
+
+fn fnv_value(mut h: u64, v: &entelechy_kernel::Value) -> u64 {
+    use entelechy_kernel::Value;
+    match v {
+        Value::Bool(b) => fnv_bytes(h, &[1, u8::from(*b)]),
+        Value::Int(i) => fnv_bytes(fnv_bytes(h, &[2]), &i.to_le_bytes()),
+        Value::Float(f) => fnv_bytes(fnv_bytes(h, &[3]), &f.to_bits().to_le_bytes()),
+        Value::Double(d) => fnv_bytes(fnv_bytes(h, &[4]), &d.to_bits().to_le_bytes()),
+        Value::Vec2(arr) => {
+            h = fnv_bytes(h, &[5]);
+            for f in arr {
+                h = fnv_bytes(h, &f.to_bits().to_le_bytes());
+            }
+            h
+        }
+        Value::Vec3(arr) => {
+            h = fnv_bytes(h, &[6]);
+            for f in arr {
+                h = fnv_bytes(h, &f.to_bits().to_le_bytes());
+            }
+            h
+        }
+        Value::Vec4(arr) => {
+            h = fnv_bytes(h, &[7]);
+            for f in arr {
+                h = fnv_bytes(h, &f.to_bits().to_le_bytes());
+            }
+            h
+        }
+        Value::IVec2(arr) => {
+            h = fnv_bytes(h, &[8]);
+            for i in arr {
+                h = fnv_bytes(h, &i.to_le_bytes());
+            }
+            h
+        }
+        Value::IVec3(arr) => {
+            h = fnv_bytes(h, &[9]);
+            for i in arr {
+                h = fnv_bytes(h, &i.to_le_bytes());
+            }
+            h
+        }
+        Value::IVec4(arr) => {
+            h = fnv_bytes(h, &[10]);
+            for i in arr {
+                h = fnv_bytes(h, &i.to_le_bytes());
+            }
+            h
+        }
+        other => fnv_bytes(fnv_bytes(h, &[255]), format!("{other}").as_bytes()),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -358,6 +436,12 @@ fn panel_sig(pixels: &[u32]) -> u64 {
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
     h
+}
+
+struct InspectorOverlayRef<'a> {
+    panel: &'a hud::Panel,
+    rev: u64,
+    dirty_rows: Option<(u32, u32)>,
 }
 
 impl<H: WindowHooks> WindowRunner<H> {
@@ -415,6 +499,7 @@ impl<H: WindowHooks> WindowRunner<H> {
             cmd_overlay: None,
             inspector_overlay: None,
             inspector_overlay_rev: 0,
+            inspector_dirty_rows: None,
             pen_overlay: None,
             pen_overlay_rev: 0,
             inspector_frame_ms: None,
@@ -782,7 +867,7 @@ impl<H: WindowHooks> WindowRunner<H> {
         }
         self.reconcile_audio_before_frame();
         let view = self.view();
-        self.refresh_cmd_overlay(view);
+        let cmd_changed = self.refresh_cmd_overlay(view);
         let insp_rev_before = self.inspector_overlay_rev;
         self.refresh_inspector_overlay(view);
         let insp_changed = self.inspector_overlay_rev != insp_rev_before;
@@ -791,7 +876,8 @@ impl<H: WindowHooks> WindowRunner<H> {
         self.say();
         match frame {
             Frame::Wait => {
-                if self.last_output.is_some() && (insp_changed || self.cmd_overlay.is_some()) {
+                if self.last_output.is_some() && (insp_changed || cmd_changed || self.cmd.is_open())
+                {
                     if let Some(output) = self.last_output {
                         let (placement, _, _) = self.show(output);
                         if placement.is_some() {
@@ -1189,6 +1275,7 @@ impl<H: WindowHooks> WindowRunner<H> {
                 keyed: true,
                 reticle: None,
                 revision: Some(self.stage_overlay_rev),
+                dirty_rows: None,
             });
             window.pre_present_notify();
             match display.present_tiles(presenter, &gpu_tiles, win_w, win_h, overlay) {
@@ -1307,6 +1394,7 @@ impl<H: WindowHooks> WindowRunner<H> {
         self.stage_badge_labels.clear();
         self.cmd_overlay = None;
         self.inspector_overlay = None;
+        self.inspector_dirty_rows = None;
         self.inspector.on_scene_switch();
         self.pen_overlay = None;
         self.pen_drag = None;
@@ -1334,11 +1422,10 @@ impl<H: WindowHooks> WindowRunner<H> {
         }
     }
 
-    fn refresh_cmd_overlay(&mut self, view: View) {
+    fn refresh_cmd_overlay(&mut self, view: View) -> bool {
         self.cmd.tick_toast();
         if !self.cmd.is_open() && self.cmd.active_toast().is_none() {
-            self.cmd_overlay = None;
-            return;
+            return self.cmd_overlay.take().is_some();
         }
         let (win_w, win_h) = match &self.window {
             Some(window) => {
@@ -1367,12 +1454,15 @@ impl<H: WindowHooks> WindowRunner<H> {
                 .cmd
                 .render_panel(&self.session, win_w, win_h, scale_px)
                 .map(|panel| (key, panel));
+            return true;
         }
+        false
     }
 
     fn refresh_inspector_overlay(&mut self, view: View) {
         if self.play.is_standalone() {
             self.inspector_overlay = None;
+            self.inspector_dirty_rows = None;
             return;
         }
         self.inspector.tick();
@@ -1390,23 +1480,21 @@ impl<H: WindowHooks> WindowRunner<H> {
         };
         let scale_px = view.scale.round().max(1.0) as u32;
         let proto = self.hooks.protocol_status();
-        let scene_name = self
+        let scene_sig = self
             .session
             .capsule_trust()
-            .map(|t| t.title.clone())
-            .or_else(|| self.session.graph().map(|g| g.name.clone()))
-            .unwrap_or_else(|| "entelechy".to_owned());
+            .map(|t| fnv_opt_str(Some(t.title.as_str())))
+            .or_else(|| {
+                self.session
+                    .graph()
+                    .map(|g| fnv_opt_str(Some(g.name.as_str())))
+            })
+            .unwrap_or(0);
         let param_count = self.session.graph().map(|g| g.params.len()).unwrap_or(0);
         let mut overrides_sig = 0xcbf2_9ce4_8422_2325u64 ^ (self.session.params().len() as u64);
         for (k, v) in self.session.params() {
-            for b in k.bytes() {
-                overrides_sig ^= u64::from(b);
-                overrides_sig = overrides_sig.wrapping_mul(0x0000_0100_0000_01b3);
-            }
-            for b in format!("{v}").bytes() {
-                overrides_sig ^= u64::from(b);
-                overrides_sig = overrides_sig.wrapping_mul(0x0000_0100_0000_01b3);
-            }
+            overrides_sig = fnv_bytes(overrides_sig, k.as_bytes());
+            overrides_sig = fnv_value(overrides_sig, v);
         }
         let capsule_sig = self
             .session
@@ -1429,7 +1517,7 @@ impl<H: WindowHooks> WindowRunner<H> {
         } else {
             0
         };
-        let preview_node = self.play.preview_node().map(ToString::to_string);
+        let preview_sig = fnv_opt_str(self.play.preview_node().map(|n| n.0.as_ref()));
         let pen_active = self.play.pen_active();
         let pen_color_idx = match self.play.pen_color() {
             play::attention::PenColor::Crimson => 0,
@@ -1438,29 +1526,31 @@ impl<H: WindowHooks> WindowRunner<H> {
             play::attention::PenColor::Emerald => 3,
         };
         let st = self.session.stage_status();
-        let stage_branch = st.focused_branch.unwrap_or_else(|| "main".to_owned());
+        let stage_branch_sig = fnv_opt_str(st.focused_branch.as_deref());
         let stage_worlds = st.total_branches.max(1);
         let key = InspectorOverlayKey {
-            width: win_w,
-            height: win_h,
-            scale: scale_px,
-            insp_rev: self.inspector.revision(),
-            open: self.inspector.is_open(),
-            paused: self.play.paused(),
-            serving: proto.serving,
-            listen_addr: proto.listen_addr.clone(),
-            ms_tenths,
-            debug_tick,
+            base: InspectorStaticKey {
+                width: win_w,
+                height: win_h,
+                scale: scale_px,
+                insp_rev: self.inspector.revision(),
+                open: self.inspector.is_open(),
+                paused: self.play.paused(),
+                serving: proto.serving,
+                listen_sig: fnv_opt_str(proto.listen_addr.as_deref()),
+                ms_tenths,
+                debug_tick,
+                preview_sig,
+                pen_active,
+                pen_color_idx,
+                stage_branch_sig,
+                stage_worlds,
+                scene_sig,
+                param_count,
+                overrides_sig,
+                capsule_sig,
+            },
             graph_tick,
-            preview_node: preview_node.clone(),
-            pen_active,
-            pen_color_idx,
-            stage_branch: stage_branch.clone(),
-            stage_worlds,
-            scene_name: scene_name.clone(),
-            param_count,
-            overrides_sig,
-            capsule_sig,
         };
         if self
             .inspector_overlay
@@ -1469,6 +1559,34 @@ impl<H: WindowHooks> WindowRunner<H> {
         {
             return;
         }
+        let anim_time = if self.play.paused() {
+            self.play.time() as f32
+        } else {
+            clock() as f32
+        };
+
+        // Fast-path 24 Hz living dataflow tick: when only `graph_tick` advanced,
+        // update only the cached graph canvas region in place without rebuilding
+        // chrome, text, or parameters, and emit a tight partial GPU row band.
+        if let Some((prev_key, panel)) = &mut self.inspector_overlay
+            && prev_key.base == key.base
+            && prev_key.graph_tick != key.graph_tick
+            && let Some(dirty) = self.inspector.render_graph_animation_only(panel, anim_time)
+        {
+            *prev_key = key;
+            self.inspector_overlay_rev = self.inspector_overlay_rev.wrapping_add(1).max(1);
+            self.inspector_dirty_rows = Some(dirty);
+            return;
+        }
+
+        let scene_name = self
+            .session
+            .capsule_trust()
+            .map(|t| t.title.clone())
+            .or_else(|| self.session.graph().map(|g| g.name.clone()))
+            .unwrap_or_else(|| "entelechy".to_owned());
+        let preview_node = self.play.preview_node().map(ToString::to_string);
+        let stage_branch = st.focused_branch.unwrap_or_else(|| "main".to_owned());
         let info = crate::inspector::InspectorFrameInfo {
             title: scene_name,
             backend: self.hooks.backend_name().to_owned(),
@@ -1481,19 +1599,21 @@ impl<H: WindowHooks> WindowRunner<H> {
             pen_color_idx,
             stage_branch,
             stage_worlds,
-            anim_time: if self.play.paused() {
-                self.play.time() as f32
-            } else {
-                clock() as f32
-            },
+            anim_time,
         };
-        let panel = self
-            .inspector
-            .render_panel(&self.session, &info, win_w, win_h, scale_px);
+        let mut panel = self
+            .inspector_overlay
+            .take()
+            .map(|(_, p)| p)
+            .unwrap_or_default();
+        self.inspector
+            .render_into_panel(&mut panel, &self.session, &info, win_w, win_h, scale_px);
         if panel.width == 0 || panel.height == 0 {
             self.inspector_overlay = None;
+            self.inspector_dirty_rows = None;
         } else {
             self.inspector_overlay_rev = self.inspector_overlay_rev.wrapping_add(1).max(1);
+            self.inspector_dirty_rows = None;
             self.inspector_overlay = Some((key, panel));
         }
     }
@@ -1572,13 +1692,8 @@ impl<H: WindowHooks> WindowRunner<H> {
         if self.pen_overlay.as_ref().is_some_and(|(k, _)| *k == key) {
             return;
         }
-        let mut panel = hud::Panel {
-            width: win_w,
-            height: win_h,
-            pixels: vec![0u32; (win_w as usize).saturating_mul(win_h as usize)],
-            centered: false,
-            origin: Some((0, 0)),
-        };
+        let mut panel = self.pen_overlay.take().map(|(_, p)| p).unwrap_or_default();
+        hud::reset_panel(&mut panel, win_w, win_h, 0, false, Some((0, 0)));
         let att = self.play.attention();
         let mut count = 0usize;
         for stroke in att.strokes() {
@@ -1663,7 +1778,7 @@ impl<H: WindowHooks> WindowRunner<H> {
     fn overlay<'a>(
         play: &'a Play,
         cmd_panel: Option<&'a hud::Panel>,
-        insp_panel: Option<(&'a hud::Panel, u64)>,
+        insp_panel: Option<InspectorOverlayRef<'a>>,
         pen_panel: Option<(&'a hud::Panel, u64)>,
     ) -> Option<Overlay<'a>> {
         let reticle = play.active_reticle().map(|m| Reticle {
@@ -1682,21 +1797,23 @@ impl<H: WindowHooks> WindowRunner<H> {
                 keyed: true,
                 reticle,
                 revision: Some(rev),
+                dirty_rows: None,
             });
         }
-        if let Some((panel, rev)) = insp_panel
+        if let Some(insp) = insp_panel
             && cmd_panel.is_none()
             && play.panel().is_none()
         {
             return Some(Overlay {
-                pixels: &panel.pixels,
-                width: panel.width,
-                height: panel.height,
+                pixels: &insp.panel.pixels,
+                width: insp.panel.width,
+                height: insp.panel.height,
                 centered: false,
-                origin: panel.origin,
+                origin: insp.panel.origin,
                 keyed: true,
                 reticle,
-                revision: Some(rev),
+                revision: Some(insp.rev),
+                dirty_rows: insp.dirty_rows,
             });
         }
         let panel = cmd_panel.or_else(|| play.panel());
@@ -1710,6 +1827,7 @@ impl<H: WindowHooks> WindowRunner<H> {
                 keyed: false,
                 reticle,
                 revision: None,
+                dirty_rows: None,
             }),
             (None, Some(reticle)) => Some(Overlay {
                 pixels: &[],
@@ -1720,6 +1838,7 @@ impl<H: WindowHooks> WindowRunner<H> {
                 keyed: false,
                 reticle: Some(reticle),
                 revision: None,
+                dirty_rows: None,
             }),
             (None, None) => None,
         }
@@ -1743,7 +1862,11 @@ impl<H: WindowHooks> WindowRunner<H> {
                 self.cmd_overlay.as_ref().map(|(_, p)| p),
                 self.inspector_overlay
                     .as_ref()
-                    .map(|(_, p)| (p, self.inspector_overlay_rev)),
+                    .map(|(_, panel)| InspectorOverlayRef {
+                        panel,
+                        rev: self.inspector_overlay_rev,
+                        dirty_rows: self.inspector_dirty_rows,
+                    }),
                 self.pen_overlay
                     .as_ref()
                     .map(|(_, p)| (p, self.pen_overlay_rev)),
@@ -1780,7 +1903,11 @@ impl<H: WindowHooks> WindowRunner<H> {
                 self.cmd_overlay.as_ref().map(|(_, p)| p),
                 self.inspector_overlay
                     .as_ref()
-                    .map(|(_, p)| (p, self.inspector_overlay_rev)),
+                    .map(|(_, panel)| InspectorOverlayRef {
+                        panel,
+                        rev: self.inspector_overlay_rev,
+                        dirty_rows: self.inspector_dirty_rows,
+                    }),
                 self.pen_overlay
                     .as_ref()
                     .map(|(_, p)| (p, self.pen_overlay_rev)),
@@ -1851,7 +1978,11 @@ impl<H: WindowHooks> WindowRunner<H> {
                     self.cmd_overlay.as_ref().map(|(_, p)| p),
                     self.inspector_overlay
                         .as_ref()
-                        .map(|(_, p)| (p, self.inspector_overlay_rev)),
+                        .map(|(_, panel)| InspectorOverlayRef {
+                            panel,
+                            rev: self.inspector_overlay_rev,
+                            dirty_rows: self.inspector_dirty_rows,
+                        }),
                     self.pen_overlay
                         .as_ref()
                         .map(|(_, p)| (p, self.pen_overlay_rev)),
@@ -2486,6 +2617,7 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                     && !self.cmd.is_open()
                     && self.pen_drag.is_none()
                 {
+                    let rev_before = self.inspector.revision();
                     let action = self.inspector.on_cursor_moved(
                         position.x,
                         position.y,
@@ -2493,6 +2625,11 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                         &mut self.session,
                     );
                     self.sync_inspector_cursor();
+                    if action == crate::inspector::InspectorAction::Consumed
+                        && self.inspector.revision() == rev_before
+                    {
+                        return;
+                    }
                     if self.handle_inspector_action(action, event_loop) {
                         return;
                     }

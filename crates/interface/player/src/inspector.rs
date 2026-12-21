@@ -2237,7 +2237,7 @@ impl Inspector {
     }
 
     /// Renders either the minimal collapsed top-right handle pill or the full
-    /// translucent right-docked Studio Inspector drawer.
+    /// translucent Studio Inspector drawer into a freshly allocated [`hud::Panel`].
     pub fn render_panel(
         &mut self,
         session: &Session,
@@ -2246,6 +2246,23 @@ impl Inspector {
         win_h: u32,
         scale: u32,
     ) -> hud::Panel {
+        let mut panel = hud::Panel::default();
+        self.render_into_panel(&mut panel, session, info, win_w, win_h, scale);
+        panel
+    }
+
+    /// Renders the Studio Inspector in place into `panel`, reusing `panel.pixels`'
+    /// existing heap allocation to eliminate per-frame large allocations and
+    /// kernel page faults on HiDPI displays.
+    pub fn render_into_panel(
+        &mut self,
+        panel: &mut hud::Panel,
+        session: &Session,
+        info: &InspectorFrameInfo,
+        win_w: u32,
+        win_h: u32,
+        scale: u32,
+    ) {
         self.layout.hits.clear();
         self.layout.scrollbars.clear();
         self.layout.bounds = None;
@@ -2254,22 +2271,43 @@ impl Inspector {
         self.last_win = (win_w, win_h);
         self.last_preview_node = info.preview_node.clone();
         if win_w < 80 * s || win_h < 60 * s {
-            return hud::Panel::default();
+            panel.width = 0;
+            panel.height = 0;
+            panel.pixels.clear();
+            return;
         }
 
         if !self.open {
-            return self.render_collapsed_pill(info, win_w, win_h, s);
+            self.render_collapsed_pill(panel, info, win_w, win_h, s);
+            return;
         }
-        self.render_drawer(session, info, win_w, win_h, s)
+        self.render_drawer(panel, session, info, win_w, win_h, s);
+    }
+
+    /// Fast-path 24 Hz living dataflow update: when only `anim_time` changed
+    /// on the active `GRAPH` tab, repaints solely the cached graph canvas
+    /// animation layer in place without re-rendering chrome, buttons, text, or
+    /// parameters. Returns the dirty panel row band `(y0, y1)` for partial GPU
+    /// upload, or `None` when a full [`Self::render_into_panel`] pass is needed.
+    pub fn render_graph_animation_only(
+        &self,
+        panel: &mut hud::Panel,
+        anim_time: f32,
+    ) -> Option<(u32, u32)> {
+        if !self.open || self.tab != InspectorTab::Graph {
+            return None;
+        }
+        self.graph.render_animation_only(panel, anim_time)
     }
 
     fn render_collapsed_pill(
         &mut self,
+        out_panel: &mut hud::Panel,
         info: &InspectorFrameInfo,
         win_w: u32,
         win_h: u32,
         s: u32,
-    ) -> hud::Panel {
+    ) {
         let (cell_w, _) = hud::glyph_cell();
         let ms_tag = info
             .frame_ms
@@ -2320,13 +2358,8 @@ impl Inspector {
             BORDER_SUBTLE
         };
 
-        let mut panel = hud::Panel {
-            width: w,
-            height: h,
-            pixels: vec![bg; (w as usize).saturating_mul(h as usize)],
-            centered: false,
-            origin: Some((ox, oy)),
-        };
+        let mut panel = std::mem::take(out_panel);
+        hud::reset_panel(&mut panel, w, h, bg, false, Some((ox, oy)));
         hud::stroke_rect_argb(&mut panel, 0, 0, w, h, s, border);
         let mut tx = pad_x;
         if has_dot {
@@ -2340,17 +2373,18 @@ impl Inspector {
         }
         let text_col = if hovered { IVORY } else { GOLD };
         hud::draw_text_argb(&mut panel, &label, tx, 5 * s, s, label.len(), text_col);
-        panel
+        *out_panel = panel;
     }
 
     fn render_drawer(
         &mut self,
+        out_panel: &mut hud::Panel,
         session: &Session,
         info: &InspectorFrameInfo,
         win_w: u32,
         win_h: u32,
         s: u32,
-    ) -> hud::Panel {
+    ) {
         let (cell_w, _) = hud::glyph_cell();
         let char_w = cell_w * s;
         let active_drag = self.panel_drag.filter(|d| d.moved);
@@ -2423,13 +2457,8 @@ impl Inspector {
             }
         }
 
-        let mut panel = hud::Panel {
-            width,
-            height,
-            pixels: vec![GLASS_BG; (width as usize).saturating_mul(height as usize)],
-            centered: false,
-            origin: Some((ox, oy)),
-        };
+        let mut panel = std::mem::take(out_panel);
+        hud::reset_panel(&mut panel, width, height, GLASS_BG, false, Some((ox, oy)));
 
         let border_col = if active_drag.is_some() || self.panel_resize.is_some() {
             GOLD
@@ -2845,7 +2874,7 @@ impl Inspector {
         }
 
         self.layout.hits.push((drawer_rect, HitTarget::DrawerBody));
-        panel
+        *out_panel = panel;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4362,12 +4391,12 @@ impl Inspector {
 
         enum VisualStreamRow {
             Console { kind: ConsoleLineKind, text: String },
-            Protocol(ProtocolEvent),
+            Protocol(usize),
         }
 
         let text_cols = (inner_w.saturating_sub(14 * s) / char_w).max(8) as usize;
         let mut visual_rows: Vec<VisualStreamRow> = Vec::with_capacity(self.stream.len());
-        for entry in &self.stream {
+        for (entry_idx, entry) in self.stream.iter().enumerate() {
             match entry {
                 StreamEntry::Console(line) => {
                     for wrapped in wrap_text_cols(&line.text, text_cols, "  ") {
@@ -4377,8 +4406,8 @@ impl Inspector {
                         });
                     }
                 }
-                StreamEntry::Protocol(ev) => {
-                    visual_rows.push(VisualStreamRow::Protocol(ev.clone()));
+                StreamEntry::Protocol(_) => {
+                    visual_rows.push(VisualStreamRow::Protocol(entry_idx));
                 }
             }
         }
@@ -4422,7 +4451,10 @@ impl Inspector {
                     };
                     hud::draw_text_argb(panel, text, pad_x + 5 * s, y + 2 * s, s, text_cols, col);
                 }
-                VisualStreamRow::Protocol(ev) => {
+                &VisualStreamRow::Protocol(entry_idx) => {
+                    let Some(StreamEntry::Protocol(ev)) = self.stream.get(entry_idx) else {
+                        continue;
+                    };
                     let rect = Rect {
                         x: ox + pad_x + s,
                         y: oy + y,
@@ -4473,23 +4505,31 @@ impl Inspector {
                         MUTED,
                     );
 
-                    let left_txt = if ev.detail.is_empty() {
-                        ev.op.clone()
-                    } else {
-                        format!("{} {}", ev.op, ev.detail)
-                    };
                     let left_x = badge_x + 3 * char_w;
                     let left_cols =
                         (right_x.saturating_sub(left_x + 4 * s) / char_w).max(4) as usize;
-                    hud::draw_text_argb(
-                        panel,
-                        &left_txt,
-                        left_x,
-                        y + 2 * s,
-                        s,
-                        left_cols,
-                        if ev.ok { IVORY } else { CRIMSON },
-                    );
+                    if ev.detail.is_empty() {
+                        hud::draw_text_argb(
+                            panel,
+                            &ev.op,
+                            left_x,
+                            y + 2 * s,
+                            s,
+                            left_cols,
+                            if ev.ok { IVORY } else { CRIMSON },
+                        );
+                    } else {
+                        let left_txt = format!("{} {}", ev.op, ev.detail);
+                        hud::draw_text_argb(
+                            panel,
+                            &left_txt,
+                            left_x,
+                            y + 2 * s,
+                            s,
+                            left_cols,
+                            if ev.ok { IVORY } else { CRIMSON },
+                        );
+                    }
                     self.layout
                         .hits
                         .push((rect, HitTarget::SelectProtocolEvent(ev.seq)));
@@ -6446,5 +6486,191 @@ mod tests {
             &info.protocol,
         );
         assert!(insp.graph_split_ratio > sp_before + 0.05);
+    }
+
+    fn make_dense_graph_session(node_count: usize) -> Session {
+        use entelechy_session::Store;
+        let mem = Arc::new(entelechy_session::Memory::default());
+        let root = PathBuf::from("/virtual/dense_perf_test/scene.esn");
+        let kern = PathBuf::from("/virtual/dense_perf_test/kernels/stage.ent");
+        mem.write(
+            &kern,
+            b"kernel perf.src@1 {\n\
+              requires { field.write; }\n\
+              param gain: Float = 1.0;\n\
+              output out: Image;\n\
+              compute { return vec4(gain, 0.4, 0.8, 1.0); }\n\
+            }\n\
+            kernel perf.mix@1 {\n\
+              requires { field.read; field.write; }\n\
+              input a: Image;\n\
+              input b: Image;\n\
+              param mix_f: Float = 0.5;\n\
+              output out: Image;\n\
+              compute { return sample(a) * mix_f + sample(b) * (1.0 - mix_f); }\n\
+            }\n",
+        )
+        .unwrap();
+        let mut esn = String::from(
+            "use \"kernels/stage.ent\";\n\
+             param gain: Float = 1.2;\n\
+             param mix_f: Float = 0.5;\n\
+             param exposure: Float = 1.0;\n\
+             param tint: Vec3 = vec3(0.8, 0.6, 0.3);\n\
+             param active: Bool = true;\n\
+             node n0: perf.src@1 { domain = vec2(4, 4); gain = gain; }\n\
+             node n1: perf.src@1 { domain = vec2(4, 4); gain = exposure; }\n",
+        );
+        for i in 2..node_count {
+            let a = i - 1;
+            let b = (i.saturating_sub(3)).max(0);
+            esn.push_str(&format!(
+                "node n{i}: perf.mix@1 {{ domain = vec2(4, 4); a <- n{a}.out; b <- n{b}.out; mix_f = mix_f; }}\n"
+            ));
+        }
+        esn.push_str(&format!("output result <- n{}.out;\n", node_count - 1));
+        mem.write(&root, esn.as_bytes()).unwrap();
+        let built = Session::build(
+            "cpu",
+            entelechy_session::Limits::default(),
+            entelechy_session::Wait::blocking(),
+        )
+        .unwrap();
+        let mut session = Session::open_in(mem, &root, None, built.runtime);
+        let events = session.sync();
+        assert!(
+            session.graph().is_some(),
+            "dense perf scene failed: {:?} ({events:?})",
+            session.why_no_scene()
+        );
+        session
+    }
+
+    #[test]
+    fn benchmark_retina_ui_paths() {
+        let session = make_dense_graph_session(24);
+        let mut insp = Inspector::default();
+        let mut info = InspectorFrameInfo {
+            title: "dense_cosmos".into(),
+            backend: "gpu".into(),
+            frame_ms: Some(1.6),
+            stats: hud::StatsSnapshot {
+                interval_ms: 16.6,
+                fps: 60.0,
+                cpu_ms: 0.4,
+                wait_ms: 0.1,
+                gpu_ms: Some(1.4),
+                present_ms: 14.2,
+                between_ms: 0.05,
+                busiest_nodes: (0..12)
+                    .map(|i| (format!("n{i}"), 0.08 + i as f64 * 0.02))
+                    .collect(),
+                wait_nodes: Vec::new(),
+                wait_after_ms: 0.0,
+            },
+            stage_branch: "main".into(),
+            stage_worlds: 1,
+            anim_time: 1.0,
+            ..Default::default()
+        };
+        for i in 0..40 {
+            insp.push_protocol_event(
+                "publish",
+                "websocket 1",
+                format!("kernels/stage_{i}.ent"),
+                true,
+                format!("published perf.stage_{i}@1 (gen {i})\n> return vec4(0.8, 0.6, 0.3, 1.0);"),
+                1.2,
+            );
+        }
+
+        // 1. Maximized Retina 2560x1440 (scale=2) Card-LOD pan/rebuild vs anim tick.
+        insp.open_tab(InspectorTab::Graph);
+        insp.set_maximized(true);
+        let mut reused = hud::Panel::default();
+        insp.render_into_panel(&mut reused, &session, &info, 2560, 1440, 2); // warm layout
+
+        let iters = 10u32;
+        let t0 = Instant::now();
+        for i in 0..iters {
+            insp.graph.pan_by(4.0, -2.0, 2);
+            info.anim_time = 1.0 + i as f32 * 0.04;
+            insp.render_into_panel(&mut reused, &session, &info, 2560, 1440, 2);
+            assert_eq!((reused.width, reused.height), (2560, 1440));
+        }
+        let max_pan_ms = t0.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
+
+        // Verify bit-for-bit parity between `render_graph_animation_only` and full `render_into_panel`.
+        info.anim_time = 2.16;
+        let dirty = insp
+            .render_graph_animation_only(&mut reused, info.anim_time)
+            .expect("cached graph anim fast path");
+        assert!(dirty.0 < dirty.1 && dirty.1 <= reused.height);
+        let full_check = insp.render_panel(&session, &info, 2560, 1440, 2);
+        assert_eq!(
+            reused.pixels, full_check.pixels,
+            "24 Hz animation fast path must be bit-identical to full render"
+        );
+
+        let t1 = Instant::now();
+        for i in 0..iters {
+            info.anim_time = 2.0 + i as f32 * 0.04;
+            let band = insp.render_graph_animation_only(&mut reused, info.anim_time);
+            assert!(band.is_some());
+        }
+        let max_anim_ms = t1.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
+
+        // 2. Maximized Retina Star-LOD (zoomed far out).
+        for _ in 0..8 {
+            insp.graph.zoom_at(600.0, 600.0, -1.0, 2);
+        }
+        let t2 = Instant::now();
+        for i in 0..iters {
+            insp.graph.pan_by(2.0, 1.0, 2);
+            info.anim_time = 3.0 + i as f32 * 0.04;
+            insp.render_into_panel(&mut reused, &session, &info, 2560, 1440, 2);
+        }
+        let star_pan_ms = t2.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
+
+        // 3. Docked Right 2560x1440 (728x1440) Graph anim tick.
+        insp.set_dock(InspectorDock::Right);
+        insp.render_into_panel(&mut reused, &session, &info, 2560, 1440, 2);
+        let dock_dirty = insp
+            .render_graph_animation_only(&mut reused, 4.0)
+            .expect("docked graph anim fast path");
+        assert!(
+            dock_dirty.1 - dock_dirty.0 < reused.height,
+            "docked graph dirty band should be strictly smaller than full panel height"
+        );
+        let t3 = Instant::now();
+        for i in 0..iters {
+            info.anim_time = 4.0 + i as f32 * 0.04;
+            let band = insp.render_graph_animation_only(&mut reused, info.anim_time);
+            assert!(band.is_some());
+        }
+        let dock_anim_ms = t3.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
+
+        // 4. Debug & Session tabs on Right Dock (728x1440).
+        insp.open_tab(InspectorTab::Debug);
+        insp.render_into_panel(&mut reused, &session, &info, 2560, 1440, 2);
+        let t4 = Instant::now();
+        for _ in 0..iters {
+            insp.render_into_panel(&mut reused, &session, &info, 2560, 1440, 2);
+        }
+        let debug_ms = t4.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
+
+        insp.open_tab(InspectorTab::Session);
+        insp.render_into_panel(&mut reused, &session, &info, 2560, 1440, 2);
+        let t5 = Instant::now();
+        for _ in 0..iters {
+            insp.render_into_panel(&mut reused, &session, &info, 2560, 1440, 2);
+        }
+        let session_ms = t5.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
+
+        eprintln!(
+            "[UI PERF] max_card_pan={max_pan_ms:.2}ms | max_card_anim={max_anim_ms:.2}ms | \
+             max_star_pan={star_pan_ms:.2}ms | dock_anim={dock_anim_ms:.2}ms | \
+             debug={debug_ms:.2}ms | session={session_ms:.2}ms"
+        );
     }
 }
