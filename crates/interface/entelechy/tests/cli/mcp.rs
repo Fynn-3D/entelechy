@@ -1421,6 +1421,29 @@ fn pure_mcp_entc_v2_closed_loop_keygen_pack_live_fork_refold_unfold_and_no_sourc
     assert!(!kg.to_string().contains("secret-key"));
     assert!(key_path.is_file());
 
+    // Offline two-phase detached digest signing via MCP (never echoes secret key bytes).
+    let sample_digest = "ab".repeat(32);
+    let sd = mcp.call_tool(
+        "capsule",
+        json!({
+            "action": "sign_digest",
+            "key": key_path.to_str().unwrap(),
+            "digest": sample_digest,
+        }),
+    );
+    assert!(sd.get("isError").is_none(), "sign_digest failed: {sd}");
+    assert_eq!(sd["structuredContent"]["ok"], true);
+    assert_eq!(sd["structuredContent"]["ctx"], "entelechy.capsule.v1");
+    assert_eq!(
+        sd["structuredContent"]["author_fingerprint"],
+        kg_sc["fingerprint"]
+    );
+    assert!(
+        sd["structuredContent"]["signature_bytes"].as_u64().unwrap() > 1000,
+        "expected ML-DSA-65 signature bytes: {sd}"
+    );
+    assert!(!sd.to_string().contains("secret-key"));
+
     // 2. Scaffold a minimal project, pack & PQ-sign v1.entc (with sources + proofs).
     std::fs::create_dir_all(&proj_dir).unwrap();
     std::fs::write(proj_dir.join("paint.ent"), KERNEL_RED).unwrap();

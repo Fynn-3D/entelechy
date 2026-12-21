@@ -744,6 +744,26 @@ editing, Git workflows, or re-folding as a child capsule (`--parent`). Refuses
             passes: false,
         },
         Command {
+            name: "sign-digest",
+            args: "<64-hex> --key <file.pqkey>",
+            summary: "Sign a 32-byte detached digest offline with a local `.pqkey` for two-phase sealing.",
+            doc: "\
+Sign a 32-byte hex digest (such as `signing_digest` returned by Web Studio's
+`prepare_capsule`) completely offline with a local Post-Quantum `.pqkey`
+keypair under a domain context (default `entelechy.capsule.v1`), self-verify
+the signature, and emit the hex signature without exposing any secret key bytes.",
+            flags: vec![
+                valued("--key", "<file.pqkey>", "Post-quantum creator signing key file."),
+                valued(
+                    "--ctx",
+                    "<domain>",
+                    "ASCII signing domain context (defaults to `entelechy.capsule.v1`).",
+                ),
+                switch("--json", "Emit structured JSON instead of human-readable lines."),
+            ],
+            passes: false,
+        },
+        Command {
             name: "verify",
             args: "<world.entc|pkg.entpkg|ent://hash|entpkg://hash|http(s)://...|file.entattest>",
             summary: "Verify a PQ World Capsule, Capability Package archive, or Execution Attestation.",

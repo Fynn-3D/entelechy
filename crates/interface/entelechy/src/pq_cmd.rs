@@ -13,8 +13,8 @@ use entelechy_session::capsule::transport::{
     pkg_cache_put,
 };
 use entelechy_session::capsule::{
-    Capsule, CapsuleTrust, PackageArchive, SandboxPolicy, clean_source_path, is_capsule_bytes,
-    is_package_archive_bytes,
+    CAPSULE_SIGN_CTX, Capsule, CapsuleTrust, PackageArchive, SandboxPolicy, clean_source_path,
+    is_capsule_bytes, is_package_archive_bytes,
 };
 use entelechy_session::pq::{PqKeyPair, SuiteId, decode_hex, encode_hex};
 use entelechy_session::{Event, Limits, Session, SessionOptions, Wait};
@@ -997,6 +997,144 @@ pub fn unfold_capsule(
     })
 }
 
+/// Result of signing a 32-byte detached digest with a local `.pqkey` creator keypair.
+#[derive(Clone, Debug)]
+pub struct SignedDigestReport {
+    /// Post-Quantum signature algorithm suite (`ml-dsa-65`, `slh-dsa-128s`, `slh-dsa-128f`).
+    pub suite: SuiteId,
+    /// Short sovereign author fingerprint (`pq:<16-hex>`).
+    pub author_fingerprint: String,
+    /// Portable text-encoded public key (`entpk1:<suite>:<hex>`).
+    pub author_pubkey: String,
+    /// Canonical lowercase 64-character hex digest that was signed.
+    pub digest_hex: String,
+    /// ASCII domain-separation signing context (defaults to `entelechy.capsule.v1`).
+    pub ctx: String,
+    /// Lowercase hex-encoded Post-Quantum signature bytes.
+    pub signature_hex: String,
+    /// Raw byte length of the signature.
+    pub signature_bytes: usize,
+}
+
+/// Signs a 32-byte hex `digest` offline using `key_path` under `ctx` (defaulting
+/// to [`CAPSULE_SIGN_CTX`]) and immediately self-verifies the signature before returning.
+pub fn sign_detached_digest(
+    key_path: &Path,
+    digest_hex: &str,
+    ctx: Option<&str>,
+) -> Result<SignedDigestReport, String> {
+    let clean_hex = digest_hex.trim();
+    let digest =
+        decode_hex(clean_hex).map_err(|e| format!("invalid digest `{digest_hex}`: {e}"))?;
+    if digest.len() != 32 {
+        return Err(format!(
+            "digest must be a 64-character hex SHA-256 value (32 bytes), got {} bytes",
+            digest.len()
+        ));
+    }
+    let ctx_str = ctx
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| std::str::from_utf8(CAPSULE_SIGN_CTX).unwrap_or("entelechy.capsule.v1"));
+    if ctx_str.len() > 128 || !ctx_str.is_ascii() {
+        return Err("signing context `--ctx` must be non-empty ASCII (at most 128 bytes)".into());
+    }
+
+    let key_text =
+        std::fs::read_to_string(key_path).map_err(|e| format!("{}: {e}", key_path.display()))?;
+    let keypair =
+        PqKeyPair::decode_keyfile(&key_text).map_err(|e| format!("{}: {e}", key_path.display()))?;
+    let sig = keypair.sign(&digest, ctx_str.as_bytes())?;
+    if !keypair.public.verify(&digest, ctx_str.as_bytes(), &sig) {
+        return Err("self-verification of detached PQ signature failed".into());
+    }
+
+    Ok(SignedDigestReport {
+        suite: keypair.suite,
+        author_fingerprint: keypair.public.fingerprint(),
+        author_pubkey: keypair.public.encode_text(),
+        digest_hex: encode_hex(&digest),
+        ctx: ctx_str.to_owned(),
+        signature_bytes: sig.len(),
+        signature_hex: encode_hex(&sig),
+    })
+}
+
+/// Runs `entelechy sign-digest <64-hex> --key <file.pqkey> [--ctx <domain>] [--json]`.
+pub fn sign_digest(args: &[String]) -> Result<(), String> {
+    let mut digest: Option<String> = None;
+    let mut key_path: Option<PathBuf> = None;
+    let mut ctx: Option<String> = None;
+    let mut as_json = false;
+
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--key" => {
+                let path = iter
+                    .next()
+                    .ok_or_else(|| "--key needs a .pqkey file path".to_owned())?;
+                key_path = Some(PathBuf::from(path));
+            }
+            "--ctx" => {
+                let c = iter
+                    .next()
+                    .ok_or_else(|| "--ctx needs an ASCII signing context string".to_owned())?;
+                ctx = Some(c.clone());
+            }
+            "--json" => as_json = true,
+            other if !other.starts_with("--") => {
+                if digest.is_some() {
+                    return Err(format!(
+                        "sign-digest takes one 64-hex digest, found extra `{other}`"
+                    ));
+                }
+                digest = Some(other.to_owned());
+            }
+            other => return Err(format!("unexpected argument `{other}`")),
+        }
+    }
+
+    let digest = digest.ok_or_else(|| {
+        "sign-digest needs a 64-character hex digest (e.g. `signing_digest` from `prepare_capsule`)"
+            .to_owned()
+    })?;
+    let key_path =
+        key_path.ok_or_else(|| "sign-digest requires `--key <file.pqkey>`".to_owned())?;
+
+    let report = sign_detached_digest(&key_path, &digest, ctx.as_deref())?;
+    if as_json {
+        let obj = serde_json::json!({
+            "kind": "pq_digest_signature",
+            "suite": report.suite.name(),
+            "standard": report.suite.standard(),
+            "author_fingerprint": report.author_fingerprint,
+            "author_pubkey": report.author_pubkey,
+            "digest": report.digest_hex,
+            "ctx": report.ctx,
+            "signature_hex": report.signature_hex,
+            "signature_bytes": report.signature_bytes,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&obj).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "suite:       {} ({})",
+            report.suite.name(),
+            report.suite.standard()
+        );
+        println!("fingerprint: {}", report.author_fingerprint);
+        println!("public-key:  {}", report.author_pubkey);
+        println!("ctx:         {}", report.ctx);
+        println!("digest:      {}", report.digest_hex);
+        println!("sig-bytes:   {}", report.signature_bytes);
+        println!("signature:   {}", report.signature_hex);
+    }
+    Ok(())
+}
+
 /// Runs `entelechy unfold <world.entc|ent://hash|http(s)://...> [--out <dir>] [--overwrite] [--cache] [--json]`.
 pub fn unfold(args: &[String]) -> Result<(), String> {
     let mut target: Option<String> = None;
@@ -1238,6 +1376,68 @@ mod tests {
             "ORIGINAL-OUTSIDE",
             "outside target must remain untouched"
         );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sign_detached_digest_seals_prepared_capsule_offline() {
+        let base = std::env::temp_dir().join(format!(
+            "entelechy-sign-digest-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let key_path = base.join("creator.pqkey");
+        let src_dir = base.join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let kp = PqKeyPair::from_seed(SuiteId::MlDsa65, &[0x77; 48]);
+        write_secret_bytes_atomic(&key_path, kp.encode_keyfile().as_bytes()).unwrap();
+        std::fs::write(
+            src_dir.join("scene.esn"),
+            concat!(
+                "kernel sd.k@1 {\n",
+                "    requires { field.write; }\n",
+                "    output out: Image;\n",
+                "    compute { return vec4(0.3, 0.6, 0.9, 1.0); }\n",
+                "}\n",
+                "node n: sd.k@1 { domain = vec2(4, 4); }\n",
+                "output main <- n.out;\n",
+            ),
+        )
+        .unwrap();
+
+        let built = Session::build("cpu", Limits::default(), Wait::blocking()).unwrap();
+        let mut session = Session::open_in(
+            Arc::new(entelechy_session::Disk::default()),
+            &src_dir.join("scene.esn"),
+            None,
+            built.runtime,
+        );
+        let _ = session.sync();
+        let prepared = session
+            .prepare_capsule(
+                Some("Detached Sign Test"),
+                None,
+                true,
+                true,
+                Vec::new(),
+                &kp.public,
+            )
+            .unwrap();
+        let digest_hex = encode_hex(&prepared.signing_digest);
+        let signed = sign_detached_digest(&key_path, &digest_hex, None).unwrap();
+        assert_eq!(signed.author_fingerprint, kp.public.fingerprint());
+        assert_eq!(signed.ctx, "entelechy.capsule.v1");
+
+        let sig_bytes = decode_hex(&signed.signature_hex).unwrap();
+        let sealed = Capsule::seal_encoded(&prepared.encode_unsigned(), &sig_bytes)
+            .unwrap()
+            .encode();
+        let verified = Capsule::verify(&sealed).unwrap();
+        assert_eq!(verified.trust.world_hash_hex(), prepared.world_hash_hex());
+        assert_eq!(verified.trust.author_fingerprint, kp.public.fingerprint());
 
         let _ = std::fs::remove_dir_all(&base);
     }

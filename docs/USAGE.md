@@ -248,6 +248,7 @@ entelechy keygen --suite ml-dsa-65 --out creator.pqkey
 entelechy capsule examples/life/scene.esn --key creator.pqkey --out life.entc --cache
 entelechy verify life.entc
 entelechy unfold life.entc --out ./life-fork
+entelechy sign-digest <64-hex-digest> --key creator.pqkey --json
 entelechy mcp life.entc
 entelechy player life.entc
 entelechy attest examples/life/tests/blinker.replay --key creator.pqkey --out blinker.entattest

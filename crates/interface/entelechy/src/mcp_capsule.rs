@@ -18,7 +18,8 @@ use entelechy_session::{Event, Kept, Limits, Session, Store, Wait};
 
 use crate::mcp::{ActiveCapsuleOrigin, LocalMcpHost, Target};
 use crate::pq_cmd::{
-    parse_parent_world_hash, unfold_capsule, write_bytes_atomic, write_secret_bytes_atomic,
+    parse_parent_world_hash, sign_detached_digest, unfold_capsule, write_bytes_atomic,
+    write_secret_bytes_atomic,
 };
 
 /// MCP tool specification for the `capsule` lifecycle tool.
@@ -26,18 +27,26 @@ pub(crate) fn capsule_tool() -> ToolSpec {
     ToolSpec {
         name: "capsule",
         title: "Pack, Unfold & Sign PQ World Capsules",
-        description: "Close the Post-Quantum `.entc v2` World Capsule lifecycle over MCP: `action: \"pack\"` folds & NIST PQ-signs the live session (including in-memory `compose`/`publish` hot-swaps on a forked `.entc` overlay or an attached live Player, automatically chaining `parent_world_hash`) or an explicit `scene` path into a self-verified `.entc` capsule; `action: \"unfold\"` verifies and materializes a forkable `.entc` (local path, `ent://<hash>`, or `http(s)://...`) into a local project directory; `action: \"keygen\"` generates a 0600 `.pqkey` creator keypair without echoing secret bytes. Use `open({ scene: \"world.entc\" })` to open/fork a `.entc` live in memory and `verify` to inspect provenance.".into(),
+        description: "Close the Post-Quantum `.entc v2` World Capsule lifecycle over MCP: `action: \"pack\"` folds & NIST PQ-signs the live session (including in-memory `compose`/`publish` hot-swaps on a forked `.entc` overlay or an attached live Player, automatically chaining `parent_world_hash`) or an explicit `scene` path into a self-verified `.entc` capsule; `action: \"unfold\"` verifies and materializes a forkable `.entc` (local path, `ent://<hash>`, or `http(s)://...`) into a local project directory; `action: \"keygen\"` generates a 0600 `.pqkey` creator keypair without echoing secret bytes; `action: \"sign_digest\"` signs a 32-byte detached `signing_digest` (e.g. from Web Studio `prepare_capsule`) completely offline without exposing secret bytes. Use `open({ scene: \"world.entc\" })` to open/fork a `.entc` live in memory and `verify` to inspect provenance.".into(),
         input_schema: json!({
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["pack", "unfold", "keygen"],
-                    "description": "Operation: `pack` (fold & sign `.entc`), `unfold` (verify & extract `.entc` sources to disk), or `keygen` (generate `.pqkey`)."
+                    "enum": ["pack", "unfold", "keygen", "sign_digest"],
+                    "description": "Operation: `pack` (fold & sign `.entc`), `unfold` (verify & extract `.entc` sources to disk), `keygen` (generate `.pqkey`), or `sign_digest` (offline 32-byte detached digest signature for two-phase sealing)."
                 },
                 "key": {
                     "type": "string",
-                    "description": "For `pack`: path to the Post-Quantum creator `.pqkey` signing key file."
+                    "description": "For `pack` or `sign_digest`: path to the Post-Quantum creator `.pqkey` signing key file."
+                },
+                "digest": {
+                    "type": "string",
+                    "description": "For `sign_digest`: 64-character hex SHA-256 `signing_digest` returned by `prepare_capsule`."
+                },
+                "ctx": {
+                    "type": "string",
+                    "description": "For `sign_digest`: optional ASCII signing context (defaults to `entelechy.capsule.v1`)."
                 },
                 "out": {
                     "type": "string",
@@ -140,10 +149,49 @@ impl LocalMcpHost {
             "pack" => self.call_capsule_pack(args),
             "unfold" => self.call_capsule_unfold(args),
             "keygen" => self.call_capsule_keygen(args),
+            "sign_digest" => self.call_capsule_sign_digest(args),
             other => Err(json!({
-                "message": format!("unknown `capsule` action `{other}` (expected \"pack\", \"unfold\", or \"keygen\")"),
+                "message": format!("unknown `capsule` action `{other}` (expected \"pack\", \"unfold\", \"keygen\", or \"sign_digest\")"),
             })),
         }
+    }
+
+    fn call_capsule_sign_digest(&self, args: &Json) -> Result<Json, Json> {
+        let Some(key_str) = args
+            .get("key")
+            .and_then(Json::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Err(json!({
+                "message": "`capsule` action `sign_digest` requires `key` path to a `.pqkey` file",
+            }));
+        };
+        let Some(digest) = args
+            .get("digest")
+            .and_then(Json::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Err(json!({
+                "message": "`capsule` action `sign_digest` requires 64-character hex `digest`",
+            }));
+        };
+        let ctx = args.get("ctx").and_then(Json::as_str);
+        let report = sign_detached_digest(Path::new(key_str), digest, ctx)
+            .map_err(|m| json!({ "message": m }))?;
+        Ok(json!({
+            "ok": true,
+            "action": "sign_digest",
+            "suite": report.suite.name(),
+            "standard": report.suite.standard(),
+            "author_fingerprint": report.author_fingerprint,
+            "author_pubkey": report.author_pubkey,
+            "digest": report.digest_hex,
+            "ctx": report.ctx,
+            "signature_hex": report.signature_hex,
+            "signature_bytes": report.signature_bytes,
+        }))
     }
 
     fn call_capsule_keygen(&self, args: &Json) -> Result<Json, Json> {
