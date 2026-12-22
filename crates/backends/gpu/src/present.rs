@@ -18,6 +18,9 @@ pub(crate) struct WgpuDisplay {
     adapter: wgpu::Adapter,
     device: wgpu::Device,
     queue: wgpu::Queue,
+    wait: crate::wait::Wait,
+    device_lost: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    heard: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     batch: std::sync::Arc<crate::batch::BatchHub>,
     waiter_control: crate::wait::WaiterControl,
     passes: std::sync::Arc<crate::prepare::PassCache>,
@@ -44,6 +47,9 @@ impl WgpuBackend {
             adapter: adapter.clone(),
             device: device.clone(),
             queue: queue.clone(),
+            wait: self.wait,
+            device_lost: std::sync::Arc::clone(&self.device_lost),
+            heard: std::sync::Arc::clone(&self.heard),
             batch: std::sync::Arc::clone(&self.batch),
             waiter_control: self.waiter_control.clone(),
             passes: std::sync::Arc::clone(&self.passes),
@@ -578,7 +584,110 @@ enum ImageSource<'a> {
     HostUploaded,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SurfaceTextureAction {
+    Present,
+    Skip,
+    ReconfigureAndSkip,
+}
+
+fn classify_surface_texture(outcome: &wgpu::CurrentSurfaceTexture) -> SurfaceTextureAction {
+    match outcome {
+        wgpu::CurrentSurfaceTexture::Success(_) | wgpu::CurrentSurfaceTexture::Suboptimal(_) => {
+            SurfaceTextureAction::Present
+        }
+        wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+            SurfaceTextureAction::Skip
+        }
+        wgpu::CurrentSurfaceTexture::Outdated
+        | wgpu::CurrentSurfaceTexture::Lost
+        | wgpu::CurrentSurfaceTexture::Validation => SurfaceTextureAction::ReconfigureAndSkip,
+    }
+}
+
 impl WgpuDisplay {
+    fn is_device_lost(&self) -> bool {
+        self.device_lost.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn device_lost_error(&self) -> String {
+        crate::told(&self.heard, "the GPU device was lost".to_owned())
+    }
+
+    fn run_guarded<R>(&self, f: impl FnOnce() -> R) -> Result<R, String> {
+        if self.is_device_lost() {
+            return Err(self.device_lost_error());
+        }
+        let scopes =
+            (!self.wait.parks_with_host()).then(|| crate::failure::Scopes::push(&self.device));
+        let out = f();
+        if let Some(scopes) = scopes
+            && let Err(error) = scopes.pop(self.wait, "")
+        {
+            return Err(crate::told(&self.heard, error.said()));
+        }
+        Ok(out)
+    }
+
+    fn configure_surface_guarded(&self, presenter: &mut WgpuPresenter) -> Result<(), String> {
+        self.run_guarded(|| {
+            presenter.surface.configure(&self.device, &presenter.config);
+        })
+    }
+
+    /// Acquires the next swapchain frame, skipping minimized (`0x0`) windows
+    /// and reconfiguring cleanly on `Outdated`, `Lost`, or `Validation`
+    /// (which DX12 reports after Windows lock-screen, UAC, or display sleep).
+    fn acquire_surface_texture(
+        &self,
+        presenter: &mut WgpuPresenter,
+        window_width: u32,
+        window_height: u32,
+    ) -> Result<Option<wgpu::SurfaceTexture>, String> {
+        if self.is_device_lost() {
+            return Err(self.device_lost_error());
+        }
+        if window_width == 0 || window_height == 0 {
+            return Ok(None);
+        }
+        if (presenter.config.width, presenter.config.height) != (window_width, window_height) {
+            presenter.config.width = window_width;
+            presenter.config.height = window_height;
+            if let Err(error) = self.configure_surface_guarded(presenter) {
+                if self.is_device_lost() {
+                    return Err(error);
+                }
+                return Ok(None);
+            }
+        }
+        let acquired = self.run_guarded(|| presenter.surface.get_current_texture());
+        match acquired {
+            Ok(outcome) => match classify_surface_texture(&outcome) {
+                SurfaceTextureAction::Present => match outcome {
+                    wgpu::CurrentSurfaceTexture::Success(texture)
+                    | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => Ok(Some(texture)),
+                    _ => unreachable!(),
+                },
+                SurfaceTextureAction::Skip => Ok(None),
+                SurfaceTextureAction::ReconfigureAndSkip => {
+                    if let Err(error) = self.configure_surface_guarded(presenter)
+                        && self.is_device_lost()
+                    {
+                        return Err(error);
+                    }
+                    Ok(None)
+                }
+            },
+            Err(error) => {
+                if self.is_device_lost() {
+                    return Err(error);
+                }
+                let _ = self.configure_surface_guarded(presenter);
+                Ok(None)
+            }
+        }
+    }
+
     fn presenter(
         &self,
         target: impl Into<wgpu::SurfaceTarget<'static>>,
@@ -601,7 +710,9 @@ impl WgpuDisplay {
             .get_default_config(adapter, width.max(1), height.max(1))
             .ok_or_else(|| "the adapter cannot present to this surface".to_string())?;
         config.format = format;
-        surface.configure(device, &config);
+        self.run_guarded(|| {
+            surface.configure(device, &config);
+        })?;
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("entelechy blit"),
             source: wgpu::ShaderSource::Wgsl(BLIT.into()),
@@ -801,6 +912,12 @@ impl WgpuDisplay {
         window_height: u32,
         overlay: Option<Overlay<'_>>,
     ) -> Result<Option<Placement>, String> {
+        if self.is_device_lost() {
+            return Err(self.device_lost_error());
+        }
+        if window_width == 0 || window_height == 0 {
+            return Ok(None);
+        }
         if width == 0 || height == 0 || pixels.is_empty() {
             return self
                 .present_blank(presenter, window_width, window_height, overlay)
@@ -811,24 +928,6 @@ impl WgpuDisplay {
             .min(pixels.len());
         let byte_len = pixel_count * 16;
         let needed = (byte_len.max(16) as u64).div_ceil(16) * 16;
-        if presenter
-            .host_image
-            .as_ref()
-            .is_none_or(|buf| needed > buf.size())
-        {
-            let grown = needed.next_power_of_two().max(4096);
-            let next = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("blit host image"),
-                size: grown,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            presenter.bind_group = None;
-            if let Some(old) = presenter.host_image.replace(next) {
-                crate::wait::discard(old);
-            }
-            presenter.host_image_gen = presenter.host_image_gen.wrapping_add(1).max(1);
-        }
         presenter.host_image_scratch.clear();
         presenter.host_image_scratch.reserve(byte_len);
         for &[r, g, b, a] in &pixels[..pixel_count] {
@@ -845,10 +944,30 @@ impl WgpuDisplay {
                 .host_image_scratch
                 .extend_from_slice(&a.to_le_bytes());
         }
-        if let Some(buf) = &presenter.host_image {
-            self.queue
-                .write_buffer(buf, 0, &presenter.host_image_scratch);
-        }
+        self.run_guarded(|| {
+            if presenter
+                .host_image
+                .as_ref()
+                .is_none_or(|buf| needed > buf.size())
+            {
+                let grown = needed.next_power_of_two().max(4096);
+                let next = self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("blit host image"),
+                    size: grown,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                presenter.bind_group = None;
+                if let Some(old) = presenter.host_image.replace(next) {
+                    crate::wait::discard(old);
+                }
+                presenter.host_image_gen = presenter.host_image_gen.wrapping_add(1).max(1);
+            }
+            if let Some(buf) = &presenter.host_image {
+                self.queue
+                    .write_buffer(buf, 0, &presenter.host_image_scratch);
+            }
+        })?;
         let placed = placement_in(width, height, viewport);
         self.present_buffer(
             presenter,
@@ -897,16 +1016,14 @@ impl WgpuDisplay {
         window_height: u32,
         overlay: Option<Overlay<'_>>,
     ) -> Result<Option<Placement>, String> {
+        if self.is_device_lost() {
+            return Err(self.device_lost_error());
+        }
+        if window_width == 0 || window_height == 0 {
+            return Ok(None);
+        }
         let _ = self.batch.flush();
         let (gpu_device, queue) = (&self.device, &self.queue);
-        if (presenter.config.width, presenter.config.height) != (window_width, window_height)
-            && window_width > 0
-            && window_height > 0
-        {
-            presenter.config.width = window_width;
-            presenter.config.height = window_height;
-            presenter.surface.configure(gpu_device, &presenter.config);
-        }
         let (ox, oy) = overlay
             .and_then(|o| o.origin)
             .map_or((0.0, 0.0), |(x, y)| (x as f32, y as f32));
@@ -935,91 +1052,89 @@ impl WgpuDisplay {
             mark[2],
             mark[3],
         ];
-        let texture = match presenter.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(texture)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => texture,
-            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
-                return Ok(None);
-            }
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                presenter.surface.configure(gpu_device, &presenter.config);
-                return Ok(None);
-            }
-            other => return Err(format!("no surface texture: {other:?}")),
+        let Some(texture) = self.acquire_surface_texture(presenter, window_width, window_height)?
+        else {
+            return Ok(None);
         };
-        let mut frame_bytes = [0u8; 80];
-        for (chunk, &v) in frame_bytes.chunks_exact_mut(4).zip(&frame) {
-            chunk.copy_from_slice(&v.to_le_bytes());
-        }
-        queue.write_buffer(&presenter.uniform, 0, &frame_bytes);
-        self.upload_overlay(presenter, overlay);
-        let (image_id, image_buf) = match image_source {
-            ImageSource::Device(id, buf) => (id, buf),
-            ImageSource::HostUploaded => (
-                u64::MAX - presenter.host_image_gen,
-                presenter.host_image.as_ref().unwrap_or(&presenter.blank),
-            ),
-            ImageSource::Blank => (0, &presenter.blank),
-        };
-        let cache_hit = presenter
-            .bind_group
-            .as_ref()
-            .is_some_and(|(id, ov_gen, _)| *id == image_id && *ov_gen == presenter.overlay_gen);
-        if !cache_hit {
-            let bg = gpu_device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("entelechy blit"),
-                layout: &presenter.layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: presenter.uniform.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: image_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: presenter.overlay.as_entire_binding(),
-                    },
-                ],
+        let submitted = self.run_guarded(|| {
+            let mut frame_bytes = [0u8; 80];
+            for (chunk, &v) in frame_bytes.chunks_exact_mut(4).zip(&frame) {
+                chunk.copy_from_slice(&v.to_le_bytes());
+            }
+            queue.write_buffer(&presenter.uniform, 0, &frame_bytes);
+            self.upload_overlay(presenter, overlay);
+            let (image_id, image_buf) = match image_source {
+                ImageSource::Device(id, buf) => (id, buf),
+                ImageSource::HostUploaded => (
+                    u64::MAX - presenter.host_image_gen,
+                    presenter.host_image.as_ref().unwrap_or(&presenter.blank),
+                ),
+                ImageSource::Blank => (0, &presenter.blank),
+            };
+            let cache_hit = presenter
+                .bind_group
+                .as_ref()
+                .is_some_and(|(id, ov_gen, _)| *id == image_id && *ov_gen == presenter.overlay_gen);
+            if !cache_hit {
+                let bg = gpu_device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("entelechy blit"),
+                    layout: &presenter.layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: presenter.uniform.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: image_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: presenter.overlay.as_entire_binding(),
+                        },
+                    ],
+                });
+                presenter.bind_group = Some((image_id, presenter.overlay_gen, bg));
+            }
+            let bind_group = &presenter
+                .bind_group
+                .as_ref()
+                .expect("blit bind group cached")
+                .2;
+            let view = texture
+                .texture
+                .create_view(&wgpu::TextureViewDescriptor::default());
+            let mut encoder = gpu_device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("entelechy present"),
             });
-            presenter.bind_group = Some((image_id, presenter.overlay_gen, bg));
-        }
-        let bind_group = &presenter
-            .bind_group
-            .as_ref()
-            .expect("blit bind group cached")
-            .2;
-        let view = texture
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        let mut encoder = gpu_device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("entelechy present"),
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("entelechy blit"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&presenter.pipeline);
+                pass.set_bind_group(0, bind_group, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            queue.submit(Some(encoder.finish()));
+            self.waiter_control.note_activity();
         });
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("entelechy blit"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&presenter.pipeline);
-            pass.set_bind_group(0, bind_group, &[]);
-            pass.draw(0..3, 0..1);
+        if let Err(error) = submitted {
+            drop(texture);
+            return Err(error);
         }
-        queue.submit(Some(encoder.finish()));
-        self.waiter_control.note_activity();
         queue.present(texture);
         Ok(Some(placement))
     }
@@ -1100,16 +1215,14 @@ impl WgpuDisplay {
         window_height: u32,
         overlay: Option<Overlay<'_>>,
     ) -> Result<Option<Vec<Placement>>, String> {
+        if self.is_device_lost() {
+            return Err(self.device_lost_error());
+        }
+        if window_width == 0 || window_height == 0 {
+            return Ok(None);
+        }
         let _ = self.batch.flush();
         let (gpu_device, queue) = (&self.device, &self.queue);
-        if (presenter.config.width, presenter.config.height) != (window_width, window_height)
-            && window_width > 0
-            && window_height > 0
-        {
-            presenter.config.width = window_width;
-            presenter.config.height = window_height;
-            presenter.surface.configure(gpu_device, &presenter.config);
-        }
 
         // Resolve every tile buffer up front before acquiring the swapchain texture.
         struct ResolvedTile<'a> {
@@ -1151,210 +1264,211 @@ impl WgpuDisplay {
             });
         }
 
-        let texture = match presenter.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(texture)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => texture,
-            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
-                return Ok(None);
-            }
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                presenter.surface.configure(gpu_device, &presenter.config);
-                return Ok(None);
-            }
-            other => return Err(format!("no surface texture: {other:?}")),
+        let Some(texture) = self.acquire_surface_texture(presenter, window_width, window_height)?
+        else {
+            return Ok(None);
         };
 
-        let has_overlay = overlay.is_some_and(|o| !o.pixels.is_empty());
-        if has_overlay {
-            self.upload_overlay(presenter, overlay);
-        }
-
-        let total_slots = resolved.len() + usize::from(has_overlay);
-        while presenter.tile_uniforms.len() < total_slots {
-            presenter.tile_uniforms.push(self.buffer(
-                "blit tile frame",
-                &[0; 80],
-                wgpu::BufferUsages::UNIFORM,
-            ));
-            presenter.tile_bind_groups.push(None);
-        }
-
-        // Upload per-tile uniforms and ensure cached bind groups.
-        let srgb = presenter.srgb as u8 as f32;
-        for (idx, rt) in resolved.iter().enumerate() {
-            let mark = rt
-                .reticle
-                .map_or([0.0; 4], |r| [r.x, r.y, r.radius, r.alpha]);
-            let frame: [f32; 20] = [
-                window_width as f32,
-                window_height as f32,
-                rt.width as f32,
-                rt.height as f32,
-                rt.placed.x as f32,
-                rt.placed.y as f32,
-                rt.placed.width as f32,
-                rt.placed.height as f32,
-                srgb,
-                0.0,
-                0.0,
-                0.0,
-                rt.enc,
-                0.0,
-                0.0,
-                0.0,
-                mark[0],
-                mark[1],
-                mark[2],
-                mark[3],
-            ];
-            let mut frame_bytes = [0u8; 80];
-            for (chunk, &v) in frame_bytes.chunks_exact_mut(4).zip(&frame) {
-                chunk.copy_from_slice(&v.to_le_bytes());
+        let submitted = self.run_guarded(|| {
+            let has_overlay = overlay.is_some_and(|o| !o.pixels.is_empty());
+            if has_overlay {
+                self.upload_overlay(presenter, overlay);
             }
-            queue.write_buffer(&presenter.tile_uniforms[idx], 0, &frame_bytes);
 
-            let (image_id, image_buf) = match rt.image {
-                Some((id, buf)) => (id, buf),
-                None => (0, &presenter.blank),
-            };
-            let hit = presenter.tile_bind_groups[idx]
-                .as_ref()
-                .is_some_and(|(id, ov_gen, _)| *id == image_id && *ov_gen == presenter.overlay_gen);
-            if !hit {
-                let bg = gpu_device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("entelechy tile blit"),
-                    layout: &presenter.layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: presenter.tile_uniforms[idx].as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: image_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: presenter.overlay.as_entire_binding(),
-                        },
-                    ],
-                });
-                presenter.tile_bind_groups[idx] = Some((image_id, presenter.overlay_gen, bg));
+            let total_slots = resolved.len() + usize::from(has_overlay);
+            while presenter.tile_uniforms.len() < total_slots {
+                presenter.tile_uniforms.push(self.buffer(
+                    "blit tile frame",
+                    &[0; 80],
+                    wgpu::BufferUsages::UNIFORM,
+                ));
+                presenter.tile_bind_groups.push(None);
             }
-        }
 
-        // Upload alpha-keyed overlay pass uniform (last slot).
-        if let Some(o) = overlay
-            && has_overlay
-        {
-            let ov_idx = resolved.len();
-            let (ox, oy) = o.origin.map_or((0.0, 0.0), |(x, y)| (x as f32, y as f32));
-            let frame: [f32; 20] = [
-                window_width as f32,
-                window_height as f32,
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-                srgb,
-                o.width as f32,
-                o.height as f32,
-                f32::from(u8::from(o.centered)),
-                0.0,
-                ox,
-                oy,
-                1.0, // alpha-keyed overlay; transparent pixels discard
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-            ];
-            let mut frame_bytes = [0u8; 80];
-            for (chunk, &v) in frame_bytes.chunks_exact_mut(4).zip(&frame) {
-                chunk.copy_from_slice(&v.to_le_bytes());
-            }
-            queue.write_buffer(&presenter.tile_uniforms[ov_idx], 0, &frame_bytes);
-            let hit = presenter.tile_bind_groups[ov_idx]
-                .as_ref()
-                .is_some_and(|(id, ov_gen, _)| *id == 0 && *ov_gen == presenter.overlay_gen);
-            if !hit {
-                let bg = gpu_device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("entelechy tile overlay"),
-                    layout: &presenter.layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: presenter.tile_uniforms[ov_idx].as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: presenter.blank.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: presenter.overlay.as_entire_binding(),
-                        },
-                    ],
-                });
-                presenter.tile_bind_groups[ov_idx] = Some((0, presenter.overlay_gen, bg));
-            }
-        }
-
-        let view = texture
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        let mut encoder = gpu_device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("entelechy present tiles"),
-        });
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("entelechy tile blit"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&presenter.pipeline);
+            // Upload per-tile uniforms and ensure cached bind groups.
+            let srgb = presenter.srgb as u8 as f32;
             for (idx, rt) in resolved.iter().enumerate() {
-                let cx = rt.cell.x.min(window_width);
-                let cy = rt.cell.y.min(window_height);
-                let cw = rt.cell.width.min(window_width.saturating_sub(cx));
-                let ch = rt.cell.height.min(window_height.saturating_sub(cy));
-                if cw == 0 || ch == 0 {
-                    continue;
+                let mark = rt
+                    .reticle
+                    .map_or([0.0; 4], |r| [r.x, r.y, r.radius, r.alpha]);
+                let frame: [f32; 20] = [
+                    window_width as f32,
+                    window_height as f32,
+                    rt.width as f32,
+                    rt.height as f32,
+                    rt.placed.x as f32,
+                    rt.placed.y as f32,
+                    rt.placed.width as f32,
+                    rt.placed.height as f32,
+                    srgb,
+                    0.0,
+                    0.0,
+                    0.0,
+                    rt.enc,
+                    0.0,
+                    0.0,
+                    0.0,
+                    mark[0],
+                    mark[1],
+                    mark[2],
+                    mark[3],
+                ];
+                let mut frame_bytes = [0u8; 80];
+                for (chunk, &v) in frame_bytes.chunks_exact_mut(4).zip(&frame) {
+                    chunk.copy_from_slice(&v.to_le_bytes());
                 }
-                let bg = &presenter.tile_bind_groups[idx]
-                    .as_ref()
-                    .expect("tile bind group cached")
-                    .2;
-                pass.set_scissor_rect(cx, cy, cw, ch);
-                pass.set_bind_group(0, bg, &[]);
-                pass.draw(0..3, 0..1);
+                queue.write_buffer(&presenter.tile_uniforms[idx], 0, &frame_bytes);
+
+                let (image_id, image_buf) = match rt.image {
+                    Some((id, buf)) => (id, buf),
+                    None => (0, &presenter.blank),
+                };
+                let hit =
+                    presenter.tile_bind_groups[idx]
+                        .as_ref()
+                        .is_some_and(|(id, ov_gen, _)| {
+                            *id == image_id && *ov_gen == presenter.overlay_gen
+                        });
+                if !hit {
+                    let bg = gpu_device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("entelechy tile blit"),
+                        layout: &presenter.layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: presenter.tile_uniforms[idx].as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: image_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: presenter.overlay.as_entire_binding(),
+                            },
+                        ],
+                    });
+                    presenter.tile_bind_groups[idx] = Some((image_id, presenter.overlay_gen, bg));
+                }
             }
-            if has_overlay && window_width > 0 && window_height > 0 {
-                let bg = &presenter.tile_bind_groups[resolved.len()]
+
+            // Upload alpha-keyed overlay pass uniform (last slot).
+            if let Some(o) = overlay
+                && has_overlay
+            {
+                let ov_idx = resolved.len();
+                let (ox, oy) = o.origin.map_or((0.0, 0.0), |(x, y)| (x as f32, y as f32));
+                let frame: [f32; 20] = [
+                    window_width as f32,
+                    window_height as f32,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    srgb,
+                    o.width as f32,
+                    o.height as f32,
+                    f32::from(u8::from(o.centered)),
+                    0.0,
+                    ox,
+                    oy,
+                    1.0, // alpha-keyed overlay; transparent pixels discard
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                ];
+                let mut frame_bytes = [0u8; 80];
+                for (chunk, &v) in frame_bytes.chunks_exact_mut(4).zip(&frame) {
+                    chunk.copy_from_slice(&v.to_le_bytes());
+                }
+                queue.write_buffer(&presenter.tile_uniforms[ov_idx], 0, &frame_bytes);
+                let hit = presenter.tile_bind_groups[ov_idx]
                     .as_ref()
-                    .expect("overlay bind group cached")
-                    .2;
-                pass.set_pipeline(&presenter.overlay_pipeline);
-                pass.set_scissor_rect(0, 0, window_width, window_height);
-                pass.set_bind_group(0, bg, &[]);
-                pass.draw(0..3, 0..1);
+                    .is_some_and(|(id, ov_gen, _)| *id == 0 && *ov_gen == presenter.overlay_gen);
+                if !hit {
+                    let bg = gpu_device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("entelechy tile overlay"),
+                        layout: &presenter.layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: presenter.tile_uniforms[ov_idx].as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: presenter.blank.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: presenter.overlay.as_entire_binding(),
+                            },
+                        ],
+                    });
+                    presenter.tile_bind_groups[ov_idx] = Some((0, presenter.overlay_gen, bg));
+                }
             }
+
+            let view = texture
+                .texture
+                .create_view(&wgpu::TextureViewDescriptor::default());
+            let mut encoder = gpu_device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("entelechy present tiles"),
+            });
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("entelechy tile blit"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&presenter.pipeline);
+                for (idx, rt) in resolved.iter().enumerate() {
+                    let cx = rt.cell.x.min(window_width);
+                    let cy = rt.cell.y.min(window_height);
+                    let cw = rt.cell.width.min(window_width.saturating_sub(cx));
+                    let ch = rt.cell.height.min(window_height.saturating_sub(cy));
+                    if cw == 0 || ch == 0 {
+                        continue;
+                    }
+                    let bg = &presenter.tile_bind_groups[idx]
+                        .as_ref()
+                        .expect("tile bind group cached")
+                        .2;
+                    pass.set_scissor_rect(cx, cy, cw, ch);
+                    pass.set_bind_group(0, bg, &[]);
+                    pass.draw(0..3, 0..1);
+                }
+                if has_overlay && window_width > 0 && window_height > 0 {
+                    let bg = &presenter.tile_bind_groups[resolved.len()]
+                        .as_ref()
+                        .expect("overlay bind group cached")
+                        .2;
+                    pass.set_pipeline(&presenter.overlay_pipeline);
+                    pass.set_scissor_rect(0, 0, window_width, window_height);
+                    pass.set_bind_group(0, bg, &[]);
+                    pass.draw(0..3, 0..1);
+                }
+            }
+            queue.submit(Some(encoder.finish()));
+            self.waiter_control.note_activity();
+        });
+        if let Err(error) = submitted {
+            drop(texture);
+            return Err(error);
         }
-        queue.submit(Some(encoder.finish()));
-        self.waiter_control.note_activity();
         queue.present(texture);
         Ok(Some(placements))
     }
@@ -1986,6 +2100,30 @@ mod tests {
             partial_upload_word_range(None, 100, 80, Some(1), Some((10, 50)), 8000),
             None,
             "initial or post-grow upload must always be full"
+        );
+    }
+
+    #[test]
+    fn surface_validation_outcome_reconfigures_instead_of_erroring() {
+        assert_eq!(
+            classify_surface_texture(&wgpu::CurrentSurfaceTexture::Timeout),
+            SurfaceTextureAction::Skip
+        );
+        assert_eq!(
+            classify_surface_texture(&wgpu::CurrentSurfaceTexture::Occluded),
+            SurfaceTextureAction::Skip
+        );
+        assert_eq!(
+            classify_surface_texture(&wgpu::CurrentSurfaceTexture::Outdated),
+            SurfaceTextureAction::ReconfigureAndSkip
+        );
+        assert_eq!(
+            classify_surface_texture(&wgpu::CurrentSurfaceTexture::Lost),
+            SurfaceTextureAction::ReconfigureAndSkip
+        );
+        assert_eq!(
+            classify_surface_texture(&wgpu::CurrentSurfaceTexture::Validation),
+            SurfaceTextureAction::ReconfigureAndSkip
         );
     }
 }

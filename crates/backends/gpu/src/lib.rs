@@ -358,6 +358,12 @@ impl WgpuBackend {
         device: &(dyn Any + Send + Sync),
         byte_len: usize,
     ) -> Result<Vec<u32>, ExecutionError> {
+        if self.device_lost.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(ExecutionError::Device(told(
+                &self.heard,
+                "the GPU device was lost".to_owned(),
+            )));
+        }
         let image = device.downcast_ref::<DeviceImage>().ok_or_else(|| {
             ExecutionError::Device("image is resident on a different backend".into())
         })?;
@@ -367,6 +373,7 @@ impl WgpuBackend {
             return Ok(Vec::new());
         }
         let size = byte_len as u64;
+        let copy_scopes = (!self.wait.parks_with_host()).then(|| Scopes::push(&self.device));
         let staging = self.spare.take(
             &self.device,
             size.max(16).div_ceil(16) * 16,
@@ -379,12 +386,27 @@ impl WgpuBackend {
             });
         encoder.copy_buffer_to_buffer(&src_buffer, 0, &staging, 0, size);
         self.submit(encoder.finish());
-        self.spent
-            .time(|| {
-                self.wait
-                    .map_read(&self.device, &self.queue, staging.slice(..size))
-            })
-            .map_err(|error| ExecutionError::Device(told(&self.heard, error)))?;
+        if let Some(scopes) = copy_scopes
+            && let Err(error) = scopes.pop(self.wait, "")
+        {
+            crate::wait::discard(staging);
+            return Err(ExecutionError::Device(told(&self.heard, error.said())));
+        }
+        let map_scopes = (!self.wait.parks_with_host()).then(|| Scopes::push(&self.device));
+        let mapped = self.spent.time(|| {
+            self.wait
+                .map_read(&self.device, &self.queue, staging.slice(..size))
+        });
+        if let Some(scopes) = map_scopes
+            && let Err(error) = scopes.pop(self.wait, "")
+        {
+            crate::wait::discard(staging);
+            return Err(ExecutionError::Device(told(&self.heard, error.said())));
+        }
+        if let Err(error) = mapped {
+            crate::wait::discard(staging);
+            return Err(ExecutionError::Device(told(&self.heard, error)));
+        }
         self.page_queue.clear();
         let words = {
             let view = staging
@@ -1695,6 +1717,9 @@ impl Backend for WgpuBackend {
         device: &(dyn Any + Send + Sync),
         byte_len: usize,
     ) -> Result<Box<dyn entelechy_rules::Downloading>, String> {
+        if self.device_lost.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(told(&self.heard, "the GPU device was lost".to_owned()));
+        }
         let image = device
             .downcast_ref::<DeviceImage>()
             .ok_or_else(|| "image is resident on a different backend".to_string())?;
@@ -1705,6 +1730,7 @@ impl Backend for WgpuBackend {
         let _encoding = self.waiter_control.begin_encoding();
         let src_buffer = self.buffer_of(image).map_err(|error| error.to_string())?;
         self.batch.flush().map_err(|error| error.to_string())?;
+        let scopes = (!self.wait.parks_with_host()).then(|| Scopes::push(&self.device));
         let staging = self.spare.take(
             &self.device,
             (byte_len as u64).max(16).div_ceil(16) * 16,
@@ -1721,6 +1747,12 @@ impl Backend for WgpuBackend {
             self.wait
                 .ask_map_now(&self.queue, staging.slice(..byte_len as u64)),
         );
+        if let Some(scopes) = scopes
+            && let Err(error) = scopes.pop(self.wait, "")
+        {
+            crate::wait::discard(staging);
+            return Err(told(&self.heard, error.said()));
+        }
         Ok(Box::new(Coming {
             asked,
             wait: self.wait,
@@ -2301,5 +2333,87 @@ mod page_pacing_tests {
         assert!(cache.get(&key).is_none(), "untouched pack must age out");
         assert_eq!(cache.bytes(), 0);
         spare.bury();
+    }
+
+    #[test]
+    fn download_rejects_lost_device_without_panicking() {
+        let Ok(backend) = WgpuBackend::with_wait(Wait::blocking()) else {
+            return;
+        };
+        let buf = backend.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("lost device download test"),
+            size: 16,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let image = DeviceImage::new(buf, None, None);
+        backend
+            .heard
+            .lock()
+            .unwrap()
+            .push("simulated DX12 TDR".to_owned());
+        backend.device_lost.store(true, Ordering::Relaxed);
+
+        let err = backend
+            .download_unlocked(&image, 16)
+            .expect_err("lost device download must return clean error");
+        let msg = err.to_string();
+        assert!(msg.contains("GPU device was lost"), "unexpected err: {msg}");
+        assert!(msg.contains("simulated DX12 TDR"), "unexpected err: {msg}");
+
+        let later = backend
+            .download_later(&image, 16)
+            .err()
+            .expect("lost device download_later must return clean error");
+        assert!(
+            later.contains("GPU device was lost"),
+            "unexpected err: {later}"
+        );
+    }
+
+    #[test]
+    fn download_guards_destroyed_buffer_without_panicking_or_poisoning_spare() {
+        let Ok(backend) = WgpuBackend::with_wait(Wait::blocking()) else {
+            return;
+        };
+        let dead = backend.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("destroyed download src"),
+            size: 16,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        dead.destroy();
+        let dead_image = DeviceImage::new(dead, None, None);
+
+        assert!(
+            backend.download_unlocked(&dead_image, 16).is_err(),
+            "destroyed source buffer must error cleanly inside error scope"
+        );
+        assert!(
+            backend.download_later(&dead_image, 16).is_err(),
+            "download_later on destroyed source buffer must error cleanly"
+        );
+
+        let live = backend.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("live download src"),
+            size: 16,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let expected = [0x1122_3344u32, 0x5566_7788, 0x99aa_bbcc, 0xddee_ff00];
+        let mut bytes = [0u8; 16];
+        for (dst, word) in bytes.chunks_exact_mut(4).zip(expected) {
+            dst.copy_from_slice(&word.to_le_bytes());
+        }
+        backend.queue.write_buffer(&live, 0, &bytes);
+        let live_image = DeviceImage::new(live, None, None);
+        let got = backend
+            .download_unlocked(&live_image, 16)
+            .expect("spare staging pool must stay healthy after guarded download failure");
+        assert_eq!(got, expected);
     }
 }

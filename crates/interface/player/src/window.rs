@@ -312,6 +312,9 @@ pub struct WindowRunner<H> {
     /// Next scheduled periodic redraw deadline while the scene is resting so
     /// `about_to_wait` never spin-loops `window.request_redraw()` at 1,000+ FPS.
     next_resting_redraw: Option<Instant>,
+    /// Most recent GPU presentation error already printed to stderr, used to
+    /// deduplicate repeated swapchain/device-lost notices while keeping Player alive.
+    last_present_error: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -545,6 +548,14 @@ impl<H: WindowHooks> WindowRunner<H> {
             last_full_frame_ms: None,
             last_insp_user_rev: 0,
             next_resting_redraw: None,
+            last_present_error: None,
+        }
+    }
+
+    fn note_present_error(&mut self, tag: &str, error: &str) {
+        if self.last_present_error.as_deref() != Some(error) {
+            eprintln!("{tag} failed: {error}");
+            self.last_present_error = Some(error.to_owned());
         }
     }
 
@@ -1049,6 +1060,10 @@ impl<H: WindowHooks> WindowRunner<H> {
         if self.sound_worker.is_some() || self.pending_audio_slice.is_some() {
             self.stop_sound_worker();
         }
+        let window_minimized = self.window.as_ref().is_some_and(|window| {
+            let s = window.inner_size();
+            s.width == 0 || s.height == 0
+        });
         let (win_w, win_h) = match &self.window {
             Some(window) => {
                 let s = window.inner_size();
@@ -1352,55 +1367,67 @@ impl<H: WindowHooks> WindowRunner<H> {
         let mut presented_sizes: Vec<(u32, u32)> = vec![(0, 0); stage_frame.tiles.len()];
 
         // Zero-readback GPU multi-tile presentation path.
-        if let (Some(window), Some(presenter), Some(display)) =
-            (&self.window, &mut self.presenter, &self.display)
-        {
-            let mut gpu_tiles = Vec::with_capacity(stage_frame.tiles.len());
-            for (idx, tile) in stage_frame.tiles.iter().enumerate() {
-                if let Some(handle) = tile.picture
-                    && let Some((device, w, h, encoding)) = self.session.on_device(handle)
-                {
-                    presented_sizes[idx] = (w, h);
-                    gpu_tiles.push(Tile {
-                        device: Some(device),
-                        width: w,
-                        height: h,
-                        encoding,
-                        cell: tile.cell,
-                        reticle: if tile.focused { focused_reticle } else { None },
-                    });
-                } else {
-                    gpu_tiles.push(Tile {
-                        device: None,
-                        width: 0,
-                        height: 0,
-                        encoding: entelechy_kernel::Encoding::Word,
-                        cell: tile.cell,
-                        reticle: None,
-                    });
+        if self.window.is_some() && self.presenter.is_some() && self.display.is_some() {
+            if window_minimized {
+                presented_placements = Some(stage_frame.tiles.iter().map(|t| t.cell).collect());
+            } else {
+                let mut gpu_tiles = Vec::with_capacity(stage_frame.tiles.len());
+                for (idx, tile) in stage_frame.tiles.iter().enumerate() {
+                    if let Some(handle) = tile.picture
+                        && let Some((device, w, h, encoding)) = self.session.on_device(handle)
+                    {
+                        presented_sizes[idx] = (w, h);
+                        gpu_tiles.push(Tile {
+                            device: Some(device),
+                            width: w,
+                            height: h,
+                            encoding,
+                            cell: tile.cell,
+                            reticle: if tile.focused { focused_reticle } else { None },
+                        });
+                    } else {
+                        gpu_tiles.push(Tile {
+                            device: None,
+                            width: 0,
+                            height: 0,
+                            encoding: entelechy_kernel::Encoding::Word,
+                            cell: tile.cell,
+                            reticle: None,
+                        });
+                    }
                 }
-            }
-            let overlay = self.stage_overlay.as_ref().map(|(_, p)| Overlay {
-                pixels: &p.pixels,
-                width: p.width,
-                height: p.height,
-                centered: false,
-                origin: Some((0, 0)),
-                keyed: true,
-                reticle: None,
-                revision: Some(self.stage_overlay_rev),
-                dirty_rows: None,
-            });
-            window.pre_present_notify();
-            match display.present_tiles(presenter, &gpu_tiles, win_w, win_h, overlay) {
-                Ok(Some(placements)) => {
-                    presented_placements = Some(placements);
-                }
-                Ok(None) => {
-                    presented_placements = Some(stage_frame.tiles.iter().map(|t| t.cell).collect());
-                }
-                Err(err) => {
-                    eprintln!("present_tiles failed: {err}; falling back to blit");
+                let overlay = self.stage_overlay.as_ref().map(|(_, p)| Overlay {
+                    pixels: &p.pixels,
+                    width: p.width,
+                    height: p.height,
+                    centered: false,
+                    origin: Some((0, 0)),
+                    keyed: true,
+                    reticle: None,
+                    revision: Some(self.stage_overlay_rev),
+                    dirty_rows: None,
+                });
+                let result = {
+                    let window = self.window.as_ref().expect("checked");
+                    let presenter = self.presenter.as_mut().expect("checked");
+                    let display = self.display.as_ref().expect("checked");
+                    window.pre_present_notify();
+                    display.present_tiles(presenter, &gpu_tiles, win_w, win_h, overlay)
+                };
+                match result {
+                    Ok(Some(placements)) => {
+                        self.last_present_error = None;
+                        presented_placements = Some(placements);
+                    }
+                    Ok(None) => {
+                        presented_placements =
+                            Some(stage_frame.tiles.iter().map(|t| t.cell).collect());
+                    }
+                    Err(err) => {
+                        self.note_present_error("present_tiles", &err);
+                        presented_placements =
+                            Some(stage_frame.tiles.iter().map(|t| t.cell).collect());
+                    }
                 }
             }
         }
@@ -2102,6 +2129,9 @@ impl<H: WindowHooks> WindowRunner<H> {
             (&self.window, &mut self.presenter, &self.display)
         {
             let size = window.inner_size();
+            if size.width == 0 || size.height == 0 {
+                return None;
+            }
             let vp = vp_opt.unwrap_or_default();
             let overlay = Self::overlay(
                 &self.play,
@@ -2175,12 +2205,12 @@ impl<H: WindowHooks> WindowRunner<H> {
                     window.scale_factor().round().max(1.0) as u32,
                 )
             };
+            if size.width == 0 || size.height == 0 {
+                return (None, "window minimized", false);
+            }
             let vp =
                 show_vp.unwrap_or_else(|| self.scene_viewport(size.width, size.height, scale_px));
             if let Some((device, width, height, encoding)) = self.session.on_device(output) {
-                let window = self.window.as_ref().expect("checked");
-                let presenter = self.presenter.as_mut().expect("checked");
-                let display = self.display.as_ref().expect("checked");
                 let overlay = Self::overlay(
                     &self.play,
                     self.cmd_overlay.as_ref().map(|(_, p)| p),
@@ -2195,24 +2225,35 @@ impl<H: WindowHooks> WindowRunner<H> {
                         .as_ref()
                         .map(|(_, p)| (p, self.pen_overlay_rev)),
                 );
-                window.pre_present_notify();
                 if vp.width == 0 || vp.height == 0 {
+                    let window = self.window.as_ref().expect("checked");
+                    let presenter = self.presenter.as_mut().expect("checked");
+                    let display = self.display.as_ref().expect("checked");
+                    window.pre_present_notify();
                     let _ = display.present_blank(presenter, size.width, size.height, overlay);
                     self.last_size = (width, height);
                     return (Some(Placement::default()), "inspector maximized", false);
                 }
-                match display.present_in(
-                    presenter,
-                    device,
-                    width,
-                    height,
-                    encoding,
-                    vp,
-                    size.width,
-                    size.height,
-                    overlay,
-                ) {
+                let result = {
+                    let window = self.window.as_ref().expect("checked");
+                    let presenter = self.presenter.as_mut().expect("checked");
+                    let display = self.display.as_ref().expect("checked");
+                    window.pre_present_notify();
+                    display.present_in(
+                        presenter,
+                        device,
+                        width,
+                        height,
+                        encoding,
+                        vp,
+                        size.width,
+                        size.height,
+                        overlay,
+                    )
+                };
+                match result {
                     Ok(Some(placement)) => {
+                        self.last_present_error = None;
                         self.last_size = (width, height);
                         return (Some(placement), "presented on the device", false);
                     }
@@ -2220,7 +2261,14 @@ impl<H: WindowHooks> WindowRunner<H> {
                         self.last_size = (width, height);
                         return (None, "window not ready", false);
                     }
-                    Err(error) => eprintln!("present failed: {error}; downloading instead"),
+                    Err(error) => {
+                        if should_download_after_present_error(&error) {
+                            eprintln!("present failed: {error}; downloading instead");
+                        } else {
+                            self.note_present_error("present", &error);
+                            return (None, "window not ready", false);
+                        }
+                    }
                 }
             }
             // Output is host-resident (e.g. constant-folded blank canvas, JIT-routed
@@ -2254,35 +2302,39 @@ impl<H: WindowHooks> WindowRunner<H> {
                 let (w, h) = (image.width(), image.height());
                 let place = entelechy_gpu::present::placement_in(w, h, vp);
                 self.refresh_pen_overlay(size.width, size.height, scale_px, place);
-                let window = self.window.as_ref().expect("checked");
-                let presenter = self.presenter.as_mut().expect("checked");
-                let display = self.display.as_ref().expect("checked");
-                let overlay = Self::overlay(
-                    &self.play,
-                    self.cmd_overlay.as_ref().map(|(_, p)| p),
-                    self.inspector_overlay
-                        .as_ref()
-                        .map(|(_, panel)| InspectorOverlayRef {
-                            panel,
-                            rev: self.inspector_overlay_rev,
-                            dirty_rows: self.inspector_dirty_rows,
-                        }),
-                    self.pen_overlay
-                        .as_ref()
-                        .map(|(_, p)| (p, self.pen_overlay_rev)),
-                );
-                window.pre_present_notify();
-                match display.present_pixels_in(
-                    presenter,
-                    image.pixels(),
-                    w,
-                    h,
-                    vp,
-                    size.width,
-                    size.height,
-                    overlay,
-                ) {
+                let result = {
+                    let window = self.window.as_ref().expect("checked");
+                    let presenter = self.presenter.as_mut().expect("checked");
+                    let display = self.display.as_ref().expect("checked");
+                    let overlay = Self::overlay(
+                        &self.play,
+                        self.cmd_overlay.as_ref().map(|(_, p)| p),
+                        self.inspector_overlay
+                            .as_ref()
+                            .map(|(_, panel)| InspectorOverlayRef {
+                                panel,
+                                rev: self.inspector_overlay_rev,
+                                dirty_rows: self.inspector_dirty_rows,
+                            }),
+                        self.pen_overlay
+                            .as_ref()
+                            .map(|(_, p)| (p, self.pen_overlay_rev)),
+                    );
+                    window.pre_present_notify();
+                    display.present_pixels_in(
+                        presenter,
+                        image.pixels(),
+                        w,
+                        h,
+                        vp,
+                        size.width,
+                        size.height,
+                        overlay,
+                    )
+                };
+                match result {
                     Ok(Some(placement)) => {
+                        self.last_present_error = None;
                         self.last_size = (w, h);
                         return (Some(placement), "uploaded to device presenter", false);
                     }
@@ -2290,7 +2342,10 @@ impl<H: WindowHooks> WindowRunner<H> {
                         self.last_size = (w, h);
                         return (None, "window not ready", false);
                     }
-                    Err(error) => eprintln!("host present failed: {error}"),
+                    Err(error) => {
+                        self.note_present_error("host present", &error);
+                        return (None, "window not ready", false);
+                    }
                 }
             }
             self.refresh_pen_overlay(size.width, size.height, scale_px, Placement::default());
@@ -3859,5 +3914,34 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
         if let Some(window) = &self.window {
             window.request_redraw();
         }
+    }
+}
+
+/// Whether a GPU device presentation error can be recovered by reading the
+/// resident image back to the host and uploading unpacked RGBA pixels.
+/// Swapchain, surface, and device-lost errors share the same faulted GPU
+/// device and must never trigger a GPU download fallback.
+fn should_download_after_present_error(error: &str) -> bool {
+    error.contains("compressed texture") || error.contains("pixel encoding")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_download_after_present_error;
+
+    #[test]
+    fn present_error_download_fallback_only_allows_format_unpacking() {
+        assert!(should_download_after_present_error(
+            "resident compressed texture cannot be presented directly without unpacking"
+        ));
+        assert!(should_download_after_present_error(
+            "pixel encoding `u8` cannot be presented directly on the GPU"
+        ));
+        assert!(!should_download_after_present_error(
+            "no surface texture: Validation"
+        ));
+        assert!(!should_download_after_present_error(
+            "the GPU device was lost (the device said: DX12 TDR)"
+        ));
     }
 }
