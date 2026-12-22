@@ -261,6 +261,26 @@ fn document_change() -> Ty {
             Ty::List(Box::new(edit())),
             "edits of it as it stands",
         ),
+        may(
+            "from_node",
+            Ty::Str,
+            "freeze this live node's Typed Field output directly into a scene-local `.field` asset at `path` (no base64)",
+        ),
+        may(
+            "port",
+            Ty::Str,
+            "output port of `from_node` to freeze (`result` by default)",
+        ),
+        may(
+            "from_output",
+            Ty::Str,
+            "freeze this live scene output's Typed Field into a scene-local `.field` asset at `path`",
+        ),
+        may(
+            "from_input",
+            Ty::Str,
+            "freeze this live scene input's Typed Field (e.g. a decoded table) into a scene-local `.field` asset at `path`",
+        ),
         may("expect", Ty::Str, "its version `document` answered"),
     ])
 }
@@ -628,7 +648,27 @@ pub fn operations() -> Vec<Operation> {
                 may(
                     "path",
                     Ty::Str,
-                    "another document of the scene, from its directory: a `.ent` or `.esn` under it that the scene uses or places, a new one this compose makes it use, a `.replay` naming a scene there, or a declared scene-local text data input",
+                    "another document of the scene, from its directory: a `.ent` or `.esn` under it that the scene uses or places, a new one this compose makes it use, a `.replay` naming a scene there, a declared scene-local text data input, or a `.field` asset paired with `from_node`/`from_output`/`from_input`",
+                ),
+                may(
+                    "from_node",
+                    Ty::Str,
+                    "freeze this live node's Typed Field output directly into a scene-local `.field` asset at `path`",
+                ),
+                may(
+                    "port",
+                    Ty::Str,
+                    "output port of `from_node` to freeze (`result` by default)",
+                ),
+                may(
+                    "from_output",
+                    Ty::Str,
+                    "freeze this live scene output's Typed Field into a scene-local `.field` asset at `path`",
+                ),
+                may(
+                    "from_input",
+                    Ty::Str,
+                    "freeze this live scene input's Typed Field into a scene-local `.field` asset at `path`",
                 ),
                 may(
                     "documents",
@@ -667,6 +707,26 @@ pub fn operations() -> Vec<Operation> {
                     "path",
                     Ty::Str,
                     "another document of the scene, from its directory",
+                ),
+                may(
+                    "from_node",
+                    Ty::Str,
+                    "freeze this live node's Typed Field output directly into a scene-local `.field` asset at `path`",
+                ),
+                may(
+                    "port",
+                    Ty::Str,
+                    "output port of `from_node` to freeze (`result` by default)",
+                ),
+                may(
+                    "from_output",
+                    Ty::Str,
+                    "freeze this live scene output's Typed Field into a scene-local `.field` asset at `path`",
+                ),
+                may(
+                    "from_input",
+                    Ty::Str,
+                    "freeze this live scene input's Typed Field into a scene-local `.field` asset at `path`",
                 ),
                 may(
                     "documents",

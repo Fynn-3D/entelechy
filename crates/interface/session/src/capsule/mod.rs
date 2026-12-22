@@ -456,6 +456,12 @@ pub fn open_verified_capsule_session(
                 Some(&verified.trust.title),
                 fork_opts.store(),
             )?;
+            materialize_fork_fields(
+                kept.as_ref(),
+                &root_scene,
+                &verified.sources,
+                &verified.bundle.inputs,
+            )?;
             fork_opts.scene = Some(root_scene);
             let runtime = Session::runtime_for(backend, clamped)?;
             let mut session = fork_opts.open_over_in(runtime, kept)?;
@@ -516,6 +522,68 @@ pub fn open_verified_capsule_session(
         forked_overlay: false,
         warnings,
     })
+}
+
+#[cfg(feature = "documents")]
+fn materialize_fork_fields(
+    kept: &crate::Kept,
+    root_scene: &std::path::Path,
+    sources: &[(String, String)],
+    bundle_inputs: &[(String, entelechy_kernel::FieldData)],
+) -> Result<(), String> {
+    if bundle_inputs.is_empty() {
+        return Ok(());
+    }
+    let Some(root_dir) = root_scene.parent() else {
+        return Ok(());
+    };
+    for (rel, text) in sources {
+        if !rel.to_ascii_lowercase().ends_with(".esn") {
+            continue;
+        }
+        let Ok(doc) = entelechy_language::parse_document(text) else {
+            continue;
+        };
+        let doc_clean = clean_source_path(rel)?;
+        let doc_dir = std::path::Path::new(&doc_clean)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty());
+        for input in &doc.inputs {
+            let Some(file_lit) = &input.file else {
+                continue;
+            };
+            if !file_lit.value.to_ascii_lowercase().ends_with(".field") {
+                continue;
+            }
+            let joined = match doc_dir {
+                Some(d) => d.join(&file_lit.value),
+                None => PathBuf::from(&file_lit.value),
+            };
+            let rel_field = joined.to_string_lossy().replace('\\', "/");
+            let Ok(clean) = clean_source_path(&rel_field) else {
+                continue;
+            };
+            let dest = root_dir.join(&clean);
+            if crate::Store::kind(kept, &dest).is_some() {
+                continue;
+            }
+            let suffix = format!("/{}", input.name.value);
+            let matched = bundle_inputs
+                .iter()
+                .find(|(name, _)| *name == input.name.value)
+                .or_else(|| {
+                    bundle_inputs
+                        .iter()
+                        .find(|(name, _)| name.ends_with(&suffix))
+                });
+            if let Some((_, data)) = matched {
+                let encoded = entelechy_formats::file::encode_data(data);
+                crate::Store::write(kept, &dest, &encoded)
+                    .map_err(|e| format!("failed to materialize forked field `{clean}`: {e}"))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(feature = "documents")]

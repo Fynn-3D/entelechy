@@ -774,6 +774,244 @@ ${BASE_SCENE.replace("output result <- gradient.result;", "node adj: image.adjus
   }
 }
 
+async function testDataLayerAtomicCreationShadowRepairAndDeltaCache(bin, env) {
+  const { dir, scenePath } = tempScene("data");
+  const client = EntelechyClient.spawn(bin, scenePath, {
+    args: ["--backend", "cpu"],
+    env,
+  });
+
+  try {
+    const csvScene = `struct Swatch { r: Float; g: Float; b: Float; }
+input palette: Rows<Swatch> = "data/palette.csv";
+node draw: kernel {
+    requires { field.read; field.write; }
+    input pal: Rows<Swatch> <- palette;
+    output result: Image;
+    domain = vec2(4, 4);
+    compute {
+        let s = at(pal, 0);
+        return vec4(s.r, s.g, s.b, 1.0);
+    }
+}
+output result <- draw.result;
+`;
+
+    // 1. Atomic creation of `data/palette.csv` + wiring in `scene.esn`.
+    let statefulAlive = false;
+    const sessCache = {
+      docVersions: new Map(),
+      catalogSent: false,
+      catalogCount: 0,
+      seenMentionIds: new Set(),
+    };
+    const createRes = await evolve(client, {
+      intent: "Create data/palette.csv and wire it into scene.esn",
+      sessionCache: sessCache,
+      provider: {
+        name: "mock-data-creator",
+        hasContext: () => statefulAlive,
+        async complete() {
+          statefulAlive = true;
+          return {
+            action: "propose",
+            summary: "Create data/palette.csv and draw from Swatch table",
+            documents: [
+              { path: "data/palette.csv", text: "r,g,b\n0.2,0.4,0.8\n" },
+              { path: "scene.esn", text: csvScene },
+            ],
+          };
+        },
+      },
+    });
+    assert.equal(createRes.ok, true);
+    assert.equal(createRes.promoted, true);
+
+    // 2. Next turn observes `data_inputs` with `unchanged: true` on warm cache,
+    // proposes malformed CSV (line 2), receives numbered `fault_excerpt`, and self-repairs!
+    let attempt = 0;
+    let sawWarmUnchanged = false;
+    let sawFaultExcerpt = false;
+    const repairRes = await evolve(client, {
+      intent: "Update palette color to fiery orange",
+      sessionCache: sessCache,
+      provider: {
+        name: "mock-data-repair",
+        hasContext: () => statefulAlive,
+        async complete({ messages }) {
+          attempt += 1;
+          const payload = JSON.parse(messages[messages.length - 1].content);
+          if (attempt === 1) {
+            const entry = (payload.data_inputs || []).find((d) => d.path === "data/palette.csv");
+            sawWarmUnchanged = Boolean(entry && entry.unchanged === true);
+            return {
+              action: "propose",
+              summary: "Bad CSV row to test shadow gate",
+              path: "data/palette.csv",
+              text: "r,g,b\nwhoops,0.5,0.1\n",
+            };
+          }
+          assert.equal(payload.trial_rejected, true);
+          assert.equal(payload.fault?.line, 2);
+          sawFaultExcerpt =
+            typeof payload.fault_excerpt === "string" &&
+            payload.fault_excerpt.includes(">> L2: whoops,0.5,0.1");
+          return {
+            action: "propose",
+            summary: "Fix CSV row to valid fiery orange",
+            path: "data/palette.csv",
+            text: "r,g,b\n0.95,0.45,0.05\n",
+          };
+        },
+      },
+    });
+    assert.equal(repairRes.ok, true);
+    assert.equal(repairRes.promoted, true);
+    assert.equal(repairRes.attempts, 2);
+    assert.equal(sawWarmUnchanged, true, "warm turn must elide unchanged data/palette.csv");
+    assert.equal(sawFaultExcerpt, true, "malformed CSV must feed numbered L2 fault_excerpt");
+
+    // 3. Resident @agent pure data edit receipt emits `[数据热重载 · ...]`.
+    const mentionState = {
+      seq: 1,
+      mentions: [
+        {
+          id: 1,
+          seq: 1,
+          role: "human",
+          sender: "human",
+          target: "agent",
+          text: "把调色板改成纯绿",
+          status: "pending",
+          stroke_ids: [],
+        },
+      ],
+    };
+    const postedReplies = [];
+    client.attention = async (fields = {}) => {
+      if (fields.intent_id != null) {
+        const m = mentionState.mentions.find((x) => x.id === fields.intent_id);
+        if (m && fields.intent_status) m.status = fields.intent_status;
+        if (fields.reply) {
+          postedReplies.push(fields.reply);
+          mentionState.seq += 1;
+        }
+      }
+      return {
+        seq: mentionState.seq,
+        strokes: [],
+        mentions: mentionState.mentions,
+        pending_mentions: mentionState.mentions.filter((m) => m.status === "pending"),
+      };
+    };
+    const watchRes = await watchMentions(client, {
+      agentName: "agent",
+      maxTurns: 1,
+      watchMs: 10,
+      provider: scriptedProvider([
+        (ctx) => {
+          const entry = (ctx.data_inputs || []).find((d) => d.path === "data/palette.csv");
+          assert.ok(entry && entry.text.includes("0.95,0.45,0.05"), "cold watch must pre-load data_inputs text");
+          return {
+            action: "propose",
+            summary: "已更新调色板为纯绿",
+            path: "data/palette.csv",
+            text: "r,g,b\n0.1,0.9,0.2\n",
+          };
+        },
+      ]),
+    });
+    assert.equal(watchRes.turns, 1);
+    assert.ok(
+      postedReplies.some((r) => r.includes("[数据热重载 ·")),
+      `expected CJK data hot-reload receipt, got: ${JSON.stringify(postedReplies)}`,
+    );
+
+    // 4. Typed Field (.field) atomic freeze (`from_node`) + `field_inputs` x-ray + receipt!
+    const fieldScene = `input baked_img: Grid<Vec4> = "data/baked.field";
+node show: kernel {
+    requires { field.read; field.write; }
+    input src: Grid<Vec4> <- baked_img;
+    output result: Image;
+    compute { return sample(src); }
+}
+output result <- show.result;
+`;
+    const freezeMention = {
+      seq: 2,
+      mentions: [
+        {
+          id: 2,
+          seq: 2,
+          role: "human",
+          sender: "human",
+          target: "agent",
+          text: "把当前 draw 节点烘焙成 data/baked.field",
+          status: "pending",
+          stroke_ids: [],
+        },
+      ],
+    };
+    const freezeReplies = [];
+    client.attention = async (fields = {}) => {
+      if (fields.intent_id != null) {
+        const m = freezeMention.mentions.find((x) => x.id === fields.intent_id);
+        if (m && fields.intent_status) m.status = fields.intent_status;
+        if (fields.reply) {
+          freezeReplies.push(fields.reply);
+          freezeMention.seq += 1;
+        }
+      }
+      return {
+        seq: freezeMention.seq,
+        strokes: [],
+        mentions: freezeMention.mentions,
+        pending_mentions: freezeMention.mentions.filter((m) => m.status === "pending"),
+      };
+    };
+    const freezeWatch = await watchMentions(client, {
+      agentName: "agent",
+      maxTurns: 1,
+      watchMs: 10,
+      provider: scriptedProvider([
+        () => ({
+          action: "propose",
+          summary: "已将 draw 烘焙为 data/baked.field",
+          documents: [
+            { path: "data/baked.field", from_node: "draw", port: "result" },
+            { path: "scene.esn", text: fieldScene },
+          ],
+        }),
+      ]),
+    });
+    assert.equal(freezeWatch.turns, 1);
+    assert.ok(
+      freezeReplies.some((r) => r.includes("[Typed Field 烘焙 ·")),
+      `expected CJK Typed Field bake receipt, got: ${JSON.stringify(freezeReplies)}`,
+    );
+
+    // Next observe exposes `worldContext.field_inputs` with schema, domain, and channel stats.
+    let observedField = null;
+    await evolve(client, {
+      intent: "Check field_inputs metadata",
+      provider: scriptedProvider([
+        (ctx) => {
+          observedField = (ctx.field_inputs || []).find((f) => f.path === "data/baked.field");
+          return { action: "reply", text: "ok" };
+        },
+      ]),
+    });
+    assert.ok(observedField, "worldContext.field_inputs must expose data/baked.field");
+    assert.equal(observedField.loaded, true);
+    assert.equal(observedField.shape, "Grid");
+    assert.deepEqual(observedField.extent, [4, 4, 1]);
+    assert.ok(Array.isArray(observedField.summary));
+  } finally {
+    await client.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   const bin = findBinary();
   const env = {
@@ -791,6 +1029,8 @@ async function main() {
   console.log("ai bridge: live TCP co-creation & zero-pollution rollback ok");
   await testResidentWatchMentionLoop(bin, env);
   console.log("ai bridge: resident --watch @agent mention -> working -> evolve -> reply ok");
+  await testDataLayerAtomicCreationShadowRepairAndDeltaCache(bin, env);
+  console.log("ai bridge: data layer atomic CSV + shadow repair + delta cache + receipt ok");
   console.log("RESULT: ok");
 }
 

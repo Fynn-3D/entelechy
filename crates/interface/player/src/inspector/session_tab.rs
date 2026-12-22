@@ -920,6 +920,8 @@ impl Inspector {
                         pal.accent
                     } else if (is_live_mention && line.starts_with("ok: "))
                         || line.starts_with("published:")
+                        || line.starts_with("loaded:")
+                        || line.starts_with("baked ")
                         || line.starts_with("written:")
                         || line.starts_with("set ")
                         || line.starts_with("opened ")

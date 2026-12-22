@@ -624,6 +624,20 @@ impl Scene {
         readable: &dyn Fn(&Path) -> Result<(), String>,
         granted: &dyn Fn(&entelechy_ir::Validated) -> Result<(), Diagnostic>,
     ) -> Result<(), Diagnostic> {
+        self.check_in_files(store, text, readable, granted)
+            .map(|_| ())
+    }
+
+    /// [`Scene::check_in`], also returning the lowered scene's declared file
+    /// bindings (inputs, fonts, outputs) so a multi-document compose can verify
+    /// newly created text data inputs against the candidate scene.
+    pub fn check_in_files(
+        &self,
+        store: &dyn Store,
+        text: &str,
+        readable: &dyn Fn(&Path) -> Result<(), String>,
+        granted: &dyn Fn(&entelechy_ir::Validated) -> Result<(), Diagnostic>,
+    ) -> Result<entelechy_scene::Files, Diagnostic> {
         let (mut document, lowered, named) = self.lower_in(store, text, readable)?;
         let entelechy_language::Declarations {
             structs,
@@ -650,7 +664,7 @@ impl Scene {
                 .map_err(|error| Diagnostic::from(&error))?;
             granted(&module)?;
         }
-        Ok(())
+        Ok(lowered.files)
     }
 
     /// Reads the root when it or what it reaches changed. With no scene

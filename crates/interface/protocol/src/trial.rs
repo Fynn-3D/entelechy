@@ -441,14 +441,11 @@ fn evaluate_candidate(
     dt: f64,
     opts: &TrialOptions,
 ) -> Result<CandidateOutcome, Json> {
-    let texts: Vec<(std::path::PathBuf, String)> = changes
-        .iter()
-        .map(|c| (c.path.clone(), c.text.clone()))
-        .collect();
+    let (texts, fields) = StagedChange::split_texts_and_fields(changes);
 
     // Gate 1: Compile & load in isolated in-memory shadow session.
     let opened = session
-        .shadow_for_with_snapshot(&texts, snapshot, &base_ctx)
+        .shadow_for_with_snapshot_and_fields(&texts, &fields, snapshot, &base_ctx)
         .map_err(failure)?;
     let entelechy_session::ShadowOpen {
         session: mut shadow,
@@ -460,8 +457,10 @@ fn evaluate_candidate(
             fault["path"] = json!(refusal.path.display().to_string());
             if let Some(change) = changes.iter().find(|c| c.path == refusal.path) {
                 fault["version"] = json!(change.version);
-                if change.edited {
-                    fault["text"] = json!(change.text);
+                if change.edited
+                    && let Some(text) = change.as_text()
+                {
+                    fault["text"] = json!(text);
                 }
             }
             return Ok(CandidateOutcome {
@@ -783,11 +782,8 @@ fn promote_candidate(
     params: Option<&JsonMap<String, Json>>,
     answer: &mut Json,
 ) -> Result<(), Json> {
-    let texts: Vec<(std::path::PathBuf, String)> = changes
-        .iter()
-        .map(|c| (c.path.clone(), c.text.clone()))
-        .collect();
-    let has_docs = !texts.is_empty();
+    let (texts, fields) = StagedChange::split_texts_and_fields(changes);
+    let has_docs = !texts.is_empty() || !fields.is_empty();
     let has_params = params.is_some_and(|m| !m.is_empty());
     if !has_docs && !has_params {
         return Ok(());
@@ -795,7 +791,7 @@ fn promote_candidate(
 
     if has_docs {
         match session
-            .write_documents(&texts)
+            .write_documents_with_fields(&texts, &fields)
             .map_err(|e| failure(e.to_string()))?
         {
             Ok(()) => {
@@ -811,10 +807,16 @@ fn promote_candidate(
                 answer["documents"] = json!(
                     changes
                         .iter()
-                        .map(|c| json!({
-                            "path": c.path.display().to_string(),
-                            "version": document_version(&c.text),
-                        }))
+                        .map(|c| {
+                            let mut item = json!({
+                                "path": session.display_path(&c.path),
+                                "version": c.new_version(),
+                            });
+                            if let crate::create::StagedContent::Field { detail, .. } = &c.content {
+                                item["field"] = json!(detail);
+                            }
+                            item
+                        })
                         .collect::<Vec<_>>()
                 );
             }

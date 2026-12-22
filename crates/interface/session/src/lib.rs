@@ -168,6 +168,19 @@ pub struct OrganInfo {
     pub seeded_ir_modules: usize,
 }
 
+/// One declared scene-local Typed Field (`.field`) input discovered by
+/// [`Session::project_documents`].
+#[cfg(feature = "documents")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectFieldInput {
+    /// Declared scene input name (e.g. `"terrain"`).
+    pub name: String,
+    /// Path relative to the scene directory using forward slashes (e.g. `"data/terrain.field"`).
+    pub relative: String,
+    /// Canonical or resolved path inside the session store.
+    pub path: PathBuf,
+}
+
 /// Complete portable snapshot of the active scene project's documents, local
 /// assets, and any live in-memory `publish`ed Kernels
 /// ([`Session::project_documents`]).
@@ -189,6 +202,8 @@ pub struct ProjectSnapshot {
     pub documents: Vec<ProjectDocument>,
     /// Declared scene-local editable text inputs (e.g. `recipe.txt`, `themes.csv`).
     pub editable_inputs: Vec<ProjectDocument>,
+    /// Declared scene-local binary Typed Field (`.field`) inputs.
+    pub field_inputs: Vec<ProjectFieldInput>,
     /// Local data asset paths relative to the scene directory referenced by
     /// the scene (files or directories inside the project folder).
     pub assets: Vec<String>,

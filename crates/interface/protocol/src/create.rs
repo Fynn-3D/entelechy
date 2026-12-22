@@ -32,9 +32,18 @@ pub(crate) fn compose_with(
     settle: bool,
 ) -> Result<Json, Json> {
     if let Some(draft_field) = request.get("draft") {
-        let has_changes = ["text", "edits", "path", "documents", "expect"]
-            .iter()
-            .any(|k| request.get(k).is_some());
+        let has_changes = [
+            "text",
+            "edits",
+            "path",
+            "documents",
+            "expect",
+            "from_node",
+            "from_output",
+            "from_input",
+        ]
+        .iter()
+        .any(|k| request.get(k).is_some());
         match draft_field {
             Json::Null | Json::Bool(false) => {
                 let cleared = session.clear_compose_draft();
@@ -55,7 +64,12 @@ pub(crate) fn compose_with(
             }
         }
     }
-    if request.get("documents").is_some() || request.get("path").is_some() {
+    if request.get("documents").is_some()
+        || request.get("path").is_some()
+        || request.get("from_node").is_some()
+        || request.get("from_output").is_some()
+        || request.get("from_input").is_some()
+    {
         return compose_documents(session, request, settle);
     }
     let root = session.root().to_path_buf();
@@ -153,20 +167,58 @@ fn attach_draft_error(session: &Session, refused: &mut Json, draft: &ComposeDraf
     refused["draft_documents"] = json!(docs);
 }
 
-/// One resolved document change prepared for `compose` or `trial`.
+/// Payload of one staged change in `compose` or `trial`.
+pub(crate) enum StagedContent {
+    /// UTF-8 document or text data file.
+    Text(String),
+    /// Canonical `.field` Typed Field bytes frozen from a live Host Handle.
+    Field { bytes: Vec<u8>, detail: String },
+}
+
+/// One resolved document or frozen `.field` change prepared for `compose` or `trial`.
 pub(crate) struct StagedChange {
     pub(crate) path: std::path::PathBuf,
-    pub(crate) text: String,
+    pub(crate) content: StagedContent,
     pub(crate) version: String,
     pub(crate) edited: bool,
 }
 
-/// Resolves document changes (`text` / `edits` / `path` / `documents` /
-/// `expect`) against `session` without writing anything to the store.
-/// Returns `Ok(vec![])` only when `allow_empty` is true and none of the
-/// change fields were supplied.
+type StagedTextsAndFields = (Vec<(PathBuf, String)>, Vec<(PathBuf, Vec<u8>)>);
+
+impl StagedChange {
+    pub(crate) fn new_version(&self) -> String {
+        match &self.content {
+            StagedContent::Text(text) => document_version(text),
+            StagedContent::Field { bytes, .. } => document_version_bytes(bytes),
+        }
+    }
+
+    pub(crate) fn as_text(&self) -> Option<&str> {
+        match &self.content {
+            StagedContent::Text(text) => Some(text.as_str()),
+            StagedContent::Field { .. } => None,
+        }
+    }
+
+    pub(crate) fn split_texts_and_fields(changes: &[Self]) -> StagedTextsAndFields {
+        let mut texts = Vec::new();
+        let mut fields = Vec::new();
+        for c in changes {
+            match &c.content {
+                StagedContent::Text(text) => texts.push((c.path.clone(), text.clone())),
+                StagedContent::Field { bytes, .. } => fields.push((c.path.clone(), bytes.clone())),
+            }
+        }
+        (texts, fields)
+    }
+}
+
+/// Resolves document changes (`text` / `edits` / `from_node` / `from_output` /
+/// `from_input` / `path` / `documents` / `expect`) against `session` without
+/// writing anything to the store. Returns `Ok(vec![])` only when `allow_empty`
+/// is true and none of the change fields were supplied.
 pub(crate) fn resolve_changes(
-    session: &Session,
+    session: &mut Session,
     request: &Request,
     allow_empty: bool,
 ) -> Result<Vec<StagedChange>, Json> {
@@ -176,7 +228,7 @@ pub(crate) fn resolve_changes(
 /// Resolves document changes from any JSON object (top-level request or one
 /// speculative `trial` branch) against `session` without writing to the store.
 pub(crate) fn resolve_changes_from_value(
-    session: &Session,
+    session: &mut Session,
     value: &Json,
     allow_empty: bool,
 ) -> Result<Vec<StagedChange>, Json> {
@@ -193,14 +245,23 @@ pub(crate) fn resolve_changes_from_value(
 /// multi-document `compose` can retain valid candidate files in its draft even
 /// when one sibling document's `edits` fail.
 fn resolve_changes_partial(
-    session: &Session,
+    session: &mut Session,
     value: &Json,
     allow_empty: bool,
     draft_base: Option<&BTreeMap<PathBuf, DraftDocument>>,
 ) -> (Vec<StagedChange>, Option<Json>) {
-    let has_any = ["text", "edits", "path", "documents", "expect"]
-        .iter()
-        .any(|k| value.get(*k).is_some());
+    let has_any = [
+        "text",
+        "edits",
+        "path",
+        "documents",
+        "expect",
+        "from_node",
+        "from_output",
+        "from_input",
+    ]
+    .iter()
+    .any(|k| value.get(*k).is_some());
     if !has_any && allow_empty {
         return (Vec::new(), None);
     }
@@ -211,9 +272,18 @@ fn resolve_changes_partial(
         .unwrap_or_else(|| session.root().to_path_buf());
     let items: Vec<&serde_json::Map<String, Json>> = match value.get("documents") {
         Some(documents) => {
-            if ["path", "text", "edits", "expect"]
-                .iter()
-                .any(|key| value.get(*key).is_some())
+            if [
+                "path",
+                "text",
+                "edits",
+                "expect",
+                "from_node",
+                "port",
+                "from_output",
+                "from_input",
+            ]
+            .iter()
+            .any(|key| value.get(*key).is_some())
             {
                 return (
                     Vec::new(),
@@ -251,6 +321,20 @@ fn resolve_changes_partial(
             None => return (Vec::new(), Some(failure("a request is an object"))),
         },
     };
+    let root_canon = session
+        .composable(session.root())
+        .unwrap_or_else(|_| session.root().to_path_buf());
+    let batch_touches_scene = items.iter().any(|item| match item.get("path") {
+        None => true,
+        Some(Json::String(path)) => {
+            session
+                .composable(std::path::Path::new(path))
+                .ok()
+                .as_deref()
+                == Some(root_canon.as_path())
+        }
+        Some(_) => false,
+    }) || draft_base.is_some_and(|draft| draft.contains_key(&root_canon));
     let mut changes = Vec::new();
     let mut first_err: Option<Json> = None;
     for item in items {
@@ -269,7 +353,57 @@ fn resolve_changes_partial(
                 continue;
             }
         };
-        let (path, current) = match session.composed_document(&named) {
+        let from_node = item.get("from_node").and_then(Json::as_str);
+        let from_output = item.get("from_output").and_then(Json::as_str);
+        let from_input = item.get("from_input").and_then(Json::as_str);
+        let freeze_sources = usize::from(from_node.is_some())
+            + usize::from(from_output.is_some())
+            + usize::from(from_input.is_some());
+        if freeze_sources > 0 {
+            if freeze_sources > 1 || item.get("text").is_some() || item.get("edits").is_some() {
+                fail(failure(
+                    "a frozen `.field` entry takes exactly one of `from_node`, `from_output`, or `from_input` (and no `text`/`edits`)",
+                ));
+                continue;
+            }
+            if item.get("path").is_none() {
+                fail(failure(
+                    "freezing a Typed Field requires `path` ending in `.field` (e.g. `\"data/map.field\"`)",
+                ));
+                continue;
+            }
+            let path = match session.composable_field_path(&named) {
+                Ok(p) => p,
+                Err(why) => {
+                    let mut refused = failure(why);
+                    refused["path"] = json!(session.display_path(&named));
+                    refused["written"] = json!(false);
+                    fail(refused);
+                    continue;
+                }
+            };
+            let port = item.get("port").and_then(Json::as_str);
+            let (bytes, detail) =
+                match session.encode_live_field(from_node, port, from_output, from_input) {
+                    Ok(encoded) => encoded,
+                    Err(why) => {
+                        let mut refused = failure(why);
+                        refused["path"] = json!(session.display_path(&path));
+                        refused["written"] = json!(false);
+                        fail(refused);
+                        continue;
+                    }
+                };
+            changes.push(StagedChange {
+                path,
+                content: StagedContent::Field { bytes, detail },
+                version: String::new(),
+                edited: false,
+            });
+            continue;
+        }
+        let (path, current) = match session.composed_document_in_batch(&named, batch_touches_scene)
+        {
             Ok(found) => found,
             Err(why) => {
                 let mut refused = failure(why);
@@ -361,7 +495,7 @@ fn resolve_changes_partial(
         };
         changes.push(StagedChange {
             path,
-            text,
+            content: StagedContent::Text(text),
             version,
             edited: item.get("edits").is_some(),
         });
@@ -417,14 +551,16 @@ fn compose_documents(session: &mut Session, request: &Request, settle: bool) -> 
         let mut staged: BTreeMap<PathBuf, DraftDocument> =
             draft_base.map(|d| d.documents).unwrap_or_default();
         for change in &resolved {
-            staged.insert(
-                change.path.clone(),
-                DraftDocument {
-                    path: change.path.clone(),
-                    text: change.text.clone(),
-                    base_version: change.version.clone(),
-                },
-            );
+            if let Some(text) = change.as_text() {
+                staged.insert(
+                    change.path.clone(),
+                    DraftDocument {
+                        path: change.path.clone(),
+                        text: text.to_owned(),
+                        base_version: change.version.clone(),
+                    },
+                );
+            }
         }
         if !staged.is_empty()
             && (resuming || resolved.len() > 1 || request.get("documents").is_some())
@@ -437,18 +573,27 @@ fn compose_documents(session: &mut Session, request: &Request, settle: bool) -> 
 
     // Merge staged draft documents with the newly resolved patches while
     // guarding against concurrent external modifications to untouched draft files.
+    let root_canon = session
+        .composable(session.root())
+        .unwrap_or_else(|_| session.root().to_path_buf());
+    let merged_touches_scene = resolved.iter().any(|c| c.path == root_canon)
+        || draft_base
+            .as_ref()
+            .is_some_and(|d| d.documents.contains_key(&root_canon));
     let mut merged: Vec<StagedChange> = Vec::new();
     if let Some(draft) = &draft_base {
         for (path, doc) in &draft.documents {
             if resolved.iter().any(|c| c.path == *path) {
                 continue;
             }
-            let (_, current) = session.composed_document(path).map_err(|why| {
-                let mut refused = failure(why);
-                refused["path"] = json!(session.display_path(path));
-                refused["written"] = json!(false);
-                refused
-            })?;
+            let (_, current) = session
+                .composed_document_in_batch(path, merged_touches_scene)
+                .map_err(|why| {
+                    let mut refused = failure(why);
+                    refused["path"] = json!(session.display_path(path));
+                    refused["written"] = json!(false);
+                    refused
+                })?;
             let current_ver = current.as_deref().map(document_version).unwrap_or_default();
             if current_ver != doc.base_version {
                 let mut refused = failure(format!(
@@ -473,7 +618,7 @@ fn compose_documents(session: &mut Session, request: &Request, settle: bool) -> 
             }
             merged.push(StagedChange {
                 path: path.clone(),
-                text: doc.text.clone(),
+                content: StagedContent::Text(doc.text.clone()),
                 version: doc.base_version.clone(),
                 edited: false,
             });
@@ -484,12 +629,9 @@ fn compose_documents(session: &mut Session, request: &Request, settle: bool) -> 
         return Err(failure("`compose` has no documents to write"));
     }
 
-    let texts: Vec<(PathBuf, String)> = merged
-        .iter()
-        .map(|c| (c.path.clone(), c.text.clone()))
-        .collect();
+    let (texts, fields) = StagedChange::split_texts_and_fields(&merged);
     if let Err(refusal) = session
-        .write_documents(&texts)
+        .write_documents_with_fields(&texts, &fields)
         .map_err(|e| failure(e.to_string()))?
     {
         let mut refused = diagnostic_json(&refusal.diagnostic);
@@ -497,20 +639,24 @@ fn compose_documents(session: &mut Session, request: &Request, settle: bool) -> 
         refused["written"] = json!(false);
         if let Some(change) = merged.iter().find(|c| c.path == refusal.path) {
             refused["version"] = json!(change.version);
-            if change.edited {
-                refused["text"] = json!(change.text);
+            if change.edited
+                && let Some(text) = change.as_text()
+            {
+                refused["text"] = json!(text);
             }
         }
         let mut staged = BTreeMap::new();
         for change in &merged {
-            staged.insert(
-                change.path.clone(),
-                DraftDocument {
-                    path: change.path.clone(),
-                    text: change.text.clone(),
-                    base_version: change.version.clone(),
-                },
-            );
+            if let Some(text) = change.as_text() {
+                staged.insert(
+                    change.path.clone(),
+                    DraftDocument {
+                        path: change.path.clone(),
+                        text: text.to_owned(),
+                        base_version: change.version.clone(),
+                    },
+                );
+            }
         }
         if let Some(saved) = session.set_compose_draft(staged) {
             attach_draft_error(session, &mut refused, &saved);
@@ -534,7 +680,13 @@ fn compose_documents(session: &mut Session, request: &Request, settle: bool) -> 
         "version": scene,
         "path": root,
         "written": true,
-        "documents": merged.iter().map(|c| json!({ "path": session.display_path(&c.path), "version": document_version(&c.text) })).collect::<Vec<_>>(),
+        "documents": merged.iter().map(|c| {
+            let mut item = json!({ "path": session.display_path(&c.path), "version": c.new_version() });
+            if let StagedContent::Field { detail, .. } = &c.content {
+                item["field"] = json!(detail);
+            }
+            item
+        }).collect::<Vec<_>>(),
     });
     if reset_applied {
         out["reset"] = json!(true);
@@ -679,6 +831,16 @@ fn edits_from_json(edits: &Json) -> Result<Vec<entelechy_scene::edit::Edit>, Jso
 /// ([`entelechy_session::history::digest`]), stable across builds and platforms.
 pub(crate) fn document_version(text: &str) -> String {
     format!("{:016x}", entelechy_session::history::digest(text))
+}
+
+/// Stable 64-bit content version digest for binary `.field` assets.
+pub(crate) fn document_version_bytes(bytes: &[u8]) -> String {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{hash:016x}")
 }
 
 /// Reads again what changed on disk.

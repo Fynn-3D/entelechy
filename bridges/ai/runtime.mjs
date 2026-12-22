@@ -19,7 +19,7 @@ You evolve a live Entelechy scene (.esn graph + .ent Kernels) through structured
 Core Entelechy rules:
 1. Reuse existing capabilities from the catalog ("use \\"<pkg>.entpkg\\";" or "node x: graph \\"<pkg>.entpkg/graphs/g.esn\\" { ... }") before writing new Kernels.
 2. Never invent language keywords or builtins. Every Kernel declares explicit "requires { ... }", typed inputs/params/outputs, and a bounded body.
-3. Fast 1-turn execution: all small local .ent/.esn files are ALREADY provided in \`local_documents\` (unchanged files already in your session history appear as \`{"path": ..., "unchanged": true}\`; call \`inspect\` only if you need to re-read one or inspect a builtin). Prefer answering in ONE turn: emit \`reply\` for questions, \`param\` for live parameter tweaks, or \`propose\` directly when editing Kernels/scene. Only call \`search\` when you need package entry signatures not yet listed.
+3. Fast 1-turn execution: all small local .ent/.esn files are ALREADY provided in \`local_documents\` and declared scene-local text data tables (.csv/.json/.txt) in \`data_inputs\` (unchanged files already in your session history appear as \`{"path": ..., "unchanged": true}\`; call \`inspect\` only if you need to re-read one or inspect a builtin). Prefer answering in ONE turn: emit \`reply\` for questions, \`param\` for live parameter tweaks, or \`propose\` directly when editing Kernels, scene, or data tables. Only call \`search\` when you need package entry signatures not yet listed.
 4. Every proposed change is verified inside an isolated in-memory shadow session via the protocol's \`trial\` operation before it ever touches disk or the live world.
 
 Entelechy .ent / .esn compact reference:
@@ -28,6 +28,8 @@ Entelechy .ent / .esn compact reference:
 - Builtins: coord() -> Vec2, icoord() -> Vec2 (integer cell coords), size() -> Vec2, time() -> Float, dt() -> Float, pointer() -> Vec2, pointer_down() -> Bool, sample(img) -> Vec4, at(field, pos), at_linear(field, pos), int(x) -> Int, float(x) -> Float.
 - Math & bits: abs, min, max, clamp, mix, step, smoothstep, floor, ceil, fract, mod, sin, cos, atan2, sqrt, exp, pow, dot, length, normalize; integer bitwise operators are & | ^ << >> >>> (not function names).
 - Control flow: immutable let x = ...; expression if cond { a } else { b } (NO ?: ternary!); match i { 0 => a, _ => b }; bounded loop N with acc = init { next } (or loop N with acc = init until done { next }). No for/while/let mut/recursion; avoid NaN/Inf/div-by-zero.
+- Data layer (.csv / .json / .txt): separate tunable tables/configs from Kernel law via scene inputs: \`input mobs: Rows<MobSpec> = "data/mobs.csv";\` (CSV headers or JSON object keys match struct fields by name; vector lanes use \`.x/.y/.z/.w\`), or \`input txt: Rows<Int> = bytes "data/levels.txt";\`. Create brand-new \`data/*.csv\`, \`data/*.json\`, or \`data/*.txt\` files atomically alongside \`scene.esn\` in \`propose.documents\`. Editing already-declared data files alone hot-reloads immediately with zero Kernel recompile. Author \`tests/*.replay\` only when the human asks for regression tests or locks final behavior.
+- Typed Field assets (.field): Entelechy's native zero-copy binary tensor/table format. Declared \`.field\` inputs appear in \`field_inputs\` with schema, domain, and channel stats (never raw binary). Never write raw text for \`.field\`; to freeze/bake any live node/output/input into a scene-local \`.field\` asset and wire it atomically in ONE \`propose.documents\` call, emit \`{"path": "data/map.field", "from_node": "gen", "port": "result"}\` (or \`from_output\` / \`from_input\`) alongside \`{"text": "...updated scene.esn declaring input map: Grid<Float> = \\"data/map.field\\";..."}\`.
 
 Reply with ONE JSON object matching one of these actions:
 
@@ -59,7 +61,7 @@ Reply with ONE JSON object matching one of these actions:
   "documents": null,
   "reset": null
 }
-Note: for multi-file changes (such as adding/editing a local .ent Kernel file and wiring it in scene.esn), use "documents": [{"path": "kernels/foo.ent", "text": "..."}, {"text": "...root scene.esn..."}]. If you resize a \`<~\` state node's domain/element count or change its initial layout, set \`"reset": "node_name"\` (or \`true\`) so live \`<~\` state re-initializes from the new initial source.
+Note: for multi-file changes (such as adding/editing a local .ent Kernel or data/*.csv|json|txt file and wiring it in scene.esn), use "documents": [{"path": "data/mobs.csv", "text": "..."}, {"text": "...root scene.esn..."}]. If you resize a \`<~\` state node's domain/element count or change its initial layout, set \`"reset": "node_name"\` (or \`true\`) so live \`<~\` state re-initializes from the new initial source.
 
 4) Accept a shadow-verified visual preview (ONLY when prompted with \`visual_review_needed: true\`):
 {
@@ -200,6 +202,19 @@ function sanitizeDocEntry(raw, docCtx) {
   const clean = {};
   const normPath = normalizeRelPath(raw.path, docCtx?.rootAbs, docCtx?.rootRel);
   if (normPath) clean.path = normPath;
+  const fromNode = typeof raw.from_node === "string" && raw.from_node.trim() ? raw.from_node.trim() : null;
+  const fromOutput = typeof raw.from_output === "string" && raw.from_output.trim() ? raw.from_output.trim() : null;
+  const fromInput = typeof raw.from_input === "string" && raw.from_input.trim() ? raw.from_input.trim() : null;
+  if (fromNode || fromOutput || fromInput) {
+    if (!clean.path) return null;
+    if (fromNode) clean.from_node = fromNode;
+    else if (fromOutput) clean.from_output = fromOutput;
+    else if (fromInput) clean.from_input = fromInput;
+    if (typeof raw.port === "string" && raw.port.trim()) {
+      clean.port = raw.port.trim();
+    }
+    return clean;
+  }
   const text =
     typeof raw.text === "string"
       ? raw.text
@@ -262,8 +277,12 @@ export function buildTrialRequest(proposal, gates, commit, docCtx = null) {
     const clean = sanitizeDocEntry(proposal, docCtx);
     if (clean) {
       if (clean.path != null) req.path = clean.path;
-      if (clean.text != null) req.text = clean.text;
+      if (clean.from_node != null) req.from_node = clean.from_node;
+      else if (clean.from_output != null) req.from_output = clean.from_output;
+      else if (clean.from_input != null) req.from_input = clean.from_input;
+      else if (clean.text != null) req.text = clean.text;
       else if (clean.edits != null) req.edits = clean.edits;
+      if (clean.port != null) req.port = clean.port;
       if (clean.expect != null) req.expect = clean.expect;
     }
   }
@@ -271,7 +290,11 @@ export function buildTrialRequest(proposal, gates, commit, docCtx = null) {
 }
 
 function extractFaultExcerpt(proposal, fault, docCtx) {
-  const lineNo = Number(fault?.line);
+  let lineNo = Number(fault?.line);
+  if (!Number.isInteger(lineNo) || lineNo < 1) {
+    const m = String(fault?.message || "").match(/\bline\s+(\d+)\b/i);
+    lineNo = m ? Number(m[1]) : NaN;
+  }
   if (!Number.isInteger(lineNo) || lineNo < 1) return null;
   const faultPath = normalizeRelPath(fault?.path, docCtx?.rootAbs, docCtx?.rootRel);
   const relRoot = (docCtx?.rootRel || "scene.esn").replace(/\\/g, "/");
@@ -433,6 +456,54 @@ export async function evolve(
       knownVersions.set(normRootRel, docSnap.version);
     }
   }
+  const dataInputs = [];
+  if (Array.isArray(docSnap?.editable_inputs) && docSnap.editable_inputs.length > 0) {
+    const MAX_DATA_FILES = 8;
+    const MAX_DATA_BYTES = 24_000;
+    let totalDataBytes = 0;
+    for (const d of docSnap.editable_inputs) {
+      if (!d?.path) continue;
+      const normP = d.path.replace(/\\/g, "/");
+      docFileSet.add(normP);
+      if (d.version) knownVersions.set(normP, d.version);
+      const dataUnchanged =
+        hasPriorContext &&
+        Boolean(d.version) &&
+        sessionCache.docVersions.get(normP) === d.version;
+      if (dataUnchanged) {
+        dataInputs.push({ path: normP, version: d.version, unchanged: true });
+        continue;
+      }
+      const txt = typeof d.text === "string" ? d.text : "";
+      if (
+        dataInputs.length < MAX_DATA_FILES &&
+        totalDataBytes + txt.length <= MAX_DATA_BYTES
+      ) {
+        dataInputs.push({ path: normP, version: d.version, text: txt });
+        totalDataBytes += txt.length;
+      }
+    }
+  }
+  const fieldInputs = [];
+  if (Array.isArray(docSnap?.field_inputs) && docSnap.field_inputs.length > 0) {
+    for (const f of docSnap.field_inputs.slice(0, 16)) {
+      if (!f?.path) continue;
+      const normP = f.path.replace(/\\/g, "/");
+      docFileSet.add(normP);
+      fieldInputs.push({
+        name: f.name,
+        path: normP,
+        loaded: Boolean(f.loaded),
+        ...(f.shape ? { shape: f.shape } : {}),
+        ...(f.extent ? { extent: f.extent } : {}),
+        ...(f.count != null ? { count: f.count } : {}),
+        ...(f.layout ? { layout: f.layout } : {}),
+        ...(f.bytes != null ? { bytes: f.bytes } : {}),
+        ...(f.nonfinite != null ? { nonfinite: f.nonfinite } : {}),
+        ...(Array.isArray(f.summary) ? { summary: f.summary } : {}),
+      });
+    }
+  }
   const docCtx = { rootAbs, rootRel, knownVersions };
   const localFiles = [...docFileSet].sort();
   const {
@@ -445,6 +516,8 @@ export async function evolve(
   onEvent({
     stage: "observed",
     docs: localDocuments.length + 1,
+    data_inputs: dataInputs.length,
+    field_inputs: fieldInputs.length,
     frame_ms: typeof lastFrame?.frame_ms === "number" ? lastFrame.frame_ms : null,
   });
 
@@ -528,6 +601,8 @@ export async function evolve(
     },
     local_files: localFiles,
     ...(localDocuments.length ? { local_documents: localDocuments } : {}),
+    ...(dataInputs.length ? { data_inputs: dataInputs } : {}),
+    ...(fieldInputs.length ? { field_inputs: fieldInputs } : {}),
     document,
     graph: graph
       ? {
@@ -1242,7 +1317,9 @@ export async function watchMentions(
           return renderWorkbench("thinking: observing scene & graph...");
         case "observed": {
           const ms = typeof ev.frame_ms === "number" ? ` · ${ev.frame_ms.toFixed(2)}ms` : "";
-          addMilestone(`ok: observed ${ev.docs ?? 1} doc(s)${ms}`);
+          const dataPart = ev.data_inputs > 0 ? `, ${ev.data_inputs} data` : "";
+          const fieldPart = ev.field_inputs > 0 ? `, ${ev.field_inputs} field` : "";
+          addMilestone(`ok: observed ${ev.docs ?? 1} doc(s)${dataPart}${fieldPart}${ms}`);
           return renderWorkbench("thinking: planning...");
         }
         case "catalog":
@@ -1482,8 +1559,29 @@ export async function watchMentions(
               ? `${res.trial.frame_ms.toFixed(2)}ms`
               : null;
           const summary = res.summary || (res.promoted ? "Updated live scene." : "Verified in shadow.");
+          const hasField = docs.some((d) => /\.field$/i.test(d));
+          const isDataOnly =
+            docs.length > 0 && docs.every((d) => !/\.(ent|esn|replay)$/i.test(d));
           const receiptParts = [];
-          if (res.promoted) receiptParts.push(isCjk ? "热替换" : "hot-swapped");
+          if (res.promoted) {
+            receiptParts.push(
+              hasField && !isDataOnly
+                ? isCjk
+                  ? "Typed Field 烘焙"
+                  : "field baked"
+                : hasField && isDataOnly
+                  ? isCjk
+                    ? "Typed Field 热重载"
+                    : "field hot-reloaded"
+                  : isDataOnly
+                    ? isCjk
+                      ? "数据热重载"
+                      : "data hot-reloaded"
+                    : isCjk
+                      ? "热替换"
+                      : "hot-swapped",
+            );
+          }
           if (docs.length) receiptParts.push(docs.join(", "));
           if (ms) receiptParts.push(ms);
           reply = receiptParts.length

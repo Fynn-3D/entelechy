@@ -522,7 +522,7 @@ pub(crate) fn graph(session: &Session) -> Result<Json, Json> {
 /// remembers from a change that loaded it; with `path`, the document of
 /// the scene there (from the scene's directory), as a compose names it;
 /// with `list` or `all`, every project document under the scene directory.
-pub(crate) fn document(session: &Session, request: &Request) -> Result<Json, Json> {
+pub(crate) fn document(session: &mut Session, request: &Request) -> Result<Json, Json> {
     let list = request.get("list").and_then(Json::as_bool) == Some(true);
     let all = request.get("all").and_then(Json::as_bool) == Some(true);
     if list || all {
@@ -593,12 +593,55 @@ pub(crate) fn document(session: &Session, request: &Request) -> Result<Json, Jso
                 item
             })
             .collect();
+        let field_inputs: Vec<Json> = snap
+            .field_inputs
+            .iter()
+            .map(|f| {
+                let mut item = json!({
+                    "name": f.name,
+                    "path": f.relative,
+                    "loaded": false,
+                });
+                if let Some(handle) = session.external(&f.name)
+                    && let (Ok(schema), Ok(domain)) = (
+                        session.runtime().host().schema(handle).cloned(),
+                        session.runtime().host().domain(handle),
+                    )
+                {
+                    let bytes = session
+                        .runtime()
+                        .host()
+                        .field_bytes(handle)
+                        .map(|b| b.host.max(b.device))
+                        .unwrap_or(0);
+                    item["loaded"] = json!(true);
+                    item["shape"] = json!(domain.shape().to_string());
+                    item["extent"] = json!([domain.width(), domain.height(), domain.depth()]);
+                    item["count"] = json!(domain.count());
+                    item["schema"] = json!(schema.to_string());
+                    item["layout"] = json!(schema.describe());
+                    item["bytes"] = json!(bytes);
+                    // Attach compact channel stats for host-resident or small/medium fields
+                    // without stalling on huge GPU-only textures.
+                    let cheap_summary = all
+                        && (session.runtime().host().data(handle).is_ok()
+                            || domain.count() <= 65_536);
+                    if cheap_summary && let Ok(stats) = crate::fields::field_stats(session, handle)
+                    {
+                        item["nonfinite"] = json!(stats.nonfinite);
+                        item["summary"] = json!(stats.summary);
+                    }
+                }
+                item
+            })
+            .collect();
         let mut out = json!({
             "root": snap.root.display().to_string(),
             "root_relative": snap.root_relative,
             "memory_backed": snap.memory_backed,
             "documents": docs,
             "editable_inputs": editable_inputs,
+            "field_inputs": field_inputs,
             "assets": snap.assets,
             "in_memory_kernels": in_memory,
         });

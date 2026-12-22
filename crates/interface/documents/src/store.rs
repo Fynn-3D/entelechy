@@ -1798,6 +1798,16 @@ pub struct Overlay<'a> {
 impl<'a> Overlay<'a> {
     /// `base` seen through `texts`.
     pub fn new(base: &'a dyn Store, texts: &[(PathBuf, String)]) -> Self {
+        Self::new_with_bytes(base, texts, &[])
+    }
+
+    /// `base` seen through `texts` and binary `files` (such as staged `.field`
+    /// assets checked atomically alongside a scene edit).
+    pub fn new_with_bytes(
+        base: &'a dyn Store,
+        texts: &[(PathBuf, String)],
+        files: &[(PathBuf, Vec<u8>)],
+    ) -> Self {
         let mut overlay = Self {
             base,
             texts: BTreeMap::new(),
@@ -1807,6 +1817,12 @@ impl<'a> Overlay<'a> {
             overlay
                 .texts
                 .insert(at, (text.as_bytes().to_vec(), crate::history::digest(text)));
+        }
+        for (path, bytes) in files {
+            let at = overlay.landed(path);
+            overlay
+                .texts
+                .insert(at, (bytes.clone(), digest_bytes(bytes)));
         }
         overlay
     }
@@ -1818,6 +1834,16 @@ impl<'a> Overlay<'a> {
     fn held(&self, path: &Path) -> Option<&(Vec<u8>, u64)> {
         self.texts.get(&self.landed(path))
     }
+}
+
+#[cfg(feature = "documents")]
+fn digest_bytes(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
 }
 
 #[cfg(feature = "documents")]

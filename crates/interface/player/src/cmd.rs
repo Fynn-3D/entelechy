@@ -60,6 +60,16 @@ const COMMANDS: &[CommandSpec] = &[
         summary: "show Host, GPU, and Multiverse CoW memory map",
     },
     CommandSpec {
+        name: "data",
+        usage: "data [path|node]",
+        summary: "list or preview scene CSV/JSON/TXT and Typed Field (.field) data",
+    },
+    CommandSpec {
+        name: "bake",
+        usage: "bake <node[.port]> [data/name.field]",
+        summary: "freeze a live node's Typed Field output into a scene-local .field asset",
+    },
+    CommandSpec {
         name: "pause",
         usage: "pause",
         summary: "toggle scene clock pause (f8)",
@@ -1555,6 +1565,68 @@ impl CommandPalette {
                     })
                     .collect()
             }
+            "data" if prefix_tokens.len() == 1 => {
+                #[cfg(feature = "documents")]
+                {
+                    let mut out = Vec::new();
+                    if let Ok(snap) = session.project_documents(false) {
+                        for doc in &snap.editable_inputs {
+                            if doc.relative.to_ascii_lowercase().contains(&needle) {
+                                let lines = doc.text.lines().count();
+                                out.push(PaletteRow {
+                                    primary: format!("data {}", doc.relative),
+                                    detail: format!(
+                                        "{lines} lines · {}",
+                                        format_bytes(doc.text.len() as u64)
+                                    ),
+                                    completion: Some(format!("data {}", doc.relative)),
+                                    quick_exec: Some(format!("data {}", doc.relative)),
+                                    active: false,
+                                });
+                            }
+                        }
+                        for f in &snap.field_inputs {
+                            if f.relative.to_ascii_lowercase().contains(&needle)
+                                || f.name.to_ascii_lowercase().contains(&needle)
+                            {
+                                let detail = describe_external_field(session, &f.name)
+                                    .unwrap_or_else(|| format!("input {} · .field", f.name));
+                                out.push(PaletteRow {
+                                    primary: format!("data {}", f.relative),
+                                    detail,
+                                    completion: Some(format!("data {}", f.relative)),
+                                    quick_exec: Some(format!("data {}", f.relative)),
+                                    active: false,
+                                });
+                            }
+                        }
+                    }
+                    out
+                }
+                #[cfg(not(feature = "documents"))]
+                {
+                    Vec::new()
+                }
+            }
+            "bake" if prefix_tokens.len() == 1 => {
+                let mut out = Vec::new();
+                if let Some(graph) = session.graph() {
+                    for node in &graph.nodes {
+                        let id = node.id.to_string();
+                        if id.to_ascii_lowercase().contains(&needle) {
+                            let target = format!("data/{}.field", id.replace('/', "_"));
+                            out.push(PaletteRow {
+                                primary: format!("bake {id} {target}"),
+                                detail: format!("{} · freeze Typed Field", node.kernel),
+                                completion: Some(format!("bake {id} {target}")),
+                                quick_exec: Some(format!("bake {id} {target}")),
+                                active: false,
+                            });
+                        }
+                    }
+                }
+                out
+            }
             "help" if prefix_tokens.len() == 1 => COMMANDS
                 .iter()
                 .filter(|s| s.name.starts_with(&needle) || s.summary.contains(&needle))
@@ -1742,6 +1814,8 @@ impl CommandPalette {
             "drop" | "rm" => self.cmd_drop(args, session),
             "save" => self.cmd_save(args, session),
             "param" => self.cmd_param(args, session),
+            "data" => self.cmd_data(args, session),
+            "bake" => self.cmd_bake(args, session),
             "mem" | "memory" => self.cmd_mem(session),
             "open" => {
                 let path = args.join(" ");
@@ -2581,6 +2655,229 @@ impl CommandPalette {
         Ok(DispatchResult::Done(format!("param {name} = {val}")))
     }
 
+    #[cfg(feature = "documents")]
+    fn cmd_data(&self, args: &[String], session: &mut Session) -> Result<DispatchResult, String> {
+        let snap = session.project_documents(false)?;
+        if args.is_empty() {
+            let mut rows = Vec::new();
+            for doc in &snap.editable_inputs {
+                let line_count = doc.text.lines().count();
+                rows.push(PaletteRow {
+                    primary: doc.relative.clone(),
+                    detail: format!(
+                        "{line_count} lines · {}",
+                        format_bytes(doc.text.len() as u64)
+                    ),
+                    completion: Some(format!("data {}", doc.relative)),
+                    quick_exec: Some(format!("data {}", doc.relative)),
+                    active: true,
+                });
+            }
+            for f in &snap.field_inputs {
+                let detail = describe_external_field(session, &f.name)
+                    .unwrap_or_else(|| format!("input {} · .field (not loaded)", f.name));
+                rows.push(PaletteRow {
+                    primary: f.relative.clone(),
+                    detail,
+                    completion: Some(format!("data {}", f.relative)),
+                    quick_exec: Some(format!("data {}", f.relative)),
+                    active: true,
+                });
+            }
+            for asset in &snap.assets {
+                if snap.editable_inputs.iter().any(|d| d.relative == *asset)
+                    || snap.field_inputs.iter().any(|f| f.relative == *asset)
+                {
+                    continue;
+                }
+                rows.push(PaletteRow {
+                    primary: asset.clone(),
+                    detail: "asset (read-only)".to_owned(),
+                    completion: None,
+                    quick_exec: None,
+                    active: false,
+                });
+            }
+            let banner = if rows.is_empty() {
+                "no declared data inputs (use input tbl: Rows<T> = \"data/tbl.csv\"; or \".field\"; or `data <node>`)"
+                    .to_owned()
+            } else {
+                format!(
+                    "{} text · {} .field · {} total asset(s)",
+                    snap.editable_inputs.len(),
+                    snap.field_inputs.len(),
+                    rows.len()
+                )
+            };
+            return Ok(DispatchResult::Inspect { banner, rows });
+        }
+        let query = args.join(" ").replace('\\', "/");
+        let query_low = query.trim().to_ascii_lowercase();
+
+        // 1. Match editable text data inputs (`.csv` / `.json` / `.txt`).
+        let found_text = snap
+            .editable_inputs
+            .iter()
+            .find(|d| d.relative.eq_ignore_ascii_case(&query_low))
+            .or_else(|| {
+                snap.editable_inputs
+                    .iter()
+                    .find(|d| d.relative.to_ascii_lowercase().ends_with(&query_low))
+            })
+            .or_else(|| {
+                snap.editable_inputs
+                    .iter()
+                    .find(|d| d.relative.to_ascii_lowercase().contains(&query_low))
+            });
+        if let Some(doc) = found_text {
+            const MAX_PREVIEW_LINES: usize = 32;
+            let all_lines: Vec<&str> = doc.text.lines().collect();
+            let mut rows: Vec<PaletteRow> = all_lines
+                .iter()
+                .take(MAX_PREVIEW_LINES)
+                .enumerate()
+                .map(|(idx, line)| PaletteRow {
+                    primary: format!("L{}: {line}", idx + 1),
+                    detail: String::new(),
+                    completion: None,
+                    quick_exec: None,
+                    active: false,
+                })
+                .collect();
+            if all_lines.len() > MAX_PREVIEW_LINES {
+                rows.push(PaletteRow {
+                    primary: format!("... +{} more line(s)", all_lines.len() - MAX_PREVIEW_LINES),
+                    detail: String::new(),
+                    completion: None,
+                    quick_exec: None,
+                    active: false,
+                });
+            }
+            if rows.is_empty() {
+                rows.push(PaletteRow {
+                    primary: "(empty file)".to_owned(),
+                    detail: String::new(),
+                    completion: None,
+                    quick_exec: None,
+                    active: false,
+                });
+            }
+            return Ok(DispatchResult::Inspect {
+                banner: format!(
+                    "{} · {} lines · {}",
+                    doc.relative,
+                    all_lines.len(),
+                    format_bytes(doc.text.len() as u64)
+                ),
+                rows,
+            });
+        }
+
+        // 2. Match declared Typed Field (`.field`) inputs by path or input name.
+        let found_field = snap
+            .field_inputs
+            .iter()
+            .find(|f| {
+                f.relative.eq_ignore_ascii_case(&query_low)
+                    || f.name.eq_ignore_ascii_case(&query_low)
+            })
+            .or_else(|| {
+                snap.field_inputs
+                    .iter()
+                    .find(|f| f.relative.to_ascii_lowercase().ends_with(&query_low))
+            })
+            .or_else(|| {
+                snap.field_inputs.iter().find(|f| {
+                    f.relative.to_ascii_lowercase().contains(&query_low)
+                        || f.name.to_ascii_lowercase().contains(&query_low)
+                })
+            });
+        if let Some(f) = found_field {
+            let handle = session.external(&f.name).ok_or_else(|| {
+                format!("Typed Field `{}` ({}) is not loaded", f.name, f.relative)
+            })?;
+            return inspect_typed_field(
+                session,
+                handle,
+                &format!("{} · input {}", f.relative, f.name),
+            );
+        }
+
+        // 3. Fallback: inspect a live graph node (`node` or `node.port`) as a Typed Field!
+        let (node_name, explicit_port) = match query.trim().split_once('.') {
+            Some((n, p)) if !n.is_empty() && !p.is_empty() => (n, Some(p)),
+            _ => (query.trim(), None),
+        };
+        let node_id = entelechy_graph::NodeId(node_name.to_owned().into());
+        if session
+            .graph()
+            .is_some_and(|g| g.nodes.iter().any(|n| n.id == node_id))
+        {
+            let resolved_port = explicit_port
+                .map(str::to_owned)
+                .unwrap_or_else(|| session.primary_output_port(&node_id));
+            let port_name = resolved_port.as_str();
+            let temp_pinned = session
+                .materialize_node_for_read(&node_id, port_name)
+                .unwrap_or(false);
+            let res = if let Some(handle) = session.cached(&node_id, port_name) {
+                inspect_typed_field(session, handle, &format!("node {node_name}.{port_name}"))
+            } else {
+                Err(session.why_no_value(&node_id, port_name))
+            };
+            if temp_pinned {
+                session.unpin(&node_id);
+            }
+            return res;
+        }
+
+        Err(format!(
+            "no declared data input or live node matching `{query}` (run `data` to list)"
+        ))
+    }
+
+    #[cfg(not(feature = "documents"))]
+    fn cmd_data(&self, _args: &[String], _session: &mut Session) -> Result<DispatchResult, String> {
+        Err("`data` requires a document-backed player build".into())
+    }
+
+    #[cfg(feature = "documents")]
+    fn cmd_bake(&self, args: &[String], session: &mut Session) -> Result<DispatchResult, String> {
+        let Some(spec) = args.first().map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+            return Err("usage: bake <node[.port]> [data/name.field]".into());
+        };
+        let (node, port) = match spec.split_once('.') {
+            Some((n, p)) if !n.is_empty() && !p.is_empty() => (n, Some(p)),
+            _ => (spec, None),
+        };
+        let target_arg = args
+            .get(1)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("data/{}.field", node.replace('/', "_")));
+        let (landed, desc, declared) =
+            session.bake_field_to_path(node, port, std::path::Path::new(&target_arg))?;
+        let rel = session.relative_document_path(&landed);
+        let src = match port {
+            Some(p) => format!("{node}.{p}"),
+            None => node.to_owned(),
+        };
+        if declared {
+            Ok(DispatchResult::Done(format!(
+                "baked {src} -> {rel} ({desc}) · hot-reloaded"
+            )))
+        } else {
+            Ok(DispatchResult::Done(format!(
+                "baked {src} -> {rel} ({desc}) · bind with input x = \"{rel}\";"
+            )))
+        }
+    }
+
+    #[cfg(not(feature = "documents"))]
+    fn cmd_bake(&self, _args: &[String], _session: &mut Session) -> Result<DispatchResult, String> {
+        Err("`bake` requires a document-backed player build".into())
+    }
+
     fn cmd_mem(&self, session: &mut Session) -> Result<DispatchResult, String> {
         let map = session.memory_map();
         let mut rows = vec![
@@ -2780,6 +3077,7 @@ fn is_zero_arg_command(name: &str) -> bool {
             | "grid"
             | "live"
             | "frozen"
+            | "data"
             | "mem"
             | "pause"
             | "reset"
@@ -2940,6 +3238,162 @@ fn format_bytes(bytes: u64) -> String {
     } else {
         format!("{bytes} b")
     }
+}
+
+#[cfg(feature = "documents")]
+fn format_domain_compact(domain: entelechy_kernel::Domain) -> String {
+    match domain {
+        entelechy_kernel::Domain::Rows(n) => format!("Rows({n})"),
+        entelechy_kernel::Domain::Grid(w, h) => format!("Grid({w}x{h})"),
+        entelechy_kernel::Domain::Volume(w, h, d) => format!("Volume({w}x{h}x{d})"),
+    }
+}
+
+#[cfg(feature = "documents")]
+fn describe_external_field(session: &Session, name: &str) -> Option<String> {
+    let handle = session.external(name)?;
+    let host = session.runtime().host();
+    let schema = host.schema(handle).ok()?;
+    let domain = host.domain(handle).ok()?;
+    let bytes = host
+        .field_bytes(handle)
+        .map(|b| b.host.max(b.device))
+        .unwrap_or(0);
+    Some(format!(
+        "input {name} · {} {} · {}",
+        format_domain_compact(domain),
+        schema.describe(),
+        format_bytes(bytes)
+    ))
+}
+
+#[cfg(feature = "documents")]
+fn format_element_words(schema: &entelechy_kernel::Schema, words: &[u32]) -> String {
+    let mut parts = Vec::new();
+    let mut idx = 0usize;
+    for scalar in schema.scalars() {
+        let w_len = scalar.words();
+        if idx + w_len > words.len() {
+            break;
+        }
+        let formatted = match scalar {
+            entelechy_kernel::Scalar::Float => {
+                format!("{:.4}", f32::from_bits(words[idx]))
+            }
+            entelechy_kernel::Scalar::Int => format!("{}", words[idx] as i32),
+            entelechy_kernel::Scalar::Bool => {
+                if words[idx] != 0 {
+                    "true".to_owned()
+                } else {
+                    "false".to_owned()
+                }
+            }
+            entelechy_kernel::Scalar::Double => {
+                let bits = u64::from(words[idx]) | (u64::from(words[idx + 1]) << 32);
+                format!("{:.4}", f64::from_bits(bits))
+            }
+            entelechy_kernel::Scalar::Long => {
+                let bits = u64::from(words[idx]) | (u64::from(words[idx + 1]) << 32);
+                format!("{}", bits as i64)
+            }
+        };
+        parts.push(formatted);
+        idx += w_len;
+        if parts.len() >= 8 {
+            if idx < words.len() {
+                parts.push("...".to_owned());
+            }
+            break;
+        }
+    }
+    if parts.len() == 1 {
+        parts.remove(0)
+    } else {
+        format!("({})", parts.join(", "))
+    }
+}
+
+#[cfg(feature = "documents")]
+fn inspect_typed_field(
+    session: &mut Session,
+    handle: entelechy_kernel::Handle,
+    label: &str,
+) -> Result<DispatchResult, String> {
+    let bytes = session
+        .runtime()
+        .host()
+        .field_bytes(handle)
+        .map(|b| b.host.max(b.device))
+        .unwrap_or(0);
+    let data = session.field(handle).map_err(|e| e.to_string())?;
+    let domain = data.domain();
+    let schema = data.schema();
+    let summary = entelechy_session::summary::summarize(data);
+    let mut rows = Vec::new();
+    for (idx, col) in summary.scalars.iter().take(16).enumerate() {
+        let min_s = col
+            .min
+            .map(|(v, _)| format!("{v:.4}"))
+            .unwrap_or_else(|| "-".to_owned());
+        let max_s = col
+            .max
+            .map(|(v, _)| format!("{v:.4}"))
+            .unwrap_or_else(|| "-".to_owned());
+        let mean_s = col
+            .mean
+            .map(|v| format!("{v:.4}"))
+            .unwrap_or_else(|| "-".to_owned());
+        let mut detail = format!("min {min_s} · max {max_s} · mean {mean_s}");
+        if col.nan > 0 || col.inf > 0 {
+            detail.push_str(&format!(" · nan {} inf {}", col.nan, col.inf));
+        }
+        rows.push(PaletteRow {
+            primary: format!("ch{idx} [{:?}]", col.scalar),
+            detail,
+            completion: None,
+            quick_exec: None,
+            active: false,
+        });
+    }
+    let words = data.values();
+    let stride = schema.value_words().max(1);
+    let sample_count = domain.count().min(8);
+    for i in 0..sample_count {
+        let start = i * stride;
+        let end = (start + stride).min(words.len());
+        if start >= end {
+            break;
+        }
+        rows.push(PaletteRow {
+            primary: format!(
+                "[{i}]: {}",
+                format_element_words(schema, &words[start..end])
+            ),
+            detail: String::new(),
+            completion: None,
+            quick_exec: None,
+            active: false,
+        });
+    }
+    if domain.count() > sample_count {
+        rows.push(PaletteRow {
+            primary: format!("... +{} more element(s)", domain.count() - sample_count),
+            detail: String::new(),
+            completion: None,
+            quick_exec: None,
+            active: false,
+        });
+    }
+    Ok(DispatchResult::Inspect {
+        banner: format!(
+            "{label} · {} {} ({} elems · {})",
+            format_domain_compact(domain),
+            schema.describe(),
+            domain.count(),
+            format_bytes(bytes)
+        ),
+        rows,
+    })
 }
 
 #[cfg(all(test, feature = "documents"))]
@@ -3224,6 +3678,103 @@ output result <- pic.result;
             pal.feedback
                 .as_ref()
                 .is_some_and(|(msg, is_err)| *is_err && msg.contains(".entc"))
+        );
+    }
+
+    #[cfg(feature = "documents")]
+    #[test]
+    fn command_palette_data_lists_previews_and_completes_csv_inputs() {
+        use entelechy_session::Store;
+        use std::sync::Arc;
+
+        let mem = Arc::new(entelechy_session::Memory::default());
+        let root = PathBuf::from("/virtual/data_cmd/scene.esn");
+        let csv = PathBuf::from("/virtual/data_cmd/data/stats.csv");
+        mem.write(&csv, b"hp,atk\n100,12\n250,35\n").unwrap();
+        mem.write(
+            &root,
+            b"struct Stat { hp: Int; atk: Int; }\n\
+              input stats: Rows<Stat> = \"data/stats.csv\";\n\
+              node n: kernel {\n\
+                requires { field.read; field.write; }\n\
+                input s: Rows<Stat> <- stats;\n\
+                output out: Image;\n\
+                domain = vec2(2, 2);\n\
+                compute { let v = clamp(float(at(s, 0).hp) / 255.0, 0.0, 1.0); return vec4(v, 0.2, 0.3, 1.0); }\n\
+              }\n\
+              output result <- n.out;\n",
+        )
+        .unwrap();
+        let runtime = Session::runtime_for("cpu", Default::default()).unwrap();
+        let mut session = Session::open_in(mem, &root, None, runtime);
+        let events = session.sync();
+        assert!(session.graph().is_some(), "data scene failed: {events:?}");
+
+        let mut play = Play::new(|| 0.0);
+        let mut pal = CommandPalette::default();
+
+        // `:data` lists declared editable data inputs in SESSION console and F1 palette.
+        let listed = pal.execute_for_console(":data", &mut session, &mut play);
+        assert!(
+            listed
+                .lines
+                .iter()
+                .any(|(l, err)| !*err && l.contains("data/stats.csv")),
+            "expected data/stats.csv in `:data` output: {:?}",
+            listed.lines
+        );
+
+        // `:data stats.csv` previews numbered rows (`L1:`, `L2:`, `L3:`).
+        let preview = pal.execute_for_console(":data stats.csv", &mut session, &mut play);
+        assert!(
+            preview
+                .lines
+                .iter()
+                .any(|(l, err)| !*err && l.contains("L1: hp,atk")),
+            "expected L1 header preview: {:?}",
+            preview.lines
+        );
+        assert!(
+            preview
+                .lines
+                .iter()
+                .any(|(l, err)| !*err && l.contains("L3: 250,35")),
+            "expected L3 row preview: {:?}",
+            preview.lines
+        );
+
+        // Autocomplete after `data ` suggests `data data/stats.csv`.
+        let sug = pal.suggest_with_agents("data ", &session, &[]);
+        assert!(
+            sug.iter().any(|r| r.primary == "data data/stats.csv"),
+            "expected autocomplete for data/stats.csv: {sug:?}"
+        );
+
+        // Live node Typed Field inspection (`:data n`) and baking (`:bake n data/baked.field`).
+        let ctx = entelechy_kernel::Context::default();
+        session.evaluate(&ctx).unwrap();
+        let node_view = pal.execute_for_console(":data n", &mut session, &mut play);
+        assert!(
+            node_view
+                .lines
+                .iter()
+                .any(|(l, err)| !*err && l.contains("Grid(2x2)") && l.contains("node n.out")),
+            "expected Typed Field node summary: {:?}",
+            node_view.lines
+        );
+        let baked = pal.execute_for_console(":bake n data/baked.field", &mut session, &mut play);
+        assert!(
+            baked
+                .lines
+                .iter()
+                .any(|(l, err)| !*err && l.contains("baked n -> data/baked.field")),
+            "expected bake confirmation: {:?}",
+            baked.lines
+        );
+        let bake_sug = pal.suggest_with_agents("bake ", &session, &[]);
+        assert!(
+            bake_sug.iter().any(|r| r.primary == "bake n data/n.field"),
+            "expected bake autocomplete: {bake_sug:?}"
         );
     }
 }

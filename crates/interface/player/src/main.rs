@@ -2081,6 +2081,35 @@ fn extract_published_from_events(obj: &serde_json::Map<String, Json>) -> Vec<Str
     out
 }
 
+fn extract_loaded_from_events(obj: &serde_json::Map<String, Json>) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(events) = obj.get("events").and_then(Json::as_array) else {
+        return out;
+    };
+    for ev in events {
+        let Some(kind) = ev.get("kind").and_then(Json::as_str) else {
+            continue;
+        };
+        if kind == "loaded" {
+            let name = ev.get("name").and_then(Json::as_str).unwrap_or("input");
+            let path = ev
+                .get("path")
+                .and_then(Json::as_str)
+                .map(short_doc_path)
+                .unwrap_or_default();
+            let detail = ev.get("detail").and_then(Json::as_str).unwrap_or("");
+            let entry = match (path.is_empty(), detail.is_empty()) {
+                (false, false) => format!("{name} <- {path} ({detail})"),
+                (false, true) => format!("{name} <- {path}"),
+                (true, false) => format!("{name} ({detail})"),
+                (true, true) => name.to_owned(),
+            };
+            out.push(entry);
+        }
+    }
+    out
+}
+
 fn format_generic_object(obj: &serde_json::Map<String, Json>) -> String {
     let mut parts = Vec::new();
     for (k, v) in obj {
@@ -2184,6 +2213,10 @@ fn summarize_protocol_envelope(op: &str, line: &str, req_preview: &str) -> (bool
                     if !published.is_empty() {
                         lines.push(format!("published: {}", published.join(", ")));
                     }
+                    let loaded = extract_loaded_from_events(obj);
+                    if !loaded.is_empty() {
+                        lines.push(format!("loaded: {}", loaded.join(", ")));
+                    }
                     if obj.get("reset").and_then(Json::as_bool) == Some(true) {
                         lines.push("state reset".to_owned());
                     }
@@ -2207,6 +2240,7 @@ fn summarize_protocol_envelope(op: &str, line: &str, req_preview: &str) -> (bool
                     })
                     .unwrap_or_default();
                 let published = extract_published_from_events(obj);
+                let loaded = extract_loaded_from_events(obj);
                 if passed {
                     let mut parts = vec![if committed {
                         "written: promoted".to_owned()
@@ -2222,6 +2256,9 @@ fn summarize_protocol_envelope(op: &str, line: &str, req_preview: &str) -> (bool
                     lines.push(parts.join(" · "));
                     if !published.is_empty() {
                         lines.push(format!("published: {}", published.join(", ")));
+                    }
+                    if !loaded.is_empty() {
+                        lines.push(format!("loaded: {}", loaded.join(", ")));
                     }
                 } else {
                     let failed_gates: Vec<&str> = obj

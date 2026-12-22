@@ -63,11 +63,19 @@ pub(super) fn project_path_within(
     Ok(landed)
 }
 
+type CheckedBatch = (Vec<(PathBuf, String)>, Vec<(PathBuf, Vec<u8>)>);
+
 fn is_code_document(path: &Path) -> bool {
     matches!(
         path.extension().and_then(|e| e.to_str()),
         Some("ent" | "esn" | "replay")
     )
+}
+
+fn is_field_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("field"))
 }
 
 fn is_binary_asset_extension(path: &Path) -> bool {
@@ -841,8 +849,269 @@ impl Session {
             if cand_canon == landed {
                 return true;
             }
+            // Existing sibling `.csv`/`.json` lookup tables beside a declared
+            // `.csv`/`.json` table input (referenced via `table:name` cells).
+            let is_table_ext = |p: &Path| {
+                p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                    e.eq_ignore_ascii_case("csv") || e.eq_ignore_ascii_case("json")
+                })
+            };
+            if is_table_ext(&cand_canon)
+                && is_table_ext(landed)
+                && cand_canon.parent() == landed.parent()
+                && store.exists(landed)
+            {
+                return true;
+            }
         }
         false
+    }
+
+    /// Whether `landed` is a declared scene-local binary Typed Field (`.field`) input.
+    pub fn is_declared_field_input(&self, landed: &Path) -> bool {
+        if !is_field_file(landed) {
+            return false;
+        }
+        let docs = self.backing.docs();
+        let store = self.store();
+        for asset in &docs.scene.files().assets {
+            if asset.bytes {
+                continue;
+            }
+            let cand_canon = store
+                .canonical(&asset.path)
+                .unwrap_or_else(|_| store.whole(&asset.path));
+            if cand_canon == landed {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Resolves `path` strictly inside the scene directory (outside package
+    /// directories) as a `.field` Typed Field asset target.
+    pub fn composable_field_path(&self, path: &Path) -> Result<PathBuf, String> {
+        if !is_field_file(path) {
+            return Err(format!(
+                "`{}` is not a `.field` file: frozen Typed Field assets must use the `.field` extension",
+                path.display()
+            ));
+        }
+        let docs = self.backing.docs();
+        let store = self.store();
+        let dir = docs.scene.root().parent().unwrap_or_else(|| Path::new("."));
+        let home = store.canonical(dir).unwrap_or_else(|_| store.whole(dir));
+        let package_dirs: Vec<PathBuf> = store
+            .packages()
+            .iter()
+            .map(|p| store.canonical(p).unwrap_or_else(|_| store.whole(p)))
+            .collect();
+        project_path_within(store, dir, &home, &package_dirs, path)
+    }
+
+    /// Returns the default output port name of `node`: `"result"` when the
+    /// Kernel declares one (or is unavailable), otherwise its first declared
+    /// output port name (e.g. `"out"`, `"frame"`, `"state"`).
+    pub fn primary_output_port(&self, node: &entelechy_graph::NodeId) -> String {
+        if let Some(graph) = self.graph()
+            && let Some(n) = graph.nodes.iter().find(|n| n.id == *node)
+            && let Some(ver) = self.runtime.kernel(&n.kernel)
+        {
+            let outputs = &ver.manifest().outputs;
+            if outputs.iter().any(|o| o.name == "result") {
+                return "result".to_owned();
+            }
+            if let Some(first) = outputs.first() {
+                return first.name.clone();
+            }
+        }
+        "result".to_owned()
+    }
+
+    /// Encodes a live Host Typed Field from a scene `input`, `output`, or
+    /// `node[.port]` directly into canonical `.field` bytes without passing
+    /// binary payloads through external text/LLM channels.
+    pub fn encode_live_field(
+        &mut self,
+        node: Option<&str>,
+        port: Option<&str>,
+        output: Option<&str>,
+        input: Option<&str>,
+    ) -> Result<(Vec<u8>, String), String> {
+        if self.graph().is_none() {
+            return Err("no scene is loaded".to_owned());
+        }
+        let handle = if let Some(name) = input {
+            self.external(name).ok_or_else(|| {
+                let known = self.input_names();
+                let near = entelechy_language::nearest(name, known.iter().map(String::as_str));
+                format!(
+                    "`{name}` is not a loaded input of this scene{}",
+                    entelechy_language::suggestion(near)
+                )
+            })?
+        } else if let Some(name) = output {
+            if !self.has_evaluated {
+                let ctx = self.last_context();
+                self.evaluate(&ctx).map_err(|e| self.told(&e))?;
+            }
+            self.output(Some(name)).map_err(|e| e.to_string())?
+        } else if let Some(node_name) = node {
+            let id = entelechy_graph::NodeId(node_name.to_owned().into());
+            let resolved_port = port
+                .map(str::to_owned)
+                .unwrap_or_else(|| self.primary_output_port(&id));
+            let port_name = resolved_port.as_str();
+            let mut temp_pinned = false;
+            if self.cached(&id, port_name).is_none() {
+                if !self.has_evaluated {
+                    let ctx = self.last_context();
+                    self.evaluate(&ctx).map_err(|e| self.told(&e))?;
+                }
+                if self.cached(&id, port_name).is_none() {
+                    let _ = self.warm(&id, port_name);
+                }
+                if self.cached(&id, port_name).is_none()
+                    && self
+                        .graph()
+                        .is_some_and(|g| g.nodes.iter().any(|n| n.id == id))
+                {
+                    if !self.pins.contains(&id) {
+                        self.pin(id.clone());
+                        temp_pinned = true;
+                    }
+                    let (producer, _) = self.producer(&id, port_name);
+                    let refresh = BTreeSet::new();
+                    let context = self.last_context;
+                    let mat_res = {
+                        let graph = self
+                            .backing
+                            .graph()
+                            .ok_or_else(|| "no scene is loaded".to_owned())?;
+                        self.evaluator.materialize_for_reading(
+                            graph,
+                            &mut self.runtime,
+                            self.backing.handles(),
+                            &context,
+                            self.backing.params(),
+                            &producer,
+                            &refresh,
+                        )
+                    };
+                    if let Err(err) = mat_res {
+                        if temp_pinned {
+                            self.unpin(&id);
+                        }
+                        return Err(self.told(&err));
+                    }
+                }
+            }
+            let handle = match self.cached(&id, port_name) {
+                Some(h) => h,
+                None => {
+                    if temp_pinned {
+                        self.unpin(&id);
+                    }
+                    return Err(self.why_no_value(&id, port_name));
+                }
+            };
+            let encoded = self.field(handle).map_err(|e| e.to_string()).map(|data| {
+                let bytes = entelechy_formats::file::encode_data(data);
+                let desc = format!(
+                    "{} {} {} ({} B)",
+                    data.domain().shape(),
+                    data.domain().count(),
+                    data.schema(),
+                    bytes.len()
+                );
+                (bytes, desc)
+            });
+            if temp_pinned {
+                self.unpin(&id);
+            }
+            return encoded;
+        } else {
+            return Err("specify `node`, `output`, or `input` to freeze a Typed Field".to_owned());
+        };
+        let data = self.field(handle).map_err(|e| e.to_string())?;
+        let bytes = entelechy_formats::file::encode_data(data);
+        let desc = format!(
+            "{} {} {} ({} B)",
+            data.domain().shape(),
+            data.domain().count(),
+            data.schema(),
+            bytes.len()
+        );
+        Ok((bytes, desc))
+    }
+
+    /// Ensures `node.port` (including fused intermediate nodes) has a live
+    /// cached [`Handle`] without committing `<~` state; returns whether `node`
+    /// was temporarily pinned so the caller can [`Session::unpin`] after reading.
+    pub fn materialize_node_for_read(
+        &mut self,
+        node: &entelechy_graph::NodeId,
+        port: &str,
+    ) -> Result<bool, String> {
+        if self.cached(node, port).is_some() {
+            return Ok(false);
+        }
+        let _ = self.warm(node, port);
+        if self.cached(node, port).is_some() {
+            return Ok(false);
+        }
+        let temp_pinned = if !self.pins.contains(node) {
+            self.pin(node.clone());
+            true
+        } else {
+            false
+        };
+        let (producer, _) = self.producer(node, port);
+        let refresh = BTreeSet::new();
+        let context = self.last_context;
+        let mat_res = {
+            let graph = self
+                .backing
+                .graph()
+                .ok_or_else(|| "no scene is loaded".to_owned())?;
+            self.evaluator.materialize_for_reading(
+                graph,
+                &mut self.runtime,
+                self.backing.handles(),
+                &context,
+                self.backing.params(),
+                &producer,
+                &refresh,
+            )
+        };
+        if let Err(err) = mat_res {
+            if temp_pinned {
+                self.unpin(node);
+            }
+            return Err(self.told(&err));
+        }
+        Ok(temp_pinned)
+    }
+
+    /// Freezes a live node's Typed Field output directly into a scene-local
+    /// `.field` file in the active store (disk or live CoW overlay). Hot-reloads
+    /// immediately if `scene.esn` already declares it as an input.
+    pub fn bake_field_to_path(
+        &mut self,
+        node: &str,
+        port: Option<&str>,
+        path: &Path,
+    ) -> Result<(PathBuf, String, bool), String> {
+        let target = self.composable_field_path(path)?;
+        let (bytes, desc) = self.encode_live_field(Some(node), port, None, None)?;
+        self.store()
+            .write(&target, &bytes)
+            .map_err(|e| format!("{}: {e}", target.display()))?;
+        let declared = self.is_declared_field_input(&target);
+        if declared {
+            let _ = self.sync_settled();
+        }
+        Ok((target, desc, declared))
     }
 
     /// Live non-native Kernels in the runtime whose source differs from (or
@@ -1085,6 +1354,32 @@ impl Session {
         }
         editable_inputs.sort_by(|a, b| a.relative.cmp(&b.relative));
 
+        // Collect declared scene-local binary Typed Field (`.field`) inputs.
+        let mut field_inputs: Vec<crate::ProjectFieldInput> = Vec::new();
+        let mut seen_fields: BTreeSet<String> = BTreeSet::new();
+        for asset in &files.assets {
+            if asset.bytes {
+                continue;
+            }
+            let canon = store
+                .canonical(&asset.path)
+                .unwrap_or_else(|_| store.whole(&asset.path));
+            if is_field_file(&canon)
+                && canon.starts_with(&home)
+                && !package_dirs.iter().any(|pkg| canon.starts_with(pkg))
+                && let Ok(rel) = canon.strip_prefix(&home)
+                && let Some(relative) = relative_forward(rel)
+                && seen_fields.insert(relative.clone())
+            {
+                field_inputs.push(crate::ProjectFieldInput {
+                    name: asset.name.clone(),
+                    relative,
+                    path: canon,
+                });
+            }
+        }
+        field_inputs.sort_by(|a, b| a.relative.cmp(&b.relative));
+
         // Detect live in-memory `publish`ed Kernels and optionally fold owned ones.
         let mut folded_kernels = Vec::new();
         let mut in_memory_kernels = Vec::new();
@@ -1125,6 +1420,7 @@ impl Session {
             overlay_files,
             documents,
             editable_inputs,
+            field_inputs,
             assets,
             folded_kernels,
             in_memory_kernels,
@@ -1299,6 +1595,17 @@ impl Session {
     /// its links, and in no package directory. A package is the person's, kept
     /// as found.
     pub fn composable(&self, path: &Path) -> Result<PathBuf, String> {
+        self.composable_in_batch(path, false)
+    }
+
+    /// [`Session::composable`], optionally allowing a brand-new scene-local
+    /// non-binary text data input (`.csv`, `.json`, `.txt`, ...) when the same
+    /// atomic compose/trial batch also writes the root scene that declares it.
+    pub fn composable_in_batch(
+        &self,
+        path: &Path,
+        allow_pending_text_input: bool,
+    ) -> Result<PathBuf, String> {
         let store = self.store();
         let dir = self
             .backing
@@ -1318,7 +1625,10 @@ impl Session {
             })
             .collect();
         let landed = project_path_within(store, dir, &home, &package_dirs, path)?;
-        if is_code_document(&landed) || self.is_declared_text_input(&landed) {
+        if is_code_document(&landed)
+            || self.is_declared_text_input(&landed)
+            || (allow_pending_text_input && !is_binary_asset_extension(&landed))
+        {
             return Ok(landed);
         }
         Err(format!(
@@ -1330,7 +1640,17 @@ impl Session {
     /// The document a compose names by `path` ([`Session::composable`]):
     /// where it lands, and its text, none when it is new.
     pub fn composed_document(&self, path: &Path) -> Result<(PathBuf, Option<String>), String> {
-        let landed = self.composable(path)?;
+        self.composed_document_in_batch(path, false)
+    }
+
+    /// [`Session::composed_document`] for a multi-document batch that may also
+    /// update the root scene to declare new text data inputs in the same step.
+    pub fn composed_document_in_batch(
+        &self,
+        path: &Path,
+        allow_pending_text_input: bool,
+    ) -> Result<(PathBuf, Option<String>), String> {
+        let landed = self.composable_in_batch(path, allow_pending_text_input)?;
         if self.store().kind(&landed).is_none() {
             return Ok((landed, None));
         }
@@ -1355,14 +1675,25 @@ impl Session {
         &mut self,
         changes: &[(PathBuf, String)],
     ) -> Result<Result<(), crate::Refusal>, SessionError> {
-        let checked = self.check_documents(changes);
-        let landed = match checked {
-            Ok(landed) => landed,
+        self.write_documents_with_fields(changes, &[])
+    }
+
+    /// Like [`Session::write_documents`], additionally writing binary `.field`
+    /// Typed Field assets atomically in the same checked transaction (all or none).
+    pub fn write_documents_with_fields(
+        &mut self,
+        changes: &[(PathBuf, String)],
+        fields: &[(PathBuf, Vec<u8>)],
+    ) -> Result<Result<(), crate::Refusal>, SessionError> {
+        let checked = self.check_documents_with_fields(changes, fields);
+        let (landed, landed_fields) = match checked {
+            Ok(pair) => pair,
             Err(refusal) => {
                 let text = changes
                     .iter()
                     .find(|(path, _)| {
-                        self.composable(path).ok().as_deref() == Some(refusal.path.as_path())
+                        self.composable_in_batch(path, true).ok().as_deref()
+                            == Some(refusal.path.as_path())
                     })
                     .map(|(_, text)| text.as_str());
                 let docs = self.backing.docs_mut();
@@ -1379,6 +1710,11 @@ impl Session {
             .store()
             .canonical(self.backing.docs().scene.root())
             .unwrap_or_else(|_| self.backing.docs().scene.root().to_path_buf());
+        for (path, bytes) in &landed_fields {
+            self.store()
+                .write(path, bytes)
+                .map_err(|e| SessionError::Io(path.clone(), e))?;
+        }
         let (scene, others): (Vec<_>, Vec<_>) =
             landed.into_iter().partition(|(path, _)| *path == root);
         for (path, text) in others.iter().chain(&scene) {
@@ -1389,7 +1725,9 @@ impl Session {
         let written: Vec<(PathBuf, String)> = others.into_iter().chain(scene).collect();
         let docs = self.backing.docs_mut();
         docs.compose_draft = None;
-        docs.history.documents(&written, docs.origin.clone());
+        if !written.is_empty() {
+            docs.history.documents(&written, docs.origin.clone());
+        }
         Ok(Ok(()))
     }
 
@@ -1397,15 +1735,30 @@ impl Session {
         &self,
         changes: &[(PathBuf, String)],
     ) -> Result<Vec<(PathBuf, String)>, crate::Refusal> {
+        self.check_documents_with_fields(changes, &[])
+            .map(|(texts, _)| texts)
+    }
+
+    pub(super) fn check_documents_with_fields(
+        &self,
+        changes: &[(PathBuf, String)],
+        fields: &[(PathBuf, Vec<u8>)],
+    ) -> Result<CheckedBatch, crate::Refusal> {
         let store = self.store();
         let refused = |path: PathBuf, message: String| crate::Refusal {
             path,
             diagnostic: crate::Diagnostic::new(message),
         };
+        let root = store
+            .canonical(self.backing.docs().scene.root())
+            .unwrap_or_else(|_| self.backing.docs().scene.root().to_path_buf());
+        let batch_touches_scene = changes.iter().any(|(path, _)| {
+            self.composable_in_batch(path, false).ok().as_deref() == Some(root.as_path())
+        });
         let mut landed: Vec<(PathBuf, String)> = Vec::new();
         for (path, text) in changes {
             let at = self
-                .composable(path)
+                .composable_in_batch(path, batch_touches_scene)
                 .map_err(|why| refused(path.clone(), why))?;
             if landed.iter().any(|(seen, _)| *seen == at) {
                 return Err(refused(
@@ -1415,19 +1768,46 @@ impl Session {
             }
             landed.push((at, text.clone()));
         }
-        // Fast path: pure updates to declared scene-local text data inputs
-        // (e.g. `recipe.txt`, `data/themes.csv`) without touching any `.ent`,
-        // `.esn`, or `.replay` document need no full Kernel re-check.
+        let mut landed_fields: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+        for (path, bytes) in fields {
+            let at = self
+                .composable_field_path(path)
+                .map_err(|why| refused(path.clone(), why))?;
+            if landed.iter().any(|(seen, _)| *seen == at)
+                || landed_fields.iter().any(|(seen, _)| *seen == at)
+            {
+                return Err(refused(
+                    at,
+                    "this document is named twice in one compose".into(),
+                ));
+            }
+            entelechy_formats::file::header_info(bytes)
+                .map_err(|e| refused(at.clone(), format!("invalid Typed Field bytes: {e}")))?;
+            if !batch_touches_scene && !self.is_declared_field_input(&at) {
+                let rel = self.relative_document_path(&at);
+                return Err(refused(
+                    at,
+                    format!(
+                        "`{rel}` is not declared as a `.field` input of the scene: declare `input <name>: <Type> = \"{rel}\";` in `scene.esn` in the same compose"
+                    ),
+                ));
+            }
+            landed_fields.push((at, bytes.clone()));
+        }
+        // Fast path: pure updates to declared scene-local text data inputs and/or
+        // declared `.field` inputs without touching any `.ent`, `.esn`, or `.replay`
+        // document need no full Kernel re-check.
         if landed
             .iter()
             .all(|(path, _)| !is_code_document(path) && self.is_declared_text_input(path))
+            && landed_fields
+                .iter()
+                .all(|(path, _)| self.is_declared_field_input(path))
         {
-            return Ok(landed);
+            return Ok((landed, landed_fields));
         }
-        let root = store
-            .canonical(self.backing.docs().scene.root())
-            .unwrap_or_else(|_| self.backing.docs().scene.root().to_path_buf());
-        let overlay = entelechy_documents::store::Overlay::new(store, &landed);
+        let overlay =
+            entelechy_documents::store::Overlay::new_with_bytes(store, &landed, &landed_fields);
         let root_text = match landed.iter().find(|(path, _)| *path == root) {
             Some((_, text)) => text.clone(),
             None => (&overlay as &dyn Store)
@@ -1474,8 +1854,8 @@ impl Session {
         for (path, _) in &landed {
             if let Some(reached) = &reached
                 && *path != root
+                && is_code_document(path)
                 && !is_replay(path)
-                && !self.is_declared_text_input(path)
                 && !reached.contains(path)
             {
                 return Err(refused(
@@ -1503,10 +1883,11 @@ impl Session {
                 .granted(module)
                 .map_err(|why| crate::Diagnostic::new(why.to_string()))
         };
-        self.backing
+        let checked_files = self
+            .backing
             .docs()
             .scene
-            .check_in(&overlay, &root_text, &readable, &granted)
+            .check_in_files(&overlay, &root_text, &readable, &granted)
             .map_err(|diagnostic| {
                 if diagnostic.at.is_none() {
                     placed(&overlay, &diagnostic.message, &root, &landed)
@@ -1517,6 +1898,56 @@ impl Session {
                     }
                 }
             })?;
+        // Zero-orphan text data rule: every non-code file in this batch must be
+        // declared as an input by the current or candidate scene (or be a sibling
+        // `.csv`/`.json` lookup table beside a declared table input).
+        let candidate_assets: Vec<PathBuf> = checked_files
+            .assets
+            .iter()
+            .map(|a| {
+                (&overlay as &dyn Store)
+                    .canonical(&a.path)
+                    .unwrap_or_else(|_| (&overlay as &dyn Store).whole(&a.path))
+            })
+            .collect();
+        let table_dirs: BTreeSet<PathBuf> = candidate_assets
+            .iter()
+            .filter(|p| {
+                p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                    e.eq_ignore_ascii_case("csv") || e.eq_ignore_ascii_case("json")
+                })
+            })
+            .filter_map(|p| p.parent().map(Path::to_path_buf))
+            .collect();
+        for (path, _) in landed.iter().filter(|(p, _)| !is_code_document(p)) {
+            let is_declared = self.is_declared_text_input(path)
+                || candidate_assets.iter().any(|a| a == path)
+                || (path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                    e.eq_ignore_ascii_case("csv") || e.eq_ignore_ascii_case("json")
+                }) && path.parent().is_some_and(|d| table_dirs.contains(d)));
+            if !is_declared {
+                let rel = self.relative_document_path(path);
+                return Err(refused(
+                    path.clone(),
+                    format!(
+                        "`{rel}` is written but the scene does not declare it as a text input: declare it with `input <name>: Rows<T> = \"{rel}\";` (or `bytes \"{rel}\"`) in the same compose"
+                    ),
+                ));
+            }
+        }
+        for (path, _) in &landed_fields {
+            let is_declared =
+                self.is_declared_field_input(path) || candidate_assets.iter().any(|a| a == path);
+            if !is_declared {
+                let rel = self.relative_document_path(path);
+                return Err(refused(
+                    path.clone(),
+                    format!(
+                        "`{rel}` is frozen but the scene does not declare it: declare `input <name>: <Type> = \"{rel}\";` in the same compose"
+                    ),
+                ));
+            }
+        }
         for (path, _) in landed.iter().filter(|(path, _)| *path != root) {
             if path.extension().and_then(|e| e.to_str()) != Some("ent") {
                 continue;
@@ -1560,7 +1991,7 @@ impl Session {
                 })?;
             }
         }
-        Ok(landed)
+        Ok((landed, landed_fields))
     }
 
     fn sync_shape(&mut self, events: &mut Vec<Event>) {
@@ -1971,11 +2402,23 @@ impl Session {
         snapshot: Option<&crate::Snapshot>,
         context: &entelechy_kernel::Context,
     ) -> Result<Result<crate::ShadowOpen, crate::Refusal>, String> {
-        let landed = if changes.is_empty() {
-            Vec::new()
+        self.shadow_for_with_snapshot_and_fields(changes, &[], snapshot, context)
+    }
+
+    /// Like [`Session::shadow_for_with_snapshot`], additionally staging binary
+    /// `.field` Typed Field assets into the shadow overlay before verification.
+    pub fn shadow_for_with_snapshot_and_fields(
+        &mut self,
+        changes: &[(PathBuf, String)],
+        fields: &[(PathBuf, Vec<u8>)],
+        snapshot: Option<&crate::Snapshot>,
+        context: &entelechy_kernel::Context,
+    ) -> Result<Result<crate::ShadowOpen, crate::Refusal>, String> {
+        let (landed, landed_fields) = if changes.is_empty() && fields.is_empty() {
+            (Vec::new(), Vec::new())
         } else {
-            match self.check_documents(changes) {
-                Ok(landed) => landed,
+            match self.check_documents_with_fields(changes, fields) {
+                Ok(pair) => pair,
                 Err(refusal) => return Ok(Err(refusal)),
             }
         };
@@ -1999,6 +2442,10 @@ impl Session {
         let kept = Arc::new(entelechy_documents::store::Kept::new(base_store));
         for (path, text) in &landed {
             kept.write(path, text.as_bytes())
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        for (path, bytes) in &landed_fields {
+            kept.write(path, bytes)
                 .map_err(|e| format!("{}: {e}", path.display()))?;
         }
         let store: Arc<dyn Store> = kept;
@@ -2041,6 +2488,42 @@ impl Session {
                     diagnostic: crate::Diagnostic::new("shadow scene failed to load"),
                 });
             return Ok(Err(refusal));
+        }
+        // Reject malformed data-input edits (e.g. bad CSV/JSON columns, types,
+        // or sibling lookup tables) in shadow before they touch disk or live.
+        let shadow_store = shadow.store();
+        for event in &events {
+            if let Event::Rejected { path, error } = event {
+                let rej_canon = shadow_store
+                    .canonical(path)
+                    .unwrap_or_else(|_| shadow_store.whole(path));
+                let matches_changed = landed.iter().any(|(changed, _)| {
+                    let ch_canon = shadow_store
+                        .canonical(changed)
+                        .unwrap_or_else(|_| shadow_store.whole(changed));
+                    ch_canon == rej_canon
+                        || (!is_code_document(&ch_canon)
+                            && ch_canon.parent().is_some()
+                            && ch_canon.parent() == rej_canon.parent())
+                }) || landed_fields.iter().any(|(changed, _)| {
+                    let ch_canon = shadow_store
+                        .canonical(changed)
+                        .unwrap_or_else(|_| shadow_store.whole(changed));
+                    ch_canon == rej_canon
+                });
+                if matches_changed {
+                    let mut diagnostic = error.clone();
+                    if diagnostic.at.is_none()
+                        && let Some(line_no) = parse_leading_line_number(&diagnostic.message)
+                    {
+                        diagnostic.at = Some((line_no, 1));
+                    }
+                    return Ok(Err(crate::Refusal {
+                        path: path.clone(),
+                        diagnostic,
+                    }));
+                }
+            }
         }
 
         // Carry over only live parameter overrides that the candidate scene still
@@ -2253,6 +2736,13 @@ fn placed(
         path: root.to_path_buf(),
         diagnostic: crate::Diagnostic::new(line),
     }
+}
+
+fn parse_leading_line_number(msg: &str) -> Option<u32> {
+    let rest = msg.trim_start().strip_prefix("line ")?;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let n = digits.parse::<u32>().ok()?;
+    (n >= 1).then_some(n)
 }
 
 fn relative_forward(rel: &Path) -> Option<String> {
