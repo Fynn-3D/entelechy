@@ -110,7 +110,11 @@ impl Ty {
             if ok {
                 Ok(())
             } else {
-                Err(format!("`{at}` is {}, not {value}", self.describe()))
+                Err(format!(
+                    "`{at}` is {}, not {}",
+                    self.describe(),
+                    preview_value(value)
+                ))
             }
         };
         match self {
@@ -126,18 +130,26 @@ impl Ty {
                 items.len() == names.len() && items.iter().all(Json::is_number)
             })),
             Self::List(item) => {
-                let items = value
-                    .as_array()
-                    .ok_or_else(|| format!("`{at}` is {}, not {value}", self.describe()))?;
+                let items = value.as_array().ok_or_else(|| {
+                    format!(
+                        "`{at}` is {}, not {}",
+                        self.describe(),
+                        preview_value(value)
+                    )
+                })?;
                 for (index, element) in items.iter().enumerate() {
                     item.check(element, &format!("{at}[{index}]"))?;
                 }
                 Ok(())
             }
             Self::Record(fields) => {
-                let object = value
-                    .as_object()
-                    .ok_or_else(|| format!("`{at}` is {}, not {value}", self.describe()))?;
+                let object = value.as_object().ok_or_else(|| {
+                    format!(
+                        "`{at}` is {}, not {}",
+                        self.describe(),
+                        preview_value(value)
+                    )
+                })?;
                 for key in object.keys() {
                     if !fields.iter().any(|f| f.name == key) {
                         return Err(format!(
@@ -158,9 +170,13 @@ impl Ty {
                 Ok(())
             }
             Self::Map(_, inner) => {
-                let object = value
-                    .as_object()
-                    .ok_or_else(|| format!("`{at}` is {}, not {value}", self.describe()))?;
+                let object = value.as_object().ok_or_else(|| {
+                    format!(
+                        "`{at}` is {}, not {}",
+                        self.describe(),
+                        preview_value(value)
+                    )
+                })?;
                 for (key, element) in object {
                     inner.check(element, &format!("{at}.{key}"))?;
                 }
@@ -474,7 +490,7 @@ pub fn operations() -> Vec<Operation> {
             "status",
             "The session at a glance.",
             vec![],
-            "backend, scene, watched, kernels (published Kernels), natives (the backend's native operations), nodes, loaded (whether a scene is), refused (why not, when not), failing (why the last frame failed, or null), revision (moved by every change but running), frame (the frames committed since that revision), fusion, grants, memory (`used` and `budget`, the Host's bytes; `cold`, the nodes whose outputs are let go, made again when read; where the bytes are: `host`, `device`, `kept` (resident Fields' Host copies), `spare`, `loose` (Fields nothing holds), `backends` (what each keeps of its own) and `top`, the largest Fields with what holds each), last_frame (read-only facts from the latest frame: `frame_ms`, `nodes_ms`, `device_ms`, `device` (`clocked`, `source`: `\"gpu_timestamp\"` | `\"queue_wait\"`, `frame`, `busy_ms`, `between_ms`), `bottleneck` (top node + `gpu_millis`/`millis`/`share_pct`), `uploaded_bytes`, `downloaded_bytes`, `fused_groups`, `refused`, and per-node `nodes` sorted slowest-first with `gpu_millis` & `share_pct`; null before the first frame), ir_cache (process-wide validated IR cache counters: `entries`, `memory_hits`, `disk_hits`, `misses`, `pack_seeded`), prepared_cache (semantic `IrHash` backend pipeline dedup counters: `hits`, `misses`, `main_entries`, `ordered_entries`), universe (when multiverse is active: `head_branch`, `head_node`, `world_hash`, `branches`, `nodes`, optional `stage`), organ (when mounted over an organ overlay: `id`, `title`, `source`, `base_files_count`, `editable_defaults`, `overlay_files`, optional `guide`, and optional `seeded_ir_modules`), capsule (when running a verified Post-Quantum `.entc` World Capsule: `suite`, `standard`, `author_fingerprint`, `world_hash`, `uri`, `parent_world_hash`, `title`, `capabilities`, `max_budget`, `ir_modules`, `proof_count`, `packages`, `forkable`, `source_count`, `sandboxed`), packages (optional cryptographic `.entpkg` dependency lineage used by the active scene or capsule: `name`, `edition`, `pkg_hash`, `uri`, `author_fingerprint`, `author_pubkey`), forked_from (optional `ent://<world_hash>` when forked from a verified capsule), attention (when served from a live Player window: `window`, `output`, `scale`, `focused`, `paused`, `hud`, `preview`, `pointer`, `pointer_uv`, `last_click`, `last_drag`, `active_age_s`, `pen_active`, `pen_color`, `stroke_count`, `last_stroke`, `seq`, `visual_seq`, `visual_reason`, `resting`, `mark`), versions (`entelechy`, `api`, `language`, `ir`, `package`)",
+            "backend, scene, storage (`\"disk\"` | `\"memory\"` | `\"fork\"` | `\"capsule\"` | `\"organ\"` | `\"bundle\"`), watched, kernels (published Kernels), natives (the backend's native operations), nodes, loaded (whether a scene is), refused (why not, when not), failing (why the last frame failed, or null), revision (moved by every change but running), frame (the frames committed since that revision), fusion, grants, memory (`used` and `budget`, the Host's bytes; `cold`, the nodes whose outputs are let go, made again when read; where the bytes are: `host`, `device`, `kept` (resident Fields' Host copies), `spare`, `loose` (Fields nothing holds), `backends` (what each keeps of its own) and `top`, the largest Fields with what holds each), last_frame (read-only facts from the latest frame: `frame_ms`, `nodes_ms`, `device_ms`, `device` (`clocked`, `source`: `\"gpu_timestamp\"` | `\"queue_wait\"`, `frame`, `busy_ms`, `between_ms`), `bottleneck` (top node + `gpu_millis`/`millis`/`share_pct`), `uploaded_bytes`, `downloaded_bytes`, `fused_groups`, `refused`, and per-node `nodes` sorted slowest-first with `gpu_millis` & `share_pct`; null before the first frame), ir_cache (process-wide validated IR cache counters: `entries`, `memory_hits`, `disk_hits`, `misses`, `pack_seeded`), prepared_cache (semantic `IrHash` backend pipeline dedup counters: `hits`, `misses`, `main_entries`, `ordered_entries`), universe (when multiverse is active: `head_branch`, `head_node`, `world_hash`, `branches`, `nodes`, optional `stage`), organ (when mounted over an organ overlay: `id`, `title`, `source`, `base_files_count`, `editable_defaults`, `overlay_files`, optional `guide`, and optional `seeded_ir_modules`), capsule (when running a verified Post-Quantum `.entc` World Capsule: `suite`, `standard`, `author_fingerprint`, `world_hash`, `uri`, `parent_world_hash`, `title`, `capabilities`, `max_budget`, `ir_modules`, `proof_count`, `packages`, `forkable`, `source_count`, `sandboxed`), packages (optional cryptographic `.entpkg` dependency lineage used by the active scene or capsule: `name`, `edition`, `pkg_hash`, `uri`, `author_fingerprint`, `author_pubkey`), forked_from (optional `ent://<world_hash>` when forked from a verified capsule), attention (when served from a live Player window: `window`, `output`, `scale`, `focused`, `paused`, `hud`, `preview`, `pointer`, `pointer_uv`, `last_click`, `last_drag`, `active_age_s`, `pen_active`, `pen_color`, `stroke_count`, `last_stroke`, `seq`, `visual_seq`, `visual_reason`, `resting`, `mark`), versions (`entelechy`, `api`, `language`, `ir`, `package`)",
         ),
         op(
             "kernels",
@@ -863,6 +879,11 @@ pub fn operations() -> Vec<Operation> {
                     "format",
                     Ty::Words(&["png", "rgba32f", "ppm", "wav", "summary", "words", "field"]),
                     "a picture (a Grid of pixels) as `png` (when not given), `rgba32f` or `ppm`; a sound (`Rows<Float>` mono or `Rows<Vec2>` stereo) as `wav`; any Field as its `summary` (when not given and not a picture), its `words` or the Host's `field` file",
+                ),
+                may(
+                    "alpha",
+                    Ty::Bool,
+                    "preserve the alpha channel when encoding `png`; `false` emits opaque RGB (`a = 1.0`) for inspecting multi-channel HDR buffers; `true` when not given",
                 ),
                 may(
                     "rate",
@@ -1704,4 +1725,41 @@ pub fn table() -> String {
         ));
     }
     out
+}
+
+/// Concise preview of an offending JSON value for type-check diagnostics so
+/// oversized document payloads never flood logs or agent context windows.
+fn preview_value(value: &Json) -> String {
+    const MAX_PREVIEW_CHARS: usize = 120;
+    let rendered = value.to_string();
+    if rendered.chars().count() <= MAX_PREVIEW_CHARS {
+        return rendered;
+    }
+    match value {
+        Json::String(s) => format!("\"<string, {} chars>\"", s.chars().count()),
+        Json::Array(items) => format!("[array of {} items]", items.len()),
+        Json::Object(map) => {
+            if map.len() == 1
+                && let Some((key, _)) = map.iter().next()
+            {
+                let short_key = if key.chars().count() > 48 {
+                    let prefix: String = key.chars().take(48).collect();
+                    format!("{prefix}...")
+                } else {
+                    key.clone()
+                };
+                format!("{{object with 1 key: \"{short_key}\"}}")
+            } else {
+                let mut keys: Vec<String> = map.keys().take(3).cloned().collect();
+                keys.sort();
+                let suffix = if map.len() > 3 { ", ..." } else { "" };
+                format!(
+                    "{{object with {} keys: {}{suffix}}}",
+                    map.len(),
+                    keys.join(", ")
+                )
+            }
+        }
+        _ => rendered.chars().take(MAX_PREVIEW_CHARS).collect(),
+    }
 }

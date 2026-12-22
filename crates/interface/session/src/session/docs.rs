@@ -1213,20 +1213,83 @@ impl Session {
         docs.compose_draft.take().is_some()
     }
 
-    /// Formats `path` relative to the scene directory when under it, matching
-    /// the path form accepted by `compose` and `document`.
-    pub fn relative_document_path(&self, path: &Path) -> String {
-        let Some(docs) = self.backing.try_docs() else {
-            return path.display().to_string();
-        };
+    fn relative_under_root(&self, path: &Path) -> Option<String> {
+        let docs = self.backing.try_docs()?;
         let dir = docs.scene.root().parent().unwrap_or_else(|| Path::new("."));
         let store = self.store();
         let home = store.canonical(dir).unwrap_or_else(|_| store.whole(dir));
         let rel = path
             .strip_prefix(&home)
             .or_else(|_| path.strip_prefix(dir))
-            .unwrap_or(path);
-        rel.to_string_lossy().replace('\\', "/")
+            .ok()?;
+        Some(rel.to_string_lossy().replace('\\', "/"))
+    }
+
+    /// Formats `path` relative to the scene directory when under it, matching
+    /// the path form accepted by `compose` and `document`.
+    pub fn relative_document_path(&self, path: &Path) -> String {
+        self.relative_under_root(path)
+            .unwrap_or_else(|| path.to_string_lossy().replace('\\', "/"))
+    }
+
+    fn is_virtual_stage(&self) -> bool {
+        let Some(docs) = self.backing.try_docs() else {
+            return false;
+        };
+        if self.store().overlay_paths().is_none() {
+            return false;
+        }
+        docs.scene
+            .root()
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|name| name == "__stage__")
+    }
+
+    /// Backing storage mode of the active session: `"capsule"`, `"fork"`,
+    /// `"organ"`, `"memory"`, `"bundle"`, or `"disk"`.
+    pub fn storage_mode(&self) -> &'static str {
+        if self.capsule_trust.is_some() {
+            "capsule"
+        } else if self.forked_from.is_some() {
+            "fork"
+        } else if self.organ_info().is_some() {
+            "organ"
+        } else if self.is_virtual_stage() {
+            "memory"
+        } else if self.backing.try_docs().is_none() {
+            "bundle"
+        } else {
+            "disk"
+        }
+    }
+
+    /// Canonical URI or path identifying the active root scene across read-only
+    /// capsules (`ent://...`), live-forked capsule overlays (`fork://ent/...`),
+    /// pure-memory stages (`mem://stage/...`), and disk-backed projects.
+    pub fn scene_display_uri(&self) -> String {
+        if let Some(trust) = self.capsule_trust() {
+            return format!("ent://{}", trust.world_hash_hex());
+        }
+        self.display_path(self.root())
+    }
+
+    /// Formats `path` honestly for external consumers: paths inside a
+    /// live-forked capsule overlay become `fork://ent/<world_hash>/<rel>`,
+    /// paths inside the pure-memory stage become `mem://stage/<rel>`, and
+    /// disk-backed paths remain unchanged.
+    pub fn display_path(&self, path: &Path) -> String {
+        if let Some(parent) = self.forked_from
+            && let Some(rel) = self.relative_under_root(path)
+        {
+            return format!("fork://ent/{}/{rel}", crate::pq::encode_hex(&parent));
+        }
+        if self.is_virtual_stage()
+            && let Some(rel) = self.relative_under_root(path)
+        {
+            return format!("mem://stage/{rel}");
+        }
+        path.display().to_string()
     }
 
     /// Where `path`, spelled from the scene's directory or whole, lands as

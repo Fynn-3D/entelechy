@@ -408,6 +408,9 @@ impl LocalMcpHost {
         if let Some(scene) = status.get("scene").and_then(Json::as_str) {
             summary.insert("scene".to_owned(), json!(scene));
         }
+        if let Some(storage) = status.get("storage").and_then(Json::as_str) {
+            summary.insert("storage".to_owned(), json!(storage));
+        }
         if let Some(backend) = status.get("backend").and_then(Json::as_str) {
             summary.insert("backend".to_owned(), json!(backend));
         }

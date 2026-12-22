@@ -263,7 +263,16 @@ pub(crate) fn read(session: &mut Session, request: &Request) -> Result<Json, Jso
             let image = session
                 .picture(handle)
                 .map_err(|e| failure(e.to_string()))?;
+            let keep_alpha = request.get("alpha").and_then(Json::as_bool).unwrap_or(true);
             let bytes = match format {
+                "png" if !keep_alpha => {
+                    let opaque: Vec<[f32; 4]> = image
+                        .pixels()
+                        .iter()
+                        .map(|p| [p[0], p[1], p[2], 1.0])
+                        .collect();
+                    entelechy_formats::png::encode(image.width(), image.height(), &opaque)
+                }
                 "png" => {
                     entelechy_formats::png::encode(image.width(), image.height(), image.pixels())
                 }

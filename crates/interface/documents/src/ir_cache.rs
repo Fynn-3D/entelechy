@@ -189,6 +189,43 @@ fn insert_memory(digest: [u8; 32], module: Validated) {
     map.insert(digest, module);
 }
 
+/// Platform-native cache directory for `entelechy/<leaf>` (`Library/Caches` on
+/// macOS, `LOCALAPPDATA`/`APPDATA` on Windows, `XDG_CACHE_HOME` or
+/// `$HOME/.cache` on other Unix platforms).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn platform_cache_dir(leaf: &str) -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME").map(|h| {
+            std::path::PathBuf::from(h)
+                .join("Library")
+                .join("Caches")
+                .join("entelechy")
+                .join(leaf)
+        })
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("LOCALAPPDATA")
+            .or_else(|| std::env::var_os("APPDATA"))
+            .map(|d| std::path::PathBuf::from(d).join("entelechy").join(leaf))
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME")
+            && !xdg.is_empty()
+        {
+            return Some(std::path::PathBuf::from(xdg).join("entelechy").join(leaf));
+        }
+        std::env::var_os("HOME").map(|h| {
+            std::path::PathBuf::from(h)
+                .join(".cache")
+                .join("entelechy")
+                .join(leaf)
+        })
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn disk_cache_dir() -> Option<std::path::PathBuf> {
     if let Some(raw) = std::env::var_os(IR_CACHE_ENV) {
@@ -203,44 +240,7 @@ fn disk_cache_dir() -> Option<std::path::PathBuf> {
         }
         return Some(std::path::PathBuf::from(raw));
     }
-    #[cfg(target_os = "macos")]
-    {
-        std::env::var_os("HOME").map(|h| {
-            std::path::PathBuf::from(h)
-                .join("Library")
-                .join("Caches")
-                .join("entelechy")
-                .join("ir-cache")
-        })
-    }
-    #[cfg(target_os = "windows")]
-    {
-        std::env::var_os("LOCALAPPDATA")
-            .or_else(|| std::env::var_os("APPDATA"))
-            .map(|d| {
-                std::path::PathBuf::from(d)
-                    .join("entelechy")
-                    .join("ir-cache")
-            })
-    }
-    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
-    {
-        if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME")
-            && !xdg.is_empty()
-        {
-            return Some(
-                std::path::PathBuf::from(xdg)
-                    .join("entelechy")
-                    .join("ir-cache"),
-            );
-        }
-        std::env::var_os("HOME").map(|h| {
-            std::path::PathBuf::from(h)
-                .join(".cache")
-                .join("entelechy")
-                .join("ir-cache")
-        })
-    }
+    platform_cache_dir("ir-cache")
 }
 
 #[cfg(not(target_arch = "wasm32"))]

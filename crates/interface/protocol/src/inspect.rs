@@ -12,16 +12,12 @@ use crate::wire::{failure, graph_json, manifest_json};
 pub(crate) fn status(session: &Session) -> Result<Json, Json> {
     let cache = entelechy_session::ir_cache::stats();
     let prepared = session.runtime().prepared_cache_stats();
-    let scene_label = if let Some(trust) = session.capsule_trust() {
-        format!("ent://{}", trust.world_hash_hex())
-    } else {
-        session.root().display().to_string()
-    };
     let mut out = json!({
         "versions": versions(),
         "backend": session.runtime().backend_name(),
-        "scene": scene_label,
-        "watched": session.watched().iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+        "scene": session.scene_display_uri(),
+        "storage": session.storage_mode(),
+        "watched": session.watched().iter().map(|p| session.display_path(p)).collect::<Vec<_>>(),
         "kernels": session.runtime().kernels().filter(|v| v.native().is_none()).count(),
         "natives": session.runtime().kernels().filter(|v| v.native().is_some()).count(),
         "nodes": session.graph().map_or(0, |graph| graph.nodes.len()),
@@ -811,6 +807,7 @@ pub fn verify_target(args: &Json) -> Result<Json, Json> {
             "world_hash": t.world_hash_hex(),
             "uri": format!("ent://{}", t.world_hash_hex()),
             "parent_world_hash": t.parent_world_hash_hex(),
+            "ir_modules": t.ir_hashes.len(),
             "ir_hashes": ir_map,
             "capabilities": t.capabilities,
             "max_budget": t.max_budget,

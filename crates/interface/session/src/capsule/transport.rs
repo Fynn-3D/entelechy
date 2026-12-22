@@ -34,23 +34,35 @@ fn fallback_temp_dir() -> PathBuf {
     }
 }
 
-/// Local content-addressed cache directory (`ENTELECHY_WORLD_CACHE`, else
-/// `$HOME/.cache/entelechy/worlds`, else `<temp>/entelechy/worlds`).
-pub fn cache_dir() -> PathBuf {
-    if let Ok(explicit) = std::env::var("ENTELECHY_WORLD_CACHE")
+fn capsule_cache_dir(env_var: &str, leaf: &str) -> PathBuf {
+    if let Ok(explicit) = std::env::var(env_var)
         && !explicit.trim().is_empty()
     {
         return PathBuf::from(explicit);
     }
+    // Preserve `$HOME/.cache/entelechy/<leaf>` on Unix so explicit `HOME`
+    // overrides work uniformly across macOS and Linux.
+    #[cfg(not(target_os = "windows"))]
     if let Ok(home) = std::env::var("HOME")
         && !home.trim().is_empty()
     {
         return PathBuf::from(home)
             .join(".cache")
             .join("entelechy")
-            .join("worlds");
+            .join(leaf);
     }
-    fallback_temp_dir().join("entelechy").join("worlds")
+    #[cfg(all(target_os = "windows", not(target_arch = "wasm32")))]
+    if let Some(dir) = entelechy_documents::ir_cache::platform_cache_dir(leaf) {
+        return dir;
+    }
+    fallback_temp_dir().join("entelechy").join(leaf)
+}
+
+/// Local content-addressed cache directory (`ENTELECHY_WORLD_CACHE`, else
+/// `$HOME/.cache/entelechy/worlds` on Unix or `%LOCALAPPDATA%\entelechy\worlds`
+/// on Windows, else `<temp>/entelechy/worlds`).
+pub fn cache_dir() -> PathBuf {
+    capsule_cache_dir("ENTELECHY_WORLD_CACHE", "worlds")
 }
 
 /// Cache file path for a 64-character lowercase hex `world_hash`.
@@ -91,22 +103,11 @@ pub fn cache_put(verified: &VerifiedCapsule, raw_bytes: &[u8]) -> Result<PathBuf
 }
 
 /// Local content-addressed package cache directory (`ENTELECHY_PKG_CACHE`, else
-/// `$HOME/.cache/entelechy/packages`, else `<temp>/entelechy/packages`).
+/// `$HOME/.cache/entelechy/packages` on Unix or
+/// `%LOCALAPPDATA%\entelechy\packages` on Windows, else
+/// `<temp>/entelechy/packages`).
 pub fn pkg_cache_dir() -> PathBuf {
-    if let Ok(explicit) = std::env::var("ENTELECHY_PKG_CACHE")
-        && !explicit.trim().is_empty()
-    {
-        return PathBuf::from(explicit);
-    }
-    if let Ok(home) = std::env::var("HOME")
-        && !home.trim().is_empty()
-    {
-        return PathBuf::from(home)
-            .join(".cache")
-            .join("entelechy")
-            .join("packages");
-    }
-    fallback_temp_dir().join("entelechy").join("packages")
+    capsule_cache_dir("ENTELECHY_PKG_CACHE", "packages")
 }
 
 /// Returns `true` when `ENTELECHY_PKG_CACHE` is explicitly disabled (`"0"`).
@@ -542,5 +543,36 @@ mod tests {
             other => panic!("expected PaymentRequired, got {other:?}"),
         }
         handle.join().expect("server thread");
+    }
+
+    #[test]
+    fn default_capsule_caches_resolve_to_persistent_platform_dir() {
+        let worlds = cache_dir();
+        let packages = pkg_cache_dir();
+        assert_eq!(worlds.file_name().and_then(|n| n.to_str()), Some("worlds"));
+        assert_eq!(
+            packages.file_name().and_then(|n| n.to_str()),
+            Some("packages")
+        );
+        #[cfg(target_os = "windows")]
+        if std::env::var_os("ENTELECHY_WORLD_CACHE").is_none()
+            && std::env::var_os("LOCALAPPDATA").is_some()
+        {
+            assert!(
+                !worlds.starts_with(std::env::temp_dir()),
+                "Windows world cache should persist under LOCALAPPDATA, not temp: {}",
+                worlds.display()
+            );
+        }
+        #[cfg(target_os = "windows")]
+        if std::env::var_os("ENTELECHY_PKG_CACHE").is_none()
+            && std::env::var_os("LOCALAPPDATA").is_some()
+        {
+            assert!(
+                !packages.starts_with(std::env::temp_dir()),
+                "Windows package cache should persist under LOCALAPPDATA, not temp: {}",
+                packages.display()
+            );
+        }
     }
 }

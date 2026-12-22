@@ -101,7 +101,7 @@ pub(crate) fn compose_with(
     {
         let mut refused = diagnostic_json(&why);
         refused["version"] = json!(current);
-        refused["path"] = json!(root.display().to_string());
+        refused["path"] = json!(session.display_path(&root));
         refused["written"] = json!(false);
         if request.get("edits").is_some() {
             refused["text"] = json!(text);
@@ -134,7 +134,7 @@ pub(crate) fn compose_with(
     let mut out = json!({
         "events": events_json(&events),
         "version": document_version(&text),
-        "path": root.display().to_string(),
+        "path": session.display_path(&root),
         "written": true,
     });
     if reset_applied {
@@ -273,7 +273,7 @@ fn resolve_changes_partial(
             Ok(found) => found,
             Err(why) => {
                 let mut refused = failure(why);
-                refused["path"] = json!(named.display().to_string());
+                refused["path"] = json!(session.display_path(&named));
                 refused["written"] = json!(false);
                 fail(refused);
                 continue;
@@ -282,7 +282,7 @@ fn resolve_changes_partial(
         let version = current.as_deref().map(document_version).unwrap_or_default();
         let at_fault = |message: String| {
             let mut refused = failure(message);
-            refused["path"] = json!(path.display().to_string());
+            refused["path"] = json!(session.display_path(&path));
             refused["version"] = json!(version);
             refused["written"] = json!(false);
             refused
@@ -445,7 +445,7 @@ fn compose_documents(session: &mut Session, request: &Request, settle: bool) -> 
             }
             let (_, current) = session.composed_document(path).map_err(|why| {
                 let mut refused = failure(why);
-                refused["path"] = json!(path.display().to_string());
+                refused["path"] = json!(session.display_path(path));
                 refused["written"] = json!(false);
                 refused
             })?;
@@ -453,7 +453,7 @@ fn compose_documents(session: &mut Session, request: &Request, settle: bool) -> 
             if current_ver != doc.base_version {
                 let mut refused = failure(format!(
                     "`{}` changed in the store (version {}) since draft `{}` was staged (expected {}); re-read it or clear the draft with `draft: null`",
-                    path.display(),
+                    session.display_path(path),
                     if current_ver.is_empty() {
                         "none"
                     } else {
@@ -466,7 +466,7 @@ fn compose_documents(session: &mut Session, request: &Request, settle: bool) -> 
                         &doc.base_version
                     }
                 ));
-                refused["path"] = json!(path.display().to_string());
+                refused["path"] = json!(session.display_path(path));
                 refused["version"] = json!(current_ver);
                 refused["written"] = json!(false);
                 return Err(refused);
@@ -493,7 +493,7 @@ fn compose_documents(session: &mut Session, request: &Request, settle: bool) -> 
         .map_err(|e| failure(e.to_string()))?
     {
         let mut refused = diagnostic_json(&refusal.diagnostic);
-        refused["path"] = json!(refusal.path.display().to_string());
+        refused["path"] = json!(session.display_path(&refusal.path));
         refused["written"] = json!(false);
         if let Some(change) = merged.iter().find(|c| c.path == refusal.path) {
             refused["version"] = json!(change.version);
@@ -524,7 +524,7 @@ fn compose_documents(session: &mut Session, request: &Request, settle: bool) -> 
         session.sync()
     };
     let reset_applied = apply_compose_reset(session, request.get("reset"))?;
-    let root = session.root().display().to_string();
+    let root = session.scene_display_uri();
     let scene = session
         .scene_text()
         .map(|text| document_version(&text))
@@ -534,7 +534,7 @@ fn compose_documents(session: &mut Session, request: &Request, settle: bool) -> 
         "version": scene,
         "path": root,
         "written": true,
-        "documents": merged.iter().map(|c| json!({ "path": c.path.display().to_string(), "version": document_version(&c.text) })).collect::<Vec<_>>(),
+        "documents": merged.iter().map(|c| json!({ "path": session.display_path(&c.path), "version": document_version(&c.text) })).collect::<Vec<_>>(),
     });
     if reset_applied {
         out["reset"] = json!(true);

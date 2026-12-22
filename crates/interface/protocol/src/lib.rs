@@ -5438,4 +5438,187 @@ kernel sibling.one@1 {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn oversized_type_error_preview_stays_concise() {
+        let (dir, mut session) = session("oversized_preview");
+        let _ = session.sync();
+        let huge = "a".repeat(5000);
+        let err = handle(
+            &mut session,
+            &json!({
+                "op": "compose",
+                "documents": { "kernels/big.ent": huge }
+            }),
+        )
+        .unwrap_err();
+        let msg = err["message"].as_str().unwrap();
+        assert!(
+            msg.len() < 400,
+            "error message should summarize oversized object, got {} bytes",
+            msg.len()
+        );
+        assert!(
+            msg.contains("object with 1 key: \"kernels/big.ent\""),
+            "expected concise key summary, got: {msg}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_png_alpha_false_produces_opaque_rgb() {
+        let (dir, mut session) = session("read_png_alpha_false");
+        let _ = session.sync();
+        handle(
+            &mut session,
+            &json!({
+                "op": "compose",
+                "text": "node hdr: kernel {\n\
+                    requires { field.write; }\n\
+                    output result: Image;\n\
+                    domain = vec2(2, 2);\n\
+                    compute { return vec4(1.0, 0.5, 0.0, 0.0); }\n\
+                }\n\
+                output result <- hdr.result;\n"
+            }),
+        )
+        .unwrap();
+        handle(&mut session, &json!({ "op": "evaluate" })).unwrap();
+
+        let transparent = handle(&mut session, &json!({ "op": "read", "format": "png" })).unwrap();
+        let raw_t = crate::organ::decode_base64(transparent["data"].as_str().unwrap()).unwrap();
+        let dec_t = entelechy_formats::png::decode(&raw_t).unwrap();
+        assert_eq!(dec_t.channels, 4);
+        assert_eq!(dec_t.samples[3], 0.0);
+
+        let opaque = handle(
+            &mut session,
+            &json!({ "op": "read", "format": "png", "alpha": false }),
+        )
+        .unwrap();
+        let raw_o = crate::organ::decode_base64(opaque["data"].as_str().unwrap()).unwrap();
+        let dec_o = entelechy_formats::png::decode(&raw_o).unwrap();
+        assert_eq!(dec_o.channels, 4);
+        assert!((dec_o.samples[0] - 1.0).abs() < 0.02);
+        assert!((dec_o.samples[1] - 0.5).abs() < 0.02);
+        assert_eq!(dec_o.samples[3], 1.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn virtual_stage_and_capsule_fork_emit_honest_uris_and_verify_ir_modules() {
+        use std::path::PathBuf;
+        use std::sync::Arc;
+
+        use entelechy_session::capsule::{Capsule, CapsuleForkMode, open_verified_capsule_session};
+        use entelechy_session::pq::{PqKeyPair, SuiteId};
+        use entelechy_session::{Kept, SessionOptions, Store};
+
+        // 1. Pure-memory empty stage reports `storage: "memory"` and `mem://stage/...` URIs.
+        let kept = Arc::new(Kept::new(Arc::new(entelechy_session::Disk::default())));
+        let stage_root = PathBuf::from("__stage__/scene.esn");
+        kept.write(
+            &stage_root,
+            b"node n: kernel {\n\
+                requires { field.write; }\n\
+                output result: Image;\n\
+                domain = vec2(2, 2);\n\
+                compute { return vec4(0.2, 0.4, 0.8, 1.0); }\n\
+            }\n\
+            output result <- n.result;\n",
+        )
+        .unwrap();
+        let mut opts = SessionOptions::default();
+        opts.scene = Some(stage_root);
+        let runtime = Session::runtime_for("cpu", opts.limits).unwrap();
+        let mut mem_session = opts.open_over_in(runtime, kept).unwrap();
+        let _ = mem_session.sync();
+
+        let st = handle(&mut mem_session, &json!({ "op": "status" })).unwrap();
+        assert_eq!(st["storage"], "memory");
+        assert_eq!(st["scene"], "mem://stage/scene.esn");
+        assert!(
+            st["watched"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|w| w.as_str().unwrap().starts_with("mem://stage/")),
+            "watched paths must use mem://stage/ URI: {}",
+            st["watched"]
+        );
+
+        let composed = handle(
+            &mut mem_session,
+            &json!({
+                "op": "compose",
+                "documents": [
+                    {
+                        "path": "kernels/k.ent",
+                        "text": "kernel stage.k@1 {\n  requires { field.write; }\n  output result: Image;\n  compute { return vec4(0.1, 0.8, 0.3, 1.0); }\n}\n"
+                    },
+                    {
+                        "path": "scene.esn",
+                        "text": "use \"kernels/k.ent\";\nnode n: stage.k@1 { domain = vec2(2, 2); }\noutput result <- n.result;\n"
+                    }
+                ]
+            }),
+        )
+        .unwrap();
+        assert_eq!(composed["path"], "mem://stage/scene.esn");
+        assert!(
+            composed["documents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|d| d["path"].as_str().unwrap().starts_with("mem://stage/")),
+            "compose documents must use mem://stage/ URI: {}",
+            composed["documents"]
+        );
+
+        // 2. Pack to .entc, verify reports `ir_modules`, and live-fork reports `fork://ent/...`.
+        let kp = PqKeyPair::from_seed(SuiteId::MlDsa65, &[0x44; 48]);
+        let capsule = mem_session
+            .pack_capsule(Some("URI Test"), None, true, true, Vec::new(), &kp)
+            .unwrap();
+        let wire = capsule.encode();
+        let dir = std::env::temp_dir().join(format!(
+            "entelechy-protocol-verify-ir-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let entc_path = dir.join("world.entc");
+        std::fs::write(&entc_path, &wire).unwrap();
+
+        let ver = handle(
+            &mut mem_session,
+            &json!({ "op": "verify", "target": entc_path.to_str().unwrap() }),
+        )
+        .unwrap();
+        assert_eq!(ver["verified"], true);
+        assert_eq!(ver["ir_modules"], 1);
+
+        let verified = Capsule::verify(&wire).unwrap();
+        let hash_hex = verified.trust.world_hash_hex();
+        let mut opened = open_verified_capsule_session(
+            verified,
+            &SessionOptions::default(),
+            "cpu",
+            CapsuleForkMode::RequireFork,
+        )
+        .unwrap();
+        let fork_st = handle(&mut opened.session, &json!({ "op": "status" })).unwrap();
+        assert_eq!(fork_st["storage"], "fork");
+        assert_eq!(fork_st["scene"], format!("fork://ent/{hash_hex}/scene.esn"));
+        assert!(
+            fork_st["watched"].as_array().unwrap().iter().all(|w| w
+                .as_str()
+                .unwrap()
+                .starts_with(&format!("fork://ent/{hash_hex}/"))),
+            "forked watched paths must use fork://ent/ URI: {}",
+            fork_st["watched"]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

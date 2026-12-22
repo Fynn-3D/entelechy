@@ -31,7 +31,11 @@ pub fn write_secret_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), String
     write_bytes_atomic_with_mode(path, bytes, true)
 }
 
-fn write_bytes_atomic_with_mode(path: &Path, bytes: &[u8], secret: bool) -> Result<(), String> {
+fn write_bytes_atomic_with_mode(
+    path: &Path,
+    bytes: &[u8],
+    #[cfg_attr(not(unix), allow(unused_variables))] secret: bool,
+) -> Result<(), String> {
     use std::io::Write;
 
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
