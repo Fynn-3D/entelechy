@@ -75,6 +75,16 @@ const COMMANDS: &[CommandSpec] = &[
         summary: "toggle native Atom Pen viewport annotations (f4)",
     },
     CommandSpec {
+        name: "agent",
+        usage: "agent [status|restart|stop]",
+        summary: "inspect, restart, or stop the resident --agent worker",
+    },
+    CommandSpec {
+        name: "stop",
+        usage: "stop",
+        summary: "interrupt active @agent work",
+    },
+    CommandSpec {
         name: "inspector",
         usage: "inspector [graph|debug|session|nebula|ring|flow|seed|bottom|right|left|float]",
         summary: "toggle, switch tab/graph layout, or dock/float Studio Inspector (f12)",
@@ -206,6 +216,74 @@ const COMMANDS: &[CommandSpec] = &[
     },
 ];
 
+/// Parsed human `@agent` / `@<name>` mention submitted from `SESSION` or `F1`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedMention {
+    /// Normalized agent target (`"agent"`, `"gemini"`, `"claude"`, ...).
+    pub target: String,
+    /// Natural-language message body.
+    pub text: String,
+    /// Explicit Atom Pen stroke ids (`#1`, `#2`, ...) referenced in `text`.
+    pub explicit_strokes: Vec<u64>,
+}
+
+/// Parses `@agent <msg>`, `@<name> <msg>`, `@ <msg>`, or `@<non-ascii-msg>`.
+/// Returns `None` when `raw` does not start with `@`.
+pub fn parse_agent_mention(raw: &str) -> Option<ParsedMention> {
+    let trimmed = raw.trim();
+    let rest = trimmed.strip_prefix('@')?;
+    if rest.is_empty() {
+        return Some(ParsedMention {
+            target: "agent".to_owned(),
+            text: String::new(),
+            explicit_strokes: Vec::new(),
+        });
+    }
+    if rest.chars().next().is_some_and(char::is_whitespace) {
+        let text = rest.trim().to_owned();
+        let explicit_strokes = entelechy_session::play::attention::extract_stroke_refs(&text);
+        return Some(ParsedMention {
+            target: "agent".to_owned(),
+            text,
+            explicit_strokes,
+        });
+    }
+    let ident_end = rest
+        .char_indices()
+        .find(|&(_, c)| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+        .map(|(i, _)| i)
+        .unwrap_or(rest.len());
+    if ident_end == 0 {
+        let text = rest.trim().to_owned();
+        let explicit_strokes = entelechy_session::play::attention::extract_stroke_refs(&text);
+        return Some(ParsedMention {
+            target: "agent".to_owned(),
+            text,
+            explicit_strokes,
+        });
+    }
+    let ident = &rest[..ident_end];
+    let after = &rest[ident_end..];
+    if !after.is_empty() && !after.chars().next().is_some_and(char::is_whitespace) {
+        // E.g. `@火焰` is already handled above; `@100%提亮` is direct prose to `@agent`.
+        let text = rest.trim().to_owned();
+        let explicit_strokes = entelechy_session::play::attention::extract_stroke_refs(&text);
+        return Some(ParsedMention {
+            target: "agent".to_owned(),
+            text,
+            explicit_strokes,
+        });
+    }
+    let target = entelechy_session::play::attention::normalize_agent_name(ident);
+    let text = after.trim().to_owned();
+    let explicit_strokes = entelechy_session::play::attention::extract_stroke_refs(&text);
+    Some(ParsedMention {
+        target,
+        text,
+        explicit_strokes,
+    })
+}
+
 /// Side effect requested by an executed command that `WindowRunner` handles.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CommandOutcome {
@@ -227,6 +305,12 @@ pub enum CommandOutcome {
     /// Start the live Creation Protocol / MCP TCP+WebSocket server on `addr`
     /// (defaulting to `127.0.0.1:7788` when `None`).
     StartServe(Option<String>),
+    /// Post a human `@agent` mention into shared session attention memory.
+    AgentMention(ParsedMention),
+    /// Inspect, restart, or stop the resident `--agent` worker process.
+    AgentControl(String),
+    /// Interrupt any active (`Pending` or `Working`) `@agent` work immediately.
+    CancelAgent,
     /// Toggle or switch tab on the collapsible side Inspector Drawer.
     Inspector(Option<String>),
     /// Execute a raw JSON Creation Protocol line (`{"op": ...}`).
@@ -609,6 +693,23 @@ impl CommandPalette {
         play: &mut Play,
     ) -> CommandOutcome {
         let trimmed = raw.trim();
+        if let Some(mention) = parse_agent_mention(trimmed) {
+            if mention.text.is_empty() {
+                self.feedback = Some((
+                    "usage: @agent <message> (or @<name> <message>)".to_owned(),
+                    false,
+                ));
+                self.bump();
+                return CommandOutcome::Handled;
+            }
+            self.open = false;
+            self.input.clear();
+            self.cursor = 0;
+            self.output_rows = None;
+            self.feedback = None;
+            self.bump();
+            return CommandOutcome::AgentMention(mention);
+        }
         if trimmed.starts_with('{') {
             self.open = false;
             self.input.clear();
@@ -695,6 +796,24 @@ impl CommandPalette {
                 self.bump();
                 CommandOutcome::StartServe(addr)
             }
+            Ok(DispatchResult::AgentControl(action)) => {
+                self.open = false;
+                self.input.clear();
+                self.cursor = 0;
+                self.output_rows = None;
+                self.feedback = None;
+                self.bump();
+                CommandOutcome::AgentControl(action)
+            }
+            Ok(DispatchResult::CancelAgent) => {
+                self.open = false;
+                self.input.clear();
+                self.cursor = 0;
+                self.output_rows = None;
+                self.feedback = None;
+                self.bump();
+                CommandOutcome::CancelAgent
+            }
             Ok(DispatchResult::Inspector(tab)) => {
                 self.open = false;
                 self.input.clear();
@@ -731,6 +850,21 @@ impl CommandPalette {
             return ConsoleExecution {
                 lines: Vec::new(),
                 outcome: CommandOutcome::Handled,
+            };
+        }
+        if let Some(mention) = parse_agent_mention(trimmed) {
+            if mention.text.is_empty() {
+                return ConsoleExecution {
+                    lines: vec![(
+                        "usage: @agent <message> (or @<online_agent> <message>; draw F4 pen strokes to attach context)".to_owned(),
+                        false,
+                    )],
+                    outcome: CommandOutcome::Handled,
+                };
+            }
+            return ConsoleExecution {
+                lines: Vec::new(),
+                outcome: CommandOutcome::AgentMention(mention),
             };
         }
         if trimmed.starts_with('{') {
@@ -792,6 +926,14 @@ impl CommandPalette {
                 lines: Vec::new(),
                 outcome: CommandOutcome::StartServe(addr),
             },
+            Ok(DispatchResult::AgentControl(action)) => ConsoleExecution {
+                lines: Vec::new(),
+                outcome: CommandOutcome::AgentControl(action),
+            },
+            Ok(DispatchResult::CancelAgent) => ConsoleExecution {
+                lines: Vec::new(),
+                outcome: CommandOutcome::CancelAgent,
+            },
             Ok(DispatchResult::Inspector(tab)) => ConsoleExecution {
                 lines: Vec::new(),
                 outcome: CommandOutcome::Inspector(tab),
@@ -810,6 +952,56 @@ impl CommandPalette {
     /// Returns live command, argument, branch, parameter, or JSON protocol
     /// suggestions matching `input` against `session`.
     pub fn suggest(&self, input: &str, session: &Session) -> Vec<CommandSuggestion> {
+        self.suggest_with_agents(input, session, &[])
+    }
+
+    /// Returns live suggestions matching `input` against `session` and
+    /// currently online resident agents (for `@agent` / `@<name>` completion).
+    pub fn suggest_with_agents(
+        &self,
+        input: &str,
+        session: &Session,
+        online_agents: &[String],
+    ) -> Vec<CommandSuggestion> {
+        let trimmed_start = input.trim_start();
+        if let Some(rest) = trimmed_start.strip_prefix('@') {
+            if rest.contains(char::is_whitespace) || !rest.is_ascii() {
+                return Vec::new();
+            }
+            let needle = rest.to_ascii_lowercase();
+            let mut out = Vec::new();
+            let mut seen = BTreeSet::new();
+            for agent in online_agents {
+                let norm = entelechy_session::play::attention::normalize_agent_name(agent);
+                if norm == "agent" || !seen.insert(norm.clone()) {
+                    continue;
+                }
+                if needle.is_empty() || norm.starts_with(&needle) {
+                    out.push(CommandSuggestion {
+                        primary: format!("@{norm} <message>"),
+                        detail: "online AI partner".to_owned(),
+                        completion: Some(format!("@{norm} ")),
+                        quick_exec: None,
+                        active: true,
+                    });
+                }
+            }
+            if needle.is_empty() || "agent".starts_with(&needle) {
+                let detail = if online_agents.is_empty() {
+                    "queue prompt for any connected AI partner".to_owned()
+                } else {
+                    format!("route to active AI ({})", online_agents.join(", "))
+                };
+                out.push(CommandSuggestion {
+                    primary: "@agent <message>".to_owned(),
+                    detail,
+                    completion: Some("@agent ".to_owned()),
+                    quick_exec: None,
+                    active: !online_agents.is_empty(),
+                });
+            }
+            return out;
+        }
         let probe = Self {
             input: input.to_owned(),
             ..Self::default()
@@ -1473,6 +1665,7 @@ impl CommandPalette {
                     | "memory"
                     | "pagesize"
                     | "play"
+                    | "cancel"
                     | "?"
             )
             && let Ok(st) = session.universe_status()
@@ -1591,6 +1784,20 @@ impl CommandPalette {
                 });
                 Ok(DispatchResult::StartServe(addr))
             }
+            "agent" => {
+                let sub = args
+                    .first()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "status".to_owned());
+                if !matches!(sub.as_str(), "status" | "restart" | "stop") {
+                    return Err(format!(
+                        "`agent` takes `status`, `restart`, or `stop`, not `{sub}`"
+                    ));
+                }
+                Ok(DispatchResult::AgentControl(sub))
+            }
+            "stop" | "cancel" => Ok(DispatchResult::CancelAgent),
             "inspector" | "studio" | "dock" | "f12" => {
                 let target = args.first().map(|s| s.to_ascii_lowercase());
                 Ok(DispatchResult::Inspector(target))
@@ -2560,6 +2767,8 @@ enum DispatchResult {
         title: Option<String>,
     },
     StartServe(Option<String>),
+    AgentControl(String),
+    CancelAgent,
     Inspector(Option<String>),
     Quit,
 }
@@ -2577,6 +2786,7 @@ fn is_zero_arg_command(name: &str) -> bool {
             | "debug"
             | "trust"
             | "serve"
+            | "stop"
             | "help"
             | "quit"
     )
@@ -2585,7 +2795,7 @@ fn is_zero_arg_command(name: &str) -> bool {
 fn command_completion(name: &str) -> String {
     match name {
         "ls" | "tree" | "grid" | "live" | "frozen" | "mem" | "pause" | "reset" | "debug"
-        | "hud" | "trust" | "serve" | "inspector" | "graph" | "dock" | "help" | "quit" => {
+        | "hud" | "trust" | "serve" | "stop" | "inspector" | "graph" | "dock" | "help" | "quit" => {
             name.to_owned()
         }
         _ => format!("{name} "),

@@ -51,9 +51,23 @@ fn capsule_cache_dir(env_var: &str, leaf: &str) -> PathBuf {
             .join("entelechy")
             .join(leaf);
     }
-    #[cfg(all(target_os = "windows", not(target_arch = "wasm32")))]
+    #[cfg(all(
+        target_os = "windows",
+        feature = "documents",
+        not(target_arch = "wasm32")
+    ))]
     if let Some(dir) = entelechy_documents::ir_cache::platform_cache_dir(leaf) {
         return dir;
+    }
+    #[cfg(all(
+        target_os = "windows",
+        not(feature = "documents"),
+        not(target_arch = "wasm32")
+    ))]
+    if let Ok(local) = std::env::var("LOCALAPPDATA")
+        && !local.trim().is_empty()
+    {
+        return PathBuf::from(local).join("entelechy").join(leaf);
     }
     fallback_temp_dir().join("entelechy").join(leaf)
 }

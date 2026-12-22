@@ -203,6 +203,17 @@ pub trait WindowHooks: Sized {
         Err("creation protocol is unavailable in standalone runner mode".into())
     }
 
+    /// Inspects, restarts, or stops the optional resident `--agent` worker
+    /// process configured by the user (`status`, `restart`, or `stop`).
+    fn agent_control(
+        &mut self,
+        _action: &str,
+        _session: &mut Session,
+        _play: &mut Play,
+    ) -> Result<String, String> {
+        Err("resident --agent supervisor is unavailable in standalone runner mode".into())
+    }
+
     /// Short active backend name (`gpu`, `jit`, `cpu`) for the Inspector header.
     fn backend_name(&self) -> &str {
         "native"
@@ -298,6 +309,9 @@ pub struct WindowRunner<H> {
     /// Last seen `inspector.revision()` to distinguish user UI interactions from
     /// passive 24 Hz graph pulse ticks.
     last_insp_user_rev: u64,
+    /// Next scheduled periodic redraw deadline while the scene is resting so
+    /// `about_to_wait` never spin-loops `window.request_redraw()` at 1,000+ FPS.
+    next_resting_redraw: Option<Instant>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -338,9 +352,14 @@ struct InspectorStaticKey {
     listen_sig: u64,
     ms_tenths: Option<u32>,
     debug_tick: u64,
+    working_tick: u64,
     preview_sig: u64,
     pen_active: bool,
     pen_color_idx: u8,
+    mentions_rev: u64,
+    active_strokes_sig: u64,
+    selected_node_sig: u64,
+    agents_sig: u64,
     stage_branch_sig: u64,
     stage_worlds: usize,
     scene_sig: u64,
@@ -525,6 +544,7 @@ impl<H: WindowHooks> WindowRunner<H> {
             last_game_eval: None,
             last_full_frame_ms: None,
             last_insp_user_rev: 0,
+            next_resting_redraw: None,
         }
     }
 
@@ -1563,6 +1583,10 @@ impl<H: WindowHooks> WindowRunner<H> {
             return;
         }
         self.inspector.tick();
+        let selected_node = self.inspector.selected_graph_node().map(str::to_owned);
+        self.play.set_selected_node(selected_node.clone());
+        self.inspector
+            .sync_mentions(self.play.attention().mentions());
         self.play
             .set_telemetry_active(&mut self.session, self.inspector.wants_debug_telemetry());
         let (win_w, win_h) = match &self.window {
@@ -1576,7 +1600,55 @@ impl<H: WindowHooks> WindowRunner<H> {
             ),
         };
         let scale_px = view.scale.round().max(1.0) as u32;
-        let proto = self.hooks.protocol_status();
+        let mut proto = self.hooks.protocol_status();
+        let host_now = self.play.now();
+        let online_now = self.play.online_agents();
+        proto.online_agents = online_now.iter().map(|a| a.name.clone()).collect();
+        if let Some(busy_rec) = self.play.attention().mentions().iter().rev().find(|m| {
+            m.role == play::attention::MentionRole::Human
+                && m.status == play::attention::MentionStatus::Working
+        }) {
+            proto.busy_agent = busy_rec
+                .claimed_by
+                .clone()
+                .or_else(|| Some(busy_rec.target.clone()));
+            proto.busy_progress = busy_rec.progress.clone();
+            proto.busy_elapsed_s = Some((host_now - busy_rec.at).max(0.0).floor() as u32);
+        } else if let Some(busy_a) = online_now.iter().find(|a| a.active_intent.is_some()) {
+            proto.busy_agent = Some(busy_a.name.clone());
+            proto.busy_progress = busy_a.progress.clone();
+            proto.busy_elapsed_s = None;
+        }
+        let working_tick =
+            if proto.busy_agent.is_some() || self.play.attention().has_active_mentions() {
+                (host_now * 4.0) as u64
+            } else {
+                0
+            };
+        let active_u = self.active_universe_name();
+        let active_strokes: Vec<u64> = self
+            .play
+            .attention()
+            .strokes()
+            .iter()
+            .filter(|s| s.matches_universe(active_u.as_deref()))
+            .map(|s| s.id)
+            .collect();
+        let mut active_strokes_sig = 0xcbf2_9ce4_8422_2325u64 ^ (active_strokes.len() as u64);
+        for &sid in &active_strokes {
+            active_strokes_sig = fnv_bytes(active_strokes_sig, &sid.to_le_bytes());
+        }
+        let mut agents_sig = 0xcbf2_9ce4_8422_2325u64
+            ^ (proto.online_agents.len() as u64)
+            ^ (u64::from(proto.agent_running) << 32);
+        for name in &proto.online_agents {
+            agents_sig = fnv_bytes(agents_sig, name.as_bytes());
+        }
+        if let Some(busy) = &proto.busy_agent {
+            agents_sig = fnv_bytes(agents_sig ^ 0x55AA, busy.as_bytes());
+        }
+        let selected_node_sig = fnv_opt_str(selected_node.as_deref());
+        let mentions_rev = self.play.mentions_revision();
         let scene_sig = self
             .session
             .capsule_trust()
@@ -1638,9 +1710,14 @@ impl<H: WindowHooks> WindowRunner<H> {
                 listen_sig: fnv_opt_str(proto.listen_addr.as_deref()),
                 ms_tenths,
                 debug_tick,
+                working_tick,
                 preview_sig,
                 pen_active,
                 pen_color_idx,
+                mentions_rev,
+                active_strokes_sig,
+                selected_node_sig,
+                agents_sig,
                 stage_branch_sig,
                 stage_worlds,
                 scene_sig,
@@ -1721,9 +1798,13 @@ impl<H: WindowHooks> WindowRunner<H> {
             preview_node,
             pen_active,
             pen_color_idx,
+            active_strokes,
+            selected_node,
+            mentions: self.play.attention().mentions().iter().cloned().collect(),
             stage_branch,
             stage_worlds,
             anim_time,
+            host_now,
         };
         let mut panel = self
             .inspector_overlay
@@ -2086,17 +2167,20 @@ impl<H: WindowHooks> WindowRunner<H> {
             self.refresh_pen_overlay(size.width, size.height, scale_px, place);
         }
         let show_vp = dev_dims.map(|(_, _, vp, _)| vp);
-        if let (Some(window), Some(presenter)) = (&self.window, &mut self.presenter)
-            && let Some((device, width, height, encoding)) = self.session.on_device(output)
-        {
-            let size = window.inner_size();
-            let vp = show_vp.unwrap_or(Placement {
-                x: 0,
-                y: 0,
-                width: size.width,
-                height: size.height,
-            });
-            if let Some(display) = &self.display {
+        if self.window.is_some() && self.presenter.is_some() && self.display.is_some() {
+            let (size, scale_px) = {
+                let window = self.window.as_ref().expect("checked");
+                (
+                    window.inner_size(),
+                    window.scale_factor().round().max(1.0) as u32,
+                )
+            };
+            let vp =
+                show_vp.unwrap_or_else(|| self.scene_viewport(size.width, size.height, scale_px));
+            if let Some((device, width, height, encoding)) = self.session.on_device(output) {
+                let window = self.window.as_ref().expect("checked");
+                let presenter = self.presenter.as_mut().expect("checked");
+                let display = self.display.as_ref().expect("checked");
                 let overlay = Self::overlay(
                     &self.play,
                     self.cmd_overlay.as_ref().map(|(_, p)| p),
@@ -2139,6 +2223,97 @@ impl<H: WindowHooks> WindowRunner<H> {
                     Err(error) => eprintln!("present failed: {error}; downloading instead"),
                 }
             }
+            // Output is host-resident (e.g. constant-folded blank canvas, JIT-routed
+            // node, `native.load_image`, or F6 scalar preview): present directly through
+            // the active GPU swapchain instead of falling into `self.blit()` where
+            // `self.surface` is `None` (which would freeze the window!).
+            if vp.width == 0 || vp.height == 0 {
+                self.refresh_pen_overlay(size.width, size.height, scale_px, Placement::default());
+                let window = self.window.as_ref().expect("checked");
+                let presenter = self.presenter.as_mut().expect("checked");
+                let display = self.display.as_ref().expect("checked");
+                let overlay = Self::overlay(
+                    &self.play,
+                    self.cmd_overlay.as_ref().map(|(_, p)| p),
+                    self.inspector_overlay
+                        .as_ref()
+                        .map(|(_, panel)| InspectorOverlayRef {
+                            panel,
+                            rev: self.inspector_overlay_rev,
+                            dirty_rows: self.inspector_dirty_rows,
+                        }),
+                    self.pen_overlay
+                        .as_ref()
+                        .map(|(_, p)| (p, self.pen_overlay_rev)),
+                );
+                window.pre_present_notify();
+                let _ = display.present_blank(presenter, size.width, size.height, overlay);
+                return (Some(Placement::default()), "inspector maximized", false);
+            }
+            if let Ok(image) = self.session.picture(output) {
+                let (w, h) = (image.width(), image.height());
+                let place = entelechy_gpu::present::placement_in(w, h, vp);
+                self.refresh_pen_overlay(size.width, size.height, scale_px, place);
+                let window = self.window.as_ref().expect("checked");
+                let presenter = self.presenter.as_mut().expect("checked");
+                let display = self.display.as_ref().expect("checked");
+                let overlay = Self::overlay(
+                    &self.play,
+                    self.cmd_overlay.as_ref().map(|(_, p)| p),
+                    self.inspector_overlay
+                        .as_ref()
+                        .map(|(_, panel)| InspectorOverlayRef {
+                            panel,
+                            rev: self.inspector_overlay_rev,
+                            dirty_rows: self.inspector_dirty_rows,
+                        }),
+                    self.pen_overlay
+                        .as_ref()
+                        .map(|(_, p)| (p, self.pen_overlay_rev)),
+                );
+                window.pre_present_notify();
+                match display.present_pixels_in(
+                    presenter,
+                    image.pixels(),
+                    w,
+                    h,
+                    vp,
+                    size.width,
+                    size.height,
+                    overlay,
+                ) {
+                    Ok(Some(placement)) => {
+                        self.last_size = (w, h);
+                        return (Some(placement), "uploaded to device presenter", false);
+                    }
+                    Ok(None) => {
+                        self.last_size = (w, h);
+                        return (None, "window not ready", false);
+                    }
+                    Err(error) => eprintln!("host present failed: {error}"),
+                }
+            }
+            self.refresh_pen_overlay(size.width, size.height, scale_px, Placement::default());
+            let window = self.window.as_ref().expect("checked");
+            let presenter = self.presenter.as_mut().expect("checked");
+            let display = self.display.as_ref().expect("checked");
+            let overlay = Self::overlay(
+                &self.play,
+                self.cmd_overlay.as_ref().map(|(_, p)| p),
+                self.inspector_overlay
+                    .as_ref()
+                    .map(|(_, panel)| InspectorOverlayRef {
+                        panel,
+                        rev: self.inspector_overlay_rev,
+                        dirty_rows: self.inspector_dirty_rows,
+                    }),
+                self.pen_overlay
+                    .as_ref()
+                    .map(|(_, p)| (p, self.pen_overlay_rev)),
+            );
+            window.pre_present_notify();
+            let _ = display.present_blank(presenter, size.width, size.height, overlay);
+            return (Some(Placement::default()), "blank with overlay", false);
         }
         let downloaded = match self.session.picture(output) {
             Ok(image) => {
@@ -2391,10 +2566,54 @@ impl<H: WindowHooks> WindowRunner<H> {
     }
 
     fn request_ui_redraw(&mut self) {
+        self.next_resting_redraw = None;
         self.play.wake();
         if let Some(window) = &self.window {
             window.request_redraw();
         }
+    }
+
+    /// Schedules periodic redraws while the scene is resting without calling
+    /// `window.request_redraw()` on every `about_to_wait` pass (which would
+    /// bypass `ControlFlow::WaitUntil` and spin at 1,000+ FPS on Windows).
+    fn pace_resting_redraw(&mut self, event_loop: &ActiveEventLoop, period: Duration) {
+        let now = Instant::now();
+        let target = now + period;
+        let due = self.next_resting_redraw.is_none_or(|at| now >= at);
+        if due {
+            self.next_resting_redraw = Some(target);
+            event_loop.set_control_flow(ControlFlow::WaitUntil(target));
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
+        } else if let Some(at) = self.next_resting_redraw {
+            let next = at.min(target);
+            self.next_resting_redraw = Some(next);
+            event_loop.set_control_flow(ControlFlow::WaitUntil(next));
+        }
+    }
+
+    fn cancel_active_agent_work(&mut self, from_console: bool) {
+        use crate::inspector::ConsoleLineKind;
+        let cancelled = self.play.cancel_active_mentions(None);
+        self.inspector
+            .sync_mentions(self.play.attention().mentions());
+        let msg = if cancelled.is_empty() {
+            "no active @agent task to stop".to_owned()
+        } else {
+            let list = cancelled
+                .iter()
+                .map(|id| format!("#{id}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("stopped {list}")
+        };
+        if from_console {
+            self.inspector
+                .push_console_line(ConsoleLineKind::Info, &msg);
+        }
+        self.cmd.show_toast(msg, false);
+        self.request_ui_redraw();
     }
 
     fn execute_command_outcome(
@@ -2477,6 +2696,83 @@ impl<H: WindowHooks> WindowRunner<H> {
                         self.request_ui_redraw();
                     }
                 }
+            }
+            crate::cmd::CommandOutcome::AgentMention(mention) => {
+                let active_u = self.active_universe_name();
+                let stroke_ids = if !mention.explicit_strokes.is_empty() {
+                    mention.explicit_strokes
+                } else {
+                    self.play
+                        .attention()
+                        .strokes()
+                        .iter()
+                        .filter(|s| s.matches_universe(active_u.as_deref()))
+                        .map(|s| s.id)
+                        .collect()
+                };
+                self.play
+                    .set_selected_node(self.inspector.selected_graph_node().map(str::to_owned));
+                let superseded = self.play.cancel_active_mentions(Some(&mention.target));
+                let rec = self.play.push_human_mention(
+                    &mention.target,
+                    &mention.text,
+                    stroke_ids,
+                    active_u,
+                );
+                self.inspector
+                    .sync_mentions(self.play.attention().mentions());
+                if let Some(&prev_id) = superseded.last() {
+                    self.cmd.show_toast(
+                        format!("interrupted #{prev_id} -> @{} #{}", mention.target, rec.id),
+                        false,
+                    );
+                }
+                if !from_console {
+                    self.inspector
+                        .open_tab(crate::inspector::InspectorTab::Session);
+                }
+                let proto = self.hooks.protocol_status();
+                let online = self.play.online_agents();
+                if online.is_empty() && !proto.agent_running {
+                    let hint = if proto.serving {
+                        format!(
+                            "queued #{} · click [copy mcp] or attach any AI partner to reply",
+                            rec.id
+                        )
+                    } else {
+                        format!(
+                            "queued #{} · click [serve :7788] or start with --agent <cmd>",
+                            rec.id
+                        )
+                    };
+                    self.inspector
+                        .push_console_line(ConsoleLineKind::Info, hint);
+                }
+                self.request_ui_redraw();
+            }
+            crate::cmd::CommandOutcome::AgentControl(action) => {
+                match self
+                    .hooks
+                    .agent_control(&action, &mut self.session, &mut self.play)
+                {
+                    Ok(msg) => {
+                        if from_console {
+                            self.inspector.push_console_line(ConsoleLineKind::Ok, &msg);
+                        }
+                        self.cmd.show_toast(msg, false);
+                        self.request_ui_redraw();
+                    }
+                    Err(err) => {
+                        if from_console {
+                            self.inspector.push_console_line(ConsoleLineKind::Err, &err);
+                        }
+                        self.cmd.show_toast(err, true);
+                        self.request_ui_redraw();
+                    }
+                }
+            }
+            crate::cmd::CommandOutcome::CancelAgent => {
+                self.cancel_active_agent_work(from_console);
             }
             crate::cmd::CommandOutcome::Inspector(arg) => {
                 if let Some(raw) = arg {
@@ -2639,6 +2935,10 @@ impl<H: WindowHooks> WindowRunner<H> {
                 self.cmd
                     .show_toast(format!("reset {count} param(s)"), false);
                 self.request_ui_redraw();
+                true
+            }
+            InspectorAction::CancelAgent => {
+                self.cancel_active_agent_work(false);
                 true
             }
             InspectorAction::SubmitCommand(line) => {
@@ -3225,7 +3525,7 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                             self.play.release_all();
                             self.cmd.show_toast(
                                 format!(
-                                    "pen on · {} · drag circle · c color · z undo · x clear · f4/esc exit",
+                                    "pen on · {} · drag circle · @ ask ai · c color · z undo · x clear · f4/esc exit",
                                     self.play.pen_color().as_str()
                                 ),
                                 false,
@@ -3282,6 +3582,14 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                                     self.cmd
                                         .show_toast(format!("pen: cleared {n} stroke(s)"), false);
                                     self.play.wake();
+                                }
+                                _ if text.as_deref() == Some("@") => {
+                                    if self.pen_drag.take().is_some() {
+                                        let _ = self.play.pen_end();
+                                    }
+                                    self.play.set_pen_active(false);
+                                    self.inspector.focus_session_mention("@agent ");
+                                    self.request_ui_redraw();
                                 }
                                 _ if name.eq_ignore_ascii_case("z") => {
                                     let u = self.active_universe_name();
@@ -3490,12 +3798,7 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
             .as_ref()
             .is_some_and(|gamepad| gamepad.connected() > 0);
         if self.hooks.is_loading() {
-            event_loop.set_control_flow(ControlFlow::WaitUntil(
-                Instant::now() + Duration::from_millis(16),
-            ));
-            if let Some(window) = &self.window {
-                window.request_redraw();
-            }
+            self.pace_resting_redraw(event_loop, Duration::from_millis(16));
             return;
         }
         if self.play.resting() && !has_pad && !self.cmd.is_open() {
@@ -3506,47 +3809,52 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                 .as_ref()
                 .is_some_and(|(k, _)| k.mark_label.is_some());
             if mark_alive || had_mark_label {
-                event_loop.set_control_flow(ControlFlow::WaitUntil(
-                    Instant::now() + Duration::from_millis(16),
-                ));
-                if let Some(window) = &self.window {
-                    window.request_redraw();
-                }
+                self.pace_resting_redraw(event_loop, Duration::from_millis(16));
                 return;
             }
             if self.inspector.wants_graph_animation() && !self.play.paused() {
-                event_loop.set_control_flow(ControlFlow::WaitUntil(
-                    Instant::now() + Duration::from_millis(40),
-                ));
-                if let Some(window) = &self.window {
-                    window.request_redraw();
-                }
+                self.pace_resting_redraw(event_loop, Duration::from_millis(40));
+                return;
+            }
+            let has_active_mention = self.play.attention().mentions().iter().any(|m| {
+                m.role == play::attention::MentionRole::Human
+                    && matches!(
+                        m.status,
+                        play::attention::MentionStatus::Pending
+                            | play::attention::MentionStatus::Working
+                    )
+            });
+            if has_active_mention {
+                self.pace_resting_redraw(event_loop, Duration::from_millis(200));
                 return;
             }
             if self.cmd.tick_toast() || self.inspector.has_active_flash() {
-                event_loop.set_control_flow(ControlFlow::WaitUntil(
-                    Instant::now() + Duration::from_millis(100),
-                ));
-                if self.inspector.has_active_flash()
-                    && let Some(window) = &self.window
-                {
-                    window.request_redraw();
+                if self.inspector.has_active_flash() {
+                    self.pace_resting_redraw(event_loop, Duration::from_millis(100));
+                } else {
+                    self.next_resting_redraw = None;
+                    event_loop.set_control_flow(ControlFlow::WaitUntil(
+                        Instant::now() + Duration::from_millis(100),
+                    ));
                 }
                 return;
             }
             if self.cmd_overlay.is_some() {
                 self.cmd_overlay = None;
+                self.next_resting_redraw = None;
                 if let Some(window) = &self.window {
                     window.request_redraw();
                 }
                 return;
             }
+            self.next_resting_redraw = None;
             let sleep_ms = if self.hooks.is_serving() { 16 } else { 250 };
             event_loop.set_control_flow(ControlFlow::WaitUntil(
                 Instant::now() + Duration::from_millis(sleep_ms),
             ));
             return;
         }
+        self.next_resting_redraw = None;
         event_loop.set_control_flow(ControlFlow::Poll);
         if let Some(window) = &self.window {
             window.request_redraw();

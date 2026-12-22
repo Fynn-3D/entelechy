@@ -1831,6 +1831,105 @@ pub const fn glyph_cell() -> (u32, u32) {
     CELL
 }
 
+/// Display column width of `c` in HUD bitmap cells (`2` for CJK ideographs and
+/// fullwidth forms, `1` for ASCII and narrow symbols).
+pub const fn char_display_cols(c: char) -> usize {
+    let cp = c as u32;
+    if matches!(
+        cp,
+        0x1100..=0x115F
+            | 0x2E80..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE19
+            | 0xFE30..=0xFE6F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x20000..=0x3FFFD
+    ) {
+        2
+    } else {
+        1
+    }
+}
+
+/// Total display column width of `text` in HUD bitmap cells.
+pub fn str_display_cols(text: &str) -> usize {
+    if text.is_ascii() {
+        text.len()
+    } else {
+        text.chars().map(char_display_cols).sum()
+    }
+}
+
+#[cfg(all(feature = "documents", not(target_arch = "wasm32")))]
+#[allow(clippy::too_many_arguments)]
+fn blit_ui_glyph_argb(
+    pixels: &mut [u32],
+    panel_w: u32,
+    panel_h: u32,
+    x: u32,
+    y: u32,
+    glyph: &entelechy_documents::UiGlyph,
+    argb: u32,
+) {
+    let ink_a = (argb >> 24) & 0xFF;
+    if ink_a == 0 {
+        return;
+    }
+    let sr = (argb >> 16) & 0xFF;
+    let sg = (argb >> 8) & 0xFF;
+    let sb = argb & 0xFF;
+    let stride = panel_w as usize;
+    let gw = glyph.width as usize;
+    for gy in 0..glyph.height {
+        let py = y as i32 + glyph.y_offset + gy as i32;
+        if py < 0 || py as u32 >= panel_h {
+            continue;
+        }
+        let dst_row = py as usize * stride;
+        let src_row = gy as usize * gw;
+        for gx in 0..glyph.width {
+            let px = x.saturating_add(gx);
+            if px >= panel_w {
+                break;
+            }
+            let cov = u32::from(glyph.alpha[src_row + gx as usize]);
+            if cov == 0 {
+                continue;
+            }
+            let sa = div255_round(ink_a * cov);
+            if sa == 0 {
+                continue;
+            }
+            let slot = &mut pixels[dst_row + px as usize];
+            if sa == 255 {
+                *slot = (0xFF << 24) | (sr << 16) | (sg << 8) | sb;
+                continue;
+            }
+            let dw = *slot;
+            let da = (dw >> 24) & 0xFF;
+            if da == 0 {
+                *slot = (sa << 24) | (sr << 16) | (sg << 8) | sb;
+                continue;
+            }
+            let inv = 255 - sa;
+            let da_inv = div255_round(da * inv);
+            let out_a = (sa + da_inv).min(255);
+            if out_a == 0 {
+                continue;
+            }
+            let dr = (dw >> 16) & 0xFF;
+            let dg = (dw >> 8) & 0xFF;
+            let db = dw & 0xFF;
+            let out_r = ((sr * sa + dr * da_inv + out_a / 2) / out_a).min(255);
+            let out_g = ((sg * sa + dg * da_inv + out_a / 2) / out_a).min(255);
+            let out_b = ((sb * sa + db * da_inv + out_a / 2) / out_a).min(255);
+            *slot = (out_a << 24) | (out_r << 16) | (out_g << 8) | out_b;
+        }
+    }
+}
+
 /// Resizes `panel`'s pixel buffer in place and clears it with `fill`,
 /// reusing its existing heap capacity to avoid repeated large allocations.
 pub fn reset_panel(
@@ -1926,11 +2025,11 @@ pub fn draw_text_argb(
     let height = (panel.pixels.len() / stride).min(panel.height as usize) as u32;
     let advance = CELL.0 * s;
 
-    // Fast zero-allocation streaming truncation matching `truncate_chars`.
+    // Fast zero-allocation streaming truncation matching display-column width.
     let truncated = if text.is_ascii() {
         text.len() > max_cols
     } else {
-        text.chars().nth(max_cols).is_some()
+        str_display_cols(text) > max_cols
     };
     let keep = if truncated {
         max_cols.saturating_sub(3)
@@ -1959,7 +2058,12 @@ pub fn draw_text_argb(
             cx = cx.saturating_add(advance);
         }
     } else {
-        for c in text.chars().take(keep) {
+        let mut used_cols = 0usize;
+        for c in text.chars() {
+            let cols = char_display_cols(c);
+            if used_cols + cols > keep {
+                break;
+            }
             if cx >= panel.width {
                 return;
             }
@@ -1974,8 +2078,22 @@ pub fn draw_text_argb(
                     glyph,
                     argb,
                 );
+            } else {
+                #[cfg(all(feature = "documents", not(target_arch = "wasm32")))]
+                if let Some(ui_glyph) = entelechy_documents::rasterize_ui_glyph(c, cols, s) {
+                    blit_ui_glyph_argb(
+                        &mut panel.pixels,
+                        panel.width,
+                        height,
+                        cx,
+                        y,
+                        &ui_glyph,
+                        argb,
+                    );
+                }
             }
-            cx = cx.saturating_add(advance);
+            cx = cx.saturating_add(advance.saturating_mul(cols as u32));
+            used_cols += cols;
         }
     }
     if truncated {
@@ -2805,5 +2923,46 @@ mod tests {
                 .any(|&p| (p & 0x00FF_FFFF) == 0x00FF_F4D6),
             "Ivory label glyphs should be drawn"
         );
+    }
+
+    #[test]
+    fn wide_cjk_display_columns_and_text_render_cleanly() {
+        assert_eq!(char_display_cols('a'), 1);
+        assert_eq!(char_display_cols('·'), 1);
+        assert_eq!(char_display_cols('火'), 2);
+        assert_eq!(char_display_cols('，'), 2);
+        assert_eq!(str_display_cols("@agent 你好"), 11);
+
+        let mut panel = Panel {
+            width: 240,
+            height: 36,
+            pixels: vec![0xFF10_1218; 240 * 36],
+            centered: false,
+            origin: Some((0, 0)),
+        };
+        draw_text_argb(&mut panel, "@agent 你好火焰", 6, 8, 2, 20, 0xFFFF_F4D6);
+        let lit = panel.pixels.iter().filter(|&&p| p != 0xFF10_1218).count();
+        assert!(lit > 40, "expected ASCII + CJK text pixels, got {lit}");
+
+        #[cfg(all(feature = "documents", not(target_arch = "wasm32")))]
+        if entelechy_documents::rasterize_ui_glyph('火', 2, 2).is_some() {
+            let mut cjk_only = Panel {
+                width: 120,
+                height: 36,
+                pixels: vec![0xFF10_1218; 120 * 36],
+                centered: false,
+                origin: Some((0, 0)),
+            };
+            draw_text_argb(&mut cjk_only, "火焰魔法", 6, 8, 2, 20, 0xFFFF_F4D6);
+            let cjk_lit = cjk_only
+                .pixels
+                .iter()
+                .filter(|&&p| p != 0xFF10_1218)
+                .count();
+            assert!(
+                cjk_lit > 80,
+                "expected crisp CJK-only pixels from system font, got {cjk_lit}"
+            );
+        }
     }
 }

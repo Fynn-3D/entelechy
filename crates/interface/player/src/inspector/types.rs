@@ -116,6 +116,18 @@ pub struct ProtocolStatus {
     pub listen_addr: Option<String>,
     /// Whether stdin/stdout JSON-lines serving is active.
     pub stdio: bool,
+    /// Connected AI partner names seen recently via `attention({ agent })`.
+    pub online_agents: Vec<String>,
+    /// Name of the AI partner currently working on a `@agent` mention, if any.
+    pub busy_agent: Option<String>,
+    /// Live ephemeral progress line reported by `busy_agent`, if any.
+    pub busy_progress: Option<String>,
+    /// Whole seconds elapsed since the active working mention was submitted.
+    pub busy_elapsed_s: Option<u32>,
+    /// Configured local resident `--agent` command label, when launched with one.
+    pub agent_cmd: Option<String>,
+    /// Whether the hosted resident `--agent` child process is currently alive.
+    pub agent_running: bool,
 }
 
 impl ProtocolStatus {
@@ -169,6 +181,7 @@ pub(super) struct ConsoleLine {
 pub(super) enum StreamEntry {
     Console(ConsoleLine),
     Protocol(ProtocolEvent),
+    Mention(u64),
 }
 
 /// Per-frame runtime context passed into [`super::Inspector::render_panel`].
@@ -192,12 +205,20 @@ pub struct InspectorFrameInfo {
     pub pen_active: bool,
     /// Active Atom Pen ink color index (`0=crimson, 1=gold, 2=cyan, 3=emerald`).
     pub pen_color_idx: u8,
+    /// Committed Atom Pen stroke ids on the active universe (shown as `@agent` context chip).
+    pub active_strokes: Vec<u64>,
+    /// Currently selected Node Graph node id (shown as `@agent` context chip).
+    pub selected_node: Option<String>,
+    /// World-level shared `@agent` mentions & replies snapshot from `Play::attention()`.
+    pub mentions: Vec<entelechy_session::play::attention::MentionRecord>,
     /// Active Multiverse branch label.
     pub stage_branch: String,
     /// Total live universes in the Multiverse DAG.
     pub stage_worlds: usize,
     /// Continuous animation clock in seconds for living dataflow pulses and star breathing.
     pub anim_time: f32,
+    /// Host clock timestamp (`play.now()`) in seconds for live mention timers.
+    pub host_now: f64,
 }
 
 /// Host-level action emitted by mouse/keyboard interaction with the Inspector.
@@ -219,6 +240,8 @@ pub enum InspectorAction {
     CopyText(String),
     /// Execute a command or raw JSON protocol line entered in the `SESSION` console.
     SubmitCommand(String),
+    /// Interrupt any active (`Pending` or `Working`) `@agent` work immediately.
+    CancelAgent,
     /// A scene parameter was changed directly through the `GRAPH` param pane.
     ParamChanged {
         /// Parameter name.
@@ -252,6 +275,7 @@ pub(super) enum ScrollKind {
     Params,
     DebugNodes,
     SessionStream,
+    SessionDetail,
     CmdSuggestions,
 }
 
@@ -350,6 +374,9 @@ pub(super) enum HitTarget {
     CopyMcp,
     SelectProtocolEvent(u64),
     CopyProtocolEvent(u64),
+    SelectMention(u64),
+    CopyMention(u64),
+    DetailCardArea,
     ParamToggleBool(String),
     ParamReset(String),
     ParamResetAll,
@@ -361,6 +388,8 @@ pub(super) enum HitTarget {
     CmdInputBox,
     CmdHelp,
     CmdClear,
+    StopAgent,
+    SelectLiveAgent(u64),
     CmdLogArea,
     CmdSuggestionRow(usize),
     Scrollbar(ScrollKind),
@@ -381,6 +410,8 @@ pub(super) struct InspectorLayout {
     pub(super) debug_preview_count: usize,
     pub(super) visible_cmd_lines: usize,
     pub(super) total_cmd_visual_lines: usize,
+    pub(super) visible_detail_lines: usize,
+    pub(super) total_detail_lines: usize,
     pub(super) visible_cmd_suggestions: usize,
 }
 

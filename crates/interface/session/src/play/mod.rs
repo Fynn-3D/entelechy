@@ -971,6 +971,58 @@ impl Play {
         &self.attention
     }
 
+    /// Mutable access to passive attention, Atom Pen, and shared `@agent` memory.
+    pub fn attention_mut(&mut self) -> &mut attention::Attention {
+        &mut self.attention
+    }
+
+    /// Mirrors the active Graph node selected in the Studio Inspector.
+    pub fn set_selected_node(&mut self, node: Option<String>) {
+        self.attention.set_selected_node(node);
+    }
+
+    /// Pushes a human `@agent` mention into shared session memory with automatic
+    /// context capture (selected Graph node, active preview node, and timestamp).
+    pub fn push_human_mention(
+        &mut self,
+        target: &str,
+        text: &str,
+        stroke_ids: Vec<u64>,
+        universe: Option<String>,
+    ) -> attention::MentionRecord {
+        let now = (self.clock)();
+        let selected = self.attention.selected_node().map(str::to_owned);
+        let preview = self.preview.as_ref().map(ToString::to_string);
+        let record = self
+            .attention
+            .push_human_mention(target, text, stroke_ids, selected, preview, universe, now);
+        self.resting = false;
+        record
+    }
+
+    /// Monotonic revision bumped when `@agent` mentions, statuses, or online
+    /// agent presence changes.
+    pub fn mentions_revision(&self) -> u64 {
+        self.attention.mentions_revision()
+    }
+
+    /// Cancels active (`Pending` or `Working`) human `@agent` mentions, waking
+    /// waiting protocol listeners immediately so in-flight AI turns abort.
+    pub fn cancel_active_mentions(&mut self, target_filter: Option<&str>) -> Vec<u64> {
+        let ids = self
+            .attention
+            .cancel_active_mentions(target_filter, (self.clock)());
+        if !ids.is_empty() {
+            self.resting = false;
+        }
+        ids
+    }
+
+    /// Connected AI partners seen within [`attention::AGENT_ONLINE_TTL_S`].
+    pub fn online_agents(&self) -> Vec<&attention::AgentPresence> {
+        self.attention.online_agents((self.clock)())
+    }
+
     /// Active AI reticle geometry mapped to physical window pixels, if any.
     pub fn active_reticle(&self) -> Option<attention::ActiveMark> {
         self.attention

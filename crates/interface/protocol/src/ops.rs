@@ -490,7 +490,7 @@ pub fn operations() -> Vec<Operation> {
             "status",
             "The session at a glance.",
             vec![],
-            "backend, scene, storage (`\"disk\"` | `\"memory\"` | `\"fork\"` | `\"capsule\"` | `\"organ\"` | `\"bundle\"`), watched, kernels (published Kernels), natives (the backend's native operations), nodes, loaded (whether a scene is), refused (why not, when not), failing (why the last frame failed, or null), revision (moved by every change but running), frame (the frames committed since that revision), fusion, grants, memory (`used` and `budget`, the Host's bytes; `cold`, the nodes whose outputs are let go, made again when read; where the bytes are: `host`, `device`, `kept` (resident Fields' Host copies), `spare`, `loose` (Fields nothing holds), `backends` (what each keeps of its own) and `top`, the largest Fields with what holds each), last_frame (read-only facts from the latest frame: `frame_ms`, `nodes_ms`, `device_ms`, `device` (`clocked`, `source`: `\"gpu_timestamp\"` | `\"queue_wait\"`, `frame`, `busy_ms`, `between_ms`), `bottleneck` (top node + `gpu_millis`/`millis`/`share_pct`), `uploaded_bytes`, `downloaded_bytes`, `fused_groups`, `refused`, and per-node `nodes` sorted slowest-first with `gpu_millis` & `share_pct`; null before the first frame), ir_cache (process-wide validated IR cache counters: `entries`, `memory_hits`, `disk_hits`, `misses`, `pack_seeded`), prepared_cache (semantic `IrHash` backend pipeline dedup counters: `hits`, `misses`, `main_entries`, `ordered_entries`), universe (when multiverse is active: `head_branch`, `head_node`, `world_hash`, `branches`, `nodes`, optional `stage`), organ (when mounted over an organ overlay: `id`, `title`, `source`, `base_files_count`, `editable_defaults`, `overlay_files`, optional `guide`, and optional `seeded_ir_modules`), capsule (when running a verified Post-Quantum `.entc` World Capsule: `suite`, `standard`, `author_fingerprint`, `world_hash`, `uri`, `parent_world_hash`, `title`, `capabilities`, `max_budget`, `ir_modules`, `proof_count`, `packages`, `forkable`, `source_count`, `sandboxed`), packages (optional cryptographic `.entpkg` dependency lineage used by the active scene or capsule: `name`, `edition`, `pkg_hash`, `uri`, `author_fingerprint`, `author_pubkey`), forked_from (optional `ent://<world_hash>` when forked from a verified capsule), attention (when served from a live Player window: `window`, `output`, `scale`, `focused`, `paused`, `hud`, `preview`, `pointer`, `pointer_uv`, `last_click`, `last_drag`, `active_age_s`, `pen_active`, `pen_color`, `stroke_count`, `last_stroke`, `seq`, `visual_seq`, `visual_reason`, `resting`, `mark`), versions (`entelechy`, `api`, `language`, `ir`, `package`)",
+            "backend, scene, storage (`\"disk\"` | `\"memory\"` | `\"fork\"` | `\"capsule\"` | `\"organ\"` | `\"bundle\"`), watched, kernels (published Kernels), natives (the backend's native operations), nodes, loaded (whether a scene is), refused (why not, when not), failing (why the last frame failed, or null), revision (moved by every change but running), frame (the frames committed since that revision), fusion, grants, memory (`used` and `budget`, the Host's bytes; `cold`, the nodes whose outputs are let go, made again when read; where the bytes are: `host`, `device`, `kept` (resident Fields' Host copies), `spare`, `loose` (Fields nothing holds), `backends` (what each keeps of its own) and `top`, the largest Fields with what holds each), last_frame (read-only facts from the latest frame: `frame_ms`, `nodes_ms`, `device_ms`, `device` (`clocked`, `source`: `\"gpu_timestamp\"` | `\"queue_wait\"`, `frame`, `busy_ms`, `between_ms`), `bottleneck` (top node + `gpu_millis`/`millis`/`share_pct`), `uploaded_bytes`, `downloaded_bytes`, `fused_groups`, `refused`, and per-node `nodes` sorted slowest-first with `gpu_millis` & `share_pct`; null before the first frame), ir_cache (process-wide validated IR cache counters: `entries`, `memory_hits`, `disk_hits`, `misses`, `pack_seeded`), prepared_cache (semantic `IrHash` backend pipeline dedup counters: `hits`, `misses`, `main_entries`, `ordered_entries`), universe (when multiverse is active: `head_branch`, `head_node`, `world_hash`, `branches`, `nodes`, optional `stage`), organ (when mounted over an organ overlay: `id`, `title`, `source`, `base_files_count`, `editable_defaults`, `overlay_files`, optional `guide`, and optional `seeded_ir_modules`), capsule (when running a verified Post-Quantum `.entc` World Capsule: `suite`, `standard`, `author_fingerprint`, `world_hash`, `uri`, `parent_world_hash`, `title`, `capabilities`, `max_budget`, `ir_modules`, `proof_count`, `packages`, `forkable`, `source_count`, `sandboxed`), packages (optional cryptographic `.entpkg` dependency lineage used by the active scene or capsule: `name`, `edition`, `pkg_hash`, `uri`, `author_fingerprint`, `author_pubkey`), forked_from (optional `ent://<world_hash>` when forked from a verified capsule), attention (when served from a live Player window: `window`, `output`, `scale`, `focused`, `paused`, `hud`, `preview`, `selected_node`, `pointer`, `pointer_uv`, `last_click`, `last_drag`, `active_age_s`, `pen_active`, `pen_color`, `stroke_count`, `last_stroke`, `pending_mentions`, `agents_online`, `seq`, `visual_seq`, `visual_reason`, `resting`, `mark`), versions (`entelechy`, `api`, `language`, `ir`, `package`)",
         ),
         op(
             "kernels",
@@ -1447,7 +1447,7 @@ pub fn operations() -> Vec<Operation> {
         ),
         op(
             "attention",
-            "Inspects shared human-AI viewport focus (live pointer, clicks, drags, scroll, keys, preview, pause, Atom Pen strokes, and recent events), probes exact pixel colors and node Fields at the focus spot with an optional magnified PNG crop (with Atom Pen strokes burned in), and places or clears a live Solar-Gold visual reticle on the Player overlay without modifying the scene.",
+            "Inspects shared human-AI viewport focus (live pointer, clicks, drags, scroll, keys, preview, selected Graph node, pause, Atom Pen strokes, `@agent` mentions, online agent presence, and recent events), probes exact pixel colors and node Fields at the focus spot with an optional magnified PNG crop (with Atom Pen strokes burned in), posts agent status/replies back into Player `SESSION`, and places or clears a live Solar-Gold visual reticle on the Player overlay without modifying the scene.",
             vec![
                 may(
                     "since",
@@ -1467,7 +1467,32 @@ pub fn operations() -> Vec<Operation> {
                 may(
                     "watch_ms",
                     Ty::Int,
-                    "wait up to this many milliseconds (0..=5000) on an attached live Player until a new human interaction (`seq > since`) or visual frame change (`visual_seq > since_visual`) arrives, then return immediately",
+                    "wait up to this many milliseconds (0..=30000) on an attached live Player until a new human interaction or `@agent` mention (`seq > since`) or visual frame change (`visual_seq > since_visual`) arrives, then return immediately",
+                ),
+                may(
+                    "agent",
+                    Ty::Str,
+                    "optional agent name (e.g. `\"gemini\"`, `\"claude\"`, `\"art\"`) to register live presence in Player `SESSION` and attribute `intent_status` updates or `reply` messages",
+                ),
+                may(
+                    "intent_id",
+                    Ty::Int,
+                    "human `@agent` mention id to acknowledge (`intent_status`) or reply to (`reply`)",
+                ),
+                may(
+                    "intent_status",
+                    Ty::Words(&["working", "done", "failed", "cancelled"]),
+                    "update the live status badge of `intent_id` (`working`, `done`, `failed`, or `cancelled`) in Player `SESSION`",
+                ),
+                may(
+                    "progress",
+                    Ty::Str,
+                    "ephemeral live stage or streaming thought status shown on `intent_id` while working (cleared automatically when `done`, `failed`, or `cancelled`)",
+                ),
+                may(
+                    "reply",
+                    Ty::Str,
+                    "post an agent reply back into Player `SESSION` and world-level shared memory (links to `intent_id` when supplied and defaults its status to `done`)",
                 ),
                 may(
                     "probe",
@@ -1549,7 +1574,7 @@ pub fn operations() -> Vec<Operation> {
                     "place a live Solar-Gold visual reticle on the Player overlay, or `null` to clear it",
                 ),
             ],
-            "window (bool), window_size, output_size, scale, focused, paused, time, hud, preview, pointer_mode, pointer, dwell_s, buttons, keys, dragging, last_click, last_drag, last_wheel, last_key, active_age_s, pen_active, pen_color, strokes, optional `strokes_cleared`, seq, visual_seq, visual_reason, resting, recent, mark, optional `universe` / `universe_node` / `world_hash_short` / `stage`, optional `probe` (`pixel`, `rgba`, `srgb8`, `hex`, `stroke_id`, `region`, `nodes`), optional `crop` (`width`, `height`, `origin`, `center`, `strokes_drawn`, `format`: \"png\", `data`), and optional `frame` (`width`, `height`, `visual_seq`, `luma_mean`, `nonfinite_count`, `strokes_drawn?`, `format`: \"png\", `data`, or `{ unchanged: true }`)",
+            "window (bool), window_size, output_size, scale, focused, paused, time, hud, preview, selected_node, pointer_mode, pointer, dwell_s, buttons, keys, dragging, last_click, last_drag, last_wheel, last_key, active_age_s, pen_active, pen_color, strokes, optional `strokes_cleared`, mentions, pending_mentions, agents_online, optional `reply_id`, optional `cancelled`, seq, visual_seq, visual_reason, resting, recent, mark, optional `universe` / `universe_node` / `world_hash_short` / `stage`, optional `probe` (`pixel`, `rgba`, `srgb8`, `hex`, `stroke_id`, `region`, `nodes`), optional `crop` (`width`, `height`, `origin`, `center`, `strokes_drawn`, `format`: \"png\", `data`), and optional `frame` (`width`, `height`, `visual_seq`, `luma_mean`, `nonfinite_count`, `strokes_drawn?`, `format`: \"png\", `data`, or `{ unchanged: true }`)",
         ),
         op(
             "verify",

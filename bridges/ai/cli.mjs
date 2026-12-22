@@ -14,7 +14,7 @@ import { fileURLToPath } from "node:url";
 
 import { EntelechyClient } from "./client.mjs";
 import { createProvider } from "./providers.mjs";
-import { evolve } from "./runtime.mjs";
+import { evolve, watchMentions } from "./runtime.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(HERE, "../..");
@@ -35,8 +35,12 @@ function parseArgs(argv) {
     backend: null,
     intent: null,
     chat: false,
+    watch: false,
+    name: null,
+    watchMs: 25_000,
     provider: "openai",
     model: null,
+    effort: null,
     baseUrl: null,
     maxAttempts: 4,
     steps: 2,
@@ -60,8 +64,12 @@ function parseArgs(argv) {
       case "--backend": opts.backend = next(); break;
       case "--intent": opts.intent = next(); break;
       case "--chat": opts.chat = true; break;
+      case "--watch": opts.watch = true; break;
+      case "--name": opts.name = next(); break;
+      case "--watch-ms": opts.watchMs = Number(next()); break;
       case "--provider": opts.provider = next(); break;
       case "--model": opts.model = next(); break;
+      case "--effort": opts.effort = next(); break;
       case "--base-url": opts.baseUrl = next(); break;
       case "--attempts": opts.maxAttempts = Number(next()); break;
       case "--steps": opts.steps = Number(next()); break;
@@ -76,13 +84,18 @@ function parseArgs(argv) {
       case "--json": opts.json = true; break;
       case "-h":
       case "--help":
-        console.log(`Usage: node bridges/ai/cli.mjs (--scene <scene.esn> | --connect <host:port>) (--intent "<goal>" | --chat) [options]
+        console.log(`Usage: node bridges/ai/cli.mjs (--scene <scene.esn> | --connect <host:port>) (--intent "<goal>" | --chat | --watch) [options]
 
 Options:
   --intent "<goal>"                             Run one closed-loop evolution and exit
   --chat                                        Stay connected for continuous live co-creation
-  --provider <openai|gemini|anthropic|ollama>   Model provider (default: openai)
+  --watch                                       Run as a resident @agent worker on a live Player (reads ENTELECHY_LISTEN)
+  --name <id>                                   Agent name shown in Player SESSION (default: provider name)
+  --watch-ms <ms>                               Long-poll interval for --watch (default: 25000)
+  --provider <id>                               Model provider: openai, gemini, anthropic, ollama,
+                                                or local CLI: agy, claude, codex, gemini-cli
   --model <id>                                  Model identifier override
+  --effort <level>                              Reasoning effort for CLI providers (none|low|medium|high|xhigh; default: medium for agy)
   --base-url <url>                              Custom API endpoint
   --backend <cpu|jit|gpu>                       Backend for spawned \`entelechy serve\`
   --attempts <n>                                Max shadow trial attempts per turn (default: 4)
@@ -98,11 +111,14 @@ Options:
         throw new Error(`unknown argument "${a}"`);
     }
   }
-  if (!opts.scene && !opts.connect) {
-    throw new Error("supply either --scene <scene.esn> or --connect <host:port>");
+  if (!opts.scene && !opts.connect && process.env.ENTELECHY_LISTEN) {
+    opts.connect = process.env.ENTELECHY_LISTEN.trim();
   }
-  if (!opts.intent && !opts.chat) {
-    throw new Error("supply either --intent \"<goal>\" or --chat");
+  if (!opts.scene && !opts.connect) {
+    throw new Error("supply either --scene <scene.esn>, --connect <host:port>, or ENTELECHY_LISTEN");
+  }
+  if (!opts.intent && !opts.chat && !opts.watch) {
+    throw new Error("supply --intent \"<goal>\", --chat, or --watch");
   }
   return opts;
 }
@@ -113,15 +129,19 @@ function makeEventLogger(opts) {
     const detail =
       ev.stage === "gate_failed"
         ? ` failed=[${ev.failedGates.join(", ")}]`
-        : ev.stage === "inspect"
+        : ev.stage === "trial_error"
+          ? ` ${ev.error?.message || JSON.stringify(ev.error || "")}`
+          : ev.stage === "inspect"
           ? ` paths=[${(ev.paths || []).join(",")}] help=[${(ev.help || []).join(",")}]`
           : ev.stage === "visual_review"
             ? ` frame=${ev.frame_ms?.toFixed(2)}ms images=${ev.images}`
             : ev.stage === "promoted" || ev.stage === "verified"
               ? ` frame=${ev.frame_ms?.toFixed(2)}ms`
-              : ev.summary
-                ? ` "${ev.summary}"`
-                : "";
+              : ev.stage === "mention_cancelled"
+                ? ` #${ev.id}`
+                : ev.summary
+                  ? ` "${ev.summary}"`
+                  : "";
     console.error(`[l7:${ev.stage}]${ev.attempt ? ` (${ev.attempt}/${opts.maxAttempts})` : ""}${detail}`);
   };
 }
@@ -216,21 +236,61 @@ async function runChat(client, provider, opts) {
   }
 }
 
+async function connectWithRetry(address, attempts = 20, delayMs = 150) {
+  let lastErr;
+  for (let i = 0; i < attempts; i++) {
+    try {
+      return await EntelechyClient.connect(address);
+    } catch (err) {
+      lastErr = err;
+      await new Promise((r) => setTimeout(r, delayMs));
+    }
+  }
+  throw lastErr;
+}
+
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
   const provider = createProvider({
     provider: opts.provider,
     model: opts.model,
+    effort: opts.effort,
     baseUrl: opts.baseUrl,
   });
 
   const client = opts.connect
-    ? await EntelechyClient.connect(opts.connect)
+    ? await connectWithRetry(opts.connect)
     : EntelechyClient.spawn(opts.binary, opts.scene, {
         args: opts.backend ? ["--backend", opts.backend] : [],
       });
 
   try {
+    if (opts.watch) {
+      const agentName = (opts.name || opts.provider || "agent").trim().toLowerCase();
+      const ac = new AbortController();
+      const onStop = () => ac.abort();
+      process.on("SIGINT", onStop);
+      process.on("SIGTERM", onStop);
+      console.error(`[l7:watch] resident @${agentName} (${provider.name}) attached to ${opts.connect || opts.scene}`);
+      try {
+        await watchMentions(client, {
+          provider,
+          agentName,
+          watchMs: opts.watchMs,
+          maxAttempts: opts.maxAttempts,
+          visualReview: opts.visualReview || opts.includePng,
+          dryRun: opts.dryRun,
+          gates: buildGates(opts),
+          onEvent: makeEventLogger(opts),
+          signal: ac.signal,
+        });
+      } finally {
+        process.off("SIGINT", onStop);
+        process.off("SIGTERM", onStop);
+      }
+      return;
+    }
+
     if (opts.chat) {
       await runChat(client, provider, opts);
       return;
@@ -256,6 +316,7 @@ async function main() {
       process.exitCode = 1;
     }
   } finally {
+    await provider.close?.().catch(() => {});
     await client.close();
   }
 }

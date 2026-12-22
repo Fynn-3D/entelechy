@@ -173,13 +173,18 @@ export class EntelechyClient {
     return this.request("trial", fields);
   }
 
+  attention(fields = {}) {
+    return this.request("attention", fields);
+  }
+
   /**
    * Client-side L7 world observation built strictly from minimal protocol
    * primitives (`status`, `graph`, optional `evaluate`, and `read`).
    */
   async observe({ measure = false, checkOutputs = true, includePng = false } = {}) {
     let status = await this.status();
-    if (status.loaded && (measure || status.last_frame == null)) {
+    const isLivePlayer = Boolean(status.attention && status.last_frame != null);
+    if (status.loaded && !isLivePlayer && (measure || status.last_frame == null)) {
       await this.evaluate({ measure: true }).catch(() => {});
       status = await this.status();
     }

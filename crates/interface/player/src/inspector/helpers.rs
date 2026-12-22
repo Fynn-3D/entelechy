@@ -3,6 +3,7 @@
 
 use entelechy_kernel::Value;
 use entelechy_session::Session;
+use entelechy_session::play::hud;
 
 pub(super) fn fmt_bytes(bytes: u64) -> String {
     const KB: u64 = 1024;
@@ -259,30 +260,45 @@ pub(super) fn replace_component(cur: &Value, idx: usize, raw: &str) -> Option<Va
 
 pub(super) fn wrap_text_cols(text: &str, max_cols: usize, cont_indent: &str) -> Vec<String> {
     let limit = max_cols.max(8);
-    let chars: Vec<char> = text.chars().collect();
-    if chars.len() <= limit {
+    if hud::str_display_cols(text) <= limit {
         return vec![text.to_owned()];
     }
-    let indent_len = cont_indent.chars().count();
-    let cont_limit = limit.saturating_sub(indent_len).max(4);
+    let chars: Vec<char> = text.chars().collect();
+    let indent_cols = hud::str_display_cols(cont_indent);
+    let cont_limit = limit.saturating_sub(indent_cols).max(4);
     let mut out = Vec::new();
     let mut pos = 0usize;
     let mut first = true;
     while pos < chars.len() {
         let cap = if first { limit } else { cont_limit };
-        let remaining = chars.len() - pos;
-        let take = if remaining <= cap {
-            remaining
+        let mut cols = 0usize;
+        let mut end = pos;
+        let mut last_ws = None;
+        while end < chars.len() {
+            let cw = hud::char_display_cols(chars[end]);
+            if cols + cw > cap && end > pos {
+                break;
+            }
+            if chars[end].is_whitespace() {
+                last_ws = Some(end);
+            }
+            cols += cw;
+            end += 1;
+        }
+        let take_end = if end < chars.len() {
+            if let Some(ws) = last_ws {
+                let ws_cols: usize = chars[pos..ws]
+                    .iter()
+                    .map(|&c| hud::char_display_cols(c))
+                    .sum();
+                if ws_cols >= cap / 2 { ws + 1 } else { end }
+            } else {
+                end
+            }
         } else {
-            let window = &chars[pos..pos + cap];
-            window
-                .iter()
-                .rposition(|c| c.is_whitespace())
-                .filter(|&ws| ws >= cap / 2)
-                .map(|ws| ws + 1)
-                .unwrap_or(cap)
+            end
         };
-        let chunk: String = chars[pos..pos + take].iter().collect();
+        let chunk: String = chars[pos..take_end].iter().collect();
         let trimmed = chunk.trim_end();
         if first {
             out.push(trimmed.to_owned());
@@ -290,8 +306,8 @@ pub(super) fn wrap_text_cols(text: &str, max_cols: usize, cont_indent: &str) -> 
         } else {
             out.push(format!("{cont_indent}{}", trimmed.trim_start()));
         }
-        pos += take;
-        while pos < chars.len() && chars[pos].is_whitespace() && take < remaining {
+        pos = take_end;
+        while pos < chars.len() && chars[pos].is_whitespace() && take_end < chars.len() {
             pos += 1;
         }
     }

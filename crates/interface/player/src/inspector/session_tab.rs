@@ -10,6 +10,49 @@ use super::{
     ConsoleLineKind, HitTarget, Inspector, InspectorFrameInfo, Rect, ScrollKind, StreamEntry,
 };
 
+fn compact_one_line(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(160));
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        if ch == '*' || ch == '`' {
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+        if out.chars().count() >= 140 {
+            break;
+        }
+    }
+    out.trim().to_owned()
+}
+
+fn is_agent_working_phase(progress: Option<&str>) -> bool {
+    let Some(p) = progress else {
+        return false;
+    };
+    if let Some(last_phase) = p
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| l.starts_with("working:") || l.starts_with("thinking:"))
+    {
+        return last_phase.starts_with("working:");
+    }
+    p.contains("writing")
+        || p.contains("replying")
+        || p.contains("trial")
+        || p.contains("tuning")
+        || p.contains("shadow")
+        || p.contains("repairing")
+}
+
 impl Inspector {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn render_session_tab(
@@ -30,10 +73,14 @@ impl Inspector {
         let pad_x = 10 * s;
         let inner_w = width.saturating_sub(pad_x * 2);
 
+        self.cached_online_agents = info.protocol.online_agents.clone();
         let show_popup = self.cmd_popup_visible();
         if show_popup {
-            self.cmd_suggestions =
-                crate::cmd::CommandPalette::default().suggest(&self.cmd_input, session);
+            self.cmd_suggestions = crate::cmd::CommandPalette::default().suggest_with_agents(
+                &self.cmd_input,
+                session,
+                &self.cached_online_agents,
+            );
             if self.cmd_suggestions.is_empty() {
                 self.cmd_selected = 0;
                 self.cmd_suggest_scroll = 0;
@@ -107,22 +154,39 @@ impl Inspector {
             door_target,
         );
 
-        let dot_col = if info.protocol.serving {
+        let has_online_agent = !info.protocol.online_agents.is_empty();
+        let dot_col = if info.protocol.busy_agent.is_some() {
+            pal.accent
+        } else if has_online_agent {
             pal.ok
+        } else if info.protocol.serving {
+            pal.secondary
         } else {
             pal.muted
         };
         hud::fill_rect_argb(panel, pad_x, bar_y + 4 * s, 4 * s, 4 * s, dot_col);
+        let agent_suffix = if let Some(busy) = &info.protocol.busy_agent {
+            let secs = info.protocol.busy_elapsed_s.unwrap_or(0);
+            format!(" · @{busy} {secs}s")
+        } else if let Some(first) = info.protocol.online_agents.first() {
+            if info.protocol.online_agents.len() > 1 {
+                format!(" · @{first} +{}", info.protocol.online_agents.len() - 1)
+            } else {
+                format!(" · @{first}")
+            }
+        } else if info.protocol.agent_running {
+            " · agent starting".to_owned()
+        } else if self.protocol_seq > 0 {
+            format!(" · {}ai", self.protocol_seq)
+        } else {
+            String::new()
+        };
         let status_txt = match &info.protocol.listen_addr {
             Some(addr) => {
                 let port = addr.rsplit(':').next().unwrap_or(addr.as_str());
-                if self.protocol_seq > 0 {
-                    format!(":{port} · {}ai", self.protocol_seq)
-                } else {
-                    format!(":{port}")
-                }
+                format!(":{port}{agent_suffix}")
             }
-            None if info.protocol.serving => "stdio".to_owned(),
+            None if info.protocol.serving => format!("stdio{agent_suffix}"),
             None => "offline".to_owned(),
         };
         let status_x = pad_x + 8 * s;
@@ -141,11 +205,26 @@ impl Inspector {
             },
         );
 
-        // ---- Vertical budget: unified stream + optional detail OR typing popup + sticky input ----
+        // ---- Vertical budget: unified stream + optional detail OR typing popup + live working strip + sticky input ----
         let input_h = 18 * s;
         let input_y = body_y + body_h.saturating_sub(input_h + 4 * s);
+        let working_banner_info = info.mentions.iter().rev().find(|m| {
+            m.role == entelechy_session::play::attention::MentionRole::Human
+                && matches!(
+                    m.status,
+                    entelechy_session::play::attention::MentionStatus::Working
+                        | entelechy_session::play::attention::MentionStatus::Pending
+                )
+        });
+        self.has_working_agent = working_banner_info.is_some();
+        let working_h = if working_banner_info.is_some() {
+            16 * s
+        } else {
+            0
+        };
+        let working_y = input_y.saturating_sub(working_h + if working_h > 0 { 4 * s } else { 0 });
         let stream_y = bar_y + bar_h + 4 * s;
-        let avail_h = input_y.saturating_sub(stream_y + 4 * s);
+        let avail_h = working_y.saturating_sub(stream_y + 4 * s);
         let tray_hdr_h = 10 * s;
         let sug_row_h = 11 * s;
 
@@ -157,8 +236,16 @@ impl Inspector {
                 .and_then(|seq| self.protocol_events.iter().find(|e| e.seq == seq))
                 .cloned()
         };
+        let selected_mention = if popup_active || selected_ev.is_some() {
+            None
+        } else {
+            self.selected_mention
+                .and_then(|id| info.mentions.iter().find(|m| m.id == id))
+                .cloned()
+        };
+        let has_detail = selected_ev.is_some() || selected_mention.is_some();
         let row_h = 12 * s;
-        let side_by_side = width >= 560 * s && (popup_active || selected_ev.is_some());
+        let side_by_side = width >= 560 * s && (popup_active || has_detail);
         let col_gap = 8 * s;
         let (stream_x, stream_w, side_x, side_w) = if side_by_side {
             let sw = inner_w.saturating_sub(col_gap) * 52 / 100;
@@ -174,44 +261,75 @@ impl Inspector {
         } else {
             avail_h.saturating_sub(min_stream_h + 4 * s)
         };
-        let max_detail_lines =
-            ((max_detail_h.saturating_sub(22 * s)) / (10 * s)).clamp(2, 8) as usize;
-        let detail_cols = (side_w.saturating_sub(10 * s) / char_w).max(12) as usize;
-        let detail_wrapped: Vec<String> = selected_ev
-            .as_ref()
-            .map(|ev| {
-                let msg = if ev.summary.is_empty() {
-                    if ev.ok { "ok" } else { "error" }
+        let detail_line_h = 10 * s;
+        let detail_cols = (side_w.saturating_sub(14 * s) / char_w).max(12) as usize;
+        let is_live_mention = selected_mention.as_ref().is_some_and(|m| {
+            m.role == entelechy_session::play::attention::MentionRole::Human
+                && matches!(
+                    m.status,
+                    entelechy_session::play::attention::MentionStatus::Pending
+                        | entelechy_session::play::attention::MentionStatus::Working
+                )
+        });
+        let detail_all_lines: Vec<String> = if let Some(ev) = &selected_ev {
+            let msg = if ev.summary.is_empty() {
+                if ev.ok { "ok" } else { "error" }
+            } else {
+                ev.summary.as_str()
+            };
+            let mut all_lines = Vec::new();
+            for logical in msg.lines() {
+                let cont = if logical.starts_with("> ") { "  " } else { "" };
+                all_lines.extend(wrap_text_cols(logical, detail_cols, cont));
+            }
+            if all_lines.is_empty() {
+                all_lines.push(if ev.ok { "ok" } else { "error" }.to_owned());
+            }
+            all_lines
+        } else if let Some(m) = &selected_mention {
+            let mut all_lines = Vec::new();
+            let raw_body = if is_live_mention {
+                match m.progress.as_deref() {
+                    Some(prog) => prog.strip_prefix("working: replying\n").unwrap_or(prog),
+                    None => "thinking: waiting for agent...",
+                }
+            } else {
+                m.text.as_str()
+            };
+            for logical in raw_body.lines() {
+                if logical.trim().is_empty() {
+                    all_lines.push(String::new());
                 } else {
-                    ev.summary.as_str()
-                };
-                let mut all_lines = Vec::new();
-                for logical in msg.lines() {
                     let cont = if logical.starts_with("> ") { "  " } else { "" };
                     all_lines.extend(wrap_text_cols(logical, detail_cols, cont));
                 }
-                if all_lines.is_empty() {
-                    all_lines.push(if ev.ok { "ok" } else { "error" }.to_owned());
-                }
-                if all_lines.len() > max_detail_lines && max_detail_lines >= 2 {
-                    let hidden = all_lines.len() - (max_detail_lines - 1);
-                    all_lines.truncate(max_detail_lines - 1);
-                    all_lines.push(format!("... +{hidden} more · [copy]"));
-                } else {
-                    all_lines.truncate(max_detail_lines);
-                }
-                all_lines
-            })
-            .unwrap_or_default();
-        let detail_h = if selected_ev.is_some() {
+            }
+            if all_lines.is_empty() {
+                all_lines.push(String::new());
+            }
+            all_lines
+        } else {
+            Vec::new()
+        };
+        let detail_h = if has_detail {
             if side_by_side {
                 avail_h
             } else {
-                (22 + detail_wrapped.len().max(1) as u32 * 10) * s
+                let cap_lines =
+                    ((max_detail_h.saturating_sub(22 * s)) / detail_line_h).clamp(2, 10) as usize;
+                let shown_lines = detail_all_lines.len().clamp(1, cap_lines) as u32;
+                (22 * s + shown_lines * detail_line_h).min(max_detail_h)
             }
         } else {
             0
         };
+        let visible_detail_lines = if detail_h > 20 * s {
+            ((detail_h.saturating_sub(20 * s)) / detail_line_h).max(1) as usize
+        } else {
+            0
+        };
+        self.layout.visible_detail_lines = visible_detail_lines;
+        self.layout.total_detail_lines = detail_all_lines.len();
 
         let (stream_h, tray_h) = if side_by_side {
             let th = if popup_active {
@@ -250,24 +368,47 @@ impl Inspector {
         );
 
         enum VisualStreamRow {
-            Console { kind: ConsoleLineKind, text: String },
+            Console {
+                kind: ConsoleLineKind,
+                text: String,
+                first_line: bool,
+            },
             Protocol(usize),
+            Mention(u64),
         }
 
         let text_cols = (stream_w.saturating_sub(14 * s) / char_w).max(8) as usize;
+        let cmd_body_cols = text_cols.saturating_sub(7).max(8);
         let mut visual_rows: Vec<VisualStreamRow> = Vec::with_capacity(self.stream.len());
         for (entry_idx, entry) in self.stream.iter().enumerate() {
             match entry {
                 StreamEntry::Console(line) => {
-                    for wrapped in wrap_text_cols(&line.text, text_cols, "  ") {
+                    let body = if line.kind == ConsoleLineKind::Prompt {
+                        line.text.strip_prefix(": ").unwrap_or(line.text.as_str())
+                    } else {
+                        line.text.as_str()
+                    };
+                    let wrap_w = if line.kind == ConsoleLineKind::Prompt {
+                        cmd_body_cols
+                    } else {
+                        text_cols
+                    };
+                    for (idx, wrapped) in wrap_text_cols(body, wrap_w, "  ").into_iter().enumerate()
+                    {
                         visual_rows.push(VisualStreamRow::Console {
                             kind: line.kind,
                             text: wrapped,
+                            first_line: idx == 0,
                         });
                     }
                 }
                 StreamEntry::Protocol(_) => {
                     visual_rows.push(VisualStreamRow::Protocol(entry_idx));
+                }
+                StreamEntry::Mention(id) => {
+                    if info.mentions.iter().any(|rec| rec.id == *id) {
+                        visual_rows.push(VisualStreamRow::Mention(*id));
+                    }
                 }
             }
         }
@@ -301,23 +442,55 @@ impl Inspector {
         let mut y = stream_y + 2 * s;
         for row in visual_rows.iter().skip(row_start).take(row_end - row_start) {
             match row {
-                VisualStreamRow::Console { kind, text } => {
-                    let col = match kind {
-                        ConsoleLineKind::Prompt if text.starts_with('{') => pal.secondary,
-                        ConsoleLineKind::Prompt => pal.accent,
-                        ConsoleLineKind::Info => pal.text,
-                        ConsoleLineKind::Ok => pal.ok,
-                        ConsoleLineKind::Err => pal.err,
-                    };
-                    hud::draw_text_argb(
-                        panel,
-                        text,
-                        stream_x + 5 * s,
-                        y + 2 * s,
-                        s,
-                        text_cols,
-                        col,
-                    );
+                VisualStreamRow::Console {
+                    kind,
+                    text,
+                    first_line,
+                } => {
+                    if *kind == ConsoleLineKind::Prompt && *first_line {
+                        hud::fill_rect_argb(
+                            panel,
+                            stream_x + s,
+                            y,
+                            2 * s,
+                            row_h.saturating_sub(s),
+                            pal.border_subtle,
+                        );
+                        hud::draw_text_argb(
+                            panel,
+                            "human",
+                            stream_x + 5 * s,
+                            y + 2 * s,
+                            s,
+                            5,
+                            pal.muted,
+                        );
+                        hud::draw_text_argb(
+                            panel,
+                            text,
+                            stream_x + 5 * s + 6 * char_w,
+                            y + 2 * s,
+                            s,
+                            cmd_body_cols,
+                            pal.text,
+                        );
+                    } else {
+                        let col = match kind {
+                            ConsoleLineKind::Prompt => pal.text,
+                            ConsoleLineKind::Info => pal.muted,
+                            ConsoleLineKind::Ok => pal.text,
+                            ConsoleLineKind::Err => pal.err,
+                        };
+                        hud::draw_text_argb(
+                            panel,
+                            text,
+                            stream_x + 5 * s,
+                            y + 2 * s,
+                            s,
+                            text_cols,
+                            col,
+                        );
+                    }
                 }
                 &VisualStreamRow::Protocol(entry_idx) => {
                     let Some(StreamEntry::Protocol(ev)) = self.stream.get(entry_idx) else {
@@ -331,14 +504,32 @@ impl Inspector {
                     };
                     let is_sel = self.selected_event == Some(ev.seq);
                     let hovered = self.hover_pos.is_some_and(|(hx, hy)| rect.contains(hx, hy));
+                    let is_human = ev.from == "cmd";
+                    let agent_label: Option<&str> = ev.from.strip_prefix('@');
+                    let is_mutation = matches!(
+                        ev.op.as_str(),
+                        "trial"
+                            | "compose"
+                            | "publish"
+                            | "param"
+                            | "universe"
+                            | "open"
+                            | "save"
+                            | "reset"
+                            | "write"
+                            | "capsule"
+                            | "pause"
+                    );
                     let bg = if is_sel {
                         pal.row_sel_bg
                     } else if hovered {
                         pal.row_hover_bg
                     } else if !ev.ok {
                         pal.err_bg
-                    } else {
+                    } else if is_mutation {
                         pal.header_bg
+                    } else {
+                        pal.card_bg
                     };
                     hud::fill_rect_argb(panel, stream_x + s, y, row_w, row_h.saturating_sub(s), bg);
                     hud::fill_rect_argb(
@@ -347,20 +538,42 @@ impl Inspector {
                         y,
                         2 * s,
                         row_h.saturating_sub(s),
-                        if ev.ok { pal.ok } else { pal.err },
+                        if !ev.ok {
+                            pal.err
+                        } else if is_human {
+                            pal.border_subtle
+                        } else if is_mutation {
+                            pal.ok
+                        } else {
+                            pal.border_subtle
+                        },
                     );
                     let badge_x = stream_x + 5 * s;
+                    let (badge_txt, badge_col) = if is_human {
+                        ("human", pal.muted)
+                    } else if !ev.ok {
+                        (agent_label.unwrap_or("ai"), pal.err)
+                    } else if let Some(name) = agent_label {
+                        (name, pal.ok)
+                    } else {
+                        ("ai", pal.ok)
+                    };
+                    let badge_cols = hud::str_display_cols(badge_txt).min(8);
                     hud::draw_text_argb(
                         panel,
-                        "ai",
+                        badge_txt,
                         badge_x,
                         y + 2 * s,
                         s,
-                        2,
-                        if ev.ok { pal.secondary } else { pal.err },
+                        badge_cols,
+                        badge_col,
                     );
 
-                    let right_meta = format!("{} {:.1}ms", short_from(&ev.from), ev.elapsed_ms);
+                    let right_meta = if agent_label.is_some() || is_human {
+                        format!("{:.1}ms", ev.elapsed_ms)
+                    } else {
+                        format!("{} {:.1}ms", short_from(&ev.from), ev.elapsed_ms)
+                    };
                     let right_w = (right_meta.len() as u32 * char_w).min(row_w / 2);
                     let right_x = stream_x + s + row_w.saturating_sub(right_w + 3 * s);
                     hud::draw_text_argb(
@@ -373,9 +586,18 @@ impl Inspector {
                         pal.muted,
                     );
 
-                    let left_x = badge_x + 3 * char_w;
+                    let left_x = badge_x + (badge_cols as u32 + 1) * char_w;
                     let left_cols =
                         (right_x.saturating_sub(left_x + 4 * s) / char_w).max(4) as usize;
+                    let text_col = if !ev.ok {
+                        pal.err
+                    } else if is_mutation || is_sel {
+                        pal.ivory
+                    } else if hovered {
+                        pal.text
+                    } else {
+                        pal.muted
+                    };
                     if ev.detail.is_empty() {
                         hud::draw_text_argb(
                             panel,
@@ -384,7 +606,7 @@ impl Inspector {
                             y + 2 * s,
                             s,
                             left_cols,
-                            if ev.ok { pal.ivory } else { pal.err },
+                            text_col,
                         );
                     } else {
                         let left_txt = format!("{} {}", ev.op, ev.detail);
@@ -395,12 +617,118 @@ impl Inspector {
                             y + 2 * s,
                             s,
                             left_cols,
-                            if ev.ok { pal.ivory } else { pal.err },
+                            text_col,
                         );
                     }
                     self.layout
                         .hits
                         .push((rect, HitTarget::SelectProtocolEvent(ev.seq)));
+                }
+                &VisualStreamRow::Mention(id) => {
+                    let Some(m) = info.mentions.iter().find(|rec| rec.id == id) else {
+                        continue;
+                    };
+                    use entelechy_session::play::attention::{MentionRole, MentionStatus};
+                    let is_human = m.role == MentionRole::Human;
+                    let rect = Rect {
+                        x: ox + stream_x + s,
+                        y: oy + y,
+                        w: row_w,
+                        h: row_h.saturating_sub(s),
+                    };
+                    let is_sel = self.selected_mention == Some(m.id);
+                    let hovered = self.hover_pos.is_some_and(|(hx, hy)| rect.contains(hx, hy));
+                    let bg = if is_sel {
+                        pal.row_sel_bg
+                    } else if hovered {
+                        pal.row_hover_bg
+                    } else if !is_human {
+                        pal.header_bg
+                    } else {
+                        pal.card_bg
+                    };
+                    let stripe = if is_human {
+                        match m.status {
+                            MentionStatus::Working => pal.accent,
+                            MentionStatus::Failed => pal.err,
+                            _ => pal.border_subtle,
+                        }
+                    } else {
+                        pal.ok
+                    };
+                    hud::fill_rect_argb(panel, stream_x + s, y, row_w, row_h.saturating_sub(s), bg);
+                    hud::fill_rect_argb(
+                        panel,
+                        stream_x + s,
+                        y,
+                        2 * s,
+                        row_h.saturating_sub(s),
+                        stripe,
+                    );
+                    let badge_x = stream_x + 5 * s;
+                    let (tag_txt, tag_col) = if is_human {
+                        ("human", pal.muted)
+                    } else {
+                        (m.sender.as_str(), pal.ok)
+                    };
+                    let tag_cols = hud::str_display_cols(tag_txt).min(8);
+                    hud::draw_text_argb(panel, tag_txt, badge_x, y + 2 * s, s, tag_cols, tag_col);
+                    let (right_meta, right_col) = if is_human {
+                        match m.status {
+                            MentionStatus::Pending => ("wait".to_owned(), pal.muted),
+                            MentionStatus::Working => ("...".to_owned(), pal.accent),
+                            MentionStatus::Done => (format!("#{}", m.id), pal.muted),
+                            MentionStatus::Failed => ("err".to_owned(), pal.err),
+                            MentionStatus::Cancelled => ("stop".to_owned(), pal.muted),
+                        }
+                    } else {
+                        let tag = m
+                            .reply_to
+                            .map(|rid| format!("re:#{rid}"))
+                            .unwrap_or_else(|| "reply".to_owned());
+                        (tag, pal.muted)
+                    };
+                    let right_cols = hud::str_display_cols(&right_meta);
+                    let right_w = (right_cols as u32 * char_w).min(row_w / 3);
+                    let right_x = stream_x + s + row_w.saturating_sub(right_w + 3 * s);
+                    hud::draw_text_argb(
+                        panel,
+                        &right_meta,
+                        right_x,
+                        y + 2 * s,
+                        s,
+                        right_cols,
+                        right_col,
+                    );
+
+                    let left_x = badge_x + (tag_cols as u32 + 1) * char_w;
+                    let left_cols =
+                        (right_x.saturating_sub(left_x + 4 * s) / char_w).max(4) as usize;
+                    let one_line = compact_one_line(&m.text);
+                    let summary = if is_human {
+                        format!("@{} {one_line}", m.target)
+                    } else {
+                        one_line
+                    };
+                    let summary_col = if is_sel {
+                        pal.ivory
+                    } else if is_human {
+                        if hovered { pal.ivory } else { pal.text }
+                    } else {
+                        pal.ivory
+                    };
+                    hud::draw_text_argb(
+                        panel,
+                        &summary,
+                        left_x,
+                        y + 2 * s,
+                        s,
+                        left_cols,
+                        summary_col,
+                    );
+                    self.layout
+                        .hits
+                        .push((rect, HitTarget::SelectMention(m.id)));
                 }
             }
             y += row_h;
@@ -417,23 +745,99 @@ impl Inspector {
         };
         self.layout.hits.push((stream_rect, HitTarget::CmdLogArea));
 
-        // ---- 2a. Selected AI Event Detail Card (when inspecting a protocol row) ----
-        if let Some(ev) = selected_ev {
+        // ---- 2a. Selected Protocol Event or Agent Reply Detail Card ----
+        if has_detail {
             let dy = if side_by_side {
                 stream_y
             } else {
                 stream_y + stream_h + 4 * s
             };
+            let (border_col, hdr, hdr_col, copy_target, is_err_ev) = if let Some(ev) = &selected_ev
+            {
+                let h = if ev.detail.is_empty() {
+                    format!(
+                        "#{} {} · {} · {:.1}ms",
+                        ev.seq,
+                        ev.op,
+                        short_from(&ev.from),
+                        ev.elapsed_ms
+                    )
+                } else {
+                    format!(
+                        "#{} {} {} · {:.1}ms",
+                        ev.seq, ev.op, ev.detail, ev.elapsed_ms
+                    )
+                };
+                (
+                    if ev.ok { pal.border_accent } else { pal.err },
+                    h,
+                    if ev.from.starts_with('@') && ev.ok {
+                        pal.ok
+                    } else if ev.ok {
+                        pal.accent
+                    } else {
+                        pal.err
+                    },
+                    HitTarget::CopyProtocolEvent(ev.seq),
+                    !ev.ok,
+                )
+            } else if let Some(m) = &selected_mention {
+                use entelechy_session::play::attention::MentionRole;
+                let is_human = m.role == MentionRole::Human;
+                if is_live_mention {
+                    let who = m.claimed_by.as_deref().unwrap_or(m.target.as_str());
+                    let state_word = if is_agent_working_phase(m.progress.as_deref()) {
+                        "working"
+                    } else {
+                        "thinking"
+                    };
+                    let elapsed = (info.host_now - m.at).max(0.0).floor() as u32;
+                    (
+                        pal.ok,
+                        format!("@{who} · {state_word} · {elapsed}s"),
+                        pal.ok,
+                        HitTarget::CopyMention(m.id),
+                        false,
+                    )
+                } else {
+                    let h = if is_human {
+                        let mut ctx = Vec::new();
+                        if !m.stroke_ids.is_empty() {
+                            let list = m
+                                .stroke_ids
+                                .iter()
+                                .map(|sid| format!("#{sid}"))
+                                .collect::<Vec<_>>()
+                                .join(",");
+                            ctx.push(format!("pen:{list}"));
+                        }
+                        if let Some(node) = &m.selected_node {
+                            ctx.push(node.clone());
+                        }
+                        if ctx.is_empty() {
+                            format!("human -> @{} #{}", m.target, m.id)
+                        } else {
+                            format!("human -> @{} #{} [{}]", m.target, m.id, ctx.join(" · "))
+                        }
+                    } else if let Some(rid) = m.reply_to {
+                        format!("@{} · re:#{rid}", m.sender)
+                    } else {
+                        format!("@{} #{}", m.sender, m.id)
+                    };
+                    (
+                        if is_human { pal.border_subtle } else { pal.ok },
+                        h,
+                        if is_human { pal.muted } else { pal.ok },
+                        HitTarget::CopyMention(m.id),
+                        false,
+                    )
+                }
+            } else {
+                unreachable!()
+            };
+
             hud::fill_rect_argb(panel, side_x, dy, side_w, detail_h, pal.header_bg);
-            hud::stroke_rect_argb(
-                panel,
-                side_x,
-                dy,
-                side_w,
-                detail_h,
-                s,
-                if ev.ok { pal.border_accent } else { pal.err },
-            );
+            hud::stroke_rect_argb(panel, side_x, dy, side_w, detail_h, s, border_col);
             let copy_w = (4 * cell_w + 8) * s;
             let copy_x = side_x + side_w.saturating_sub(copy_w + 4 * s);
             self.draw_button(
@@ -447,22 +851,8 @@ impl Inspector {
                 "copy",
                 s,
                 false,
-                HitTarget::CopyProtocolEvent(ev.seq),
+                copy_target,
             );
-            let hdr = if ev.detail.is_empty() {
-                format!(
-                    "#{} {} · {} · {:.1}ms",
-                    ev.seq,
-                    ev.op,
-                    short_from(&ev.from),
-                    ev.elapsed_ms
-                )
-            } else {
-                format!(
-                    "#{} {} {} · {:.1}ms",
-                    ev.seq, ev.op, ev.detail, ev.elapsed_ms
-                )
-            };
             let hdr_cols = (copy_x.saturating_sub(side_x + 8 * s) / char_w).max(6) as usize;
             hud::draw_text_argb(
                 panel,
@@ -471,12 +861,45 @@ impl Inspector {
                 dy + 4 * s,
                 s,
                 hdr_cols,
-                pal.accent,
+                hdr_col,
             );
+
+            let total_d = detail_all_lines.len();
+            let vis_d = visible_detail_lines.max(1);
+            let detail_has_sb = total_d > vis_d;
+            let max_d_scroll = total_d.saturating_sub(vis_d);
+            self.detail_scroll = self.detail_scroll.min(max_d_scroll);
+            let d_start = if is_live_mention {
+                max_d_scroll
+            } else {
+                self.detail_scroll
+            };
+            if detail_has_sb {
+                self.draw_scrollbar(
+                    panel,
+                    ox,
+                    oy,
+                    side_x + side_w.saturating_sub(5 * s),
+                    dy + 17 * s,
+                    detail_h.saturating_sub(20 * s),
+                    total_d,
+                    vis_d,
+                    d_start,
+                    false,
+                    ScrollKind::SessionDetail,
+                    s,
+                );
+            }
+            let body_cols = if detail_has_sb {
+                detail_cols.saturating_sub(1).max(8)
+            } else {
+                detail_cols
+            };
             let mut ly = dy + 17 * s;
-            for line in &detail_wrapped {
-                if !ev.ok {
-                    hud::draw_text_argb(panel, line, side_x + 5 * s, ly, s, detail_cols, pal.err);
+            let d_end = (d_start + vis_d).min(total_d);
+            for line in &detail_all_lines[d_start..d_end] {
+                if is_err_ev || (is_live_mention && line.starts_with("err: ")) {
+                    hud::draw_text_argb(panel, line, side_x + 5 * s, ly, s, body_cols, pal.err);
                 } else if let Some(code) = line.strip_prefix("> ") {
                     hud::draw_text_argb(panel, ">", side_x + 5 * s, ly, s, 1, pal.secondary);
                     hud::draw_text_argb(
@@ -485,29 +908,48 @@ impl Inspector {
                         side_x + 5 * s + 2 * char_w,
                         ly,
                         s,
-                        detail_cols.saturating_sub(2).max(4),
+                        body_cols.saturating_sub(2).max(4),
                         pal.ivory,
                     );
                 } else {
                     let ink = if line.starts_with("... +") {
                         pal.muted
-                    } else if line.starts_with("published:")
+                    } else if is_live_mention
+                        && (line.starts_with("thinking: ") || line.starts_with("working: "))
+                    {
+                        pal.accent
+                    } else if (is_live_mention && line.starts_with("ok: "))
+                        || line.starts_with("published:")
                         || line.starts_with("written:")
                         || line.starts_with("set ")
                         || line.starts_with("opened ")
+                        || (line.starts_with('[') && line.ends_with(']'))
                     {
                         pal.ok
+                    } else if selected_mention.is_some() {
+                        pal.ivory
                     } else {
                         pal.text
                     };
-                    hud::draw_text_argb(panel, line, side_x + 5 * s, ly, s, detail_cols, ink);
+                    hud::draw_text_argb(panel, line, side_x + 5 * s, ly, s, body_cols, ink);
                 }
-                ly += 10 * s;
+                ly += detail_line_h;
             }
+            let detail_rect = Rect {
+                x: ox + side_x,
+                y: oy + dy,
+                w: side_w,
+                h: detail_h,
+            };
+            self.layout
+                .hits
+                .push((detail_rect, HitTarget::DetailCardArea));
         }
 
         // ---- 2b. On-Demand Live Autocomplete Popup (shown while typing or Tab) ----
-        let is_json = self.cmd_input.trim_start().starts_with('{');
+        let trimmed_start_input = self.cmd_input.trim_start();
+        let is_json = trimmed_start_input.starts_with('{');
+        let is_mention = trimmed_start_input.starts_with('@');
         if popup_active {
             let tray_hdr_y = if side_by_side {
                 stream_y
@@ -515,7 +957,9 @@ impl Inspector {
                 stream_y + stream_h + 4 * s
             };
             let trimmed_cmd = self.cmd_input.trim_start_matches(':').trim_start();
-            let (tray_title, tray_ink) = if is_json {
+            let (tray_title, tray_ink) = if is_mention {
+                (format!("agents · {}", self.cmd_suggestions.len()), pal.ok)
+            } else if is_json {
                 (
                     format!("protocol json · {}", self.cmd_suggestions.len()),
                     pal.secondary,
@@ -714,12 +1158,145 @@ impl Inspector {
             }
         }
 
-        // ---- 3. Bottom Sticky Input Box with Inline Ghost Completion ----
+        // ---- 2c. Minimalist 1-Line Agent Status Strip (thinking / working + [stop]) ----
+        if let Some(active_m) = working_banner_info {
+            let phase = ((info.host_now * 4.0) as usize) % 4;
+            let who = active_m
+                .claimed_by
+                .as_deref()
+                .unwrap_or(active_m.target.as_str());
+            let elapsed = (info.host_now - active_m.at).max(0.0).floor() as u32;
+            let state_word = if is_agent_working_phase(active_m.progress.as_deref()) {
+                "working"
+            } else {
+                "thinking"
+            };
+
+            let stop_w = (4 * cell_w + 8) * s;
+            let stop_h = 12 * s;
+            let stop_x = pad_x + inner_w.saturating_sub(stop_w + 3 * s);
+            let stop_y = working_y + 2 * s;
+            let stop_rect = Rect {
+                x: ox + stop_x,
+                y: oy + stop_y,
+                w: stop_w,
+                h: stop_h,
+            };
+            let stop_hovered = self
+                .hover_pos
+                .is_some_and(|(hx, hy)| stop_rect.contains(hx, hy));
+            let banner_rect = Rect {
+                x: ox + pad_x,
+                y: oy + working_y,
+                w: inner_w,
+                h: working_h,
+            };
+            let banner_hovered = self
+                .hover_pos
+                .is_some_and(|(hx, hy)| banner_rect.contains(hx, hy))
+                && !stop_hovered;
+
+            hud::fill_rect_argb(
+                panel,
+                pad_x,
+                working_y,
+                inner_w,
+                working_h,
+                if banner_hovered {
+                    pal.row_hover_bg
+                } else {
+                    pal.header_bg
+                },
+            );
+            hud::stroke_rect_argb(
+                panel,
+                pad_x,
+                working_y,
+                inner_w,
+                working_h,
+                s,
+                pal.border_subtle,
+            );
+            hud::fill_rect_argb(panel, pad_x, working_y, 2 * s, working_h, pal.ok);
+
+            for dot_i in 0..3usize {
+                let lit = phase == dot_i || (phase == 3 && dot_i == 1);
+                let col = if lit { pal.ok } else { pal.muted };
+                hud::fill_rect_argb(
+                    panel,
+                    pad_x + (6 + dot_i as u32 * 5) * s,
+                    working_y + 6 * s,
+                    3 * s,
+                    3 * s,
+                    col,
+                );
+            }
+
+            hud::fill_rect_argb(
+                panel,
+                stop_x,
+                stop_y,
+                stop_w,
+                stop_h,
+                if stop_hovered { pal.err_bg } else { pal.btn_bg },
+            );
+            hud::stroke_rect_argb(panel, stop_x, stop_y, stop_w, stop_h, s, pal.err);
+            hud::draw_text_argb(
+                panel,
+                "stop",
+                stop_x + 4 * s,
+                stop_y + 2 * s,
+                s,
+                4,
+                if stop_hovered { pal.ivory } else { pal.err },
+            );
+            self.layout.hits.push((stop_rect, HitTarget::StopAgent));
+            self.layout
+                .hits
+                .push((banner_rect, HitTarget::SelectLiveAgent(active_m.id)));
+
+            let timer_txt = format!("{elapsed}s");
+            let timer_w = (timer_txt.len() as u32) * char_w;
+            let timer_x = stop_x.saturating_sub(timer_w + 6 * s);
+            hud::draw_text_argb(
+                panel,
+                &timer_txt,
+                timer_x,
+                working_y + 4 * s,
+                s,
+                timer_txt.len(),
+                pal.muted,
+            );
+
+            let name_x = pad_x + 23 * s;
+            let name_cols = hud::str_display_cols(who).min(12);
+            hud::draw_text_argb(panel, who, name_x, working_y + 4 * s, s, name_cols, pal.ok);
+            let state_x = name_x + (name_cols as u32 + 1) * char_w;
+            let state_cols = (timer_x.saturating_sub(state_x + 4 * s) / char_w).max(4) as usize;
+            hud::draw_text_argb(
+                panel,
+                state_word,
+                state_x,
+                working_y + 4 * s,
+                s,
+                state_cols,
+                pal.text,
+            );
+        }
+
+        // ---- 3. Bottom Sticky Input Box with Live Context Badge & Inline Ghost ----
         let input_rect = Rect {
             x: ox + pad_x,
             y: oy + input_y,
             w: inner_w,
             h: input_h,
+        };
+        let input_accent = if is_mention {
+            pal.ok
+        } else if is_json {
+            pal.secondary
+        } else {
+            pal.accent
         };
         hud::fill_rect_argb(panel, pad_x, input_y, inner_w, input_h, pal.input_bg);
         hud::stroke_rect_argb(
@@ -730,7 +1307,7 @@ impl Inspector {
             input_h,
             s,
             if self.cmd_focused {
-                if is_json { pal.secondary } else { pal.accent }
+                input_accent
             } else {
                 pal.border_subtle
             },
@@ -738,25 +1315,103 @@ impl Inspector {
         let prompt_y = input_y + 5 * s;
         hud::draw_text_argb(
             panel,
-            if is_json { ">" } else { ":" },
+            if is_mention {
+                "@"
+            } else if is_json {
+                ">"
+            } else {
+                ":"
+            },
             pad_x + 5 * s,
             prompt_y,
             s,
             1,
-            if is_json { pal.secondary } else { pal.accent },
+            input_accent,
         );
+
+        // Optional right-aligned context chip showing attached Atom Pen strokes and/or selected Graph node.
+        let mut ctx_parts = Vec::new();
+        if !info.active_strokes.is_empty() {
+            let strokes_str = info
+                .active_strokes
+                .iter()
+                .take(3)
+                .map(|id| format!("#{id}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            ctx_parts.push(format!("pen:{strokes_str}"));
+        }
+        if let Some(node) = &info.selected_node {
+            ctx_parts.push(node.clone());
+        }
+        let ctx_chip = if ctx_parts.is_empty() {
+            None
+        } else {
+            Some(ctx_parts.join(" · "))
+        };
+        let mut right_reserve = 5 * s;
+        if let Some(chip) = &ctx_chip {
+            let chip_cols = hud::str_display_cols(chip).min(22);
+            let chip_w = (chip_cols as u32 * char_w) + 8 * s;
+            if inner_w > chip_w + 90 * s {
+                let chip_x = pad_x + inner_w.saturating_sub(chip_w + 4 * s);
+                let chip_y = input_y + 3 * s;
+                let chip_h = input_h.saturating_sub(6 * s);
+                hud::fill_rect_argb(panel, chip_x, chip_y, chip_w, chip_h, pal.header_bg);
+                hud::stroke_rect_argb(
+                    panel,
+                    chip_x,
+                    chip_y,
+                    chip_w,
+                    chip_h,
+                    s,
+                    if !info.active_strokes.is_empty() {
+                        pal.accent
+                    } else {
+                        pal.border_subtle
+                    },
+                );
+                hud::draw_text_argb(
+                    panel,
+                    chip,
+                    chip_x + 4 * s,
+                    prompt_y,
+                    s,
+                    chip_cols,
+                    if !info.active_strokes.is_empty() {
+                        pal.accent
+                    } else {
+                        pal.muted
+                    },
+                );
+                right_reserve = chip_w + 10 * s;
+            }
+        }
+
         let text_x = pad_x + 13 * s;
-        let input_cols = (inner_w.saturating_sub(18 * s) / char_w).max(6) as usize;
+        let input_cols = (inner_w.saturating_sub(13 * s + right_reserve) / char_w).max(6) as usize;
         let chars: Vec<char> = self.cmd_input.chars().collect();
         let cursor = self.cmd_cursor.min(chars.len());
-        let scroll = if cursor >= input_cols {
-            cursor + 1 - input_cols
-        } else {
-            0
-        };
-        let shown: String = chars[scroll..(scroll + input_cols).min(chars.len())]
-            .iter()
-            .collect();
+        let mut col_prefix = Vec::with_capacity(chars.len() + 1);
+        col_prefix.push(0usize);
+        for &c in &chars {
+            let prev = *col_prefix.last().unwrap_or(&0);
+            col_prefix.push(prev + hud::char_display_cols(c));
+        }
+        let cursor_col = col_prefix[cursor];
+        let mut scroll_idx = 0usize;
+        while scroll_idx < cursor && cursor_col.saturating_sub(col_prefix[scroll_idx]) >= input_cols
+        {
+            scroll_idx += 1;
+        }
+        let scroll_col = col_prefix[scroll_idx];
+        let mut end_idx = scroll_idx;
+        while end_idx < chars.len()
+            && col_prefix[end_idx + 1].saturating_sub(scroll_col) <= input_cols
+        {
+            end_idx += 1;
+        }
+        let shown: String = chars[scroll_idx..end_idx].iter().collect();
         if shown.is_empty() {
             let ph_x = if self.cmd_focused {
                 text_x + 4 * s
@@ -766,7 +1421,7 @@ impl Inspector {
             let ph_cols = input_cols.saturating_sub(1).max(4);
             hud::draw_text_argb(
                 panel,
-                "type cmd, { json, or tab",
+                "@agent <msg>, cmd, { json, or tab",
                 ph_x,
                 prompt_y,
                 s,
@@ -791,7 +1446,7 @@ impl Inspector {
                 && let Some(comp) = &sug.completion
                 && let Some(ghost) = ghost_suffix(&self.cmd_input, comp)
             {
-                let used_cols = chars.len().saturating_sub(scroll);
+                let used_cols = col_prefix[chars.len()].saturating_sub(scroll_col);
                 let rem_cols = input_cols.saturating_sub(used_cols);
                 if rem_cols > 0 {
                     let ghost_x = text_x + used_cols as u32 * char_w;
@@ -800,16 +1455,17 @@ impl Inspector {
             }
         }
         if self.cmd_focused {
-            let caret_col = cursor.saturating_sub(scroll);
+            let caret_col = cursor_col.saturating_sub(scroll_col);
             let caret_x = text_x + caret_col as u32 * char_w;
-            if caret_x + 2 * s < pad_x + inner_w {
+            if caret_x + 2 * s < pad_x + inner_w.saturating_sub(right_reserve.saturating_sub(3 * s))
+            {
                 hud::fill_rect_argb(
                     panel,
                     caret_x,
                     prompt_y.saturating_sub(s),
                     2 * s,
                     9 * s,
-                    if is_json { pal.secondary } else { pal.accent },
+                    input_accent,
                 );
             }
         }

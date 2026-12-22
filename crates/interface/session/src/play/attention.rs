@@ -19,6 +19,21 @@ pub const MAX_STROKE_POINTS: usize = 128;
 /// Maximum number of committed Atom Pen strokes retained simultaneously.
 pub const MAX_STROKES: usize = 16;
 
+/// Maximum number of world-level `@agent` mentions and replies retained in
+/// shared session memory.
+pub const MAX_MENTIONS: usize = 32;
+
+/// Heartbeat time-to-live (in seconds) for considering a connected AI agent
+/// online in the live Player `SESSION` bar.
+pub const AGENT_ONLINE_TTL_S: f64 = 45.0;
+
+/// Maximum UTF-8 character count stored for a single `@agent` mention or reply.
+const MAX_MENTION_CHARS: usize = 2000;
+
+/// Maximum UTF-8 character count stored for an ephemeral live `progress` stream
+/// (supports clean multi-line activity logs, code previews, and streaming replies).
+const MAX_PROGRESS_CHARS: usize = 1200;
+
 /// Minimum squared distance (in output pixels) between consecutive Atom Pen
 /// samples so freehand loops stay smooth and compact.
 const STROKE_SAMPLE_DIST_SQ: f32 = 6.25;
@@ -354,6 +369,213 @@ pub enum AttentionEventKind {
         /// Whether the stroke formed a closed loop or pin.
         closed: bool,
     },
+    /// Human `@agent` mention or agent reply appended to world-level shared memory.
+    Mention {
+        /// Monotonic mention identifier.
+        id: u64,
+        /// Author role (`human` or `agent`).
+        role: MentionRole,
+        /// Sender name (`human` or agent identifier).
+        sender: String,
+        /// Target recipient (`agent`, named agent, or `human`).
+        target: String,
+        /// Natural-language message text.
+        text: String,
+        /// Attached Atom Pen stroke identifiers, if any.
+        stroke_ids: Vec<u64>,
+        /// Selected Node Graph node identifier at mention time, if any.
+        selected_node: Option<String>,
+        /// Mention id this message replies to, if any.
+        reply_to: Option<u64>,
+    },
+    /// Lifecycle status transition on an existing `@agent` mention.
+    MentionStatus {
+        /// Mention identifier whose status changed.
+        id: u64,
+        /// Updated lifecycle status.
+        status: MentionStatus,
+        /// Agent name reporting the transition, if provided.
+        agent: Option<String>,
+    },
+}
+
+/// Author role of a shared-memory `@agent` entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MentionRole {
+    /// Prompt authored by the human inside Player `SESSION`.
+    Human,
+    /// Reply authored by a connected AI partner over the Creation Protocol.
+    Agent,
+}
+
+impl MentionRole {
+    /// Canonical lowercase role label used in protocol JSON.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Human => "human",
+            Self::Agent => "agent",
+        }
+    }
+}
+
+/// Lifecycle state of a human `@agent` mention.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MentionStatus {
+    /// Queued in world memory, waiting for an AI partner to pick it up.
+    Pending,
+    /// Claimed by an AI partner that is actively evolving/inspecting the scene.
+    Working,
+    /// Completed cleanly by an AI partner.
+    Done,
+    /// Ended with an error or could not satisfy verification gates.
+    Failed,
+    /// Interrupted by the human (or superseded by a newer `@agent` prompt).
+    Cancelled,
+}
+
+impl MentionStatus {
+    /// Canonical lowercase status label used in protocol JSON and `SESSION` badges.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Working => "working",
+            Self::Done => "done",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    /// Parses a protocol `intent_status` value (`working`, `done`, `failed`, `cancelled`, or `pending`).
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "pending" => Some(Self::Pending),
+            "working" => Some(Self::Working),
+            "done" => Some(Self::Done),
+            "failed" => Some(Self::Failed),
+            "cancelled" | "canceled" => Some(Self::Cancelled),
+            _ => None,
+        }
+    }
+}
+
+/// One human `@agent` prompt or AI reply stored in world-level shared memory so
+/// any connected or newly attached AI partner inherits recent creative intent.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MentionRecord {
+    /// Monotonic mention identifier (`1`, `2`, ...).
+    pub id: u64,
+    /// Attention sequence number emitted when this record was created.
+    pub seq: u64,
+    /// Author role (`human` or `agent`).
+    pub role: MentionRole,
+    /// Sender name (`"human"` or the replying agent's name).
+    pub sender: String,
+    /// Target recipient (`"agent"`, a named agent like `"gemini"`, or `"human"`).
+    pub target: String,
+    /// UTF-8 message body.
+    pub text: String,
+    /// Current lifecycle status.
+    pub status: MentionStatus,
+    /// Parent human mention id when this entry is an AI reply.
+    pub reply_to: Option<u64>,
+    /// Agent name that claimed or completed this mention, if any.
+    pub claimed_by: Option<String>,
+    /// Ephemeral live progress / streaming status text while `status == Working`.
+    pub progress: Option<String>,
+    /// Atom Pen stroke ids attached to this mention.
+    pub stroke_ids: Vec<u64>,
+    /// Graph node selected in the Studio Inspector when this mention was sent.
+    pub selected_node: Option<String>,
+    /// Active F6 preview node when this mention was sent, if any.
+    pub preview_node: Option<String>,
+    /// Active Multiverse branch when this mention was sent, if any.
+    pub universe: Option<String>,
+    /// Session frame index when created.
+    pub frame: u64,
+    /// Host clock timestamp (seconds) when created.
+    pub at: f64,
+    /// Host clock timestamp (seconds) of the latest status update.
+    pub updated_at: f64,
+}
+
+impl MentionRecord {
+    /// Whether this pending human mention is routed to `agent` (`None` matches any).
+    pub fn matches_agent(&self, agent: Option<&str>) -> bool {
+        if self.role != MentionRole::Human || self.status != MentionStatus::Pending {
+            return false;
+        }
+        if self.target == "agent" || self.target == "all" {
+            return true;
+        }
+        match agent {
+            Some(name) => self.target.eq_ignore_ascii_case(name.trim()),
+            None => true,
+        }
+    }
+}
+
+/// Live presence record for an AI partner heartbeating via `attention({ agent })`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AgentPresence {
+    /// Normalized agent identifier (e.g. `"gemini"`, `"claude"`, `"codex"`).
+    pub name: String,
+    /// Host clock timestamp (seconds) of the latest `attention` heartbeat.
+    pub last_seen: f64,
+    /// Mention id currently marked `working` by this agent, if any.
+    pub active_intent: Option<u64>,
+    /// Latest live progress line reported by this agent while working, if any.
+    pub progress: Option<String>,
+}
+
+/// Normalizes an `@agent` target or agent identifier to a clean lowercase token.
+pub fn normalize_agent_name(raw: &str) -> String {
+    let trimmed = raw.trim().trim_start_matches('@').trim();
+    let mut out = String::new();
+    for ch in trimmed.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            out.push(ch.to_ascii_lowercase());
+            if out.len() >= 24 {
+                break;
+            }
+        }
+    }
+    if out.is_empty() {
+        "agent".to_owned()
+    } else {
+        out
+    }
+}
+
+/// Extracts explicit Atom Pen stroke references (`#1`, `#2`, ...) from text
+/// without mistaking hex color codes (`#FF8800`) for stroke ids.
+pub fn extract_stroke_refs(text: &str) -> Vec<u64> {
+    let mut ids = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'#' {
+            let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            let next_ok = j >= bytes.len() || !bytes[j].is_ascii_alphanumeric();
+            if prev_ok
+                && j > i + 1
+                && j - (i + 1) <= 4
+                && next_ok
+                && let Ok(id) = text[i + 1..j].parse::<u64>()
+                && id > 0
+                && !ids.contains(&id)
+            {
+                ids.push(id);
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    ids
 }
 
 /// One timestamped, sequence-numbered human interaction event.
@@ -421,6 +643,11 @@ pub struct Attention {
     strokes: Vec<StrokeRecord>,
     next_stroke_id: u64,
     pen_revision: u64,
+    selected_node: Option<String>,
+    mentions: VecDeque<MentionRecord>,
+    next_mention_id: u64,
+    mentions_revision: u64,
+    agents: Vec<AgentPresence>,
     frame: u64,
 }
 
@@ -456,6 +683,11 @@ impl Attention {
             strokes: Vec::new(),
             next_stroke_id: 1,
             pen_revision: 0,
+            selected_node: None,
+            mentions: VecDeque::with_capacity(MAX_MENTIONS),
+            next_mention_id: 1,
+            mentions_revision: 0,
+            agents: Vec::new(),
             frame: 0,
         }
     }
@@ -1048,6 +1280,422 @@ impl Attention {
         self.seq
     }
 
+    /// Currently selected Node Graph node identifier mirrored from Player UI.
+    pub fn selected_node(&self) -> Option<&str> {
+        self.selected_node.as_deref()
+    }
+
+    /// Mirrors the Studio Inspector `GRAPH` tab's selected node into shared attention.
+    pub fn set_selected_node(&mut self, node: Option<String>) {
+        if self.selected_node != node {
+            self.selected_node = node;
+        }
+    }
+
+    /// Monotonic revision bumped whenever mentions, mention statuses, or online
+    /// agent presence changes.
+    pub fn mentions_revision(&self) -> u64 {
+        self.mentions_revision
+    }
+
+    /// World-level shared `@agent` conversation memory (oldest first).
+    pub fn mentions(&self) -> &VecDeque<MentionRecord> {
+        &self.mentions
+    }
+
+    /// Looks up a shared-memory mention by its monotonic `id`.
+    pub fn mention_by_id(&self, id: u64) -> Option<&MentionRecord> {
+        self.mentions.iter().find(|m| m.id == id)
+    }
+
+    /// Human `@agent` mentions currently waiting (`status == Pending`).
+    pub fn pending_mentions(&self) -> Vec<&MentionRecord> {
+        self.mentions
+            .iter()
+            .filter(|m| m.role == MentionRole::Human && m.status == MentionStatus::Pending)
+            .collect()
+    }
+
+    /// Whether there is a pending human mention matching `agent` whose `seq`
+    /// exceeds `since` (or any pending mention when `since == 0`).
+    pub fn has_pending_mention_for(&self, agent: Option<&str>, since: u64) -> bool {
+        self.mentions
+            .iter()
+            .any(|m| m.matches_agent(agent) && (since == 0 || m.seq > since))
+    }
+
+    /// Whether any human `@agent` mention is currently `Pending` or `Working`.
+    pub fn has_active_mentions(&self) -> bool {
+        self.mentions.iter().any(|m| {
+            m.role == MentionRole::Human
+                && matches!(m.status, MentionStatus::Pending | MentionStatus::Working)
+        })
+    }
+
+    /// Cancels active (`Pending` or `Working`) human `@agent` mentions, either
+    /// all of them (`target_filter == None`) or those overlapping `target_filter`
+    /// (used when a corrected `@agent` prompt supersedes an in-flight turn).
+    ///
+    /// Emits `MentionStatus::Cancelled` events so waiting `watch_ms` listeners
+    /// wake immediately and abort in-flight model or CLI calls.
+    pub fn cancel_active_mentions(&mut self, target_filter: Option<&str>, now: f64) -> Vec<u64> {
+        let filter = target_filter.map(normalize_agent_name);
+        let mut cancelled_ids = Vec::new();
+        for m in &mut self.mentions {
+            if m.role != MentionRole::Human
+                || !matches!(m.status, MentionStatus::Pending | MentionStatus::Working)
+            {
+                continue;
+            }
+            let matches = match filter.as_deref() {
+                None => true,
+                Some("agent") | Some("all") => true,
+                Some(f) => {
+                    m.target == "agent"
+                        || m.target == "all"
+                        || m.target.eq_ignore_ascii_case(f)
+                        || m.claimed_by
+                            .as_deref()
+                            .is_some_and(|c| c.eq_ignore_ascii_case(f))
+                }
+            };
+            if matches {
+                m.status = MentionStatus::Cancelled;
+                m.progress = None;
+                m.updated_at = now;
+                cancelled_ids.push(m.id);
+            }
+        }
+        if !cancelled_ids.is_empty() {
+            for &id in &cancelled_ids {
+                for pres in &mut self.agents {
+                    if pres.active_intent == Some(id) {
+                        pres.active_intent = None;
+                        pres.progress = None;
+                    }
+                }
+                self.push_event(
+                    now,
+                    AttentionEventKind::MentionStatus {
+                        id,
+                        status: MentionStatus::Cancelled,
+                        agent: None,
+                    },
+                );
+            }
+            self.mentions_revision = self.mentions_revision.wrapping_add(1);
+        }
+        cancelled_ids
+    }
+
+    /// Records a new human `@agent` mention into world-level shared memory and
+    /// advances [`Self::seq`] so any waiting `watch_ms` listener wakes immediately.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_human_mention(
+        &mut self,
+        target: &str,
+        text: &str,
+        stroke_ids: Vec<u64>,
+        selected_node: Option<String>,
+        preview_node: Option<String>,
+        universe: Option<String>,
+        now: f64,
+    ) -> MentionRecord {
+        let target = normalize_agent_name(target);
+        let text: String = text.trim().chars().take(MAX_MENTION_CHARS).collect();
+        let id = self.next_mention_id;
+        self.next_mention_id += 1;
+        self.last_activity_at = Some(now);
+        self.push_event(
+            now,
+            AttentionEventKind::Mention {
+                id,
+                role: MentionRole::Human,
+                sender: "human".to_owned(),
+                target: target.clone(),
+                text: text.clone(),
+                stroke_ids: stroke_ids.clone(),
+                selected_node: selected_node.clone(),
+                reply_to: None,
+            },
+        );
+        let record = MentionRecord {
+            id,
+            seq: self.seq,
+            role: MentionRole::Human,
+            sender: "human".to_owned(),
+            target,
+            text,
+            status: MentionStatus::Pending,
+            reply_to: None,
+            claimed_by: None,
+            progress: None,
+            stroke_ids,
+            selected_node,
+            preview_node,
+            universe,
+            frame: self.frame,
+            at: now,
+            updated_at: now,
+        };
+        if self.mentions.len() == MAX_MENTIONS {
+            self.mentions.pop_front();
+        }
+        self.mentions.push_back(record.clone());
+        self.mentions_revision = self.mentions_revision.wrapping_add(1);
+        record
+    }
+
+    /// Registers or refreshes a connected AI partner's presence heartbeat.
+    pub fn heartbeat_agent(&mut self, raw_name: &str, now: f64) {
+        let trimmed = raw_name.trim().trim_start_matches('@').trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let name = normalize_agent_name(trimmed);
+        let stale_cutoff = now - AGENT_ONLINE_TTL_S * 5.0;
+        let prev_len = self.agents.len();
+        self.agents.retain(|a| a.last_seen >= stale_cutoff);
+        let mut changed = self.agents.len() != prev_len;
+        if let Some(existing) = self.agents.iter_mut().find(|a| a.name == name) {
+            if now - existing.last_seen > AGENT_ONLINE_TTL_S {
+                changed = true;
+            }
+            existing.last_seen = now;
+        } else {
+            self.agents.push(AgentPresence {
+                name,
+                last_seen: now,
+                active_intent: None,
+                progress: None,
+            });
+            changed = true;
+        }
+        if changed {
+            self.mentions_revision = self.mentions_revision.wrapping_add(1);
+        }
+    }
+
+    /// Updates a human mention's lifecycle status, ephemeral live progress line,
+    /// and/or appends an agent reply into shared memory, waking observers via [`Self::seq`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_mention(
+        &mut self,
+        intent_id: Option<u64>,
+        status: Option<MentionStatus>,
+        agent: Option<&str>,
+        progress: Option<&str>,
+        reply: Option<&str>,
+        now: f64,
+    ) -> Result<(Option<MentionRecord>, Option<MentionRecord>), String> {
+        let agent_name = agent
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(normalize_agent_name);
+        if let Some(ref name) = agent_name {
+            self.heartbeat_agent(name, now);
+        }
+        let progress_clean = progress
+            .map(|s| {
+                let normalized = s.replace("\r\n", "\n").replace('\r', "\n");
+                let trimmed = normalized.trim();
+                let count = trimmed.chars().count();
+                if count <= MAX_PROGRESS_CHARS {
+                    trimmed.to_owned()
+                } else {
+                    trimmed
+                        .chars()
+                        .skip(count - MAX_PROGRESS_CHARS)
+                        .collect::<String>()
+                }
+            })
+            .filter(|s| !s.is_empty());
+        let progress_headline = progress_clean.as_deref().and_then(|p| {
+            p.lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .map(|l| l.chars().take(120).collect::<String>())
+        });
+        let reply_clean = reply
+            .map(|s| s.trim().chars().take(MAX_MENTION_CHARS).collect::<String>())
+            .filter(|s| !s.is_empty());
+
+        let effective_status = match (status, reply_clean.is_some(), progress_clean.is_some()) {
+            (Some(st), _, _) => Some(st),
+            (None, true, _) if intent_id.is_some() => Some(MentionStatus::Done),
+            (None, false, true) if intent_id.is_some() => Some(MentionStatus::Working),
+            (None, _, _) => None,
+        };
+
+        let mut updated_intent = None;
+        if let Some(id) = intent_id {
+            let Some(slot) = self.mentions.iter_mut().find(|m| m.id == id) else {
+                return Err(format!("no @agent mention with id {id}"));
+            };
+            // Once a human mention has been cancelled, ignore any late stale
+            // progress updates, status transitions, or replies from the
+            // interrupted turn so the UI and world memory stay clean.
+            if slot.status == MentionStatus::Cancelled {
+                let snapshot = slot.clone();
+                if let Some(ref name) = agent_name
+                    && let Some(pres) = self.agents.iter_mut().find(|a| a.name == *name)
+                    && pres.active_intent == Some(id)
+                {
+                    pres.active_intent = None;
+                    pres.progress = None;
+                    self.mentions_revision = self.mentions_revision.wrapping_add(1);
+                }
+                return Ok((Some(snapshot), None));
+            }
+            // Prevent a second different agent from stealing an already-claimed
+            // `Working` mention when racing on a broadcast `@agent` prompt.
+            if effective_status == Some(MentionStatus::Working)
+                && slot.status == MentionStatus::Working
+                && let (Some(owner), Some(caller)) =
+                    (slot.claimed_by.as_deref(), agent_name.as_deref())
+                && !owner.eq_ignore_ascii_case(caller)
+            {
+                return Ok((Some(slot.clone()), None));
+            }
+            let prev_status = slot.status;
+            if let Some(st) = effective_status {
+                slot.status = st;
+                slot.updated_at = now;
+                if matches!(
+                    st,
+                    MentionStatus::Done | MentionStatus::Failed | MentionStatus::Cancelled
+                ) {
+                    slot.progress = None;
+                }
+            }
+            if let Some(ref prog) = progress_clean
+                && slot.status == MentionStatus::Working
+            {
+                slot.progress = Some(prog.clone());
+                slot.updated_at = now;
+            }
+            if let Some(ref name) = agent_name {
+                slot.claimed_by = Some(name.clone());
+            }
+            updated_intent = Some(slot.clone());
+            if let Some(st) = effective_status {
+                if st != prev_status {
+                    self.push_event(
+                        now,
+                        AttentionEventKind::MentionStatus {
+                            id,
+                            status: st,
+                            agent: agent_name.clone(),
+                        },
+                    );
+                }
+                if let Some(ref name) = agent_name
+                    && let Some(pres) = self.agents.iter_mut().find(|a| a.name == *name)
+                {
+                    match st {
+                        MentionStatus::Working => {
+                            pres.active_intent = Some(id);
+                            if let Some(ref prog) = progress_headline {
+                                pres.progress = Some(prog.clone());
+                            }
+                        }
+                        MentionStatus::Done
+                        | MentionStatus::Failed
+                        | MentionStatus::Cancelled
+                        | MentionStatus::Pending => {
+                            if pres.active_intent == Some(id) {
+                                pres.active_intent = None;
+                                pres.progress = None;
+                            }
+                        }
+                    }
+                }
+            }
+            self.mentions_revision = self.mentions_revision.wrapping_add(1);
+        } else if let Some(ref prog) = progress_headline
+            && let Some(ref name) = agent_name
+            && let Some(pres) = self.agents.iter_mut().find(|a| a.name == *name)
+        {
+            pres.progress = Some(prog.clone());
+            self.mentions_revision = self.mentions_revision.wrapping_add(1);
+        }
+
+        let mut reply_record = None;
+        if let Some(text) = reply_clean {
+            let id = self.next_mention_id;
+            self.next_mention_id += 1;
+            let sender = agent_name.clone().unwrap_or_else(|| "agent".to_owned());
+            self.push_event(
+                now,
+                AttentionEventKind::Mention {
+                    id,
+                    role: MentionRole::Agent,
+                    sender: sender.clone(),
+                    target: "human".to_owned(),
+                    text: text.clone(),
+                    stroke_ids: Vec::new(),
+                    selected_node: None,
+                    reply_to: intent_id,
+                },
+            );
+            let rec = MentionRecord {
+                id,
+                seq: self.seq,
+                role: MentionRole::Agent,
+                sender,
+                target: "human".to_owned(),
+                text,
+                status: MentionStatus::Done,
+                reply_to: intent_id,
+                claimed_by: agent_name,
+                progress: None,
+                stroke_ids: Vec::new(),
+                selected_node: None,
+                preview_node: None,
+                universe: None,
+                frame: self.frame,
+                at: now,
+                updated_at: now,
+            };
+            if self.mentions.len() == MAX_MENTIONS {
+                self.mentions.pop_front();
+            }
+            self.mentions.push_back(rec.clone());
+            self.mentions_revision = self.mentions_revision.wrapping_add(1);
+            reply_record = Some(rec);
+        }
+
+        Ok((updated_intent, reply_record))
+    }
+
+    /// Carries online agent presence across scene switches on the same live
+    /// Player window so resident partners stay visibly connected.
+    pub fn carry_agents_from(&mut self, prev: &Attention, now: f64) {
+        let mut carried = false;
+        for a in prev.online_agents(now) {
+            if !self.agents.iter().any(|cur| cur.name == a.name) {
+                self.agents.push(AgentPresence {
+                    name: a.name.clone(),
+                    last_seen: a.last_seen,
+                    active_intent: None,
+                    progress: None,
+                });
+                carried = true;
+            }
+        }
+        if carried {
+            self.mentions_revision = self.mentions_revision.wrapping_add(1);
+        }
+    }
+
+    /// AI partners that have heartbeated within [`AGENT_ONLINE_TTL_S`] of `now`.
+    pub fn online_agents(&self, now: f64) -> Vec<&AgentPresence> {
+        self.agents
+            .iter()
+            .filter(|a| (now - a.last_seen).max(0.0) <= AGENT_ONLINE_TTL_S)
+            .collect()
+    }
+
     /// Events with `event.seq > since`, in chronological order.
     pub fn events_since(&self, since: u64) -> Vec<&AttentionEvent> {
         self.events.iter().filter(|e| e.seq > since).collect()
@@ -1208,5 +1856,122 @@ mod tests {
                 .count(),
             3
         );
+    }
+
+    #[test]
+    fn shared_mentions_presence_and_lifecycle_round_trip() {
+        let mut att = Attention::new(1.0);
+        att.sync_frame(42, [1280.0, 720.0], 2.0, (640, 360));
+        att.set_selected_node(Some("fire_sim".into()));
+        assert_eq!(att.selected_node(), Some("fire_sim"));
+
+        assert_eq!(
+            extract_stroke_refs("把 #1 和 #2 改成 #FF8800 暖橙色"),
+            vec![1, 2]
+        );
+        assert_eq!(normalize_agent_name("@Gemini"), "gemini");
+        assert_eq!(normalize_agent_name("  "), "agent");
+
+        let m1 = att.push_human_mention(
+            "@gemini",
+            "把火焰边缘调柔和一点",
+            vec![1],
+            att.selected_node().map(str::to_owned),
+            None,
+            Some("main".into()),
+            2.0,
+        );
+        assert_eq!(m1.id, 1);
+        assert_eq!(m1.target, "gemini");
+        assert_eq!(m1.status, MentionStatus::Pending);
+        assert!(att.has_pending_mention_for(Some("gemini"), 0));
+        assert!(!att.has_pending_mention_for(Some("claude"), 0));
+
+        att.heartbeat_agent("gemini", 2.5);
+        assert_eq!(att.online_agents(3.0).len(), 1);
+        assert!(att.online_agents(60.0).is_empty());
+
+        let (updated, reply) = att
+            .update_mention(
+                Some(1),
+                Some(MentionStatus::Working),
+                Some("gemini"),
+                Some("正在查阅 kernels/fire8.ent..."),
+                None,
+                3.0,
+            )
+            .expect("working status accepted");
+        let u = updated.unwrap();
+        assert_eq!(u.status, MentionStatus::Working);
+        assert_eq!(u.progress.as_deref(), Some("正在查阅 kernels/fire8.ent..."));
+        assert!(reply.is_none());
+        assert_eq!(att.online_agents(3.0)[0].active_intent, Some(1));
+        assert_eq!(
+            att.online_agents(3.0)[0].progress.as_deref(),
+            Some("正在查阅 kernels/fire8.ent...")
+        );
+        assert!(!att.has_pending_mention_for(Some("gemini"), 0));
+
+        let (done, reply) = att
+            .update_mention(
+                Some(1),
+                None,
+                Some("gemini"),
+                None,
+                Some("已柔化火焰外缘并保持 0.1ms 帧耗"),
+                4.0,
+            )
+            .expect("reply accepted");
+        let d = done.unwrap();
+        assert_eq!(d.status, MentionStatus::Done);
+        assert!(
+            d.progress.is_none(),
+            "progress clears automatically on done"
+        );
+        let reply = reply.expect("reply record appended");
+        assert_eq!(reply.role, MentionRole::Agent);
+        assert_eq!(reply.reply_to, Some(1));
+        assert_eq!(att.online_agents(4.0)[0].active_intent, None);
+        assert_eq!(att.mentions().len(), 2);
+
+        // Cancelling an in-flight mention clears active progress, emits an event,
+        // and drops late stale progress/reply packets for that cancelled id.
+        let m3 = att.push_human_mention("@gemini", "错误指令", vec![], None, None, None, 5.0);
+        assert_eq!(m3.id, 3);
+        att.update_mention(
+            Some(3),
+            Some(MentionStatus::Working),
+            Some("gemini"),
+            Some("thinking..."),
+            None,
+            5.1,
+        )
+        .expect("working");
+        assert!(att.has_active_mentions());
+        let seq_before = att.seq();
+        let cancelled = att.cancel_active_mentions(Some("gemini"), 5.2);
+        assert_eq!(cancelled, vec![3]);
+        assert!(!att.has_active_mentions());
+        assert!(att.seq() > seq_before);
+        assert_eq!(
+            att.mention_by_id(3).unwrap().status,
+            MentionStatus::Cancelled
+        );
+        assert!(att.mention_by_id(3).unwrap().progress.is_none());
+        assert_eq!(att.online_agents(5.2)[0].active_intent, None);
+
+        let (late_intent, late_reply) = att
+            .update_mention(
+                Some(3),
+                Some(MentionStatus::Done),
+                Some("gemini"),
+                Some("late progress"),
+                Some("late stale reply"),
+                5.3,
+            )
+            .expect("cancelled update returns cleanly");
+        assert_eq!(late_intent.unwrap().status, MentionStatus::Cancelled);
+        assert!(late_reply.is_none(), "stale reply must not be appended");
+        assert_eq!(att.mentions().len(), 3);
     }
 }

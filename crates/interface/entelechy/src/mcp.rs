@@ -951,7 +951,7 @@ impl LocalMcpHost {
             .get("watch_ms")
             .and_then(Json::as_u64)
             .unwrap_or(0)
-            .min(5_000);
+            .min(30_000);
         if watch_ms == 0 || !matches!(self.target, Target::Attached(_)) {
             return self.dispatch_protocol("attention", args);
         }
@@ -964,6 +964,10 @@ impl LocalMcpHost {
         poll_args.remove("nodes");
         poll_args.remove("clear_strokes");
         poll_args.remove("mark");
+        poll_args.remove("intent_id");
+        poll_args.remove("intent_status");
+        poll_args.remove("progress");
+        poll_args.remove("reply");
         poll_args.remove("watch_ms");
         let poll_payload = Json::Object(poll_args);
 
@@ -974,6 +978,10 @@ impl LocalMcpHost {
             let peek = self.dispatch_protocol("attention", &poll_payload)?;
             let cur_ev = peek.get("seq").and_then(Json::as_u64).unwrap_or(0);
             let cur_vis = peek.get("visual_seq").and_then(Json::as_u64).unwrap_or(0);
+            let has_pending = peek
+                .get("pending_mentions")
+                .and_then(Json::as_array)
+                .is_some_and(|arr| !arr.is_empty());
             let ev_moved = match baseline_ev {
                 Some(prev) => cur_ev > prev,
                 None => {
@@ -988,8 +996,9 @@ impl LocalMcpHost {
                     false
                 }
             };
-            if ev_moved || vis_moved || std::time::Instant::now() >= deadline {
+            if ev_moved || vis_moved || has_pending || std::time::Instant::now() >= deadline {
                 let mut final_args = args.as_object().cloned().unwrap_or_default();
+                final_args.remove("watch_ms");
                 if since_ev.is_none()
                     && let Some(b) = baseline_ev
                 {
@@ -1003,7 +1012,10 @@ impl LocalMcpHost {
                 let mut ans = self.dispatch_protocol("attention", &Json::Object(final_args))?;
                 if let Some(obj) = ans.as_object_mut() {
                     obj.insert("watched".to_owned(), json!(true));
-                    obj.insert("woke_on_change".to_owned(), json!(ev_moved || vis_moved));
+                    obj.insert(
+                        "woke_on_change".to_owned(),
+                        json!(ev_moved || vis_moved || has_pending),
+                    );
                 }
                 return Ok(ans);
             }

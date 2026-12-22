@@ -118,7 +118,11 @@ usage:
       publish, compose, and param land in the frame a person watches, and
       its evaluate observes that person's input. A browser's page connects
       from this machine; a page elsewhere only from an origin
-      --allow-origin <origin> names (`null` for a page opened from a file).";
+      --allow-origin <origin> names (`null` for a page opened from a file).
+      --agent <cmd> (or ENTELECHY_AGENT_CMD) starts a local resident AI worker
+      connected to this Player's Creation Protocol listener (`ENTELECHY_LISTEN`)
+      so `@agent <message>` prompts in `SESSION` receive live replies while
+      sharing Atom Pen strokes and Graph selection. Terminated cleanly on exit.";
 
 struct Options {
     session: entelechy_session::SessionOptions,
@@ -127,6 +131,7 @@ struct Options {
     window: Option<(u32, u32)>,
     serve: bool,
     listen: Option<String>,
+    agent: Option<String>,
     origins: Vec<String>,
     no_audio: bool,
     show_while_building: bool,
@@ -431,6 +436,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         window: None,
         serve: false,
         listen: None,
+        agent: None,
         origins: Vec::new(),
         no_audio: false,
         show_while_building: false,
@@ -457,6 +463,10 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--listen" => {
                 options.serve = true;
                 options.listen = Some(value("--listen")?);
+            }
+            "--agent" => {
+                options.serve = true;
+                options.agent = Some(value("--agent")?);
             }
             "--allow-origin" => options.origins.push(value("--allow-origin")?),
             "--no-audio" => options.no_audio = true,
@@ -1155,6 +1165,7 @@ struct ProtocolTap {
     detail: String,
     req_preview: String,
     touched_params: Vec<String>,
+    silent_if_ok: bool,
     started_at: Instant,
     original_reply: entelechy_protocol::Reply,
     rx: Receiver<String>,
@@ -1167,6 +1178,135 @@ struct ProtocolRequestSummary {
     touched_params: Vec<String>,
 }
 
+struct PendingAttentionWatch {
+    incoming: entelechy_protocol::Incoming,
+    since: u64,
+    since_visual: Option<u64>,
+    agent: Option<String>,
+    deadline: Instant,
+}
+
+/// Optional local resident AI worker hosted by `entelechy-player --agent <cmd>`.
+/// Strictly opt-in via explicit CLI flag or `ENTELECHY_AGENT_CMD` — never
+/// triggered by `.esn` scenes or `.entc` capsules.
+struct AgentSupervisor {
+    cmd: String,
+    listen_addr: String,
+    session_id: String,
+    child: Option<std::process::Child>,
+    last_exit: Option<String>,
+}
+
+impl AgentSupervisor {
+    fn start(cmd: String, listen_addr: String) -> Result<Self, String> {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let session_id = format!("player-{}-{now_ms}", std::process::id());
+        let mut sup = Self {
+            cmd,
+            listen_addr,
+            session_id,
+            child: None,
+            last_exit: None,
+        };
+        sup.spawn()?;
+        Ok(sup)
+    }
+
+    fn spawn(&mut self) -> Result<u32, String> {
+        self.stop();
+        #[cfg(target_os = "windows")]
+        let mut command = {
+            let mut c = std::process::Command::new("cmd");
+            c.arg("/C").arg(&self.cmd);
+            c
+        };
+        #[cfg(not(target_os = "windows"))]
+        let mut command = {
+            let mut c = std::process::Command::new("sh");
+            c.arg("-c").arg(&self.cmd);
+            c
+        };
+        command
+            .env("ENTELECHY_LISTEN", &self.listen_addr)
+            .env("ENTELECHY_AGENT_SESSION", &self.session_id)
+            .stdin(std::process::Stdio::null());
+        let child = command
+            .spawn()
+            .map_err(|e| format!("failed to launch resident --agent `{}`: {e}", self.cmd))?;
+        let pid = child.id();
+        self.child = Some(child);
+        self.last_exit = None;
+        Ok(pid)
+    }
+
+    fn poll(&mut self) -> bool {
+        if let Some(child) = &mut self.child {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    self.last_exit = Some(format!("exited ({status})"));
+                    self.child = None;
+                    return false;
+                }
+                Ok(None) => return true,
+                Err(err) => {
+                    self.last_exit = Some(format!("wait error: {err}"));
+                    self.child = None;
+                    return false;
+                }
+            }
+        }
+        false
+    }
+
+    fn status_line(&mut self) -> String {
+        if self.poll()
+            && let Some(child) = &self.child
+        {
+            return format!(
+                "agent running (pid {}) · {} · {}",
+                child.id(),
+                self.listen_addr,
+                truncate_chars(&self.cmd, 48)
+            );
+        }
+        let why = self.last_exit.as_deref().unwrap_or("stopped");
+        format!(
+            "agent {why} · {} · run `:agent restart`",
+            truncate_chars(&self.cmd, 48)
+        )
+    }
+
+    fn stop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            #[cfg(target_os = "windows")]
+            {
+                // Terminate the entire `cmd -> node -> cli` process tree so
+                // `:agent restart` / `:agent stop` / window close never leave
+                // orphan resident workers attached to the same port.
+                let pid = child.id().to_string();
+                let _ = std::process::Command::new("taskkill")
+                    .args(["/PID", &pid, "/T", "/F"])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            self.last_exit = Some("stopped".to_owned());
+        }
+    }
+}
+
+impl Drop for AgentSupervisor {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 struct DevHooks {
     stage: StageEnv,
     empty_stage: bool,
@@ -1177,6 +1317,9 @@ struct DevHooks {
     stdio_serving: bool,
     origins: Vec<String>,
     protocol_taps: Vec<ProtocolTap>,
+    pending_watches: Vec<PendingAttentionWatch>,
+    client_agents: std::collections::HashMap<String, String>,
+    agent_supervisor: Option<AgentSupervisor>,
     deferred: VecDeque<entelechy_protocol::Incoming>,
     answers: entelechy_protocol::Answers,
     folder: Vec<String>,
@@ -1551,6 +1694,92 @@ fn summarize_protocol_request_json(req: &Json) -> ProtocolRequestSummary {
                 }
             }
         }
+        "trial" => {
+            let is_commit = req.get("commit").and_then(Json::as_bool) == Some(true);
+            let mode_prefix = if is_commit { "commit " } else { "shadow " };
+            if let Some(params) = req.get("params").and_then(Json::as_object)
+                && !params.is_empty()
+            {
+                let mut pairs = Vec::new();
+                for (k, v) in params {
+                    touched.push(k.clone());
+                    pairs.push(format!("{k}={}", compact_json_val(v)));
+                }
+                preview_lines.push(format!("params: {}", pairs.join(", ")));
+            }
+            if let Some(branches) = req.get("branches").and_then(Json::as_array) {
+                let names: Vec<&str> = branches
+                    .iter()
+                    .filter_map(|b| b.get("name").and_then(Json::as_str))
+                    .take(3)
+                    .collect();
+                if names.is_empty() {
+                    format!("{mode_prefix}{} branches", branches.len())
+                } else {
+                    format!("{mode_prefix}{} ({})", branches.len(), names.join(", "))
+                }
+            } else if let Some(docs) = req.get("documents").and_then(Json::as_array) {
+                let mut names = Vec::new();
+                let mut doc_sizes = Vec::new();
+                let mut snippets = Vec::new();
+                for doc in docs {
+                    let path = doc
+                        .get("path")
+                        .and_then(Json::as_str)
+                        .map(short_doc_path)
+                        .unwrap_or_else(|| "scene.esn".to_owned());
+                    names.push(path.clone());
+                    if let Some(text) = doc.get("text").and_then(Json::as_str) {
+                        doc_sizes.push(format!("{path} ({}L)", text.lines().count()));
+                        if snippets.len() < 4 {
+                            let rem = 4 - snippets.len();
+                            snippets.extend(extract_code_preview(text, rem.min(2)));
+                        }
+                    } else if let Some(edits) = doc.get("edits").and_then(Json::as_array) {
+                        let (lbl, ep) = summarize_edits(edits);
+                        doc_sizes.push(format!("{path} [{lbl}]"));
+                        for line in ep {
+                            if snippets.len() < 4 {
+                                snippets.push(line);
+                            }
+                        }
+                    } else {
+                        doc_sizes.push(path);
+                    }
+                }
+                if !doc_sizes.is_empty() {
+                    preview_lines.push(format!("docs: {}", doc_sizes.join(", ")));
+                }
+                preview_lines.extend(snippets);
+                let short_list = if names.len() > 2 {
+                    format!("{}, {} +{}", names[0], names[1], names.len() - 2)
+                } else {
+                    names.join(", ")
+                };
+                format!("{mode_prefix}{short_list}")
+            } else {
+                let target = req
+                    .get("path")
+                    .and_then(Json::as_str)
+                    .map(short_doc_path)
+                    .unwrap_or_else(|| "scene.esn".to_owned());
+                if let Some(edits) = req.get("edits").and_then(Json::as_array) {
+                    let (lbl, ep) = summarize_edits(edits);
+                    preview_lines.extend(ep);
+                    if lbl.is_empty() {
+                        format!("{mode_prefix}{target}")
+                    } else {
+                        format!("{mode_prefix}{target} [{lbl}]")
+                    }
+                } else if let Some(text) = req.get("text").and_then(Json::as_str) {
+                    let lines = text.lines().count();
+                    preview_lines.extend(extract_code_preview(text, 4));
+                    format!("{mode_prefix}{target} ({lines}L)")
+                } else {
+                    format!("{mode_prefix}{target}")
+                }
+            }
+        }
         "universe" => {
             let action = req.get("action").and_then(Json::as_str).unwrap_or("");
             let name = req
@@ -1630,6 +1859,34 @@ fn summarize_protocol_request_json(req: &Json) -> ProtocolRequestSummary {
         }
         "attention" => {
             let mut parts = Vec::new();
+            let who = req
+                .get("agent")
+                .and_then(Json::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(reply) = req
+                .get("reply")
+                .and_then(Json::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let target = req
+                    .get("intent_id")
+                    .and_then(Json::as_u64)
+                    .map(|id| format!(" #{id}"))
+                    .unwrap_or_default();
+                let by = who.map(|w| format!(" (@{w})")).unwrap_or_default();
+                parts.push(format!("reply{target}{by}"));
+                preview_lines.push(format!("reply: {}", truncate_chars(reply, 96)));
+            } else if let Some(status) = req.get("intent_status").and_then(Json::as_str) {
+                let target = req
+                    .get("intent_id")
+                    .and_then(Json::as_u64)
+                    .map(|id| format!(" #{id}"))
+                    .unwrap_or_default();
+                let by = who.map(|w| format!(" (@{w})")).unwrap_or_default();
+                parts.push(format!("{status}{target}{by}"));
+            }
             if let Some(mark) = req.get("mark") {
                 if mark.is_null() || mark.as_bool() == Some(false) {
                     parts.push("clear mark".to_owned());
@@ -1721,11 +1978,23 @@ fn summarize_protocol_request_json(req: &Json) -> ProtocolRequestSummary {
                 format!("{action} {target}")
             }
         }
-        "document" => req
-            .get("path")
+        "document" => {
+            if req.get("all").and_then(Json::as_bool) == Some(true) {
+                "all".to_owned()
+            } else if req.get("list").and_then(Json::as_bool) == Some(true) {
+                "list".to_owned()
+            } else {
+                req.get("path")
+                    .and_then(Json::as_str)
+                    .map(short_doc_path)
+                    .unwrap_or_else(|| "scene.esn".to_owned())
+            }
+        }
+        "help" => req
+            .get("name")
             .and_then(Json::as_str)
-            .map(short_doc_path)
-            .unwrap_or_else(|| "scene.esn".to_owned()),
+            .unwrap_or("reference")
+            .to_owned(),
         "kernel" | "retire" | "prepare" | "prove" => req
             .get("id")
             .or_else(|| req.get("kernel"))
@@ -1918,6 +2187,95 @@ fn summarize_protocol_envelope(op: &str, line: &str, req_preview: &str) -> (bool
                     if obj.get("reset").and_then(Json::as_bool) == Some(true) {
                         lines.push("state reset".to_owned());
                     }
+                }
+            }
+            "trial" => {
+                let passed = obj.get("passed").and_then(Json::as_bool).unwrap_or(false);
+                let committed = obj
+                    .get("committed")
+                    .and_then(Json::as_bool)
+                    .unwrap_or(false);
+                let frame_ms = obj.get("frame_ms").and_then(Json::as_f64);
+                let written_docs: Vec<String> = obj
+                    .get("documents")
+                    .and_then(Json::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|d| d.get("path").and_then(Json::as_str))
+                            .map(short_doc_path)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let published = extract_published_from_events(obj);
+                if passed {
+                    let mut parts = vec![if committed {
+                        "written: promoted".to_owned()
+                    } else {
+                        "verified (shadow)".to_owned()
+                    }];
+                    if let Some(ms) = frame_ms {
+                        parts.push(format!("{ms:.2}ms"));
+                    }
+                    if !written_docs.is_empty() {
+                        parts.push(written_docs.join(", "));
+                    }
+                    lines.push(parts.join(" · "));
+                    if !published.is_empty() {
+                        lines.push(format!("published: {}", published.join(", ")));
+                    }
+                } else {
+                    let failed_gates: Vec<&str> = obj
+                        .get("gates")
+                        .and_then(Json::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter(|g| g.get("passed").and_then(Json::as_bool) == Some(false))
+                                .filter_map(|g| g.get("name").and_then(Json::as_str))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let gate_tag = if failed_gates.is_empty() {
+                        "gate failed".to_owned()
+                    } else {
+                        format!("gate failed [{}]", failed_gates.join(", "))
+                    };
+                    if let Some(fault) = obj.get("fault").and_then(Json::as_object) {
+                        let msg = fault
+                            .get("message")
+                            .and_then(Json::as_str)
+                            .unwrap_or("fault");
+                        let loc = fault.get("path").and_then(Json::as_str).map(|p| {
+                            match fault.get("line").and_then(Json::as_u64) {
+                                Some(l) => format!("{}:{l}", short_doc_path(p)),
+                                None => short_doc_path(p),
+                            }
+                        });
+                        if let Some(loc) = loc {
+                            lines.push(format!("{gate_tag}: {loc}: {msg}"));
+                        } else {
+                            lines.push(format!("{gate_tag}: {msg}"));
+                        }
+                    } else {
+                        lines.push(gate_tag);
+                    }
+                }
+            }
+            "help" => {
+                if let Some(items) = obj.get("items").and_then(Json::as_array) {
+                    let names: Vec<&str> = items
+                        .iter()
+                        .filter_map(|it| it.get("name").and_then(Json::as_str))
+                        .take(4)
+                        .collect();
+                    if names.is_empty() {
+                        lines.push(format!("{} help item(s)", items.len()));
+                    } else {
+                        lines.push(format!("help: {}", names.join(", ")));
+                    }
+                } else if obj.get("guide").is_some() {
+                    lines.push("help: quickstart".to_owned());
+                } else {
+                    lines.push("help reference".to_owned());
                 }
             }
             "publish" => {
@@ -2153,16 +2511,30 @@ fn summarize_protocol_envelope(op: &str, line: &str, req_preview: &str) -> (bool
                 }
             }
             "document" => {
-                let path = obj
-                    .get("path")
-                    .and_then(Json::as_str)
-                    .map(short_doc_path)
-                    .unwrap_or_else(|| "scene.esn".to_owned());
-                if let Some(text) = obj.get("text").and_then(Json::as_str) {
-                    lines.push(format!("{path} ({}L)", text.lines().count()));
-                    lines.extend(extract_code_preview(text, 3));
+                if let Some(docs) = obj.get("documents").and_then(Json::as_array) {
+                    let names: Vec<String> = docs
+                        .iter()
+                        .filter_map(|d| d.get("path").and_then(Json::as_str))
+                        .map(short_doc_path)
+                        .take(5)
+                        .collect();
+                    if names.is_empty() {
+                        lines.push(format!("{} docs", docs.len()));
+                    } else {
+                        lines.push(format!("{} docs: {}", docs.len(), names.join(", ")));
+                    }
                 } else {
-                    lines.push(path);
+                    let path = obj
+                        .get("path")
+                        .and_then(Json::as_str)
+                        .map(short_doc_path)
+                        .unwrap_or_else(|| "scene.esn".to_owned());
+                    if let Some(text) = obj.get("text").and_then(Json::as_str) {
+                        lines.push(format!("{path} ({}L)", text.lines().count()));
+                        lines.extend(extract_code_preview(text, 3));
+                    } else {
+                        lines.push(path);
+                    }
                 }
             }
             _ => {
@@ -2227,6 +2599,95 @@ fn extract_touched_kernels_from_envelope(line: &str) -> Vec<String> {
     ids
 }
 
+fn attention_is_mutating(req: &Json) -> bool {
+    req.get("mark").is_some()
+        || req.get("reply").is_some()
+        || req.get("progress").is_some()
+        || req.get("intent_status").is_some()
+        || req.get("clear_strokes").and_then(Json::as_bool) == Some(true)
+}
+
+fn attention_is_silent_poll(req: &Json) -> bool {
+    if req.get("op").and_then(Json::as_str) != Some("attention") {
+        return false;
+    }
+    let has_visible_write = req.get("mark").is_some()
+        || (req.get("clear_strokes").and_then(Json::as_bool) == Some(true)
+            && req.get("reply").is_none());
+    if has_visible_write {
+        return false;
+    }
+    let has_active_read = req.get("probe").and_then(Json::as_bool) == Some(true)
+        || req.get("crop").is_some()
+        || req
+            .get("nodes")
+            .and_then(Json::as_array)
+            .is_some_and(|a| !a.is_empty());
+    !has_active_read
+        && (req.get("agent").is_some()
+            || req.get("progress").is_some()
+            || req.get("intent_status").is_some()
+            || req.get("reply").is_some()
+            || req
+                .get("watch_ms")
+                .and_then(Json::as_u64)
+                .is_some_and(|w| w > 0))
+}
+
+fn drain_pending_watches(runner: &mut WindowRunner<DevHooks>) {
+    if runner.hooks.pending_watches.is_empty() {
+        return;
+    }
+    let now_inst = Instant::now();
+    let cur_seq = runner.play.attention().seq();
+    let cur_vis = runner.play.visual_seq();
+    let mut ready = Vec::new();
+    let mut i = 0;
+    while i < runner.hooks.pending_watches.len() {
+        let w = &runner.hooks.pending_watches[i];
+        let woke = cur_seq > w.since
+            || w.since_visual.is_some_and(|v| cur_vis > v)
+            || runner
+                .play
+                .attention()
+                .has_pending_mention_for(w.agent.as_deref(), w.since);
+        if woke || now_inst >= w.deadline {
+            ready.push((runner.hooks.pending_watches.remove(i), woke));
+        } else {
+            i += 1;
+        }
+    }
+    if ready.is_empty() {
+        return;
+    }
+    let view = runner.view();
+    runner.session.set_window(Some((view.window, view.scale)));
+    let displayed = runner.last_output();
+    for (watch, woke) in ready {
+        let Ok((id, req)) = watch.incoming.parsed.as_ref() else {
+            continue;
+        };
+        let result = entelechy_protocol::attention::handle_window(
+            &mut runner.session,
+            &mut runner.play,
+            view,
+            displayed,
+            req,
+        )
+        .map(|mut ans| {
+            if let Some(obj) = ans.as_object_mut() {
+                obj.insert("watched".to_owned(), json!(true));
+                obj.insert("woke_on_change".to_owned(), json!(woke));
+            }
+            ans
+        });
+        watch
+            .incoming
+            .reply
+            .send(entelechy_protocol::envelope(id, result));
+    }
+}
+
 fn drain_protocol_taps(runner: &mut WindowRunner<DevHooks>) {
     let mut i = 0;
     let mut woke = false;
@@ -2249,16 +2710,20 @@ fn drain_protocol_taps(runner: &mut WindowRunner<DevHooks>) {
                     let detail = runner.hooks.protocol_taps[i].detail.clone();
                     let req_preview = runner.hooks.protocol_taps[i].req_preview.clone();
                     let touched = runner.hooks.protocol_taps[i].touched_params.clone();
+                    let silent_if_ok = runner.hooks.protocol_taps[i].silent_if_ok;
                     let (ok, summary) = summarize_protocol_envelope(&op, &line, &req_preview);
-                    let touched_kernels = if ok && (op == "publish" || op == "compose") {
-                        extract_touched_kernels_from_envelope(&line)
-                    } else {
-                        Vec::new()
-                    };
+                    let touched_kernels =
+                        if ok && matches!(op.as_str(), "publish" | "compose" | "trial") {
+                            extract_touched_kernels_from_envelope(&line)
+                        } else {
+                            Vec::new()
+                        };
                     runner.hooks.protocol_taps[i].original_reply.send(line);
-                    runner
-                        .inspector
-                        .push_protocol_event(op, from, detail, ok, summary, elapsed_ms);
+                    if !(silent_if_ok && ok) {
+                        runner
+                            .inspector
+                            .push_protocol_event(op, from, detail, ok, summary, elapsed_ms);
+                    }
                     if ok {
                         for name in touched {
                             runner.inspector.mark_param_touched(name);
@@ -2267,7 +2732,9 @@ fn drain_protocol_taps(runner: &mut WindowRunner<DevHooks>) {
                             runner.inspector.mark_kernel_touched(kid);
                         }
                     }
-                    woke = true;
+                    if !(silent_if_ok && ok) {
+                        woke = true;
+                    }
                     done = true;
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -2301,6 +2768,14 @@ impl DevHooks {
         }
         if let Some(path) = &loaded.label {
             loaded.play.say(format!("opened {}", path.display()));
+        }
+        let now_s = loaded.play.now();
+        loaded
+            .play
+            .attention_mut()
+            .carry_agents_from(runner.play.attention(), now_s);
+        for w in &mut runner.hooks.pending_watches {
+            w.since = 0;
         }
         runner.session = loaded.session;
         runner.play = loaded.play;
@@ -2592,6 +3067,11 @@ impl WindowHooks for DevHooks {
             }
         }
 
+        if let Some(sup) = &mut runner.hooks.agent_supervisor {
+            sup.poll();
+        }
+        drain_pending_watches(runner);
+
         let mut pending = std::mem::take(&mut runner.hooks.deferred);
         if let Some(requests) = &runner.hooks.requests {
             while let Ok(incoming) = requests.try_recv() {
@@ -2614,6 +3094,54 @@ impl WindowHooks for DevHooks {
         };
         drain_protocol_taps(runner);
         while let Some(mut incoming) = pending.pop_front() {
+            if incoming.op() == Some("attention")
+                && let Ok((id, req)) = incoming.parsed.as_ref()
+                && let Some(watch_ms) = req.get("watch_ms").and_then(Json::as_u64)
+                && watch_ms > 0
+                && !attention_is_mutating(req)
+            {
+                if let Err(error) = entelechy_protocol::ops::check(req) {
+                    incoming
+                        .reply
+                        .send(entelechy_protocol::envelope(id, Err(error)));
+                    continue;
+                }
+                let now_s = runner.play.now();
+                let agent = req
+                    .get("agent")
+                    .and_then(Json::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                if let Some(ref name) = agent {
+                    let norm = entelechy_session::play::attention::normalize_agent_name(name);
+                    runner
+                        .hooks
+                        .client_agents
+                        .insert(incoming.from.clone(), norm);
+                    runner.play.attention_mut().heartbeat_agent(name, now_s);
+                }
+                let cur_seq = runner.play.attention().seq();
+                let since = req.get("since").and_then(Json::as_u64).unwrap_or(cur_seq);
+                let since_visual = req.get("since_visual").and_then(Json::as_u64);
+                let already_ready = cur_seq > since
+                    || since_visual.is_some_and(|v| runner.play.visual_seq() > v)
+                    || runner
+                        .play
+                        .attention()
+                        .has_pending_mention_for(agent.as_deref(), since);
+                if !already_ready {
+                    let cap_ms = watch_ms.min(30_000);
+                    runner.hooks.pending_watches.push(PendingAttentionWatch {
+                        incoming,
+                        since,
+                        since_visual,
+                        agent,
+                        deadline: Instant::now() + Duration::from_millis(cap_ms),
+                    });
+                    continue;
+                }
+            }
             if incoming.op() == Some("open") {
                 if answers.is_waiting() {
                     pending.push_front(incoming);
@@ -2744,14 +3272,38 @@ impl WindowHooks for DevHooks {
                     }
                 }
             }
-            if incoming.op() == Some("compose") {
+            if matches!(incoming.op(), Some("compose" | "trial")) {
                 composed = true;
             }
             if incoming.op() == Some("universe") {
                 universe_changed = true;
             }
+            if incoming.op() == Some("attention")
+                && let Ok((_, req)) = incoming.parsed.as_ref()
+                && let Some(name) = req
+                    .get("agent")
+                    .and_then(Json::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                let norm = entelechy_session::play::attention::normalize_agent_name(name);
+                runner
+                    .hooks
+                    .client_agents
+                    .insert(incoming.from.clone(), norm);
+            }
             let req_sum = summarize_protocol_request(&incoming);
-            let tap_from = incoming.from.clone();
+            let silent_if_ok = incoming
+                .parsed
+                .as_ref()
+                .ok()
+                .is_some_and(|(_, req)| attention_is_silent_poll(req));
+            let tap_from = runner
+                .hooks
+                .client_agents
+                .get(&incoming.from)
+                .map(|name| format!("@{name}"))
+                .unwrap_or_else(|| incoming.from.clone());
             let (tap_tx, tap_rx) = channel();
             let original_reply = std::mem::replace(
                 &mut incoming.reply,
@@ -2763,6 +3315,7 @@ impl WindowHooks for DevHooks {
                 detail: req_sum.detail,
                 req_preview: req_sum.req_preview,
                 touched_params: req_sum.touched_params,
+                silent_if_ok,
                 started_at: Instant::now(),
                 original_reply,
                 rx: tap_rx,
@@ -2772,6 +3325,7 @@ impl WindowHooks for DevHooks {
         }
         runner.hooks.answers = answers;
         drain_protocol_taps(runner);
+        drain_pending_watches(runner);
         if composed && runner.hooks.empty_stage && runner.session.graph().is_some() {
             runner.hooks.empty_stage = false;
             runner.play.set_stage_card(None);
@@ -2920,10 +3474,53 @@ impl WindowHooks for DevHooks {
     }
 
     fn protocol_status(&self) -> entelechy_player::inspector::ProtocolStatus {
+        let agent_cmd = self
+            .agent_supervisor
+            .as_ref()
+            .map(|s| truncate_chars(&s.cmd, 40));
+        let agent_running = self
+            .agent_supervisor
+            .as_ref()
+            .is_some_and(|s| s.child.is_some());
         entelechy_player::inspector::ProtocolStatus {
             serving: self.stage.serve || self.requests.is_some(),
             listen_addr: self.stage.listen_bound.clone(),
             stdio: self.stdio_serving,
+            online_agents: Vec::new(),
+            busy_agent: None,
+            busy_progress: None,
+            busy_elapsed_s: None,
+            agent_cmd,
+            agent_running,
+        }
+    }
+
+    fn agent_control(
+        &mut self,
+        action: &str,
+        _session: &mut Session,
+        _play: &mut Play,
+    ) -> Result<String, String> {
+        let Some(sup) = &mut self.agent_supervisor else {
+            return Err(
+                "no resident --agent configured (launch Player with `--agent <cmd>` or set `ENTELECHY_AGENT_CMD`)"
+                    .into(),
+            );
+        };
+        match action {
+            "status" => Ok(sup.status_line()),
+            "restart" => {
+                let pid = sup.spawn()?;
+                Ok(format!(
+                    "restarted resident agent (pid {pid}) -> {}",
+                    sup.listen_addr
+                ))
+            }
+            "stop" => {
+                sup.stop();
+                Ok("stopped resident agent".into())
+            }
+            other => Err(format!("unknown agent action `{other}`")),
         }
     }
 
@@ -3035,6 +3632,9 @@ impl entelechy_protocol::Served for ServedRunner<'_> {
                 request,
             );
             if (request.get("mark").is_some()
+                || request.get("reply").is_some()
+                || request.get("progress").is_some()
+                || request.get("intent_status").is_some()
                 || request.get("clear_strokes").and_then(Json::as_bool) == Some(true))
                 && result.is_ok()
             {
@@ -3125,13 +3725,22 @@ fn main() -> ExitCode {
         println!("{USAGE}");
         return ExitCode::SUCCESS;
     }
-    let options = match parse(&args) {
+    let mut options = match parse(&args) {
         Ok(options) => options,
         Err(message) => {
             eprintln!("error: {message}\n{USAGE}");
             return ExitCode::from(2);
         }
     };
+    if options.agent.is_none()
+        && let Ok(env_cmd) = std::env::var("ENTELECHY_AGENT_CMD")
+    {
+        let trimmed = env_cmd.trim().to_owned();
+        if !trimmed.is_empty() {
+            options.agent = Some(trimmed);
+            options.serve = true;
+        }
+    }
 
     let mut requests = None;
     let mut requests_tx = None;
@@ -3140,8 +3749,8 @@ fn main() -> ExitCode {
     let interactive_banner = entelechy_session::banner::should_print();
     if options.serve {
         let (sender, receiver) = channel();
+        let origins = entelechy_protocol::websocket::Origins::with(options.origins.clone());
         if let Some(address) = &options.listen {
-            let origins = entelechy_protocol::websocket::Origins::with(options.origins.clone());
             match entelechy_protocol::listen(address, sender.clone(), origins) {
                 Ok(bound) => {
                     if !interactive_banner {
@@ -3151,6 +3760,21 @@ fn main() -> ExitCode {
                 }
                 Err(error) => {
                     eprintln!("error: cannot listen on {address}: {error}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        } else if options.agent.is_some() {
+            match entelechy_protocol::listen("127.0.0.1:7788", sender.clone(), origins.clone())
+                .or_else(|_| entelechy_protocol::listen("127.0.0.1:0", sender.clone(), origins))
+            {
+                Ok(bound) => {
+                    if !interactive_banner {
+                        eprintln!("listening on {bound}");
+                    }
+                    listen_bound = Some(bound.to_string());
+                }
+                Err(error) => {
+                    eprintln!("error: cannot start listener for --agent: {error}");
                     return ExitCode::FAILURE;
                 }
             }
@@ -3166,6 +3790,24 @@ fn main() -> ExitCode {
             eprintln!("serving the creation protocol on stdin/stdout");
         }
     }
+    let agent_supervisor = if let Some(cmd) = options.agent.clone() {
+        let addr = listen_bound
+            .clone()
+            .unwrap_or_else(|| "127.0.0.1:7788".to_owned());
+        match AgentSupervisor::start(cmd.clone(), addr.clone()) {
+            Ok(sup) => {
+                let pid = sup.child.as_ref().map(std::process::Child::id).unwrap_or(0);
+                eprintln!("resident agent started (pid {pid} -> {addr}): {cmd}");
+                Some(sup)
+            }
+            Err(err) => {
+                eprintln!("warning: {err}");
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     let backend = options.session.backend.as_deref().unwrap_or("best");
     let (warm, display, passed_over) = match Warm::open_for_window(
@@ -3303,6 +3945,9 @@ fn main() -> ExitCode {
         stdio_serving,
         origins: options.origins,
         protocol_taps: Vec::new(),
+        pending_watches: Vec::new(),
+        client_agents: std::collections::HashMap::new(),
+        agent_supervisor,
         deferred: VecDeque::new(),
         answers: entelechy_protocol::Answers::new(),
         folder: options.folder,
@@ -3571,6 +4216,36 @@ mod tests {
         assert!(!ok_err);
         assert_eq!(sum_err, "kernels/game.ent:14: bad param");
 
+        // Trial commit + help produce rich details and touched-kernel extraction.
+        let (tx_t, _rx_t) = channel();
+        let trial_in = entelechy_protocol::Incoming::new(
+            r#"{"id":8,"op":"trial","commit":true,"documents":[{"path":"kernels/fire8.ent","text":"kernel fire.magic@1 {\n  requires { field.write; }\n}"}]}"#,
+            entelechy_protocol::Reply::Connection(tx_t),
+            false,
+            "socket 1".into(),
+        );
+        let trial_req = summarize_protocol_request(&trial_in);
+        assert_eq!(trial_req.detail, "commit kernels/fire8.ent");
+        let trial_env = r#"{"id":8,"ok":{"passed":true,"committed":true,"frame_ms":0.04,"documents":[{"path":"/tmp/fire/kernels/fire8.ent"}],"events":[{"kind":"published","id":"fire.magic@1","generation":3}]}}"#;
+        let (trial_ok, trial_sum) =
+            summarize_protocol_envelope(&trial_req.op, trial_env, &trial_req.req_preview);
+        assert!(trial_ok);
+        assert!(trial_sum.contains("promoted · 0.04ms · kernels/fire8.ent"));
+        assert!(trial_sum.contains("published: fire.magic@1 g3"));
+        assert_eq!(
+            extract_touched_kernels_from_envelope(trial_env),
+            vec!["fire.magic@1".to_owned()]
+        );
+
+        let (tx_h, _rx_h) = channel();
+        let help_in = entelechy_protocol::Incoming::new(
+            r#"{"id":9,"op":"help","name":"bit_and"}"#,
+            entelechy_protocol::Reply::Connection(tx_h),
+            false,
+            "socket 1".into(),
+        );
+        assert_eq!(summarize_protocol_request(&help_in).detail, "bit_and");
+
         // Hot-starting `:serve 127.0.0.1:0` binds a live TCP/WS listener on the fly.
         let (warm, _, _) = Warm::open_for_window(
             "jit",
@@ -3598,6 +4273,9 @@ mod tests {
             stdio_serving: false,
             origins: Vec::new(),
             protocol_taps: Vec::new(),
+            pending_watches: Vec::new(),
+            client_agents: std::collections::HashMap::new(),
+            agent_supervisor: None,
             deferred: VecDeque::new(),
             answers: entelechy_protocol::Answers::new(),
             folder: Vec::new(),
@@ -3611,5 +4289,19 @@ mod tests {
         let st = hooks.protocol_status();
         assert!(st.serving);
         assert!(st.attach_command().is_some());
+    }
+
+    #[test]
+    fn parses_agent_flag_and_enables_serve() {
+        let options = parse(&[
+            "--agent".to_owned(),
+            "node bridges/ai/cli.mjs --watch --provider gemini".to_owned(),
+        ])
+        .expect("--agent parses cleanly");
+        assert!(options.serve);
+        assert_eq!(
+            options.agent.as_deref(),
+            Some("node bridges/ai/cli.mjs --watch --provider gemini")
+        );
     }
 }

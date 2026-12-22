@@ -11,7 +11,8 @@ use entelechy_formats::png;
 use entelechy_kernel::{Domain, Handle, Scalar, Schema};
 use entelechy_session::Session;
 use entelechy_session::play::attention::{
-    AttentionEvent, AttentionEventKind, AttentionPoint, StrokeRecord,
+    AgentPresence, AttentionEvent, AttentionEventKind, AttentionPoint, MentionRecord,
+    MentionStatus, StrokeRecord,
 };
 use entelechy_session::play::{Play, View};
 use serde_json::{Value as Json, json};
@@ -110,11 +111,68 @@ fn event_json(ev: &AttentionEvent, now: f64) -> Json {
                 "size": [round_n(f64::from(hi.x - lo.x), 100.0), round_n(f64::from(hi.y - lo.y), 100.0)],
             },
         }),
+        AttentionEventKind::Mention {
+            id,
+            role,
+            sender,
+            target,
+            text,
+            stroke_ids,
+            selected_node,
+            reply_to,
+        } => json!({
+            "kind": "mention",
+            "id": id,
+            "role": role.as_str(),
+            "sender": sender,
+            "target": target,
+            "text": text,
+            "stroke_ids": stroke_ids,
+            "selected_node": selected_node,
+            "reply_to": reply_to,
+        }),
+        AttentionEventKind::MentionStatus { id, status, agent } => json!({
+            "kind": "mention_status",
+            "id": id,
+            "status": status.as_str(),
+            "agent": agent,
+        }),
     };
     base["seq"] = json!(ev.seq);
     base["age_s"] = json!(round_age(now - ev.at));
     base["frame"] = json!(ev.frame);
     base
+}
+
+fn mention_json(m: &MentionRecord, now: f64) -> Json {
+    json!({
+        "id": m.id,
+        "seq": m.seq,
+        "role": m.role.as_str(),
+        "sender": m.sender,
+        "target": m.target,
+        "text": m.text,
+        "status": m.status.as_str(),
+        "reply_to": m.reply_to,
+        "claimed_by": m.claimed_by,
+        "progress": m.progress,
+        "stroke_ids": m.stroke_ids,
+        "selected_node": m.selected_node,
+        "preview": m.preview_node,
+        "universe": m.universe,
+        "frame": m.frame,
+        "age_s": round_age(now - m.at),
+        "updated_age_s": round_age(now - m.updated_at),
+    })
+}
+
+fn agent_json(a: &AgentPresence, now: f64) -> Json {
+    json!({
+        "name": a.name,
+        "active_intent": a.active_intent,
+        "progress": a.progress,
+        "age_s": round_age(now - a.last_seen),
+    })
 }
 
 fn stroke_json(s: &StrokeRecord, now: f64) -> Json {
@@ -161,6 +219,7 @@ pub fn summary_json(play: &Play) -> Json {
         "paused": play.paused(),
         "hud": play.hud(),
         "preview": play.preview_node().map(ToString::to_string),
+        "selected_node": att.selected_node(),
         "pointer_mode": att.pointer_mode(),
         "pointer": [round_n(f64::from(ptr.x), 100.0), round_n(f64::from(ptr.y), 100.0)],
         "pointer_uv": [round_n(f64::from(ptr.u), 10_000.0), round_n(f64::from(ptr.v), 10_000.0)],
@@ -170,6 +229,12 @@ pub fn summary_json(play: &Play) -> Json {
         "pen_active": att.pen_active(),
         "pen_color": att.pen_color().as_str(),
         "stroke_count": att.strokes().len(),
+        "pending_mentions": att.pending_mentions().len(),
+        "agents_online": att
+            .online_agents(now)
+            .into_iter()
+            .map(|a| a.name.clone())
+            .collect::<Vec<_>>(),
         "seq": att.seq(),
         "visual_seq": play.visual_seq(),
         "visual_reason": play.visual_reason(),
@@ -401,6 +466,71 @@ pub fn handle_window(
         })
         .or_else(|| Some("main".to_owned()));
 
+    // Register optional agent heartbeat and apply mention status/reply updates.
+    let agent_name = request
+        .get("agent")
+        .and_then(Json::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let intent_id = match request.get("intent_id") {
+        None => None,
+        Some(v) => {
+            let id = v
+                .as_u64()
+                .filter(|&n| n > 0)
+                .ok_or_else(|| failure("`intent_id` must be a positive integer"))?;
+            Some(id)
+        }
+    };
+    let intent_status = match request.get("intent_status") {
+        None => None,
+        Some(v) => {
+            let raw = v.as_str().ok_or_else(|| {
+                failure(
+                    "`intent_status` must be \"working\", \"done\", \"failed\", or \"cancelled\"",
+                )
+            })?;
+            let parsed = MentionStatus::parse(raw)
+                .filter(|s| !matches!(s, MentionStatus::Pending))
+                .ok_or_else(|| {
+                    failure(format!(
+                        "`intent_status` must be \"working\", \"done\", \"failed\", or \"cancelled\", not `{raw}`"
+                    ))
+                })?;
+            Some(parsed)
+        }
+    };
+    if intent_status.is_some() && intent_id.is_none() {
+        return Err(failure("`intent_status` requires `intent_id`"));
+    }
+    let progress_text = request.get("progress").and_then(Json::as_str);
+    let reply_text = request.get("reply").and_then(Json::as_str);
+
+    if let Some(name) = agent_name {
+        play.attention_mut().heartbeat_agent(name, now);
+    }
+    let (reply_id, intent_cancelled) =
+        if intent_id.is_some() || progress_text.is_some() || reply_text.is_some() {
+            let (updated_intent, reply_rec) = play
+                .attention_mut()
+                .update_mention(
+                    intent_id,
+                    intent_status,
+                    agent_name,
+                    progress_text,
+                    reply_text,
+                    now,
+                )
+                .map_err(failure)?;
+            play.wake();
+            let cancelled = updated_intent
+                .as_ref()
+                .is_some_and(|m| m.status == MentionStatus::Cancelled);
+            (reply_rec.map(|r| r.id), cancelled)
+        } else {
+            (None, false)
+        };
+
     // Apply optional AI visual reticle update before reading state.
     if let Some(mark_val) = request.get("mark") {
         if mark_val.is_null() {
@@ -443,6 +573,21 @@ pub fn handle_window(
         .map(|ev| event_json(ev, now))
         .collect();
     let strokes_json: Vec<Json> = att.strokes().iter().map(|s| stroke_json(s, now)).collect();
+    let mentions_json: Vec<Json> = att
+        .mentions()
+        .iter()
+        .map(|m| mention_json(m, now))
+        .collect();
+    let pending_mentions_json: Vec<Json> = att
+        .pending_mentions()
+        .into_iter()
+        .map(|m| mention_json(m, now))
+        .collect();
+    let agents_online_json: Vec<Json> = att
+        .online_agents(now)
+        .into_iter()
+        .map(|a| agent_json(a, now))
+        .collect();
     let mut out = json!({
         "window": true,
         "window_size": [view.window[0], view.window[1]],
@@ -453,6 +598,7 @@ pub fn handle_window(
         "time": round_n(play.time(), 10_000.0),
         "hud": play.hud(),
         "preview": play.preview_node().map(ToString::to_string),
+        "selected_node": att.selected_node(),
         "pointer_mode": att.pointer_mode(),
         "pointer": point_json(att.pointer()),
         "dwell_s": round_age(att.dwell_s(now)),
@@ -462,12 +608,21 @@ pub fn handle_window(
         "pen_active": att.pen_active(),
         "pen_color": att.pen_color().as_str(),
         "strokes": strokes_json,
+        "mentions": mentions_json,
+        "pending_mentions": pending_mentions_json,
+        "agents_online": agents_online_json,
         "seq": att.seq(),
         "visual_seq": play.visual_seq(),
         "visual_reason": play.visual_reason(),
         "resting": play.resting(),
         "recent": recent,
     });
+    if let Some(id) = reply_id {
+        out["reply_id"] = json!(id);
+    }
+    if intent_cancelled {
+        out["cancelled"] = json!(true);
+    }
     if let Some(drag) = att.dragging() {
         out["dragging"] = json!({
             "start": point_json(drag.start),
@@ -581,8 +736,12 @@ pub(crate) fn handle_headless(session: &mut Session, request: &Request) -> Resul
     let mut out = json!({
         "window": false,
         "output_size": [output_size.0, output_size.1],
+        "selected_node": null,
         "pen_active": false,
         "strokes": [],
+        "mentions": [],
+        "pending_mentions": [],
+        "agents_online": [],
         "seq": 0,
         "visual_seq": headless_vseq,
         "visual_reason": "eval",
@@ -1487,4 +1646,123 @@ fn decode_element_json(schema: &Schema, words: &[u32], names: Option<&[String]>)
         return Json::Object(map);
     }
     Json::Array(vals)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attention_round_trips_mentions_presence_and_replies() {
+        let mut session =
+            Session::open(std::path::Path::new("mem://test/scene.esn"), None, 1 << 20);
+        let mut play = Play::new(|| 10.0);
+        play.set_selected_node(Some("fire".into()));
+        let mention =
+            play.push_human_mention("gemini", "让火焰更柔和", vec![1], Some("main".into()));
+        assert_eq!(mention.id, 1);
+
+        let view = View {
+            window: [640.0, 360.0],
+            scale: 1.0,
+            rate: 0.0,
+            queued: 0,
+        };
+        let peek = handle_window(
+            &mut session,
+            &mut play,
+            view,
+            None,
+            &json!({ "op": "attention", "agent": "gemini" }),
+        )
+        .expect("peek succeeds");
+        assert_eq!(peek["selected_node"], json!("fire"));
+        assert_eq!(peek["pending_mentions"].as_array().unwrap().len(), 1);
+        assert_eq!(peek["agents_online"][0]["name"], json!("gemini"));
+
+        let work = handle_window(
+            &mut session,
+            &mut play,
+            view,
+            None,
+            &json!({
+                "op": "attention",
+                "agent": "gemini",
+                "intent_id": 1,
+                "intent_status": "working",
+                "progress": "正在查阅 kernels/fire8.ent..."
+            }),
+        )
+        .expect("working status succeeds");
+        assert_eq!(work["pending_mentions"].as_array().unwrap().len(), 0);
+        assert_eq!(work["mentions"][0]["status"], json!("working"));
+        assert_eq!(
+            work["mentions"][0]["progress"],
+            json!("正在查阅 kernels/fire8.ent...")
+        );
+        assert_eq!(work["agents_online"][0]["active_intent"], json!(1));
+        assert_eq!(
+            work["agents_online"][0]["progress"],
+            json!("正在查阅 kernels/fire8.ent...")
+        );
+
+        let done = handle_window(
+            &mut session,
+            &mut play,
+            view,
+            None,
+            &json!({
+                "op": "attention",
+                "agent": "gemini",
+                "intent_id": 1,
+                "reply": "已柔化火焰边缘并降低噪点。"
+            }),
+        )
+        .expect("reply succeeds");
+        assert_eq!(done["reply_id"], json!(2));
+        assert_eq!(done["mentions"][0]["status"], json!("done"));
+        assert_eq!(done["mentions"][1]["role"], json!("agent"));
+        assert_eq!(done["mentions"][1]["reply_to"], json!(1));
+        assert_eq!(done["agents_online"][0]["active_intent"], Json::Null);
+
+        let sum = summary_json(&play);
+        assert_eq!(sum["selected_node"], json!("fire"));
+        assert_eq!(sum["pending_mentions"], json!(0));
+        assert_eq!(sum["agents_online"], json!(["gemini"]));
+
+        // Cancelling an active mention surfaces `cancelled: true` on late updates
+        // and refuses to append a stale reply.
+        let m3 = play.push_human_mention("gemini", "误发指令", vec![], Some("main".into()));
+        assert_eq!(m3.id, 3);
+        let _ = handle_window(
+            &mut session,
+            &mut play,
+            view,
+            None,
+            &json!({
+                "op": "attention",
+                "agent": "gemini",
+                "intent_id": 3,
+                "intent_status": "working"
+            }),
+        )
+        .expect("claim working");
+        assert_eq!(play.cancel_active_mentions(None), vec![3]);
+        let late = handle_window(
+            &mut session,
+            &mut play,
+            view,
+            None,
+            &json!({
+                "op": "attention",
+                "agent": "gemini",
+                "intent_id": 3,
+                "reply": "stale reply after cancel"
+            }),
+        )
+        .expect("late reply returns cleanly");
+        assert_eq!(late["cancelled"], json!(true));
+        assert!(late.get("reply_id").is_none());
+        assert_eq!(late["mentions"][2]["status"], json!("cancelled"));
+    }
 }

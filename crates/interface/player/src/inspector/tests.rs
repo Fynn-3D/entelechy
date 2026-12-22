@@ -331,6 +331,7 @@ fn protocol_cmd_inline_edit_and_debug_tab_routing() {
             serving: true,
             listen_addr: Some("127.0.0.1:7788".into()),
             stdio: false,
+            ..Default::default()
         },
         ..Default::default()
     };
@@ -1660,4 +1661,243 @@ fn benchmark_retina_ui_paths() {
          mega150_pan={mega150_pan_ms:.2}ms | mega150_hover={mega150_hover_ms:.2}ms | \
          mega150_anim={mega150_anim_ms:.2}ms"
     );
+}
+
+#[test]
+fn session_agent_mentions_autocomplete_and_cjk_bubbles_render_cleanly() {
+    use crate::cmd::{CommandPalette, parse_agent_mention};
+    use entelechy_session::play::Play;
+
+    // 1. Parsing `@agent`, `@<name>`, direct CJK `@...`, and `#N` vs `#RRGGBB`.
+    let m1 = parse_agent_mention("@gemini 把 #1 区域改成 #FF8800 暖色").expect("parsed");
+    assert_eq!(m1.target, "gemini");
+    assert_eq!(m1.explicit_strokes, vec![1]);
+    let m2 = parse_agent_mention("@把火焰边缘调柔和").expect("direct cjk mention");
+    assert_eq!(m2.target, "agent");
+    assert_eq!(m2.text, "把火焰边缘调柔和");
+    let m3 = parse_agent_mention("@agent").expect("bare @agent");
+    assert_eq!(m3.target, "agent");
+    assert!(m3.text.is_empty());
+    assert!(parse_agent_mention("param gain 2.0").is_none());
+
+    // 2. Autocomplete lists online resident agents and hides once prose begins.
+    let session = make_param_session();
+    let palette = CommandPalette::default();
+    let online = vec!["gemini".to_owned(), "claude".to_owned()];
+    let sugs = palette.suggest_with_agents("@", &session, &online);
+    assert!(
+        sugs.iter()
+            .any(|s| s.completion.as_deref() == Some("@gemini "))
+    );
+    assert!(
+        sugs.iter()
+            .any(|s| s.completion.as_deref() == Some("@claude "))
+    );
+    assert!(
+        sugs.iter()
+            .any(|s| s.completion.as_deref() == Some("@agent "))
+    );
+    assert!(
+        palette
+            .suggest_with_agents("@gemini 把火调大", &session, &online)
+            .is_empty(),
+        "popup must disappear once sentence begins"
+    );
+
+    // 3. CJK wide-column wrapping respects 2-column width per ideograph.
+    let wrapped = wrap_text_cols("让这个8bit火焰粒子更有层次感", 12, "");
+    assert!(wrapped.len() >= 2);
+    for line in &wrapped {
+        assert!(
+            hud::str_display_cols(line) <= 12,
+            "wrapped line `{line}` exceeded 12 display cols"
+        );
+    }
+
+    // 4. Full SESSION render with online agent presence, Atom Pen chip, and CJK bubbles.
+    let mut play = Play::new(|| 10.0);
+    play.set_selected_node(Some("n".into()));
+    let h = play.push_human_mention(
+        "gemini",
+        "把圈出的区域 #1 调暖一点",
+        vec![1],
+        Some("main".into()),
+    );
+    play.attention_mut()
+        .update_mention(
+            Some(h.id),
+            Some(entelechy_session::play::attention::MentionStatus::Working),
+            Some("gemini"),
+            Some("ok: observed 2 doc(s) · 0.90ms\nworking: writing kernels/fire.ent (420c)\n> let glow = vec3(1.0, 0.55, 0.12);"),
+            None,
+            10.5,
+        )
+        .unwrap();
+
+    let mut insp = Inspector::default();
+    insp.open_tab(InspectorTab::Session);
+    insp.push_protocol_event("status", "@gemini", "", true, "loaded ok", 0.3);
+    insp.sync_mentions(play.attention().mentions());
+    // Newly arrived active mention auto-opens the live streaming workbench in the right pane.
+    assert_eq!(insp.selected_mention, Some(h.id));
+    let working_info = InspectorFrameInfo {
+        title: "fire_8bit".into(),
+        backend: "gpu".into(),
+        protocol: ProtocolStatus {
+            serving: true,
+            listen_addr: Some("127.0.0.1:7788".into()),
+            stdio: true,
+            online_agents: vec!["gemini".into()],
+            busy_agent: Some("gemini".into()),
+            busy_progress: Some("working: writing kernels/fire.ent (420c)".into()),
+            busy_elapsed_s: Some(4),
+            ..Default::default()
+        },
+        active_strokes: vec![1],
+        selected_node: Some("n".into()),
+        mentions: play.attention().mentions().iter().cloned().collect(),
+        host_now: 14.2,
+        ..Default::default()
+    };
+    let working_panel = insp.render_panel(&session, &working_info, 960, 540, 2);
+    assert!(working_panel.width > 0 && working_panel.height > 0);
+    // Live working banner exposes `[stop]` AND clicking the strip jumps back to live stream.
+    let stop_rect = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| matches!(t, HitTarget::StopAgent).then_some(*r))
+        .expect("working banner exposes clickable [stop] button");
+    let live_strip_rect = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| matches!(t, HitTarget::SelectLiveAgent(id) if *id == h.id).then_some(*r))
+        .expect("working banner exposes clickable SelectLiveAgent target");
+    let mut mut_session = make_param_session();
+    // Selecting an older protocol row is respected (not hijacked); clicking the strip jumps back.
+    let ev_rect = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| matches!(t, HitTarget::SelectProtocolEvent(1)).then_some(*r))
+        .expect("older protocol event row clickable");
+    assert_eq!(
+        insp.on_mouse_button(
+            (ev_rect.x + 4) as f64,
+            (ev_rect.y + 4) as f64,
+            true,
+            InspectorMouseButton::Left,
+            &mut mut_session,
+            &working_info.protocol,
+        ),
+        InspectorAction::Consumed
+    );
+    assert_eq!(insp.selected_event, Some(1));
+    assert_eq!(insp.selected_mention, None);
+    insp.sync_mentions(play.attention().mentions());
+    assert_eq!(
+        insp.selected_event,
+        Some(1),
+        "live progress updates must never hijack a manual older selection"
+    );
+    let _ = insp.render_panel(&session, &working_info, 960, 540, 2);
+    assert_eq!(
+        insp.on_mouse_button(
+            (live_strip_rect.x + 8) as f64,
+            (live_strip_rect.y + 4) as f64,
+            true,
+            InspectorMouseButton::Left,
+            &mut mut_session,
+            &working_info.protocol,
+        ),
+        InspectorAction::Consumed
+    );
+    assert_eq!(insp.selected_mention, Some(h.id));
+    assert_eq!(insp.selected_event, None);
+    assert_eq!(
+        insp.on_mouse_button(
+            (stop_rect.x + 4) as f64,
+            (stop_rect.y + 4) as f64,
+            true,
+            InspectorMouseButton::Left,
+            &mut mut_session,
+            &working_info.protocol,
+        ),
+        InspectorAction::CancelAgent
+    );
+    assert_eq!(
+        insp.on_key("c", None, true, &mut mut_session, &palette, None),
+        InspectorAction::CancelAgent
+    );
+    assert_eq!(
+        insp.on_key("Escape", None, false, &mut mut_session, &palette, None),
+        InspectorAction::CancelAgent
+    );
+
+    play.attention_mut()
+        .update_mention(
+            Some(h.id),
+            None,
+            Some("gemini"),
+            None,
+            Some("已将火焰外缘色温提高并保持 60 FPS。"),
+            15.0,
+        )
+        .unwrap();
+    let h2 = play.push_human_mention("gemini", "误发指令", vec![], Some("main".into()));
+    assert_eq!(play.cancel_active_mentions(None), vec![h2.id]);
+    insp.sync_mentions(play.attention().mentions());
+    let done_info = InspectorFrameInfo {
+        title: "fire_8bit".into(),
+        backend: "gpu".into(),
+        protocol: ProtocolStatus {
+            serving: true,
+            listen_addr: Some("127.0.0.1:7788".into()),
+            stdio: true,
+            online_agents: vec!["gemini".into()],
+            ..Default::default()
+        },
+        active_strokes: vec![1],
+        selected_node: Some("n".into()),
+        mentions: play.attention().mentions().iter().cloned().collect(),
+        host_now: 15.0,
+        ..Default::default()
+    };
+    let panel = insp.render_panel(&session, &done_info, 960, 540, 2);
+    assert!(panel.width > 0 && panel.height > 0);
+    assert!(
+        !insp
+            .layout
+            .hits
+            .iter()
+            .any(|(_, t)| matches!(t, HitTarget::StopAgent)),
+        "[stop] button hides once no mention is active"
+    );
+    // Agent reply renders as a compact clickable row and opens its full text in the right detail card.
+    let reply_id = play
+        .attention()
+        .mentions()
+        .iter()
+        .find(|m| m.role == entelechy_session::play::attention::MentionRole::Agent)
+        .expect("agent reply present")
+        .id;
+    assert_eq!(insp.selected_mention, Some(reply_id));
+    let copy_reply = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| matches!(t, HitTarget::CopyMention(id) if *id == reply_id).then_some(*r))
+        .expect("detail card exposes [copy] button for selected agent reply");
+    assert!(matches!(
+        insp.on_mouse_button(
+            (copy_reply.x + 4) as f64,
+            (copy_reply.y + 4) as f64,
+            true,
+            InspectorMouseButton::Left,
+            &mut mut_session,
+            &done_info.protocol,
+        ),
+        InspectorAction::CopyText(ref s) if s.contains("已将火焰外缘色温提高并保持 60 FPS。")
+    ));
 }

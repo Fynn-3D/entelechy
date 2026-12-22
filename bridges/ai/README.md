@@ -48,8 +48,28 @@ GEMINI_API_KEY=... node bridges/ai/cli.mjs \
   --visual-review
 ```
 
-Supported `--provider` values: `openai` (any OpenAI-compatible API via
-`OPENAI_BASE_URL`), `gemini`, `anthropic`, and `ollama`.
+Or run as a **resident `@agent` partner** directly hosted by `entelechy-player`
+(`--agent`) so human `@agent <message>` prompts in `SESSION` (with attached
+Atom Pen strokes and Graph selection) receive live replies while maintaining
+continuous conversation memory:
+
+```bash
+# With an API key provider (gemini / openai / anthropic / ollama):
+GEMINI_API_KEY=... entelechy-player examples/life/scene.esn \
+  --agent "node bridges/ai/cli.mjs --watch --provider gemini --visual-review"
+
+# Or with a logged-in local AI CLI (zero API key env var needed; keeps live multi-turn memory):
+entelechy-player examples/life/scene.esn \
+  --agent "node bridges/ai/cli.mjs --watch --provider agy --name agy"
+```
+
+You can also attach multiple named partners to the same Player window (`--name art`,
+`--name shader`) and address them individually (`@art ...`, `@shader ...`) or
+broadcast to `@agent ...`.
+
+Supported `--provider` values:
+- HTTP APIs: `openai` (any OpenAI-compatible API via `OPENAI_BASE_URL`), `gemini`, `anthropic`, and `ollama`.
+- Local subscription CLIs (no separate API key required): `agy`, `claude`, `codex`, and `gemini-cli`.
 
 ## Verification
 

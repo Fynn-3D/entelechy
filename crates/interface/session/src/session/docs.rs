@@ -2020,9 +2020,6 @@ impl Session {
         if !overrides.inputs.is_empty() || !overrides.outputs.is_empty() {
             let _ = shadow.place(overrides);
         }
-        for (name, value) in params {
-            let _ = shadow.set_param(&name, value);
-        }
 
         let events = shadow.sync_settled();
         if shadow.graph().is_none() {
@@ -2044,6 +2041,21 @@ impl Session {
                     diagnostic: crate::Diagnostic::new("shadow scene failed to load"),
                 });
             return Ok(Err(refusal));
+        }
+
+        // Carry over only live parameter overrides that the candidate scene still
+        // declares with a compatible type (matching live hot-reload retention in
+        // `Scene::sync`, so clearing or replacing a scene never fails compile on
+        // removed params).
+        let mut carried_param = false;
+        for (name, value) in params {
+            if shadow.set_param(&name, value).is_ok() {
+                carried_param = true;
+            }
+        }
+        if carried_param {
+            shadow.claim_scene();
+            let _ = shadow.sync_settled();
         }
 
         let mut state_warning = None;

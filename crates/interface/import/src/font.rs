@@ -236,6 +236,252 @@ pub fn placeholder() -> Fields {
     }
 }
 
+/// A glyph's outline flattened to line segments and rasterized to an
+/// anti-aliased alpha bitmap (`0..=255` coverage) for native Player HUD/UI text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UiGlyph {
+    /// Bitmap width in physical pixels.
+    pub width: u32,
+    /// Bitmap height in physical pixels.
+    pub height: u32,
+    /// Vertical offset (pixels) relative to the 5x7 ASCII glyph cell top.
+    pub y_offset: i32,
+    /// Row-major `0..=255` alpha coverage bytes (`width * height`).
+    pub alpha: Vec<u8>,
+}
+
+/// Rasterizes a single glyph from raw TrueType/OpenType/TTC font `bytes` into
+/// a `(box_w x box_h)` anti-aliased alpha bitmap using 4x vertical analytical
+/// scanline coverage. Returns `None` if the font cannot be parsed, lacks `ch`,
+/// or the glyph has no outline (such as whitespace).
+pub fn rasterize_glyph_from_bytes(
+    bytes: &[u8],
+    ch: char,
+    box_w: u32,
+    box_h: u32,
+    y_offset: i32,
+) -> Option<UiGlyph> {
+    if box_w == 0 || box_h == 0 {
+        return None;
+    }
+    let face = ttf_parser::Face::parse(bytes, 0).ok()?;
+    let units = face.units_per_em();
+    if units == 0 {
+        return None;
+    }
+    let gid = face.glyph_index(ch)?;
+    let em = 1.0 / f32::from(units);
+    let mut flat = FlatBuilder(Outline::new(em));
+    face.outline_glyph(gid, &mut flat)?;
+    let segs = flat.0.finish();
+    if segs.is_empty() {
+        return None;
+    }
+
+    let (mut lo_x, mut hi_x) = (f32::INFINITY, f32::NEG_INFINITY);
+    for s in &segs {
+        lo_x = lo_x.min(s[0]).min(s[2]);
+        hi_x = hi_x.max(s[0]).max(s[2]);
+    }
+    if !lo_x.is_finite() || !hi_x.is_finite() {
+        return None;
+    }
+
+    let asc = (f32::from(face.ascender()) * em).clamp(0.65, 1.2);
+    let desc = (f32::from(face.descender()) * em).clamp(-0.45, -0.05);
+    let total_h = (asc - desc).max(0.8);
+    let adv_em = (f32::from(face.glyph_hor_advance(gid).unwrap_or(units)) * em).max(0.45);
+    let span_x = (hi_x - lo_x).max(0.0);
+    let fit_w = adv_em.max(span_x);
+    let px_scale = (box_h as f32 / total_h).min(box_w as f32 / fit_w);
+    let ox = if span_x >= adv_em * 0.52 {
+        (box_w as f32 - span_x * px_scale) * 0.5 - lo_x * px_scale
+    } else {
+        (box_w as f32 - adv_em * px_scale) * 0.5
+    };
+    let oy = (box_h as f32 - total_h * px_scale) * 0.5;
+
+    let mut px_segs: Vec<[f32; 4]> = Vec::with_capacity(segs.len());
+    for s in &segs {
+        let x0 = ox + s[0] * px_scale;
+        let y0 = oy + (asc - s[1]) * px_scale;
+        let x1 = ox + s[2] * px_scale;
+        let y1 = oy + (asc - s[3]) * px_scale;
+        if (y1 - y0).abs() > 1e-6 {
+            px_segs.push([x0, y0, x1, y1]);
+        }
+    }
+    if px_segs.is_empty() {
+        return None;
+    }
+
+    let w = box_w as usize;
+    let h = box_h as usize;
+    let mut alpha = vec![0u8; w * h];
+    let mut row_cov = vec![0.0f32; w];
+    let mut crossings: Vec<(f32, i32)> = Vec::with_capacity(32);
+    let gamma = if box_h <= 14 { 0.72 } else { 0.85 };
+
+    for py in 0..h {
+        row_cov.fill(0.0);
+        for sub in 0..4 {
+            let sy = py as f32 + (sub as f32 + 0.5) * 0.25;
+            crossings.clear();
+            for s in &px_segs {
+                let (x0, y0, x1, y1) = (s[0], s[1], s[2], s[3]);
+                let dir = if y0 <= sy && y1 > sy {
+                    1
+                } else if y1 <= sy && y0 > sy {
+                    -1
+                } else {
+                    continue;
+                };
+                let t = (sy - y0) / (y1 - y0);
+                crossings.push((x0 + t * (x1 - x0), dir));
+            }
+            if crossings.len() < 2 {
+                continue;
+            }
+            crossings.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            let mut winding = 0i32;
+            let mut span_start = 0.0f32;
+            for &(xc, dir) in &crossings {
+                let was_inside = winding != 0;
+                winding += dir;
+                let now_inside = winding != 0;
+                if !was_inside && now_inside {
+                    span_start = xc;
+                } else if was_inside && !now_inside {
+                    let xa = span_start.max(0.0);
+                    let xb = xc.min(box_w as f32);
+                    if xb > xa {
+                        let px0 = (xa.floor() as usize).min(w - 1);
+                        let px1 = ((xb - 1e-5).floor().max(0.0) as usize).min(w - 1);
+                        for (px, slot) in row_cov.iter_mut().enumerate().take(px1 + 1).skip(px0) {
+                            let c0 = xa.max(px as f32);
+                            let c1 = xb.min((px + 1) as f32);
+                            if c1 > c0 {
+                                *slot += (c1 - c0) * 0.25;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let base = py * w;
+        for px in 0..w {
+            let cov = row_cov[px].clamp(0.0, 1.0);
+            if cov > 0.0 {
+                alpha[base + px] = (cov.powf(gamma) * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+
+    Some(UiGlyph {
+        width: box_w,
+        height: box_h,
+        y_offset,
+        alpha,
+    })
+}
+
+fn load_system_ui_font() -> Option<Vec<u8>> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(explicit) = std::env::var("ENTELECHY_UI_FONT") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            candidates.push(PathBuf::from(trimmed));
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".to_owned());
+        let fonts = PathBuf::from(windir).join("Fonts");
+        for name in [
+            "msyh.ttc",
+            "msyhl.ttc",
+            "simhei.ttf",
+            "simsun.ttc",
+            "meiryo.ttc",
+            "malgun.ttf",
+            "seguisym.ttf",
+        ] {
+            candidates.push(fonts.join(name));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        for path in [
+            "/System/Library/Fonts/PingFang.ttc",
+            "/System/Library/Fonts/STHeiti Medium.ttc",
+            "/System/Library/Fonts/Hiragino Sans GB.ttc",
+            "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+        ] {
+            candidates.push(PathBuf::from(path));
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        for path in [
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+            "/usr/share/fonts/truetype/noto/NotoSansSC-Regular.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        ] {
+            candidates.push(PathBuf::from(path));
+        }
+    }
+
+    for path in candidates {
+        if let Ok(bytes) = std::fs::read(&path)
+            && ttf_parser::Face::parse(&bytes, 0).is_ok()
+        {
+            return Some(bytes);
+        }
+    }
+    None
+}
+
+/// Lazily loads a platform CJK/Unicode TrueType font and returns a cached
+/// anti-aliased [`UiGlyph`] for `ch` sized for `cols` HUD cells (`1` or `2`)
+/// at integer UI `scale`. Returns `None` when no system font is available or
+/// `ch` has no outline.
+pub fn rasterize_ui_glyph(ch: char, cols: usize, scale: u32) -> Option<UiGlyph> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    type GlyphCache = HashMap<(char, u8, u32), Option<UiGlyph>>;
+
+    static FONT_BYTES: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<GlyphCache>> = OnceLock::new();
+
+    let s = scale.clamp(1, 8);
+    let col_key = if cols >= 2 { 2u8 } else { 1u8 };
+    let key = (ch, col_key, s);
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(hit) = guard.get(&key)
+    {
+        return hit.clone();
+    }
+
+    let bytes = FONT_BYTES.get_or_init(load_system_ui_font).as_deref()?;
+    let (box_w, box_h, y_offset) = if col_key >= 2 {
+        (11 * s, 10 * s, -(s as i32))
+    } else {
+        (6 * s, 9 * s, -(s as i32))
+    };
+    let glyph = rasterize_glyph_from_bytes(bytes, ch, box_w, box_h, y_offset);
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 4096 {
+            guard.clear();
+        }
+        guard.insert(key, glyph.clone());
+    }
+    glyph
+}
+
 /// Draws a face's glyphs into one run of segments, a glyph drawn once
 /// however many characters or rows share it.
 struct Drawer<'a> {
@@ -631,5 +877,19 @@ mod tests {
         let empty = glyphs_of(&latin(), &[]).unwrap();
         assert_eq!(words(&empty.glyphs)[0] as i32, -1);
         assert_eq!(empty.glyphs.storage().len(), 8);
+    }
+
+    #[test]
+    fn ui_glyph_rasterizer_produces_nonempty_antialiased_coverage() {
+        let g = rasterize_glyph_from_bytes(&latin(), 'o', 12, 18, -2)
+            .expect("bundled latin font rasterizes 'o'");
+        assert_eq!(g.width, 12);
+        assert_eq!(g.height, 18);
+        assert_eq!(g.alpha.len(), 12 * 18);
+        let lit = g.alpha.iter().filter(|&&a| a > 32).count();
+        assert!(lit > 20, "expected crisp filled ring pixels, got {lit}");
+        // Interior hole of 'o' should stay mostly empty at center pixel.
+        let center = g.alpha[(g.height as usize / 2) * g.width as usize + (g.width as usize / 2)];
+        assert!(center < 128, "expected hole in 'o', center alpha={center}");
     }
 }

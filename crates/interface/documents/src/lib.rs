@@ -46,6 +46,9 @@ pub mod store;
 #[cfg(feature = "documents")]
 pub mod writes;
 
+#[cfg(all(feature = "documents", not(target_arch = "wasm32")))]
+pub use entelechy_import::font::{UiGlyph, rasterize_ui_glyph};
+
 #[cfg(feature = "documents")]
 mod items {
     use std::fmt;

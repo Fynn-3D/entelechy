@@ -88,6 +88,9 @@ pub struct Inspector {
     protocol_ok_count: u64,
     protocol_err_count: u64,
     selected_event: Option<u64>,
+    selected_mention: Option<u64>,
+    detail_scroll: usize,
+    mention_cache: Vec<entelechy_session::play::attention::MentionRecord>,
     stream: VecDeque<StreamEntry>,
     cmd_focused: bool,
     cmd_input: String,
@@ -102,13 +105,16 @@ pub struct Inspector {
     cmd_catalog_forced: bool,
     cmd_popup_dismissed: bool,
     cmd_suggestions: Vec<crate::cmd::CommandSuggestion>,
+    seen_mention_ids: Vec<u64>,
+    cached_online_agents: Vec<String>,
+    has_working_agent: bool,
 }
 
 impl Default for Inspector {
     fn default() -> Self {
         let greeting = ConsoleLine {
             kind: ConsoleLineKind::Info,
-            text: "human × ai session · type cmd, { json, or press tab".to_owned(),
+            text: "human x ai session · @agent <msg>, cmd, { json, or tab".to_owned(),
         };
         let mut lines = VecDeque::with_capacity(MAX_CONSOLE_LINES);
         lines.push_back(greeting.clone());
@@ -154,6 +160,9 @@ impl Default for Inspector {
             protocol_ok_count: 0,
             protocol_err_count: 0,
             selected_event: None,
+            selected_mention: None,
+            detail_scroll: 0,
+            mention_cache: Vec::new(),
             stream,
             cmd_focused: false,
             cmd_input: String::new(),
@@ -168,6 +177,9 @@ impl Default for Inspector {
             cmd_catalog_forced: false,
             cmd_popup_dismissed: false,
             cmd_suggestions: Vec::new(),
+            seen_mention_ids: Vec::new(),
+            cached_online_agents: Vec::new(),
+            has_working_agent: false,
         }
     }
 }
@@ -699,7 +711,84 @@ impl Inspector {
         self.cmd_catalog_forced = false;
         self.cmd_popup_dismissed = false;
         self.cmd_suggestions.clear();
+        self.seen_mention_ids.clear();
         self.bump();
+    }
+
+    /// Opens `SESSION` with keyboard focus and prefills `prefix` (such as `"@agent "`)
+    /// when the input box is currently empty.
+    pub fn focus_session_mention(&mut self, prefix: &str) {
+        self.open = true;
+        self.tab = InspectorTab::Session;
+        self.param_edit = None;
+        self.scrub = None;
+        self.cmd_focused = true;
+        if self.cmd_input.trim().is_empty() {
+            self.cmd_input = prefix.to_owned();
+            self.cmd_cursor = self.cmd_input.chars().count();
+        }
+        self.cmd_catalog_forced = false;
+        self.cmd_popup_dismissed = false;
+        self.bump();
+    }
+
+    /// Appends any newly arrived shared-memory `@agent` mentions or AI replies
+    /// into the unified `SESSION` stream in chronological order.
+    pub fn sync_mentions(
+        &mut self,
+        mentions: &VecDeque<entelechy_session::play::attention::MentionRecord>,
+    ) {
+        use entelechy_session::play::attention::{MentionRole, MentionStatus};
+        self.has_working_agent = mentions.iter().any(|m| {
+            m.role == MentionRole::Human
+                && matches!(m.status, MentionStatus::Pending | MentionStatus::Working)
+        });
+        self.mention_cache = mentions.iter().cloned().collect();
+        let mut added = false;
+        let mut newest_human_active = None;
+        let mut newest_agent_reply: Option<(u64, Option<u64>)> = None;
+        for m in mentions {
+            if !self.seen_mention_ids.contains(&m.id) {
+                self.seen_mention_ids.push(m.id);
+                if self.seen_mention_ids.len() > 64 {
+                    self.seen_mention_ids.remove(0);
+                }
+                self.stream.push_back(StreamEntry::Mention(m.id));
+                while self.stream.len() > MAX_CONSOLE_LINES + MAX_PROTOCOL_EVENTS {
+                    self.stream.pop_front();
+                }
+                if m.role == MentionRole::Human
+                    && matches!(m.status, MentionStatus::Pending | MentionStatus::Working)
+                {
+                    newest_human_active = Some(m.id);
+                } else if m.role == MentionRole::Agent {
+                    newest_agent_reply = Some((m.id, m.reply_to));
+                }
+                added = true;
+            }
+        }
+        if self.cmd_input.is_empty() && !self.cmd_popup_visible() {
+            if let Some(hid) = newest_human_active {
+                // Immediately open the live streaming workbench for the prompt just sent.
+                self.selected_event = None;
+                self.selected_mention = Some(hid);
+                self.detail_scroll = 0;
+            } else if let Some((reply_id, reply_to)) = newest_agent_reply {
+                // Seamlessly hand off from the live stream (or an idle detail pane)
+                // to the finished reply without hijacking a manual older selection.
+                let follow_reply = self.selected_event.is_none()
+                    && (self.selected_mention.is_none() || self.selected_mention == reply_to);
+                if follow_reply {
+                    self.selected_event = None;
+                    self.selected_mention = Some(reply_id);
+                    self.detail_scroll = 0;
+                }
+            }
+        }
+        if added {
+            self.cmd_scroll_from_bottom = 0;
+            self.bump();
+        }
     }
 
     /// Highlights a parameter row briefly when changed over the Creation Protocol.

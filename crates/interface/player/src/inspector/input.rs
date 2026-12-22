@@ -397,9 +397,14 @@ impl Inspector {
                 | HitTarget::CmdSuggestionRow(_)
                 | HitTarget::CmdHelp
                 | HitTarget::CmdClear
+                | HitTarget::StopAgent
+                | HitTarget::SelectLiveAgent(_)
                 | HitTarget::CmdLogArea
                 | HitTarget::SelectProtocolEvent(_)
                 | HitTarget::CopyProtocolEvent(_)
+                | HitTarget::SelectMention(_)
+                | HitTarget::CopyMention(_)
+                | HitTarget::DetailCardArea
                 | HitTarget::CopyMcp
                 | HitTarget::StartServe
                 | HitTarget::SetDock(_)
@@ -407,7 +412,11 @@ impl Inspector {
                 | HitTarget::ToggleMaximize
                 | HitTarget::HeaderDrag
                 | HitTarget::ResizeEdge(_)
-                | HitTarget::Scrollbar(ScrollKind::SessionStream | ScrollKind::CmdSuggestions)
+                | HitTarget::Scrollbar(
+                    ScrollKind::SessionStream
+                        | ScrollKind::SessionDetail
+                        | ScrollKind::CmdSuggestions
+                )
         ) && self.cmd_focused
         {
             self.cmd_focused = false;
@@ -568,6 +577,8 @@ impl Inspector {
                     self.selected_event = None;
                 } else {
                     self.selected_event = Some(seq);
+                    self.selected_mention = None;
+                    self.detail_scroll = 0;
                     self.cmd_catalog_forced = false;
                     self.cmd_popup_dismissed = true;
                     self.cmd_navigated = false;
@@ -575,6 +586,39 @@ impl Inspector {
                 self.bump();
                 InspectorAction::Consumed
             }
+            HitTarget::SelectMention(id) => {
+                if self.selected_mention == Some(id) {
+                    self.selected_mention = None;
+                } else {
+                    self.selected_mention = Some(id);
+                    self.selected_event = None;
+                    self.detail_scroll = 0;
+                    self.cmd_catalog_forced = false;
+                    self.cmd_popup_dismissed = true;
+                    self.cmd_navigated = false;
+                }
+                self.bump();
+                InspectorAction::Consumed
+            }
+            HitTarget::CopyMention(id) => {
+                use entelechy_session::play::attention::{MentionRole, MentionStatus};
+                if let Some(m) = self.mention_cache.iter().find(|rec| rec.id == id) {
+                    let text = if m.role == MentionRole::Human
+                        && matches!(m.status, MentionStatus::Pending | MentionStatus::Working)
+                        && let Some(prog) = &m.progress
+                    {
+                        prog.strip_prefix("working: replying\n")
+                            .unwrap_or(prog.as_str())
+                            .to_owned()
+                    } else {
+                        m.text.clone()
+                    };
+                    InspectorAction::CopyText(text)
+                } else {
+                    InspectorAction::Consumed
+                }
+            }
+            HitTarget::DetailCardArea => InspectorAction::Consumed,
             HitTarget::CopyProtocolEvent(seq) => {
                 if let Some(ev) = self.protocol_events.iter().find(|e| e.seq == seq) {
                     let msg = if ev.summary.is_empty() {
@@ -678,7 +722,25 @@ impl Inspector {
                 self.protocol_events.clear();
                 self.stream.clear();
                 self.selected_event = None;
+                self.selected_mention = None;
+                self.detail_scroll = 0;
                 self.cmd_scroll_from_bottom = 0;
+                self.cmd_focused = true;
+                self.bump();
+                InspectorAction::Consumed
+            }
+            HitTarget::StopAgent => {
+                self.cmd_focused = true;
+                self.bump();
+                InspectorAction::CancelAgent
+            }
+            HitTarget::SelectLiveAgent(id) => {
+                self.selected_mention = Some(id);
+                self.selected_event = None;
+                self.detail_scroll = 0;
+                self.cmd_catalog_forced = false;
+                self.cmd_popup_dismissed = true;
+                self.cmd_navigated = false;
                 self.cmd_focused = true;
                 self.bump();
                 InspectorAction::Consumed
@@ -748,6 +810,7 @@ impl Inspector {
             ScrollKind::Params => &mut self.param_scroll,
             ScrollKind::DebugNodes => &mut self.debug_preview_scroll,
             ScrollKind::SessionStream => &mut self.cmd_scroll_from_bottom,
+            ScrollKind::SessionDetail => &mut self.detail_scroll,
             ScrollKind::CmdSuggestions => &mut self.cmd_suggest_scroll,
         };
         if *slot != next {
@@ -833,14 +896,24 @@ impl Inspector {
                 self.bump();
             }
             InspectorTab::Session => {
+                let hit = self.layout.hit_test(ux, uy);
                 let on_suggestions = self.cmd_popup_visible()
                     && matches!(
-                        self.layout.hit_test(ux, uy),
+                        hit,
                         Some(
                             HitTarget::CmdSuggestionRow(_)
                                 | HitTarget::Scrollbar(ScrollKind::CmdSuggestions)
                         )
                     );
+                let on_detail = matches!(
+                    hit,
+                    Some(
+                        HitTarget::DetailCardArea
+                            | HitTarget::CopyProtocolEvent(_)
+                            | HitTarget::CopyMention(_)
+                            | HitTarget::Scrollbar(ScrollKind::SessionDetail)
+                    )
+                );
                 if on_suggestions {
                     let total = self.cmd_suggestions.len();
                     let max_scroll =
@@ -849,6 +922,16 @@ impl Inspector {
                         self.cmd_suggest_scroll = self.cmd_suggest_scroll.saturating_sub(1);
                     } else {
                         self.cmd_suggest_scroll = (self.cmd_suggest_scroll + 1).min(max_scroll);
+                    }
+                } else if on_detail {
+                    let max_scroll = self
+                        .layout
+                        .total_detail_lines
+                        .saturating_sub(self.layout.visible_detail_lines.max(1));
+                    if steps > 0 {
+                        self.detail_scroll = self.detail_scroll.saturating_sub(2);
+                    } else {
+                        self.detail_scroll = (self.detail_scroll + 2).min(max_scroll);
                     }
                 } else {
                     let total = self.layout.total_cmd_visual_lines.max(self.stream.len());

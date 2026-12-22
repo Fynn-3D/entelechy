@@ -289,6 +289,14 @@ struct WgpuPresenter {
     uniform: wgpu::Buffer,
     /// Persistent 16-byte dummy image buffer for blank presentations.
     blank: wgpu::Buffer,
+    /// Grow-only persistent storage buffer for presenting host-resident images
+    /// (constant-folded scenes, JIT-routed nodes, or F6 scalar previews) on the
+    /// GPU swapchain when no device-resident image buffer exists.
+    host_image: Option<wgpu::Buffer>,
+    /// Bumped whenever `host_image` is reallocated so cached bind groups invalidate.
+    host_image_gen: u64,
+    /// Reusable CPU byte scratch for converting `&[[f32; 4]]` pixels to bytes.
+    host_image_scratch: Vec<u8>,
     /// Grow-only persistent storage buffer holding the latest HUD/card overlay.
     overlay: wgpu::Buffer,
     /// Bumped whenever `overlay` is reallocated so cached bind groups invalidate.
@@ -311,6 +319,9 @@ impl Drop for WgpuPresenter {
         if crate::PAGE {
             self.uniform.destroy();
             self.blank.destroy();
+            if let Some(buf) = &self.host_image {
+                buf.destroy();
+            }
             self.overlay.destroy();
             for buf in &self.tile_uniforms {
                 buf.destroy();
@@ -462,6 +473,51 @@ impl Display {
         }
     }
 
+    /// Presents a host-resident RGBA `f32` pixel image into an explicit
+    /// sub-rectangle `viewport` of the window (used when a scene's output or
+    /// `F6` preview lives on the host rather than on the GPU device), while
+    /// still compositing `overlay` over the full window surface.
+    #[allow(clippy::too_many_arguments)]
+    pub fn present_pixels_in(
+        &self,
+        presenter: &mut Presenter,
+        pixels: &[[f32; 4]],
+        width: u32,
+        height: u32,
+        viewport: Placement,
+        window_width: u32,
+        window_height: u32,
+        overlay: Option<Overlay<'_>>,
+    ) -> Result<Option<Placement>, String> {
+        match (&self.0, &mut presenter.0) {
+            (DisplayDriver::Wgpu(d), PresenterDriver::Wgpu(p)) => d.present_pixels_in(
+                p,
+                pixels,
+                width,
+                height,
+                viewport,
+                window_width,
+                window_height,
+                overlay,
+            ),
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            (DisplayDriver::WebGl(_), PresenterDriver::WebGl(_)) => {
+                let _ = (
+                    pixels,
+                    width,
+                    height,
+                    viewport,
+                    window_width,
+                    window_height,
+                    overlay,
+                );
+                Ok(None)
+            }
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            _ => Err("presenter belongs to a different GPU driver".to_string()),
+        }
+    }
+
     /// Draws a pure black frame with `overlay` over its top-left corner (or
     /// centered when `overlay.centered` is true) when no output image is
     /// resident yet. Returns `Ok(true)` when a surface frame was presented.
@@ -514,6 +570,12 @@ impl Display {
             _ => Err("presenter belongs to a different GPU driver".to_string()),
         }
     }
+}
+
+enum ImageSource<'a> {
+    Blank,
+    Device(u64, &'a wgpu::Buffer),
+    HostUploaded,
 }
 
 impl WgpuDisplay {
@@ -647,6 +709,9 @@ impl WgpuDisplay {
             srgb: format.is_srgb(),
             uniform,
             blank,
+            host_image: None,
+            host_image_gen: 0,
+            host_image_scratch: Vec::new(),
             overlay,
             overlay_gen: 1,
             overlay_key: None,
@@ -679,7 +744,7 @@ impl WgpuDisplay {
         let placement = placement(width, height, window_width, window_height);
         self.present_buffer(
             presenter,
-            Some((image.id, buffer)),
+            ImageSource::Device(image.id, buffer),
             enc,
             width,
             height,
@@ -713,8 +778,82 @@ impl WgpuDisplay {
         let placed = placement_in(width, height, viewport);
         self.present_buffer(
             presenter,
-            Some((image.id, buffer)),
+            ImageSource::Device(image.id, buffer),
             enc,
+            width,
+            height,
+            placed,
+            window_width,
+            window_height,
+            overlay,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn present_pixels_in(
+        &self,
+        presenter: &mut WgpuPresenter,
+        pixels: &[[f32; 4]],
+        width: u32,
+        height: u32,
+        viewport: Placement,
+        window_width: u32,
+        window_height: u32,
+        overlay: Option<Overlay<'_>>,
+    ) -> Result<Option<Placement>, String> {
+        if width == 0 || height == 0 || pixels.is_empty() {
+            return self
+                .present_blank(presenter, window_width, window_height, overlay)
+                .map(|shown| shown.then(Placement::default));
+        }
+        let pixel_count = (width as usize)
+            .saturating_mul(height as usize)
+            .min(pixels.len());
+        let byte_len = pixel_count * 16;
+        let needed = (byte_len.max(16) as u64).div_ceil(16) * 16;
+        if presenter
+            .host_image
+            .as_ref()
+            .is_none_or(|buf| needed > buf.size())
+        {
+            let grown = needed.next_power_of_two().max(4096);
+            let next = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("blit host image"),
+                size: grown,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            presenter.bind_group = None;
+            if let Some(old) = presenter.host_image.replace(next) {
+                crate::wait::discard(old);
+            }
+            presenter.host_image_gen = presenter.host_image_gen.wrapping_add(1).max(1);
+        }
+        presenter.host_image_scratch.clear();
+        presenter.host_image_scratch.reserve(byte_len);
+        for &[r, g, b, a] in &pixels[..pixel_count] {
+            presenter
+                .host_image_scratch
+                .extend_from_slice(&r.to_le_bytes());
+            presenter
+                .host_image_scratch
+                .extend_from_slice(&g.to_le_bytes());
+            presenter
+                .host_image_scratch
+                .extend_from_slice(&b.to_le_bytes());
+            presenter
+                .host_image_scratch
+                .extend_from_slice(&a.to_le_bytes());
+        }
+        if let Some(buf) = &presenter.host_image {
+            self.queue
+                .write_buffer(buf, 0, &presenter.host_image_scratch);
+        }
+        let placed = placement_in(width, height, viewport);
+        self.present_buffer(
+            presenter,
+            ImageSource::HostUploaded,
+            0.0,
             width,
             height,
             placed,
@@ -733,7 +872,7 @@ impl WgpuDisplay {
     ) -> Result<bool, String> {
         self.present_buffer(
             presenter,
-            None,
+            ImageSource::Blank,
             0.0,
             0,
             0,
@@ -749,7 +888,7 @@ impl WgpuDisplay {
     fn present_buffer(
         &self,
         presenter: &mut WgpuPresenter,
-        image_buffer: Option<(u64, &wgpu::Buffer)>,
+        image_source: ImageSource<'_>,
         encoding: f32,
         width: u32,
         height: u32,
@@ -814,9 +953,13 @@ impl WgpuDisplay {
         }
         queue.write_buffer(&presenter.uniform, 0, &frame_bytes);
         self.upload_overlay(presenter, overlay);
-        let (image_id, image_buf) = match image_buffer {
-            Some((id, buf)) => (id, buf),
-            None => (0, &presenter.blank),
+        let (image_id, image_buf) = match image_source {
+            ImageSource::Device(id, buf) => (id, buf),
+            ImageSource::HostUploaded => (
+                u64::MAX - presenter.host_image_gen,
+                presenter.host_image.as_ref().unwrap_or(&presenter.blank),
+            ),
+            ImageSource::Blank => (0, &presenter.blank),
         };
         let cache_hit = presenter
             .bind_group

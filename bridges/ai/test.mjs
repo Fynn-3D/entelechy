@@ -18,7 +18,8 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { EntelechyClient } from "./client.mjs";
-import { evolve } from "./runtime.mjs";
+import { extractJson, summarizeStreamingJson } from "./providers.mjs";
+import { buildTrialRequest, evolve, watchMentions } from "./runtime.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(HERE, "../..");
@@ -27,7 +28,8 @@ function findBinary() {
   if (process.env.ENTELECHY_BIN && existsSync(process.env.ENTELECHY_BIN)) {
     return process.env.ENTELECHY_BIN;
   }
-  for (const rel of ["target/debug/entelechy", "target/release/entelechy"]) {
+  const ext = process.platform === "win32" ? ".exe" : "";
+  for (const rel of [`target/debug/entelechy${ext}`, `target/release/entelechy${ext}`]) {
     const candidate = join(REPO_ROOT, rel);
     if (existsSync(candidate)) return candidate;
   }
@@ -93,11 +95,17 @@ async function testSearchRepairGateAndPromote(bin, env) {
           text: BASE_SCENE.replace("0.5", "undefined_symbol"),
         };
       },
-      // Turn 3: Sees compile fault line/message, fixes syntax, but injects NaN at (2, 1).
+      // Turn 3: Sees compile fault line/message + numbered fault_excerpt, fixes syntax,
+      // but injects NaN at (2, 1).
       (ctx) => {
         assert.equal(ctx.trial_rejected, true);
         assert.equal(ctx.failed_gates[0].name, "compile");
         assert.match(ctx.fault.message, /undefined_symbol/);
+        assert.match(
+          ctx.fault_excerpt || "",
+          />> L\d+:.*undefined_symbol/,
+          "compile rejection must attach numbered fault_excerpt around fault.line",
+        );
         assert.equal(readFileSync(scenePath, "utf8"), BASE_SCENE, "disk must remain untouched after compile fail");
         return {
           action: "propose",
@@ -237,8 +245,8 @@ output result <- inv.result;
     assert.equal(existsSync(join(dir, "kernels/invert.ent")), true);
     assert.match(readFileSync(scenePath, "utf8"), /custom\.invert@1/);
 
-    // Follow-up evolution: verify `local_files` lists `kernels/invert.ent` and
-    // the `inspect` action reads sibling `.ent` source + live `help("mix")`.
+    // Follow-up evolution: verify `local_files` AND pre-loaded `local_documents`
+    // include `kernels/invert.ent` on Turn 1, and `inspect` still works on demand.
     const inspectRes = await evolve(client, {
       intent: "Blend inverted colors halfway with original using mix",
       provider: scriptedProvider([
@@ -246,6 +254,13 @@ output result <- inv.result;
           assert.ok(
             ctx.local_files.includes("kernels/invert.ent"),
             `expected kernels/invert.ent in local_files: ${JSON.stringify(ctx.local_files)}`,
+          );
+          assert.ok(
+            Array.isArray(ctx.local_documents) &&
+              ctx.local_documents.some(
+                (d) => d.path === "kernels/invert.ent" && /custom\.invert@1/.test(d.text),
+              ),
+            "Stage 1 observe must pre-load small local .ent files into local_documents",
           );
           return { action: "inspect", paths: ["kernels/invert.ent"], help: ["mix"] };
         },
@@ -398,6 +413,367 @@ async function testTcpLiveCoCreationAndZeroPollution(bin, env) {
   }
 }
 
+async function testResidentWatchMentionLoop(bin, env) {
+  const { dir, scenePath } = tempScene("watch");
+  const baseClient = EntelechyClient.spawn(bin, scenePath, { args: ["--backend", "cpu"], env });
+  const attentionLog = [];
+  const state = {
+    seq: 2,
+    strokes: [
+      {
+        id: 1,
+        universe: "main",
+        color: "crimson",
+        closed: true,
+        center: [4, 4],
+        center_uv: [0.5, 0.5],
+      },
+    ],
+    mentions: [
+      {
+        id: 1,
+        seq: 1,
+        role: "human",
+        sender: "human",
+        target: "agent",
+        text: "Earlier setup turn",
+        status: "done",
+      },
+      {
+        id: 2,
+        seq: 2,
+        role: "human",
+        sender: "human",
+        target: "gemini",
+        text: "Make the circled region #1 warmer gold",
+        status: "pending",
+        stroke_ids: [1],
+        selected_node: "gradient",
+        universe: "main",
+      },
+    ],
+  };
+
+  const client = baseClient;
+  client.attention = async (fields = {}) => {
+    attentionLog.push({ ...fields });
+    if (fields.intent_id != null) {
+      const m = state.mentions.find((x) => x.id === fields.intent_id);
+      if (m && fields.intent_status) m.status = fields.intent_status;
+      if (fields.reply) {
+        state.seq += 1;
+        state.mentions.push({
+          id: state.mentions.length + 1,
+          seq: state.seq,
+          role: "agent",
+          sender: fields.agent || "gemini",
+          target: "human",
+          text: fields.reply,
+          status: "done",
+          reply_to: fields.intent_id,
+        });
+      }
+    }
+    if (fields.clear_strokes) state.strokes = [];
+    return {
+      window: true,
+      seq: state.seq,
+      selected_node: "gradient",
+      strokes: state.strokes,
+      mentions: state.mentions,
+      pending_mentions: state.mentions.filter(
+        (m) => m.role === "human" && m.status === "pending",
+      ),
+      ...(fields.probe ? { probe: { hex: "#404080", stroke_id: fields.stroke_id } } : {}),
+    };
+  };
+
+  try {
+    await baseClient.evaluate({ time: 0.0 });
+    const res = await watchMentions(client, {
+      agentName: "gemini",
+      watchMs: 10,
+      maxTurns: 1,
+      provider: scriptedProvider([
+        (ctx) => {
+          assert.equal(ctx.human_attention.mention.id, 2);
+          assert.equal(ctx.human_attention.mention.selected_node, "gradient");
+          assert.equal(ctx.human_attention.strokes.length, 1);
+          assert.equal(ctx.human_attention.probe.hex, "#404080");
+          assert.equal(ctx.conversation_history.length, 1);
+          assert.equal(ctx.conversation_history[0].text, "Earlier setup turn");
+          return {
+            action: "propose",
+            summary: "Warmed circled gradient to gold",
+            text: BASE_SCENE.replace("0.5, 1.0", "0.12, 1.0"),
+          };
+        },
+      ]),
+    });
+
+    assert.equal(res.turns, 1);
+    assert.ok(
+      attentionLog.some((a) => a.intent_id === 2 && a.intent_status === "working" && a.progress),
+      "must acknowledge mention as working with live progress before evolving",
+    );
+    const doneCall = attentionLog.find(
+      (a) => a.intent_id === 2 && a.intent_status === "done" && a.reply,
+    );
+    assert.ok(doneCall, "must post done status and reply back into SESSION");
+    assert.equal(doneCall.clear_strokes, true);
+    assert.match(doneCall.reply, /Warmed circled gradient to gold/);
+    assert.equal(state.strokes.length, 0, "strokes cleared on completion");
+    assert.match(readFileSync(scenePath, "utf8"), /0\.12, 1\.0/);
+
+    // Direct conversational reply turn leaves scene untouched and posts reply verbatim.
+    state.seq += 1;
+    state.mentions.push({
+      id: 4,
+      seq: state.seq,
+      role: "human",
+      sender: "human",
+      target: "agent",
+      text: "能看到我发的吗？",
+      status: "pending",
+      stroke_ids: [],
+    });
+    const chatRes = await watchMentions(client, {
+      agentName: "gemini",
+      watchMs: 10,
+      maxTurns: 1,
+      provider: scriptedProvider([
+        () => ({ action: "reply", text: "能看到！当前场景运行正常。" }),
+      ]),
+    });
+    assert.equal(chatRes.turns, 1);
+    const chatReply = attentionLog.find((a) => a.intent_id === 4 && a.intent_status === "done");
+    assert.equal(chatReply?.reply, "能看到！当前场景运行正常。");
+
+    // Interrupt & supersede: cancelling an in-flight mention fires AbortSignal,
+    // prevents stale commits/replies, and immediately picks up the corrected prompt!
+    const sceneBeforeCancel = readFileSync(scenePath, "utf8");
+    state.seq += 1;
+    state.mentions.push({
+      id: 10,
+      seq: state.seq,
+      role: "human",
+      sender: "human",
+      target: "gemini",
+      text: "Mistyped prompt that should be interrupted",
+      status: "pending",
+      stroke_ids: [],
+    });
+    const events = [];
+    let abortedFirst = false;
+    let callNum = 0;
+    const cancelProvider = {
+      name: "mock-cancellable",
+      async complete({ signal }) {
+        callNum += 1;
+        if (callNum === 1) {
+          // Simulate human hitting [stop] / sending a corrected prompt mid-generation.
+          setTimeout(() => {
+            const m10 = state.mentions.find((m) => m.id === 10);
+            if (m10) m10.status = "cancelled";
+            state.seq += 1;
+            state.mentions.push({
+              id: 11,
+              seq: state.seq,
+              role: "human",
+              sender: "human",
+              target: "gemini",
+              text: "Corrected prompt: reply cleanly",
+              status: "pending",
+              stroke_ids: [],
+            });
+          }, 30);
+          return new Promise((_resolve, reject) => {
+            signal.addEventListener(
+              "abort",
+              () => {
+                abortedFirst = true;
+                const e = new Error("cancelled");
+                e.name = "AbortError";
+                reject(e);
+              },
+              { once: true },
+            );
+          });
+        }
+        return { action: "reply", text: "已按新指令响应。" };
+      },
+    };
+    const cancelRes = await watchMentions(client, {
+      agentName: "gemini",
+      watchMs: 10,
+      maxTurns: 2,
+      provider: cancelProvider,
+      onEvent: (ev) => events.push(ev),
+    });
+    assert.equal(cancelRes.turns, 2);
+    assert.equal(abortedFirst, true, "AbortSignal must fire immediately on cancel");
+    assert.ok(
+      events.some((e) => e.stage === "mention_cancelled" && e.id === 10),
+      "must emit mention_cancelled for interrupted #10",
+    );
+    assert.equal(
+      attentionLog.some((a) => a.intent_id === 10 && a.reply),
+      false,
+      "cancelled mention #10 must never post a stale reply",
+    );
+    const reply11 = attentionLog.find((a) => a.intent_id === 11 && a.intent_status === "done");
+    assert.equal(reply11?.reply, "已按新指令响应。");
+    assert.equal(readFileSync(scenePath, "utf8"), sceneBeforeCancel);
+
+    // `extractJson` repairs raw unescaped newlines/tabs inside multiline code strings,
+    // `summarizeStreamingJson` parses partial streaming replies & code tails cleanly,
+    // and `action: "param"` live-tunes declared scene params via `{ values }` in 1 turn.
+    const dirtyJson = `{\n  "action": "propose",\n  "summary": "multiline",\n  "text": "kernel a@1 {\n\treturn 1.0;\n}"\n}`;
+    const parsedDirty = extractJson(dirtyJson);
+    assert.equal(parsedDirty.action, "propose");
+    assert.match(parsedDirty.text, /kernel a@1/);
+
+    const partialReply = summarizeStreamingJson(`{"action":"reply","text":"第一行\\n第二行正在流式输出`);
+    assert.equal(partialReply.action, "reply");
+    assert.equal(partialReply.replyText, "第一行\n第二行正在流式输出");
+    const partialCode = summarizeStreamingJson(
+      `{"action":"propose","summary":"Add sparks","path":"kernels/fire.ent","text":"kernel fire@1 {\\n  let a = 1.0;\\n  let b = 2.0;`,
+    );
+    assert.equal(partialCode.action, "propose");
+    assert.equal(partialCode.targetPath, "kernels/fire.ent");
+    assert.equal(partialCode.summary, "Add sparks");
+    assert.ok(partialCode.codeTail.some((l) => l.includes("let b = 2.0;")));
+
+    const paramScene = `use "image.entpkg";
+param gain: Float = 1.0;
+${BASE_SCENE.replace("output result <- gradient.result;", "node adj: image.adjust@1 { source <- gradient.result; saturation = gain; }\noutput result <- adj.result;")}`;
+    await baseClient.compose({ text: paramScene });
+    const paramRes = await evolve(baseClient, {
+      intent: "Set gain to 0.75",
+      provider: scriptedProvider([
+        () => ({ action: "param", params: { gain: 0.75 }, reply: "已调整 gain 为 0.75" }),
+      ]),
+    });
+    assert.equal(paramRes.ok, true);
+    assert.equal(paramRes.promoted, true);
+    const afterGraph = await baseClient.graph();
+    assert.equal(afterGraph.params.find((p) => p.name === "gain")?.value, 0.75);
+
+    // Clearing/replacing a scene that removes a previously overridden param (`gain=0.75`)
+    // must pass `trial` cleanly on attempt 1 (matching live hot-reload param retention).
+    const clearRes = await evolve(baseClient, {
+      intent: "Clear scene without gain param",
+      provider: scriptedProvider([
+        () => ({
+          action: "propose",
+          summary: "Replace with minimal scene removing gain param",
+          documents: [
+            // Deliberately include common LLM quirks: extra keys, `content` alias,
+            // absolute path, duplicate entry, and stale `expect` hash — all sanitized cleanly!
+            { path: "scene.esn", text: "stale duplicate", extra_key: true },
+            {
+              path: join(dir, "scene.esn"),
+              content: BASE_SCENE,
+              expect: "stale_wrong_hash",
+              description: "stripped before protocol",
+            },
+          ],
+        }),
+      ]),
+    });
+    assert.equal(clearRes.ok, true);
+    assert.equal(clearRes.promoted, true);
+    assert.equal(clearRes.attempts, 1, "sanitized proposal + removed param must succeed on attempt 1");
+
+    const sanitizedReq = buildTrialRequest(
+      {
+        documents: [
+          { path: "./kernels\\ice.ent", content: "kernel k@1 {}", expect: "nonexistent", note: "drop" },
+        ],
+      },
+      {},
+      true,
+      { rootAbs: join(dir, "scene.esn"), rootRel: "scene.esn", knownVersions: new Map() },
+    );
+    assert.deepEqual(sanitizedReq.documents, [{ path: "kernels/ice.ent", text: "kernel k@1 {}" }]);
+
+    // Warm resident session context pruning: unchanged document & catalog are elided
+    // on Turn 2 while persistent context is alive, then auto-rehydrated if the CLI restarts.
+    let statefulAlive = false;
+    const capturedCtx = [];
+    const statefulProvider = {
+      name: "mock-stateful-cli",
+      hasContext() {
+        return statefulAlive;
+      },
+      async complete({ messages }) {
+        const ctx = JSON.parse(messages[messages.length - 1].content);
+        capturedCtx.push(ctx);
+        statefulAlive = true;
+        return { action: "reply", text: "ok" };
+      },
+    };
+    const sessCache = {
+      docVersions: new Map(),
+      catalogSent: false,
+      catalogCount: 0,
+      seenMentionIds: new Set(),
+    };
+    await evolve(baseClient, {
+      intent: "你好，看下状态",
+      provider: statefulProvider,
+      sessionCache: sessCache,
+    });
+    assert.equal(typeof capturedCtx[0].document.text, "string");
+    assert.ok(Array.isArray(capturedCtx[0].catalog.packages));
+    assert.equal(capturedCtx[0].catalog.entries, undefined, "no unsolicited entries without keywords");
+
+    await evolve(baseClient, {
+      intent: "再聊一句",
+      provider: statefulProvider,
+      sessionCache: sessCache,
+    });
+    assert.equal(capturedCtx[1].document.unchanged, true, "unchanged doc elided on warm resident turn");
+    assert.equal(capturedCtx[1].document.text, undefined);
+    assert.equal(capturedCtx[1].catalog.packages_unchanged, true, "unchanged catalog elided on warm resident turn");
+
+    // Simulate CLI restart (`hasContext() -> false`): full context re-hydrates automatically.
+    statefulAlive = false;
+    await evolve(baseClient, {
+      intent: "重启后检查",
+      provider: statefulProvider,
+      sessionCache: sessCache,
+    });
+    assert.equal(typeof capturedCtx[2].document.text, "string", "full doc re-hydrated after CLI restart");
+    assert.ok(Array.isArray(capturedCtx[2].catalog.packages), "full catalog re-hydrated after CLI restart");
+
+    // On-demand `action: "look"` attaches live PNG + numerical summary for vision providers.
+    const visionLookRes = await evolve(baseClient, {
+      intent: "Look at current frame then reply",
+      provider: {
+        name: "mock-vision-look",
+        supportsVision: true,
+        async complete({ messages }) {
+          const last = messages[messages.length - 1];
+          const body = JSON.parse(last.content);
+          if (!body.look_result) {
+            assert.equal(body.supports_vision, true);
+            return { action: "look" };
+          }
+          assert.equal(body.look_result.png?.attached, true);
+          assert.equal((last.images || []).length, 1);
+          return { action: "reply", text: "frame looked ok" };
+        },
+      },
+    });
+    assert.equal(visionLookRes.ok, true);
+    assert.equal(visionLookRes.reply, "frame looked ok");
+  } finally {
+    await baseClient.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   const bin = findBinary();
   const env = {
@@ -413,6 +789,8 @@ async function main() {
   console.log("ai bridge: multimodal visual review (shadow PNG -> revise -> accept -> commit) ok");
   await testTcpLiveCoCreationAndZeroPollution(bin, env);
   console.log("ai bridge: live TCP co-creation & zero-pollution rollback ok");
+  await testResidentWatchMentionLoop(bin, env);
+  console.log("ai bridge: resident --watch @agent mention -> working -> evolve -> reply ok");
   console.log("RESULT: ok");
 }
 

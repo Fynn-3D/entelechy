@@ -113,14 +113,19 @@ impl Inspector {
             .frame_ms
             .map(|m| format!("{m:.1}ms"))
             .unwrap_or_else(|| "studio".to_owned());
-        let core = match &info.protocol.listen_addr {
-            Some(addr) => {
-                let port = addr.rsplit(':').next().unwrap_or(addr.as_str());
-                format!(":{port} · {ms_tag}")
+        let core = if let Some(busy) = &info.protocol.busy_agent {
+            let secs = info.protocol.busy_elapsed_s.unwrap_or(0);
+            format!("@{busy} {secs}s · {ms_tag}")
+        } else {
+            match &info.protocol.listen_addr {
+                Some(addr) => {
+                    let port = addr.rsplit(':').next().unwrap_or(addr.as_str());
+                    format!(":{port} · {ms_tag}")
+                }
+                None if info.protocol.serving => format!("live · {ms_tag}"),
+                None if info.pen_active => format!("pen · {ms_tag}"),
+                None => ms_tag,
             }
-            None if info.protocol.serving => format!("live · {ms_tag}"),
-            None if info.pen_active => format!("pen · {ms_tag}"),
-            None => ms_tag,
         };
         let label = match self.dock {
             InspectorDock::Left => format!("{core} >"),
