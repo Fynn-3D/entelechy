@@ -782,6 +782,7 @@ fn attach_universe_context(session: &Session, out: &mut Json) {
     out["universe"] = json!(active_branch);
     out["universe_node"] = json!(head_node.to_string());
     out["world_hash_short"] = json!(world_hash.short());
+    out["live_branches"] = json!(session.multiverse_branches());
     if stage.total_branches >= 2 || total_branches >= 2 {
         out["stage"] = json!({
             "active": stage.active,

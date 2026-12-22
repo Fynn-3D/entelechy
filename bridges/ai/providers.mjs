@@ -291,6 +291,7 @@ function createStreamJsonCliProvider({
   return {
     name: label,
     supportsVision,
+    stateful: true,
     hasContext() {
       return Boolean(child && child.exitCode === null && !child.killed && sentTurns > 0);
     },
@@ -813,6 +814,7 @@ export function createProvider({
     return {
       name: model ? `codex:${model}` : "codex",
       supportsVision: true,
+      stateful: true,
       hasContext() {
         return threadId !== null;
       },

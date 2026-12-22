@@ -354,6 +354,18 @@ pub struct UniverseSaveResult {
     pub written: Vec<String>,
 }
 
+/// Result of adopting `.ent` Kernels or scene-local data assets from a sibling
+/// universe into the active `HEAD` branch (`op: "universe", action: "adopt"`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UniverseAdoptResult {
+    /// Source branch adopted from.
+    pub from_branch: String,
+    /// Destination branch (`HEAD`) that received the copied files.
+    pub into_branch: String,
+    /// Relative workspace paths copied into `into_branch`.
+    pub copied: Vec<String>,
+}
+
 /// Result of placing one or more universes into a low-VRAM dormant state
 /// (`op: "universe", action: "sleep"`), evicting intermediate node outputs while
 /// preserving committed `<~` state and compiled pipelines.

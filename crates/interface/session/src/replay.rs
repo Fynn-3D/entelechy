@@ -759,6 +759,23 @@ pub fn parse(text: &str, base: &Path) -> Result<Replay, ReplayError> {
     })
 }
 
+/// Result of snapshotting a live session's scene, parameters, and verified
+/// outputs into a declarative `.replay` regression test
+/// ([`Session::lock_replay`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplayLockResult {
+    /// Path relative to the scene directory (e.g. `"tests/lock.replay"`).
+    pub relative: String,
+    /// Full path written inside the active workspace store.
+    pub path: PathBuf,
+    /// Number of verified `expect` assertions written into the replay.
+    pub checks: usize,
+    /// Number of frames verified during lock self-check.
+    pub frames: usize,
+    /// Complete `.replay` document text.
+    pub text: String,
+}
+
 /// What a replay run observed.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Outcome {
@@ -922,6 +939,14 @@ struct SaveConfig<'a> {
     dir: Option<PathBuf>,
     extra: &'a [(String, String, PathBuf)],
     store: std::sync::Arc<dyn crate::Store>,
+}
+
+/// Runs `replay` on an already-synced `session` after resetting it with
+/// [`Session::start_over`], used by [`Session::lock_replay`] to self-verify
+/// a freshly generated regression lock without recompiling Kernels.
+pub(crate) fn verify_on(replay: &Replay, session: &mut Session) -> Result<Outcome, String> {
+    let events = session.start_over();
+    played_on_with(replay, session, events, None, None)
 }
 
 /// [`Session`] replay with an optional `--save-dir`/`--out` target for `save`

@@ -1172,13 +1172,13 @@ pub fn operations() -> Vec<Operation> {
         ),
         op(
             "universe",
-            "Spawns, forks, stages, steps, diffs, merges, saves, and drops content-addressed parallel universes over the live session, sharing one Host, GPU device, and semantic `IrHash` pipeline cache with zero-copy CoW state and optional per-branch isolated workspaces.",
+            "Spawns, forks, stages, steps, diffs, merges, adopts, saves, and drops content-addressed parallel universes over the live session, sharing one Host, GPU device, and semantic `IrHash` pipeline cache with zero-copy CoW state and optional per-branch isolated workspaces.",
             vec![
                 may(
                     "action",
                     Ty::Words(&[
                         "status", "tree", "commit", "fork", "spawn", "checkout", "step", "diff",
-                        "merge", "drop", "stage", "save", "sleep",
+                        "merge", "drop", "stage", "save", "sleep", "adopt",
                     ]),
                     "multiverse operation to run; `status` when not given",
                 ),
@@ -1191,7 +1191,7 @@ pub fn operations() -> Vec<Operation> {
                 may(
                     "from",
                     Ty::Str,
-                    "source branch or universe id (`uN`) for `fork`, `diff`, or `merge`",
+                    "source branch or universe id (`uN`) for `fork`, `diff`, `merge`, or `adopt`",
                 ),
                 may(
                     "to",
@@ -1253,6 +1253,11 @@ pub fn operations() -> Vec<Operation> {
                     "dir",
                     Ty::Str,
                     "for `spawn` (dedicated project directory to create/mount) or `save` (target disk directory to materialize the branch into)",
+                ),
+                may(
+                    "path",
+                    Ty::Str,
+                    "for `adopt`: optional relative file, filename, or directory prefix (e.g. `kernels/fx.ent` or `data/`) to copy from `from` into `HEAD`",
                 ),
                 may(
                     "text",
@@ -1332,7 +1337,7 @@ pub fn operations() -> Vec<Operation> {
                     "for `stage`: clear the split-screen stage and return to single-universe mode",
                 ),
             ],
-            "action-specific payload: `status` (head, branches, sharing, prepared_cache, stage), `tree` (DAG nodes and branches), `commit`/`fork`/`spawn`/`checkout`/`merge` (universe summary), `step` (branch, universe, steps_ran, sharing; or `results` for batch `branches`), `diff` (semantic IrHash kernel diffs, param diffs, and CoW shared vs diverged state ports), `stage` (enabled, active, cols, rows, focused_index, focused_branch, background, page, total_pages, page_size, total_branches, dormant_count, tiles), `save` (branch, directory, written), `sleep` (slept_branches, released_handles, freed_bytes, sharing), or `drop` (freed_nodes, released_handles, sharing)",
+            "action-specific payload: `status` (head, branches, sharing, prepared_cache, stage), `tree` (DAG nodes and branches), `commit`/`fork`/`spawn`/`checkout`/`merge` (universe summary), `adopt` (from, into, copied), `step` (branch, universe, steps_ran, sharing; or `results` for batch `branches`), `diff` (semantic IrHash kernel diffs, param diffs, and CoW shared vs diverged state ports), `stage` (enabled, active, cols, rows, focused_index, focused_branch, background, page, total_pages, page_size, total_branches, dormant_count, tiles), `save` (branch, directory, written), `sleep` (slept_branches, released_handles, freed_bytes, sharing), or `drop` (freed_nodes, released_handles, sharing)",
         ),
         op(
             "prove",

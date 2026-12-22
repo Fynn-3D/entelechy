@@ -23,6 +23,28 @@ export class ProtocolError extends Error {
   }
 }
 
+const UNIVERSE_SCOPED_OPS = new Set([
+  "status",
+  "graph",
+  "document",
+  "trial",
+  "compose",
+  "publish",
+  "evaluate",
+  "read",
+  "write",
+  "trace",
+  "param",
+  "reset",
+  "pin",
+  "unpin",
+  "grad",
+  "prove",
+  "solve",
+  "snapshot",
+  "restore",
+]);
+
 export class EntelechyClient {
   #writeLine;
   #closeFn;
@@ -147,6 +169,26 @@ export class EntelechyClient {
       this.#pending.set(id, { resolve, reject });
       this.#writeLine(JSON.stringify(payload));
     });
+  }
+
+  /**
+   * Returns a lightweight view over this connection that routes every
+   * scene-scoped protocol operation to Multiverse branch `universe` without
+   * moving the human's focused `HEAD`.
+   */
+  forUniverse(universe) {
+    const branch = typeof universe === "string" ? universe.trim() : "";
+    if (!branch) return this;
+    const parent = this;
+    const scoped = Object.create(parent);
+    scoped.universe = branch;
+    scoped.request = (op, fields = {}) => {
+      if (UNIVERSE_SCOPED_OPS.has(op) && fields.universe == null) {
+        return parent.request(op, { ...fields, universe: branch });
+      }
+      return parent.request(op, fields);
+    };
+    return scoped;
   }
 
   status() {

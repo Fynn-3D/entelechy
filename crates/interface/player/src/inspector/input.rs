@@ -397,6 +397,7 @@ impl Inspector {
                 | HitTarget::CmdSuggestionRow(_)
                 | HitTarget::CmdHelp
                 | HitTarget::CmdClear
+                | HitTarget::ToggleSessionScope
                 | HitTarget::StopAgent
                 | HitTarget::SelectLiveAgent(_)
                 | HitTarget::CmdLogArea
@@ -726,6 +727,12 @@ impl Inspector {
                 self.detail_scroll = 0;
                 self.cmd_scroll_from_bottom = 0;
                 self.cmd_focused = true;
+                self.bump();
+                InspectorAction::Consumed
+            }
+            HitTarget::ToggleSessionScope => {
+                self.session_scope_all = !self.session_scope_all;
+                self.cmd_scroll_from_bottom = 0;
                 self.bump();
                 InspectorAction::Consumed
             }

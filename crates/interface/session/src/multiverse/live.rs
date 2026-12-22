@@ -225,7 +225,7 @@ impl Session {
 
     /// Commits live session state onto `HEAD` if live state diverged from
     /// `head_node`.
-    pub(super) fn sync_head_if_dirty(&mut self) -> Result<UniverseId, String> {
+    pub(crate) fn sync_head_if_dirty(&mut self) -> Result<UniverseId, String> {
         let head_id = self
             .multiverse
             .head_node

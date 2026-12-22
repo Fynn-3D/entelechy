@@ -80,12 +80,14 @@ pub use entelechy_ir::proof::{
 pub use multiverse::{
     DEFAULT_BRANCH, KernelAlphaEquiv, KernelDiff, MAX_STAGE_TILES, MultiverseSharing,
     MultiverseStatus, MultiverseTree, StageBackground, StageConfig, StageFrame, StageStatus,
-    StageTileFrame, StageTileSummary, StateDivergence, UniverseDiff, UniverseDropResult,
-    UniverseId, UniverseNode, UniverseSaveResult, UniverseSleepResult, UniverseSpawnRequest,
-    UniverseStepResult, UniverseSummary, stage_grid,
+    StageTileFrame, StageTileSummary, StateDivergence, UniverseAdoptResult, UniverseDiff,
+    UniverseDropResult, UniverseId, UniverseNode, UniverseSaveResult, UniverseSleepResult,
+    UniverseSpawnRequest, UniverseStepResult, UniverseSummary, stage_grid,
 };
 #[cfg(feature = "documents")]
 pub use options::{SessionOptions, builtin_std_packages_dir, environment_packages};
+#[cfg(feature = "documents")]
+pub use replay::ReplayLockResult;
 pub use session::prove::EGraphOptimizeOutcome;
 pub use session::solve::{
     MultiverseSolveReport, SessionSolveRequest, SessionSolveResult, SolveCandidate,

@@ -1332,20 +1332,40 @@ impl Attention {
         })
     }
 
-    /// Cancels active (`Pending` or `Working`) human `@agent` mentions, either
-    /// all of them (`target_filter == None`) or those overlapping `target_filter`
-    /// (used when a corrected `@agent` prompt supersedes an in-flight turn).
+    /// Cancels active (`Pending` or `Working`) human `@agent` mentions across
+    /// all universes, either all of them (`target_filter == None`) or those
+    /// overlapping `target_filter`.
     ///
     /// Emits `MentionStatus::Cancelled` events so waiting `watch_ms` listeners
     /// wake immediately and abort in-flight model or CLI calls.
     pub fn cancel_active_mentions(&mut self, target_filter: Option<&str>, now: f64) -> Vec<u64> {
+        self.cancel_active_mentions_in_universe(target_filter, None, now)
+    }
+
+    /// Cancels active (`Pending` or `Working`) human `@agent` mentions filtered
+    /// by optional `target_filter` and optional `universe_filter` (so a new
+    /// `@agent` prompt on universe `B` never interrupts an in-flight turn on
+    /// universe `A`).
+    pub fn cancel_active_mentions_in_universe(
+        &mut self,
+        target_filter: Option<&str>,
+        universe_filter: Option<&str>,
+        now: f64,
+    ) -> Vec<u64> {
         let filter = target_filter.map(normalize_agent_name);
+        let u_filter = universe_filter.map(str::trim).filter(|s| !s.is_empty());
         let mut cancelled_ids = Vec::new();
         for m in &mut self.mentions {
             if m.role != MentionRole::Human
                 || !matches!(m.status, MentionStatus::Pending | MentionStatus::Working)
             {
                 continue;
+            }
+            if let Some(uf) = u_filter {
+                let mu = m.universe.as_deref().unwrap_or("main");
+                if !mu.eq_ignore_ascii_case(uf) {
+                    continue;
+                }
             }
             let matches = match filter.as_deref() {
                 None => true,
@@ -1367,13 +1387,30 @@ impl Attention {
             }
         }
         if !cancelled_ids.is_empty() {
-            for &id in &cancelled_ids {
-                for pres in &mut self.agents {
-                    if pres.active_intent == Some(id) {
-                        pres.active_intent = None;
-                        pres.progress = None;
-                    }
+            for pres in &mut self.agents {
+                if pres
+                    .active_intent
+                    .is_some_and(|aid| cancelled_ids.contains(&aid))
+                {
+                    let next_active = self.mentions.iter().rev().find(|m| {
+                        m.role == MentionRole::Human
+                            && m.status == MentionStatus::Working
+                            && m.claimed_by
+                                .as_deref()
+                                .is_some_and(|c| c.eq_ignore_ascii_case(&pres.name))
+                    });
+                    pres.active_intent = next_active.map(|m| m.id);
+                    pres.progress = next_active
+                        .and_then(|m| m.progress.as_deref())
+                        .and_then(|p| {
+                            p.lines()
+                                .map(str::trim)
+                                .find(|l| !l.is_empty())
+                                .map(|l| l.chars().take(120).collect())
+                        });
                 }
+            }
+            for &id in &cancelled_ids {
                 self.push_event(
                     now,
                     AttentionEventKind::MentionStatus {
@@ -1386,6 +1423,18 @@ impl Attention {
             self.mentions_revision = self.mentions_revision.wrapping_add(1);
         }
         cancelled_ids
+    }
+
+    /// Cancels any active mentions on dropped universe `branch` and advances
+    /// [`Self::seq`] so waiting `watch_ms` agent workers wake immediately and
+    /// reclaim any per-universe child processes or cached sessions.
+    pub fn note_universe_dropped(&mut self, branch: &str, now: f64) -> Vec<u64> {
+        let cancelled = self.cancel_active_mentions_in_universe(None, Some(branch), now);
+        if cancelled.is_empty() {
+            self.seq += 1;
+            self.last_activity_at = Some(now);
+        }
+        cancelled
     }
 
     /// Records a new human `@agent` mention into world-level shared memory and
@@ -1604,8 +1653,22 @@ impl Attention {
                         | MentionStatus::Cancelled
                         | MentionStatus::Pending => {
                             if pres.active_intent == Some(id) {
-                                pres.active_intent = None;
-                                pres.progress = None;
+                                let remaining = self.mentions.iter().rev().find(|m| {
+                                    m.id != id
+                                        && m.role == MentionRole::Human
+                                        && m.status == MentionStatus::Working
+                                        && m.claimed_by
+                                            .as_deref()
+                                            .is_some_and(|c| c.eq_ignore_ascii_case(name))
+                                });
+                                pres.active_intent = remaining.map(|m| m.id);
+                                pres.progress =
+                                    remaining.and_then(|m| m.progress.as_deref()).and_then(|p| {
+                                        p.lines()
+                                            .map(str::trim)
+                                            .find(|l| !l.is_empty())
+                                            .map(|l| l.chars().take(120).collect())
+                                    });
                             }
                         }
                     }
@@ -1652,7 +1715,7 @@ impl Attention {
                 stroke_ids: Vec::new(),
                 selected_node: None,
                 preview_node: None,
-                universe: None,
+                universe: updated_intent.as_ref().and_then(|m| m.universe.clone()),
                 frame: self.frame,
                 at: now,
                 updated_at: now,
@@ -1973,5 +2036,82 @@ mod tests {
         assert_eq!(late_intent.unwrap().status, MentionStatus::Cancelled);
         assert!(late_reply.is_none(), "stale reply must not be appended");
         assert_eq!(att.mentions().len(), 3);
+    }
+
+    #[test]
+    fn universe_scoped_cancellation_and_parallel_agent_presence_stay_isolated() {
+        let mut att = Attention::default();
+        let m_main = att.push_human_mention(
+            "agy",
+            "add fireballs on main",
+            vec![],
+            None,
+            None,
+            Some("main".into()),
+            1.0,
+        );
+        att.update_mention(
+            Some(m_main.id),
+            Some(MentionStatus::Working),
+            Some("agy"),
+            Some("working: editing main"),
+            None,
+            1.1,
+        )
+        .unwrap();
+
+        // Prompting the same `@agy` on universe `vfx` must NOT cancel `main`.
+        let sup_vfx = att.cancel_active_mentions_in_universe(Some("agy"), Some("vfx"), 1.2);
+        assert!(sup_vfx.is_empty());
+        assert_eq!(
+            att.mention_by_id(m_main.id).unwrap().status,
+            MentionStatus::Working
+        );
+
+        let m_vfx = att.push_human_mention(
+            "agy",
+            "build volcano on vfx",
+            vec![],
+            None,
+            None,
+            Some("vfx".into()),
+            1.2,
+        );
+        att.update_mention(
+            Some(m_vfx.id),
+            Some(MentionStatus::Working),
+            Some("agy"),
+            Some("working: editing vfx"),
+            None,
+            1.3,
+        )
+        .unwrap();
+
+        // Superseding `@agy` on `vfx` cancels only `vfx`, leaving `main` alive.
+        let sup_vfx2 = att.cancel_active_mentions_in_universe(Some("agy"), Some("vfx"), 1.4);
+        assert_eq!(sup_vfx2, vec![m_vfx.id]);
+        assert_eq!(
+            att.mention_by_id(m_main.id).unwrap().status,
+            MentionStatus::Working
+        );
+        assert_eq!(
+            att.online_agents(1.4)[0].active_intent,
+            Some(m_main.id),
+            "agent presence falls back to remaining active universe"
+        );
+
+        // Agent reply inherits its parent mention's universe tag.
+        let (_, reply) = att
+            .update_mention(
+                Some(m_main.id),
+                Some(MentionStatus::Done),
+                Some("agy"),
+                None,
+                Some("Added fireballs."),
+                1.5,
+            )
+            .unwrap();
+        assert_eq!(reply.unwrap().universe.as_deref(), Some("main"));
+        assert_eq!(att.online_agents(1.5)[0].active_intent, None);
     }
 }

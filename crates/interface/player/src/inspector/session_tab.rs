@@ -128,6 +128,17 @@ impl Inspector {
             HitTarget::CmdClear,
         );
 
+        let stage_st = session.stage_status();
+        let multi_universe = stage_st.total_branches >= 2;
+        let head_branch = session.multiverse_head().and_then(|(b, ..)| b);
+        let focused_u_owned = head_branch
+            .or(stage_st.focused_branch.as_deref())
+            .or(self.session_universe.as_deref())
+            .unwrap_or("main")
+            .to_owned();
+        let focused_u = focused_u_owned.as_str();
+        let filter_by_universe = multi_universe && !self.session_scope_all;
+
         let door_btn_right = help_x.saturating_sub(4 * s);
         let (door_label, door_target) = if info.protocol.serving {
             if info.protocol.attach_command().is_some() {
@@ -153,6 +164,38 @@ impl Inspector {
             true,
             door_target,
         );
+
+        // Multi-universe SESSION scope toggle pill: `[vfx-ice]` (focused) <-> `[all]`.
+        let status_right_edge = if multi_universe {
+            let scope_label = if self.session_scope_all {
+                "all".to_owned()
+            } else {
+                let mut short = String::new();
+                for ch in focused_u.chars().take(10) {
+                    short.push(ch);
+                }
+                short
+            };
+            let scope_cols = hud::str_display_cols(&scope_label).max(3) as u32;
+            let scope_w = (scope_cols * cell_w + 8) * s;
+            let scope_x = door_x.saturating_sub(scope_w + 4 * s);
+            self.draw_button(
+                panel,
+                ox,
+                oy,
+                scope_x,
+                bar_y,
+                scope_w,
+                bar_h,
+                &scope_label,
+                s,
+                !self.session_scope_all,
+                HitTarget::ToggleSessionScope,
+            );
+            scope_x
+        } else {
+            door_x
+        };
 
         let has_online_agent = !info.protocol.online_agents.is_empty();
         let dot_col = if info.protocol.busy_agent.is_some() {
@@ -190,7 +233,8 @@ impl Inspector {
             None => "offline".to_owned(),
         };
         let status_x = pad_x + 8 * s;
-        let status_cols = (door_x.saturating_sub(status_x + 4 * s) / char_w).max(4) as usize;
+        let status_cols =
+            (status_right_edge.saturating_sub(status_x + 4 * s) / char_w).max(4) as usize;
         hud::draw_text_argb(
             panel,
             &status_txt,
@@ -206,16 +250,46 @@ impl Inspector {
         );
 
         // ---- Vertical budget: unified stream + optional detail OR typing popup + live working strip + sticky input ----
+        let active_mentions_count = info
+            .mentions
+            .iter()
+            .filter(|m| {
+                m.role == entelechy_session::play::attention::MentionRole::Human
+                    && matches!(
+                        m.status,
+                        entelechy_session::play::attention::MentionStatus::Working
+                            | entelechy_session::play::attention::MentionStatus::Pending
+                    )
+            })
+            .count();
         let input_h = 18 * s;
         let input_y = body_y + body_h.saturating_sub(input_h + 4 * s);
-        let working_banner_info = info.mentions.iter().rev().find(|m| {
-            m.role == entelechy_session::play::attention::MentionRole::Human
-                && matches!(
-                    m.status,
-                    entelechy_session::play::attention::MentionStatus::Working
-                        | entelechy_session::play::attention::MentionStatus::Pending
-                )
-        });
+        let working_banner_info = info
+            .mentions
+            .iter()
+            .rev()
+            .find(|m| {
+                m.role == entelechy_session::play::attention::MentionRole::Human
+                    && matches!(
+                        m.status,
+                        entelechy_session::play::attention::MentionStatus::Working
+                            | entelechy_session::play::attention::MentionStatus::Pending
+                    )
+                    && m.universe
+                        .as_deref()
+                        .unwrap_or("main")
+                        .eq_ignore_ascii_case(focused_u)
+            })
+            .or_else(|| {
+                info.mentions.iter().rev().find(|m| {
+                    m.role == entelechy_session::play::attention::MentionRole::Human
+                        && matches!(
+                            m.status,
+                            entelechy_session::play::attention::MentionStatus::Working
+                                | entelechy_session::play::attention::MentionStatus::Pending
+                        )
+                })
+            });
         self.has_working_agent = working_banner_info.is_some();
         let working_h = if working_banner_info.is_some() {
             16 * s
@@ -383,6 +457,12 @@ impl Inspector {
         for (entry_idx, entry) in self.stream.iter().enumerate() {
             match entry {
                 StreamEntry::Console(line) => {
+                    if filter_by_universe
+                        && let Some(u) = line.universe.as_deref()
+                        && !u.eq_ignore_ascii_case(focused_u)
+                    {
+                        continue;
+                    }
                     let body = if line.kind == ConsoleLineKind::Prompt {
                         line.text.strip_prefix(": ").unwrap_or(line.text.as_str())
                     } else {
@@ -402,13 +482,29 @@ impl Inspector {
                         });
                     }
                 }
-                StreamEntry::Protocol(_) => {
+                StreamEntry::Protocol(ev) => {
+                    if filter_by_universe
+                        && let Some(u) = ev.universe.as_deref()
+                        && !u.eq_ignore_ascii_case(focused_u)
+                    {
+                        continue;
+                    }
                     visual_rows.push(VisualStreamRow::Protocol(entry_idx));
                 }
                 StreamEntry::Mention(id) => {
-                    if info.mentions.iter().any(|rec| rec.id == *id) {
-                        visual_rows.push(VisualStreamRow::Mention(*id));
+                    let Some(rec) = info.mentions.iter().find(|rec| rec.id == *id) else {
+                        continue;
+                    };
+                    if filter_by_universe
+                        && !rec
+                            .universe
+                            .as_deref()
+                            .unwrap_or("main")
+                            .eq_ignore_ascii_case(focused_u)
+                    {
+                        continue;
                     }
+                    visual_rows.push(VisualStreamRow::Mention(*id));
                 }
             }
         }
@@ -598,7 +694,16 @@ impl Inspector {
                     } else {
                         pal.muted
                     };
-                    if ev.detail.is_empty() {
+                    let proto_u_prefix = if multi_universe && self.session_scope_all {
+                        ev.universe
+                            .as_deref()
+                            .filter(|u| !u.is_empty())
+                            .map(|u| format!("[{u}] "))
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    if ev.detail.is_empty() && proto_u_prefix.is_empty() {
                         hud::draw_text_argb(
                             panel,
                             &ev.op,
@@ -609,7 +714,11 @@ impl Inspector {
                             text_col,
                         );
                     } else {
-                        let left_txt = format!("{} {}", ev.op, ev.detail);
+                        let left_txt = if ev.detail.is_empty() {
+                            format!("{proto_u_prefix}{}", ev.op)
+                        } else {
+                            format!("{proto_u_prefix}{} {}", ev.op, ev.detail)
+                        };
                         hud::draw_text_argb(
                             panel,
                             &left_txt,
@@ -705,10 +814,19 @@ impl Inspector {
                     let left_cols =
                         (right_x.saturating_sub(left_x + 4 * s) / char_w).max(4) as usize;
                     let one_line = compact_one_line(&m.text);
-                    let summary = if is_human {
-                        format!("@{} {one_line}", m.target)
+                    let u_prefix = if multi_universe && self.session_scope_all {
+                        m.universe
+                            .as_deref()
+                            .filter(|u| !u.is_empty())
+                            .map(|u| format!("[{u}] "))
+                            .unwrap_or_default()
                     } else {
-                        one_line
+                        String::new()
+                    };
+                    let summary = if is_human {
+                        format!("{u_prefix}@{} {one_line}", m.target)
+                    } else {
+                        format!("{u_prefix}{one_line}")
                     };
                     let summary_col = if is_sel {
                         pal.ivory
@@ -1173,6 +1291,25 @@ impl Inspector {
             } else {
                 "thinking"
             };
+            let state_label = if multi_universe {
+                let u = active_m.universe.as_deref().unwrap_or("main");
+                let on_other = !u.eq_ignore_ascii_case(focused_u);
+                if on_other || self.session_scope_all {
+                    if active_mentions_count > 1 {
+                        format!("[{u}] {state_word} +{}", active_mentions_count - 1)
+                    } else {
+                        format!("[{u}] {state_word}")
+                    }
+                } else if active_mentions_count > 1 {
+                    format!("{state_word} · +{} bg", active_mentions_count - 1)
+                } else {
+                    state_word.to_owned()
+                }
+            } else if active_mentions_count > 1 {
+                format!("{state_word} +{}", active_mentions_count - 1)
+            } else {
+                state_word.to_owned()
+            };
 
             let stop_w = (4 * cell_w + 8) * s;
             let stop_h = 12 * s;
@@ -1277,7 +1414,7 @@ impl Inspector {
             let state_cols = (timer_x.saturating_sub(state_x + 4 * s) / char_w).max(4) as usize;
             hud::draw_text_argb(
                 panel,
-                state_word,
+                &state_label,
                 state_x,
                 working_y + 4 * s,
                 s,

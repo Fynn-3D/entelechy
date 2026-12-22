@@ -1901,3 +1901,144 @@ fn session_agent_mentions_autocomplete_and_cjk_bubbles_render_cleanly() {
         InspectorAction::CopyText(ref s) if s.contains("已将火焰外缘色温提高并保持 60 FPS。")
     ));
 }
+
+#[test]
+fn session_tab_scopes_stream_by_focused_universe_and_toggles_all_view() {
+    use entelechy_session::play::Play;
+    use entelechy_session::play::attention::MentionStatus;
+
+    let mut session = make_param_session();
+    session
+        .universe_fork_ext("vfx-ice", None, None, None, false, false, true)
+        .expect("fork vfx-ice");
+    let mut play = Play::new(|| 20.0);
+
+    let m_main = play.push_human_mention("agy", "fireball on main", vec![], Some("main".into()));
+    let m_ice = play.push_human_mention(
+        "agy",
+        "ice spell on vfx-ice",
+        vec![],
+        Some("vfx-ice".into()),
+    );
+    play.attention_mut()
+        .update_mention(
+            Some(m_ice.id),
+            Some(MentionStatus::Working),
+            Some("agy"),
+            Some("working: writing kernels/ice_magic.ent"),
+            None,
+            20.1,
+        )
+        .unwrap();
+
+    let mut insp = Inspector::default();
+    insp.open_tab(InspectorTab::Session);
+    insp.set_session_universe(Some("main".into()));
+    insp.push_protocol_event_in(
+        "trial",
+        "@agy",
+        "commit kernels/fireball.ent",
+        true,
+        "promoted fireball",
+        0.5,
+        Some("main".into()),
+    );
+    insp.push_protocol_event_in(
+        "trial",
+        "@agy",
+        "commit kernels/ice.ent",
+        true,
+        "promoted ice",
+        0.5,
+        Some("vfx-ice".into()),
+    );
+    insp.sync_mentions(play.attention().mentions());
+
+    let make_info = |mentions: Vec<_>| InspectorFrameInfo {
+        title: "stage".into(),
+        backend: "gpu".into(),
+        protocol: ProtocolStatus {
+            serving: true,
+            listen_addr: Some("127.0.0.1:7788".into()),
+            online_agents: vec!["agy".into()],
+            ..ProtocolStatus::default()
+        },
+        mentions,
+        host_now: 21.0,
+        ..InspectorFrameInfo::default()
+    };
+
+    // Focused on `main`: only `main`'s mention & protocol event are shown in the stream.
+    let info = make_info(play.attention().mentions().iter().cloned().collect());
+    let _ = insp.render_panel(&session, &info, 1280, 720, 2);
+    assert!(
+        insp.layout
+            .hits
+            .iter()
+            .any(|(_, t)| matches!(t, HitTarget::SelectMention(id) if *id == m_main.id)),
+        "focused `main` must display main's mention"
+    );
+    assert!(
+        !insp
+            .layout
+            .hits
+            .iter()
+            .any(|(_, t)| matches!(t, HitTarget::SelectMention(id) if *id == m_ice.id)),
+        "scoped `main` view must hide `vfx-ice`'s mention"
+    );
+
+    // Switching focus to `vfx-ice` flips SESSION to `vfx-ice` and auto-opens its live workbench.
+    session
+        .universe_checkout("vfx-ice", false)
+        .expect("focus vfx-ice");
+    insp.set_session_universe(Some("vfx-ice".into()));
+    assert_eq!(insp.selected_mention, Some(m_ice.id));
+    let _ = insp.render_panel(&session, &info, 1280, 720, 2);
+    assert!(
+        insp.layout
+            .hits
+            .iter()
+            .any(|(_, t)| matches!(t, HitTarget::SelectMention(id) if *id == m_ice.id)),
+        "focused `vfx-ice` must display vfx-ice's mention"
+    );
+    assert!(
+        !insp
+            .layout
+            .hits
+            .iter()
+            .any(|(_, t)| matches!(t, HitTarget::SelectMention(id) if *id == m_main.id)),
+        "scoped `vfx-ice` view must hide `main`'s mention"
+    );
+
+    // Clicking the toolbar scope pill toggles to `[all]` and reveals both universes together.
+    let scope_rect = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| matches!(t, HitTarget::ToggleSessionScope).then_some(*r))
+        .expect("multi-universe SESSION toolbar must render scope toggle pill");
+    assert_eq!(
+        insp.on_mouse_button(
+            (scope_rect.x + 4) as f64,
+            (scope_rect.y + 4) as f64,
+            true,
+            InspectorMouseButton::Left,
+            &mut session,
+            &info.protocol,
+        ),
+        InspectorAction::Consumed
+    );
+    let _ = insp.render_panel(&session, &info, 1280, 720, 2);
+    assert!(
+        insp.layout
+            .hits
+            .iter()
+            .any(|(_, t)| matches!(t, HitTarget::SelectMention(id) if *id == m_main.id))
+            && insp
+                .layout
+                .hits
+                .iter()
+                .any(|(_, t)| matches!(t, HitTarget::SelectMention(id) if *id == m_ice.id)),
+        "`[all]` scope must show both `main` and `vfx-ice` mentions"
+    );
+}

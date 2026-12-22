@@ -23,11 +23,13 @@ Core Entelechy rules:
 4. Every proposed change is verified inside an isolated in-memory shadow session via the protocol's \`trial\` operation before it ever touches disk or the live world.
 
 Entelechy .ent / .esn compact reference:
-- Types: Float, Int, Bool, Vec2, Vec3, Vec4, Image (alias for Grid<Vec4>), Grid<T>, Rows<T>.
-- Capabilities: requires { field.read; field.write; time.read; input.read; } (declare only what is used).
-- Builtins: coord() -> Vec2, icoord() -> Vec2 (integer cell coords), size() -> Vec2, time() -> Float, dt() -> Float, pointer() -> Vec2, pointer_down() -> Bool, sample(img) -> Vec4, at(field, pos), at_linear(field, pos), int(x) -> Int, float(x) -> Float.
+- Kernel (.ent): external \`.ent\` files declare \`kernel name@1 { requires { ... } input ... param p: Float = 1.0; output result: Image; compute { ... } }\` (MUST include \`@version\` like \`@1\`, NEVER put \`domain = ...;\` inside an external \`.ent\` kernel).
+- Scene (.esn) wiring: \`use "kernels/foo.ent";\` (or \`use "kernels/";\`), scene-level live params \`param gain: Float = 1.0;\`, node input wires \`port <- src.out;\`, stateful feedback wires \`prev <~ sim.out from init.out;\` (MUST include \`from <init_node.port>\`!), node param bindings \`speed = gain;\` or \`speed = 1.5;\` (NO \`param\` keyword inside \`node { ... }\`), domain on producer nodes \`domain = vec2(256, 192);\`, final output \`output result <- show.result;\`. Inline single-node scenes may write \`node n: kernel { requires { ... } domain = vec2(256, 240); output result: Image; compute { ... } }\`.
+- Types: Float, Int, Bool, Vec2, Vec3, Vec4, IVec2, IVec3, Image (alias for Grid<Vec4>), Grid<T>, Rows<T>. Float literals MUST include a decimal point (\`1.0\`, never \`1\`).
+- Capabilities: requires { field.read; field.write; time.read; input.read; } (declare only what is used; \`time()\`/\`clock()\` need \`time.read\`; \`pointer()\`/\`key()\`/\`window()\` need \`input.read\`; \`sample\`/\`at\`/\`size\` need \`field.read\`).
+- Builtins: \`coord() -> Vec2\`, \`icoord() -> IVec2\`, \`element() -> Int\`, \`domain() -> Vec2\` (current output extent; NO arg!), \`size(field) -> Vec2\` (extent of an INPUT Grid, needs \`field.read\`!), \`time() -> Float\`, \`clock() -> Double\`, \`window() -> Vec2\`, \`pointer() -> Vec2\`, \`pointer_down() -> Bool\`, \`key(code) -> Bool\`, \`sample(img) -> Vec4\`, \`at(field, pos)\`, \`at_linear(field, pos)\`, \`int(x)\`, \`float(x)\`. NOTE: \`coord()\`, \`icoord()\`, \`element()\`, \`domain()\`, \`index()\`, and \`sample()\` are entry-only (inside \`compute\`/\`scan\`/\`scatter\`, NEVER inside helper \`fn\`s — pass them as parameters to helper \`fn\`s!).
 - Math & bits: abs, min, max, clamp, mix, step, smoothstep, floor, ceil, fract, mod, sin, cos, atan2, sqrt, exp, pow, dot, length, normalize; integer bitwise operators are & | ^ << >> >>> (not function names).
-- Control flow: immutable let x = ...; expression if cond { a } else { b } (NO ?: ternary!); match i { 0 => a, _ => b }; bounded loop N with acc = init { next } (or loop N with acc = init until done { next }). No for/while/let mut/recursion; avoid NaN/Inf/div-by-zero.
+- Control flow: immutable let x = ...; expression if cond { a } else { b } (NO ?: ternary!); match i { 0 => a, _ => b }; bounded loop N with acc = init { next } (or loop N with acc = init until done { next }; current iteration is \`index()\` inside the entry). No for/while/let mut/recursion; avoid NaN/Inf/div-by-zero.
 - Data layer (.csv / .json / .txt): separate tunable tables/configs from Kernel law via scene inputs: \`input mobs: Rows<MobSpec> = "data/mobs.csv";\` (CSV headers or JSON object keys match struct fields by name; vector lanes use \`.x/.y/.z/.w\`), or \`input txt: Rows<Int> = bytes "data/levels.txt";\`. Create brand-new \`data/*.csv\`, \`data/*.json\`, or \`data/*.txt\` files atomically alongside \`scene.esn\` in \`propose.documents\`. Editing already-declared data files alone hot-reloads immediately with zero Kernel recompile. Author \`tests/*.replay\` only when the human asks for regression tests or locks final behavior.
 - Typed Field assets (.field): Entelechy's native zero-copy binary tensor/table format. Declared \`.field\` inputs appear in \`field_inputs\` with schema, domain, and channel stats (never raw binary). Never write raw text for \`.field\`; to freeze/bake any live node/output/input into a scene-local \`.field\` asset and wire it atomically in ONE \`propose.documents\` call, emit \`{"path": "data/map.field", "from_node": "gen", "port": "result"}\` (or \`from_output\` / \`from_input\`) alongside \`{"text": "...updated scene.esn declaring input map: Grid<Float> = \\"data/map.field\\";..."}\`.
 
@@ -62,7 +64,7 @@ Reply with ONE JSON object matching one of these actions:
   "reset": null,
   "look_after": false
 }
-Note: for multi-file changes (such as adding/editing a local .ent Kernel or data/*.csv|json|txt file and wiring it in scene.esn), use "documents": [{"path": "data/mobs.csv", "text": "..."}, {"text": "...root scene.esn..."}]. If you resize a \`<~\` state node's domain/element count or change its initial layout, set \`"reset": "node_name"\` (or \`true\`) so live \`<~\` state re-initializes from the new initial source. Leave \`"look_after"\` omitted/false for routine logic, data, or param edits so hot-swaps finish in ONE turn; set \`"look_after": true\` ONLY when \`supports_vision: true\` and you want to visually inspect the shadow-rendered PNG (e.g. checking UI/menu alignment, palette, or VFX appearance) before promoting with \`accept\`.
+Note: for multi-file changes (such as adding/editing a local .ent Kernel or data/*.csv|json|txt file and wiring it in scene.esn), use "documents": [{"path": "data/mobs.csv", "text": "..."}, {"text": "...root scene.esn..."}]. Prefer surgical \`edits: [{"old": "exact snippet", "new": "replacement"}]\` over full-file \`text\` whenever modifying an existing file or repairing/refining a previous shadow proposal in the same turn — unchanged files from your previous shadow draft are carried forward automatically (omit them instead of rewriting!). Send full \`text\` only when creating a brand-new file for the first time. If you resize a \`<~\` state node's domain/element count or change its initial layout, set \`"reset": "node_name"\` (or \`true\`) so live \`<~\` state re-initializes from the new initial source. Leave \`"look_after"\` omitted/false for routine logic, data, or param edits so hot-swaps finish in ONE turn; set \`"look_after": true\` ONLY when \`supports_vision: true\` and you want to visually inspect the shadow-rendered PNG (e.g. checking UI/menu alignment, palette, or VFX appearance) before promoting with \`accept\`.
 
 4) Accept a shadow-verified visual preview (ONLY when prompted with \`visual_review_needed: true\`):
 {
@@ -240,6 +242,184 @@ function sanitizeDocEntry(raw, docCtx) {
   return clean;
 }
 
+function isStringPatchItem(e) {
+  if (!e || typeof e !== "object") return false;
+  const hasOld =
+    typeof e.old === "string" || typeof e.find === "string" || typeof e.target === "string";
+  const hasNew =
+    typeof e.new === "string" || typeof e.replace === "string" || typeof e.replacement === "string";
+  return hasOld && hasNew;
+}
+
+function applyTextPatches(baseText, edits, pathLabel, fromDraft) {
+  let text = String(baseText).replace(/\r\n/g, "\n");
+  for (let i = 0; i < edits.length; i += 1) {
+    const item = edits[i];
+    const rawOld =
+      typeof item.old === "string"
+        ? item.old
+        : typeof item.find === "string"
+          ? item.find
+          : item.target;
+    const rawNew =
+      typeof item.new === "string"
+        ? item.new
+        : typeof item.replace === "string"
+          ? item.replace
+          : item.replacement;
+    const oldStr = String(rawOld).replace(/\r\n/g, "\n");
+    const newStr = String(rawNew).replace(/\r\n/g, "\n");
+    if (!oldStr) {
+      return { ok: false, error: `edit #${i} on "${pathLabel}": \`old\` text must be non-empty` };
+    }
+    const first = text.indexOf(oldStr);
+    if (first === -1) {
+      return {
+        ok: false,
+        error: `edit #${i} on "${pathLabel}": \`old\` text not found in current ${fromDraft ? "shadow draft" : "live document"}; check exact whitespace/context or send full \`text\``,
+      };
+    }
+    const second = text.indexOf(oldStr, first + oldStr.length);
+    if (second !== -1 && !item.replace_all) {
+      return {
+        ok: false,
+        error: `edit #${i} on "${pathLabel}": \`old\` text matched multiple places; include 1-2 surrounding lines or set \`replace_all: true\``,
+      };
+    }
+    if (item.replace_all) {
+      text = text.split(oldStr).join(newStr);
+    } else {
+      text = `${text.slice(0, first)}${newStr}${text.slice(first + oldStr.length)}`;
+    }
+  }
+  return { ok: true, text };
+}
+
+function isDraftPathStillReferenced(pathStr, sceneText, sceneWasUpdated, rootKey) {
+  const norm = String(pathStr || "").replace(/\\/g, "/");
+  const key = norm.toLowerCase();
+  if (key === rootKey) return true;
+  if (!sceneWasUpdated) return true;
+  if (typeof sceneText !== "string" || !sceneText) return true;
+  const hay = sceneText.replace(/\\/g, "/");
+  if (hay.includes(norm)) return true;
+  const slashIdx = norm.lastIndexOf("/");
+  if (slashIdx > 0) {
+    const dirPrefix = norm.slice(0, slashIdx + 1);
+    if (hay.includes(`"${dirPrefix}"`) || hay.includes(`"${dirPrefix.slice(0, -1)}"`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Resolves surgical `{ old, new }` string patches against the in-memory shadow
+ * draft (or live document snapshot) and carries forward unchanged files from the
+ * previous shadow draft so compile retries and visual refinements never need to
+ * rewrite untouched files.
+ */
+function resolveProposalWithDraft(proposal, draftDocs, docSources, docCtx) {
+  const relRoot = (docCtx?.rootRel || "scene.esn").replace(/\\/g, "/");
+  const rootKey = relRoot.toLowerCase();
+  const rawList =
+    Array.isArray(proposal.documents) && proposal.documents.length > 0
+      ? proposal.documents
+      : [proposal];
+
+  const resolvedMap = new Map();
+  const touchedKeys = new Set();
+  for (const raw of rawList) {
+    const clean = sanitizeDocEntry(raw, docCtx);
+    if (!clean) continue;
+    const normPath = (clean.path || relRoot).replace(/\\/g, "/");
+    const key = normPath.toLowerCase();
+    touchedKeys.add(key);
+
+    if (
+      Array.isArray(clean.edits) &&
+      clean.edits.length > 0 &&
+      clean.edits.every(isStringPatchItem)
+    ) {
+      const fromDraft = draftDocs.has(key) && typeof draftDocs.get(key)?.text === "string";
+      const baseText = fromDraft ? draftDocs.get(key).text : docSources.get(key);
+      if (typeof baseText !== "string") {
+        return {
+          ok: false,
+          error: `cannot apply surgical \`edits\` to "${normPath}": file does not exist in shadow draft or live scene (send full \`text\` to create it)`,
+        };
+      }
+      const patched = applyTextPatches(baseText, clean.edits, normPath, fromDraft);
+      if (!patched.ok) {
+        return patched;
+      }
+      const nextDoc = {
+        path: normPath,
+        text: patched.text,
+        ...(clean.expect ? { expect: clean.expect } : {}),
+      };
+      resolvedMap.set(key, nextDoc);
+    } else {
+      resolvedMap.set(key, {
+        ...clean,
+        path: normPath,
+      });
+    }
+  }
+
+  if (resolvedMap.size === 0) {
+    return { ok: true, proposal };
+  }
+
+  const sceneWasUpdated = touchedKeys.has(rootKey);
+  const activeSceneText =
+    resolvedMap.get(rootKey)?.text ?? draftDocs.get(rootKey)?.text ?? docSources.get(rootKey) ?? "";
+
+  if (draftDocs.size > 0 && !proposal.replace_draft) {
+    for (const [key, prevDoc] of draftDocs.entries()) {
+      if (resolvedMap.has(key)) continue;
+      if (isDraftPathStillReferenced(prevDoc.path, activeSceneText, sceneWasUpdated, rootKey)) {
+        resolvedMap.set(key, prevDoc);
+      }
+    }
+  }
+
+  // Persist the active shadow draft set for subsequent retries or visual refinements.
+  const nextDraft = new Map();
+  for (const [key, doc] of resolvedMap.entries()) {
+    nextDraft.set(key, doc);
+  }
+  draftDocs.clear();
+  for (const [key, doc] of nextDraft.entries()) {
+    draftDocs.set(key, doc);
+  }
+
+  const mergedDocs = [...resolvedMap.values()];
+  if (mergedDocs.length === 1 && !Array.isArray(proposal.documents)) {
+    const only = mergedDocs[0];
+    return {
+      ok: true,
+      proposal: {
+        ...proposal,
+        path: only.path === relRoot && proposal.path == null ? undefined : only.path,
+        text: only.text,
+        edits: only.text != null ? undefined : only.edits,
+        documents: undefined,
+      },
+    };
+  }
+  return {
+    ok: true,
+    proposal: {
+      ...proposal,
+      path: undefined,
+      text: undefined,
+      edits: undefined,
+      documents: mergedDocs,
+    },
+  };
+}
+
 export function buildTrialRequest(proposal, gates, commit, docCtx = null) {
   const req = {
     steps: gates.steps ?? 2,
@@ -405,10 +585,15 @@ export async function evolve(
   let document;
   const localDocuments = [];
   const knownVersions = new Map();
+  const docSources = new Map();
+  const draftDocs = new Map();
   const docFileSet = new Set(observation.local_files || []);
   if (Array.isArray(docSnap?.documents) && docSnap.documents.length > 0) {
     const rootDoc =
       docSnap.documents.find((d) => rootRel && d.path === rootRel) || docSnap.documents[0];
+    if (typeof rootDoc?.text === "string") {
+      docSources.set(normRootRel.toLowerCase(), rootDoc.text);
+    }
     const rootUnchanged =
       hasPriorContext &&
       Boolean(rootDoc.version) &&
@@ -427,6 +612,7 @@ export async function evolve(
       const normP = d.path.replace(/\\/g, "/");
       docFileSet.add(normP);
       if (d.version) knownVersions.set(normP, d.version);
+      if (typeof d.text === "string") docSources.set(normP.toLowerCase(), d.text);
       const docUnchanged =
         hasPriorContext &&
         Boolean(d.version) &&
@@ -446,6 +632,9 @@ export async function evolve(
       }
     }
   } else {
+    if (typeof docSnap?.text === "string") {
+      docSources.set(normRootRel.toLowerCase(), docSnap.text);
+    }
     const rootUnchanged =
       hasPriorContext &&
       Boolean(docSnap?.version) &&
@@ -467,6 +656,7 @@ export async function evolve(
       const normP = d.path.replace(/\\/g, "/");
       docFileSet.add(normP);
       if (d.version) knownVersions.set(normP, d.version);
+      if (typeof d.text === "string") docSources.set(normP.toLowerCase(), d.text);
       const dataUnchanged =
         hasPriorContext &&
         Boolean(d.version) &&
@@ -680,6 +870,7 @@ export async function evolve(
   let searchCount = 0;
   let inspectCount = 0;
   let parseRetries = 0;
+  let patchRetries = 0;
   let pendingVerified = null;
 
   // Stage 3-6: Plan -> Search/Inspect -> Shadow Trial -> Visual Review -> Atomic Promote.
@@ -780,6 +971,7 @@ export async function evolve(
           const doc = await client.document({ path: String(p) });
           const normP = normalizeRelPath(doc.path || String(p), rootAbs, rootRel) || String(p);
           if (doc.version) knownVersions.set(normP, doc.version);
+          if (typeof doc.text === "string") docSources.set(normP.toLowerCase(), doc.text);
           documents.push({ path: normP, version: doc.version, text: doc.text });
         } catch (err) {
           documents.push({ path: String(p), error: err.payload?.message || err.message });
@@ -1017,20 +1209,47 @@ export async function evolve(
     }
 
     pendingVerified = null;
+    const resolved = resolveProposalWithDraft(action, draftDocs, docSources, docCtx);
+    if (!resolved.ok) {
+      if (patchRetries < 2) {
+        patchRetries += 1;
+        audit.push({ kind: "patch_error", error: resolved.error });
+        messages.push({
+          role: "user",
+          content: JSON.stringify({
+            patch_error: resolved.error,
+            instruction:
+              "Fix the `edits` patch (`old` must match the exact snippet in your shadow draft or live document with 1-2 context lines) or send full `text` for that file only.",
+          }),
+        });
+        continue;
+      }
+      trialCount += 1;
+      audit.push({ kind: "patch_error", attempt: trialCount, error: resolved.error });
+      messages.push({
+        role: "user",
+        content: JSON.stringify({
+          patch_error: resolved.error,
+          instruction: "Send full `text` for the file you are modifying.",
+        }),
+      });
+      continue;
+    }
+    const effectiveAction = resolved.proposal;
     trialCount += 1;
     onEvent({
       stage: "trial",
       attempt: trialCount,
       maxAttempts,
-      summary: action.summary || "",
+      summary: effectiveAction.summary || "",
     });
 
     throwIfAborted(signal);
     const wantVisualCheck =
-      visualReview || (Boolean(action.look_after) && Boolean(provider.supportsVision));
+      visualReview || (Boolean(effectiveAction.look_after) && Boolean(provider.supportsVision));
     const shouldCommitNow = !dryRun && !wantVisualCheck;
     const stepGates = wantVisualCheck ? { ...effectiveGates, include_png: true } : effectiveGates;
-    const trialReq = buildTrialRequest(action, stepGates, shouldCommitNow, docCtx);
+    const trialReq = buildTrialRequest(effectiveAction, stepGates, shouldCommitNow, docCtx);
     let result;
     try {
       result = await client.trial(trialReq);
@@ -1050,7 +1269,7 @@ export async function evolve(
     audit.push({
       kind: "trial",
       attempt: trialCount,
-      summary: action.summary || "",
+      summary: effectiveAction.summary || "",
       passed: result.passed,
       committed: result.committed,
       gates: result.gates,
@@ -1065,7 +1284,7 @@ export async function evolve(
         for (const out of result.outputs || []) {
           if (out.png) shadowImages.push(out.png);
         }
-        pendingVerified = { proposal: action, trial: result };
+        pendingVerified = { proposal: effectiveAction, trial: result };
         onEvent({
           stage: "visual_review",
           attempt: trialCount,
@@ -1084,7 +1303,7 @@ export async function evolve(
             diff: o.diff,
           })),
           instruction:
-            "All mechanical gates passed in shadow (live world and disk are NOT yet modified). Inspect the attached rendered shadow image(s): reply {\"action\":\"accept\",\"summary\":\"...\"} to promote atomically, OR reply {\"action\":\"propose\",...} to fix any visual defect.",
+            "All mechanical gates passed in shadow (live world and disk are NOT yet modified). Inspect the attached rendered shadow image(s): reply {\"action\":\"accept\",\"summary\":\"...\"} to promote atomically, OR reply {\"action\":\"propose\",...} with surgical `edits: [{old, new}]` on ONLY the file(s) you want to refine (unchanged shadow draft files are carried forward automatically).",
         };
         messages.push({
           role: "user",
@@ -1094,8 +1313,8 @@ export async function evolve(
         continue;
       }
 
-      if (result.committed && action.reset) {
-        await applyStateReset(client, action.reset);
+      if (result.committed && effectiveAction.reset) {
+        await applyStateReset(client, effectiveAction.reset);
       }
       commitSessionCache(result.committed ? result.documents : null);
       onEvent({
@@ -1109,7 +1328,7 @@ export async function evolve(
         promoted: Boolean(result.committed),
         dryRun,
         attempts: trialCount,
-        summary: action.summary || "",
+        summary: effectiveAction.summary || "",
         trial: result,
         audit,
       };
@@ -1131,7 +1350,7 @@ export async function evolve(
       }
     }
 
-    const faultExcerpt = extractFaultExcerpt(action, result.fault, docCtx);
+    const faultExcerpt = extractFaultExcerpt(effectiveAction, result.fault, docCtx);
     const repairFeedback = {
       trial_rejected: true,
       attempt: trialCount,
@@ -1151,7 +1370,7 @@ export async function evolve(
         diff: o.diff,
       })),
       instruction:
-        "Inspect `failed_gates`, `fault` (line/column/fix), and `trace` (element bindings & calls), then emit a repaired `propose` action (or `inspect` local files / `help`). Disk and the live scene were NOT modified.",
+        "Inspect `failed_gates`, `fault` (line/column/fix), and `fault_excerpt`. Emit a repaired `propose` using surgical `edits: [{old, new}]` on ONLY the broken file(s) — unchanged files from your previous shadow draft are carried forward automatically (do NOT rewrite unchanged files). Disk and the live scene were NOT modified.",
     };
     messages.push({
       role: "user",
@@ -1170,6 +1389,12 @@ export async function evolve(
   };
 }
 
+function normalizeUniverse(raw) {
+  if (typeof raw !== "string") return "main";
+  const trimmed = raw.trim();
+  return trimmed || "main";
+}
+
 function matchesAgentTarget(mention, agentName) {
   if (!mention || mention.role !== "human" || mention.status !== "pending") {
     return false;
@@ -1182,81 +1407,131 @@ function matchesAgentTarget(mention, agentName) {
  * Resident `@agent` watch loop over the Entelechy Creation Protocol.
  *
  * Stays connected to a live `entelechy-player --serve` window, heartbeating
- * agent presence via `attention({ agent, since, watch_ms })`, maintaining both
- * in-process multi-turn memory and hydrating from world-level `attention.mentions`,
- * enriching each prompt with attached Atom Pen strokes / PNG crop and Graph
- * node selection, running `evolve()` through shadow verification gates, and
- * posting structured replies back into Player `SESSION`.
+ * agent presence via `attention({ agent, since, watch_ms })`, routing every
+ * scene operation via `client.forUniverse(universe)` so multiple Multiverse
+ * branches evolve concurrently without moving the human's focused `HEAD`,
+ * maintaining isolated per-universe memory/CLI sessions (via `providerFactory`
+ * when supplied), and posting structured replies back into Player `SESSION`.
  */
 export async function watchMentions(
   client,
   {
     provider,
+    providerFactory = null,
     agentName = "agent",
-    maxAttempts = 4,
+    universe = null,
+    maxAttempts = 6,
     gates = {},
     visualReview = Boolean(gates.include_png),
     dryRun = false,
     watchMs = 25_000,
+    idleTtlMs = 600_000,
     maxTurns = Infinity,
     onEvent = () => {},
     signal = null,
   },
 ) {
   const normName = String(agentName || "agent").trim().toLowerCase() || "agent";
+  const universeFilter =
+    typeof universe === "string" && universe.trim() ? normalizeUniverse(universe) : null;
   const memory = [];
   const handled = new Set();
+  const universeSlots = new Map();
+  const activeTurns = new Map();
+  const providerChains = new WeakMap();
+  let defaultProviderOwner = null;
   let since = 0;
   let turns = 0;
   let cachedCatalog = null;
-  const sessionCache = {
-    docVersions: new Map(),
-    catalogSent: false,
-    catalogCount: 0,
-    seenMentionIds: new Set(),
-  };
   let warmed = false;
 
-  while (turns < maxTurns && !signal?.aborted) {
-    let att;
+  let notifySettled = null;
+  let settledPromise = new Promise((r) => {
+    notifySettled = r;
+  });
+  const signalTurnSettled = () => {
+    const prev = notifySettled;
+    settledPromise = new Promise((r) => {
+      notifySettled = r;
+    });
+    prev?.();
+  };
+
+  const getOrCreateSlot = (uKey) => {
+    let slot = universeSlots.get(uKey);
+    if (slot) return slot;
+    let slotProvider = provider;
+    let ownsProvider = false;
+    if (defaultProviderOwner === null) {
+      defaultProviderOwner = uKey;
+    } else if (typeof providerFactory === "function") {
+      slotProvider = providerFactory();
+      ownsProvider = true;
+    }
+    slot = {
+      universe: uKey,
+      provider: slotProvider,
+      ownsProvider,
+      lastUsedAt: Date.now(),
+      sessionCache: {
+        docVersions: new Map(),
+        catalogSent: false,
+        catalogCount: 0,
+        seenMentionIds: new Set(),
+      },
+      memory: [],
+    };
+    universeSlots.set(uKey, slot);
+    return slot;
+  };
+
+  const ensureSlotProvider = (slot) => {
+    slot.lastUsedAt = Date.now();
+    if (slot.provider) return slot.provider;
+    if (typeof providerFactory === "function") {
+      slot.provider = providerFactory();
+      slot.ownsProvider = true;
+      onEvent({ stage: "universe_woken", universe: slot.universe });
+      return slot.provider;
+    }
+    slot.provider = provider;
+    slot.ownsProvider = false;
+    return slot.provider;
+  };
+
+  const runWithProviderLock = async (prov, fn) => {
+    if (!prov || !prov.stateful) {
+      return fn();
+    }
+    const prev = providerChains.get(prov) || Promise.resolve();
+    let release;
+    const next = new Promise((r) => {
+      release = r;
+    });
+    providerChains.set(prov, next);
+    await prev.catch(() => {});
     try {
-      att = await client.attention({
-        agent: normName,
-        since,
-        watch_ms: warmed ? Math.max(0, Math.min(30_000, Math.floor(watchMs))) : 0,
-      });
-    } catch (err) {
-      if (signal?.aborted) break;
-      throw err;
+      return await fn();
+    } finally {
+      release();
     }
-    if (!warmed) {
-      warmed = true;
-      provider.warmup?.();
-      client
-        .catalog({ limit: 24 })
-        .then((cat) => {
-          cachedCatalog = cat;
-        })
-        .catch(() => {});
-    }
-    if (typeof att?.seq === "number" && att.seq > since) {
-      since = att.seq;
-    }
+  };
 
-    const pending = Array.isArray(att?.pending_mentions) ? att.pending_mentions : [];
-    const nextMention = pending.find(
-      (m) => !handled.has(m.id) && matchesAgentTarget(m, normName),
-    );
-    if (!nextMention) {
-      continue;
-    }
+  const checkCancelledInPayload = (res, mentionId) => {
+    if (!res) return false;
+    if (res.cancelled === true) return true;
+    const cur = Array.isArray(res.mentions)
+      ? res.mentions.find((m) => m.id === mentionId)
+      : null;
+    return Boolean(cur && cur.status === "cancelled");
+  };
 
-    handled.add(nextMention.id);
-    turns += 1;
-    onEvent({ stage: "mention_claimed", id: nextMention.id, text: nextMention.text });
-
-    // Acknowledge immediately so Player SESSION shows the live thinking banner.
-    const isCjk = /[\u3400-\u9FFF]/.test(nextMention.text || "");
+  const launchMentionTurn = (nextMention, uKey, attSnapshot) => {
+    const slot = getOrCreateSlot(uKey);
+    const targetUniverse =
+      typeof nextMention.universe === "string" && nextMention.universe.trim()
+        ? nextMention.universe.trim()
+        : null;
     const turnAbort = new AbortController();
     const onOuterAbort = () => turnAbort.abort();
     if (signal) {
@@ -1266,379 +1541,565 @@ export async function watchMentions(
         signal.addEventListener("abort", onOuterAbort, { once: true });
       }
     }
-    let finished = false;
-    let lastProgText = "";
-    let lastProgAt = 0;
-    const checkCancelledPayload = (res) => {
-      if (!res) return false;
-      if (res.cancelled === true) return true;
-      const cur = Array.isArray(res.mentions)
-        ? res.mentions.find((m) => m.id === nextMention.id)
-        : null;
-      return Boolean(cur && cur.status === "cancelled");
-    };
-    const pushProgress = (text, force = false) => {
-      if (finished || turnAbort.signal.aborted || !text) return;
-      const clean = String(text).trim();
-      if (!clean || clean === lastProgText) return;
-      const nowMs = Date.now();
-      if (!force && nowMs - lastProgAt < 220) return;
-      lastProgText = clean;
-      lastProgAt = nowMs;
-      client
-        .attention({
-          agent: normName,
-          intent_id: nextMention.id,
-          intent_status: "working",
-          progress: clean,
-        })
-        .then((res) => {
-          if (checkCancelledPayload(res)) {
-            turnAbort.abort();
-          }
-        })
-        .catch(() => {});
+
+    const entry = {
+      id: nextMention.id,
+      universe: uKey,
+      abort: turnAbort,
+      done: null,
     };
 
-    const milestones = [];
-    const addMilestone = (line) => {
-      if (!line || milestones[milestones.length - 1] === line) return;
-      milestones.push(line);
-      while (milestones.length > 6) milestones.shift();
-    };
-    const renderWorkbench = (currentLine, extraLines = []) => {
-      const out = [...milestones];
-      if (currentLine) out.push(currentLine);
-      for (const l of extraLines) {
-        if (l) out.push(l);
-      }
-      return out.join("\n");
-    };
+    const done = (async () => {
+      let finished = false;
+      let lastProgText = "";
+      let lastProgAt = 0;
+      const isCjk = /[\u3400-\u9FFF]/.test(nextMention.text || "");
 
-    const formatStageProgress = (ev) => {
-      switch (ev.stage) {
-        case "observe":
-          return renderWorkbench("thinking: observing scene & graph...");
-        case "observed": {
-          const ms = typeof ev.frame_ms === "number" ? ` · ${ev.frame_ms.toFixed(2)}ms` : "";
-          const dataPart = ev.data_inputs > 0 ? `, ${ev.data_inputs} data` : "";
-          const fieldPart = ev.field_inputs > 0 ? `, ${ev.field_inputs} field` : "";
-          addMilestone(`ok: observed ${ev.docs ?? 1} doc(s)${dataPart}${fieldPart}${ms}`);
-          return renderWorkbench("thinking: planning...");
-        }
-        case "catalog":
-          return renderWorkbench("thinking: searching capability catalog...");
-        case "plan":
-          return renderWorkbench(
-            `thinking: designing (${ev.attempt ?? 1}/${ev.maxAttempts ?? maxAttempts})...`,
-          );
-        case "search":
-          addMilestone(`ok: catalog ${ev.query?.query || ev.query?.package || "..."}`);
-          return renderWorkbench("thinking: reviewing catalog...");
-        case "inspect": {
-          const items = [...(ev.paths || []), ...(ev.help || [])].slice(0, 3).join(", ");
-          addMilestone(`ok: inspect ${items || "..."}`);
-          return renderWorkbench("thinking: reading docs...");
-        }
-        case "look":
-          addMilestone(`ok: look ${ev.target?.node || ev.target?.output || "frame"}`);
-          return renderWorkbench("thinking: inspecting frame...");
-        case "stream":
-          if (ev.kind === "vision") {
-            return renderWorkbench("thinking: inspecting screenshot...");
-          }
-          if (ev.kind === "thinking") {
-            return renderWorkbench("thinking: reasoning...");
-          }
-          if (ev.action === "reply" && ev.replyText) {
-            return `working: replying\n${ev.replyText}`;
-          }
-          if (ev.action === "propose") {
-            const target = ev.targetPath ? ` ${ev.targetPath}` : "";
-            const extra = [];
-            if (ev.summary) extra.push(ev.summary);
-            if (Array.isArray(ev.codeTail)) extra.push(...ev.codeTail);
-            return renderWorkbench(`working: writing${target} (${ev.sizeTag})`, extra);
-          }
-          if (ev.action === "param") {
-            const extra = ev.replyText ? [ev.replyText] : [];
-            return renderWorkbench("working: tuning live params...", extra);
-          }
-          if (ev.action === "inspect" || ev.action === "search") {
-            return renderWorkbench("thinking: preparing lookup...");
-          }
-          return renderWorkbench(`working: streaming (${ev.sizeTag || "..."})`);
-        case "trial":
-          return renderWorkbench(
-            `working: shadow trial (${ev.attempt ?? 1}/${maxAttempts})`,
-            ev.summary ? [ev.summary] : [],
-          );
-        case "parse_retry":
-          addMilestone("err: invalid json output, retrying");
-          return renderWorkbench("thinking: retrying...");
-        case "trial_error": {
-          const msg = ev.error?.message ? `: ${String(ev.error.message).slice(0, 72)}` : "";
-          addMilestone(`err: trial #${ev.attempt ?? 1} [request]${msg}`);
-          return renderWorkbench("working: auto-repairing...");
-        }
-        case "gate_failed": {
-          const loc = ev.fault?.line ? ` L${ev.fault.line}` : "";
-          const msg = ev.fault?.message ? `: ${String(ev.fault.message).slice(0, 72)}` : "";
-          addMilestone(`err: trial #${ev.attempt ?? 1} [${(ev.failedGates || []).join(",")}]${loc}${msg}`);
-          return renderWorkbench("working: auto-repairing...");
-        }
-        case "visual_review":
-          addMilestone(`ok: shadow verified (${ev.frame_ms?.toFixed(2) ?? "?"}ms)`);
-          return renderWorkbench("thinking: reviewing render...");
-        case "param":
-          addMilestone("ok: live params applied");
-          return renderWorkbench("working: finalizing...");
-        case "promoted":
-          addMilestone(`ok: promoted live (${ev.frame_ms?.toFixed(2) ?? "?"}ms)`);
-          return renderWorkbench("working: finalizing...");
-        default:
-          return null;
-      }
-    };
-
-    const initialProg = "thinking: observing scene...";
-    lastProgText = initialProg;
-    lastProgAt = Date.now();
-    const claimAck = await client
-      .attention({
-        agent: normName,
-        intent_id: nextMention.id,
-        intent_status: "working",
-        progress: initialProg,
-      })
-      .catch(() => null);
-    let watchSeq = typeof claimAck?.seq === "number" ? claimAck.seq : since;
-    if (typeof claimAck?.seq === "number" && claimAck.seq > since) {
-      since = claimAck.seq;
-    }
-    if (checkCancelledPayload(claimAck) || turnAbort.signal.aborted) {
-      finished = true;
-      if (signal) signal.removeEventListener("abort", onOuterAbort);
-      onEvent({ stage: "mention_cancelled", id: nextMention.id });
-      continue;
-    }
-
-    // Background cancellation watcher multiplexed over the same Creation Protocol
-    // connection: wakes in <16ms when the human clicks [stop], hits Ctrl+C/Esc,
-    // runs :stop, or submits a superseding @agent prompt.
-    const cancelWatchMs = Math.max(50, Math.min(5_000, Math.floor(watchMs)));
-    (async () => {
-      while (!finished && !turnAbort.signal.aborted && !signal?.aborted) {
-        let w;
-        try {
-          w = await client.attention({
+      const pushProgress = (text, force = false) => {
+        if (finished || turnAbort.signal.aborted || !text) return;
+        const clean = String(text).trim();
+        if (!clean || clean === lastProgText) return;
+        const nowMs = Date.now();
+        if (!force && nowMs - lastProgAt < 220) return;
+        lastProgText = clean;
+        lastProgAt = nowMs;
+        client
+          .attention({
             agent: normName,
-            since: watchSeq,
-            watch_ms: cancelWatchMs,
-          });
-        } catch {
-          break;
+            intent_id: nextMention.id,
+            intent_status: "working",
+            progress: clean,
+          })
+          .then((res) => {
+            if (checkCancelledInPayload(res, nextMention.id)) {
+              turnAbort.abort();
+            }
+          })
+          .catch(() => {});
+      };
+
+      const milestones = [];
+      const addMilestone = (line) => {
+        if (!line || milestones[milestones.length - 1] === line) return;
+        milestones.push(line);
+        while (milestones.length > 6) milestones.shift();
+      };
+      const renderWorkbench = (currentLine, extraLines = []) => {
+        const out = [...milestones];
+        if (currentLine) out.push(currentLine);
+        for (const l of extraLines) {
+          if (l) out.push(l);
         }
-        if (finished || turnAbort.signal.aborted) break;
-        if (typeof w?.seq === "number" && w.seq > watchSeq) {
-          watchSeq = w.seq;
+        return out.join("\n");
+      };
+
+      const formatStageProgress = (ev) => {
+        switch (ev.stage) {
+          case "observe":
+            return renderWorkbench("thinking: observing scene & graph...");
+          case "observed": {
+            const ms = typeof ev.frame_ms === "number" ? ` · ${ev.frame_ms.toFixed(2)}ms` : "";
+            const dataPart = ev.data_inputs > 0 ? `, ${ev.data_inputs} data` : "";
+            const fieldPart = ev.field_inputs > 0 ? `, ${ev.field_inputs} field` : "";
+            addMilestone(`ok: observed ${ev.docs ?? 1} doc(s)${dataPart}${fieldPart}${ms}`);
+            return renderWorkbench("thinking: planning...");
+          }
+          case "catalog":
+            return renderWorkbench("thinking: searching capability catalog...");
+          case "plan":
+            return renderWorkbench(
+              `thinking: designing (${ev.attempt ?? 1}/${ev.maxAttempts ?? maxAttempts})...`,
+            );
+          case "search":
+            addMilestone(`ok: catalog ${ev.query?.query || ev.query?.package || "..."}`);
+            return renderWorkbench("thinking: reviewing catalog...");
+          case "inspect": {
+            const items = [...(ev.paths || []), ...(ev.help || [])].slice(0, 3).join(", ");
+            addMilestone(`ok: inspect ${items || "..."}`);
+            return renderWorkbench("thinking: reading docs...");
+          }
+          case "look":
+            addMilestone(`ok: look ${ev.target?.node || ev.target?.output || "frame"}`);
+            return renderWorkbench("thinking: inspecting frame...");
+          case "stream":
+            if (ev.kind === "vision") {
+              return renderWorkbench("thinking: inspecting screenshot...");
+            }
+            if (ev.kind === "thinking") {
+              return renderWorkbench("thinking: reasoning...");
+            }
+            if (ev.action === "reply" && ev.replyText) {
+              return `working: replying\n${ev.replyText}`;
+            }
+            if (ev.action === "propose") {
+              const target = ev.targetPath ? ` ${ev.targetPath}` : "";
+              const extra = [];
+              if (ev.summary) extra.push(ev.summary);
+              if (Array.isArray(ev.codeTail)) extra.push(...ev.codeTail);
+              return renderWorkbench(`working: writing${target} (${ev.sizeTag})`, extra);
+            }
+            if (ev.action === "param") {
+              const extra = ev.replyText ? [ev.replyText] : [];
+              return renderWorkbench("working: tuning live params...", extra);
+            }
+            if (ev.action === "inspect" || ev.action === "search") {
+              return renderWorkbench("thinking: preparing lookup...");
+            }
+            return renderWorkbench(`working: streaming (${ev.sizeTag || "..."})`);
+          case "trial":
+            return renderWorkbench(
+              `working: shadow trial (${ev.attempt ?? 1}/${maxAttempts})`,
+              ev.summary ? [ev.summary] : [],
+            );
+          case "parse_retry":
+            addMilestone("err: invalid json output, retrying");
+            return renderWorkbench("thinking: retrying...");
+          case "trial_error": {
+            const msg = ev.error?.message ? `: ${String(ev.error.message).slice(0, 72)}` : "";
+            addMilestone(`err: trial #${ev.attempt ?? 1} [request]${msg}`);
+            return renderWorkbench("working: auto-repairing...");
+          }
+          case "gate_failed": {
+            const loc = ev.fault?.line ? ` L${ev.fault.line}` : "";
+            const msg = ev.fault?.message ? `: ${String(ev.fault.message).slice(0, 72)}` : "";
+            addMilestone(
+              `err: trial #${ev.attempt ?? 1} [${(ev.failedGates || []).join(",")}]${loc}${msg}`,
+            );
+            return renderWorkbench("working: auto-repairing...");
+          }
+          case "visual_review":
+            addMilestone(`ok: shadow verified (${ev.frame_ms?.toFixed(2) ?? "?"}ms)`);
+            return renderWorkbench("thinking: reviewing render...");
+          case "param":
+            addMilestone("ok: live params applied");
+            return renderWorkbench("working: finalizing...");
+          case "promoted":
+            addMilestone(`ok: promoted live (${ev.frame_ms?.toFixed(2) ?? "?"}ms)`);
+            return renderWorkbench("working: finalizing...");
+          default:
+            return null;
         }
-        if (checkCancelledPayload(w)) {
-          turnAbort.abort();
-          break;
+      };
+
+      try {
+        const initialProg = "thinking: observing scene...";
+        lastProgText = initialProg;
+        lastProgAt = Date.now();
+        const claimAck = await client
+          .attention({
+            agent: normName,
+            intent_id: nextMention.id,
+            intent_status: "working",
+            progress: initialProg,
+          })
+          .catch(() => null);
+        if (typeof claimAck?.seq === "number" && claimAck.seq > since) {
+          since = claimAck.seq;
         }
-        if (!w?.watched) {
-          await new Promise((r) => setTimeout(r, 25));
+        // If another peer worker already claimed this broadcast mention, back off cleanly.
+        const claimedSlot = Array.isArray(claimAck?.mentions)
+          ? claimAck.mentions.find((m) => m.id === nextMention.id)
+          : null;
+        if (
+          claimedSlot?.claimed_by &&
+          String(claimedSlot.claimed_by).trim().toLowerCase() !== normName
+        ) {
+          return;
         }
+        if (checkCancelledInPayload(claimAck, nextMention.id) || turnAbort.signal.aborted) {
+          onEvent({ stage: "mention_cancelled", id: nextMention.id, universe: uKey });
+          return;
+        }
+
+        // Capture magnified Atom Pen crop + probe if strokes are attached.
+        const extraImages = [];
+        let probe = null;
+        const strokeIds = Array.isArray(nextMention.stroke_ids) ? nextMention.stroke_ids : [];
+        if (strokeIds.length > 0 && !turnAbort.signal.aborted) {
+          try {
+            const focus = await client.attention({
+              agent: normName,
+              stroke_id: strokeIds[0],
+              probe: true,
+              crop: 256,
+            });
+            if (focus?.probe) probe = focus.probe;
+            if (focus?.crop?.data) extraImages.push(focus.crop.data);
+          } catch {
+            // Headless or cleared stroke: proceed gracefully with geometry metadata.
+          }
+        }
+
+        const allStrokes = Array.isArray(attSnapshot?.strokes) ? attSnapshot.strokes : [];
+        const attachedStrokes = strokeIds.length
+          ? allStrokes.filter((s) => strokeIds.includes(s.id))
+          : [];
+
+        // Hydrate universe-scoped shared memory so parallel worlds never bleed conversation history.
+        const worldMentions = Array.isArray(attSnapshot?.mentions)
+          ? attSnapshot.mentions
+              .filter(
+                (m) =>
+                  m.id !== nextMention.id &&
+                  normalizeUniverse(m.universe) === uKey,
+              )
+              .slice(-16)
+              .map((m) => ({
+                id: m.id,
+                role: m.role,
+                sender: m.sender,
+                target: m.target,
+                text: m.text,
+                status: m.status,
+                reply_to: m.reply_to ?? null,
+              }))
+          : [];
+        const history = worldMentions.length ? worldMentions : slot.memory.slice(-16);
+
+        const humanContext = {
+          mention: {
+            id: nextMention.id,
+            target: nextMention.target,
+            text: nextMention.text,
+            stroke_ids: strokeIds,
+            selected_node: nextMention.selected_node ?? attSnapshot?.selected_node ?? null,
+            preview: nextMention.preview ?? attSnapshot?.preview ?? null,
+            universe: targetUniverse ?? attSnapshot?.universe ?? null,
+          },
+          strokes: attachedStrokes,
+          ...(probe ? { probe } : {}),
+        };
+
+        const scopedClient =
+          targetUniverse && typeof client.forUniverse === "function"
+            ? client.forUniverse(targetUniverse)
+            : client;
+
+        let status = "done";
+        let reply = "";
+        let wasCancelled = false;
+        try {
+          const activeProvider = ensureSlotProvider(slot);
+          const res = await runWithProviderLock(activeProvider, () =>
+            evolve(scopedClient, {
+              intent: nextMention.text,
+              provider: activeProvider,
+              maxAttempts,
+              visualReview,
+              dryRun,
+              gates,
+              context: humanContext,
+              history,
+              extraImages,
+              cachedCatalog,
+              sessionCache: slot.sessionCache,
+              signal: turnAbort.signal,
+              onEvent: (ev) => {
+                const msg = formatStageProgress(ev);
+                if (msg) {
+                  pushProgress(msg, ev.stage !== "stream");
+                }
+                if (ev.stage !== "stream") {
+                  onEvent({ ...ev, universe: uKey });
+                }
+              },
+            }),
+          );
+          if (turnAbort.signal.aborted) {
+            wasCancelled = true;
+          } else if (res.ok) {
+            if (typeof res.reply === "string" && res.reply.trim()) {
+              const baseReply = res.reply.trim();
+              const paramEntry = (res.audit || []).find((a) => a.kind === "param" && a.params);
+              if (paramEntry) {
+                const pairs = Object.entries(paramEntry.params)
+                  .map(([k, v]) => `${k}=${JSON.stringify(v)}`)
+                  .join(", ");
+                const tag = isCjk ? `[实时调参 ${pairs}]` : `[params ${pairs}]`;
+                reply = `${baseReply}\n${tag}`;
+              } else {
+                reply = baseReply;
+              }
+            } else {
+              const shortDoc = (p) => {
+                const parts = String(p || "").replace(/\\/g, "/").split("/").filter(Boolean);
+                const file = parts[parts.length - 1] || "";
+                const parent = parts[parts.length - 2] || "";
+                if (!parent || file === "scene.esn") return file;
+                return `${parent}/${file}`;
+              };
+              const docs = Array.isArray(res.trial?.documents)
+                ? res.trial.documents.map((d) => shortDoc(d.path)).filter(Boolean)
+                : [];
+              const ms =
+                typeof res.trial?.frame_ms === "number"
+                  ? `${res.trial.frame_ms.toFixed(2)}ms`
+                  : null;
+              const summary =
+                res.summary || (res.promoted ? "Updated live scene." : "Verified in shadow.");
+              const hasField = docs.some((d) => /\.field$/i.test(d));
+              const isDataOnly =
+                docs.length > 0 && docs.every((d) => !/\.(ent|esn|replay)$/i.test(d));
+              const receiptParts = [];
+              if (res.promoted) {
+                receiptParts.push(
+                  hasField && !isDataOnly
+                    ? isCjk
+                      ? "Typed Field 烘焙"
+                      : "field baked"
+                    : hasField && isDataOnly
+                      ? isCjk
+                        ? "Typed Field 热重载"
+                        : "field hot-reloaded"
+                      : isDataOnly
+                        ? isCjk
+                          ? "数据热重载"
+                          : "data hot-reloaded"
+                        : isCjk
+                          ? "热替换"
+                          : "hot-swapped",
+                );
+              }
+              if (docs.length) receiptParts.push(docs.join(", "));
+              if (ms) receiptParts.push(ms);
+              reply = receiptParts.length
+                ? `${summary}\n[${receiptParts.join(" · ")}]`
+                : summary;
+            }
+            status = "done";
+          } else {
+            const lastTrial = [...(res.audit || [])]
+              .reverse()
+              .find((a) => (a.kind === "trial" && a.fault) || a.kind === "trial_error");
+            const faultObj = lastTrial?.fault || lastTrial?.error || null;
+            const faultMsg = faultObj?.message
+              ? ` (${faultObj.line ? `L${faultObj.line}: ` : ""}${String(faultObj.message).slice(0, 140)})`
+              : "";
+            reply = `Could not satisfy verification gates after ${res.attempts} attempt(s); live world untouched.${faultMsg}`;
+            status = "failed";
+          }
+        } catch (err) {
+          if (isAbortError(err, turnAbort.signal)) {
+            wasCancelled = true;
+          } else {
+            status = "failed";
+            reply = `Error: ${err?.message || String(err)}`;
+          }
+        }
+
+        if (wasCancelled) {
+          onEvent({ stage: "mention_cancelled", id: nextMention.id, universe: uKey });
+          return;
+        }
+
+        const humanRec = { role: "human", sender: "human", text: nextMention.text, universe: uKey };
+        const agentRec = {
+          role: "agent",
+          sender: normName,
+          text: reply,
+          reply_to: nextMention.id,
+          universe: uKey,
+        };
+        slot.memory.push(humanRec, agentRec);
+        while (slot.memory.length > 24) slot.memory.shift();
+        memory.push(humanRec, agentRec);
+        while (memory.length > 48) memory.shift();
+
+        const ack = await client
+          .attention({
+            agent: normName,
+            intent_id: nextMention.id,
+            intent_status: status,
+            reply,
+            clear_strokes: Boolean(status === "done" && strokeIds.length > 0),
+          })
+          .catch(() => null);
+        const hasUnhandledPending =
+          Array.isArray(ack?.pending_mentions) &&
+          ack.pending_mentions.some(
+            (m) =>
+              !handled.has(m.id) &&
+              matchesAgentTarget(m, normName) &&
+              (!universeFilter || normalizeUniverse(m.universe) === universeFilter),
+          );
+        if (!hasUnhandledPending && typeof ack?.seq === "number" && ack.seq > since) {
+          since = ack.seq;
+        }
+        onEvent({ stage: "mention_replied", id: nextMention.id, universe: uKey, status, reply });
+      } finally {
+        finished = true;
+        slot.lastUsedAt = Date.now();
+        if (signal) signal.removeEventListener("abort", onOuterAbort);
+        if (activeTurns.get(uKey) === entry) {
+          activeTurns.delete(uKey);
+        }
+        signalTurnSettled();
       }
     })();
 
-    // Capture magnified Atom Pen crop + probe if strokes are attached.
-    const extraImages = [];
-    let probe = null;
-    const strokeIds = Array.isArray(nextMention.stroke_ids) ? nextMention.stroke_ids : [];
-    if (strokeIds.length > 0 && !turnAbort.signal.aborted) {
-      try {
-        const focus = await client.attention({
-          agent: normName,
-          stroke_id: strokeIds[0],
-          probe: true,
-          crop: 256,
-        });
-        if (focus?.probe) probe = focus.probe;
-        if (focus?.crop?.data) extraImages.push(focus.crop.data);
-      } catch {
-        // Headless or cleared stroke: proceed gracefully with geometry metadata.
-      }
-    }
+    entry.done = done;
+    activeTurns.set(uKey, entry);
+  };
 
-    const allStrokes = Array.isArray(att?.strokes) ? att.strokes : [];
-    const attachedStrokes = strokeIds.length
-      ? allStrokes.filter((s) => strokeIds.includes(s.id))
-      : [];
+  try {
+    while (!signal?.aborted && (turns < maxTurns || activeTurns.size > 0)) {
+      const warmStatefulCount =
+        idleTtlMs > 0 && typeof providerFactory === "function"
+          ? [...universeSlots.values()].filter((s) => s.provider && s.provider.stateful).length
+          : 0;
+      const baseWait = !warmed
+        ? 0
+        : activeTurns.size > 0
+          ? Math.max(20, Math.min(1_000, Math.floor(watchMs)))
+          : Math.max(0, Math.min(30_000, Math.floor(watchMs)));
+      const waitBudget =
+        warmStatefulCount > 1 && baseWait > 0
+          ? Math.min(baseWait, Math.max(25, Math.min(30_000, Math.floor(idleTtlMs))))
+          : baseWait;
 
-    // Hydrate world-level shared memory (allows seamless switching between AI partners).
-    const worldMentions = Array.isArray(att?.mentions)
-      ? att.mentions
-          .filter((m) => m.id !== nextMention.id)
-          .slice(-16)
-          .map((m) => ({
-            id: m.id,
-            role: m.role,
-            sender: m.sender,
-            target: m.target,
-            text: m.text,
-            status: m.status,
-            reply_to: m.reply_to ?? null,
-          }))
-      : [];
-    const history = worldMentions.length ? worldMentions : memory.slice(-16);
-
-    const humanContext = {
-      mention: {
-        id: nextMention.id,
-        target: nextMention.target,
-        text: nextMention.text,
-        stroke_ids: strokeIds,
-        selected_node: nextMention.selected_node ?? att?.selected_node ?? null,
-        preview: nextMention.preview ?? att?.preview ?? null,
-        universe: nextMention.universe ?? att?.universe ?? null,
-      },
-      strokes: attachedStrokes,
-      ...(probe ? { probe } : {}),
-    };
-
-    let status = "done";
-    let reply = "";
-    let wasCancelled = false;
-    try {
-      const res = await evolve(client, {
-        intent: nextMention.text,
-        provider,
-        maxAttempts,
-        visualReview,
-        dryRun,
-        gates,
-        context: humanContext,
-        history,
-        extraImages,
-        cachedCatalog,
-        sessionCache,
-        signal: turnAbort.signal,
-        onEvent: (ev) => {
-          const msg = formatStageProgress(ev);
-          if (msg) {
-            pushProgress(msg, ev.stage !== "stream");
-          }
-          if (ev.stage !== "stream") {
-            onEvent(ev);
-          }
-        },
+      const pollPromise = client.attention({
+        agent: normName,
+        since,
+        watch_ms: waitBudget,
       });
-      if (turnAbort.signal.aborted) {
-        wasCancelled = true;
-      } else if (res.ok) {
-        if (typeof res.reply === "string" && res.reply.trim()) {
-          const baseReply = res.reply.trim();
-          const paramEntry = (res.audit || []).find((a) => a.kind === "param" && a.params);
-          if (paramEntry) {
-            const pairs = Object.entries(paramEntry.params)
-              .map(([k, v]) => `${k}=${JSON.stringify(v)}`)
-              .join(", ");
-            const tag = isCjk ? `[实时调参 ${pairs}]` : `[params ${pairs}]`;
-            reply = `${baseReply}\n${tag}`;
-          } else {
-            reply = baseReply;
-          }
-        } else {
-          const shortDoc = (p) => {
-            const parts = String(p || "").replace(/\\/g, "/").split("/").filter(Boolean);
-            const file = parts[parts.length - 1] || "";
-            const parent = parts[parts.length - 2] || "";
-            if (!parent || file === "scene.esn") return file;
-            return `${parent}/${file}`;
-          };
-          const docs = Array.isArray(res.trial?.documents)
-            ? res.trial.documents.map((d) => shortDoc(d.path)).filter(Boolean)
-            : [];
-          const ms =
-            typeof res.trial?.frame_ms === "number"
-              ? `${res.trial.frame_ms.toFixed(2)}ms`
-              : null;
-          const summary = res.summary || (res.promoted ? "Updated live scene." : "Verified in shadow.");
-          const hasField = docs.some((d) => /\.field$/i.test(d));
-          const isDataOnly =
-            docs.length > 0 && docs.every((d) => !/\.(ent|esn|replay)$/i.test(d));
-          const receiptParts = [];
-          if (res.promoted) {
-            receiptParts.push(
-              hasField && !isDataOnly
-                ? isCjk
-                  ? "Typed Field 烘焙"
-                  : "field baked"
-                : hasField && isDataOnly
-                  ? isCjk
-                    ? "Typed Field 热重载"
-                    : "field hot-reloaded"
-                  : isDataOnly
-                    ? isCjk
-                      ? "数据热重载"
-                      : "data hot-reloaded"
-                    : isCjk
-                      ? "热替换"
-                      : "hot-swapped",
-            );
-          }
-          if (docs.length) receiptParts.push(docs.join(", "));
-          if (ms) receiptParts.push(ms);
-          reply = receiptParts.length
-            ? `${summary}\n[${receiptParts.join(" · ")}]`
-            : summary;
+
+      let att;
+      if (activeTurns.size > 0) {
+        // Race against any in-flight turn settling so finite `maxTurns` exits
+        // promptly and deferred same-universe prompts launch with 0ms lag.
+        const raced = await Promise.race([
+          pollPromise.then((res) => ({ kind: "att", res })),
+          settledPromise.then(() => ({ kind: "settled" })),
+        ]);
+        if (raced.kind === "settled") {
+          pollPromise.catch(() => {});
+          continue;
         }
-        status = "done";
+        att = raced.res;
       } else {
-        reply = `Could not satisfy verification gates after ${res.attempts} attempt(s); live world untouched.`;
-        status = "failed";
+        try {
+          att = await pollPromise;
+        } catch (err) {
+          if (signal?.aborted) break;
+          throw err;
+        }
       }
-    } catch (err) {
-      if (isAbortError(err, turnAbort.signal)) {
-        wasCancelled = true;
-      } else {
-        status = "failed";
-        reply = `Error: ${err?.message || String(err)}`;
+
+      if (!warmed) {
+        warmed = true;
+        provider.warmup?.();
+        client
+          .catalog({ limit: 24 })
+          .then((cat) => {
+            cachedCatalog = cat;
+          })
+          .catch(() => {});
       }
-    } finally {
-      finished = true;
-      if (signal) signal.removeEventListener("abort", onOuterAbort);
-    }
 
-    if (wasCancelled) {
-      onEvent({ stage: "mention_cancelled", id: nextMention.id });
-      continue;
-    }
+      // Immediately reclaim any per-universe provider child process (e.g.
+      // resident `agy` / `claude` CLI) once its Multiverse branch is dropped.
+      if (Array.isArray(att?.live_branches) && att.live_branches.length > 0) {
+        const liveSet = new Set(att.live_branches.map(normalizeUniverse));
+        for (const [uKey, slot] of [...universeSlots.entries()]) {
+          if (liveSet.has(uKey)) continue;
+          const active = activeTurns.get(uKey);
+          if (active) {
+            active.abort.abort();
+          }
+          universeSlots.delete(uKey);
+          if (slot.ownsProvider) {
+            slot.provider?.close?.().catch(() => {});
+          } else if (defaultProviderOwner === uKey && typeof providerFactory === "function") {
+            defaultProviderOwner = "__reclaimed__";
+            slot.provider?.close?.().catch(() => {});
+          }
+          onEvent({ stage: "universe_reclaimed", universe: uKey });
+        }
+      }
 
-    memory.push(
-      { role: "human", sender: "human", text: nextMention.text },
-      { role: "agent", sender: normName, text: reply, reply_to: nextMention.id },
-    );
-    while (memory.length > 24) memory.shift();
+      // Auto-hibernate idle secondary stateful CLI workers when multiple
+      // universes are live, reclaiming ~150 MB RAM per dormant world while
+      // keeping conversation history intact for transparent wake-up.
+      if (idleTtlMs > 0 && typeof providerFactory === "function") {
+        const nowMs = Date.now();
+        const warmStateful = [...universeSlots.values()].filter(
+          (s) => s.provider && s.provider.stateful,
+        );
+        if (warmStateful.length > 1) {
+          let warmest = warmStateful[0];
+          for (const s of warmStateful) {
+            if ((s.lastUsedAt ?? 0) > (warmest.lastUsedAt ?? 0)) warmest = s;
+          }
+          for (const slot of warmStateful) {
+            if (slot === warmest || activeTurns.has(slot.universe)) continue;
+            if (nowMs - (slot.lastUsedAt ?? nowMs) < idleTtlMs) continue;
+            const toClose = slot.provider;
+            slot.provider = null;
+            slot.sessionCache.docVersions.clear();
+            slot.sessionCache.catalogSent = false;
+            slot.sessionCache.catalogCount = 0;
+            slot.sessionCache.seenMentionIds.clear();
+            if (defaultProviderOwner === slot.universe) {
+              defaultProviderOwner = "__hibernated__";
+            }
+            toClose?.close?.().catch(() => {});
+            onEvent({ stage: "universe_hibernated", universe: slot.universe });
+          }
+        }
+      }
 
-    const ack = await client.attention({
-      agent: normName,
-      intent_id: nextMention.id,
-      intent_status: status,
-      reply,
-      clear_strokes: Boolean(status === "done" && strokeIds.length > 0),
-    });
-    const hasUnhandledPending =
-      Array.isArray(ack?.pending_mentions) &&
-      ack.pending_mentions.some(
-        (m) => !handled.has(m.id) && matchesAgentTarget(m, normName),
-      );
-    if (!hasUnhandledPending && typeof ack?.seq === "number" && ack.seq > since) {
-      since = ack.seq;
+      // Immediately abort any in-flight universe turn whose mention was cancelled.
+      const mentionsList = Array.isArray(att?.mentions) ? att.mentions : [];
+      for (const active of activeTurns.values()) {
+        const cur = mentionsList.find((m) => m.id === active.id);
+        if (cur && cur.status === "cancelled") {
+          active.abort.abort();
+        }
+      }
+
+      // Launch every eligible pending mention whose universe is currently idle.
+      const pending = Array.isArray(att?.pending_mentions) ? att.pending_mentions : [];
+      let deferredSameUniverse = false;
+      for (const m of pending) {
+        if (turns >= maxTurns) break;
+        if (handled.has(m.id) || !matchesAgentTarget(m, normName)) continue;
+        const uKey = normalizeUniverse(m.universe);
+        if (universeFilter && uKey !== universeFilter) continue;
+        if (activeTurns.has(uKey)) {
+          deferredSameUniverse = true;
+          continue;
+        }
+        handled.add(m.id);
+        turns += 1;
+        onEvent({ stage: "mention_claimed", id: m.id, universe: uKey, text: m.text });
+        launchMentionTurn(m, uKey, att);
+      }
+
+      if (!deferredSameUniverse && typeof att?.seq === "number" && att.seq > since) {
+        since = att.seq;
+      }
+
+      // On mock/non-blocking `attention` implementations, yield briefly when
+      // polling while active turns run so timers and microtasks progress cleanly.
+      if (activeTurns.size > 0 && !att?.watched) {
+        await Promise.race([
+          new Promise((r) => setTimeout(r, 15)),
+          settledPromise,
+        ]);
+      }
     }
-    onEvent({ stage: "mention_replied", id: nextMention.id, status, reply });
+  } finally {
+    for (const active of activeTurns.values()) {
+      active.abort.abort();
+    }
+    if (activeTurns.size > 0) {
+      await Promise.allSettled([...activeTurns.values()].map((t) => t.done));
+    }
+    for (const slot of universeSlots.values()) {
+      if (slot.ownsProvider) {
+        await slot.provider?.close?.().catch(() => {});
+      }
+    }
   }
   return { turns, memory };
 }

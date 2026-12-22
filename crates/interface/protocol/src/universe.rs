@@ -390,6 +390,21 @@ pub(crate) fn universe(session: &mut Session, request: &Request) -> Result<Json,
                 "universe": summary_json(&summary),
             }))
         }
+        "adopt" => {
+            let from = request
+                .get("from")
+                .and_then(Json::as_str)
+                .or_else(|| request.get("target").and_then(Json::as_str))
+                .ok_or_else(|| failure("`adopt` requires `from` (source branch name)"))?;
+            let path = request.get("path").and_then(Json::as_str);
+            let adopted = session.universe_adopt(from, path).map_err(failure)?;
+            Ok(json!({
+                "action": "adopt",
+                "from": adopted.from_branch,
+                "into": adopted.into_branch,
+                "copied": adopted.copied,
+            }))
+        }
         "drop" => {
             let target = request
                 .get("target")
@@ -400,7 +415,7 @@ pub(crate) fn universe(session: &mut Session, request: &Request) -> Result<Json,
             Ok(drop_json(&dropped))
         }
         other => Err(failure(format!(
-            "unknown universe action `{other}`; expected one of status, tree, commit, fork, spawn, checkout, step, diff, merge, drop, stage, save, sleep"
+            "unknown universe action `{other}`; expected one of status, tree, commit, fork, spawn, checkout, step, diff, merge, adopt, drop, stage, save, sleep"
         ))),
     }
 }

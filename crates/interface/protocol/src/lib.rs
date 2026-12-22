@@ -117,11 +117,20 @@ fn respond_parsed(session: &mut Session, parsed: &Result<(Json, Json), Json>) ->
 /// The operations that run or read the scene.
 const RUNS_THE_SCENE: [&str; 6] = ["evaluate", "read", "write", "trace", "grad", "universe"];
 
+fn mutates_documents(request: &Request) -> bool {
+    match request.op() {
+        "compose" | "publish" => true,
+        "trial" => request.get("commit").and_then(Json::as_bool) == Some(true),
+        _ => false,
+    }
+}
+
 /// Handles one request by the function for the operation it names.
 ///
 /// When the request carries `"universe": "<branch>"`, executes the operation
 /// inside that branch's isolated workspace (auto-isolating forked branches on
-/// `compose`) and restores `HEAD` atomically before returning.
+/// `compose`, `publish`, or committing `trial`) and restores `HEAD` atomically
+/// before returning.
 pub fn handle(session: &mut Session, request: &Json) -> Result<Json, Json> {
     ops::check(request)?;
     let target_universe = request
@@ -129,15 +138,13 @@ pub fn handle(session: &mut Session, request: &Json) -> Result<Json, Json> {
         .and_then(Json::as_str)
         .map(str::to_owned);
     let request = Request::new(request)?;
+    let mutates = mutates_documents(&request);
     if let Some(branch) = target_universe {
-        let isolate_for_compose = request.op() == "compose";
         return session
-            .with_universe(&branch, isolate_for_compose, |scoped| {
-                handle_inner(scoped, &request)
-            })
+            .with_universe(&branch, mutates, |scoped| handle_inner(scoped, &request))
             .map_err(wire::failure)?;
     }
-    let head_to_isolate = (request.op() == "compose")
+    let head_to_isolate = mutates
         .then(|| {
             session
                 .multiverse_head()
@@ -4841,6 +4848,79 @@ output result <- pic.result;
     }
 
     #[test]
+    fn scoped_trial_commit_auto_isolates_forked_universe_without_moving_head() {
+        let dir =
+            std::env::temp_dir().join(format!("entelechy_scoped_trial_iso_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let scene_path = dir.join("scene.esn");
+        std::fs::write(
+            &scene_path,
+            "node draw: kernel {\n  requires { field.write; }\n  output result: Image;\n  domain = vec2(2, 2);\n  compute { return vec4(1.0, 0.0, 0.0, 1.0); }\n}\noutput result <- draw.result;\n",
+        )
+        .unwrap();
+
+        let mut session = Session::open(&scene_path, None, 1_048_576);
+        let _ = session.sync();
+
+        let forked = handle(
+            &mut session,
+            &json!({ "op": "universe", "action": "fork", "name": "exp" }),
+        )
+        .unwrap();
+        assert_eq!(forked["branch"], "exp");
+
+        // Commit a `trial` targeted exclusively at `"exp"` while HEAD stays on `"main"`.
+        let committed = handle(
+            &mut session,
+            &json!({
+                "op": "trial",
+                "universe": "exp",
+                "commit": true,
+                "steps": 1,
+                "text": "node draw: kernel {\n  requires { field.write; }\n  output result: Image;\n  domain = vec2(2, 2);\n  compute { return vec4(0.0, 1.0, 0.0, 1.0); }\n}\noutput result <- draw.result;\n"
+            }),
+        )
+        .unwrap();
+        assert_eq!(committed["passed"], true);
+        assert_eq!(committed["committed"], true);
+
+        // HEAD must remain on `main` with its original red law completely intact.
+        let st = handle(
+            &mut session,
+            &json!({ "op": "universe", "action": "status" }),
+        )
+        .unwrap();
+        assert_eq!(st["head"]["branch"], "main");
+        let main_doc = handle(
+            &mut session,
+            &json!({ "op": "document", "universe": "main" }),
+        )
+        .unwrap();
+        let exp_doc = handle(
+            &mut session,
+            &json!({ "op": "document", "universe": "exp" }),
+        )
+        .unwrap();
+        assert!(
+            main_doc["text"]
+                .as_str()
+                .unwrap()
+                .contains("vec4(1.0, 0.0, 0.0, 1.0)"),
+            "main document must remain isolated from forked trial commit"
+        );
+        assert!(
+            exp_doc["text"]
+                .as_str()
+                .unwrap()
+                .contains("vec4(0.0, 1.0, 0.0, 1.0)"),
+            "exp document must reflect committed scoped trial"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn status_reports_pq_capsule_provenance_without_panicking_on_bundled_session() {
         use entelechy_session::Store;
         use entelechy_session::capsule::SandboxPolicy;
@@ -6028,6 +6108,115 @@ output result <- view.result;
             (forked_r - base_r).abs() < 1e-5,
             "forked capsule .field render mismatch ({forked_r} vs {base_r})"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn universe_adopt_copies_sibling_kernels_and_data_without_touching_head_scene() {
+        let dir =
+            std::env::temp_dir().join(format!("entelechy-protocol-adopt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let main_scene = "\
+node base: kernel {
+    requires { field.write; }
+    output result: Image;
+    domain = vec2(8, 8);
+    compute { return vec4(0.1, 0.2, 0.3, 1.0); }
+}
+output result <- base.result;
+";
+        let scene_path = dir.join("scene.esn");
+        std::fs::write(&scene_path, main_scene).unwrap();
+
+        let mut session = Session::open(&scene_path, None, 1_048_576);
+        let _ = session.sync_settled();
+
+        // Spawn a sibling RAM universe `fx` owning a reusable `.ent` Kernel and data file.
+        let glow_ent = "\
+kernel fx.glow@1 {
+    requires { field.write; }
+    output result: Image;
+    compute { return vec4(0.9, 0.4, 0.1, 1.0); }
+}
+";
+        let fx_scene = "\
+use \"kernels/glow.ent\";
+node g: fx.glow@1 { domain = vec2(8, 8); }
+output result <- g.result;
+";
+        let spawned = handle(
+            &mut session,
+            &json!({
+                "op": "universe",
+                "action": "spawn",
+                "name": "fx",
+                "text": fx_scene,
+                "documents": [
+                    { "path": "kernels/glow.ent", "text": glow_ent },
+                    { "path": "data/palette.csv", "text": "r,g,b\n0.9,0.4,0.1\n" }
+                ]
+            }),
+        )
+        .unwrap();
+        assert_eq!(spawned["action"], "spawn");
+
+        // Adopt only `kernels/` from `fx` into `main` (skipping `fx`'s `scene.esn`).
+        let adopted = handle(
+            &mut session,
+            &json!({
+                "op": "universe",
+                "action": "adopt",
+                "from": "fx",
+                "path": "kernels/"
+            }),
+        )
+        .unwrap();
+        assert_eq!(adopted["action"], "adopt");
+        assert_eq!(adopted["from"], "fx");
+        assert_eq!(adopted["into"], "main");
+        assert_eq!(adopted["copied"], json!(["kernels/glow.ent"]));
+
+        // `main`'s original `scene.esn` is intact, and `kernels/glow.ent` is now live in `main`.
+        assert_eq!(
+            std::fs::read_to_string(&scene_path).unwrap(),
+            main_scene,
+            "adopt must not overwrite main's scene.esn"
+        );
+        assert!(dir.join("kernels/glow.ent").exists());
+
+        // Wire the adopted Kernel in `main` and prove it compiles and evaluates cleanly.
+        let wired_main = "\
+use \"kernels/glow.ent\";
+node g: fx.glow@1 { domain = vec2(8, 8); }
+output result <- g.result;
+";
+        let composed = handle(
+            &mut session,
+            &json!({ "op": "compose", "path": "scene.esn", "text": wired_main }),
+        )
+        .unwrap();
+        assert!(composed["error"].is_null());
+        handle(&mut session, &json!({ "op": "evaluate" })).unwrap();
+        let px = handle(&mut session, &json!({ "op": "read", "format": "summary" })).unwrap();
+        let r = px["summary"][0]["mean"].as_f64().unwrap();
+        assert!(
+            (r - 0.9).abs() < 1e-4,
+            "expected adopted glow red 0.9, got {r}"
+        );
+
+        // Adopting with no path filter copies all non-root files (both kernels/ and data/).
+        let all_adopted = handle(
+            &mut session,
+            &json!({ "op": "universe", "action": "adopt", "from": "fx" }),
+        )
+        .unwrap();
+        assert_eq!(
+            all_adopted["copied"],
+            json!(["data/palette.csv", "kernels/glow.ent"])
+        );
+        assert!(dir.join("data/palette.csv").exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -70,6 +70,11 @@ const COMMANDS: &[CommandSpec] = &[
         summary: "freeze a live node's Typed Field output into a scene-local .field asset",
     },
     CommandSpec {
+        name: "lock",
+        usage: "lock [name]",
+        summary: "snapshot active scene, params, and live checks into tests/<name>.replay",
+    },
+    CommandSpec {
         name: "pause",
         usage: "pause",
         summary: "toggle scene clock pause (f8)",
@@ -91,8 +96,8 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "stop",
-        usage: "stop",
-        summary: "interrupt active @agent work",
+        usage: "stop [all|<universe>]",
+        summary: "interrupt active @agent work on current, named, or all universes",
     },
     CommandSpec {
         name: "inspector",
@@ -188,6 +193,11 @@ const COMMANDS: &[CommandSpec] = &[
         name: "merge",
         usage: "merge <from> [into]",
         summary: "atomically merge a winning universe into target branch",
+    },
+    CommandSpec {
+        name: "adopt",
+        usage: "adopt <from> [path|dir]",
+        summary: "copy .ent kernels or data assets from another universe into HEAD",
     },
     CommandSpec {
         name: "checkout",
@@ -319,8 +329,9 @@ pub enum CommandOutcome {
     AgentMention(ParsedMention),
     /// Inspect, restart, or stop the resident `--agent` worker process.
     AgentControl(String),
-    /// Interrupt any active (`Pending` or `Working`) `@agent` work immediately.
-    CancelAgent,
+    /// Interrupt active (`Pending` or `Working`) `@agent` work on the focused
+    /// universe (`None`), `"all"`, or a named universe branch.
+    CancelAgent(Option<String>),
     /// Toggle or switch tab on the collapsible side Inspector Drawer.
     Inspector(Option<String>),
     /// Execute a raw JSON Creation Protocol line (`{"op": ...}`).
@@ -815,14 +826,14 @@ impl CommandPalette {
                 self.bump();
                 CommandOutcome::AgentControl(action)
             }
-            Ok(DispatchResult::CancelAgent) => {
+            Ok(DispatchResult::CancelAgent(scope)) => {
                 self.open = false;
                 self.input.clear();
                 self.cursor = 0;
                 self.output_rows = None;
                 self.feedback = None;
                 self.bump();
-                CommandOutcome::CancelAgent
+                CommandOutcome::CancelAgent(scope)
             }
             Ok(DispatchResult::Inspector(tab)) => {
                 self.open = false;
@@ -940,9 +951,9 @@ impl CommandPalette {
                 lines: Vec::new(),
                 outcome: CommandOutcome::AgentControl(action),
             },
-            Ok(DispatchResult::CancelAgent) => ConsoleExecution {
+            Ok(DispatchResult::CancelAgent(scope)) => ConsoleExecution {
                 lines: Vec::new(),
-                outcome: CommandOutcome::CancelAgent,
+                outcome: CommandOutcome::CancelAgent(scope),
             },
             Ok(DispatchResult::Inspector(tab)) => ConsoleExecution {
                 lines: Vec::new(),
@@ -1282,8 +1293,8 @@ impl CommandPalette {
         let needle = current_arg.to_ascii_lowercase();
 
         match cmd.as_str() {
-            "focus" | "checkout" | "co" | "drop" | "rm" | "merge" | "diff" | "sleep" | "save"
-            | "step" => {
+            "focus" | "checkout" | "co" | "drop" | "rm" | "merge" | "adopt" | "diff" | "sleep"
+            | "save" | "step" => {
                 let safe_quick =
                     matches!(cmd.as_str(), "focus" | "checkout" | "co" | "sleep" | "diff");
                 let mut out = Vec::new();
@@ -1800,6 +1811,7 @@ impl CommandPalette {
             "step" => self.cmd_step(args, session),
             "diff" => self.cmd_diff(args, session),
             "merge" => self.cmd_merge(args, session),
+            "adopt" => self.cmd_adopt(args, session),
             "checkout" | "co" => self.cmd_checkout(args, session),
             "commit" => {
                 let label = (!args.is_empty()).then(|| args.join(" "));
@@ -1811,11 +1823,12 @@ impl CommandPalette {
                     sum.frame
                 )))
             }
-            "drop" | "rm" => self.cmd_drop(args, session),
+            "drop" | "rm" => self.cmd_drop(args, session, play),
             "save" => self.cmd_save(args, session),
             "param" => self.cmd_param(args, session),
             "data" => self.cmd_data(args, session),
             "bake" => self.cmd_bake(args, session),
+            "lock" => self.cmd_lock(args, session),
             "mem" | "memory" => self.cmd_mem(session),
             "open" => {
                 let path = args.join(" ");
@@ -1871,7 +1884,13 @@ impl CommandPalette {
                 }
                 Ok(DispatchResult::AgentControl(sub))
             }
-            "stop" | "cancel" => Ok(DispatchResult::CancelAgent),
+            "stop" | "cancel" => {
+                let scope = args
+                    .first()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                Ok(DispatchResult::CancelAgent(scope))
+            }
             "inspector" | "studio" | "dock" | "f12" => {
                 let target = args.first().map(|s| s.to_ascii_lowercase());
                 Ok(DispatchResult::Inspector(target))
@@ -2562,6 +2581,39 @@ impl CommandPalette {
         )))
     }
 
+    #[cfg(feature = "documents")]
+    fn cmd_adopt(&self, args: &[String], session: &mut Session) -> Result<DispatchResult, String> {
+        let Some(from) = args.first() else {
+            return Err("usage: adopt <from_branch> [path|dir]".into());
+        };
+        let filter = args.get(1).map(String::as_str);
+        let res = session.universe_adopt(from, filter)?;
+        let preview = if res.copied.len() <= 3 {
+            res.copied.join(", ")
+        } else {
+            format!(
+                "{}, +{} more",
+                res.copied[..3].join(", "),
+                res.copied.len() - 3
+            )
+        };
+        Ok(DispatchResult::Done(format!(
+            "adopted {} file(s) from {} -> {}: {preview}",
+            res.copied.len(),
+            res.from_branch,
+            res.into_branch
+        )))
+    }
+
+    #[cfg(not(feature = "documents"))]
+    fn cmd_adopt(
+        &self,
+        _args: &[String],
+        _session: &mut Session,
+    ) -> Result<DispatchResult, String> {
+        Err("`adopt` requires a live document-backed player build".into())
+    }
+
     fn cmd_checkout(
         &self,
         args: &[String],
@@ -2578,11 +2630,17 @@ impl CommandPalette {
         )))
     }
 
-    fn cmd_drop(&self, args: &[String], session: &mut Session) -> Result<DispatchResult, String> {
+    fn cmd_drop(
+        &self,
+        args: &[String],
+        session: &mut Session,
+        play: &mut Play,
+    ) -> Result<DispatchResult, String> {
         let Some(target) = args.first() else {
             return Err("usage: drop <branch>".into());
         };
         let res = session.universe_drop(target)?;
+        let _ = play.note_universe_dropped(&res.dropped_branch);
         Ok(DispatchResult::Done(format!(
             "dropped {} · freed {} nodes, {} handles",
             res.dropped_branch, res.freed_nodes, res.released_handles
@@ -2878,6 +2936,21 @@ impl CommandPalette {
         Err("`bake` requires a document-backed player build".into())
     }
 
+    #[cfg(feature = "documents")]
+    fn cmd_lock(&self, args: &[String], session: &mut Session) -> Result<DispatchResult, String> {
+        let name = args.first().map(String::as_str);
+        let res = session.lock_replay(name)?;
+        Ok(DispatchResult::Done(format!(
+            "locked {} ({} checks · {} frames · verified)",
+            res.relative, res.checks, res.frames
+        )))
+    }
+
+    #[cfg(not(feature = "documents"))]
+    fn cmd_lock(&self, _args: &[String], _session: &mut Session) -> Result<DispatchResult, String> {
+        Err("`lock` requires a document-backed player build".into())
+    }
+
     fn cmd_mem(&self, session: &mut Session) -> Result<DispatchResult, String> {
         let map = session.memory_map();
         let mut rows = vec![
@@ -3065,7 +3138,7 @@ enum DispatchResult {
     },
     StartServe(Option<String>),
     AgentControl(String),
-    CancelAgent,
+    CancelAgent(Option<String>),
     Inspector(Option<String>),
     Quit,
 }
@@ -3775,6 +3848,129 @@ output result <- pic.result;
         assert!(
             bake_sug.iter().any(|r| r.primary == "bake n data/n.field"),
             "expected bake autocomplete: {bake_sug:?}"
+        );
+    }
+
+    #[cfg(feature = "documents")]
+    #[test]
+    fn command_palette_lock_and_adopt_roundtrip() {
+        use entelechy_session::Store;
+        use std::path::Path;
+        use std::sync::Arc;
+
+        let mem = Arc::new(entelechy_session::Memory::default());
+        let root = PathBuf::from("/virtual/lock_cmd/scene.esn");
+        mem.write(
+            &root,
+            b"param gain: Float = 0.25;\n\
+              node paint: kernel {\n\
+                requires { field.write; time.read; }\n\
+                param g: Float = gain;\n\
+                output result: Image;\n\
+                domain = vec2(16, 16);\n\
+                compute { return vec4(clamp(g + 0.1 * time(), 0.0, 1.0), 0.3, 0.5, 1.0); }\n\
+              }\n\
+              output result <- paint.result;\n",
+        )
+        .unwrap();
+        let runtime = Session::runtime_for("cpu", Default::default()).unwrap();
+        let mut session =
+            Session::open_in(Arc::clone(&mem) as Arc<dyn Store>, &root, None, runtime);
+        let events = session.sync();
+        assert!(session.graph().is_some(), "lock scene failed: {events:?}");
+
+        let mut play = Play::new(|| 0.0);
+        let mut pal = CommandPalette::default();
+
+        // Override live param, then one-click `:lock smoke`.
+        let tuned = pal.execute_for_console(":param gain 0.6", &mut session, &mut play);
+        assert!(tuned.lines.iter().all(|(_, err)| !*err));
+
+        let locked = pal.execute_for_console(":lock smoke", &mut session, &mut play);
+        assert!(
+            locked.lines.iter().any(|(l, err)| !*err
+                && l.contains("locked tests/smoke.replay")
+                && l.contains("verified")),
+            "expected verified lock confirmation: {:?}",
+            locked.lines
+        );
+
+        // The locked replay lives in the active store, parses, includes the live param,
+        // and is discovered by `project_documents` (so `:save` & `:capsule` carry it).
+        let replay_path = PathBuf::from("/virtual/lock_cmd/tests/smoke.replay");
+        let text =
+            String::from_utf8(mem.read(&replay_path).expect("tests/smoke.replay written")).unwrap();
+        assert!(
+            text.contains("scene ../scene.esn"),
+            "missing scene directive:\n{text}"
+        );
+        assert!(
+            text.contains("param gain 0.6"),
+            "missing overridden param:\n{text}"
+        );
+        assert!(
+            text.contains("expect "),
+            "missing pixel/count checks:\n{text}"
+        );
+        let snap = session.project_documents(false).unwrap();
+        assert!(
+            snap.documents
+                .iter()
+                .any(|d| d.relative == "tests/smoke.replay"),
+            "project_documents must include locked replay"
+        );
+
+        // Verify replay runs cleanly from scratch via `replay::run_in`.
+        let parsed =
+            entelechy_session::replay::parse(&text, Path::new("/virtual/lock_cmd/tests")).unwrap();
+        let verify_rt = Session::runtime_for("cpu", Default::default()).unwrap();
+        let outcome = entelechy_session::replay::run_in(
+            &parsed,
+            Arc::clone(&mem) as Arc<dyn Store>,
+            verify_rt,
+        )
+        .unwrap();
+        assert!(
+            outcome.failures.is_empty(),
+            "replay failures: {:?}",
+            outcome.failures
+        );
+        assert!(
+            outcome.checks >= 2,
+            "expected multiple checks, got {}",
+            outcome.checks
+        );
+
+        // Also test `:adopt` via CommandPalette from a spawned universe with a `.ent` kernel.
+        let sum = session
+            .universe_spawn(UniverseSpawnRequest {
+                name: "lab".into(),
+                text: Some(
+                    "use \"kernels/accent.ent\";\nnode a: lab.accent@1 { domain = vec2(8, 8); }\noutput result <- a.result;\n"
+                        .into(),
+                ),
+                documents: vec![(
+                    PathBuf::from("kernels/accent.ent"),
+                    "kernel lab.accent@1 {\n  requires { field.write; }\n  output result: Image;\n  compute { return vec4(0.8, 0.2, 0.4, 1.0); }\n}\n"
+                        .into(),
+                )],
+                ..UniverseSpawnRequest::default()
+            })
+            .unwrap();
+        assert_eq!(sum.branches, vec!["lab"]);
+
+        let adopted =
+            pal.execute_for_console(":adopt lab kernels/accent.ent", &mut session, &mut play);
+        assert!(
+            adopted.lines.iter().any(|(l, err)| !*err
+                && l.contains("adopted 1 file(s) from lab -> main")
+                && l.contains("kernels/accent.ent")),
+            "expected adopt confirmation: {:?}",
+            adopted.lines
+        );
+        assert!(
+            mem.kind(Path::new("/virtual/lock_cmd/kernels/accent.ent"))
+                .is_some()
         );
     }
 }

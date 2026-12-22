@@ -8,6 +8,56 @@ use super::helpers::{
 };
 use super::{ConsoleLineKind, Inspector, InspectorAction, MAX_CMD_HISTORY};
 
+/// Whether a `SESSION` console command operates across universes/globally so
+/// its echo and output stay visible regardless of which universe is focused.
+pub(crate) fn is_global_console_command(raw: &str) -> bool {
+    let trimmed = raw.trim().trim_start_matches(':').trim();
+    if trimmed.starts_with('{') {
+        return false;
+    }
+    let head = trimmed
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        head.as_str(),
+        "spawn"
+            | "fork"
+            | "drop"
+            | "rm"
+            | "focus"
+            | "checkout"
+            | "co"
+            | "stage"
+            | "page"
+            | "layout"
+            | "pagesize"
+            | "grid"
+            | "zoom"
+            | "f2"
+            | "live"
+            | "frozen"
+            | "hold"
+            | "ls"
+            | "tree"
+            | "diff"
+            | "merge"
+            | "agent"
+            | "serve"
+            | "open"
+            | "theme"
+            | "skin"
+            | "dock"
+            | "inspector"
+            | "studio"
+            | "help"
+            | "stop"
+            | "cancel"
+            | "quit"
+    )
+}
+
 impl Inspector {
     pub(super) fn reset_cmd_selection(&mut self) {
         self.cmd_selected = 0;
@@ -39,7 +89,12 @@ impl Inspector {
             } else {
                 format!(": {line}")
             };
-            self.push_console_line(ConsoleLineKind::Prompt, echo);
+            let scope = if is_global_console_command(&line) {
+                None
+            } else {
+                self.session_universe.clone()
+            };
+            self.push_console_line_in(ConsoleLineKind::Prompt, echo, scope);
         }
         InspectorAction::SubmitCommand(line)
     }

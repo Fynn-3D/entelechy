@@ -1165,6 +1165,7 @@ struct ProtocolTap {
     detail: String,
     req_preview: String,
     touched_params: Vec<String>,
+    universe: Option<String>,
     silent_if_ok: bool,
     started_at: Instant,
     original_reply: entelechy_protocol::Reply,
@@ -1176,6 +1177,7 @@ struct ProtocolRequestSummary {
     detail: String,
     req_preview: String,
     touched_params: Vec<String>,
+    universe: Option<String>,
 }
 
 struct PendingAttentionWatch {
@@ -2036,11 +2038,19 @@ fn summarize_protocol_request_json(req: &Json) -> ProtocolRequestSummary {
         _ => String::new(),
     };
 
+    let universe = req
+        .get("universe")
+        .and_then(Json::as_str)
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(str::to_owned);
+
     ProtocolRequestSummary {
         op,
         detail,
         req_preview: preview_lines.join("\n"),
         touched_params: touched,
+        universe,
     }
 }
 
@@ -2051,6 +2061,7 @@ fn summarize_protocol_request(incoming: &entelechy_protocol::Incoming) -> Protoc
             detail: "malformed json".to_owned(),
             req_preview: String::new(),
             touched_params: Vec::new(),
+            universe: None,
         };
     };
     summarize_protocol_request_json(req)
@@ -2747,6 +2758,7 @@ fn drain_protocol_taps(runner: &mut WindowRunner<DevHooks>) {
                     let detail = runner.hooks.protocol_taps[i].detail.clone();
                     let req_preview = runner.hooks.protocol_taps[i].req_preview.clone();
                     let touched = runner.hooks.protocol_taps[i].touched_params.clone();
+                    let tap_universe = runner.hooks.protocol_taps[i].universe.clone();
                     let silent_if_ok = runner.hooks.protocol_taps[i].silent_if_ok;
                     let (ok, summary) = summarize_protocol_envelope(&op, &line, &req_preview);
                     let touched_kernels =
@@ -2757,9 +2769,15 @@ fn drain_protocol_taps(runner: &mut WindowRunner<DevHooks>) {
                         };
                     runner.hooks.protocol_taps[i].original_reply.send(line);
                     if !(silent_if_ok && ok) {
-                        runner
-                            .inspector
-                            .push_protocol_event(op, from, detail, ok, summary, elapsed_ms);
+                        runner.inspector.push_protocol_event_in(
+                            op,
+                            from,
+                            detail,
+                            ok,
+                            summary,
+                            elapsed_ms,
+                            tap_universe,
+                        );
                     }
                     if ok {
                         for name in touched {
@@ -3346,12 +3364,43 @@ impl WindowHooks for DevHooks {
                 &mut incoming.reply,
                 entelechy_protocol::Reply::Connection(tap_tx),
             );
+            let tap_universe = req_sum.universe.or_else(|| {
+                if matches!(
+                    req_sum.op.as_str(),
+                    "universe" | "open" | "catalog" | "help"
+                ) {
+                    return None;
+                }
+                if req_sum.op == "attention"
+                    && let Ok((_, req)) = incoming.parsed.as_ref()
+                    && let Some(iid) = req.get("intent_id").and_then(Json::as_u64)
+                    && let Some(u) = runner
+                        .play
+                        .attention()
+                        .mention_by_id(iid)
+                        .and_then(|m| m.universe.clone())
+                {
+                    return Some(u);
+                }
+                runner
+                    .session
+                    .stage_status()
+                    .focused_branch
+                    .or_else(|| {
+                        runner
+                            .session
+                            .multiverse_head()
+                            .and_then(|(b, ..)| b.map(str::to_owned))
+                    })
+                    .or_else(|| Some("main".to_owned()))
+            });
             runner.hooks.protocol_taps.push(ProtocolTap {
                 op: req_sum.op,
                 from: tap_from,
                 detail: req_sum.detail,
                 req_preview: req_sum.req_preview,
                 touched_params: req_sum.touched_params,
+                universe: tap_universe,
                 silent_if_ok,
                 started_at: Instant::now(),
                 original_reply,
@@ -3616,6 +3665,7 @@ impl WindowHooks for DevHooks {
                 detail: String::new(),
                 req_preview: String::new(),
                 touched_params: Vec::new(),
+                universe: None,
             });
         session.set_window(Some((view.window, view.scale)));
         let (response, _) =

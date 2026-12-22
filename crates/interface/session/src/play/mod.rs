@@ -1006,15 +1006,36 @@ impl Play {
         self.attention.mentions_revision()
     }
 
-    /// Cancels active (`Pending` or `Working`) human `@agent` mentions, waking
-    /// waiting protocol listeners immediately so in-flight AI turns abort.
+    /// Cancels active (`Pending` or `Working`) human `@agent` mentions across
+    /// all universes, waking waiting protocol listeners immediately so in-flight
+    /// AI turns abort.
     pub fn cancel_active_mentions(&mut self, target_filter: Option<&str>) -> Vec<u64> {
-        let ids = self
-            .attention
-            .cancel_active_mentions(target_filter, (self.clock)());
+        self.cancel_active_mentions_in_universe(target_filter, None)
+    }
+
+    /// Cancels active (`Pending` or `Working`) human `@agent` mentions filtered
+    /// by optional agent target and optional universe branch.
+    pub fn cancel_active_mentions_in_universe(
+        &mut self,
+        target_filter: Option<&str>,
+        universe_filter: Option<&str>,
+    ) -> Vec<u64> {
+        let ids = self.attention.cancel_active_mentions_in_universe(
+            target_filter,
+            universe_filter,
+            (self.clock)(),
+        );
         if !ids.is_empty() {
             self.resting = false;
         }
+        ids
+    }
+
+    /// Cancels any active mentions on dropped universe `branch` and wakes
+    /// waiting protocol listeners so resident workers reclaim its session.
+    pub fn note_universe_dropped(&mut self, branch: &str) -> Vec<u64> {
+        let ids = self.attention.note_universe_dropped(branch, (self.clock)());
+        self.resting = false;
         ids
     }
 

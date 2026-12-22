@@ -1069,6 +1069,472 @@ output result <- show.result;
   }
 }
 
+async function testMultiverseParallelAgentsAndScopedRouting(bin, env) {
+  const dir = mkdtempSync(join(tmpdir(), "entelechy-ai-multiverse-"));
+  const scenePath = join(dir, "scene.esn");
+  writeFileSync(scenePath, BASE_SCENE, "utf8");
+
+  const client = EntelechyClient.spawn(bin, scenePath, {
+    args: ["--backend", "cpu"],
+    env,
+  });
+
+  try {
+    await client.evaluate({ time: 0.0 });
+    // Fork an alternate universe `alt` while keeping HEAD strictly on `main`.
+    const forked = await client.request("universe", { action: "fork", name: "alt" });
+    assert.equal(forked.branch, "alt");
+
+    // Two pending @agy mentions arrive at the same time on `main` and `alt`.
+    const state = {
+      seq: 2,
+      live_branches: ["main", "alt"],
+      mentions: [
+        {
+          id: 1,
+          seq: 1,
+          role: "human",
+          sender: "human",
+          target: "agy",
+          text: "Turn main pure red",
+          status: "pending",
+          stroke_ids: [],
+          universe: "main",
+        },
+        {
+          id: 2,
+          seq: 2,
+          role: "human",
+          sender: "human",
+          target: "agy",
+          text: "Turn alt pure green",
+          status: "pending",
+          stroke_ids: [],
+          universe: "alt",
+        },
+      ],
+    };
+    const replies = [];
+    client.attention = async (fields = {}) => {
+      if (fields.intent_id != null) {
+        const m = state.mentions.find((x) => x.id === fields.intent_id);
+        if (m && fields.intent_status) m.status = fields.intent_status;
+        if (fields.reply) {
+          state.seq += 1;
+          replies.push({ id: fields.intent_id, reply: fields.reply, status: fields.intent_status });
+          state.mentions.push({
+            id: state.mentions.length + 1,
+            seq: state.seq,
+            role: "agent",
+            sender: fields.agent || "agy",
+            target: "human",
+            text: fields.reply,
+            status: "done",
+            reply_to: fields.intent_id,
+            universe: m?.universe ?? "main",
+          });
+        }
+      }
+      return {
+        window: true,
+        seq: state.seq,
+        live_branches: state.live_branches,
+        strokes: [],
+        mentions: state.mentions,
+        pending_mentions: state.mentions.filter(
+          (m) => m.role === "human" && m.status === "pending",
+        ),
+      };
+    };
+
+    // Synchronize both universe providers with a 2-party barrier to prove TRUE
+    // parallel execution across universes using separate provider instances.
+    let arrived = 0;
+    let releaseBarrier;
+    const barrier = new Promise((r) => {
+      releaseBarrier = r;
+    });
+    let createdProviders = 0;
+    let closedExtraProviders = 0;
+    let reclaimedWhileRunning = [];
+    let thirdTurnTriggered = false;
+    const baseAttention = client.attention;
+    client.attention = async (fields = {}) => {
+      const res = await baseAttention(fields);
+      if (replies.length === 2 && !thirdTurnTriggered) {
+        thirdTurnTriggered = true;
+        // Verify `alt` received pure green cleanly before dropping it.
+        const altBeforeDrop = await client.forUniverse("alt").document();
+        assert.ok(
+          altBeforeDrop.text.includes("vec4(0.0, 1.0, 0.0, 1.0)"),
+          "alt universe must hold pure green before drop",
+        );
+        // Drop `alt` while watchMentions is STILL alive, then push a 3rd turn on `main`
+        // so we prove `alt`'s provider is closed immediately on `:drop` before exit!
+        await client.request("universe", { action: "drop", target: "alt" });
+        state.live_branches = ["main"];
+        state.seq += 1;
+        state.mentions.push({
+          id: 99,
+          seq: state.seq,
+          role: "human",
+          sender: "human",
+          target: "agy",
+          text: "Confirm main still alive after dropping alt",
+          status: "pending",
+          stroke_ids: [],
+          universe: "main",
+        });
+        return {
+          ...res,
+          seq: state.seq,
+          live_branches: state.live_branches,
+          mentions: state.mentions,
+          pending_mentions: state.mentions.filter(
+            (m) => m.role === "human" && m.status === "pending",
+          ),
+        };
+      }
+      return res;
+    };
+
+    const makeConcurrentProvider = (tag) => ({
+      name: `mock-${tag}`,
+      stateful: true,
+      async complete({ messages }) {
+        const ctx = JSON.parse(messages[0].content);
+        const u = ctx.human_attention?.mention?.universe;
+        if (ctx.human_attention?.mention?.id === 99) {
+          assert.equal(
+            closedExtraProviders,
+            1,
+            "dropped `alt` provider must be reclaimed BEFORE next turn while worker is still running",
+          );
+          return { action: "reply", text: "main alive and alt reclaimed" };
+        }
+        arrived += 1;
+        if (arrived === 2) releaseBarrier();
+        await Promise.race([
+          barrier,
+          new Promise((_, reject) =>
+            setTimeout(() => reject(new Error("parallel universe barrier timed out")), 3000),
+          ),
+        ]);
+        if (u === "main") {
+          return {
+            action: "propose",
+            summary: "Painted main pure red",
+            text: BASE_SCENE.replace(
+              "vec4(coord().x / 8.0, coord().y / 8.0, 0.5, 1.0)",
+              "vec4(1.0, 0.0, 0.0, 1.0)",
+            ),
+          };
+        }
+        if (u === "alt") {
+          return {
+            action: "propose",
+            summary: "Painted alt pure green",
+            text: BASE_SCENE.replace(
+              "vec4(coord().x / 8.0, coord().y / 8.0, 0.5, 1.0)",
+              "vec4(0.0, 1.0, 0.0, 1.0)",
+            ),
+          };
+        }
+        throw new Error(`unexpected universe: ${u}`);
+      },
+      async close() {
+        closedExtraProviders += 1;
+      },
+    });
+
+    const res = await watchMentions(client, {
+      agentName: "agy",
+      maxTurns: 3,
+      watchMs: 20,
+      provider: makeConcurrentProvider("primary"),
+      providerFactory: () => {
+        createdProviders += 1;
+        return makeConcurrentProvider(`extra-${createdProviders}`);
+      },
+      onEvent: (ev) => {
+        if (ev.stage === "universe_reclaimed") reclaimedWhileRunning.push(ev.universe);
+      },
+    });
+
+    assert.equal(res.turns, 3);
+    assert.equal(arrived, 2, "both universes must execute concurrently in parallel");
+    assert.equal(createdProviders, 1, "second universe must spawn its own isolated provider");
+    assert.equal(closedExtraProviders, 1, "extra universe provider must close cleanly once on drop");
+    assert.deepEqual(reclaimedWhileRunning, ["alt"]);
+    assert.equal(replies.length, 3);
+
+    // HEAD must still be `main` holding pure red (`alt` was cleanly dropped).
+    const st = await client.request("universe", { action: "status" });
+    assert.equal(st.head.branch, "main");
+    const mainDoc = await client.forUniverse("main").document();
+    assert.ok(
+      mainDoc.text.includes("vec4(1.0, 0.0, 0.0, 1.0)"),
+      "main universe must hold pure red",
+    );
+  } finally {
+    await client.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+async function testShadowDraftSurgicalEditsAndNoFullRewrite(bin, env) {
+  const { dir, scenePath } = tempScene("surgical-draft");
+  const client = EntelechyClient.spawn(bin, scenePath, { args: ["--backend", "cpu"], env });
+
+  const kernelText = `kernel surgical.tint@1 {
+    requires { field.write; }
+    param tint: Vec3 = vec3(1.0, 0.4, 0.1);
+    output result: Image;
+    compute {
+        return vec4(tint, 1.0);
+    }
+}
+`;
+  const brokenScene = `use "kernels/tint.ent";
+node draw: surgical.tint@1 {
+    domain = vec2(8, 8);
+    tint = vec3(0.2, 0.9, 0.3);
+}
+output result <- missing_node.result;
+`;
+
+  try {
+    await client.evaluate({ time: 0.0 });
+
+    // Turn 1: Create new `kernels/tint.ent` + broken `scene.esn` -> fails compile on scene.esn.
+    // Attempt 2: Patch ONLY 1 line in `scene.esn` via surgical `edits: [{old, new}]`,
+    // COMPLETELY OMITTING `kernels/tint.ent` — runtime carries it forward from `draftDocs`!
+    const res1 = await evolve(client, {
+      intent: "Add tinted kernel with surgical retry",
+      maxAttempts: 3,
+      provider: scriptedProvider([
+        () => ({
+          action: "propose",
+          summary: "Initial multi-file draft with deliberate scene wiring typo",
+          documents: [
+            { path: "kernels/tint.ent", text: kernelText },
+            { path: "scene.esn", text: brokenScene },
+          ],
+        }),
+        (feedback) => {
+          assert.equal(feedback.trial_rejected, true);
+          assert.ok(feedback.fault_excerpt, "fault_excerpt must point at broken scene line");
+          return {
+            action: "propose",
+            summary: "Surgical 1-line fix on scene.esn without rewriting kernels/tint.ent",
+            documents: [
+              {
+                path: "scene.esn",
+                edits: [
+                  {
+                    old: "output result <- missing_node.result;",
+                    new: "output result <- draw.result;",
+                  },
+                ],
+              },
+            ],
+          };
+        },
+      ]),
+    });
+    assert.equal(res1.ok, true);
+    assert.equal(res1.promoted, true);
+    assert.equal(res1.attempts, 2);
+
+    const after1 = await client.document({ all: true });
+    const kDoc1 = after1.documents.find((d) => d.path === "kernels/tint.ent");
+    assert.ok(kDoc1 && kDoc1.text.includes("surgical.tint@1"), "carried draft kernel must commit");
+
+    // Turn 2: Surgical 1-line edit directly against the already-live `kernels/tint.ent`
+    // without touching or rewriting `scene.esn` or the whole kernel!
+    const res2 = await evolve(client, {
+      intent: "Brighten tint alpha path surgically",
+      maxAttempts: 2,
+      provider: scriptedProvider([
+        () => ({
+          action: "propose",
+          summary: "Surgical 1-line edit on live kernels/tint.ent",
+          path: "kernels/tint.ent",
+          edits: [
+            {
+              old: "return vec4(tint, 1.0);",
+              new: "return vec4(tint * 0.5, 1.0);",
+            },
+          ],
+        }),
+      ]),
+    });
+    assert.equal(res2.ok, true);
+    assert.equal(res2.promoted, true);
+    assert.equal(res2.attempts, 1);
+
+    const after2 = await client.document({ path: "kernels/tint.ent" });
+    assert.ok(
+      after2.text.includes("return vec4(tint * 0.5, 1.0);"),
+      "surgical live edit must update only the target line",
+    );
+  } finally {
+    await client.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+async function testIdleMultiUniverseHibernationAndWakeup(bin, env) {
+  const { dir, scenePath } = tempScene("hibernation");
+  const client = EntelechyClient.spawn(bin, scenePath, { args: ["--backend", "cpu"], env });
+  try {
+    await client.request("universe", { action: "spawn", name: "idle_world" });
+
+    let nextPid = 1;
+    const spawned = [];
+    const closedPids = [];
+    const seenHistoryOnWake = [];
+
+    const makeStatefulProvider = () => {
+      const pid = nextPid++;
+      spawned.push(pid);
+      return {
+        name: `fake-cli#${pid}`,
+        stateful: true,
+        async complete({ messages }) {
+          const userMsg = [...messages].reverse().find((m) => m.role === "user");
+          const payload = JSON.parse(userMsg.content);
+          if (payload.conversation_history) {
+            seenHistoryOnWake.push({ pid, history: payload.conversation_history });
+          }
+          return {
+            action: "reply",
+            text: `ack from cli#${pid}`,
+          };
+        },
+        async close() {
+          closedPids.push(pid);
+        },
+      };
+    };
+
+    const mentions = [
+      {
+        id: 1,
+        seq: 1,
+        role: "human",
+        sender: "human",
+        target: "agy",
+        universe: "idle_world",
+        text: "first prompt on idle_world",
+        status: "pending",
+        stroke_ids: [],
+      },
+    ];
+    let seq = 1;
+    let queuedMain = false;
+    let queuedWake = false;
+    const events = [];
+
+    const origAttention = client.attention.bind(client);
+    client.attention = async (fields = {}) => {
+      if (fields.intent_id != null) {
+        const m = mentions.find((x) => x.id === fields.intent_id);
+        if (m && fields.intent_status) m.status = fields.intent_status;
+        if (fields.reply) {
+          seq += 1;
+        }
+      }
+      // Queue `main` turn after `idle_world` finishes so `main` is strictly warmer.
+      if (!queuedMain && mentions[0].status === "done") {
+        queuedMain = true;
+        await new Promise((r) => setTimeout(r, 15));
+        seq += 1;
+        mentions.push({
+          id: 2,
+          seq,
+          role: "human",
+          sender: "human",
+          target: "agy",
+          universe: "main",
+          text: "keep main warm",
+          status: "pending",
+          stroke_ids: [],
+        });
+      }
+      // Once idle_world hibernates, enqueue a follow-up mention to verify transparent wake-up.
+      if (!queuedWake && events.some((e) => e.stage === "universe_hibernated" && e.universe === "idle_world")) {
+        queuedWake = true;
+        seq += 1;
+        mentions.push({
+          id: 3,
+          seq,
+          role: "human",
+          sender: "human",
+          target: "agy",
+          universe: "idle_world",
+          text: "wake idle_world back up",
+          status: "pending",
+          stroke_ids: [],
+        });
+      }
+      // Small delay on empty polls so idleTtlMs elapses cleanly without spinning.
+      const pending = mentions.filter((m) => m.status === "pending");
+      if (pending.length === 0 && !fields.intent_id) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      return {
+        seq,
+        strokes: [],
+        mentions,
+        pending_mentions: pending,
+        live_branches: ["main", "idle_world"],
+      };
+    };
+
+    const primaryProvider = makeStatefulProvider();
+    const res = await watchMentions(client, {
+      agentName: "agy",
+      provider: primaryProvider,
+      providerFactory: makeStatefulProvider,
+      idleTtlMs: 45,
+      watchMs: 25,
+      maxTurns: 3,
+      onEvent: (ev) => events.push(ev),
+    });
+
+    client.attention = origAttention;
+
+    assert.equal(res.turns, 3, "all 3 turns (idle_world, main, woken idle_world) must finish");
+    assert.ok(
+      events.some((e) => e.stage === "universe_hibernated" && e.universe === "idle_world"),
+      `expected idle_world hibernation event, got: ${JSON.stringify(events)}`,
+    );
+    assert.ok(
+      events.some((e) => e.stage === "universe_woken" && e.universe === "idle_world"),
+      `expected idle_world wake-up event, got: ${JSON.stringify(events)}`,
+    );
+    assert.ok(
+      closedPids.includes(1),
+      `hibernated provider #1 must have been closed, closed=${JSON.stringify(closedPids)}`,
+    );
+    assert.ok(
+      spawned.length >= 3,
+      `expected fresh provider #3 on wake-up, spawned=${JSON.stringify(spawned)}`,
+    );
+    const wakeCall = seenHistoryOnWake.find((h) => h.pid === 3);
+    assert.ok(
+      wakeCall &&
+        wakeCall.history.some((m) => String(m.text || "").includes("first prompt on idle_world")),
+      `woken CLI must inherit preserved universe history, got: ${JSON.stringify(seenHistoryOnWake)}`,
+    );
+    await primaryProvider.close?.();
+  } finally {
+    await client.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   const bin = findBinary();
   const env = {
@@ -1088,6 +1554,12 @@ async function main() {
   console.log("ai bridge: resident --watch @agent mention -> working -> evolve -> reply ok");
   await testDataLayerAtomicCreationShadowRepairAndDeltaCache(bin, env);
   console.log("ai bridge: data layer atomic CSV + shadow repair + delta cache + receipt ok");
+  await testMultiverseParallelAgentsAndScopedRouting(bin, env);
+  console.log("ai bridge: multiverse parallel per-universe @agent + scoped protocol routing ok");
+  await testShadowDraftSurgicalEditsAndNoFullRewrite(bin, env);
+  console.log("ai bridge: shadow draft carryover + surgical edits without full rewrite ok");
+  await testIdleMultiUniverseHibernationAndWakeup(bin, env);
+  console.log("ai bridge: idle multi-universe CLI hibernation + transparent wake-up ok");
   console.log("RESULT: ok");
 }
 

@@ -1105,6 +1105,25 @@ impl<H: WindowHooks> WindowRunner<H> {
             } else {
                 ""
             };
+        let active_agents_by_branch: std::collections::BTreeMap<String, String> = self
+            .play
+            .attention()
+            .mentions()
+            .iter()
+            .filter(|m| {
+                m.role == play::attention::MentionRole::Human
+                    && m.status == play::attention::MentionStatus::Working
+            })
+            .map(|m| {
+                let branch = m.universe.as_deref().unwrap_or("main").to_owned();
+                let who = m
+                    .claimed_by
+                    .as_deref()
+                    .unwrap_or(m.target.as_str())
+                    .to_owned();
+                (branch, who)
+            })
+            .collect();
         let tick_due = self
             .stage_badge_tick
             .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(250))
@@ -1115,13 +1134,22 @@ impl<H: WindowHooks> WindowRunner<H> {
                 .tiles
                 .iter()
                 .map(|t| {
+                    let ai_tag = active_agents_by_branch
+                        .get(&t.branch)
+                        .map(|who| format!(" · @{who}..."))
+                        .unwrap_or_default();
                     if t.error.is_some() {
-                        format!("[{}] {} · fault", t.index + 1, t.branch)
+                        format!("[{}] {} · fault{ai_tag}", t.index + 1, t.branch)
                     } else if t.focused {
-                        format!("[{}] {} · {:.1}ms", t.index + 1, t.branch, t.frame_ms)
+                        format!(
+                            "[{}] {} · {:.1}ms{ai_tag}",
+                            t.index + 1,
+                            t.branch,
+                            t.frame_ms
+                        )
                     } else {
                         format!(
-                            "[{}] {} · {:.1}ms{bg_tag}",
+                            "[{}] {} · {:.1}ms{bg_tag}{ai_tag}",
                             t.index + 1,
                             t.branch,
                             t.frame_ms
@@ -1130,20 +1158,31 @@ impl<H: WindowHooks> WindowRunner<H> {
                 })
                 .collect();
         } else {
-            // Keep focus/error state exact even between 4 Hz millisecond ticks.
+            // Keep focus/error/AI-working state exact even between 4 Hz millisecond ticks.
             for (idx, t) in stage_frame.tiles.iter().enumerate() {
                 if let Some(label) = self.stage_badge_labels.get_mut(idx) {
+                    let ai_tag = active_agents_by_branch
+                        .get(&t.branch)
+                        .map(|who| format!(" · @{who}..."))
+                        .unwrap_or_default();
                     let wants_fault = t.error.is_some();
-                    if wants_fault != label.ends_with("fault")
+                    let has_ai = label.contains(" · @");
+                    if wants_fault != label.contains(" · fault")
+                        || has_ai != !ai_tag.is_empty()
                         || !label.starts_with(&format!("[{}] {}", t.index + 1, t.branch))
                     {
                         *label = if wants_fault {
-                            format!("[{}] {} · fault", t.index + 1, t.branch)
+                            format!("[{}] {} · fault{ai_tag}", t.index + 1, t.branch)
                         } else if t.focused {
-                            format!("[{}] {} · {:.1}ms", t.index + 1, t.branch, t.frame_ms)
+                            format!(
+                                "[{}] {} · {:.1}ms{ai_tag}",
+                                t.index + 1,
+                                t.branch,
+                                t.frame_ms
+                            )
                         } else {
                             format!(
-                                "[{}] {} · {:.1}ms{bg_tag}",
+                                "[{}] {} · {:.1}ms{bg_tag}{ai_tag}",
                                 t.index + 1,
                                 t.branch,
                                 t.frame_ms
@@ -1631,10 +1670,31 @@ impl<H: WindowHooks> WindowRunner<H> {
         let host_now = self.play.now();
         let online_now = self.play.online_agents();
         proto.online_agents = online_now.iter().map(|a| a.name.clone()).collect();
-        if let Some(busy_rec) = self.play.attention().mentions().iter().rev().find(|m| {
-            m.role == play::attention::MentionRole::Human
-                && m.status == play::attention::MentionStatus::Working
-        }) {
+        let active_u_now = self.active_universe_name();
+        self.inspector.set_session_universe(active_u_now.clone());
+        let busy_rec = self
+            .play
+            .attention()
+            .mentions()
+            .iter()
+            .rev()
+            .find(|m| {
+                m.role == play::attention::MentionRole::Human
+                    && m.status == play::attention::MentionStatus::Working
+                    && active_u_now.as_deref().is_some_and(|u| {
+                        m.universe
+                            .as_deref()
+                            .unwrap_or("main")
+                            .eq_ignore_ascii_case(u)
+                    })
+            })
+            .or_else(|| {
+                self.play.attention().mentions().iter().rev().find(|m| {
+                    m.role == play::attention::MentionRole::Human
+                        && m.status == play::attention::MentionStatus::Working
+                })
+            });
+        if let Some(busy_rec) = busy_rec {
             proto.busy_agent = busy_rec
                 .claimed_by
                 .clone()
@@ -1852,13 +1912,9 @@ impl<H: WindowHooks> WindowRunner<H> {
 
     fn active_universe_name(&self) -> Option<String> {
         self.session
-            .stage_status()
-            .focused_branch
-            .or_else(|| {
-                self.session
-                    .multiverse_head()
-                    .and_then(|(b, ..)| b.map(str::to_owned))
-            })
+            .multiverse_head()
+            .and_then(|(b, ..)| b.map(str::to_owned))
+            .or_else(|| self.session.stage_status().focused_branch)
             .or_else(|| Some("main".to_owned()))
     }
 
@@ -2648,9 +2704,23 @@ impl<H: WindowHooks> WindowRunner<H> {
         }
     }
 
-    fn cancel_active_agent_work(&mut self, from_console: bool) {
+    fn cancel_active_agent_work(&mut self, scope: Option<&str>, from_console: bool) {
         use crate::inspector::ConsoleLineKind;
-        let cancelled = self.play.cancel_active_mentions(None);
+        let active_u = self.active_universe_name();
+        let cancelled = match scope {
+            Some(s) if s.eq_ignore_ascii_case("all") => self.play.cancel_active_mentions(None),
+            Some(u) => self.play.cancel_active_mentions_in_universe(None, Some(u)),
+            None => {
+                let local = self
+                    .play
+                    .cancel_active_mentions_in_universe(None, active_u.as_deref());
+                if local.is_empty() {
+                    self.play.cancel_active_mentions(None)
+                } else {
+                    local
+                }
+            }
+        };
         self.inspector
             .sync_mentions(self.play.attention().mentions());
         let msg = if cancelled.is_empty() {
@@ -2767,7 +2837,9 @@ impl<H: WindowHooks> WindowRunner<H> {
                 };
                 self.play
                     .set_selected_node(self.inspector.selected_graph_node().map(str::to_owned));
-                let superseded = self.play.cancel_active_mentions(Some(&mention.target));
+                let superseded = self
+                    .play
+                    .cancel_active_mentions_in_universe(Some(&mention.target), active_u.as_deref());
                 let rec = self.play.push_human_mention(
                     &mention.target,
                     &mention.text,
@@ -2826,8 +2898,8 @@ impl<H: WindowHooks> WindowRunner<H> {
                     }
                 }
             }
-            crate::cmd::CommandOutcome::CancelAgent => {
-                self.cancel_active_agent_work(from_console);
+            crate::cmd::CommandOutcome::CancelAgent(scope) => {
+                self.cancel_active_agent_work(scope.as_deref(), from_console);
             }
             crate::cmd::CommandOutcome::Inspector(arg) => {
                 if let Some(raw) = arg {
@@ -2993,21 +3065,28 @@ impl<H: WindowHooks> WindowRunner<H> {
                 true
             }
             InspectorAction::CancelAgent => {
-                self.cancel_active_agent_work(false);
+                self.cancel_active_agent_work(None, false);
                 true
             }
             InspectorAction::SubmitCommand(line) => {
+                let global_cmd = crate::inspector::is_global_console_command(&line);
+                let cmd_universe = if global_cmd {
+                    None
+                } else {
+                    self.active_universe_name()
+                };
                 let exec = self
                     .cmd
                     .execute_for_console(&line, &mut self.session, &mut self.play);
                 for (text, is_err) in exec.lines {
-                    self.inspector.push_console_line(
+                    self.inspector.push_console_line_in(
                         if is_err {
                             ConsoleLineKind::Err
                         } else {
                             ConsoleLineKind::Info
                         },
                         text,
+                        cmd_universe.clone(),
                     );
                 }
                 self.execute_command_outcome(exec.outcome, true, event_loop);

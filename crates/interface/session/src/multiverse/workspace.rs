@@ -24,7 +24,9 @@ use super::diff::validate_branch_name;
 #[cfg(feature = "documents")]
 use super::stage::StageConfig;
 #[cfg(feature = "documents")]
-use super::{BranchWorkspace, UniverseId, UniverseSaveResult, UniverseSpawnRequest};
+use super::{
+    BranchWorkspace, UniverseAdoptResult, UniverseId, UniverseSaveResult, UniverseSpawnRequest,
+};
 use super::{DEFAULT_BRANCH, UniverseNode, UniverseSleepResult, UniverseSummary};
 
 impl Session {
@@ -267,6 +269,13 @@ output result <- void.result;\n";
         isolate_for_compose: bool,
         f: impl FnOnce(&mut Session) -> T,
     ) -> Result<T, String> {
+        if !self.multiverse.is_active()
+            && branch == DEFAULT_BRANCH
+            && (self.graph().is_none()
+                || matches!(self.backing, crate::session::Backing::Bundled(_)))
+        {
+            return Ok(f(self));
+        }
         self.ensure_multiverse()?;
         if !self.multiverse.branches.contains_key(branch) {
             let known = self.multiverse.branch_names();
@@ -413,6 +422,182 @@ output result <- void.result;\n";
                 written,
             })
         })?
+    }
+
+    /// Copies `.ent` Kernels, subgraphs, or scene-local data assets (`.csv`,
+    /// `.json`, `.txt`, `.field`, ...) from sibling universe `from` into the
+    /// active `HEAD` branch's workspace store so `HEAD` can `use` or bind them
+    /// immediately without disk round-trips.
+    ///
+    /// When `path_filter` is `None`, adopts all non-root, non-replay files from
+    /// `from` (skipping `from`'s root `scene.esn`). When `path_filter` is given,
+    /// matches an exact relative path, directory prefix (e.g. `"kernels/"`), or
+    /// filename (e.g. `"fx.ent"`).
+    #[cfg(feature = "documents")]
+    pub fn universe_adopt(
+        &mut self,
+        from: &str,
+        path_filter: Option<&str>,
+    ) -> Result<UniverseAdoptResult, String> {
+        self.ensure_multiverse()?;
+        self.sync_head_if_dirty()?;
+        if !self.multiverse.branches.contains_key(from) {
+            let known = self.multiverse.branch_names();
+            return Err(format!(
+                "unknown universe `{from}`; live branches are [{}]",
+                known.join(", ")
+            ));
+        }
+        let into_branch =
+            self.multiverse.head_branch.clone().ok_or_else(|| {
+                "detached HEAD: checkout a branch before adopting files".to_owned()
+            })?;
+        if into_branch == from {
+            return Err(format!("cannot adopt from `{from}` into itself"));
+        }
+
+        self.flush_branch_live_to_dag(from)?;
+        let filter = path_filter
+            .map(|s| {
+                s.trim()
+                    .replace('\\', "/")
+                    .trim_start_matches("./")
+                    .trim_start_matches('/')
+                    .to_owned()
+            })
+            .filter(|s| !s.is_empty());
+
+        let selected: BTreeMap<String, Vec<u8>> = self.with_universe(from, false, |session| {
+            let Backing::Documents(docs) = &session.backing else {
+                return Err("cannot adopt files from a bundled session".into());
+            };
+            let root = docs.scene.root().to_path_buf();
+            let base_dir = root.parent().unwrap_or(Path::new(".")).to_path_buf();
+            let mut root_relative = root
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "scene.esn".to_owned());
+
+            let mut candidates: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+            if let Ok(snap) = session.project_documents(true) {
+                root_relative = snap.root_relative.clone();
+                for doc in snap.documents {
+                    candidates.insert(doc.relative, doc.text.into_bytes());
+                }
+                for inp in snap.editable_inputs {
+                    candidates.insert(inp.relative, inp.text.into_bytes());
+                }
+                for field in snap.field_inputs {
+                    if let Ok(bytes) = session.store().read(&field.path) {
+                        candidates.insert(field.relative, bytes);
+                    }
+                }
+            }
+            let ws_key = session.multiverse.active_workspace.clone();
+            if let Some(kept) = session
+                .multiverse
+                .workspaces
+                .get(&ws_key)
+                .and_then(|ws| ws.overlay.as_ref())
+            {
+                let canon_base = session
+                    .store()
+                    .canonical(&base_dir)
+                    .unwrap_or_else(|_| base_dir.clone());
+                for p in kept.written_paths() {
+                    if let Ok(bytes) = kept.read(&p)
+                        && let Ok(stripped) = p
+                            .strip_prefix(&canon_base)
+                            .or_else(|_| p.strip_prefix(&base_dir))
+                    {
+                        let rel = stripped.to_string_lossy().replace('\\', "/");
+                        if !rel.is_empty() && !rel.starts_with("..") {
+                            candidates.insert(rel, bytes);
+                        }
+                    }
+                }
+            }
+
+            let mut chosen = BTreeMap::new();
+            for (rel, bytes) in &candidates {
+                let matched = match &filter {
+                    None => rel != &root_relative && !rel.ends_with(".replay"),
+                    Some(f) => {
+                        let dir_prefix = format!("{}/", f.trim_end_matches('/'));
+                        let bare_name = !f.contains('/');
+                        rel == f
+                            || rel.starts_with(&dir_prefix)
+                            || (bare_name
+                                && Path::new(rel).file_name().and_then(|n| n.to_str())
+                                    == Some(f.as_str()))
+                    }
+                };
+                if matched {
+                    chosen.insert(rel.clone(), bytes.clone());
+                }
+            }
+
+            if chosen.is_empty() {
+                let available: Vec<&str> = candidates
+                    .keys()
+                    .filter(|k| *k != &root_relative)
+                    .map(String::as_str)
+                    .collect();
+                let avail_hint = if available.is_empty() {
+                    format!("`{from}` has no sibling `.ent` kernels or data assets outside `{root_relative}`")
+                } else {
+                    format!("available in `{from}`: {}", available.join(", "))
+                };
+                return Err(match &filter {
+                    Some(f) => format!("no files in `{from}` matched `{f}`; {avail_hint}"),
+                    None => avail_hint,
+                });
+            }
+            Ok(chosen)
+        })??;
+
+        self.ensure_branch_isolated(&into_branch)?;
+        let (into_dir, store) = match &self.backing {
+            Backing::Documents(docs) => {
+                let dir = docs
+                    .scene
+                    .root()
+                    .parent()
+                    .unwrap_or(Path::new("."))
+                    .to_path_buf();
+                (dir, Arc::clone(docs.scene.store()))
+            }
+            Backing::Bundled(_) => {
+                return Err("cannot adopt files into a bundled session".into());
+            }
+        };
+
+        let mut copied = Vec::with_capacity(selected.len());
+        for (rel, bytes) in &selected {
+            let rel_path = Path::new(rel);
+            if rel_path.is_absolute()
+                || rel_path
+                    .components()
+                    .any(|c| !matches!(c, std::path::Component::Normal(_)))
+            {
+                return Err(format!("refusing unsafe relative adopt path `{rel}`"));
+            }
+            let dest = into_dir.join(rel_path);
+            store
+                .write(&dest, bytes)
+                .map_err(|e| format!("{}: {e}", dest.display()))?;
+            copied.push(rel.clone());
+        }
+
+        let _ = self.sync_settled();
+        let _ = self.sync_head_if_dirty();
+        self.multiverse_invalidate_tile_output(&into_branch);
+
+        Ok(UniverseAdoptResult {
+            from_branch: from.to_owned(),
+            into_branch,
+            copied,
+        })
     }
 
     /// Atomically merges `from` (branch name or `uN` node id) into `into`

@@ -37,12 +37,14 @@ function parseArgs(argv) {
     chat: false,
     watch: false,
     name: null,
+    universe: null,
     watchMs: 25_000,
+    idleMs: 600_000,
     provider: "openai",
     model: null,
     effort: null,
     baseUrl: null,
-    maxAttempts: 4,
+    maxAttempts: 6,
     steps: 2,
     maxFrameMs: null,
     forbidDownload: false,
@@ -66,7 +68,9 @@ function parseArgs(argv) {
       case "--chat": opts.chat = true; break;
       case "--watch": opts.watch = true; break;
       case "--name": opts.name = next(); break;
+      case "--universe": opts.universe = next(); break;
       case "--watch-ms": opts.watchMs = Number(next()); break;
+      case "--idle-ms": opts.idleMs = Number(next()); break;
       case "--provider": opts.provider = next(); break;
       case "--model": opts.model = next(); break;
       case "--effort": opts.effort = next(); break;
@@ -91,14 +95,16 @@ Options:
   --chat                                        Stay connected for continuous live co-creation
   --watch                                       Run as a resident @agent worker on a live Player (reads ENTELECHY_LISTEN)
   --name <id>                                   Agent name shown in Player SESSION (default: provider name)
+  --universe <branch>                           Optional Multiverse branch filter (default: parallel across all universes)
   --watch-ms <ms>                               Long-poll interval for --watch (default: 25000)
+  --idle-ms <ms>                                Auto-hibernate idle secondary universe CLI workers (default: 600000; 0 disables)
   --provider <id>                               Model provider: openai, gemini, anthropic, ollama,
                                                 or local CLI: agy, claude, codex, gemini-cli
   --model <id>                                  Model identifier override
   --effort <level>                              Reasoning effort for CLI providers (none|low|medium|high|xhigh; default: medium for agy)
   --base-url <url>                              Custom API endpoint
   --backend <cpu|jit|gpu>                       Backend for spawned \`entelechy serve\`
-  --attempts <n>                                Max shadow trial attempts per turn (default: 4)
+  --attempts <n>                                Max shadow trial attempts per turn (default: 6)
   --steps <n>                                   Shadow evaluation frames per trial (default: 2)
   --max-frame-ms <ms>                           Enforce frame time budget gate
   --forbid-download                             Reject changes causing GPU->CPU mid-frame downloads
@@ -139,10 +145,17 @@ function makeEventLogger(opts) {
               ? ` frame=${ev.frame_ms?.toFixed(2)}ms`
               : ev.stage === "mention_cancelled"
                 ? ` #${ev.id}`
-                : ev.summary
-                  ? ` "${ev.summary}"`
-                  : "";
-    console.error(`[l7:${ev.stage}]${ev.attempt ? ` (${ev.attempt}/${opts.maxAttempts})` : ""}${detail}`);
+                : ev.stage === "universe_hibernated"
+                  ? " hibernated idle CLI"
+                  : ev.stage === "universe_woken"
+                    ? " woke CLI worker"
+                    : ev.stage === "universe_reclaimed"
+                      ? " reclaimed dropped universe"
+                      : ev.summary
+                        ? ` "${ev.summary}"`
+                        : "";
+    const uTag = ev.universe ? `[${ev.universe}]` : "";
+    console.error(`[l7:${ev.stage}]${uTag}${ev.attempt ? ` (${ev.attempt}/${opts.maxAttempts})` : ""}${detail}`);
   };
 }
 
@@ -251,12 +264,13 @@ async function connectWithRetry(address, attempts = 20, delayMs = 150) {
 
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
-  const provider = createProvider({
+  const providerConfig = {
     provider: opts.provider,
     model: opts.model,
     effort: opts.effort,
     baseUrl: opts.baseUrl,
-  });
+  };
+  const provider = createProvider(providerConfig);
 
   const client = opts.connect
     ? await connectWithRetry(opts.connect)
@@ -271,12 +285,18 @@ async function main() {
       const onStop = () => ac.abort();
       process.on("SIGINT", onStop);
       process.on("SIGTERM", onStop);
-      console.error(`[l7:watch] resident @${agentName} (${provider.name}) attached to ${opts.connect || opts.scene}`);
+      const uTag = opts.universe ? ` [universe=${opts.universe}]` : "";
+      console.error(
+        `[l7:watch] resident @${agentName} (${provider.name})${uTag} attached to ${opts.connect || opts.scene}`,
+      );
       try {
         await watchMentions(client, {
           provider,
+          providerFactory: () => createProvider(providerConfig),
           agentName,
+          universe: opts.universe,
           watchMs: opts.watchMs,
+          idleTtlMs: opts.idleMs,
           maxAttempts: opts.maxAttempts,
           visualReview: opts.visualReview || opts.includePng,
           dryRun: opts.dryRun,

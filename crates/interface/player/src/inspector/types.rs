@@ -156,6 +156,8 @@ pub struct ProtocolEvent {
     pub summary: String,
     /// Wall-clock duration in milliseconds.
     pub elapsed_ms: f32,
+    /// Multiverse branch this event targeted (`None` for global/cross-universe ops).
+    pub universe: Option<String>,
 }
 
 /// Visual tone for one line in the persistent `SESSION` console log.
@@ -175,6 +177,7 @@ pub enum ConsoleLineKind {
 pub(super) struct ConsoleLine {
     pub(super) kind: ConsoleLineKind,
     pub(super) text: String,
+    pub(super) universe: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -388,6 +391,7 @@ pub(super) enum HitTarget {
     CmdInputBox,
     CmdHelp,
     CmdClear,
+    ToggleSessionScope,
     StopAgent,
     SelectLiveAgent(u64),
     CmdLogArea,

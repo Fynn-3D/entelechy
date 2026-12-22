@@ -13,6 +13,7 @@ mod graph_tab;
 mod helpers;
 mod input;
 mod keyboard;
+pub(crate) use keyboard::is_global_console_command;
 mod render;
 mod session_tab;
 #[cfg(test)]
@@ -108,6 +109,11 @@ pub struct Inspector {
     seen_mention_ids: Vec<u64>,
     cached_online_agents: Vec<String>,
     has_working_agent: bool,
+    /// Focused Multiverse branch currently mirrored by `SESSION`.
+    session_universe: Option<String>,
+    /// When false (default), multi-universe `SESSION` follows the focused
+    /// universe just like `GRAPH` and `DEBUG`; when true, shows all universes.
+    session_scope_all: bool,
 }
 
 impl Default for Inspector {
@@ -115,6 +121,7 @@ impl Default for Inspector {
         let greeting = ConsoleLine {
             kind: ConsoleLineKind::Info,
             text: "human x ai session · @agent <msg>, cmd, { json, or tab".to_owned(),
+            universe: None,
         };
         let mut lines = VecDeque::with_capacity(MAX_CONSOLE_LINES);
         lines.push_back(greeting.clone());
@@ -180,6 +187,8 @@ impl Default for Inspector {
             seen_mention_ids: Vec::new(),
             cached_online_agents: Vec::new(),
             has_working_agent: false,
+            session_universe: None,
+            session_scope_all: false,
         }
     }
 }
@@ -768,15 +777,36 @@ impl Inspector {
             }
         }
         if self.cmd_input.is_empty() && !self.cmd_popup_visible() {
+            let matches_scope = |u: Option<&str>| -> bool {
+                if self.session_scope_all {
+                    return true;
+                }
+                let Some(active) = self.session_universe.as_deref() else {
+                    return true;
+                };
+                u.unwrap_or("main").eq_ignore_ascii_case(active)
+            };
             if let Some(hid) = newest_human_active {
-                // Immediately open the live streaming workbench for the prompt just sent.
-                self.selected_event = None;
-                self.selected_mention = Some(hid);
-                self.detail_scroll = 0;
+                let u = mentions
+                    .iter()
+                    .find(|m| m.id == hid)
+                    .and_then(|m| m.universe.as_deref());
+                if matches_scope(u) {
+                    // Immediately open the live streaming workbench for the prompt just sent.
+                    self.selected_event = None;
+                    self.selected_mention = Some(hid);
+                    self.detail_scroll = 0;
+                }
             } else if let Some((reply_id, reply_to)) = newest_agent_reply {
+                let u = mentions
+                    .iter()
+                    .find(|m| m.id == reply_id)
+                    .and_then(|m| m.universe.as_deref());
                 // Seamlessly hand off from the live stream (or an idle detail pane)
-                // to the finished reply without hijacking a manual older selection.
-                let follow_reply = self.selected_event.is_none()
+                // to the finished reply without hijacking a manual older selection
+                // or stealing focus from another universe.
+                let follow_reply = matches_scope(u)
+                    && self.selected_event.is_none()
                     && (self.selected_mention.is_none() || self.selected_mention == reply_to);
                 if follow_reply {
                     self.selected_event = None;
@@ -787,6 +817,72 @@ impl Inspector {
         }
         if added {
             self.cmd_scroll_from_bottom = 0;
+            self.bump();
+        }
+    }
+
+    /// Updates the focused universe mirrored by `SESSION`. When switching
+    /// universes in scoped mode (default), smoothly switches scroll and detail
+    /// selection to match the newly focused universe (auto-showing any live
+    /// streaming workbench active on that universe).
+    pub fn set_session_universe(&mut self, universe: Option<String>) {
+        let next = universe
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        if self.session_universe == next {
+            return;
+        }
+        self.session_universe = next;
+        if !self.session_scope_all {
+            let active = self.session_universe.as_deref().unwrap_or("main");
+            self.cmd_scroll_from_bottom = 0;
+            if let Some(ev_seq) = self.selected_event {
+                let keep = self
+                    .protocol_events
+                    .iter()
+                    .find(|e| e.seq == ev_seq)
+                    .is_some_and(|e| {
+                        e.universe
+                            .as_deref()
+                            .is_none_or(|u| u.eq_ignore_ascii_case(active))
+                    });
+                if !keep {
+                    self.selected_event = None;
+                }
+            }
+            if let Some(mid) = self.selected_mention {
+                let keep = self
+                    .mention_cache
+                    .iter()
+                    .find(|m| m.id == mid)
+                    .is_some_and(|m| {
+                        m.universe
+                            .as_deref()
+                            .unwrap_or("main")
+                            .eq_ignore_ascii_case(active)
+                    });
+                if !keep {
+                    self.selected_mention = None;
+                }
+            }
+            if self.selected_event.is_none()
+                && self.selected_mention.is_none()
+                && let Some(live) = self.mention_cache.iter().rev().find(|m| {
+                    m.role == entelechy_session::play::attention::MentionRole::Human
+                        && matches!(
+                            m.status,
+                            entelechy_session::play::attention::MentionStatus::Working
+                                | entelechy_session::play::attention::MentionStatus::Pending
+                        )
+                        && m.universe
+                            .as_deref()
+                            .unwrap_or("main")
+                            .eq_ignore_ascii_case(active)
+                })
+            {
+                self.selected_mention = Some(live.id);
+                self.detail_scroll = 0;
+            }
             self.bump();
         }
     }
@@ -807,6 +903,23 @@ impl Inspector {
         summary: impl Into<String>,
         elapsed_ms: f32,
     ) {
+        let u = self.session_universe.clone();
+        self.push_protocol_event_in(op, from, detail, ok, summary, elapsed_ms, u);
+    }
+
+    /// Records a completed Creation Protocol operation tagged with an explicit
+    /// Multiverse branch (`None` for global cross-universe operations).
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_protocol_event_in(
+        &mut self,
+        op: impl Into<String>,
+        from: impl Into<String>,
+        detail: impl Into<String>,
+        ok: bool,
+        summary: impl Into<String>,
+        elapsed_ms: f32,
+        universe: Option<String>,
+    ) {
         self.protocol_seq = self.protocol_seq.wrapping_add(1);
         if ok {
             self.protocol_ok_count += 1;
@@ -822,6 +935,7 @@ impl Inspector {
             ok,
             summary: summary.into(),
             elapsed_ms,
+            universe: universe.filter(|u| !u.trim().is_empty()),
         };
         if from != "cmd" {
             self.stream.push_back(StreamEntry::Protocol(ev.clone()));
@@ -842,13 +956,27 @@ impl Inspector {
         &self.protocol_events
     }
 
-    /// Appends a line to the unified `SESSION` stream.
+    /// Appends a line to the unified `SESSION` stream scoped to the active universe.
     pub fn push_console_line(&mut self, kind: ConsoleLineKind, text: impl Into<String>) {
+        let u = self.session_universe.clone();
+        self.push_console_line_in(kind, text, u);
+    }
+
+    /// Appends a line to the unified `SESSION` stream with an explicit universe
+    /// tag (`None` for global cross-universe commands).
+    pub fn push_console_line_in(
+        &mut self,
+        kind: ConsoleLineKind,
+        text: impl Into<String>,
+        universe: Option<String>,
+    ) {
         let raw = text.into();
+        let tag = universe.filter(|u| !u.trim().is_empty());
         for piece in raw.lines() {
             let line = ConsoleLine {
                 kind,
                 text: piece.to_owned(),
+                universe: tag.clone(),
             };
             self.cmd_lines.push_back(line.clone());
             while self.cmd_lines.len() > MAX_CONSOLE_LINES {
