@@ -109,12 +109,27 @@ pub(crate) struct CallBatch {
 }
 
 /// Counts total references to every `ValueId` across `function` (including
-/// nested blocks, `block.result`, and `function.results`).
+/// nested blocks, `block.result`, control-flow headers, and `function.results`).
 pub(crate) fn count_function_uses(function: &Function) -> HashMap<u32, usize> {
     fn walk(body: &[Instruction], uses: &mut HashMap<u32, usize>) {
         for inst in body {
             inst.op
                 .for_each_operand(|id| *uses.entry(id.0).or_default() += 1);
+            match &inst.op {
+                Op::If { condition, .. } => {
+                    *uses.entry(condition.0).or_default() += 1;
+                }
+                Op::Match { scrutinee, .. } => {
+                    *uses.entry(scrutinee.0).or_default() += 1;
+                }
+                Op::Loop { bound, init, .. } => {
+                    if let Some(bound) = bound {
+                        *uses.entry(bound.0).or_default() += 1;
+                    }
+                    *uses.entry(init.0).or_default() += 1;
+                }
+                _ => {}
+            }
             inst.op.for_each_block(|block| {
                 walk(&block.body, uses);
                 *uses.entry(block.result.0).or_default() += 1;
@@ -237,7 +252,7 @@ pub(crate) fn find_batch(
             let inst = &instructions[idx];
             let total = total_uses.get(&inst.id.0).copied().unwrap_or(0);
             let local = setup_uses.get(&inst.id.0).copied().unwrap_or(0);
-            if local < total || must_hoist.contains(&inst.id.0) {
+            if local < total || local == 0 || must_hoist.contains(&inst.id.0) {
                 if fails(&inst.op, inst.ty) {
                     abort = true;
                     break;
@@ -317,4 +332,176 @@ fn is_flat_gap_op(op: &Op) -> bool {
             | Op::Look
             | Op::Spend(_)
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use entelechy_ir::{BinaryOp, Block, Function, Instruction, Op, Scalar, Type, Value, ValueId};
+
+    #[test]
+    fn count_function_uses_counts_if_match_and_loop_headers_and_hoists_from_batch() {
+        let f32_ty = Type::Scalar(Scalar::Float);
+        let i32_ty = Type::Scalar(Scalar::Int);
+        let bool_ty = Type::Scalar(Scalar::Bool);
+        let zero_f = ValueId(0);
+        let one_f = ValueId(1);
+        let call0 = ValueId(2);
+        // Interleaved values between batched calls used only in control-flow headers:
+        let cond_val = ValueId(3);
+        let scr_val = ValueId(4);
+        let bound_val = ValueId(5);
+        let init_val = ValueId(6);
+        let arg1 = ValueId(7);
+        let call1 = ValueId(8);
+        let if_res = ValueId(9);
+        let match_res = ValueId(10);
+        let loop_res = ValueId(11);
+        let sum = ValueId(12);
+
+        let body = vec![
+            Instruction {
+                id: zero_f,
+                ty: f32_ty,
+                op: Op::Const(Value::Float(0.0)),
+            },
+            Instruction {
+                id: one_f,
+                ty: f32_ty,
+                op: Op::Const(Value::Float(1.0)),
+            },
+            Instruction {
+                id: call0,
+                ty: f32_ty,
+                op: Op::Call(0, vec![zero_f]),
+            },
+            Instruction {
+                id: cond_val,
+                ty: bool_ty,
+                op: Op::Binary(BinaryOp::Less, zero_f, one_f),
+            },
+            Instruction {
+                id: scr_val,
+                ty: i32_ty,
+                op: Op::Const(Value::Int(1)),
+            },
+            Instruction {
+                id: bound_val,
+                ty: i32_ty,
+                op: Op::Const(Value::Int(2)),
+            },
+            Instruction {
+                id: init_val,
+                ty: f32_ty,
+                op: Op::Binary(BinaryOp::Add, zero_f, one_f),
+            },
+            // Private setup for call1 only.
+            Instruction {
+                id: arg1,
+                ty: f32_ty,
+                op: Op::Binary(BinaryOp::Add, one_f, one_f),
+            },
+            Instruction {
+                id: call1,
+                ty: f32_ty,
+                op: Op::Call(0, vec![arg1]),
+            },
+            Instruction {
+                id: if_res,
+                ty: f32_ty,
+                op: Op::If {
+                    condition: cond_val,
+                    then: Block {
+                        body: vec![],
+                        result: call0,
+                    },
+                    otherwise: Block {
+                        body: vec![],
+                        result: call1,
+                    },
+                },
+            },
+            Instruction {
+                id: match_res,
+                ty: f32_ty,
+                op: Op::Match {
+                    scrutinee: scr_val,
+                    arms: vec![(
+                        vec![1],
+                        Block {
+                            body: vec![],
+                            result: if_res,
+                        },
+                    )],
+                    otherwise: Block {
+                        body: vec![],
+                        result: zero_f,
+                    },
+                },
+            },
+            Instruction {
+                id: loop_res,
+                ty: f32_ty,
+                op: Op::Loop {
+                    count: 4,
+                    bound: Some(bound_val),
+                    init: init_val,
+                    until: None,
+                    body: Block {
+                        body: vec![],
+                        result: match_res,
+                    },
+                },
+            },
+            Instruction {
+                id: sum,
+                ty: f32_ty,
+                op: Op::Binary(BinaryOp::Add, loop_res, call1),
+            },
+        ];
+        let func = Function {
+            name: "main".into(),
+            args: vec![],
+            body,
+            results: vec![sum],
+            bindings: vec![],
+        };
+        let uses = count_function_uses(&func);
+        assert_eq!(uses.get(&cond_val.0), Some(&1));
+        assert_eq!(uses.get(&scr_val.0), Some(&1));
+        assert_eq!(uses.get(&bound_val.0), Some(&1));
+        assert_eq!(uses.get(&init_val.0), Some(&1));
+        assert_eq!(uses.get(&arg1.0), Some(&1));
+
+        let info = OutlineInfo {
+            enabled: true,
+            expanded: vec![200],
+            eligible: vec![true],
+        };
+        let batch = find_batch(&func.body, 2, &info, &uses).expect("should form 2-call batch");
+        let hoisted_ids: HashSet<u32> = batch.hoisted.iter().map(|&i| func.body[i].id.0).collect();
+        let setup_ids: HashSet<u32> = batch.calls[1]
+            .2
+            .iter()
+            .map(|&i| func.body[i].id.0)
+            .collect();
+        assert!(hoisted_ids.contains(&cond_val.0), "If condition must hoist");
+        assert!(
+            hoisted_ids.contains(&scr_val.0),
+            "Match scrutinee must hoist"
+        );
+        assert!(hoisted_ids.contains(&bound_val.0), "Loop bound must hoist");
+        assert!(hoisted_ids.contains(&init_val.0), "Loop init must hoist");
+        assert!(
+            setup_ids.contains(&arg1.0),
+            "call-private arg setup stays inside switch case"
+        );
+        assert!(
+            !setup_ids.contains(&cond_val.0)
+                && !setup_ids.contains(&scr_val.0)
+                && !setup_ids.contains(&bound_val.0)
+                && !setup_ids.contains(&init_val.0),
+            "escaping control-flow headers must never enter switch case scope"
+        );
+    }
 }

@@ -11523,3 +11523,82 @@ fn native_veil_plain_and_textured_match_cpu() {
         1.2e-2,
     );
 }
+
+#[test]
+fn wgsl_call_batching_hoists_interleaved_if_match_and_loop_headers() {
+    let Some(gpu) = gpu() else { return };
+    // Heavy pure helper (>60 IR ops) called via a 2-level call tree so the
+    // module exceeds `OUTLINE_MODULE_MIN` (2000 flattened instructions) and
+    // activates WGSL straight-line call batching.
+    let source = r#"
+fn step_hash(x: Float, y: Float, k: Float) -> Float {
+    let a0 = sin(x * 1.13 + k) * cos(y * 1.71 - k);
+    let a1 = sin(a0 * 2.31 + x) * cos(a0 * 1.97 + y);
+    let a2 = sin(a1 * 3.17 - y) * cos(a1 * 2.53 + k);
+    let a3 = sin(a2 * 1.89 + k) * cos(a2 * 3.07 - x);
+    let a4 = sin(a3 * 2.77 + x) * cos(a3 * 1.63 + y);
+    let a5 = sin(a4 * 2.11 - k) * cos(a4 * 2.83 + x);
+    let a6 = sin(a5 * 1.49 + y) * cos(a5 * 2.29 - k);
+    let a7 = sin(a6 * 2.61 + k) * cos(a6 * 1.37 + x);
+    let a8 = sin(a7 * 1.93 - y) * cos(a7 * 2.41 + k);
+    let a9 = sin(a8 * 2.19 + x) * cos(a8 * 1.79 - y);
+    return clamp(0.5 + 0.05 * (a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9), 0.0, 1.0);
+}
+
+fn draw_num2(x: Float, y: Float, k: Float) -> Float {
+    let s0 = step_hash(x, y, k);
+    let s1 = step_hash(x + 0.1, y - 0.1, k + 1.0);
+    let s2 = step_hash(x - 0.1, y + 0.1, k + 2.0);
+    let s3 = step_hash(x + 0.2, y + 0.2, k + 3.0);
+    let s4 = step_hash(x - 0.2, y - 0.2, k + 4.0);
+    let s5 = step_hash(x + 0.3, y - 0.2, k + 5.0);
+    return (s0 + s1 + s2 + s3 + s4 + s5) * 0.166667;
+}
+
+kernel test.wgsl_batch_scope@1 {
+    requires { field.write; }
+    output result: Image;
+    compute {
+        let p = coord() / max(domain(), vec2(1.0, 1.0));
+        // 5 straight-line batched calls to `draw_num2` with interleaved flat
+        // `let` bindings consumed ONLY by `if`, `match`, and `loop` headers!
+        let n0 = draw_num2(p.x, p.y, 0.1);
+        let a_ico = p.x > 0.35;
+        let n1 = draw_num2(p.x, p.y, 0.2);
+        let tag = int(floor(p.y * 2.0));
+        let n2 = draw_num2(p.x, p.y, 0.3);
+        let init_v = p.x * 0.25 + p.y * 0.15;
+        let n3 = draw_num2(p.x, p.y, 0.4);
+        let iters = clamp(int(floor(p.x * 3.0)) + 1, 1, 3);
+        let n4 = draw_num2(p.x, p.y, 0.5);
+
+        let r = if a_ico { (n0 + n1) * 0.5 } else { n2 };
+        let g = match tag {
+            0 => n3,
+            _ => n4,
+        };
+        let b = loop 4 with acc = init_v {
+            if index() < iters { acc * 0.8 + 0.1 } else { acc }
+        };
+        return vec4(r, g, clamp(b, 0.0, 1.0), 1.0);
+    }
+}
+"#;
+    let module = compile(source).expect("compile kernel");
+    assert!(
+        entelechy_ir::flattened_instructions(&module) >= 2_000,
+        "test kernel must exceed OUTLINE_MODULE_MIN to exercise WGSL call batching"
+    );
+    let (cpu_px, gpu_px) = both_module(&gpu, &module, &[], (0, 0), vec![], Domain::Grid(8, 8));
+    assert_eq!(cpu_px.len(), gpu_px.len());
+    for (idx, (c, g)) in cpu_px.iter().zip(&gpu_px).enumerate() {
+        for ch in 0..4 {
+            assert!(
+                (c[ch] - g[ch]).abs() < 1e-3,
+                "pixel {idx} ch {ch}: cpu={} gpu={}",
+                c[ch],
+                g[ch]
+            );
+        }
+    }
+}
