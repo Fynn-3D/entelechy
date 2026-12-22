@@ -4,16 +4,86 @@
 //! resident/resumable CLIs (`agy`, `claude`, `codex`, `gemini-cli`).
 
 import { spawn } from "node:child_process";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createInterface } from "node:readline";
 
 const CLI_DIRECTIVE =
   "IMPORTANT: Do NOT call local shell, file, or browser tools. Reply with ONLY one raw JSON action object matching the schema below; the Entelechy L7 bridge executes every inspect, search, param, shadow trial, and reply over the Creation Protocol. Match the human's language in `reply` / `summary`.";
 
-function formatCliTurn(system, messages, isFirstTurn) {
+const CLI_DIRECTIVE_VISION_FILE =
+  "IMPORTANT: Do NOT call local shell, write, edit, or browser tools, and do NOT read project source files directly. The ONLY permitted local tool call is `read_file` on PNG paths explicitly listed under `[Attached live render PNG(s)]` when inspecting visuals. Reply with ONLY one raw JSON action object matching the schema below; the Entelechy L7 bridge executes every inspect, search, param, shadow trial, and reply over the Creation Protocol. Match the human's language in `reply` / `summary`.";
+
+/**
+ * Lazily stages base64 PNG renders into a private per-process temp directory
+ * for CLI providers that inspect images by file path (`agy`, `codex`).
+ * Writes zero files on text-only turns and cleans up automatically on close/exit.
+ */
+export function createVisionStager(prefix = "entelechy-vision") {
+  const dir = join(
+    tmpdir(),
+    `${prefix}-${process.pid}-${Math.random().toString(36).slice(2, 8)}`,
+  );
+  let created = false;
+  let seq = 0;
+  const files = [];
+  const ensureDir = () => {
+    if (!created) {
+      mkdirSync(dir, { recursive: true });
+      created = true;
+    }
+    return dir;
+  };
+  const stage = (base64Pngs) => {
+    if (!Array.isArray(base64Pngs) || base64Pngs.length === 0) return [];
+    ensureDir();
+    seq += 1;
+    const written = [];
+    for (let i = 0; i < base64Pngs.length; i += 1) {
+      const p = join(dir, `frame_${seq}_${i}.png`);
+      writeFileSync(p, Buffer.from(base64Pngs[i], "base64"));
+      written.push(p.replace(/\\/g, "/"));
+      files.push(p);
+    }
+    while (files.length > 6) {
+      const old = files.shift();
+      try {
+        rmSync(old, { force: true });
+      } catch {
+        // ignore best-effort temp cleanup
+      }
+    }
+    return written;
+  };
+  const cleanup = () => {
+    if (!created) return;
+    created = false;
+    files.length = 0;
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // ignore best-effort temp cleanup
+    }
+  };
+  process.once("exit", cleanup);
+  return { dir, ensureDir, stage, cleanup };
+}
+
+function formatCliTurn(
+  system,
+  messages,
+  isFirstTurn,
+  { allowVisionRead = false, hasStagedImages = false } = {},
+) {
   const last = messages[messages.length - 1];
   const userText = String(last?.content || "");
   if (isFirstTurn) {
-    return `${CLI_DIRECTIVE}\n\n${system}\n\n---\nCurrent turn input (JSON):\n${userText}`;
+    const directive = allowVisionRead ? CLI_DIRECTIVE_VISION_FILE : CLI_DIRECTIVE;
+    return `${directive}\n\n${system}\n\n---\nCurrent turn input (JSON):\n${userText}`;
+  }
+  if (allowVisionRead && hasStagedImages) {
+    return `Next turn input (JSON). Inspect the attached PNG path(s) via read_file, then reply with ONLY one JSON action object:\n${userText}`;
   }
   return `Next turn input (JSON). Reply with ONLY one JSON action object (no tool calls):\n${userText}`;
 }
@@ -133,6 +203,9 @@ function createStreamJsonCliProvider({
   parseResult,
   parseProgress = null,
   supportsVision = false,
+  allowVisionRead = false,
+  onStart = null,
+  onClose = null,
 }) {
   let child = null;
   let rl = null;
@@ -146,6 +219,7 @@ function createStreamJsonCliProvider({
     }
     sentTurns = 0;
     stderr = "";
+    onStart?.();
     const proc = spawn(command, args, { stdio: ["pipe", "pipe", "pipe"] });
     child = proc;
     proc.stderr.on("data", (chunk) => {
@@ -232,8 +306,11 @@ function createStreamJsonCliProvider({
         throw makeAbortError();
       }
       ensureStarted();
-      const prompt = formatCliTurn(system, messages, sentTurns === 0);
       const lastImages = supportsVision ? messages[messages.length - 1]?.images || [] : [];
+      const prompt = formatCliTurn(system, messages, sentTurns === 0, {
+        allowVisionRead,
+        hasStagedImages: allowVisionRead && lastImages.length > 0,
+      });
       sentTurns += 1;
       const rawText = await new Promise((resolve, reject) => {
         const onAbort = () => {
@@ -298,6 +375,7 @@ function createStreamJsonCliProvider({
           });
         });
       }
+      onClose?.();
     },
   };
 }
@@ -628,12 +706,15 @@ export function createProvider({
   if (name === "agy" || name === "antigravity") {
     const bin = process.env.ENTELECHY_AGY_BIN || "agy";
     const eff = String(effort || process.env.ENTELECHY_AGENT_EFFORT || "medium").trim();
+    const visionStager = createVisionStager("entelechy-agy-vision");
     const args = [
       "--input-format",
       "stream-json",
       "--output-format",
       "stream-json",
       "--disable-slash-commands",
+      "--add-dir",
+      visionStager.dir,
     ];
     if (eff && eff !== "default") args.push("--effort", eff);
     if (model) args.push("--model", model);
@@ -641,10 +722,24 @@ export function createProvider({
       label: model ? `agy:${model}` : eff ? `agy:${eff}` : "agy",
       command: bin,
       args,
-      formatInput: (prompt) => ({
-        event: "user",
-        message: { role: "user", content: prompt },
-      }),
+      supportsVision: true,
+      allowVisionRead: true,
+      onStart: () => {
+        visionStager.ensureDir();
+      },
+      onClose: () => {
+        visionStager.cleanup();
+      },
+      formatInput: (prompt, images = []) => {
+        const paths = visionStager.stage(images);
+        const content = paths.length
+          ? `${prompt}\n\n[Attached live render PNG(s) — call \`read_file\` on each path below to inspect the actual pixels before emitting your JSON action]:\n${paths.map((p) => `- ${p}`).join("\n")}`
+          : prompt;
+        return {
+          event: "user",
+          message: { role: "user", content },
+        };
+      },
       parseResult: (ev) => {
         if (ev?.event !== "result" || !ev.result) return null;
         if (ev.result.status !== "SUCCESS") {
@@ -660,6 +755,9 @@ export function createProvider({
           if (delta) state.buf += delta;
           if (!state.buf) return null;
           return { kind: "stream", ...summarizeStreamingJson(state.buf) };
+        }
+        if (su.step_type === "tool" && su.tool_name === "read_file") {
+          return { kind: "vision", tool: "read_file" };
         }
         if (su.step_type && su.step_type !== "user_input") {
           state.thinkingChars += delta.length || 1;
@@ -710,17 +808,24 @@ export function createProvider({
     const bin =
       process.env.ENTELECHY_CODEX_BIN ||
       (process.platform === "win32" ? "codex.cmd" : "codex");
+    const visionStager = createVisionStager("entelechy-codex-vision");
     let threadId = null;
     return {
       name: model ? `codex:${model}` : "codex",
+      supportsVision: true,
       hasContext() {
         return threadId !== null;
       },
       async complete({ system, messages, signal = null }) {
         const prompt = formatCliTurn(system, messages, threadId === null);
+        const lastImages = messages[messages.length - 1]?.images || [];
+        const imgPaths = visionStager.stage(lastImages);
         const args = threadId
           ? ["exec", "resume", threadId, "--json", "--skip-git-repo-check"]
           : ["exec", "--json", "--skip-git-repo-check", "-s", "read-only"];
+        for (const p of imgPaths) {
+          args.push("-i", p);
+        }
         if (model) args.push("-m", model);
         args.push("-");
         const { stdout } = await runStdinCli(bin, args, prompt, signal);
@@ -741,6 +846,9 @@ export function createProvider({
           }
         }
         return extractJson(replyText || stdout);
+      },
+      async close() {
+        visionStager.cleanup();
       },
     };
   }

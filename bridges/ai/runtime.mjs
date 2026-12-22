@@ -59,9 +59,10 @@ Reply with ONE JSON object matching one of these actions:
   "text": "...full document text (omit if using edits or documents)...",
   "edits": null,
   "documents": null,
-  "reset": null
+  "reset": null,
+  "look_after": false
 }
-Note: for multi-file changes (such as adding/editing a local .ent Kernel or data/*.csv|json|txt file and wiring it in scene.esn), use "documents": [{"path": "data/mobs.csv", "text": "..."}, {"text": "...root scene.esn..."}]. If you resize a \`<~\` state node's domain/element count or change its initial layout, set \`"reset": "node_name"\` (or \`true\`) so live \`<~\` state re-initializes from the new initial source.
+Note: for multi-file changes (such as adding/editing a local .ent Kernel or data/*.csv|json|txt file and wiring it in scene.esn), use "documents": [{"path": "data/mobs.csv", "text": "..."}, {"text": "...root scene.esn..."}]. If you resize a \`<~\` state node's domain/element count or change its initial layout, set \`"reset": "node_name"\` (or \`true\`) so live \`<~\` state re-initializes from the new initial source. Leave \`"look_after"\` omitted/false for routine logic, data, or param edits so hot-swaps finish in ONE turn; set \`"look_after": true\` ONLY when \`supports_vision: true\` and you want to visually inspect the shadow-rendered PNG (e.g. checking UI/menu alignment, palette, or VFX appearance) before promoting with \`accept\`.
 
 4) Accept a shadow-verified visual preview (ONLY when prompted with \`visual_review_needed: true\`):
 {
@@ -82,7 +83,7 @@ Note: for multi-file changes (such as adding/editing a local .ent Kernel or data
   "text": "Helpful concise reply in the human's language"
 }
 
-7) Inspect the live rendered frame visually/numerically on demand (attaches PNG when \`supports_vision: true\` plus channel stats for any output or node):
+7) Inspect the live rendered frame visually/numerically on demand (attaches PNG when \`supports_vision: true\` plus channel stats for any output or node). Use \`look\` ONLY when visual appearance, UI alignment, palette, or VFX quality matters (or when asked how it looks); skip \`look\` for pure logic/data/param edits so turns stay fast:
 {
   "action": "look",
   "output": null,
@@ -1025,8 +1026,11 @@ export async function evolve(
     });
 
     throwIfAborted(signal);
-    const shouldCommitNow = !dryRun && !visualReview;
-    const trialReq = buildTrialRequest(action, effectiveGates, shouldCommitNow, docCtx);
+    const wantVisualCheck =
+      visualReview || (Boolean(action.look_after) && Boolean(provider.supportsVision));
+    const shouldCommitNow = !dryRun && !wantVisualCheck;
+    const stepGates = wantVisualCheck ? { ...effectiveGates, include_png: true } : effectiveGates;
+    const trialReq = buildTrialRequest(action, stepGates, shouldCommitNow, docCtx);
     let result;
     try {
       result = await client.trial(trialReq);
@@ -1056,7 +1060,7 @@ export async function evolve(
     });
 
     if (result.passed) {
-      if (visualReview) {
+      if (wantVisualCheck) {
         const shadowImages = [];
         for (const out of result.outputs || []) {
           if (out.png) shadowImages.push(out.png);
@@ -1340,6 +1344,9 @@ export async function watchMentions(
           addMilestone(`ok: look ${ev.target?.node || ev.target?.output || "frame"}`);
           return renderWorkbench("thinking: inspecting frame...");
         case "stream":
+          if (ev.kind === "vision") {
+            return renderWorkbench("thinking: inspecting screenshot...");
+          }
           if (ev.kind === "thinking") {
             return renderWorkbench("thinking: reasoning...");
           }

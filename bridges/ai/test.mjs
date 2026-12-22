@@ -18,7 +18,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { EntelechyClient } from "./client.mjs";
-import { extractJson, summarizeStreamingJson } from "./providers.mjs";
+import { createProvider, createVisionStager, extractJson, summarizeStreamingJson } from "./providers.mjs";
 import { buildTrialRequest, evolve, watchMentions } from "./runtime.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -768,6 +768,63 @@ ${BASE_SCENE.replace("output result <- gradient.result;", "node adj: image.adjus
     });
     assert.equal(visionLookRes.ok, true);
     assert.equal(visionLookRes.reply, "frame looked ok");
+
+    // On-demand `propose({ look_after: true })` triggers shadow PNG visual review ONLY for
+    // that visual edit while global `visualReview` remains false (zero overhead on other turns).
+    let lookAfterTurns = 0;
+    const lookAfterRes = await evolve(baseClient, {
+      intent: "Tweak gradient and visually inspect before promoting",
+      visualReview: false,
+      provider: {
+        name: "mock-look-after",
+        supportsVision: true,
+        async complete({ messages }) {
+          lookAfterTurns += 1;
+          const last = messages[messages.length - 1];
+          const body = JSON.parse(last.content);
+          if (lookAfterTurns === 1) {
+            assert.equal(body.visual_review, false);
+            assert.equal((last.images || []).length, 0, "turn 1 attaches zero images by default");
+            return {
+              action: "propose",
+              summary: "Brighten blue channel and check render",
+              text: BASE_SCENE.replace("0.5, 1.0", "0.85, 1.0"),
+              look_after: true,
+            };
+          }
+          assert.equal(body.visual_review_needed, true);
+          assert.equal((last.images || []).length, 1, "look_after must attach shadow PNG");
+          assert.ok(
+            readFileSync(scenePath, "utf8").includes("0.5, 1.0"),
+            "disk must remain untouched while pending look_after acceptance",
+          );
+          return { action: "accept", summary: "Visual check passed" };
+        },
+      },
+    });
+    assert.equal(lookAfterRes.ok, true);
+    assert.equal(lookAfterRes.promoted, true);
+    assert.equal(lookAfterTurns, 2);
+    assert.ok(readFileSync(scenePath, "utf8").includes("0.85, 1.0"));
+
+    // Vision stager stays lazy on text-only turns, bounds staged PNGs, and cleans up cleanly.
+    const stager = createVisionStager("entelechy-test-vision");
+    assert.deepEqual(stager.stage([]), []);
+    assert.equal(existsSync(stager.dir), false, "text-only turns must create zero temp dirs");
+    const sampleB64 = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]).toString("base64");
+    const staged = stager.stage([sampleB64]);
+    assert.equal(staged.length, 1);
+    assert.equal(existsSync(staged[0]), true);
+    assert.deepEqual(readFileSync(staged[0]), Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+    stager.cleanup();
+    assert.equal(existsSync(stager.dir), false, "cleanup must remove temp vision dir");
+
+    const agyProv = createProvider({ provider: "agy" });
+    const codexProv = createProvider({ provider: "codex" });
+    assert.equal(agyProv.supportsVision, true, "agy CLI provider must advertise vision");
+    assert.equal(codexProv.supportsVision, true, "codex CLI provider must advertise vision");
+    await agyProv.close?.();
+    await codexProv.close?.();
   } finally {
     await baseClient.close();
     rmSync(dir, { recursive: true, force: true });
