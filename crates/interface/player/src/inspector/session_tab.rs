@@ -7,7 +7,8 @@ use entelechy_session::play::hud;
 
 use super::helpers::{ghost_suffix, short_from, wrap_text_cols};
 use super::{
-    ConsoleLineKind, HitTarget, Inspector, InspectorFrameInfo, Rect, ScrollKind, StreamEntry,
+    ConsoleLineKind, HitTarget, Inspector, InspectorFrameInfo, Rect, ScrollKind, SplitterKind,
+    StreamEntry,
 };
 
 fn compact_one_line(raw: &str) -> String {
@@ -320,10 +321,27 @@ impl Inspector {
         let has_detail = selected_ev.is_some() || selected_mention.is_some();
         let row_h = 12 * s;
         let side_by_side = width >= 560 * s && (popup_active || has_detail);
-        let col_gap = 8 * s;
+        let col_gap = 10 * s;
         let (stream_x, stream_w, side_x, side_w) = if side_by_side {
-            let sw = inner_w.saturating_sub(col_gap) * 52 / 100;
-            let rw = inner_w.saturating_sub(sw + col_gap);
+            let usable = inner_w.saturating_sub(col_gap);
+            self.layout.split_span = usable;
+            let min_s = 160 * s;
+            let max_s = usable.saturating_sub(150 * s).max(min_s);
+            let sw =
+                ((usable as f32 * self.session_split_ratio).round() as u32).clamp(min_s, max_s);
+            let rw = usable.saturating_sub(sw);
+            self.draw_pane_splitter(
+                panel,
+                ox,
+                oy,
+                pad_x + sw,
+                stream_y,
+                col_gap,
+                avail_h,
+                true,
+                SplitterKind::Session,
+                s,
+            );
             (pad_x, sw, pad_x + sw + col_gap, rw)
         } else {
             (pad_x, inner_w, pad_x, inner_w)

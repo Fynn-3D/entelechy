@@ -8,6 +8,7 @@
 //! with zero external GUI dependencies (`0` bytes in standalone
 //! `entelechy-runner`).
 
+mod capsule_tab;
 mod debug_tab;
 mod graph_tab;
 mod helpers;
@@ -28,11 +29,11 @@ pub use crate::theme::InspectorTheme;
 use types::{
     ConsoleLine, GraphDrag, HitTarget, InspectorLayout, PanelDrag, PanelResize, ParamInlineEdit,
     Rect, ResizeEdge, ScrollKind, ScrollbarDrag, ScrollbarMetrics, ScrubDrag, SplitterDrag,
-    StreamEntry,
+    SplitterKind, StreamEntry,
 };
 pub use types::{
-    ConsoleLineKind, InspectorAction, InspectorCursor, InspectorDock, InspectorFrameInfo,
-    InspectorMouseButton, InspectorTab, ProtocolEvent, ProtocolStatus,
+    ConsoleLineKind, GraphPaneMode, InspectorAction, InspectorCursor, InspectorDock,
+    InspectorFrameInfo, InspectorMouseButton, InspectorTab, ProtocolEvent, ProtocolStatus,
 };
 
 const MAX_PROTOCOL_EVENTS: usize = 96;
@@ -60,7 +61,10 @@ pub struct Inspector {
     panel_drag: Option<PanelDrag>,
     panel_resize: Option<PanelResize>,
     splitter_drag: Option<SplitterDrag>,
+    capsule_split_ratio: f32,
     graph_split_ratio: f32,
+    debug_split_ratio: f32,
+    session_split_ratio: f32,
     graph_params_collapsed: bool,
     last_splitter_click: Option<Instant>,
     last_header_click: Option<Instant>,
@@ -72,14 +76,24 @@ pub struct Inspector {
     layout: InspectorLayout,
     hover_pos: Option<(u32, u32)>,
     scroll_drag: Option<ScrollbarDrag>,
-    // Graph + Houdini Params tab state
+    // Graph + Houdini Params / Kernel tab state
     graph: GraphCanvas,
     graph_drag: Option<GraphDrag>,
     last_preview_node: Option<String>,
+    graph_pane_mode: GraphPaneMode,
     param_scroll: usize,
+    kernel_scroll: usize,
+    kernel_copy_cache: Option<String>,
     scrub: Option<ScrubDrag>,
     param_edit: Option<ParamInlineEdit>,
     param_ai_touch: BTreeMap<String, Instant>,
+    // Living Capsule X-Ray tab state
+    selected_capsule_item: Option<String>,
+    capsule_universe: Option<String>,
+    capsule_tree_scroll: usize,
+    capsule_view_scroll: usize,
+    capsule_copy_cache: Option<String>,
+    capsule_count_cache: usize,
     // Debug tab state
     debug_preview_scroll: usize,
     debug_preview_images_only: bool,
@@ -141,7 +155,10 @@ impl Default for Inspector {
             panel_drag: None,
             panel_resize: None,
             splitter_drag: None,
+            capsule_split_ratio: 0.31,
             graph_split_ratio: 0.54,
+            debug_split_ratio: 0.52,
+            session_split_ratio: 0.52,
             graph_params_collapsed: false,
             last_splitter_click: None,
             last_header_click: None,
@@ -156,10 +173,19 @@ impl Default for Inspector {
             graph: GraphCanvas::default(),
             graph_drag: None,
             last_preview_node: None,
+            graph_pane_mode: GraphPaneMode::Params,
             param_scroll: 0,
+            kernel_scroll: 0,
+            kernel_copy_cache: None,
             scrub: None,
             param_edit: None,
             param_ai_touch: BTreeMap::new(),
+            selected_capsule_item: None,
+            capsule_universe: None,
+            capsule_tree_scroll: 0,
+            capsule_view_scroll: 0,
+            capsule_copy_cache: None,
+            capsule_count_cache: 0,
             debug_preview_scroll: 0,
             debug_preview_images_only: false,
             protocol_events: VecDeque::with_capacity(MAX_PROTOCOL_EVENTS),
@@ -239,6 +265,25 @@ impl Inspector {
     /// Folds or unfolds the contextual Parameter Pane inside the `GRAPH` tab.
     pub fn toggle_graph_params(&mut self) {
         self.set_graph_params_collapsed(!self.graph_params_collapsed);
+    }
+
+    /// Active contextual right-pane mode inside `GRAPH` (`Params` or `Kernel`).
+    pub fn graph_pane_mode(&self) -> GraphPaneMode {
+        self.graph_pane_mode
+    }
+
+    /// Switches the `GRAPH` right pane between live `Params` and read-only `Kernel` source.
+    pub fn set_graph_pane_mode(&mut self, mode: GraphPaneMode) {
+        let changed = self.graph_pane_mode != mode || self.graph_params_collapsed;
+        self.graph_pane_mode = mode;
+        self.graph_params_collapsed = false;
+        if mode == GraphPaneMode::Kernel {
+            self.param_edit = None;
+            self.scrub = None;
+        }
+        if changed {
+            self.bump();
+        }
     }
 
     /// Explicitly sets whether the `GRAPH` Parameter Pane is folded to the edge.
@@ -537,9 +582,9 @@ impl Inspector {
         };
         match self.layout.hit_test(hx, hy) {
             Some(HitTarget::ResizeEdge(ResizeEdge::Left | ResizeEdge::Right))
-            | Some(HitTarget::GraphSplitter { wide: true }) => InspectorCursor::ResizeEW,
+            | Some(HitTarget::PaneSplitter { wide: true, .. }) => InspectorCursor::ResizeEW,
             Some(HitTarget::ResizeEdge(ResizeEdge::Top))
-            | Some(HitTarget::GraphSplitter { wide: false }) => InspectorCursor::ResizeNS,
+            | Some(HitTarget::PaneSplitter { wide: false, .. }) => InspectorCursor::ResizeNS,
             Some(HitTarget::ResizeEdge(ResizeEdge::BottomRight)) => InspectorCursor::ResizeNWSE,
             Some(HitTarget::HeaderDrag | HitTarget::GraphCanvas) => InspectorCursor::Grab,
             _ => InspectorCursor::Default,
@@ -703,6 +748,14 @@ impl Inspector {
     /// Clears transient drag/edit state after a scene switch.
     pub fn on_scene_switch(&mut self) {
         self.param_scroll = 0;
+        self.kernel_scroll = 0;
+        self.kernel_copy_cache = None;
+        self.selected_capsule_item = None;
+        self.capsule_universe = None;
+        self.capsule_tree_scroll = 0;
+        self.capsule_view_scroll = 0;
+        self.capsule_copy_cache = None;
+        self.capsule_count_cache = 0;
         self.debug_preview_scroll = 0;
         self.scrub = None;
         self.scroll_drag = None;

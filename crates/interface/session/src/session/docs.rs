@@ -1389,6 +1389,45 @@ impl Session {
         })
     }
 
+    /// Returns the scene-relative document path (e.g. `"kernels/fx.ent"` or
+    /// `"scene.esn"`) that owns published Kernel `id`, when the session is
+    /// document-backed and the owner sits inside the project directory.
+    pub fn kernel_owner_relative(&self, id: &KernelId) -> Option<String> {
+        let docs = self.backing.try_docs()?;
+        let store = self.store();
+        let dir = docs.scene.root().parent().unwrap_or_else(|| Path::new("."));
+        let home = store.canonical(dir).unwrap_or_else(|_| store.whole(dir));
+        let owner_path = docs.kernels.owner(id)?;
+        let canon = store
+            .canonical(owner_path)
+            .unwrap_or_else(|_| store.whole(owner_path));
+        let rel = canon.strip_prefix(&home).ok()?;
+        relative_forward(rel)
+    }
+
+    /// Reads a UTF-8 file strictly inside the active scene directory by
+    /// scene-relative path (including newly adopted or locked overlay files).
+    pub fn read_project_relative(&self, relative: &str) -> Result<String, String> {
+        let docs = self
+            .backing
+            .try_docs()
+            .ok_or_else(|| "bundled session has no editable project store".to_owned())?;
+        let rel_path = Path::new(relative);
+        if rel_path.is_absolute()
+            || rel_path
+                .components()
+                .any(|c| !matches!(c, std::path::Component::Normal(_)))
+        {
+            return Err(format!("invalid project-relative path `{relative}`"));
+        }
+        let store = self.store();
+        let dir = docs.scene.root().parent().unwrap_or_else(|| Path::new("."));
+        let cand = store.whole(&dir.join(rel_path));
+        store
+            .read_text(&cand)
+            .map_err(|e| format!("{relative}: {e}"))
+    }
+
     /// Live non-native Kernels in the runtime whose source differs from (or
     /// has no) owning document — i.e., Kernels live-patched in memory via
     /// [`Session::publish_source`] / `publish`.

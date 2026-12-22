@@ -2903,10 +2903,18 @@ impl<H: WindowHooks> WindowRunner<H> {
             }
             crate::cmd::CommandOutcome::Inspector(arg) => {
                 if let Some(raw) = arg {
-                    if raw.eq_ignore_ascii_case("fit") {
+                    if let Some(rel) = raw.strip_prefix("cap:") {
+                        self.inspector.open_capsule_item(rel);
+                    } else if raw.eq_ignore_ascii_case("fit") {
                         self.inspector
                             .open_tab(crate::inspector::InspectorTab::Graph);
                         self.inspector.fit_graph();
+                    } else if raw.eq_ignore_ascii_case("kernel") || raw.eq_ignore_ascii_case("law")
+                    {
+                        self.inspector
+                            .open_tab(crate::inspector::InspectorTab::Graph);
+                        self.inspector
+                            .set_graph_pane_mode(crate::inspector::GraphPaneMode::Kernel);
                     } else if raw.eq_ignore_ascii_case("toggle-params") {
                         self.inspector
                             .open_tab(crate::inspector::InspectorTab::Graph);

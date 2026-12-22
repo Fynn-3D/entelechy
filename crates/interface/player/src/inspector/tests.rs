@@ -14,7 +14,7 @@ use super::helpers::wrap_text_cols;
 use super::{
     ConsoleLineKind, HitTarget, Inspector, InspectorAction, InspectorCursor, InspectorDock,
     InspectorFrameInfo, InspectorMouseButton, InspectorTab, InspectorTheme, ProtocolStatus, Rect,
-    ResizeEdge, ScrollKind,
+    ResizeEdge, ScrollKind, SplitterKind,
 };
 
 fn make_param_session() -> Session {
@@ -1120,7 +1120,16 @@ fn houdini_graph_tab_selects_node_scopes_params_switches_layouts_and_double_clic
         .layout
         .hits
         .iter()
-        .find_map(|(r, t)| matches!(t, HitTarget::GraphSplitter { wide: true }).then_some(*r))
+        .find_map(|(r, t)| {
+            matches!(
+                t,
+                HitTarget::PaneSplitter {
+                    kind: SplitterKind::Graph,
+                    wide: true
+                }
+            )
+            .then_some(*r)
+        })
         .expect("wide graph/params splitter");
     let _ = insp.on_mouse_button(
         (sp_rect.x + 3) as f64,
@@ -1219,7 +1228,16 @@ fn houdini_graph_tab_selects_node_scopes_params_switches_layouts_and_double_clic
         .layout
         .hits
         .iter()
-        .find_map(|(r, t)| matches!(t, HitTarget::GraphSplitter { wide: false }).then_some(*r))
+        .find_map(|(r, t)| {
+            matches!(
+                t,
+                HitTarget::PaneSplitter {
+                    kind: SplitterKind::Graph,
+                    wide: false
+                }
+            )
+            .then_some(*r)
+        })
         .expect("narrow graph/params splitter");
     for _ in 0..2 {
         let _ = insp.on_mouse_button(
@@ -2041,4 +2059,295 @@ fn session_tab_scopes_stream_by_focused_universe_and_toggles_all_view() {
                 .any(|(_, t)| matches!(t, HitTarget::SelectMention(id) if *id == m_ice.id)),
         "`[all]` scope must show both `main` and `vfx-ice` mentions"
     );
+}
+
+#[cfg(feature = "documents")]
+#[test]
+fn capsule_tab_and_graph_kernel_viewer_round_trip() {
+    use super::GraphPaneMode;
+    use entelechy_session::Store;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    let mem = Arc::new(entelechy_session::Memory::default());
+    let root = PathBuf::from("/virtual/capsule_xray/scene.esn");
+    let kernel_src = "\
+kernel xray.glow@1 {
+    requires { field.read; field.write; }
+    input lut: Rows<Vec3>;
+    param boost: Float = 1.2;
+    output result: Image;
+    compute {
+        let c = at(lut, 0) * boost;
+        return vec4(clamp(c, vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0)), 1.0);
+    }
+}
+";
+    let scene_src = "\
+use \"kernels/glow.ent\";
+param boost: Float = 1.2;
+input lut: Rows<Vec3> = \"data/lut.csv\";
+node glow: xray.glow@1 {
+    domain = vec2(8, 8);
+    lut <- lut;
+    boost = boost;
+}
+output result <- glow.result;
+";
+    mem.write(
+        &PathBuf::from("/virtual/capsule_xray/kernels/glow.ent"),
+        kernel_src.as_bytes(),
+    )
+    .unwrap();
+    mem.write(
+        &PathBuf::from("/virtual/capsule_xray/data/lut.csv"),
+        b"x,y,z\n0.9,0.5,0.2\n",
+    )
+    .unwrap();
+    mem.write(
+        &PathBuf::from("/virtual/capsule_xray/tests/smoke.replay"),
+        b"scene ../scene.esn\nframe 0.0\n",
+    )
+    .unwrap();
+    mem.write(&root, scene_src.as_bytes()).unwrap();
+
+    let runtime = Session::runtime_for("cpu", Default::default()).unwrap();
+    let mut session = Session::open_in(mem, &root, None, runtime);
+    let events = session.sync();
+    assert!(session.graph().is_some(), "scene failed: {events:?}");
+
+    let info = InspectorFrameInfo {
+        title: "capsule_xray".into(),
+        backend: "cpu".into(),
+        ..Default::default()
+    };
+    let mut insp = Inspector::default();
+    insp.open_tab(InspectorTab::Capsule);
+    let _ = insp.render_panel(&session, &info, 1280, 720, 2);
+
+    // 1. Verify exact 4-tab order: CAPSULE | GRAPH | DEBUG | SESSION.
+    let tab_x = |target: InspectorTab| {
+        insp.layout
+            .hits
+            .iter()
+            .find_map(|(r, t)| (*t == HitTarget::Tab(target)).then_some(r.x))
+            .expect("tab must be rendered")
+    };
+    assert!(tab_x(InspectorTab::Capsule) < tab_x(InspectorTab::Graph));
+    assert!(tab_x(InspectorTab::Graph) < tab_x(InspectorTab::Debug));
+    assert!(tab_x(InspectorTab::Debug) < tab_x(InspectorTab::Session));
+
+    // 2. CAPSULE tree lists scene, kernel, data, and replay; clicking `kernels/glow.ent` selects & copies it.
+    for expected in [
+        "scene.esn",
+        "kernels/glow.ent",
+        "data/lut.csv",
+        "tests/smoke.replay",
+    ] {
+        assert!(
+            insp.layout
+                .hits
+                .iter()
+                .any(|(_, t)| matches!(t, HitTarget::SelectCapsuleItem(p) if p == expected)),
+            "CAPSULE tree must list {expected}"
+        );
+    }
+    let glow_rect = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| {
+            matches!(t, HitTarget::SelectCapsuleItem(p) if p == "kernels/glow.ent").then_some(*r)
+        })
+        .unwrap();
+    assert_eq!(
+        insp.on_mouse_button(
+            (glow_rect.x + 4) as f64,
+            (glow_rect.y + 4) as f64,
+            true,
+            InspectorMouseButton::Left,
+            &mut session,
+            &info.protocol,
+        ),
+        InspectorAction::Consumed
+    );
+    let _ = insp.render_panel(&session, &info, 1280, 720, 2);
+    let copy_rect = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| matches!(t, HitTarget::CopyCapsuleItem).then_some(*r))
+        .expect("CAPSULE header must render copy button");
+    match insp.on_mouse_button(
+        (copy_rect.x + 4) as f64,
+        (copy_rect.y + 4) as f64,
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &info.protocol,
+    ) {
+        InspectorAction::CopyText(copied) => {
+            assert!(
+                copied.contains("kernel xray.glow@1"),
+                "copied capsule item must hold kernel source: {copied}"
+            );
+        }
+        other => panic!("expected CopyText, got {other:?}"),
+    }
+
+    // 3. Switch to GRAPH, select `glow`, toggle to `[kernel]`, copy source, and click `[open]` to jump to CAPSULE.
+    insp.open_tab(InspectorTab::Graph);
+    insp.graph.select(Some("glow".into()));
+    let _ = insp.render_panel(&session, &info, 1280, 720, 2);
+    let kernel_btn = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| {
+            matches!(t, HitTarget::SetGraphPane(GraphPaneMode::Kernel)).then_some(*r)
+        })
+        .expect("GRAPH pane must render [kernel] toggle");
+    assert_eq!(
+        insp.on_mouse_button(
+            (kernel_btn.x + 4) as f64,
+            (kernel_btn.y + 4) as f64,
+            true,
+            InspectorMouseButton::Left,
+            &mut session,
+            &info.protocol,
+        ),
+        InspectorAction::Consumed
+    );
+    assert_eq!(insp.graph_pane_mode(), GraphPaneMode::Kernel);
+    let _ = insp.render_panel(&session, &info, 1280, 720, 2);
+
+    let copy_kernel = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| matches!(t, HitTarget::CopySelectedKernel).then_some(*r))
+        .expect("GRAPH kernel view must render copy button");
+    match insp.on_mouse_button(
+        (copy_kernel.x + 4) as f64,
+        (copy_kernel.y + 4) as f64,
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &info.protocol,
+    ) {
+        InspectorAction::CopyText(copied) => {
+            assert!(
+                copied.contains("kernel xray.glow@1"),
+                "copied kernel must contain selected node's kernel source: {copied}"
+            );
+        }
+        other => panic!("expected CopyText for kernel, got {other:?}"),
+    }
+
+    let open_item = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| {
+            matches!(t, HitTarget::OpenCapsuleItem(p) if p == "kernels/glow.ent").then_some(*r)
+        })
+        .expect("GRAPH kernel view must render [open] jump to kernels/glow.ent");
+    assert_eq!(
+        insp.on_mouse_button(
+            (open_item.x + 4) as f64,
+            (open_item.y + 4) as f64,
+            true,
+            InspectorMouseButton::Left,
+            &mut session,
+            &info.protocol,
+        ),
+        InspectorAction::Consumed
+    );
+    assert_eq!(insp.active_tab(), InspectorTab::Capsule);
+    assert_eq!(
+        insp.selected_capsule_item.as_deref(),
+        Some("kernels/glow.ent")
+    );
+
+    // 4. Dragging the CAPSULE pane splitter resizes the left/right ratio smoothly and double-click resets it.
+    let _ = insp.render_panel(&session, &info, 1280, 720, 2);
+    let cap_sp_before = insp.capsule_split_ratio;
+    let cap_sp_rect = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| {
+            matches!(
+                t,
+                HitTarget::PaneSplitter {
+                    kind: SplitterKind::Capsule,
+                    wide: true
+                }
+            )
+            .then_some(*r)
+        })
+        .expect("CAPSULE tab must expose draggable wide splitter");
+    let sx = (cap_sp_rect.x + cap_sp_rect.w / 2) as f64;
+    let sy = (cap_sp_rect.y + cap_sp_rect.h / 2) as f64;
+    let _ = insp.on_mouse_button(
+        sx,
+        sy,
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &info.protocol,
+    );
+    let _ = insp.on_cursor_moved(sx + 160.0, sy, false, &mut session);
+    let _ = insp.on_mouse_button(
+        sx + 160.0,
+        sy,
+        false,
+        InspectorMouseButton::Left,
+        &mut session,
+        &info.protocol,
+    );
+    assert!(
+        insp.capsule_split_ratio > cap_sp_before + 0.08,
+        "dragging CAPSULE splitter right must widen left tree ({} -> {})",
+        cap_sp_before,
+        insp.capsule_split_ratio
+    );
+    // Double-click resets CAPSULE split ratio back to default (0.31).
+    let _ = insp.render_panel(&session, &info, 1280, 720, 2);
+    let reset_rect = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| {
+            matches!(
+                t,
+                HitTarget::PaneSplitter {
+                    kind: SplitterKind::Capsule,
+                    wide: true
+                }
+            )
+            .then_some(*r)
+        })
+        .unwrap();
+    let rx = (reset_rect.x + reset_rect.w / 2) as f64;
+    let ry = (reset_rect.y + reset_rect.h / 2) as f64;
+    for _ in 0..2 {
+        let _ = insp.on_mouse_button(
+            rx,
+            ry,
+            true,
+            InspectorMouseButton::Left,
+            &mut session,
+            &info.protocol,
+        );
+        let _ = insp.on_mouse_button(
+            rx,
+            ry,
+            false,
+            InspectorMouseButton::Left,
+            &mut session,
+            &info.protocol,
+        );
+    }
+    assert!((insp.capsule_split_ratio - 0.31).abs() < 1e-4);
 }

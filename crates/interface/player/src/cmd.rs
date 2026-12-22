@@ -101,13 +101,13 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "inspector",
-        usage: "inspector [graph|debug|session|nebula|ring|flow|seed|bottom|right|left|float]",
+        usage: "inspector [capsule|graph|debug|session|nebula|ring|flow|seed|bottom|right|left|float]",
         summary: "toggle, switch tab/graph layout, or dock/float Studio Inspector (f12)",
     },
     CommandSpec {
         name: "graph",
-        usage: "graph [nebula|ring|flow|seed|fit|params]",
-        summary: "open Houdini Graph+Params tab, switch layout, or fold/unfold param pane",
+        usage: "graph [nebula|ring|flow|seed|fit|params|kernel]",
+        summary: "open Houdini Graph tab, switch layout, fold params, or inspect Kernel code",
     },
     CommandSpec {
         name: "dock",
@@ -126,8 +126,8 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "capsule",
-        usage: "capsule <out.entc> <key.pqkey> [title]",
-        summary: "sign active world into a PQ .entc capsule (auto-links fork parent + IR proofs)",
+        usage: "capsule [out.entc key.pqkey [title]]",
+        summary: "inspect active capsule contents, or sign active world into a PQ .entc capsule",
     },
     CommandSpec {
         name: "ls",
@@ -1458,8 +1458,12 @@ impl CommandPalette {
             "inspector" | "studio" => {
                 const ITEMS: &[(&str, &str)] = &[
                     (
+                        "capsule",
+                        "living capsule X-Ray (RAM/fork/sealed/disk scene, kernels, data, replays)",
+                    ),
+                    (
                         "graph",
-                        "Houdini 4-mode Node Graph + contextual live params",
+                        "Houdini 4-mode Node Graph + contextual live params & Kernel code",
                     ),
                     ("nebula", "spiral constellation graph layout"),
                     ("ring", "concentric topological ring graph layout"),
@@ -1502,6 +1506,10 @@ impl CommandPalette {
                     ("flow", "left-to-right DAG flow graph layout"),
                     ("seed", "bottom-to-top Living Seed vertical DAG layout"),
                     ("fit", "frame whole graph in viewport"),
+                    (
+                        "kernel",
+                        "inspect selected node's read-only `.ent` Kernel source",
+                    ),
                     (
                         "params",
                         "fold or unfold the contextual Parameter Pane to the edge",
@@ -1895,6 +1903,13 @@ impl CommandPalette {
                 let target = args.first().map(|s| s.to_ascii_lowercase());
                 Ok(DispatchResult::Inspector(target))
             }
+            "docs" | "files" | "space" => {
+                let target = args
+                    .first()
+                    .map(|p| format!("cap:{p}"))
+                    .or_else(|| Some("capsule".to_owned()));
+                Ok(DispatchResult::Inspector(target))
+            }
             "theme" | "skin" => {
                 let target = args
                     .first()
@@ -2214,6 +2229,9 @@ impl CommandPalette {
     }
 
     fn cmd_capsule(&self, args: &[String], session: &Session) -> Result<DispatchResult, String> {
+        if args.is_empty() {
+            return Ok(DispatchResult::Inspector(Some("capsule".into())));
+        }
         if session.capsule_trust().is_some() {
             return Err(
                 "viewing a read-only signed capsule; run `:fork [name]` first to remix and re-sign"

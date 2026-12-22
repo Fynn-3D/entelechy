@@ -7,7 +7,7 @@ use entelechy_session::play::hud;
 
 use super::{
     HitTarget, Inspector, InspectorDock, InspectorFrameInfo, InspectorTab, PEN_SWATCH_RGB, Rect,
-    ResizeEdge, ScrollKind, ScrollbarMetrics,
+    ResizeEdge, ScrollKind, ScrollbarMetrics, SplitterKind,
 };
 
 impl Inspector {
@@ -523,10 +523,15 @@ impl Inspector {
 
         hud::fill_rect_argb(&mut panel, chrome_x, header_h, chrome_w, s, pal.divider);
 
-        // ---- Tab strip: GRAPH | DEBUG | SESSION ----
+        // ---- Tab strip: CAPSULE | GRAPH | DEBUG | SESSION ----
         let tab_y = header_h + s;
         let tab_h = 18 * s;
         hud::fill_rect_argb(&mut panel, chrome_x, tab_y, chrome_w, tab_h, pal.header_bg);
+        let capsule_lbl = if self.capsule_count_cache > 0 {
+            format!("capsule({})", self.capsule_count_cache)
+        } else {
+            "capsule".to_owned()
+        };
         let node_count = session.graph().map(|g| g.nodes.len()).unwrap_or(0);
         let graph_lbl = if node_count > 0 {
             format!("graph({node_count})")
@@ -539,15 +544,16 @@ impl Inspector {
             "session".to_owned()
         };
         let tabs = [
+            (InspectorTab::Capsule, capsule_lbl),
             (InspectorTab::Graph, graph_lbl),
             (InspectorTab::Debug, "debug".to_owned()),
             (InspectorTab::Session, session_lbl),
         ];
-        let compact_tabs = chrome_w >= 520 * s;
-        let tab_w = if compact_tabs { 116 * s } else { chrome_w / 3 };
+        let compact_tabs = chrome_w >= 540 * s;
+        let tab_w = if compact_tabs { 108 * s } else { chrome_w / 4 };
         for (idx, (tab, lbl)) in tabs.iter().enumerate() {
             let tx = chrome_x + idx as u32 * tab_w;
-            let tw = if !compact_tabs && idx == 2 {
+            let tw = if !compact_tabs && idx == 3 {
                 (chrome_x + chrome_w).saturating_sub(tx)
             } else {
                 tab_w
@@ -623,6 +629,11 @@ impl Inspector {
         };
         let body_h = height.saturating_sub(body_y + footer_h + bottom_inset);
         match self.tab {
+            InspectorTab::Capsule => {
+                self.render_capsule_tab(
+                    &mut panel, session, info, ox, oy, body_y, body_h, width, s,
+                );
+            }
             InspectorTab::Graph => {
                 self.render_graph_tab(&mut panel, session, info, ox, oy, body_y, body_h, width, s);
             }
@@ -648,6 +659,7 @@ impl Inspector {
             pal.header_bg,
         );
         let footer = match self.tab {
+            InspectorTab::Capsule => "click item preview · wheel scroll · copy · f12",
             InspectorTab::Graph => {
                 if self.param_edit.is_some() {
                     "type value · enter apply · esc cancel"
@@ -716,6 +728,76 @@ impl Inspector {
 
         self.layout.hits.push((drawer_rect, HitTarget::DrawerBody));
         *out_panel = panel;
+    }
+
+    /// Draws a tactile draggable pane divider (vertical when `wide`, horizontal
+    /// when stacked) with hover/drag accent feedback and centered grip pill.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw_pane_splitter(
+        &mut self,
+        panel: &mut hud::Panel,
+        ox: u32,
+        oy: u32,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        wide: bool,
+        kind: SplitterKind,
+        s: u32,
+    ) {
+        let pal = self.theme.palette();
+        let hit_rect = if wide {
+            Rect {
+                x: ox + x + s,
+                y: oy + y,
+                w: w.saturating_sub(2 * s).max(6 * s),
+                h,
+            }
+        } else {
+            Rect {
+                x: ox + x,
+                y: oy + y + s,
+                w,
+                h: h.saturating_sub(2 * s).max(6 * s),
+            }
+        };
+        let hot = self.splitter_drag.is_some_and(|d| d.kind == kind)
+            || self
+                .hover_pos
+                .is_some_and(|(hx, hy)| hit_rect.contains(hx, hy));
+        let line_col = if hot { pal.accent } else { pal.divider };
+        let grip_col = if hot { pal.accent } else { pal.border_accent };
+        if wide {
+            let div_x = x + w / 2;
+            hud::fill_rect_argb(panel, div_x, y, s, h, line_col);
+            let grip_h = (22 * s).min(h / 3);
+            let grip_y = y + h.saturating_sub(grip_h) / 2;
+            hud::fill_rect_argb(
+                panel,
+                div_x.saturating_sub(s),
+                grip_y,
+                3 * s,
+                grip_h,
+                grip_col,
+            );
+        } else {
+            let div_y = y + h / 2;
+            hud::fill_rect_argb(panel, x, div_y, w, s, line_col);
+            let grip_w = (26 * s).min(w / 3);
+            let grip_x = x + w.saturating_sub(grip_w) / 2;
+            hud::fill_rect_argb(
+                panel,
+                grip_x,
+                div_y.saturating_sub(s),
+                grip_w,
+                3 * s,
+                grip_col,
+            );
+        }
+        self.layout
+            .hits
+            .push((hit_rect, HitTarget::PaneSplitter { kind, wide }));
     }
 
     #[allow(clippy::too_many_arguments)]

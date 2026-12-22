@@ -8,9 +8,9 @@ use entelechy_session::Session;
 
 use super::helpers::{current_param_value, format_edit_value, nudge_value, scrub_value};
 use super::{
-    GraphDrag, HitTarget, Inspector, InspectorAction, InspectorDock, InspectorMouseButton,
-    InspectorTab, PanelDrag, PanelResize, ParamInlineEdit, ProtocolStatus, Rect, ResizeEdge,
-    ScrollKind, ScrollbarDrag, ScrubDrag, SplitterDrag,
+    GraphDrag, GraphPaneMode, HitTarget, Inspector, InspectorAction, InspectorDock,
+    InspectorMouseButton, InspectorTab, PanelDrag, PanelResize, ParamInlineEdit, ProtocolStatus,
+    Rect, ResizeEdge, ScrollKind, ScrollbarDrag, ScrubDrag, SplitterDrag, SplitterKind,
 };
 
 impl Inspector {
@@ -38,7 +38,13 @@ impl Inspector {
             }
             if sp.moved {
                 let span = sp.span_px.max(120.0);
-                self.graph_split_ratio = (sp.start_ratio + (delta / span) as f32).clamp(0.22, 0.80);
+                let next = sp.start_ratio + (delta / span) as f32;
+                match sp.kind {
+                    SplitterKind::Capsule => self.capsule_split_ratio = next.clamp(0.16, 0.65),
+                    SplitterKind::Graph => self.graph_split_ratio = next.clamp(0.22, 0.80),
+                    SplitterKind::Debug => self.debug_split_ratio = next.clamp(0.30, 0.72),
+                    SplitterKind::Session => self.session_split_ratio = next.clamp(0.28, 0.75),
+                }
                 self.bump();
             }
             self.splitter_drag = Some(sp);
@@ -236,7 +242,21 @@ impl Inspector {
                         .is_some_and(|at| now.duration_since(at) <= Duration::from_millis(360));
                     if is_double {
                         self.last_splitter_click = None;
-                        self.toggle_graph_params();
+                        match sp.kind {
+                            SplitterKind::Graph => self.toggle_graph_params(),
+                            SplitterKind::Capsule => {
+                                self.capsule_split_ratio = 0.31;
+                                self.bump();
+                            }
+                            SplitterKind::Debug => {
+                                self.debug_split_ratio = 0.52;
+                                self.bump();
+                            }
+                            SplitterKind::Session => {
+                                self.session_split_ratio = 0.52;
+                                self.bump();
+                            }
+                        }
                     } else {
                         self.last_splitter_click = Some(now);
                         self.bump();
@@ -286,9 +306,11 @@ impl Inspector {
                                     self.graph.select(Some(id));
                                 }
                                 self.param_scroll = 0;
+                                self.kernel_scroll = 0;
                             } else if id.starts_with("out:") {
                                 self.graph.select(Some(id));
                                 self.param_scroll = 0;
+                                self.kernel_scroll = 0;
                                 if is_double {
                                     self.bump();
                                     return InspectorAction::SelectPreviewNode(None);
@@ -296,9 +318,11 @@ impl Inspector {
                             } else if id.starts_with("in:") {
                                 self.graph.select(Some(id));
                                 self.param_scroll = 0;
+                                self.kernel_scroll = 0;
                             } else {
                                 self.graph.select(Some(id.clone()));
                                 self.param_scroll = 0;
+                                self.kernel_scroll = 0;
                                 if is_double {
                                     let next_pv =
                                         if self.last_preview_node.as_deref() == Some(id.as_str()) {
@@ -315,6 +339,7 @@ impl Inspector {
                             self.graph.clear_click_history();
                             self.graph.select(None);
                             self.param_scroll = 0;
+                            self.kernel_scroll = 0;
                         }
                     }
                     self.bump();
@@ -413,6 +438,10 @@ impl Inspector {
                 | HitTarget::ToggleMaximize
                 | HitTarget::HeaderDrag
                 | HitTarget::ResizeEdge(_)
+                | HitTarget::PaneSplitter {
+                    kind: SplitterKind::Session,
+                    ..
+                }
                 | HitTarget::Scrollbar(
                     ScrollKind::SessionStream
                         | ScrollKind::SessionDetail
@@ -499,6 +528,33 @@ impl Inspector {
                 InspectorAction::Consumed
             }
             HitTarget::ActionFork => InspectorAction::ForkCapsule,
+            HitTarget::SelectCapsuleItem(rel) => {
+                if self.selected_capsule_item.as_deref() != Some(rel.as_str()) {
+                    self.selected_capsule_item = Some(rel);
+                    self.capsule_view_scroll = 0;
+                    self.bump();
+                }
+                InspectorAction::Consumed
+            }
+            HitTarget::CopyCapsuleItem => match self.capsule_copy_cache.clone() {
+                Some(text) => InspectorAction::CopyText(text),
+                None => InspectorAction::Consumed,
+            },
+            HitTarget::CapsuleTreeArea
+            | HitTarget::CapsuleContentArea
+            | HitTarget::GraphKernelArea => InspectorAction::Consumed,
+            HitTarget::SetGraphPane(mode) => {
+                self.set_graph_pane_mode(mode);
+                InspectorAction::Consumed
+            }
+            HitTarget::CopySelectedKernel => match self.kernel_copy_cache.clone() {
+                Some(text) => InspectorAction::CopyText(text),
+                None => InspectorAction::Consumed,
+            },
+            HitTarget::OpenCapsuleItem(rel) => {
+                self.open_capsule_item(&rel);
+                InspectorAction::Consumed
+            }
             HitTarget::GraphCanvas => {
                 let hit_id = self.layout.bounds.and_then(|b| {
                     let lx = ux.saturating_sub(b.x);
@@ -517,13 +573,20 @@ impl Inspector {
                 self.bump_canvas();
                 InspectorAction::Consumed
             }
-            HitTarget::GraphSplitter { wide } => {
+            HitTarget::PaneSplitter { kind, wide } => {
+                let start_ratio = match kind {
+                    SplitterKind::Capsule => self.capsule_split_ratio,
+                    SplitterKind::Graph => self.graph_split_ratio,
+                    SplitterKind::Debug => self.debug_split_ratio,
+                    SplitterKind::Session => self.session_split_ratio,
+                };
                 self.splitter_drag = Some(SplitterDrag {
+                    kind,
                     wide,
                     start_px: px,
                     start_py: py,
-                    start_ratio: self.graph_split_ratio,
-                    span_px: self.layout.graph_split_span.max(120) as f64,
+                    start_ratio,
+                    span_px: self.layout.split_span.max(120) as f64,
                     moved: false,
                 });
                 self.bump();
@@ -546,18 +609,21 @@ impl Inspector {
             HitTarget::GraphToggleGroups => {
                 self.graph.toggle_all_groups();
                 self.param_scroll = 0;
+                self.kernel_scroll = 0;
                 self.bump();
                 InspectorAction::Consumed
             }
             HitTarget::GraphSelectNode(node_opt) => {
                 self.graph.select(node_opt);
                 self.param_scroll = 0;
+                self.kernel_scroll = 0;
                 self.bump();
                 InspectorAction::Consumed
             }
             HitTarget::GraphExpandGroup(pfx) => {
                 self.graph.expand_group(&pfx);
                 self.param_scroll = 0;
+                self.kernel_scroll = 0;
                 self.bump();
                 InspectorAction::Consumed
             }
@@ -814,7 +880,10 @@ impl Inspector {
             raw_pos.min(drag.max_scroll)
         };
         let slot = match drag.kind {
+            ScrollKind::CapsuleTree => &mut self.capsule_tree_scroll,
+            ScrollKind::CapsuleContent => &mut self.capsule_view_scroll,
             ScrollKind::Params => &mut self.param_scroll,
+            ScrollKind::GraphKernel => &mut self.kernel_scroll,
             ScrollKind::DebugNodes => &mut self.debug_preview_scroll,
             ScrollKind::SessionStream => &mut self.cmd_scroll_from_bottom,
             ScrollKind::SessionDetail => &mut self.detail_scroll,
@@ -874,17 +943,62 @@ impl Inspector {
         }
 
         match self.tab {
+            InspectorTab::Capsule => {
+                let hit = self.layout.hit_test(ux, uy);
+                let on_tree = matches!(
+                    hit,
+                    Some(
+                        HitTarget::SelectCapsuleItem(_)
+                            | HitTarget::CapsuleTreeArea
+                            | HitTarget::Scrollbar(ScrollKind::CapsuleTree)
+                    )
+                );
+                if on_tree {
+                    let max_scroll = self
+                        .layout
+                        .capsule_tree_total
+                        .saturating_sub(self.layout.capsule_tree_visible.max(1));
+                    if steps > 0 {
+                        self.capsule_tree_scroll = self.capsule_tree_scroll.saturating_sub(1);
+                    } else {
+                        self.capsule_tree_scroll = (self.capsule_tree_scroll + 1).min(max_scroll);
+                    }
+                } else {
+                    let max_scroll = self
+                        .layout
+                        .capsule_content_total
+                        .saturating_sub(self.layout.capsule_content_visible.max(1));
+                    if steps > 0 {
+                        self.capsule_view_scroll = self.capsule_view_scroll.saturating_sub(3);
+                    } else {
+                        self.capsule_view_scroll = (self.capsule_view_scroll + 3).min(max_scroll);
+                    }
+                }
+                self.bump();
+            }
             InspectorTab::Graph => {
-                let total = if self.layout.param_total_count > 0 {
-                    self.layout.param_total_count
+                if self.graph_pane_mode == GraphPaneMode::Kernel {
+                    let max_scroll = self
+                        .layout
+                        .graph_kernel_total
+                        .saturating_sub(self.layout.graph_kernel_visible.max(1));
+                    if steps > 0 {
+                        self.kernel_scroll = self.kernel_scroll.saturating_sub(3);
+                    } else {
+                        self.kernel_scroll = (self.kernel_scroll + 3).min(max_scroll);
+                    }
                 } else {
-                    session.graph().map(|g| g.params.len()).unwrap_or(0)
-                };
-                let max_scroll = total.saturating_sub(self.layout.visible_param_rows.max(1));
-                if steps > 0 {
-                    self.param_scroll = self.param_scroll.saturating_sub(1);
-                } else {
-                    self.param_scroll = (self.param_scroll + 1).min(max_scroll);
+                    let total = if self.layout.param_total_count > 0 {
+                        self.layout.param_total_count
+                    } else {
+                        session.graph().map(|g| g.params.len()).unwrap_or(0)
+                    };
+                    let max_scroll = total.saturating_sub(self.layout.visible_param_rows.max(1));
+                    if steps > 0 {
+                        self.param_scroll = self.param_scroll.saturating_sub(1);
+                    } else {
+                        self.param_scroll = (self.param_scroll + 1).min(max_scroll);
+                    }
                 }
                 self.bump();
             }

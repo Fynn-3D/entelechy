@@ -71,11 +71,14 @@ pub enum InspectorCursor {
     ResizeNWSE,
 }
 
-/// Active tab inside the unified 3-tab Studio Inspector drawer.
+/// Active tab inside the unified 4-tab Studio Inspector drawer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum InspectorTab {
+    /// Read-only living capsule X-Ray: virtual/disk world contents (`scene.esn`,
+    /// `kernels/*.ent`, `data/*`, `tests/*.replay`) with syntax-tinted preview.
+    Capsule,
     /// Houdini-style 4-mode Node Graph (`nebula`, `ring`, `flow`, `seed`) fused
-    /// with contextual node & scene live parameters.
+    /// with contextual node params & read-only Kernel source (`[params | kernel]`).
     #[default]
     Graph,
     /// Upgraded F10 telemetry, clickable GPU node hotspots, VRAM, and F6 Preview picker.
@@ -84,10 +87,21 @@ pub enum InspectorTab {
     Session,
 }
 
+/// Contextual right-pane mode inside the `GRAPH` tab (`[params | kernel]`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum GraphPaneMode {
+    /// Houdini-style live parameter scrubbers, vector chips, and color swatches.
+    #[default]
+    Params,
+    /// Read-only Kernel `.ent` source X-Ray (line numbers, IrHash, capabilities).
+    Kernel,
+}
+
 impl InspectorTab {
     /// Short lowercase tab label.
     pub const fn label(self) -> &'static str {
         match self {
+            Self::Capsule => "capsule",
             Self::Graph => "graph",
             Self::Debug => "debug",
             Self::Session => "session",
@@ -97,6 +111,8 @@ impl InspectorTab {
     /// Parses a tab name from `:inspector <tab>`.
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
+            "capsule" | "cap" | "entc" | "space" | "world" | "files" | "file" | "docs" | "doc"
+            | "src" | "source" | "fs" => Some(Self::Capsule),
             "graph" | "nodes" | "node" | "nebula" | "ring" | "flow" | "seed" | "rise" | "up"
             | "houdini" | "param" | "params" | "g" | "p" => Some(Self::Graph),
             "debug" | "dbg" | "hud" | "f10" | "perf" | "d" => Some(Self::Debug),
@@ -275,7 +291,10 @@ impl Rect {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ScrollKind {
+    CapsuleTree,
+    CapsuleContent,
     Params,
+    GraphKernel,
     DebugNodes,
     SessionStream,
     SessionDetail,
@@ -341,8 +360,17 @@ pub(super) struct GraphDrag {
     pub(super) moved: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SplitterKind {
+    Capsule,
+    Graph,
+    Debug,
+    Session,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct SplitterDrag {
+    pub(super) kind: SplitterKind,
     pub(super) wide: bool,
     pub(super) start_px: f64,
     pub(super) start_py: f64,
@@ -361,11 +389,20 @@ pub(super) enum HitTarget {
     ResizeEdge(ResizeEdge),
     Tab(InspectorTab),
     ActionFork,
+    SelectCapsuleItem(String),
+    CopyCapsuleItem,
+    CapsuleTreeArea,
+    CapsuleContentArea,
     GraphCanvas,
-    GraphSplitter {
+    PaneSplitter {
+        kind: SplitterKind,
         wide: bool,
     },
     ToggleGraphParams,
+    SetGraphPane(GraphPaneMode),
+    CopySelectedKernel,
+    OpenCapsuleItem(String),
+    GraphKernelArea,
     GraphLayout(GraphLayoutMode),
     GraphFit,
     GraphToggleGroups,
@@ -407,9 +444,15 @@ pub(super) struct InspectorLayout {
     pub(super) hits: Vec<(Rect, HitTarget)>,
     pub(super) scrollbars: Vec<ScrollbarMetrics>,
     pub(super) scale: u32,
-    pub(super) graph_split_span: u32,
+    pub(super) split_span: u32,
+    pub(super) capsule_tree_visible: usize,
+    pub(super) capsule_tree_total: usize,
+    pub(super) capsule_content_visible: usize,
+    pub(super) capsule_content_total: usize,
     pub(super) visible_param_rows: usize,
     pub(super) param_total_count: usize,
+    pub(super) graph_kernel_visible: usize,
+    pub(super) graph_kernel_total: usize,
     pub(super) visible_debug_nodes: usize,
     pub(super) debug_preview_count: usize,
     pub(super) visible_cmd_lines: usize,

@@ -5,7 +5,7 @@ use entelechy_session::Session;
 use entelechy_session::play::hud;
 
 use super::helpers::fmt_bytes;
-use super::{HitTarget, Inspector, InspectorFrameInfo, Rect, ScrollKind};
+use super::{HitTarget, Inspector, InspectorFrameInfo, Rect, ScrollKind, SplitterKind};
 
 impl Inspector {
     #[allow(clippy::too_many_arguments)]
@@ -30,10 +30,28 @@ impl Inspector {
         let col_gap = 12 * s;
         let left_x = pad_x;
         let left_w = if wide {
-            full_w.saturating_sub(col_gap) * 52 / 100
+            let usable = full_w.saturating_sub(col_gap);
+            self.layout.split_span = usable;
+            let min_l = 180 * s;
+            let max_l = usable.saturating_sub(150 * s).max(min_l);
+            ((usable as f32 * self.debug_split_ratio).round() as u32).clamp(min_l, max_l)
         } else {
             full_w
         };
+        if wide {
+            self.draw_pane_splitter(
+                panel,
+                ox,
+                oy,
+                left_x + left_w,
+                body_y + 5 * s,
+                col_gap,
+                body_h.saturating_sub(10 * s),
+                true,
+                SplitterKind::Debug,
+                s,
+            );
+        }
         let right_x = if wide {
             left_x + left_w + col_gap
         } else {

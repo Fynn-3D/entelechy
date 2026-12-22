@@ -10,8 +10,12 @@ use entelechy_session::play::hud;
 
 use crate::graph_canvas::{GraphLayoutMode, GraphNodeKind};
 
+use super::capsule_tab::render_code_viewport;
 use super::helpers::{component_label, format_float, scalar_fill_ratio, vec_color_swatch};
-use super::{AI_TOUCH_FLASH, HitTarget, Inspector, InspectorFrameInfo, Rect, ScrollKind};
+use super::{
+    AI_TOUCH_FLASH, GraphPaneMode, HitTarget, Inspector, InspectorFrameInfo, Rect, ScrollKind,
+    SplitterKind,
+};
 
 impl Inspector {
     #[allow(clippy::too_many_arguments)]
@@ -65,48 +69,24 @@ impl Inspector {
         } else if wide {
             let split_gap = 10 * s;
             let usable_w = full_w.saturating_sub(split_gap);
-            self.layout.graph_split_span = usable_w;
+            self.layout.split_span = usable_w;
             let gw = ((usable_w as f32 * self.graph_split_ratio).round() as u32)
                 .clamp(160 * s, usable_w.saturating_sub(150 * s).max(160 * s));
             let pw = usable_w.saturating_sub(gw);
             let gx = pad_x;
             let px = gx + gw + split_gap;
-            let div_x = gx + gw + 4 * s;
-            let split_rect = Rect {
-                x: ox + gx + gw + s,
-                y: oy + body_y + 4 * s,
-                w: split_gap.saturating_sub(2 * s).max(6 * s),
-                h: body_h.saturating_sub(8 * s),
-            };
-            let split_hot = self.splitter_drag.is_some()
-                || self
-                    .hover_pos
-                    .is_some_and(|(hx, hy)| split_rect.contains(hx, hy));
-            hud::fill_rect_argb(
+            self.draw_pane_splitter(
                 panel,
-                div_x,
+                ox,
+                oy,
+                gx + gw,
                 body_y + 4 * s,
-                s,
+                split_gap,
                 body_h.saturating_sub(8 * s),
-                if split_hot { pal.accent } else { pal.divider },
+                true,
+                SplitterKind::Graph,
+                s,
             );
-            let grip_h = (22 * s).min(body_h / 3);
-            let grip_y = body_y + body_h.saturating_sub(grip_h) / 2;
-            hud::fill_rect_argb(
-                panel,
-                div_x.saturating_sub(s),
-                grip_y,
-                3 * s,
-                grip_h,
-                if split_hot {
-                    pal.accent
-                } else {
-                    pal.border_accent
-                },
-            );
-            self.layout
-                .hits
-                .push((split_rect, HitTarget::GraphSplitter { wide: true }));
             (
                 gx,
                 body_y + 4 * s,
@@ -117,48 +97,24 @@ impl Inspector {
         } else {
             let split_gap = 9 * s;
             let total_h = body_h.saturating_sub(8 * s + split_gap);
-            self.layout.graph_split_span = total_h;
+            self.layout.split_span = total_h;
             let min_g = 96 * s;
             let min_p = 76 * s;
             let gh = ((total_h as f32 * self.graph_split_ratio).round() as u32)
                 .clamp(min_g, total_h.saturating_sub(min_p).max(min_g));
             let gy = body_y + 4 * s;
-            let div_y = gy + gh + 4 * s;
-            let split_rect = Rect {
-                x: ox + pad_x,
-                y: oy + gy + gh + s,
-                w: full_w,
-                h: split_gap.saturating_sub(2 * s).max(6 * s),
-            };
-            let split_hot = self.splitter_drag.is_some()
-                || self
-                    .hover_pos
-                    .is_some_and(|(hx, hy)| split_rect.contains(hx, hy));
-            hud::fill_rect_argb(
+            self.draw_pane_splitter(
                 panel,
+                ox,
+                oy,
                 pad_x,
-                div_y,
+                gy + gh,
                 full_w,
+                split_gap,
+                false,
+                SplitterKind::Graph,
                 s,
-                if split_hot { pal.accent } else { pal.divider },
             );
-            let grip_w = (26 * s).min(full_w / 3);
-            let grip_x = pad_x + full_w.saturating_sub(grip_w) / 2;
-            hud::fill_rect_argb(
-                panel,
-                grip_x,
-                div_y.saturating_sub(s),
-                grip_w,
-                3 * s,
-                if split_hot {
-                    pal.accent
-                } else {
-                    pal.border_accent
-                },
-            );
-            self.layout
-                .hits
-                .push((split_rect, HitTarget::GraphSplitter { wide: false }));
             let py = gy + gh + split_gap;
             let ph = body_y.saturating_add(body_h).saturating_sub(py + 2 * s);
             (pad_x, gy, full_w, gh, Some((pad_x, py, full_w, ph)))
@@ -601,6 +557,121 @@ impl Inspector {
 
             graph.params.iter().collect()
         };
+
+        // Contextual mode toggle strip: [params] [kernel] ... ([open] [copy] in Kernel mode)
+        let params_w = (6 * cell_w + 8) * s;
+        let kernel_w = (6 * cell_w + 8) * s;
+        self.draw_button(
+            panel,
+            ox,
+            oy,
+            pane_x,
+            list_y,
+            params_w,
+            hdr_h,
+            "params",
+            s,
+            self.graph_pane_mode == GraphPaneMode::Params,
+            HitTarget::SetGraphPane(GraphPaneMode::Params),
+        );
+        self.draw_button(
+            panel,
+            ox,
+            oy,
+            pane_x + params_w + 3 * s,
+            list_y,
+            kernel_w,
+            hdr_h,
+            "kernel",
+            s,
+            self.graph_pane_mode == GraphPaneMode::Kernel,
+            HitTarget::SetGraphPane(GraphPaneMode::Kernel),
+        );
+
+        if self.graph_pane_mode == GraphPaneMode::Kernel {
+            let (meta_line, source_text, owner_item) =
+                resolve_selected_kernel(session, selected_detail.as_ref());
+            self.kernel_copy_cache = Some(source_text.clone());
+            self.layout.param_total_count = 0;
+            self.layout.visible_param_rows = 0;
+
+            let mut k_right = pane_x + pane_w;
+            let copy_w = (4 * cell_w + 8) * s;
+            let copy_x = k_right.saturating_sub(copy_w);
+            self.draw_button(
+                panel,
+                ox,
+                oy,
+                copy_x,
+                list_y,
+                copy_w,
+                hdr_h,
+                "copy",
+                s,
+                false,
+                HitTarget::CopySelectedKernel,
+            );
+            k_right = copy_x.saturating_sub(3 * s);
+            if let Some(rel) = owner_item {
+                let open_w = (4 * cell_w + 8) * s;
+                let open_x = k_right.saturating_sub(open_w);
+                if open_x > pane_x + params_w + kernel_w + 6 * s {
+                    self.draw_button(
+                        panel,
+                        ox,
+                        oy,
+                        open_x,
+                        list_y,
+                        open_w,
+                        hdr_h,
+                        "open",
+                        s,
+                        false,
+                        HitTarget::OpenCapsuleItem(rel),
+                    );
+                }
+            }
+
+            list_y += hdr_h + 4 * s;
+            if !meta_line.is_empty() && list_y + 10 * s < pane_bottom {
+                hud::draw_text_argb(
+                    panel,
+                    &meta_line,
+                    pane_x,
+                    list_y,
+                    s,
+                    max_cols,
+                    pal.secondary,
+                );
+                list_y += 11 * s;
+            }
+            let code_h = pane_bottom.saturating_sub(list_y);
+            let (vis, tot) = render_code_viewport(
+                self,
+                panel,
+                ox,
+                oy,
+                pane_x,
+                list_y,
+                pane_w,
+                code_h,
+                &source_text,
+                self.kernel_scroll,
+                true,
+                ScrollKind::GraphKernel,
+                HitTarget::GraphKernelArea,
+                s,
+            );
+            self.layout.graph_kernel_visible = vis;
+            self.layout.graph_kernel_total = tot;
+            let max_k_scroll = tot.saturating_sub(vis.max(1));
+            if self.kernel_scroll > max_k_scroll {
+                self.kernel_scroll = max_k_scroll;
+            }
+            return;
+        }
+
+        list_y += hdr_h + 4 * s;
 
         let total = scoped_params.len();
         self.layout.param_total_count = total;
@@ -1150,4 +1221,158 @@ impl Inspector {
             ));
         }
     }
+}
+
+fn resolve_selected_kernel(
+    session: &Session,
+    detail: Option<&crate::graph_canvas::GraphNodeDetail>,
+) -> (String, String, Option<String>) {
+    if let Some(detail) = detail {
+        match detail.kind {
+            GraphNodeKind::Node => {
+                if let Some(graph) = session.graph()
+                    && let Some(node) = graph.nodes.iter().find(|n| &*n.id.0 == detail.id.as_str())
+                    && let Some(version) = session.runtime().kernel(&node.kernel)
+                {
+                    if let Some(native) = version.native() {
+                        let ins = if detail.inputs.is_empty() {
+                            "(none)".to_owned()
+                        } else {
+                            detail
+                                .inputs
+                                .iter()
+                                .map(|(p, s, st)| {
+                                    format!("{p} {} {s}", if *st { "<~" } else { "<-" })
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n  ")
+                        };
+                        let outs = if detail.outputs.is_empty() {
+                            "(none)".to_owned()
+                        } else {
+                            detail.outputs.join(", ")
+                        };
+                        let body = format!(
+                            "// Built-in Host Native Operation\n\
+                             node {}: {} {{\n\
+                               {}\n\
+                             }}\n\
+                             // outputs: {outs}\n",
+                            detail.id, node.kernel, ins
+                        );
+                        #[cfg(feature = "documents")]
+                        let owner = Some("scene.esn".to_owned());
+                        #[cfg(not(feature = "documents"))]
+                        let owner = None;
+                        return (format!("native host op · {native:?}"), body, owner);
+                    }
+
+                    let generation = version.generation().0;
+                    let hash = version
+                        .semantic_hash()
+                        .map(|h| format!(" · #{}", h.short()))
+                        .unwrap_or_default();
+                    let caps = version
+                        .module()
+                        .map(|m| m.manifest.requires.to_string())
+                        .filter(|s| !s.is_empty())
+                        .map(|s| format!(" · {s}"))
+                        .unwrap_or_default();
+                    #[cfg(feature = "documents")]
+                    let owner = session.kernel_owner_relative(version.id());
+                    #[cfg(not(feature = "documents"))]
+                    let owner: Option<String> = None;
+                    let owner_tag = owner
+                        .as_deref()
+                        .map(|o| format!(" · {o}"))
+                        .unwrap_or_default();
+                    let meta = format!("g{generation}{hash}{caps}{owner_tag}");
+                    let src = if version.source().trim().is_empty() {
+                        format!(
+                            "// Compiled IR Kernel `{}` (no source text attached)\n",
+                            version.id()
+                        )
+                    } else {
+                        version.source().to_owned()
+                    };
+                    return (meta, src, owner);
+                }
+            }
+            GraphNodeKind::Subgraph => {
+                let mut lines = vec![format!(
+                    "// Subgraph `{}` ({} nodes)",
+                    detail.id.trim_start_matches("grp:"),
+                    detail.child_nodes.len()
+                )];
+                for child in &detail.child_nodes {
+                    let k = session
+                        .graph()
+                        .and_then(|g| g.nodes.iter().find(|n| &*n.id.0 == child.as_str()))
+                        .map(|n| format!(" : {}", n.kernel))
+                        .unwrap_or_default();
+                    lines.push(format!("node {child}{k}"));
+                }
+                #[cfg(feature = "documents")]
+                let owner = Some("scene.esn".to_owned());
+                #[cfg(not(feature = "documents"))]
+                let owner = None;
+                return (
+                    format!("subgraph · {} nodes", detail.child_nodes.len()),
+                    lines.join("\n"),
+                    owner,
+                );
+            }
+            GraphNodeKind::Input => {
+                let name = detail.id.trim_start_matches("in:");
+                #[cfg(feature = "documents")]
+                let owner = session.project_documents(false).ok().and_then(|snap| {
+                    snap.field_inputs
+                        .iter()
+                        .find(|f| f.name == name)
+                        .map(|f| f.relative.clone())
+                        .or(Some(snap.root_relative))
+                });
+                #[cfg(not(feature = "documents"))]
+                let owner = None;
+                let body = format!("// Scene External Input\ninput {name};\n");
+                return (format!("scene input · {name}"), body, owner);
+            }
+            GraphNodeKind::Output => {
+                let name = detail.id.trim_start_matches("out:");
+                let src = detail
+                    .inputs
+                    .first()
+                    .map(|(_, s, _)| s.as_str())
+                    .unwrap_or("?");
+                #[cfg(feature = "documents")]
+                let owner = Some("scene.esn".to_owned());
+                #[cfg(not(feature = "documents"))]
+                let owner = None;
+                let body = format!("// Scene Output\noutput {name} <- {src};\n");
+                return (format!("scene output · {name}"), body, owner);
+            }
+        }
+    }
+
+    #[cfg(feature = "documents")]
+    if let Ok(text) = session.scene_text() {
+        let root_rel = session
+            .root()
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "scene.esn".to_owned());
+        let lines = text.lines().count();
+        return (
+            format!("{root_rel} · {lines} lines · select a node for its kernel"),
+            text,
+            Some(root_rel),
+        );
+    }
+
+    (
+        "select a graph node to inspect its Kernel law".to_owned(),
+        "// Select any compute node on the graph canvas to inspect its `.ent` Kernel source.\n"
+            .to_owned(),
+        None,
+    )
 }
