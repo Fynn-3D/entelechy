@@ -5,6 +5,7 @@
 use entelechy_session::Session;
 use entelechy_session::play::hud;
 
+use super::code_view::contains_ci;
 use super::helpers::{ghost_suffix, short_from, wrap_text_cols};
 use super::{
     ConsoleLineKind, HitTarget, Inspector, InspectorFrameInfo, Rect, ScrollKind, SplitterKind,
@@ -469,6 +470,12 @@ impl Inspector {
             Mention(u64),
         }
 
+        let search_lower = if self.search_open && !self.search_query.trim().is_empty() {
+            self.search_query.trim().to_lowercase()
+        } else {
+            String::new()
+        };
+        let mut matched_entries = 0usize;
         let text_cols = (stream_w.saturating_sub(14 * s) / char_w).max(8) as usize;
         let cmd_body_cols = text_cols.saturating_sub(7).max(8);
         let mut visual_rows: Vec<VisualStreamRow> = Vec::with_capacity(self.stream.len());
@@ -486,6 +493,10 @@ impl Inspector {
                     } else {
                         line.text.as_str()
                     };
+                    if !search_lower.is_empty() && !contains_ci(body, &search_lower) {
+                        continue;
+                    }
+                    matched_entries += 1;
                     let wrap_w = if line.kind == ConsoleLineKind::Prompt {
                         cmd_body_cols
                     } else {
@@ -507,6 +518,16 @@ impl Inspector {
                     {
                         continue;
                     }
+                    if !search_lower.is_empty()
+                        && !contains_ci(&ev.op, &search_lower)
+                        && !contains_ci(&ev.detail, &search_lower)
+                        && !contains_ci(&ev.summary, &search_lower)
+                        && !contains_ci(&ev.from, &search_lower)
+                        && !((search_lower == "err" || search_lower == "error") && !ev.ok)
+                    {
+                        continue;
+                    }
+                    matched_entries += 1;
                     visual_rows.push(VisualStreamRow::Protocol(entry_idx));
                 }
                 StreamEntry::Mention(id) => {
@@ -522,9 +543,28 @@ impl Inspector {
                     {
                         continue;
                     }
+                    if !search_lower.is_empty()
+                        && !contains_ci(&rec.target, &search_lower)
+                        && !contains_ci(&rec.text, &search_lower)
+                        && !rec
+                            .claimed_by
+                            .as_deref()
+                            .is_some_and(|c| contains_ci(c, &search_lower))
+                        && !rec
+                            .progress
+                            .as_deref()
+                            .is_some_and(|p| contains_ci(p, &search_lower))
+                    {
+                        continue;
+                    }
+                    matched_entries += 1;
                     visual_rows.push(VisualStreamRow::Mention(*id));
                 }
             }
+        }
+        if !search_lower.is_empty() {
+            self.layout.search_total = matched_entries;
+            self.layout.search_current = usize::from(matched_entries > 0);
         }
         let total_rows = visual_rows.len();
         self.layout.total_cmd_visual_lines = total_rows;

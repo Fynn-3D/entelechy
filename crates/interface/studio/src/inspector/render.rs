@@ -550,11 +550,19 @@ impl Inspector {
             (InspectorTab::Session, session_lbl),
         ];
         let compact_tabs = chrome_w >= 540 * s;
-        let tab_w = if compact_tabs { 108 * s } else { chrome_w / 4 };
+        let find_lbl = "find";
+        let find_w = (find_lbl.len() as u32 * cell_w + 8) * s;
+        let find_pad = 6 * s;
+        let tabs_avail_w = chrome_w.saturating_sub(find_w + find_pad * 2);
+        let tab_w = if compact_tabs {
+            108 * s
+        } else {
+            (tabs_avail_w / 4).max(32 * s)
+        };
         for (idx, (tab, lbl)) in tabs.iter().enumerate() {
             let tx = chrome_x + idx as u32 * tab_w;
             let tw = if !compact_tabs && idx == 3 {
-                (chrome_x + chrome_w).saturating_sub(tx)
+                (chrome_x + tabs_avail_w).saturating_sub(tx)
             } else {
                 tab_w
             };
@@ -610,6 +618,25 @@ impl Inspector {
             );
             self.layout.hits.push((rect, HitTarget::Tab(*tab)));
         }
+
+        // Compact right-aligned Studio Search toggle pill (`Ctrl/Cmd+F`).
+        let find_x = chrome_x + chrome_w.saturating_sub(find_w + find_pad);
+        let find_y = tab_y + 3 * s;
+        let find_h = 12 * s;
+        self.draw_button(
+            &mut panel,
+            ox,
+            oy,
+            find_x,
+            find_y,
+            find_w,
+            find_h,
+            find_lbl,
+            s,
+            self.search_open,
+            HitTarget::ToggleSearch,
+        );
+
         hud::fill_rect_argb(
             &mut panel,
             chrome_x,
@@ -619,8 +646,14 @@ impl Inspector {
             pal.divider,
         );
 
+        // ---- Optional single-row contextual Search Bar (slides cleanly below tabs) ----
+        let search_bar_y = tab_y + tab_h + s;
+        let search_bar_h = if self.search_open { 18 * s } else { 0 };
+        self.layout.search_current = 0;
+        self.layout.search_total = 0;
+
         // ---- Active tab body ----
-        let body_y = tab_y + tab_h + s;
+        let body_y = search_bar_y + search_bar_h;
         let footer_h = 14 * s;
         let bottom_inset = if !is_max && visual_dock == InspectorDock::Float {
             s
@@ -647,6 +680,21 @@ impl Inspector {
             }
         }
 
+        // Render the Search Bar AFTER the tab body so its match badge (`3/14`)
+        // reflects the exact current frame with zero 1-frame lag.
+        if self.search_open {
+            self.render_search_bar(
+                &mut panel,
+                ox,
+                oy,
+                chrome_x,
+                search_bar_y,
+                chrome_w,
+                search_bar_h,
+                s,
+            );
+        }
+
         // ---- Bottom footer hint strip ----
         let footer_y = height.saturating_sub(footer_h + bottom_inset);
         hud::fill_rect_argb(&mut panel, chrome_x, footer_y, chrome_w, s, pal.divider);
@@ -658,27 +706,36 @@ impl Inspector {
             footer_h.saturating_sub(s),
             pal.header_bg,
         );
-        let footer = match self.tab {
-            InspectorTab::Capsule => "click item preview · wheel scroll · copy · f12",
-            InspectorTab::Graph => {
-                if self.param_edit.is_some() {
-                    "type value · enter apply · esc cancel"
-                } else if self.graph_params_collapsed {
-                    "click node · mid-drag pan · click edge rail params · wheel zoom"
-                } else if self.graph.selected().is_some() {
-                    "click bg params · mid-drag pan · dbl-click pv · wheel zoom"
-                } else {
-                    "click node · mid-drag pan · dbl-click pv · wheel zoom"
+        let footer = if self.search_focused {
+            match self.tab {
+                InspectorTab::Capsule | InspectorTab::Graph => {
+                    "type to find · enter next · shift+enter prev · esc close"
                 }
+                InspectorTab::Debug | InspectorTab::Session => "type to filter · esc close",
             }
-            InspectorTab::Debug => "click node/hotspot · drag header dock/float · f12",
-            InspectorTab::Session => {
-                if self.cmd_popup_visible() {
-                    "enter run · tab/right fill · up/dn pick · esc hide"
-                } else if self.cmd_focused {
-                    "type cmd or { json · tab catalog · click ai row · esc"
-                } else {
-                    "click input or ai row · drag header dock/float · f12"
+        } else {
+            match self.tab {
+                InspectorTab::Capsule => "ctrl+f find · click v/> fold · wheel scroll · copy · f12",
+                InspectorTab::Graph => {
+                    if self.param_edit.is_some() {
+                        "type value · enter apply · esc cancel"
+                    } else if self.graph_params_collapsed {
+                        "ctrl+f find · click node · mid-drag pan · rail params"
+                    } else if self.graph.selected().is_some() {
+                        "ctrl+f find · mid-drag pan · dbl-click pv · wheel zoom"
+                    } else {
+                        "ctrl+f find · click node · mid-drag pan · wheel zoom"
+                    }
+                }
+                InspectorTab::Debug => "ctrl+f filter preview · click node/hotspot · f12",
+                InspectorTab::Session => {
+                    if self.cmd_popup_visible() {
+                        "enter run · tab/right fill · up/dn pick · esc hide"
+                    } else if self.cmd_focused {
+                        "type cmd or @agent · ctrl+f filter · tab catalog · esc"
+                    } else {
+                        "click input · ctrl+f filter · drag header dock · f12"
+                    }
                 }
             }
         };
@@ -732,6 +789,194 @@ impl Inspector {
 
     /// Draws a tactile draggable pane divider (vertical when `wide`, horizontal
     /// when stacked) with hover/drag accent feedback and centered grip pill.
+    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
+    fn render_search_bar(
+        &mut self,
+        panel: &mut hud::Panel,
+        ox: u32,
+        oy: u32,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        s: u32,
+    ) {
+        let pal = self.theme.palette();
+        let (cell_w, _) = hud::glyph_cell();
+        let char_w = cell_w * s;
+        let pad_x = 8 * s;
+
+        hud::fill_rect_argb(panel, x, y, w, h, pal.header_bg);
+        hud::fill_rect_argb(panel, x, y + h.saturating_sub(s), w, s, pal.divider);
+
+        let btn_h = 12 * s;
+        let btn_y = y + 3 * s;
+        let close_w = 14 * s;
+        let close_x = x + w.saturating_sub(pad_x + close_w);
+        self.draw_button(
+            panel,
+            ox,
+            oy,
+            close_x,
+            btn_y,
+            close_w,
+            btn_h,
+            "x",
+            s,
+            false,
+            HitTarget::CloseSearch,
+        );
+
+        let mut right_edge = close_x.saturating_sub(3 * s);
+        let has_step_nav = matches!(self.tab, InspectorTab::Capsule | InspectorTab::Graph);
+        if has_step_nav {
+            let nav_w = 13 * s;
+            let next_x = right_edge.saturating_sub(nav_w);
+            let prev_x = next_x.saturating_sub(nav_w + 2 * s);
+            self.draw_button(
+                panel,
+                ox,
+                oy,
+                prev_x,
+                btn_y,
+                nav_w,
+                btn_h,
+                "<",
+                s,
+                false,
+                HitTarget::SearchPrev,
+            );
+            self.draw_button(
+                panel,
+                ox,
+                oy,
+                next_x,
+                btn_y,
+                nav_w,
+                btn_h,
+                ">",
+                s,
+                false,
+                HitTarget::SearchNext,
+            );
+            right_edge = prev_x.saturating_sub(4 * s);
+        }
+
+        let has_query = !self.search_query.trim().is_empty();
+        let badge = if !has_query {
+            String::new()
+        } else if has_step_nav && self.layout.search_total > 0 {
+            format!(
+                "{}/{}",
+                self.layout.search_current, self.layout.search_total
+            )
+        } else if self.layout.search_total > 0 {
+            format!("{} hit", self.layout.search_total)
+        } else {
+            "0".to_owned()
+        };
+        if !badge.is_empty() {
+            let bw = (badge.len() as u32) * char_w + 4 * s;
+            let bx = right_edge.saturating_sub(bw);
+            let bcol = if self.layout.search_total > 0 {
+                pal.accent
+            } else {
+                pal.err
+            };
+            hud::draw_text_argb(
+                panel,
+                &badge,
+                bx + 2 * s,
+                btn_y + 2 * s,
+                s,
+                badge.len(),
+                bcol,
+            );
+            right_edge = bx.saturating_sub(4 * s);
+        }
+
+        let box_x = x + pad_x;
+        let box_w = right_edge.saturating_sub(box_x);
+        if box_w < 36 * s {
+            return;
+        }
+        let box_rect = Rect {
+            x: ox + box_x,
+            y: oy + btn_y,
+            w: box_w,
+            h: btn_h,
+        };
+        let border = if self.search_focused {
+            pal.accent
+        } else {
+            pal.border_subtle
+        };
+        hud::fill_rect_argb(panel, box_x, btn_y, box_w, btn_h, pal.card_bg);
+        hud::stroke_rect_argb(panel, box_x, btn_y, box_w, btn_h, s, border);
+        hud::draw_text_argb(panel, "/", box_x + 4 * s, btn_y + 2 * s, s, 1, pal.accent);
+
+        let text_x = box_x + 4 * s + char_w + 3 * s;
+        let max_cols = (box_w.saturating_sub(10 * s + char_w) / char_w).max(4) as usize;
+        if self.search_query.is_empty() {
+            let placeholder = match self.tab {
+                InspectorTab::Capsule => "find files & text...",
+                InspectorTab::Graph if self.graph_pane_mode == super::GraphPaneMode::Kernel => {
+                    "find in kernel..."
+                }
+                InspectorTab::Graph => "find nodes & params...",
+                InspectorTab::Debug => "filter preview nodes...",
+                InspectorTab::Session => "filter timeline...",
+            };
+            hud::draw_text_argb(
+                panel,
+                placeholder,
+                text_x,
+                btn_y + 2 * s,
+                s,
+                max_cols,
+                pal.muted,
+            );
+            if self.search_focused {
+                hud::fill_rect_argb(panel, text_x, btn_y + 2 * s, s, 8 * s, pal.accent);
+            }
+        } else {
+            let chars: Vec<char> = self.search_query.chars().collect();
+            let cur = self.search_cursor.min(chars.len());
+            let mut win_start = 0usize;
+            while win_start < cur {
+                let slice: String = chars[win_start..cur].iter().collect();
+                if hud::str_display_cols(&slice) < max_cols {
+                    break;
+                }
+                win_start += 1;
+            }
+            let visible_str: String = chars[win_start..].iter().collect();
+            hud::draw_text_argb(
+                panel,
+                &visible_str,
+                text_x,
+                btn_y + 2 * s,
+                s,
+                max_cols,
+                pal.ivory,
+            );
+            if self.search_focused {
+                let before_cur: String = chars[win_start..cur].iter().collect();
+                let caret_cols = hud::str_display_cols(&before_cur).min(max_cols) as u32;
+                hud::fill_rect_argb(
+                    panel,
+                    text_x + caret_cols * char_w,
+                    btn_y + 2 * s,
+                    s,
+                    8 * s,
+                    pal.accent,
+                );
+            }
+        }
+        self.layout.hits.push((box_rect, HitTarget::SearchInputBox));
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn draw_pane_splitter(
         &mut self,

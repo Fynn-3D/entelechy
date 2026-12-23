@@ -9,6 +9,7 @@
 //! `entelechy-runner`).
 
 mod capsule_tab;
+mod code_view;
 mod debug_tab;
 mod graph_tab;
 mod helpers;
@@ -21,13 +22,14 @@ mod session_tab;
 mod tests;
 mod types;
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::graph_canvas::{GraphCanvas, GraphLayoutMode};
 pub use crate::theme::InspectorTheme;
-use capsule_tab::{CapsuleSnapshotCache, CodeLayoutCache};
+use capsule_tab::{CapsuleSnapshotCache, CapsuleTreeSearchCache};
+use code_view::{CodeLayoutCache, CodeSearchCache};
 use graph_tab::KernelViewCache;
 use types::{
     ConsoleLine, GraphDrag, HitTarget, InspectorLayout, PanelDrag, PanelResize, ParamInlineEdit,
@@ -95,9 +97,21 @@ pub struct Inspector {
     capsule_universe: Option<String>,
     capsule_tree_scroll: usize,
     capsule_view_scroll: usize,
+    capsule_tree_collapsed: bool,
+    capsule_folded_groups: BTreeSet<u8>,
     capsule_cache: Option<Arc<CapsuleSnapshotCache>>,
+    capsule_tree_search_cache: Option<Arc<CapsuleTreeSearchCache>>,
     code_layout_cache: Option<Arc<CodeLayoutCache>>,
+    code_search_cache: Option<Arc<CodeSearchCache>>,
+    /// Per-document (`content_hash`) set of folded top-level block `start_line`s.
+    folded_blocks: BTreeMap<u64, BTreeSet<usize>>,
     capsule_count_cache: usize,
+    // Unified Studio Search state (`Ctrl/Cmd+F`)
+    search_open: bool,
+    search_focused: bool,
+    search_query: String,
+    search_cursor: usize,
+    search_match_idx: usize,
     // Debug tab state
     debug_preview_scroll: usize,
     debug_preview_images_only: bool,
@@ -188,9 +202,19 @@ impl Default for Inspector {
             capsule_universe: None,
             capsule_tree_scroll: 0,
             capsule_view_scroll: 0,
+            capsule_tree_collapsed: false,
+            capsule_folded_groups: BTreeSet::new(),
             capsule_cache: None,
+            capsule_tree_search_cache: None,
             code_layout_cache: None,
+            code_search_cache: None,
+            folded_blocks: BTreeMap::new(),
             capsule_count_cache: 0,
+            search_open: false,
+            search_focused: false,
+            search_query: String::new(),
+            search_cursor: 0,
+            search_match_idx: 0,
             debug_preview_scroll: 0,
             debug_preview_images_only: false,
             protocol_events: VecDeque::with_capacity(MAX_PROTOCOL_EVENTS),
@@ -608,7 +632,89 @@ impl Inspector {
 
     /// Whether the Inspector currently owns keyboard focus.
     pub fn wants_keyboard(&self) -> bool {
-        self.open && (self.cmd_focused || self.param_edit.is_some())
+        self.open && (self.search_focused || self.cmd_focused || self.param_edit.is_some())
+    }
+
+    /// Whether the unified Studio Search bar (`Ctrl/Cmd+F`) is currently visible.
+    pub fn is_search_open(&self) -> bool {
+        self.open && self.search_open
+    }
+
+    /// Current Studio Search query text.
+    pub fn search_query(&self) -> &str {
+        &self.search_query
+    }
+
+    /// Opens the Inspector (if collapsed) and focuses the unified Studio Search
+    /// bar (`Ctrl/Cmd+F`).
+    pub fn open_search(&mut self) {
+        self.open = true;
+        self.search_open = true;
+        self.search_focused = true;
+        self.cmd_focused = false;
+        self.param_edit = None;
+        self.scrub = None;
+        self.search_cursor = self.search_query.chars().count();
+        self.bump();
+    }
+
+    /// Closes the unified Studio Search bar and clears its active filter.
+    pub fn close_search(&mut self) {
+        if self.search_open || self.search_focused || !self.search_query.is_empty() {
+            self.search_open = false;
+            self.search_focused = false;
+            self.search_query.clear();
+            self.search_cursor = 0;
+            self.search_match_idx = 0;
+            self.graph.set_search_query("");
+            self.bump();
+        }
+    }
+
+    /// Toggles the unified Studio Search bar open/closed.
+    pub fn toggle_search(&mut self) {
+        if self.search_open {
+            self.close_search();
+        } else {
+            self.open_search();
+        }
+    }
+
+    /// Collapses or expands the left file tree pane inside `CAPSULE`.
+    pub fn toggle_capsule_tree(&mut self) {
+        self.capsule_tree_collapsed = !self.capsule_tree_collapsed;
+        if self.capsule_tree_collapsed {
+            self.splitter_drag = None;
+        }
+        self.bump();
+    }
+
+    /// Collapses or expands one category group inside the `CAPSULE` file tree.
+    pub(super) fn toggle_capsule_group(&mut self, group_id: u8) {
+        if !self.capsule_folded_groups.remove(&group_id) {
+            self.capsule_folded_groups.insert(group_id);
+        }
+        self.bump();
+    }
+
+    /// Steps to the next or previous search match for the active Studio tab.
+    pub(super) fn step_search(
+        &mut self,
+        session: &entelechy_session::Session,
+        forward: bool,
+        advance: bool,
+    ) {
+        match self.tab {
+            InspectorTab::Capsule => self.step_capsule_search(forward, advance),
+            InspectorTab::Graph => self.step_graph_search(session, forward, advance),
+            InspectorTab::Debug => {
+                self.debug_preview_scroll = 0;
+            }
+            InspectorTab::Session => {
+                self.cmd_scroll_from_bottom = 0;
+            }
+        }
+        self.bump();
     }
 
     /// Whether an active parameter scrub, splitter drag, graph drag, or scrollbar drag is in progress.
@@ -689,6 +795,8 @@ impl Inspector {
         self.tab = tab;
         self.param_edit = None;
         self.scrub = None;
+        self.search_focused = false;
+        self.search_match_idx = 0;
         self.cmd_focused = tab == InspectorTab::Session;
         self.bump();
     }
@@ -705,6 +813,7 @@ impl Inspector {
     /// Collapses the Inspector drawer and releases keyboard/drag captures.
     pub fn close(&mut self) {
         if self.open
+            || self.search_focused
             || self.cmd_focused
             || self.param_edit.is_some()
             || self.scrub.is_some()
@@ -715,6 +824,7 @@ impl Inspector {
             || self.graph_drag.is_some()
         {
             self.open = false;
+            self.search_focused = false;
             self.cmd_focused = false;
             self.param_edit = None;
             self.scrub = None;
@@ -731,7 +841,8 @@ impl Inspector {
 
     /// Releases keyboard focus back to the 3D scene while keeping the drawer open.
     pub fn blur_keyboard(&mut self) {
-        if self.cmd_focused || self.param_edit.is_some() {
+        if self.search_focused || self.cmd_focused || self.param_edit.is_some() {
+            self.search_focused = false;
             self.cmd_focused = false;
             self.param_edit = None;
             self.cmd_catalog_forced = false;
@@ -763,8 +874,16 @@ impl Inspector {
         self.capsule_tree_scroll = 0;
         self.capsule_view_scroll = 0;
         self.capsule_cache = None;
+        self.capsule_tree_search_cache = None;
         self.code_layout_cache = None;
+        self.code_search_cache = None;
+        self.folded_blocks.clear();
         self.capsule_count_cache = 0;
+        self.search_open = false;
+        self.search_focused = false;
+        self.search_query.clear();
+        self.search_cursor = 0;
+        self.search_match_idx = 0;
         self.debug_preview_scroll = 0;
         self.scrub = None;
         self.scroll_drag = None;

@@ -129,8 +129,48 @@ impl Inspector {
         cmd_palette: &crate::cmd::CommandPalette,
         clipboard_text: Option<String>,
     ) -> InspectorAction {
+        self.on_key_ext(
+            key_name,
+            text,
+            shortcut,
+            false,
+            session,
+            cmd_palette,
+            clipboard_text,
+        )
+    }
+
+    /// Handles keyboard input while [`Self::wants_keyboard`] is true, carrying
+    /// the `Shift` modifier (e.g. `Shift+Enter` for previous search match).
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_key_ext(
+        &mut self,
+        key_name: &str,
+        text: Option<&str>,
+        shortcut: bool,
+        shift: bool,
+        session: &mut Session,
+        cmd_palette: &crate::cmd::CommandPalette,
+        clipboard_text: Option<String>,
+    ) -> InspectorAction {
         if !self.wants_keyboard() {
             return InspectorAction::PassThrough;
+        }
+
+        if shortcut && key_name.eq_ignore_ascii_case("f") {
+            self.open_search();
+            return InspectorAction::Consumed;
+        }
+
+        if self.search_focused {
+            return self.handle_search_key(
+                key_name,
+                text,
+                shortcut,
+                shift,
+                session,
+                clipboard_text,
+            );
         }
 
         if self.param_edit.is_some() {
@@ -415,6 +455,14 @@ impl Inspector {
 
     /// Inserts committed IME text into whichever Inspector input box is focused.
     pub fn insert_ime_text(&mut self, text: &str) -> bool {
+        if self.open && self.search_focused {
+            insert_at(&mut self.search_query, &mut self.search_cursor, text);
+            self.search_match_idx = 0;
+            self.debug_preview_scroll = 0;
+            self.cmd_scroll_from_bottom = 0;
+            self.bump();
+            return true;
+        }
         if let Some(edit) = &mut self.param_edit {
             insert_at(&mut edit.input, &mut edit.cursor, text);
             self.bump();
@@ -428,6 +476,100 @@ impl Inspector {
             return true;
         }
         false
+    }
+
+    fn handle_search_key(
+        &mut self,
+        key_name: &str,
+        text: Option<&str>,
+        shortcut: bool,
+        shift: bool,
+        session: &Session,
+        clipboard_text: Option<String>,
+    ) -> InspectorAction {
+        let mut query_changed = false;
+        match key_name {
+            "Escape" => {
+                self.close_search();
+                return InspectorAction::Consumed;
+            }
+            "Enter" => {
+                self.step_search(session, !shift, true);
+                return InspectorAction::Consumed;
+            }
+            "ArrowDown" => {
+                self.step_search(session, true, true);
+                return InspectorAction::Consumed;
+            }
+            "ArrowUp" => {
+                self.step_search(session, false, true);
+                return InspectorAction::Consumed;
+            }
+            "Backspace" => {
+                let before = self.search_query.len();
+                backspace_at(&mut self.search_query, &mut self.search_cursor);
+                query_changed = self.search_query.len() != before;
+            }
+            "Delete" => {
+                let before = self.search_query.len();
+                delete_at(&mut self.search_query, self.search_cursor);
+                query_changed = self.search_query.len() != before;
+            }
+            "ArrowLeft" => {
+                self.search_cursor = self.search_cursor.saturating_sub(1);
+                self.bump();
+            }
+            "ArrowRight" => {
+                let max = self.search_query.chars().count();
+                self.search_cursor = (self.search_cursor + 1).min(max);
+                self.bump();
+            }
+            "Home" => {
+                self.search_cursor = 0;
+                self.bump();
+            }
+            "End" => {
+                self.search_cursor = self.search_query.chars().count();
+                self.bump();
+            }
+            _ if shortcut && key_name.eq_ignore_ascii_case("u") => {
+                self.search_query.clear();
+                self.search_cursor = 0;
+                query_changed = true;
+            }
+            _ if shortcut && key_name.eq_ignore_ascii_case("v") => {
+                if let Some(pasted) = clipboard_text {
+                    let single_line = pasted.replace(['\r', '\n'], " ");
+                    insert_at(
+                        &mut self.search_query,
+                        &mut self.search_cursor,
+                        &single_line,
+                    );
+                    query_changed = true;
+                }
+            }
+            _ if !shortcut => {
+                if let Some(typed) = text {
+                    let before = self.search_query.len();
+                    insert_at(&mut self.search_query, &mut self.search_cursor, typed);
+                    query_changed = self.search_query.len() != before;
+                }
+            }
+            _ => {}
+        }
+        if query_changed {
+            self.search_match_idx = 0;
+            self.capsule_tree_scroll = 0;
+            self.debug_preview_scroll = 0;
+            self.cmd_scroll_from_bottom = 0;
+            if self.search_query.trim().is_empty() {
+                self.graph.set_search_query("");
+                self.bump();
+            } else {
+                self.step_search(session, true, false);
+            }
+        }
+        InspectorAction::Consumed
     }
 
     fn handle_param_edit_key(

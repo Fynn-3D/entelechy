@@ -209,6 +209,7 @@ pub(super) struct StaticLayerKey {
     pub(super) preview_node: Option<String>,
     pub(super) ai_active_sig: u64,
     pub(super) timings_sig: u64,
+    pub(super) search_sig: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -297,6 +298,8 @@ pub struct GraphCanvas {
     pub(super) viewport: (u32, u32, u32, u32),
     /// Recent AI-published kernel IDs pulsing on the live graph.
     pub(super) ai_kernel_flash: BTreeMap<String, Instant>,
+    /// Active lowercase search filter highlighting matching nodes/stars.
+    pub(super) search_query: String,
     /// Last node click `(id, when)` for double-click preview flag.
     pub(super) last_click: Option<(String, Instant)>,
     /// 3-tier pixel cache (L0 Backdrop -> L1 Static Graph -> L2 24 Hz Dynamic).
@@ -327,6 +330,7 @@ impl Default for GraphCanvas {
             foldable_groups: Vec::new(),
             viewport: (0, 0, 0, 0),
             ai_kernel_flash: BTreeMap::new(),
+            search_query: String::new(),
             last_click: None,
             static_cache: StaticLayerCache::default(),
         }
@@ -488,6 +492,7 @@ impl GraphCanvas {
         self.cached_graph = None;
         self.needs_fit = true;
         self.ai_kernel_flash.clear();
+        self.search_query.clear();
         self.last_click = None;
         self.invalidate_caches();
     }
@@ -576,6 +581,88 @@ impl GraphCanvas {
             let (rx, ry, rw, rh) = h.rect;
             cx >= rx && cy >= ry && cx < rx.saturating_add(rw) && cy < ry.saturating_add(rh)
         })
+    }
+
+    /// Sets the active case-insensitive node search filter on the canvas.
+    pub fn set_search_query(&mut self, query: &str) -> bool {
+        let next = query.trim().to_lowercase();
+        if self.search_query == next {
+            return false;
+        }
+        self.search_query = next;
+        self.static_cache.key = None;
+        true
+    }
+
+    /// Returns true if visible item `it` matches lowercase `query`.
+    pub(super) fn item_matches_query(it: &GraphItem, query_lower: &str) -> bool {
+        if query_lower.is_empty() {
+            return false;
+        }
+        it.id.to_lowercase().contains(query_lower)
+            || it.label.to_lowercase().contains(query_lower)
+            || it.sub.to_lowercase().contains(query_lower)
+            || it.kernel.to_lowercase().contains(query_lower)
+    }
+
+    /// Returns ordered IDs of graph nodes (including children inside folded
+    /// subgraphs), inputs, and outputs matching `query`.
+    pub fn search_matches(
+        &mut self,
+        session: &entelechy_session::Session,
+        query: &str,
+    ) -> Vec<String> {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() {
+            return Vec::new();
+        }
+        self.sync_layout(session);
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+        if let Some(graph) = session.graph() {
+            for node in &graph.nodes {
+                let id = node.id.to_string();
+                let kernel = node.kernel.to_string();
+                if (id.to_lowercase().contains(&q) || kernel.to_lowercase().contains(&q))
+                    && seen.insert(id.clone())
+                {
+                    out.push(id);
+                }
+            }
+        }
+        for it in &self.items {
+            if Self::item_matches_query(it, &q) && seen.insert(it.id.clone()) {
+                out.push(it.id.clone());
+            }
+        }
+        out
+    }
+
+    /// Selects `id` (auto-expanding its folded subgraph if needed) and smoothly
+    /// centers the graph camera on it at a legible zoom level.
+    pub fn focus_node(&mut self, session: &entelechy_session::Session, id: &str) -> bool {
+        self.sync_layout(session);
+        if !self.items.iter().any(|it| it.id == id)
+            && let Some(pfx) = subgraph_prefix(id)
+            && self.collapsed_groups.contains(pfx)
+        {
+            self.expand_group(pfx);
+            self.sync_layout(session);
+        }
+        let Some(it) = self.items.iter().find(|it| it.id == id) else {
+            return false;
+        };
+        let cx = it.x + it.w * 0.5;
+        let cy = it.y + it.h * 0.5;
+        self.selected = Some(id.to_owned());
+        self.cam_x = cx;
+        self.cam_y = cy;
+        if self.zoom < 0.72 {
+            self.zoom = 0.72;
+        }
+        self.needs_fit = false;
+        self.static_cache.key = None;
+        true
     }
 
     /// Returns the most recently laid-out items (useful for tests & inspection).

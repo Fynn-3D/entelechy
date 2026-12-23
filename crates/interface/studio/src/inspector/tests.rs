@@ -2604,3 +2604,292 @@ fn sealed_entc_capsule_and_ram_overlay_overwrite_close_the_capsule_loop() {
         "in-place RAM overlay overwrite must invalidate CAPSULE cache immediately"
     );
 }
+
+#[test]
+fn studio_search_and_folding_work_end_to_end_across_all_four_tabs() {
+    use super::GraphPaneMode;
+    use super::code_view::detect_code_blocks;
+    use entelechy_session::Store;
+
+    // 1. Brace detector skips strings and comments while finding top-level struct/fn/kernel blocks.
+    let string_comment_probe =
+        "fn a() {\n    let s = \"ignored { }\";\n    /* { */\n    return 1;\n}\n";
+    assert_eq!(detect_code_blocks(string_comment_probe, true).len(), 1);
+
+    let multi_block_src = "\
+struct Params {
+    // comment with fake { brace
+    gain: Float;
+    bias: Float;
+}
+
+fn helper_tone(v: Float) -> Float {
+    // helper comment {
+    let mid = v * 0.5;
+    return mid + 0.1;
+}
+
+kernel sf.bloom@1 {
+    requires { field.write; }
+    param bloom_gain: Float = 1.0;
+    param exposure: Float = 1.2;
+    output out: Image;
+    compute {
+        let secret_needle_alpha = helper_tone(bloom_gain);
+        let secret_needle_beta = secret_needle_alpha * exposure;
+        return vec4(secret_needle_beta, 0.2, 0.4, 1.0);
+    }
+}
+";
+    let blocks = detect_code_blocks(multi_block_src, true);
+    assert_eq!(
+        blocks.len(),
+        3,
+        "expected struct + fn + kernel blocks, got {blocks:?}"
+    );
+    assert_eq!(blocks[0].start_line, 1);
+    assert_eq!(blocks[1].start_line, 7);
+    assert_eq!(blocks[2].start_line, 13);
+
+    // 2. Build a multi-file, multi-node scene to exercise all 4 tabs.
+    let mem = Arc::new(entelechy_session::Memory::default());
+    let root = PathBuf::from("/virtual/search_fold/scene.esn");
+    mem.write(
+        &PathBuf::from("/virtual/search_fold/kernels/bloom.ent"),
+        multi_block_src.as_bytes(),
+    )
+    .unwrap();
+    mem.write(
+        &PathBuf::from("/virtual/search_fold/kernels/sky.ent"),
+        b"kernel sf.sky@1 {\n\
+          requires { field.write; }\n\
+          output out: Image;\n\
+          compute { return vec4(0.1, 0.3, 0.8, 1.0); }\n\
+        }\n",
+    )
+    .unwrap();
+    mem.write(
+        &PathBuf::from("/virtual/search_fold/tests/smoke.replay"),
+        b"scene ../scene.esn\nframe 0.0\n",
+    )
+    .unwrap();
+    mem.write(
+        &PathBuf::from("/virtual/search_fold/graphs/post.esn"),
+        b"use \"../kernels/\";\n\
+          param bloom_gain: Float = 1.0;\n\
+          param exposure: Float = 1.2;\n\
+          node bloom: sf.bloom@1 { domain = vec2(8, 8); bloom_gain = bloom_gain; exposure = exposure; }\n\
+          node sky: sf.sky@1 { domain = vec2(8, 8); }\n\
+          output out <- bloom.out;\n",
+    )
+    .unwrap();
+    mem.write(
+        &root,
+        b"param bloom_gain: Float = 1.0;\n\
+          param exposure: Float = 1.2;\n\
+          node post: graph \"graphs/post.esn\" { bloom_gain = bloom_gain; exposure = exposure; }\n\
+          output main <- post.out;\n",
+    )
+    .unwrap();
+
+    let runtime = Session::runtime_for("cpu", Default::default()).unwrap();
+    let mut session = Session::open_in(mem, &root, None, runtime);
+    let events = session.sync();
+    assert!(session.graph().is_some(), "scene failed: {events:?}");
+
+    let info = InspectorFrameInfo {
+        title: "search_fold".into(),
+        backend: "cpu".into(),
+        ..Default::default()
+    };
+    let cmd_palette = crate::cmd::CommandPalette::default();
+    let mut insp = Inspector::default();
+
+    // ---- A. CAPSULE: tree group folding + rail collapse + code block folding + search auto-unfold ----
+    insp.open_capsule_item("kernels/bloom.ent");
+    let _ = insp.render_panel(&session, &info, 1280, 720, 2);
+    let full_code_lines = insp.layout.capsule_content_total;
+    let full_tree_rows = insp.layout.capsule_tree_total;
+    assert!(full_code_lines >= 20);
+    assert!(full_tree_rows >= 4);
+
+    // Fold the `kernels` group header and confirm kernel items hide cleanly.
+    let kern_hdr = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| matches!(t, HitTarget::ToggleCapsuleGroup(1)).then_some(*r))
+        .expect("kernels group header must be clickable");
+    let _ = insp.on_mouse_button(
+        (kern_hdr.x + 6) as f64,
+        (kern_hdr.y + 4) as f64,
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &info.protocol,
+    );
+    let _ = insp.render_panel(&session, &info, 1280, 720, 2);
+    assert!(
+        insp.layout.capsule_tree_total < full_tree_rows,
+        "folding kernels group must reduce visible tree rows"
+    );
+
+    // Collapse the entire left file tree to the slim edge rail and expand it back.
+    let tree_fold_btn = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| matches!(t, HitTarget::ToggleCapsuleTree).then_some(*r))
+        .expect("CAPSULE tree fold button");
+    let _ = insp.on_mouse_button(
+        (tree_fold_btn.x + 4) as f64,
+        (tree_fold_btn.y + 4) as f64,
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &info.protocol,
+    );
+    let _ = insp.render_panel(&session, &info, 1280, 720, 2);
+    assert_eq!(insp.layout.capsule_tree_total, 0);
+    let rail_rect = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| matches!(t, HitTarget::ToggleCapsuleTree).then_some(*r))
+        .expect("collapsed file rail must be clickable");
+    let _ = insp.on_mouse_button(
+        (rail_rect.x + 4) as f64,
+        (rail_rect.y + 8) as f64,
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &info.protocol,
+    );
+    let _ = insp.render_panel(&session, &info, 1280, 720, 2);
+    assert!(insp.layout.capsule_tree_total > 0);
+
+    // Click `[fold]` to collapse all 3 top-level blocks into a concise outline.
+    let fold_all_rect = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| matches!(t, HitTarget::ToggleCodeFoldAll(_)).then_some(*r))
+        .expect("CAPSULE code header must render [fold] button");
+    let _ = insp.on_mouse_button(
+        (fold_all_rect.x + 4) as f64,
+        (fold_all_rect.y + 4) as f64,
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &info.protocol,
+    );
+    let _ = insp.render_panel(&session, &info, 1280, 720, 2);
+    let folded_code_lines = insp.layout.capsule_content_total;
+    assert!(
+        folded_code_lines < full_code_lines / 2,
+        "fold-all outline must shrink visible code lines ({full_code_lines} -> {folded_code_lines})"
+    );
+
+    // Open Search (`Ctrl+F`) and type `secret_needle` — located inside the folded `kernel` block!
+    // Must auto-unfold the kernel block and report 2/2 matches with Enter/Shift+Enter navigation.
+    insp.open_search();
+    assert!(insp.is_search_open());
+    assert!(insp.wants_keyboard());
+    for ch in "secret_needle".chars() {
+        let s = ch.to_string();
+        let _ = insp.on_key_ext(&s, Some(&s), false, false, &mut session, &cmd_palette, None);
+    }
+    let _ = insp.render_panel(&session, &info, 1280, 720, 2);
+    assert_eq!(
+        insp.layout.search_total, 3,
+        "must find 3 secret_needle lines"
+    );
+    assert_eq!(insp.layout.search_current, 1);
+    assert!(
+        insp.layout.capsule_content_total > folded_code_lines,
+        "searching inside a folded block must auto-unfold that enclosing block"
+    );
+    // Enter advances to match 2/2; Shift+Enter steps back to match 1/2.
+    let _ = insp.on_key_ext(
+        "Enter",
+        None,
+        false,
+        false,
+        &mut session,
+        &cmd_palette,
+        None,
+    );
+    let _ = insp.render_panel(&session, &info, 1280, 720, 2);
+    assert_eq!(insp.layout.search_current, 2);
+    let _ = insp.on_key_ext("Enter", None, false, true, &mut session, &cmd_palette, None);
+    let _ = insp.render_panel(&session, &info, 1280, 720, 2);
+    assert_eq!(insp.layout.search_current, 1);
+
+    // Escape closes and clears Search cleanly.
+    let _ = insp.on_key_ext(
+        "Escape",
+        None,
+        false,
+        false,
+        &mut session,
+        &cmd_palette,
+        None,
+    );
+    assert!(!insp.is_search_open());
+    assert!(insp.search_query().is_empty());
+
+    // ---- B. GRAPH: search auto-expands collapsed subgraph, focuses node, filters params & kernel ----
+    insp.open_tab(InspectorTab::Graph);
+    let _ = insp.render_panel(&session, &info, 1280, 720, 2);
+    insp.graph.collapse_group("post");
+    let _ = insp.render_panel(&session, &info, 1280, 720, 2);
+    assert!(insp.graph.has_collapsed_groups());
+
+    insp.open_search();
+    for ch in "bloom".chars() {
+        let s = ch.to_string();
+        let _ = insp.on_key_ext(&s, Some(&s), false, false, &mut session, &cmd_palette, None);
+    }
+    let _ = insp.render_panel(&session, &info, 1280, 720, 2);
+    assert!(
+        !insp.graph.has_collapsed_groups(),
+        "searching a node inside a collapsed subgraph must auto-expand that subgraph"
+    );
+    assert_eq!(insp.selected_graph_node(), Some("post.bloom"));
+    assert_eq!(
+        insp.layout.param_total_count, 1,
+        "params filtered to bloom_gain"
+    );
+
+    // In GRAPH [kernel] mode, `[fold]` must also be available.
+    insp.set_graph_pane_mode(GraphPaneMode::Kernel);
+    let _ = insp.render_panel(&session, &info, 1280, 720, 2);
+    assert!(
+        insp.layout
+            .hits
+            .iter()
+            .any(|(_, t)| matches!(t, HitTarget::ToggleCodeFoldAll(_))),
+        "GRAPH [kernel] must expose [fold] button"
+    );
+
+    // ---- C. DEBUG: search filters F6 Preview Node Picker ----
+    insp.open_tab(InspectorTab::Debug);
+    let _ = insp.render_panel(&session, &info, 1280, 720, 2);
+    assert_eq!(
+        insp.layout.debug_preview_count, 1,
+        "DEBUG preview picker filtered to `post.bloom`"
+    );
+
+    // ---- D. SESSION: search filters co-creation timeline ----
+    insp.push_protocol_event("compose", "ws1", "bloom.ent", true, "hot-reloaded", 1.2);
+    insp.push_protocol_event("param", "ws1", "exposure=1.5", false, "refused", 0.4);
+    insp.open_tab(InspectorTab::Session);
+    let _ = insp.render_panel(&session, &info, 1280, 720, 2);
+    assert_eq!(
+        insp.layout.search_total, 1,
+        "SESSION search for `bloom` must match only the bloom event"
+    );
+    insp.close_search();
+    let _ = insp.render_panel(&session, &info, 1280, 720, 2);
+    assert!(insp.layout.total_cmd_visual_lines >= 3);
+}

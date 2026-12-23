@@ -489,6 +489,29 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                         return;
                     }
 
+                    // Unified `Ctrl/Cmd+F`: open & focus the contextual Studio Search bar
+                    // across CAPSULE, GRAPH, DEBUG, and SESSION without stealing plain `F`.
+                    let is_studio_find = self.studio_active()
+                        && down
+                        && !repeat
+                        && shortcut
+                        && key_name
+                            .as_deref()
+                            .is_some_and(|n| n.eq_ignore_ascii_case("f"));
+                    if is_studio_find {
+                        if self.studio.cmd.is_open() {
+                            self.studio.cmd.close();
+                        }
+                        if !self.studio.inspector.is_open() {
+                            self.swallowed_button = None;
+                            self.let_go();
+                            self.play.release_all();
+                        }
+                        self.studio.inspector.open_search();
+                        self.request_ui_redraw();
+                        return;
+                    }
+
                     // While Command Palette is open, isolate all keyboard input exclusively to it.
                     if self.studio_active() && self.studio.cmd.is_open() {
                         if !down {
@@ -575,10 +598,11 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                         } else {
                             text.as_deref()
                         };
-                        let action = self.studio.inspector.on_key(
+                        let action = self.studio.inspector.on_key_ext(
                             name,
                             typed,
                             shortcut,
+                            self.modifiers.shift_key(),
                             &mut self.session,
                             &self.studio.cmd,
                             paste,

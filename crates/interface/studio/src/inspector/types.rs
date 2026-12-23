@@ -388,9 +388,21 @@ pub(super) enum HitTarget {
     HeaderDrag,
     ResizeEdge(ResizeEdge),
     Tab(InspectorTab),
+    ToggleSearch,
+    SearchInputBox,
+    SearchPrev,
+    SearchNext,
+    CloseSearch,
     ActionFork,
+    ToggleCapsuleTree,
+    ToggleCapsuleGroup(u8),
     SelectCapsuleItem(String),
     CopyCapsuleItem,
+    ToggleCodeFold {
+        doc_hash: u64,
+        start_line: usize,
+    },
+    ToggleCodeFoldAll(u64),
     CapsuleTreeArea,
     CapsuleContentArea,
     GraphCanvas,
@@ -460,6 +472,8 @@ pub(super) struct InspectorLayout {
     pub(super) visible_detail_lines: usize,
     pub(super) total_detail_lines: usize,
     pub(super) visible_cmd_suggestions: usize,
+    pub(super) search_current: usize,
+    pub(super) search_total: usize,
 }
 
 impl InspectorLayout {

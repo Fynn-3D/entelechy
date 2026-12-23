@@ -11,7 +11,7 @@ use entelechy_session::play::hud;
 
 use crate::graph_canvas::{GraphLayoutMode, GraphNodeKind};
 
-use super::capsule_tab::{fnv_str, render_code_viewport};
+use super::code_view::{contains_ci, fnv_str, render_code_viewport};
 use super::helpers::{component_label, format_float, scalar_fill_ratio, vec_color_swatch};
 use super::{
     AI_TOUCH_FLASH, GraphPaneMode, HitTarget, Inspector, InspectorFrameInfo, Rect, ScrollKind,
@@ -192,6 +192,24 @@ impl Inspector {
                 self.graph.has_collapsed_groups(),
                 HitTarget::GraphToggleGroups,
             );
+        }
+
+        // Sync live search filter onto the Node Graph canvas.
+        let graph_q = if self.search_open {
+            self.search_query.trim()
+        } else {
+            ""
+        };
+        self.graph.set_search_query(graph_q);
+        if self.search_open && !graph_q.is_empty() && self.graph_pane_mode == GraphPaneMode::Params
+        {
+            let matches = self.graph.search_matches(session, graph_q);
+            self.layout.search_total = matches.len();
+            self.layout.search_current = if matches.is_empty() {
+                0
+            } else {
+                (self.search_match_idx % matches.len()) + 1
+            };
         }
 
         // ---- 2. Interactive 4-Mode Graph Canvas ----
@@ -612,64 +630,28 @@ impl Inspector {
             self.layout.param_total_count = 0;
             self.layout.visible_param_rows = 0;
 
-            let mut k_right = pane_x + pane_w;
-            let copy_w = (4 * cell_w + 8) * s;
-            let copy_x = k_right.saturating_sub(copy_w);
-            self.draw_button(
-                panel,
-                ox,
-                oy,
-                copy_x,
-                list_y,
-                copy_w,
-                hdr_h,
-                "copy",
-                s,
-                false,
-                HitTarget::CopySelectedKernel,
-            );
-            k_right = copy_x.saturating_sub(3 * s);
-            if let Some(rel) = &kview.owner_item {
-                let open_w = (4 * cell_w + 8) * s;
-                let open_x = k_right.saturating_sub(open_w);
-                if open_x > pane_x + params_w + kernel_w + 6 * s {
-                    self.draw_button(
-                        panel,
-                        ox,
-                        oy,
-                        open_x,
-                        list_y,
-                        open_w,
-                        hdr_h,
-                        "open",
-                        s,
-                        false,
-                        HitTarget::OpenCapsuleItem(rel.clone()),
-                    );
-                }
-            }
-
-            list_y += hdr_h + 4 * s;
-            if !kview.meta_line.is_empty() && list_y + 10 * s < pane_bottom {
+            let btn_y = list_y;
+            let mut body_top = list_y + hdr_h + 4 * s;
+            if !kview.meta_line.is_empty() && body_top + 10 * s < pane_bottom {
                 hud::draw_text_argb(
                     panel,
                     &kview.meta_line,
                     pane_x,
-                    list_y,
+                    body_top,
                     s,
                     max_cols,
                     pal.secondary,
                 );
-                list_y += 11 * s;
+                body_top += 11 * s;
             }
-            let code_h = pane_bottom.saturating_sub(list_y);
-            let (vis, tot) = render_code_viewport(
+            let code_h = pane_bottom.saturating_sub(body_top);
+            let stats = render_code_viewport(
                 self,
                 panel,
                 ox,
                 oy,
                 pane_x,
-                list_y,
+                body_top,
                 pane_w,
                 code_h,
                 &kview.source,
@@ -681,16 +663,93 @@ impl Inspector {
                 HitTarget::GraphKernelArea,
                 s,
             );
-            self.layout.graph_kernel_visible = vis;
-            self.layout.graph_kernel_total = tot;
-            let max_k_scroll = tot.saturating_sub(vis.max(1));
+            self.layout.graph_kernel_visible = stats.visible;
+            self.layout.graph_kernel_total = stats.total;
+            let max_k_scroll = stats.total.saturating_sub(stats.visible.max(1));
             if self.kernel_scroll > max_k_scroll {
                 self.kernel_scroll = max_k_scroll;
+            }
+
+            let mut k_right = pane_x + pane_w;
+            let copy_w = (4 * cell_w + 8) * s;
+            let copy_x = k_right.saturating_sub(copy_w);
+            self.draw_button(
+                panel,
+                ox,
+                oy,
+                copy_x,
+                btn_y,
+                copy_w,
+                hdr_h,
+                "copy",
+                s,
+                false,
+                HitTarget::CopySelectedKernel,
+            );
+            k_right = copy_x.saturating_sub(3 * s);
+            if stats.foldable_blocks > 0 {
+                let fold_lbl = if stats.all_folded { "open" } else { "fold" };
+                let fold_w = (4 * cell_w + 8) * s;
+                let fold_x = k_right.saturating_sub(fold_w);
+                if fold_x > pane_x + params_w + kernel_w + 6 * s {
+                    self.draw_button(
+                        panel,
+                        ox,
+                        oy,
+                        fold_x,
+                        btn_y,
+                        fold_w,
+                        hdr_h,
+                        fold_lbl,
+                        s,
+                        stats.all_folded,
+                        HitTarget::ToggleCodeFoldAll(kview.content_hash),
+                    );
+                    k_right = fold_x.saturating_sub(3 * s);
+                }
+            }
+            if let Some(rel) = &kview.owner_item {
+                let open_w = (4 * cell_w + 8) * s;
+                let open_x = k_right.saturating_sub(open_w);
+                if open_x > pane_x + params_w + kernel_w + 6 * s {
+                    self.draw_button(
+                        panel,
+                        ox,
+                        oy,
+                        open_x,
+                        btn_y,
+                        open_w,
+                        hdr_h,
+                        "open",
+                        s,
+                        false,
+                        HitTarget::OpenCapsuleItem(rel.clone()),
+                    );
+                }
             }
             return;
         }
 
         list_y += hdr_h + 4 * s;
+
+        let scoped_params: Vec<&entelechy_graph::GraphParam> =
+            if self.search_open && !self.search_query.trim().is_empty() {
+                let q = self.search_query.trim().to_lowercase();
+                let filtered: Vec<&entelechy_graph::GraphParam> = scoped_params
+                    .iter()
+                    .copied()
+                    .filter(|p| contains_ci(&p.name, &q) || contains_ci(&p.ty.to_string(), &q))
+                    .collect();
+                // If a node was matched by node name and none of its param names contain `q`,
+                // keep the selected node's params visible for immediate tweaking.
+                if filtered.is_empty() && selected_detail.is_some() {
+                    scoped_params
+                } else {
+                    filtered
+                }
+            } else {
+                scoped_params
+            };
 
         let total = scoped_params.len();
         self.layout.param_total_count = total;
@@ -1276,6 +1335,62 @@ impl Inspector {
         });
         self.kernel_view_cache = Some(Arc::clone(&built));
         built
+    }
+
+    /// Steps to the next/previous match in `GRAPH`: either focusing & centering
+    /// matching nodes on the canvas (`Params` mode) or jumping & auto-unfolding
+    /// inside the active Kernel source (`Kernel` mode).
+    pub(super) fn step_graph_search(&mut self, session: &Session, forward: bool, advance: bool) {
+        let query = self.search_query.trim().to_owned();
+        if query.is_empty() {
+            return;
+        }
+        if self.graph_pane_mode == GraphPaneMode::Kernel {
+            let query_lower = query.to_lowercase();
+            let detail = self
+                .graph
+                .selected()
+                .and_then(|id| self.graph.inspect_node(session, id, &[]));
+            let kview = self.ensure_kernel_view(session, detail.as_ref());
+            let sc = self.ensure_code_matches(&kview.source, kview.content_hash, &query_lower);
+            if sc.match_lines.is_empty() {
+                return;
+            }
+            let len = sc.match_lines.len();
+            if advance {
+                self.search_match_idx = if forward {
+                    (self.search_match_idx + 1) % len
+                } else {
+                    (self.search_match_idx + len - 1) % len
+                };
+            } else {
+                self.search_match_idx %= len;
+            }
+            let target_line = sc.match_lines[self.search_match_idx];
+            self.reveal_code_line(kview.content_hash, &kview.source, true, target_line, false);
+            return;
+        }
+
+        self.graph.set_search_query(&query);
+        let matches = self.graph.search_matches(session, &query);
+        if matches.is_empty() {
+            return;
+        }
+        let len = matches.len();
+        if advance {
+            self.search_match_idx = if forward {
+                (self.search_match_idx + 1) % len
+            } else {
+                (self.search_match_idx + len - 1) % len
+            };
+        } else {
+            self.search_match_idx %= len;
+        }
+        let target = &matches[self.search_match_idx];
+        if self.graph.focus_node(session, target) {
+            self.param_scroll = 0;
+            self.kernel_scroll = 0;
+        }
     }
 
     /// Returns the currently displayed `GRAPH [kernel]` source directly from

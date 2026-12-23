@@ -4,6 +4,7 @@
 use entelechy_session::Session;
 use entelechy_session::play::hud;
 
+use super::code_view::contains_ci;
 use super::helpers::fmt_bytes;
 use super::{HitTarget, Inspector, InspectorFrameInfo, Rect, ScrollKind, SplitterKind};
 
@@ -431,6 +432,19 @@ impl Inspector {
                     .collect()
             } else {
                 all_nodes
+            };
+        let items: Vec<(Option<String>, String, entelechy_session::play::PreviewKind)> =
+            if self.search_open && !self.search_query.trim().is_empty() {
+                let q = self.search_query.trim().to_lowercase();
+                let filtered: Vec<_> = items
+                    .into_iter()
+                    .filter(|(_, label, _)| contains_ci(label, &q))
+                    .collect();
+                self.layout.search_total = filtered.len();
+                self.layout.search_current = usize::from(!filtered.is_empty());
+                filtered
+            } else {
+                items
             };
 
         let filter_lbl = if self.debug_preview_images_only {

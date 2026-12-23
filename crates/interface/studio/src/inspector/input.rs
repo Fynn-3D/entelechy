@@ -453,6 +453,19 @@ impl Inspector {
             self.bump();
         }
 
+        if !matches!(
+            target,
+            HitTarget::ToggleSearch
+                | HitTarget::SearchInputBox
+                | HitTarget::SearchPrev
+                | HitTarget::SearchNext
+                | HitTarget::CloseSearch
+        ) && self.search_focused
+        {
+            self.search_focused = false;
+            self.bump();
+        }
+
         match target {
             HitTarget::ToggleCollapsed => {
                 self.toggle();
@@ -526,15 +539,53 @@ impl Inspector {
                     self.capsule_cache = None;
                 }
                 self.tab = tab;
-                self.cmd_focused = tab == InspectorTab::Session;
+                self.search_match_idx = 0;
+                self.cmd_focused = tab == InspectorTab::Session && !self.search_focused;
                 self.bump();
                 InspectorAction::Consumed
             }
+            HitTarget::ToggleSearch => {
+                self.toggle_search();
+                InspectorAction::Consumed
+            }
+            HitTarget::SearchInputBox => {
+                self.search_open = true;
+                self.search_focused = true;
+                self.cmd_focused = false;
+                self.param_edit = None;
+                self.search_cursor = self.search_query.chars().count();
+                self.bump();
+                InspectorAction::Consumed
+            }
+            HitTarget::SearchPrev => {
+                self.step_search(session, false, true);
+                InspectorAction::Consumed
+            }
+            HitTarget::SearchNext => {
+                self.step_search(session, true, true);
+                InspectorAction::Consumed
+            }
+            HitTarget::CloseSearch => {
+                self.close_search();
+                InspectorAction::Consumed
+            }
             HitTarget::ActionFork => InspectorAction::ForkCapsule,
+            HitTarget::ToggleCapsuleTree => {
+                self.toggle_capsule_tree();
+                InspectorAction::Consumed
+            }
+            HitTarget::ToggleCapsuleGroup(group_id) => {
+                self.toggle_capsule_group(group_id);
+                InspectorAction::Consumed
+            }
             HitTarget::SelectCapsuleItem(rel) => {
                 if self.selected_capsule_item.as_deref() != Some(rel.as_str()) {
                     self.selected_capsule_item = Some(rel);
                     self.capsule_view_scroll = 0;
+                    self.search_match_idx = 0;
+                    if self.search_open && !self.search_query.trim().is_empty() {
+                        self.step_capsule_search(true, false);
+                    }
                     self.bump();
                 }
                 InspectorAction::Consumed
@@ -543,6 +594,17 @@ impl Inspector {
                 Some(text) => InspectorAction::CopyText(text),
                 None => InspectorAction::Consumed,
             },
+            HitTarget::ToggleCodeFold {
+                doc_hash,
+                start_line,
+            } => {
+                self.toggle_code_fold(doc_hash, start_line);
+                InspectorAction::Consumed
+            }
+            HitTarget::ToggleCodeFoldAll(doc_hash) => {
+                self.toggle_code_fold_all(doc_hash);
+                InspectorAction::Consumed
+            }
             HitTarget::CapsuleTreeArea
             | HitTarget::CapsuleContentArea
             | HitTarget::GraphKernelArea => InspectorAction::Consumed,
@@ -952,6 +1014,7 @@ impl Inspector {
                     hit,
                     Some(
                         HitTarget::SelectCapsuleItem(_)
+                            | HitTarget::ToggleCapsuleGroup(_)
                             | HitTarget::CapsuleTreeArea
                             | HitTarget::Scrollbar(ScrollKind::CapsuleTree)
                     )

@@ -1,12 +1,7 @@
-//! `CAPSULE` tab rendering & shared read-only Entelechy code viewer primitives.
-//!
-//! Displays the active universe's living capsule contents (`scene.esn`,
-//! `kernels/*.ent`, `data/*.csv|.json|.txt|.field`, `tests/*.replay`) — whether
-//! in-memory (`RAM`), CoW-forked (`FORK`), signed (`SEALED`), or disk-backed
-//! (`DISK`) — alongside a line-numbered, syntax-tinted read-only X-Ray viewer
-//! with one-click clipboard copy.
+//! `CAPSULE` tab rendering: living capsule file tree (with collapsible groups,
+//! collapsible edge rail, and live file + content search) paired with the
+//! shared line-numbered, block-foldable read-only code X-Ray viewer.
 
-use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
@@ -14,24 +9,11 @@ use std::sync::Arc;
 use entelechy_session::Session;
 use entelechy_session::play::hud;
 
-use crate::theme::{InspectorTheme, ThemePalette};
-
-use super::helpers::{fmt_bytes, wrap_text_cols};
+use super::code_view::{contains_ci, fnv_bytes, fnv_str, render_code_viewport};
+use super::helpers::fmt_bytes;
 use super::{
     HitTarget, Inspector, InspectorFrameInfo, InspectorTab, Rect, ScrollKind, SplitterKind,
 };
-
-pub(super) fn fnv_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
-    for &b in bytes {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
-}
-
-pub(super) fn fnv_str(s: &str) -> u64 {
-    fnv_bytes(0xcbf2_9ce4_8422_2325u64, s.as_bytes())
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum CapsuleGroup {
@@ -43,6 +25,16 @@ enum CapsuleGroup {
 }
 
 impl CapsuleGroup {
+    const fn id(self) -> u8 {
+        match self {
+            Self::Scene => 0,
+            Self::Kernels => 1,
+            Self::Data => 2,
+            Self::Replays => 3,
+            Self::Assets => 4,
+        }
+    }
+
     const fn label(self) -> &'static str {
         match self {
             Self::Scene => "scene",
@@ -67,10 +59,10 @@ struct CapsuleEntry {
     syntax: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 enum TreeRow {
-    Header(CapsuleGroup, usize),
-    Item(usize),
+    Header(CapsuleGroup, usize, bool),
+    Item(usize, usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,253 +82,19 @@ pub(super) struct CapsuleSnapshotCache {
     key: CapsuleCacheKey,
     mode: &'static str,
     entries: Vec<CapsuleEntry>,
-    tree_rows: Vec<TreeRow>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct CodeLayoutKey {
-    text_hash: u64,
-    text_len: usize,
-    text_cols: usize,
-    theme: InspectorTheme,
-    is_code: bool,
+struct CapsuleSearchCacheKey {
+    snap_key: CapsuleCacheKey,
+    query_hash: u64,
 }
 
 #[derive(Debug)]
-pub(super) struct CodeLayoutCache {
-    key: CodeLayoutKey,
-    digits: usize,
-    visual_lines: Vec<CodeVisualLine>,
-}
-
-/// Visual line prepared for the shared read-only code / capsule viewer.
-#[derive(Debug)]
-pub(super) struct CodeVisualLine {
-    /// 1-based source line number for the first wrapped segment (`None` on continuations).
-    pub(super) line_no: Option<usize>,
-    /// Display text for this visual row.
-    pub(super) text: String,
-    /// ARGB color tinted according to lightweight Entelechy syntax cues.
-    pub(super) color: u32,
-}
-
-/// Lightweight, allocation-free Entelechy syntax tinting using `ThemePalette` tokens.
-pub(super) fn syntax_line_color(raw: &str, pal: &ThemePalette, is_code: bool) -> u32 {
-    if !is_code {
-        return pal.text;
-    }
-    let trimmed = raw.trim_start();
-    if trimmed.is_empty() {
-        return pal.text;
-    }
-    if trimmed.starts_with("//") || trimmed.starts_with('#') {
-        return pal.muted;
-    }
-    if trimmed.starts_with("kernel ")
-        || trimmed.starts_with("fn ")
-        || trimmed.starts_with("struct ")
-        || trimmed.starts_with("type ")
-        || trimmed.starts_with("node ")
-        || trimmed.starts_with("use ")
-        || trimmed.starts_with("scene ")
-    {
-        return pal.accent;
-    }
-    if trimmed.starts_with("requires")
-        || trimmed.starts_with("input ")
-        || trimmed.starts_with("param ")
-        || trimmed.starts_with("output ")
-        || trimmed.starts_with("domain")
-        || trimmed.starts_with("budget")
-        || trimmed.starts_with("compute")
-        || trimmed.starts_with("scan")
-        || trimmed.starts_with("scatter")
-        || trimmed.starts_with("prefix")
-        || trimmed.starts_with("group")
-        || trimmed.starts_with("merge")
-        || trimmed.starts_with("expect ")
-        || trimmed.starts_with("frame ")
-        || trimmed.starts_with("window ")
-    {
-        return pal.secondary;
-    }
-    if trimmed.starts_with("return ")
-        || trimmed.starts_with("return;")
-        || trimmed.starts_with("loop ")
-        || trimmed.contains("<~")
-    {
-        return pal.ok;
-    }
-    pal.text
-}
-
-/// Expands source `text` into wrapped, line-numbered visual rows sized for `content_cols`.
-pub(super) fn build_code_visual_lines(
-    text: &str,
-    content_cols: usize,
-    pal: &ThemePalette,
-    is_code: bool,
-) -> (Vec<CodeVisualLine>, usize) {
-    let cols = content_cols.max(10);
-    let mut out = Vec::new();
-    let mut raw_count = 0usize;
-    for (idx, line) in text.lines().enumerate() {
-        raw_count = idx + 1;
-        let color = syntax_line_color(line, pal, is_code);
-        let expanded: Cow<'_, str> = if line.contains('\t') {
-            Cow::Owned(line.replace('\t', "    "))
-        } else {
-            Cow::Borrowed(line)
-        };
-        if expanded.is_empty() {
-            out.push(CodeVisualLine {
-                line_no: Some(idx + 1),
-                text: String::new(),
-                color,
-            });
-            continue;
-        }
-        // Fast path for the common case: pure ASCII line that already fits in `cols`.
-        if expanded.is_ascii() && expanded.len() <= cols {
-            out.push(CodeVisualLine {
-                line_no: Some(idx + 1),
-                text: expanded.into_owned(),
-                color,
-            });
-            continue;
-        }
-        let wrapped = wrap_text_cols(&expanded, cols, "");
-        for (seg_i, seg) in wrapped.into_iter().enumerate() {
-            out.push(CodeVisualLine {
-                line_no: (seg_i == 0).then_some(idx + 1),
-                text: seg,
-                color,
-            });
-        }
-    }
-    let num_digits = raw_count.max(1).to_string().len().max(2);
-    if out.is_empty() {
-        out.push(CodeVisualLine {
-            line_no: Some(1),
-            text: "(empty)".to_owned(),
-            color: pal.muted,
-        });
-    }
-    (out, num_digits)
-}
-
-/// Renders a scrollable, line-numbered read-only code/text pane with gutter and scrollbar.
-/// Returns `(visible_rows, total_rows)`.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn render_code_viewport(
-    inspector: &mut Inspector,
-    panel: &mut hud::Panel,
-    ox: u32,
-    oy: u32,
-    x: u32,
-    y: u32,
-    w: u32,
-    h: u32,
-    text: &str,
-    content_hash: u64,
-    raw_lines: usize,
-    scroll: usize,
-    is_code: bool,
-    scroll_kind: ScrollKind,
-    area_hit: HitTarget,
-    s: u32,
-) -> (usize, usize) {
-    let pal = inspector.theme.palette();
-    let (cell_w, _) = hud::glyph_cell();
-    let char_w = cell_w * s;
-    let line_h = 10 * s;
-    if h < line_h + 4 * s || w < 40 * s {
-        return (0, 0);
-    }
-
-    hud::fill_rect_argb(panel, x, y, w, h, pal.card_bg);
-    hud::stroke_rect_argb(panel, x, y, w, h, s, pal.border_subtle);
-
-    let pad = 5 * s;
-    let sb_reserve = 8 * s;
-    let inner_y = y + pad;
-    let inner_h = h.saturating_sub(pad * 2);
-    let visible = (inner_h / line_h).max(1) as usize;
-
-    let digits_est = raw_lines.max(1).to_string().len().max(2);
-    let gutter_w = (digits_est as u32 + 1) * char_w + 4 * s;
-    let text_x = x + pad + gutter_w + 4 * s;
-    let text_w = w.saturating_sub(pad + gutter_w + 4 * s + sb_reserve);
-    let text_cols = (text_w / char_w).max(8) as usize;
-
-    let layout = inspector.ensure_code_layout(text, content_hash, text_cols, is_code);
-    let digits = layout.digits.max(digits_est);
-    let total = layout.visual_lines.len();
-    let max_scroll = total.saturating_sub(visible);
-    let start = scroll.min(max_scroll);
-
-    // Subtle vertical gutter separator line.
-    let rule_x = x + pad + gutter_w;
-    hud::fill_rect_argb(
-        panel,
-        rule_x,
-        y + s,
-        s,
-        h.saturating_sub(2 * s),
-        pal.divider,
-    );
-
-    for (i, vline) in layout
-        .visual_lines
-        .iter()
-        .skip(start)
-        .take(visible)
-        .enumerate()
-    {
-        let ry = inner_y + i as u32 * line_h;
-        if let Some(n) = vline.line_no {
-            let num = format!("{n:>digits$}");
-            hud::draw_text_argb(panel, &num, x + pad, ry + s, s, digits, pal.muted);
-        }
-        if !vline.text.is_empty() {
-            hud::draw_text_argb(
-                panel,
-                &vline.text,
-                text_x,
-                ry + s,
-                s,
-                text_cols,
-                vline.color,
-            );
-        }
-    }
-
-    let sb_x = x + w.saturating_sub(6 * s);
-    inspector.draw_scrollbar(
-        panel,
-        ox,
-        oy,
-        sb_x,
-        inner_y,
-        inner_h,
-        total,
-        visible,
-        start,
-        false,
-        scroll_kind,
-        s,
-    );
-    inspector.layout.hits.push((
-        Rect {
-            x: ox + x,
-            y: oy + y,
-            w,
-            h,
-        },
-        area_hit,
-    ));
-
-    (visible, total)
+pub(super) struct CapsuleTreeSearchCache {
+    key: CapsuleSearchCacheKey,
+    /// Matched `(entry_idx, content_match_lines)` pairs.
+    matches: Vec<(usize, usize)>,
 }
 
 fn classify_entry(relative: &str, root_relative: &str) -> (CapsuleGroup, bool) {
@@ -391,7 +149,11 @@ fn make_entry(
     }
 }
 
-fn build_tree_rows(entries: &[CapsuleEntry]) -> Vec<TreeRow> {
+fn build_tree_rows(
+    entries: &[CapsuleEntry],
+    folded_groups: &BTreeSet<u8>,
+    filtered: Option<&[(usize, usize)]>,
+) -> Vec<TreeRow> {
     let mut tree_rows: Vec<TreeRow> = Vec::new();
     for group in [
         CapsuleGroup::Scene,
@@ -400,16 +162,28 @@ fn build_tree_rows(entries: &[CapsuleEntry]) -> Vec<TreeRow> {
         CapsuleGroup::Replays,
         CapsuleGroup::Assets,
     ] {
-        let group_indices: Vec<usize> = entries
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| e.group == group)
-            .map(|(i, _)| i)
-            .collect();
-        if !group_indices.is_empty() {
-            tree_rows.push(TreeRow::Header(group, group_indices.len()));
-            for idx in group_indices {
-                tree_rows.push(TreeRow::Item(idx));
+        let group_items: Vec<(usize, usize)> = if let Some(matches) = filtered {
+            matches
+                .iter()
+                .copied()
+                .filter(|(idx, _)| entries[*idx].group == group)
+                .collect()
+        } else {
+            entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.group == group)
+                .map(|(i, _)| (i, 0))
+                .collect()
+        };
+        if !group_items.is_empty() {
+            // While searching, auto-peek folded groups so matching files are never hidden.
+            let is_folded = filtered.is_none() && folded_groups.contains(&group.id());
+            tree_rows.push(TreeRow::Header(group, group_items.len(), is_folded));
+            if !is_folded {
+                for (idx, content_hits) in group_items {
+                    tree_rows.push(TreeRow::Item(idx, content_hits));
+                }
             }
         }
     }
@@ -805,45 +579,118 @@ impl Inspector {
             return Arc::clone(cached);
         }
         let (entries, mode) = collect_capsule_entries(session);
-        let tree_rows = build_tree_rows(&entries);
-        let snap = Arc::new(CapsuleSnapshotCache {
-            key,
-            mode,
-            entries,
-            tree_rows,
-        });
+        let snap = Arc::new(CapsuleSnapshotCache { key, mode, entries });
         self.capsule_cache = Some(Arc::clone(&snap));
         snap
     }
 
-    fn ensure_code_layout(
+    fn ensure_capsule_tree_search(
         &mut self,
-        text: &str,
-        content_hash: u64,
-        text_cols: usize,
-        is_code: bool,
-    ) -> Arc<CodeLayoutCache> {
-        let key = CodeLayoutKey {
-            text_hash: content_hash,
-            text_len: text.len(),
-            text_cols,
-            theme: self.theme,
-            is_code,
+        snap: &CapsuleSnapshotCache,
+        query_lower: &str,
+    ) -> Arc<CapsuleTreeSearchCache> {
+        let key = CapsuleSearchCacheKey {
+            snap_key: snap.key,
+            query_hash: fnv_str(query_lower),
         };
-        if let Some(cached) = &self.code_layout_cache
+        if let Some(cached) = &self.capsule_tree_search_cache
             && cached.key == key
         {
             return Arc::clone(cached);
         }
-        let pal = self.theme.palette();
-        let (visual_lines, digits) = build_code_visual_lines(text, text_cols, pal, is_code);
-        let built = Arc::new(CodeLayoutCache {
-            key,
-            digits,
-            visual_lines,
-        });
-        self.code_layout_cache = Some(Arc::clone(&built));
+        let mut matches = Vec::new();
+        for (idx, entry) in snap.entries.iter().enumerate() {
+            let name_hit = contains_ci(&entry.relative, query_lower);
+            let content_hits = entry
+                .content
+                .lines()
+                .filter(|line| contains_ci(line, query_lower))
+                .count();
+            if name_hit || content_hits > 0 {
+                matches.push((idx, content_hits));
+            }
+        }
+        let built = Arc::new(CapsuleTreeSearchCache { key, matches });
+        self.capsule_tree_search_cache = Some(Arc::clone(&built));
         built
+    }
+
+    /// Jumps to the next/previous in-document search match inside the active
+    /// `CAPSULE` item (auto-unfolding enclosing folded code blocks, or switching
+    /// to the first matching file if the current file has zero hits).
+    pub(super) fn step_capsule_search(&mut self, forward: bool, advance: bool) {
+        let query_lower = self.search_query.trim().to_lowercase();
+        if query_lower.is_empty() {
+            return;
+        }
+        let Some(cache) = self.capsule_cache.clone() else {
+            return;
+        };
+        if cache.entries.is_empty() {
+            return;
+        }
+        let mut sel_idx = self
+            .selected_capsule_item
+            .as_deref()
+            .and_then(|wanted| {
+                cache
+                    .entries
+                    .iter()
+                    .position(|e| e.relative == wanted)
+                    .or_else(|| {
+                        cache
+                            .entries
+                            .iter()
+                            .position(|e| e.relative.ends_with(wanted))
+                    })
+            })
+            .unwrap_or(0);
+
+        let entry = &cache.entries[sel_idx];
+        let mut sc = self.ensure_code_matches(&entry.content, entry.content_hash, &query_lower);
+        if sc.match_lines.is_empty() {
+            let tree_hits = self.ensure_capsule_tree_search(&cache, &query_lower);
+            if let Some(&(next_idx, _)) = tree_hits
+                .matches
+                .iter()
+                .find(|(_, hits)| *hits > 0)
+                .or_else(|| tree_hits.matches.first())
+                && next_idx != sel_idx
+            {
+                sel_idx = next_idx;
+                self.selected_capsule_item = Some(cache.entries[sel_idx].relative.clone());
+                self.capsule_view_scroll = 0;
+                self.search_match_idx = 0;
+                let next_entry = &cache.entries[sel_idx];
+                sc = self.ensure_code_matches(
+                    &next_entry.content,
+                    next_entry.content_hash,
+                    &query_lower,
+                );
+            }
+        }
+        if sc.match_lines.is_empty() {
+            return;
+        }
+        let len = sc.match_lines.len();
+        if advance {
+            self.search_match_idx = if forward {
+                (self.search_match_idx + 1) % len
+            } else {
+                (self.search_match_idx + len - 1) % len
+            };
+        } else {
+            self.search_match_idx %= len;
+        }
+        let target_line = sc.match_lines[self.search_match_idx];
+        let active_entry = &cache.entries[sel_idx];
+        self.reveal_code_line(
+            active_entry.content_hash,
+            &active_entry.content,
+            active_entry.syntax,
+            target_line,
+            true,
+        );
     }
 
     /// Returns the currently selected `CAPSULE` document text directly from the
@@ -879,6 +726,7 @@ impl Inspector {
         self.param_edit = None;
         self.scrub = None;
         self.cmd_focused = false;
+        self.search_focused = false;
         self.capsule_cache = None;
         let clean = relative.trim().replace('\\', "/");
         if !clean.is_empty() {
@@ -886,6 +734,73 @@ impl Inspector {
         }
         self.capsule_view_scroll = 0;
         self.bump();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_collapsed_capsule_tree_rail(
+        &mut self,
+        panel: &mut hud::Panel,
+        ox: u32,
+        oy: u32,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        wide: bool,
+        count: usize,
+        sel_rel: &str,
+        s: u32,
+    ) {
+        let pal = self.theme.palette();
+        let (cell_w, _) = hud::glyph_cell();
+        let char_w = cell_w * s;
+        let rect = Rect {
+            x: ox + x,
+            y: oy + y,
+            w,
+            h,
+        };
+        let hovered = self.hover_pos.is_some_and(|(hx, hy)| rect.contains(hx, hy));
+        let bg = if hovered { pal.row_sel_bg } else { pal.card_bg };
+        let border = if hovered {
+            pal.accent
+        } else {
+            pal.border_subtle
+        };
+        hud::fill_rect_argb(panel, x, y, w, h, bg);
+        hud::stroke_rect_argb(panel, x, y, w, h, s, border);
+        if wide {
+            hud::fill_rect_argb(panel, x + w.saturating_sub(2 * s), y, 2 * s, h, border);
+            let glyph_x = x + w.saturating_sub(char_w) / 2;
+            let ink = if hovered { pal.accent } else { pal.ivory };
+            if h >= 80 * s {
+                let letters = [">", "f", "i", "l", "e"];
+                let step = 10 * s;
+                let total_h = letters.len() as u32 * step;
+                let start_y = y + h.saturating_sub(total_h) / 2;
+                for (i, ch) in letters.iter().enumerate() {
+                    let c = if i == 0 {
+                        ink
+                    } else if hovered {
+                        pal.ivory
+                    } else {
+                        pal.muted
+                    };
+                    hud::draw_text_argb(panel, ch, glyph_x, start_y + i as u32 * step, s, 1, c);
+                }
+            } else {
+                let cy = y + h.saturating_sub(7 * s) / 2;
+                hud::draw_text_argb(panel, ">", glyph_x, cy, s, 1, ink);
+            }
+        } else {
+            hud::fill_rect_argb(panel, x, y + h.saturating_sub(2 * s), w, 2 * s, border);
+            let lbl = format!("v {sel_rel} · {count} files");
+            let ink = if hovered { pal.accent } else { pal.ivory };
+            let ty = y + h.saturating_sub(7 * s) / 2;
+            let cols = (w.saturating_sub(12 * s) / char_w).max(6) as usize;
+            hud::draw_text_argb(panel, &lbl, x + 6 * s, ty, s, cols, ink);
+        }
+        self.layout.hits.push((rect, HitTarget::ToggleCapsuleTree));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -931,7 +846,6 @@ impl Inspector {
 
         let cache = self.ensure_capsule_cache(session, &active_u);
         let entries = &cache.entries;
-        let tree_rows = &cache.tree_rows;
         let mode = cache.mode;
         self.capsule_count_cache = entries.len();
 
@@ -949,6 +863,22 @@ impl Inspector {
             );
             return;
         }
+
+        let search_lower = if self.search_open && !self.search_query.trim().is_empty() {
+            self.search_query.trim().to_lowercase()
+        } else {
+            String::new()
+        };
+        let tree_search = if !search_lower.is_empty() {
+            Some(self.ensure_capsule_tree_search(&cache, &search_lower))
+        } else {
+            None
+        };
+        let tree_rows = build_tree_rows(
+            entries,
+            &self.capsule_folded_groups,
+            tree_search.as_ref().map(|c| c.matches.as_slice()),
+        );
 
         // Resolve active selection (exact match -> suffix match -> first entry).
         let sel_idx = self
@@ -968,7 +898,47 @@ impl Inspector {
         }
 
         let wide = width >= 480 * s;
-        let (tree_x, tree_y, tree_w, tree_h, view_x, view_y, view_w, view_h) = if wide {
+        let (tree_pane, view_x, view_y, view_w, view_h) = if self.capsule_tree_collapsed {
+            if wide {
+                let rail_w = 16 * s;
+                let rail_gap = 4 * s;
+                self.render_collapsed_capsule_tree_rail(
+                    panel,
+                    ox,
+                    oy,
+                    pad_x,
+                    top_y,
+                    rail_w,
+                    avail_h,
+                    true,
+                    entries.len(),
+                    sel_rel,
+                    s,
+                );
+                let vx = pad_x + rail_w + rail_gap;
+                let vw = full_w.saturating_sub(rail_w + rail_gap);
+                (None, vx, top_y, vw, avail_h)
+            } else {
+                let rail_h = 14 * s;
+                let rail_gap = 4 * s;
+                self.render_collapsed_capsule_tree_rail(
+                    panel,
+                    ox,
+                    oy,
+                    pad_x,
+                    top_y,
+                    full_w,
+                    rail_h,
+                    false,
+                    entries.len(),
+                    sel_rel,
+                    s,
+                );
+                let vy = top_y + rail_h + rail_gap;
+                let vh = avail_h.saturating_sub(rail_h + rail_gap);
+                (None, pad_x, vy, full_w, vh)
+            }
+        } else if wide {
             let gap = 10 * s;
             let usable_w = full_w.saturating_sub(gap);
             self.layout.split_span = usable_w;
@@ -990,7 +960,7 @@ impl Inspector {
                 SplitterKind::Capsule,
                 s,
             );
-            (pad_x, top_y, tw, avail_h, vx, top_y, vw, avail_h)
+            (Some((pad_x, top_y, tw, avail_h)), vx, top_y, vw, avail_h)
         } else {
             let gap = 9 * s;
             let usable_h = avail_h.saturating_sub(gap);
@@ -1013,217 +983,278 @@ impl Inspector {
                 SplitterKind::Capsule,
                 s,
             );
-            (pad_x, top_y, full_w, th, pad_x, vy, full_w, vh)
+            (Some((pad_x, top_y, full_w, th)), pad_x, vy, full_w, vh)
         };
 
-        // ---- 1. Left Living Capsule Tree Pane ----
         let hdr_h = 13 * s;
-        let mode_badge = match mode {
-            "memory" => ("RAM", pal.accent),
-            "fork" => ("FORK", pal.accent),
-            "capsule" => ("SEALED", pal.ok),
-            "disk" => ("DISK", pal.secondary),
-            "organ" => ("ORGAN", pal.secondary),
-            _ => ("MEM", pal.muted),
-        };
-        let badge_w = (mode_badge.0.len() as u32 * cell_w + 6) * s;
-        hud::fill_rect_argb(panel, tree_x, tree_y, badge_w, hdr_h, pal.btn_bg);
-        hud::stroke_rect_argb(panel, tree_x, tree_y, badge_w, hdr_h, s, mode_badge.1);
-        hud::draw_text_argb(
-            panel,
-            mode_badge.0,
-            tree_x + 3 * s,
-            tree_y + 3 * s,
-            s,
-            mode_badge.0.len(),
-            mode_badge.1,
-        );
-        let scope_lbl = if info.stage_worlds >= 2 {
-            format!("{active_u} · {}", entries.len())
-        } else {
-            format!("{} items", entries.len())
-        };
-        let scope_x = tree_x + badge_w + 5 * s;
-        let scope_cols = (tree_w.saturating_sub(badge_w + 5 * s) / char_w).max(4) as usize;
-        hud::draw_text_argb(
-            panel,
-            &scope_lbl,
-            scope_x,
-            tree_y + 3 * s,
-            s,
-            scope_cols,
-            pal.muted,
-        );
 
-        let list_y = tree_y + hdr_h + 4 * s;
-        let list_h = tree_h.saturating_sub(hdr_h + 4 * s);
-        let row_h = 13 * s;
-        let visible_tree = (list_h / row_h).max(1) as usize;
-        let total_tree = tree_rows.len();
-        self.layout.capsule_tree_visible = visible_tree;
-        self.layout.capsule_tree_total = total_tree;
-        let max_tree_scroll = total_tree.saturating_sub(visible_tree);
-        if self.capsule_tree_scroll > max_tree_scroll {
-            self.capsule_tree_scroll = max_tree_scroll;
-        }
-        let sb_pad = if total_tree > visible_tree { 8 * s } else { 0 };
-        let row_w = tree_w.saturating_sub(sb_pad);
-
-        for (vi, row) in tree_rows
-            .iter()
-            .skip(self.capsule_tree_scroll)
-            .take(visible_tree)
-            .enumerate()
-        {
-            let ry = list_y + vi as u32 * row_h;
-            match *row {
-                TreeRow::Header(group, count) => {
-                    let lbl = format!("{} ({count})", group.label());
-                    hud::draw_text_argb(
-                        panel,
-                        &lbl,
-                        tree_x + 2 * s,
-                        ry + 3 * s,
-                        s,
-                        (row_w / char_w).max(6) as usize,
-                        pal.muted,
-                    );
-                }
-                TreeRow::Item(idx) => {
-                    let entry = &entries[idx];
-                    let is_sel = idx == sel_idx;
-                    let rect = Rect {
-                        x: ox + tree_x,
-                        y: oy + ry,
-                        w: row_w,
-                        h: row_h.saturating_sub(s),
-                    };
-                    let hovered = self.hover_pos.is_some_and(|(hx, hy)| rect.contains(hx, hy));
-                    let bg = if is_sel {
-                        pal.row_sel_bg
-                    } else if hovered {
-                        pal.row_hover_bg
-                    } else {
-                        pal.card_bg
-                    };
-                    hud::fill_rect_argb(panel, tree_x, ry, row_w, row_h.saturating_sub(s), bg);
-                    if is_sel {
-                        hud::fill_rect_argb(
-                            panel,
-                            tree_x,
-                            ry,
-                            2 * s,
-                            row_h.saturating_sub(s),
-                            pal.accent,
-                        );
-                    }
-
-                    let display = if entry.group == CapsuleGroup::Scene {
-                        entry.relative.as_str()
-                    } else {
-                        entry
-                            .relative
-                            .rsplit('/')
-                            .next()
-                            .unwrap_or(entry.relative.as_str())
-                    };
-                    let hint_w = (entry.hint.len() as u32) * char_w;
-                    let hint_x = tree_x + row_w.saturating_sub(hint_w + 4 * s);
-                    let name_x = tree_x + 6 * s;
-                    let name_cols =
-                        (hint_x.saturating_sub(name_x + 3 * s) / char_w).max(4) as usize;
-                    let ink = if is_sel {
-                        pal.accent
-                    } else if hovered {
-                        pal.ivory
-                    } else {
-                        pal.text
-                    };
-                    hud::draw_text_argb(panel, display, name_x, ry + 3 * s, s, name_cols, ink);
-                    if hint_x > name_x + 12 * s {
-                        hud::draw_text_argb(
-                            panel,
-                            &entry.hint,
-                            hint_x,
-                            ry + 3 * s,
-                            s,
-                            entry.hint.len(),
-                            pal.muted,
-                        );
-                    }
-                    self.layout
-                        .hits
-                        .push((rect, HitTarget::SelectCapsuleItem(entry.relative.clone())));
-                }
-            }
-        }
-
-        if total_tree > visible_tree {
-            let sb_x = tree_x + tree_w.saturating_sub(5 * s);
-            self.draw_scrollbar(
+        // ---- 1. Left Living Capsule Tree Pane (when unfolded) ----
+        if let Some((tree_x, tree_y, tree_w, tree_h)) = tree_pane {
+            let mode_badge = match mode {
+                "memory" => ("RAM", pal.accent),
+                "fork" => ("FORK", pal.accent),
+                "capsule" => ("SEALED", pal.ok),
+                "disk" => ("DISK", pal.secondary),
+                "organ" => ("ORGAN", pal.secondary),
+                _ => ("MEM", pal.muted),
+            };
+            let badge_w = (mode_badge.0.len() as u32 * cell_w + 6) * s;
+            hud::fill_rect_argb(panel, tree_x, tree_y, badge_w, hdr_h, pal.btn_bg);
+            hud::stroke_rect_argb(panel, tree_x, tree_y, badge_w, hdr_h, s, mode_badge.1);
+            hud::draw_text_argb(
+                panel,
+                mode_badge.0,
+                tree_x + 3 * s,
+                tree_y + 3 * s,
+                s,
+                mode_badge.0.len(),
+                mode_badge.1,
+            );
+            let fold_btn_w = 13 * s;
+            let fold_btn_x = tree_x + tree_w.saturating_sub(fold_btn_w);
+            self.draw_button(
                 panel,
                 ox,
                 oy,
-                sb_x,
-                list_y,
-                list_h,
-                total_tree,
-                visible_tree,
-                self.capsule_tree_scroll,
-                false,
-                ScrollKind::CapsuleTree,
+                fold_btn_x,
+                tree_y,
+                fold_btn_w,
+                hdr_h,
+                if wide { "<" } else { "^" },
                 s,
+                false,
+                HitTarget::ToggleCapsuleTree,
             );
+            let scope_lbl = if let Some(ts) = &tree_search {
+                format!("{}/{} match", ts.matches.len(), entries.len())
+            } else if info.stage_worlds >= 2 {
+                format!("{active_u} · {}", entries.len())
+            } else {
+                format!("{} items", entries.len())
+            };
+            let scope_x = tree_x + badge_w + 5 * s;
+            let scope_cols = (fold_btn_x.saturating_sub(scope_x + 3 * s) / char_w).max(3) as usize;
+            hud::draw_text_argb(
+                panel,
+                &scope_lbl,
+                scope_x,
+                tree_y + 3 * s,
+                s,
+                scope_cols,
+                if tree_search.is_some() {
+                    pal.accent
+                } else {
+                    pal.muted
+                },
+            );
+
+            let list_y = tree_y + hdr_h + 4 * s;
+            let list_h = tree_h.saturating_sub(hdr_h + 4 * s);
+            let row_h = 13 * s;
+            let visible_tree = (list_h / row_h).max(1) as usize;
+            let total_tree = tree_rows.len();
+            self.layout.capsule_tree_visible = visible_tree;
+            self.layout.capsule_tree_total = total_tree;
+            let max_tree_scroll = total_tree.saturating_sub(visible_tree);
+            if self.capsule_tree_scroll > max_tree_scroll {
+                self.capsule_tree_scroll = max_tree_scroll;
+            }
+            let sb_pad = if total_tree > visible_tree { 8 * s } else { 0 };
+            let row_w = tree_w.saturating_sub(sb_pad);
+
+            if tree_rows.is_empty() {
+                hud::draw_text_argb(
+                    panel,
+                    "no matching files",
+                    tree_x + 4 * s,
+                    list_y + 3 * s,
+                    s,
+                    (row_w / char_w).max(6) as usize,
+                    pal.muted,
+                );
+            } else {
+                for (vi, row) in tree_rows
+                    .iter()
+                    .skip(self.capsule_tree_scroll)
+                    .take(visible_tree)
+                    .enumerate()
+                {
+                    let ry = list_y + vi as u32 * row_h;
+                    match *row {
+                        TreeRow::Header(group, count, is_folded) => {
+                            let hrect = Rect {
+                                x: ox + tree_x,
+                                y: oy + ry,
+                                w: row_w,
+                                h: row_h.saturating_sub(s),
+                            };
+                            let hovered = self
+                                .hover_pos
+                                .is_some_and(|(hx, hy)| hrect.contains(hx, hy));
+                            if hovered {
+                                hud::fill_rect_argb(
+                                    panel,
+                                    tree_x,
+                                    ry,
+                                    row_w,
+                                    row_h.saturating_sub(s),
+                                    pal.row_hover_bg,
+                                );
+                            }
+                            let chevron = if is_folded { ">" } else { "v" };
+                            let lbl = format!("{chevron} {} ({count})", group.label());
+                            let col = if is_folded || hovered {
+                                pal.ivory
+                            } else {
+                                pal.muted
+                            };
+                            hud::draw_text_argb(
+                                panel,
+                                &lbl,
+                                tree_x + 2 * s,
+                                ry + 3 * s,
+                                s,
+                                (row_w / char_w).max(6) as usize,
+                                col,
+                            );
+                            if tree_search.is_none() {
+                                self.layout
+                                    .hits
+                                    .push((hrect, HitTarget::ToggleCapsuleGroup(group.id())));
+                            }
+                        }
+                        TreeRow::Item(idx, content_hits) => {
+                            let entry = &entries[idx];
+                            let is_sel = idx == sel_idx;
+                            let rect = Rect {
+                                x: ox + tree_x,
+                                y: oy + ry,
+                                w: row_w,
+                                h: row_h.saturating_sub(s),
+                            };
+                            let hovered =
+                                self.hover_pos.is_some_and(|(hx, hy)| rect.contains(hx, hy));
+                            let bg = if is_sel {
+                                pal.row_sel_bg
+                            } else if hovered {
+                                pal.row_hover_bg
+                            } else {
+                                pal.card_bg
+                            };
+                            hud::fill_rect_argb(
+                                panel,
+                                tree_x,
+                                ry,
+                                row_w,
+                                row_h.saturating_sub(s),
+                                bg,
+                            );
+                            if is_sel {
+                                hud::fill_rect_argb(
+                                    panel,
+                                    tree_x,
+                                    ry,
+                                    2 * s,
+                                    row_h.saturating_sub(s),
+                                    pal.accent,
+                                );
+                            }
+
+                            let display = if entry.group == CapsuleGroup::Scene {
+                                entry.relative.as_str()
+                            } else {
+                                entry
+                                    .relative
+                                    .rsplit('/')
+                                    .next()
+                                    .unwrap_or(entry.relative.as_str())
+                            };
+                            let hit_badge = if content_hits > 0 {
+                                format!("{content_hits}m")
+                            } else {
+                                entry.hint.clone()
+                            };
+                            let hint_w = (hit_badge.len() as u32) * char_w;
+                            let hint_x = tree_x + row_w.saturating_sub(hint_w + 4 * s);
+                            let name_x = tree_x + 6 * s;
+                            let name_cols =
+                                (hint_x.saturating_sub(name_x + 3 * s) / char_w).max(4) as usize;
+                            let ink = if is_sel {
+                                pal.accent
+                            } else if hovered {
+                                pal.ivory
+                            } else {
+                                pal.text
+                            };
+                            hud::draw_text_argb(
+                                panel,
+                                display,
+                                name_x,
+                                ry + 3 * s,
+                                s,
+                                name_cols,
+                                ink,
+                            );
+                            if hint_x > name_x + 12 * s {
+                                let h_col = if content_hits > 0 {
+                                    pal.accent
+                                } else {
+                                    pal.muted
+                                };
+                                hud::draw_text_argb(
+                                    panel,
+                                    &hit_badge,
+                                    hint_x,
+                                    ry + 3 * s,
+                                    s,
+                                    hit_badge.len(),
+                                    h_col,
+                                );
+                            }
+                            self.layout
+                                .hits
+                                .push((rect, HitTarget::SelectCapsuleItem(entry.relative.clone())));
+                        }
+                    }
+                }
+            }
+
+            if total_tree > visible_tree {
+                let sb_x = tree_x + tree_w.saturating_sub(5 * s);
+                self.draw_scrollbar(
+                    panel,
+                    ox,
+                    oy,
+                    sb_x,
+                    list_y,
+                    list_h,
+                    total_tree,
+                    visible_tree,
+                    self.capsule_tree_scroll,
+                    false,
+                    ScrollKind::CapsuleTree,
+                    s,
+                );
+            }
+            self.layout.hits.push((
+                Rect {
+                    x: ox + tree_x,
+                    y: oy + tree_y,
+                    w: tree_w,
+                    h: tree_h,
+                },
+                HitTarget::CapsuleTreeArea,
+            ));
+        } else {
+            self.layout.capsule_tree_total = 0;
+            self.layout.capsule_tree_visible = 0;
         }
-        self.layout.hits.push((
-            Rect {
-                x: ox + tree_x,
-                y: oy + tree_y,
-                w: tree_w,
-                h: tree_h,
-            },
-            HitTarget::CapsuleTreeArea,
-        ));
 
         // ---- 2. Right Read-Only X-Ray Viewer ----
         let entry = &entries[sel_idx];
-
-        let copy_w = (4 * cell_w + 8) * s;
-        let copy_x = view_x + view_w.saturating_sub(copy_w);
-        self.draw_button(
-            panel,
-            ox,
-            oy,
-            copy_x,
-            view_y,
-            copy_w,
-            hdr_h,
-            "copy",
-            s,
-            false,
-            HitTarget::CopyCapsuleItem,
-        );
-
-        let ram_tag = if entry.in_memory && mode == "disk" {
-            " · ram"
-        } else {
-            ""
-        };
-        let title = format!("{} · {}{ram_tag}", entry.relative, entry.meta);
-        let title_cols = (copy_x.saturating_sub(view_x + 4 * s) / char_w).max(6) as usize;
-        hud::draw_text_argb(
-            panel,
-            &title,
-            view_x,
-            view_y + 3 * s,
-            s,
-            title_cols,
-            pal.ivory,
-        );
-
         let code_y = view_y + hdr_h + 4 * s;
         let code_h = view_h.saturating_sub(hdr_h + 4 * s);
-        let (vis_lines, tot_lines) = render_code_viewport(
+        let stats = render_code_viewport(
             self,
             panel,
             ox,
@@ -1241,11 +1272,67 @@ impl Inspector {
             HitTarget::CapsuleContentArea,
             s,
         );
-        self.layout.capsule_content_visible = vis_lines;
-        self.layout.capsule_content_total = tot_lines;
-        let max_code_scroll = tot_lines.saturating_sub(vis_lines.max(1));
+        self.layout.capsule_content_visible = stats.visible;
+        self.layout.capsule_content_total = stats.total;
+        let max_code_scroll = stats.total.saturating_sub(stats.visible.max(1));
         if self.capsule_view_scroll > max_code_scroll {
             self.capsule_view_scroll = max_code_scroll;
         }
+
+        let copy_w = (4 * cell_w + 8) * s;
+        let copy_x = view_x + view_w.saturating_sub(copy_w);
+        self.draw_button(
+            panel,
+            ox,
+            oy,
+            copy_x,
+            view_y,
+            copy_w,
+            hdr_h,
+            "copy",
+            s,
+            false,
+            HitTarget::CopyCapsuleItem,
+        );
+
+        let mut hdr_right = copy_x.saturating_sub(3 * s);
+        if stats.foldable_blocks > 0 {
+            let fold_lbl = if stats.all_folded { "open" } else { "fold" };
+            let fold_w = (4 * cell_w + 8) * s;
+            let fold_x = hdr_right.saturating_sub(fold_w);
+            if fold_x > view_x + 48 * s {
+                self.draw_button(
+                    panel,
+                    ox,
+                    oy,
+                    fold_x,
+                    view_y,
+                    fold_w,
+                    hdr_h,
+                    fold_lbl,
+                    s,
+                    stats.all_folded,
+                    HitTarget::ToggleCodeFoldAll(entry.content_hash),
+                );
+                hdr_right = fold_x.saturating_sub(4 * s);
+            }
+        }
+
+        let ram_tag = if entry.in_memory && mode == "disk" {
+            " · ram"
+        } else {
+            ""
+        };
+        let title = format!("{} · {}{ram_tag}", entry.relative, entry.meta);
+        let title_cols = (hdr_right.saturating_sub(view_x + 2 * s) / char_w).max(6) as usize;
+        hud::draw_text_argb(
+            panel,
+            &title,
+            view_x,
+            view_y + 3 * s,
+            s,
+            title_cols,
+            pal.ivory,
+        );
     }
 }

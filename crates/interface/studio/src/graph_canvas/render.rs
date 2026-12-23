@@ -104,6 +104,15 @@ impl GraphCanvas {
             cam_y_bits: self.cam_y.to_bits(),
             zoom_bits: self.zoom.to_bits(),
         };
+        let search_sig = if self.search_query.is_empty() {
+            0
+        } else {
+            let mut h = 0xcbf2_9ce4_8422_2325u64 ^ (self.search_query.len() as u64);
+            for b in self.search_query.bytes() {
+                h = fnv1a_step(h, b);
+            }
+            h
+        };
         let key = StaticLayerKey {
             backdrop,
             selected: self.selected.clone(),
@@ -111,6 +120,7 @@ impl GraphCanvas {
             preview_node: preview_node.map(str::to_owned),
             ai_active_sig,
             timings_sig,
+            search_sig,
         };
 
         if self.static_cache.key.as_ref() != Some(&key) {
@@ -761,11 +771,16 @@ impl GraphCanvas {
             let is_hov = self.hovered.as_deref() == Some(it.id.as_str());
             let is_pv = preview_node == Some(it.id.as_str());
             let is_ai = !it.kernel.is_empty() && active_ai_kernels.contains(it.kernel.as_str());
+            let search_active = !self.search_query.is_empty();
+            let is_search_hit = search_active && Self::item_matches_query(it, &self.search_query);
+            let search_dimmed = search_active && !is_search_hit && !is_sel && !is_hov;
 
-            let accent = if is_sel || is_ai {
+            let accent = if is_sel || is_ai || is_search_hit {
                 pal.accent
             } else if is_pv {
                 pal.ok
+            } else if search_dimmed {
+                pal.muted
             } else {
                 match it.kind {
                     GraphNodeKind::Input => pal.node_input,
@@ -780,10 +795,18 @@ impl GraphCanvas {
                     || is_hov
                     || is_pv
                     || is_ai
-                    || it.has_memory
-                    || matches!(it.kind, GraphNodeKind::Output | GraphNodeKind::Subgraph);
-                let base_r =
-                    ((3.4 + (self.zoom / 0.56) * 2.2) * sf) * if major { 1.28 } else { 1.0 };
+                    || is_search_hit
+                    || (!search_dimmed
+                        && (it.has_memory
+                            || matches!(it.kind, GraphNodeKind::Output | GraphNodeKind::Subgraph)));
+                let base_r = ((3.4 + (self.zoom / 0.56) * 2.2) * sf)
+                    * if major {
+                        1.28
+                    } else if search_dimmed {
+                        0.72
+                    } else {
+                        1.0
+                    };
                 let hit_half = (base_r * 2.2).max(9.0 * sf).round() as i32;
                 let hx0 = (star_cx.round() as i32 - hit_half).max(clip.x0);
                 let hy0 = (star_cy.round() as i32 - hit_half).max(clip.y0);
@@ -808,11 +831,12 @@ impl GraphCanvas {
                     ((accent >> 8) & 0xFF) as u8,
                     (accent & 0xFF) as u8,
                 );
-                let focused = is_sel || is_hov || is_pv || is_ai;
+                let focused = is_sel || is_hov || is_pv || is_ai || is_search_hit;
+                let alpha = if search_dimmed { 0.34 } else { 0.92 };
                 draw_celestial_star(
-                    panel, clip, star_cx, star_cy, base_r, rgb, focused, major, 0.92, sf,
+                    panel, clip, star_cx, star_cy, base_r, rgb, focused, major, alpha, sf,
                 );
-                if focused || major || item_idx % twinkle_stride == 0 {
+                if focused || major || (!search_dimmed && item_idx % twinkle_stride == 0) {
                     self.static_cache.twinkles.push(CachedTwinkle {
                         x: star_cx,
                         y: star_cy,
@@ -830,13 +854,13 @@ impl GraphCanvas {
                     });
                 }
 
-                if is_hov || is_sel || is_ai {
-                    let lbl_col = if is_sel || is_ai {
+                if is_hov || is_sel || is_ai || is_search_hit {
+                    let lbl_col = if is_sel || is_ai || is_search_hit {
                         pal.accent
                     } else {
                         pal.ivory
                     };
-                    let border_col = if is_sel || is_ai {
+                    let border_col = if is_sel || is_ai || is_search_hit {
                         pal.accent
                     } else if is_pv {
                         pal.ok
@@ -863,7 +887,7 @@ impl GraphCanvas {
                 continue;
             }
 
-            let fill = if is_sel {
+            let fill = if is_sel || is_search_hit {
                 pal.graph_card_sel
             } else if is_hov {
                 pal.graph_card_hover
@@ -883,14 +907,14 @@ impl GraphCanvas {
                 });
             }
 
-            if is_sel || is_pv || is_ai || it.has_memory {
-                let glow_rgb = if is_pv && !is_sel {
+            if is_sel || is_pv || is_ai || is_search_hit || (!search_dimmed && it.has_memory) {
+                let glow_rgb = if is_pv && !is_sel && !is_search_hit {
                     pal.wisp_image
                 } else {
                     pal.wisp_accent
                 };
                 let glow_r = (sw.max(sh) * 0.72).max(20.0 * sf);
-                let base_int = if is_sel || is_ai {
+                let base_int = if is_sel || is_ai || is_search_hit {
                     0.22
                 } else if is_pv {
                     0.16
