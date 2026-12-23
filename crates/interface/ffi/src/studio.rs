@@ -511,6 +511,12 @@ impl Held {
         match outcome {
             CommandOutcome::Handled => {
                 self.stage_badge_tick = None;
+                if self.session.graph().is_some_and(|g| {
+                    g.nodes.len() > 1 || g.nodes.first().is_some_and(|n| n.id.0.as_str() != "void")
+                }) {
+                    self.play.set_stage_card(None);
+                }
+                self.blank_stage_sig = None;
                 self.play.wake();
             }
             CommandOutcome::Inspector(arg) => {
@@ -540,6 +546,15 @@ impl Held {
                 self.session.act_for(before);
                 let ms = ((clock() - started) * 1000.0) as f32;
                 let ok = !response.contains("\"error\"");
+                if ok
+                    && matches!(
+                        json_str_field(&line, "op"),
+                        Some("compose" | "publish" | "universe")
+                    )
+                {
+                    self.play.set_stage_card(None);
+                    self.blank_stage_sig = None;
+                }
                 let summary: String = if response.chars().count() > 140 {
                     let prefix: String = response.chars().take(137).collect();
                     format!("{prefix}...")
@@ -872,6 +887,9 @@ impl Held {
                 .push_protocol_event_in(op, from, detail, ok, summary, elapsed_ms, active_u);
         }
         if ok {
+            if matches!(op, "compose" | "publish" | "universe") {
+                self.play.set_stage_card(None);
+            }
             if op == "param"
                 && let Some(name) = json_str_field(request_line, "name")
             {
