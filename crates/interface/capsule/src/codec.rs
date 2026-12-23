@@ -12,12 +12,17 @@ use crate::hash::{compute_bundle_manifest, hash_bytes, hash_str, hash_u32, hash_
 /// Sixteen-byte binary header identifying an Entelechy PQ World Capsule (`.entc`).
 pub const CAPSULE_MAGIC: &[u8; 16] = b"ENTCAPSULE\0\0\0\0\0\0";
 
-/// Legacy v1 PQ World Capsule wire format version (without package lineage).
+/// Legacy v1 PQ World Capsule wire format version (uncompressed, without package lineage).
 pub const CAPSULE_VERSION_V1: u32 = 1;
 
-/// Current PQ World Capsule wire format version (with cryptographic `.entpkg`
-/// dependency lineage).
-pub const CAPSULE_VERSION: u32 = 2;
+/// Legacy v2 PQ World Capsule wire format version (uncompressed, with cryptographic
+/// `.entpkg` dependency lineage).
+pub const CAPSULE_VERSION_V2: u32 = 2;
+
+/// Current PQ World Capsule wire format version (pure-Rust `zlib_tight`-compressed
+/// body with cryptographic `.entpkg` dependency lineage; `v1` and `v2` capsules
+/// remain seamlessly supported on decode and verify).
+pub const CAPSULE_VERSION: u32 = 3;
 
 /// Domain-separation context string bound into every capsule signature.
 pub const CAPSULE_SIGN_CTX: &[u8] = b"entelechy.capsule.v1";
@@ -500,7 +505,7 @@ impl Capsule {
             hash_str(&mut h, path);
             hash_str(&mut h, text);
         }
-        if self.version >= CAPSULE_VERSION {
+        if self.version >= CAPSULE_VERSION_V2 {
             hash_u32(&mut h, self.packages.len() as u32);
             for pkg in &self.packages {
                 hash_str(&mut h, &pkg.name);
@@ -520,9 +525,58 @@ impl Capsule {
         h.finalize()
     }
 
+    fn encode_body(&self, out: &mut Vec<u8>) {
+        put_u32(out, self.ir_hashes.len() as u32);
+        for (id, ir) in &self.ir_hashes {
+            put_str(out, id);
+            out.extend_from_slice(ir.as_bytes());
+        }
+        put_u32(out, self.capabilities.len() as u32);
+        for cap in &self.capabilities {
+            put_str(out, cap);
+        }
+        put_u32(out, self.max_budget);
+        put_u32(out, self.proofs.len() as u32);
+        for proof in &self.proofs {
+            put_str(out, &proof.kernel_id);
+            put_str(out, &proof.kind);
+            put_str(out, &proof.summary);
+            out.extend_from_slice(&proof.digest);
+        }
+        put_u32(out, self.sources.len() as u32);
+        for (path, text) in &self.sources {
+            put_str(out, path);
+            put_str(out, text);
+        }
+        if self.version >= CAPSULE_VERSION_V2 {
+            put_u32(out, self.packages.len() as u32);
+            for pkg in &self.packages {
+                put_str(out, &pkg.name);
+                put_u32(out, pkg.edition);
+                out.extend_from_slice(&pkg.pkg_hash);
+                match (&pkg.author_suite, &pkg.author_pubkey) {
+                    (Some(suite), Some(pk)) => {
+                        out.push(1);
+                        out.push(suite.wire_id());
+                        put_bytes(out, &pk.bytes);
+                    }
+                    _ => out.push(0),
+                }
+            }
+        }
+        put_bytes(out, &self.bundle_bytes);
+    }
+
     /// Encodes the signed capsule into its canonical binary `.entc` byte stream.
+    ///
+    /// Version 3 ([`CAPSULE_VERSION`]) keeps the identity header and PQ
+    /// signature uncompressed while compressing the variable body (`ir_hashes`,
+    /// `capabilities`, `proofs`, `sources`, `packages`, and compiled
+    /// `bundle_bytes`) with pure-Rust `zlib_tight` whenever it shrinks the
+    /// payload. Legacy `v1` and `v2` capsules encode in their original
+    /// uncompressed layout.
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.bundle_bytes.len() + self.signature.len() + 4096);
+        let mut out = Vec::with_capacity(self.signature.len() + 4096);
         out.extend_from_slice(CAPSULE_MAGIC);
         put_u32(&mut out, self.version);
         out.push(self.suite.wire_id());
@@ -536,51 +590,29 @@ impl Capsule {
                 out.extend_from_slice(parent);
             }
         }
-        put_u32(&mut out, self.ir_hashes.len() as u32);
-        for (id, ir) in &self.ir_hashes {
-            put_str(&mut out, id);
-            out.extend_from_slice(ir.as_bytes());
-        }
-        put_u32(&mut out, self.capabilities.len() as u32);
-        for cap in &self.capabilities {
-            put_str(&mut out, cap);
-        }
-        put_u32(&mut out, self.max_budget);
-        put_u32(&mut out, self.proofs.len() as u32);
-        for proof in &self.proofs {
-            put_str(&mut out, &proof.kernel_id);
-            put_str(&mut out, &proof.kind);
-            put_str(&mut out, &proof.summary);
-            out.extend_from_slice(&proof.digest);
-        }
-        put_u32(&mut out, self.sources.len() as u32);
-        for (path, text) in &self.sources {
-            put_str(&mut out, path);
-            put_str(&mut out, text);
-        }
         if self.version >= CAPSULE_VERSION {
-            put_u32(&mut out, self.packages.len() as u32);
-            for pkg in &self.packages {
-                put_str(&mut out, &pkg.name);
-                put_u32(&mut out, pkg.edition);
-                out.extend_from_slice(&pkg.pkg_hash);
-                match (&pkg.author_suite, &pkg.author_pubkey) {
-                    (Some(suite), Some(pk)) => {
-                        out.push(1);
-                        out.push(suite.wire_id());
-                        put_bytes(&mut out, &pk.bytes);
-                    }
-                    _ => out.push(0),
-                }
-            }
+            let mut raw_body = Vec::with_capacity(self.bundle_bytes.len() + 2048);
+            self.encode_body(&mut raw_body);
+            let compressed = entelechy_formats::deflate::zlib_tight(&raw_body);
+            let raw_len = raw_body.len() as u64;
+            let (compression_flag, payload) = if compressed.len() < raw_body.len() {
+                (1u8, compressed)
+            } else {
+                (0u8, raw_body)
+            };
+            out.push(compression_flag);
+            put_u64(&mut out, raw_len);
+            put_bytes(&mut out, &payload);
+        } else {
+            self.encode_body(&mut out);
         }
-        put_bytes(&mut out, &self.bundle_bytes);
         put_bytes(&mut out, &self.signature);
         out
     }
 
-    /// Decodes a binary `.entc` stream without verifying its signature or IR.
-    /// Call [`Capsule::verify`] for untrusted input.
+    /// Decodes a binary `.entc` stream (v1, v2, or compressed v3) without
+    /// verifying its signature or IR. Call [`Capsule::verify`] for untrusted
+    /// input.
     pub fn decode(bytes: &[u8]) -> Result<Self, String> {
         if bytes.len() > MAX_CAPSULE_BYTES {
             return Err(format!(
@@ -593,9 +625,9 @@ impl Capsule {
             return Err("not an Entelechy PQ World Capsule (bad magic header)".into());
         }
         let version = r.u32()?;
-        if version != CAPSULE_VERSION_V1 && version != CAPSULE_VERSION {
+        if !(CAPSULE_VERSION_V1..=CAPSULE_VERSION).contains(&version) {
             return Err(format!(
-                "unsupported capsule version {version} (expected {CAPSULE_VERSION_V1} or {CAPSULE_VERSION})"
+                "unsupported capsule version {version} (expected {CAPSULE_VERSION_V1}..={CAPSULE_VERSION})"
             ));
         }
         let suite_byte = r.u8()?;
@@ -614,113 +646,56 @@ impl Capsule {
             }
         };
 
-        let ir_count = r.u32()? as usize;
-        if ir_count > MAX_CAPSULE_MODULES {
-            return Err(format!("capsule declares too many IR modules ({ir_count})"));
-        }
-        let mut ir_hashes = Vec::with_capacity(ir_count);
-        for _ in 0..ir_count {
-            let id = r.string(4096)?;
-            let digest = IrHash::from_bytes(r.arr32()?);
-            ir_hashes.push((id, digest));
-        }
-
-        let cap_count = r.u32()? as usize;
-        if cap_count > MAX_CAPSULE_CAPS {
-            return Err(format!(
-                "capsule declares too many capabilities ({cap_count})"
-            ));
-        }
-        let mut capabilities = Vec::with_capacity(cap_count);
-        for _ in 0..cap_count {
-            capabilities.push(r.string(256)?);
-        }
-        let max_budget = r.u32()?;
-
-        let proof_count = r.u32()? as usize;
-        if proof_count > MAX_CAPSULE_PROOFS {
-            return Err(format!("capsule declares too many proofs ({proof_count})"));
-        }
-        let mut proofs = Vec::with_capacity(proof_count);
-        for _ in 0..proof_count {
-            let kernel_id = r.string(4096)?;
-            let kind = r.string(256)?;
-            let summary = r.string(65_536)?;
-            let digest = r.arr32()?;
-            proofs.push(CapsuleProof {
-                kernel_id,
-                kind,
-                summary,
-                digest,
-            });
-        }
-
-        let source_count = r.u32()? as usize;
-        if source_count > MAX_CAPSULE_SOURCES {
-            return Err(format!(
-                "capsule declares too many source files ({source_count})"
-            ));
-        }
-        let mut sources = Vec::with_capacity(source_count);
-        let mut seen_paths = BTreeSet::new();
-        for _ in 0..source_count {
-            let raw_path = r.string(4096)?;
-            let clean = clean_source_path(&raw_path)?;
-            if clean != raw_path {
+        let body = if version >= CAPSULE_VERSION {
+            let compression = r.u8()?;
+            let raw_len_u64 = r.u64()?;
+            let raw_len = usize::try_from(raw_len_u64).map_err(|_| {
+                format!("capsule uncompressed body size {raw_len_u64} exceeds addressable memory")
+            })?;
+            if raw_len > MAX_CAPSULE_BYTES {
                 return Err(format!(
-                    "capsule source path `{raw_path}` is not normalized"
+                    "capsule uncompressed body size {raw_len} exceeds bound {MAX_CAPSULE_BYTES}"
                 ));
             }
-            if !seen_paths.insert(clean.clone()) {
-                return Err(format!("duplicate capsule source path `{clean}`"));
-            }
-            let text = r.string(MAX_TEXT_BYTES)?;
-            sources.push((clean, text));
-        }
-
-        let mut packages = Vec::new();
-        if version >= CAPSULE_VERSION {
-            let pkg_count = r.u32()? as usize;
-            if pkg_count > MAX_CAPSULE_PACKAGES {
-                return Err(format!(
-                    "capsule declares too many package lineage entries ({pkg_count})"
-                ));
-            }
-            packages.reserve(pkg_count);
-            for _ in 0..pkg_count {
-                let raw_name = r.string(256)?;
-                let name = crate::pkg::clean_package_name(&raw_name)?;
-                let edition = r.u32()?;
-                let pkg_hash = r.arr32()?;
-                let has_author = r.u8()?;
-                let (author_suite, author_pubkey) = match has_author {
-                    0 => (None, None),
-                    1 => {
-                        let s_byte = r.u8()?;
-                        let s = SuiteId::from_wire_id(s_byte).ok_or_else(|| {
-                            format!("unknown package lineage PQ suite id `{s_byte}`")
-                        })?;
-                        let pk_bytes = r.bytes(65_536)?;
-                        let pk = PqPublicKey::from_bytes(s, pk_bytes)?;
-                        (Some(s), Some(pk))
-                    }
-                    other => {
+            let payload = r.bytes(MAX_CAPSULE_BYTES)?;
+            let body_bytes = match compression {
+                0 => {
+                    if payload.len() != raw_len {
                         return Err(format!(
-                            "malformed capsule: invalid package author flag `{other}`"
+                            "uncompressed capsule body length mismatch: got {}, expected {raw_len}",
+                            payload.len()
                         ));
                     }
-                };
-                packages.push(PackageLineage {
-                    name,
-                    edition,
-                    pkg_hash,
-                    author_suite,
-                    author_pubkey,
-                });
+                    payload
+                }
+                1 => {
+                    let inflated = entelechy_formats::inflate::unzlib(&payload, raw_len)
+                        .map_err(|e| format!("capsule zlib decompression failed: {e}"))?;
+                    if inflated.len() != raw_len {
+                        return Err(format!(
+                            "capsule body inflated to {} byte(s), expected {raw_len}",
+                            inflated.len()
+                        ));
+                    }
+                    inflated
+                }
+                other => {
+                    return Err(format!("unsupported capsule compression mode `{other}`"));
+                }
+            };
+            let mut body_reader = Reader::new(&body_bytes);
+            let parsed = decode_body(&mut body_reader, version)?;
+            if !body_reader.is_empty() {
+                return Err(format!(
+                    "malformed capsule body: {} trailing bytes",
+                    body_reader.remaining()
+                ));
             }
-        }
+            parsed
+        } else {
+            decode_body(&mut r, version)?
+        };
 
-        let bundle_bytes = r.bytes(MAX_CAPSULE_BYTES)?;
         let signature = r.bytes(65_536)?;
         if !r.is_empty() {
             return Err(format!(
@@ -736,13 +711,13 @@ impl Capsule {
             title,
             world_hash,
             parent_world_hash,
-            ir_hashes,
-            capabilities,
-            max_budget,
-            proofs,
-            packages,
-            sources,
-            bundle_bytes,
+            ir_hashes: body.ir_hashes,
+            capabilities: body.capabilities,
+            max_budget: body.max_budget,
+            proofs: body.proofs,
+            packages: body.packages,
+            sources: body.sources,
+            bundle_bytes: body.bundle_bytes,
             signature,
         })
     }
@@ -820,7 +795,139 @@ impl Capsule {
     }
 }
 
+struct CapsuleBody {
+    ir_hashes: Vec<(String, IrHash)>,
+    capabilities: Vec<String>,
+    max_budget: u32,
+    proofs: Vec<CapsuleProof>,
+    packages: Vec<PackageLineage>,
+    sources: Vec<(String, String)>,
+    bundle_bytes: Vec<u8>,
+}
+
+fn decode_body(r: &mut Reader<'_>, version: u32) -> Result<CapsuleBody, String> {
+    let ir_count = r.u32()? as usize;
+    if ir_count > MAX_CAPSULE_MODULES {
+        return Err(format!("capsule declares too many IR modules ({ir_count})"));
+    }
+    let mut ir_hashes = Vec::with_capacity(ir_count);
+    for _ in 0..ir_count {
+        let id = r.string(4096)?;
+        let digest = IrHash::from_bytes(r.arr32()?);
+        ir_hashes.push((id, digest));
+    }
+
+    let cap_count = r.u32()? as usize;
+    if cap_count > MAX_CAPSULE_CAPS {
+        return Err(format!(
+            "capsule declares too many capabilities ({cap_count})"
+        ));
+    }
+    let mut capabilities = Vec::with_capacity(cap_count);
+    for _ in 0..cap_count {
+        capabilities.push(r.string(256)?);
+    }
+    let max_budget = r.u32()?;
+
+    let proof_count = r.u32()? as usize;
+    if proof_count > MAX_CAPSULE_PROOFS {
+        return Err(format!("capsule declares too many proofs ({proof_count})"));
+    }
+    let mut proofs = Vec::with_capacity(proof_count);
+    for _ in 0..proof_count {
+        let kernel_id = r.string(4096)?;
+        let kind = r.string(256)?;
+        let summary = r.string(65_536)?;
+        let digest = r.arr32()?;
+        proofs.push(CapsuleProof {
+            kernel_id,
+            kind,
+            summary,
+            digest,
+        });
+    }
+
+    let source_count = r.u32()? as usize;
+    if source_count > MAX_CAPSULE_SOURCES {
+        return Err(format!(
+            "capsule declares too many source files ({source_count})"
+        ));
+    }
+    let mut sources = Vec::with_capacity(source_count);
+    let mut seen_paths = BTreeSet::new();
+    for _ in 0..source_count {
+        let raw_path = r.string(4096)?;
+        let clean = clean_source_path(&raw_path)?;
+        if clean != raw_path {
+            return Err(format!(
+                "capsule source path `{raw_path}` is not normalized"
+            ));
+        }
+        if !seen_paths.insert(clean.clone()) {
+            return Err(format!("duplicate capsule source path `{clean}`"));
+        }
+        let text = r.string(MAX_TEXT_BYTES)?;
+        sources.push((clean, text));
+    }
+
+    let mut packages = Vec::new();
+    if version >= CAPSULE_VERSION_V2 {
+        let pkg_count = r.u32()? as usize;
+        if pkg_count > MAX_CAPSULE_PACKAGES {
+            return Err(format!(
+                "capsule declares too many package lineage entries ({pkg_count})"
+            ));
+        }
+        packages.reserve(pkg_count);
+        for _ in 0..pkg_count {
+            let raw_name = r.string(256)?;
+            let name = crate::pkg::clean_package_name(&raw_name)?;
+            let edition = r.u32()?;
+            let pkg_hash = r.arr32()?;
+            let has_author = r.u8()?;
+            let (author_suite, author_pubkey) = match has_author {
+                0 => (None, None),
+                1 => {
+                    let s_byte = r.u8()?;
+                    let s = SuiteId::from_wire_id(s_byte)
+                        .ok_or_else(|| format!("unknown package lineage PQ suite id `{s_byte}`"))?;
+                    let pk_bytes = r.bytes(65_536)?;
+                    let pk = PqPublicKey::from_bytes(s, pk_bytes)?;
+                    (Some(s), Some(pk))
+                }
+                other => {
+                    return Err(format!(
+                        "malformed capsule: invalid package author flag `{other}`"
+                    ));
+                }
+            };
+            packages.push(PackageLineage {
+                name,
+                edition,
+                pkg_hash,
+                author_suite,
+                author_pubkey,
+            });
+        }
+    }
+
+    let bundle_bytes = r.bytes(MAX_CAPSULE_BYTES)?;
+    Ok(CapsuleBody {
+        ir_hashes,
+        capabilities,
+        max_budget,
+        proofs,
+        packages,
+        sources,
+        bundle_bytes,
+    })
+}
+
 fn put_u32(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn put_u64(out: &mut Vec<u8>, v: u64) {
     out.extend_from_slice(&v.to_le_bytes());
 }
 
@@ -873,6 +980,13 @@ impl<'a> Reader<'a> {
         Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
+    fn u64(&mut self) -> Result<u64, String> {
+        let b = self.take(8)?;
+        Ok(u64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
+
     fn arr32(&mut self) -> Result<[u8; 32], String> {
         let b = self.take(32)?;
         let mut out = [0u8; 32];
@@ -893,5 +1007,187 @@ impl<'a> Reader<'a> {
     fn string(&mut self, max_len: usize) -> Result<String, String> {
         let raw = self.bytes(max_len)?;
         String::from_utf8(raw).map_err(|_| "capsule contains invalid UTF-8 text".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use entelechy_abi::{Capabilities, Capability, Domain, PortType, Type, Value};
+    use entelechy_graph::{DomainSpec, Graph, Node, NodeId, Source};
+    use entelechy_ir::{
+        Function, Instruction, KernelId, Manifest, Mode, Module, Op, Port, ValueId,
+    };
+    use entelechy_pq::{PqKeyPair, SuiteId};
+
+    use super::*;
+    use crate::certify_bundle_proofs;
+
+    fn sample_bundle() -> Bundle {
+        let mut caps = Capabilities::default();
+        caps.insert(Capability::FieldWrite);
+        let kid = KernelId::new("demo.fill", 1).unwrap();
+        let module = Module {
+            manifest: Manifest {
+                id: kid.clone(),
+                mode: Mode::Map,
+                requires: caps,
+                inputs: Vec::new(),
+                params: Vec::new(),
+                outputs: vec![Port {
+                    name: "out".into(),
+                    ty: PortType::image(),
+                }],
+                memories: Vec::new(),
+                budget: 64,
+            },
+            structs: Vec::new(),
+            functions: Vec::new(),
+            entry: Function {
+                name: "compute".into(),
+                args: Vec::new(),
+                body: vec![Instruction {
+                    id: ValueId(0),
+                    ty: Type::Vec4,
+                    op: Op::Const(Value::Vec4([0.2, 0.4, 0.8, 1.0])),
+                }],
+                results: vec![ValueId(0)],
+                bindings: Vec::new(),
+            },
+            merge: None,
+            init: None,
+        };
+        let graph = Graph {
+            name: "demo".into(),
+            externals: Vec::new(),
+            texts: Vec::new(),
+            params: Vec::new(),
+            requirements: Vec::new(),
+            times_params: Vec::new(),
+            times_rows: Vec::new(),
+            nodes: vec![Node {
+                id: NodeId::from("fill"),
+                kernel: kid,
+                inputs: BTreeMap::new(),
+                params: BTreeMap::new(),
+                domain: Some(DomainSpec::Literal(Domain::Grid(4, 4))),
+                is_async: false,
+                awake: Vec::new(),
+                at: None,
+            }],
+            outputs: vec![(
+                "main".into(),
+                Source::Node {
+                    node: NodeId::from("fill"),
+                    port: "out".into(),
+                },
+            )],
+            fallbacks: Vec::new(),
+            placed: Vec::new(),
+            repeated: Vec::new(),
+            adjoints: BTreeMap::new(),
+        };
+        Bundle {
+            modules: vec![module],
+            graph,
+            params: BTreeMap::new(),
+            inputs: Vec::new(),
+            dct_sources: BTreeMap::new(),
+            presented: vec![("main".into(), "window".into())],
+            feeds: Vec::new(),
+            fonts: Vec::new(),
+            saves: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn v3_capsule_compresses_body_preserves_v1_v2_compat_and_guards_zip_bombs() {
+        let kp = PqKeyPair::from_seed(SuiteId::MlDsa65, &[0x42; 48]);
+        let bundle = sample_bundle();
+        let proofs = certify_bundle_proofs(&bundle).expect("proofs");
+        let repeated_source = "kernel demo.fill@1 { requires { field.write; } output out: Image; compute { return vec4(0.2, 0.4, 0.8, 1.0); } }\n".repeat(120);
+        let sources = vec![("scene.esn".into(), repeated_source)];
+        let packages = vec![PackageLineage {
+            name: "geometry".into(),
+            edition: 1,
+            pkg_hash: [0x11; 32],
+            author_suite: None,
+            author_pubkey: None,
+        }];
+
+        // 1. Default v3 capsule compresses body tightly and verifies identically.
+        let v3 = Capsule::pack_and_sign_with_packages(
+            bundle,
+            "Compressed World".into(),
+            None,
+            sources,
+            proofs,
+            packages,
+            &kp,
+        )
+        .expect("pack v3");
+        assert_eq!(v3.version, CAPSULE_VERSION);
+        let v3_wire = v3.encode();
+
+        // Compare against legacy uncompressed v2 wire size.
+        let mut v2 = v3.clone();
+        v2.version = CAPSULE_VERSION_V2;
+        v2.signature = kp
+            .sign(&v2.signing_digest(), CAPSULE_SIGN_CTX)
+            .expect("sign v2");
+        let v2_wire = v2.encode();
+        assert!(
+            v3_wire.len() < v2_wire.len() / 2,
+            "expected v3 ({} B) to be less than half of uncompressed v2 ({} B)",
+            v3_wire.len(),
+            v2_wire.len()
+        );
+
+        let v3_verified = Capsule::verify(&v3_wire).expect("verify v3");
+        let v2_verified = Capsule::verify(&v2_wire).expect("verify legacy v2");
+        assert_eq!(v3_verified.trust.world_hash, v2_verified.trust.world_hash);
+        assert_eq!(v3_verified.sources, v2_verified.sources);
+        assert_eq!(v3_verified.trust.packages, v2_verified.trust.packages);
+
+        // Legacy v1 (no packages) still decodes and verifies seamlessly.
+        let mut v1 = v3.clone();
+        v1.version = CAPSULE_VERSION_V1;
+        v1.packages.clear();
+        v1.signature = kp
+            .sign(&v1.signing_digest(), CAPSULE_SIGN_CTX)
+            .expect("sign v1");
+        let v1_verified = Capsule::verify(&v1.encode()).expect("verify legacy v1");
+        assert_eq!(v1_verified.trust.world_hash, v3_verified.trust.world_hash);
+        assert!(v1_verified.trust.packages.is_empty());
+
+        // Locate the v3 compression flag byte right after the fixed outer header.
+        let header_len =
+            16 + 4 + 1 + (4 + v3.author_pubkey.bytes.len()) + (4 + v3.title.len()) + 32 + 1;
+        assert_eq!(v3_wire[header_len], 1, "v3 body should be zlib-compressed");
+
+        // 2. Unknown compression mode is rejected.
+        let mut bad_mode = v3_wire.clone();
+        bad_mode[header_len] = 99;
+        let err = Capsule::decode(&bad_mode).expect_err("unknown mode must fail");
+        assert!(err.contains("compression mode"), "unexpected error: {err}");
+
+        // 3. Forged raw_len > MAX_CAPSULE_BYTES (zip-bomb header) is rejected before inflating.
+        let mut zip_bomb = v3_wire.clone();
+        let bomb_len = (MAX_CAPSULE_BYTES as u64 + 1).to_le_bytes();
+        zip_bomb[header_len + 1..header_len + 9].copy_from_slice(&bomb_len);
+        let err = Capsule::decode(&zip_bomb).expect_err("oversized raw_len must fail");
+        assert!(err.contains("exceeds bound"), "unexpected error: {err}");
+
+        // 4. Forged raw_len smaller than actual inflated size is rejected by bounded inflate.
+        let mut short_len = v3_wire.clone();
+        short_len[header_len + 1..header_len + 9].copy_from_slice(&16u64.to_le_bytes());
+        assert!(Capsule::decode(&short_len).is_err());
+
+        // 5. Flipping 1 bit inside compressed payload fails verification cleanly.
+        let mut tampered = v3_wire.clone();
+        let payload_mid = header_len + 1 + 8 + 4 + 32;
+        tampered[payload_mid] ^= 0x01;
+        assert!(Capsule::verify(&tampered).is_err());
     }
 }

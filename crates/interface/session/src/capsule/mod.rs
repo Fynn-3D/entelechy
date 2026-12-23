@@ -24,14 +24,15 @@ use crate::pq::{PqKeyPair, PqPublicKey, encode_hex};
 use crate::{Limits, Session};
 
 pub use entelechy_capsule::{
-    BundleManifest, CAPSULE_MAGIC, CAPSULE_SIGN_CTX, CAPSULE_VERSION, CAPSULE_VERSION_V1, Capsule,
-    CapsuleProof, CapsuleTrust, DEFAULT_SANDBOX_WORDS, DEFAULT_SANDBOX_WORK, IR_PROOF_KIND,
-    MAX_CAPSULE_BYTES, MAX_PACKAGE_BYTES, PACKAGE_ARCHIVE_MAGIC, PACKAGE_ARCHIVE_V1,
-    PACKAGE_ARCHIVE_V2, PACKAGE_SIGN_CTX, PackageArchive, PackageLineage, PackageMeta,
-    PackageSignature, PackageTrust, PackageUri, PreparedCapsule, SandboxPolicy, VerifiedCapsule,
-    VerifiedPackage, certify_bundle_proofs, certify_module_proof, clean_package_name,
-    clean_source_path, compute_bundle_manifest, compute_package_hash, compute_world_hash,
-    hash_domain, hash_field_data, is_capsule_bytes, is_package_archive_bytes, verify_bundle_proofs,
+    BundleManifest, CAPSULE_MAGIC, CAPSULE_SIGN_CTX, CAPSULE_VERSION, CAPSULE_VERSION_V1,
+    CAPSULE_VERSION_V2, Capsule, CapsuleProof, CapsuleTrust, DEFAULT_SANDBOX_WORDS,
+    DEFAULT_SANDBOX_WORK, IR_PROOF_KIND, MAX_CAPSULE_BYTES, MAX_PACKAGE_BYTES,
+    PACKAGE_ARCHIVE_MAGIC, PACKAGE_ARCHIVE_V1, PACKAGE_ARCHIVE_V2, PACKAGE_SIGN_CTX,
+    PackageArchive, PackageLineage, PackageMeta, PackageSignature, PackageTrust, PackageUri,
+    PreparedCapsule, SandboxPolicy, VerifiedCapsule, VerifiedPackage, certify_bundle_proofs,
+    certify_module_proof, clean_package_name, clean_source_path, compute_bundle_manifest,
+    compute_package_hash, compute_world_hash, hash_domain, hash_field_data, is_capsule_bytes,
+    is_package_archive_bytes, verify_bundle_proofs,
 };
 
 /// Enforces `policy` on `verified` and clamps `requested` Host [`Limits`].

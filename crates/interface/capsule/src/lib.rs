@@ -20,9 +20,9 @@ pub mod uri;
 
 pub use attest::{ATTESTATION_SIGN_CTX, ATTESTATION_VERSION, ExecutionAttestation};
 pub use codec::{
-    CAPSULE_MAGIC, CAPSULE_SIGN_CTX, CAPSULE_VERSION, CAPSULE_VERSION_V1, Capsule, CapsuleProof,
-    CapsuleTrust, MAX_CAPSULE_BYTES, PackageLineage, PreparedCapsule, VerifiedCapsule,
-    clean_source_path, is_capsule_bytes,
+    CAPSULE_MAGIC, CAPSULE_SIGN_CTX, CAPSULE_VERSION, CAPSULE_VERSION_V1, CAPSULE_VERSION_V2,
+    Capsule, CapsuleProof, CapsuleTrust, MAX_CAPSULE_BYTES, PackageLineage, PreparedCapsule,
+    VerifiedCapsule, clean_source_path, is_capsule_bytes,
 };
 pub use entelechy_pq as pq;
 pub use hash::{
