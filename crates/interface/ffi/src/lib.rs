@@ -151,6 +151,8 @@ struct StageOverlayKey {
     scale: u32,
     tiles: Vec<(entelechy_session::play::Placement, String, bool, bool)>,
     footer: String,
+    insp_rev: u64,
+    cmd_rev: u64,
 }
 
 /// A running scene and the buffers its answers live in.

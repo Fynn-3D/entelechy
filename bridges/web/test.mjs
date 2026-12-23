@@ -448,25 +448,28 @@ try {
                 if (msg.id !== undefined) answers.set(msg.id, msg);
               } catch {}
             }
-            if (answers.has(1) && answers.has(2) && answers.has(3) && answers.has(4)) {
+            if (answers.has(1) && answers.has(2) && answers.has(3) && answers.has(4) && answers.has(5)) {
               clearTimeout(timer);
               proc.kill();
               const statusTxt = answers.get(2)?.result?.content?.find((x) => x.type === "text")?.text || "";
               const frameImg = answers.get(3)?.result?.content?.find((x) => x.type === "image");
               const attTxt = answers.get(4)?.result?.content?.find((x) => x.type === "text")?.text || "";
+              const spawnTxt = answers.get(5)?.result?.content?.find((x) => x.type === "text")?.text || "";
               if (!statusTxt.includes("attached")) {
                 resolveMcp(`status unexpected: ${statusTxt}`);
               } else if (!frameImg || frameImg.mimeType !== "image/png" || !(frameImg.data?.length > 100)) {
                 resolveMcp(`frame did not return PNG: ${JSON.stringify(answers.get(3))}`);
               } else if (answers.get(4)?.result?.isError) {
                 resolveMcp(`attention failed: ${attTxt}`);
+              } else if (answers.get(5)?.result?.isError || !spawnTxt.includes("alt_world")) {
+                resolveMcp(`universe spawn failed: ${spawnTxt}`);
               } else {
                 resolveMcp(`ok:${frameImg.data.length}`);
               }
             }
           });
           proc.on("exit", (code) => {
-            if (!answers.has(4)) {
+            if (!answers.has(5)) {
               clearTimeout(timer);
               resolveMcp(`mcp exited ${code}: ${errBuf}`);
             }
@@ -477,9 +480,10 @@ try {
           rpc({ id: 2, method: "tools/call", params: { name: "status", arguments: {} } });
           rpc({ id: 3, method: "tools/call", params: { name: "frame", arguments: {} } });
           rpc({ id: 4, method: "tools/call", params: { name: "attention", arguments: { agent: "mcp-ci" } } });
+          rpc({ id: 5, method: "tools/call", params: { name: "universe", arguments: { action: "spawn", name: "alt_world", stage: true } } });
         });
         const mcpOk = typeof mcpResult === "string" && mcpResult.startsWith("ok:");
-        console.log(`entelechy mcp --attach -> play.html: ${mcpOk ? `native MCP drove live Chrome tab (status + ${mcpResult.slice(3)} B PNG frame + attention)` : mcpResult}`);
+        console.log(`entelechy mcp --attach -> play.html: ${mcpOk ? `native MCP drove live Chrome tab (status + ${mcpResult.slice(3)} B PNG frame + attention + multiverse spawn)` : mcpResult}`);
         if (!mcpOk) log = log.replace("RESULT: ok", "RESULT: failed: entelechy mcp -> play.html");
       }
     }

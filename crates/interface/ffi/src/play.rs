@@ -317,15 +317,21 @@ pub unsafe extern "C" fn entelechy_play_frame(
             if s.session.stage_is_active() {
                 let win_w = width.round().max(1.0) as u32;
                 let win_h = height.round().max(1.0) as u32;
+                let scale_px = view.scale.round().max(1.0) as u32;
+                let stage_vp = s.studio_scene_viewport(win_w, win_h, scale_px);
                 let (focused_ctx, base_ctx, sync_due) = s.play.take_stage_contexts(view);
-                let stage_frame = s.session.evaluate_stage_frame_with_sync(
+                let mut stage_frame = s.session.evaluate_stage_frame_with_sync(
                     &focused_ctx,
                     &base_ctx,
-                    win_w,
-                    win_h,
+                    stage_vp.width.max(1),
+                    stage_vp.height.max(1),
                     view.scale,
                     sync_due,
                 );
+                for t in &mut stage_frame.tiles {
+                    t.cell.x = t.cell.x.saturating_add(stage_vp.x);
+                    t.cell.y = t.cell.y.saturating_add(stage_vp.y);
+                }
                 let now = clock();
                 let bg_tag =
                     if s.session.stage_background() == entelechy_session::StageBackground::Frozen {
@@ -400,7 +406,20 @@ pub unsafe extern "C" fn entelechy_play_frame(
                         stage_st.background.as_str()
                     )
                 };
-                let scale_px = view.scale.round().max(1.0) as u32;
+                let _ = s.studio_prepare_frame(view);
+                let suppressed = s.play.replaying();
+                let insp_rev = if s.studio.host.is_active(suppressed) {
+                    s.studio.host.inspector_overlay_rev()
+                } else {
+                    0
+                };
+                let cmd_rev = if s.studio.host.is_active(suppressed)
+                    && s.studio.host.cmd_panel(suppressed).is_some()
+                {
+                    s.studio.host.cmd.revision()
+                } else {
+                    0
+                };
                 let overlay_key = crate::StageOverlayKey {
                     width: win_w,
                     height: win_h,
@@ -419,6 +438,8 @@ pub unsafe extern "C" fn entelechy_play_frame(
                         })
                         .collect(),
                     footer: footer.clone(),
+                    insp_rev,
+                    cmd_rev,
                 };
                 if s.stage_overlay
                     .as_ref()
@@ -439,13 +460,19 @@ pub unsafe extern "C" fn entelechy_play_frame(
                             failed: t.error.is_some(),
                         })
                         .collect();
-                    let panel = hud::multiverse_overlay_with_footer(
+                    let mut panel = hud::multiverse_overlay_with_footer(
                         &badges,
                         Some(&footer),
                         win_w,
                         win_h,
                         scale_px,
                     );
+                    if let Some(insp) = s.studio.host.inspector_ref(suppressed) {
+                        hud::stamp_panel_alpha(&mut panel, insp.panel);
+                    }
+                    if let Some(cmd_panel) = s.studio.host.cmd_panel(suppressed) {
+                        hud::stamp_panel_keyed(&mut panel, cmd_panel);
+                    }
                     s.stage_overlay = Some((overlay_key, panel));
                     s.stage_overlay_rev = s.stage_overlay_rev.wrapping_add(1).max(1);
                 }
@@ -471,6 +498,7 @@ pub unsafe extern "C" fn entelechy_play_frame(
                     s.shown = focused_tile
                         .picture
                         .map(|pic| (pic, stage_frame.focused_sound));
+                    s.sound_fresh = stage_frame.focused_sound.is_some();
                     if let Some((_, img_place, _, sz)) =
                         s.stage_cells.get(stage_frame.focused_index)
                     {
@@ -483,6 +511,7 @@ pub unsafe extern "C" fn entelechy_play_frame(
                     }
                 } else {
                     s.shown = None;
+                    s.sound_fresh = false;
                 }
                 s.stage_frame = Some(stage_frame);
                 return 0;
@@ -574,6 +603,7 @@ pub unsafe extern "C" fn entelechy_play_present(
         if s.stage_frame.is_some() {
             match s.present_stage_on(&canvas) {
                 Ok(Some((placements, sizes))) => {
+                    s.studio.mark_inspector_uploaded();
                     if let Some(stage_frame) = &s.stage_frame {
                         s.stage_cells = stage_frame
                             .tiles

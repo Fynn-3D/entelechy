@@ -60,18 +60,34 @@ impl Session {
             packages = crate::environment_packages();
         }
 
+        let make_base_store = |pkgs: Vec<PathBuf>| -> Arc<dyn Store> {
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            {
+                let _ = pkgs;
+                match &self.backing {
+                    Backing::Documents(docs) => Arc::clone(docs.scene.store()),
+                    Backing::Bundled(_) => Arc::new(crate::Memory::default()),
+                }
+            }
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            {
+                Arc::new(entelechy_documents::store::Disk::with_packages(pkgs))
+            }
+        };
+
         let (store, overlay, root): (
             Arc<dyn Store>,
             Option<Arc<entelechy_documents::store::Kept>>,
             PathBuf,
         ) = if let Some(scene_path) = &req.scene {
-            let resolved = if scene_path.is_dir() {
+            let base = make_base_store(packages);
+            let resolved = if !cfg!(all(target_arch = "wasm32", target_os = "unknown"))
+                && scene_path.is_dir()
+            {
                 scene_path.join("scene.esn")
             } else {
                 scene_path.clone()
             };
-            let disk = Arc::new(entelechy_documents::store::Disk::with_packages(packages));
-            let base: Arc<dyn Store> = disk;
             if req.overlay {
                 let kept = Arc::new(entelechy_documents::store::Kept::new(base));
                 let s: Arc<dyn Store> = kept.clone();
@@ -81,8 +97,7 @@ impl Session {
             }
         } else if let Some(dir_path) = &req.dir {
             let root = dir_path.join("scene.esn");
-            let disk = Arc::new(entelechy_documents::store::Disk::with_packages(packages));
-            let base: Arc<dyn Store> = disk;
+            let base = make_base_store(packages);
             if req.overlay {
                 let kept = Arc::new(entelechy_documents::store::Kept::new(base));
                 let s: Arc<dyn Store> = kept.clone();
@@ -91,6 +106,9 @@ impl Session {
                 (base, None, root)
             }
         } else {
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            let virtual_dir = PathBuf::from("__universe__").join(req.name.replace('/', "_"));
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             let virtual_dir = std::env::temp_dir()
                 .join("entelechy-universe")
                 .join(format!(
@@ -99,8 +117,8 @@ impl Session {
                     req.name.replace('/', "_")
                 ));
             let root = virtual_dir.join("scene.esn");
-            let disk = Arc::new(entelechy_documents::store::Disk::with_packages(packages));
-            let kept = Arc::new(entelechy_documents::store::Kept::new(disk));
+            let base = make_base_store(packages);
+            let kept = Arc::new(entelechy_documents::store::Kept::new(base));
             let s: Arc<dyn Store> = kept.clone();
             (s, Some(kept), root)
         };
