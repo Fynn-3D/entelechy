@@ -206,11 +206,39 @@ impl Inspector {
                 },
                 "expand or collapse the capsule file tree sidebar",
             ),
-            HitTarget::ToggleCapsuleGroup(_) => {
-                FooterHint::active("GROUP", "click to fold or expand this file category")
+            HitTarget::ToggleCapsuleGroup(gid) => {
+                let gname = match gid {
+                    0 => "SCENE",
+                    1 => "KERNELS",
+                    2 => "DATA",
+                    3 => "REPLAYS",
+                    4 => "ASSETS",
+                    _ => "GROUP",
+                };
+                FooterHint::active(gname, "click category header to fold or expand files")
             }
             HitTarget::SelectCapsuleItem(rel) => {
-                FooterHint::active("FILE", format!("open {rel} in read-only source viewer"))
+                let lower = rel.to_ascii_lowercase();
+                let (kind_badge, kind_desc) =
+                    if lower == "capsule.manifest" || lower.ends_with(".entc") {
+                        ("PQ SEAL", "post-quantum capsule manifest & lineage")
+                    } else if lower.ends_with(".esn") {
+                        ("SCENE", "declarative scene graph (.esn)")
+                    } else if lower.ends_with(".ent") {
+                        ("KERNEL", "compiled law source (.ent)")
+                    } else if lower.ends_with(".field") {
+                        ("FIELD", "typed numeric field asset (.field)")
+                    } else if lower.ends_with(".csv")
+                        || lower.ends_with(".json")
+                        || lower.ends_with(".txt")
+                    {
+                        ("DATA", "structured project data")
+                    } else if lower.ends_with(".replay") {
+                        ("REPLAY", "declarative input & assertion test (.replay)")
+                    } else {
+                        ("ASSET", "bundled media or binary asset")
+                    };
+                FooterHint::active(kind_badge, format!("{rel} · {kind_desc}"))
             }
             HitTarget::CopyCapsuleItem => {
                 FooterHint::active("COPY", "copy entire document source to clipboard")

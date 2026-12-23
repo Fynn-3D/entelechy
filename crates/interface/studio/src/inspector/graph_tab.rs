@@ -13,7 +13,7 @@ use crate::graph_canvas::{GraphLayoutMode, GraphNodeKind};
 
 use super::code_view::{contains_ci, fnv_str, render_code_viewport};
 use super::helpers::{component_label, format_float, scalar_fill_ratio, vec_color_swatch};
-use super::icons::StudioIcon;
+use super::icons::{StudioIcon, draw_icon};
 use super::{
     AI_TOUCH_FLASH, GraphPaneMode, HitTarget, Inspector, InspectorFrameInfo, Rect, ScrollKind,
     SplitterKind,
@@ -350,54 +350,67 @@ impl Inspector {
                     dot_col,
                 );
             }
+            let icon_x = x + w.saturating_sub(7 * s) / 2;
             let glyph_x = x + w.saturating_sub(char_w) / 2;
             let ink = if hovered || sel.is_some() {
                 pal.accent
             } else {
                 pal.ivory
             };
-            if h >= 80 * s {
-                let letters = ["<", "p", "a", "r", "a", "m"];
+            if h >= 92 * s {
+                let letters = ["p", "a", "r", "a", "m"];
                 let step = 10 * s;
-                let total_h = letters.len() as u32 * step;
+                let total_h = 22 * s + letters.len() as u32 * step;
                 let start_y = y + h.saturating_sub(total_h) / 2;
+                draw_icon(panel, icon_x, start_y, s, ink, StudioIcon::Sliders);
+                draw_icon(
+                    panel,
+                    icon_x,
+                    start_y + 11 * s,
+                    s,
+                    ink,
+                    StudioIcon::ChevronLeft,
+                );
                 for (i, ch) in letters.iter().enumerate() {
-                    let c = if i == 0 {
-                        ink
-                    } else if hovered {
-                        pal.ivory
-                    } else {
-                        pal.muted
-                    };
-                    hud::draw_text_argb(panel, ch, glyph_x, start_y + i as u32 * step, s, 1, c);
+                    let c = if hovered { pal.ivory } else { pal.muted };
+                    hud::draw_text_argb(
+                        panel,
+                        ch,
+                        glyph_x,
+                        start_y + 22 * s + i as u32 * step,
+                        s,
+                        1,
+                        c,
+                    );
                 }
             } else {
                 let cy = y + h.saturating_sub(7 * s) / 2;
-                hud::draw_text_argb(panel, "<", glyph_x, cy, s, 1, ink);
+                draw_icon(panel, icon_x, cy, s, ink, StudioIcon::ChevronLeft);
             }
         } else {
             hud::fill_rect_argb(panel, x, y, w, 2 * s, border);
-            let lbl = if let Some(id) = sel {
-                let clean = id
-                    .trim_start_matches("grp:")
-                    .trim_start_matches("in:")
-                    .trim_start_matches("out:");
-                format!("^ {clean} · params")
-            } else if mod_count > 0 {
-                format!("^ params ({param_count}) · {mod_count} mod")
-            } else {
-                format!("^ params ({param_count})")
-            };
             let ink = if hovered || sel.is_some() {
                 pal.accent
             } else {
                 pal.ivory
             };
-            let ty = y + h.saturating_sub(7 * s) / 2;
-            let right_x = x + w.saturating_sub(char_w + 6 * s);
-            hud::draw_text_argb(panel, "^", right_x, ty, s, 1, ink);
-            let cols = (right_x.saturating_sub(x + 8 * s) / char_w).max(6) as usize;
-            hud::draw_text_argb(panel, &lbl, x + 6 * s, ty, s, cols, ink);
+            let iy = y + h.saturating_sub(7 * s) / 2;
+            draw_icon(panel, x + 5 * s, iy, s, ink, StudioIcon::Sliders);
+            let right_x = x + w.saturating_sub(12 * s);
+            draw_icon(panel, right_x, iy, s, ink, StudioIcon::ChevronUp);
+            let lbl = if let Some(id) = sel {
+                let clean = id
+                    .trim_start_matches("grp:")
+                    .trim_start_matches("in:")
+                    .trim_start_matches("out:");
+                format!("{clean} · params")
+            } else if mod_count > 0 {
+                format!("params ({param_count}) · {mod_count} mod")
+            } else {
+                format!("params ({param_count})")
+            };
+            let cols = (right_x.saturating_sub(x + 17 * s) / char_w).max(6) as usize;
+            hud::draw_text_argb(panel, &lbl, x + 15 * s, iy, s, cols, ink);
         }
         self.layout.hits.push((rect, HitTarget::ToggleGraphParams));
     }
@@ -512,9 +525,9 @@ impl Inspector {
                 }
                 GraphNodeKind::Subgraph => {
                     if let Some(pfx) = detail.id.strip_prefix("grp:") {
-                        let exp_w = (6 * cell_w + 8) * s;
+                        let exp_w = (6 * cell_w + 17) * s;
                         let exp_x = right_edge.saturating_sub(exp_w);
-                        self.draw_button(
+                        self.draw_icon_label_button(
                             panel,
                             ox,
                             oy,
@@ -522,7 +535,8 @@ impl Inspector {
                             list_y,
                             exp_w,
                             hdr_h,
-                            "expand",
+                            StudioIcon::UnfoldAll,
+                            Some("expand"),
                             s,
                             true,
                             HitTarget::GraphExpandGroup(pfx.to_owned()),
@@ -532,9 +546,9 @@ impl Inspector {
                 }
                 GraphNodeKind::Output => {
                     let is_final = info.preview_node.is_none();
-                    let pv_w = (3 * cell_w + 8) * s;
+                    let pv_w = 14 * s;
                     let pv_x = right_edge.saturating_sub(pv_w);
-                    self.draw_button(
+                    self.draw_icon_button(
                         panel,
                         ox,
                         oy,
@@ -542,7 +556,7 @@ impl Inspector {
                         list_y,
                         pv_w,
                         hdr_h,
-                        "out",
+                        StudioIcon::Preview,
                         s,
                         is_final,
                         HitTarget::SelectPreviewNode(None),
@@ -602,9 +616,9 @@ impl Inspector {
                 .count();
             let mut right_edge = fold_x.saturating_sub(3 * s);
             if overridden_count > 0 {
-                let rst_w = (9 * cell_w + 8) * s;
+                let rst_w = (3 * cell_w + 17) * s;
                 let rst_x = right_edge.saturating_sub(rst_w);
-                self.draw_button(
+                self.draw_icon_label_button(
                     panel,
                     ox,
                     oy,
@@ -612,7 +626,8 @@ impl Inspector {
                     list_y,
                     rst_w,
                     hdr_h,
-                    "reset all",
+                    StudioIcon::Reset,
+                    Some("all"),
                     s,
                     false,
                     HitTarget::ParamResetAll,
@@ -634,10 +649,10 @@ impl Inspector {
             graph.params.iter().collect()
         };
 
-        // Contextual mode toggle strip: [params] [kernel] ... ([open] [copy] in Kernel mode)
-        let params_w = (6 * cell_w + 8) * s;
-        let kernel_w = (6 * cell_w + 8) * s;
-        self.draw_button(
+        // Contextual mode toggle strip: [sliders params] [kernel] ... ([open] [fold] [copy] in Kernel mode)
+        let params_w = (6 * cell_w + 17) * s;
+        let kernel_w = (6 * cell_w + 17) * s;
+        self.draw_icon_label_button(
             panel,
             ox,
             oy,
@@ -645,12 +660,13 @@ impl Inspector {
             list_y,
             params_w,
             hdr_h,
-            "params",
+            StudioIcon::Sliders,
+            Some("params"),
             s,
             self.graph_pane_mode == GraphPaneMode::Params,
             HitTarget::SetGraphPane(GraphPaneMode::Params),
         );
-        self.draw_button(
+        self.draw_icon_label_button(
             panel,
             ox,
             oy,
@@ -658,7 +674,8 @@ impl Inspector {
             list_y,
             kernel_w,
             hdr_h,
-            "kernel",
+            StudioIcon::DocKernel,
+            Some("kernel"),
             s,
             self.graph_pane_mode == GraphPaneMode::Kernel,
             HitTarget::SetGraphPane(GraphPaneMode::Kernel),

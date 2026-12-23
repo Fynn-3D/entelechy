@@ -11,7 +11,7 @@ use entelechy_session::play::hud;
 
 use super::code_view::{contains_ci, fnv_bytes, fnv_str, render_code_viewport};
 use super::helpers::fmt_bytes;
-use super::icons::StudioIcon;
+use super::icons::{StudioIcon, draw_icon};
 use super::{
     HitTarget, Inspector, InspectorFrameInfo, InspectorTab, Rect, ScrollKind, SplitterKind,
 };
@@ -43,6 +43,16 @@ impl CapsuleGroup {
             Self::Data => "data",
             Self::Replays => "replays",
             Self::Assets => "assets",
+        }
+    }
+
+    const fn icon(self) -> StudioIcon {
+        match self {
+            Self::Scene => StudioIcon::DocScene,
+            Self::Kernels => StudioIcon::DocKernel,
+            Self::Data => StudioIcon::DocField,
+            Self::Replays => StudioIcon::DocReplay,
+            Self::Assets => StudioIcon::DocAsset,
         }
     }
 }
@@ -772,34 +782,47 @@ impl Inspector {
         hud::stroke_rect_argb(panel, x, y, w, h, s, border);
         if wide {
             hud::fill_rect_argb(panel, x + w.saturating_sub(2 * s), y, 2 * s, h, border);
+            let icon_x = x + w.saturating_sub(7 * s) / 2;
             let glyph_x = x + w.saturating_sub(char_w) / 2;
             let ink = if hovered { pal.accent } else { pal.ivory };
             if h >= 80 * s {
-                let letters = [">", "f", "i", "l", "e"];
+                let letters = ["f", "i", "l", "e"];
                 let step = 10 * s;
-                let total_h = letters.len() as u32 * step;
+                let total_h = 22 * s + letters.len() as u32 * step;
                 let start_y = y + h.saturating_sub(total_h) / 2;
+                draw_icon(panel, icon_x, start_y, s, ink, StudioIcon::TabCapsule);
+                draw_icon(
+                    panel,
+                    icon_x,
+                    start_y + 11 * s,
+                    s,
+                    ink,
+                    StudioIcon::ChevronRight,
+                );
                 for (i, ch) in letters.iter().enumerate() {
-                    let c = if i == 0 {
-                        ink
-                    } else if hovered {
-                        pal.ivory
-                    } else {
-                        pal.muted
-                    };
-                    hud::draw_text_argb(panel, ch, glyph_x, start_y + i as u32 * step, s, 1, c);
+                    let c = if hovered { pal.ivory } else { pal.muted };
+                    hud::draw_text_argb(
+                        panel,
+                        ch,
+                        glyph_x,
+                        start_y + 22 * s + i as u32 * step,
+                        s,
+                        1,
+                        c,
+                    );
                 }
             } else {
                 let cy = y + h.saturating_sub(7 * s) / 2;
-                hud::draw_text_argb(panel, ">", glyph_x, cy, s, 1, ink);
+                draw_icon(panel, icon_x, cy, s, ink, StudioIcon::ChevronRight);
             }
         } else {
             hud::fill_rect_argb(panel, x, y + h.saturating_sub(2 * s), w, 2 * s, border);
-            let lbl = format!("v {sel_rel} · {count} files");
             let ink = if hovered { pal.accent } else { pal.ivory };
-            let ty = y + h.saturating_sub(7 * s) / 2;
-            let cols = (w.saturating_sub(12 * s) / char_w).max(6) as usize;
-            hud::draw_text_argb(panel, &lbl, x + 6 * s, ty, s, cols, ink);
+            let iy = y + h.saturating_sub(7 * s) / 2;
+            draw_icon(panel, x + 5 * s, iy, s, ink, StudioIcon::TabCapsule);
+            let lbl = format!("{sel_rel} · {count} files");
+            let cols = (w.saturating_sub(20 * s) / char_w).max(6) as usize;
+            hud::draw_text_argb(panel, &lbl, x + 15 * s, iy, s, cols, ink);
         }
         self.layout.hits.push((rect, HitTarget::ToggleCapsuleTree));
     }
@@ -992,24 +1015,32 @@ impl Inspector {
         // ---- 1. Left Living Capsule Tree Pane (when unfolded) ----
         if let Some((tree_x, tree_y, tree_w, tree_h)) = tree_pane {
             let mode_badge = match mode {
-                "memory" => ("RAM", pal.accent),
-                "fork" => ("FORK", pal.accent),
-                "capsule" => ("SEALED", pal.ok),
-                "disk" => ("DISK", pal.secondary),
-                "organ" => ("ORGAN", pal.secondary),
-                _ => ("MEM", pal.muted),
+                "memory" => ("RAM", StudioIcon::TabCapsule, pal.accent),
+                "fork" => ("FORK", StudioIcon::Universe, pal.accent),
+                "capsule" => ("SEALED", StudioIcon::Shield, pal.ok),
+                "disk" => ("DISK", StudioIcon::TabCapsule, pal.secondary),
+                "organ" => ("ORGAN", StudioIcon::TabCapsule, pal.secondary),
+                _ => ("MEM", StudioIcon::TabCapsule, pal.muted),
             };
-            let badge_w = (mode_badge.0.len() as u32 * cell_w + 6) * s;
+            let badge_w = (mode_badge.0.len() as u32 * cell_w + 15) * s;
             hud::fill_rect_argb(panel, tree_x, tree_y, badge_w, hdr_h, pal.btn_bg);
-            hud::stroke_rect_argb(panel, tree_x, tree_y, badge_w, hdr_h, s, mode_badge.1);
+            hud::stroke_rect_argb(panel, tree_x, tree_y, badge_w, hdr_h, s, mode_badge.2);
+            draw_icon(
+                panel,
+                tree_x + 3 * s,
+                tree_y + hdr_h.saturating_sub(7 * s) / 2,
+                s,
+                mode_badge.2,
+                mode_badge.1,
+            );
             hud::draw_text_argb(
                 panel,
                 mode_badge.0,
-                tree_x + 3 * s,
+                tree_x + 12 * s,
                 tree_y + 3 * s,
                 s,
                 mode_badge.0.len(),
-                mode_badge.1,
+                mode_badge.2,
             );
             let fold_btn_w = 13 * s;
             let fold_btn_x = tree_x + tree_w.saturating_sub(fold_btn_w);
@@ -1106,20 +1137,41 @@ impl Inspector {
                                     pal.row_hover_bg,
                                 );
                             }
-                            let chevron = if is_folded { ">" } else { "v" };
-                            let lbl = format!("{chevron} {} ({count})", group.label());
                             let col = if is_folded || hovered {
                                 pal.ivory
                             } else {
                                 pal.muted
                             };
+                            let icon_y = ry + row_h.saturating_sub(8 * s) / 2;
+                            draw_icon(
+                                panel,
+                                tree_x + 2 * s,
+                                icon_y,
+                                s,
+                                col,
+                                if is_folded {
+                                    StudioIcon::ChevronRight
+                                } else {
+                                    StudioIcon::ChevronDown
+                                },
+                            );
+                            let grp_ink = match group {
+                                CapsuleGroup::Scene => pal.accent,
+                                CapsuleGroup::Kernels => pal.node_normal,
+                                CapsuleGroup::Data => pal.secondary,
+                                CapsuleGroup::Replays => pal.node_output,
+                                CapsuleGroup::Assets => pal.muted,
+                            };
+                            draw_icon(panel, tree_x + 11 * s, icon_y, s, grp_ink, group.icon());
+                            let lbl = format!("{} ({count})", group.label());
+                            let txt_x = tree_x + 21 * s;
                             hud::draw_text_argb(
                                 panel,
                                 &lbl,
-                                tree_x + 2 * s,
+                                txt_x,
                                 ry + 3 * s,
                                 s,
-                                (row_w / char_w).max(6) as usize,
+                                (row_w.saturating_sub(23 * s) / char_w).max(4) as usize,
                                 col,
                             );
                             if tree_search.is_none() {
@@ -1174,6 +1226,30 @@ impl Inspector {
                                     .next()
                                     .unwrap_or(entry.relative.as_str())
                             };
+                            let file_icon = StudioIcon::for_capsule_path(&entry.relative);
+                            let icon_ink = match file_icon {
+                                StudioIcon::Shield => pal.ok,
+                                StudioIcon::DocScene => pal.accent,
+                                StudioIcon::DocKernel => pal.node_normal,
+                                StudioIcon::DocField => pal.secondary,
+                                StudioIcon::DocTable => pal.ok,
+                                StudioIcon::DocReplay => pal.node_output,
+                                _ => pal.muted,
+                            };
+                            let icon_x = tree_x + 5 * s;
+                            let icon_y = ry + row_h.saturating_sub(8 * s) / 2;
+                            draw_icon(panel, icon_x, icon_y, s, icon_ink, file_icon);
+                            if entry.in_memory && mode == "disk" {
+                                // Subtle RAM overlay indicator dot on disk-backed projects.
+                                hud::fill_rect_argb(
+                                    panel,
+                                    icon_x + 6 * s,
+                                    icon_y,
+                                    2 * s,
+                                    2 * s,
+                                    pal.accent,
+                                );
+                            }
                             let hit_badge = if content_hits > 0 {
                                 format!("{content_hits}m")
                             } else {
@@ -1181,7 +1257,7 @@ impl Inspector {
                             };
                             let hint_w = (hit_badge.len() as u32) * char_w;
                             let hint_x = tree_x + row_w.saturating_sub(hint_w + 4 * s);
-                            let name_x = tree_x + 6 * s;
+                            let name_x = tree_x + 15 * s;
                             let name_cols =
                                 (hint_x.saturating_sub(name_x + 3 * s) / char_w).max(4) as usize;
                             let ink = if is_sel {
@@ -1330,12 +1406,31 @@ impl Inspector {
         } else {
             ""
         };
+        let doc_icon = StudioIcon::for_capsule_path(&entry.relative);
+        let doc_icon_ink = match doc_icon {
+            StudioIcon::Shield => pal.ok,
+            StudioIcon::DocScene => pal.accent,
+            StudioIcon::DocKernel => pal.node_normal,
+            StudioIcon::DocField => pal.secondary,
+            StudioIcon::DocTable => pal.ok,
+            StudioIcon::DocReplay => pal.node_output,
+            _ => pal.muted,
+        };
+        draw_icon(
+            panel,
+            view_x,
+            view_y + hdr_h.saturating_sub(7 * s) / 2,
+            s,
+            doc_icon_ink,
+            doc_icon,
+        );
         let title = format!("{} · {}{ram_tag}", entry.relative, entry.meta);
-        let title_cols = (hdr_right.saturating_sub(view_x + 2 * s) / char_w).max(6) as usize;
+        let title_x = view_x + 10 * s;
+        let title_cols = (hdr_right.saturating_sub(title_x + 2 * s) / char_w).max(6) as usize;
         hud::draw_text_argb(
             panel,
             &title,
-            view_x,
+            title_x,
             view_y + 3 * s,
             s,
             title_cols,

@@ -5,7 +5,7 @@
 use entelechy_session::Session;
 use entelechy_session::play::hud;
 
-use super::icons::StudioIcon;
+use super::icons::{StudioIcon, draw_icon};
 use super::{
     FooterMetrics, HitTarget, Inspector, InspectorDock, InspectorFrameInfo, InspectorTab,
     PEN_SWATCH_RGB, Rect, ResizeEdge, ScrollKind, ScrollbarMetrics, SplitterKind,
@@ -416,9 +416,9 @@ impl Inspector {
         if let Some(trust) = session.capsule_trust()
             && trust.forkable
         {
-            let fork_w = (4 * cell_w + 8) * s;
+            let fork_w = (4 * cell_w + 17) * s;
             let fork_x = header_right.saturating_sub(fork_w);
-            self.draw_button(
+            self.draw_icon_label_button(
                 &mut panel,
                 ox,
                 oy,
@@ -426,7 +426,8 @@ impl Inspector {
                 close_y,
                 fork_w,
                 close_h,
-                "fork",
+                StudioIcon::Universe,
+                Some("fork"),
                 s,
                 true,
                 HitTarget::ActionFork,
@@ -597,13 +598,9 @@ impl Inspector {
                 );
             }
             let show_dot = *tab == InspectorTab::Session && info.protocol.serving;
-            let dot_w = if show_dot { 7 * s } else { 0 };
-            let text_w = (lbl.len() as u32 * cell_w * s).min(tw.saturating_sub(4 * s + dot_w));
-            let total_w = dot_w + text_w;
-            let start_x = tx + tw.saturating_sub(total_w) / 2;
-            if show_dot {
-                hud::fill_rect_argb(&mut panel, start_x, tab_y + 7 * s, 4 * s, 4 * s, pal.ok);
-            }
+            let icon_w = 7 * s;
+            let icon_gap = 4 * s;
+            let dot_w = if show_dot { 5 * s } else { 0 };
             let ink = if active {
                 pal.accent
             } else if hovered {
@@ -611,15 +608,51 @@ impl Inspector {
             } else {
                 pal.muted
             };
-            hud::draw_text_argb(
-                &mut panel,
-                lbl,
-                start_x + dot_w,
-                tab_y + 5 * s,
-                s,
-                (tw.saturating_sub(dot_w) / char_w).max(3) as usize,
-                ink,
-            );
+            let tab_icon = StudioIcon::for_tab(*tab);
+            let show_text = tw >= 36 * s;
+            if show_text {
+                let prefix_w = icon_w + icon_gap + dot_w;
+                let text_w =
+                    (lbl.len() as u32 * cell_w * s).min(tw.saturating_sub(6 * s + prefix_w));
+                let total_w = prefix_w + text_w;
+                let start_x = tx + tw.saturating_sub(total_w) / 2;
+                let iy = tab_y + tab_h.saturating_sub(7 * s) / 2;
+                draw_icon(&mut panel, start_x, iy, s, ink, tab_icon);
+                if show_dot {
+                    hud::fill_rect_argb(
+                        &mut panel,
+                        start_x + icon_w + 2 * s,
+                        tab_y + 7 * s,
+                        3 * s,
+                        3 * s,
+                        pal.ok,
+                    );
+                }
+                let avail_cols = (tw.saturating_sub(prefix_w + 4 * s) / char_w).max(2) as usize;
+                hud::draw_text_argb(
+                    &mut panel,
+                    lbl,
+                    start_x + prefix_w,
+                    tab_y + 5 * s,
+                    s,
+                    avail_cols,
+                    ink,
+                );
+            } else {
+                let ix = tx + tw.saturating_sub(icon_w) / 2;
+                let iy = tab_y + tab_h.saturating_sub(7 * s) / 2;
+                draw_icon(&mut panel, ix, iy, s, ink, tab_icon);
+                if show_dot {
+                    hud::fill_rect_argb(
+                        &mut panel,
+                        ix + icon_w + s,
+                        tab_y + 5 * s,
+                        2 * s,
+                        2 * s,
+                        pal.ok,
+                    );
+                }
+            }
             self.layout.hits.push((rect, HitTarget::Tab(*tab)));
         }
 
@@ -840,10 +873,17 @@ impl Inspector {
         };
         hud::fill_rect_argb(panel, box_x, btn_y, box_w, btn_h, pal.card_bg);
         hud::stroke_rect_argb(panel, box_x, btn_y, box_w, btn_h, s, border);
-        hud::draw_text_argb(panel, "/", box_x + 4 * s, btn_y + 2 * s, s, 1, pal.accent);
+        draw_icon(
+            panel,
+            box_x + 4 * s,
+            btn_y + btn_h.saturating_sub(7 * s) / 2,
+            s,
+            pal.accent,
+            StudioIcon::Search,
+        );
 
-        let text_x = box_x + 4 * s + char_w + 3 * s;
-        let max_cols = (box_w.saturating_sub(10 * s + char_w) / char_w).max(4) as usize;
+        let text_x = box_x + 14 * s;
+        let max_cols = (box_w.saturating_sub(18 * s) / char_w).max(4) as usize;
         if self.search_query.is_empty() {
             let placeholder = match self.tab {
                 InspectorTab::Capsule => "find files & text...",

@@ -6,6 +6,7 @@ use entelechy_session::play::hud;
 
 use super::code_view::contains_ci;
 use super::helpers::fmt_bytes;
+use super::icons::{StudioIcon, draw_icon};
 use super::{HitTarget, Inspector, InspectorFrameInfo, Rect, ScrollKind, SplitterKind};
 
 impl Inspector {
@@ -275,7 +276,16 @@ impl Inspector {
         y += card1_h + 5 * s;
 
         // 2. GPU Node Hotspots (visual accent heat bars).
-        hud::draw_text_argb(panel, "gpu hotspots", left_x, y, s, left_cols, pal.accent);
+        draw_icon(panel, left_x, y, s, pal.accent, StudioIcon::Bolt);
+        hud::draw_text_argb(
+            panel,
+            "gpu hotspots",
+            left_x + 10 * s,
+            y,
+            s,
+            left_cols.saturating_sub(2),
+            pal.accent,
+        );
         if st.between_ms >= 0.01 {
             let bw = format!("gap {:.2}ms", st.between_ms);
             let bx = left_x + left_w.saturating_sub(bw.len() as u32 * char_w);
@@ -452,9 +462,9 @@ impl Inspector {
         } else {
             format!("all:{total_nodes}")
         };
-        let filter_w = (filter_lbl.len() as u32 * cell_w + 8) * s;
+        let filter_w = (filter_lbl.len() as u32 * cell_w + 17) * s;
         let filter_x = right_x + right_w.saturating_sub(filter_w);
-        self.draw_button(
+        self.draw_icon_label_button(
             panel,
             ox,
             oy,
@@ -462,17 +472,19 @@ impl Inspector {
             py.saturating_sub(s),
             filter_w,
             11 * s,
-            &filter_lbl,
+            StudioIcon::DocAsset,
+            Some(&filter_lbl),
             s,
             self.debug_preview_images_only,
             HitTarget::TogglePreviewFilter,
         );
         let cur_pv = info.preview_node.as_deref().unwrap_or("output");
-        let hdr_cols = (filter_x.saturating_sub(right_x + 4 * s) / char_w).max(6) as usize;
+        draw_icon(panel, right_x, py + s, s, pal.accent, StudioIcon::Preview);
+        let hdr_cols = (filter_x.saturating_sub(right_x + 14 * s) / char_w).max(6) as usize;
         hud::draw_text_argb(
             panel,
             &format!("preview · {cur_pv}"),
-            right_x,
+            right_x + 10 * s,
             py + s,
             s,
             hdr_cols,
@@ -558,6 +570,33 @@ impl Inspector {
                 let tx = right_x + row_w.saturating_sub(tag_w);
                 hud::draw_text_argb(panel, tag, tx, py + 3 * s, s, tag.len(), tag_ink);
             }
+            let (row_icon, row_icon_ink) = if target_opt.is_none() {
+                (StudioIcon::Preview, pal.accent)
+            } else {
+                match kind {
+                    entelechy_session::play::PreviewKind::Image => (StudioIcon::DocAsset, pal.ok),
+                    entelechy_session::play::PreviewKind::Grid => {
+                        (StudioIcon::DocField, pal.secondary)
+                    }
+                    entelechy_session::play::PreviewKind::Volume => {
+                        (StudioIcon::Groups, pal.node_output)
+                    }
+                    entelechy_session::play::PreviewKind::Line => {
+                        (StudioIcon::DocTable, pal.node_normal)
+                    }
+                    entelechy_session::play::PreviewKind::Other => {
+                        (StudioIcon::DocKernel, pal.muted)
+                    }
+                }
+            };
+            draw_icon(
+                panel,
+                right_x + 5 * s,
+                py + row_h.saturating_sub(8 * s) / 2,
+                s,
+                row_icon_ink,
+                row_icon,
+            );
             let ink = if active {
                 pal.accent
             } else if hovered || *kind == entelechy_session::play::PreviewKind::Image {
@@ -565,8 +604,8 @@ impl Inspector {
             } else {
                 pal.text
             };
-            let lbl_cols = (row_w.saturating_sub(10 * s + tag_w) / char_w).max(4) as usize;
-            hud::draw_text_argb(panel, label, right_x + 6 * s, py + 3 * s, s, lbl_cols, ink);
+            let lbl_cols = (row_w.saturating_sub(19 * s + tag_w) / char_w).max(4) as usize;
+            hud::draw_text_argb(panel, label, right_x + 15 * s, py + 3 * s, s, lbl_cols, ink);
             self.layout
                 .hits
                 .push((rect, HitTarget::SelectPreviewNode(target_opt.clone())));

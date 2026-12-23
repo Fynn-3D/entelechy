@@ -3074,4 +3074,99 @@ fn icon_toolbar_and_dynamic_bottom_hint_bar_respond_to_hover() {
         narrow_nebula.x + narrow_nebula.w < narrow_lbl.x,
         "narrow icon-only modes must leave clean space before right-side tool icons"
     );
+
+    // 4. All 4 top tabs, CAPSULE data-type icons/hints, DEBUG preview icons, and SESSION
+    //    controls resolve distinct semantic hints without overlapping.
+    insp.set_dock(InspectorDock::Bottom);
+    insp.open_tab(InspectorTab::Capsule);
+    let _ = insp.render_panel(&session, &info, 1280, 720, 1);
+    for (tab, expected_badge) in [
+        (InspectorTab::Capsule, "CAPSULE"),
+        (InspectorTab::Graph, "GRAPH"),
+        (InspectorTab::Debug, "DEBUG"),
+        (InspectorTab::Session, "SESSION"),
+    ] {
+        let tab_r = insp
+            .layout
+            .hits
+            .iter()
+            .find_map(|(r, t)| (*t == HitTarget::Tab(tab)).then_some(*r))
+            .expect("main tab rect");
+        insp.on_cursor_moved(
+            f64::from(tab_r.x + tab_r.w / 2),
+            f64::from(tab_r.y + tab_r.h / 2),
+            false,
+            &mut session,
+        );
+        let h = insp.resolve_footer_hint(&session, &info);
+        assert!(h.active && h.badge == expected_badge);
+    }
+
+    // Hovering a `.ent` kernel inside CAPSULE shows semantic `KERNEL` badge; `.esn` shows `SCENE`.
+    let ent_rect = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| match t {
+            HitTarget::SelectCapsuleItem(p) if p.ends_with(".ent") => Some(*r),
+            _ => None,
+        })
+        .expect("kernel file hit in capsule");
+    insp.on_cursor_moved(
+        f64::from(ent_rect.x + ent_rect.w / 2),
+        f64::from(ent_rect.y + ent_rect.h / 2),
+        false,
+        &mut session,
+    );
+    assert_eq!(insp.resolve_footer_hint(&session, &info).badge, "KERNEL");
+
+    let esn_rect = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| match t {
+            HitTarget::SelectCapsuleItem(p) if p.ends_with(".esn") => Some(*r),
+            _ => None,
+        })
+        .expect("scene file hit in capsule");
+    insp.on_cursor_moved(
+        f64::from(esn_rect.x + esn_rect.w / 2),
+        f64::from(esn_rect.y + esn_rect.h / 2),
+        false,
+        &mut session,
+    );
+    assert_eq!(insp.resolve_footer_hint(&session, &info).badge, "SCENE");
+
+    // DEBUG and SESSION tabs render cleanly with icons + active hover hints.
+    insp.open_tab(InspectorTab::Debug);
+    let _ = insp.render_panel(&session, &info, 1280, 720, 1);
+    let pv_filter = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| matches!(t, HitTarget::TogglePreviewFilter).then_some(*r))
+        .expect("debug preview filter hit");
+    insp.on_cursor_moved(
+        f64::from(pv_filter.x + pv_filter.w / 2),
+        f64::from(pv_filter.y + pv_filter.h / 2),
+        false,
+        &mut session,
+    );
+    assert!(insp.resolve_footer_hint(&session, &info).active);
+
+    insp.open_tab(InspectorTab::Session);
+    let _ = insp.render_panel(&session, &info, 1280, 720, 1);
+    let help_r = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| matches!(t, HitTarget::CmdHelp).then_some(*r))
+        .expect("session help icon hit");
+    insp.on_cursor_moved(
+        f64::from(help_r.x + help_r.w / 2),
+        f64::from(help_r.y + help_r.h / 2),
+        false,
+        &mut session,
+    );
+    assert_eq!(insp.resolve_footer_hint(&session, &info).badge, "HELP");
 }

@@ -7,7 +7,7 @@ use entelechy_session::play::hud;
 
 use super::code_view::contains_ci;
 use super::helpers::{ghost_suffix, short_from, wrap_text_cols};
-use super::icons::StudioIcon;
+use super::icons::{StudioIcon, draw_icon};
 use super::{
     ConsoleLineKind, HitTarget, Inspector, InspectorFrameInfo, Rect, ScrollKind, SplitterKind,
     StreamEntry,
@@ -142,18 +142,18 @@ impl Inspector {
         let filter_by_universe = multi_universe && !self.session_scope_all;
 
         let door_btn_right = help_x.saturating_sub(4 * s);
-        let (door_label, door_target) = if info.protocol.serving {
+        let (door_label, door_icon, door_target) = if info.protocol.serving {
             if info.protocol.attach_command().is_some() {
-                ("copy mcp", HitTarget::CopyMcp)
+                ("mcp", StudioIcon::Copy, HitTarget::CopyMcp)
             } else {
-                ("listen", HitTarget::StartServe)
+                ("listen", StudioIcon::Signal, HitTarget::StartServe)
             }
         } else {
-            ("serve :7788", HitTarget::StartServe)
+            ("serve :7788", StudioIcon::Signal, HitTarget::StartServe)
         };
-        let door_w = (door_label.len() as u32 * cell_w + 8) * s;
+        let door_w = (door_label.len() as u32 * cell_w + 17) * s;
         let door_x = door_btn_right.saturating_sub(door_w);
-        self.draw_button(
+        self.draw_icon_label_button(
             panel,
             ox,
             oy,
@@ -161,7 +161,8 @@ impl Inspector {
             bar_y,
             door_w,
             bar_h,
-            door_label,
+            door_icon,
+            Some(door_label),
             s,
             true,
             door_target,
@@ -179,9 +180,9 @@ impl Inspector {
                 short
             };
             let scope_cols = hud::str_display_cols(&scope_label).max(3) as u32;
-            let scope_w = (scope_cols * cell_w + 8) * s;
+            let scope_w = (scope_cols * cell_w + 17) * s;
             let scope_x = door_x.saturating_sub(scope_w + 4 * s);
-            self.draw_button(
+            self.draw_icon_label_button(
                 panel,
                 ox,
                 oy,
@@ -189,7 +190,8 @@ impl Inspector {
                 bar_y,
                 scope_w,
                 bar_h,
-                &scope_label,
+                StudioIcon::Universe,
+                Some(&scope_label),
                 s,
                 !self.session_scope_all,
                 HitTarget::ToggleSessionScope,
@@ -1429,6 +1431,7 @@ impl Inspector {
                 );
             }
 
+            let stop_ink = if stop_hovered { pal.ivory } else { pal.err };
             hud::fill_rect_argb(
                 panel,
                 stop_x,
@@ -1438,15 +1441,27 @@ impl Inspector {
                 if stop_hovered { pal.err_bg } else { pal.btn_bg },
             );
             hud::stroke_rect_argb(panel, stop_x, stop_y, stop_w, stop_h, s, pal.err);
-            hud::draw_text_argb(
-                panel,
-                "stop",
-                stop_x + 4 * s,
-                stop_y + 2 * s,
-                s,
-                4,
-                if stop_hovered { pal.ivory } else { pal.err },
-            );
+            let stop_iy = stop_y + stop_h.saturating_sub(7 * s) / 2;
+            if stop_w >= 14 * s + 4 * char_w {
+                draw_icon(
+                    panel,
+                    stop_x + 3 * s,
+                    stop_iy,
+                    s,
+                    stop_ink,
+                    StudioIcon::Stop,
+                );
+                hud::draw_text_argb(panel, "stop", stop_x + 12 * s, stop_iy, s, 4, stop_ink);
+            } else {
+                draw_icon(
+                    panel,
+                    stop_x + stop_w.saturating_sub(7 * s) / 2,
+                    stop_iy,
+                    s,
+                    stop_ink,
+                    StudioIcon::Stop,
+                );
+            }
             self.layout.hits.push((stop_rect, HitTarget::StopAgent));
             self.layout
                 .hits

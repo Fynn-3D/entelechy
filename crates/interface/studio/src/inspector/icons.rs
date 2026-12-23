@@ -8,11 +8,17 @@ use entelechy_session::play::hud;
 
 use crate::graph_canvas::GraphLayoutMode;
 
-use super::{HitTarget, Inspector, Rect};
+use super::{HitTarget, Inspector, InspectorTab, Rect};
 
-/// Geometric pixel icon rendered inside compact Studio toolbar & action buttons.
+/// Geometric pixel icon rendered across Studio tabs, toolbars, file trees, and status badges.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum StudioIcon {
+    // Primary Studio tabs
+    TabCapsule,
+    TabGraph,
+    TabDebug,
+    TabSession,
+    // Search & navigation
     Search,
     Close,
     Minus,
@@ -20,24 +26,50 @@ pub(super) enum StudioIcon {
     ChevronRight,
     ChevronDown,
     ChevronUp,
+    // Graph layout modes (4 icons)
     LayoutNebula,
     LayoutRing,
     LayoutFlow,
     LayoutSeed,
+    // Graph & viewport tools
     Labels,
     Groups,
     Fit,
+    Preview,
+    Sliders,
+    // Capsule document & data-type identities
+    Shield,
+    DocScene,
+    DocKernel,
+    DocField,
+    DocTable,
+    DocReplay,
+    DocAsset,
+    // Document, telemetry & session actions
     Copy,
     FoldAll,
     UnfoldAll,
     OpenCapsule,
     Reset,
-    Preview,
+    Bolt,
+    Signal,
+    Universe,
+    Stop,
     Help,
     Clear,
 }
 
 impl StudioIcon {
+    /// Returns the dedicated geometric icon for each top-level Studio tab.
+    pub(super) const fn for_tab(tab: InspectorTab) -> Self {
+        match tab {
+            InspectorTab::Capsule => Self::TabCapsule,
+            InspectorTab::Graph => Self::TabGraph,
+            InspectorTab::Debug => Self::TabDebug,
+            InspectorTab::Session => Self::TabSession,
+        }
+    }
+
     /// Returns the dedicated geometric icon for a Node Graph layout mode.
     pub(super) const fn for_layout(mode: GraphLayoutMode) -> Self {
         match mode {
@@ -45,6 +77,26 @@ impl StudioIcon {
             GraphLayoutMode::Ring => Self::LayoutRing,
             GraphLayoutMode::Flow => Self::LayoutFlow,
             GraphLayoutMode::Seed => Self::LayoutSeed,
+        }
+    }
+
+    /// Returns the semantic data-type icon for a Capsule file path.
+    pub(super) fn for_capsule_path(rel: &str) -> Self {
+        let lower = rel.to_ascii_lowercase();
+        if lower == "capsule.manifest" || lower.ends_with(".entc") {
+            Self::Shield
+        } else if lower.ends_with(".esn") {
+            Self::DocScene
+        } else if lower.ends_with(".ent") {
+            Self::DocKernel
+        } else if lower.ends_with(".field") {
+            Self::DocField
+        } else if lower.ends_with(".csv") || lower.ends_with(".json") || lower.ends_with(".txt") {
+            Self::DocTable
+        } else if lower.ends_with(".replay") {
+            Self::DocReplay
+        } else {
+            Self::DocAsset
         }
     }
 }
@@ -62,6 +114,45 @@ pub(super) fn draw_icon(
         hud::fill_rect_argb(panel, ix + gx * s, iy + gy * s, gw * s, gh * s, ink);
     };
     match icon {
+        StudioIcon::TabCapsule => {
+            // Iconic sealed pill: hollow top half + filled lower half.
+            px(panel, 2, 0, 3, 1);
+            px(panel, 1, 1, 1, 2);
+            px(panel, 5, 1, 1, 2);
+            px(panel, 1, 3, 5, 3);
+            px(panel, 2, 6, 3, 1);
+        }
+        StudioIcon::TabGraph => {
+            // Three-node connected constellation graph.
+            px(panel, 0, 0, 2, 2);
+            px(panel, 5, 1, 2, 2);
+            px(panel, 1, 5, 2, 2);
+            px(panel, 2, 1, 3, 1);
+            px(panel, 4, 3, 1, 1);
+            px(panel, 3, 4, 1, 1);
+            px(panel, 2, 5, 1, 1);
+            px(panel, 1, 2, 1, 3);
+        }
+        StudioIcon::TabDebug => {
+            // Oscilloscope / profiler pulse waveform.
+            px(panel, 0, 4, 2, 1);
+            px(panel, 2, 2, 1, 2);
+            px(panel, 3, 1, 1, 1);
+            px(panel, 4, 2, 1, 4);
+            px(panel, 5, 4, 2, 1);
+        }
+        StudioIcon::TabSession => {
+            // Co-creation speech/terminal bubble with two dialogue pips.
+            px(panel, 1, 0, 5, 1);
+            px(panel, 0, 1, 1, 3);
+            px(panel, 6, 1, 1, 3);
+            px(panel, 2, 2, 1, 1);
+            px(panel, 4, 2, 1, 1);
+            px(panel, 1, 4, 2, 1);
+            px(panel, 4, 4, 2, 1);
+            px(panel, 2, 5, 1, 1);
+            px(panel, 1, 6, 1, 1);
+        }
         StudioIcon::Search => {
             px(panel, 1, 0, 3, 1);
             px(panel, 0, 1, 1, 3);
@@ -109,7 +200,7 @@ pub(super) fn draw_icon(
             px(panel, 5, 4, 1, 1);
         }
         StudioIcon::LayoutNebula => {
-            // Central diamond star + four spiral-arm constellation stars.
+            // Central diamond star + spiral-arm constellation stars.
             px(panel, 3, 2, 1, 3);
             px(panel, 2, 3, 3, 1);
             px(panel, 1, 1, 1, 1);
@@ -180,6 +271,94 @@ pub(super) fn draw_icon(
             px(panel, 5, 6, 1, 1);
             px(panel, 3, 3, 1, 1);
         }
+        StudioIcon::Preview => {
+            // Viewport eye beacon.
+            px(panel, 2, 1, 3, 1);
+            px(panel, 1, 2, 1, 1);
+            px(panel, 5, 2, 1, 1);
+            px(panel, 0, 3, 1, 1);
+            px(panel, 6, 3, 1, 1);
+            px(panel, 1, 4, 1, 1);
+            px(panel, 5, 4, 1, 1);
+            px(panel, 2, 5, 3, 1);
+            px(panel, 3, 3, 1, 1);
+        }
+        StudioIcon::Sliders => {
+            // Three horizontal parameter tracks with staggered knobs.
+            px(panel, 0, 1, 7, 1);
+            px(panel, 2, 0, 1, 3);
+            px(panel, 0, 3, 7, 1);
+            px(panel, 5, 2, 1, 3);
+            px(panel, 0, 5, 7, 1);
+            px(panel, 1, 4, 1, 3);
+        }
+        StudioIcon::Shield => {
+            // Post-quantum cryptographic seal shield.
+            px(panel, 1, 0, 5, 1);
+            px(panel, 0, 1, 1, 3);
+            px(panel, 6, 1, 1, 3);
+            px(panel, 3, 1, 1, 4);
+            px(panel, 2, 2, 3, 1);
+            px(panel, 1, 4, 1, 1);
+            px(panel, 5, 4, 1, 1);
+            px(panel, 2, 5, 1, 1);
+            px(panel, 4, 5, 1, 1);
+            px(panel, 3, 6, 1, 1);
+        }
+        StudioIcon::DocScene => {
+            // Scene hierarchy graph (.esn).
+            px(panel, 2, 0, 3, 2);
+            px(panel, 3, 2, 1, 2);
+            px(panel, 1, 3, 5, 1);
+            px(panel, 1, 4, 1, 1);
+            px(panel, 5, 4, 1, 1);
+            px(panel, 0, 5, 2, 2);
+            px(panel, 5, 5, 2, 2);
+        }
+        StudioIcon::DocKernel => {
+            // Kernel law braces `{·}` (.ent).
+            px(panel, 2, 0, 1, 1);
+            px(panel, 1, 1, 1, 2);
+            px(panel, 0, 3, 1, 1);
+            px(panel, 1, 4, 1, 2);
+            px(panel, 2, 6, 1, 1);
+            px(panel, 4, 0, 1, 1);
+            px(panel, 5, 1, 1, 2);
+            px(panel, 6, 3, 1, 1);
+            px(panel, 5, 4, 1, 2);
+            px(panel, 4, 6, 1, 1);
+            px(panel, 3, 3, 1, 1);
+        }
+        StudioIcon::DocField => {
+            // Typed Field / Grid 2x2 tensor lattice (.field).
+            px(panel, 1, 1, 2, 2);
+            px(panel, 4, 1, 2, 2);
+            px(panel, 1, 4, 2, 2);
+            px(panel, 4, 4, 2, 2);
+        }
+        StudioIcon::DocTable => {
+            // Structured table / rows (.csv, .json, .txt).
+            hud::stroke_rect_argb(panel, ix, iy, 7 * s, 7 * s, s, ink);
+            px(panel, 1, 2, 5, 1);
+            px(panel, 1, 4, 5, 1);
+            px(panel, 3, 2, 1, 4);
+        }
+        StudioIcon::DocReplay => {
+            // Play triangle (.replay).
+            px(panel, 1, 0, 1, 7);
+            px(panel, 2, 1, 2, 5);
+            px(panel, 4, 2, 2, 3);
+            px(panel, 6, 3, 1, 1);
+        }
+        StudioIcon::DocAsset => {
+            // Image / media frame (.png, .wav, Image preview).
+            hud::stroke_rect_argb(panel, ix, iy, 7 * s, 7 * s, s, ink);
+            px(panel, 2, 2, 1, 1);
+            px(panel, 3, 3, 1, 2);
+            px(panel, 2, 4, 1, 1);
+            px(panel, 4, 4, 1, 1);
+            px(panel, 1, 5, 5, 1);
+        }
         StudioIcon::Copy => {
             // Overlapping back & front document sheets.
             px(panel, 0, 0, 5, 1);
@@ -228,17 +407,43 @@ pub(super) fn draw_icon(
             px(panel, 2, 5, 3, 1);
             px(panel, 1, 4, 1, 1);
         }
-        StudioIcon::Preview => {
-            // Viewport eye beacon.
-            px(panel, 2, 1, 3, 1);
-            px(panel, 1, 2, 1, 1);
-            px(panel, 5, 2, 1, 1);
-            px(panel, 0, 3, 1, 1);
-            px(panel, 6, 3, 1, 1);
-            px(panel, 1, 4, 1, 1);
-            px(panel, 5, 4, 1, 1);
-            px(panel, 2, 5, 3, 1);
+        StudioIcon::Bolt => {
+            // GPU performance hotspot lightning bolt.
+            px(panel, 4, 0, 1, 1);
+            px(panel, 3, 1, 1, 1);
+            px(panel, 2, 2, 1, 1);
+            px(panel, 1, 3, 5, 1);
+            px(panel, 4, 4, 1, 1);
+            px(panel, 3, 5, 1, 1);
+            px(panel, 2, 6, 1, 1);
+        }
+        StudioIcon::Signal => {
+            // Live protocol broadcast waves `((·))`.
             px(panel, 3, 3, 1, 1);
+            px(panel, 2, 2, 1, 1);
+            px(panel, 2, 4, 1, 1);
+            px(panel, 4, 2, 1, 1);
+            px(panel, 4, 4, 1, 1);
+            px(panel, 1, 1, 1, 1);
+            px(panel, 0, 2, 1, 3);
+            px(panel, 1, 5, 1, 1);
+            px(panel, 5, 1, 1, 1);
+            px(panel, 6, 2, 1, 3);
+            px(panel, 5, 5, 1, 1);
+        }
+        StudioIcon::Universe => {
+            // Multiverse branch fork.
+            px(panel, 0, 0, 2, 2);
+            px(panel, 5, 0, 2, 2);
+            px(panel, 1, 2, 1, 2);
+            px(panel, 5, 2, 1, 2);
+            px(panel, 2, 3, 3, 1);
+            px(panel, 3, 4, 1, 1);
+            px(panel, 2, 5, 3, 2);
+        }
+        StudioIcon::Stop => {
+            // Solid interrupt stop square.
+            px(panel, 1, 1, 5, 5);
         }
         StudioIcon::Help => {
             // Clean geometric question mark.
