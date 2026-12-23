@@ -11,11 +11,10 @@
 #[cfg(feature = "studio")]
 use std::ops::{Deref, DerefMut};
 
-use entelechy_session::play::{Placement, hud};
+use entelechy_session::play::{Placement, Play};
 
 #[cfg(feature = "studio")]
 use super::clock;
-use super::overlays::InspectorOverlayRef;
 use super::{WindowHooks, WindowRunner};
 
 #[cfg(feature = "studio")]
@@ -73,66 +72,11 @@ impl StudioSlot {
     }
 
     #[inline]
-    pub(super) fn cmd_panel(&self, standalone: bool) -> Option<&hud::Panel> {
-        #[cfg(feature = "studio")]
-        {
-            self.host.cmd_panel(standalone)
-        }
-        #[cfg(not(feature = "studio"))]
-        {
-            let _ = standalone;
-            None
-        }
-    }
-
-    #[inline]
-    pub(super) fn inspector_panel(&self, standalone: bool) -> Option<&hud::Panel> {
-        #[cfg(feature = "studio")]
-        {
-            self.host.inspector_ref(standalone).map(|r| r.panel)
-        }
-        #[cfg(not(feature = "studio"))]
-        {
-            let _ = standalone;
-            None
-        }
-    }
-
-    #[inline]
     pub(super) fn mark_inspector_uploaded(&mut self) {
         #[cfg(feature = "studio")]
         {
             self.host.mark_inspector_uploaded();
         }
-    }
-
-    #[inline]
-    pub(super) fn inspector_ref(&self, standalone: bool) -> Option<InspectorOverlayRef<'_>> {
-        #[cfg(feature = "studio")]
-        {
-            self.host
-                .inspector_ref(standalone)
-                .map(|r| InspectorOverlayRef {
-                    panel: r.panel,
-                    rev: r.rev,
-                    dirty_rows: r.dirty_rows,
-                })
-        }
-        #[cfg(not(feature = "studio"))]
-        {
-            let _ = standalone;
-            None
-        }
-    }
-
-    #[inline]
-    pub(super) fn cmd_rev(&self, standalone: bool) -> u64 {
-        #[cfg(feature = "studio")]
-        if self.is_active(standalone) {
-            return self.host.cmd.revision();
-        }
-        let _ = standalone;
-        0
     }
 
     #[inline]
@@ -146,19 +90,6 @@ impl StudioSlot {
     }
 
     #[inline]
-    pub(super) fn insp_open(&self, standalone: bool) -> bool {
-        #[cfg(feature = "studio")]
-        {
-            self.is_active(standalone) && self.host.inspector.is_open()
-        }
-        #[cfg(not(feature = "studio"))]
-        {
-            let _ = standalone;
-            false
-        }
-    }
-
-    #[inline]
     pub(super) fn cmd_open(&self, standalone: bool) -> bool {
         #[cfg(feature = "studio")]
         {
@@ -168,6 +99,30 @@ impl StudioSlot {
         {
             let _ = standalone;
             false
+        }
+    }
+
+    #[inline]
+    pub(super) fn pen_has_mark_label(&self) -> bool {
+        #[cfg(feature = "studio")]
+        {
+            self.host.pen_has_mark_label()
+        }
+        #[cfg(not(feature = "studio"))]
+        {
+            false
+        }
+    }
+
+    #[inline]
+    pub(super) fn frozen_resize_dims(&self) -> Option<[f32; 2]> {
+        #[cfg(feature = "studio")]
+        {
+            self.host.frozen_resize_dims()
+        }
+        #[cfg(not(feature = "studio"))]
+        {
+            None
         }
     }
 
@@ -196,30 +151,6 @@ impl StudioSlot {
     }
 
     #[inline]
-    pub(super) fn stage_viewport(
-        &self,
-        standalone: bool,
-        win_w: u32,
-        win_h: u32,
-        scale_px: u32,
-    ) -> Placement {
-        #[cfg(feature = "studio")]
-        {
-            self.host.stage_viewport(standalone, win_w, win_h, scale_px)
-        }
-        #[cfg(not(feature = "studio"))]
-        {
-            let _ = (standalone, scale_px);
-            Placement {
-                x: 0,
-                y: 0,
-                width: win_w,
-                height: win_h,
-            }
-        }
-    }
-
-    #[inline]
     pub(super) fn on_scene_switch(&mut self) {
         #[cfg(feature = "studio")]
         {
@@ -228,22 +159,26 @@ impl StudioSlot {
     }
 
     #[inline]
-    pub(super) fn cancel_drags(&mut self) {
+    pub(super) fn on_release(&mut self, play: &mut Play) {
         #[cfg(feature = "studio")]
         {
-            self.host.inspector.cancel_drags();
+            self.host.on_release(play);
+        }
+        #[cfg(not(feature = "studio"))]
+        {
+            let _ = play;
         }
     }
 
     #[inline]
-    pub(super) fn toast(&mut self, standalone: bool, message: impl Into<String>, is_error: bool) {
+    pub(super) fn set_modifiers(&mut self, shift: bool, ctrl: bool, alt: bool, meta: bool) {
         #[cfg(feature = "studio")]
-        if self.is_active(standalone) {
-            self.host.cmd.show_toast(message, is_error);
+        {
+            self.host.set_modifiers(shift, ctrl, alt, meta);
         }
         #[cfg(not(feature = "studio"))]
         {
-            let _ = (standalone, message, is_error);
+            let _ = (shift, ctrl, alt, meta);
         }
     }
 
@@ -328,6 +263,33 @@ impl StudioSlot {
             false
         }
     }
+
+    #[cfg(feature = "software-blit")]
+    pub(super) fn stamp_cpu_pixels(
+        &self,
+        play: &Play,
+        standalone: bool,
+        pixels: &mut [u32],
+        width: u32,
+        height: u32,
+    ) {
+        #[cfg(feature = "studio")]
+        {
+            self.host
+                .stamp_cpu_pixels(play, standalone, pixels, width, height);
+        }
+        #[cfg(not(feature = "studio"))]
+        {
+            let _ = standalone;
+            use entelechy_session::play::hud;
+            if let Some(mark) = play.active_reticle() {
+                hud::stamp_reticle(mark, pixels, width, height);
+            }
+            if let Some(panel) = play.panel() {
+                hud::stamp(panel, pixels, width, height);
+            }
+        }
+    }
 }
 
 impl<H: WindowHooks> WindowRunner<H> {
@@ -373,19 +335,12 @@ impl<H: WindowHooks> WindowRunner<H> {
             {
                 return;
             }
-            if !mounted {
-                self.frozen_resize_dims = None;
-                self.pen_overlay = None;
-                self.stage_overlay = None;
-                if had_custom_cursor
-                    && !self.pen_cursor_applied
-                    && let Some(window) = &self.window
-                {
-                    window.set_cursor(winit::window::CursorIcon::Default);
-                }
-            } else {
-                self.pen_overlay = None;
-                self.stage_overlay = None;
+            if !mounted
+                && had_custom_cursor
+                && !self.pen_cursor_applied
+                && let Some(window) = &self.window
+            {
+                window.set_cursor(winit::window::CursorIcon::Default);
             }
             self.play.wake();
             if let Some(window) = &self.window {
@@ -396,30 +351,5 @@ impl<H: WindowHooks> WindowRunner<H> {
         {
             let _ = mounted;
         }
-    }
-
-    #[inline]
-    pub(super) fn studio_toast(&mut self, message: impl Into<String>, is_error: bool) {
-        self.studio
-            .toast(self.play.is_standalone(), message, is_error);
-    }
-
-    #[inline]
-    pub(super) fn studio_render_stage_cmd(
-        &self,
-        win_w: u32,
-        win_h: u32,
-        scale_px: u32,
-    ) -> Option<hud::Panel> {
-        #[cfg(feature = "studio")]
-        if self.studio_active() {
-            return self
-                .studio
-                .host
-                .cmd
-                .render_panel(&self.session, win_w, win_h, scale_px);
-        }
-        let _ = (win_w, win_h, scale_px);
-        None
     }
 }

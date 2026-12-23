@@ -15,11 +15,11 @@ use entelechy_gpu::present::{Overlay, Reticle};
 use entelechy_session::play::{Placement, View, hud};
 use entelechy_session::pq::{PqKeyPair, SuiteId};
 use entelechy_studio::cmd::CommandOutcome;
+use entelechy_studio::dispatch::StudioEffect;
 use entelechy_studio::host::{
-    EMPTY_STAGE, StudioHost as SharedStudioHost, StudioKeyResult, active_universe_name,
-    cursor_to_css,
+    EMPTY_STAGE, StudioButtonResult, StudioHost as SharedStudioHost, StudioKeyResult, cursor_to_css,
 };
-use entelechy_studio::inspector::{ConsoleLineKind, InspectorAction, InspectorTab, ProtocolStatus};
+use entelechy_studio::inspector::{InspectorAction, ProtocolStatus};
 
 use crate::{EMPTY, EntelechyFiles, EntelechySession, Held, c_string, clock, enter, guarded, text};
 
@@ -70,30 +70,6 @@ impl Default for StudioHost {
             bridge_addr: None,
         }
     }
-}
-
-/// Extracts a top-level JSON string field (`"key": "value"`) without external crates.
-fn json_str_field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
-    let needle = format!("\"{key}\"");
-    let idx = line.find(&needle)?;
-    let rest = line[idx + needle.len()..].trim_start();
-    let rest = rest.strip_prefix(':')?.trim_start();
-    let rest = rest.strip_prefix('"')?;
-    let mut escaped = false;
-    for (i, ch) in rest.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if ch == '\\' {
-            escaped = true;
-            continue;
-        }
-        if ch == '"' {
-            return Some(&rest[..i]);
-        }
-    }
-    None
 }
 
 /// Mixes runtime/browser entropy into a 48-byte seed for an ephemeral ML-DSA-65
@@ -215,6 +191,52 @@ impl Held {
         }
     }
 
+    fn studio_backend_label(&self) -> &'static str {
+        let backend_name = self.session.runtime().backend_name();
+        if backend_name == "gpu" && !self.session.runtime().has_compute_device() {
+            "webgl2"
+        } else if cfg!(all(target_arch = "wasm32", target_os = "unknown")) && backend_name == "gpu"
+        {
+            "webgpu"
+        } else {
+            backend_name
+        }
+    }
+
+    fn studio_protocol_status(&self) -> ProtocolStatus {
+        ProtocolStatus {
+            serving: self.studio.bridge_addr.is_some(),
+            listen_addr: self.studio.bridge_addr.clone(),
+            ..ProtocolStatus::default()
+        }
+    }
+
+    pub(crate) fn studio_evaluate_stage_frame(
+        &mut self,
+        view: View,
+        win_w: u32,
+        win_h: u32,
+        scale_px: u32,
+    ) -> entelechy_session::StageFrame {
+        let suppressed = self.play.replaying();
+        let proto = self.studio_protocol_status();
+        let backend_label = self.studio_backend_label();
+        let stage_frame = self.studio.host.evaluate_stage_frame(
+            &mut self.session,
+            &mut self.play,
+            view,
+            win_w,
+            win_h,
+            scale_px,
+            clock(),
+            suppressed,
+            proto,
+            backend_label,
+        );
+        self.studio_sync_cursor();
+        stage_frame
+    }
+
     pub(crate) fn studio_prepare_frame(&mut self, raw_view: View) -> (bool, bool) {
         let suppressed = self.play.replaying();
         if !self.studio.host.is_active(suppressed) {
@@ -231,21 +253,9 @@ impl Held {
                 .host
                 .refresh_cmd_overlay(&self.session, suppressed, win_w, win_h, scale_px);
         let insp_rev_before = self.studio.host.inspector_overlay_rev();
-        let backend_name = self.session.runtime().backend_name();
-        let backend_label = if backend_name == "gpu" && !self.session.runtime().has_compute_device()
-        {
-            "webgl2"
-        } else if cfg!(all(target_arch = "wasm32", target_os = "unknown")) && backend_name == "gpu"
-        {
-            "webgpu"
-        } else {
-            backend_name
-        };
-        let protocol_status = ProtocolStatus {
-            serving: self.studio.bridge_addr.is_some(),
-            listen_addr: self.studio.bridge_addr.clone(),
-            ..ProtocolStatus::default()
-        };
+        let user_changed = self.studio.host.take_inspector_user_changed();
+        let backend_label = self.studio_backend_label();
+        let protocol_status = self.studio_protocol_status();
         self.studio.host.refresh_inspector_overlay(
             &mut self.session,
             &mut self.play,
@@ -278,31 +288,21 @@ impl Held {
         );
         self.studio_sync_cursor();
 
-        // Decoupled UI-priority presentation ONLY when the 3D scene genuinely
-        // exceeds 60 Hz (`frame_ms > 16.5 ms`), respecting WebAudio cushion so
-        // fast GPUs stay locked at 60 FPS with zero hover/drag jitter.
-        let since_eval = self
-            .studio
-            .host
-            .last_eval_s()
-            .map_or(f64::INFINITY, |t| now - t);
         let audio_active = raw_view.rate > 0.0;
         let audio_cushioned = !audio_active || raw_view.queued >= (raw_view.rate * 0.055) as u32;
-        let max_occluded = !audio_active
-            && self.studio.host.inspector.is_maximized()
-            && matches!(
-                self.studio.host.inspector.active_tab(),
-                InspectorTab::Graph | InspectorTab::Capsule
-            )
-            && since_eval < 0.25;
-        let slow_gpu = self.studio.host.frame_ms().is_some_and(|ms| ms > 16.5);
-        let gesture_window = if audio_active { 0.032 } else { 0.075 };
-        let gesture_ui_priority = slow_gpu
-            && audio_cushioned
-            && (insp_changed || cmd_changed)
-            && self.studio.host.inspector.is_ui_gesture_active()
-            && since_eval < gesture_window;
-        let ui_only = self.shown.is_some() && (max_occluded || gesture_ui_priority);
+        let ui_only = self.shown.is_some()
+            && self.studio.host.should_skip_3d_eval(
+                now,
+                suppressed,
+                &self.session,
+                &self.play,
+                insp_changed || cmd_changed,
+                user_changed,
+                self.studio.bridge_addr.is_some(),
+                audio_active,
+                audio_cushioned,
+                None,
+            );
         (insp_changed || cmd_changed, ui_only)
     }
 
@@ -326,6 +326,7 @@ impl Held {
         self.studio_sync_cursor();
         if action == InspectorAction::Consumed
             && self.studio.host.inspector.revision() == rev_before
+            && !self.studio.host.is_pen_dragging()
         {
             return true;
         }
@@ -336,22 +337,32 @@ impl Held {
         let win_w = self.last_view.0.round().max(1.0) as u32;
         let win_h = self.last_view.1.round().max(1.0) as u32;
         let spx = self.last_view.2.round().max(1.0) as u32;
-        let proto = ProtocolStatus::default();
-        let Some(action) = self.studio.host.handle_button(
+        let proto = self.studio_protocol_status();
+        let res = self.studio.host.handle_button(
             which,
             down,
             self.play.replaying(),
             win_w,
             win_h,
             spx,
+            self.play.output_size(),
+            clock(),
             &proto,
             &mut self.session,
             &mut self.play,
-        ) else {
-            return false;
-        };
+        );
         self.studio_sync_cursor();
-        self.studio_handle_action(action)
+        match res {
+            StudioButtonResult::PassThrough => false,
+            StudioButtonResult::Inspector(action) => self.studio_handle_action(action),
+            StudioButtonResult::PenFocusedStage
+            | StudioButtonResult::StageFocused(_)
+            | StudioButtonResult::StageToggledZoom(_) => {
+                self.blank_stage_sig = None;
+                self.play.wake();
+                true
+            }
+        }
     }
 
     pub(crate) fn studio_handle_wheel(&mut self, y: f32) -> bool {
@@ -400,7 +411,12 @@ impl Held {
         self.studio_sync_cursor();
         match result {
             StudioKeyResult::PassThrough => false,
-            StudioKeyResult::Consumed | StudioKeyResult::MountedChanged(_) => true,
+            StudioKeyResult::Consumed { .. }
+            | StudioKeyResult::MountedChanged(_)
+            | StudioKeyResult::StageChanged { .. } => {
+                self.blank_stage_sig = None;
+                true
+            }
             StudioKeyResult::CommandOutcome {
                 outcome,
                 from_console,
@@ -421,109 +437,63 @@ impl Held {
             .handle_typed_ime(typed, self.play.replaying(), &mut self.play)
     }
 
-    fn studio_handle_action(&mut self, action: InspectorAction) -> bool {
-        match action {
-            InspectorAction::PassThrough => false,
-            InspectorAction::Consumed => {
-                self.play.wake();
-                true
-            }
-            InspectorAction::SelectPreviewNode(node_opt) => {
-                let target = node_opt.and_then(|id| {
-                    self.session
-                        .graph()
-                        .and_then(|g| g.nodes.iter().find(|n| n.id.to_string() == id))
-                        .map(|n| n.id.clone())
-                });
-                self.play.set_preview_node(&mut self.session, target);
-                self.play.wake();
-                true
-            }
-            InspectorAction::CopyAttachCommand(cmd) => {
-                self.studio.pending_copy = c_string(&cmd);
-                self.studio
-                    .host
-                    .cmd
-                    .show_toast(format!("copied: {cmd}"), false);
-                self.play.wake();
-                true
-            }
-            InspectorAction::CopyText(text) => {
-                self.studio.pending_copy = c_string(&text);
-                self.studio
-                    .host
-                    .cmd
-                    .show_toast("copied to clipboard", false);
-                self.play.wake();
-                true
-            }
-            InspectorAction::ParamChanged { .. } => {
-                self.play.wake();
-                true
-            }
-            InspectorAction::ParamsReset(count) => {
-                self.studio
-                    .host
-                    .cmd
-                    .show_toast(format!("reset {count} param(s)"), false);
-                self.play.wake();
-                true
-            }
-            InspectorAction::CancelAgent => {
-                let active_u = active_universe_name(&self.session);
-                let cancelled = self
-                    .play
-                    .cancel_active_mentions_in_universe(None, active_u.as_deref());
-                self.studio
-                    .host
-                    .inspector
-                    .sync_mentions(self.play.attention().mentions());
-                let msg = if cancelled.is_empty() {
-                    "no active @agent task to stop".to_owned()
-                } else {
-                    format!("stopped {} task(s)", cancelled.len())
-                };
-                self.studio.host.cmd.show_toast(msg, false);
-                self.play.wake();
-                true
-            }
-            InspectorAction::ForkCapsule => {
-                self.studio_execute_command_outcome(CommandOutcome::ForkCapsule(None), false);
-                true
-            }
-            InspectorAction::StartServe(addr) => {
-                self.studio_execute_command_outcome(CommandOutcome::StartServe(addr), false);
-                true
-            }
-            InspectorAction::SubmitCommand(line) => {
-                let outcome = self.studio.host.submit_console_command(
-                    &line,
-                    &mut self.session,
-                    &mut self.play,
-                );
-                self.studio_execute_command_outcome(outcome, true);
-                true
-            }
-        }
-    }
-
-    fn studio_execute_command_outcome(&mut self, outcome: CommandOutcome, from_console: bool) {
-        match outcome {
-            CommandOutcome::Handled => {
-                self.stage_badge_tick = None;
-                if self.session.graph().is_some_and(|g| {
-                    g.nodes.len() > 1 || g.nodes.first().is_some_and(|n| n.id.0.as_str() != "void")
-                }) {
-                    self.play.set_stage_card(None);
-                }
+    fn studio_apply_effect(&mut self, effect: StudioEffect) {
+        match effect {
+            StudioEffect::None => {}
+            StudioEffect::Redraw { .. } => {
                 self.blank_stage_sig = None;
                 self.play.wake();
             }
-            CommandOutcome::Inspector(arg) => {
-                self.studio.host.apply_inspector_command(arg);
+            StudioEffect::CopyText { text, toast } => {
+                self.studio.pending_copy = c_string(&text);
+                self.studio.host.cmd.show_toast(toast, false);
                 self.play.wake();
             }
-            CommandOutcome::ProtocolJson(line) => {
+            StudioEffect::OpenPath { path, from_console } => {
+                let raw = path.to_string_lossy();
+                let trimmed = raw.trim();
+                self.studio.pending_action = c_string(&format!("open:{trimmed}"));
+                let msg = if trimmed.is_empty() {
+                    "opening file picker...".to_owned()
+                } else {
+                    format!("opening {trimmed}...")
+                };
+                self.studio
+                    .host
+                    .report_effect_info(msg, from_console, &mut self.play);
+            }
+            StudioEffect::ForkCapsule { name, from_console } => {
+                self.studio_fork_capsule(name.as_deref(), None, from_console);
+            }
+            StudioEffect::PackCapsule {
+                out,
+                key,
+                title,
+                from_console,
+            } => {
+                self.studio_pack_capsule(&out, &key, title.as_deref(), from_console);
+            }
+            StudioEffect::StartServe { from_console, .. } => {
+                let msg = if let Some(addr) = &self.studio.bridge_addr {
+                    let attach = format!("entelechy mcp --attach {addr}");
+                    self.studio.pending_copy = c_string(&attach);
+                    format!("MCP bridge active on {addr} · copied `{attach}`")
+                } else {
+                    "no MCP bridge connected; start serve.mjs with --mcp 7788 (or drive via player.call)"
+                        .to_owned()
+                };
+                self.studio
+                    .host
+                    .report_effect_info(msg, from_console, &mut self.play);
+            }
+            StudioEffect::AgentControl { from_console, .. } => {
+                self.studio.host.report_effect_info(
+                    "local --agent child processes require native entelechy-player; use player.call('attention', ...) from a web agent",
+                    from_console,
+                    &mut self.play,
+                );
+            }
+            StudioEffect::RunProtocolJson { line, from_console } => {
                 let started = clock();
                 let before = self
                     .session
@@ -545,160 +515,51 @@ impl Held {
                 );
                 self.session.act_for(before);
                 let ms = ((clock() - started) * 1000.0) as f32;
-                let ok = !response.contains("\"error\"");
-                if ok
-                    && matches!(
-                        json_str_field(&line, "op"),
-                        Some("compose" | "publish" | "universe")
-                    )
-                {
-                    self.play.set_stage_card(None);
-                    self.blank_stage_sig = None;
-                }
-                let summary: String = if response.chars().count() > 140 {
-                    let prefix: String = response.chars().take(137).collect();
-                    format!("{prefix}...")
-                } else {
-                    response
-                };
-                self.studio
-                    .host
-                    .inspector
-                    .push_protocol_event("json", "cmd", "", ok, &summary, ms);
-                if from_console {
-                    self.studio.host.inspector.push_console_line(
-                        if ok {
-                            ConsoleLineKind::Ok
-                        } else {
-                            ConsoleLineKind::Err
-                        },
-                        &summary,
-                    );
-                } else {
-                    self.studio.host.cmd.show_toast(summary, !ok);
-                }
-                self.play.wake();
-            }
-            CommandOutcome::AgentMention(mention) => {
-                let active_u = active_universe_name(&self.session);
-                let stroke_ids = if !mention.explicit_strokes.is_empty() {
-                    mention.explicit_strokes
-                } else {
-                    self.play
-                        .attention()
-                        .strokes()
-                        .iter()
-                        .filter(|s| s.matches_universe(active_u.as_deref()))
-                        .map(|s| s.id)
-                        .collect()
-                };
-                let rec = self.play.push_human_mention(
-                    &mention.target,
-                    &mention.text,
-                    stroke_ids,
-                    active_u,
+                self.studio.host.record_protocol_exchange(
+                    &line,
+                    &response,
+                    "cmd",
+                    ms,
+                    from_console,
+                    &self.session,
+                    &mut self.play,
                 );
-                self.studio
-                    .host
-                    .inspector
-                    .sync_mentions(self.play.attention().mentions());
-                if !from_console {
-                    self.studio.host.inspector.open_tab(InspectorTab::Session);
-                }
-                self.studio
-                    .host
-                    .cmd
-                    .show_toast(format!("queued @{} #{}", mention.target, rec.id), false);
-                self.play.wake();
+                self.blank_stage_sig = None;
             }
-            CommandOutcome::CancelAgent(scope) => {
-                let active_u = active_universe_name(&self.session);
-                let cancelled = match scope.as_deref() {
-                    Some(s) if s.eq_ignore_ascii_case("all") => {
-                        self.play.cancel_active_mentions(None)
-                    }
-                    Some(u) => self.play.cancel_active_mentions_in_universe(None, Some(u)),
-                    None => self
-                        .play
-                        .cancel_active_mentions_in_universe(None, active_u.as_deref()),
-                };
-                self.studio
-                    .host
-                    .inspector
-                    .sync_mentions(self.play.attention().mentions());
-                let msg = if cancelled.is_empty() {
-                    "no active @agent task to stop".to_owned()
-                } else {
-                    format!("stopped {} task(s)", cancelled.len())
-                };
-                self.studio.host.cmd.show_toast(msg, false);
-                self.play.wake();
-            }
-            CommandOutcome::OpenPath(path) => {
-                let raw = path.to_string_lossy();
-                let trimmed = raw.trim();
-                self.studio.pending_action = c_string(&format!("open:{trimmed}"));
-                let msg = if trimmed.is_empty() {
-                    "opening file picker...".to_owned()
-                } else {
-                    format!("opening {trimmed}...")
-                };
-                if from_console {
-                    self.studio
-                        .host
-                        .inspector
-                        .push_console_line(ConsoleLineKind::Info, &msg);
-                }
-                self.studio.host.cmd.show_toast(msg, false);
-                self.play.wake();
-            }
-            CommandOutcome::ForkCapsule(name) => {
-                self.studio_fork_capsule(name.as_deref(), None, from_console);
-            }
-            CommandOutcome::PackCapsule { out, key, title } => {
-                self.studio_pack_capsule(&out, &key, title.as_deref(), from_console);
-            }
-            CommandOutcome::StartServe(_) => {
-                let msg = if let Some(addr) = &self.studio.bridge_addr {
-                    let attach = format!("entelechy mcp --attach {addr}");
-                    self.studio.pending_copy = c_string(&attach);
-                    format!("MCP bridge active on {addr} · copied `{attach}`")
-                } else {
-                    "no MCP bridge connected; start serve.mjs with --mcp 7788 (or drive via player.call)"
-                        .to_owned()
-                };
-                if from_console {
-                    self.studio
-                        .host
-                        .inspector
-                        .push_console_line(ConsoleLineKind::Info, &msg);
-                }
-                self.studio.host.cmd.show_toast(msg, false);
-                self.play.wake();
-            }
-            CommandOutcome::AgentControl(_) => {
-                let msg = "local --agent child processes require native entelechy-player; use player.call('attention', ...) from a web agent";
-                if from_console {
-                    self.studio
-                        .host
-                        .inspector
-                        .push_console_line(ConsoleLineKind::Info, msg);
-                }
-                self.studio.host.cmd.show_toast(msg, false);
-                self.play.wake();
-            }
-            CommandOutcome::Quit => {
-                let msg = "browser tabs cannot self-close; close this tab or press Ctrl+W";
-                if from_console {
-                    self.studio
-                        .host
-                        .inspector
-                        .push_console_line(ConsoleLineKind::Info, msg);
-                }
-                self.studio.host.cmd.show_toast(msg, false);
-                self.play.wake();
+            StudioEffect::Quit { from_console } => {
+                self.studio.host.report_effect_info(
+                    "browser tabs cannot self-close; close this tab or press Ctrl+W",
+                    from_console,
+                    &mut self.play,
+                );
             }
         }
+    }
+
+    fn studio_handle_action(&mut self, action: InspectorAction) -> bool {
+        let proto = self.studio_protocol_status();
+        let Some(effect) = self.studio.host.dispatch_inspector_action(
+            action,
+            &mut self.session,
+            &mut self.play,
+            &proto,
+        ) else {
+            return false;
+        };
+        self.studio_apply_effect(effect);
+        true
+    }
+
+    fn studio_execute_command_outcome(&mut self, outcome: CommandOutcome, from_console: bool) {
+        let proto = self.studio_protocol_status();
+        let effect = self.studio.host.dispatch_command_outcome(
+            outcome,
+            from_console,
+            &mut self.session,
+            &mut self.play,
+            &proto,
+        );
+        self.studio_apply_effect(effect);
     }
 
     /// Forks the active signed PQ capsule in-place into a writable RAM overlay,
@@ -720,21 +581,12 @@ impl Held {
                 self.shown = None;
                 self.sound_fresh = false;
                 self.stage_frame = None;
-                self.stage_overlay = None;
-                self.stage_cells.clear();
-                self.stage_badge_labels.clear();
-                self.stage_badge_tick = None;
                 self.blank_stage_sig = None;
                 self.play.set_stage_card(None);
                 self.studio.host.on_scene_switch();
-                if from_console {
-                    self.studio
-                        .host
-                        .inspector
-                        .push_console_line(ConsoleLineKind::Ok, &msg);
-                }
-                self.studio.host.cmd.show_toast(msg, false);
-                self.play.wake();
+                self.studio
+                    .host
+                    .report_effect_result(Ok(msg), from_console, &mut self.play);
                 true
             }
             Err(err) => {
@@ -742,26 +594,18 @@ impl Held {
                 if missing_pkg {
                     self.studio.pending_action =
                         c_string(&format!("fork-need-packages:{}", name.unwrap_or("")));
-                    let msg = "loading packages for capsule fork...";
-                    if from_console {
-                        self.studio
-                            .host
-                            .inspector
-                            .push_console_line(ConsoleLineKind::Info, msg);
-                    }
-                    self.studio.host.cmd.show_toast(msg, false);
-                    self.play.wake();
+                    self.studio.host.report_effect_info(
+                        "loading packages for capsule fork...",
+                        from_console,
+                        &mut self.play,
+                    );
                     return false;
                 }
-                let msg = format!("fork failed: {err}");
-                if from_console {
-                    self.studio
-                        .host
-                        .inspector
-                        .push_console_line(ConsoleLineKind::Err, &msg);
-                }
-                self.studio.host.cmd.show_toast(msg, true);
-                self.play.wake();
+                self.studio.host.report_effect_result(
+                    Err(format!("fork failed: {err}")),
+                    from_console,
+                    &mut self.play,
+                );
                 false
             }
         }
@@ -826,25 +670,16 @@ impl Held {
             Ok((wire, msg)) => {
                 self.studio.pending_download = wire;
                 self.studio.pending_action = c_string(&format!("download:{filename}"));
-                if from_console {
-                    self.studio
-                        .host
-                        .inspector
-                        .push_console_line(ConsoleLineKind::Ok, &msg);
-                }
-                self.studio.host.cmd.show_toast(msg, false);
-                self.play.wake();
+                self.studio
+                    .host
+                    .report_effect_result(Ok(msg), from_console, &mut self.play);
             }
             Err(err) => {
-                let msg = format!("capsule pack failed: {err}");
-                if from_console {
-                    self.studio
-                        .host
-                        .inspector
-                        .push_console_line(ConsoleLineKind::Err, &msg);
-                }
-                self.studio.host.cmd.show_toast(msg, true);
-                self.play.wake();
+                self.studio.host.report_effect_result(
+                    Err(format!("capsule pack failed: {err}")),
+                    from_console,
+                    &mut self.play,
+                );
             }
         }
     }
@@ -858,57 +693,15 @@ impl Held {
         response_line: &str,
         elapsed_ms: f32,
     ) {
-        let op = json_str_field(request_line, "op").unwrap_or("request");
-        let ok = !response_line.contains("\"error\"");
-        let from = json_str_field(request_line, "agent").unwrap_or("mcp");
-        let silent_poll = op == "attention"
-            && ok
-            && !request_line.contains("\"reply\"")
-            && !request_line.contains("\"progress\"")
-            && !request_line.contains("\"mark\"")
-            && !request_line.contains("\"intent_status\"");
-        if !silent_poll {
-            let detail = json_str_field(request_line, "name")
-                .or_else(|| json_str_field(request_line, "node"))
-                .or_else(|| json_str_field(request_line, "kernel"))
-                .or_else(|| json_str_field(request_line, "action"))
-                .or_else(|| json_str_field(request_line, "output"))
-                .unwrap_or("");
-            let summary: String = if response_line.chars().count() > 140 {
-                let prefix: String = response_line.chars().take(137).collect();
-                format!("{prefix}...")
-            } else {
-                response_line.to_owned()
-            };
-            let active_u = active_universe_name(&self.session);
-            self.studio
-                .host
-                .inspector
-                .push_protocol_event_in(op, from, detail, ok, summary, elapsed_ms, active_u);
-        }
-        if ok {
-            if matches!(op, "compose" | "publish" | "universe") {
-                self.play.set_stage_card(None);
-            }
-            if op == "param"
-                && let Some(name) = json_str_field(request_line, "name")
-            {
-                self.studio.host.inspector.mark_param_touched(name);
-            }
-            if op == "publish"
-                && let Some(kid) = json_str_field(request_line, "kernel")
-                    .or_else(|| json_str_field(request_line, "id"))
-            {
-                self.studio.host.inspector.mark_kernel_touched(kid);
-            }
-            if op == "universe" {
-                self.stage_badge_tick = None;
-            }
-        }
-        self.studio
-            .host
-            .inspector
-            .sync_mentions(self.play.attention().mentions());
+        self.studio.host.record_protocol_exchange(
+            request_line,
+            response_line,
+            "mcp",
+            elapsed_ms,
+            false,
+            &self.session,
+            &mut self.play,
+        );
         self.blank_stage_sig = None;
     }
 }

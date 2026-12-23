@@ -1,66 +1,46 @@
-//! Command palette outcome execution and Inspector action routing.
+//! Thin native OS effect executor around the unified
+//! [`entelechy_studio::dispatch::StudioEffect`] dispatcher shared verbatim with
+//! WebAssembly / C ABI hosts (`entelechy-ffi`).
 
 use std::time::Instant;
 
+use entelechy_session::Clipboard;
+use entelechy_studio::dispatch::StudioEffect;
 use winit::event_loop::ActiveEventLoop;
 
 use super::{SystemClipboard, WindowHooks, WindowRunner};
 
 impl<H: WindowHooks> WindowRunner<H> {
-    fn cancel_active_agent_work(&mut self, scope: Option<&str>, from_console: bool) {
-        use crate::inspector::ConsoleLineKind;
-        let active_u = self.active_universe_name();
-        let cancelled = match scope {
-            Some(s) if s.eq_ignore_ascii_case("all") => self.play.cancel_active_mentions(None),
-            Some(u) => self.play.cancel_active_mentions_in_universe(None, Some(u)),
-            None => {
-                let local = self
-                    .play
-                    .cancel_active_mentions_in_universe(None, active_u.as_deref());
-                if local.is_empty() {
-                    self.play.cancel_active_mentions(None)
-                } else {
-                    local
-                }
-            }
-        };
-        self.studio
-            .inspector
-            .sync_mentions(self.play.attention().mentions());
-        let msg = if cancelled.is_empty() {
-            "no active @agent task to stop".to_owned()
-        } else {
-            let list = cancelled
-                .iter()
-                .map(|id| format!("#{id}"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("stopped {list}")
-        };
-        if from_console {
-            self.studio
-                .inspector
-                .push_console_line(ConsoleLineKind::Info, &msg);
-        }
-        self.studio.cmd.show_toast(msg, false);
-        self.request_ui_redraw();
-    }
-
-    pub(super) fn execute_command_outcome(
+    pub(super) fn apply_studio_effect(
         &mut self,
-        outcome: crate::cmd::CommandOutcome,
-        from_console: bool,
+        effect: StudioEffect,
         event_loop: &ActiveEventLoop,
     ) {
         use crate::inspector::ConsoleLineKind;
-        match outcome {
-            crate::cmd::CommandOutcome::Handled => {
-                self.stop_sound_worker();
-                self.stage_badge_tick = None;
-                self.update_title();
+        match effect {
+            StudioEffect::None => {}
+            StudioEffect::Redraw {
+                stop_audio,
+                refresh_stage,
+            } => {
+                if stop_audio {
+                    self.stop_sound_worker();
+                }
+                if refresh_stage {
+                    self.update_title();
+                }
+                self.say();
                 self.request_ui_redraw();
             }
-            crate::cmd::CommandOutcome::OpenPath(path) => {
+            StudioEffect::CopyText { text, toast } => {
+                let mut clip = SystemClipboard;
+                match clip.put(&text) {
+                    Ok(()) => self.studio.cmd.show_toast(toast, false),
+                    Err(err) => self.studio.cmd.show_toast(err, true),
+                }
+                self.request_ui_redraw();
+            }
+            StudioEffect::OpenPath { path, .. } => {
                 let view = self.view();
                 if self
                     .hooks
@@ -71,7 +51,7 @@ impl<H: WindowHooks> WindowRunner<H> {
                     self.say();
                 }
             }
-            crate::cmd::CommandOutcome::ForkCapsule(name) => {
+            StudioEffect::ForkCapsule { name, .. } => {
                 let view = self.view();
                 if self
                     .hooks
@@ -82,154 +62,47 @@ impl<H: WindowHooks> WindowRunner<H> {
                     self.say();
                 }
             }
-            crate::cmd::CommandOutcome::PackCapsule { out, key, title } => {
-                match self
-                    .hooks
-                    .pack_capsule(out, key, title, &mut self.session, &mut self.play)
-                {
-                    Ok(msg) => {
-                        if from_console {
-                            self.studio
-                                .inspector
-                                .push_console_line(ConsoleLineKind::Ok, &msg);
-                        }
-                        self.studio.cmd.show_toast(msg, false);
-                        self.say();
-                        self.request_ui_redraw();
-                    }
-                    Err(err) => {
-                        if from_console {
-                            self.studio
-                                .inspector
-                                .push_console_line(ConsoleLineKind::Err, &err);
-                        }
-                        self.studio.cmd.show_toast(err, true);
-                        self.say();
-                        self.request_ui_redraw();
-                    }
-                }
-            }
-            crate::cmd::CommandOutcome::StartServe(addr) => {
-                match self
-                    .hooks
-                    .start_serve(addr, &mut self.session, &mut self.play)
-                {
-                    Ok(msg) => {
-                        if from_console {
-                            self.studio
-                                .inspector
-                                .push_console_line(ConsoleLineKind::Ok, &msg);
-                        }
-                        self.studio.cmd.show_toast(msg, false);
-                        self.update_title();
-                        self.request_ui_redraw();
-                    }
-                    Err(err) => {
-                        if from_console {
-                            self.studio
-                                .inspector
-                                .push_console_line(ConsoleLineKind::Err, &err);
-                        }
-                        self.studio.cmd.show_toast(err, true);
-                        self.request_ui_redraw();
-                    }
-                }
-            }
-            crate::cmd::CommandOutcome::AgentMention(mention) => {
-                let active_u = self.active_universe_name();
-                let stroke_ids = if !mention.explicit_strokes.is_empty() {
-                    mention.explicit_strokes
-                } else {
-                    self.play
-                        .attention()
-                        .strokes()
-                        .iter()
-                        .filter(|s| s.matches_universe(active_u.as_deref()))
-                        .map(|s| s.id)
-                        .collect()
-                };
-                self.play.set_selected_node(
-                    self.studio
-                        .inspector
-                        .selected_graph_node()
-                        .map(str::to_owned),
-                );
-                let superseded = self
-                    .play
-                    .cancel_active_mentions_in_universe(Some(&mention.target), active_u.as_deref());
-                let rec = self.play.push_human_mention(
-                    &mention.target,
-                    &mention.text,
-                    stroke_ids,
-                    active_u,
-                );
+            StudioEffect::PackCapsule {
+                out,
+                key,
+                title,
+                from_console,
+            } => {
+                let res =
+                    self.hooks
+                        .pack_capsule(out, key, title, &mut self.session, &mut self.play);
                 self.studio
-                    .inspector
-                    .sync_mentions(self.play.attention().mentions());
-                if let Some(&prev_id) = superseded.last() {
-                    self.studio.cmd.show_toast(
-                        format!("interrupted #{prev_id} -> @{} #{}", mention.target, rec.id),
-                        false,
-                    );
-                }
-                if !from_console {
-                    self.studio
-                        .inspector
-                        .open_tab(crate::inspector::InspectorTab::Session);
-                }
-                let proto = self.hooks.protocol_status();
-                let online = self.play.online_agents();
-                if online.is_empty() && !proto.agent_running {
-                    let hint = if proto.serving {
-                        format!(
-                            "queued #{} · click [copy mcp] or attach any AI partner to reply",
-                            rec.id
-                        )
-                    } else {
-                        format!(
-                            "queued #{} · click [serve :7788] or start with --agent <cmd>",
-                            rec.id
-                        )
-                    };
-                    self.studio
-                        .inspector
-                        .push_console_line(ConsoleLineKind::Info, hint);
-                }
+                    .host
+                    .report_effect_result(res, from_console, &mut self.play);
+                self.say();
                 self.request_ui_redraw();
             }
-            crate::cmd::CommandOutcome::AgentControl(action) => {
-                match self
+            StudioEffect::StartServe { addr, from_console } => {
+                let res = self
                     .hooks
-                    .agent_control(&action, &mut self.session, &mut self.play)
-                {
-                    Ok(msg) => {
-                        if from_console {
-                            self.studio
-                                .inspector
-                                .push_console_line(ConsoleLineKind::Ok, &msg);
-                        }
-                        self.studio.cmd.show_toast(msg, false);
-                        self.request_ui_redraw();
-                    }
-                    Err(err) => {
-                        if from_console {
-                            self.studio
-                                .inspector
-                                .push_console_line(ConsoleLineKind::Err, &err);
-                        }
-                        self.studio.cmd.show_toast(err, true);
-                        self.request_ui_redraw();
-                    }
+                    .start_serve(addr, &mut self.session, &mut self.play);
+                let ok = res.is_ok();
+                self.studio
+                    .host
+                    .report_effect_result(res, from_console, &mut self.play);
+                if ok {
+                    self.update_title();
                 }
-            }
-            crate::cmd::CommandOutcome::CancelAgent(scope) => {
-                self.cancel_active_agent_work(scope.as_deref(), from_console);
-            }
-            crate::cmd::CommandOutcome::Inspector(arg) => {
-                self.studio.apply_inspector_command(arg);
                 self.request_ui_redraw();
             }
-            crate::cmd::CommandOutcome::ProtocolJson(line) => {
+            StudioEffect::AgentControl {
+                action,
+                from_console,
+            } => {
+                let res = self
+                    .hooks
+                    .agent_control(&action, &mut self.session, &mut self.play);
+                self.studio
+                    .host
+                    .report_effect_result(res, from_console, &mut self.play);
+                self.request_ui_redraw();
+            }
+            StudioEffect::RunProtocolJson { line, from_console } => {
                 let view = self.view();
                 let displayed = self.last_output;
                 let started = Instant::now();
@@ -262,22 +135,37 @@ impl<H: WindowHooks> WindowRunner<H> {
                         self.request_ui_redraw();
                     }
                     Err(err) => {
-                        if from_console {
-                            self.studio
-                                .inspector
-                                .push_console_line(ConsoleLineKind::Err, &err);
-                        } else {
-                            self.studio.cmd.show_toast(err, true);
-                        }
+                        self.studio.host.report_effect_result(
+                            Err(err),
+                            from_console,
+                            &mut self.play,
+                        );
                         self.request_ui_redraw();
                     }
                 }
             }
-            crate::cmd::CommandOutcome::Quit => {
+            StudioEffect::Quit { .. } => {
                 let _ = self.confirm();
                 event_loop.exit();
             }
         }
+    }
+
+    pub(super) fn execute_command_outcome(
+        &mut self,
+        outcome: crate::cmd::CommandOutcome,
+        from_console: bool,
+        event_loop: &ActiveEventLoop,
+    ) {
+        let proto = self.hooks.protocol_status();
+        let effect = self.studio.host.dispatch_command_outcome(
+            outcome,
+            from_console,
+            &mut self.session,
+            &mut self.play,
+            &proto,
+        );
+        self.apply_studio_effect(effect, event_loop);
     }
 
     pub(super) fn handle_inspector_action(
@@ -285,108 +173,16 @@ impl<H: WindowHooks> WindowRunner<H> {
         action: crate::inspector::InspectorAction,
         event_loop: &ActiveEventLoop,
     ) -> bool {
-        use crate::inspector::{ConsoleLineKind, InspectorAction};
-        use entelechy_session::Clipboard;
-        match action {
-            InspectorAction::PassThrough => false,
-            InspectorAction::Consumed => {
-                self.request_ui_redraw();
-                true
-            }
-            InspectorAction::SelectPreviewNode(node_opt) => {
-                let target = node_opt.and_then(|id| {
-                    self.session
-                        .graph()
-                        .and_then(|g| g.nodes.iter().find(|n| n.id.to_string() == id))
-                        .map(|n| n.id.clone())
-                });
-                self.play.set_preview_node(&mut self.session, target);
-                self.say();
-                self.request_ui_redraw();
-                true
-            }
-            InspectorAction::ForkCapsule => {
-                self.execute_command_outcome(
-                    crate::cmd::CommandOutcome::ForkCapsule(None),
-                    false,
-                    event_loop,
-                );
-                true
-            }
-            InspectorAction::StartServe(addr) => {
-                self.execute_command_outcome(
-                    crate::cmd::CommandOutcome::StartServe(addr),
-                    false,
-                    event_loop,
-                );
-                true
-            }
-            InspectorAction::CopyAttachCommand(cmd) => {
-                let mut clip = SystemClipboard;
-                match clip.put(&cmd) {
-                    Ok(()) => {
-                        self.studio.cmd.show_toast(format!("copied: {cmd}"), false);
-                    }
-                    Err(err) => {
-                        self.studio.cmd.show_toast(err, true);
-                    }
-                }
-                self.request_ui_redraw();
-                true
-            }
-            InspectorAction::CopyText(text) => {
-                let mut clip = SystemClipboard;
-                match clip.put(&text) {
-                    Ok(()) => {
-                        self.studio.cmd.show_toast("copied to clipboard", false);
-                    }
-                    Err(err) => {
-                        self.studio.cmd.show_toast(err, true);
-                    }
-                }
-                self.request_ui_redraw();
-                true
-            }
-            InspectorAction::ParamChanged { .. } => {
-                self.request_ui_redraw();
-                true
-            }
-            InspectorAction::ParamsReset(count) => {
-                self.studio
-                    .cmd
-                    .show_toast(format!("reset {count} param(s)"), false);
-                self.request_ui_redraw();
-                true
-            }
-            InspectorAction::CancelAgent => {
-                self.cancel_active_agent_work(None, false);
-                true
-            }
-            InspectorAction::SubmitCommand(line) => {
-                let global_cmd = crate::inspector::is_global_console_command(&line);
-                let cmd_universe = if global_cmd {
-                    None
-                } else {
-                    self.active_universe_name()
-                };
-                let exec =
-                    self.studio
-                        .cmd
-                        .execute_for_console(&line, &mut self.session, &mut self.play);
-                for (text, is_err) in exec.lines {
-                    self.studio.inspector.push_console_line_in(
-                        if is_err {
-                            ConsoleLineKind::Err
-                        } else {
-                            ConsoleLineKind::Info
-                        },
-                        text,
-                        cmd_universe.clone(),
-                    );
-                }
-                self.execute_command_outcome(exec.outcome, true, event_loop);
-                true
-            }
-        }
+        let proto = self.hooks.protocol_status();
+        let Some(effect) = self.studio.host.dispatch_inspector_action(
+            action,
+            &mut self.session,
+            &mut self.play,
+            &proto,
+        ) else {
+            return false;
+        };
+        self.apply_studio_effect(effect, event_loop);
+        true
     }
 }

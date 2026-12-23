@@ -142,19 +142,6 @@ unsafe fn enter<'a>(session: *const EntelechySession) -> Option<Entered<'a>> {
     Some(Entered(session))
 }
 
-/// Cache key for the alpha-keyed Multiverse Stage HUD overlay panel.
-#[cfg(feature = "full")]
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct StageOverlayKey {
-    width: u32,
-    height: u32,
-    scale: u32,
-    tiles: Vec<(entelechy_session::play::Placement, String, bool, bool)>,
-    footer: String,
-    insp_rev: u64,
-    cmd_rev: u64,
-}
-
 /// A running scene and the buffers its answers live in.
 struct Held {
     session: Session,
@@ -213,33 +200,6 @@ struct Held {
     /// Last evaluated Multiverse Stage frame while `session.stage_is_active()`.
     #[cfg(feature = "full")]
     stage_frame: Option<entelechy_session::StageFrame>,
-    /// Cached alpha-keyed Multiverse Stage HUD overlay panel.
-    #[cfg(feature = "full")]
-    stage_overlay: Option<(StageOverlayKey, entelechy_session::play::hud::Panel)>,
-    /// Monotonic revision bumped whenever `stage_overlay` pixels change so
-    /// WebGPU presentation skips per-frame full-window pixel hashing.
-    #[cfg(feature = "full")]
-    stage_overlay_rev: u64,
-    /// Last time (seconds from `clock()`) stage badge milliseconds refreshed (1 Hz).
-    #[cfg(feature = "full")]
-    stage_badge_tick: Option<f64>,
-    /// Cached per-tile badge labels matching `stage_badge_tick`.
-    #[cfg(feature = "full")]
-    stage_badge_labels: Vec<String>,
-    /// Active Multiverse Stage tile geometry `(cell, letterboxed_image, branch, output_size)`.
-    #[cfg(feature = "full")]
-    stage_cells: Vec<(
-        entelechy_session::play::Placement,
-        entelechy_session::play::Placement,
-        String,
-        (u32, u32),
-    )>,
-    /// Last tile click `(tile_index, clock_s)` for double-click fullscreen toggle.
-    #[cfg(feature = "full")]
-    last_stage_click: Option<(usize, f64)>,
-    /// Last raw canvas cursor position in physical pixels (for Multiverse Stage hit-testing).
-    #[cfg(feature = "full")]
-    stage_cursor: (f32, f32),
     /// Last `(width, height, scale)` seen by `entelechy_play_frame`.
     #[cfg(feature = "full")]
     last_view: (f32, f32, f32),
@@ -247,7 +207,8 @@ struct Held {
     /// empty/loading stage card so idle empty stages settle at 0 Hz.
     #[cfg(feature = "full")]
     blank_stage_sig: Option<(u32, u32, u64, u64, u64)>,
-    /// Optional embedded hardware-independent Rust Studio UI (`CAPSULE | GRAPH | DEBUG | SESSION`).
+    /// Optional embedded hardware-independent Rust Studio UI (`CAPSULE | GRAPH | DEBUG | SESSION`)
+    /// + unified Multiverse Stage compositor (`StudioHost::stage`).
     #[cfg(feature = "full")]
     studio: studio::StudioHost,
 }
@@ -577,10 +538,8 @@ impl Held {
         if !any_resident {
             return Ok(None);
         }
-        let overlay = self
-            .stage_overlay
-            .as_ref()
-            .map(|(_, p)| entelechy_gpu::present::Overlay {
+        let overlay = self.studio.host.stage.overlay_panel().map(|(p, rev)| {
+            entelechy_gpu::present::Overlay {
                 pixels: &p.pixels,
                 width: p.width,
                 height: p.height,
@@ -588,9 +547,10 @@ impl Held {
                 origin: Some((0, 0)),
                 keyed: true,
                 reticle: None,
-                revision: Some(self.stage_overlay_rev),
+                revision: Some(rev),
                 dirty_rows: None,
-            });
+            }
+        });
         let display = self.display.as_ref().expect("display present");
         let (_, presenter) = self.presenter.as_mut().expect("just made");
         match display.present_tiles(presenter, &gpu_tiles, window_width, window_height, overlay)? {
@@ -816,20 +776,6 @@ fn new_session(
             save_bytes: Vec::new(),
             #[cfg(feature = "full")]
             stage_frame: None,
-            #[cfg(feature = "full")]
-            stage_overlay: None,
-            #[cfg(feature = "full")]
-            stage_overlay_rev: 0,
-            #[cfg(feature = "full")]
-            stage_badge_tick: None,
-            #[cfg(feature = "full")]
-            stage_badge_labels: Vec::new(),
-            #[cfg(feature = "full")]
-            stage_cells: Vec::new(),
-            #[cfg(feature = "full")]
-            last_stage_click: None,
-            #[cfg(feature = "full")]
-            stage_cursor: (0.0, 0.0),
             #[cfg(feature = "full")]
             last_view: (0.0, 0.0, 1.0),
             #[cfg(feature = "full")]

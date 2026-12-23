@@ -6,9 +6,9 @@
 //! 3D-occlusion viewport throttling, keyboard shortcut routing, and `:inspector`
 //! command execution — eliminating duplicate host glue across desktop and web.
 
-use entelechy_session::Session;
 use entelechy_session::play::attention::PenColor;
 use entelechy_session::play::{self, Placement, Play, View, hud};
+use entelechy_session::{Session, StageFrame};
 
 use crate::cmd::{CommandOutcome, CommandPalette};
 use crate::graph_canvas::GraphLayoutMode;
@@ -17,6 +17,7 @@ use crate::inspector::{
     InspectorFrameInfo, InspectorMouseButton, InspectorTab, ProtocolStatus,
     is_global_console_command,
 };
+use crate::stage::{StageClickOutcome, StageComposer};
 use crate::theme::InspectorTheme;
 
 /// Minimal 1×1 black scene opened by Native Rust Player and Web Player when
@@ -128,16 +129,39 @@ pub struct ResolvedOverlay<'a> {
     pub dirty_rows: Option<(u32, u32)>,
 }
 
+/// Outcome returned by [`StudioHost::handle_button`] for the platform shell.
+#[derive(Debug, PartialEq)]
+pub enum StudioButtonResult {
+    /// Button was not consumed by Studio, Atom Pen, or Multiverse Stage tiles.
+    PassThrough,
+    /// Studio Inspector / Command Palette / Atom Pen handled the button.
+    Inspector(InspectorAction),
+    /// Atom Pen started drawing on an unfocused Multiverse Stage tile and focused it.
+    PenFocusedStage,
+    /// Single-click switched Multiverse Stage focus to tile `index`.
+    StageFocused(usize),
+    /// Double-click toggled Multiverse Stage fullscreen zoom on tile `index`.
+    StageToggledZoom(usize),
+}
+
 /// Outcome returned by [`StudioHost::handle_key_ext`] for the platform shell
 /// (Native `winit` or Web C ABI) to execute host-specific effects.
 #[derive(Debug)]
 pub enum StudioKeyResult {
-    /// Key was not consumed by Studio; forward it to the running scene.
+    /// Key was not consumed by Studio, Atom Pen, or Multiverse Stage hotkeys.
     PassThrough,
-    /// Key was handled completely inside Studio.
-    Consumed,
+    /// Key was handled completely inside Studio or Atom Pen.
+    Consumed {
+        /// Whether the host should release any active OS/browser pointer lock.
+        release_pointer: bool,
+    },
     /// `Shift+F12` mounted (`true`) or unmounted (`false`) Studio at runtime.
     MountedChanged(bool),
+    /// Multiverse Stage hotkey (`F2`/`F3`/`PageUp`/`PageDown`/`Ctrl+1..9`) mutated stage state.
+    StageChanged {
+        /// Whether background audio workers should flush/stop (focus or zoom changed).
+        stop_audio: bool,
+    },
     /// The Command Palette or `SESSION` console produced a [`CommandOutcome`].
     CommandOutcome {
         /// Parsed command outcome.
@@ -220,6 +244,8 @@ pub struct StudioHost {
     pub inspector: Inspector,
     /// Tmux/Vim-style `:` Command Palette + toast bar.
     pub cmd: CommandPalette,
+    /// Unified Multiverse Stage compositor (tile badges, clipped pen strokes, Studio overlay).
+    pub stage: StageComposer,
     cmd_overlay: Option<(CmdOverlayKey, hud::Panel)>,
     inspector_overlay: Option<(InspectorOverlayKey, hud::Panel)>,
     inspector_prev_pixels: Vec<u32>,
@@ -254,6 +280,7 @@ impl StudioHost {
             mounted,
             inspector: Inspector::default(),
             cmd: CommandPalette::default(),
+            stage: StageComposer::new(),
             cmd_overlay: None,
             inspector_overlay: None,
             inspector_prev_pixels: Vec::new(),
@@ -348,6 +375,46 @@ impl StudioHost {
         self.frozen_resize_dims = None;
     }
 
+    /// Whether an Atom Pen stroke is currently being dragged.
+    #[inline]
+    pub fn is_pen_dragging(&self) -> bool {
+        self.pen_drag.is_some()
+    }
+
+    /// Evaluates every staged Multiverse universe and builds the cached stage
+    /// HUD + clipped Atom Pen + Studio composite overlay in one shared pass.
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_stage_frame(
+        &mut self,
+        session: &mut Session,
+        play: &mut Play,
+        view: View,
+        win_w: u32,
+        win_h: u32,
+        scale_px: u32,
+        now_s: f64,
+        suppressed: bool,
+        proto: ProtocolStatus,
+        backend_label: &str,
+    ) -> StageFrame {
+        let mut stage = std::mem::take(&mut self.stage);
+        let frame = stage.evaluate_and_compose(
+            session,
+            play,
+            self,
+            view,
+            win_w,
+            win_h,
+            scale_px,
+            now_s,
+            suppressed,
+            proto,
+            backend_label,
+        );
+        self.stage = stage;
+        frame
+    }
+
     /// Mounts or unmounts Studio cleanly, clearing transient overlays and drags
     /// when unmounted. Returns `true` if mount state changed.
     pub fn set_mounted(&mut self, mounted: bool, session: &mut Session, play: &mut Play) -> bool {
@@ -355,6 +422,7 @@ impl StudioHost {
             return false;
         }
         self.mounted = mounted;
+        self.stage.clear_overlay();
         if !mounted {
             self.cmd.close();
             self.inspector.cancel_drags();
@@ -386,6 +454,7 @@ impl StudioHost {
         self.pen_drag = None;
         self.frozen_resize_dims = None;
         self.last_mentions_rev = u64::MAX;
+        self.stage.clear();
         self.inspector.on_scene_switch();
     }
 
@@ -418,6 +487,7 @@ impl StudioHost {
         self.inspector_prev_dims = (0, 0);
         self.inspector_dirty_rows = None;
         self.pen_overlay = None;
+        self.stage.clear_overlay();
     }
 
     /// Releases any active drags / modifiers (e.g. on focus loss).
@@ -529,6 +599,14 @@ impl StudioHost {
         self.pen_overlay
             .as_ref()
             .map(|(_, p)| (p, self.pen_overlay_rev))
+    }
+
+    /// Whether the cached pen overlay currently displays an animated mark label.
+    #[inline]
+    pub fn pen_has_mark_label(&self) -> bool {
+        self.pen_overlay
+            .as_ref()
+            .is_some_and(|(k, _)| k.mark_label.is_some())
     }
 
     /// Clears the composited pen overlay (e.g. when toggling Studio mount).
@@ -1243,8 +1321,8 @@ impl StudioHost {
     }
 
     /// Routes pointer movement through Atom Pen / Command Palette / Inspector.
-    /// Returns `Some(action)` if Studio handled or evaluated the event, or
-    /// `None` if Studio is inactive.
+    /// Returns `Some(action)` if Studio or Atom Pen handled or evaluated the
+    /// event, or `None` when suppressed.
     pub fn handle_pointer(
         &mut self,
         x: f32,
@@ -1254,7 +1332,7 @@ impl StudioHost {
         play: &mut Play,
     ) -> Option<InspectorAction> {
         self.cursor_pos = (f64::from(x), f64::from(y));
-        if !self.is_active(suppressed) {
+        if suppressed {
             return None;
         }
         if let Some((place, out_size)) = self.pen_drag {
@@ -1269,21 +1347,30 @@ impl StudioHost {
             play.pen_move_at(pt);
             return Some(InspectorAction::Consumed);
         }
-        if self.cmd.is_open() {
+        if self.is_active(suppressed) {
+            if self.cmd.is_open() {
+                return Some(InspectorAction::Consumed);
+            }
+            let action = self.inspector.on_cursor_moved(
+                f64::from(x),
+                f64::from(y),
+                self.modifiers.0,
+                session,
+            );
+            self.sync_cursor_hint();
+            if action != InspectorAction::PassThrough {
+                return Some(action);
+            }
+        }
+        if play.pen_active() {
             return Some(InspectorAction::Consumed);
         }
-        let action =
-            self.inspector
-                .on_cursor_moved(f64::from(x), f64::from(y), self.modifiers.0, session);
-        self.sync_cursor_hint();
-        if action == InspectorAction::PassThrough && play.pen_active() {
-            return Some(InspectorAction::Consumed);
-        }
-        Some(action)
+        Some(InspectorAction::PassThrough)
     }
 
-    /// Routes a mouse button press/release through Command Palette, Atom Pen,
-    /// dock-resize freezing, and Inspector.
+    /// Routes a mouse button press/release through Command Palette, Inspector,
+    /// dock-resize freezing, Atom Pen (single-universe & Multiverse tiles), and
+    /// Multiverse Stage tile focus/double-click zoom.
     #[allow(clippy::too_many_arguments)]
     pub fn handle_button(
         &mut self,
@@ -1293,23 +1380,26 @@ impl StudioHost {
         win_w: u32,
         win_h: u32,
         scale_px: u32,
+        fallback_size: (u32, u32),
+        now_s: f64,
         proto: &ProtocolStatus,
         session: &mut Session,
         play: &mut Play,
-    ) -> Option<InspectorAction> {
-        if !self.is_active(suppressed) {
-            return None;
+    ) -> StudioButtonResult {
+        if suppressed {
+            return StudioButtonResult::PassThrough;
         }
-        if down && self.cmd.is_open() {
+        let active = self.is_active(suppressed);
+        if active && down && self.cmd.is_open() {
             self.cmd.close();
             play.wake();
-            return Some(InspectorAction::Consumed);
+            return StudioButtonResult::Inspector(InspectorAction::Consumed);
         }
         if !down && which == 0 && self.pen_drag.take().is_some() {
             let _ = play.pen_end();
-            return Some(InspectorAction::Consumed);
+            return StudioButtonResult::Inspector(InspectorAction::Consumed);
         }
-        if self.pen_drag.is_none() {
+        if active && self.pen_drag.is_none() {
             let was_resizing = self.inspector.is_resizing_dock();
             let pre_resize_dims = if !was_resizing && down {
                 let vp = self.scene_viewport(suppressed, win_w, win_h, scale_px);
@@ -1343,15 +1433,31 @@ impl StudioHost {
             }
             self.sync_cursor_hint();
             if action != InspectorAction::PassThrough {
-                return Some(action);
+                return StudioButtonResult::Inspector(action);
             }
         }
         if play.pen_active() {
             match (which, down) {
                 (0, true) => {
-                    let sz = play.output_size();
-                    let place = play.placement();
-                    if place.width > 0 && place.height > 0 {
+                    let target = if let Some(hit) = self.stage.pen_target_at(
+                        self.cursor_pos.0,
+                        self.cursor_pos.1,
+                        session,
+                        fallback_size,
+                    ) {
+                        Some((hit.image, hit.size, hit.universe, hit.focus_changed))
+                    } else {
+                        let sz = if fallback_size != (0, 0) {
+                            fallback_size
+                        } else {
+                            play.output_size()
+                        };
+                        Some((play.placement(), sz, active_universe_name(session), false))
+                    };
+                    if let Some((place, sz, u, focus_changed)) = target
+                        && place.width > 0
+                        && place.height > 0
+                    {
                         let [ox, oy] = play::to_output(
                             &place,
                             self.cursor_pos.0 as f32,
@@ -1361,21 +1467,40 @@ impl StudioHost {
                         );
                         let pt = play::attention::AttentionPoint::from_output(ox, oy, sz, true);
                         self.pen_drag = Some((place, sz));
-                        let u = active_universe_name(session);
                         play.pen_begin_at(pt, u);
+                        if focus_changed {
+                            return StudioButtonResult::PenFocusedStage;
+                        }
                     }
                 }
                 (1, true) => {
                     let u = active_universe_name(session);
-                    if play.pen_undo(u.as_deref()) {
+                    if play.pen_undo(u.as_deref()) && active {
                         self.cmd.show_toast("pen: undone latest stroke", false);
                     }
                 }
                 _ => {}
             }
-            return Some(InspectorAction::Consumed);
+            return StudioButtonResult::Inspector(InspectorAction::Consumed);
         }
-        Some(InspectorAction::PassThrough)
+        if down && which == 0 {
+            match self.stage.handle_tile_click(
+                self.cursor_pos.0,
+                self.cursor_pos.1,
+                now_s,
+                session,
+                play,
+            ) {
+                StageClickOutcome::Focused(idx) => {
+                    return StudioButtonResult::StageFocused(idx);
+                }
+                StageClickOutcome::ToggledZoom(idx) => {
+                    return StudioButtonResult::StageToggledZoom(idx);
+                }
+                StageClickOutcome::NotHit | StageClickOutcome::FocusedAlready(_) => {}
+            }
+        }
+        StudioButtonResult::PassThrough
     }
 
     /// Routes mouse wheel scrolling through Command Palette / Inspector / Pen.
@@ -1386,38 +1511,45 @@ impl StudioHost {
         session: &mut Session,
         play: &Play,
     ) -> Option<InspectorAction> {
-        if !self.is_active(suppressed) {
+        if suppressed {
             return None;
         }
-        if self.cmd.is_open() {
+        if self.is_active(suppressed) {
+            if self.cmd.is_open() {
+                return Some(InspectorAction::Consumed);
+            }
+            let action = self.inspector.on_wheel(
+                self.cursor_pos.0,
+                self.cursor_pos.1,
+                y,
+                self.modifiers.0,
+                session,
+            );
+            if action != InspectorAction::PassThrough {
+                return Some(action);
+            }
+        }
+        if play.pen_active() {
             return Some(InspectorAction::Consumed);
         }
-        let action = self.inspector.on_wheel(
-            self.cursor_pos.0,
-            self.cursor_pos.1,
-            y,
-            self.modifiers.0,
-            session,
-        );
-        if action == InspectorAction::PassThrough && play.pen_active() {
-            return Some(InspectorAction::Consumed);
-        }
-        Some(action)
+        Some(InspectorAction::PassThrough)
     }
 
-    /// Routes IME committed text through Command Palette or Inspector.
+    /// Routes IME committed text through Command Palette, Inspector, or Atom Pen.
     pub fn handle_typed_ime(&mut self, typed: &str, suppressed: bool, play: &mut Play) -> bool {
-        if !self.is_active(suppressed) {
+        if suppressed {
             return false;
         }
-        if self.cmd.is_open() {
-            self.cmd.insert_text(typed);
-            play.wake();
-            return true;
-        }
-        if self.inspector.insert_ime_text(typed) {
-            play.wake();
-            return true;
+        if self.is_active(suppressed) {
+            if self.cmd.is_open() {
+                self.cmd.insert_text(typed);
+                play.wake();
+                return true;
+            }
+            if self.inspector.insert_ime_text(typed) {
+                play.wake();
+                return true;
+            }
         }
         play.pen_active()
     }
@@ -1425,7 +1557,8 @@ impl StudioHost {
     /// Unified keyboard router shared by Native Rust Player and Web Player:
     /// handles `Shift+F12`, `F12`/`Ctrl+\`, `F10`, `F1`/`Ctrl+K`/`Ctrl+P`,
     /// `Ctrl+F`, Command Palette keys, Inspector keyboard focus, `F4` Atom Pen
-    /// + pen hotkeys, and `:` to open the Command Palette.
+    /// and pen hotkeys, `:` Command Palette open, and Multiverse Stage hotkeys
+    /// (`F2`, `F3`, `PageUp`/`PageDown`/`Ctrl+[`/`Ctrl+]`, `Ctrl+1..9`).
     #[allow(clippy::too_many_arguments)]
     pub fn handle_key_ext(
         &mut self,
@@ -1446,8 +1579,12 @@ impl StudioHost {
         play.modifiers(shift, ctrl, alt, meta);
         let shortcut = ctrl || meta;
 
+        if suppressed {
+            return StudioKeyResult::PassThrough;
+        }
+
         // `Shift+F12`: mount or unmount the entire Studio UI layer cleanly.
-        if !suppressed && down && !repeat && shift && name == "F12" {
+        if down && !repeat && shift && name == "F12" {
             let next = !self.mounted;
             self.set_mounted(next, session, play);
             if next {
@@ -1458,110 +1595,130 @@ impl StudioHost {
             return StudioKeyResult::MountedChanged(next);
         }
 
-        if !self.is_active(suppressed) {
-            return StudioKeyResult::PassThrough;
-        }
+        let active = self.is_active(suppressed);
 
-        // Toggle Studio Inspector drawer (`F12` or `Ctrl/Cmd+\`).
-        if down && !repeat && (name == "F12" || (shortcut && name == "\\")) {
-            if !self.inspector.is_open() {
-                play.release_all();
+        if active {
+            // Toggle Studio Inspector drawer (`F12` or `Ctrl/Cmd+\`).
+            if down && !repeat && (name == "F12" || (shortcut && name == "\\")) {
+                let opening = !self.inspector.is_open();
+                if opening {
+                    play.release_all();
+                }
+                self.inspector.toggle();
+                play.wake();
+                return StudioKeyResult::Consumed {
+                    release_pointer: opening,
+                };
             }
-            self.inspector.toggle();
-            play.wake();
-            return StudioKeyResult::Consumed;
-        }
 
-        // `F10`: open/toggle `DEBUG` tab inside Studio.
-        if down && !repeat && name == "F10" {
-            if !self.inspector.is_open() {
-                play.release_all();
+            // `F10`: open/toggle `DEBUG` tab inside Studio.
+            if down && !repeat && name == "F10" {
+                let opening = !self.inspector.is_open();
+                if opening {
+                    play.release_all();
+                }
+                self.inspector.toggle_tab(InspectorTab::Debug);
+                play.wake();
+                return StudioKeyResult::Consumed {
+                    release_pointer: opening,
+                };
             }
-            self.inspector.toggle_tab(InspectorTab::Debug);
-            play.wake();
-            return StudioKeyResult::Consumed;
-        }
 
-        // `F1` / `Ctrl/Cmd+K` / `Ctrl/Cmd+P`: open/toggle `SESSION` console tab.
-        if down
-            && !repeat
-            && (name == "F1"
-                || (shortcut && (name.eq_ignore_ascii_case("k") || name.eq_ignore_ascii_case("p"))))
-        {
+            // `F1` / `Ctrl/Cmd+K` / `Ctrl/Cmd+P`: open/toggle `SESSION` console tab.
+            if down
+                && !repeat
+                && (name == "F1"
+                    || (shortcut
+                        && (name.eq_ignore_ascii_case("k") || name.eq_ignore_ascii_case("p"))))
+            {
+                if self.cmd.is_open() {
+                    self.cmd.close();
+                }
+                let opening = !self.inspector.is_open();
+                if opening {
+                    play.release_all();
+                }
+                self.inspector.toggle_tab(InspectorTab::Session);
+                play.wake();
+                return StudioKeyResult::Consumed {
+                    release_pointer: opening,
+                };
+            }
+
+            // `Ctrl/Cmd+F`: contextual Studio Search bar across CAPSULE/GRAPH/DEBUG/SESSION.
+            if down && !repeat && shortcut && name.eq_ignore_ascii_case("f") {
+                if self.cmd.is_open() {
+                    self.cmd.close();
+                }
+                let opening = !self.inspector.is_open();
+                if opening {
+                    play.release_all();
+                }
+                self.inspector.open_search();
+                play.wake();
+                return StudioKeyResult::Consumed {
+                    release_pointer: opening,
+                };
+            }
+
+            // Command Palette exclusive focus.
             if self.cmd.is_open() {
-                self.cmd.close();
-            }
-            if !self.inspector.is_open() {
-                play.release_all();
-            }
-            self.inspector.toggle_tab(InspectorTab::Session);
-            play.wake();
-            return StudioKeyResult::Consumed;
-        }
-
-        // `Ctrl/Cmd+F`: contextual Studio Search bar across CAPSULE/GRAPH/DEBUG/SESSION.
-        if down && !repeat && shortcut && name.eq_ignore_ascii_case("f") {
-            if self.cmd.is_open() {
-                self.cmd.close();
-            }
-            if !self.inspector.is_open() {
-                play.release_all();
-            }
-            self.inspector.open_search();
-            play.wake();
-            return StudioKeyResult::Consumed;
-        }
-
-        // Command Palette exclusive focus.
-        if self.cmd.is_open() {
-            if !down {
-                return StudioKeyResult::Consumed;
-            }
-            match name {
-                "Escape" => self.cmd.close(),
-                "Enter" => {
-                    let outcome = self.cmd.submit(session, play);
-                    play.wake();
-                    return StudioKeyResult::CommandOutcome {
-                        outcome,
-                        from_console: false,
+                if !down {
+                    return StudioKeyResult::Consumed {
+                        release_pointer: false,
                     };
                 }
-                "Tab" => self.cmd.complete(session),
-                "Backspace" => self.cmd.backspace(),
-                "Delete" => self.cmd.delete(),
-                "ArrowLeft" => self.cmd.move_left(),
-                "ArrowRight" => self.cmd.move_right(),
-                "Home" => self.cmd.move_home(),
-                "End" => self.cmd.move_end(),
-                "ArrowUp" => self.cmd.move_up(session),
-                "ArrowDown" => self.cmd.move_down(session),
-                _ if shortcut && name.eq_ignore_ascii_case("u") => self.cmd.clear_input(),
-                _ if !shortcut => {
-                    if let Some(t) = typed {
-                        self.cmd.insert_text(t);
+                match name {
+                    "Escape" => self.cmd.close(),
+                    "Enter" => {
+                        let outcome = self.cmd.submit(session, play);
+                        play.wake();
+                        return StudioKeyResult::CommandOutcome {
+                            outcome,
+                            from_console: false,
+                        };
                     }
+                    "Tab" => self.cmd.complete(session),
+                    "Backspace" => self.cmd.backspace(),
+                    "Delete" => self.cmd.delete(),
+                    "ArrowLeft" => self.cmd.move_left(),
+                    "ArrowRight" => self.cmd.move_right(),
+                    "Home" => self.cmd.move_home(),
+                    "End" => self.cmd.move_end(),
+                    "ArrowUp" => self.cmd.move_up(session),
+                    "ArrowDown" => self.cmd.move_down(session),
+                    _ if shortcut && name.eq_ignore_ascii_case("u") => self.cmd.clear_input(),
+                    _ if !shortcut => {
+                        if let Some(t) = typed {
+                            self.cmd.insert_text(t);
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
+                play.wake();
+                return StudioKeyResult::Consumed {
+                    release_pointer: false,
+                };
             }
-            play.wake();
-            return StudioKeyResult::Consumed;
-        }
 
-        // Inspector keyboard focus (Search, Session console, inline param edit).
-        if self.inspector.wants_keyboard() {
-            if !down {
-                return StudioKeyResult::Consumed;
+            // Inspector keyboard focus (Search, Session console, inline param edit).
+            if self.inspector.wants_keyboard() {
+                if !down {
+                    return StudioKeyResult::Consumed {
+                        release_pointer: false,
+                    };
+                }
+                let action = self
+                    .inspector
+                    .on_key_ext(name, typed, shortcut, shift, session, &self.cmd, paste);
+                play.wake();
+                return StudioKeyResult::InspectorAction(action);
             }
-            let action = self
-                .inspector
-                .on_key_ext(name, typed, shortcut, shift, session, &self.cmd, paste);
-            play.wake();
-            return StudioKeyResult::InspectorAction(action);
         }
 
         // Native Atom Pen (`F4` toggle, `Shift+F4` clear).
         if down && !repeat && name == "F4" {
+            let mut release_pointer = false;
             if shift {
                 let u = active_universe_name(session);
                 let mut cleared = play.pen_clear(u.as_deref());
@@ -1574,57 +1731,82 @@ impl StudioHost {
                 } else {
                     format!("pen: cleared {cleared} stroke(s)")
                 };
-                self.cmd.show_toast(msg, false);
+                if active {
+                    self.cmd.show_toast(msg, false);
+                }
             } else {
                 let on = play.toggle_pen();
                 self.pen_drag = None;
                 if on {
+                    release_pointer = true;
                     play.release_all();
-                    self.cmd.show_toast(
-                        format!(
-                            "pen on · {} · drag circle · c color · z undo · x clear · f4/esc exit",
-                            play.pen_color().as_str()
-                        ),
-                        false,
-                    );
-                } else {
-                    self.cmd.show_toast("pen off", false);
+                    if active {
+                        self.cmd.show_toast(
+                            format!(
+                                "pen on · {} · drag circle · @ ask ai · c color · z undo · x clear · f4/esc exit",
+                                play.pen_color().as_str()
+                            ),
+                            false,
+                        );
+                    }
+                } else if active {
+                    let count = play.attention().strokes().len();
+                    let msg = if count > 0 {
+                        format!("pen off · {count} stroke(s) kept · shift+f4 clear")
+                    } else {
+                        "pen off".to_owned()
+                    };
+                    self.cmd.show_toast(msg, false);
                 }
             }
             self.sync_cursor_hint();
             play.wake();
-            return StudioKeyResult::Consumed;
+            return StudioKeyResult::Consumed { release_pointer };
         }
 
         // Atom Pen active hotkeys.
         if play.pen_active() {
-            let allow_through = matches!(name, "F2" | "F3" | "F5" | "F6" | "F7" | "F8" | "F9")
-                || (shortcut && !name.eq_ignore_ascii_case("z"));
+            let allow_through = matches!(
+                name,
+                "F2" | "F3" | "F5" | "F6" | "F7" | "F8" | "F9" | "F10" | "PageUp" | "PageDown"
+            ) || (shortcut && !name.eq_ignore_ascii_case("z"));
             if !allow_through {
                 if down && !repeat {
                     match name {
                         "Escape" => {
                             self.pen_drag = None;
                             play.set_pen_active(false);
-                            self.cmd.show_toast("pen off", false);
+                            if active {
+                                let count = play.attention().strokes().len();
+                                let msg = if count > 0 {
+                                    format!("pen off · {count} stroke(s) kept · shift+f4 clear")
+                                } else {
+                                    "pen off".to_owned()
+                                };
+                                self.cmd.show_toast(msg, false);
+                            }
                         }
                         "Backspace" | "Delete" | "x" | "X" => {
                             let u = active_universe_name(session);
                             let n = play.pen_clear(u.as_deref());
                             self.pen_drag = None;
-                            self.cmd
-                                .show_toast(format!("pen: cleared {n} stroke(s)"), false);
+                            if active {
+                                self.cmd
+                                    .show_toast(format!("pen: cleared {n} stroke(s)"), false);
+                            }
                         }
                         "z" | "Z" => {
                             let u = active_universe_name(session);
-                            if play.pen_undo(u.as_deref()) {
+                            if play.pen_undo(u.as_deref()) && active {
                                 self.cmd.show_toast("pen: undone latest stroke", false);
                             }
                         }
                         "c" | "C" => {
                             let col = play.cycle_pen_color();
-                            self.cmd
-                                .show_toast(format!("pen color: {}", col.as_str()), false);
+                            if active {
+                                self.cmd
+                                    .show_toast(format!("pen color: {}", col.as_str()), false);
+                            }
                         }
                         "1" | "2" | "3" | "4" => {
                             let col = match name {
@@ -1634,31 +1816,105 @@ impl StudioHost {
                                 _ => PenColor::Emerald,
                             };
                             play.set_pen_color(col);
-                            self.cmd
-                                .show_toast(format!("pen color: {}", col.as_str()), false);
+                            if active {
+                                self.cmd
+                                    .show_toast(format!("pen color: {}", col.as_str()), false);
+                            }
                         }
                         _ if typed == Some("@") => {
                             if self.pen_drag.take().is_some() {
                                 let _ = play.pen_end();
                             }
                             play.set_pen_active(false);
-                            self.inspector.focus_session_mention("@agent ");
+                            if active {
+                                self.inspector.focus_session_mention("@agent ");
+                            }
                         }
                         _ => {}
                     }
                     self.sync_cursor_hint();
                     play.wake();
                 }
-                return StudioKeyResult::Consumed;
+                return StudioKeyResult::Consumed {
+                    release_pointer: false,
+                };
             }
         }
 
         // Open tmux/Vim command bar on `:`.
-        if down && !repeat && !shortcut && typed == Some(":") {
+        if active && down && !repeat && !shortcut && typed == Some(":") {
             play.release_all();
             self.cmd.open();
             play.wake();
-            return StudioKeyResult::Consumed;
+            return StudioKeyResult::Consumed {
+                release_pointer: true,
+            };
+        }
+
+        // Multiverse Stage hotkeys (`F2`, `F3`, `PageUp`/`PageDown`/`Ctrl+[`/`Ctrl+]`, `Ctrl+1..9`).
+        if down && !repeat && session.stage_tile_count() >= 2 {
+            if name == "F2" {
+                session.stage_toggle_enabled();
+                play.wake();
+                return StudioKeyResult::StageChanged { stop_audio: true };
+            }
+            if name == "F3" {
+                session.stage_toggle_background();
+                self.stage.invalidate_badges();
+                play.wake();
+                return StudioKeyResult::StageChanged { stop_audio: false };
+            }
+            if session.stage_total_pages() > 1 && (name == "PageUp" || (shortcut && name == "[")) {
+                if let Ok(st) = session.stage_page_prev() {
+                    self.stage.invalidate_badges();
+                    if active {
+                        self.cmd.show_toast(
+                            format!(
+                                "page {}/{} · {} ({} dormant)",
+                                st.page + 1,
+                                st.total_pages,
+                                st.focused_branch.as_deref().unwrap_or("main"),
+                                st.dormant_count
+                            ),
+                            false,
+                        );
+                    }
+                    play.wake();
+                }
+                return StudioKeyResult::StageChanged { stop_audio: true };
+            }
+            if session.stage_total_pages() > 1 && (name == "PageDown" || (shortcut && name == "]"))
+            {
+                if let Ok(st) = session.stage_page_next() {
+                    self.stage.invalidate_badges();
+                    if active {
+                        self.cmd.show_toast(
+                            format!(
+                                "page {}/{} · {} ({} dormant)",
+                                st.page + 1,
+                                st.total_pages,
+                                st.focused_branch.as_deref().unwrap_or("main"),
+                                st.dormant_count
+                            ),
+                            false,
+                        );
+                    }
+                    play.wake();
+                }
+                return StudioKeyResult::StageChanged { stop_audio: true };
+            }
+            if shortcut
+                && name.len() == 1
+                && let Some(digit) = name.chars().next().and_then(|c| c.to_digit(10))
+                && (1..=9).contains(&digit)
+            {
+                let idx = (digit - 1) as usize;
+                if idx < session.stage_visible_count() {
+                    let _ = session.stage_focus_index(idx);
+                    play.wake();
+                    return StudioKeyResult::StageChanged { stop_audio: true };
+                }
+            }
         }
 
         StudioKeyResult::PassThrough
@@ -1919,5 +2175,129 @@ mod tests {
         assert!(state.contains("mounted=1"));
         assert!(state.contains("capsule_tree_collapsed=1"));
         assert!(state.contains("graph_mode=ring"));
+    }
+
+    #[test]
+    fn unified_host_routes_multiverse_hotkeys_stage_compose_and_protocol_effects() {
+        use crate::dispatch::StudioEffect;
+        use entelechy_session::{Memory, Store};
+        use std::path::Path;
+        use std::sync::Arc;
+
+        let store = Arc::new(Memory::default());
+        store
+            .write(Path::new("scene.esn"), EMPTY_STAGE.as_bytes())
+            .expect("write root scene");
+        let runtime = Session::runtime_for("cpu", Default::default()).expect("cpu runtime");
+        let mut session = Session::open_in(store, Path::new("scene.esn"), None, runtime);
+        let _ = session.sync_settled();
+        let _ = session
+            .universe_fork("alt", None, None, None, false)
+            .expect("fork universe");
+        let _ = session
+            .universe_stage(entelechy_session::StageConfig {
+                enabled: Some(true),
+                branches: Some(vec!["main".into(), "alt".into()]),
+                ..Default::default()
+            })
+            .expect("enable stage");
+
+        let mut play = Play::new(|| 0.0);
+        play.set_stage_card(Some(empty_stage_card("studio", None, false)));
+        let mut host = StudioHost::new(true);
+        host.inspector.open_tab(InspectorTab::Graph);
+
+        let view = View {
+            window: [640.0, 360.0],
+            scale: 1.0,
+            rate: 0.0,
+            queued: 0,
+        };
+        let stage_frame = host.evaluate_stage_frame(
+            &mut session,
+            &mut play,
+            view,
+            640,
+            360,
+            1,
+            1.0,
+            false,
+            ProtocolStatus::default(),
+            "cpu",
+        );
+        assert_eq!(stage_frame.tiles.len(), 2);
+        assert!(host.stage.overlay_panel().is_some());
+        assert_eq!(host.stage.cells().len(), 2);
+
+        // Ctrl+2 switches stage focus through unified handle_key_ext.
+        let key_res = host.handle_key_ext(
+            "2",
+            Some("2"),
+            true,
+            false,
+            false,
+            true,
+            false,
+            false,
+            None,
+            false,
+            &mut session,
+            &mut play,
+        );
+        assert!(matches!(
+            key_res,
+            StudioKeyResult::StageChanged { stop_audio: true }
+        ));
+        assert_eq!(session.stage_focused_index(), 1);
+
+        // F3 toggles background live/frozen mode uniformly.
+        let bg_before = session.stage_background();
+        let f3_res = host.handle_key_ext(
+            "F3",
+            None,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            None,
+            false,
+            &mut session,
+            &mut play,
+        );
+        assert!(matches!(
+            f3_res,
+            StudioKeyResult::StageChanged { stop_audio: false }
+        ));
+        assert_ne!(session.stage_background(), bg_before);
+
+        // Protocol mirror clears empty-stage card and records timeline event.
+        host.record_protocol_exchange(
+            r#"{"id":1,"op":"compose","text":"..."}"#,
+            r#"{"id":1,"ok":{"written":true}}"#,
+            "mcp",
+            1.2,
+            false,
+            &session,
+            &mut play,
+        );
+        assert!(play.panel().is_none());
+
+        // CopyText effect returns clean platform boundary instead of OS call.
+        let proto = ProtocolStatus::default();
+        let eff = host.dispatch_inspector_action(
+            InspectorAction::CopyText("hello".into()),
+            &mut session,
+            &mut play,
+            &proto,
+        );
+        assert_eq!(
+            eff,
+            Some(StudioEffect::CopyText {
+                text: "hello".into(),
+                toast: "copied to clipboard".into(),
+            })
+        );
     }
 }

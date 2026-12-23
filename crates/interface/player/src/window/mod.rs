@@ -19,7 +19,6 @@ use entelechy_graph::{Graph, NodeId};
 use entelechy_session::Session;
 use entelechy_session::audio_slice::AudioSlice;
 pub use entelechy_session::bundle::PointerMode;
-use entelechy_session::play::hud;
 use entelechy_session::play::{self, Placement, Play, View};
 use winit::dpi::LogicalSize;
 use winit::event::MouseButton;
@@ -31,7 +30,6 @@ use crate::audio::Audio;
 use crate::gamepad::Gamepad;
 use crate::sound_worker::SoundWorker;
 
-use overlays::{PenOverlayKey, StageOverlayKey};
 use studio::StudioSlot;
 
 /// The window `window()` reads before one opens, when none was asked for.
@@ -266,37 +264,10 @@ pub struct WindowRunner<H> {
     swallowed_button: Option<MouseButton>,
     modifiers: ModifiersState,
     composing: bool,
-    /// Active Multiverse Stage tile geometry `(cell, letterboxed_image, branch, output_size)`.
-    stage_cells: Vec<(Placement, Placement, String, (u32, u32))>,
-    /// Last tile click `(tile_index, when)` for double-click fullscreen toggle.
-    last_stage_click: Option<(usize, Instant)>,
-    /// Cached alpha-keyed Multiverse Stage HUD overlay (rebuilt on layout/focus
-    /// changes, Atom Pen strokes, and at 4 Hz for smooth ms readouts).
-    stage_overlay: Option<(StageOverlayKey, hud::Panel)>,
-    /// Monotonic revision bumped whenever `stage_overlay` pixels are rebuilt.
-    stage_overlay_rev: u64,
-    /// Last time stage badge milliseconds were refreshed (4 Hz cadence).
-    stage_badge_tick: Option<Instant>,
-    /// Cached per-tile badge labels matching `stage_badge_tick`.
-    stage_badge_labels: Vec<String>,
-    /// Optional pluggable Studio UI slot (ZST when built without `studio`).
+    /// Optional pluggable Studio + Multiverse Stage slot (ZST when built without `studio`).
     studio: StudioSlot,
-    /// Cached fullscreen alpha-keyed Atom Pen + HUD + Inspector composite overlay for
-    /// single-universe mode (allocated only when multiple overlays or pen strokes exist).
-    pen_overlay: Option<(PenOverlayKey, hud::Panel)>,
-    /// Monotonic revision bumped whenever `pen_overlay` pixels change.
-    pen_overlay_rev: u64,
-    /// Locked `(image_placement, output_size)` while actively dragging an Atom
-    /// Pen stroke so strokes never jump across Multiverse tile boundaries.
-    pen_drag: Option<(Placement, (u32, u32))>,
     /// Whether the OS crosshair cursor is currently applied for Atom Pen mode.
     pen_cursor_applied: bool,
-    /// Frozen scene dimensions held while actively dragging a docked panel's
-    /// resize edge so `domain = window()` GPU Fields do not reallocate mid-drag.
-    frozen_resize_dims: Option<[f32; 2]>,
-    /// Timestamp of the last completed game frame evaluation (used to pace
-    /// heavy live games during active UI pan/zoom/resize gestures).
-    last_game_eval: Option<Instant>,
     /// Smoothed wall-clock total frame cost including GPU `show()` present wait
     /// (captures Metal swapchain backpressure missed by CPU submit time alone).
     last_full_frame_ms: Option<f32>,
@@ -354,19 +325,8 @@ impl<H: WindowHooks> WindowRunner<H> {
             swallowed_button: None,
             modifiers: ModifiersState::empty(),
             composing: false,
-            stage_cells: Vec::new(),
-            last_stage_click: None,
-            stage_overlay: None,
-            stage_overlay_rev: 0,
-            stage_badge_tick: None,
-            stage_badge_labels: Vec::new(),
             studio: StudioSlot::new(config.studio_mounted),
-            pen_overlay: None,
-            pen_overlay_rev: 0,
-            pen_drag: None,
             pen_cursor_applied: false,
-            frozen_resize_dims: None,
-            last_game_eval: None,
             last_full_frame_ms: None,
             next_resting_redraw: None,
             last_present_error: None,
@@ -394,18 +354,13 @@ impl<H: WindowHooks> WindowRunner<H> {
             .scene_viewport(self.play.is_standalone(), win_w, win_h, scale_px)
     }
 
-    fn stage_viewport(&self, win_w: u32, win_h: u32, scale_px: u32) -> Placement {
-        self.studio
-            .stage_viewport(self.play.is_standalone(), win_w, win_h, scale_px)
-    }
-
     /// Current physical scene viewport dimensions, scale factor, and audio queue state.
     pub fn view(&self) -> View {
         let (window, scale) = match &self.window {
             Some(window) => {
                 let size = window.inner_size();
                 let scale = window.scale_factor() as f32;
-                let dims = if let Some(frozen) = self.frozen_resize_dims {
+                let dims = if let Some(frozen) = self.studio.frozen_resize_dims() {
                     frozen
                 } else if size.width == 0 || size.height == 0 {
                     // Minimized window on Windows reports `0x0`: keep the last valid
@@ -494,17 +449,8 @@ impl<H: WindowHooks> WindowRunner<H> {
         self.last_frame = None;
         self.last_size = (0, 0);
         self.loading_presented = false;
-        self.stage_cells.clear();
-        self.last_stage_click = None;
-        self.stage_overlay = None;
-        self.stage_badge_tick = None;
-        self.stage_badge_labels.clear();
-        self.frozen_resize_dims = None;
-        self.last_game_eval = None;
         self.last_full_frame_ms = None;
         self.studio.on_scene_switch();
-        self.pen_overlay = None;
-        self.pen_drag = None;
         self.audio = None;
         self.audio_failed = false;
         self.pointer_look = Some(play::PointerLook::System);
@@ -657,6 +603,7 @@ impl<H: WindowHooks> WindowRunner<H> {
         }
     }
 
+    #[cfg(feature = "studio")]
     fn request_ui_redraw(&mut self) {
         self.next_resting_redraw = None;
         self.play.wake();

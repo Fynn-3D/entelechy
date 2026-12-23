@@ -1,14 +1,18 @@
-//! Per-frame evaluation, multi-universe live stage compositing, and presentation.
+//! Per-frame evaluation, thin GPU/software presentation, and delegation to the
+//! unified [`entelechy_studio::host::StudioHost`] and [`entelechy_studio::stage::StageComposer`].
 
 #[cfg(feature = "software-blit")]
 use std::num::NonZeroU32;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
+#[cfg(feature = "studio")]
 use entelechy_gpu::present::{Overlay, Reticle, Tile};
+#[cfg(feature = "software-blit")]
+use entelechy_session::play;
+#[cfg(all(feature = "software-blit", feature = "studio"))]
 use entelechy_session::play::hud;
-use entelechy_session::play::{self, Frame, Placement, View};
+use entelechy_session::play::{Frame, Placement, View};
 
-use super::overlays::StageOverlayKey;
 use super::{WindowHooks, WindowRunner, clock, should_download_after_present_error};
 
 impl<H: WindowHooks> WindowRunner<H> {
@@ -48,51 +52,26 @@ impl<H: WindowHooks> WindowRunner<H> {
         self.refresh_inspector_overlay(view);
         let insp_changed = self.studio.insp_rev(standalone) != insp_rev_before;
 
-        // Decoupled UI-priority presentation for heavy live games:
-        // 1. When maximized on GRAPH and the 3D viewport is 100% occluded (not
-        //    replaying, not serving, no active audio), pace invisible scene
-        //    ticks to ~4 Hz so mega-graphs pan/zoom at locked display Hz.
-        // 2. For heavy scenes (large node graphs >=24 nodes, or >4 ms CPU/GPU
-        //    or >8 ms full present frame time including Metal swapchain wait),
-        //    prioritize pure UI geometry gestures (pan/zoom/drag/resize) and
-        //    user UI clicks/hovers immediately on the cached GPU picture
-        //    instead of blocking behind a heavy 3D GPU frame — while keeping
-        //    live parameter scrubbing and idle playback 100% unthrottled.
         #[cfg(feature = "studio")]
-        if self.studio_active()
-            && let Some(output) = self.last_output
-        {
-            let max_graph_occluded = self.studio.inspector.is_maximized()
-                && matches!(
-                    self.studio.inspector.active_tab(),
-                    crate::inspector::InspectorTab::Graph | crate::inspector::InspectorTab::Capsule
-                )
-                && !self.play.replaying()
-                && !self.hooks.is_serving()
-                && self.audio.is_none()
-                && self
-                    .last_game_eval
-                    .is_some_and(|t| t.elapsed() < Duration::from_millis(250));
-            let node_count = self.session.graph().map_or(0, |g| g.nodes.len());
-            let gpu_ms = self.play.stats_snapshot().gpu_ms.unwrap_or(0.0) as f32;
-            let heavy_scene = node_count >= 24
-                || self.studio.frame_ms().is_some_and(|ms| ms > 4.0)
-                || self.last_full_frame_ms.is_some_and(|ms| ms > 8.0)
-                || gpu_ms > 4.0;
-            let gesture_ui_priority = heavy_scene
-                && (insp_changed || cmd_changed)
-                && self.studio.inspector.is_ui_gesture_active()
-                && self
-                    .last_game_eval
-                    .is_some_and(|t| t.elapsed() < Duration::from_millis(75));
-            let interact_ui_priority = heavy_scene
-                && insp_user_changed
-                && self.studio.inspector.is_open()
-                && !self.studio.inspector.is_param_scrubbing()
-                && self
-                    .last_game_eval
-                    .is_some_and(|t| t.elapsed() < Duration::from_millis(50));
-            if max_graph_occluded || gesture_ui_priority || interact_ui_priority {
+        if let Some(output) = self.last_output {
+            let audio_active = self.audio.is_some();
+            let audio_cushioned = !audio_active
+                || self
+                    .audio
+                    .as_ref()
+                    .is_none_or(|a| a.queued() >= (a.rate() as f32 * 0.055) as u32);
+            if self.studio.host.should_skip_3d_eval(
+                clock(),
+                standalone,
+                &self.session,
+                &self.play,
+                insp_changed || cmd_changed,
+                insp_user_changed,
+                self.hooks.is_serving(),
+                audio_active,
+                audio_cushioned,
+                self.last_full_frame_ms,
+            ) {
                 let (placement, _, _) = self.show(output);
                 if placement.is_some() {
                     self.play.landed(placement, self.last_size);
@@ -127,7 +106,6 @@ impl<H: WindowHooks> WindowRunner<H> {
             }
             Frame::Shown(shown) => {
                 let elapsed_ms = eval_start.elapsed().as_secs_f32() * 1000.0;
-                self.last_game_eval = Some(Instant::now());
                 self.studio.record_frame_ms(standalone, elapsed_ms);
                 self.last_output = Some(shown.picture);
                 // Feed or synchronize audio before swapchain presentation so
@@ -155,9 +133,10 @@ impl<H: WindowHooks> WindowRunner<H> {
         }
     }
 
-    /// Evaluates every staged parallel universe and presents all tiles in a
-    /// single zero-readback GPU pass (or software blit fallback), routing
-    /// keyboard, pointer, gamepad, and audio exclusively to the focused tile.
+    /// Evaluates every staged parallel universe through the unified
+    /// [`entelechy_studio::stage::StageComposer`] and presents all tiles in a
+    /// single zero-readback GPU pass (or software blit fallback).
+    #[cfg(feature = "studio")]
     fn frame_stage(&mut self, view: View) -> Option<entelechy_graph::Report> {
         if self.sound_worker.is_some() || self.pending_audio_slice.is_some() {
             self.stop_sound_worker();
@@ -166,337 +145,30 @@ impl<H: WindowHooks> WindowRunner<H> {
             let s = window.inner_size();
             s.width == 0 || s.height == 0
         });
-        let (win_w, win_h) = match &self.window {
-            Some(window) => {
-                let s = window.inner_size();
-                (s.width.max(1), s.height.max(1))
-            }
-            None => (
-                view.window[0].round().max(1.0) as u32,
-                view.window[1].round().max(1.0) as u32,
-            ),
-        };
-        let scale_px_stage = view.scale.round().max(1.0) as u32;
-        let stage_vp = self.stage_viewport(win_w, win_h, scale_px_stage);
-        let (focused_ctx, base_ctx, sync_due) = self.play.take_stage_contexts(view);
-        let mut stage_frame = self.session.evaluate_stage_frame_with_sync(
-            &focused_ctx,
-            &base_ctx,
-            stage_vp.width.max(1),
-            stage_vp.height.max(1),
-            view.scale,
-            sync_due,
+        let (win_w, win_h) = self.window_pixel_size(view);
+        let scale_px = view.scale.round().max(1.0) as u32;
+        let proto = self.hooks.protocol_status();
+        let backend_label = self.hooks.backend_name().to_owned();
+        let standalone = self.play.is_standalone();
+        let stage_frame = self.studio.host.evaluate_stage_frame(
+            &mut self.session,
+            &mut self.play,
+            view,
+            win_w,
+            win_h,
+            scale_px,
+            clock(),
+            standalone,
+            proto,
+            &backend_label,
         );
-        for t in &mut stage_frame.tiles {
-            t.cell.x = t.cell.x.saturating_add(stage_vp.x);
-            t.cell.y = t.cell.y.saturating_add(stage_vp.y);
-        }
+        self.say();
 
         // Route audio exclusively from the focused universe.
         if let Some(audio) = &mut self.audio {
             audio.set_paused(self.play.paused());
         }
         self.sound(stage_frame.focused_sound);
-
-        // Refresh per-tile badge labels immediately on structural/focus/error
-        // changes, and otherwise at 4 Hz so GPU overlay uploads stay at 0 B/frame.
-        let now = Instant::now();
-        let bg_tag =
-            if self.session.stage_background() == entelechy_session::StageBackground::Frozen {
-                " · hold"
-            } else {
-                ""
-            };
-        let active_agents_by_branch: std::collections::BTreeMap<String, String> = self
-            .play
-            .attention()
-            .mentions()
-            .iter()
-            .filter(|m| {
-                m.role == play::attention::MentionRole::Human
-                    && m.status == play::attention::MentionStatus::Working
-            })
-            .map(|m| {
-                let branch = m.universe.as_deref().unwrap_or("main").to_owned();
-                let who = m
-                    .claimed_by
-                    .as_deref()
-                    .unwrap_or(m.target.as_str())
-                    .to_owned();
-                (branch, who)
-            })
-            .collect();
-        let tick_due = self
-            .stage_badge_tick
-            .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(250))
-            || self.stage_badge_labels.len() != stage_frame.tiles.len();
-        if tick_due {
-            self.stage_badge_tick = Some(now);
-            self.stage_badge_labels = stage_frame
-                .tiles
-                .iter()
-                .map(|t| {
-                    let ai_tag = active_agents_by_branch
-                        .get(&t.branch)
-                        .map(|who| format!(" · @{who}..."))
-                        .unwrap_or_default();
-                    if t.error.is_some() {
-                        format!("[{}] {} · fault{ai_tag}", t.index + 1, t.branch)
-                    } else if t.focused {
-                        format!(
-                            "[{}] {} · {:.1}ms{ai_tag}",
-                            t.index + 1,
-                            t.branch,
-                            t.frame_ms
-                        )
-                    } else {
-                        format!(
-                            "[{}] {} · {:.1}ms{bg_tag}{ai_tag}",
-                            t.index + 1,
-                            t.branch,
-                            t.frame_ms
-                        )
-                    }
-                })
-                .collect();
-        } else {
-            // Keep focus/error/AI-working state exact even between 4 Hz millisecond ticks.
-            for (idx, t) in stage_frame.tiles.iter().enumerate() {
-                if let Some(label) = self.stage_badge_labels.get_mut(idx) {
-                    let ai_tag = active_agents_by_branch
-                        .get(&t.branch)
-                        .map(|who| format!(" · @{who}..."))
-                        .unwrap_or_default();
-                    let wants_fault = t.error.is_some();
-                    let has_ai = label.contains(" · @");
-                    if wants_fault != label.contains(" · fault")
-                        || has_ai != !ai_tag.is_empty()
-                        || !label.starts_with(&format!("[{}] {}", t.index + 1, t.branch))
-                    {
-                        *label = if wants_fault {
-                            format!("[{}] {} · fault{ai_tag}", t.index + 1, t.branch)
-                        } else if t.focused {
-                            format!(
-                                "[{}] {} · {:.1}ms{ai_tag}",
-                                t.index + 1,
-                                t.branch,
-                                t.frame_ms
-                            )
-                        } else {
-                            format!(
-                                "[{}] {} · {:.1}ms{bg_tag}{ai_tag}",
-                                t.index + 1,
-                                t.branch,
-                                t.frame_ms
-                            )
-                        };
-                    }
-                }
-            }
-        }
-
-        let standalone = self.play.is_standalone();
-        self.studio.tick_toast(standalone);
-        self.refresh_inspector_overlay(view);
-        let stage_st = self.session.stage_status();
-        let dormant_tag = if stage_st.dormant_count > 0 {
-            format!(" · {}z", stage_st.dormant_count)
-        } else {
-            String::new()
-        };
-        let footer = if stage_st.total_pages > 1 {
-            format!(
-                "p{}/{} · {}w{dormant_tag} · {} · cmd+k",
-                stage_st.page + 1,
-                stage_st.total_pages,
-                stage_st.total_branches,
-                stage_st.background.as_str()
-            )
-        } else {
-            format!(
-                "{}x{}{dormant_tag} · {} · cmd+k",
-                stage_st.cols,
-                stage_st.rows,
-                stage_st.background.as_str()
-            )
-        };
-        let scale_px = view.scale.round().max(1.0) as u32;
-        let cmd_rev = self.studio.cmd_rev(standalone);
-        let pen_rev = self.play.pen_revision();
-        let tile_img_info: Vec<(Placement, (u32, u32))> = stage_frame
-            .tiles
-            .iter()
-            .map(|t| {
-                let sz = t
-                    .picture
-                    .and_then(|h| self.session.runtime().host().image_size(h).ok())
-                    .unwrap_or((0, 0));
-                let img_place = if sz.0 > 0 && sz.1 > 0 {
-                    entelechy_gpu::present::placement_in(sz.0, sz.1, t.cell)
-                } else {
-                    t.cell
-                };
-                (img_place, sz)
-            })
-            .collect();
-        let focused_mark_info = {
-            let now_s = self.play.now();
-            let focused_place = tile_img_info
-                .get(stage_frame.focused_index)
-                .copied()
-                .unwrap_or((Placement::default(), (0, 0)));
-            let focused_cell = stage_frame
-                .tiles
-                .get(stage_frame.focused_index)
-                .map(|t| t.cell);
-            self.play
-                .attention()
-                .active_mark(&focused_place.0, focused_place.1, now_s)
-                .and_then(|active| {
-                    let label = self.play.attention().mark(now_s)?.label.as_ref()?.clone();
-                    Some((active, label, focused_cell))
-                })
-        };
-        let stage_mark_sig = focused_mark_info.as_ref().map(|(m, label, _)| {
-            (
-                m.x.round() as i32,
-                m.y.round() as i32,
-                (m.alpha * 32.0).round() as u8,
-                label.clone(),
-            )
-        });
-        let overlay_key = StageOverlayKey {
-            width: win_w,
-            height: win_h,
-            scale: scale_px,
-            tiles: stage_frame
-                .tiles
-                .iter()
-                .enumerate()
-                .map(|(i, t)| {
-                    (
-                        t.cell,
-                        tile_img_info[i].0,
-                        self.stage_badge_labels.get(i).cloned().unwrap_or_default(),
-                        t.focused,
-                        t.error.is_some(),
-                    )
-                })
-                .collect(),
-            footer: Some(footer.clone()),
-            cmd_rev,
-            pen_rev,
-            insp_rev: self.studio.insp_rev(standalone),
-            insp_open: self.studio.insp_open(standalone),
-            mark_label: stage_mark_sig,
-        };
-        let needs_rebuild = self
-            .stage_overlay
-            .as_ref()
-            .is_none_or(|(k, _)| *k != overlay_key);
-        if needs_rebuild {
-            let badges: Vec<hud::MultiverseTileBadge<'_>> = stage_frame
-                .tiles
-                .iter()
-                .enumerate()
-                .map(|(i, t)| hud::MultiverseTileBadge {
-                    cell: t.cell,
-                    label: self
-                        .stage_badge_labels
-                        .get(i)
-                        .map(String::as_str)
-                        .unwrap_or(""),
-                    focused: t.focused,
-                    failed: t.error.is_some(),
-                })
-                .collect();
-            let mut panel =
-                hud::multiverse_overlay_with_footer(&badges, Some(&footer), win_w, win_h, scale_px);
-            if !self.play.is_standalone() {
-                let att = self.play.attention();
-                for (i, t) in stage_frame.tiles.iter().enumerate() {
-                    let img_place = tile_img_info[i].0;
-                    for stroke in att.strokes() {
-                        let on_tile = stroke.universe.as_deref() == Some(t.branch.as_str())
-                            || (stroke.universe.is_none() && t.branch == "main");
-                        if !on_tile {
-                            continue;
-                        }
-                        let pts: Vec<(f32, f32)> = stroke
-                            .points
-                            .iter()
-                            .map(|pt| pt.to_window(&img_place))
-                            .collect();
-                        hud::draw_stroke_keyed(
-                            &mut panel,
-                            &pts,
-                            stroke.closed,
-                            stroke.color.rgb24(),
-                            scale_px,
-                            Some(stroke.id),
-                            Some(t.cell),
-                        );
-                    }
-                    if let Some(active) = att.active_stroke() {
-                        let on_tile = active.universe.as_deref() == Some(t.branch.as_str())
-                            || (active.universe.is_none() && t.branch == "main");
-                        if on_tile {
-                            let pts: Vec<(f32, f32)> = active
-                                .points
-                                .iter()
-                                .map(|pt| pt.to_window(&img_place))
-                                .collect();
-                            hud::draw_stroke_keyed(
-                                &mut panel,
-                                &pts,
-                                false,
-                                active.color.rgb24(),
-                                scale_px,
-                                None,
-                                Some(t.cell),
-                            );
-                        }
-                    }
-                }
-                if let Some((active, label, clip_cell)) = &focused_mark_info {
-                    hud::draw_mark_label_keyed(
-                        &mut panel,
-                        active.x,
-                        active.y,
-                        active.radius,
-                        active.alpha,
-                        label,
-                        scale_px,
-                        *clip_cell,
-                    );
-                }
-                if self.play.pen_active() {
-                    let focused_u = stage_st.focused_branch.as_deref();
-                    let count = att
-                        .strokes()
-                        .iter()
-                        .filter(|s| s.matches_universe(focused_u))
-                        .count();
-                    let pill = hud::pen_status_pill(
-                        self.play.pen_color().as_str(),
-                        self.play.pen_color().rgb24(),
-                        count,
-                        win_w,
-                        win_h,
-                        scale_px,
-                    );
-                    hud::stamp_panel_keyed(&mut panel, &pill);
-                }
-            }
-            if let Some(insp_panel) = self.studio.inspector_panel(standalone) {
-                hud::stamp_panel_alpha(&mut panel, insp_panel);
-            }
-            if let Some(cmd_panel) = self.studio_render_stage_cmd(win_w, win_h, scale_px) {
-                hud::stamp_panel_keyed(&mut panel, &cmd_panel);
-            }
-            self.stage_overlay = Some((overlay_key, panel));
-            self.stage_overlay_rev = self.stage_overlay_rev.wrapping_add(1).max(1);
-        }
 
         let focused_reticle = self.play.active_reticle().map(|m| Reticle {
             x: m.x,
@@ -538,17 +210,22 @@ impl<H: WindowHooks> WindowRunner<H> {
                         });
                     }
                 }
-                let overlay = self.stage_overlay.as_ref().map(|(_, p)| Overlay {
-                    pixels: &p.pixels,
-                    width: p.width,
-                    height: p.height,
-                    centered: false,
-                    origin: Some((0, 0)),
-                    keyed: true,
-                    reticle: None,
-                    revision: Some(self.stage_overlay_rev),
-                    dirty_rows: None,
-                });
+                let overlay = self
+                    .studio
+                    .host
+                    .stage
+                    .overlay_panel()
+                    .map(|(p, rev)| Overlay {
+                        pixels: &p.pixels,
+                        width: p.width,
+                        height: p.height,
+                        centered: false,
+                        origin: Some((0, 0)),
+                        keyed: true,
+                        reticle: None,
+                        revision: Some(rev),
+                        dirty_rows: None,
+                    });
                 let result = {
                     let window = self.window.as_ref().expect("checked");
                     let presenter = self.presenter.as_mut().expect("checked");
@@ -558,6 +235,7 @@ impl<H: WindowHooks> WindowRunner<H> {
                 };
                 match result {
                     Ok(Some(placements)) => {
+                        self.studio.mark_inspector_uploaded();
                         self.last_present_error = None;
                         presented_placements = Some(placements);
                     }
@@ -609,50 +287,35 @@ impl<H: WindowHooks> WindowRunner<H> {
                 if let Some(mark) = self.play.active_reticle() {
                     hud::stamp_reticle(mark, &mut buffer, size.width, size.height);
                 }
-                if let Some((_, panel)) = &self.stage_overlay {
+                if let Some((panel, _)) = self.studio.host.stage.overlay_panel() {
                     hud::stamp_keyed(panel, &mut buffer, size.width, size.height);
                 }
                 let _ = buffer.present();
+                self.studio.mark_inspector_uploaded();
                 presented_placements = Some(placements);
             }
         }
 
         let placements = presented_placements
             .unwrap_or_else(|| stage_frame.tiles.iter().map(|t| t.cell).collect());
-        self.stage_cells = stage_frame
-            .tiles
-            .iter()
-            .enumerate()
-            .map(|(i, t)| {
-                let img_place = placements.get(i).copied().unwrap_or(t.cell);
-                let sz = if presented_sizes[i] != (0, 0) {
-                    presented_sizes[i]
-                } else {
-                    tile_img_info[i].1
-                };
-                (t.cell, img_place, t.branch.clone(), sz)
-            })
-            .collect();
-
-        // Update Play's landed placement & size to the focused tile so pointer
-        // coordinates and shared attention map directly into the focused game.
+        let (_, focused_size) = self.studio.host.stage.update_presented_placements(
+            &stage_frame,
+            &placements,
+            &presented_sizes,
+            &mut self.play,
+        );
         if let Some(focused_tile) = stage_frame.tiles.get(stage_frame.focused_index) {
             self.last_output = focused_tile.picture;
-            let focused_size = presented_sizes
-                .get(stage_frame.focused_index)
-                .copied()
-                .unwrap_or((0, 0));
             if focused_size != (0, 0) {
                 self.last_size = focused_size;
             }
-            let focused_place = placements
-                .get(stage_frame.focused_index)
-                .copied()
-                .unwrap_or(focused_tile.cell);
-            self.play.landed(Some(focused_place), self.last_size);
         }
-
         stage_frame.focused_report
+    }
+
+    #[cfg(not(feature = "studio"))]
+    fn frame_stage(&mut self, _view: View) -> Option<entelechy_graph::Report> {
+        None
     }
 
     fn show_blank_overlay(&mut self) -> bool {
@@ -668,14 +331,7 @@ impl<H: WindowHooks> WindowRunner<H> {
             (&self.window, &mut self.presenter, &self.display)
         {
             let size = window.inner_size();
-            let overlay = Self::overlay(
-                &self.play,
-                self.studio.cmd_panel(self.play.is_standalone()),
-                self.studio.inspector_ref(self.play.is_standalone()),
-                self.pen_overlay
-                    .as_ref()
-                    .map(|(_, p)| (p, self.pen_overlay_rev)),
-            );
+            let overlay = Self::build_overlay(&self.studio, &self.play);
             window.pre_present_notify();
             let presented = display
                 .present_blank(presenter, size.width, size.height, overlay)
@@ -710,14 +366,7 @@ impl<H: WindowHooks> WindowRunner<H> {
                 return None;
             }
             let vp = vp_opt.unwrap_or_default();
-            let overlay = Self::overlay(
-                &self.play,
-                self.studio.cmd_panel(self.play.is_standalone()),
-                self.studio.inspector_ref(self.play.is_standalone()),
-                self.pen_overlay
-                    .as_ref()
-                    .map(|(_, p)| (p, self.pen_overlay_rev)),
-            );
+            let overlay = Self::build_overlay(&self.studio, &self.play);
             if vp.width > 0
                 && vp.height > 0
                 && let Some(output) = self.last_output
@@ -790,14 +439,7 @@ impl<H: WindowHooks> WindowRunner<H> {
             let vp =
                 show_vp.unwrap_or_else(|| self.scene_viewport(size.width, size.height, scale_px));
             if let Some((device, width, height, encoding)) = self.session.on_device(output) {
-                let overlay = Self::overlay(
-                    &self.play,
-                    self.studio.cmd_panel(self.play.is_standalone()),
-                    self.studio.inspector_ref(self.play.is_standalone()),
-                    self.pen_overlay
-                        .as_ref()
-                        .map(|(_, p)| (p, self.pen_overlay_rev)),
-                );
+                let overlay = Self::build_overlay(&self.studio, &self.play);
                 if vp.width == 0 || vp.height == 0 {
                     let window = self.window.as_ref().expect("checked");
                     let presenter = self.presenter.as_mut().expect("checked");
@@ -850,23 +492,12 @@ impl<H: WindowHooks> WindowRunner<H> {
                     }
                 }
             }
-            // Output is host-resident (e.g. constant-folded blank canvas, JIT-routed
-            // node, `native.load_image`, or F6 scalar preview): present directly through
-            // the active GPU swapchain instead of falling into `self.blit()` where
-            // `self.surface` is `None` (which would freeze the window!).
             if vp.width == 0 || vp.height == 0 {
                 self.refresh_pen_overlay(size.width, size.height, scale_px, Placement::default());
                 let window = self.window.as_ref().expect("checked");
                 let presenter = self.presenter.as_mut().expect("checked");
                 let display = self.display.as_ref().expect("checked");
-                let overlay = Self::overlay(
-                    &self.play,
-                    self.studio.cmd_panel(self.play.is_standalone()),
-                    self.studio.inspector_ref(self.play.is_standalone()),
-                    self.pen_overlay
-                        .as_ref()
-                        .map(|(_, p)| (p, self.pen_overlay_rev)),
-                );
+                let overlay = Self::build_overlay(&self.studio, &self.play);
                 window.pre_present_notify();
                 let _ = display.present_blank(presenter, size.width, size.height, overlay);
                 return (Some(Placement::default()), "inspector maximized", false);
@@ -879,14 +510,7 @@ impl<H: WindowHooks> WindowRunner<H> {
                     let window = self.window.as_ref().expect("checked");
                     let presenter = self.presenter.as_mut().expect("checked");
                     let display = self.display.as_ref().expect("checked");
-                    let overlay = Self::overlay(
-                        &self.play,
-                        self.studio.cmd_panel(self.play.is_standalone()),
-                        self.studio.inspector_ref(self.play.is_standalone()),
-                        self.pen_overlay
-                            .as_ref()
-                            .map(|(_, p)| (p, self.pen_overlay_rev)),
-                    );
+                    let overlay = Self::build_overlay(&self.studio, &self.play);
                     window.pre_present_notify();
                     display.present_pixels_in(
                         presenter,
@@ -920,14 +544,7 @@ impl<H: WindowHooks> WindowRunner<H> {
             let window = self.window.as_ref().expect("checked");
             let presenter = self.presenter.as_mut().expect("checked");
             let display = self.display.as_ref().expect("checked");
-            let overlay = Self::overlay(
-                &self.play,
-                self.studio.cmd_panel(self.play.is_standalone()),
-                self.studio.inspector_ref(self.play.is_standalone()),
-                self.pen_overlay
-                    .as_ref()
-                    .map(|(_, p)| (p, self.pen_overlay_rev)),
-            );
+            let overlay = Self::build_overlay(&self.studio, &self.play);
             window.pre_present_notify();
             if display
                 .present_blank(presenter, size.width, size.height, overlay)
@@ -947,6 +564,7 @@ impl<H: WindowHooks> WindowRunner<H> {
         };
         (self.blit(), "downloaded and blitted", downloaded)
     }
+
     #[cfg(feature = "software-blit")]
     fn blit(&mut self) -> Option<Placement> {
         if self.presenter.is_some() && self.last_frame.is_none() {
@@ -1007,21 +625,13 @@ impl<H: WindowHooks> WindowRunner<H> {
         } else {
             Placement::default()
         };
-        if let Some(mark) = self.play.active_reticle() {
-            hud::stamp_reticle(mark, &mut buffer, size.width, size.height);
-        }
-        let standalone = self.play.is_standalone();
-        if let Some((_, pen_panel)) = &self.pen_overlay {
-            hud::stamp_keyed(pen_panel, &mut buffer, size.width, size.height);
-        } else if let Some(panel) = self
-            .studio
-            .cmd_panel(standalone)
-            .or_else(|| self.play.panel())
-        {
-            hud::stamp(panel, &mut buffer, size.width, size.height);
-        } else if let Some(insp_panel) = self.studio.inspector_panel(standalone) {
-            hud::stamp_keyed(insp_panel, &mut buffer, size.width, size.height);
-        }
+        self.studio.stamp_cpu_pixels(
+            &self.play,
+            self.play.is_standalone(),
+            &mut buffer,
+            size.width,
+            size.height,
+        );
         let _ = buffer.present();
         Some(placement)
     }
