@@ -9,6 +9,7 @@
 mod decode;
 mod encode;
 pub mod standalone;
+mod strip;
 
 pub use standalone::{PointerMode, Standalone, pack_executable, read_trailer_from, unpack_trailer};
 

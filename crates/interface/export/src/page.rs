@@ -36,6 +36,16 @@ pub struct Compiled {
 /// characters alone when given, else static `codes` when invariant), and
 /// encodes the binary bundle. No host path is written into the bundle.
 pub fn compile(scene: &Path, chars: Option<&str>) -> Result<Compiled, String> {
+    compile_with_options(scene, chars, false)
+}
+
+/// Like [`compile`], optionally stripping internal implementation symbols via
+/// [`Bundle::strip_symbols`] before encoding.
+pub fn compile_with_options(
+    scene: &Path,
+    chars: Option<&str>,
+    strip_symbols: bool,
+) -> Result<Compiled, String> {
     let under = SessionOptions::from_environment().store();
     let built = Session::build("cpu", Limits::default(), Wait::blocking())
         .map_err(|why| format!("{}: {why}", scene.display()))?;
@@ -56,7 +66,7 @@ pub fn compile(scene: &Path, chars: Option<&str>) -> Result<Compiled, String> {
     }
     let mut fonts = Vec::new();
     let mut font_cache: BTreeMap<PathBuf, (usize, usize, CompactFont)> = BTreeMap::new();
-    let bundled = session
+    let mut bundled = session
         .bundle_with_fonts(|node, path, static_chars| {
             let chosen = chars.or(static_chars);
             let (raw_len, kept_len, compact) = if let Some(cached) = font_cache.get(path) {
@@ -80,6 +90,9 @@ pub fn compile(scene: &Path, chars: Option<&str>) -> Result<Compiled, String> {
             Ok(BundledAtlas::Compact(compact))
         })
         .map_err(|why| format!("{}: {why}", scene.display()))?;
+    if strip_symbols {
+        bundled.strip_symbols();
+    }
     let modules = bundled.modules.len();
     let inputs = bundled.inputs.len();
     let bundle = bundled.encode();
@@ -96,6 +109,16 @@ pub fn compile(scene: &Path, chars: Option<&str>) -> Result<Compiled, String> {
 /// envelope intact for receiver-side zero-trust verification), or compiles a
 /// `.esn` scene document into a [`Compiled`] payload.
 pub fn load_or_compile(input: &Path, chars: Option<&str>) -> Result<Compiled, String> {
+    load_or_compile_with_options(input, chars, false)
+}
+
+/// Like [`load_or_compile`], optionally applying [`Bundle::strip_symbols`]
+/// when compiling a `.esn` scene or repacking a `.bundle`.
+pub fn load_or_compile_with_options(
+    input: &Path,
+    chars: Option<&str>,
+    strip_symbols: bool,
+) -> Result<Compiled, String> {
     let ext = input
         .extension()
         .and_then(|e| e.to_str())
@@ -109,9 +132,16 @@ pub fn load_or_compile(input: &Path, chars: Option<&str>) -> Result<Compiled, St
             );
         }
         let bytes = std::fs::read(input).map_err(|e| format!("{}: {e}", input.display()))?;
-        let decoded = Bundle::decode(&bytes).map_err(|e| format!("{}: {e}", input.display()))?;
+        let mut decoded =
+            Bundle::decode(&bytes).map_err(|e| format!("{}: {e}", input.display()))?;
+        let bundle = if strip_symbols {
+            decoded.strip_symbols();
+            decoded.encode()
+        } else {
+            bytes
+        };
         return Ok(Compiled {
-            bundle: bytes,
+            bundle,
             modules: decoded.modules.len(),
             inputs: decoded.inputs.len(),
             fonts: Vec::new(),
@@ -121,6 +151,12 @@ pub fn load_or_compile(input: &Path, chars: Option<&str>) -> Result<Compiled, St
         if chars.is_some() {
             return Err(
                 "--chars subsets font nodes while compiling a .esn scene, not a signed .entc capsule"
+                    .into(),
+            );
+        }
+        if strip_symbols {
+            return Err(
+                "--strip-symbols cannot modify a signed .entc capsule; pass --strip-symbols to `entelechy capsule` when packing it"
                     .into(),
             );
         }
@@ -134,7 +170,7 @@ pub fn load_or_compile(input: &Path, chars: Option<&str>) -> Result<Compiled, St
             fonts: Vec::new(),
         });
     }
-    compile(input, chars)
+    compile_with_options(input, chars, strip_symbols)
 }
 
 /// Bytes as the page carries what is large: a zlib stream in UTF-8 base122,
@@ -273,13 +309,27 @@ pub fn page_with_options(
     pointer: PointerMode,
     title: Option<&str>,
 ) -> Result<Made, String> {
+    page_with_strip(scene, web, backend, chars, pointer, title, false)
+}
+
+/// Like [`page_with_options`], optionally stripping internal implementation
+/// symbols via [`Bundle::strip_symbols`].
+pub fn page_with_strip(
+    scene: &Path,
+    web: &Path,
+    backend: Option<&str>,
+    chars: Option<&str>,
+    pointer: PointerMode,
+    title: Option<&str>,
+    strip_symbols: bool,
+) -> Result<Made, String> {
     let backend = match backend {
         None | Some("best") => "best",
         Some(name @ ("gpu" | "jit")) => name,
         Some("cpu") => return Err("a page runs on gpu or jit, not cpu".into()),
         Some(other) => return Err(format!("--backend for a page is gpu or jit, not `{other}`")),
     };
-    let compiled = load_or_compile(scene, chars)?;
+    let compiled = load_or_compile_with_options(scene, chars, strip_symbols)?;
     let bridge = web.join("bridges").join("web");
     let built = web.join("target").join("page");
     let read = |path: PathBuf| {

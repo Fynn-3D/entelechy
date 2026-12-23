@@ -37,6 +37,8 @@ pub struct Options<'a> {
     pub window: Option<(u32, u32)>,
     /// Reverse-DNS bundle / package identifier (`run.entelechy.<slug>` by default).
     pub app_id: Option<&'a str>,
+    /// Anonymize internal implementation symbols in the compiled [`Bundle`].
+    pub strip_symbols: bool,
 }
 
 /// Kind of single-file packed desktop executable.
@@ -250,7 +252,7 @@ pub fn macos_app(scene: &Path, out: &Path, opts: &Options<'_>) -> Result<MadeApp
         requested_id.unwrap_or_else(|| default_app_id(&title))
     };
     let exe_name = executable_stem(out, &title);
-    let compiled = page::load_or_compile(scene, opts.chars)?;
+    let compiled = page::load_or_compile_with_options(scene, opts.chars, opts.strip_symbols)?;
     let app = Standalone {
         title: title.clone(),
         backend: backend.to_owned(),
@@ -396,7 +398,7 @@ pub fn packed_executable(
     }
 
     let title = chosen_title(scene, opts.title);
-    let compiled = page::load_or_compile(scene, opts.chars)?;
+    let compiled = page::load_or_compile_with_options(scene, opts.chars, opts.strip_symbols)?;
     let app = Standalone {
         title,
         backend: backend.to_owned(),
@@ -440,7 +442,7 @@ pub fn standalone_envelope(
         }
     };
     let title = chosen_title(scene, opts.title);
-    let compiled = page::load_or_compile(scene, opts.chars)?;
+    let compiled = page::load_or_compile_with_options(scene, opts.chars, opts.strip_symbols)?;
     let app = Standalone {
         title,
         backend: backend.to_owned(),
@@ -525,7 +527,7 @@ pub fn ios_project(scene: &Path, out: &Path, opts: &Options<'_>) -> Result<MadeM
         None => default_app_id(&title),
     };
     let exe_name = executable_stem(out, &title);
-    let compiled = page::load_or_compile(scene, opts.chars)?;
+    let compiled = page::load_or_compile_with_options(scene, opts.chars, opts.strip_symbols)?;
 
     let mut slots = BTreeMap::new();
     slots.insert("title", escape_xml(&title));
@@ -593,7 +595,7 @@ pub fn android_project(scene: &Path, out: &Path, opts: &Options<'_>) -> Result<M
     };
     let target_name = executable_stem(out, &title);
     let lib_name = ascii_slug(&target_name, "entelechy_app");
-    let compiled = page::load_or_compile(scene, opts.chars)?;
+    let compiled = page::load_or_compile_with_options(scene, opts.chars, opts.strip_symbols)?;
 
     let mut slots = BTreeMap::new();
     slots.insert("title", escape_xml(&title));

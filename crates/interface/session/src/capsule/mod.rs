@@ -48,6 +48,32 @@ pub fn enforce_limits(
     })
 }
 
+/// Packaging options for [`Session::prepare_capsule_with_options`] and
+/// [`Session::pack_capsule_with_options`].
+#[cfg(feature = "documents")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CapsulePackOptions {
+    /// Embed signed project source documents so the capsule can be forked or unfolded.
+    pub include_sources: bool,
+    /// Automatically certify and embed compile-time IR interval/finiteness/reduction proofs.
+    pub include_proofs: bool,
+    /// Anonymize internal implementation symbols in the compiled [`Bundle`]
+    /// (`Bundle::strip_symbols`). Implies `include_sources = false` and omits
+    /// `.entpkg` dependency lineage names from the capsule header.
+    pub strip_symbols: bool,
+}
+
+#[cfg(feature = "documents")]
+impl Default for CapsulePackOptions {
+    fn default() -> Self {
+        Self {
+            include_sources: true,
+            include_proofs: true,
+            strip_symbols: false,
+        }
+    }
+}
+
 /// Session-level integration for PQ World Capsules.
 impl Session {
     /// Verified Post-Quantum trust metadata when this session was opened from
@@ -226,6 +252,30 @@ impl Session {
         extra_proofs: Vec<CapsuleProof>,
         author_pubkey: &PqPublicKey,
     ) -> Result<PreparedCapsule, String> {
+        self.prepare_capsule_with_options(
+            title,
+            parent_world_hash,
+            CapsulePackOptions {
+                include_sources,
+                include_proofs,
+                strip_symbols: false,
+            },
+            extra_proofs,
+            author_pubkey,
+        )
+    }
+
+    /// Compiles, optionally strips internal symbols, certifies IR proofs, and
+    /// prepares a canonical unsigned [`PreparedCapsule`] according to `options`.
+    #[cfg(feature = "documents")]
+    pub fn prepare_capsule_with_options(
+        &mut self,
+        title: Option<&str>,
+        parent_world_hash: Option<[u8; 32]>,
+        options: CapsulePackOptions,
+        extra_proofs: Vec<CapsuleProof>,
+        author_pubkey: &PqPublicKey,
+    ) -> Result<PreparedCapsule, String> {
         let default_title = title
             .map(str::to_owned)
             .or_else(|| {
@@ -235,7 +285,12 @@ impl Session {
             })
             .unwrap_or_else(|| "untitled-world".to_owned());
         let parent = parent_world_hash.or(self.forked_from);
-        let packages = self.used_package_lineage();
+        let include_sources = options.include_sources && !options.strip_symbols;
+        let packages = if options.strip_symbols {
+            Vec::new()
+        } else {
+            self.used_package_lineage()
+        };
 
         let sources = if include_sources {
             let snapshot = self.project_documents(true)?;
@@ -255,8 +310,11 @@ impl Session {
             Vec::new()
         };
 
-        let bundle = self.bundle_default_fonts()?;
-        let mut proofs = if include_proofs {
+        let mut bundle = self.bundle_default_fonts()?;
+        if options.strip_symbols {
+            bundle.strip_symbols();
+        }
+        let mut proofs = if options.include_proofs {
             certify_bundle_proofs(&bundle)?
         } else {
             Vec::new()
@@ -288,11 +346,34 @@ impl Session {
         extra_proofs: Vec<CapsuleProof>,
         keypair: &PqKeyPair,
     ) -> Result<Capsule, String> {
-        let prepared = self.prepare_capsule(
+        self.pack_capsule_with_options(
             title,
             parent_world_hash,
-            include_sources,
-            include_proofs,
+            CapsulePackOptions {
+                include_sources,
+                include_proofs,
+                strip_symbols: false,
+            },
+            extra_proofs,
+            keypair,
+        )
+    }
+
+    /// Compiles, optionally strips internal symbols, and signs the currently
+    /// loaded document-backed scene into a Post-Quantum [`Capsule`].
+    #[cfg(feature = "documents")]
+    pub fn pack_capsule_with_options(
+        &mut self,
+        title: Option<&str>,
+        parent_world_hash: Option<[u8; 32]>,
+        options: CapsulePackOptions,
+        extra_proofs: Vec<CapsuleProof>,
+        keypair: &PqKeyPair,
+    ) -> Result<Capsule, String> {
+        let prepared = self.prepare_capsule_with_options(
+            title,
+            parent_world_hash,
+            options,
             extra_proofs,
             &keypair.public,
         )?;
@@ -1112,5 +1193,174 @@ output main <- img.out;
         );
 
         let _ = std::fs::remove_dir_all(&decoy);
+    }
+
+    #[test]
+    fn stripped_capsule_executes_bit_identically_and_preserves_public_params() {
+        let mem = Arc::new(crate::Memory::default());
+        let root = PathBuf::from("/virtual/strip_test/scene.esn");
+        let kernel = PathBuf::from("/virtual/strip_test/kernels/shade.ent");
+        mem.write(
+            &kernel,
+            br#"struct ProprietaryBrdf {
+    secret_albedo: Float;
+    secret_tint: Float;
+}
+
+fn secret_curve(x: Float) -> Float {
+    let secret_temp = x * 0.5 + 0.125;
+    return secret_temp;
+}
+
+kernel studio.proprietary_shade@1 {
+    requires { field.write; }
+    output proprietary_color: Image;
+    param secret_gain: Float = 1.0;
+    compute {
+        let mat = ProprietaryBrdf {
+            secret_albedo: secret_curve(secret_gain),
+            secret_tint: 0.25,
+        };
+        let p = coord();
+        return vec4(mat.secret_albedo, mat.secret_tint, float(p.x) * 0.125, 1.0);
+    }
+}
+"#,
+        )
+        .expect("write kernel");
+        mem.write(
+            &root,
+            br#"use "kernels/shade.ent";
+
+param exposure: Float = 0.8;
+
+node secret_pass: studio.proprietary_shade@1 {
+    domain = vec2(4, 4);
+    secret_gain = exposure;
+}
+
+output picture <- secret_pass.proprietary_color;
+"#,
+        )
+        .expect("write scene");
+
+        let built =
+            Session::build("cpu", Limits::default(), entelechy_gpu::Wait::blocking()).expect("cpu");
+        let mut session = Session::open_in(mem, &root, None, built.runtime);
+        let events = session.sync();
+        assert!(session.graph().is_some(), "scene must load: {events:?}");
+
+        let kp = PqKeyPair::from_seed(SuiteId::MlDsa65, &[0x99; 48]);
+        let normal_wire = session
+            .pack_capsule_with_options(
+                Some("Protected World"),
+                None,
+                CapsulePackOptions {
+                    include_sources: false,
+                    include_proofs: true,
+                    strip_symbols: false,
+                },
+                Vec::new(),
+                &kp,
+            )
+            .expect("pack normal")
+            .encode();
+        let stripped_wire = session
+            .pack_capsule_with_options(
+                Some("Protected World"),
+                None,
+                CapsulePackOptions {
+                    include_sources: true,
+                    include_proofs: true,
+                    strip_symbols: true,
+                },
+                Vec::new(),
+                &kp,
+            )
+            .expect("pack stripped")
+            .encode();
+
+        let verified = Capsule::verify(&stripped_wire).expect("verify stripped");
+        assert!(!verified.trust.forkable);
+        assert_eq!(verified.trust.source_count, 0);
+        assert!(verified.trust.packages.is_empty());
+        assert_eq!(verified.trust.proofs.len(), 1);
+        assert_eq!(verified.trust.proofs[0].kernel_id, "k.m0@1");
+
+        // Zero internal symbols leak into the compressed/raw capsule payload.
+        let bundle_wire = verified.bundle.encode();
+        let bundle_text = String::from_utf8_lossy(&bundle_wire);
+        for secret in [
+            "ProprietaryBrdf",
+            "secret_albedo",
+            "secret_tint",
+            "secret_curve",
+            "secret_temp",
+            "proprietary_shade",
+            "proprietary_color",
+            "secret_gain",
+            "secret_pass",
+        ] {
+            assert!(
+                !bundle_text.contains(secret),
+                "stripped bundle wire leaked `{secret}`"
+            );
+        }
+
+        // Open both capsules under zero-trust sandbox and verify bit-identical output
+        // both with defaults and after overriding the public `exposure` parameter.
+        let policy = SandboxPolicy::zero_trust();
+        let mut a = Session::open_capsule(
+            &normal_wire,
+            "cpu",
+            Limits::default(),
+            entelechy_gpu::Wait::blocking(),
+            false,
+            &policy,
+        )
+        .expect("open normal")
+        .session;
+        let mut b = Session::open_capsule(
+            &stripped_wire,
+            "cpu",
+            Limits::default(),
+            entelechy_gpu::Wait::blocking(),
+            false,
+            &policy,
+        )
+        .expect("open stripped")
+        .session;
+
+        let ctx = entelechy_abi::Context::default();
+        let read_picture = |s: &mut Session| -> Vec<u32> {
+            let report = s.evaluate(&ctx).expect("evaluate capsule");
+            let handle = report
+                .outputs
+                .iter()
+                .find(|(n, _)| n == "picture")
+                .map(|(_, h)| *h)
+                .expect("picture output");
+            s.runtime()
+                .host()
+                .data(handle)
+                .expect("read picture FieldData")
+                .storage()
+                .to_vec()
+        };
+        let out_a1 = read_picture(&mut a);
+        let out_b1 = read_picture(&mut b);
+        assert_eq!(out_a1, out_b1, "default pixels must be bit-identical");
+
+        a.set_param("exposure", entelechy_abi::Value::Float(0.25))
+            .expect("set_param normal");
+        b.set_param("exposure", entelechy_abi::Value::Float(0.25))
+            .expect("set_param stripped");
+        let out_a2 = read_picture(&mut a);
+        let out_b2 = read_picture(&mut b);
+        assert_eq!(
+            out_a2, out_b2,
+            "overridden param pixels must be bit-identical"
+        );
+        assert_ne!(out_a1, out_a2, "exposure override must affect output");
     }
 }

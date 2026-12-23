@@ -19,7 +19,7 @@ usage:
               [--chars <text> | --chars-file <file>]
               [--web <dir>] [--runner <file>] [--lib <file>] [--app-id <id>]
               [--window <w>x<h>] [--backend gpu|jit|cpu|best]
-              [--hold-pointer | --lock-pointer]
+              [--hold-pointer | --lock-pointer] [--strip-symbols]
       To .glb: a vertices .field (rows of position, normal, uv, and a
       tangent where a normal map is read along one), a triangles .field
       (rows of three ints), and PNGs: the base color, a normal map named
@@ -45,7 +45,8 @@ usage:
       file) keeps those characters alone.
       To .bundle: a scene (.esn) compiled into one standalone binary bundle
       (its validated IR modules, lowered Graph, baked Field inputs and compact
-      font atlases, subsetted by --chars / --chars-file as for .html).
+      font atlases, subsetted by --chars / --chars-file as for .html; pass
+      --strip-symbols to anonymize internal Kernel/node/port/struct/asset names).
       To .html: a scene (.esn), precompiled bundle (.bundle), or signed .entc
       world capsule as one page that plays it, opened from the disk with nothing
       beside it: the Player in a page, Entelechy's bundle runtime, and the scene
@@ -169,6 +170,7 @@ fn export(args: &[String]) -> Result<String, String> {
     let mut window: Option<(u32, u32)> = None;
     let mut backend: Option<String> = None;
     let mut pointer = page::PointerMode::Free;
+    let mut strip_symbols = false;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -235,6 +237,7 @@ fn export(args: &[String]) -> Result<String, String> {
             }
             "--hold-pointer" => pointer = page::PointerMode::Hold,
             "--lock-pointer" => pointer = page::PointerMode::Lock,
+            "--strip-symbols" => strip_symbols = true,
             other if other.starts_with("--") => return Err(format!("unknown flag {other}")),
             other => inputs.push(PathBuf::from(other)),
         }
@@ -286,6 +289,9 @@ fn export(args: &[String]) -> Result<String, String> {
     if window.is_some() && !matches!(ext.as_str(), "app" | "exe" | "bin" | "entapp") {
         return Err("--window is for a desktop application (.app, .exe, .bin, .entapp)".into());
     }
+    if strip_symbols && ext != "bundle" && !is_scene_app {
+        return Err("--strip-symbols is for a bundle, a page, or an application".into());
+    }
 
     let native_opts = native::Options {
         runner: runner.as_deref(),
@@ -297,12 +303,13 @@ fn export(args: &[String]) -> Result<String, String> {
         title: family.as_deref(),
         window,
         app_id: app_id.as_deref(),
+        strip_symbols,
     };
 
     match ext.as_str() {
         "bundle" => {
             let scene = require_single_scene(&inputs, "a bundle")?;
-            let compiled = page::compile(scene, chars.as_deref())?;
+            let compiled = page::compile_with_options(scene, chars.as_deref(), strip_symbols)?;
             std::fs::write(&out, &compiled.bundle)
                 .map_err(|e| format!("{}: {e}", out.display()))?;
             let mut said = format!(
@@ -317,13 +324,14 @@ fn export(args: &[String]) -> Result<String, String> {
         }
         "html" => {
             let scene = require_scene_or_bundle(&inputs, "a page")?;
-            let made = page::page_with_options(
+            let made = page::page_with_strip(
                 scene,
                 web.as_deref().unwrap_or(Path::new(".")),
                 backend.as_deref(),
                 chars.as_deref(),
                 pointer,
                 family.as_deref(),
+                strip_symbols,
             )?;
             std::fs::write(&out, &made.page).map_err(|e| format!("{}: {e}", out.display()))?;
             let mut said = format!(

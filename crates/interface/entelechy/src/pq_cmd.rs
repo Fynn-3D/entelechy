@@ -13,8 +13,8 @@ use entelechy_session::capsule::transport::{
     pkg_cache_put,
 };
 use entelechy_session::capsule::{
-    CAPSULE_SIGN_CTX, Capsule, CapsuleTrust, PackageArchive, SandboxPolicy, clean_source_path,
-    is_capsule_bytes, is_package_archive_bytes,
+    CAPSULE_SIGN_CTX, Capsule, CapsulePackOptions, CapsuleTrust, PackageArchive, SandboxPolicy,
+    clean_source_path, is_capsule_bytes, is_package_archive_bytes,
 };
 use entelechy_session::pq::{PqKeyPair, SuiteId, decode_hex, encode_hex};
 use entelechy_session::{Event, Limits, Session, SessionOptions, Wait};
@@ -171,6 +171,7 @@ pub fn capsule(args: &[String]) -> Result<(), String> {
     let mut title: Option<String> = None;
     let mut include_sources = true;
     let mut include_proofs = true;
+    let mut strip_symbols = false;
     let mut store_in_cache = false;
 
     let mut iter = args.iter();
@@ -202,6 +203,10 @@ pub fn capsule(args: &[String]) -> Result<(), String> {
             }
             "--no-source" => include_sources = false,
             "--no-proofs" => include_proofs = false,
+            "--strip-symbols" => {
+                strip_symbols = true;
+                include_sources = false;
+            }
             "--cache" => store_in_cache = true,
             other if !other.starts_with("--") => {
                 if scene.is_some() {
@@ -239,11 +244,14 @@ pub fn capsule(args: &[String]) -> Result<(), String> {
         return Err(format!("{}: scene did not load", scene.display()));
     }
 
-    let cap = session.pack_capsule(
+    let cap = session.pack_capsule_with_options(
         title.as_deref(),
         parent_hash,
-        include_sources,
-        include_proofs,
+        CapsulePackOptions {
+            include_sources,
+            include_proofs,
+            strip_symbols,
+        },
         Vec::new(),
         &keypair,
     )?;
@@ -290,6 +298,9 @@ pub fn capsule(args: &[String]) -> Result<(), String> {
         "forkable:    {} ({} source files)",
         verified.trust.forkable, verified.trust.source_count
     );
+    if strip_symbols {
+        println!("stripped:    true (internal IR/graph symbols anonymized)");
+    }
     println!("bytes:       {}", encoded.len());
     println!("wrote:       {}", out.display());
     if let Some(c) = cached_at {

@@ -12,7 +12,9 @@ use serde_json::{Value as Json, json};
 
 use entelechy_protocol::mcp::ToolSpec;
 use entelechy_session::capsule::transport::{WorldUri, cache_put};
-use entelechy_session::capsule::{Capsule, CapsuleTrust, SandboxPolicy, clean_source_path};
+use entelechy_session::capsule::{
+    Capsule, CapsulePackOptions, CapsuleTrust, SandboxPolicy, clean_source_path,
+};
 use entelechy_session::pq::{PqKeyPair, SuiteId};
 use entelechy_session::{Event, Kept, Limits, Session, Store, Wait};
 
@@ -71,6 +73,10 @@ pub(crate) fn capsule_tool() -> ToolSpec {
                 "include_proofs": {
                     "type": "boolean",
                     "description": "For `pack`: automatically certify and embed compile-time IR interval/finiteness/reduction proofs (default true)."
+                },
+                "strip_symbols": {
+                    "type": "boolean",
+                    "description": "For `pack`: anonymize internal Kernel, node, port, helper, struct, and asset symbols in the compiled bundle (default false; implies `include_sources: false` and omits package lineage names)."
                 },
                 "cache": {
                     "type": "boolean",
@@ -341,6 +347,15 @@ impl LocalMcpHost {
             .get("include_proofs")
             .and_then(Json::as_bool)
             .unwrap_or(true);
+        let strip_symbols = args
+            .get("strip_symbols")
+            .and_then(Json::as_bool)
+            .unwrap_or(false);
+        let pack_options = CapsulePackOptions {
+            include_sources: include_sources && !strip_symbols,
+            include_proofs,
+            strip_symbols,
+        };
         let store_in_cache = args.get("cache").and_then(Json::as_bool).unwrap_or(false);
         let explicit_out = args
             .get("out")
@@ -381,11 +396,10 @@ impl LocalMcpHost {
                 }));
             }
             let cap = session
-                .pack_capsule(
+                .pack_capsule_with_options(
                     explicit_title.as_deref(),
                     explicit_parent,
-                    include_sources,
-                    include_proofs,
+                    pack_options,
                     Vec::new(),
                     &keypair,
                 )
@@ -412,11 +426,10 @@ impl LocalMcpHost {
                         }));
                     }
                     let cap = session
-                        .pack_capsule(
+                        .pack_capsule_with_options(
                             default_title.as_deref(),
                             explicit_parent,
-                            include_sources,
-                            include_proofs,
+                            pack_options,
                             Vec::new(),
                             &keypair,
                         )
@@ -540,11 +553,10 @@ impl LocalMcpHost {
                         }));
                     }
                     let cap = tmp_session
-                        .pack_capsule(
+                        .pack_capsule_with_options(
                             effective_title.as_deref(),
                             parent,
-                            include_sources,
-                            include_proofs,
+                            pack_options,
                             Vec::new(),
                             &keypair,
                         )

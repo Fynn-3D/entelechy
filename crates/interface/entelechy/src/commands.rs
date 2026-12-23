@@ -704,6 +704,10 @@ creator key. With --cache, stores the verified capsule in the local
                     "Omit signed project sources (produces a non-forkable executable capsule).",
                 ),
                 switch(
+                    "--strip-symbols",
+                    "Anonymize internal Kernel, node, port, helper, struct, and asset symbols in the compiled bundle (implies --no-source and omits package lineage names).",
+                ),
+                switch(
                     "--no-proofs",
                     "Omit automatic compile-time IR interval/finiteness proof certificates.",
                 ),
