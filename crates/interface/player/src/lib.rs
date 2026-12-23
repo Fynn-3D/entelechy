@@ -11,6 +11,7 @@
 pub mod audio;
 #[cfg(feature = "studio")]
 pub use entelechy_studio::{cmd, graph_canvas, inspector, theme};
+pub mod fatal;
 pub mod gamepad;
 pub mod pointer;
 pub mod sound_worker;

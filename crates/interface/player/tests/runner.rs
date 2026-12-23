@@ -314,5 +314,23 @@ fn runner_verifies_and_executes_signed_pq_capsule_and_rejects_tampering() {
         "tampered PQ capsule inside .exe must be refused zero-trust"
     );
 
+    // 4. Interactive GUI launch failure (no `--frames`, dialog suppressed via
+    //    `ENTELECHY_NO_DIALOG=1`) writes a clean `<app>.error.log` beside the exe.
+    let gui_copy = dir.join("TamperedGui.exe");
+    std::fs::copy(runner_bin(), &gui_copy).expect("copy runner into temp dir");
+    let out_gui = Command::new(&gui_copy)
+        .arg(&bad_path)
+        .env("ENTELECHY_NO_DIALOG", "1")
+        .output()
+        .expect("runner runs tampered .exe in GUI mode");
+    assert!(!out_gui.status.success());
+    let log_path = dir.join("TamperedGui.error.log");
+    let log_text =
+        std::fs::read_to_string(&log_path).expect("GUI fatal failure must write .error.log");
+    assert!(
+        log_text.contains("invalid capsule") && log_text.contains("post-quantum"),
+        "expected actionable PQ capsule error log, got:\n{log_text}"
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -303,6 +303,9 @@ pub struct WindowRunner<H> {
     /// Most recent GPU presentation error already printed to stderr, used to
     /// deduplicate repeated swapchain/device-lost notices while keeping Player alive.
     last_present_error: Option<String>,
+    /// Fatal startup/presentation error recorded during `resumed`, surfaced
+    /// cleanly to callers of [`Self::run_checked`] instead of exiting silently.
+    fatal_error: Option<String>,
 }
 impl<H: WindowHooks> WindowRunner<H> {
     /// Creates a new window runner around `session`, `play`, and `hooks`.
@@ -364,6 +367,7 @@ impl<H: WindowHooks> WindowRunner<H> {
             last_full_frame_ms: None,
             next_resting_redraw: None,
             last_present_error: None,
+            fatal_error: None,
         }
     }
 
@@ -596,17 +600,24 @@ impl<H: WindowHooks> WindowRunner<H> {
         self.cursor = at;
     }
 
-    /// Runs the native `winit` event loop until the window closes.
-    pub fn run(mut self) -> ExitCode {
-        let event_loop = match EventLoop::new() {
-            Ok(event_loop) => event_loop,
-            Err(error) => {
-                eprintln!("error: cannot start the event loop: {error}");
-                return ExitCode::FAILURE;
-            }
-        };
+    /// Runs the native `winit` event loop until the window closes, returning
+    /// any fatal window/GPU startup error instead of exiting silently.
+    pub fn run_checked(mut self) -> Result<(), String> {
+        let event_loop =
+            EventLoop::new().map_err(|error| format!("cannot start the event loop: {error}"))?;
         event_loop.set_control_flow(ControlFlow::Poll);
-        match event_loop.run_app(&mut self) {
+        event_loop
+            .run_app(&mut self)
+            .map_err(|error| error.to_string())?;
+        if let Some(fatal) = self.fatal_error {
+            return Err(fatal);
+        }
+        Ok(())
+    }
+
+    /// Runs the native `winit` event loop until the window closes.
+    pub fn run(self) -> ExitCode {
+        match self.run_checked() {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("error: {error}");

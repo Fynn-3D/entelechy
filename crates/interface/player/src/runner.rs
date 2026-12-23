@@ -15,6 +15,7 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use entelechy_player::fatal;
 use entelechy_player::gamepad::Gamepad;
 use entelechy_player::window::{
     PointerMode, SystemClipboard, WindowConfig, WindowHooks, WindowRunner, clock,
@@ -319,6 +320,14 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let headless = args.frames.is_some();
+    let default_title = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Entelechy".to_owned());
+    fatal::install_panic_hook(default_title.clone(), headless);
+
     let app = match &args.file {
         Some(path) => load_file(path),
         None => locate_embedded(),
@@ -326,7 +335,7 @@ fn main() -> ExitCode {
     let app = match app {
         Ok(app) => app,
         Err(message) => {
-            eprintln!("error: {message}");
+            let _ = fatal::report_fatal(&default_title, &message, headless);
             return ExitCode::FAILURE;
         }
     };
@@ -335,12 +344,20 @@ fn main() -> ExitCode {
         .as_deref()
         .or_else(|| (!app.backend.is_empty()).then_some(app.backend.as_str()))
         .unwrap_or("best");
-    let headless = args.frames.is_some();
+    let app_title_hint = if app.title.is_empty() {
+        default_title.as_str()
+    } else {
+        app.title.as_str()
+    };
     let (loaded, fallback_title) = if is_capsule_bytes(&app.bundle) {
         let verified = match Capsule::verify(&app.bundle) {
             Ok(verified) => verified,
             Err(error) => {
-                eprintln!("error: invalid capsule: {error}");
+                let _ = fatal::report_fatal(
+                    app_title_hint,
+                    &format!("invalid capsule: {error}"),
+                    headless,
+                );
                 return ExitCode::FAILURE;
             }
         };
@@ -360,7 +377,7 @@ fn main() -> ExitCode {
         ) {
             Ok(loaded) => loaded,
             Err(error) => {
-                eprintln!("error: {error}");
+                let _ = fatal::report_fatal(app_title_hint, &error, headless);
                 return ExitCode::FAILURE;
             }
         };
@@ -369,7 +386,11 @@ fn main() -> ExitCode {
         let bundle = match Bundle::decode(&app.bundle) {
             Ok(bundle) => bundle,
             Err(error) => {
-                eprintln!("error: invalid bundle: {error}");
+                let _ = fatal::report_fatal(
+                    app_title_hint,
+                    &format!("invalid bundle: {error}"),
+                    headless,
+                );
                 return ExitCode::FAILURE;
             }
         };
@@ -383,7 +404,7 @@ fn main() -> ExitCode {
         ) {
             Ok(loaded) => loaded,
             Err(error) => {
-                eprintln!("error: {error}");
+                let _ = fatal::report_fatal(app_title_hint, &error, headless);
                 return ExitCode::FAILURE;
             }
         };
@@ -471,7 +492,7 @@ fn main() -> ExitCode {
         gamepad,
         config,
         AppHooks {
-            title,
+            title: title.clone(),
             badge,
             save_dir,
             warming,
@@ -485,5 +506,11 @@ fn main() -> ExitCode {
             runner.last_size = (width, height);
         }
     }
-    runner.run()
+    match runner.run_checked() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            let _ = fatal::report_fatal(&title, &error, false);
+            ExitCode::FAILURE
+        }
+    }
 }

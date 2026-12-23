@@ -34,8 +34,10 @@ documents = [
     "entelechy-studio?/documents",
     "dep:entelechy-protocol",
     "dep:serde_json",
-    "dep:rfd",
+    "dialogs",
 ]
+# Native OS dialogs (`rfd` folder picker and fatal startup error alerts).
+dialogs = ["dep:rfd"]
 # Optional built-in Studio UI (`CAPSULE | GRAPH | DEBUG | SESSION`, node graph
 # canvas, command palette, and skins). Omitted from standalone `entelechy-runner`
 # and ultra-slim Player builds.
@@ -50,13 +52,14 @@ gamepad = ["dep:gilrs"]
 software-blit = ["dep:softbuffer"]
 clipboard = ["dep:arboard"]
 # Ultra-slim Windows standalone runner: Vulkan GPU (instant SPIR-V compile,
-# no legacy FXC stalls, no `dxcompiler.dll`) + fast CPU interpreter, without
-# Cranelift JIT, DX12, softbuffer, clipboard, or gamepad tables.
-slim-windows = ["cpu", "gpu-vulkan"]
+# no legacy FXC stalls, no `dxcompiler.dll`) + fast CPU interpreter + native
+# fatal error dialogs, without Cranelift JIT, DX12, softbuffer, clipboard, or
+# gamepad tables.
+slim-windows = ["cpu", "gpu-vulkan", "dialogs"]
 # Ultra-slim Windows standalone runner with full controller support (`gilrs`).
 slim-windows-pad = ["slim-windows", "gamepad"]
 # DX12-only variant when targeting machines without a Vulkan ICD.
-slim-windows-dx12 = ["cpu", "gpu-dx12"]
+slim-windows-dx12 = ["cpu", "gpu-dx12", "dialogs"]
 
 [[bin]]
 name = "entelechy-player"

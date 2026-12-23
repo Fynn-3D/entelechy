@@ -34,19 +34,25 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
         let window = match event_loop.create_window(attributes) {
             Ok(window) => Arc::new(window),
             Err(error) => {
-                eprintln!("cannot create a window: {error}");
+                let msg = format!("cannot create a window: {error}");
+                eprintln!("{msg}");
+                self.fatal_error = Some(msg);
                 event_loop.exit();
                 return;
             }
         };
         let size = window.inner_size();
+        let mut gpu_present_err: Option<String> = None;
         if let Some(display) = &self.display {
             match display.presenter(window.clone(), size.width, size.height) {
                 Ok(presenter) => {
                     self.presenter = Some(presenter);
                     eprintln!("presenting on the device");
                 }
-                Err(error) => eprintln!("device presentation unavailable ({error}); blitting"),
+                Err(error) => {
+                    eprintln!("device presentation unavailable ({error}); blitting");
+                    gpu_present_err = Some(error.to_string());
+                }
             }
         }
         if self.presenter.is_none() {
@@ -58,7 +64,16 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                 match surface {
                     Ok(surface) => self.surface = Some(surface),
                     Err(error) => {
-                        eprintln!("cannot present to the window: {error}");
+                        let msg = match gpu_present_err {
+                            Some(why) => {
+                                format!(
+                                    "cannot present to the window (GPU: {why}; software: {error})"
+                                )
+                            }
+                            None => format!("cannot present to the window: {error}"),
+                        };
+                        eprintln!("{msg}");
+                        self.fatal_error = Some(msg);
                         event_loop.exit();
                         return;
                     }
@@ -66,9 +81,17 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
             }
             #[cfg(not(feature = "software-blit"))]
             {
-                eprintln!(
-                    "cannot present to the window: GPU presenter unavailable and software blitting is not included in this runtime"
-                );
+                let msg = match gpu_present_err {
+                    Some(why) => format!(
+                        "GPU presenter unavailable ({why}) and software blitting is not included in this runtime"
+                    ),
+                    None => format!(
+                        "GPU presenter unavailable (active backend `{}` has no GPU display) and software blitting is not included in this runtime",
+                        self.session.runtime().backend_name()
+                    ),
+                };
+                eprintln!("{msg}");
+                self.fatal_error = Some(msg);
                 event_loop.exit();
                 return;
             }
