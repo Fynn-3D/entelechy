@@ -1045,6 +1045,7 @@ dependencies = [
  "entelechy-kernel",
  "entelechy-protocol",
  "entelechy-session",
+ "entelechy-studio",
  "js-sys",
  "wasm-bindgen",
  "web-sys",

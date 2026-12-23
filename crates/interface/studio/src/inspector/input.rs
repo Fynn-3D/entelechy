@@ -1,7 +1,9 @@
 //! Pointer, middle-mouse pan, wheel zoom, scrollbar drag, parameter scrub,
 //! and dock/resize/splitter drag handling for the Studio Inspector.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use entelechy_kernel::clock::now as clock_now;
 
 use entelechy_kernel::Value;
 use entelechy_session::Session;
@@ -236,10 +238,11 @@ impl Inspector {
             }
             if is_left && let Some(sp) = self.splitter_drag.take() {
                 if !sp.moved {
-                    let now = Instant::now();
-                    let is_double = self
-                        .last_splitter_click
-                        .is_some_and(|at| now.duration_since(at) <= Duration::from_millis(360));
+                    let now = clock_now();
+                    let is_double = now.is_some_and(|now| {
+                        self.last_splitter_click
+                            .is_some_and(|at| now.since(at) <= Duration::from_millis(360))
+                    });
                     if is_double {
                         self.last_splitter_click = None;
                         match sp.kind {
@@ -258,7 +261,7 @@ impl Inspector {
                             }
                         }
                     } else {
-                        self.last_splitter_click = Some(now);
+                        self.last_splitter_click = now;
                         self.bump();
                     }
                 } else {
@@ -276,16 +279,17 @@ impl Inspector {
                     self.dock = drag.snap_preview.unwrap_or(InspectorDock::Float);
                     self.graph.request_fit();
                 } else {
-                    let now = Instant::now();
-                    let is_double = self
-                        .last_header_click
-                        .is_some_and(|at| now.duration_since(at) <= Duration::from_millis(360));
+                    let now = clock_now();
+                    let is_double = now.is_some_and(|now| {
+                        self.last_header_click
+                            .is_some_and(|at| now.since(at) <= Duration::from_millis(360))
+                    });
                     if is_double {
                         self.last_header_click = None;
                         self.maximized = !self.maximized;
                         self.graph.request_fit();
                     } else {
-                        self.last_header_click = Some(now);
+                        self.last_header_click = now;
                     }
                 }
                 self.bump();
@@ -993,7 +997,7 @@ impl Inspector {
             {
                 let lx = (px - bounds.x as f64).max(0.0);
                 let ly = (py - bounds.y as f64).max(0.0);
-                self.last_graph_wheel = Some(Instant::now());
+                self.last_graph_wheel = clock_now();
                 self.graph.zoom_at(lx, ly, steps as f32, self.layout.scale);
                 self.bump_canvas();
                 return InspectorAction::Consumed;

@@ -248,6 +248,26 @@ int entelechy_play_pad(EntelechySession *session, const char *name, int down);
  * stick's up positive, -1 to 1), "left_trigger", "right_trigger" (0 to
  * 1). -1 for another. */
 int entelechy_play_axis(EntelechySession *session, const char *name, float value);
+/* Mounts (mounted != 0) or unmounts (mounted == 0) the built-in Rust Studio UI
+ * (CAPSULE | GRAPH | DEBUG | SESSION + command palette + Atom Pen). */
+int entelechy_play_set_studio(EntelechySession *session, int mounted);
+/* Whether the built-in Studio UI is mounted and active, 1 or 0. */
+int entelechy_play_studio_active(const EntelechySession *session);
+/* Whether Studio (drawer, command palette, or Atom Pen) needs an unlocked
+ * cursor so the host skips pointer-lock capture, 1 or 0. */
+int entelechy_play_studio_wants_pointer_free(const EntelechySession *session);
+/* CSS cursor name requested by Studio ("default", "grab", "grabbing",
+ * "ew-resize", "ns-resize", "nwse-resize", "crosshair"). */
+const char *entelechy_play_studio_cursor(const EntelechySession *session);
+/* Returns and clears pending clipboard text from Studio [copy] buttons (or ""). */
+const char *entelechy_play_studio_take_copy(EntelechySession *session);
+/* Updates held modifier flags (shift, ctrl, alt, meta) for Studio & scene input. */
+void entelechy_play_modifiers(EntelechySession *session, int shift, int ctrl, int alt, int meta);
+/* Full keyboard event with modifiers and optional paste text for Studio hosts:
+ * returns 1 if consumed by Studio, 0 if forwarded to the scene, -1 on error. */
+int entelechy_play_key_ext(EntelechySession *session, const char *name, const char *typed,
+                           int down, int repeat, int shift, int ctrl, int alt, int meta,
+                           const char *paste);
 /* How many pads are connected, what pads() reads. */
 void entelechy_play_pads(EntelechySession *session, int count);
 /* One frame on a window of `width` by `height` pixels at `scale`, the

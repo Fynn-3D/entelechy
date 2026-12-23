@@ -236,10 +236,17 @@ struct Held {
     /// Last `(width, height, scale)` seen by `entelechy_play_frame`.
     #[cfg(feature = "full")]
     last_view: (f32, f32, f32),
+    /// Optional embedded hardware-independent Rust Studio UI (`CAPSULE | GRAPH | DEBUG | SESSION`).
+    #[cfg(feature = "full")]
+    studio: studio::StudioHost,
 }
 
 mod play;
 pub use play::*;
+#[cfg(feature = "full")]
+mod studio;
+#[cfg(feature = "full")]
+pub use studio::*;
 
 /// Where a presented picture landed (`None`: the canvas took no frame)
 /// and its size.
@@ -335,6 +342,77 @@ impl Held {
             *presenter_slot = Some((canvas.to_owned(), presenter));
         }
         Ok((window_width, window_height))
+    }
+
+    /// Draws `handle` from the GPU into `viewport` on `canvas` while
+    /// compositing the active Studio overlay directly from disjoint `Held`
+    /// fields (zero panel clone).
+    #[cfg(all(feature = "full", target_arch = "wasm32", target_os = "unknown"))]
+    pub(crate) fn present_with_studio_overlay(
+        &mut self,
+        canvas: &str,
+        handle: Handle,
+        viewport: entelechy_session::play::Placement,
+    ) -> Result<Option<Presented>, String> {
+        let Some(display) = &self.display else {
+            return Ok(None);
+        };
+        let Some((device, width, height, encoding)) = self.session.on_device(handle) else {
+            return Ok(None);
+        };
+        let overlay = studio::build_overlay(&self.studio, &self.play);
+        if let Some((window_width, window_height)) = display.webgl_canvas_size(canvas)? {
+            if self.presenter.as_ref().is_none_or(|(id, _)| id != canvas) {
+                let presenter = display
+                    .webgl_presenter(canvas)
+                    .expect("webgl_canvas_size answered");
+                self.presenter = Some((canvas.to_owned(), presenter));
+            }
+            let (_, presenter) = self.presenter.as_mut().expect("just made");
+            let placed = display.present_in(
+                presenter,
+                device,
+                width,
+                height,
+                encoding,
+                viewport,
+                window_width,
+                window_height,
+                overlay,
+            )?;
+            return Ok(Some((placed, (width, height))));
+        }
+        let (window_width, window_height) =
+            Self::ensure_wgpu_presenter(display, &mut self.presenter, canvas)?;
+        let (_, presenter) = self.presenter.as_mut().expect("just made");
+        let placed = display.present_in(
+            presenter,
+            device,
+            width,
+            height,
+            encoding,
+            viewport,
+            window_width,
+            window_height,
+            overlay,
+        )?;
+        Ok(Some((placed, (width, height))))
+    }
+
+    #[cfg(all(
+        feature = "full",
+        not(all(target_arch = "wasm32", target_os = "unknown"))
+    ))]
+    pub(crate) fn present_with_studio_overlay(
+        &mut self,
+        _canvas: &str,
+        _handle: Handle,
+        _viewport: entelechy_session::play::Placement,
+    ) -> Result<Option<Presented>, String> {
+        Err(
+            "a picture is presented on a page's canvas; a program reads it with entelechy_output"
+                .into(),
+        )
     }
 
     /// Draws `handle` from the GPU on the page's canvas `canvas`, with
@@ -701,6 +779,8 @@ fn new_session(
             stage_cursor: (0.0, 0.0),
             #[cfg(feature = "full")]
             last_view: (0.0, 0.0, 1.0),
+            #[cfg(feature = "full")]
+            studio: studio::StudioHost::default(),
         }),
     }))
 }

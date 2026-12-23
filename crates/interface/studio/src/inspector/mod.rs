@@ -26,7 +26,9 @@ mod types;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use entelechy_kernel::clock::{Moment, now as clock_now};
 
 use crate::graph_canvas::{GraphCanvas, GraphLayoutMode};
 pub use crate::theme::InspectorTheme;
@@ -73,9 +75,9 @@ pub struct Inspector {
     debug_split_ratio: f32,
     session_split_ratio: f32,
     graph_params_collapsed: bool,
-    last_splitter_click: Option<Instant>,
-    last_header_click: Option<Instant>,
-    last_graph_wheel: Option<Instant>,
+    last_splitter_click: Option<Moment>,
+    last_header_click: Option<Moment>,
+    last_graph_wheel: Option<Moment>,
     last_win: (u32, u32),
     revision: u64,
     chrome_revision: u64,
@@ -93,7 +95,7 @@ pub struct Inspector {
     kernel_view_cache: Option<Arc<KernelViewCache>>,
     scrub: Option<ScrubDrag>,
     param_edit: Option<ParamInlineEdit>,
-    param_ai_touch: BTreeMap<String, Instant>,
+    param_ai_touch: BTreeMap<String, Moment>,
     // Living Capsule X-Ray tab state
     selected_capsule_item: Option<String>,
     capsule_universe: Option<String>,
@@ -761,23 +763,25 @@ impl Inspector {
 
     /// Whether any AI-touched param or node flash timer is still active.
     pub fn has_active_flash(&self) -> bool {
-        let now = Instant::now();
+        let now = clock_now();
         self.graph.has_active_flash()
-            || self
-                .param_ai_touch
-                .values()
-                .any(|t| now.duration_since(*t) < AI_TOUCH_FLASH)
+            || now.is_some_and(|now| {
+                self.param_ai_touch
+                    .values()
+                    .any(|t| now.since(*t) < AI_TOUCH_FLASH)
+            })
     }
 
     /// Prunes expired AI-touch flashes and bumps revisions when visual state changes.
     pub fn tick(&mut self) {
         let graph_changed = self.graph.tick();
         let mut param_changed = false;
-        if !self.param_ai_touch.is_empty() {
-            let now = Instant::now();
+        if !self.param_ai_touch.is_empty()
+            && let Some(now) = clock_now()
+        {
             let before = self.param_ai_touch.len();
             self.param_ai_touch
-                .retain(|_, at| now.duration_since(*at) < AI_TOUCH_FLASH);
+                .retain(|_, at| now.since(*at) < AI_TOUCH_FLASH);
             param_changed = self.param_ai_touch.len() != before;
         }
         if param_changed {
@@ -1084,7 +1088,9 @@ impl Inspector {
 
     /// Highlights a parameter row briefly when changed over the Creation Protocol.
     pub fn mark_param_touched(&mut self, name: impl Into<String>) {
-        self.param_ai_touch.insert(name.into(), Instant::now());
+        if let Some(now) = clock_now() {
+            self.param_ai_touch.insert(name.into(), now);
+        }
         self.bump();
     }
 

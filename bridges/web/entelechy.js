@@ -268,6 +268,13 @@ class EntelechyInPage {
           ? promising("entelechy_open_capsule")
           : null;
     this.open_capsule_is_owned = typeof exports.entelechy_open_capsule_owned === "function";
+    this.open_bundle =
+      typeof exports.entelechy_open_bundle_owned === "function"
+        ? promising("entelechy_open_bundle_owned")
+        : typeof exports.entelechy_open_bundle === "function"
+          ? promising("entelechy_open_bundle")
+          : null;
+    this.open_bundle_is_owned = typeof exports.entelechy_open_bundle_owned === "function";
     this.request = promising("entelechy_request");
     this.presenting = promising("entelechy_present");
     this.turn = promising("entelechy_play_turn");
@@ -500,6 +507,28 @@ class EntelechyInPage {
       this.session = await this.withText(backend, (on) => {
         passedOwnership = this.open_capsule_is_owned;
         return this.open_capsule(dataPtr, bytes.length, on);
+      });
+    } finally {
+      if (!passedOwnership) this.x.entelechy_free(dataPtr, bytes.length);
+    }
+    if (!this.session) throw new Error(this.text(this.x.entelechy_open_error()));
+    await this.loaded(options);
+    return this.capsuleTrust();
+  }
+
+  /// Opens a compiled `.bundle` or a signed `.entc` PQ World Capsule (verifying
+  /// `.entc` automatically under zero-trust).
+  async openBundle(bytes, backend = "best", options = {}) {
+    if (!this.open_bundle) throw new Error("this WebAssembly build lacks entelechy_open_bundle");
+    if (this.session) this.x.entelechy_close(this.session);
+    const dataPtr = this.x.entelechy_alloc(bytes.length);
+    if (!dataPtr) throw new Error("Entelechy has no room for the bundle");
+    this.memory().set(bytes, dataPtr);
+    let passedOwnership = false;
+    try {
+      this.session = await this.withText(backend, (on) => {
+        passedOwnership = this.open_bundle_is_owned;
+        return this.open_bundle(dataPtr, bytes.length, on);
       });
     } finally {
       if (!passedOwnership) this.x.entelechy_free(dataPtr, bytes.length);

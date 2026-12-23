@@ -2,8 +2,8 @@
 //! `ring`, `flow`, `seed`) paired with the Houdini-style contextual parameter
 //! pane (live scrubbers, vector chips, color swatches, inline numeric edit).
 
+use entelechy_kernel::clock::now as clock_now;
 use std::sync::Arc;
-use std::time::Instant;
 
 use entelechy_kernel::Value;
 use entelechy_session::Session;
@@ -930,15 +930,16 @@ impl Inspector {
             );
         }
 
-        let now = Instant::now();
+        let now = clock_now();
         let mut y = list_y;
         for param in &scoped_params[start..end] {
             let val = overrides.get(&param.name).unwrap_or(&param.default);
             let is_overridden = overrides.contains_key(&param.name);
-            let is_ai_flash = self
-                .param_ai_touch
-                .get(&param.name)
-                .is_some_and(|at| now.duration_since(*at) < AI_TOUCH_FLASH);
+            let is_ai_flash = now.is_some_and(|now| {
+                self.param_ai_touch
+                    .get(&param.name)
+                    .is_some_and(|at| now.since(*at) < AI_TOUCH_FLASH)
+            });
 
             let card_h = row_h.saturating_sub(4 * s);
             hud::fill_rect_argb(panel, pane_x, y, card_w, card_h, pal.card_bg);

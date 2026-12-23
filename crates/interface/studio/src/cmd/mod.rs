@@ -15,7 +15,9 @@ mod tests;
 mod tools;
 
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use entelechy_kernel::clock::{Moment, now as clock_now};
 
 use entelechy_session::Session;
 use entelechy_session::play::hud;
@@ -395,7 +397,7 @@ pub struct CommandPalette {
     history_pos: Option<usize>,
     feedback: Option<(String, bool)>,
     output_rows: Option<Vec<PaletteRow>>,
-    toast: Option<(String, bool, Instant)>,
+    toast: Option<(String, bool, Option<Moment>)>,
     revision: u64,
 }
 
@@ -446,14 +448,14 @@ impl CommandPalette {
     /// Shows a brief bottom-center toast pill for 3 seconds (e.g., after a
     /// hotkey page flip or command execution).
     pub fn show_toast(&mut self, message: impl Into<String>, is_error: bool) {
-        self.toast = Some((message.into(), is_error, Instant::now()));
+        self.toast = Some((message.into(), is_error, clock_now()));
         self.bump();
     }
 
     /// Expires stale toast notifications; returns whether an active toast remains.
     pub fn tick_toast(&mut self) -> bool {
         if let Some((_, _, at)) = &self.toast
-            && at.elapsed() >= TOAST_TTL
+            && at.is_some_and(|t| t.elapsed() >= TOAST_TTL)
         {
             self.toast = None;
             self.bump();
@@ -465,7 +467,7 @@ impl CommandPalette {
     /// Active toast message `(text, is_error)`, if still within its TTL.
     pub fn active_toast(&self) -> Option<(&str, bool)> {
         let (msg, is_err, at) = self.toast.as_ref()?;
-        if at.elapsed() < TOAST_TTL {
+        if at.is_none_or(|t| t.elapsed() < TOAST_TTL) {
             Some((msg.as_str(), *is_err))
         } else {
             None

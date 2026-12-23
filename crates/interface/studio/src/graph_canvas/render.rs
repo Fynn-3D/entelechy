@@ -9,8 +9,8 @@
 //! - **L2 Dynamic Layer (24 Hz)**: living directional dataflow comets, galaxy
 //!   core & star breathing twinkles, and topmost Star-LOD tooltip pills.
 
+use entelechy_kernel::clock::{Moment, now as clock_now};
 use std::collections::{HashMap, HashSet};
-use std::time::Instant;
 
 use entelechy_session::Session;
 use entelechy_session::play::hud;
@@ -60,16 +60,18 @@ impl GraphCanvas {
             self.needs_fit = false;
         }
 
-        let now = Instant::now();
+        let now = clock_now();
         let mut ai_active_count = 0u64;
         let mut ai_active_sig = 0xcbf2_9ce4_8422_2325u64;
-        for (k, at) in &self.ai_kernel_flash {
-            if now.duration_since(*at) < AI_NODE_FLASH {
-                ai_active_count += 1;
-                for b in k.bytes() {
-                    ai_active_sig = fnv1a_step(ai_active_sig, b);
+        if let Some(now) = now {
+            for (k, at) in &self.ai_kernel_flash {
+                if now.since(*at) < AI_NODE_FLASH {
+                    ai_active_count += 1;
+                    for b in k.bytes() {
+                        ai_active_sig = fnv1a_step(ai_active_sig, b);
+                    }
+                    ai_active_sig = fnv1a_step(ai_active_sig, 0xFF);
                 }
-                ai_active_sig = fnv1a_step(ai_active_sig, 0xFF);
             }
         }
         ai_active_sig ^= ai_active_count;
@@ -482,7 +484,7 @@ impl GraphCanvas {
         s: u32,
         preview_node: Option<&str>,
         gpu_timings: &[(String, f64)],
-        now: Instant,
+        now: Option<Moment>,
         theme: InspectorTheme,
         key: StaticLayerKey,
     ) {
@@ -500,12 +502,15 @@ impl GraphCanvas {
         dst.pixels.copy_from_slice(&src.pixels);
 
         let pal = theme.palette();
-        let active_ai_kernels: HashSet<&str> = self
-            .ai_kernel_flash
-            .iter()
-            .filter(|(_, at)| now.duration_since(**at) < AI_NODE_FLASH)
-            .map(|(k, _)| k.as_str())
-            .collect();
+        let active_ai_kernels: HashSet<&str> = match now {
+            Some(now) => self
+                .ai_kernel_flash
+                .iter()
+                .filter(|(_, at)| now.since(**at) < AI_NODE_FLASH)
+                .map(|(k, _)| k.as_str())
+                .collect(),
+            None => HashSet::new(),
+        };
         self.static_cache.local_hits.clear();
         self.static_cache.pulses.clear();
         self.static_cache.twinkles.clear();

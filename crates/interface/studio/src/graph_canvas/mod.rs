@@ -20,7 +20,9 @@ mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Weak;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use entelechy_kernel::clock::{Moment, now as clock_now};
 
 use entelechy_graph::Graph;
 use entelechy_session::play::{PreviewKind, hud};
@@ -310,13 +312,13 @@ pub struct GraphCanvas {
     /// Panel-local canvas viewport `(x, y, w, h)` from the most recent render.
     pub(super) viewport: (u32, u32, u32, u32),
     /// Recent AI-published kernel IDs pulsing on the live graph.
-    pub(super) ai_kernel_flash: BTreeMap<String, Instant>,
+    pub(super) ai_kernel_flash: BTreeMap<String, Moment>,
     /// Active lowercase search filter highlighting matching nodes/stars.
     pub(super) search_query: String,
     /// Whether node names are displayed across all 4 graph modes (hovered nodes always show).
     pub(super) show_labels: bool,
     /// Last node click `(id, when)` for double-click preview flag.
-    pub(super) last_click: Option<(String, Instant)>,
+    pub(super) last_click: Option<(String, Moment)>,
     /// 3-tier pixel cache (L0 Backdrop -> L1 Static Graph -> L2 24 Hz Dynamic).
     pub(super) static_cache: StaticLayerCache,
 }
@@ -491,8 +493,9 @@ impl GraphCanvas {
 
     /// Records a recently AI-published kernel ID so matching node stars pulse live.
     pub fn mark_kernel_touched(&mut self, kernel_id: impl Into<String>) {
-        self.ai_kernel_flash
-            .insert(kernel_id.into(), Instant::now());
+        if let Some(now) = clock_now() {
+            self.ai_kernel_flash.insert(kernel_id.into(), now);
+        }
     }
 
     /// Whether any AI node pulse highlight is currently animating.
@@ -505,10 +508,12 @@ impl GraphCanvas {
         if self.ai_kernel_flash.is_empty() {
             return false;
         }
-        let now = Instant::now();
+        let Some(now) = clock_now() else {
+            return false;
+        };
         let before = self.ai_kernel_flash.len();
         self.ai_kernel_flash
-            .retain(|_, at| now.duration_since(*at) < AI_NODE_FLASH);
+            .retain(|_, at| now.since(*at) < AI_NODE_FLASH);
         self.ai_kernel_flash.len() != before
     }
 
@@ -537,10 +542,14 @@ impl GraphCanvas {
 
     /// Records a node click and returns `true` when it qualifies as a double-click.
     pub fn record_click(&mut self, id: &str) -> bool {
-        let now = Instant::now();
-        let is_double = self.last_click.as_ref().is_some_and(|(prev, at)| {
-            prev == id && now.duration_since(*at) <= Duration::from_millis(380)
-        });
+        let Some(now) = clock_now() else {
+            self.last_click = None;
+            return false;
+        };
+        let is_double = self
+            .last_click
+            .as_ref()
+            .is_some_and(|(prev, at)| prev == id && now.since(*at) <= Duration::from_millis(380));
         if is_double {
             self.last_click = None;
         } else {

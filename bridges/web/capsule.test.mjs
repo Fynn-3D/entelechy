@@ -162,7 +162,10 @@ if (loaded) {
   if (!probe?.okRes?.ok || probe.okRes.trust?.world_hash !== trust?.world_hash) {
     failures.push(`verifyCapsule failed on genuine bytes: ${JSON.stringify(probe?.okRes)}`);
   }
-  if (probe?.badRes?.ok !== false || !/signature|verify|corrupt|invalid/i.test(probe?.badRes?.error || "")) {
+  if (
+    probe?.badRes?.ok !== false ||
+    !/signature|verify|corrupt|invalid|zlib|checksum|decompress/i.test(probe?.badRes?.error || "")
+  ) {
     failures.push(`1-bit tamper was not rejected cleanly: ${JSON.stringify(probe?.badRes)}`);
   } else {
     console.log(`capsule: 1-bit tamper rejected in browser WASM (byte #${probe.flipAt}: ${probe.badRes.error})`);

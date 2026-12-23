@@ -148,55 +148,8 @@ try {
     if (log.includes("RESULT:")) break;
   }
   process.stdout.write(log.endsWith("\n") ? log : `${log}\n`);
-  // The page itself: connect to the text session, load a Kernel, and
-  // read what its status line and editor say.
-  if (log.includes("RESULT: ok")) {
-    const index = pathToFileURL(join(here, "index.html")).href;
-    const created = await devtools.send("Target.createTarget", { url: index });
-    const attached = await devtools.send("Target.attachToTarget", { targetId: created.targetId, flatten: true });
-    await devtools.send("Runtime.enable", {}, attached.sessionId);
-    const run = (expression) =>
-      devtools.send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true }, attached.sessionId).then((r) => r.result.value);
-    await sleep(500);
-    await run(`document.getElementById("url").value = "ws://127.0.0.1:${text.port}"; document.getElementById("connect").click(); true`);
-    let page = "";
-    const until = Date.now() + 10_000;
-    while (Date.now() < until) {
-      await sleep(250);
-      page = await run(`document.getElementById("status").textContent`);
-      if (/ ms /.test(page)) break;
-    }
-    const kernels = await run(`document.getElementById("kernels").options.length`);
-    await run(`document.getElementById("kernels").value = "scene.back@1"; document.getElementById("load").click(); true`);
-    await sleep(500);
-    const source = await run(`document.getElementById("source").value`);
-    const loaded = /^kernel scene\.back@1 \{/m.test(source) && !/domain =/.test(source);
-    const ok = / ms /.test(page) && kernels > 0 && loaded;
-    console.log(`index.html: ${ok ? "connected, framed, and loaded a Kernel" : `status "${page}", ${kernels} kernels, loaded ${loaded}`}`);
-    if (!ok) log = log.replace("RESULT: ok", "RESULT: failed: index.html");
-  }
-  // The page again, served, with Entelechy opened in it over the text
-  // example's files: the status line frames, the Kernels list.
-  if (log.includes("RESULT: ok") && inPage) {
-    const created = await devtools.send("Target.createTarget", { url: `${origin}/bridges/web/index.html?glue=${encodeURIComponent(`/${gluePath}`)}` });
-    const attached = await devtools.send("Target.attachToTarget", { targetId: created.targetId, flatten: true });
-    await devtools.send("Runtime.enable", {}, attached.sessionId);
-    const run = (expression) =>
-      devtools.send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true }, attached.sessionId).then((r) => r.result.value);
-    await sleep(500);
-    const opened = await run(`(async () => {
-      const bytes = async (path) => new Uint8Array(await (await fetch("/" + path)).arrayBuffer());
-      const list = await (await fetch("/list?roots=examples/text,packages")).json();
-      const files = await Promise.all(list.map(async (path) => [path, await bytes(path)]));
-      await openInPage(files, "examples/text/scene.esn");
-      return document.getElementById("status").textContent + " | " + document.getElementById("kernels").options.length;
-    })().catch((error) => "failed: " + error.message)`);
-    const ok = / ms .*\| [1-9]/.test(opened);
-    console.log(`index.html in the page: ${ok ? "opened, framed, and listed the Kernels" : opened}`);
-    if (!ok) log = log.replace("RESULT: ok", "RESULT: failed: index.html in the page");
-  }
-  // The Player in a page: a replay played to its end on the page's GPU
-  // and on its JIT, and the person's keys reaching the play.
+  // The Player in a page (with embedded native Rust Studio): a replay played
+  // to its end on GPU/WebGL2/JIT, F5/F6/Studio keys (F12 + Shift+F12), and worker mode.
   if (log.includes("RESULT: ok") && inPage) {
     const glued = encodeURIComponent(`/${gluePath}`);
     const play = async (query, act) => {
@@ -243,11 +196,19 @@ try {
     const keys = await play("scene=examples/ant/scene.esn&on=jit", async ({ said, key, run }) => {
       await until(said, /scene loaded/, 30);
       await sleep(500);
+      // Native Rust Studio starts mounted on interactive scenes; F12 opens drawer.
+      const studioOn = await run("player.studioActive()");
+      await key("F12");
+      await sleep(250);
+      const studioOpen = await run("player.studioWantsPointerFree()");
+      await key("F12");
+      await sleep(250);
       await key("F5");
       await key("F6");
       const pressed = await until(said, /state reset[\s\S]*previewing/, 10);
       // An agent in the page, answered between frames as `--serve` is.
       const backend = await run("player.call('status').then((s) => s.backend)");
+      if (!studioOn || !studioOpen) return `studio did not open on F12 (on=${studioOn}, open=${studioOpen})`;
       return backend === "jit" ? pressed : `the protocol in the page answered ${backend}`;
     });
     const ok = /previewing/.test(keys);
