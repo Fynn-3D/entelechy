@@ -395,6 +395,93 @@ try {
       const cmdLoopOk = typeof cmdLoop === "string" && cmdLoop.startsWith("ok:");
       console.log(`play.html SESSION cmd loop: ${cmdLoopOk ? `:capsule (${cmdLoop.slice(3)} B) -> drop verify -> :fork RAM overlay closed` : cmdLoop}`);
       if (!cmdLoopOk) log = log.replace("RESULT: ok", "RESULT: failed: play.html SESSION cmd loop");
+
+      // Native `entelechy mcp --attach` driving a live Chrome Web Player tab via
+      // `serve.mjs --mcp` TCP <-> WebSocket relay (status + PNG frame + attention).
+      const mcpBin =
+        process.platform === "win32" && !entelechy.toLowerCase().endsWith(".exe") && existsSync(`${entelechy}.exe`)
+          ? `${entelechy}.exe`
+          : entelechy;
+      if (existsSync(mcpBin)) {
+        const mcpServed = await serveFiles(0, { mcpPort: 0 });
+        closers.push(() => mcpServed.close());
+        const mcpOrigin = `http://127.0.0.1:${mcpServed.address().port}`;
+        const created = await devtools.send("Target.createTarget", {
+          url: `${mcpOrigin}/bridges/web/play.html?scene=examples/ant/scene.esn&on=jit&glue=${glued}`,
+        });
+        const attached = await devtools.send("Target.attachToTarget", { targetId: created.targetId, flatten: true });
+        await devtools.send("Runtime.enable", {}, attached.sessionId);
+        const readyDeadline = Date.now() + 30_000;
+        while (Date.now() < readyDeadline) {
+          const ok = await devtools
+            .send(
+              "Runtime.evaluate",
+              { expression: "Boolean(globalThis.player && player.shownFrames > 0)", returnByValue: true },
+              attached.sessionId,
+            )
+            .then((r) => Boolean(r.result.value));
+          if (ok) break;
+          await sleep(150);
+        }
+        await sleep(300);
+        const mcpResult = await new Promise((resolveMcp) => {
+          const proc = spawn(mcpBin, ["mcp", "--attach", mcpServed.mcpAddress], {
+            stdio: ["pipe", "pipe", "pipe"],
+          });
+          let outBuf = "";
+          let errBuf = "";
+          const answers = new Map();
+          const timer = setTimeout(() => {
+            proc.kill();
+            resolveMcp(`timed out: ${errBuf}`);
+          }, 25_000);
+          proc.stderr.on("data", (c) => { errBuf += c.toString(); });
+          proc.stdout.on("data", (c) => {
+            outBuf += c.toString();
+            let nl;
+            while ((nl = outBuf.indexOf("\n")) >= 0) {
+              const line = outBuf.slice(0, nl).trim();
+              outBuf = outBuf.slice(nl + 1);
+              if (!line) continue;
+              try {
+                const msg = JSON.parse(line);
+                if (msg.id !== undefined) answers.set(msg.id, msg);
+              } catch {}
+            }
+            if (answers.has(1) && answers.has(2) && answers.has(3) && answers.has(4)) {
+              clearTimeout(timer);
+              proc.kill();
+              const statusTxt = answers.get(2)?.result?.content?.find((x) => x.type === "text")?.text || "";
+              const frameImg = answers.get(3)?.result?.content?.find((x) => x.type === "image");
+              const attTxt = answers.get(4)?.result?.content?.find((x) => x.type === "text")?.text || "";
+              if (!statusTxt.includes("attached")) {
+                resolveMcp(`status unexpected: ${statusTxt}`);
+              } else if (!frameImg || frameImg.mimeType !== "image/png" || !(frameImg.data?.length > 100)) {
+                resolveMcp(`frame did not return PNG: ${JSON.stringify(answers.get(3))}`);
+              } else if (answers.get(4)?.result?.isError) {
+                resolveMcp(`attention failed: ${attTxt}`);
+              } else {
+                resolveMcp(`ok:${frameImg.data.length}`);
+              }
+            }
+          });
+          proc.on("exit", (code) => {
+            if (!answers.has(4)) {
+              clearTimeout(timer);
+              resolveMcp(`mcp exited ${code}: ${errBuf}`);
+            }
+          });
+          const rpc = (obj) => proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...obj })}\n`);
+          rpc({ id: 1, method: "initialize", params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "web-test", version: "1" } } });
+          rpc({ method: "notifications/initialized" });
+          rpc({ id: 2, method: "tools/call", params: { name: "status", arguments: {} } });
+          rpc({ id: 3, method: "tools/call", params: { name: "frame", arguments: {} } });
+          rpc({ id: 4, method: "tools/call", params: { name: "attention", arguments: { agent: "mcp-ci" } } });
+        });
+        const mcpOk = typeof mcpResult === "string" && mcpResult.startsWith("ok:");
+        console.log(`entelechy mcp --attach -> play.html: ${mcpOk ? `native MCP drove live Chrome tab (status + ${mcpResult.slice(3)} B PNG frame + attention)` : mcpResult}`);
+        if (!mcpOk) log = log.replace("RESULT: ok", "RESULT: failed: entelechy mcp -> play.html");
+      }
     }
   }
   for (const problem of devtools.problems) console.log(`page: ${problem}`);

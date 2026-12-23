@@ -271,6 +271,9 @@ const uint8_t *entelechy_play_studio_take_download(EntelechySession *session, si
  * by `files` (NULL for an empty memory store). Returns 0 on success, -1 on failure. */
 int entelechy_play_studio_fork_with_files(EntelechySession *session, const char *name,
                                            const EntelechyFiles *files);
+/* Sets or clears the live MCP bridge listen address shown in Studio SESSION
+ * (e.g. "127.0.0.1:7788" when bridged by serve.mjs --mcp, or NULL when offline). */
+void entelechy_play_studio_set_bridge(EntelechySession *session, const char *listen_addr);
 /* Serializes the active Studio workspace layout so hosts recreating sessions on
  * drag-and-drop preserve dock/size/theme/tab/splits identically to Native Player. */
 const char *entelechy_play_studio_save_layout(EntelechySession *session);

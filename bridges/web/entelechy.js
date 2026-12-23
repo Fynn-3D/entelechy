@@ -828,6 +828,30 @@ class EntelechyInPage {
     return response.ok;
   }
 
+  /// Sends one raw Creation Protocol JSON line and returns the exact raw JSON
+  /// response envelope (preserving `id`, `ok`, and `error`), used by the
+  /// WebSocket <-> TCP MCP bridge so `entelechy mcp --attach` drives the page
+  /// identically to Native Rust `entelechy-player --serve`.
+  async requestRawNow(line) {
+    if (!this.session) {
+      let id = null;
+      try { id = JSON.parse(line).id ?? null; } catch {}
+      return JSON.stringify({ id, error: { code: "no_session", message: "no scene is open" } });
+    }
+    try {
+      const answer = await this.withText(line, (request) => this.request(this.session, request));
+      return this.text(answer);
+    } catch (error) {
+      if (error instanceof WebAssembly.RuntimeError) {
+        this.session = 0;
+        if (this.onclose) this.onclose();
+      }
+      let id = null;
+      try { id = JSON.parse(line).id ?? null; } catch {}
+      return JSON.stringify({ id, error: { message: error?.message || String(error) } });
+    }
+  }
+
   /// Draws output `name` (the first, when none) on the canvas whose
   /// element id is `canvas`, from where the GPU holds it: whether it was
   /// drawn. Not drawn (a session not on the GPU, an output that is not a

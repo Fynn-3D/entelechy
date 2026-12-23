@@ -131,6 +131,7 @@ and `hud::stage_card` as native Rust `entelechy-player`.
   let activePlayer = null;
   let savedStudioLayout = "";
   let cachedPackages = null;
+  let mcpBridgeAddr = "";
   let high = 0.08;
   let lastBadge = `${prefix} · loading`;
 
@@ -408,6 +409,7 @@ and `hud::stage_card` as native Rust `entelechy-player`.
   };
 
   const attachStudioActions = (player) => {
+    if (mcpBridgeAddr) player.setProtocolBridge?.(mcpBridgeAddr);
     player.onStudioAction = async (action) => {
       if (action.startsWith("open:")) {
         await openTargetFromCommand(action.slice("open:".length));
@@ -418,6 +420,89 @@ and `hud::stage_card` as native Rust `entelechy-player`.
       }
     };
   };
+
+  // Optional MCP WebSocket bridge (`/ws` on `serve.mjs --mcp`): lets native
+  // `entelechy mcp --attach 127.0.0.1:<port>` drive this live browser tab
+  // identically to Native Rust `entelechy-player --serve`. Silently dormant on
+  // static hosting or `file://` pages.
+  const connectMcpBridge = async () => {
+    if (replay || inWorker || (location.protocol !== "http:" && location.protocol !== "https:")) return;
+    if (location.hostname !== "127.0.0.1" && location.hostname !== "localhost") return;
+    let listen = null;
+    try {
+      const res = await fetch("/mcp-bridge", { cache: "no-store" });
+      if (!res.ok) return;
+      const info = await res.json();
+      listen = typeof info?.listen === "string" && info.listen ? info.listen : null;
+    } catch {
+      return;
+    }
+    if (!listen) return;
+    const wsProto = location.protocol === "https:" ? "wss:" : "ws:";
+    let ws;
+    try {
+      ws = new WebSocket(`${wsProto}//${location.host}/ws`);
+    } catch {
+      return;
+    }
+    let everOpened = false;
+    ws.addEventListener("open", () => {
+      everOpened = true;
+    });
+    ws.addEventListener("message", async (event) => {
+      let msg;
+      try {
+        msg = JSON.parse(String(event.data || ""));
+      } catch {
+        return;
+      }
+      if (msg.__entelechy_bridge__ === "ready" && typeof msg.listen === "string") {
+        mcpBridgeAddr = msg.listen;
+        activePlayer?.setProtocolBridge?.(mcpBridgeAddr);
+        return;
+      }
+      if (typeof msg.__req__ !== "number" || typeof msg.line !== "string") return;
+      const bridgeId = msg.__req__;
+      const sendReply = (replyLine) => {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ __res__: bridgeId, line: replyLine }));
+        }
+      };
+      let parsed = null;
+      try { parsed = JSON.parse(msg.line); } catch {}
+      const reqId = parsed?.id ?? null;
+      if (parsed?.op === "open" && typeof parsed.scene === "string" && parsed.scene.trim()) {
+        try {
+          await openTargetFromCommand(parsed.scene.trim());
+          if (!activePlayer) throw new Error("scene did not open in browser");
+          const statusLine = await activePlayer.requestLine(JSON.stringify({ id: reqId, op: "status" }));
+          sendReply(statusLine);
+        } catch (err) {
+          sendReply(JSON.stringify({ id: reqId, error: { message: err?.message || String(err) } }));
+        }
+        return;
+      }
+      if (!activePlayer || typeof activePlayer.requestLine !== "function") {
+        sendReply(JSON.stringify({ id: reqId, error: { code: "no_session", message: "Web Player is still booting" } }));
+        return;
+      }
+      try {
+        const replyLine = await activePlayer.requestLine(msg.line);
+        sendReply(replyLine);
+      } catch (err) {
+        sendReply(JSON.stringify({ id: reqId, error: { message: err?.message || String(err) } }));
+      }
+    });
+    ws.addEventListener("close", () => {
+      if (mcpBridgeAddr) {
+        mcpBridgeAddr = "";
+        activePlayer?.setProtocolBridge?.("");
+      }
+      if (everOpened) setTimeout(connectMcpBridge, 1500);
+    });
+    ws.addEventListener("error", () => {});
+  };
+  connectMcpBridge();
 
   // Native `Ctrl+O` / `Cmd+O` file open shortcut (identical to native Rust Player).
   picker.addEventListener("change", async () => {

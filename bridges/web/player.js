@@ -370,6 +370,17 @@ class EntelechyPlayer {
     return this.x.entelechy_play_studio_wants_pointer_free(this.session) === 1;
   }
 
+  /// Sets or clears the live MCP bridge listen address displayed in Studio's
+  /// `SESSION` tab (e.g. `"127.0.0.1:7788"` when bridged by `serve.mjs --mcp`).
+  setProtocolBridge(listenAddr) {
+    if (!this.session || typeof this.x.entelechy_play_studio_set_bridge !== "function") return;
+    if (!listenAddr) {
+      this.x.entelechy_play_studio_set_bridge(this.session, 0);
+      return;
+    }
+    this.entelechy.withText(listenAddr, (ptr) => this.x.entelechy_play_studio_set_bridge(this.session, ptr));
+  }
+
   /// Exports the active Studio workspace layout (dock, dimensions, maximized,
   /// skin theme, active tab, pane splits, graph mode) so switching worlds via
   /// drag-and-drop preserves the human's layout identically to Native Player.
@@ -558,7 +569,15 @@ class EntelechyPlayer {
   /// so nothing reaches in while a call inside waits for the device.
   call(op, fields = {}) {
     const asked = new Promise((resolve, reject) => this.requests.push({ op, fields, resolve, reject }));
-    if (!this.running) this.entelechy.inTurn(() => this.answerNow());
+    if (!this.running || document.hidden) this.entelechy.inTurn(() => this.answerNow());
+    return asked;
+  }
+
+  /// Sends a raw Creation Protocol JSON line (preserving `id` / `ok` / `error`)
+  /// cleanly between frames so `entelechy mcp --attach` drives this tab live.
+  requestLine(rawLine) {
+    const asked = new Promise((resolve, reject) => this.requests.push({ rawLine, resolve, reject }));
+    if (!this.running || document.hidden) this.entelechy.inTurn(() => this.answerNow());
     return asked;
   }
 
@@ -566,8 +585,12 @@ class EntelechyPlayer {
   async answerNow() {
     const requests = this.requests;
     this.requests = [];
-    for (const { op, fields, resolve, reject } of requests) {
-      await this.entelechy.callNow(op, fields).then(resolve, reject);
+    for (const req of requests) {
+      if (req.rawLine !== undefined) {
+        await this.entelechy.requestRawNow(req.rawLine).then(req.resolve, req.reject);
+      } else {
+        await this.entelechy.callNow(req.op, req.fields).then(req.resolve, req.reject);
+      }
     }
   }
 

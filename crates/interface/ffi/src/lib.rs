@@ -2664,13 +2664,14 @@ pub unsafe extern "C" fn entelechy_request(
     let status = guarded(&mut session, |s| {
         s.clear();
         s.widened.clear();
-        if s.session.is_bundled() {
+        if s.session.is_bundled() && !s.studio_active() {
             let message = "a bundled session has no source documents";
             s.response = c_string(
                 r#"{"error":{"code":"bundled_session","message":"a bundled session has no source documents"}}"#,
             );
             return s.fail(message);
         }
+        let started = clock();
         // Its changes are recorded with origin `entelechy_request`, as `stdin`
         // or `socket 3` are for a served session.
         let before = s.session.act_for(entelechy_session::Origin::Protocol(
@@ -2692,6 +2693,10 @@ pub unsafe extern "C" fn entelechy_request(
             &line,
         );
         s.session.act_for(before);
+        if s.studio_active() {
+            let elapsed_ms = ((clock() - started) * 1000.0) as f32;
+            s.studio_record_protocol_request(&line, &response, elapsed_ms);
+        }
         s.play.wake();
         s.response = c_string(&response);
         0

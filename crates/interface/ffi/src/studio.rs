@@ -52,6 +52,7 @@ pub(crate) struct StudioHost {
     pending_download: Vec<u8>,
     download_buf: Vec<u8>,
     ephemeral_kp: Option<PqKeyPair>,
+    bridge_addr: Option<String>,
 }
 
 impl Default for StudioHost {
@@ -66,8 +67,33 @@ impl Default for StudioHost {
             pending_download: Vec::new(),
             download_buf: Vec::new(),
             ephemeral_kp: None,
+            bridge_addr: None,
         }
     }
+}
+
+/// Extracts a top-level JSON string field (`"key": "value"`) without external crates.
+fn json_str_field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("\"{key}\"");
+    let idx = line.find(&needle)?;
+    let rest = line[idx + needle.len()..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let mut escaped = false;
+    for (i, ch) in rest.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            return Some(&rest[..i]);
+        }
+    }
+    None
 }
 
 /// Mixes runtime/browser entropy into a 48-byte seed for an ephemeral ML-DSA-65
@@ -215,10 +241,15 @@ impl Held {
         } else {
             backend_name
         };
+        let protocol_status = ProtocolStatus {
+            serving: self.studio.bridge_addr.is_some(),
+            listen_addr: self.studio.bridge_addr.clone(),
+            ..ProtocolStatus::default()
+        };
         self.studio.host.refresh_inspector_overlay(
             &mut self.session,
             &mut self.play,
-            ProtocolStatus::default(),
+            protocol_status,
             backend_label,
             suppressed,
             win_w,
@@ -613,12 +644,19 @@ impl Held {
                 self.studio_pack_capsule(&out, &key, title.as_deref(), from_console);
             }
             CommandOutcome::StartServe(_) => {
-                let msg = "browser tabs cannot open TCP ports; drive this page via player.call(op, fields) or run native entelechy-player --serve";
+                let msg = if let Some(addr) = &self.studio.bridge_addr {
+                    let attach = format!("entelechy mcp --attach {addr}");
+                    self.studio.pending_copy = c_string(&attach);
+                    format!("MCP bridge active on {addr} · copied `{attach}`")
+                } else {
+                    "no MCP bridge connected; start serve.mjs with --mcp 7788 (or drive via player.call)"
+                        .to_owned()
+                };
                 if from_console {
                     self.studio
                         .host
                         .inspector
-                        .push_console_line(ConsoleLineKind::Info, msg);
+                        .push_console_line(ConsoleLineKind::Info, &msg);
                 }
                 self.studio.host.cmd.show_toast(msg, false);
                 self.play.wake();
@@ -795,6 +833,66 @@ impl Held {
             }
         }
     }
+
+    /// Mirrors an incoming Creation Protocol / MCP request (`entelechy_request`)
+    /// into Studio's live `SESSION` timeline, `@agent` mention stream, and
+    /// AI-touched parameter/kernel gold flash indicators (1:1 with Native Player).
+    pub(crate) fn studio_record_protocol_request(
+        &mut self,
+        request_line: &str,
+        response_line: &str,
+        elapsed_ms: f32,
+    ) {
+        let op = json_str_field(request_line, "op").unwrap_or("request");
+        let ok = !response_line.contains("\"error\"");
+        let from = json_str_field(request_line, "agent").unwrap_or("mcp");
+        let silent_poll = op == "attention"
+            && ok
+            && !request_line.contains("\"reply\"")
+            && !request_line.contains("\"progress\"")
+            && !request_line.contains("\"mark\"")
+            && !request_line.contains("\"intent_status\"");
+        if !silent_poll {
+            let detail = json_str_field(request_line, "name")
+                .or_else(|| json_str_field(request_line, "node"))
+                .or_else(|| json_str_field(request_line, "kernel"))
+                .or_else(|| json_str_field(request_line, "action"))
+                .or_else(|| json_str_field(request_line, "output"))
+                .unwrap_or("");
+            let summary: String = if response_line.chars().count() > 140 {
+                let prefix: String = response_line.chars().take(137).collect();
+                format!("{prefix}...")
+            } else {
+                response_line.to_owned()
+            };
+            let active_u = active_universe_name(&self.session);
+            self.studio
+                .host
+                .inspector
+                .push_protocol_event_in(op, from, detail, ok, summary, elapsed_ms, active_u);
+        }
+        if ok {
+            if op == "param"
+                && let Some(name) = json_str_field(request_line, "name")
+            {
+                self.studio.host.inspector.mark_param_touched(name);
+            }
+            if op == "publish"
+                && let Some(kid) = json_str_field(request_line, "kernel")
+                    .or_else(|| json_str_field(request_line, "id"))
+            {
+                self.studio.host.inspector.mark_kernel_touched(kid);
+            }
+            if op == "universe" {
+                self.stage_badge_tick = None;
+            }
+        }
+        self.studio
+            .host
+            .inspector
+            .sync_mentions(self.play.attention().mentions());
+        self.blank_stage_sig = None;
+    }
 }
 
 /// Mounts (`mounted != 0`) or unmounts (`mounted == 0`) the built-in Rust
@@ -964,6 +1062,31 @@ pub unsafe extern "C" fn entelechy_play_studio_fork_with_files(
             -1
         }
     })
+}
+
+/// Sets or clears the live MCP bridge listen address displayed in Studio's
+/// `SESSION` tab (e.g. `"127.0.0.1:7788"` when connected to `serve.mjs --mcp`,
+/// or NULL / `""` when disconnected).
+///
+/// # Safety
+/// `session` is NULL or a live session; `listen_addr` is NULL or NUL-terminated UTF-8.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn entelechy_play_studio_set_bridge(
+    session: *mut EntelechySession,
+    listen_addr: *const c_char,
+) {
+    let Some(mut s) = (unsafe { enter(session) }) else {
+        return;
+    };
+    let next = unsafe { text(listen_addr) }
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+        .map(str::to_owned);
+    if s.studio.bridge_addr != next {
+        s.studio.bridge_addr = next;
+        s.blank_stage_sig = None;
+        s.play.wake();
+    }
 }
 
 /// Serializes the active Studio workspace layout (mount state, open/maximized,
@@ -1305,6 +1428,22 @@ mod tests {
         };
         assert!(!sess.is_null());
         assert_eq!(unsafe { entelechy_play_set_studio(sess, 1) }, 0);
+
+        // 2b. With Studio mounted + MCP bridge address set, `entelechy_request`
+        //     serves read-only/attention/status requests even on a signed capsule!
+        let bridge = CString::new("127.0.0.1:7788").unwrap();
+        unsafe { entelechy_play_studio_set_bridge(sess, bridge.as_ptr()) };
+        let status_req = CString::new(r#"{"id":1,"op":"status"}"#).unwrap();
+        let status_res =
+            unsafe { CStr::from_ptr(crate::entelechy_request(sess, status_req.as_ptr())) }
+                .to_str()
+                .unwrap()
+                .to_owned();
+        assert!(
+            status_res.contains("\"ok\""),
+            "expected ok on mounted capsule status, got {status_res}"
+        );
+        unsafe { entelechy_play_studio_set_bridge(sess, std::ptr::null()) };
 
         let run_cmd = |cmd: &str| {
             let colon = CString::new(":").unwrap();
