@@ -411,12 +411,12 @@ impl CommandPalette {
             "mem" | "memory" => self.cmd_mem(session),
             "open" => {
                 let path = args.join(" ");
-                if path.trim().is_empty() {
-                    return Err(
-                        "usage: open <scene.esn | world.entc | ent://hash | url | replay>".into(),
-                    );
-                }
-                Ok(DispatchResult::OpenPath(PathBuf::from(path.trim())))
+                let trimmed = path.trim();
+                Ok(DispatchResult::OpenPath(if trimmed.is_empty() {
+                    PathBuf::new()
+                } else {
+                    PathBuf::from(trimmed)
+                }))
             }
             "trust" | "pq" => self.cmd_trust(session),
             "capsule" => self.cmd_capsule(args, session),

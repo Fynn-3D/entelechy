@@ -247,6 +247,9 @@ class EntelechyPlayer {
     this.composing = false;
     this.customPointerActive = false;
     this.lastStudioCursor = "default";
+    this.onStudioAction = null;
+    this.onStudioDownload = null;
+    this.lastStudioDownload = null;
     this.shownIdPtr = 0;
     this.shownIdLen = 0;
     this.soundFieldPtr = 0;
@@ -406,6 +409,80 @@ class EntelechyPlayer {
         if (copied) navigator.clipboard.writeText(copied).catch(() => {});
       }
     }
+    if (typeof this.x.entelechy_play_studio_take_action === "function") {
+      const ptr = this.x.entelechy_play_studio_take_action(this.session);
+      if (ptr && this.entelechy.memory()[ptr] !== 0) {
+        const action = this.entelechy.text(ptr);
+        if (action.startsWith("download:")) {
+          const filename = action.slice("download:".length) || "world.entc";
+          this.drainStudioDownload(filename);
+        } else if (action && this.onStudioAction) {
+          setTimeout(() => {
+            if (!this.disposed) this.onStudioAction?.(action);
+          }, 0);
+        }
+      }
+    }
+  }
+
+  /// Drains verified `.entc` capsule bytes queued by `:capsule` and triggers a
+  /// browser file download (or hands them to `onStudioDownload` when set).
+  drainStudioDownload(filename) {
+    if (!this.session || typeof this.x.entelechy_play_studio_take_download !== "function") return;
+    const lenPtr = this.x.entelechy_alloc(4);
+    if (!lenPtr) return;
+    let bytes = null;
+    try {
+      const ptr = this.x.entelechy_play_studio_take_download(this.session, lenPtr);
+      const len = new Uint32Array(this.x.memory.buffer, lenPtr, 1)[0];
+      if (ptr && len > 0) {
+        bytes = new Uint8Array(this.x.memory.buffer, ptr, len).slice();
+      }
+    } finally {
+      this.x.entelechy_free(lenPtr, 4);
+    }
+    if (!bytes) return;
+    this.lastStudioDownload = { filename, bytes };
+    if (this.onStudioDownload?.(filename, bytes) === true) return;
+    try {
+      const url = URL.createObjectURL(new Blob([bytes], { type: "application/octet-stream" }));
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      a.style.display = "none";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch {}
+  }
+
+  /// Forks an active signed PQ capsule in-place with an explicit package store
+  /// (invoked after `"fork-need-packages:<name>"` when a capsule imports std packages).
+  async forkCapsuleWithFiles(name, files) {
+    if (!this.session || typeof this.x.entelechy_play_studio_fork_with_files !== "function") return false;
+    return this.entelechy.inTurn(() => {
+      if (!this.session) return false;
+      const handle = this.x.entelechy_files();
+      if (!handle) return false;
+      try {
+        for (const [path, rawBytes] of files || []) {
+          const raw = rawBytes instanceof Uint8Array ? rawBytes : new Uint8Array(rawBytes);
+          this.entelechy.withText(path, (pathPtr) => {
+            const bufPtr = this.x.entelechy_alloc(raw.length);
+            if (!bufPtr) return;
+            this.entelechy.memory().set(raw, bufPtr);
+            this.x.entelechy_files_put(handle, pathPtr, bufPtr, raw.length);
+            this.x.entelechy_free(bufPtr, raw.length);
+          });
+        }
+        return this.entelechy.withText(name || "", (namePtr) =>
+          this.x.entelechy_play_studio_fork_with_files(this.session, name ? namePtr : 0, handle) === 0,
+        );
+      } finally {
+        this.x.entelechy_files_free(handle);
+      }
+    });
   }
 
   /// Hands characters typed to the play.

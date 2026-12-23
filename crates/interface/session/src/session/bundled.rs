@@ -27,7 +27,7 @@ pub(crate) struct BundledScene {
     pub(super) graph: Option<Arc<Graph>>,
     pub(super) pending: Option<PendingBundle>,
     pub(crate) params: BTreeMap<String, Value>,
-    pub(super) handles: BTreeMap<String, Handle>,
+    pub(crate) handles: BTreeMap<String, Handle>,
     pub(super) presented: Vec<(String, String)>,
     pub(super) feeds: Vec<(String, String)>,
     pub(super) fonts: Vec<BundledFontState>,

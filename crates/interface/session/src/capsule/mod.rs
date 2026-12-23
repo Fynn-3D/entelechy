@@ -147,6 +147,106 @@ impl Session {
         Ok((session, said))
     }
 
+    /// Forks a verified open-source `.entc` capsule session in-place into a
+    /// writable in-memory Copy-on-Write [`crate::Kept`] overlay backed by
+    /// `under`, reusing the live GPU/JIT/CPU `Runtime` and recording
+    /// `forked_from` parent lineage.
+    ///
+    /// Atomic: if loading or compiling the forked sources fails (for example,
+    /// because an external `.entpkg` capability package is missing from
+    /// `under`), the running sealed capsule is restored intact.
+    #[cfg(feature = "documents")]
+    pub fn fork_capsule_in_place(
+        &mut self,
+        fork_name: Option<&str>,
+        under: Arc<dyn crate::Store>,
+    ) -> Result<String, String> {
+        let Some(trust) = self.capsule_trust.clone() else {
+            return Err("active session is not a signed PQ capsule".into());
+        };
+        if self.capsule_sources.is_empty() {
+            return Err(
+                "this PQ capsule carries no signed source documents and cannot be forked".into(),
+            );
+        }
+        let sources = self.capsule_sources.clone();
+        let (kept, root_scene) =
+            materialize_fork_overlay(&sources, trust.world_hash, fork_name, under)?;
+
+        // Carry over any baked `.field` binary inputs already held by the
+        // bundled runtime so scenes with embedded field assets fork intact.
+        let handle_pairs: Vec<(String, entelechy_kernel::Handle)> = match &self.backing {
+            crate::session::Backing::Bundled(b) => {
+                b.handles.iter().map(|(k, &h)| (k.clone(), h)).collect()
+            }
+            _ => Vec::new(),
+        };
+        if !handle_pairs.is_empty() {
+            let mut bundle_inputs = Vec::with_capacity(handle_pairs.len());
+            for (name, handle) in handle_pairs {
+                if let Ok(data) = self.field(handle) {
+                    bundle_inputs.push((name, data.clone()));
+                }
+            }
+            materialize_fork_fields(kept.as_ref(), &root_scene, &sources, &bundle_inputs)?;
+        }
+
+        let prev_backing = std::mem::replace(
+            &mut self.backing,
+            Self::make_docs_backing(kept, &root_scene, None),
+        );
+        let prev_trust = self.capsule_trust.take();
+        let prev_sources = std::mem::take(&mut self.capsule_sources);
+        let prev_forked = self.forked_from;
+        let prev_background = self.background();
+
+        self.start_from_nothing_saved();
+        let turns = cfg!(all(target_arch = "wasm32", target_os = "unknown"));
+        if turns {
+            self.set_background(true);
+        }
+        let events = self.sync_a_turn();
+        let mut rejections = Vec::new();
+        for event in &events {
+            match event {
+                crate::Event::SceneRejected(err) => rejections.push(err.to_string()),
+                crate::Event::Rejected { path, error } => {
+                    rejections.push(format!("{}: {error}", path.display()));
+                }
+                _ => {}
+            }
+        }
+        let loaded_ok =
+            rejections.is_empty() && (self.graph().is_some() || (turns && self.scene_waiting()));
+        if !loaded_ok {
+            self.backing = prev_backing;
+            self.capsule_trust = prev_trust;
+            self.capsule_sources = prev_sources;
+            self.forked_from = prev_forked;
+            self.set_background(prev_background);
+            let why = if rejections.is_empty() {
+                "forked capsule scene did not load".to_owned()
+            } else {
+                rejections.join("; ")
+            };
+            return Err(why);
+        }
+
+        // Release old bundled handles now that the writable document session owns fresh ones.
+        if let crate::session::Backing::Bundled(old) = prev_backing {
+            for handle in old.handles.into_values() {
+                let _ = self.runtime.host_mut().release(handle);
+            }
+        }
+        self.forked_from = Some(trust.world_hash);
+        let _ = self.restrict_reads();
+        Ok(format!(
+            "forked `{}` into writable RAM overlay · parent ent://{}",
+            trust.title,
+            trust.world_hash_short()
+        ))
+    }
+
     /// Packs the currently loaded document-backed scene into a [`Bundle`],
     /// automatically baking any declared `font` nodes using compact contours.
     #[cfg(feature = "documents")]
@@ -404,24 +504,30 @@ pub fn materialize_fork_overlay(
         .filter(|s| !s.is_empty())
         .map(|s| format!("{s}-{hash_tag}"))
         .unwrap_or_else(|| format!("fork-{hash_tag}"));
-    let fork_root = std::env::temp_dir().join("entelechy-fork");
-    // Ensure the virtual overlay root never collides with pre-existing files
-    // on disk (which `Kept` would otherwise expose through its underlying store).
-    let mut root_dir = fork_root.join(&base_slug);
-    if root_dir.exists() {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let mut salt = 0u32;
-        loop {
-            let candidate = fork_root.join(format!("{base_slug}-{nanos}-{salt}"));
-            if !candidate.exists() {
-                root_dir = candidate;
-                break;
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    let root_dir = PathBuf::from("__fork__").join(&base_slug);
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    let root_dir = {
+        let fork_root = std::env::temp_dir().join("entelechy-fork");
+        // Ensure the virtual overlay root never collides with pre-existing files
+        // on disk (which `Kept` would otherwise expose through its underlying store).
+        let mut root_dir = fork_root.join(&base_slug);
+        if root_dir.exists() {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let mut salt = 0u32;
+            loop {
+                let candidate = fork_root.join(format!("{base_slug}-{nanos}-{salt}"));
+                if !candidate.exists() {
+                    root_dir = candidate;
+                    break;
+                }
+                salt = salt.wrapping_add(1);
             }
-            salt = salt.wrapping_add(1);
         }
-    }
+        root_dir
+    };
     let kept = Arc::new(crate::Kept::new(under));
     let mut root_scene = None;
     for (idx, (rel, text)) in sources.iter().enumerate() {

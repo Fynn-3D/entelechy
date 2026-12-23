@@ -338,6 +338,63 @@ try {
       const dropOk = dropCheck === "preserved";
       console.log(`play.html drop layout: ${dropOk ? "Studio layout preserved across bundle drop" : dropCheck}`);
       if (!dropOk) log = log.replace("RESULT: ok", "RESULT: failed: play.html drop layout");
+
+      // Web SESSION commands closed loop: `:capsule` ML-DSA-65 signs & downloads
+      // a verified `.entc` in-browser, dropping it back verifies it, and `:fork`
+      // unlocks it in-place into a writable RAM overlay.
+      const cmdLoop = await play("scene=examples/ant/scene.esn&on=jit", async ({ said, run }) => {
+        await until(said, /scene loaded/, 30);
+        const packed = await run(`(async () => {
+          player.onStudioDownload = () => true;
+          const sendCmd = (cmd) => {
+            player.hands.push(() => player.keyExt(":", ":", true, false, {}));
+            player.hands.push(() => player.keyExt("A", cmd, true, false, {}));
+            player.hands.push(() => player.keyExt("Enter", "", true, false, {}));
+          };
+          sendCmd("capsule ant_web.entc auto Ant Web");
+          for (let i = 0; i < 60 && !player.lastStudioDownload; i++) {
+            await new Promise((r) => setTimeout(r, 50));
+          }
+          const dl = player.lastStudioDownload;
+          if (!dl || dl.filename !== "ant_web.entc" || !dl.bytes?.length) {
+            return { err: "capsule download did not trigger" };
+          }
+          const prevSession = player.session;
+          const dt = new DataTransfer();
+          dt.items.add(new File([dl.bytes], dl.filename));
+          window.dispatchEvent(new DragEvent("drop", { dataTransfer: dt, bubbles: true, cancelable: true }));
+          return { prevSession, len: dl.bytes.length };
+        })()`);
+        if (packed?.err) return packed.err;
+        const capDeadline = Date.now() + 30_000;
+        while (Date.now() < capDeadline) {
+          const okCap = await run(
+            `Boolean(globalThis.player && player.session && player.session !== ${packed.prevSession} && player.capsuleTrust?.title === "Ant Web" && player.shownFrames > 0)`,
+          );
+          if (okCap) break;
+          await sleep(150);
+        }
+        const forked = await run(`(async () => {
+          if (player.capsuleTrust?.title !== "Ant Web") {
+            return { err: "dropped capsule did not verify as Ant Web: " + JSON.stringify(player.capsuleTrust) };
+          }
+          player.hands.push(() => player.keyExt(":", ":", true, false, {}));
+          player.hands.push(() => player.keyExt("A", "fork ant-remix", true, false, {}));
+          player.hands.push(() => player.keyExt("Enter", "", true, false, {}));
+          for (let i = 0; i < 80; i++) {
+            await new Promise((r) => setTimeout(r, 50));
+            const st = await player.call("status");
+            if (st && st.frame >= 0 && !player.x.entelechy_capsule_trust_json(player.session)) {
+              return { ok: true, frame: st.frame, len: ${packed.len} };
+            }
+          }
+          return { err: "fork did not unlock sealed capsule into writable RAM overlay" };
+        })()`);
+        return forked?.ok ? `ok:${forked.len}` : (forked?.err || "fork failed");
+      });
+      const cmdLoopOk = typeof cmdLoop === "string" && cmdLoop.startsWith("ok:");
+      console.log(`play.html SESSION cmd loop: ${cmdLoopOk ? `:capsule (${cmdLoop.slice(3)} B) -> drop verify -> :fork RAM overlay closed` : cmdLoop}`);
+      if (!cmdLoopOk) log = log.replace("RESULT: ok", "RESULT: failed: play.html SESSION cmd loop");
     }
   }
   for (const problem of devtools.problems) console.log(`page: ${problem}`);

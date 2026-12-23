@@ -44,8 +44,8 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "open",
-        usage: "open <path|world.entc|ent://hash|url>",
-        summary: "open a .esn scene, .entc PQ capsule, ent:// hash, URL, or replay",
+        usage: "open [path|world.entc|ent://hash|url]",
+        summary: "open a .esn scene, .entc PQ capsule, ent:// hash, URL, replay, or file picker",
     },
     CommandSpec {
         name: "debug",
@@ -134,7 +134,7 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "capsule",
-        usage: "capsule [out.entc key.pqkey [title]]",
+        usage: "capsule [out.entc [key.pqkey|auto] [title]]",
         summary: "inspect active capsule contents, or sign active world into a PQ .entc capsule",
     },
     CommandSpec {

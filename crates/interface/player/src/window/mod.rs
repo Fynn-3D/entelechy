@@ -152,6 +152,9 @@ pub trait WindowHooks: Sized {
         play: &mut Play,
         view: View,
     ) -> bool {
+        if path.as_os_str().is_empty() {
+            return self.open_shortcut(session, play, view);
+        }
         self.drop_path(path, session, play, view)
     }
 

@@ -130,6 +130,7 @@ and `hud::stage_card` as native Rust `entelechy-player`.
 
   let activePlayer = null;
   let savedStudioLayout = "";
+  let cachedPackages = null;
   let high = 0.08;
   let lastBadge = `${prefix} · loading`;
 
@@ -247,6 +248,7 @@ and `hud::stage_card` as native Rust `entelechy-player`.
         enforceComputeGpu,
       });
       if (savedStudioLayout) player.loadStudioLayout(savedStudioLayout);
+      attachStudioActions(player);
       activePlayer = player;
       globalThis.player = player;
       const b = player.backendName();
@@ -303,6 +305,7 @@ and `hud::stage_card` as native Rust `entelechy-player`.
         enforceComputeGpu: Boolean(!webgl && !force && backend !== "jit" && backend !== "cpu"),
       });
       if (savedStudioLayout) player.loadStudioLayout(savedStudioLayout);
+      attachStudioActions(player);
       activePlayer = player;
       globalThis.player = player;
       const b = player.backendName();
@@ -316,6 +319,104 @@ and `hud::stage_card` as native Rust `entelechy-player`.
     } catch (error) {
       handleError(error);
     }
+  };
+
+  const loadCachedPackages = async () => {
+    if (cachedPackages) return cachedPackages;
+    try {
+      const pkgList = await (await fetch("/list?roots=packages")).json();
+      cachedPackages = await Promise.all(
+        pkgList.map(async (p) => [p, new Uint8Array(await (await fetch(`/${p}`)).arrayBuffer())]),
+      );
+    } catch {
+      cachedPackages = [];
+    }
+    return cachedPackages;
+  };
+
+  const openTargetFromCommand = async (rawTarget) => {
+    const target = (rawTarget || "").trim();
+    if (!target || target === ".") {
+      picker.click();
+      return;
+    }
+    if (/\.(entc|bundle)(\?.*)?$/i.test(target) || /^https?:\/\//i.test(target) || target.startsWith("/")) {
+      const candidates =
+        /^https?:\/\//i.test(target) || target.startsWith("/")
+          ? [target]
+          : [`/${target}`, `/capsules/${encodeURIComponent(target)}`];
+      for (const url of candidates) {
+        try {
+          const res = await fetch(url);
+          if (!res.ok) continue;
+          const bytes = new Uint8Array(await res.arrayBuffer());
+          const label = target.split("/").pop() || target;
+          await openCapsuleBytes(bytes, label);
+          return;
+        } catch {}
+      }
+      picker.click();
+      return;
+    }
+    const normalized = target.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+    const sceneOrReplay = /\.(esn|replay)$/i.test(normalized)
+      ? normalized
+      : `${normalized}/scene.esn`;
+    const top = sceneOrReplay.split("/").slice(0, 2).join("/");
+    try {
+      const list = await (await fetch(`/list?roots=${top},packages`)).json();
+      if (Array.isArray(list) && list.includes(sceneOrReplay)) {
+        const files = await Promise.all(
+          list.map(async (p) => [p, new Uint8Array(await (await fetch(`/${p}`)).arrayBuffer())]),
+        );
+        await resetActivePlayer();
+        showLoading();
+        nameEl.textContent = sceneOrReplay;
+        await told(0.18, "starting entelechy...", `${prefix} · loading`);
+        const isRep = /\.replay$/i.test(sceneOrReplay);
+        const player = await EntelechyPlayer.open({
+          glue,
+          files,
+          scene: isRep ? null : sceneOrReplay,
+          replay: isRep ? sceneOrReplay : null,
+          backend,
+          pointer,
+          canvas,
+          shown,
+          studio: studioDefault,
+          onloading,
+          enforceComputeGpu: Boolean(!isRep && !webgl && !force && backend !== "jit" && backend !== "cpu"),
+        });
+        if (savedStudioLayout) player.loadStudioLayout(savedStudioLayout);
+        attachStudioActions(player);
+        activePlayer = player;
+        globalThis.player = player;
+        const b = player.backendName();
+        if (b) lastBadge = formatBadge(b);
+        player.say();
+        if (!isRep) {
+          await told(0.95, "building first frame...", lastBadge);
+          await player.step();
+        }
+        finishLoading();
+        canvas.focus();
+        player.run();
+        return;
+      }
+    } catch {}
+    picker.click();
+  };
+
+  const attachStudioActions = (player) => {
+    player.onStudioAction = async (action) => {
+      if (action.startsWith("open:")) {
+        await openTargetFromCommand(action.slice("open:".length));
+      } else if (action.startsWith("fork-need-packages:")) {
+        const forkName = action.slice("fork-need-packages:".length);
+        const pkgs = await loadCachedPackages();
+        await player.forkCapsuleWithFiles(forkName, pkgs);
+      }
+    };
   };
 
   // Native `Ctrl+O` / `Cmd+O` file open shortcut (identical to native Rust Player).
@@ -435,6 +536,7 @@ and `hud::stage_card` as native Rust `entelechy-player`.
         return;
       }
       const player = await EntelechyPlayer.open(options);
+      attachStudioActions(player);
       activePlayer = player;
       globalThis.player = player;
       const b = player.backendName();
@@ -470,6 +572,7 @@ and `hud::stage_card` as native Rust `entelechy-player`.
       studio: studioDefault,
       onloading,
     });
+    attachStudioActions(player);
     activePlayer = player;
     globalThis.player = player;
     document.title = "Entelechy Player";

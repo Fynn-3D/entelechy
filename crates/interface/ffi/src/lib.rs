@@ -1121,6 +1121,14 @@ pub unsafe extern "C" fn entelechy_capsule_trust_json(
     let Some(session) = (unsafe { session.as_ref() }) else {
         return std::ptr::null();
     };
+    if !session.inside.get()
+        && unsafe { &*session.held.get() }
+            .session
+            .capsule_trust()
+            .is_none()
+    {
+        return std::ptr::null();
+    }
     match &session.capsule_trust {
         Some(json) => json.as_ptr(),
         None => std::ptr::null(),
@@ -2159,7 +2167,7 @@ fn opened(
 /// Files put after opening are read on the session's next evaluate.
 #[cfg(feature = "full")]
 pub struct EntelechyFiles {
-    files: std::sync::Arc<entelechy_session::Memory>,
+    pub(crate) files: std::sync::Arc<entelechy_session::Memory>,
 }
 
 /// A new, empty set of files. In a page, a file put elsewhere

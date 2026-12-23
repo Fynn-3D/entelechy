@@ -334,11 +334,7 @@ impl CommandPalette {
                     .into(),
             );
         }
-        if args.len() < 2 {
-            return Err("usage: capsule <out.entc> <key.pqkey> [title]".into());
-        }
         let out = PathBuf::from(&args[0]);
-        let key = PathBuf::from(&args[1]);
         if out
             .extension()
             .and_then(|e| e.to_str())
@@ -349,17 +345,26 @@ impl CommandPalette {
                 args[0]
             ));
         }
-        if key
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_none_or(|e| !e.eq_ignore_ascii_case("pqkey"))
-        {
-            return Err(format!(
-                "capsule signing key must end with `.pqkey`, got `{}`",
-                args[1]
-            ));
-        }
-        let title = (args.len() > 2).then(|| args[2..].join(" "));
+        let (key, title) = if args.len() == 1 {
+            (PathBuf::from("auto"), None)
+        } else if args[1].eq_ignore_ascii_case("auto") {
+            let title = (args.len() > 2).then(|| args[2..].join(" "));
+            (PathBuf::from("auto"), title)
+        } else {
+            let key = PathBuf::from(&args[1]);
+            if key
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_none_or(|e| !e.eq_ignore_ascii_case("pqkey"))
+            {
+                return Err(format!(
+                    "capsule signing key must end with `.pqkey` (or `auto` in browser), got `{}`",
+                    args[1]
+                ));
+            }
+            let title = (args.len() > 2).then(|| args[2..].join(" "));
+            (key, title)
+        };
         Ok(DispatchResult::PackCapsule { out, key, title })
     }
 

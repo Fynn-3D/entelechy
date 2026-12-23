@@ -261,6 +261,16 @@ int entelechy_play_studio_wants_pointer_free(const EntelechySession *session);
 const char *entelechy_play_studio_cursor(const EntelechySession *session);
 /* Returns and clears pending clipboard text from Studio [copy] buttons (or ""). */
 const char *entelechy_play_studio_take_copy(EntelechySession *session);
+/* Returns and clears a pending host action queued by Studio SESSION commands
+ * ("open:<target>", "download:<filename>", "fork-need-packages:<name>", or ""). */
+const char *entelechy_play_studio_take_action(EntelechySession *session);
+/* Returns and clears verified `.entc` capsule bytes queued by `:capsule` for
+ * browser download, writing the byte length into `*out_len` (NULL when empty). */
+const uint8_t *entelechy_play_studio_take_download(EntelechySession *session, size_t *out_len);
+/* Forks an active signed PQ capsule in-place into a writable RAM overlay backed
+ * by `files` (NULL for an empty memory store). Returns 0 on success, -1 on failure. */
+int entelechy_play_studio_fork_with_files(EntelechySession *session, const char *name,
+                                           const EntelechyFiles *files);
 /* Serializes the active Studio workspace layout so hosts recreating sessions on
  * drag-and-drop preserve dock/size/theme/tab/splits identically to Native Player. */
 const char *entelechy_play_studio_save_layout(EntelechySession *session);

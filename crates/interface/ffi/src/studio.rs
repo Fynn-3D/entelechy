@@ -7,10 +7,13 @@
 //! the single `entelechy-studio` implementation.
 
 use std::ffi::{CStr, CString, c_char, c_int};
+use std::path::Path;
+use std::sync::Arc;
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 use entelechy_gpu::present::{Overlay, Reticle};
 use entelechy_session::play::{Placement, View, hud};
+use entelechy_session::pq::{PqKeyPair, SuiteId};
 use entelechy_studio::cmd::CommandOutcome;
 use entelechy_studio::host::{
     EMPTY_STAGE, StudioHost as SharedStudioHost, StudioKeyResult, active_universe_name,
@@ -18,7 +21,7 @@ use entelechy_studio::host::{
 };
 use entelechy_studio::inspector::{ConsoleLineKind, InspectorAction, InspectorTab, ProtocolStatus};
 
-use crate::{EMPTY, EntelechySession, Held, c_string, clock, enter, guarded, text};
+use crate::{EMPTY, EntelechyFiles, EntelechySession, Held, c_string, clock, enter, guarded, text};
 
 const EMPTY_STAGE_CS: &CStr = match CStr::from_bytes_until_nul(
     concat!(
@@ -37,12 +40,18 @@ const EMPTY_STAGE_CS: &CStr = match CStr::from_bytes_until_nul(
 };
 
 /// FFI holder pairing the unified [`SharedStudioHost`] with C-string scratch
-/// buffers for cursor/clipboard/layout queries.
+/// buffers for cursor/clipboard/layout/host-action queries and in-browser PQ
+/// capsule packing.
 pub(crate) struct StudioHost {
     pub(crate) host: SharedStudioHost,
     cursor_css: CString,
     pending_copy: CString,
     layout_buf: CString,
+    pending_action: CString,
+    action_buf: CString,
+    pending_download: Vec<u8>,
+    download_buf: Vec<u8>,
+    ephemeral_kp: Option<PqKeyPair>,
 }
 
 impl Default for StudioHost {
@@ -52,8 +61,46 @@ impl Default for StudioHost {
             cursor_css: c_string("default"),
             pending_copy: CString::default(),
             layout_buf: CString::default(),
+            pending_action: CString::default(),
+            action_buf: CString::default(),
+            pending_download: Vec::new(),
+            download_buf: Vec::new(),
+            ephemeral_kp: None,
         }
     }
+}
+
+/// Mixes runtime/browser entropy into a 48-byte seed for an ephemeral ML-DSA-65
+/// signing keypair used when packing capsules in browser (`:capsule out.entc auto`).
+fn ephemeral_pq_keypair(session: &entelechy_session::Session) -> PqKeyPair {
+    let mut material = Vec::with_capacity(96);
+    material.extend_from_slice(&clock().to_bits().to_le_bytes());
+    material
+        .extend_from_slice(&(session.graph().map_or(0, |g| g.nodes.len()) as u64).to_le_bytes());
+    if let Some(parent) = session.forked_from() {
+        material.extend_from_slice(&parent);
+    }
+    let stack_addr = (&material as *const Vec<u8>) as usize as u64;
+    material.extend_from_slice(&stack_addr.to_le_bytes());
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    {
+        material.extend_from_slice(&js_sys::Math::random().to_bits().to_le_bytes());
+        material.extend_from_slice(&js_sys::Math::random().to_bits().to_le_bytes());
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        material.extend_from_slice(&nanos.to_le_bytes());
+    }
+    let h1 = entelechy_session::pq::sha256(&material);
+    material.extend_from_slice(&h1);
+    let h2 = entelechy_session::pq::sha256(&material);
+    let mut seed = [0u8; 48];
+    seed[..32].copy_from_slice(&h1);
+    seed[32..48].copy_from_slice(&h2[..16]);
+    PqKeyPair::from_seed(SuiteId::MlDsa65, &seed)
 }
 
 impl StudioHost {
@@ -541,13 +588,32 @@ impl Held {
                 self.studio.host.cmd.show_toast(msg, false);
                 self.play.wake();
             }
-            CommandOutcome::OpenPath(_)
-            | CommandOutcome::ForkCapsule(_)
-            | CommandOutcome::PackCapsule { .. }
-            | CommandOutcome::StartServe(_)
-            | CommandOutcome::AgentControl(_)
-            | CommandOutcome::Quit => {
-                let msg = "press ctrl+o or drop a .entc / folder to open in browser";
+            CommandOutcome::OpenPath(path) => {
+                let raw = path.to_string_lossy();
+                let trimmed = raw.trim();
+                self.studio.pending_action = c_string(&format!("open:{trimmed}"));
+                let msg = if trimmed.is_empty() {
+                    "opening file picker...".to_owned()
+                } else {
+                    format!("opening {trimmed}...")
+                };
+                if from_console {
+                    self.studio
+                        .host
+                        .inspector
+                        .push_console_line(ConsoleLineKind::Info, &msg);
+                }
+                self.studio.host.cmd.show_toast(msg, false);
+                self.play.wake();
+            }
+            CommandOutcome::ForkCapsule(name) => {
+                self.studio_fork_capsule(name.as_deref(), None, from_console);
+            }
+            CommandOutcome::PackCapsule { out, key, title } => {
+                self.studio_pack_capsule(&out, &key, title.as_deref(), from_console);
+            }
+            CommandOutcome::StartServe(_) => {
+                let msg = "browser tabs cannot open TCP ports; drive this page via player.call(op, fields) or run native entelechy-player --serve";
                 if from_console {
                     self.studio
                         .host
@@ -555,6 +621,176 @@ impl Held {
                         .push_console_line(ConsoleLineKind::Info, msg);
                 }
                 self.studio.host.cmd.show_toast(msg, false);
+                self.play.wake();
+            }
+            CommandOutcome::AgentControl(_) => {
+                let msg = "local --agent child processes require native entelechy-player; use player.call('attention', ...) from a web agent";
+                if from_console {
+                    self.studio
+                        .host
+                        .inspector
+                        .push_console_line(ConsoleLineKind::Info, msg);
+                }
+                self.studio.host.cmd.show_toast(msg, false);
+                self.play.wake();
+            }
+            CommandOutcome::Quit => {
+                let msg = "browser tabs cannot self-close; close this tab or press Ctrl+W";
+                if from_console {
+                    self.studio
+                        .host
+                        .inspector
+                        .push_console_line(ConsoleLineKind::Info, msg);
+                }
+                self.studio.host.cmd.show_toast(msg, false);
+                self.play.wake();
+            }
+        }
+    }
+
+    /// Forks the active signed PQ capsule in-place into a writable RAM overlay,
+    /// preserving the live runtime and Studio layout. When `extra_files` is
+    /// `None` and the capsule references a `.entpkg` capability package not yet
+    /// mounted, queues `fork-need-packages:<name>` so browser hosts can fetch
+    /// `/packages/` lazily and retry via [`entelechy_play_studio_fork_with_files`].
+    pub(crate) fn studio_fork_capsule(
+        &mut self,
+        name: Option<&str>,
+        extra_files: Option<Arc<dyn entelechy_session::Store>>,
+        from_console: bool,
+    ) -> bool {
+        let had_extra = extra_files.is_some();
+        let under: Arc<dyn entelechy_session::Store> =
+            extra_files.unwrap_or_else(|| Arc::new(entelechy_session::Memory::default()));
+        match self.session.fork_capsule_in_place(name, under) {
+            Ok(msg) => {
+                self.shown = None;
+                self.sound_fresh = false;
+                self.stage_frame = None;
+                self.stage_overlay = None;
+                self.stage_cells.clear();
+                self.stage_badge_labels.clear();
+                self.stage_badge_tick = None;
+                self.blank_stage_sig = None;
+                self.play.set_stage_card(None);
+                self.studio.host.on_scene_switch();
+                if from_console {
+                    self.studio
+                        .host
+                        .inspector
+                        .push_console_line(ConsoleLineKind::Ok, &msg);
+                }
+                self.studio.host.cmd.show_toast(msg, false);
+                self.play.wake();
+                true
+            }
+            Err(err) => {
+                let missing_pkg = !had_extra && err.to_ascii_lowercase().contains("package");
+                if missing_pkg {
+                    self.studio.pending_action =
+                        c_string(&format!("fork-need-packages:{}", name.unwrap_or("")));
+                    let msg = "loading packages for capsule fork...";
+                    if from_console {
+                        self.studio
+                            .host
+                            .inspector
+                            .push_console_line(ConsoleLineKind::Info, msg);
+                    }
+                    self.studio.host.cmd.show_toast(msg, false);
+                    self.play.wake();
+                    return false;
+                }
+                let msg = format!("fork failed: {err}");
+                if from_console {
+                    self.studio
+                        .host
+                        .inspector
+                        .push_console_line(ConsoleLineKind::Err, &msg);
+                }
+                self.studio.host.cmd.show_toast(msg, true);
+                self.play.wake();
+                false
+            }
+        }
+    }
+
+    /// Compiles, certifies IR proofs, ML-DSA-65 signs, self-verifies, and
+    /// stages the active live world as a `.entc` capsule ready for browser
+    /// download via [`entelechy_play_studio_take_download`].
+    fn studio_pack_capsule(
+        &mut self,
+        out: &Path,
+        key: &Path,
+        title: Option<&str>,
+        from_console: bool,
+    ) {
+        let filename = out
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty())
+            .unwrap_or("world.entc")
+            .to_owned();
+        let kp_result = if key == Path::new("auto") {
+            let kp = self
+                .studio
+                .ephemeral_kp
+                .get_or_insert_with(|| ephemeral_pq_keypair(&self.session))
+                .clone();
+            Ok((kp, true))
+        } else {
+            self.session
+                .read_file(key)
+                .map_err(|e| format!("{}: {e} (or use `capsule {filename} auto`)", key.display()))
+                .and_then(|text| {
+                    PqKeyPair::decode_keyfile(&text)
+                        .map(|kp| (kp, false))
+                        .map_err(|e| format!("{}: {e}", key.display()))
+                })
+        };
+        let result = kp_result.and_then(|(kp, ephemeral)| {
+            let cap = self
+                .session
+                .pack_capsule(title, None, true, true, Vec::new(), &kp)?;
+            let wire = cap.encode();
+            let verified = entelechy_session::capsule::Capsule::verify(&wire)?;
+            self.session
+                .set_forked_from(Some(verified.trust.world_hash));
+            let parent_note = verified
+                .trust
+                .parent_world_hash
+                .map(|p| format!(" <- ent://{}", entelechy_session::pq::encode_hex(&p[..6])))
+                .unwrap_or_default();
+            let key_note = if ephemeral { " · session key" } else { "" };
+            let msg = format!(
+                "signed ent://{}{parent_note} · {} proofs · {} B{key_note} -> {filename}",
+                verified.trust.world_hash_short(),
+                verified.trust.proofs.len(),
+                wire.len()
+            );
+            Ok((wire, msg))
+        });
+        match result {
+            Ok((wire, msg)) => {
+                self.studio.pending_download = wire;
+                self.studio.pending_action = c_string(&format!("download:{filename}"));
+                if from_console {
+                    self.studio
+                        .host
+                        .inspector
+                        .push_console_line(ConsoleLineKind::Ok, &msg);
+                }
+                self.studio.host.cmd.show_toast(msg, false);
+                self.play.wake();
+            }
+            Err(err) => {
+                let msg = format!("capsule pack failed: {err}");
+                if from_console {
+                    self.studio
+                        .host
+                        .inspector
+                        .push_console_line(ConsoleLineKind::Err, &msg);
+                }
+                self.studio.host.cmd.show_toast(msg, true);
                 self.play.wake();
             }
         }
@@ -648,6 +884,86 @@ pub unsafe extern "C" fn entelechy_play_studio_take_copy(
     let taken = std::mem::take(&mut s.studio.pending_copy);
     s.said = taken;
     s.said.as_ptr()
+}
+
+/// Returns and clears any host action queued by Studio `SESSION` commands
+/// (`"open:<target>"`, `"download:<filename>"`, `"fork-need-packages:<name>"`,
+/// or `""` when none is pending).
+///
+/// # Safety
+/// `session` is NULL or a live session.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn entelechy_play_studio_take_action(
+    session: *mut EntelechySession,
+) -> *const c_char {
+    let Some(mut s) = (unsafe { enter(session) }) else {
+        return EMPTY.as_ptr();
+    };
+    if s.studio.pending_action.as_bytes().is_empty() {
+        return EMPTY.as_ptr();
+    }
+    s.studio.action_buf = std::mem::take(&mut s.studio.pending_action);
+    s.studio.action_buf.as_ptr()
+}
+
+/// Returns and clears the verified `.entc` capsule bytes queued by
+/// `:capsule <out.entc> [auto|key.pqkey] [title]`, writing their byte length to
+/// `out_len` (or NULL / 0 when none is pending).
+///
+/// # Safety
+/// `session` is NULL or a live session; `out_len` is NULL or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn entelechy_play_studio_take_download(
+    session: *mut EntelechySession,
+    out_len: *mut usize,
+) -> *const u8 {
+    if !out_len.is_null() {
+        unsafe { *out_len = 0 };
+    }
+    let Some(mut s) = (unsafe { enter(session) }) else {
+        return std::ptr::null();
+    };
+    if s.studio.pending_download.is_empty() {
+        return std::ptr::null();
+    }
+    s.studio.download_buf = std::mem::take(&mut s.studio.pending_download);
+    if !out_len.is_null() {
+        unsafe { *out_len = s.studio.download_buf.len() };
+    }
+    s.studio.download_buf.as_ptr()
+}
+
+/// Forks the active signed PQ capsule in-place into a writable RAM overlay
+/// backed by `files` (typically `/packages/*.entpkg` fetched lazily by a
+/// browser host after `"fork-need-packages:<name>"`). Returns `0` on success,
+/// `-1` on failure (keeping the running sealed capsule intact).
+///
+/// # Safety
+/// `session` is a live session; `name` is NULL or NUL-terminated UTF-8; `files`
+/// is NULL or a live [`EntelechyFiles`] handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn entelechy_play_studio_fork_with_files(
+    session: *mut EntelechySession,
+    name: *const c_char,
+    files: *const EntelechyFiles,
+) -> c_int {
+    let Some(mut s) = (unsafe { enter(session) }) else {
+        return -1;
+    };
+    let fork_name = unsafe { text(name) }
+        .filter(|n| !n.is_empty())
+        .map(str::to_owned);
+    let extra: Arc<dyn entelechy_session::Store> = match unsafe { files.as_ref() } {
+        Some(f) => Arc::clone(&f.files) as Arc<dyn entelechy_session::Store>,
+        None => Arc::new(entelechy_session::Memory::default()),
+    };
+    guarded(&mut s, |s| {
+        if s.studio_fork_capsule(fork_name.as_deref(), Some(extra), true) {
+            0
+        } else {
+            -1
+        }
+    })
 }
 
 /// Serializes the active Studio workspace layout (mount state, open/maximized,
@@ -950,6 +1266,156 @@ mod tests {
         );
         assert_eq!(unsafe { entelechy_play_studio_active(sess) }, 1);
         assert_eq!(unsafe { entelechy_play_studio_wants_pointer_free(sess) }, 1);
+        unsafe { entelechy_close(sess) };
+    }
+
+    #[test]
+    fn studio_session_commands_fork_pack_and_open_through_c_abi() {
+        use crate::{entelechy_open_capsule, entelechy_play_key_ext};
+        use entelechy_session::Store;
+        use entelechy_session::capsule::Capsule;
+
+        // 1. Build and sign a genuine self-contained open-source PQ `.entc` capsule.
+        let mem = Arc::new(entelechy_session::Memory::default());
+        let root = std::path::PathBuf::from("/virtual/ffi_cmd_loop/scene.esn");
+        mem.write(
+            &root,
+            b"node n: kernel {\n  requires { field.write; }\n  output out: Image;\n  domain = vec2(4, 4);\n  compute { return vec4(0.2, 0.5, 0.8, 1.0); }\n}\noutput main <- n.out;\n",
+        )
+        .unwrap();
+        let built = entelechy_session::Session::build(
+            "cpu",
+            entelechy_session::Limits::default(),
+            entelechy_session::Wait::blocking(),
+        )
+        .unwrap();
+        let mut src_session = entelechy_session::Session::open_in(mem, &root, None, built.runtime);
+        let _ = src_session.sync();
+        let kp = PqKeyPair::from_seed(SuiteId::MlDsa65, &[0x42; 48]);
+        let parent_cap = src_session
+            .pack_capsule(Some("Web Cmd Parent"), None, true, true, Vec::new(), &kp)
+            .unwrap();
+        let parent_wire = parent_cap.encode();
+        let parent_verified = Capsule::verify(&parent_wire).unwrap();
+
+        // 2. Open the signed capsule through C ABI and mount Studio.
+        let backend = CString::new("cpu").unwrap();
+        let sess = unsafe {
+            entelechy_open_capsule(parent_wire.as_ptr(), parent_wire.len(), backend.as_ptr())
+        };
+        assert!(!sess.is_null());
+        assert_eq!(unsafe { entelechy_play_set_studio(sess, 1) }, 0);
+
+        let run_cmd = |cmd: &str| {
+            let colon = CString::new(":").unwrap();
+            let enter = CString::new("Enter").unwrap();
+            assert_eq!(
+                unsafe {
+                    entelechy_play_key_ext(
+                        sess,
+                        colon.as_ptr(),
+                        colon.as_ptr(),
+                        1,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        std::ptr::null(),
+                    )
+                },
+                1
+            );
+            let typed = CString::new(cmd).unwrap();
+            let key = CString::new("A").unwrap();
+            assert_eq!(
+                unsafe {
+                    entelechy_play_key_ext(
+                        sess,
+                        key.as_ptr(),
+                        typed.as_ptr(),
+                        1,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        std::ptr::null(),
+                    )
+                },
+                1
+            );
+            assert_eq!(
+                unsafe {
+                    entelechy_play_key_ext(
+                        sess,
+                        enter.as_ptr(),
+                        std::ptr::null(),
+                        1,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        std::ptr::null(),
+                    )
+                },
+                1
+            );
+        };
+
+        // 3. `:fork remix` forks the sealed capsule in-place into a writable RAM overlay.
+        run_cmd("fork remix");
+        assert!(unsafe { crate::entelechy_capsule_trust_json(sess) }.is_null());
+        assert_eq!(
+            unsafe { crate::entelechy_play_frame(sess, 128.0, 128.0, 1.0, 0.0) },
+            0
+        );
+
+        // 4. `:capsule child.entc auto Child Remix` compiles, certifies IR proofs,
+        //    signs with ML-DSA-65, verifies, and stages download bytes with parent lineage.
+        run_cmd("capsule child.entc auto Child Remix");
+        let action = unsafe { CStr::from_ptr(entelechy_play_studio_take_action(sess)) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(action, "download:child.entc");
+        let mut dl_len = 0usize;
+        let dl_ptr = unsafe { entelechy_play_studio_take_download(sess, &mut dl_len) };
+        assert!(!dl_ptr.is_null() && dl_len > 0);
+        let child_wire = unsafe { std::slice::from_raw_parts(dl_ptr, dl_len) };
+        let child_verified = Capsule::verify(child_wire).expect("child capsule must verify");
+        assert_eq!(child_verified.trust.title, "Child Remix");
+        assert_eq!(
+            child_verified.trust.parent_world_hash,
+            Some(parent_verified.trust.world_hash)
+        );
+        assert!(!child_verified.trust.proofs.is_empty());
+
+        // 5. `:open` queues file-picker action and `:open /capsules/a.entc` queues URL action.
+        run_cmd("open");
+        let open_empty = unsafe { CStr::from_ptr(entelechy_play_studio_take_action(sess)) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(open_empty, "open:");
+
+        run_cmd("open /capsules/a.entc");
+        let open_url = unsafe { CStr::from_ptr(entelechy_play_studio_take_action(sess)) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(open_url, "open:/capsules/a.entc");
+
+        // 6. Browser-bounded commands (`serve`, `agent`, `quit`) emit no bogus open actions.
+        run_cmd("serve");
+        run_cmd("agent status");
+        run_cmd("quit");
+        let leftover = unsafe { CStr::from_ptr(entelechy_play_studio_take_action(sess)) }
+            .to_str()
+            .unwrap();
+        assert!(leftover.is_empty());
+
         unsafe { entelechy_close(sess) };
     }
 }
