@@ -43,6 +43,7 @@ impl Inspector {
         self.layout.scrollbars.clear();
         self.layout.bounds = None;
         self.layout.footer = None;
+        self.layout.last_footer_hint = None;
         let s = scale.max(1);
         self.layout.scale = s;
         self.last_win = (win_w, win_h);
@@ -83,7 +84,7 @@ impl Inspector {
             info.anim_time,
             self.theme,
         )?;
-        if let Some((fy0, fy1)) = self.draw_footer_bar(panel, session, info) {
+        if let Some((fy0, fy1)) = self.draw_footer_bar(panel, session, info, true) {
             Some((cy0.min(fy0), cy1.max(fy1)))
         } else {
             Some((cy0, cy1))
@@ -743,7 +744,7 @@ impl Inspector {
             scale: s,
             float_grip: !is_max && visual_dock == InspectorDock::Float,
         });
-        self.draw_footer_bar(&mut panel, session, info);
+        self.draw_footer_bar(&mut panel, session, info, false);
 
         self.layout.hits.push((drawer_rect, HitTarget::DrawerBody));
         *out_panel = panel;

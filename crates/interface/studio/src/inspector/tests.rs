@@ -3048,9 +3048,21 @@ fn icon_toolbar_and_dynamic_bottom_hint_bar_respond_to_hover() {
         "hovering a star must keep render_graph_canvas_only bit-identical to full render"
     );
 
-    // 3. Narrow panel (`gw < 224px`) automatically degrades layout buttons to compact 14px
-    //    icons so all 4 layouts + [lbl] + [fit] fit cleanly without colliding.
+    // 3. Pure pan on stacked Right dock keeps GPU dirty upload band strictly tight to
+    //    the graph canvas (footer unchanged -> skipped), while narrow width degrades
+    //    layout buttons to compact 14px icons cleanly.
     insp.set_dock(InspectorDock::Right);
+    let mut right_panel = insp.render_panel(&session, &info, 1280, 720, 1);
+    let right_footer_y = insp.layout.footer.expect("right dock footer").y;
+    insp.graph.pan_by(5.0, -3.0, 1);
+    let pan_band = insp
+        .render_graph_canvas_only(&mut right_panel, &session, &info)
+        .expect("stacked right dock pan fast path");
+    assert!(
+        pan_band.1 < right_footer_y,
+        "pure pan with unchanged footer hint must not expand dirty GPU rows to footer ({pan_band:?} vs footer_y={right_footer_y})"
+    );
+
     let _ = insp.render_panel(&session, &info, 220, 720, 1);
     let narrow_nebula = insp
         .layout

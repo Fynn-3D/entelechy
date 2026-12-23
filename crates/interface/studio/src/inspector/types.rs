@@ -468,6 +468,8 @@ pub(super) struct InspectorLayout {
     pub(super) bounds: Option<Rect>,
     /// Cached geometry of the bottom Hint bar for fast-path hover updates.
     pub(super) footer: Option<FooterMetrics>,
+    /// Last rendered bottom Hint bar content to skip redundant footer uploads on pure pan/zoom.
+    pub(super) last_footer_hint: Option<super::hints::FooterHint>,
     /// Hit zones in priority order (most specific first).
     pub(super) hits: Vec<(Rect, HitTarget)>,
     pub(super) scrollbars: Vec<ScrollbarMetrics>,

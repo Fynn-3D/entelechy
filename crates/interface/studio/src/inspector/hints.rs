@@ -504,15 +504,22 @@ impl Inspector {
 
     /// Renders the 14px bottom Hint bar (plus floating corner grip when detached)
     /// into `panel`, using the geometry recorded during `render_drawer`.
-    /// Returns the painted row band `(y0, y1)` for partial GPU upload.
+    /// When `only_if_changed` is `true`, skips repainting and returns `None` if
+    /// the resolved hint matches what is already resident in `panel`, keeping
+    /// pure graph pan/zoom GPU uploads strictly tight to the canvas row band.
     pub(super) fn draw_footer_bar(
-        &self,
+        &mut self,
         panel: &mut hud::Panel,
         session: &Session,
         info: &InspectorFrameInfo,
+        only_if_changed: bool,
     ) -> Option<(u32, u32)> {
         let m = self.layout.footer?;
         if m.y + m.h > panel.height || m.chrome_x + m.chrome_w > panel.width {
+            return None;
+        }
+        let hint = self.resolve_footer_hint(session, info);
+        if only_if_changed && self.layout.last_footer_hint.as_ref() == Some(&hint) {
             return None;
         }
         let pal = self.theme.palette();
@@ -529,8 +536,6 @@ impl Inspector {
             m.h.saturating_sub(s),
             pal.header_bg,
         );
-
-        let hint = self.resolve_footer_hint(session, info);
         let right_reserve = if m.float_grip { 14 * s } else { 0 };
         let avail_w = (m.chrome_x + m.chrome_w).saturating_sub(m.pad_x + right_reserve + 4 * s);
         let max_cols = (avail_w / char_w).max(6) as usize;
@@ -603,6 +608,7 @@ impl Inspector {
             }
         }
 
+        self.layout.last_footer_hint = Some(hint);
         Some((m.y, (m.y + m.h).min(panel.height)))
     }
 }
