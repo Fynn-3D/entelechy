@@ -240,6 +240,7 @@ class EntelechyPlayer {
     // Player's window answers `--serve`: an agent in the page creates in
     // the world a person is playing.
     this.requests = [];
+    this.answerTimer = 0;
     this.downByCode = new Map();
     this.heldAt = [0, 0];
     this.swallowedButton = null;
@@ -537,6 +538,10 @@ class EntelechyPlayer {
   dispose() {
     this.disposed = true;
     this.running = false;
+    if (this.answerTimer) {
+      clearTimeout(this.answerTimer);
+      this.answerTimer = 0;
+    }
     for (const off of this.cleanups) {
       try { off(); } catch {}
     }
@@ -569,7 +574,7 @@ class EntelechyPlayer {
   /// so nothing reaches in while a call inside waits for the device.
   call(op, fields = {}) {
     const asked = new Promise((resolve, reject) => this.requests.push({ op, fields, resolve, reject }));
-    if (!this.running || document.hidden) this.entelechy.inTurn(() => this.answerNow());
+    this.scheduleAnswer();
     return asked;
   }
 
@@ -577,12 +582,32 @@ class EntelechyPlayer {
   /// cleanly between frames so `entelechy mcp --attach` drives this tab live.
   requestLine(rawLine) {
     const asked = new Promise((resolve, reject) => this.requests.push({ rawLine, resolve, reject }));
-    if (!this.running || document.hidden) this.entelechy.inTurn(() => this.answerNow());
+    this.scheduleAnswer();
     return asked;
+  }
+
+  /// Ensures queued protocol requests drain promptly even when the tab is
+  /// stopped, hidden, or occluded (where browsers pause requestAnimationFrame).
+  scheduleAnswer() {
+    if (!this.running || document.hidden) {
+      this.entelechy.inTurn(() => this.answerNow());
+      return;
+    }
+    if (this.answerTimer) return;
+    this.answerTimer = setTimeout(() => {
+      this.answerTimer = 0;
+      if (!this.disposed && this.requests.length) {
+        this.entelechy.inTurn(() => this.answerNow());
+      }
+    }, 50);
   }
 
   /// Answers the requests that came since the last turn, inside one.
   async answerNow() {
+    if (this.answerTimer) {
+      clearTimeout(this.answerTimer);
+      this.answerTimer = 0;
+    }
     const requests = this.requests;
     this.requests = [];
     for (const req of requests) {
