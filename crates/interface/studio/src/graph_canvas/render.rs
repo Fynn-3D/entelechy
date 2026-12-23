@@ -284,7 +284,7 @@ impl GraphCanvas {
                 self.static_cache.nebula_acc.fill([0, 0, 0]);
 
                 let (core_x, core_y) = to_screen(0.0, 0.0);
-                let core_r = (230.0 * eff_scale).clamp(72.0 * sf, 310.0 * sf);
+                let core_r = (260.0 * eff_scale).clamp(88.0 * sf, 340.0 * sf);
                 accum_nebula_glow(
                     &mut self.static_cache.nebula_acc,
                     nw,
@@ -294,20 +294,32 @@ impl GraphCanvas {
                     core_y,
                     core_r,
                     pal.core_rgb1,
-                    0.18,
+                    0.165,
                 );
                 accum_nebula_glow(
                     &mut self.static_cache.nebula_acc,
                     nw,
                     nh,
                     div,
-                    core_x + core_r * 0.14,
-                    core_y - core_r * 0.10,
-                    core_r * 0.74,
+                    core_x + core_r * 0.20,
+                    core_y - core_r * 0.14,
+                    core_r * 0.82,
                     pal.core_rgb2,
-                    0.125,
+                    0.13,
                 );
-                // Crisp luminous galactic nucleus glow for strong deep-space contrast.
+                // Warm antique-gold dust veil counter-balancing the cool indigo nebula arm.
+                accum_nebula_glow(
+                    &mut self.static_cache.nebula_acc,
+                    nw,
+                    nh,
+                    div,
+                    core_x - core_r * 0.22,
+                    core_y + core_r * 0.16,
+                    core_r * 0.68,
+                    pal.wisp_accent,
+                    0.075,
+                );
+                // Soft deep-space galactic heart glow (silky mist, never blown out).
                 accum_nebula_glow(
                     &mut self.static_cache.nebula_acc,
                     nw,
@@ -315,13 +327,13 @@ impl GraphCanvas {
                     div,
                     core_x,
                     core_y,
-                    (core_r * 0.30).max(20.0 * sf),
+                    (core_r * 0.36).max(24.0 * sf),
                     (
-                        pal.core_rgb1.0.saturating_add(55),
-                        pal.core_rgb1.1.saturating_add(55),
-                        pal.core_rgb1.2.saturating_add(55),
+                        pal.core_rgb1.0.saturating_add(32),
+                        pal.core_rgb1.1.saturating_add(32),
+                        pal.core_rgb1.2.saturating_add(32),
                     ),
-                    0.14,
+                    0.095,
                 );
                 let pulse_core_r = (core_r * 0.48).min(140.0 * sf);
                 if core_x + pulse_core_r > 0.0
@@ -332,10 +344,10 @@ impl GraphCanvas {
                     self.static_cache.core_glow = Some((core_x, core_y, pulse_core_r));
                 }
 
-                let stride = (self.items.len() / 22).max(1);
+                let stride = (self.items.len() / 24).max(1);
                 for it in self.items.iter().step_by(stride) {
                     let (sx, sy) = to_screen(it.x + it.w * 0.5, it.y + it.h * 0.5);
-                    let r = (86.0 * eff_scale).clamp(32.0 * sf, 140.0 * sf);
+                    let r = (110.0 * eff_scale).clamp(44.0 * sf, 168.0 * sf);
                     if sx + r < 0.0 || sx - r > vw as f32 || sy + r < 0.0 || sy - r > vh as f32 {
                         continue;
                     }
@@ -355,7 +367,7 @@ impl GraphCanvas {
                         sy,
                         r,
                         rgb,
-                        0.135,
+                        0.11,
                     );
                 }
 
@@ -543,7 +555,7 @@ impl GraphCanvas {
         // Nebula & Ring ALWAYS stay celestial stars across every zoom distance (never boxes);
         // Flow & Seed render crisp engineering DAG cards with port connectors.
         let cosmic_stars = matches!(self.mode, GraphLayoutMode::Nebula | GraphLayoutMode::Ring);
-        let star_near_t = ((self.zoom - 0.42) / 0.85).clamp(0.0, 1.0);
+        let star_near_t = ((self.zoom - 0.48) / 1.05).clamp(0.0, 1.0);
         let dense_edges = self.edges.len() > 60;
         let ambient_pulse_stride = (self.edges.len() / MAX_AMBIENT_PULSES).max(1);
 
@@ -607,13 +619,18 @@ impl GraphCanvas {
                 0.30
             };
             let dual_pulse = is_connected || ai_edge;
-            let pulse_bright = if is_connected || ai_edge {
-                1.0
-            } else if e.state {
-                0.85
+            let far_pulse = if cosmic_stars && !is_connected && !ai_edge {
+                0.48 + 0.52 * star_near_t
             } else {
-                0.56
+                1.0
             };
+            let pulse_bright = (if is_connected || ai_edge {
+                0.92
+            } else if e.state {
+                0.76
+            } else {
+                0.50
+            }) * far_pulse;
 
             if e.from_idx == e.to_idx {
                 let (p0, c1, c2, p3) = if self.mode == GraphLayoutMode::Seed {
@@ -871,21 +888,20 @@ impl GraphCanvas {
                 let major = focused
                     || (!search_dimmed
                         && (it.has_memory
-                            || it.is_image
                             || matches!(it.kind, GraphNodeKind::Output | GraphNodeKind::Subgraph)));
-                // Smooth far -> mid -> near radius ramp (capped heroically at high zoom).
-                let zoom_r = (3.4 + self.zoom.sqrt() * 5.2).clamp(3.6, 11.4) * sf;
+                // True night-sky pinpoint stars when zoomed out -> radiant close-up stars when zoomed in.
+                let zoom_r = (0.35 + self.zoom * 2.8).clamp(0.55, 5.6) * sf;
                 let mag_mul = if focused {
-                    1.34
+                    1.42
                 } else if major {
-                    1.18
+                    1.15
                 } else if search_dimmed {
-                    0.70
+                    0.62
                 } else {
-                    0.92
+                    0.78
                 };
                 let base_r = zoom_r * mag_mul;
-                let hit_half = (base_r * 2.35).max(10.0 * sf).round() as i32;
+                let hit_half = (base_r * 2.8).max(9.0 * sf).round() as i32;
                 let hx0 = (star_cx.round() as i32 - hit_half).max(clip.x0);
                 let hy0 = (star_cy.round() as i32 - hit_half).max(clip.y0);
                 let hx1 = (star_cx.round() as i32 + hit_half).min(clip.x1);
@@ -928,26 +944,30 @@ impl GraphCanvas {
                     alpha,
                     sf,
                 );
-                if focused || major || (!search_dimmed && item_idx % twinkle_stride == 0) {
+                if focused
+                    || (major && item_idx % 2 == 0)
+                    || (!search_dimmed && item_idx % twinkle_stride == 0)
+                {
+                    let far_tw = 0.38 + 0.62 * star_near_t;
                     self.static_cache.twinkles.push(CachedTwinkle {
                         x: star_cx,
                         y: star_cy,
-                        radius: (base_r * if focused { 3.5 } else { 2.6 })
-                            .clamp(7.0 * sf, 52.0 * sf),
+                        radius: (base_r * if focused { 2.8 } else { 2.0 })
+                            .clamp(2.6 * sf, 32.0 * sf),
                         rgb,
                         intensity: if focused {
-                            0.28
+                            0.18 * (0.72 + 0.28 * star_near_t)
                         } else if major {
-                            0.18
+                            0.10 * far_tw
                         } else {
-                            0.12
+                            0.06 * far_tw
                         },
                         phase: it.phase,
-                        speed: if focused { 2.4 } else { 1.8 },
+                        speed: if focused { 2.2 } else { 1.7 },
                     });
                 }
                 if is_sel || is_ai || is_pv || is_search_hit {
-                    let ring_r = (base_r * (2.15 + 0.25 * star_near_t) + 3.2 * sf).max(7.5 * sf);
+                    let ring_r = (base_r * (2.35 + 0.20 * star_near_t) + 2.6 * sf).max(6.0 * sf);
                     self.static_cache.orbiters.push(CachedStarOrbiter {
                         cx: star_cx,
                         cy: star_cy,
@@ -1387,13 +1407,13 @@ impl GraphCanvas {
             let ang = time_s * orb.speed + orb.phase * std::f32::consts::TAU;
             let sx = ox + orb.cx + orb.ring_r * ang.cos();
             let sy = oy + orb.cy + orb.ring_r * ang.sin();
-            draw_radial_glow_step(panel, clip, sx, sy, 5.5 * sf, orb.rgb, 0.72, 1);
+            draw_radial_glow_step(panel, clip, sx, sy, 4.0 * sf, orb.rgb, 0.56, 1);
             let ix = sx.round() as i32;
             let iy = sy.round() as i32;
-            blend_pixel(panel, ix, iy, clip, 0xFFFF_FDF2);
+            blend_pixel(panel, ix, iy, clip, 0xF0F6_F1E6);
             if sf >= 1.5 {
-                blend_pixel(panel, ix + 1, iy, clip, 0xCCFF_FDF2);
-                blend_pixel(panel, ix, iy + 1, clip, 0xCCFF_FDF2);
+                blend_pixel(panel, ix + 1, iy, clip, 0xA8F6_F1E6);
+                blend_pixel(panel, ix, iy + 1, clip, 0xA8F6_F1E6);
             }
         }
 
