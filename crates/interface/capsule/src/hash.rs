@@ -33,7 +33,7 @@ pub fn compute_bundle_manifest(bundle: &Bundle) -> Result<BundleManifest, String
     // lexicographical on the formatted `"name@version"` string so dotted names
     // (such as synthesized AD kernels `foo.grad@1` alongside `foo@1`) never
     // diverge between `KernelId::Ord` and `String::Ord`.
-    modules_sorted.sort_by(|a, b| a.manifest.id.to_string().cmp(&b.manifest.id.to_string()));
+    modules_sorted.sort_by_key(|a| a.manifest.id.to_string());
 
     let mut ir_hashes = Vec::with_capacity(modules_sorted.len());
     let mut caps = BTreeSet::new();

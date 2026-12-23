@@ -231,12 +231,10 @@ impl Inspector {
         let row5_y = y + 52 * s;
         let mem = session.memory_map();
         let nodes_n = session.graph().map(|g| g.nodes.len()).unwrap_or(0);
-        let pct_tag = if fr.mem_budget_bytes > 0 {
-            let pct = (fr.mem_used_bytes * 100) / fr.mem_budget_bytes;
-            format!(" ({pct}%)")
-        } else {
-            String::new()
-        };
+        let pct_tag = (fr.mem_used_bytes * 100)
+            .checked_div(fr.mem_budget_bytes)
+            .map(|pct| format!(" ({pct}%)"))
+            .unwrap_or_default();
         let evict_tag = if fr.let_go > 0 {
             format!(" · letgo {}", fr.let_go)
         } else {

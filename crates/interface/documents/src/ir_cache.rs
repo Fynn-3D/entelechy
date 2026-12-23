@@ -164,7 +164,7 @@ pub fn export_pack_for_ids(ids: Option<&std::collections::BTreeSet<KernelId>>) -
         .filter(|(_, module)| ids.is_none_or(|wanted| wanted.contains(&module.manifest.id)))
         .map(|(digest, module)| (*digest, module))
         .collect();
-    entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+    entries.sort_by_key(|(a, _)| *a);
     let count = entries.len();
     let bytes = entelechy_ir::binary::encode_pack(&entries);
     (bytes, count)

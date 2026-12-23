@@ -354,55 +354,55 @@ fn decode_tensor_bytes(
     let mut out = Vec::with_capacity(elem_count);
     match dtype {
         "F32" => {
-            for chunk in slice.chunks_exact(4) {
-                out.push(f32::from_le_bytes(chunk.try_into().unwrap()));
+            for &chunk in slice.as_chunks::<4>().0 {
+                out.push(f32::from_le_bytes(chunk));
             }
         }
         "F16" => {
-            for chunk in slice.chunks_exact(2) {
-                let bits = u16::from_le_bytes(chunk.try_into().unwrap());
+            for &chunk in slice.as_chunks::<2>().0 {
+                let bits = u16::from_le_bytes(chunk);
                 out.push(f16_to_f32(bits));
             }
         }
         "BF16" => {
-            for chunk in slice.chunks_exact(2) {
-                let bits = u16::from_le_bytes(chunk.try_into().unwrap());
+            for &chunk in slice.as_chunks::<2>().0 {
+                let bits = u16::from_le_bytes(chunk);
                 out.push(f32::from_bits(u32::from(bits) << 16));
             }
         }
         "F64" => {
-            for chunk in slice.chunks_exact(8) {
-                out.push(f64::from_le_bytes(chunk.try_into().unwrap()) as f32);
+            for &chunk in slice.as_chunks::<8>().0 {
+                out.push(f64::from_le_bytes(chunk) as f32);
             }
         }
         "I32" => {
-            for chunk in slice.chunks_exact(4) {
-                out.push(i32::from_le_bytes(chunk.try_into().unwrap()) as f32);
+            for &chunk in slice.as_chunks::<4>().0 {
+                out.push(i32::from_le_bytes(chunk) as f32);
             }
         }
         "U32" => {
-            for chunk in slice.chunks_exact(4) {
-                out.push(u32::from_le_bytes(chunk.try_into().unwrap()) as f32);
+            for &chunk in slice.as_chunks::<4>().0 {
+                out.push(u32::from_le_bytes(chunk) as f32);
             }
         }
         "I16" => {
-            for chunk in slice.chunks_exact(2) {
-                out.push(f32::from(i16::from_le_bytes(chunk.try_into().unwrap())));
+            for &chunk in slice.as_chunks::<2>().0 {
+                out.push(f32::from(i16::from_le_bytes(chunk)));
             }
         }
         "U16" => {
-            for chunk in slice.chunks_exact(2) {
-                out.push(f32::from(u16::from_le_bytes(chunk.try_into().unwrap())));
+            for &chunk in slice.as_chunks::<2>().0 {
+                out.push(f32::from(u16::from_le_bytes(chunk)));
             }
         }
         "I64" => {
-            for chunk in slice.chunks_exact(8) {
-                out.push(i64::from_le_bytes(chunk.try_into().unwrap()) as f32);
+            for &chunk in slice.as_chunks::<8>().0 {
+                out.push(i64::from_le_bytes(chunk) as f32);
             }
         }
         "U64" => {
-            for chunk in slice.chunks_exact(8) {
-                out.push(u64::from_le_bytes(chunk.try_into().unwrap()) as f32);
+            for &chunk in slice.as_chunks::<8>().0 {
+                out.push(u64::from_le_bytes(chunk) as f32);
             }
         }
         "I8" => {

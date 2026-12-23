@@ -244,7 +244,7 @@ impl Session {
             for doc in snapshot
                 .documents
                 .into_iter()
-                .chain(snapshot.editable_inputs.into_iter())
+                .chain(snapshot.editable_inputs)
             {
                 if seen.insert(doc.relative.clone()) {
                     out.push((doc.relative, doc.text));

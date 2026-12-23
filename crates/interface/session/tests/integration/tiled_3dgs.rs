@@ -196,7 +196,7 @@ output pair_count <- gs.pair_count;
         // Verify entire 1280x720 output is 100% finite and richly rendered (non-black).
         let vals = img_data.values();
         let mut non_bg = 0usize;
-        for chunk in vals.chunks_exact(4) {
+        for chunk in vals.as_chunks::<4>().0 {
             let r = f32::from_bits(chunk[0]);
             let g = f32::from_bits(chunk[1]);
             let b = f32::from_bits(chunk[2]);

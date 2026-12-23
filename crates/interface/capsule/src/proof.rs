@@ -48,7 +48,7 @@ pub fn certify_module_proof(module: &Validated) -> CapsuleProof {
 /// `bundle`, ordered by canonical `"name@version"` Kernel identifier.
 pub fn certify_bundle_proofs(bundle: &Bundle) -> Result<Vec<CapsuleProof>, String> {
     let mut modules_sorted: Vec<&Module> = bundle.modules.iter().collect();
-    modules_sorted.sort_by(|a, b| a.manifest.id.to_string().cmp(&b.manifest.id.to_string()));
+    modules_sorted.sort_by_key(|a| a.manifest.id.to_string());
 
     let mut proofs = Vec::with_capacity(modules_sorted.len());
     for module in modules_sorted {

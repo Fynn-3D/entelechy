@@ -5468,7 +5468,7 @@ kernel sibling.one@1 {
         );
 
         let ent_paths = ["kernels/pic.ent", "kernels/game.ent", "kernels/audio.ent"];
-        for (pair_idx, pair) in blocks.chunks_exact(2).enumerate() {
+        for (pair_idx, pair) in blocks.as_chunks::<2>().0.iter().enumerate() {
             assert_eq!(pair[0].0, "ent");
             assert_eq!(pair[1].0, "esn");
             let composed = handle(
@@ -5608,8 +5608,10 @@ kernel sibling.one@1 {
             output result <- n.result;\n",
         )
         .unwrap();
-        let mut opts = SessionOptions::default();
-        opts.scene = Some(stage_root);
+        let opts = SessionOptions {
+            scene: Some(stage_root),
+            ..SessionOptions::default()
+        };
         let runtime = Session::runtime_for("cpu", opts.limits).unwrap();
         let mut mem_session = opts.open_over_in(runtime, kept).unwrap();
         let _ = mem_session.sync();

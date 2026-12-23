@@ -356,7 +356,7 @@ fn trial_branches(
     let failed_count = outcomes.len() - passed_count;
 
     let mut branch_reports = Vec::with_capacity(branches.len());
-    for (idx, (branch, outcome)) in branches.iter().zip(outcomes.into_iter()).enumerate() {
+    for (idx, (branch, outcome)) in branches.iter().zip(outcomes).enumerate() {
         let mut obj = outcome.report;
         if let Some(map) = obj.as_object_mut() {
             map.insert("name".to_owned(), json!(branch.name));

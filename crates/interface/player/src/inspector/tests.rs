@@ -1474,7 +1474,7 @@ fn make_dense_graph_session(node_count: usize) -> Session {
     );
     for i in 2..node_count {
         let a = i - 1;
-        let b = (i.saturating_sub(3)).max(0);
+        let b = i.saturating_sub(3);
         esn.push_str(&format!(
             "node n{i}: perf.mix@1 {{ domain = vec2(4, 4); a <- n{a}.out; b <- n{b}.out; mix_f = mix_f; }}\n"
         ));
