@@ -538,43 +538,45 @@ impl Inspector {
         );
         let right_reserve = if m.float_grip { 14 * s } else { 0 };
         let avail_w = (m.chrome_x + m.chrome_w).saturating_sub(m.pad_x + right_reserve + 4 * s);
-        let max_cols = (avail_w / char_w).max(6) as usize;
+        let max_cols = (avail_w / char_w) as usize;
+        if max_cols > 0 {
+            let badge_cols = hud::str_display_cols(&hint.badge).min(max_cols.min(20));
+            let badge_col = if hint.active {
+                pal.accent
+            } else {
+                pal.border_accent | 0xFF00_0000
+            };
+            let text_y = m.y + 4 * s;
+            hud::draw_text_argb(
+                panel,
+                &hint.badge,
+                m.pad_x,
+                text_y,
+                s,
+                badge_cols,
+                badge_col,
+            );
 
-        let badge_cols = hud::str_display_cols(&hint.badge).min(max_cols.min(20));
-        let badge_col = if hint.active {
-            pal.accent
-        } else {
-            pal.border_accent | 0xFF00_0000
-        };
-        let text_y = m.y + 4 * s;
-        hud::draw_text_argb(
-            panel,
-            &hint.badge,
-            m.pad_x,
-            text_y,
-            s,
-            badge_cols,
-            badge_col,
-        );
-
-        let after_badge = badge_cols + 2;
-        if max_cols > after_badge + 3 {
-            let sep_x = m.pad_x + (badge_cols as u32) * char_w + 3 * s;
-            hud::fill_rect_argb(panel, sep_x, m.y + 4 * s, s, 6 * s, pal.divider);
-            let detail_x = sep_x + 5 * s;
-            let detail_cols =
-                (m.chrome_x + m.chrome_w).saturating_sub(detail_x + right_reserve + 4 * s) / char_w;
-            if detail_cols >= 3 {
-                let detail_col = if hint.active { pal.ivory } else { pal.muted };
-                hud::draw_text_argb(
-                    panel,
-                    &hint.detail,
-                    detail_x,
-                    text_y,
-                    s,
-                    detail_cols as usize,
-                    detail_col,
-                );
+            let after_badge = badge_cols + 2;
+            if max_cols > after_badge + 3 {
+                let sep_x = m.pad_x + (badge_cols as u32) * char_w + 3 * s;
+                hud::fill_rect_argb(panel, sep_x, m.y + 4 * s, s, 6 * s, pal.divider);
+                let detail_x = sep_x + 5 * s;
+                let detail_cols = (m.chrome_x + m.chrome_w)
+                    .saturating_sub(detail_x + right_reserve + 4 * s)
+                    / char_w;
+                if detail_cols >= 3 {
+                    let detail_col = if hint.active { pal.ivory } else { pal.muted };
+                    hud::draw_text_argb(
+                        panel,
+                        &hint.detail,
+                        detail_x,
+                        text_y,
+                        s,
+                        detail_cols as usize,
+                        detail_col,
+                    );
+                }
             }
         }
 

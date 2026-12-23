@@ -11,6 +11,10 @@
 //! `ENTELECHY_NO_DIALOG=1`) never block on a modal dialog.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static REPORTING_FATAL: AtomicBool = AtomicBool::new(false);
 
 /// Returns concise, actionable user guidance for common runtime startup errors.
 pub fn guidance_for(message: &str) -> Option<&'static str> {
@@ -57,6 +61,10 @@ pub fn format_error_report(title: &str, exe: Option<&Path>, message: &str) -> St
     out.push_str(std::env::consts::OS);
     out.push('-');
     out.push_str(std::env::consts::ARCH);
+    if let Ok(since) = SystemTime::now().duration_since(UNIX_EPOCH) {
+        out.push_str("\ntimestamp_utc_s: ");
+        out.push_str(&since.as_secs().to_string());
+    }
     out.push_str("\n\n");
     out.push_str("error: ");
     out.push_str(message.trim());
@@ -99,12 +107,32 @@ fn write_error_log(exe: Option<&Path>, title: &str, report: &str) -> Option<Path
     write_error_log_in(&std::env::temp_dir(), stem, report)
 }
 
+#[cfg(feature = "dialogs")]
+fn can_show_native_dialog() -> bool {
+    if std::env::var_os("ENTELECHY_NO_DIALOG").is_some() {
+        return false;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        return std::env::var_os("DISPLAY").is_some()
+            || std::env::var_os("WAYLAND_DISPLAY").is_some();
+    }
+    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    {
+        true
+    }
+}
+
 /// Reports a fatal error cleanly: always prints to `stderr`, and on interactive
 /// GUI launches (`!headless`) writes `<app>.error.log` and shows a native OS
-/// error dialog (unless `ENTELECHY_NO_DIALOG` is set).
+/// error dialog (unless `ENTELECHY_NO_DIALOG` is set or running headless on
+/// Unix without a display server). Re-entrant panics are guarded safely.
 pub fn report_fatal(title: &str, message: &str, headless: bool) -> Option<PathBuf> {
     eprintln!("error: {message}");
     if headless {
+        return None;
+    }
+    if REPORTING_FATAL.swap(true, Ordering::SeqCst) {
         return None;
     }
     let exe = std::env::current_exe().ok();
@@ -112,7 +140,7 @@ pub fn report_fatal(title: &str, message: &str, headless: bool) -> Option<PathBu
     let log_path = write_error_log(exe.as_deref(), title, &report);
 
     #[cfg(feature = "dialogs")]
-    if std::env::var_os("ENTELECHY_NO_DIALOG").is_none() {
+    if can_show_native_dialog() {
         let mut body = message.trim().to_owned();
         if let Some(hint) = guidance_for(message) {
             body.push_str("\n\n");
@@ -122,14 +150,18 @@ pub fn report_fatal(title: &str, message: &str, headless: bool) -> Option<PathBu
             body.push_str("\n\nDetails saved to:\n");
             body.push_str(&path.display().to_string());
         }
-        rfd::MessageDialog::new()
-            .set_level(rfd::MessageLevel::Error)
-            .set_title(title)
-            .set_description(&body)
-            .set_buttons(rfd::MessageButtons::Ok)
-            .show();
+        let title_owned = title.to_owned();
+        let _ = std::panic::catch_unwind(move || {
+            rfd::MessageDialog::new()
+                .set_level(rfd::MessageLevel::Error)
+                .set_title(&title_owned)
+                .set_description(&body)
+                .set_buttons(rfd::MessageButtons::Ok)
+                .show();
+        });
     }
 
+    REPORTING_FATAL.store(false, Ordering::SeqCst);
     log_path
 }
 

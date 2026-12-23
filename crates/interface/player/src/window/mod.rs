@@ -405,6 +405,15 @@ impl<H: WindowHooks> WindowRunner<H> {
                 let scale_px = scale.round().max(1.0) as u32;
                 let dims = if let Some(frozen) = self.frozen_resize_dims {
                     frozen
+                } else if size.width == 0 || size.height == 0 {
+                    // Minimized window on Windows reports `0x0`: keep the last valid
+                    // non-zero viewport so scenes reading `window()` never fail.
+                    let (fw, fh) = if self.last_size.0 > 0 && self.last_size.1 > 0 {
+                        self.last_size
+                    } else {
+                        self.requested.unwrap_or(DEFAULT_WINDOW)
+                    };
+                    [fw as f32, fh as f32]
                 } else {
                     let vp = self.scene_viewport(size.width, size.height, scale_px);
                     if vp.width > 0 && vp.height > 0 {
@@ -681,5 +690,32 @@ mod tests {
         assert!(!should_download_after_present_error(
             "the GPU device was lost (the device said: DX12 TDR)"
         ));
+    }
+
+    #[cfg(feature = "studio")]
+    #[test]
+    fn pending_inspector_dirty_rows_merge_instead_of_clobbering_un_uploaded_updates() {
+        let mut slot = super::studio::StudioSlot::new(true);
+        // 1. Pending full repaint (`dirty_rows = None`, `overlay_rev != uploaded_rev`)
+        //    must stay `None` even if a 24 Hz partial animation tick arrives before upload.
+        slot.inspector_overlay_rev = 1;
+        slot.inspector_dirty_rows = None;
+        slot.record_inspector_partial_dirty((40, 200));
+        assert_eq!(slot.inspector_dirty_rows, None);
+
+        // 2. Once uploaded, a canvas+footer hover band sets `Some((40, 540))`.
+        slot.mark_inspector_uploaded();
+        slot.record_inspector_partial_dirty((40, 540));
+        assert_eq!(slot.inspector_dirty_rows, Some((40, 540)));
+
+        // 3. If a narrower 24 Hz animation tick arrives before upload, the union keeps
+        //    the footer rows `(40, 540)` intact instead of clobbering to `(40, 200)`.
+        slot.record_inspector_partial_dirty((40, 200));
+        assert_eq!(slot.inspector_dirty_rows, Some((40, 540)));
+
+        // 4. After upload completes, the next pure animation tick resets tightly to `(40, 200)`.
+        slot.mark_inspector_uploaded();
+        slot.record_inspector_partial_dirty((40, 200));
+        assert_eq!(slot.inspector_dirty_rows, Some((40, 200)));
     }
 }

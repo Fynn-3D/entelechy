@@ -21,6 +21,19 @@ impl<H: WindowHooks> WindowRunner<H> {
             let view = self.view();
             return self.frame_stage(view);
         }
+        // When minimized on Windows (`0x0`), avoid burning GPU work or touching
+        // swapchain unless background protocol serving, replay, or audio needs ticks.
+        let window_minimized = self.window.as_ref().is_some_and(|w| {
+            let s = w.inner_size();
+            s.width == 0 || s.height == 0
+        });
+        if window_minimized
+            && !self.hooks.is_serving()
+            && !self.play.replaying()
+            && self.audio.is_none()
+        {
+            return None;
+        }
         self.reconcile_audio_before_frame();
         let view = self.view();
         let standalone = self.play.is_standalone();
@@ -666,9 +679,13 @@ impl<H: WindowHooks> WindowRunner<H> {
                     .map(|(_, p)| (p, self.pen_overlay_rev)),
             );
             window.pre_present_notify();
-            return display
+            let presented = display
                 .present_blank(presenter, size.width, size.height, overlay)
                 .unwrap_or(false);
+            if presented {
+                self.studio.mark_inspector_uploaded();
+            }
+            return presented;
         }
         self.blit().is_some()
     }
@@ -720,11 +737,19 @@ impl<H: WindowHooks> WindowRunner<H> {
                     size.height,
                     overlay,
                 ) {
+                    if placement.is_some() {
+                        self.studio.mark_inspector_uploaded();
+                    }
                     return placement;
                 }
             }
             window.pre_present_notify();
-            let _ = display.present_blank(presenter, size.width, size.height, overlay);
+            if display
+                .present_blank(presenter, size.width, size.height, overlay)
+                .is_ok()
+            {
+                self.studio.mark_inspector_uploaded();
+            }
             return None;
         }
         self.blit()
@@ -780,7 +805,12 @@ impl<H: WindowHooks> WindowRunner<H> {
                     let presenter = self.presenter.as_mut().expect("checked");
                     let display = self.display.as_ref().expect("checked");
                     window.pre_present_notify();
-                    let _ = display.present_blank(presenter, size.width, size.height, overlay);
+                    if display
+                        .present_blank(presenter, size.width, size.height, overlay)
+                        .is_ok()
+                    {
+                        self.studio.mark_inspector_uploaded();
+                    }
                     self.last_size = (width, height);
                     return (Some(Placement::default()), "inspector maximized", false);
                 }
@@ -803,6 +833,7 @@ impl<H: WindowHooks> WindowRunner<H> {
                 };
                 match result {
                     Ok(Some(placement)) => {
+                        self.studio.mark_inspector_uploaded();
                         self.last_present_error = None;
                         self.last_size = (width, height);
                         return (Some(placement), "presented on the device", false);
@@ -872,6 +903,7 @@ impl<H: WindowHooks> WindowRunner<H> {
                 };
                 match result {
                     Ok(Some(placement)) => {
+                        self.studio.mark_inspector_uploaded();
                         self.last_present_error = None;
                         self.last_size = (w, h);
                         return (Some(placement), "uploaded to device presenter", false);
@@ -899,7 +931,12 @@ impl<H: WindowHooks> WindowRunner<H> {
                     .map(|(_, p)| (p, self.pen_overlay_rev)),
             );
             window.pre_present_notify();
-            let _ = display.present_blank(presenter, size.width, size.height, overlay);
+            if display
+                .present_blank(presenter, size.width, size.height, overlay)
+                .is_ok()
+            {
+                self.studio.mark_inspector_uploaded();
+            }
             return (Some(Placement::default()), "blank with overlay", false);
         }
         let downloaded = match self.session.picture(output) {

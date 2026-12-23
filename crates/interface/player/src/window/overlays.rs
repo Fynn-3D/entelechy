@@ -443,9 +443,7 @@ impl<H: WindowHooks> WindowRunner<H> {
                 .render_graph_animation_only(panel, anim_time)
         {
             *prev_key = key;
-            self.studio.inspector_overlay_rev =
-                self.studio.inspector_overlay_rev.wrapping_add(1).max(1);
-            self.studio.inspector_dirty_rows = Some(dirty);
+            self.studio.record_inspector_partial_dirty(dirty);
             return;
         }
 
@@ -468,9 +466,7 @@ impl<H: WindowHooks> WindowRunner<H> {
                     .render_graph_canvas_only(panel, &self.session, &info)
             {
                 *prev_key = key;
-                self.studio.inspector_overlay_rev =
-                    self.studio.inspector_overlay_rev.wrapping_add(1).max(1);
-                self.studio.inspector_dirty_rows = Some(dirty);
+                self.studio.record_inspector_partial_dirty(dirty);
                 return;
             }
         }

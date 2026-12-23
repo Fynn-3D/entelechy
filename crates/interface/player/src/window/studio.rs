@@ -25,6 +25,7 @@ pub(super) struct StudioSlot {
     pub(super) cmd_overlay: Option<(CmdOverlayKey, hud::Panel)>,
     pub(super) inspector_overlay: Option<(InspectorOverlayKey, hud::Panel)>,
     pub(super) inspector_overlay_rev: u64,
+    pub(super) inspector_uploaded_rev: u64,
     pub(super) inspector_dirty_rows: Option<(u32, u32)>,
     pub(super) frame_ms: Option<f32>,
     pub(super) ms_tick: Option<Instant>,
@@ -46,6 +47,7 @@ impl StudioSlot {
                 cmd_overlay: None,
                 inspector_overlay: None,
                 inspector_overlay_rev: 0,
+                inspector_uploaded_rev: 0,
                 inspector_dirty_rows: None,
                 frame_ms: None,
                 ms_tick: None,
@@ -91,6 +93,28 @@ impl StudioSlot {
         }
         let _ = standalone;
         None
+    }
+
+    #[inline]
+    pub(super) fn mark_inspector_uploaded(&mut self) {
+        #[cfg(feature = "studio")]
+        {
+            self.inspector_uploaded_rev = self.inspector_overlay_rev;
+        }
+    }
+
+    #[cfg(feature = "studio")]
+    pub(super) fn record_inspector_partial_dirty(&mut self, dirty: (u32, u32)) {
+        if self.inspector_uploaded_rev == self.inspector_overlay_rev {
+            self.inspector_dirty_rows = Some(dirty);
+        } else if let Some((a0, a1)) = self.inspector_dirty_rows {
+            // Merge into still-pending partial upload so a narrower fast-path tick
+            // never clobbers an un-uploaded footer or wider canvas row band.
+            self.inspector_dirty_rows = Some((a0.min(dirty.0), a1.max(dirty.1)));
+        }
+        // If `inspector_dirty_rows` is `None` while `uploaded_rev != overlay_rev`,
+        // a full upload is still pending — preserve `None` so every row uploads!
+        self.inspector_overlay_rev = self.inspector_overlay_rev.wrapping_add(1).max(1);
     }
 
     #[inline]
