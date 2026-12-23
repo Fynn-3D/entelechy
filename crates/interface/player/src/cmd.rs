@@ -2880,24 +2880,25 @@ impl CommandPalette {
         }
 
         // 3. Fallback: inspect a live graph node (`node` or `node.port`) as a Typed Field!
-        let (node_name, explicit_port) = match query.trim().split_once('.') {
-            Some((n, p)) if !n.is_empty() && !p.is_empty() => (n, Some(p)),
-            _ => (query.trim(), None),
-        };
-        let node_id = entelechy_graph::NodeId(node_name.to_owned().into());
-        if session
-            .graph()
-            .is_some_and(|g| g.nodes.iter().any(|n| n.id == node_id))
-        {
-            let resolved_port = explicit_port
-                .map(str::to_owned)
-                .unwrap_or_else(|| session.primary_output_port(&node_id));
+        let trimmed = query.trim();
+        let exact_id = entelechy_graph::NodeId(trimmed.to_owned().into());
+        let (node_id, explicit_port) =
+            if session.graph().is_some_and(|g| g.node(&exact_id).is_some()) {
+                (exact_id, None)
+            } else if let Some((id, port)) = entelechy_graph::split_port(trimmed) {
+                (id, Some(port))
+            } else {
+                (exact_id, None)
+            };
+        if session.graph().is_some_and(|g| g.node(&node_id).is_some()) {
+            let resolved_port =
+                explicit_port.unwrap_or_else(|| session.primary_output_port(&node_id));
             let port_name = resolved_port.as_str();
             let temp_pinned = session
                 .materialize_node_for_read(&node_id, port_name)
                 .unwrap_or(false);
             let res = if let Some(handle) = session.cached(&node_id, port_name) {
-                inspect_typed_field(session, handle, &format!("node {node_name}.{port_name}"))
+                inspect_typed_field(session, handle, &format!("node {node_id}.{port_name}"))
             } else {
                 Err(session.why_no_value(&node_id, port_name))
             };
@@ -2922,19 +2923,24 @@ impl CommandPalette {
         let Some(spec) = args.first().map(|s| s.trim()).filter(|s| !s.is_empty()) else {
             return Err("usage: bake <node[.port]> [data/name.field]".into());
         };
-        let (node, port) = match spec.split_once('.') {
-            Some((n, p)) if !n.is_empty() && !p.is_empty() => (n, Some(p)),
-            _ => (spec, None),
+        let exact_id = entelechy_graph::NodeId(spec.to_owned().into());
+        let (node_id, port) = if session.graph().is_some_and(|g| g.node(&exact_id).is_some()) {
+            (exact_id, None)
+        } else if let Some((id, p)) = entelechy_graph::split_port(spec) {
+            (id, Some(p))
+        } else {
+            (exact_id, None)
         };
+        let node: &str = &node_id.0;
         let target_arg = args
             .get(1)
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| format!("data/{}.field", node.replace('/', "_")));
         let (landed, desc, declared) =
-            session.bake_field_to_path(node, port, std::path::Path::new(&target_arg))?;
+            session.bake_field_to_path(node, port.as_deref(), std::path::Path::new(&target_arg))?;
         let rel = session.relative_document_path(&landed);
-        let src = match port {
+        let src = match port.as_deref() {
             Some(p) => format!("{node}.{p}"),
             None => node.to_owned(),
         };

@@ -917,11 +917,11 @@ impl Session {
             && let Some(n) = graph.nodes.iter().find(|n| n.id == *node)
             && let Some(ver) = self.runtime.kernel(&n.kernel)
         {
-            let outputs = &ver.manifest().outputs;
-            if outputs.iter().any(|o| o.name == "result") {
+            let ports = &ver.manifest().outputs;
+            if ports.iter().any(|o| o.name == "result") {
                 return "result".to_owned();
             }
-            if let Some(first) = outputs.first() {
+            if let Some(first) = ports.first() {
                 return first.name.clone();
             }
         }
@@ -1192,7 +1192,7 @@ impl Session {
                     .values()
                     .any(|b| matches!(b, entelechy_graph::Binding::Previous { .. }))
             });
-            let producer = graph.outputs.first().and_then(|(_, src)| match src {
+            let producer = graph.primary_output().and_then(|(_, src)| match src {
                 entelechy_graph::Source::Node { node, port } => {
                     Some((node.0.to_string(), port.clone()))
                 }
