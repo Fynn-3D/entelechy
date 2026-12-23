@@ -5,9 +5,10 @@
 use entelechy_session::Session;
 use entelechy_session::play::hud;
 
+use super::icons::StudioIcon;
 use super::{
-    HitTarget, Inspector, InspectorDock, InspectorFrameInfo, InspectorTab, PEN_SWATCH_RGB, Rect,
-    ResizeEdge, ScrollKind, ScrollbarMetrics, SplitterKind,
+    FooterMetrics, HitTarget, Inspector, InspectorDock, InspectorFrameInfo, InspectorTab,
+    PEN_SWATCH_RGB, Rect, ResizeEdge, ScrollKind, ScrollbarMetrics, SplitterKind,
 };
 
 impl Inspector {
@@ -41,6 +42,7 @@ impl Inspector {
         self.layout.hits.clear();
         self.layout.scrollbars.clear();
         self.layout.bounds = None;
+        self.layout.footer = None;
         let s = scale.max(1);
         self.layout.scale = s;
         self.last_win = (win_w, win_h);
@@ -73,14 +75,19 @@ impl Inspector {
         if !self.open || self.tab != InspectorTab::Graph {
             return None;
         }
-        self.graph.render_cached_viewport(
+        let (cy0, cy1) = self.graph.render_cached_viewport(
             panel,
             session,
             info.preview_node.as_deref(),
             &info.stats.busiest_nodes,
             info.anim_time,
             self.theme,
-        )
+        )?;
+        if let Some((fy0, fy1)) = self.draw_footer_bar(panel, session, info) {
+            Some((cy0.min(fy0), cy1.max(fy1)))
+        } else {
+            Some((cy0, cy1))
+        }
     }
 
     /// Fast-path 24 Hz living dataflow update: when only `anim_time` changed
@@ -305,8 +312,6 @@ impl Inspector {
         }
 
         let pad_x = 10 * s;
-        let inner_w = width.saturating_sub(pad_x * 2);
-        let max_cols = (inner_w / char_w).max(12) as usize;
         let (chrome_x, chrome_w) = if is_max {
             (0, width)
         } else {
@@ -337,21 +342,21 @@ impl Inspector {
             pal.header_bg,
         );
 
-        let close_w = 18 * s;
+        let close_w = 14 * s;
         let close_h = 13 * s;
         let close_x = width.saturating_sub(pad_x + close_w);
         let close_y = 4 * s;
-        let close_glyph = if is_max {
-            "x"
+        let close_icon = if is_max {
+            StudioIcon::Close
         } else {
             match visual_dock {
-                InspectorDock::Right => ">",
-                InspectorDock::Left => "<",
-                InspectorDock::Bottom => "v",
-                InspectorDock::Float => "-",
+                InspectorDock::Right => StudioIcon::ChevronRight,
+                InspectorDock::Left => StudioIcon::ChevronLeft,
+                InspectorDock::Bottom => StudioIcon::ChevronDown,
+                InspectorDock::Float => StudioIcon::Minus,
             }
         };
-        self.draw_button(
+        self.draw_icon_button(
             &mut panel,
             ox,
             oy,
@@ -359,7 +364,7 @@ impl Inspector {
             close_y,
             close_w,
             close_h,
-            close_glyph,
+            close_icon,
             s,
             false,
             HitTarget::ToggleCollapsed,
@@ -550,8 +555,7 @@ impl Inspector {
             (InspectorTab::Session, session_lbl),
         ];
         let compact_tabs = chrome_w >= 540 * s;
-        let find_lbl = "find";
-        let find_w = (find_lbl.len() as u32 * cell_w + 8) * s;
+        let find_w = 14 * s;
         let find_pad = 6 * s;
         let tabs_avail_w = chrome_w.saturating_sub(find_w + find_pad * 2);
         let tab_w = if compact_tabs {
@@ -619,11 +623,11 @@ impl Inspector {
             self.layout.hits.push((rect, HitTarget::Tab(*tab)));
         }
 
-        // Compact right-aligned Studio Search toggle pill (`Ctrl/Cmd+F`).
+        // Compact right-aligned Studio Search icon button (`Ctrl/Cmd+F`).
         let find_x = chrome_x + chrome_w.saturating_sub(find_w + find_pad);
         let find_y = tab_y + 3 * s;
         let find_h = 12 * s;
-        self.draw_button(
+        self.draw_icon_button(
             &mut panel,
             ox,
             oy,
@@ -631,7 +635,7 @@ impl Inspector {
             find_y,
             find_w,
             find_h,
-            find_lbl,
+            StudioIcon::Search,
             s,
             self.search_open,
             HitTarget::ToggleSearch,
@@ -695,101 +699,23 @@ impl Inspector {
             );
         }
 
-        // ---- Bottom footer hint strip ----
+        // ---- Dynamic Bottom Hint Status Bar (hover-responsive + float resize grip) ----
         let footer_y = height.saturating_sub(footer_h + bottom_inset);
-        hud::fill_rect_argb(&mut panel, chrome_x, footer_y, chrome_w, s, pal.divider);
-        hud::fill_rect_argb(
-            &mut panel,
+        self.layout.footer = Some(FooterMetrics {
             chrome_x,
-            footer_y + s,
             chrome_w,
-            footer_h.saturating_sub(s),
-            pal.header_bg,
-        );
-        let footer = if self.search_focused {
-            match self.tab {
-                InspectorTab::Capsule | InspectorTab::Graph => {
-                    "type to find · enter next · shift+enter prev · esc close"
-                }
-                InspectorTab::Debug | InspectorTab::Session => "type to filter · esc close",
-            }
-        } else {
-            match self.tab {
-                InspectorTab::Capsule => "ctrl+f find · click v/> fold · wheel scroll · copy · f12",
-                InspectorTab::Graph => {
-                    if self.param_edit.is_some() {
-                        "type value · enter apply · esc cancel"
-                    } else if self.graph_params_collapsed {
-                        "ctrl+f find · click node · mid-drag pan · rail params"
-                    } else if self.graph.selected().is_some() {
-                        "ctrl+f find · mid-drag pan · dbl-click pv · wheel zoom"
-                    } else {
-                        "ctrl+f find · click node · mid-drag pan · wheel zoom"
-                    }
-                }
-                InspectorTab::Debug => "ctrl+f filter preview · click node/hotspot · f12",
-                InspectorTab::Session => {
-                    if self.cmd_popup_visible() {
-                        "enter run · tab/right fill · up/dn pick · esc hide"
-                    } else if self.cmd_focused {
-                        "type cmd or @agent · ctrl+f filter · tab catalog · esc"
-                    } else {
-                        "click input · ctrl+f filter · drag header dock · f12"
-                    }
-                }
-            }
-        };
-        let footer_cols = if !is_max && visual_dock == InspectorDock::Float {
-            (chrome_w.saturating_sub(pad_x + 14 * s) / char_w).max(8) as usize
-        } else {
-            max_cols
-        };
-        hud::draw_text_argb(
-            &mut panel,
-            footer,
+            y: footer_y,
+            h: footer_h,
             pad_x,
-            footer_y + 4 * s,
-            s,
-            footer_cols,
-            pal.muted,
-        );
-
-        // Subtle diagonal bottom-right resize grip on Float panels.
-        if !is_max && visual_dock == InspectorDock::Float {
-            let grip_col = if self.panel_resize.is_some() {
-                pal.accent
-            } else {
-                pal.border_accent
-            };
-            for i in 0..4u32 {
-                hud::fill_rect_argb(
-                    &mut panel,
-                    width.saturating_sub((4 + i * 2) * s),
-                    height.saturating_sub((4 + (3 - i) * 2) * s),
-                    s,
-                    s,
-                    grip_col,
-                );
-            }
-            for i in 0..2u32 {
-                hud::fill_rect_argb(
-                    &mut panel,
-                    width.saturating_sub((4 + i * 2) * s),
-                    height.saturating_sub((4 + (1 - i) * 2) * s),
-                    s,
-                    s,
-                    grip_col,
-                );
-            }
-        }
+            scale: s,
+            float_grip: !is_max && visual_dock == InspectorDock::Float,
+        });
+        self.draw_footer_bar(&mut panel, session, info);
 
         self.layout.hits.push((drawer_rect, HitTarget::DrawerBody));
         *out_panel = panel;
     }
 
-    /// Draws a tactile draggable pane divider (vertical when `wide`, horizontal
-    /// when stacked) with hover/drag accent feedback and centered grip pill.
-    #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
     fn render_search_bar(
         &mut self,
@@ -812,9 +738,9 @@ impl Inspector {
 
         let btn_h = 12 * s;
         let btn_y = y + 3 * s;
-        let close_w = 14 * s;
+        let close_w = 13 * s;
         let close_x = x + w.saturating_sub(pad_x + close_w);
-        self.draw_button(
+        self.draw_icon_button(
             panel,
             ox,
             oy,
@@ -822,7 +748,7 @@ impl Inspector {
             btn_y,
             close_w,
             btn_h,
-            "x",
+            StudioIcon::Close,
             s,
             false,
             HitTarget::CloseSearch,
@@ -834,7 +760,7 @@ impl Inspector {
             let nav_w = 13 * s;
             let next_x = right_edge.saturating_sub(nav_w);
             let prev_x = next_x.saturating_sub(nav_w + 2 * s);
-            self.draw_button(
+            self.draw_icon_button(
                 panel,
                 ox,
                 oy,
@@ -842,12 +768,12 @@ impl Inspector {
                 btn_y,
                 nav_w,
                 btn_h,
-                "<",
+                StudioIcon::ChevronLeft,
                 s,
                 false,
                 HitTarget::SearchPrev,
             );
-            self.draw_button(
+            self.draw_icon_button(
                 panel,
                 ox,
                 oy,
@@ -855,7 +781,7 @@ impl Inspector {
                 btn_y,
                 nav_w,
                 btn_h,
-                ">",
+                StudioIcon::ChevronRight,
                 s,
                 false,
                 HitTarget::SearchNext,

@@ -1,0 +1,580 @@
+//! Dynamic Blender/Houdini-style bottom Hint status bar.
+//!
+//! Resolves the currently hovered [`super::HitTarget`] (including live hovered
+//! nodes inside the `GRAPH` canvas) into a crisp two-tone status hint:
+//! `[ACCENT BADGE] · description & shortcut`. When idle, falls back cleanly to
+//! concise per-tab navigation shortcuts.
+
+use entelechy_session::Session;
+use entelechy_session::play::hud;
+
+use crate::graph_canvas::{GraphLayoutMode, GraphNodeKind};
+
+use super::{
+    GraphPaneMode, HitTarget, Inspector, InspectorDock, InspectorFrameInfo, InspectorTab,
+    ResizeEdge, ScrollKind, SplitterKind,
+};
+
+/// Resolved two-tone content for the bottom Hint bar.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct FooterHint {
+    /// Short uppercase/instrument accent tag (e.g. `FIT`, `LABELS ON`, `SIM`).
+    pub(super) badge: String,
+    /// Concise human-readable description + shortcut or command.
+    pub(super) detail: String,
+    /// True when actively describing a hovered control or editing state.
+    pub(super) active: bool,
+}
+
+impl FooterHint {
+    fn active(badge: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self {
+            badge: badge.into(),
+            detail: detail.into(),
+            active: true,
+        }
+    }
+
+    fn idle(badge: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self {
+            badge: badge.into(),
+            detail: detail.into(),
+            active: false,
+        }
+    }
+}
+
+impl Inspector {
+    /// Computes the contextual bottom Hint bar message for the current focus
+    /// and mouse hover state.
+    pub(super) fn resolve_footer_hint(
+        &self,
+        session: &Session,
+        info: &InspectorFrameInfo,
+    ) -> FooterHint {
+        // Active inline typing modes take priority over ambient idle text,
+        // while still letting explicit button hovers explain themselves.
+        let hovered = self
+            .hover_pos
+            .and_then(|(hx, hy)| self.layout.hit_test(hx, hy));
+
+        if let Some(target) = hovered
+            && let Some(hint) = self.hint_for_target(target, session, info)
+        {
+            return hint;
+        }
+
+        if self.search_focused {
+            return match self.tab {
+                InspectorTab::Capsule | InspectorTab::Graph => FooterHint::active(
+                    "FIND",
+                    "type query · enter next · shift+enter prev · esc close",
+                ),
+                InspectorTab::Debug | InspectorTab::Session => {
+                    FooterHint::active("FILTER", "type to narrow list · esc close")
+                }
+            };
+        }
+
+        if self.param_edit.is_some() {
+            return FooterHint::active("EDIT", "type value · enter apply · esc cancel");
+        }
+
+        match self.tab {
+            InspectorTab::Capsule => FooterHint::idle(
+                "CAPSULE",
+                "ctrl+f find · click v/> fold · wheel scroll · f12 hide",
+            ),
+            InspectorTab::Graph => {
+                if self.graph_params_collapsed {
+                    FooterHint::idle(
+                        "GRAPH",
+                        "ctrl+f find · click star inspect · mid-drag pan · wheel zoom",
+                    )
+                } else {
+                    FooterHint::idle(
+                        "GRAPH",
+                        "ctrl+f find · click inspect · dbl-click preview · mid-drag pan",
+                    )
+                }
+            }
+            InspectorTab::Debug => FooterHint::idle(
+                "DEBUG",
+                "ctrl+f filter preview · click hotspot inspect · click node preview",
+            ),
+            InspectorTab::Session => {
+                if self.cmd_popup_visible() {
+                    FooterHint::active("CMD", "enter run · tab/right fill · up/dn pick · esc hide")
+                } else if self.cmd_focused {
+                    FooterHint::active(
+                        "INPUT",
+                        "type command or @agent · tab catalog · ctrl+f filter · esc",
+                    )
+                } else {
+                    FooterHint::idle(
+                        "SESSION",
+                        "click input command/@agent · ctrl+f filter · drag header dock",
+                    )
+                }
+            }
+        }
+    }
+
+    fn hint_for_target(
+        &self,
+        target: &HitTarget,
+        session: &Session,
+        info: &InspectorFrameInfo,
+    ) -> Option<FooterHint> {
+        Some(match target {
+            HitTarget::ToggleCollapsed => {
+                FooterHint::active("COLLAPSE", "fold Studio into edge pill · F12")
+            }
+            HitTarget::ToggleMaximize => FooterHint::active(
+                if self.maximized { "RESTORE" } else { "MAX" },
+                "toggle full-window Studio layout · :dock max",
+            ),
+            HitTarget::CycleTheme => FooterHint::active(
+                format!("THEME · {}", self.theme.label().to_ascii_uppercase()),
+                "cycle Studio skin (soul / void / anime / blender) · :theme",
+            ),
+            HitTarget::SetDock(mode) => FooterHint::active(
+                format!("DOCK · {}", mode.label().to_ascii_uppercase()),
+                match mode {
+                    InspectorDock::Left => "snap Studio to left edge · :dock left",
+                    InspectorDock::Bottom => "snap Studio to bottom edge · :dock bottom",
+                    InspectorDock::Right => "snap Studio to right edge · :dock right",
+                    InspectorDock::Float => {
+                        "detach Studio as draggable floating window · :dock float"
+                    }
+                },
+            ),
+            HitTarget::HeaderDrag => FooterHint::active(
+                "HEADER",
+                "drag to float or snap to Left / Bottom / Right edge",
+            ),
+            HitTarget::ResizeEdge(edge) => FooterHint::active(
+                "RESIZE",
+                match edge {
+                    ResizeEdge::Left | ResizeEdge::Right => {
+                        "drag edge horizontally to resize drawer"
+                    }
+                    ResizeEdge::Top => "drag top edge vertically to resize drawer",
+                    ResizeEdge::BottomRight => "drag corner to resize floating window",
+                },
+            ),
+            HitTarget::Tab(tab) => match tab {
+                InspectorTab::Capsule => FooterHint::active(
+                    "CAPSULE",
+                    "browse project sources, .ent kernels, .esn graph, and sealed manifest",
+                ),
+                InspectorTab::Graph => FooterHint::active(
+                    "GRAPH",
+                    "interactive 4-mode node graph, live params, and kernel inspector",
+                ),
+                InspectorTab::Debug => FooterHint::active(
+                    "DEBUG",
+                    "frame telemetry, GPU hotspots, and live node preview picker",
+                ),
+                InspectorTab::Session => FooterHint::active(
+                    "SESSION",
+                    "command bar, @agent timeline, and Creation Protocol stream",
+                ),
+            },
+            HitTarget::ToggleSearch => FooterHint::active(
+                if self.search_open { "FIND ON" } else { "FIND" },
+                "search files, graph nodes, previews, or timeline · Ctrl+F",
+            ),
+            HitTarget::SearchInputBox => FooterHint::active(
+                "SEARCH",
+                "click to type · enter next · shift+enter prev · esc",
+            ),
+            HitTarget::SearchPrev => {
+                FooterHint::active("PREV", "jump to previous match · Shift+Enter")
+            }
+            HitTarget::SearchNext => FooterHint::active("NEXT", "jump to next match · Enter"),
+            HitTarget::CloseSearch => FooterHint::active("CLOSE", "dismiss search bar · Esc"),
+            HitTarget::ActionFork => FooterHint::active(
+                "FORK",
+                "clone verified .entc capsule into a writable local session · :fork",
+            ),
+            HitTarget::ToggleCapsuleTree => FooterHint::active(
+                if self.capsule_tree_collapsed {
+                    "FILES"
+                } else {
+                    "HIDE FILES"
+                },
+                "expand or collapse the capsule file tree sidebar",
+            ),
+            HitTarget::ToggleCapsuleGroup(_) => {
+                FooterHint::active("GROUP", "click to fold or expand this file category")
+            }
+            HitTarget::SelectCapsuleItem(rel) => {
+                FooterHint::active("FILE", format!("open {rel} in read-only source viewer"))
+            }
+            HitTarget::CopyCapsuleItem => {
+                FooterHint::active("COPY", "copy entire document source to clipboard")
+            }
+            HitTarget::ToggleCodeFold { .. } => {
+                FooterHint::active("FOLD", "click gutter arrow to fold or expand this block")
+            }
+            HitTarget::ToggleCodeFoldAll(hash) => {
+                let (_, all_folded) = self.code_fold_status(*hash);
+                FooterHint::active(
+                    if all_folded { "UNFOLD ALL" } else { "FOLD ALL" },
+                    "collapse or expand all top-level functions and node blocks",
+                )
+            }
+            HitTarget::CapsuleTreeArea => FooterHint::active(
+                "CAPSULE",
+                "click file to inspect · click group header to fold",
+            ),
+            HitTarget::CapsuleContentArea => FooterHint::active(
+                "SOURCE",
+                "wheel scroll · click v/> gutter to fold · ctrl+f find",
+            ),
+            HitTarget::GraphLayout(mode) => match mode {
+                GraphLayoutMode::Nebula => FooterHint::active(
+                    "NEBULA",
+                    "spiral galaxy star constellation layout · :graph nebula",
+                ),
+                GraphLayoutMode::Ring => {
+                    FooterHint::active("RING", "concentric topological orbit layout · :graph ring")
+                }
+                GraphLayoutMode::Flow => FooterHint::active(
+                    "FLOW",
+                    "left-to-right engineering DAG flow cards · :graph flow",
+                ),
+                GraphLayoutMode::Seed => FooterHint::active(
+                    "SEED",
+                    "bottom-to-top Living Seed vertical DAG · :graph seed",
+                ),
+            },
+            HitTarget::GraphToggleLabels => FooterHint::active(
+                if self.graph.show_labels() {
+                    "LABELS ON"
+                } else {
+                    "LABELS OFF"
+                },
+                "show/hide node names across all 4 modes (hover always shows) · :graph labels",
+            ),
+            HitTarget::GraphToggleGroups => FooterHint::active(
+                if self.graph.has_collapsed_groups() {
+                    "GROUPS ON"
+                } else {
+                    "GROUPS"
+                },
+                "collapse or expand dotted-prefix node subgraphs",
+            ),
+            HitTarget::GraphFit => {
+                FooterHint::active("FIT VIEW", "center and frame entire graph · :graph fit")
+            }
+            HitTarget::GraphCanvas => {
+                if let Some(hov_id) = self.graph.hovered() {
+                    if let Some(detail) =
+                        self.graph
+                            .inspect_node(session, hov_id, &info.stats.busiest_nodes)
+                    {
+                        let meta = match detail.kind {
+                            GraphNodeKind::Node => {
+                                let k = detail.kernel.as_deref().unwrap_or("kernel");
+                                if let Some(ms) = detail.gpu_ms {
+                                    format!(
+                                        "{k} ({ms:.2}ms) · click inspect · dbl-click pv · drag move"
+                                    )
+                                } else {
+                                    format!("{k} · click inspect · dbl-click preview · drag move")
+                                }
+                            }
+                            GraphNodeKind::Subgraph => format!(
+                                "subgraph ({} nodes) · click inspect · dbl-click expand",
+                                detail.child_nodes.len()
+                            ),
+                            GraphNodeKind::Input => {
+                                "external input · click inspect connections · drag move".to_owned()
+                            }
+                            GraphNodeKind::Output => {
+                                "scene output · click inspect · dbl-click final view".to_owned()
+                            }
+                        };
+                        FooterHint::active(detail.id.to_ascii_uppercase(), meta)
+                    } else {
+                        FooterHint::active(
+                            hov_id.to_ascii_uppercase(),
+                            "click inspect · dbl-click preview · drag move",
+                        )
+                    }
+                } else {
+                    FooterHint::active(
+                        "CANVAS",
+                        "drag pan · wheel zoom · click node inspect · mid-drag pan anywhere",
+                    )
+                }
+            }
+            HitTarget::PaneSplitter { kind, .. } => FooterHint::active(
+                "SPLIT",
+                match kind {
+                    SplitterKind::Graph => "drag to resize graph/inspector · dbl-click fold pane",
+                    SplitterKind::Capsule => {
+                        "drag to resize file tree/source · dbl-click fold tree"
+                    }
+                    SplitterKind::Debug => "drag to resize telemetry and preview list",
+                    SplitterKind::Session => "drag to resize timeline and detail viewer",
+                },
+            ),
+            HitTarget::ToggleGraphParams => FooterHint::active(
+                if self.graph_params_collapsed {
+                    "SHOW PANE"
+                } else {
+                    "HIDE PANE"
+                },
+                "fold or unfold contextual Params / Kernel inspector · :graph params",
+            ),
+            HitTarget::SetGraphPane(mode) => match mode {
+                GraphPaneMode::Params => {
+                    FooterHint::active("PARAMS", "edit live scene & node parameters in real time")
+                }
+                GraphPaneMode::Kernel => FooterHint::active(
+                    "KERNEL",
+                    "inspect selected node's live .ent law source · :graph kernel",
+                ),
+            },
+            HitTarget::CopySelectedKernel => {
+                FooterHint::active("COPY", "copy active .ent kernel source to clipboard")
+            }
+            HitTarget::OpenCapsuleItem(rel) => {
+                FooterHint::active("OPEN", format!("jump to {rel} inside CAPSULE tab"))
+            }
+            HitTarget::GraphKernelArea => FooterHint::active(
+                "KERNEL",
+                "wheel scroll · click v/> gutter to fold · ctrl+f find",
+            ),
+            HitTarget::GraphSelectNode(None) => FooterHint::active(
+                "ALL PARAMS",
+                "clear node focus and show all scene parameters",
+            ),
+            HitTarget::GraphSelectNode(Some(id)) => {
+                FooterHint::active("NODE", format!("focus {id} in Node Graph and inspector"))
+            }
+            HitTarget::GraphExpandGroup(pfx) => FooterHint::active(
+                "EXPAND",
+                format!("expand subgraph {pfx}.* into individual stars"),
+            ),
+            HitTarget::TogglePreviewFilter => FooterHint::active(
+                if self.debug_preview_images_only {
+                    "IMG ONLY"
+                } else {
+                    "ALL NODES"
+                },
+                "toggle preview list between Image outputs and all graph nodes",
+            ),
+            HitTarget::SelectPreviewNode(None) => {
+                FooterHint::active("FINAL OUT", "restore live viewport to final scene output")
+            }
+            HitTarget::SelectPreviewNode(Some(id)) => FooterHint::active(
+                "PREVIEW",
+                format!("display `{id}` output directly in viewport (click again to clear)"),
+            ),
+            HitTarget::StartServe => FooterHint::active(
+                "SERVE",
+                "start local Creation Protocol server on 127.0.0.1:7788",
+            ),
+            HitTarget::CopyMcp => FooterHint::active(
+                "COPY MCP",
+                "copy ready-to-use MCP attach command for AI agents",
+            ),
+            HitTarget::SelectProtocolEvent(_) => {
+                FooterHint::active("EVENT", "click to inspect full JSON payload and latency")
+            }
+            HitTarget::CopyProtocolEvent(_) => {
+                FooterHint::active("COPY", "copy protocol event summary to clipboard")
+            }
+            HitTarget::SelectMention(_) => {
+                FooterHint::active("MESSAGE", "click to inspect full @agent dialogue bubble")
+            }
+            HitTarget::CopyMention(_) => {
+                FooterHint::active("COPY", "copy @agent message text to clipboard")
+            }
+            HitTarget::DetailCardArea => {
+                FooterHint::active("DETAIL", "wheel scroll full event/message content")
+            }
+            HitTarget::ParamToggleBool(name) => FooterHint::active(
+                name.to_ascii_uppercase(),
+                "click to toggle boolean true / false",
+            ),
+            HitTarget::ParamReset(name) => FooterHint::active(
+                "RESET",
+                format!("restore `{name}` to authored default value"),
+            ),
+            HitTarget::ParamResetAll => FooterHint::active(
+                "RESET ALL",
+                "restore every modified scene parameter to default",
+            ),
+            HitTarget::ParamScrub { name, component } => {
+                let axis = match component {
+                    Some(0) => ".x",
+                    Some(1) => ".y",
+                    Some(2) => ".z",
+                    Some(_) => ".w",
+                    None => "",
+                };
+                FooterHint::active(
+                    format!("{}{axis}", name.to_ascii_uppercase()),
+                    "drag L/R to scrub (Shift = fine) · click to type value",
+                )
+            }
+            HitTarget::ParamEditBox => FooterHint::active(
+                "EDIT",
+                "type exact numeric value · enter apply · esc cancel",
+            ),
+            HitTarget::CmdInputBox => FooterHint::active(
+                "COMMAND",
+                "click to run commands or talk to @agent · tab catalog",
+            ),
+            HitTarget::CmdHelp => {
+                FooterHint::active("HELP", "toggle interactive command & @agent catalog · Tab")
+            }
+            HitTarget::CmdClear => FooterHint::active("CLEAR", "clear session console log history"),
+            HitTarget::ToggleSessionScope => FooterHint::active(
+                if self.session_scope_all {
+                    "SCOPE ALL"
+                } else {
+                    "SCOPE THIS"
+                },
+                "switch timeline between current universe and all parallel universes",
+            ),
+            HitTarget::StopAgent => {
+                FooterHint::active("STOP", "interrupt active @agent turn cleanly · :stop")
+            }
+            HitTarget::SelectLiveAgent(_) => FooterHint::active(
+                "LIVE AGENT",
+                "click to inspect active @agent thinking & steps",
+            ),
+            HitTarget::CmdLogArea => FooterHint::active(
+                "TIMELINE",
+                "wheel scroll · click any row to inspect details",
+            ),
+            HitTarget::CmdSuggestionRow(_) => {
+                FooterHint::active("PICK", "click to run or fill command / @agent mention")
+            }
+            HitTarget::Scrollbar(kind) => FooterHint::active(
+                "SCROLL",
+                match kind {
+                    ScrollKind::CapsuleTree => "drag scrollbar to browse capsule files",
+                    ScrollKind::CapsuleContent => "drag scrollbar to browse document source",
+                    ScrollKind::GraphKernel => "drag scrollbar to browse kernel source",
+                    ScrollKind::Params => "drag scrollbar to browse parameters",
+                    ScrollKind::DebugNodes => "drag scrollbar to browse preview nodes",
+                    ScrollKind::SessionStream => "drag scrollbar to browse session timeline",
+                    ScrollKind::SessionDetail => "drag scrollbar to read detail card",
+                    ScrollKind::CmdSuggestions => "drag scrollbar to browse command suggestions",
+                },
+            ),
+            HitTarget::DrawerBody => return None,
+        })
+    }
+
+    /// Renders the 14px bottom Hint bar (plus floating corner grip when detached)
+    /// into `panel`, using the geometry recorded during `render_drawer`.
+    /// Returns the painted row band `(y0, y1)` for partial GPU upload.
+    pub(super) fn draw_footer_bar(
+        &self,
+        panel: &mut hud::Panel,
+        session: &Session,
+        info: &InspectorFrameInfo,
+    ) -> Option<(u32, u32)> {
+        let m = self.layout.footer?;
+        if m.y + m.h > panel.height || m.chrome_x + m.chrome_w > panel.width {
+            return None;
+        }
+        let pal = self.theme.palette();
+        let s = m.scale.max(1);
+        let (cell_w, _) = hud::glyph_cell();
+        let char_w = cell_w * s;
+
+        hud::fill_rect_argb(panel, m.chrome_x, m.y, m.chrome_w, s, pal.divider);
+        hud::fill_rect_argb(
+            panel,
+            m.chrome_x,
+            m.y + s,
+            m.chrome_w,
+            m.h.saturating_sub(s),
+            pal.header_bg,
+        );
+
+        let hint = self.resolve_footer_hint(session, info);
+        let right_reserve = if m.float_grip { 14 * s } else { 0 };
+        let avail_w = (m.chrome_x + m.chrome_w).saturating_sub(m.pad_x + right_reserve + 4 * s);
+        let max_cols = (avail_w / char_w).max(6) as usize;
+
+        let badge_cols = hud::str_display_cols(&hint.badge).min(max_cols.min(20));
+        let badge_col = if hint.active {
+            pal.accent
+        } else {
+            pal.border_accent | 0xFF00_0000
+        };
+        let text_y = m.y + 4 * s;
+        hud::draw_text_argb(
+            panel,
+            &hint.badge,
+            m.pad_x,
+            text_y,
+            s,
+            badge_cols,
+            badge_col,
+        );
+
+        let after_badge = badge_cols + 2;
+        if max_cols > after_badge + 3 {
+            let sep_x = m.pad_x + (badge_cols as u32) * char_w + 3 * s;
+            hud::fill_rect_argb(panel, sep_x, m.y + 4 * s, s, 6 * s, pal.divider);
+            let detail_x = sep_x + 5 * s;
+            let detail_cols =
+                (m.chrome_x + m.chrome_w).saturating_sub(detail_x + right_reserve + 4 * s) / char_w;
+            if detail_cols >= 3 {
+                let detail_col = if hint.active { pal.ivory } else { pal.muted };
+                hud::draw_text_argb(
+                    panel,
+                    &hint.detail,
+                    detail_x,
+                    text_y,
+                    s,
+                    detail_cols as usize,
+                    detail_col,
+                );
+            }
+        }
+
+        if m.float_grip {
+            let grip_col = if self.panel_resize.is_some() {
+                pal.accent
+            } else {
+                pal.border_accent
+            };
+            let width = panel.width;
+            let height = panel.height;
+            for i in 0..4u32 {
+                hud::fill_rect_argb(
+                    panel,
+                    width.saturating_sub((4 + i * 2) * s),
+                    height.saturating_sub((4 + (3 - i) * 2) * s),
+                    s,
+                    s,
+                    grip_col,
+                );
+            }
+            for i in 0..2u32 {
+                hud::fill_rect_argb(
+                    panel,
+                    width.saturating_sub((4 + i * 2) * s),
+                    height.saturating_sub((4 + (1 - i) * 2) * s),
+                    s,
+                    s,
+                    grip_col,
+                );
+            }
+        }
+
+        Some((m.y, (m.y + m.h).min(panel.height)))
+    }
+}

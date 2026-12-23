@@ -450,9 +450,24 @@ pub(super) enum HitTarget {
     DrawerBody,
 }
 
+/// Cached panel-local geometry of the 14px bottom Hint bar so fast-path
+/// graph canvas repaints can update hover hints bit-for-bit identically.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct FooterMetrics {
+    pub(super) chrome_x: u32,
+    pub(super) chrome_w: u32,
+    pub(super) y: u32,
+    pub(super) h: u32,
+    pub(super) pad_x: u32,
+    pub(super) scale: u32,
+    pub(super) float_grip: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct InspectorLayout {
     pub(super) bounds: Option<Rect>,
+    /// Cached geometry of the bottom Hint bar for fast-path hover updates.
+    pub(super) footer: Option<FooterMetrics>,
     /// Hit zones in priority order (most specific first).
     pub(super) hits: Vec<(Rect, HitTarget)>,
     pub(super) scrollbars: Vec<ScrollbarMetrics>,

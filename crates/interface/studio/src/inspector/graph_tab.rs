@@ -13,6 +13,7 @@ use crate::graph_canvas::{GraphLayoutMode, GraphNodeKind};
 
 use super::code_view::{contains_ci, fnv_str, render_code_viewport};
 use super::helpers::{component_label, format_float, scalar_fill_ratio, vec_color_swatch};
+use super::icons::StudioIcon;
 use super::{
     AI_TOUCH_FLASH, GraphPaneMode, HitTarget, Inspector, InspectorFrameInfo, Rect, ScrollKind,
     SplitterKind,
@@ -140,12 +141,30 @@ impl Inspector {
         };
 
         // ---- 1. Graph Canvas Toolbar: [nebula | ring | flow | seed] ... [lbl] [grp] [fit] ----
+        // Adaptive layout buttons show icon + short label when wide and gracefully
+        // degrade to crisp icon-only buttons on narrow docked panels.
+        self.graph.sync_layout(session);
         let bar_h = 13 * s;
+        let icon_btn_w = 14 * s;
+        let has_groups = self.graph.foldable_count() > 0;
+        let right_tools_w =
+            icon_btn_w * if has_groups { 3 } else { 2 } + (3 * s) * if has_groups { 2 } else { 1 };
+        let full_modes_w: u32 = GraphLayoutMode::ALL
+            .iter()
+            .map(|m| (m.label().len() as u32 * cell_w + 17) * s)
+            .sum::<u32>()
+            + 9 * s;
+        let show_mode_text = gw >= full_modes_w + right_tools_w + 8 * s;
+
         let mut bx = gx;
         for mode in GraphLayoutMode::ALL {
             let lbl = mode.label();
-            let bw = (lbl.len() as u32 * cell_w + 8) * s;
-            self.draw_button(
+            let bw = if show_mode_text {
+                (lbl.len() as u32 * cell_w + 17) * s
+            } else {
+                icon_btn_w
+            };
+            self.draw_icon_label_button(
                 panel,
                 ox,
                 oy,
@@ -153,42 +172,40 @@ impl Inspector {
                 gy,
                 bw,
                 bar_h,
-                lbl,
+                StudioIcon::for_layout(mode),
+                show_mode_text.then_some(lbl),
                 s,
                 self.graph.mode() == mode,
                 HitTarget::GraphLayout(mode),
             );
             bx += bw + 3 * s;
         }
-        let fit_w = (3 * cell_w + 8) * s;
-        let mut right_x = gx + gw.saturating_sub(fit_w);
-        self.draw_button(
+        let mut right_x = gx + gw.saturating_sub(icon_btn_w);
+        self.draw_icon_button(
             panel,
             ox,
             oy,
             right_x,
             gy,
-            fit_w,
+            icon_btn_w,
             bar_h,
-            "fit",
+            StudioIcon::Fit,
             s,
             false,
             HitTarget::GraphFit,
         );
-        self.graph.sync_layout(session);
-        if self.graph.foldable_count() > 0 {
-            let grp_w = (3 * cell_w + 8) * s;
-            let grp_x = right_x.saturating_sub(grp_w + 3 * s);
+        if has_groups {
+            let grp_x = right_x.saturating_sub(icon_btn_w + 3 * s);
             if grp_x > bx + 2 * s {
-                self.draw_button(
+                self.draw_icon_button(
                     panel,
                     ox,
                     oy,
                     grp_x,
                     gy,
-                    grp_w,
+                    icon_btn_w,
                     bar_h,
-                    "grp",
+                    StudioIcon::Groups,
                     s,
                     self.graph.has_collapsed_groups(),
                     HitTarget::GraphToggleGroups,
@@ -196,18 +213,17 @@ impl Inspector {
                 right_x = grp_x;
             }
         }
-        let lbl_w = (3 * cell_w + 8) * s;
-        let lbl_x = right_x.saturating_sub(lbl_w + 3 * s);
+        let lbl_x = right_x.saturating_sub(icon_btn_w + 3 * s);
         if lbl_x > bx + 2 * s {
-            self.draw_button(
+            self.draw_icon_button(
                 panel,
                 ox,
                 oy,
                 lbl_x,
                 gy,
-                lbl_w,
+                icon_btn_w,
                 bar_h,
-                "lbl",
+                StudioIcon::Labels,
                 s,
                 self.graph.show_labels(),
                 HitTarget::GraphToggleLabels,
@@ -406,11 +422,15 @@ impl Inspector {
         let char_w = cell_w * s;
         let max_cols = (pane_w / char_w).max(10) as usize;
         let pane_bottom = pane_y.saturating_add(pane_h);
-        let fold_glyph = if wide { ">" } else { "v" };
+        let fold_icon = if wide {
+            StudioIcon::ChevronRight
+        } else {
+            StudioIcon::ChevronDown
+        };
         let fold_w = 14 * s;
         let hdr_h = 13 * s;
         let fold_x = pane_x + pane_w.saturating_sub(fold_w);
-        self.draw_button(
+        self.draw_icon_button(
             panel,
             ox,
             oy,
@@ -418,7 +438,7 @@ impl Inspector {
             pane_y,
             fold_w,
             hdr_h,
-            fold_glyph,
+            fold_icon,
             s,
             false,
             HitTarget::ToggleGraphParams,
@@ -472,11 +492,10 @@ impl Inspector {
             match detail.kind {
                 GraphNodeKind::Node => {
                     let is_pv = info.preview_node.as_deref() == Some(detail.id.as_str());
-                    let pv_lbl = if is_pv { "pv*" } else { "pv" };
-                    let pv_w = (pv_lbl.len() as u32 * cell_w + 8) * s;
+                    let pv_w = 14 * s;
                     let pv_x = right_edge.saturating_sub(pv_w);
                     let target = if is_pv { None } else { Some(detail.id.clone()) };
-                    self.draw_button(
+                    self.draw_icon_button(
                         panel,
                         ox,
                         oy,
@@ -484,7 +503,7 @@ impl Inspector {
                         list_y,
                         pv_w,
                         hdr_h,
-                        pv_lbl,
+                        StudioIcon::Preview,
                         s,
                         is_pv,
                         HitTarget::SelectPreviewNode(target),
@@ -691,36 +710,38 @@ impl Inspector {
             }
 
             let mut k_right = pane_x + pane_w;
-            let copy_w = (4 * cell_w + 8) * s;
-            let copy_x = k_right.saturating_sub(copy_w);
-            self.draw_button(
+            let k_btn_w = 14 * s;
+            let copy_x = k_right.saturating_sub(k_btn_w);
+            self.draw_icon_button(
                 panel,
                 ox,
                 oy,
                 copy_x,
                 btn_y,
-                copy_w,
+                k_btn_w,
                 hdr_h,
-                "copy",
+                StudioIcon::Copy,
                 s,
                 false,
                 HitTarget::CopySelectedKernel,
             );
             k_right = copy_x.saturating_sub(3 * s);
             if stats.foldable_blocks > 0 {
-                let fold_lbl = if stats.all_folded { "open" } else { "fold" };
-                let fold_w = (4 * cell_w + 8) * s;
-                let fold_x = k_right.saturating_sub(fold_w);
+                let fold_x = k_right.saturating_sub(k_btn_w);
                 if fold_x > pane_x + params_w + kernel_w + 6 * s {
-                    self.draw_button(
+                    self.draw_icon_button(
                         panel,
                         ox,
                         oy,
                         fold_x,
                         btn_y,
-                        fold_w,
+                        k_btn_w,
                         hdr_h,
-                        fold_lbl,
+                        if stats.all_folded {
+                            StudioIcon::UnfoldAll
+                        } else {
+                            StudioIcon::FoldAll
+                        },
                         s,
                         stats.all_folded,
                         HitTarget::ToggleCodeFoldAll(kview.content_hash),
@@ -729,18 +750,17 @@ impl Inspector {
                 }
             }
             if let Some(rel) = &kview.owner_item {
-                let open_w = (4 * cell_w + 8) * s;
-                let open_x = k_right.saturating_sub(open_w);
+                let open_x = k_right.saturating_sub(k_btn_w);
                 if open_x > pane_x + params_w + kernel_w + 6 * s {
-                    self.draw_button(
+                    self.draw_icon_button(
                         panel,
                         ox,
                         oy,
                         open_x,
                         btn_y,
-                        open_w,
+                        k_btn_w,
                         hdr_h,
-                        "open",
+                        StudioIcon::OpenCapsule,
                         s,
                         false,
                         HitTarget::OpenCapsuleItem(rel.clone()),
@@ -915,17 +935,17 @@ impl Inspector {
             let line1_y = y + 3 * s;
             let mut right_edge = pane_x + card_w - 4 * s;
             if is_overridden {
-                let rw = 16 * s;
+                let rw = 12 * s;
                 let rx = right_edge.saturating_sub(rw);
-                self.draw_button(
+                self.draw_icon_button(
                     panel,
                     ox,
                     oy,
                     rx,
                     y + 2 * s,
                     rw,
-                    10 * s,
-                    "r",
+                    11 * s,
+                    StudioIcon::Reset,
                     s,
                     false,
                     HitTarget::ParamReset(param.name.clone()),

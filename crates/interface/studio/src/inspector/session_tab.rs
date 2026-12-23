@@ -7,6 +7,7 @@ use entelechy_session::play::hud;
 
 use super::code_view::contains_ci;
 use super::helpers::{ghost_suffix, short_from, wrap_text_cols};
+use super::icons::StudioIcon;
 use super::{
     ConsoleLineKind, HitTarget, Inspector, InspectorFrameInfo, Rect, ScrollKind, SplitterKind,
     StreamEntry,
@@ -99,32 +100,31 @@ impl Inspector {
         // ---- Top single-row Co-Creation Door toolbar: [● :7788] ... [copy mcp / serve :7788] [?] [clr] ----
         let bar_y = body_y + 4 * s;
         let bar_h = 12 * s;
-        let clr_w = (3 * cell_w + 8) * s;
-        let help_w = (cell_w + 8) * s;
-        let clr_x = pad_x + inner_w.saturating_sub(clr_w);
-        let help_x = clr_x.saturating_sub(help_w + 3 * s);
-        self.draw_button(
+        let icon_w = 13 * s;
+        let clr_x = pad_x + inner_w.saturating_sub(icon_w);
+        let help_x = clr_x.saturating_sub(icon_w + 3 * s);
+        self.draw_icon_button(
             panel,
             ox,
             oy,
             help_x,
             bar_y,
-            help_w,
+            icon_w,
             bar_h,
-            "?",
+            StudioIcon::Help,
             s,
             false,
             HitTarget::CmdHelp,
         );
-        self.draw_button(
+        self.draw_icon_button(
             panel,
             ox,
             oy,
             clr_x,
             bar_y,
-            clr_w,
+            icon_w,
             bar_h,
-            "clr",
+            StudioIcon::Clear,
             s,
             false,
             HitTarget::CmdClear,
@@ -1014,9 +1014,9 @@ impl Inspector {
 
             hud::fill_rect_argb(panel, side_x, dy, side_w, detail_h, pal.header_bg);
             hud::stroke_rect_argb(panel, side_x, dy, side_w, detail_h, s, border_col);
-            let copy_w = (4 * cell_w + 8) * s;
+            let copy_w = 13 * s;
             let copy_x = side_x + side_w.saturating_sub(copy_w + 4 * s);
-            self.draw_button(
+            self.draw_icon_button(
                 panel,
                 ox,
                 oy,
@@ -1024,7 +1024,7 @@ impl Inspector {
                 dy + 3 * s,
                 copy_w,
                 11 * s,
-                "copy",
+                StudioIcon::Copy,
                 s,
                 false,
                 copy_target,

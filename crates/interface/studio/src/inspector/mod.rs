@@ -13,6 +13,8 @@ mod code_view;
 mod debug_tab;
 mod graph_tab;
 mod helpers;
+mod hints;
+mod icons;
 mod input;
 mod keyboard;
 pub use keyboard::is_global_console_command;
@@ -32,9 +34,9 @@ use capsule_tab::{CapsuleSnapshotCache, CapsuleTreeSearchCache};
 use code_view::{CodeLayoutCache, CodeSearchCache};
 use graph_tab::KernelViewCache;
 use types::{
-    ConsoleLine, GraphDrag, HitTarget, InspectorLayout, PanelDrag, PanelResize, ParamInlineEdit,
-    Rect, ResizeEdge, ScrollKind, ScrollbarDrag, ScrollbarMetrics, ScrubDrag, SplitterDrag,
-    SplitterKind, StreamEntry,
+    ConsoleLine, FooterMetrics, GraphDrag, HitTarget, InspectorLayout, PanelDrag, PanelResize,
+    ParamInlineEdit, Rect, ResizeEdge, ScrollKind, ScrollbarDrag, ScrollbarMetrics, ScrubDrag,
+    SplitterDrag, SplitterKind, StreamEntry,
 };
 pub use types::{
     ConsoleLineKind, GraphPaneMode, InspectorAction, InspectorCursor, InspectorDock,

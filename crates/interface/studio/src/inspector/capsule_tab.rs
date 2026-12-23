@@ -11,6 +11,7 @@ use entelechy_session::play::hud;
 
 use super::code_view::{contains_ci, fnv_bytes, fnv_str, render_code_viewport};
 use super::helpers::fmt_bytes;
+use super::icons::StudioIcon;
 use super::{
     HitTarget, Inspector, InspectorFrameInfo, InspectorTab, Rect, ScrollKind, SplitterKind,
 };
@@ -1012,7 +1013,7 @@ impl Inspector {
             );
             let fold_btn_w = 13 * s;
             let fold_btn_x = tree_x + tree_w.saturating_sub(fold_btn_w);
-            self.draw_button(
+            self.draw_icon_button(
                 panel,
                 ox,
                 oy,
@@ -1020,7 +1021,11 @@ impl Inspector {
                 tree_y,
                 fold_btn_w,
                 hdr_h,
-                if wide { "<" } else { "^" },
+                if wide {
+                    StudioIcon::ChevronLeft
+                } else {
+                    StudioIcon::ChevronUp
+                },
                 s,
                 false,
                 HitTarget::ToggleCapsuleTree,
@@ -1279,17 +1284,17 @@ impl Inspector {
             self.capsule_view_scroll = max_code_scroll;
         }
 
-        let copy_w = (4 * cell_w + 8) * s;
-        let copy_x = view_x + view_w.saturating_sub(copy_w);
-        self.draw_button(
+        let icon_w = 14 * s;
+        let copy_x = view_x + view_w.saturating_sub(icon_w);
+        self.draw_icon_button(
             panel,
             ox,
             oy,
             copy_x,
             view_y,
-            copy_w,
+            icon_w,
             hdr_h,
-            "copy",
+            StudioIcon::Copy,
             s,
             false,
             HitTarget::CopyCapsuleItem,
@@ -1297,19 +1302,21 @@ impl Inspector {
 
         let mut hdr_right = copy_x.saturating_sub(3 * s);
         if stats.foldable_blocks > 0 {
-            let fold_lbl = if stats.all_folded { "open" } else { "fold" };
-            let fold_w = (4 * cell_w + 8) * s;
-            let fold_x = hdr_right.saturating_sub(fold_w);
+            let fold_x = hdr_right.saturating_sub(icon_w);
             if fold_x > view_x + 48 * s {
-                self.draw_button(
+                self.draw_icon_button(
                     panel,
                     ox,
                     oy,
                     fold_x,
                     view_y,
-                    fold_w,
+                    icon_w,
                     hdr_h,
-                    fold_lbl,
+                    if stats.all_folded {
+                        StudioIcon::UnfoldAll
+                    } else {
+                        StudioIcon::FoldAll
+                    },
                     s,
                     stats.all_folded,
                     HitTarget::ToggleCodeFoldAll(entry.content_hash),

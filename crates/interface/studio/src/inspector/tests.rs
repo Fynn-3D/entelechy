@@ -2893,3 +2893,185 @@ kernel sf.bloom@1 {
     let _ = insp.render_panel(&session, &info, 1280, 720, 2);
     assert!(insp.layout.total_cmd_visual_lines >= 3);
 }
+
+#[test]
+fn icon_toolbar_and_dynamic_bottom_hint_bar_respond_to_hover() {
+    let mut session = make_param_session();
+    let mut insp = Inspector::default();
+    insp.open_tab(InspectorTab::Graph);
+    insp.set_dock(InspectorDock::Bottom);
+    let info = InspectorFrameInfo::default();
+
+    // 1. Wide layout renders icon+label mode buttons plus crisp right-hand icon buttons.
+    let mut panel = insp.render_panel(&session, &info, 1280, 720, 1);
+    let find_rect = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| matches!(t, HitTarget::ToggleSearch).then_some(*r))
+        .expect("search icon hit");
+    let theme_rect = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| matches!(t, HitTarget::CycleTheme).then_some(*r))
+        .expect("theme swatch hit");
+    let lbl_rect = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| matches!(t, HitTarget::GraphToggleLabels).then_some(*r))
+        .expect("labels icon hit");
+    let fit_rect = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| matches!(t, HitTarget::GraphFit).then_some(*r))
+        .expect("fit icon hit");
+    let nebula_rect = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| {
+            matches!(t, HitTarget::GraphLayout(GraphLayoutMode::Nebula)).then_some(*r)
+        })
+        .expect("nebula layout hit");
+    let canvas_rect = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| matches!(t, HitTarget::GraphCanvas).then_some(*r))
+        .expect("graph canvas hit");
+
+    // Idle footer shows non-active GRAPH shortcut bar.
+    let idle = insp.resolve_footer_hint(&session, &info);
+    assert!(!idle.active);
+    assert_eq!(idle.badge, "GRAPH");
+
+    // Hovering Search, Theme, Labels, Fit, and Nebula each produce distinct active hints.
+    insp.on_cursor_moved(
+        f64::from(find_rect.x + find_rect.w / 2),
+        f64::from(find_rect.y + find_rect.h / 2),
+        false,
+        &mut session,
+    );
+    let h_find = insp.resolve_footer_hint(&session, &info);
+    assert!(h_find.active && h_find.badge == "FIND");
+    assert!(h_find.detail.contains("Ctrl+F"));
+
+    insp.on_cursor_moved(
+        f64::from(theme_rect.x + theme_rect.w / 2),
+        f64::from(theme_rect.y + theme_rect.h / 2),
+        false,
+        &mut session,
+    );
+    let h_theme = insp.resolve_footer_hint(&session, &info);
+    assert!(h_theme.active && h_theme.badge.contains("THEME"));
+
+    insp.on_cursor_moved(
+        f64::from(lbl_rect.x + lbl_rect.w / 2),
+        f64::from(lbl_rect.y + lbl_rect.h / 2),
+        false,
+        &mut session,
+    );
+    let h_lbl_on = insp.resolve_footer_hint(&session, &info);
+    assert!(h_lbl_on.active && h_lbl_on.badge == "LABELS ON");
+
+    // Clicking the Labels icon flips the live hint to `LABELS OFF`.
+    let _ = insp.on_mouse_button(
+        f64::from(lbl_rect.x + lbl_rect.w / 2),
+        f64::from(lbl_rect.y + lbl_rect.h / 2),
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &info.protocol,
+    );
+    let h_lbl_off = insp.resolve_footer_hint(&session, &info);
+    assert!(h_lbl_off.active && h_lbl_off.badge == "LABELS OFF");
+
+    insp.on_cursor_moved(
+        f64::from(fit_rect.x + fit_rect.w / 2),
+        f64::from(fit_rect.y + fit_rect.h / 2),
+        false,
+        &mut session,
+    );
+    assert_eq!(insp.resolve_footer_hint(&session, &info).badge, "FIT VIEW");
+
+    insp.on_cursor_moved(
+        f64::from(nebula_rect.x + nebula_rect.w / 2),
+        f64::from(nebula_rect.y + nebula_rect.h / 2),
+        false,
+        &mut session,
+    );
+    assert_eq!(insp.resolve_footer_hint(&session, &info).badge, "NEBULA");
+
+    // 2. Render after toolbar interaction (mirrors `bump()`), then hover a star inside
+    //    GraphCanvas: the fast canvas-only path updates both the star AND the bottom hint
+    //    bar bit-for-bit identically to a full panel render.
+    let node_hit = insp
+        .graph
+        .local_hits()
+        .iter()
+        .find(|h| h.id == "n")
+        .cloned()
+        .expect("demo node `n` hit");
+    let bounds = insp.layout.bounds.expect("drawer bounds");
+    let vp = insp.graph.viewport();
+    let nx = bounds.x + vp.0 + node_hit.rect.0 + node_hit.rect.2 / 2;
+    let ny = bounds.y + vp.1 + node_hit.rect.1 + node_hit.rect.3 / 2;
+    assert!(canvas_rect.contains(nx, ny));
+    // Move into empty canvas first and do a full render (toolbar hover clears via `bump()`).
+    insp.on_cursor_moved(
+        f64::from(canvas_rect.x + 2),
+        f64::from(canvas_rect.y + 2),
+        false,
+        &mut session,
+    );
+    insp.render_into_panel(&mut panel, &session, &info, 1280, 720, 1);
+    // Now move onto node `n`: only `bump_canvas()` fires, and fast path repaints canvas + footer.
+    insp.on_cursor_moved(f64::from(nx), f64::from(ny), false, &mut session);
+    let h_node = insp.resolve_footer_hint(&session, &info);
+    assert!(h_node.active && h_node.badge == "N");
+    assert!(
+        h_node.detail.contains("dbl-click"),
+        "hovered graph node hint should teach inspect/preview actions: {}",
+        h_node.detail
+    );
+
+    let fast_band = insp
+        .render_graph_canvas_only(&mut panel, &session, &info)
+        .expect("canvas+footer fast path");
+    assert!(fast_band.1 >= insp.layout.footer.expect("footer metrics").y);
+    let full_after_hover = insp.render_panel(&session, &info, 1280, 720, 1);
+    assert_eq!(
+        panel.pixels, full_after_hover.pixels,
+        "hovering a star must keep render_graph_canvas_only bit-identical to full render"
+    );
+
+    // 3. Narrow panel (`gw < 224px`) automatically degrades layout buttons to compact 14px
+    //    icons so all 4 layouts + [lbl] + [fit] fit cleanly without colliding.
+    insp.set_dock(InspectorDock::Right);
+    let _ = insp.render_panel(&session, &info, 220, 720, 1);
+    let narrow_nebula = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| {
+            matches!(t, HitTarget::GraphLayout(GraphLayoutMode::Nebula)).then_some(*r)
+        })
+        .expect("narrow nebula icon");
+    let narrow_lbl = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| matches!(t, HitTarget::GraphToggleLabels).then_some(*r))
+        .expect("narrow labels icon");
+    assert_eq!(
+        narrow_nebula.w, 14,
+        "narrow toolbar should degrade layout modes to crisp 14px icon-only buttons"
+    );
+    assert!(
+        narrow_nebula.x + narrow_nebula.w < narrow_lbl.x,
+        "narrow icon-only modes must leave clean space before right-side tool icons"
+    );
+}
