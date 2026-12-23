@@ -221,3 +221,98 @@ fn runner_persists_saves_across_restarts() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn runner_verifies_and_executes_signed_pq_capsule_and_rejects_tampering() {
+    use entelechy_session::bundle::Bundle;
+    use entelechy_session::capsule::{Capsule, certify_bundle_proofs};
+    use entelechy_session::pq::{PqKeyPair, SuiteId};
+
+    let root = repository().canonicalize().unwrap_or_else(|_| repository());
+    let scene = root.join("examples/ant/scene.esn");
+    let compiled = page::compile(&scene, None).expect("ant compiles");
+    let decoded = Bundle::decode(&compiled.bundle).expect("bundle decodes");
+    let proofs = certify_bundle_proofs(&decoded).expect("certify bundle proofs");
+    let kp = PqKeyPair::from_seed(SuiteId::MlDsa65, &[0x42; 48]);
+    let capsule =
+        Capsule::pack_and_sign(decoded, "Signed Ant".into(), None, Vec::new(), proofs, &kp)
+            .expect("pack and sign PQ capsule");
+    let entc_bytes = capsule.encode();
+
+    let dir = std::env::temp_dir().join(format!("entelechy-runner-entc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+
+    // 1. Direct `.entc` file handed to `entelechy-runner`.
+    let entc_path = dir.join("signed_ant.entc");
+    std::fs::write(&entc_path, &entc_bytes).expect("write .entc");
+    let out_entc = Command::new(runner_bin())
+        .arg(&entc_path)
+        .args(["--backend", "jit", "--frames", "2"])
+        .output()
+        .expect("runner runs .entc");
+    let stdout_entc = String::from_utf8_lossy(&out_entc.stdout);
+    assert!(
+        out_entc.status.success() && stdout_entc.contains("ran 2 frame(s) on jit"),
+        "direct .entc run failed: {}\n{}",
+        stdout_entc,
+        String::from_utf8_lossy(&out_entc.stderr)
+    );
+
+    // 2. Packed standalone `.exe` trailer carrying signed `.entc` bytes (exact
+    //    format emitted by `entelechy-export foo.entc --out foo.exe`).
+    let packed = pack_executable(
+        b"MZ\x90\x00stub",
+        &Standalone {
+            title: "Packed Capsule Ant".into(),
+            backend: "jit".into(),
+            pointer: PointerMode::Free,
+            window: Some((320, 180)),
+            bundle: entc_bytes.clone(),
+        },
+    );
+    let exe_path = dir.join("SignedAnt.exe");
+    std::fs::write(&exe_path, packed).expect("write packed .exe");
+    let out_exe = Command::new(runner_bin())
+        .arg(&exe_path)
+        .args(["--frames", "2"])
+        .output()
+        .expect("runner runs packed capsule .exe");
+    let stdout_exe = String::from_utf8_lossy(&out_exe.stdout);
+    assert!(
+        out_exe.status.success()
+            && stdout_exe.contains("Packed Capsule Ant: ran 2 frame(s) on jit"),
+        "packed .entc trailer run failed: {}\n{}",
+        stdout_exe,
+        String::from_utf8_lossy(&out_exe.stderr)
+    );
+
+    // 3. Tampering a single byte inside the packed `.entc` payload must be
+    //    refused zero-trust by `entelechy-runner`.
+    let mut tampered_entc = entc_bytes;
+    let last_idx = tampered_entc.len() - 1;
+    tampered_entc[last_idx] ^= 0xFF;
+    let packed_bad = pack_executable(
+        b"MZ\x90\x00stub",
+        &Standalone {
+            title: "Tampered Ant".into(),
+            backend: "jit".into(),
+            pointer: PointerMode::Free,
+            window: Some((320, 180)),
+            bundle: tampered_entc,
+        },
+    );
+    let bad_path = dir.join("TamperedAnt.exe");
+    std::fs::write(&bad_path, packed_bad).expect("write tampered .exe");
+    let out_bad = Command::new(runner_bin())
+        .arg(&bad_path)
+        .args(["--frames", "1"])
+        .output()
+        .expect("runner runs tampered .exe");
+    assert!(
+        !out_bad.status.success(),
+        "tampered PQ capsule inside .exe must be refused zero-trust"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

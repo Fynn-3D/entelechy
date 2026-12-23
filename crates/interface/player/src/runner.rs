@@ -20,6 +20,7 @@ use entelechy_player::window::{
     PointerMode, SystemClipboard, WindowConfig, WindowHooks, WindowRunner, clock,
 };
 use entelechy_session::bundle::{Bundle, Standalone, read_trailer};
+use entelechy_session::capsule::{Capsule, SandboxPolicy, is_capsule_bytes};
 use entelechy_session::play::hud::loading_card;
 use entelechy_session::play::{Frame, Play};
 use entelechy_session::{Limits, Session, Wait};
@@ -27,15 +28,16 @@ use winit::event_loop::ActiveEventLoop;
 
 const USAGE: &str = "\
 usage:
-  entelechy-runner [<file.bundle|file.entapp>] [--backend gpu|jit|best]
+  entelechy-runner [<file.bundle|file.entc|file.entapp>] [--backend gpu|jit|best]
                    [--window <w>x<h>] [--scale <n>] [--no-audio]
                    [--hold-pointer | --lock-pointer] [--save-dir <dir>]
                    [--frames <n>]
-      Run a compiled Entelechy scene bundle as a standalone native application.
-      With no file argument, reads the application appended to this executable
-      or bundled in ../Resources/app.entapp (macOS .app). Persistent scene saves
-      are stored in the user's application support folder (or --save-dir <dir>).
-      --frames <n> steps n frames headlessly and exits.";
+      Run a compiled Entelechy scene bundle or signed PQ World Capsule (.entc)
+      as a standalone native application. With no file argument, reads the
+      application appended to this executable or bundled in ../Resources/app.entapp
+      (macOS .app). Persistent scene saves are stored in the user's application
+      support folder (or --save-dir <dir>). --frames <n> steps n frames headlessly
+      and exits.";
 
 struct RunnerArgs {
     file: Option<PathBuf>,
@@ -101,7 +103,7 @@ fn parse_args(args: &[String]) -> Result<RunnerArgs, String> {
             other if other.starts_with("--") => return Err(format!("unknown flag {other}")),
             other => {
                 if parsed.file.is_some() {
-                    return Err("name at most one .bundle or .entapp file".into());
+                    return Err("name at most one .bundle, .entc or .entapp file".into());
                 }
                 parsed.file = Some(PathBuf::from(other));
             }
@@ -328,36 +330,69 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let bundle = match Bundle::decode(&app.bundle) {
-        Ok(bundle) => bundle,
-        Err(error) => {
-            eprintln!("error: invalid bundle: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let title = if app.title.is_empty() {
-        bundle.graph.name.clone()
-    } else {
-        app.title.clone()
-    };
     let chosen_backend = args
         .backend
         .as_deref()
         .or_else(|| (!app.backend.is_empty()).then_some(app.backend.as_str()))
         .unwrap_or("best");
     let headless = args.frames.is_some();
-    let loaded = match Session::open_bundle(
-        bundle,
-        chosen_backend,
-        Limits::default(),
-        Wait::blocking(),
-        !headless,
-    ) {
-        Ok(loaded) => loaded,
-        Err(error) => {
-            eprintln!("error: {error}");
-            return ExitCode::FAILURE;
-        }
+    let (loaded, fallback_title) = if is_capsule_bytes(&app.bundle) {
+        let verified = match Capsule::verify(&app.bundle) {
+            Ok(verified) => verified,
+            Err(error) => {
+                eprintln!("error: invalid capsule: {error}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let fallback_title = if verified.trust.title.is_empty() {
+            verified.bundle.graph.name.clone()
+        } else {
+            verified.trust.title.clone()
+        };
+        let policy = SandboxPolicy::zero_trust().with_saves(true);
+        let loaded = match Session::open_verified_capsule(
+            verified,
+            chosen_backend,
+            Limits::default(),
+            Wait::blocking(),
+            !headless,
+            &policy,
+        ) {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                eprintln!("error: {error}");
+                return ExitCode::FAILURE;
+            }
+        };
+        (loaded, fallback_title)
+    } else {
+        let bundle = match Bundle::decode(&app.bundle) {
+            Ok(bundle) => bundle,
+            Err(error) => {
+                eprintln!("error: invalid bundle: {error}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let fallback_title = bundle.graph.name.clone();
+        let loaded = match Session::open_bundle(
+            bundle,
+            chosen_backend,
+            Limits::default(),
+            Wait::blocking(),
+            !headless,
+        ) {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                eprintln!("error: {error}");
+                return ExitCode::FAILURE;
+            }
+        };
+        (loaded, fallback_title)
+    };
+    let title = if app.title.is_empty() {
+        fallback_title
+    } else {
+        app.title.clone()
     };
     let mut session = loaded.session;
     let save_dir = args.save_dir.clone().or_else(|| default_save_dir(&title));
