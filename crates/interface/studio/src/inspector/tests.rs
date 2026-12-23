@@ -3182,3 +3182,137 @@ fn icon_toolbar_and_dynamic_bottom_hint_bar_respond_to_hover() {
     );
     assert_eq!(insp.resolve_footer_hint(&session, &info).badge, "HELP");
 }
+
+#[test]
+fn graph_resolves_kernel_source_and_ir_law_for_sealed_entc_capsules() {
+    use entelechy_session::Store;
+    use entelechy_session::capsule::SandboxPolicy;
+    use entelechy_session::pq::{PqKeyPair, SuiteId};
+
+    let mem = Arc::new(entelechy_session::Memory::default());
+    let root = PathBuf::from("/virtual/cap_graph_test/scene.esn");
+    let kern = PathBuf::from("/virtual/cap_graph_test/kernels/law.ent");
+    mem.write(
+        &kern,
+        b"// Helper doc\n\
+          fn double_it(x: Float) -> Float { return x * 2.0; }\n\
+          \n\
+          /// Hero shader law doc comment\n\
+          kernel cap.hero@1 {\n\
+              requires { field.write; }\n\
+              output out: Image;\n\
+              compute {\n\
+                  let v = double_it(0.25);\n\
+                  return vec4(v, 0.2, 0.8, 1.0);\n\
+              }\n\
+          }\n",
+    )
+    .unwrap();
+    mem.write(
+        &root,
+        b"use \"kernels/law.ent\";\n\
+          node hero: cap.hero@1 { domain = vec2(4, 4); }\n\
+          output main <- hero.out;\n",
+    )
+    .unwrap();
+    let built = Session::build(
+        "cpu",
+        entelechy_session::Limits::default(),
+        entelechy_session::Wait::blocking(),
+    )
+    .unwrap();
+    let mut src_session = Session::open_in(mem, &root, None, built.runtime);
+    let _ = src_session.sync();
+    assert!(src_session.graph().is_some());
+
+    let kp = PqKeyPair::from_seed(SuiteId::MlDsa65, &[0x42u8; 48]);
+    let info = InspectorFrameInfo {
+        title: "cap".into(),
+        backend: "cpu".into(),
+        ..Default::default()
+    };
+
+    // 1. Forkable `.entc` capsule (sources bundled, `version.source()` empty).
+    let forkable_wire = src_session
+        .pack_capsule(Some("Forkable World"), None, true, true, Vec::new(), &kp)
+        .expect("pack forkable capsule")
+        .encode();
+    let forkable = Session::open_capsule(
+        &forkable_wire,
+        "cpu",
+        entelechy_session::Limits::default(),
+        entelechy_session::Wait::blocking(),
+        false,
+        &SandboxPolicy::zero_trust(),
+    )
+    .expect("open forkable capsule");
+
+    let mut insp = Inspector::default();
+    insp.open_tab(InspectorTab::Graph);
+    // Select `hero` (a 0-param compute node) while still in default `Params` mode.
+    insp.graph.select(Some("hero".to_owned()));
+    let _ = insp.render_panel(&forkable.session, &info, 1280, 720, 1);
+    let text = insp
+        .selected_kernel_text()
+        .expect("kernel preview auto-populated for 0-param node");
+    assert!(
+        text.contains("/// Hero shader law doc comment")
+            && text.contains("kernel cap.hero@1")
+            && text.contains("double_it(0.25)"),
+        "expected extracted kernel source from capsule_sources, got:\n{text}"
+    );
+    assert!(
+        insp.layout
+            .hits
+            .iter()
+            .any(|(_, t)| matches!(t, HitTarget::OpenCapsuleItem(rel) if rel == "kernels/law.ent")),
+        "expected OpenCapsuleItem link to kernels/law.ent on sealed forkable capsule"
+    );
+
+    // Explicit `[kernel]` mode also resolves the exact source, and deselecting falls back to scene.esn.
+    insp.set_graph_pane_mode(super::GraphPaneMode::Kernel);
+    let _ = insp.render_panel(&forkable.session, &info, 1280, 720, 1);
+    assert!(
+        insp.selected_kernel_text()
+            .unwrap_or_default()
+            .contains("kernel cap.hero@1")
+    );
+    insp.graph.select(None);
+    let _ = insp.render_panel(&forkable.session, &info, 1280, 720, 1);
+    assert!(
+        insp.selected_kernel_text()
+            .unwrap_or_default()
+            .contains("node hero: cap.hero@1")
+    );
+
+    // 2. Sealed `--no-source` `.entc` capsule: synthesizes structured Compiled IR Kernel Law.
+    let nosrc_wire = src_session
+        .pack_capsule(Some("Closed World"), None, false, true, Vec::new(), &kp)
+        .expect("pack no-source capsule")
+        .encode();
+    let nosrc = Session::open_capsule(
+        &nosrc_wire,
+        "cpu",
+        entelechy_session::Limits::default(),
+        entelechy_session::Wait::blocking(),
+        false,
+        &SandboxPolicy::zero_trust(),
+    )
+    .expect("open no-source capsule");
+
+    let mut insp2 = Inspector::default();
+    insp2.open_tab(InspectorTab::Graph);
+    insp2.set_graph_pane_mode(super::GraphPaneMode::Kernel);
+    insp2.graph.select(Some("hero".to_owned()));
+    let _ = insp2.render_panel(&nosrc.session, &info, 1280, 720, 1);
+    let ir_law = insp2
+        .selected_kernel_text()
+        .expect("synthesized IR law text");
+    assert!(
+        ir_law.contains("Compiled IR Kernel Law")
+            && ir_law.contains("kernel cap.hero@1")
+            && ir_law.contains("output out: Image;")
+            && ir_law.contains("proof ["),
+        "expected structured IR Kernel Law + proof for --no-source capsule, got:\n{ir_law}"
+    );
+}

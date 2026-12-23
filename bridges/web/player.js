@@ -30,7 +30,7 @@ const BUTTON = { 0: 0, 1: 2, 2: 1 };
 
 /// Keys the page would act on itself, which the scene has instead.
 /// The blocks the card holds at most, as the Player's ring.
-const BLOCKS_AHEAD = 6;
+const BLOCKS_AHEAD = 8;
 
 /// `canvas` made to show the pointer `look` (`EntelechyInPage.pointerLook`):
 /// the scene's picture as the page's pointer, its hotspot where it
@@ -122,7 +122,7 @@ class EntelechySound extends AudioWorkletProcessor {
   constructor() {
     super();
     this.capacity = Math.max(16384, Math.floor(sampleRate * 2));
-    this.maxAhead = Math.floor(sampleRate * 0.4);
+    this.maxAhead = Math.floor(sampleRate * 0.5);
     this.left = new Float32Array(this.capacity);
     this.right = new Float32Array(this.capacity);
     this.head = 0;
@@ -547,7 +547,14 @@ class EntelechyPlayer {
       }
       const [x, y] = canvasPoint(event);
       this.heldAt = [x, y];
-      this.hands.push(() => this.x.entelechy_play_pointer(this.session, x, y));
+      const moveFn = () => this.x.entelechy_play_pointer(this.session, x, y);
+      moveFn._coalesce = "pointer";
+      const last = this.hands.length > 0 ? this.hands[this.hands.length - 1] : null;
+      if (last && last._coalesce === "pointer") {
+        this.hands[this.hands.length - 1] = moveFn;
+      } else {
+        this.hands.push(moveFn);
+      }
     });
     on(this.canvas, "pointerdown", (event) => {
       this.canvas.focus({ preventScroll: true });
@@ -807,7 +814,7 @@ class EntelechyPlayer {
       if (!count || !stride) return;
       const samples = new Float32Array(new Float32Array(this.x.memory.buffer, words, count * stride));
       if (!this.ring) {
-        this.ring = Math.max(count * BLOCKS_AHEAD, Math.floor(this.audio.context.sampleRate * 0.12), 4800);
+        this.ring = Math.max(count * BLOCKS_AHEAD, Math.floor(this.audio.context.sampleRate * 0.22), 9600);
       }
       this.audioPostedTotal += count;
       this.audio.node.port.postMessage({ samples, channels: stride, gen: this.audioGen }, [samples.buffer]);

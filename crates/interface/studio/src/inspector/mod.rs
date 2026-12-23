@@ -807,7 +807,7 @@ impl Inspector {
     /// Expands the Inspector drawer onto `tab`.
     pub fn open_tab(&mut self, tab: InspectorTab) {
         if tab == InspectorTab::Capsule && (!self.open || self.tab != InspectorTab::Capsule) {
-            self.capsule_cache = None;
+            self.invalidate_disk_capsule_cache();
         }
         self.open = true;
         self.tab = tab;

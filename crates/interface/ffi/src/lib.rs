@@ -182,6 +182,11 @@ struct Held {
     play: entelechy_session::play::Play,
     /// The last frame's picture and sound, as the play names them.
     shown: Option<(Handle, Option<Handle>)>,
+    /// True only when the most recent `entelechy_play_frame` evaluated a fresh
+    /// `Frame::Shown` whose sound block has not yet been consumed by
+    /// `entelechy_play_sound`. Prevents Studio `ui_only` / `Frame::Wait`
+    /// repaints from re-emitting stale sound blocks into WebAudio.
+    sound_fresh: bool,
     /// The play's messages, for `entelechy_play_said`.
     said: CString,
     /// A frame drawn on the CPU, `0x00RRGGBB`, for `entelechy_play_pixels`.
@@ -752,6 +757,7 @@ fn new_session(
             presenter: None,
             play,
             shown: None,
+            sound_fresh: false,
             said: CString::default(),
             pixels: Vec::new(),
             picture: (Vec::new(), (0, 0)),

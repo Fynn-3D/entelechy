@@ -730,6 +730,20 @@ impl Inspector {
         Some(cache.entries[idx].content.clone())
     }
 
+    /// Drops the cached capsule snapshot only when backed by mutable disk files
+    /// (where external edits can occur between tab visits). Immutable sealed
+    /// `.entc` capsules and RAM/fork worlds already track every mutation via
+    /// [`CapsuleCacheKey`] and stay O(1)-warm across tab switches.
+    pub(super) fn invalidate_disk_capsule_cache(&mut self) {
+        if self
+            .capsule_cache
+            .as_ref()
+            .is_some_and(|c| c.mode == "disk")
+        {
+            self.capsule_cache = None;
+        }
+    }
+
     /// Opens the `CAPSULE` tab and focuses the specified relative capsule path.
     pub fn open_capsule_item(&mut self, relative: &str) {
         self.open = true;
@@ -738,7 +752,7 @@ impl Inspector {
         self.scrub = None;
         self.cmd_focused = false;
         self.search_focused = false;
-        self.capsule_cache = None;
+        self.invalidate_disk_capsule_cache();
         let clean = relative.trim().replace('\\', "/");
         if !clean.is_empty() {
             self.selected_capsule_item = Some(clean);

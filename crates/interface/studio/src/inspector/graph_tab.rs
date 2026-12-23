@@ -25,6 +25,7 @@ struct KernelViewKey {
     runtime_rev: u64,
     history_rev: u64,
     graph_ptr: usize,
+    capsule_sig: u64,
 }
 
 #[derive(Debug)]
@@ -879,7 +880,9 @@ impl Inspector {
                     max_cols,
                     pal.muted,
                 );
-            } else if info_lines.is_empty() {
+                return;
+            }
+            if info_lines.is_empty() {
                 hud::draw_text_argb(
                     panel,
                     "no bound params on this node",
@@ -889,6 +892,7 @@ impl Inspector {
                     max_cols,
                     pal.muted,
                 );
+                y += 11 * s;
             } else {
                 for (line, col) in &info_lines {
                     if y + 10 * s > pane_bottom {
@@ -896,6 +900,92 @@ impl Inspector {
                     }
                     hud::draw_text_argb(panel, line, pane_x, y + s, s, max_cols, *col);
                     y += 10 * s;
+                }
+            }
+            // When inspecting a compute node with zero bound scene parameters,
+            // surface its Kernel Law source directly below the wiring summary
+            // instead of leaving an empty void.
+            if let Some(ref detail) = selected_detail
+                && detail.kind == GraphNodeKind::Node
+                && pane_bottom.saturating_sub(y + 6 * s) >= 44 * s
+            {
+                hud::fill_rect_argb(panel, pane_x, y + 2 * s, pane_w, s, pal.divider);
+                y += 5 * s;
+                let kview = self.ensure_kernel_view(session, Some(detail));
+                let btn_h = 11 * s;
+                let btn_w = 13 * s;
+                let mut right_x = pane_x + pane_w;
+                let copy_x = right_x.saturating_sub(btn_w);
+                self.draw_icon_button(
+                    panel,
+                    ox,
+                    oy,
+                    copy_x,
+                    y,
+                    btn_w,
+                    btn_h,
+                    StudioIcon::Copy,
+                    s,
+                    false,
+                    HitTarget::CopySelectedKernel,
+                );
+                right_x = copy_x.saturating_sub(3 * s);
+                if let Some(rel) = &kview.owner_item
+                    && right_x > pane_x + 48 * s
+                {
+                    let open_x = right_x.saturating_sub(btn_w);
+                    self.draw_icon_button(
+                        panel,
+                        ox,
+                        oy,
+                        open_x,
+                        y,
+                        btn_w,
+                        btn_h,
+                        StudioIcon::OpenCapsule,
+                        s,
+                        false,
+                        HitTarget::OpenCapsuleItem(rel.clone()),
+                    );
+                    right_x = open_x.saturating_sub(4 * s);
+                }
+                let meta_cols = (right_x.saturating_sub(pane_x) / char_w).max(6) as usize;
+                if !kview.meta_line.is_empty() {
+                    hud::draw_text_argb(
+                        panel,
+                        &kview.meta_line,
+                        pane_x,
+                        y + 2 * s,
+                        s,
+                        meta_cols,
+                        pal.secondary,
+                    );
+                }
+                y += btn_h + 3 * s;
+                let code_h = pane_bottom.saturating_sub(y);
+                let stats = render_code_viewport(
+                    self,
+                    panel,
+                    ox,
+                    oy,
+                    pane_x,
+                    y,
+                    pane_w,
+                    code_h,
+                    &kview.source,
+                    kview.content_hash,
+                    kview.raw_lines,
+                    self.kernel_scroll,
+                    true,
+                    ScrollKind::GraphKernel,
+                    HitTarget::GraphKernelArea,
+                    s,
+                );
+                self.layout.graph_kernel_visible = stats.visible;
+                self.layout.graph_kernel_total = stats.total;
+                let max_k_scroll = stats.total.saturating_sub(stats.visible.max(1));
+                if self.kernel_scroll > max_k_scroll {
+                    self.kernel_scroll = max_k_scroll;
                 }
             }
             return;
@@ -1367,6 +1457,12 @@ impl Inspector {
         #[cfg(not(feature = "documents"))]
         let history_rev = 0;
 
+        let capsule_sig = session
+            .capsule_trust()
+            .map(|t| u64::from_le_bytes(t.world_hash[..8].try_into().unwrap_or([0; 8])))
+            .unwrap_or(0)
+            ^ ((session.capsule_sources().len() as u64) << 32);
+
         let key = KernelViewKey {
             selected_id: detail.map(|d| d.id.clone()),
             runtime_rev: session.runtime().revision(),
@@ -1374,6 +1470,7 @@ impl Inspector {
             graph_ptr: session
                 .graph()
                 .map_or(0, |g| std::ptr::from_ref(g) as usize),
+            capsule_sig,
         };
         if let Some(cached) = &self.kernel_view_cache
             && cached.key == key
@@ -1462,6 +1559,14 @@ fn resolve_selected_kernel(
     session: &Session,
     detail: Option<&crate::graph_canvas::GraphNodeDetail>,
 ) -> (String, String, Option<String>) {
+    let scene_owner = || -> Option<String> {
+        #[cfg(feature = "documents")]
+        if let Ok(snap) = session.project_documents(false) {
+            return Some(snap.root_relative);
+        }
+        find_capsule_scene_source(session.capsule_sources()).map(|(rel, _)| rel)
+    };
+
     if let Some(detail) = detail {
         match detail.kind {
             GraphNodeKind::Node => {
@@ -1495,11 +1600,7 @@ fn resolve_selected_kernel(
                              // outputs: {outs}\n",
                             detail.id, node.kernel, ins
                         );
-                        #[cfg(feature = "documents")]
-                        let owner = Some("scene.esn".to_owned());
-                        #[cfg(not(feature = "documents"))]
-                        let owner = None;
-                        return (format!("native host op · {native:?}"), body, owner);
+                        return (format!("native host op · {native:?}"), body, scene_owner());
                     }
 
                     let generation = version.generation().0;
@@ -1514,22 +1615,29 @@ fn resolve_selected_kernel(
                         .map(|s| format!(" · {s}"))
                         .unwrap_or_default();
                     #[cfg(feature = "documents")]
-                    let owner = session.kernel_owner_relative(version.id());
+                    let mut owner = session.kernel_owner_relative(version.id());
                     #[cfg(not(feature = "documents"))]
-                    let owner: Option<String> = None;
+                    let mut owner: Option<String> = None;
+
+                    let src = if !version.source().trim().is_empty() {
+                        version.source().to_owned()
+                    } else if let Some((found_rel, found_src)) = find_kernel_in_capsule_sources(
+                        session.capsule_sources(),
+                        &version.id().to_string(),
+                    ) {
+                        if owner.is_none() {
+                            owner = Some(found_rel);
+                        }
+                        found_src
+                    } else {
+                        format_compiled_ir_law(session, &version)
+                    };
+
                     let owner_tag = owner
                         .as_deref()
                         .map(|o| format!(" · {o}"))
                         .unwrap_or_default();
                     let meta = format!("g{generation}{hash}{caps}{owner_tag}");
-                    let src = if version.source().trim().is_empty() {
-                        format!(
-                            "// Compiled IR Kernel `{}` (no source text attached)\n",
-                            version.id()
-                        )
-                    } else {
-                        version.source().to_owned()
-                    };
                     return (meta, src, owner);
                 }
             }
@@ -1547,28 +1655,28 @@ fn resolve_selected_kernel(
                         .unwrap_or_default();
                     lines.push(format!("node {child}{k}"));
                 }
-                #[cfg(feature = "documents")]
-                let owner = Some("scene.esn".to_owned());
-                #[cfg(not(feature = "documents"))]
-                let owner = None;
                 return (
                     format!("subgraph · {} nodes", detail.child_nodes.len()),
                     lines.join("\n"),
-                    owner,
+                    scene_owner(),
                 );
             }
             GraphNodeKind::Input => {
                 let name = detail.id.trim_start_matches("in:");
                 #[cfg(feature = "documents")]
-                let owner = session.project_documents(false).ok().and_then(|snap| {
-                    snap.field_inputs
-                        .iter()
-                        .find(|f| f.name == name)
-                        .map(|f| f.relative.clone())
-                        .or(Some(snap.root_relative))
-                });
+                let owner = session
+                    .project_documents(false)
+                    .ok()
+                    .and_then(|snap| {
+                        snap.field_inputs
+                            .iter()
+                            .find(|f| f.name == name)
+                            .map(|f| f.relative.clone())
+                            .or(Some(snap.root_relative))
+                    })
+                    .or_else(scene_owner);
                 #[cfg(not(feature = "documents"))]
-                let owner = None;
+                let owner = scene_owner();
                 let body = format!("// Scene External Input\ninput {name};\n");
                 return (format!("scene input · {name}"), body, owner);
             }
@@ -1579,12 +1687,8 @@ fn resolve_selected_kernel(
                     .first()
                     .map(|(_, s, _)| s.as_str())
                     .unwrap_or("?");
-                #[cfg(feature = "documents")]
-                let owner = Some("scene.esn".to_owned());
-                #[cfg(not(feature = "documents"))]
-                let owner = None;
                 let body = format!("// Scene Output\noutput {name} <- {src};\n");
-                return (format!("scene output · {name}"), body, owner);
+                return (format!("scene output · {name}"), body, scene_owner());
             }
         }
     }
@@ -1604,10 +1708,388 @@ fn resolve_selected_kernel(
         );
     }
 
+    if let Some((rel, text)) = find_capsule_scene_source(session.capsule_sources()) {
+        let lines = text.lines().count();
+        return (
+            format!("{rel} · {lines} lines · select a node for its kernel"),
+            text,
+            Some(rel),
+        );
+    }
+
     (
         "select a graph node to inspect its Kernel law".to_owned(),
         "// Select any compute node on the graph canvas to inspect its `.ent` Kernel source.\n"
             .to_owned(),
         None,
     )
+}
+
+fn find_capsule_scene_source(sources: &[(String, String)]) -> Option<(String, String)> {
+    sources
+        .iter()
+        .find(|(rel, _)| rel.to_ascii_lowercase().ends_with(".esn"))
+        .map(|(rel, text)| (rel.clone(), text.clone()))
+}
+
+/// Locates a `kernel <id> { ... }` declaration inside a sealed capsule's signed
+/// `.ent` / `.esn` sources, returning `(owner_relative, source_block)` including
+/// immediately preceding doc-comment lines.
+fn find_kernel_in_capsule_sources(
+    sources: &[(String, String)],
+    kernel_id: &str,
+) -> Option<(String, String)> {
+    if sources.is_empty() || kernel_id.is_empty() {
+        return None;
+    }
+    let unversioned = kernel_id.strip_suffix("@1");
+    // Search `.ent` kernel modules first, then `.esn` scene files (inline kernels).
+    for prefer_ent in [true, false] {
+        for (rel, text) in sources {
+            let is_ent = rel.to_ascii_lowercase().ends_with(".ent");
+            let is_esn = rel.to_ascii_lowercase().ends_with(".esn");
+            if prefer_ent && !is_ent {
+                continue;
+            }
+            if !prefer_ent && !is_esn {
+                continue;
+            }
+            if let Some(block) = extract_kernel_block(text, kernel_id, unversioned) {
+                return Some((rel.clone(), block));
+            }
+        }
+    }
+    None
+}
+
+fn is_ident_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'@')
+}
+
+fn extract_kernel_block(text: &str, kernel_id: &str, unversioned: Option<&str>) -> Option<String> {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut depth: i32 = 0;
+
+    while i < len {
+        // Skip line comments
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Skip block comments
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            continue;
+        }
+        // Skip string literals
+        if bytes[i] == b'"' {
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+
+        if depth == 0 && bytes[i] == b'k' {
+            let at_word_start = i == 0 || !is_ident_char(bytes[i - 1]);
+            if at_word_start
+                && i + 6 < len
+                && &bytes[i..i + 6] == b"kernel"
+                && bytes[i + 6].is_ascii_whitespace()
+            {
+                let kw_start = i;
+                let mut j = i + 6;
+                while j < len && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                let id_start = j;
+                while j < len && is_ident_char(bytes[j]) {
+                    j += 1;
+                }
+                let ident = &text[id_start..j];
+                let matched = ident == kernel_id || unversioned.is_some_and(|base| ident == base);
+                if matched {
+                    // Advance past optional whitespace/comments to opening `{`.
+                    while j < len {
+                        if bytes[j].is_ascii_whitespace() {
+                            j += 1;
+                        } else if j + 1 < len && bytes[j] == b'/' && bytes[j + 1] == b'/' {
+                            j += 2;
+                            while j < len && bytes[j] != b'\n' {
+                                j += 1;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    if j < len && bytes[j] == b'{' {
+                        let block_start = include_preceding_doc_comments(text, kw_start);
+                        let mut k = j + 1;
+                        let mut kdepth: i32 = 1;
+                        while k < len && kdepth > 0 {
+                            if k + 1 < len && bytes[k] == b'/' && bytes[k + 1] == b'/' {
+                                k += 2;
+                                while k < len && bytes[k] != b'\n' {
+                                    k += 1;
+                                }
+                                continue;
+                            }
+                            if k + 1 < len && bytes[k] == b'/' && bytes[k + 1] == b'*' {
+                                k += 2;
+                                while k + 1 < len && !(bytes[k] == b'*' && bytes[k + 1] == b'/') {
+                                    k += 1;
+                                }
+                                k = (k + 2).min(len);
+                                continue;
+                            }
+                            if bytes[k] == b'"' {
+                                k += 1;
+                                while k < len {
+                                    if bytes[k] == b'\\' && k + 1 < len {
+                                        k += 2;
+                                        continue;
+                                    }
+                                    if bytes[k] == b'"' {
+                                        k += 1;
+                                        break;
+                                    }
+                                    k += 1;
+                                }
+                                continue;
+                            }
+                            match bytes[k] {
+                                b'{' => kdepth += 1,
+                                b'}' => kdepth -= 1,
+                                _ => {}
+                            }
+                            k += 1;
+                        }
+                        if kdepth == 0 {
+                            if k < len && bytes[k] == b'\r' {
+                                k += 1;
+                            }
+                            if k < len && bytes[k] == b'\n' {
+                                k += 1;
+                            }
+                            return Some(text[block_start..k].to_owned());
+                        }
+                    }
+                }
+            }
+        }
+
+        match bytes[i] {
+            b'{' => depth += 1,
+            b'}' if depth > 0 => depth -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn include_preceding_doc_comments(text: &str, kw_start: usize) -> usize {
+    let bytes = text.as_bytes();
+    // Snap to start of the `kernel` keyword's own line.
+    let mut line_start = kw_start;
+    while line_start > 0 && bytes[line_start - 1] != b'\n' {
+        line_start -= 1;
+    }
+    let mut start = line_start;
+    while start > 0 {
+        // Walk back over the previous line's newline (`\n` or `\r\n`).
+        let mut prev_end = start - 1;
+        if prev_end > 0 && bytes[prev_end - 1] == b'\r' {
+            prev_end -= 1;
+        }
+        let mut prev_start = prev_end;
+        while prev_start > 0 && bytes[prev_start - 1] != b'\n' {
+            prev_start -= 1;
+        }
+        let trimmed = text[prev_start..prev_end].trim();
+        if trimmed.starts_with("//") {
+            start = prev_start;
+        } else {
+            break;
+        }
+    }
+    start
+}
+
+fn resolve_struct_type_names(raw: &str, struct_names: &[&str]) -> String {
+    if struct_names.is_empty() || !raw.contains('S') {
+        return raw.to_owned();
+    }
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_';
+        if prev_ok && bytes[i] == b'S' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            let next_ok =
+                j == bytes.len() || (!bytes[j].is_ascii_alphanumeric() && bytes[j] != b'_');
+            if next_ok
+                && let Ok(idx) = raw[i + 1..j].parse::<usize>()
+                && let Some(name) = struct_names.get(idx)
+            {
+                out.push_str(name);
+                i = j;
+                continue;
+            }
+        }
+        let ch = raw[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Synthesizes a readable, syntax-highlighted Compiled IR Kernel Law summary
+/// from the validated IR [`entelechy_kernel::Manifest`] / `Module` and capsule
+/// proofs whenever original `.ent` source text is not bundled (package Kernels,
+/// `--no-source` capsules, or `--strip-symbols` builds).
+fn format_compiled_ir_law(session: &Session, version: &entelechy_kernel::KernelVersion) -> String {
+    let id_str = version.id().to_string();
+    let Some(module) = version.module() else {
+        return format!("// Compiled Kernel `{id_str}` (no IR or source attached)\n");
+    };
+    let manifest = &module.manifest;
+    let struct_names: Vec<&str> = module.structs.iter().map(|s| s.name.as_str()).collect();
+    let fmt_ty = |s: String| resolve_struct_type_names(&s, &struct_names);
+
+    let mut out = String::new();
+    let has_sources = !session.capsule_sources().is_empty();
+    let note = if has_sources {
+        "compiled package/external IR — source outside capsule"
+    } else {
+        "sealed binary IR — source omitted (--no-source)"
+    };
+    out.push_str(&format!("// Compiled IR Kernel Law ({note})\n"));
+    out.push_str(&format!(
+        "// mode: {} · budget: {} · worst_work: {} · entry: {} ops",
+        manifest.mode,
+        manifest.budget,
+        module.worst_work(),
+        module.entry.body.len(),
+    ));
+    if !module.functions.is_empty() {
+        out.push_str(&format!(" · helpers: {}", module.functions.len()));
+    }
+    if !module.structs.is_empty() {
+        out.push_str(&format!(" · structs: {}", module.structs.len()));
+    }
+    out.push('\n');
+
+    if let Some(trust) = session.capsule_trust() {
+        for proof in trust.proofs.iter().filter(|p| p.kernel_id == id_str) {
+            out.push_str(&format!("// proof [{}]: {}\n", proof.kind, proof.summary));
+        }
+    }
+
+    out.push_str(&format!("\nkernel {id_str} {{\n"));
+    let req = manifest.requires.to_string();
+    if !req.is_empty() {
+        let joined = req
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|t| !t.is_empty())
+            .map(|t| format!("{t};"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        out.push_str(&format!("    requires {{ {joined} }}\n"));
+    }
+    for port in &manifest.inputs {
+        let ty = fmt_ty(port.ty.to_string());
+        out.push_str(&format!("    input {}: {ty};\n", port.name));
+    }
+    for param in &manifest.params {
+        let ty = fmt_ty(param.ty.to_string());
+        out.push_str(&format!(
+            "    param {}: {ty} = {};\n",
+            param.name, param.default
+        ));
+    }
+    for port in &manifest.outputs {
+        let ty = fmt_ty(port.ty.to_string());
+        out.push_str(&format!("    output {}: {ty};\n", port.name));
+    }
+    if !manifest.memories.is_empty() {
+        out.push_str(&format!(
+            "    // memories: {}\n",
+            manifest.memories.join(", ")
+        ));
+    }
+    if !module.structs.is_empty() {
+        out.push_str("\n    // Struct layouts:\n");
+        for st in module.structs.iter().take(8) {
+            let fields = st
+                .fields
+                .iter()
+                .map(|f| format!("{}: {}", f.name, fmt_ty(f.ty.to_string())))
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.push_str(&format!("    //   struct {} {{ {fields} }}\n", st.name));
+        }
+        if module.structs.len() > 8 {
+            out.push_str(&format!(
+                "    //   ... +{} more structs\n",
+                module.structs.len() - 8
+            ));
+        }
+    }
+    if !module.functions.is_empty() {
+        out.push_str("\n    // Compiled helpers:\n");
+        for f in module.functions.iter().take(12) {
+            let args = f
+                .args
+                .iter()
+                .map(|a| fmt_ty(a.to_string()))
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.push_str(&format!(
+                "    //   fn {}({args})  [{} ops]\n",
+                f.name,
+                f.body.len()
+            ));
+        }
+        if module.functions.len() > 12 {
+            out.push_str(&format!(
+                "    //   ... +{} more helpers\n",
+                module.functions.len() - 12
+            ));
+        }
+    }
+    out.push_str(&format!(
+        "\n    // Validated IR body ({} mode, {} top-level ops",
+        manifest.mode,
+        module.entry.body.len()
+    ));
+    if module.merge.is_some() {
+        out.push_str(", +merge");
+    }
+    if module.init.is_some() {
+        out.push_str(", +init");
+    }
+    out.push_str(")\n}\n");
+    out
 }

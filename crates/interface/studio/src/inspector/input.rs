@@ -540,7 +540,7 @@ impl Inspector {
             }
             HitTarget::Tab(tab) => {
                 if tab == InspectorTab::Capsule && self.tab != InspectorTab::Capsule {
-                    self.capsule_cache = None;
+                    self.invalidate_disk_capsule_cache();
                 }
                 self.tab = tab;
                 self.search_match_idx = 0;

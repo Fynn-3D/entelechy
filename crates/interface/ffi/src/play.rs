@@ -493,6 +493,7 @@ pub unsafe extern "C" fn entelechy_play_frame(
             s.stage_badge_labels.clear();
             s.stage_badge_tick = None;
         }
+        s.sound_fresh = false;
         #[cfg(feature = "full")]
         let (studio_changed, studio_ui_only) = s.studio_prepare_frame(view);
         #[cfg(feature = "full")]
@@ -523,6 +524,7 @@ pub unsafe extern "C" fn entelechy_play_frame(
                 #[cfg(not(feature = "full"))]
                 let _ = eval_started;
                 s.shown = Some((shown.picture, shown.sound));
+                s.sound_fresh = shown.sound.is_some();
                 if let Some(look) = s.play.pointer_look(&mut s.session, &shown.report) {
                     s.pointer_look = Some(look);
                 }
@@ -840,6 +842,10 @@ pub unsafe extern "C" fn entelechy_play_sound(
     };
     guarded(&mut s, |s| {
         s.clear();
+        if !s.sound_fresh {
+            return 1;
+        }
+        s.sound_fresh = false;
         let Some((_, Some(sound))) = s.shown else {
             return 1;
         };

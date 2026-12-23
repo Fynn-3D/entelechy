@@ -449,14 +449,25 @@ impl Held {
         self.studio_sync_cursor();
 
         // Decoupled UI-priority presentation for heavy scenes (e.g. 89-node Megacity)
-        // so Nebula/Ring pan/zoom, splitter drags, and maximized CAPSULE/GRAPH tabs stay
+        // so Nebula/Ring pan/zoom, splitter/scrollbar drags, and CAPSULE/GRAPH tabs stay
         // butter-smooth on WebGPU even while heavy 3D frames run behind them.
+        //
+        // On single-threaded WASM (no separate OS SoundWorker), `s.play.frame()` also
+        // produces the scene's WebAudio blocks (`audio.paced@1` targets ~83–125 ms ahead).
+        // Therefore:
+        // - `max_occluded` only throttles when audio is inactive (matching native Player).
+        // - `gesture_ui_priority` / `interact_ui_priority` only insert fast UI-only frames
+        //   when WebAudio already holds >= 55 ms of real samples AND keep the gap under
+        //   32 ms so `audio.paced@1` smoothly stretches its block size with zero underrun.
         let now = clock();
         let since_eval = self
             .studio
             .last_eval_clock
             .map_or(f64::INFINITY, |t| now - t);
-        let max_occluded = self.studio.inspector.is_maximized()
+        let audio_active = raw_view.rate > 0.0;
+        let audio_cushioned = !audio_active || raw_view.queued >= (raw_view.rate * 0.055) as u32;
+        let max_occluded = !audio_active
+            && self.studio.inspector.is_maximized()
             && matches!(
                 self.studio.inspector.active_tab(),
                 InspectorTab::Graph | InspectorTab::Capsule
@@ -464,15 +475,19 @@ impl Held {
             && since_eval < 0.25;
         let node_count = self.session.graph().map_or(0, |g| g.nodes.len());
         let heavy_scene = node_count >= 24 || self.studio.frame_ms.is_some_and(|ms| ms > 6.0);
+        let gesture_window = if audio_active { 0.032 } else { 0.08 };
+        let interact_window = if audio_active { 0.030 } else { 0.05 };
         let gesture_ui_priority = heavy_scene
+            && audio_cushioned
             && (insp_changed || cmd_changed)
             && self.studio.inspector.is_ui_gesture_active()
-            && since_eval < 0.08;
+            && since_eval < gesture_window;
         let interact_ui_priority = heavy_scene
+            && audio_cushioned
             && insp_user_changed
             && self.studio.inspector.is_open()
             && !self.studio.inspector.is_param_scrubbing()
-            && since_eval < 0.05;
+            && since_eval < interact_window;
         let ui_only =
             self.shown.is_some() && (max_occluded || gesture_ui_priority || interact_ui_priority);
         (insp_changed || cmd_changed, ui_only)
