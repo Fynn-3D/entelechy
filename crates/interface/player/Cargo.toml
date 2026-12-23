@@ -22,6 +22,7 @@ doctest = false
 # exported native application.
 default = [
     "documents",
+    "studio",
     "jit",
     "gpu-all",
     "gamepad",
@@ -30,10 +31,15 @@ default = [
 ]
 documents = [
     "entelechy-session/documents",
+    "entelechy-studio?/documents",
     "dep:entelechy-protocol",
     "dep:serde_json",
     "dep:rfd",
 ]
+# Optional built-in Studio UI (`CAPSULE | GRAPH | DEBUG | SESSION`, node graph
+# canvas, command palette, and skins). Omitted from standalone `entelechy-runner`
+# and ultra-slim Player builds.
+studio = ["dep:entelechy-studio"]
 jit = ["entelechy-session/jit"]
 cpu = ["entelechy-session/cpu"]
 gpu-all = ["gpu-dx12", "gpu-vulkan", "gpu-metal"]
@@ -55,7 +61,7 @@ slim-windows-dx12 = ["cpu", "gpu-dx12"]
 [[bin]]
 name = "entelechy-player"
 path = "src/main.rs"
-required-features = ["documents"]
+required-features = ["documents", "studio"]
 
 [[bin]]
 name = "entelechy-runner"
@@ -63,6 +69,7 @@ path = "src/runner.rs"
 
 [dependencies]
 entelechy-session = { version = "0.2.0", path = "../../interface/session", default-features = false }
+entelechy-studio = { version = "0.2.0", path = "../../interface/studio", default-features = false, optional = true }
 entelechy-protocol = { version = "0.2.0", path = "../../interface/protocol", optional = true }
 entelechy-kernel = { version = "0.2.0", path = "../../core/kernel" }
 entelechy-gpu = { version = "0.2.0", path = "../../backends/gpu", default-features = false }

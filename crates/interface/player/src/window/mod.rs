@@ -2,11 +2,13 @@
 //! fallback + `cpal` audio + `gilrs` gamepads) for both `entelechy-player`
 //! and standalone exported applications (`entelechy-runner`).
 
+#[cfg(feature = "studio")]
 mod actions;
 mod audio_sync;
 mod events;
 mod frame;
 mod overlays;
+mod studio;
 
 use std::process::ExitCode;
 use std::sync::{Arc, OnceLock};
@@ -29,7 +31,8 @@ use crate::audio::Audio;
 use crate::gamepad::Gamepad;
 use crate::sound_worker::SoundWorker;
 
-use overlays::{CmdOverlayKey, InspectorOverlayKey, PenOverlayKey, StageOverlayKey};
+use overlays::{PenOverlayKey, StageOverlayKey};
+use studio::StudioSlot;
 
 /// The window `window()` reads before one opens, when none was asked for.
 pub const DEFAULT_WINDOW: (u32, u32) = (960, 540);
@@ -80,6 +83,9 @@ pub struct WindowConfig {
     pub pointer_mode: PointerMode,
     /// Whether opening the system audio output is permitted.
     pub audio_allowed: bool,
+    /// Whether the optional built-in Studio UI starts mounted (`false` in
+    /// standalone `entelechy-runner` and `--minimal` Player launches).
+    pub studio_mounted: bool,
 }
 
 /// Host callbacks differentiating the developer `entelechy-player` from a
@@ -176,6 +182,7 @@ pub trait WindowHooks: Sized {
     }
 
     /// Current live Creation Protocol / MCP server status for the Inspector.
+    #[cfg(feature = "studio")]
     fn protocol_status(&self) -> crate::inspector::ProtocolStatus {
         crate::inspector::ProtocolStatus::default()
     }
@@ -269,35 +276,18 @@ pub struct WindowRunner<H> {
     stage_badge_tick: Option<Instant>,
     /// Cached per-tile badge labels matching `stage_badge_tick`.
     stage_badge_labels: Vec<String>,
-    /// Interactive tmux/Vim-style command palette (`F1`, `Cmd/Ctrl+K`, `Cmd/Ctrl+P`).
-    cmd: crate::cmd::CommandPalette,
-    /// Collapsible right-docked Studio Inspector drawer (`F12`, `Cmd/Ctrl+\`).
-    pub inspector: crate::inspector::Inspector,
-    /// Cached single-universe command bar / toast overlay panel.
-    cmd_overlay: Option<(CmdOverlayKey, hud::Panel)>,
-    /// Cached Inspector collapsed pill or expanded right drawer panel.
-    inspector_overlay: Option<(InspectorOverlayKey, hud::Panel)>,
-    /// Monotonic revision bumped whenever `inspector_overlay` pixels change.
-    inspector_overlay_rev: u64,
-    /// Optional dirty row range `(y0, y1)` for the most recent `inspector_overlay`
-    /// update (populated by the 24 Hz living graph animation fast path).
-    inspector_dirty_rows: Option<(u32, u32)>,
+    /// Optional pluggable Studio UI slot (ZST when built without `studio`).
+    studio: StudioSlot,
     /// Cached fullscreen alpha-keyed Atom Pen + HUD + Inspector composite overlay for
     /// single-universe mode (allocated only when multiple overlays or pen strokes exist).
     pen_overlay: Option<(PenOverlayKey, hud::Panel)>,
     /// Monotonic revision bumped whenever `pen_overlay` pixels change.
     pen_overlay_rev: u64,
-    /// Smoothed frame time in milliseconds (updated at ~4 Hz for Inspector header).
-    inspector_frame_ms: Option<f32>,
-    /// Last time `inspector_frame_ms` was sampled.
-    inspector_ms_tick: Option<Instant>,
     /// Locked `(image_placement, output_size)` while actively dragging an Atom
     /// Pen stroke so strokes never jump across Multiverse tile boundaries.
     pen_drag: Option<(Placement, (u32, u32))>,
     /// Whether the OS crosshair cursor is currently applied for Atom Pen mode.
     pen_cursor_applied: bool,
-    /// Currently applied OS pointer cursor override for Inspector drag/resize handles.
-    inspector_cursor: crate::inspector::InspectorCursor,
     /// Frozen scene dimensions held while actively dragging a docked panel's
     /// resize edge so `domain = window()` GPU Fields do not reallocate mid-drag.
     frozen_resize_dims: Option<[f32; 2]>,
@@ -307,9 +297,6 @@ pub struct WindowRunner<H> {
     /// Smoothed wall-clock total frame cost including GPU `show()` present wait
     /// (captures Metal swapchain backpressure missed by CPU submit time alone).
     last_full_frame_ms: Option<f32>,
-    /// Last seen `inspector.revision()` to distinguish user UI interactions from
-    /// passive 24 Hz graph pulse ticks.
-    last_insp_user_rev: u64,
     /// Next scheduled periodic redraw deadline while the scene is resting so
     /// `about_to_wait` never spin-loops `window.request_redraw()` at 1,000+ FPS.
     next_resting_redraw: Option<Instant>,
@@ -367,23 +354,14 @@ impl<H: WindowHooks> WindowRunner<H> {
             stage_overlay_rev: 0,
             stage_badge_tick: None,
             stage_badge_labels: Vec::new(),
-            cmd: crate::cmd::CommandPalette::default(),
-            inspector: crate::inspector::Inspector::default(),
-            cmd_overlay: None,
-            inspector_overlay: None,
-            inspector_overlay_rev: 0,
-            inspector_dirty_rows: None,
+            studio: StudioSlot::new(config.studio_mounted),
             pen_overlay: None,
             pen_overlay_rev: 0,
-            inspector_frame_ms: None,
-            inspector_ms_tick: None,
             pen_drag: None,
             pen_cursor_applied: false,
-            inspector_cursor: crate::inspector::InspectorCursor::Default,
             frozen_resize_dims: None,
             last_game_eval: None,
             last_full_frame_ms: None,
-            last_insp_user_rev: 0,
             next_resting_redraw: None,
             last_present_error: None,
         }
@@ -405,27 +383,13 @@ impl<H: WindowHooks> WindowRunner<H> {
     /// window when Inspector is collapsed or floating, side/top pane when
     /// docked, empty `0x0` when Inspector is maximized).
     fn scene_viewport(&self, win_w: u32, win_h: u32, scale_px: u32) -> Placement {
-        if self.play.is_standalone() {
-            return Placement {
-                x: 0,
-                y: 0,
-                width: win_w,
-                height: win_h,
-            };
-        }
-        self.inspector.scene_viewport(win_w, win_h, scale_px)
+        self.studio
+            .scene_viewport(self.play.is_standalone(), win_w, win_h, scale_px)
     }
 
     fn stage_viewport(&self, win_w: u32, win_h: u32, scale_px: u32) -> Placement {
-        if self.play.is_standalone() {
-            return Placement {
-                x: 0,
-                y: 0,
-                width: win_w,
-                height: win_h,
-            };
-        }
-        self.inspector.stage_viewport(win_w, win_h, scale_px)
+        self.studio
+            .stage_viewport(self.play.is_standalone(), win_w, win_h, scale_px)
     }
 
     /// Current physical scene viewport dimensions, scale factor, and audio queue state.
@@ -499,13 +463,10 @@ impl<H: WindowHooks> WindowRunner<H> {
         self.stage_overlay = None;
         self.stage_badge_tick = None;
         self.stage_badge_labels.clear();
-        self.cmd_overlay = None;
-        self.inspector_overlay = None;
-        self.inspector_dirty_rows = None;
         self.frozen_resize_dims = None;
         self.last_game_eval = None;
         self.last_full_frame_ms = None;
-        self.inspector.on_scene_switch();
+        self.studio.on_scene_switch();
         self.pen_overlay = None;
         self.pen_drag = None;
         self.audio = None;
@@ -531,15 +492,16 @@ impl<H: WindowHooks> WindowRunner<H> {
             let _ = window.request_inner_size(LogicalSize::new(wanted.0, wanted.1));
         }
     }
+    #[cfg(feature = "studio")]
     fn sync_inspector_cursor(&mut self) {
-        if self.play.is_standalone() || self.play.pen_active() {
+        if !self.studio_active() || self.play.pen_active() {
             return;
         }
-        let want = self.inspector.cursor_hint();
-        if want == self.inspector_cursor {
+        let want = self.studio.inspector.cursor_hint();
+        if want == self.studio.cursor {
             return;
         }
-        self.inspector_cursor = want;
+        self.studio.cursor = want;
         let Some(window) = &self.window else {
             return;
         };
@@ -554,6 +516,9 @@ impl<H: WindowHooks> WindowRunner<H> {
         window.set_cursor(icon);
     }
 
+    #[cfg(not(feature = "studio"))]
+    fn sync_inspector_cursor(&mut self) {}
+
     fn wear(&mut self, event_loop: &ActiveEventLoop) {
         if !self.play.is_standalone() && self.play.pen_active() {
             if !self.pen_cursor_applied
@@ -566,7 +531,7 @@ impl<H: WindowHooks> WindowRunner<H> {
         }
         if self.pen_cursor_applied {
             self.pen_cursor_applied = false;
-            self.inspector_cursor = crate::inspector::InspectorCursor::Default;
+            self.studio.reset_cursor();
             if self.pointer_look.is_none()
                 && let Some(window) = &self.window
             {
@@ -574,7 +539,7 @@ impl<H: WindowHooks> WindowRunner<H> {
             }
         }
         self.sync_inspector_cursor();
-        if self.inspector_cursor != crate::inspector::InspectorCursor::Default {
+        if self.studio.cursor_is_custom(self.play.is_standalone()) {
             return;
         }
         let (Some(window), Some(look)) = (&self.window, self.pointer_look.take()) else {

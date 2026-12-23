@@ -2,6 +2,7 @@
 //! `ring`, `flow`, `seed`) paired with the Houdini-style contextual parameter
 //! pane (live scrubbers, vector chips, color swatches, inline numeric edit).
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use entelechy_kernel::Value;
@@ -10,12 +11,30 @@ use entelechy_session::play::hud;
 
 use crate::graph_canvas::{GraphLayoutMode, GraphNodeKind};
 
-use super::capsule_tab::render_code_viewport;
+use super::capsule_tab::{fnv_str, render_code_viewport};
 use super::helpers::{component_label, format_float, scalar_fill_ratio, vec_color_swatch};
 use super::{
     AI_TOUCH_FLASH, GraphPaneMode, HitTarget, Inspector, InspectorFrameInfo, Rect, ScrollKind,
     SplitterKind,
 };
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct KernelViewKey {
+    selected_id: Option<String>,
+    runtime_rev: u64,
+    history_rev: u64,
+    graph_ptr: usize,
+}
+
+#[derive(Debug)]
+pub(super) struct KernelViewCache {
+    key: KernelViewKey,
+    meta_line: String,
+    source: String,
+    content_hash: u64,
+    raw_lines: usize,
+    owner_item: Option<String>,
+}
 
 impl Inspector {
     #[allow(clippy::too_many_arguments)]
@@ -589,9 +608,7 @@ impl Inspector {
         );
 
         if self.graph_pane_mode == GraphPaneMode::Kernel {
-            let (meta_line, source_text, owner_item) =
-                resolve_selected_kernel(session, selected_detail.as_ref());
-            self.kernel_copy_cache = Some(source_text.clone());
+            let kview = self.ensure_kernel_view(session, selected_detail.as_ref());
             self.layout.param_total_count = 0;
             self.layout.visible_param_rows = 0;
 
@@ -612,7 +629,7 @@ impl Inspector {
                 HitTarget::CopySelectedKernel,
             );
             k_right = copy_x.saturating_sub(3 * s);
-            if let Some(rel) = owner_item {
+            if let Some(rel) = &kview.owner_item {
                 let open_w = (4 * cell_w + 8) * s;
                 let open_x = k_right.saturating_sub(open_w);
                 if open_x > pane_x + params_w + kernel_w + 6 * s {
@@ -627,16 +644,16 @@ impl Inspector {
                         "open",
                         s,
                         false,
-                        HitTarget::OpenCapsuleItem(rel),
+                        HitTarget::OpenCapsuleItem(rel.clone()),
                     );
                 }
             }
 
             list_y += hdr_h + 4 * s;
-            if !meta_line.is_empty() && list_y + 10 * s < pane_bottom {
+            if !kview.meta_line.is_empty() && list_y + 10 * s < pane_bottom {
                 hud::draw_text_argb(
                     panel,
-                    &meta_line,
+                    &kview.meta_line,
                     pane_x,
                     list_y,
                     s,
@@ -655,7 +672,9 @@ impl Inspector {
                 list_y,
                 pane_w,
                 code_h,
-                &source_text,
+                &kview.source,
+                kview.content_hash,
+                kview.raw_lines,
                 self.kernel_scroll,
                 true,
                 ScrollKind::GraphKernel,
@@ -1220,6 +1239,49 @@ impl Inspector {
                 },
             ));
         }
+    }
+    fn ensure_kernel_view(
+        &mut self,
+        session: &Session,
+        detail: Option<&crate::graph_canvas::GraphNodeDetail>,
+    ) -> Arc<KernelViewCache> {
+        #[cfg(feature = "documents")]
+        let history_rev = session.position().0;
+        #[cfg(not(feature = "documents"))]
+        let history_rev = 0;
+
+        let key = KernelViewKey {
+            selected_id: detail.map(|d| d.id.clone()),
+            runtime_rev: session.runtime().revision(),
+            history_rev,
+            graph_ptr: session
+                .graph()
+                .map_or(0, |g| std::ptr::from_ref(g) as usize),
+        };
+        if let Some(cached) = &self.kernel_view_cache
+            && cached.key == key
+        {
+            return Arc::clone(cached);
+        }
+        let (meta_line, source, owner_item) = resolve_selected_kernel(session, detail);
+        let content_hash = fnv_str(&source);
+        let raw_lines = source.lines().count().max(1);
+        let built = Arc::new(KernelViewCache {
+            key,
+            meta_line,
+            source,
+            content_hash,
+            raw_lines,
+            owner_item,
+        });
+        self.kernel_view_cache = Some(Arc::clone(&built));
+        built
+    }
+
+    /// Returns the currently displayed `GRAPH [kernel]` source directly from
+    /// the cache for clipboard copy without per-frame string cloning.
+    pub(super) fn selected_kernel_text(&self) -> Option<String> {
+        self.kernel_view_cache.as_ref().map(|v| v.source.clone())
     }
 }
 

@@ -497,6 +497,7 @@ pub fn used_documents(
     use std::collections::BTreeMap;
     struct Reach {
         visited: HashSet<OsString>,
+        done_uses: HashSet<(PathBuf, String)>,
         packages: BTreeMap<String, PathBuf>,
         out: Vec<PathBuf>,
     }
@@ -507,6 +508,10 @@ pub fn used_documents(
         reach: &mut Reach,
     ) -> Result<(), String> {
         for item in uses {
+            let use_key = (base.to_path_buf(), item.path.value.clone());
+            if reach.done_uses.contains(&use_key) {
+                continue;
+            }
             let path = base.join(&item.path.value);
             used_through_its_manifest(store, base, &path)?;
             for file in expand_use(store, &path, item.path.value.ends_with('/'))? {
@@ -525,11 +530,13 @@ pub fn used_documents(
                 gather(store, &dir, &document.uses, reach)?;
                 reach.out.push(file);
             }
+            reach.done_uses.insert(use_key);
         }
         Ok(())
     }
     let mut reach = Reach {
         visited: HashSet::new(),
+        done_uses: HashSet::new(),
         packages: BTreeMap::new(),
         out: Vec::new(),
     };

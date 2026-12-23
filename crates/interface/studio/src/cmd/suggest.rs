@@ -5,10 +5,9 @@ use std::collections::BTreeSet;
 use entelechy_kernel::Value;
 use entelechy_session::Session;
 
-use super::tools::{
-    collect_branch_rows, command_completion, describe_external_field, format_bytes,
-    is_zero_arg_command, tokenize,
-};
+use super::tools::{collect_branch_rows, command_completion, is_zero_arg_command, tokenize};
+#[cfg(feature = "documents")]
+use super::tools::{describe_external_field, format_bytes};
 use super::{COMMANDS, CommandPalette, CommandSuggestion, PaletteRow};
 
 impl CommandPalette {

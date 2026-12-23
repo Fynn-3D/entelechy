@@ -6,18 +6,32 @@
 //! (`DISK`) — alongside a line-numbered, syntax-tinted read-only X-Ray viewer
 //! with one-click clipboard copy.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::Arc;
 
 use entelechy_session::Session;
 use entelechy_session::play::hud;
 
-use crate::theme::ThemePalette;
+use crate::theme::{InspectorTheme, ThemePalette};
 
 use super::helpers::{fmt_bytes, wrap_text_cols};
 use super::{
     HitTarget, Inspector, InspectorFrameInfo, InspectorTab, Rect, ScrollKind, SplitterKind,
 };
+
+pub(super) fn fnv_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+pub(super) fn fnv_str(s: &str) -> u64 {
+    fnv_bytes(0xcbf2_9ce4_8422_2325u64, s.as_bytes())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum CapsuleGroup {
@@ -47,6 +61,8 @@ struct CapsuleEntry {
     hint: String,
     meta: String,
     content: String,
+    content_hash: u64,
+    raw_lines: usize,
     in_memory: bool,
     syntax: bool,
 }
@@ -57,7 +73,44 @@ enum TreeRow {
     Item(usize),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CapsuleCacheKey {
+    storage_mode: &'static str,
+    root_sig: u64,
+    history_rev: u64,
+    runtime_rev: u64,
+    graph_ptr: usize,
+    universe_sig: u64,
+    capsule_sig: u64,
+    overlay_sig: u64,
+}
+
+#[derive(Debug)]
+pub(super) struct CapsuleSnapshotCache {
+    key: CapsuleCacheKey,
+    mode: &'static str,
+    entries: Vec<CapsuleEntry>,
+    tree_rows: Vec<TreeRow>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CodeLayoutKey {
+    text_hash: u64,
+    text_len: usize,
+    text_cols: usize,
+    theme: InspectorTheme,
+    is_code: bool,
+}
+
+#[derive(Debug)]
+pub(super) struct CodeLayoutCache {
+    key: CodeLayoutKey,
+    digits: usize,
+    visual_lines: Vec<CodeVisualLine>,
+}
+
 /// Visual line prepared for the shared read-only code / capsule viewer.
+#[derive(Debug)]
 pub(super) struct CodeVisualLine {
     /// 1-based source line number for the first wrapped segment (`None` on continuations).
     pub(super) line_no: Option<usize>,
@@ -124,18 +177,30 @@ pub(super) fn build_code_visual_lines(
     pal: &ThemePalette,
     is_code: bool,
 ) -> (Vec<CodeVisualLine>, usize) {
-    let raw_lines: Vec<&str> = text.lines().collect();
-    let total_raw = raw_lines.len().max(1);
-    let num_digits = total_raw.to_string().len().max(2);
     let cols = content_cols.max(10);
-    let mut out = Vec::with_capacity(raw_lines.len());
-    for (idx, line) in raw_lines.iter().enumerate() {
+    let mut out = Vec::new();
+    let mut raw_count = 0usize;
+    for (idx, line) in text.lines().enumerate() {
+        raw_count = idx + 1;
         let color = syntax_line_color(line, pal, is_code);
-        let expanded = line.replace('\t', "    ");
+        let expanded: Cow<'_, str> = if line.contains('\t') {
+            Cow::Owned(line.replace('\t', "    "))
+        } else {
+            Cow::Borrowed(line)
+        };
         if expanded.is_empty() {
             out.push(CodeVisualLine {
                 line_no: Some(idx + 1),
                 text: String::new(),
+                color,
+            });
+            continue;
+        }
+        // Fast path for the common case: pure ASCII line that already fits in `cols`.
+        if expanded.is_ascii() && expanded.len() <= cols {
+            out.push(CodeVisualLine {
+                line_no: Some(idx + 1),
+                text: expanded.into_owned(),
                 color,
             });
             continue;
@@ -149,6 +214,7 @@ pub(super) fn build_code_visual_lines(
             });
         }
     }
+    let num_digits = raw_count.max(1).to_string().len().max(2);
     if out.is_empty() {
         out.push(CodeVisualLine {
             line_no: Some(1),
@@ -172,6 +238,8 @@ pub(super) fn render_code_viewport(
     w: u32,
     h: u32,
     text: &str,
+    content_hash: u64,
+    raw_lines: usize,
     scroll: usize,
     is_code: bool,
     scroll_kind: ScrollKind,
@@ -195,15 +263,15 @@ pub(super) fn render_code_viewport(
     let inner_h = h.saturating_sub(pad * 2);
     let visible = (inner_h / line_h).max(1) as usize;
 
-    let raw_count = text.lines().count().max(1);
-    let digits = raw_count.to_string().len().max(2);
-    let gutter_w = (digits as u32 + 1) * char_w + 4 * s;
+    let digits_est = raw_lines.max(1).to_string().len().max(2);
+    let gutter_w = (digits_est as u32 + 1) * char_w + 4 * s;
     let text_x = x + pad + gutter_w + 4 * s;
     let text_w = w.saturating_sub(pad + gutter_w + 4 * s + sb_reserve);
     let text_cols = (text_w / char_w).max(8) as usize;
 
-    let (visual_lines, _) = build_code_visual_lines(text, text_cols, pal, is_code);
-    let total = visual_lines.len();
+    let layout = inspector.ensure_code_layout(text, content_hash, text_cols, is_code);
+    let digits = layout.digits.max(digits_est);
+    let total = layout.visual_lines.len();
     let max_scroll = total.saturating_sub(visible);
     let start = scroll.min(max_scroll);
 
@@ -218,7 +286,13 @@ pub(super) fn render_code_viewport(
         pal.divider,
     );
 
-    for (i, vline) in visual_lines.iter().skip(start).take(visible).enumerate() {
+    for (i, vline) in layout
+        .visual_lines
+        .iter()
+        .skip(start)
+        .take(visible)
+        .enumerate()
+    {
         let ry = inner_y + i as u32 * line_h;
         if let Some(n) = vline.line_no {
             let num = format!("{n:>digits$}");
@@ -282,12 +356,262 @@ fn classify_entry(relative: &str, root_relative: &str) -> (CapsuleGroup, bool) {
     }
 }
 
+#[cfg(feature = "documents")]
 fn format_domain_short(domain: entelechy_kernel::Domain) -> String {
     match domain {
         entelechy_kernel::Domain::Rows(n) => format!("Rows({n})"),
         entelechy_kernel::Domain::Grid(width, height) => format!("Grid({width}x{height})"),
         entelechy_kernel::Domain::Volume(width, height, depth) => {
             format!("Volume({width}x{height}x{depth})")
+        }
+    }
+}
+
+fn make_entry(
+    relative: String,
+    group: CapsuleGroup,
+    hint: String,
+    meta: String,
+    content: String,
+    in_memory: bool,
+    syntax: bool,
+) -> CapsuleEntry {
+    let content_hash = fnv_str(&content);
+    let raw_lines = content.lines().count().max(1);
+    CapsuleEntry {
+        relative,
+        group,
+        hint,
+        meta,
+        content,
+        content_hash,
+        raw_lines,
+        in_memory,
+        syntax,
+    }
+}
+
+fn build_tree_rows(entries: &[CapsuleEntry]) -> Vec<TreeRow> {
+    let mut tree_rows: Vec<TreeRow> = Vec::new();
+    for group in [
+        CapsuleGroup::Scene,
+        CapsuleGroup::Kernels,
+        CapsuleGroup::Data,
+        CapsuleGroup::Replays,
+        CapsuleGroup::Assets,
+    ] {
+        let group_indices: Vec<usize> = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.group == group)
+            .map(|(i, _)| i)
+            .collect();
+        if !group_indices.is_empty() {
+            tree_rows.push(TreeRow::Header(group, group_indices.len()));
+            for idx in group_indices {
+                tree_rows.push(TreeRow::Item(idx));
+            }
+        }
+    }
+    tree_rows
+}
+
+fn capsule_cache_key(session: &Session, active_u: &str) -> CapsuleCacheKey {
+    #[cfg(feature = "documents")]
+    let storage_mode = session.storage_mode();
+    #[cfg(not(feature = "documents"))]
+    let storage_mode = "bundle";
+
+    #[cfg(feature = "documents")]
+    let root_sig = fnv_bytes(
+        0xcbf2_9ce4_8422_2325u64,
+        session.root().as_os_str().as_encoded_bytes(),
+    );
+    #[cfg(not(feature = "documents"))]
+    let root_sig = 0;
+
+    #[cfg(feature = "documents")]
+    let history_rev = session.position().0;
+    #[cfg(not(feature = "documents"))]
+    let history_rev = 0;
+
+    let runtime_rev = session.runtime().revision();
+    let graph_ptr = session
+        .graph()
+        .map_or(0, |g| std::ptr::from_ref(g) as usize);
+
+    let mut universe_sig = fnv_str(active_u);
+    if let Some((branch, uid, ir_hash, ..)) = session.multiverse_head() {
+        if let Some(b) = branch {
+            universe_sig = fnv_bytes(universe_sig ^ 0x1F, b.as_bytes());
+        }
+        universe_sig = fnv_bytes(universe_sig, &uid.0.to_le_bytes());
+        universe_sig = fnv_bytes(universe_sig, ir_hash.as_bytes());
+    }
+
+    let capsule_sig = session
+        .capsule_trust()
+        .map(|t| u64::from_le_bytes(t.world_hash[..8].try_into().unwrap_or([0; 8])))
+        .or_else(|| {
+            session
+                .forked_from()
+                .map(|h| u64::from_le_bytes(h[..8].try_into().unwrap_or([0; 8])) ^ 1)
+        })
+        .unwrap_or(0);
+
+    #[cfg(feature = "documents")]
+    let overlay_sig = session.overlay_stamp_signature();
+    #[cfg(not(feature = "documents"))]
+    let overlay_sig = 0;
+
+    CapsuleCacheKey {
+        storage_mode,
+        root_sig,
+        history_rev,
+        runtime_rev,
+        graph_ptr,
+        universe_sig,
+        capsule_sig,
+        overlay_sig,
+    }
+}
+
+fn format_capsule_manifest(trust: &entelechy_session::capsule::CapsuleTrust) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("# Sealed World Capsule · {}\n", trust.title));
+    out.push_str(&format!("uri:          ent://{}\n", trust.world_hash_hex()));
+    out.push_str(&format!("author:       {}\n", trust.author_fingerprint));
+    out.push_str(&format!("suite:        {}\n", trust.suite.name()));
+    if let Some(parent) = trust.parent_world_hash {
+        let hex: String = parent.iter().map(|b| format!("{b:02x}")).collect();
+        out.push_str(&format!("parent:       ent://{hex}\n"));
+    }
+    out.push_str(&format!(
+        "forkable:     {} ({} signed source files)\n",
+        trust.forkable, trust.source_count
+    ));
+    out.push_str(&format!("sandboxed:    {}\n", trust.sandboxed));
+    out.push_str(&format!("max-budget:   {}\n", trust.max_budget));
+    if !trust.capabilities.is_empty() {
+        out.push_str(&format!(
+            "capabilities: {}\n",
+            trust.capabilities.join(", ")
+        ));
+    }
+    if !trust.packages.is_empty() {
+        out.push_str(&format!("\n# Package Lineage ({})\n", trust.packages.len()));
+        for pkg in &trust.packages {
+            let auth = pkg
+                .author_fingerprint()
+                .map(|fp| format!(" · {fp}"))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "  {}@{}  {}{auth}\n",
+                pkg.name,
+                pkg.edition,
+                pkg.uri()
+            ));
+        }
+    }
+    if !trust.proofs.is_empty() {
+        out.push_str(&format!(
+            "\n# Compile-Time IR Proofs ({})\n",
+            trust.proofs.len()
+        ));
+        for p in &trust.proofs {
+            out.push_str(&format!("  {} [{}] {}\n", p.kernel_id, p.kind, p.summary));
+        }
+    }
+    if !trust.ir_hashes.is_empty() {
+        out.push_str(&format!(
+            "\n# Verified IR Modules ({})\n",
+            trust.ir_hashes.len()
+        ));
+        for (id, hash) in &trust.ir_hashes {
+            out.push_str(&format!("  {id}  #{}\n", hash.short()));
+        }
+    }
+    out
+}
+
+fn collect_sealed_capsule_entries(
+    session: &Session,
+    entries: &mut Vec<CapsuleEntry>,
+    seen: &mut BTreeSet<String>,
+) {
+    if let Some(trust) = session.capsule_trust() {
+        let manifest = format_capsule_manifest(trust);
+        let meta = format!(
+            "{} · {} IR · {} pkgs · {} proofs",
+            trust.author_fingerprint,
+            trust.ir_hashes.len(),
+            trust.packages.len(),
+            trust.proofs.len()
+        );
+        if seen.insert("capsule.manifest".to_owned()) {
+            entries.push(make_entry(
+                "capsule.manifest".to_owned(),
+                CapsuleGroup::Scene,
+                "PQ".to_owned(),
+                meta,
+                manifest,
+                false,
+                false,
+            ));
+        }
+    }
+
+    let sources = session.capsule_sources();
+    let root_rel = sources
+        .first()
+        .map(|(r, _)| r.as_str())
+        .unwrap_or("scene.esn");
+    for (rel, text) in sources {
+        if !seen.insert(rel.clone()) {
+            continue;
+        }
+        let (group, syntax) = classify_entry(rel, root_rel);
+        let lines = text.lines().count();
+        let bytes = text.len() as u64;
+        entries.push(make_entry(
+            rel.clone(),
+            group,
+            format!("{lines}L"),
+            format!("{lines} lines · {} · signed", fmt_bytes(bytes)),
+            text.clone(),
+            false,
+            syntax,
+        ));
+    }
+
+    if sources.is_empty() {
+        for version in session.runtime().kernels() {
+            if version.native().is_some() {
+                continue;
+            }
+            let id = version.id().to_string();
+            let src = version.source();
+            if src.is_empty() {
+                continue;
+            }
+            let rel = format!("kernels/{id}.ent");
+            if !seen.insert(rel.clone()) {
+                continue;
+            }
+            let lines = src.lines().count();
+            let hash = version
+                .semantic_hash()
+                .map(|h| format!(" · #{}", h.short()))
+                .unwrap_or_default();
+            entries.push(make_entry(
+                rel,
+                CapsuleGroup::Kernels,
+                format!("{lines}L"),
+                format!("g{}{hash} · {lines} lines", version.generation().0),
+                src.to_owned(),
+                true,
+                true,
+            ));
         }
     }
 }
@@ -309,15 +633,15 @@ fn collect_capsule_entries(session: &Session) -> (Vec<CapsuleEntry>, &'static st
             let (group, syntax) = classify_entry(&doc.relative, &snap.root_relative);
             let lines = doc.text.lines().count();
             let bytes = doc.text.len() as u64;
-            entries.push(CapsuleEntry {
-                relative: doc.relative.clone(),
+            entries.push(make_entry(
+                doc.relative.clone(),
                 group,
-                hint: format!("{lines}L"),
-                meta: format!("{lines} lines · {}", fmt_bytes(bytes)),
-                content: doc.text.clone(),
-                in_memory: mem_default || overlay_set.contains(doc.relative.as_str()),
+                format!("{lines}L"),
+                format!("{lines} lines · {}", fmt_bytes(bytes)),
+                doc.text.clone(),
+                mem_default || overlay_set.contains(doc.relative.as_str()),
                 syntax,
-            });
+            ));
         }
 
         for inp in &snap.editable_inputs {
@@ -326,15 +650,15 @@ fn collect_capsule_entries(session: &Session) -> (Vec<CapsuleEntry>, &'static st
             }
             let lines = inp.text.lines().count();
             let bytes = inp.text.len() as u64;
-            entries.push(CapsuleEntry {
-                relative: inp.relative.clone(),
-                group: CapsuleGroup::Data,
-                hint: format!("{lines}L"),
-                meta: format!("data · {lines} lines · {}", fmt_bytes(bytes)),
-                content: inp.text.clone(),
-                in_memory: mem_default || overlay_set.contains(inp.relative.as_str()),
-                syntax: false,
-            });
+            entries.push(make_entry(
+                inp.relative.clone(),
+                CapsuleGroup::Data,
+                format!("{lines}L"),
+                format!("data · {lines} lines · {}", fmt_bytes(bytes)),
+                inp.text.clone(),
+                mem_default || overlay_set.contains(inp.relative.as_str()),
+                false,
+            ));
         }
 
         for field in &snap.field_inputs {
@@ -342,15 +666,15 @@ fn collect_capsule_entries(session: &Session) -> (Vec<CapsuleEntry>, &'static st
                 continue;
             }
             let (hint, meta, body) = describe_field_entry(session, &field.name, &field.relative);
-            entries.push(CapsuleEntry {
-                relative: field.relative.clone(),
-                group: CapsuleGroup::Data,
+            entries.push(make_entry(
+                field.relative.clone(),
+                CapsuleGroup::Data,
                 hint,
                 meta,
-                content: body,
-                in_memory: mem_default || overlay_set.contains(field.relative.as_str()),
-                syntax: false,
-            });
+                body,
+                mem_default || overlay_set.contains(field.relative.as_str()),
+                false,
+            ));
         }
 
         // Include additional staged overlay files (e.g. freshly `:adopt`ed `.ent`
@@ -361,29 +685,29 @@ fn collect_capsule_entries(session: &Session) -> (Vec<CapsuleEntry>, &'static st
             }
             let (group, syntax) = classify_entry(rel, &snap.root_relative);
             if rel.to_ascii_lowercase().ends_with(".field") {
-                entries.push(CapsuleEntry {
-                    relative: rel.clone(),
-                    group: CapsuleGroup::Data,
-                    hint: ".field".to_owned(),
-                    meta: "Typed Field binary asset (in RAM overlay)".to_owned(),
-                    content: format!(
+                entries.push(make_entry(
+                    rel.clone(),
+                    CapsuleGroup::Data,
+                    ".field".to_owned(),
+                    "Typed Field binary asset (in RAM overlay)".to_owned(),
+                    format!(
                         "# Typed Field Asset (.field)\npath: {rel}\nstatus: staged in active universe RAM overlay\n\nBind in scene.esn with:\n  input my_field: Grid<Vec4> = \"{rel}\";\n"
                     ),
-                    in_memory: true,
-                    syntax: false,
-                });
+                    true,
+                    false,
+                ));
             } else if let Ok(text) = session.read_project_relative(rel) {
                 let lines = text.lines().count();
                 let bytes = text.len() as u64;
-                entries.push(CapsuleEntry {
-                    relative: rel.clone(),
+                entries.push(make_entry(
+                    rel.clone(),
                     group,
-                    hint: format!("{lines}L"),
-                    meta: format!("{lines} lines · {} · staged", fmt_bytes(bytes)),
-                    content: text,
-                    in_memory: true,
+                    format!("{lines}L"),
+                    format!("{lines} lines · {} · staged", fmt_bytes(bytes)),
+                    text,
+                    true,
                     syntax,
-                });
+                ));
             }
         }
 
@@ -391,44 +715,21 @@ fn collect_capsule_entries(session: &Session) -> (Vec<CapsuleEntry>, &'static st
             if !seen.insert(asset.clone()) {
                 continue;
             }
-            entries.push(CapsuleEntry {
-                relative: asset.clone(),
-                group: CapsuleGroup::Assets,
-                hint: "bin".to_owned(),
-                meta: "read-only capsule asset".to_owned(),
-                content: format!(
+            entries.push(make_entry(
+                asset.clone(),
+                CapsuleGroup::Assets,
+                "bin".to_owned(),
+                "read-only capsule asset".to_owned(),
+                format!(
                     "# Capsule Asset\npath: {asset}\nmode: {mode}\n\nBinary / read-only asset referenced by the active world.\n"
                 ),
-                in_memory: false,
-                syntax: false,
-            });
+                false,
+                false,
+            ));
         }
     } else {
         // Fallback for sealed compiled `.entc` capsules / bundles without a document snapshot.
-        for version in session.runtime().kernels() {
-            if version.native().is_some() {
-                continue;
-            }
-            let id = version.id().to_string();
-            let src = version.source();
-            if src.is_empty() {
-                continue;
-            }
-            let lines = src.lines().count();
-            let hash = version
-                .semantic_hash()
-                .map(|h| format!(" · #{}", h.short()))
-                .unwrap_or_default();
-            entries.push(CapsuleEntry {
-                relative: format!("kernels/{id}.ent"),
-                group: CapsuleGroup::Kernels,
-                hint: format!("{lines}L"),
-                meta: format!("g{}{hash} · {lines} lines", version.generation().0),
-                content: src.to_owned(),
-                in_memory: true,
-                syntax: true,
-            });
-        }
+        collect_sealed_capsule_entries(session, &mut entries, &mut seen);
     }
 
     entries.sort_by(|a, b| {
@@ -442,27 +743,19 @@ fn collect_capsule_entries(session: &Session) -> (Vec<CapsuleEntry>, &'static st
 #[cfg(not(feature = "documents"))]
 fn collect_capsule_entries(session: &Session) -> (Vec<CapsuleEntry>, &'static str) {
     let mut entries = Vec::new();
-    for version in session.runtime().kernels() {
-        if version.native().is_some() {
-            continue;
-        }
-        let src = version.source();
-        if src.is_empty() {
-            continue;
-        }
-        let id = version.id().to_string();
-        let lines = src.lines().count();
-        entries.push(CapsuleEntry {
-            relative: format!("kernels/{id}.ent"),
-            group: CapsuleGroup::Kernels,
-            hint: format!("{lines}L"),
-            meta: format!("g{} · {lines} lines", version.generation().0),
-            content: src.to_owned(),
-            in_memory: true,
-            syntax: true,
-        });
-    }
-    (entries, "bundle")
+    let mut seen = BTreeSet::new();
+    collect_sealed_capsule_entries(session, &mut entries, &mut seen);
+    entries.sort_by(|a, b| {
+        a.group
+            .cmp(&b.group)
+            .then_with(|| a.relative.cmp(&b.relative))
+    });
+    let mode = if session.capsule_trust().is_some() {
+        "capsule"
+    } else {
+        "bundle"
+    };
+    (entries, mode)
 }
 
 #[cfg(feature = "documents")]
@@ -500,6 +793,85 @@ fn describe_field_entry(session: &Session, name: &str, relative: &str) -> (Strin
 }
 
 impl Inspector {
+    fn ensure_capsule_cache(
+        &mut self,
+        session: &Session,
+        active_u: &str,
+    ) -> Arc<CapsuleSnapshotCache> {
+        let key = capsule_cache_key(session, active_u);
+        if let Some(cached) = &self.capsule_cache
+            && cached.key == key
+        {
+            return Arc::clone(cached);
+        }
+        let (entries, mode) = collect_capsule_entries(session);
+        let tree_rows = build_tree_rows(&entries);
+        let snap = Arc::new(CapsuleSnapshotCache {
+            key,
+            mode,
+            entries,
+            tree_rows,
+        });
+        self.capsule_cache = Some(Arc::clone(&snap));
+        snap
+    }
+
+    fn ensure_code_layout(
+        &mut self,
+        text: &str,
+        content_hash: u64,
+        text_cols: usize,
+        is_code: bool,
+    ) -> Arc<CodeLayoutCache> {
+        let key = CodeLayoutKey {
+            text_hash: content_hash,
+            text_len: text.len(),
+            text_cols,
+            theme: self.theme,
+            is_code,
+        };
+        if let Some(cached) = &self.code_layout_cache
+            && cached.key == key
+        {
+            return Arc::clone(cached);
+        }
+        let pal = self.theme.palette();
+        let (visual_lines, digits) = build_code_visual_lines(text, text_cols, pal, is_code);
+        let built = Arc::new(CodeLayoutCache {
+            key,
+            digits,
+            visual_lines,
+        });
+        self.code_layout_cache = Some(Arc::clone(&built));
+        built
+    }
+
+    /// Returns the currently selected `CAPSULE` document text directly from the
+    /// snapshot cache for one-click clipboard copy without per-frame cloning.
+    pub(super) fn selected_capsule_text(&self) -> Option<String> {
+        let cache = self.capsule_cache.as_ref()?;
+        if cache.entries.is_empty() {
+            return None;
+        }
+        let idx = self
+            .selected_capsule_item
+            .as_deref()
+            .and_then(|wanted| {
+                cache
+                    .entries
+                    .iter()
+                    .position(|e| e.relative == wanted)
+                    .or_else(|| {
+                        cache
+                            .entries
+                            .iter()
+                            .position(|e| e.relative.ends_with(wanted))
+                    })
+            })
+            .unwrap_or(0);
+        Some(cache.entries[idx].content.clone())
+    }
+
     /// Opens the `CAPSULE` tab and focuses the specified relative capsule path.
     pub fn open_capsule_item(&mut self, relative: &str) {
         self.open = true;
@@ -507,6 +879,7 @@ impl Inspector {
         self.param_edit = None;
         self.scrub = None;
         self.cmd_focused = false;
+        self.capsule_cache = None;
         let clean = relative.trim().replace('\\', "/");
         if !clean.is_empty() {
             self.selected_capsule_item = Some(clean);
@@ -556,11 +929,13 @@ impl Inspector {
             self.capsule_view_scroll = 0;
         }
 
-        let (entries, mode) = collect_capsule_entries(session);
+        let cache = self.ensure_capsule_cache(session, &active_u);
+        let entries = &cache.entries;
+        let tree_rows = &cache.tree_rows;
+        let mode = cache.mode;
         self.capsule_count_cache = entries.len();
 
         if entries.is_empty() {
-            self.capsule_copy_cache = None;
             self.layout.capsule_tree_total = 0;
             self.layout.capsule_content_total = 0;
             hud::draw_text_argb(
@@ -586,33 +961,10 @@ impl Inspector {
                     .or_else(|| entries.iter().position(|e| e.relative.ends_with(wanted)))
             })
             .unwrap_or(0);
-        let sel_rel = entries[sel_idx].relative.clone();
-        if self.selected_capsule_item.as_deref() != Some(sel_rel.as_str()) {
-            self.selected_capsule_item = Some(sel_rel);
+        let sel_rel = entries[sel_idx].relative.as_str();
+        if self.selected_capsule_item.as_deref() != Some(sel_rel) {
+            self.selected_capsule_item = Some(sel_rel.to_owned());
             self.capsule_view_scroll = 0;
-        }
-
-        // Build grouped tree rows.
-        let mut tree_rows: Vec<TreeRow> = Vec::new();
-        for group in [
-            CapsuleGroup::Scene,
-            CapsuleGroup::Kernels,
-            CapsuleGroup::Data,
-            CapsuleGroup::Replays,
-            CapsuleGroup::Assets,
-        ] {
-            let group_indices: Vec<usize> = entries
-                .iter()
-                .enumerate()
-                .filter(|(_, e)| e.group == group)
-                .map(|(i, _)| i)
-                .collect();
-            if !group_indices.is_empty() {
-                tree_rows.push(TreeRow::Header(group, group_indices.len()));
-                for idx in group_indices {
-                    tree_rows.push(TreeRow::Item(idx));
-                }
-            }
         }
 
         let wide = width >= 480 * s;
@@ -835,7 +1187,6 @@ impl Inspector {
 
         // ---- 2. Right Read-Only X-Ray Viewer ----
         let entry = &entries[sel_idx];
-        self.capsule_copy_cache = Some(entry.content.clone());
 
         let copy_w = (4 * cell_w + 8) * s;
         let copy_x = view_x + view_w.saturating_sub(copy_w);
@@ -882,6 +1233,8 @@ impl Inspector {
             view_w,
             code_h,
             &entry.content,
+            entry.content_hash,
+            entry.raw_lines,
             self.capsule_view_scroll,
             entry.syntax,
             ScrollKind::CapsuleContent,

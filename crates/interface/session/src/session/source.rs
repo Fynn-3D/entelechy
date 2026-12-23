@@ -632,7 +632,13 @@ impl Session {
 
     /// The scene document's text as it stands in the store.
     pub fn scene_text(&self) -> std::io::Result<String> {
-        self.store().read_text(self.backing.docs().scene.root())
+        let Some(docs) = self.backing.try_docs() else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "bundled session has no scene document",
+            ));
+        };
+        self.store().read_text(docs.scene.root())
     }
 
     /// Whether the active scene root is held in memory (`Kept` / `Memory`)

@@ -14,7 +14,7 @@ mod graph_tab;
 mod helpers;
 mod input;
 mod keyboard;
-pub(crate) use keyboard::is_global_console_command;
+pub use keyboard::is_global_console_command;
 mod render;
 mod session_tab;
 #[cfg(test)]
@@ -22,10 +22,13 @@ mod tests;
 mod types;
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::graph_canvas::{GraphCanvas, GraphLayoutMode};
 pub use crate::theme::InspectorTheme;
+use capsule_tab::{CapsuleSnapshotCache, CodeLayoutCache};
+use graph_tab::KernelViewCache;
 use types::{
     ConsoleLine, GraphDrag, HitTarget, InspectorLayout, PanelDrag, PanelResize, ParamInlineEdit,
     Rect, ResizeEdge, ScrollKind, ScrollbarDrag, ScrollbarMetrics, ScrubDrag, SplitterDrag,
@@ -45,7 +48,7 @@ const GRAPH_WHEEL_COOLDOWN: Duration = Duration::from_millis(120);
 const PEN_SWATCH_RGB: [u32; 4] = [0x00FF_4B5C, 0x00FF_B000, 0x0038_D8FF, 0x003F_E08A];
 
 /// Interactive collapsible, draggable, and multi-dockable Studio Inspector
-/// owned by [`crate::window::WindowRunner`].
+/// owned by `WindowRunner`.
 #[derive(Debug)]
 pub struct Inspector {
     open: bool,
@@ -83,7 +86,7 @@ pub struct Inspector {
     graph_pane_mode: GraphPaneMode,
     param_scroll: usize,
     kernel_scroll: usize,
-    kernel_copy_cache: Option<String>,
+    kernel_view_cache: Option<Arc<KernelViewCache>>,
     scrub: Option<ScrubDrag>,
     param_edit: Option<ParamInlineEdit>,
     param_ai_touch: BTreeMap<String, Instant>,
@@ -92,7 +95,8 @@ pub struct Inspector {
     capsule_universe: Option<String>,
     capsule_tree_scroll: usize,
     capsule_view_scroll: usize,
-    capsule_copy_cache: Option<String>,
+    capsule_cache: Option<Arc<CapsuleSnapshotCache>>,
+    code_layout_cache: Option<Arc<CodeLayoutCache>>,
     capsule_count_cache: usize,
     // Debug tab state
     debug_preview_scroll: usize,
@@ -176,7 +180,7 @@ impl Default for Inspector {
             graph_pane_mode: GraphPaneMode::Params,
             param_scroll: 0,
             kernel_scroll: 0,
-            kernel_copy_cache: None,
+            kernel_view_cache: None,
             scrub: None,
             param_edit: None,
             param_ai_touch: BTreeMap::new(),
@@ -184,7 +188,8 @@ impl Default for Inspector {
             capsule_universe: None,
             capsule_tree_scroll: 0,
             capsule_view_scroll: 0,
-            capsule_copy_cache: None,
+            capsule_cache: None,
+            code_layout_cache: None,
             capsule_count_cache: 0,
             debug_preview_scroll: 0,
             debug_preview_images_only: false,
@@ -677,6 +682,9 @@ impl Inspector {
 
     /// Expands the Inspector drawer onto `tab`.
     pub fn open_tab(&mut self, tab: InspectorTab) {
+        if tab == InspectorTab::Capsule && (!self.open || self.tab != InspectorTab::Capsule) {
+            self.capsule_cache = None;
+        }
         self.open = true;
         self.tab = tab;
         self.param_edit = None;
@@ -749,12 +757,13 @@ impl Inspector {
     pub fn on_scene_switch(&mut self) {
         self.param_scroll = 0;
         self.kernel_scroll = 0;
-        self.kernel_copy_cache = None;
+        self.kernel_view_cache = None;
         self.selected_capsule_item = None;
         self.capsule_universe = None;
         self.capsule_tree_scroll = 0;
         self.capsule_view_scroll = 0;
-        self.capsule_copy_cache = None;
+        self.capsule_cache = None;
+        self.code_layout_cache = None;
         self.capsule_count_cache = 0;
         self.debug_preview_scroll = 0;
         self.scrub = None;

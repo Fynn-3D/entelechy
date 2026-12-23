@@ -10,7 +10,7 @@ use super::{ConsoleLineKind, Inspector, InspectorAction, MAX_CMD_HISTORY};
 
 /// Whether a `SESSION` console command operates across universes/globally so
 /// its echo and output stay visible regardless of which universe is focused.
-pub(crate) fn is_global_console_command(raw: &str) -> bool {
+pub fn is_global_console_command(raw: &str) -> bool {
     let trimmed = raw.trim().trim_start_matches(':').trim();
     if trimmed.starts_with('{') {
         return false;

@@ -2351,3 +2351,256 @@ output result <- glow.result;
     }
     assert!((insp.capsule_split_ratio - 0.31).abs() < 1e-4);
 }
+
+#[test]
+fn capsule_caches_snapshot_and_code_layout_across_scrolls_and_invalidates_on_edit() {
+    use entelechy_session::Store;
+
+    let mem = Arc::new(entelechy_session::Memory::default());
+    let root = PathBuf::from("/virtual/capsule_perf/scene.esn");
+    let mut big_kernel = String::from(
+        "kernel perf.big@1 {\n\
+         requires { field.write; }\n\
+         param gain: Float = 1.0;\n\
+         output out: Image;\n\
+         compute {\n\
+             let acc = gain;\n",
+    );
+    for i in 0..1100 {
+        big_kernel.push_str(&format!(
+            "        // comment line {i:04}: steady-state layout test\n"
+        ));
+    }
+    big_kernel.push_str("        return vec4(acc, acc, acc, 1.0);\n    }\n}\n");
+
+    let big_path = PathBuf::from("/virtual/capsule_perf/kernels/big.ent");
+    mem.write(&big_path, big_kernel.as_bytes()).unwrap();
+    for i in 0..8 {
+        let p = PathBuf::from(format!("/virtual/capsule_perf/kernels/extra_{i}.ent"));
+        let src = format!(
+            "kernel perf.extra_{i}@1 {{\n\
+             requires {{ field.write; }}\n\
+             output out: Image;\n\
+             compute {{ return vec4(0.1, 0.2, 0.3, 1.0); }}\n\
+             }}\n"
+        );
+        mem.write(&p, src.as_bytes()).unwrap();
+    }
+    mem.write(
+        &root,
+        b"use \"kernels/\";\n\
+          param gain: Float = 1.0;\n\
+          node n: perf.big@1 { domain = vec2(4, 4); gain = gain; }\n\
+          output main <- n.out;\n",
+    )
+    .unwrap();
+
+    let runtime = Session::runtime_for("cpu", Default::default()).unwrap();
+    let mut session = Session::open_in(mem.clone(), &root, None, runtime);
+    let events = session.sync();
+    assert!(session.graph().is_some(), "perf scene failed: {events:?}");
+
+    let info = InspectorFrameInfo {
+        title: "capsule_perf".into(),
+        backend: "cpu".into(),
+        ..Default::default()
+    };
+    let mut insp = Inspector::default();
+    insp.open_capsule_item("kernels/big.ent");
+
+    let mut panel = hud::Panel::default();
+    insp.render_into_panel(&mut panel, &session, &info, 1280, 720, 2);
+
+    let snap_arc = Arc::clone(
+        insp.capsule_cache
+            .as_ref()
+            .expect("capsule cache populated"),
+    );
+    let layout_arc = Arc::clone(
+        insp.code_layout_cache
+            .as_ref()
+            .expect("code layout cache populated"),
+    );
+
+    let code_area = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| matches!(t, HitTarget::CapsuleContentArea).then_some(*r))
+        .expect("capsule code area hit rect");
+    let cx = (code_area.x + 20) as f64;
+    let cy = (code_area.y + 20) as f64;
+
+    // Scrolling up at top (scroll == 0) is a no-op and must not bump revision.
+    let rev_at_top = insp.revision();
+    let _ = insp.on_wheel(cx, cy, 1.0, false, &mut session);
+    assert_eq!(insp.revision(), rev_at_top);
+
+    // 40 scroll ticks must reuse both Arc caches without re-reading or re-wrapping.
+    let start = Instant::now();
+    for _ in 0..40 {
+        let _ = insp.on_wheel(cx, cy, -1.0, false, &mut session);
+        insp.render_into_panel(&mut panel, &session, &info, 1280, 720, 2);
+    }
+    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+    assert!(insp.capsule_view_scroll > 0, "wheel must advance scroll");
+    assert!(
+        Arc::ptr_eq(&snap_arc, insp.capsule_cache.as_ref().unwrap()),
+        "capsule snapshot cache must stay warm across scrolls (40 scrolls took {elapsed_ms:.2}ms)"
+    );
+    assert!(
+        Arc::ptr_eq(&layout_arc, insp.code_layout_cache.as_ref().unwrap()),
+        "code layout cache must stay warm across scrolls"
+    );
+
+    // Live edit + sync must invalidate both caches immediately so updated source shows.
+    let updated = big_kernel.replace("steady-state layout test", "live hot-reloaded text");
+    mem.write(&big_path, updated.as_bytes()).unwrap();
+    let _ = session.sync();
+    insp.render_into_panel(&mut panel, &session, &info, 1280, 720, 2);
+
+    let new_snap = insp.capsule_cache.as_ref().unwrap();
+    let new_layout = insp.code_layout_cache.as_ref().unwrap();
+    assert!(
+        !Arc::ptr_eq(&snap_arc, new_snap),
+        "capsule cache must invalidate after live edit + sync"
+    );
+    assert!(
+        !Arc::ptr_eq(&layout_arc, new_layout),
+        "code layout cache must invalidate after live edit + sync"
+    );
+    let copied = insp.selected_capsule_text().expect("selected capsule text");
+    assert!(
+        copied.contains("live hot-reloaded text"),
+        "capsule viewer must reflect live edited source immediately"
+    );
+}
+
+#[test]
+fn sealed_entc_capsule_and_ram_overlay_overwrite_close_the_capsule_loop() {
+    use super::GraphPaneMode;
+    use entelechy_session::Store;
+    use entelechy_session::capsule::SandboxPolicy;
+
+    // 1. Build a source session, pack both a forkable `.entc` and a `--no-source` `.entc`.
+    let mut src_session = make_param_session();
+    let kp = entelechy_session::pq::PqKeyPair::generate(entelechy_session::pq::SuiteId::MlDsa65)
+        .expect("generate PQ keypair");
+    let forkable_bytes = src_session
+        .pack_capsule(Some("sealed_demo"), None, true, true, Vec::new(), &kp)
+        .expect("pack forkable capsule")
+        .encode();
+    let no_src_bytes = src_session
+        .pack_capsule(Some("nosrc_demo"), None, false, true, Vec::new(), &kp)
+        .expect("pack no-source capsule")
+        .encode();
+
+    let info = InspectorFrameInfo {
+        title: "sealed_demo".into(),
+        backend: "cpu".into(),
+        ..Default::default()
+    };
+
+    // 2. Opening a forkable `.entc` in BundleOnly mode (Backing::Bundled) must NOT panic in
+    //    `CAPSULE` or `GRAPH [kernel]` and must expose both `capsule.manifest` and signed sources.
+    let loaded = Session::open_capsule(
+        &forkable_bytes,
+        "cpu",
+        entelechy_session::Limits::default(),
+        entelechy_session::Wait::blocking(),
+        false,
+        &SandboxPolicy::zero_trust(),
+    )
+    .expect("open forkable capsule as bundle");
+    let sealed_session = loaded.session;
+    assert_eq!(sealed_session.storage_mode(), "capsule");
+
+    let mut insp = Inspector::default();
+    insp.open_tab(InspectorTab::Capsule);
+    let _ = insp.render_panel(&sealed_session, &info, 1280, 720, 2);
+    assert!(
+        insp.layout
+            .hits
+            .iter()
+            .any(|(_, t)| matches!(t, HitTarget::SelectCapsuleItem(p) if p == "capsule.manifest")),
+        "sealed .entc must display capsule.manifest"
+    );
+    assert!(
+        insp.layout
+            .hits
+            .iter()
+            .any(|(_, t)| matches!(t, HitTarget::SelectCapsuleItem(p) if p == "scene.esn")),
+        "forkable sealed .entc must display signed scene.esn"
+    );
+    let manifest_txt = insp
+        .selected_capsule_text()
+        .expect("manifest selected by default");
+    assert!(manifest_txt.contains("Sealed World Capsule · sealed_demo"));
+    assert!(manifest_txt.contains("Verified IR Modules"));
+
+    // Switching to GRAPH [kernel] with no node selected on a bundled `.entc` must also not panic.
+    insp.open_tab(InspectorTab::Graph);
+    insp.set_graph_pane_mode(GraphPaneMode::Kernel);
+    let _ = insp.render_panel(&sealed_session, &info, 1280, 720, 2);
+
+    // 3. Opening a `--no-source` `.entc` must still show `capsule.manifest` (never empty/panic).
+    let loaded_nosrc = Session::open_capsule(
+        &no_src_bytes,
+        "cpu",
+        entelechy_session::Limits::default(),
+        entelechy_session::Wait::blocking(),
+        false,
+        &SandboxPolicy::zero_trust(),
+    )
+    .expect("open no-source capsule as bundle");
+    let mut insp_nosrc = Inspector::default();
+    insp_nosrc.open_tab(InspectorTab::Capsule);
+    let _ = insp_nosrc.render_panel(&loaded_nosrc.session, &info, 1280, 720, 2);
+    assert!(
+        insp_nosrc
+            .layout
+            .hits
+            .iter()
+            .any(|(_, t)| matches!(t, HitTarget::SelectCapsuleItem(p) if p == "capsule.manifest")),
+        "no-source sealed .entc must display capsule.manifest"
+    );
+
+    // 4. In-place RAM overlay overwrite (same filename, no `sync()`) must invalidate CAPSULE cache
+    //    immediately via `overlay_stamp_signature()`.
+    let base = Arc::new(entelechy_session::Memory::default());
+    let kept = Arc::new(entelechy_session::Kept::new(base));
+    let root = PathBuf::from("/virtual/overlay_in_place/scene.esn");
+    let note = PathBuf::from("/virtual/overlay_in_place/notes.txt");
+    kept.write(
+        &PathBuf::from("/virtual/overlay_in_place/kernels/k.ent"),
+        b"kernel ov.k@1 {\nrequires { field.write; }\noutput out: Image;\ncompute { return vec4(1.0, 0.0, 0.0, 1.0); }\n}\n",
+    )
+    .unwrap();
+    kept.write(
+        &root,
+        b"use \"kernels/k.ent\";\nnode n: ov.k@1 { domain = vec2(2, 2); }\noutput main <- n.out;\n",
+    )
+    .unwrap();
+    kept.write(&note, b"version-one").unwrap();
+
+    let runtime = Session::runtime_for("cpu", Default::default()).unwrap();
+    let mut ov_session = Session::open_in(kept.clone(), &root, None, runtime);
+    let _ = ov_session.sync();
+
+    let mut insp_ov = Inspector::default();
+    insp_ov.open_capsule_item("notes.txt");
+    let _ = insp_ov.render_panel(&ov_session, &info, 1280, 720, 2);
+    assert_eq!(
+        insp_ov.selected_capsule_text().as_deref(),
+        Some("version-one")
+    );
+
+    // Overwrite `notes.txt` in place in the RAM overlay without touching scene/runtime/sync.
+    kept.write(&note, b"version-two-live").unwrap();
+    let _ = insp_ov.render_panel(&ov_session, &info, 1280, 720, 2);
+    assert_eq!(
+        insp_ov.selected_capsule_text().as_deref(),
+        Some("version-two-live"),
+        "in-place RAM overlay overwrite must invalidate CAPSULE cache immediately"
+    );
+}

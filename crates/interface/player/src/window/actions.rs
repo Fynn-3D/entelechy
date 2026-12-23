@@ -24,7 +24,8 @@ impl<H: WindowHooks> WindowRunner<H> {
                 }
             }
         };
-        self.inspector
+        self.studio
+            .inspector
             .sync_mentions(self.play.attention().mentions());
         let msg = if cancelled.is_empty() {
             "no active @agent task to stop".to_owned()
@@ -37,10 +38,11 @@ impl<H: WindowHooks> WindowRunner<H> {
             format!("stopped {list}")
         };
         if from_console {
-            self.inspector
+            self.studio
+                .inspector
                 .push_console_line(ConsoleLineKind::Info, &msg);
         }
-        self.cmd.show_toast(msg, false);
+        self.studio.cmd.show_toast(msg, false);
         self.request_ui_redraw();
     }
 
@@ -87,17 +89,21 @@ impl<H: WindowHooks> WindowRunner<H> {
                 {
                     Ok(msg) => {
                         if from_console {
-                            self.inspector.push_console_line(ConsoleLineKind::Ok, &msg);
+                            self.studio
+                                .inspector
+                                .push_console_line(ConsoleLineKind::Ok, &msg);
                         }
-                        self.cmd.show_toast(msg, false);
+                        self.studio.cmd.show_toast(msg, false);
                         self.say();
                         self.request_ui_redraw();
                     }
                     Err(err) => {
                         if from_console {
-                            self.inspector.push_console_line(ConsoleLineKind::Err, &err);
+                            self.studio
+                                .inspector
+                                .push_console_line(ConsoleLineKind::Err, &err);
                         }
-                        self.cmd.show_toast(err, true);
+                        self.studio.cmd.show_toast(err, true);
                         self.say();
                         self.request_ui_redraw();
                     }
@@ -110,17 +116,21 @@ impl<H: WindowHooks> WindowRunner<H> {
                 {
                     Ok(msg) => {
                         if from_console {
-                            self.inspector.push_console_line(ConsoleLineKind::Ok, &msg);
+                            self.studio
+                                .inspector
+                                .push_console_line(ConsoleLineKind::Ok, &msg);
                         }
-                        self.cmd.show_toast(msg, false);
+                        self.studio.cmd.show_toast(msg, false);
                         self.update_title();
                         self.request_ui_redraw();
                     }
                     Err(err) => {
                         if from_console {
-                            self.inspector.push_console_line(ConsoleLineKind::Err, &err);
+                            self.studio
+                                .inspector
+                                .push_console_line(ConsoleLineKind::Err, &err);
                         }
-                        self.cmd.show_toast(err, true);
+                        self.studio.cmd.show_toast(err, true);
                         self.request_ui_redraw();
                     }
                 }
@@ -138,8 +148,12 @@ impl<H: WindowHooks> WindowRunner<H> {
                         .map(|s| s.id)
                         .collect()
                 };
-                self.play
-                    .set_selected_node(self.inspector.selected_graph_node().map(str::to_owned));
+                self.play.set_selected_node(
+                    self.studio
+                        .inspector
+                        .selected_graph_node()
+                        .map(str::to_owned),
+                );
                 let superseded = self
                     .play
                     .cancel_active_mentions_in_universe(Some(&mention.target), active_u.as_deref());
@@ -149,16 +163,18 @@ impl<H: WindowHooks> WindowRunner<H> {
                     stroke_ids,
                     active_u,
                 );
-                self.inspector
+                self.studio
+                    .inspector
                     .sync_mentions(self.play.attention().mentions());
                 if let Some(&prev_id) = superseded.last() {
-                    self.cmd.show_toast(
+                    self.studio.cmd.show_toast(
                         format!("interrupted #{prev_id} -> @{} #{}", mention.target, rec.id),
                         false,
                     );
                 }
                 if !from_console {
-                    self.inspector
+                    self.studio
+                        .inspector
                         .open_tab(crate::inspector::InspectorTab::Session);
                 }
                 let proto = self.hooks.protocol_status();
@@ -175,7 +191,8 @@ impl<H: WindowHooks> WindowRunner<H> {
                             rec.id
                         )
                     };
-                    self.inspector
+                    self.studio
+                        .inspector
                         .push_console_line(ConsoleLineKind::Info, hint);
                 }
                 self.request_ui_redraw();
@@ -187,16 +204,20 @@ impl<H: WindowHooks> WindowRunner<H> {
                 {
                     Ok(msg) => {
                         if from_console {
-                            self.inspector.push_console_line(ConsoleLineKind::Ok, &msg);
+                            self.studio
+                                .inspector
+                                .push_console_line(ConsoleLineKind::Ok, &msg);
                         }
-                        self.cmd.show_toast(msg, false);
+                        self.studio.cmd.show_toast(msg, false);
                         self.request_ui_redraw();
                     }
                     Err(err) => {
                         if from_console {
-                            self.inspector.push_console_line(ConsoleLineKind::Err, &err);
+                            self.studio
+                                .inspector
+                                .push_console_line(ConsoleLineKind::Err, &err);
                         }
-                        self.cmd.show_toast(err, true);
+                        self.studio.cmd.show_toast(err, true);
                         self.request_ui_redraw();
                     }
                 }
@@ -207,46 +228,52 @@ impl<H: WindowHooks> WindowRunner<H> {
             crate::cmd::CommandOutcome::Inspector(arg) => {
                 if let Some(raw) = arg {
                     if let Some(rel) = raw.strip_prefix("cap:") {
-                        self.inspector.open_capsule_item(rel);
+                        self.studio.inspector.open_capsule_item(rel);
                     } else if raw.eq_ignore_ascii_case("fit") {
-                        self.inspector
+                        self.studio
+                            .inspector
                             .open_tab(crate::inspector::InspectorTab::Graph);
-                        self.inspector.fit_graph();
+                        self.studio.inspector.fit_graph();
                     } else if raw.eq_ignore_ascii_case("kernel") || raw.eq_ignore_ascii_case("law")
                     {
-                        self.inspector
+                        self.studio
+                            .inspector
                             .open_tab(crate::inspector::InspectorTab::Graph);
-                        self.inspector
+                        self.studio
+                            .inspector
                             .set_graph_pane_mode(crate::inspector::GraphPaneMode::Kernel);
                     } else if raw.eq_ignore_ascii_case("toggle-params") {
-                        self.inspector
+                        self.studio
+                            .inspector
                             .open_tab(crate::inspector::InspectorTab::Graph);
-                        self.inspector.toggle_graph_params();
+                        self.studio.inspector.toggle_graph_params();
                     } else if raw.eq_ignore_ascii_case("max")
                         || raw.eq_ignore_ascii_case("maximize")
                         || raw.eq_ignore_ascii_case("full")
                     {
-                        self.inspector.toggle_maximize();
+                        self.studio.inspector.toggle_maximize();
                     } else if raw.eq_ignore_ascii_case("theme") || raw.eq_ignore_ascii_case("skin")
                     {
-                        let next = self.inspector.cycle_theme();
-                        self.cmd
+                        let next = self.studio.inspector.cycle_theme();
+                        self.studio
+                            .cmd
                             .show_toast(format!("theme: {}", next.label()), false);
                     } else if let Some(theme) = crate::theme::InspectorTheme::parse(&raw) {
-                        self.inspector.set_theme(theme);
-                        self.cmd
+                        self.studio.inspector.set_theme(theme);
+                        self.studio
+                            .cmd
                             .show_toast(format!("theme: {}", theme.label()), false);
                     } else if let Some(mode) = crate::graph_canvas::GraphLayoutMode::parse(&raw) {
-                        self.inspector.set_graph_mode(mode);
+                        self.studio.inspector.set_graph_mode(mode);
                     } else if let Some(dock) = crate::inspector::InspectorDock::parse(&raw) {
-                        self.inspector.set_dock(dock);
+                        self.studio.inspector.set_dock(dock);
                     } else if let Some(parsed) = crate::inspector::InspectorTab::parse(&raw) {
-                        self.inspector.open_tab(parsed);
+                        self.studio.inspector.open_tab(parsed);
                     } else {
-                        self.inspector.toggle();
+                        self.studio.inspector.toggle();
                     }
                 } else {
-                    self.inspector.toggle();
+                    self.studio.inspector.toggle();
                 }
                 self.request_ui_redraw();
             }
@@ -263,10 +290,11 @@ impl<H: WindowHooks> WindowRunner<H> {
                 ) {
                     Ok((op, ok, summary)) => {
                         let ms = started.elapsed().as_secs_f32() * 1000.0;
-                        self.inspector
+                        self.studio
+                            .inspector
                             .push_protocol_event(&op, "cmd", "", ok, &summary, ms);
                         if from_console {
-                            self.inspector.push_console_line(
+                            self.studio.inspector.push_console_line(
                                 if ok {
                                     ConsoleLineKind::Ok
                                 } else {
@@ -275,7 +303,7 @@ impl<H: WindowHooks> WindowRunner<H> {
                                 &summary,
                             );
                         } else {
-                            self.cmd.show_toast(summary, !ok);
+                            self.studio.cmd.show_toast(summary, !ok);
                         }
                         self.stop_sound_worker();
                         self.update_title();
@@ -283,9 +311,11 @@ impl<H: WindowHooks> WindowRunner<H> {
                     }
                     Err(err) => {
                         if from_console {
-                            self.inspector.push_console_line(ConsoleLineKind::Err, &err);
+                            self.studio
+                                .inspector
+                                .push_console_line(ConsoleLineKind::Err, &err);
                         } else {
-                            self.cmd.show_toast(err, true);
+                            self.studio.cmd.show_toast(err, true);
                         }
                         self.request_ui_redraw();
                     }
@@ -343,10 +373,10 @@ impl<H: WindowHooks> WindowRunner<H> {
                 let mut clip = SystemClipboard;
                 match clip.put(&cmd) {
                     Ok(()) => {
-                        self.cmd.show_toast(format!("copied: {cmd}"), false);
+                        self.studio.cmd.show_toast(format!("copied: {cmd}"), false);
                     }
                     Err(err) => {
-                        self.cmd.show_toast(err, true);
+                        self.studio.cmd.show_toast(err, true);
                     }
                 }
                 self.request_ui_redraw();
@@ -356,10 +386,10 @@ impl<H: WindowHooks> WindowRunner<H> {
                 let mut clip = SystemClipboard;
                 match clip.put(&text) {
                     Ok(()) => {
-                        self.cmd.show_toast("copied to clipboard", false);
+                        self.studio.cmd.show_toast("copied to clipboard", false);
                     }
                     Err(err) => {
-                        self.cmd.show_toast(err, true);
+                        self.studio.cmd.show_toast(err, true);
                     }
                 }
                 self.request_ui_redraw();
@@ -370,7 +400,8 @@ impl<H: WindowHooks> WindowRunner<H> {
                 true
             }
             InspectorAction::ParamsReset(count) => {
-                self.cmd
+                self.studio
+                    .cmd
                     .show_toast(format!("reset {count} param(s)"), false);
                 self.request_ui_redraw();
                 true
@@ -386,11 +417,12 @@ impl<H: WindowHooks> WindowRunner<H> {
                 } else {
                     self.active_universe_name()
                 };
-                let exec = self
-                    .cmd
-                    .execute_for_console(&line, &mut self.session, &mut self.play);
+                let exec =
+                    self.studio
+                        .cmd
+                        .execute_for_console(&line, &mut self.session, &mut self.play);
                 for (text, is_err) in exec.lines {
-                    self.inspector.push_console_line_in(
+                    self.studio.inspector.push_console_line_in(
                         if is_err {
                             ConsoleLineKind::Err
                         } else {

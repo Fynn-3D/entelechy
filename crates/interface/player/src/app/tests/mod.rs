@@ -348,3 +348,14 @@ fn parses_agent_flag_and_enables_serve() {
         Some("node bridges/ai/cli.mjs --watch --provider gemini")
     );
 }
+
+#[test]
+fn parses_minimal_and_studio_flags() {
+    let default_opts = parse(&[]).expect("default options");
+    assert!(!default_opts.minimal);
+    let min_opts = parse(&["--minimal".to_owned(), "--serve".to_owned()]).expect("--minimal");
+    assert!(min_opts.minimal);
+    assert!(min_opts.serve);
+    let studio_opts = parse(&["--minimal".to_owned(), "--studio".to_owned()]).expect("--studio");
+    assert!(!studio_opts.minimal);
+}

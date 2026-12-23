@@ -1,10 +1,14 @@
 //! Overlay dirty-key hashing and HUD / palette / inspector / pen panel builders.
 
 use entelechy_gpu::present::{Overlay, Reticle};
+#[cfg(feature = "studio")]
+use entelechy_session::play;
 use entelechy_session::play::hud;
-use entelechy_session::play::{self, Placement, Play, View};
+use entelechy_session::play::{Placement, Play, View};
 
-use super::{WindowHooks, WindowRunner, clock};
+#[cfg(feature = "studio")]
+use super::clock;
+use super::{WindowHooks, WindowRunner};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct StageOverlayKey {
@@ -20,6 +24,7 @@ pub(super) struct StageOverlayKey {
     pub(super) mark_label: Option<(i32, i32, u8, String)>,
 }
 
+#[cfg(feature = "studio")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct CmdOverlayKey {
     width: u32,
@@ -31,6 +36,7 @@ pub(super) struct CmdOverlayKey {
     total_branches: usize,
 }
 
+#[cfg(feature = "studio")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct InspectorStaticKey {
     width: u32,
@@ -60,6 +66,7 @@ struct InspectorStaticKey {
     capsule_sig: u64,
 }
 
+#[cfg(feature = "studio")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct InspectorOverlayKey {
     base: InspectorStaticKey,
@@ -67,6 +74,7 @@ pub(super) struct InspectorOverlayKey {
     graph_tick: u64,
 }
 
+#[cfg(feature = "studio")]
 #[inline]
 fn fnv_bytes(mut h: u64, bytes: &[u8]) -> u64 {
     for &b in bytes {
@@ -76,6 +84,7 @@ fn fnv_bytes(mut h: u64, bytes: &[u8]) -> u64 {
     h
 }
 
+#[cfg(feature = "studio")]
 #[inline]
 fn fnv_opt_str(s: Option<&str>) -> u64 {
     match s {
@@ -84,6 +93,7 @@ fn fnv_opt_str(s: Option<&str>) -> u64 {
     }
 }
 
+#[cfg(feature = "studio")]
 fn fnv_value(mut h: u64, v: &entelechy_kernel::Value) -> u64 {
     use entelechy_kernel::Value;
     match v {
@@ -170,10 +180,14 @@ pub(super) struct InspectorOverlayRef<'a> {
 }
 
 impl<H: WindowHooks> WindowRunner<H> {
+    #[cfg(feature = "studio")]
     pub(super) fn refresh_cmd_overlay(&mut self, view: View) -> bool {
-        self.cmd.tick_toast();
-        if !self.cmd.is_open() && self.cmd.active_toast().is_none() {
-            return self.cmd_overlay.take().is_some();
+        if !self.studio_active() {
+            return self.studio.cmd_overlay.take().is_some();
+        }
+        self.studio.cmd.tick_toast();
+        if !self.studio.cmd.is_open() && self.studio.cmd.active_toast().is_none() {
+            return self.studio.cmd_overlay.take().is_some();
         }
         let (win_w, win_h) = match &self.window {
             Some(window) => {
@@ -191,14 +205,19 @@ impl<H: WindowHooks> WindowRunner<H> {
             width: win_w,
             height: win_h,
             scale: scale_px,
-            cmd_rev: self.cmd.revision(),
+            cmd_rev: self.studio.cmd.revision(),
             focused_branch: st.focused_branch,
             stage_page: st.page,
             total_branches: st.total_branches,
         };
-        let needs_rebuild = self.cmd_overlay.as_ref().is_none_or(|(k, _)| *k != key);
+        let needs_rebuild = self
+            .studio
+            .cmd_overlay
+            .as_ref()
+            .is_none_or(|(k, _)| *k != key);
         if needs_rebuild {
-            self.cmd_overlay = self
+            self.studio.cmd_overlay = self
+                .studio
                 .cmd
                 .render_panel(&self.session, win_w, win_h, scale_px)
                 .map(|panel| (key, panel));
@@ -207,19 +226,34 @@ impl<H: WindowHooks> WindowRunner<H> {
         false
     }
 
+    #[cfg(not(feature = "studio"))]
+    pub(super) fn refresh_cmd_overlay(&mut self, _view: View) -> bool {
+        false
+    }
+
+    #[cfg(feature = "studio")]
     pub(super) fn refresh_inspector_overlay(&mut self, view: View) {
-        if self.play.is_standalone() {
-            self.inspector_overlay = None;
-            self.inspector_dirty_rows = None;
+        if !self.studio_active() {
+            self.studio.inspector_overlay = None;
+            self.studio.inspector_dirty_rows = None;
+            self.play.set_selected_node(None);
+            self.play.set_telemetry_active(&mut self.session, false);
             return;
         }
-        self.inspector.tick();
-        let selected_node = self.inspector.selected_graph_node().map(str::to_owned);
+        self.studio.inspector.tick();
+        let selected_node = self
+            .studio
+            .inspector
+            .selected_graph_node()
+            .map(str::to_owned);
         self.play.set_selected_node(selected_node.clone());
-        self.inspector
+        self.studio
+            .inspector
             .sync_mentions(self.play.attention().mentions());
-        self.play
-            .set_telemetry_active(&mut self.session, self.inspector.wants_debug_telemetry());
+        self.play.set_telemetry_active(
+            &mut self.session,
+            self.studio.inspector.wants_debug_telemetry(),
+        );
         let (win_w, win_h) = match &self.window {
             Some(window) => {
                 let s = window.inner_size();
@@ -236,7 +270,9 @@ impl<H: WindowHooks> WindowRunner<H> {
         let online_now = self.play.online_agents();
         proto.online_agents = online_now.iter().map(|a| a.name.clone()).collect();
         let active_u_now = self.active_universe_name();
-        self.inspector.set_session_universe(active_u_now.clone());
+        self.studio
+            .inspector
+            .set_session_universe(active_u_now.clone());
         let busy_rec = self
             .play
             .attention()
@@ -327,13 +363,13 @@ impl<H: WindowHooks> WindowRunner<H> {
                     .map(|h| u64::from_le_bytes(h[..8].try_into().unwrap_or([0; 8])) ^ 1)
             })
             .unwrap_or(0);
-        let ms_tenths = self.inspector_frame_ms.map(|m| (m * 10.0).round() as u32);
-        let debug_tick = if self.inspector.wants_debug_telemetry() {
+        let ms_tenths = self.studio.frame_ms.map(|m| (m * 10.0).round() as u32);
+        let debug_tick = if self.studio.inspector.wants_debug_telemetry() {
             (clock() * 4.0) as u64
         } else {
             0
         };
-        let graph_tick = if self.inspector.wants_graph_animation() && !self.play.paused() {
+        let graph_tick = if self.studio.inspector.wants_graph_animation() && !self.play.paused() {
             (clock() * 24.0) as u64
         } else {
             0
@@ -354,9 +390,9 @@ impl<H: WindowHooks> WindowRunner<H> {
                 width: win_w,
                 height: win_h,
                 scale: scale_px,
-                chrome_rev: self.inspector.chrome_revision(),
-                theme: self.inspector.theme(),
-                open: self.inspector.is_open(),
+                chrome_rev: self.studio.inspector.chrome_revision(),
+                theme: self.studio.inspector.theme(),
+                open: self.studio.inspector.is_open(),
                 paused: self.play.paused(),
                 serving: proto.serving,
                 listen_sig: fnv_opt_str(proto.listen_addr.as_deref()),
@@ -377,10 +413,11 @@ impl<H: WindowHooks> WindowRunner<H> {
                 overrides_sig,
                 capsule_sig,
             },
-            canvas_rev: self.inspector.canvas_revision(),
+            canvas_rev: self.studio.inspector.canvas_revision(),
             graph_tick,
         };
         if self
+            .studio
             .inspector_overlay
             .as_ref()
             .is_some_and(|(k, _)| *k == key)
@@ -396,22 +433,26 @@ impl<H: WindowHooks> WindowRunner<H> {
         // Fast-path 1 (24 Hz living dataflow tick): only `graph_tick` advanced;
         // update only the cached graph canvas animation layer in place with a
         // tight partial GPU row band.
-        if let Some((prev_key, panel)) = &mut self.inspector_overlay
+        if let Some((prev_key, panel)) = &mut self.studio.inspector_overlay
             && prev_key.base == key.base
             && prev_key.canvas_rev == key.canvas_rev
             && prev_key.graph_tick != key.graph_tick
-            && let Some(dirty) = self.inspector.render_graph_animation_only(panel, anim_time)
+            && let Some(dirty) = self
+                .studio
+                .inspector
+                .render_graph_animation_only(panel, anim_time)
         {
             *prev_key = key;
-            self.inspector_overlay_rev = self.inspector_overlay_rev.wrapping_add(1).max(1);
-            self.inspector_dirty_rows = Some(dirty);
+            self.studio.inspector_overlay_rev =
+                self.studio.inspector_overlay_rev.wrapping_add(1).max(1);
+            self.studio.inspector_dirty_rows = Some(dirty);
             return;
         }
 
         // Fast-path 2 (pure graph canvas interaction: pan, zoom, node drag, star hover):
         // outer chrome, tabs, splitter, and parameter pane are untouched; repaint
         // solely the graph canvas viewport in place and upload only its dirty rows.
-        if let Some((prev_key, panel)) = &mut self.inspector_overlay
+        if let Some((prev_key, panel)) = &mut self.studio.inspector_overlay
             && prev_key.base == key.base
             && prev_key.canvas_rev != key.canvas_rev
         {
@@ -422,12 +463,14 @@ impl<H: WindowHooks> WindowRunner<H> {
                 ..Default::default()
             };
             if let Some(dirty) =
-                self.inspector
+                self.studio
+                    .inspector
                     .render_graph_canvas_only(panel, &self.session, &info)
             {
                 *prev_key = key;
-                self.inspector_overlay_rev = self.inspector_overlay_rev.wrapping_add(1).max(1);
-                self.inspector_dirty_rows = Some(dirty);
+                self.studio.inspector_overlay_rev =
+                    self.studio.inspector_overlay_rev.wrapping_add(1).max(1);
+                self.studio.inspector_dirty_rows = Some(dirty);
                 return;
             }
         }
@@ -443,7 +486,7 @@ impl<H: WindowHooks> WindowRunner<H> {
         let info = crate::inspector::InspectorFrameInfo {
             title: scene_name,
             backend: self.hooks.backend_name().to_owned(),
-            frame_ms: self.inspector_frame_ms,
+            frame_ms: self.studio.frame_ms,
             paused: self.play.paused(),
             protocol: proto,
             stats: self.play.stats_snapshot(),
@@ -459,21 +502,32 @@ impl<H: WindowHooks> WindowRunner<H> {
             host_now,
         };
         let mut panel = self
+            .studio
             .inspector_overlay
             .take()
             .map(|(_, p)| p)
             .unwrap_or_default();
-        self.inspector
-            .render_into_panel(&mut panel, &self.session, &info, win_w, win_h, scale_px);
+        self.studio.inspector.render_into_panel(
+            &mut panel,
+            &self.session,
+            &info,
+            win_w,
+            win_h,
+            scale_px,
+        );
         if panel.width == 0 || panel.height == 0 {
-            self.inspector_overlay = None;
-            self.inspector_dirty_rows = None;
+            self.studio.inspector_overlay = None;
+            self.studio.inspector_dirty_rows = None;
         } else {
-            self.inspector_overlay_rev = self.inspector_overlay_rev.wrapping_add(1).max(1);
-            self.inspector_dirty_rows = None;
-            self.inspector_overlay = Some((key, panel));
+            self.studio.inspector_overlay_rev =
+                self.studio.inspector_overlay_rev.wrapping_add(1).max(1);
+            self.studio.inspector_dirty_rows = None;
+            self.studio.inspector_overlay = Some((key, panel));
         }
     }
+
+    #[cfg(not(feature = "studio"))]
+    pub(super) fn refresh_inspector_overlay(&mut self, _view: View) {}
 
     pub(super) fn active_universe_name(&self) -> Option<String> {
         self.session
@@ -520,9 +574,10 @@ impl<H: WindowHooks> WindowRunner<H> {
         let need_pen = self.play.pen_active()
             || self.play.attention().has_strokes_for(active_u.as_deref())
             || mark_label_sig.is_some();
-        let has_insp = self.inspector_overlay.is_some();
+        let standalone = self.play.is_standalone();
+        let has_insp = self.studio.inspector_panel(standalone).is_some();
         let has_hud = self.play.panel().is_some();
-        let has_cmd = self.cmd_overlay.is_some();
+        let has_cmd = self.studio.cmd_panel(standalone).is_some();
         // When only a single layer (e.g. Inspector pill/drawer alone) is visible,
         // skip the fullscreen composite buffer and upload only that compact panel!
         let need_composite = need_pen || (has_insp && (has_hud || has_cmd));
@@ -541,9 +596,9 @@ impl<H: WindowHooks> WindowRunner<H> {
             place,
             pen_rev: self.play.pen_revision(),
             universe: active_u.clone(),
-            cmd_rev: self.cmd.revision(),
+            cmd_rev: self.studio.cmd_rev(standalone),
             has_cmd,
-            insp_rev: self.inspector_overlay_rev,
+            insp_rev: self.studio.insp_rev(standalone),
             has_insp,
             hud_sig,
             mark_label: mark_label_sig,
@@ -624,10 +679,10 @@ impl<H: WindowHooks> WindowRunner<H> {
         if let Some(hud_panel) = self.play.panel() {
             hud::stamp_panel_keyed(&mut panel, hud_panel);
         }
-        if let Some((_, insp_panel)) = &self.inspector_overlay {
+        if let Some(insp_panel) = self.studio.inspector_panel(standalone) {
             hud::stamp_panel_alpha(&mut panel, insp_panel);
         }
-        if let Some((_, cmd_panel)) = &self.cmd_overlay {
+        if let Some(cmd_panel) = self.studio.cmd_panel(standalone) {
             hud::stamp_panel_keyed(&mut panel, cmd_panel);
         }
         self.pen_overlay_rev = self.pen_overlay_rev.wrapping_add(1).max(1);

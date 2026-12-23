@@ -14,7 +14,9 @@ use winit::keyboard::{Key, ModifiersState};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::window::{Window, WindowId};
 
-use super::{DEFAULT_WINDOW, PointerMode, SystemClipboard, WindowHooks, WindowRunner};
+#[cfg(feature = "studio")]
+use super::SystemClipboard;
+use super::{DEFAULT_WINDOW, PointerMode, WindowHooks, WindowRunner};
 
 impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
@@ -103,13 +105,14 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                     self.play.pen_move_at(pt);
                     return;
                 }
-                if !self.play.is_standalone()
+                #[cfg(feature = "studio")]
+                if self.studio_active()
                     && self.held.is_none()
-                    && !self.cmd.is_open()
+                    && !self.studio.cmd.is_open()
                     && self.pen_drag.is_none()
                 {
-                    let rev_before = self.inspector.revision();
-                    let action = self.inspector.on_cursor_moved(
+                    let rev_before = self.studio.inspector.revision();
+                    let action = self.studio.inspector.on_cursor_moved(
                         position.x,
                         position.y,
                         self.modifiers.shift_key(),
@@ -117,7 +120,7 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                     );
                     self.sync_inspector_cursor();
                     if action == crate::inspector::InspectorAction::Consumed
-                        && self.inspector.revision() == rev_before
+                        && self.studio.inspector.revision() == rev_before
                     {
                         return;
                     }
@@ -128,7 +131,7 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                 if self.held.is_none()
                     && self.pointer_mode != PointerMode::Lock
                     && !self.play.pen_active()
-                    && !self.cmd.is_open()
+                    && !self.studio.cmd_open(self.play.is_standalone())
                 {
                     self.play.pointer(position.x as f32, position.y as f32);
                 }
@@ -139,7 +142,7 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                     if self.pen_drag.take().is_some() {
                         let _ = self.play.pen_end();
                     }
-                    self.inspector.cancel_drags();
+                    self.studio.cancel_drags();
                     self.frozen_resize_dims = None;
                     self.swallowed_button = None;
                     self.let_go();
@@ -148,8 +151,9 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 let held = state == ElementState::Pressed;
-                if held && self.cmd.is_open() {
-                    self.cmd.close();
+                #[cfg(feature = "studio")]
+                if held && self.studio_active() && self.studio.cmd.is_open() {
+                    self.studio.cmd.close();
                     self.play.wake();
                     return;
                 }
@@ -157,9 +161,10 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                     let _ = self.play.pen_end();
                     return;
                 }
-                if !self.play.is_standalone() && self.held.is_none() && self.pen_drag.is_none() {
+                #[cfg(feature = "studio")]
+                if self.studio_active() && self.held.is_none() && self.pen_drag.is_none() {
                     let proto = self.hooks.protocol_status();
-                    let was_resizing = self.inspector.is_resizing_dock();
+                    let was_resizing = self.studio.inspector.is_resizing_dock();
                     let pre_resize_dims = if !was_resizing && held {
                         self.window.as_ref().map(|w| {
                             let s = w.inner_size();
@@ -179,7 +184,7 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                         MouseButton::Middle => crate::inspector::InspectorMouseButton::Middle,
                         _ => crate::inspector::InspectorMouseButton::Right,
                     };
-                    let action = self.inspector.on_mouse_button(
+                    let action = self.studio.inspector.on_mouse_button(
                         self.cursor.0,
                         self.cursor.1,
                         held,
@@ -187,7 +192,7 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                         &mut self.session,
                         &proto,
                     );
-                    if self.inspector.is_resizing_dock() {
+                    if self.studio.inspector.is_resizing_dock() {
                         if !was_resizing {
                             self.frozen_resize_dims = pre_resize_dims;
                         }
@@ -255,7 +260,7 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                         (MouseButton::Right, true) => {
                             let u = self.active_universe_name();
                             if self.play.pen_undo(u.as_deref()) {
-                                self.cmd.show_toast("pen: undone latest stroke", false);
+                                self.studio_toast("pen: undone latest stroke", false);
                             }
                         }
                         _ => {}
@@ -317,13 +322,14 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                if !self.cmd.is_open() {
+                if !self.studio.cmd_open(self.play.is_standalone()) {
                     let (x, y) = match delta {
                         MouseScrollDelta::LineDelta(x, y) => (x, y),
                         MouseScrollDelta::PixelDelta(p) => (p.x as f32 / 40.0, p.y as f32 / 40.0),
                     };
-                    if !self.play.is_standalone() && self.held.is_none() {
-                        let action = self.inspector.on_wheel(
+                    #[cfg(feature = "studio")]
+                    if self.studio_active() && self.held.is_none() {
+                        let action = self.studio.inspector.on_wheel(
                             self.cursor.0,
                             self.cursor.1,
                             y,
@@ -362,12 +368,18 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
             WindowEvent::Ime(Ime::Preedit(text, _)) => self.composing = !text.is_empty(),
             WindowEvent::Ime(Ime::Commit(text)) => {
                 self.composing = false;
-                if self.cmd.is_open() {
-                    self.cmd.insert_text(&text);
-                    self.play.wake();
-                } else if self.inspector.insert_ime_text(&text) {
-                    self.request_ui_redraw();
-                } else if !self.play.pen_active() {
+                #[cfg(feature = "studio")]
+                if self.studio_active() {
+                    if self.studio.cmd.is_open() {
+                        self.studio.cmd.insert_text(&text);
+                        self.play.wake();
+                        return;
+                    } else if self.studio.inspector.insert_ime_text(&text) {
+                        self.request_ui_redraw();
+                        return;
+                    }
+                }
+                if !self.play.pen_active() {
                     self.play.typed(&text);
                 }
             }
@@ -393,162 +405,187 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                     _ => None,
                 };
 
+                // Mount or unmount the entire Studio UI layer (`Shift+F12`),
+                // switching cleanly between pure minimal Player and Studio workbench.
+                #[cfg(feature = "studio")]
+                if !self.play.is_standalone()
+                    && down
+                    && !repeat
+                    && self.modifiers.shift_key()
+                    && key_name.as_deref() == Some("F12")
+                {
+                    let next = !self.studio.mounted;
+                    self.set_studio_mounted(next);
+                    if next {
+                        self.swallowed_button = None;
+                        self.let_go();
+                        self.play.release_all();
+                    }
+                    return;
+                }
+
                 // Toggle collapsible Studio Inspector drawer (`F12` or `Cmd/Ctrl+\`).
-                let is_inspector_toggle = !self.play.is_standalone()
-                    && down
-                    && !repeat
-                    && key_name
-                        .as_deref()
-                        .is_some_and(|n| n == "F12" || (shortcut && n == "\\"));
-                if is_inspector_toggle {
-                    if !self.inspector.is_open() {
-                        self.swallowed_button = None;
-                        self.let_go();
-                        self.play.release_all();
-                    }
-                    self.inspector.toggle();
-                    self.request_ui_redraw();
-                    return;
-                }
-
-                // Unified `F10`: open/toggle the upgraded `DEBUG` tab inside the Inspector
-                // (replacing the legacy top-left F10 text HUD).
-                let is_debug_toggle = !self.play.is_standalone()
-                    && down
-                    && !repeat
-                    && key_name.as_deref() == Some("F10");
-                if is_debug_toggle {
-                    if !self.inspector.is_open() {
-                        self.swallowed_button = None;
-                        self.let_go();
-                        self.play.release_all();
-                    }
-                    self.inspector
-                        .toggle_tab(crate::inspector::InspectorTab::Debug);
-                    self.request_ui_redraw();
-                    return;
-                }
-
-                // Unified `F1` / `Cmd/Ctrl+K` / `Cmd/Ctrl+P`: open/toggle the persistent `CMD`
-                // tab inside the Inspector with keyboard focused (replacing the separate F1 modal).
-                let is_cmd_toggle = !self.play.is_standalone()
-                    && down
-                    && !repeat
-                    && key_name.as_deref().is_some_and(|n| {
-                        n == "F1"
-                            || (shortcut
-                                && (n.eq_ignore_ascii_case("k") || n.eq_ignore_ascii_case("p")))
-                    });
-                if is_cmd_toggle {
-                    if self.cmd.is_open() {
-                        self.cmd.close();
-                    }
-                    if !self.inspector.is_open() {
-                        self.swallowed_button = None;
-                        self.let_go();
-                        self.play.release_all();
-                    }
-                    self.inspector
-                        .toggle_tab(crate::inspector::InspectorTab::Session);
-                    self.request_ui_redraw();
-                    return;
-                }
-
-                // While Command Palette is open, isolate all keyboard input exclusively to it.
-                if self.cmd.is_open() {
-                    if !down {
+                #[cfg(feature = "studio")]
+                {
+                    let is_inspector_toggle = self.studio_active()
+                        && down
+                        && !repeat
+                        && key_name
+                            .as_deref()
+                            .is_some_and(|n| n == "F12" || (shortcut && n == "\\"));
+                    if is_inspector_toggle {
+                        if !self.studio.inspector.is_open() {
+                            self.swallowed_button = None;
+                            self.let_go();
+                            self.play.release_all();
+                        }
+                        self.studio.inspector.toggle();
+                        self.request_ui_redraw();
                         return;
                     }
-                    let name = key_name.as_deref().unwrap_or("");
-                    match name {
-                        "Escape" => {
-                            self.cmd.close();
-                            self.play.wake();
+
+                    // Unified `F10`: open/toggle the upgraded `DEBUG` tab inside the Inspector
+                    // (replacing the legacy top-left F10 text HUD).
+                    let is_debug_toggle = self.studio_active()
+                        && down
+                        && !repeat
+                        && key_name.as_deref() == Some("F10");
+                    if is_debug_toggle {
+                        if !self.studio.inspector.is_open() {
+                            self.swallowed_button = None;
+                            self.let_go();
+                            self.play.release_all();
                         }
-                        "Enter" => {
-                            let outcome = self.cmd.submit(&mut self.session, &mut self.play);
-                            self.execute_command_outcome(outcome, false, event_loop);
+                        self.studio
+                            .inspector
+                            .toggle_tab(crate::inspector::InspectorTab::Debug);
+                        self.request_ui_redraw();
+                        return;
+                    }
+
+                    // Unified `F1` / `Cmd/Ctrl+K` / `Cmd/Ctrl+P`: open/toggle the persistent `CMD`
+                    // tab inside the Inspector with keyboard focused (replacing the separate F1 modal).
+                    let is_cmd_toggle = self.studio_active()
+                        && down
+                        && !repeat
+                        && key_name.as_deref().is_some_and(|n| {
+                            n == "F1"
+                                || (shortcut
+                                    && (n.eq_ignore_ascii_case("k") || n.eq_ignore_ascii_case("p")))
+                        });
+                    if is_cmd_toggle {
+                        if self.studio.cmd.is_open() {
+                            self.studio.cmd.close();
                         }
-                        "Tab" => {
-                            self.cmd.complete(&self.session);
-                            self.play.wake();
+                        if !self.studio.inspector.is_open() {
+                            self.swallowed_button = None;
+                            self.let_go();
+                            self.play.release_all();
                         }
-                        "Backspace" => {
-                            self.cmd.backspace();
-                            self.play.wake();
+                        self.studio
+                            .inspector
+                            .toggle_tab(crate::inspector::InspectorTab::Session);
+                        self.request_ui_redraw();
+                        return;
+                    }
+
+                    // While Command Palette is open, isolate all keyboard input exclusively to it.
+                    if self.studio_active() && self.studio.cmd.is_open() {
+                        if !down {
+                            return;
                         }
-                        "Delete" => {
-                            self.cmd.delete();
-                            self.play.wake();
-                        }
-                        "ArrowLeft" => {
-                            self.cmd.move_left();
-                            self.play.wake();
-                        }
-                        "ArrowRight" => {
-                            self.cmd.move_right();
-                            self.play.wake();
-                        }
-                        "Home" => {
-                            self.cmd.move_home();
-                            self.play.wake();
-                        }
-                        "End" => {
-                            self.cmd.move_end();
-                            self.play.wake();
-                        }
-                        "ArrowUp" => {
-                            self.cmd.move_up(&self.session);
-                            self.play.wake();
-                        }
-                        "ArrowDown" => {
-                            self.cmd.move_down(&self.session);
-                            self.play.wake();
-                        }
-                        _ if shortcut && name.eq_ignore_ascii_case("u") => {
-                            self.cmd.clear_input();
-                            self.play.wake();
-                        }
-                        _ if !shortcut && !self.composing => {
-                            if let Some(typed) = &text {
-                                self.cmd.insert_text(typed);
+                        let name = key_name.as_deref().unwrap_or("");
+                        match name {
+                            "Escape" => {
+                                self.studio.cmd.close();
                                 self.play.wake();
                             }
+                            "Enter" => {
+                                let outcome =
+                                    self.studio.cmd.submit(&mut self.session, &mut self.play);
+                                self.execute_command_outcome(outcome, false, event_loop);
+                            }
+                            "Tab" => {
+                                self.studio.cmd.complete(&self.session);
+                                self.play.wake();
+                            }
+                            "Backspace" => {
+                                self.studio.cmd.backspace();
+                                self.play.wake();
+                            }
+                            "Delete" => {
+                                self.studio.cmd.delete();
+                                self.play.wake();
+                            }
+                            "ArrowLeft" => {
+                                self.studio.cmd.move_left();
+                                self.play.wake();
+                            }
+                            "ArrowRight" => {
+                                self.studio.cmd.move_right();
+                                self.play.wake();
+                            }
+                            "Home" => {
+                                self.studio.cmd.move_home();
+                                self.play.wake();
+                            }
+                            "End" => {
+                                self.studio.cmd.move_end();
+                                self.play.wake();
+                            }
+                            "ArrowUp" => {
+                                self.studio.cmd.move_up(&self.session);
+                                self.play.wake();
+                            }
+                            "ArrowDown" => {
+                                self.studio.cmd.move_down(&self.session);
+                                self.play.wake();
+                            }
+                            _ if shortcut && name.eq_ignore_ascii_case("u") => {
+                                self.studio.cmd.clear_input();
+                                self.play.wake();
+                            }
+                            _ if !shortcut && !self.composing => {
+                                if let Some(typed) = &text {
+                                    self.studio.cmd.insert_text(typed);
+                                    self.play.wake();
+                                }
+                            }
+                            _ => {}
                         }
-                        _ => {}
-                    }
-                    return;
-                }
-
-                // While the Inspector owns keyboard focus (CMD console or inline param editor),
-                // route keystrokes exclusively to it so nothing leaks into the running scene.
-                if self.inspector.wants_keyboard() {
-                    if !down {
                         return;
                     }
-                    let name = key_name.as_deref().unwrap_or("");
-                    let paste = if shortcut && name.eq_ignore_ascii_case("v") {
-                        use entelechy_session::Clipboard;
-                        let mut clip = SystemClipboard;
-                        clip.text()
-                    } else {
-                        None
-                    };
-                    let typed = if self.composing {
-                        None
-                    } else {
-                        text.as_deref()
-                    };
-                    let action = self.inspector.on_key(
-                        name,
-                        typed,
-                        shortcut,
-                        &mut self.session,
-                        &self.cmd,
-                        paste,
-                    );
-                    let _ = self.handle_inspector_action(action, event_loop);
-                    return;
+
+                    // While the Inspector owns keyboard focus (CMD console or inline param editor),
+                    // route keystrokes exclusively to it so nothing leaks into the running scene.
+                    if self.studio_active() && self.studio.inspector.wants_keyboard() {
+                        if !down {
+                            return;
+                        }
+                        let name = key_name.as_deref().unwrap_or("");
+                        let paste = if shortcut && name.eq_ignore_ascii_case("v") {
+                            use entelechy_session::Clipboard;
+                            let mut clip = SystemClipboard;
+                            clip.text()
+                        } else {
+                            None
+                        };
+                        let typed = if self.composing {
+                            None
+                        } else {
+                            text.as_deref()
+                        };
+                        let action = self.studio.inspector.on_key(
+                            name,
+                            typed,
+                            shortcut,
+                            &mut self.session,
+                            &self.studio.cmd,
+                            paste,
+                        );
+                        let _ = self.handle_inspector_action(action, event_loop);
+                        return;
+                    }
                 }
 
                 // Native Atom Pen (`F4` toggle, `Shift+F4` quick clear).
@@ -569,7 +606,7 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                         } else {
                             format!("pen: cleared {cleared} stroke(s)")
                         };
-                        self.cmd.show_toast(msg, false);
+                        self.studio_toast(msg, false);
                     } else {
                         let on = self.play.toggle_pen();
                         self.pen_drag = None;
@@ -577,7 +614,7 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                             self.swallowed_button = None;
                             self.let_go();
                             self.play.release_all();
-                            self.cmd.show_toast(
+                            self.studio_toast(
                                 format!(
                                     "pen on · {} · drag circle · @ ask ai · c color · z undo · x clear · f4/esc exit",
                                     self.play.pen_color().as_str()
@@ -591,7 +628,7 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                             } else {
                                 "pen off".to_owned()
                             };
-                            self.cmd.show_toast(msg, false);
+                            self.studio_toast(msg, false);
                         }
                     }
                     self.play.wake();
@@ -626,15 +663,14 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                                     } else {
                                         "pen off".to_owned()
                                     };
-                                    self.cmd.show_toast(msg, false);
+                                    self.studio_toast(msg, false);
                                     self.play.wake();
                                 }
                                 "Backspace" | "Delete" => {
                                     let u = self.active_universe_name();
                                     let n = self.play.pen_clear(u.as_deref());
                                     self.pen_drag = None;
-                                    self.cmd
-                                        .show_toast(format!("pen: cleared {n} stroke(s)"), false);
+                                    self.studio_toast(format!("pen: cleared {n} stroke(s)"), false);
                                     self.play.wake();
                                 }
                                 _ if text.as_deref() == Some("@") => {
@@ -642,13 +678,16 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                                         let _ = self.play.pen_end();
                                     }
                                     self.play.set_pen_active(false);
-                                    self.inspector.focus_session_mention("@agent ");
+                                    #[cfg(feature = "studio")]
+                                    if self.studio_active() {
+                                        self.studio.inspector.focus_session_mention("@agent ");
+                                    }
                                     self.request_ui_redraw();
                                 }
                                 _ if name.eq_ignore_ascii_case("z") => {
                                     let u = self.active_universe_name();
                                     if self.play.pen_undo(u.as_deref()) {
-                                        self.cmd.show_toast("pen: undone latest stroke", false);
+                                        self.studio_toast("pen: undone latest stroke", false);
                                         self.play.wake();
                                     }
                                 }
@@ -656,14 +695,15 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                                     let u = self.active_universe_name();
                                     let n = self.play.pen_clear(u.as_deref());
                                     self.pen_drag = None;
-                                    self.cmd
-                                        .show_toast(format!("pen: cleared {n} stroke(s)"), false);
+                                    self.studio_toast(format!("pen: cleared {n} stroke(s)"), false);
                                     self.play.wake();
                                 }
                                 _ if name.eq_ignore_ascii_case("c") => {
                                     let col = self.play.cycle_pen_color();
-                                    self.cmd
-                                        .show_toast(format!("pen color: {}", col.as_str()), false);
+                                    self.studio_toast(
+                                        format!("pen color: {}", col.as_str()),
+                                        false,
+                                    );
                                     self.play.wake();
                                 }
                                 "1" | "2" | "3" | "4" => {
@@ -675,8 +715,10 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                                         _ => PenColor::Emerald,
                                     };
                                     self.play.set_pen_color(col);
-                                    self.cmd
-                                        .show_toast(format!("pen color: {}", col.as_str()), false);
+                                    self.studio_toast(
+                                        format!("pen color: {}", col.as_str()),
+                                        false,
+                                    );
                                     self.play.wake();
                                 }
                                 _ => {}
@@ -746,7 +788,7 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                             self.stop_sound_worker();
                             self.stage_badge_tick = None;
                             self.update_title();
-                            self.cmd.show_toast(
+                            self.studio_toast(
                                 format!(
                                     "page {}/{} · {} ({} dormant)",
                                     st.page + 1,
@@ -767,7 +809,7 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                             self.stop_sound_worker();
                             self.stage_badge_tick = None;
                             self.update_title();
-                            self.cmd.show_toast(
+                            self.studio_toast(
                                 format!(
                                     "page {}/{} · {} ({} dormant)",
                                     st.page + 1,
@@ -855,7 +897,7 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
             self.pace_resting_redraw(event_loop, Duration::from_millis(16));
             return;
         }
-        if self.play.resting() && !has_pad && !self.cmd.is_open() {
+        if self.play.resting() && !has_pad && !self.studio.cmd_open(self.play.is_standalone()) {
             let now_s = self.play.now();
             let mark_alive = self.play.attention().mark(now_s).is_some();
             let had_mark_label = self
@@ -866,7 +908,7 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                 self.pace_resting_redraw(event_loop, Duration::from_millis(16));
                 return;
             }
-            if self.inspector.wants_graph_animation() && !self.play.paused() {
+            if self.studio.wants_graph_animation(self.play.is_standalone()) && !self.play.paused() {
                 self.pace_resting_redraw(event_loop, Duration::from_millis(40));
                 return;
             }
@@ -882,8 +924,10 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                 self.pace_resting_redraw(event_loop, Duration::from_millis(200));
                 return;
             }
-            if self.cmd.tick_toast() || self.inspector.has_active_flash() {
-                if self.inspector.has_active_flash() {
+            if self.studio.tick_toast(self.play.is_standalone())
+                || self.studio.has_active_flash(self.play.is_standalone())
+            {
+                if self.studio.has_active_flash(self.play.is_standalone()) {
                     self.pace_resting_redraw(event_loop, Duration::from_millis(100));
                 } else {
                     self.next_resting_redraw = None;
@@ -893,8 +937,7 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                 }
                 return;
             }
-            if self.cmd_overlay.is_some() {
-                self.cmd_overlay = None;
+            if self.studio.clear_stale_cmd_overlay() {
                 self.next_resting_redraw = None;
                 if let Some(window) = &self.window {
                     window.request_redraw();

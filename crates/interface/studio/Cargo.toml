@@ -1,0 +1,29 @@
+[package]
+name = "entelechy-studio"
+description = "Hardware-independent Studio UI for Entelechy: CAPSULE, GRAPH, DEBUG, SESSION inspector, interactive node graph canvas, command palette, and skins"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.entelechy.run/en/"
+readme = "README.md"
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+# The crate has no doc tests, so `cargo test` skips the rustdoc pass.
+doctest = false
+
+[features]
+default = ["documents"]
+documents = ["entelechy-session/documents"]
+
+[dependencies]
+entelechy-session = { version = "0.2.0", path = "../session", default-features = false }
+entelechy-kernel = { version = "0.2.0", path = "../../core/kernel" }
+entelechy-graph = { version = "0.2.0", path = "../../core/graph", default-features = false }
+
+[lints]
+workspace = true

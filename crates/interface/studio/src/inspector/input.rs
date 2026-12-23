@@ -522,6 +522,9 @@ impl Inspector {
                 InspectorAction::Consumed
             }
             HitTarget::Tab(tab) => {
+                if tab == InspectorTab::Capsule && self.tab != InspectorTab::Capsule {
+                    self.capsule_cache = None;
+                }
                 self.tab = tab;
                 self.cmd_focused = tab == InspectorTab::Session;
                 self.bump();
@@ -536,7 +539,7 @@ impl Inspector {
                 }
                 InspectorAction::Consumed
             }
-            HitTarget::CopyCapsuleItem => match self.capsule_copy_cache.clone() {
+            HitTarget::CopyCapsuleItem => match self.selected_capsule_text() {
                 Some(text) => InspectorAction::CopyText(text),
                 None => InspectorAction::Consumed,
             },
@@ -547,7 +550,7 @@ impl Inspector {
                 self.set_graph_pane_mode(mode);
                 InspectorAction::Consumed
             }
-            HitTarget::CopySelectedKernel => match self.kernel_copy_cache.clone() {
+            HitTarget::CopySelectedKernel => match self.selected_kernel_text() {
                 Some(text) => InspectorAction::CopyText(text),
                 None => InspectorAction::Consumed,
             },
@@ -953,54 +956,70 @@ impl Inspector {
                             | HitTarget::Scrollbar(ScrollKind::CapsuleTree)
                     )
                 );
-                if on_tree {
+                let changed = if on_tree {
+                    let prev = self.capsule_tree_scroll;
                     let max_scroll = self
                         .layout
                         .capsule_tree_total
                         .saturating_sub(self.layout.capsule_tree_visible.max(1));
-                    if steps > 0 {
-                        self.capsule_tree_scroll = self.capsule_tree_scroll.saturating_sub(1);
+                    let next = if steps > 0 {
+                        prev.saturating_sub(1)
                     } else {
-                        self.capsule_tree_scroll = (self.capsule_tree_scroll + 1).min(max_scroll);
-                    }
+                        (prev + 1).min(max_scroll)
+                    };
+                    self.capsule_tree_scroll = next;
+                    next != prev
                 } else {
+                    let prev = self.capsule_view_scroll;
                     let max_scroll = self
                         .layout
                         .capsule_content_total
                         .saturating_sub(self.layout.capsule_content_visible.max(1));
-                    if steps > 0 {
-                        self.capsule_view_scroll = self.capsule_view_scroll.saturating_sub(3);
+                    let next = if steps > 0 {
+                        prev.saturating_sub(3)
                     } else {
-                        self.capsule_view_scroll = (self.capsule_view_scroll + 3).min(max_scroll);
-                    }
+                        (prev + 3).min(max_scroll)
+                    };
+                    self.capsule_view_scroll = next;
+                    next != prev
+                };
+                if changed {
+                    self.bump();
                 }
-                self.bump();
             }
             InspectorTab::Graph => {
-                if self.graph_pane_mode == GraphPaneMode::Kernel {
+                let changed = if self.graph_pane_mode == GraphPaneMode::Kernel {
+                    let prev = self.kernel_scroll;
                     let max_scroll = self
                         .layout
                         .graph_kernel_total
                         .saturating_sub(self.layout.graph_kernel_visible.max(1));
-                    if steps > 0 {
-                        self.kernel_scroll = self.kernel_scroll.saturating_sub(3);
+                    let next = if steps > 0 {
+                        prev.saturating_sub(3)
                     } else {
-                        self.kernel_scroll = (self.kernel_scroll + 3).min(max_scroll);
-                    }
+                        (prev + 3).min(max_scroll)
+                    };
+                    self.kernel_scroll = next;
+                    next != prev
                 } else {
+                    let prev = self.param_scroll;
                     let total = if self.layout.param_total_count > 0 {
                         self.layout.param_total_count
                     } else {
                         session.graph().map(|g| g.params.len()).unwrap_or(0)
                     };
                     let max_scroll = total.saturating_sub(self.layout.visible_param_rows.max(1));
-                    if steps > 0 {
-                        self.param_scroll = self.param_scroll.saturating_sub(1);
+                    let next = if steps > 0 {
+                        prev.saturating_sub(1)
                     } else {
-                        self.param_scroll = (self.param_scroll + 1).min(max_scroll);
-                    }
+                        (prev + 1).min(max_scroll)
+                    };
+                    self.param_scroll = next;
+                    next != prev
+                };
+                if changed {
+                    self.bump();
                 }
-                self.bump();
             }
             InspectorTab::Debug => {
                 let total = if self.layout.debug_preview_count > 0 {

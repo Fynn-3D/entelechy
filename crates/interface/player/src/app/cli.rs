@@ -102,6 +102,11 @@ usage:
       its evaluate observes that person's input. A browser's page connects
       from this machine; a page elsewhere only from an origin
       --allow-origin <origin> names (`null` for a page opened from a file).
+      --minimal starts as a pure minimal Player with the built-in Studio UI
+      unmounted (zero pill, zero drawer chrome, zero Studio key capture; press
+      Shift+F12 to mount or unmount Studio at any time, and --serve still
+      accepts external Studio / AI protocol clients). --studio explicitly mounts
+      Studio on startup (default).
       --agent <cmd> (or ENTELECHY_AGENT_CMD) starts a local resident AI worker
       connected to this Player's Creation Protocol listener (`ENTELECHY_LISTEN`)
       so `@agent <message>` prompts in `SESSION` receive live replies while
@@ -117,6 +122,7 @@ pub(crate) struct Options {
     pub(crate) agent: Option<String>,
     pub(crate) origins: Vec<String>,
     pub(crate) no_audio: bool,
+    pub(crate) minimal: bool,
     pub(crate) show_while_building: bool,
     pub(crate) replay: Option<entelechy_session::replay::Replay>,
     pub(crate) organ: Option<String>,
@@ -422,6 +428,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Options, String> {
         agent: None,
         origins: Vec::new(),
         no_audio: false,
+        minimal: false,
         show_while_building: false,
         replay: None,
         organ: None,
@@ -453,6 +460,8 @@ pub(crate) fn parse(args: &[String]) -> Result<Options, String> {
             }
             "--allow-origin" => options.origins.push(value("--allow-origin")?),
             "--no-audio" => options.no_audio = true,
+            "--minimal" => options.minimal = true,
+            "--studio" => options.minimal = false,
             "--show-while-building" => options.show_while_building = true,
             "--hold-pointer" => options.pointer_mode = PointerMode::Hold,
             "--lock-pointer" => options.pointer_mode = PointerMode::Lock,

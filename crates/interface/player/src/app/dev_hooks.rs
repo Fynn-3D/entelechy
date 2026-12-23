@@ -145,7 +145,7 @@ fn drain_protocol_taps(runner: &mut WindowRunner<DevHooks>) {
                         };
                     runner.hooks.protocol_taps[i].original_reply.send(line);
                     if !(silent_if_ok && ok) {
-                        runner.inspector.push_protocol_event_in(
+                        runner.inspector_mut().push_protocol_event_in(
                             op,
                             from,
                             detail,
@@ -157,10 +157,10 @@ fn drain_protocol_taps(runner: &mut WindowRunner<DevHooks>) {
                     }
                     if ok {
                         for name in touched {
-                            runner.inspector.mark_param_touched(name);
+                            runner.inspector_mut().mark_param_touched(name);
                         }
                         for kid in touched_kernels {
-                            runner.inspector.mark_kernel_touched(kid);
+                            runner.inspector_mut().mark_kernel_touched(kid);
                         }
                     }
                     if !(silent_if_ok && ok) {
@@ -445,7 +445,7 @@ impl WindowHooks for DevHooks {
                         opened
                             .reply
                             .send(entelechy_protocol::envelope(&opened.id, Ok(answer)));
-                        runner.inspector.push_protocol_event(
+                        runner.inspector_mut().push_protocol_event(
                             "open",
                             opened.from,
                             opened.requested,
@@ -462,7 +462,7 @@ impl WindowHooks for DevHooks {
                             &opened.id,
                             Err(json!({ "message": &why })),
                         ));
-                        runner.inspector.push_protocol_event(
+                        runner.inspector_mut().push_protocol_event(
                             "open",
                             opened.from,
                             opened.requested,
@@ -593,7 +593,7 @@ impl WindowHooks for DevHooks {
                     incoming
                         .reply
                         .send(entelechy_protocol::envelope(id, Err(error)));
-                    runner.inspector.push_protocol_event(
+                    runner.inspector_mut().push_protocol_event(
                         "open",
                         open_from,
                         "",
@@ -691,7 +691,7 @@ impl WindowHooks for DevHooks {
                             id,
                             Err(json!({ "message": &why })),
                         ));
-                        runner.inspector.push_protocol_event(
+                        runner.inspector_mut().push_protocol_event(
                             "open",
                             open_from,
                             requested,

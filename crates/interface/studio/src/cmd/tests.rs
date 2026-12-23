@@ -32,7 +32,7 @@ output result <- pic.result;
         simple.as_bytes(),
     )
     .unwrap();
-    let runtime = Session::runtime_for("jit", Default::default()).expect("jit runtime");
+    let runtime = Session::runtime_for("cpu", Default::default()).expect("cpu runtime");
     let mut session = Session::open_in(store, std::path::Path::new("scene.esn"), None, runtime);
     let events = session.sync();
     assert!(session.graph().is_some(), "test scene failed: {events:?}");

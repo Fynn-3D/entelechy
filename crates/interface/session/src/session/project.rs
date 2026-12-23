@@ -135,6 +135,38 @@ impl Session {
         out
     }
 
+    /// Cheap content-version signature across every entry currently written in
+    /// the topmost writable in-memory [`crate::Kept`] overlay (combining both
+    /// path and monotonic in-memory write generation so in-place overwrites
+    /// invalidate UI caches immediately with zero disk I/O). Returns `0` on
+    /// disk-only or bundled sessions.
+    pub fn overlay_stamp_signature(&self) -> u64 {
+        if self.backing.try_docs().is_none() {
+            return 0;
+        }
+        let store = self.store();
+        let Some(mut paths) = store.overlay_paths() else {
+            return 0;
+        };
+        paths.sort();
+        let mut hash = 0xcbf2_9ce4_8422_2325u64 ^ (paths.len() as u64);
+        for p in &paths {
+            for &b in p.as_os_str().as_encoded_bytes() {
+                hash ^= u64::from(b);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            hash ^= 0xFF;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            if let Some(gen_id) = store.stamp(p).and_then(|s| s.memory_write_gen()) {
+                for b in gen_id.to_le_bytes() {
+                    hash ^= u64::from(b);
+                    hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+                }
+            }
+        }
+        hash
+    }
+
     /// Returns the scene-relative document path (e.g. `"kernels/fx.ent"` or
     /// `"scene.esn"`) that owns published Kernel `id`, when the session is
     /// document-backed and the owner sits inside the project directory.
@@ -178,7 +210,9 @@ impl Session {
     /// has no) owning document — i.e., Kernels live-patched in memory via
     /// [`Session::publish_source`] / `publish`.
     pub fn in_memory_kernels(&self) -> Vec<crate::InMemoryKernel> {
-        let docs = self.backing.docs();
+        let Some(docs) = self.backing.try_docs() else {
+            return Vec::new();
+        };
         let store = self.store();
         let root = docs.scene.root();
         let dir = root.parent().unwrap_or_else(|| Path::new("."));
@@ -222,12 +256,37 @@ impl Session {
         &self,
         include_published: bool,
     ) -> Result<crate::ProjectSnapshot, String> {
-        let docs = self.backing.docs();
+        struct SyncGuard<'a>(&'a dyn Store);
+        impl Drop for SyncGuard<'_> {
+            fn drop(&mut self) {
+                self.0.sync_ends();
+            }
+        }
+
+        let Some(docs) = self.backing.try_docs() else {
+            return Err("bundled session has no editable project store".to_owned());
+        };
         let store = self.store();
+        store.sync_begins();
+        let _sync_guard = SyncGuard(store);
         let root = docs.scene.root();
         let root_canon = store.canonical(root).unwrap_or_else(|_| store.whole(root));
         let dir = root.parent().unwrap_or_else(|| Path::new("."));
         let home = store.canonical(dir).unwrap_or_else(|_| store.whole(dir));
+        let package_dirs: Vec<PathBuf> = store
+            .packages()
+            .iter()
+            .map(|p| store.canonical(p).unwrap_or_else(|_| store.whole(p)))
+            .collect();
+        let accept_composable = |path: &Path| -> Option<PathBuf> {
+            let whole = store.whole(path);
+            let landed = project_path_within(store, dir, &home, &package_dirs, &whole).ok()?;
+            if is_code_document(&landed) || self.is_declared_text_input(&landed) {
+                Some(landed)
+            } else {
+                None
+            }
+        };
         let root_relative = root_canon
             .strip_prefix(&home)
             .ok()
@@ -250,7 +309,7 @@ impl Session {
             .chain(docs.kernels.stamps())
             .chain(docs.scene.depends())
         {
-            if let Ok(landed) = self.composable(&store.whole(path)) {
+            if let Some(landed) = accept_composable(path) {
                 candidates.insert(landed);
             }
         }
@@ -258,7 +317,7 @@ impl Session {
             reached_documents(store, &root_canon, &scene_text, docs.scene.library())
         {
             for path in reached {
-                if let Ok(landed) = self.composable(&store.whole(&path)) {
+                if let Some(landed) = accept_composable(&path) {
                     candidates.insert(landed);
                 }
             }
@@ -281,7 +340,7 @@ impl Session {
                 if store.kind(&entry) != Some(entelechy_documents::store::Kind::File) {
                     continue;
                 }
-                let Ok(landed) = self.composable(&store.whole(&entry)) else {
+                let Some(landed) = accept_composable(&entry) else {
                     continue;
                 };
                 if memory_backed {
@@ -332,11 +391,6 @@ impl Session {
         });
 
         // Collect local data assets (inside `home`, outside package dirs).
-        let package_dirs: Vec<PathBuf> = store
-            .packages()
-            .iter()
-            .map(|p| store.canonical(p).unwrap_or_else(|_| store.whole(p)))
-            .collect();
         let files = docs.scene.files();
         let asset_paths = files
             .assets

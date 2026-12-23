@@ -383,7 +383,7 @@ struct PaletteRow {
     active: bool,
 }
 
-/// Interactive command-palette state owned by [`crate::window::WindowRunner`].
+/// Interactive command-palette state owned by `WindowRunner`.
 #[derive(Debug, Default)]
 pub struct CommandPalette {
     open: bool,

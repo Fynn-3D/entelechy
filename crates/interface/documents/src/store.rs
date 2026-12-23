@@ -30,6 +30,15 @@ impl Stamp {
         matches!(self.0, Seen::Memory(_))
     }
 
+    /// Monotonic in-memory write generation when this entry lives in (or is
+    /// overlaid by) a writable in-memory store (`Memory` / `Kept`).
+    pub fn memory_write_gen(&self) -> Option<u64> {
+        match self.0 {
+            Seen::Memory(g) | Seen::Overlaid(_, _, g) => Some(g),
+            Seen::Disk(_, _) => None,
+        }
+    }
+
     /// The file's length in bytes, where the stamp holds it (a file on
     /// disk's does).
     #[cfg(feature = "documents")]

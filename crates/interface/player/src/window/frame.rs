@@ -8,7 +8,7 @@ use entelechy_gpu::present::{Overlay, Reticle, Tile};
 use entelechy_session::play::hud;
 use entelechy_session::play::{self, Frame, Placement, View};
 
-use super::overlays::{InspectorOverlayRef, StageOverlayKey};
+use super::overlays::StageOverlayKey;
 use super::{WindowHooks, WindowRunner, clock, should_download_after_present_error};
 
 impl<H: WindowHooks> WindowRunner<H> {
@@ -23,12 +23,19 @@ impl<H: WindowHooks> WindowRunner<H> {
         }
         self.reconcile_audio_before_frame();
         let view = self.view();
+        let standalone = self.play.is_standalone();
         let cmd_changed = self.refresh_cmd_overlay(view);
-        let insp_rev_before = self.inspector_overlay_rev;
-        let insp_user_changed = self.inspector.revision() != self.last_insp_user_rev;
-        self.last_insp_user_rev = self.inspector.revision();
+        let insp_rev_before = self.studio.insp_rev(standalone);
+        #[cfg(feature = "studio")]
+        let insp_user_changed = if self.studio_active() {
+            let changed = self.studio.inspector.revision() != self.studio.last_user_rev;
+            self.studio.last_user_rev = self.studio.inspector.revision();
+            changed
+        } else {
+            false
+        };
         self.refresh_inspector_overlay(view);
-        let insp_changed = self.inspector_overlay_rev != insp_rev_before;
+        let insp_changed = self.studio.insp_rev(standalone) != insp_rev_before;
 
         // Decoupled UI-priority presentation for heavy live games:
         // 1. When maximized on GRAPH and the 3D viewport is 100% occluded (not
@@ -40,9 +47,15 @@ impl<H: WindowHooks> WindowRunner<H> {
         //    user UI clicks/hovers immediately on the cached GPU picture
         //    instead of blocking behind a heavy 3D GPU frame — while keeping
         //    live parameter scrubbing and idle playback 100% unthrottled.
-        if let Some(output) = self.last_output {
-            let max_graph_occluded = self.inspector.is_maximized()
-                && self.inspector.active_tab() == crate::inspector::InspectorTab::Graph
+        #[cfg(feature = "studio")]
+        if self.studio_active()
+            && let Some(output) = self.last_output
+        {
+            let max_graph_occluded = self.studio.inspector.is_maximized()
+                && matches!(
+                    self.studio.inspector.active_tab(),
+                    crate::inspector::InspectorTab::Graph | crate::inspector::InspectorTab::Capsule
+                )
                 && !self.play.replaying()
                 && !self.hooks.is_serving()
                 && self.audio.is_none()
@@ -52,19 +65,19 @@ impl<H: WindowHooks> WindowRunner<H> {
             let node_count = self.session.graph().map_or(0, |g| g.nodes.len());
             let gpu_ms = self.play.stats_snapshot().gpu_ms.unwrap_or(0.0) as f32;
             let heavy_scene = node_count >= 24
-                || self.inspector_frame_ms.is_some_and(|ms| ms > 4.0)
+                || self.studio.frame_ms.is_some_and(|ms| ms > 4.0)
                 || self.last_full_frame_ms.is_some_and(|ms| ms > 8.0)
                 || gpu_ms > 4.0;
             let gesture_ui_priority = heavy_scene
                 && (insp_changed || cmd_changed)
-                && self.inspector.is_ui_gesture_active()
+                && self.studio.inspector.is_ui_gesture_active()
                 && self
                     .last_game_eval
                     .is_some_and(|t| t.elapsed() < Duration::from_millis(75));
             let interact_ui_priority = heavy_scene
                 && insp_user_changed
-                && self.inspector.is_open()
-                && !self.inspector.is_param_scrubbing()
+                && self.studio.inspector.is_open()
+                && !self.studio.inspector.is_param_scrubbing()
                 && self
                     .last_game_eval
                     .is_some_and(|t| t.elapsed() < Duration::from_millis(50));
@@ -82,7 +95,8 @@ impl<H: WindowHooks> WindowRunner<H> {
         self.say();
         match frame {
             Frame::Wait => {
-                if self.last_output.is_some() && (insp_changed || cmd_changed || self.cmd.is_open())
+                if self.last_output.is_some()
+                    && (insp_changed || cmd_changed || self.studio.cmd_open(standalone))
                 {
                     if let Some(output) = self.last_output {
                         let (placement, _, _) = self.show(output);
@@ -102,22 +116,8 @@ impl<H: WindowHooks> WindowRunner<H> {
             }
             Frame::Shown(shown) => {
                 let elapsed_ms = eval_start.elapsed().as_secs_f32() * 1000.0;
-                let now = Instant::now();
-                self.last_game_eval = Some(now);
-                // Pace header ms badge updates to 1 Hz and freeze during active
-                // UI gestures so minor decimal jitter never busts the 24 Hz
-                // partial-row overlay upload cache.
-                if !self.inspector.is_ui_gesture_active()
-                    && self
-                        .inspector_ms_tick
-                        .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(1))
-                {
-                    self.inspector_ms_tick = Some(now);
-                    self.inspector_frame_ms = Some(match self.inspector_frame_ms {
-                        Some(prev) => prev * 0.65 + elapsed_ms * 0.35,
-                        None => elapsed_ms,
-                    });
-                }
+                self.last_game_eval = Some(Instant::now());
+                self.studio.record_frame_ms(standalone, elapsed_ms);
                 self.last_output = Some(shown.picture);
                 // Feed or synchronize audio before swapchain presentation so
                 // VSync or display waits never delay the sound ring.
@@ -284,7 +284,8 @@ impl<H: WindowHooks> WindowRunner<H> {
             }
         }
 
-        self.cmd.tick_toast();
+        let standalone = self.play.is_standalone();
+        self.studio.tick_toast(standalone);
         self.refresh_inspector_overlay(view);
         let stage_st = self.session.stage_status();
         let dormant_tag = if stage_st.dormant_count > 0 {
@@ -309,7 +310,7 @@ impl<H: WindowHooks> WindowRunner<H> {
             )
         };
         let scale_px = view.scale.round().max(1.0) as u32;
-        let cmd_rev = self.cmd.revision();
+        let cmd_rev = self.studio.cmd_rev(standalone);
         let pen_rev = self.play.pen_revision();
         let tile_img_info: Vec<(Placement, (u32, u32))> = stage_frame
             .tiles
@@ -374,8 +375,8 @@ impl<H: WindowHooks> WindowRunner<H> {
             footer: Some(footer.clone()),
             cmd_rev,
             pen_rev,
-            insp_rev: self.inspector_overlay_rev,
-            insp_open: self.inspector.is_open(),
+            insp_rev: self.studio.insp_rev(standalone),
+            insp_open: self.studio.insp_open(standalone),
             mark_label: stage_mark_sig,
         };
         let needs_rebuild = self
@@ -476,10 +477,10 @@ impl<H: WindowHooks> WindowRunner<H> {
                     hud::stamp_panel_keyed(&mut panel, &pill);
                 }
             }
-            if let Some((_, insp_panel)) = &self.inspector_overlay {
+            if let Some(insp_panel) = self.studio.inspector_panel(standalone) {
                 hud::stamp_panel_alpha(&mut panel, insp_panel);
             }
-            if let Some(cmd_panel) = self.cmd.render_panel(&self.session, win_w, win_h, scale_px) {
+            if let Some(cmd_panel) = self.studio_render_stage_cmd(win_w, win_h, scale_px) {
                 hud::stamp_panel_keyed(&mut panel, &cmd_panel);
             }
             self.stage_overlay = Some((overlay_key, panel));
@@ -658,14 +659,8 @@ impl<H: WindowHooks> WindowRunner<H> {
             let size = window.inner_size();
             let overlay = Self::overlay(
                 &self.play,
-                self.cmd_overlay.as_ref().map(|(_, p)| p),
-                self.inspector_overlay
-                    .as_ref()
-                    .map(|(_, panel)| InspectorOverlayRef {
-                        panel,
-                        rev: self.inspector_overlay_rev,
-                        dirty_rows: self.inspector_dirty_rows,
-                    }),
+                self.studio.cmd_panel(self.play.is_standalone()),
+                self.studio.inspector_ref(self.play.is_standalone()),
                 self.pen_overlay
                     .as_ref()
                     .map(|(_, p)| (p, self.pen_overlay_rev)),
@@ -702,14 +697,8 @@ impl<H: WindowHooks> WindowRunner<H> {
             let vp = vp_opt.unwrap_or_default();
             let overlay = Self::overlay(
                 &self.play,
-                self.cmd_overlay.as_ref().map(|(_, p)| p),
-                self.inspector_overlay
-                    .as_ref()
-                    .map(|(_, panel)| InspectorOverlayRef {
-                        panel,
-                        rev: self.inspector_overlay_rev,
-                        dirty_rows: self.inspector_dirty_rows,
-                    }),
+                self.studio.cmd_panel(self.play.is_standalone()),
+                self.studio.inspector_ref(self.play.is_standalone()),
                 self.pen_overlay
                     .as_ref()
                     .map(|(_, p)| (p, self.pen_overlay_rev)),
@@ -780,14 +769,8 @@ impl<H: WindowHooks> WindowRunner<H> {
             if let Some((device, width, height, encoding)) = self.session.on_device(output) {
                 let overlay = Self::overlay(
                     &self.play,
-                    self.cmd_overlay.as_ref().map(|(_, p)| p),
-                    self.inspector_overlay
-                        .as_ref()
-                        .map(|(_, panel)| InspectorOverlayRef {
-                            panel,
-                            rev: self.inspector_overlay_rev,
-                            dirty_rows: self.inspector_dirty_rows,
-                        }),
+                    self.studio.cmd_panel(self.play.is_standalone()),
+                    self.studio.inspector_ref(self.play.is_standalone()),
                     self.pen_overlay
                         .as_ref()
                         .map(|(_, p)| (p, self.pen_overlay_rev)),
@@ -849,14 +832,8 @@ impl<H: WindowHooks> WindowRunner<H> {
                 let display = self.display.as_ref().expect("checked");
                 let overlay = Self::overlay(
                     &self.play,
-                    self.cmd_overlay.as_ref().map(|(_, p)| p),
-                    self.inspector_overlay
-                        .as_ref()
-                        .map(|(_, panel)| InspectorOverlayRef {
-                            panel,
-                            rev: self.inspector_overlay_rev,
-                            dirty_rows: self.inspector_dirty_rows,
-                        }),
+                    self.studio.cmd_panel(self.play.is_standalone()),
+                    self.studio.inspector_ref(self.play.is_standalone()),
                     self.pen_overlay
                         .as_ref()
                         .map(|(_, p)| (p, self.pen_overlay_rev)),
@@ -875,14 +852,8 @@ impl<H: WindowHooks> WindowRunner<H> {
                     let display = self.display.as_ref().expect("checked");
                     let overlay = Self::overlay(
                         &self.play,
-                        self.cmd_overlay.as_ref().map(|(_, p)| p),
-                        self.inspector_overlay
-                            .as_ref()
-                            .map(|(_, panel)| InspectorOverlayRef {
-                                panel,
-                                rev: self.inspector_overlay_rev,
-                                dirty_rows: self.inspector_dirty_rows,
-                            }),
+                        self.studio.cmd_panel(self.play.is_standalone()),
+                        self.studio.inspector_ref(self.play.is_standalone()),
                         self.pen_overlay
                             .as_ref()
                             .map(|(_, p)| (p, self.pen_overlay_rev)),
@@ -921,14 +892,8 @@ impl<H: WindowHooks> WindowRunner<H> {
             let display = self.display.as_ref().expect("checked");
             let overlay = Self::overlay(
                 &self.play,
-                self.cmd_overlay.as_ref().map(|(_, p)| p),
-                self.inspector_overlay
-                    .as_ref()
-                    .map(|(_, panel)| InspectorOverlayRef {
-                        panel,
-                        rev: self.inspector_overlay_rev,
-                        dirty_rows: self.inspector_dirty_rows,
-                    }),
+                self.studio.cmd_panel(self.play.is_standalone()),
+                self.studio.inspector_ref(self.play.is_standalone()),
                 self.pen_overlay
                     .as_ref()
                     .map(|(_, p)| (p, self.pen_overlay_rev)),
@@ -1010,16 +975,16 @@ impl<H: WindowHooks> WindowRunner<H> {
         if let Some(mark) = self.play.active_reticle() {
             hud::stamp_reticle(mark, &mut buffer, size.width, size.height);
         }
+        let standalone = self.play.is_standalone();
         if let Some((_, pen_panel)) = &self.pen_overlay {
             hud::stamp_keyed(pen_panel, &mut buffer, size.width, size.height);
         } else if let Some(panel) = self
-            .cmd_overlay
-            .as_ref()
-            .map(|(_, p)| p)
+            .studio
+            .cmd_panel(standalone)
             .or_else(|| self.play.panel())
         {
             hud::stamp(panel, &mut buffer, size.width, size.height);
-        } else if let Some((_, insp_panel)) = &self.inspector_overlay {
+        } else if let Some(insp_panel) = self.studio.inspector_panel(standalone) {
             hud::stamp_keyed(insp_panel, &mut buffer, size.width, size.height);
         }
         let _ = buffer.present();

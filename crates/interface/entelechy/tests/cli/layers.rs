@@ -45,12 +45,13 @@ const YARDSTICKS: [&str; 3] = [
 ];
 
 /// Interface crates that take no external dependency.
-const PLAIN_INTERFACES: [&str; 5] = [
+const PLAIN_INTERFACES: [&str; 6] = [
     "entelechy-formats",
     "entelechy-documents",
     "entelechy-pq",
     "entelechy-capsule",
     "entelechy-std-packages",
+    "entelechy-studio",
 ];
 
 /// The crates allowed `unsafe`: the JIT runs its code, the FFI reads a C
@@ -499,5 +500,28 @@ fn pq_and_capsule_reach_no_backend_and_capsule_does_no_io() {
         found.is_empty(),
         "entelechy-capsule must stay pure (no fs/net/process IO):\n{}",
         found.join("\n")
+    );
+}
+
+/// `entelechy-studio` is a pure hardware-independent UI layer: it takes zero
+/// third-party dependencies (enforced via `PLAIN_INTERFACES`), zero direct
+/// backend/protocol dependencies, and never opens OS windows or hardware devices.
+#[test]
+fn studio_stays_pure_and_hardware_independent() {
+    let crates = crates();
+    let studio = &crates["entelechy-studio"];
+    assert!(
+        studio.outside.is_empty(),
+        "entelechy-studio must take no external dependencies: {:?}",
+        studio.outside
+    );
+    let forbidden: Vec<&String> = studio
+        .inside
+        .iter()
+        .filter(|dep| crates[*dep].layer == "backends" || dep.as_str() == "entelechy-protocol")
+        .collect();
+    assert!(
+        forbidden.is_empty(),
+        "entelechy-studio must not depend directly on backends or protocol: {forbidden:?}"
     );
 }

@@ -259,11 +259,12 @@ fn main() -> ExitCode {
         requested: options.window,
         pointer_mode: options.pointer_mode,
         audio_allowed: !options.no_audio,
+        studio_mounted: !options.minimal,
     };
     let mut runner = WindowRunner::new(session, play, display, gamepad, config, hooks);
-    if options.serve {
+    if options.serve && !options.minimal {
         runner
-            .inspector
+            .inspector_mut()
             .open_tab(entelechy_player::inspector::InspectorTab::Session);
     }
     runner.say();
