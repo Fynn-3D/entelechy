@@ -236,6 +236,8 @@ class EntelechyPlayer {
     this.ring = 0;
     this.said = [];
     this.onsaid = (line) => console.log(line);
+    this.onframeerror = null;
+    this.failed = null;
     // What the person did, handed to the play between frames: a frame
     // waiting on the device has Entelechy suspended, and nothing may reach
     // into it until it is done.
@@ -981,6 +983,7 @@ class EntelechyPlayer {
     const framed = await this.frame(this.session, this.canvas.width, this.canvas.height, scale, rate);
     this.say();
     if (framed === 0) {
+      this.failed = null;
       this.shownFrames++;
       await this.play();
       await this.show();
@@ -992,8 +995,13 @@ class EntelechyPlayer {
       // The title holds what the page has room for; the console the whole.
       const error = this.entelechy.text(this.x.entelechy_error(this.session));
       document.title = `Entelechy: ${error}`;
-      if (error !== this.failed) console.error(`Entelechy: ${error}`);
-      this.failed = error;
+      if (error !== this.failed) {
+        console.error(`Entelechy: ${error}`);
+        this.failed = error;
+        if (typeof this.onframeerror === "function") {
+          try { this.onframeerror(error); } catch {}
+        }
+      }
     }
     this.syncStudioHostSideEffects();
   }

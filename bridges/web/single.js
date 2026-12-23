@@ -204,10 +204,19 @@ function makeHost() {
     },
     load(bytes, length, frame, slots, most) {
       if (!length) return typeof WebAssembly.Module === "function" ? 0 : -2;
+      const tbl = table();
+      if (!tbl) {
+        if (globalThis.console) {
+          console.error(
+            "entelechy.load: missing __indirect_function_table export (build with wasm-bindgen --keep-lld-exports)",
+          );
+        }
+        return -1;
+      }
       try {
         const code = new Uint8Array(exports.memory.buffer, bytes, length).slice();
         const loaded = new WebAssembly.Instance(new WebAssembly.Module(code), {
-          env: { memory: exports.memory, table: table() },
+          env: { memory: exports.memory, table: tbl },
         });
         if (loaded.exports.frame) loaded.exports.frame.value = frame | 0;
         const out = new Uint32Array(exports.memory.buffer, slots, most);
@@ -368,7 +377,11 @@ class SinglePlayer {
     this.shownFrames = 0;
     this.context = canvas.getContext("2d");
     const promising = (name) =>
-      typeof WebAssembly.promising === "function" ? WebAssembly.promising(exports[name]) : exports[name];
+      typeof exports[name] !== "function"
+        ? null
+        : typeof WebAssembly.promising === "function"
+          ? WebAssembly.promising(exports[name])
+          : exports[name];
     this.turn = promising("entelechy_play_turn");
     this.frame = promising("entelechy_play_frame");
     this.present = promising("entelechy_play_present");

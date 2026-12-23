@@ -259,6 +259,7 @@ and `hud::stage_card` as native Rust `entelechy-player`.
       player.say();
       await told(0.95, "building first frame...", lastBadge);
       await player.step();
+      if (player.failed && !player.studio) return;
       finishLoading();
       canvas.focus();
       player.run();
@@ -314,6 +315,7 @@ and `hud::stage_card` as native Rust `entelechy-player`.
       player.say();
       await told(0.95, "building first frame...", lastBadge);
       await player.step();
+      if (player.failed && !player.studio) return;
       finishLoading();
       canvas.focus();
       player.run();
@@ -398,6 +400,7 @@ and `hud::stage_card` as native Rust `entelechy-player`.
         if (!isRep) {
           await told(0.95, "building first frame...", lastBadge);
           await player.step();
+          if (player.failed && !player.studio) return;
         }
         finishLoading();
         canvas.focus();
@@ -410,6 +413,11 @@ and `hud::stage_card` as native Rust `entelechy-player`.
 
   const attachStudioActions = (player) => {
     if (mcpBridgeAddr) player.setProtocolBridge?.(mcpBridgeAddr);
+    player.onframeerror = (message) => {
+      if (player.studio) return;
+      player.running = false;
+      handleError(new Error(message));
+    };
     player.onStudioAction = async (action) => {
       if (action.startsWith("open:")) {
         await openTargetFromCommand(action.slice("open:".length));
@@ -631,6 +639,7 @@ and `hud::stage_card` as native Rust `entelechy-player`.
       if (!replay) {
         await told(0.95, "building first frame...", lastBadge);
         await player.step();
+        if (player.failed && !player.studio) return;
       }
       finishLoading();
       canvas.focus();
@@ -662,6 +671,7 @@ and `hud::stage_card` as native Rust `entelechy-player`.
     globalThis.player = player;
     document.title = "Entelechy Player";
     await player.step();
+    if (player.failed && !player.studio) return;
     finishLoading();
     canvas.focus();
     player.run();

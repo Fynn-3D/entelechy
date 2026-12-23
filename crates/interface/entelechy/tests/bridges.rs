@@ -651,3 +651,84 @@ fn the_ai_meta_runtime_bridge_evolves_a_scene_through_shadow_gates() {
         .arg("bridges/ai/test.mjs");
     passed(command, "the AI meta-runtime bridge", "RESULT: ok");
 }
+
+/// The slim (`--no-default-features`) WebAssembly runtime built for pages
+/// exports `__indirect_function_table`, constructs `EntelechyInPage` under
+/// strict JSPI (`WebAssembly.promising`), and renders a signed `.entc` capsule.
+#[test]
+fn slim_wasm_capsule_runtime_renders_under_strict_jspi() {
+    let Some(node) = tool(&["node", "/usr/local/bin/node", "/opt/homebrew/bin/node"]) else {
+        eprintln!("skipped: no node on this machine");
+        return;
+    };
+    let glue = match page_module() {
+        Ok(glue) => glue,
+        Err(why) => {
+            eprintln!("skipped: {why}");
+            return;
+        }
+    };
+    let single_glue = glue
+        .parent()
+        .expect("page build directory")
+        .join("entelechy_single.js");
+    assert!(
+        single_glue.exists(),
+        "expected slim glue at {}",
+        single_glue.display()
+    );
+
+    let dir = std::env::temp_dir().join(format!("entelechy-slim-wasm-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir created");
+    let key = dir.join("test.pqkey");
+    let capsule = dir.join("text.entc");
+    let bin = env!("CARGO_BIN_EXE_entelechy");
+
+    let keygen = Command::new(bin)
+        .current_dir(root())
+        .args(["keygen", "--out"])
+        .arg(&key)
+        .output()
+        .expect("entelechy keygen runs");
+    assert!(
+        keygen.status.success(),
+        "entelechy keygen failed:\n{}",
+        String::from_utf8_lossy(&keygen.stderr)
+    );
+
+    let packed = Command::new(bin)
+        .current_dir(root())
+        .args([
+            "capsule",
+            "examples/text/scene.esn",
+            "--title",
+            "Slim Smoke",
+        ])
+        .arg("--key")
+        .arg(&key)
+        .arg("--out")
+        .arg(&capsule)
+        .output()
+        .expect("entelechy capsule runs");
+    assert!(
+        packed.status.success(),
+        "entelechy capsule failed:\n{}",
+        String::from_utf8_lossy(&packed.stderr)
+    );
+
+    let mut command = Command::new(node);
+    command
+        .current_dir(root())
+        .arg("bridges/web/slim.test.mjs")
+        .arg("--glue")
+        .arg(&single_glue)
+        .arg("--capsule")
+        .arg(&capsule);
+    passed(
+        command,
+        "the slim WebAssembly capsule runtime",
+        "ok: slim capsule rendered",
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
