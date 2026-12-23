@@ -258,7 +258,11 @@ class EntelechyInPage {
     this.x = exports;
     // What may wait for a device answers a promise.
     const promising = (name) =>
-      typeof WebAssembly.promising === "function" ? WebAssembly.promising(exports[name]) : exports[name];
+      typeof exports[name] !== "function"
+        ? null
+        : typeof WebAssembly.promising === "function"
+          ? WebAssembly.promising(exports[name])
+          : exports[name];
     this.open_files = promising("entelechy_open_files");
     this.open_replay = promising("entelechy_open_replay");
     this.open_capsule =
@@ -279,7 +283,7 @@ class EntelechyInPage {
     this.presenting = promising("entelechy_present");
     this.turn = promising("entelechy_play_turn");
     this.play_frame = promising("entelechy_play_frame");
-    this.files = exports.entelechy_files();
+    this.files = typeof exports.entelechy_files === "function" ? exports.entelechy_files() : 0;
     this.session = 0;
     this.onclose = null;
     // One call at a time: a call waiting on the device has Entelechy

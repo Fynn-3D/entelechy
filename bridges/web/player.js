@@ -212,7 +212,11 @@ class EntelechyPlayer {
     this.studio = Boolean(studio) && typeof this.x.entelechy_play_set_studio === "function";
     this.context = canvas.getContext("2d");
     const promising = (name) =>
-      typeof WebAssembly.promising === "function" ? WebAssembly.promising(this.x[name]) : this.x[name];
+      typeof this.x[name] !== "function"
+        ? null
+        : typeof WebAssembly.promising === "function"
+          ? WebAssembly.promising(this.x[name])
+          : this.x[name];
     this.frame = promising("entelechy_play_frame");
     this.present = promising("entelechy_play_present");
     this.pixels = promising("entelechy_play_pixels");

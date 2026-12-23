@@ -221,7 +221,11 @@ async function open({ glue, host, files, base, scene, replay, backend, canvas, i
   entelechy = await EntelechyInPage.load(glue, host);
   x = entelechy.x;
   const promising = (name) =>
-    typeof WebAssembly.promising === "function" ? WebAssembly.promising(x[name]) : x[name];
+    typeof x[name] !== "function"
+      ? null
+      : typeof WebAssembly.promising === "function"
+        ? WebAssembly.promising(x[name])
+        : x[name];
   frame = promising("entelechy_play_frame");
   present = promising("entelechy_play_present");
   pixels = promising("entelechy_play_pixels");

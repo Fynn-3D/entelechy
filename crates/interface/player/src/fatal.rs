@@ -89,7 +89,10 @@ pub fn write_error_log_in(dir: &Path, stem: &str, report: &str) -> Option<PathBu
         clean.as_str()
     };
     let path = dir.join(format!("{base}.error.log"));
-    std::fs::write(&path, report.as_bytes()).ok()?;
+    use entelechy_session::Store as _;
+    entelechy_session::Disk::default()
+        .write(&path, report.as_bytes())
+        .ok()?;
     Some(path)
 }
 
@@ -114,8 +117,7 @@ fn can_show_native_dialog() -> bool {
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        return std::env::var_os("DISPLAY").is_some()
-            || std::env::var_os("WAYLAND_DISPLAY").is_some();
+        std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some()
     }
     #[cfg(not(all(unix, not(target_os = "macos"))))]
     {
