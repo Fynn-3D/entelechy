@@ -244,9 +244,9 @@ impl<H: WindowHooks> WindowRunner<H> {
                         let on = self.studio.inspector.toggle_graph_labels();
                         self.studio.cmd.show_toast(
                             if on {
-                                "star labels: shown"
+                                "node labels: shown"
                             } else {
-                                "star labels: hidden"
+                                "node labels: hidden (hover still shows)"
                             },
                             false,
                         );

@@ -305,10 +305,12 @@ fn lays_out_all_four_visual_modes_all_themes_and_extracts_houdini_node_params() 
             "close-up focused star in {mode:?} must keep floating cosmic label when show_labels=true"
         );
 
-        // Toggle labels OFF: hides all star labels & tooltips without rebuilding L0 nebula backdrop.
+        // Toggle labels OFF: hides persistent labels without rebuilding L0 nebula backdrop,
+        // while hovering any node ALWAYS reveals its name.
         let bd_before = canvas.static_cache.backdrop_rebuilds;
         assert!(canvas.show_labels());
         assert!(!canvas.toggle_labels());
+        canvas.set_hovered(None);
         canvas.render_into(
             &mut panel,
             &session,
@@ -324,12 +326,102 @@ fn lays_out_all_four_visual_modes_all_themes_and_extracts_houdini_node_params() 
         );
         assert!(
             canvas.static_cache.tooltips.is_empty(),
-            "hiding star labels in {mode:?} must suppress floating tooltips"
+            "hiding node labels in {mode:?} must suppress non-hovered tooltips"
         );
         assert_eq!(
             canvas.static_cache.backdrop_rebuilds, bd_before,
-            "toggling star labels must reuse cached L0 nebula backdrop"
+            "toggling node labels must reuse cached L0 backdrop"
         );
+        canvas.set_hovered(Some("sim".into()));
+        canvas.render_into(
+            &mut panel,
+            &session,
+            0,
+            0,
+            360,
+            240,
+            1,
+            Some("sim"),
+            &[("sim".into(), 0.42)],
+            3.1,
+            InspectorTheme::Soul,
+        );
+        assert!(
+            canvas
+                .static_cache
+                .tooltips
+                .iter()
+                .any(|t| t.label == "sim"),
+            "hovering a node in {mode:?} must ALWAYS show its name even when labels are hidden"
+        );
+        canvas.set_hovered(None);
         assert!(canvas.toggle_labels());
+    }
+
+    // Flow & Seed also obey `show_labels`: hiding labels suppresses card text while
+    // hovering a zoomed-out card ALWAYS reveals its node name.
+    for mode in [GraphLayoutMode::Flow, GraphLayoutMode::Seed] {
+        canvas.set_mode(mode);
+        canvas.set_show_labels(false);
+        canvas.set_hovered(None);
+        canvas.render_into(
+            &mut panel,
+            &session,
+            0,
+            0,
+            360,
+            240,
+            1,
+            Some("sim"),
+            &[],
+            3.2,
+            InspectorTheme::Soul,
+        );
+        let hidden_pixels = panel.pixels.clone();
+        canvas.set_hovered(Some("sim".into()));
+        canvas.render_into(
+            &mut panel,
+            &session,
+            0,
+            0,
+            360,
+            240,
+            1,
+            Some("sim"),
+            &[],
+            3.3,
+            InspectorTheme::Soul,
+        );
+        assert_ne!(
+            panel.pixels, hidden_pixels,
+            "hovering a card in {mode:?} must reveal its node name even when labels are hidden"
+        );
+        // Zoomed-out tiny card hover still falls back to a crisp floating tooltip.
+        for _ in 0..10 {
+            canvas.zoom_at(180.0, 120.0, -1.0, 1);
+        }
+        canvas.render_into(
+            &mut panel,
+            &session,
+            0,
+            0,
+            360,
+            240,
+            1,
+            Some("sim"),
+            &[],
+            3.4,
+            InspectorTheme::Soul,
+        );
+        assert!(
+            canvas
+                .static_cache
+                .tooltips
+                .iter()
+                .any(|t| t.label == "sim"),
+            "hovering a zoomed-out card in {mode:?} must always show a floating name tooltip"
+        );
+        canvas.set_hovered(None);
+        canvas.set_show_labels(true);
     }
 }

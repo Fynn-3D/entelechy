@@ -313,7 +313,7 @@ pub struct GraphCanvas {
     pub(super) ai_kernel_flash: BTreeMap<String, Instant>,
     /// Active lowercase search filter highlighting matching nodes/stars.
     pub(super) search_query: String,
-    /// Whether celestial star names & floating labels are displayed in `Nebula` / `Ring`.
+    /// Whether node names are displayed across all 4 graph modes (hovered nodes always show).
     pub(super) show_labels: bool,
     /// Last node click `(id, when)` for double-click preview flag.
     pub(super) last_click: Option<(String, Instant)>,
@@ -400,17 +400,18 @@ impl GraphCanvas {
         self.needs_fit = true;
     }
 
-    /// Whether celestial star names & floating tooltips are currently visible.
+    /// Whether node names are currently visible across all 4 layout modes
+    /// (hovered nodes always reveal their name regardless of this flag).
     pub fn show_labels(&self) -> bool {
         self.show_labels
     }
 
-    /// Sets celestial star label visibility (keeps L0 nebula backdrop cached).
+    /// Sets node label visibility across all 4 layout modes (keeps L0 backdrop cached).
     pub fn set_show_labels(&mut self, show: bool) {
         self.show_labels = show;
     }
 
-    /// Toggles celestial star names on or off and returns the new state.
+    /// Toggles node names on or off across all 4 layout modes and returns the new state.
     pub fn toggle_labels(&mut self) -> bool {
         self.show_labels = !self.show_labels;
         self.show_labels

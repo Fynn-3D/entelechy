@@ -196,27 +196,22 @@ impl Inspector {
                 right_x = grp_x;
             }
         }
-        if matches!(
-            self.graph.mode(),
-            GraphLayoutMode::Nebula | GraphLayoutMode::Ring
-        ) {
-            let lbl_w = (3 * cell_w + 8) * s;
-            let lbl_x = right_x.saturating_sub(lbl_w + 3 * s);
-            if lbl_x > bx + 2 * s {
-                self.draw_button(
-                    panel,
-                    ox,
-                    oy,
-                    lbl_x,
-                    gy,
-                    lbl_w,
-                    bar_h,
-                    "lbl",
-                    s,
-                    self.graph.show_labels(),
-                    HitTarget::GraphToggleLabels,
-                );
-            }
+        let lbl_w = (3 * cell_w + 8) * s;
+        let lbl_x = right_x.saturating_sub(lbl_w + 3 * s);
+        if lbl_x > bx + 2 * s {
+            self.draw_button(
+                panel,
+                ox,
+                oy,
+                lbl_x,
+                gy,
+                lbl_w,
+                bar_h,
+                "lbl",
+                s,
+                self.graph.show_labels(),
+                HitTarget::GraphToggleLabels,
+            );
         }
 
         // Sync live search filter onto the Node Graph canvas.

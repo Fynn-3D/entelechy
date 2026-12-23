@@ -558,12 +558,12 @@ impl Inspector {
         self.bump();
     }
 
-    /// Whether celestial star labels are currently displayed in `Nebula` / `Ring`.
+    /// Whether node labels are currently displayed across all 4 graph layout modes.
     pub fn graph_labels_visible(&self) -> bool {
         self.graph.show_labels()
     }
 
-    /// Toggles celestial star names on or off in `Nebula` / `Ring` and returns the new state.
+    /// Toggles node names on or off across all 4 graph layout modes (hover always shows).
     pub fn toggle_graph_labels(&mut self) -> bool {
         let on = self.graph.toggle_labels();
         self.bump();

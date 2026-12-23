@@ -113,7 +113,7 @@ const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "graph",
         usage: "graph [nebula|ring|flow|seed|fit|labels|params|kernel]",
-        summary: "open Houdini Graph tab, switch layout, toggle star labels, or inspect Kernel code",
+        summary: "open Houdini Graph tab, switch layout, toggle node labels, or inspect Kernel code",
     },
     CommandSpec {
         name: "dock",

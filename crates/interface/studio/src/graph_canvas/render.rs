@@ -74,8 +74,7 @@ impl GraphCanvas {
         }
         ai_active_sig ^= ai_active_count;
 
-        let show_timings = !matches!(self.mode, GraphLayoutMode::Nebula | GraphLayoutMode::Ring)
-            || (self.show_labels && self.zoom >= 0.72);
+        let show_timings = self.show_labels || self.hovered.is_some();
         let timings_sig = if !show_timings || gpu_timings.is_empty() {
             0
         } else {
@@ -835,7 +834,7 @@ impl GraphCanvas {
         //      close-up blazing stellar core + orbital halos + box-free floating labels).
         //    - Flow & Seed: crisp engineering DAG cards with ports and status pips.
         let timings_map: HashMap<&str, f64> =
-            if (!cosmic_stars || self.zoom >= 0.72) && !gpu_timings.is_empty() {
+            if (self.show_labels || self.hovered.is_some()) && !gpu_timings.is_empty() {
                 gpu_timings
                     .iter()
                     .map(|(name, ms)| (name.as_str(), *ms))
@@ -979,17 +978,19 @@ impl GraphCanvas {
                     });
                 }
 
-                // Toggleable star names (`self.show_labels`):
-                // - ON: focused stars show crisp floating cosmic labels in L2, and
-                //   non-focused stars show box-free star-chart names with collision avoidance.
-                // - OFF: pure uninterrupted celestial sky & nebula with zero text clutter.
-                if self.show_labels {
+                // Toggleable node names (`self.show_labels`), with HOVER ALWAYS visible:
+                // - ON: focused stars show floating cosmic labels in L2, and non-focused
+                //   stars show box-free star-chart names with collision avoidance.
+                // - OFF: pure uninterrupted celestial sky & nebula; hovering any star
+                //   still immediately reveals its name.
+                let show_focus_tip = is_hov || (self.show_labels && focused);
+                if show_focus_tip || (self.show_labels && self.zoom >= 0.25 && !search_dimmed) {
                     let sub_line = if let Some(&ms) = timings_map.get(it.id.as_str()) {
                         format!("{ms:.2}ms · {}", it.sub)
                     } else {
                         it.sub.clone()
                     };
-                    if focused {
+                    if show_focus_tip {
                         let lbl_col = if is_sel || is_ai || is_search_hit {
                             pal.accent
                         } else if is_pv {
@@ -1009,7 +1010,7 @@ impl GraphCanvas {
                             cy: star_cy,
                             base_r: base_r * (1.25 + 0.25 * star_near_t),
                             label: it.label.clone(),
-                            sub: if self.zoom >= 0.60 {
+                            sub: if self.zoom >= 0.60 || is_hov {
                                 sub_line
                             } else {
                                 String::new()
@@ -1017,7 +1018,7 @@ impl GraphCanvas {
                             lbl_col,
                             border_col,
                         });
-                    } else if self.zoom >= 0.25 && !search_dimmed {
+                    } else {
                         let max_chars = if self.zoom >= 0.90 {
                             22
                         } else if self.zoom >= 0.50 {
@@ -1254,19 +1255,23 @@ impl GraphCanvas {
                 );
             }
 
-            // Text rendering when card is large enough and inside clip bounds.
+            // Text rendering respects `self.show_labels` across all 4 modes; hovered
+            // cards ALWAYS show their node name (inline when card fits, or as a
+            // topmost floating tooltip when zoomed out / labels hidden).
             let card_w_u = (rx1 - rx0).max(0) as u32;
             let card_h_u = (ry1 - ry0).max(0) as u32;
             let tx_i = rx0 + stripe_w + (3 * s) as i32;
             let ty1_i = ry0 + (4 * s) as i32;
             let right_limit = rx1.min(clip.x1) - (3 * s) as i32;
-            if card_w_u >= t_char_w * 3
+            let card_text_fits = card_w_u >= t_char_w * 3
                 && card_h_u >= 11 * text_scale
                 && tx_i >= clip.x0
                 && right_limit > tx_i + t_char_w as i32
                 && ty1_i >= clip.y0
-                && ty1_i + (8 * text_scale) as i32 <= clip.y1
-            {
+                && ty1_i + (8 * text_scale) as i32 <= clip.y1;
+            let mut drew_inline_label = false;
+            if (self.show_labels || is_hov) && card_text_fits {
+                drew_inline_label = true;
                 let tx = tx_i as u32;
                 let avail_cols = ((right_limit - tx_i) as u32 / t_char_w).max(2) as usize;
                 let title_col = if is_sel || is_ai {
@@ -1314,6 +1319,28 @@ impl GraphCanvas {
                         );
                     }
                 }
+            }
+            if is_hov && !drew_inline_label {
+                let sub_line = if let Some(&ms) = timings_map.get(it.id.as_str()) {
+                    format!("{ms:.2}ms · {}", it.sub)
+                } else {
+                    it.sub.clone()
+                };
+                self.static_cache.tooltips.push(CachedStarTooltip {
+                    cx: star_cx,
+                    cy: star_cy,
+                    base_r: (sh * 0.32).max(4.0 * sf),
+                    label: it.label.clone(),
+                    sub: sub_line,
+                    lbl_col: if is_sel || is_ai {
+                        pal.accent
+                    } else if is_pv {
+                        pal.ok
+                    } else {
+                        pal.ivory
+                    },
+                    border_col: accent,
+                });
             }
         }
 

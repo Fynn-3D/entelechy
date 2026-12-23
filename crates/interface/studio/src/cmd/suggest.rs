@@ -450,7 +450,7 @@ impl CommandPalette {
                     ("fit", "frame whole graph in viewport"),
                     (
                         "labels",
-                        "show or hide celestial star node names in nebula/ring",
+                        "show or hide node names across all 4 graph modes (hover always shows)",
                     ),
                     (
                         "kernel",
