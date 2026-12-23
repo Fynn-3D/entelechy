@@ -1,0 +1,971 @@
+use super::*;
+
+/// The context a request gives is named field by field, as a window
+/// that reads its own input says what it did not read.
+#[test]
+fn the_context_a_request_gives_is_named() {
+    let given = crate::context_given(
+        &json!({ "op": "evaluate", "keys": [37], "time": 1.0, "measure": true }),
+    );
+    assert_eq!(given, vec!["time", "keys"]);
+    assert!(crate::context_given(&json!({ "op": "evaluate" })).is_empty());
+}
+
+/// `docs/PROTOCOL.md`'s table is the operations' rendering, and every
+/// operation is answered; `ENTELECHY_BLESS=1` writes the table again.
+#[test]
+fn the_document_shows_every_operation_and_every_operation_is_answered() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../docs/PROTOCOL.md");
+    let text = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("\r\n", "\n");
+    let start = text
+        .find("\n| op |")
+        .expect("PROTOCOL.md has the operations table")
+        + 1;
+    let end = start + text[start..].find("\n\n").expect("the table ends") + 1;
+    let table = ops::table();
+    if text[start..end] != table {
+        if std::env::var_os("ENTELECHY_BLESS").is_some() {
+            std::fs::write(&path, format!("{}{table}{}", &text[..start], &text[end..])).unwrap();
+        } else {
+            panic!(
+                "docs/PROTOCOL.md's table is not the operations'; write it again with \
+                     ENTELECHY_BLESS=1 cargo test -p entelechy-protocol\nexpected:\n{table}"
+            );
+        }
+    }
+    let (dir, mut session) = session("table");
+    session.sync();
+    for op in ops::names() {
+        // A bare request may lack a field; its name is still known.
+        if let Err(error) = handle(&mut session, &json!({ "op": op })) {
+            assert!(
+                error.get("operations").is_none(),
+                "`{op}` is in the table but the server does not answer it: {error}"
+            );
+        }
+    }
+    let error = handle(&mut session, &json!({ "op": "compile" })).unwrap_err();
+    assert_eq!(error["operations"], json!(ops::names()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A field an operation does not take, or a missing one it needs, is
+/// refused with the fields it takes; the near miss is named.
+#[test]
+fn a_request_is_held_to_its_operations_fields() {
+    let (dir, mut session) = session("fields");
+    session.sync();
+    let error = handle(&mut session, &json!({ "op": "publish", "sorce": "x" })).unwrap_err();
+    assert_eq!(
+        error["fields"],
+        json!(["source", "sources", "expect"]),
+        "{error}"
+    );
+    assert_eq!(error["similar"], json!(["source"]), "{error}");
+    let error = handle(&mut session, &json!({ "op": "prepare" })).unwrap_err();
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("`prepare` needs `source`"),
+        "{error}"
+    );
+    assert!(handle(&mut session, &json!({ "op": "publish" })).is_err());
+    let error = handle(&mut session, &json!({ "op": "status", "verbose": true })).unwrap_err();
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("takes no fields"),
+        "{error}"
+    );
+    assert!(handle(&mut session, &json!({ "op": "status", "id": 7 })).is_ok());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_unknown_name_in_help_lists_the_similar_ones_as_data() {
+    let (dir, mut session) = session("help");
+    let error = handle(&mut session, &json!({ "op": "help", "name": "clmap" })).unwrap_err();
+    assert_eq!(error["similar"][0], "clamp", "{error}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A field of the wrong type is refused before its operation reads it,
+/// naming the type it is; nested values are named by where they are.
+#[test]
+fn a_field_is_held_to_its_type() {
+    let (dir, mut session) = session("types");
+    session.sync();
+    let mut refused = |request: Json| {
+        let error = handle(&mut session, &request).unwrap_err();
+        error["message"].as_str().unwrap().to_owned()
+    };
+    assert!(
+        refused(json!({ "op": "evaluate", "time": "0" })).contains("`time` is number, not \"0\"")
+    );
+    assert!(
+        refused(json!({ "op": "publish", "source": "x", "expect": "anyy" }))
+            .contains("`expect` is \"absent\" | \"any\" | integer")
+    );
+    assert!(refused(json!({ "op": "read", "format": "jpeg" })).contains(
+        "\"png\" | \"rgba32f\" | \"ppm\" | \"wav\" | \"summary\" | \"words\" | \"field\""
+    ));
+    assert!(refused(json!({ "op": "evaluate", "pointer": [1] })).contains("`pointer` is [x, y]"));
+    assert!(
+        refused(json!({ "op": "evaluate", "keys": [65, "B"] })).contains("`keys[1]` is integer")
+    );
+    assert!(refused(json!({ "op": "evaluate", "text": 7 })).contains("`text` is string"));
+    // An evaluation holds 32 characters typed.
+    assert!(
+        refused(json!({ "op": "evaluate", "text": "a".repeat(33) }))
+            .contains("`text` holds at most 32 characters")
+    );
+    assert!(
+        refused(json!({ "op": "compose", "edits": [{ "node": 3, "text": null }] }))
+            .contains("`edits[0].node` is string")
+    );
+    // The type is the operation's to take further: a wrong one never
+    // reaches it.
+    assert!(
+        handle(
+            &mut session,
+            &json!({ "op": "evaluate", "time": 0.5, "pointer": [1, 2] })
+        )
+        .is_ok()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A float answers as the decimal written for it.
+#[test]
+fn a_float_is_its_shortest_decimal() {
+    assert_eq!(value_json(&Value::Float(0.3)).to_string(), "0.3");
+    assert_eq!(
+        value_json(&Value::Vec2([0.1, 2.5])).to_string(),
+        "[0.1,2.5]"
+    );
+}
+
+#[test]
+fn values_round_trip_through_json() {
+    for value in [
+        Value::Int(3),
+        Value::Float(1.5),
+        Value::Bool(true),
+        Value::Vec2([1.0, 2.0]),
+        Value::Vec3([1.0, 2.0, 3.0]),
+        Value::Vec4([1.0, 2.0, 3.0, 4.0]),
+        Value::IVec2([3, -4]),
+        Value::Mat2([1.0, 0.0, 0.5, 1.0]),
+        Value::Record(vec![Value::Vec3([0.0, 1.0, 0.0]), Value::Int(2)]),
+        Value::Double(500000.123456789),
+        Value::Double(0.1),
+        Value::Long(5),
+        Value::Long(-(1 << 60) - 3),
+        Value::DVec3(Box::new([0.1, -4000000.987654321, 2.0])),
+        Value::LVec2([1 << 62, -7]),
+        Value::DMat2(Box::new([1.0, 0.1, -0.1, 1.0])),
+        Value::Record(vec![Value::DVec2([0.25, 0.5]), Value::Long(1 << 40)]),
+    ] {
+        // JSON is untyped; what the value is read as is its shape.
+        let back = value_from_json(&value_json(&value)).unwrap();
+        assert_eq!(back.shaped_like(&value), Some(value));
+    }
+    // A long a double cannot hold travels as its digits.
+    assert_eq!(
+        value_json(&Value::Long((1 << 53) + 1)),
+        json!("9007199254740993")
+    );
+    assert_eq!(
+        value_json(&Value::Long(1 << 53)),
+        json!(9007199254740992i64)
+    );
+    // A number with a fraction is exact until a width is asked of it.
+    assert_eq!(
+        value_from_json(&json!(0.1))
+            .unwrap()
+            .shaped_like(&Value::Float(0.0)),
+        Some(Value::Float(0.1))
+    );
+    assert!(value_from_json(&json!("no")).is_err());
+}
+
+#[test]
+fn a_diagnostic_carries_its_place_as_data() {
+    let json = diagnostic_json(&entelechy_session::Diagnostic {
+        message: "`oops` is not defined".into(),
+        at: Some((4, 20)),
+        fix: None,
+    });
+    assert_eq!(json["line"], 4);
+    assert_eq!(json["column"], 20);
+    assert_eq!(json["message"], "`oops` is not defined");
+    assert!(json["fix"].is_null());
+    // One that a `use` mends carries it as an item of compose's `documents`.
+    let mended = diagnostic_json(&entelechy_session::Diagnostic {
+        message: "`deep` is declared in c.ent, which this document does not use".into(),
+        at: Some((2, 9)),
+        fix: Some(Box::new(entelechy_session::Fix {
+            document: std::path::PathBuf::from("scene/a.ent"),
+            using: "c.ent".into(),
+            text: None,
+        })),
+    });
+    assert_eq!(
+        mended["fix"],
+        json!({ "path": "scene/a.ent", "edits": [{ "use": "c.ent", "text": "use \"c.ent\";" }] })
+    );
+    // A message starting with numbers carries no place.
+    let plain = diagnostic_json(&entelechy_session::Diagnostic::new("3:4 is a ratio"));
+    assert!(plain["line"].is_null());
+    assert_eq!(plain["message"], "3:4 is a ratio");
+}
+
+/// What a document renders between `<!-- rendered: <what> -->` and
+/// `<!-- end -->`: the wire, or the whole reference.
+fn rendering(what: &str) -> Option<String> {
+    match what {
+        "wire" => Some(crate::envelope::table()),
+        "reference" => Some(crate::help::reference()),
+        _ => None,
+    }
+}
+
+/// Every rendered region of the documents is its rendering;
+/// `ENTELECHY_BLESS=1` writes the regions again.
+#[test]
+fn the_documents_render_what_they_show() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let mut files = vec![root.join("README.md")];
+    for entry in std::fs::read_dir(root.join("docs")).unwrap().flatten() {
+        if entry.path().extension().is_some_and(|ext| ext == "md") {
+            files.push(entry.path());
+        }
+    }
+    let bless = std::env::var_os("ENTELECHY_BLESS").is_some();
+    let mut wrong = Vec::new();
+    let mut regions = 0;
+    for path in files {
+        let text = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("\r\n", "\n");
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        // Each region, replaced by its rendering.
+        let mut out = String::new();
+        let mut rest = text.as_str();
+        while let Some(at) = rest.find("<!-- rendered: ") {
+            let open_end = at + rest[at..].find("-->").expect("a marker closes") + 3;
+            let what = rest[at + 15..open_end - 3].trim().to_owned();
+            let body_start = open_end + 1;
+            let close = body_start
+                + rest[body_start..]
+                    .find("<!-- end -->")
+                    .unwrap_or_else(|| panic!("{name}: `{what}` has no `<!-- end -->`"));
+            out.push_str(&rest[..body_start]);
+            match rendering(&what) {
+                Some(rendered) => {
+                    if rest[body_start..close] != rendered {
+                        wrong.push(format!("{name}: `{what}` is not its rendering"));
+                    }
+                    out.push_str(&rendered);
+                }
+                None => {
+                    wrong.push(format!("{name}: nothing renders `{what}`"));
+                    out.push_str(&rest[body_start..close]);
+                }
+            }
+            regions += 1;
+            rest = &rest[close..];
+        }
+        out.push_str(rest);
+        if bless && out != text {
+            std::fs::write(&path, out).unwrap();
+        }
+    }
+    assert!(regions > 0, "no document renders anything");
+    if !bless {
+        assert!(
+            wrong.is_empty(),
+            "{}\nwrite the regions again with ENTELECHY_BLESS=1 cargo test -p entelechy-protocol",
+            wrong.join("\n")
+        );
+    }
+}
+
+#[test]
+fn warp_advances_state_skips_unasked_outputs_and_stops_on_until_settled_or_nonfinite() {
+    let dir = std::env::temp_dir().join(format!("entelechy-protocol-warp-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // `view` divides by zero (`1 / 0`) if ever executed while `gate == 0`,
+    // proving `warp` never evaluates unasked viewport outputs!
+    let scene = "\
+kernel w.seed@1 { requires { field.write; } output result: Rows<Int>; compute { return 0; } }
+kernel w.step@1 {
+    requires { field.read; field.write; }
+    input prev: Rows<Int>;
+    param cap: Int = 1000;
+    output result: Rows<Int>;
+    compute {
+        let v = at(prev, 0);
+        if v < cap { return v + 1; }
+        return v;
+    }
+}
+kernel w.done@1 {
+    requires { field.read; field.write; }
+    input count: Rows<Int>;
+    param target: Int = 25;
+    output result: Rows<Bool>;
+    compute { return at(count, 0) >= target; }
+}
+kernel w.boom@1 {
+    requires { field.read; field.write; }
+    input count: Rows<Int>;
+    output result: Rows<Float>;
+    compute {
+        if at(count, 0) >= 30 { return 0.0 / 0.0; }
+        return 0.0;
+    }
+}
+kernel w.view@1 {
+    requires { field.read; field.write; }
+    input count: Rows<Int>;
+    param gate: Int = 0;
+    output result: Image;
+    compute {
+        let safe = 1 / gate;
+        return vec4(float(at(count, 0) + safe) / 100.0, 0.0, 0.0, 1.0);
+    }
+}
+param cap: Int = 1000;
+param target: Int = 25;
+param gate: Int = 0;
+node seed: w.seed@1 { domain = 1; }
+node counter: w.step@1 { prev <~ counter.result from seed.result; cap = cap; domain = 1; }
+node reached: w.done@1 { count <- counter.result; target = target; domain = 1; }
+node unstable: w.boom@1 { count <- counter.result; domain = 1; }
+node view: w.view@1 { count <- counter.result; gate = gate; domain = vec2(8, 8); }
+output result <- view.result;
+";
+    std::fs::write(dir.join("scene.esn"), scene).unwrap();
+    let mut session = Session::open(
+        &dir.join("scene.esn"),
+        None,
+        entelechy_session::DEFAULT_BUDGET_WORDS,
+    );
+    session.sync();
+
+    // 1. Step 10 ticks without `until`: `view` (`1 / 0`) is never run.
+    let w1 = handle(
+        &mut session,
+        &json!({ "op": "evaluate", "steps": 10, "dt": 0.1 }),
+    )
+    .unwrap();
+    assert_eq!(w1["steps"], 10);
+    assert_eq!(w1["active"], 10);
+    assert_eq!(w1["stopped"], "steps");
+    assert!((w1["time"].as_f64().unwrap() - 0.9).abs() < 1e-9);
+    assert!(!w1["executed"].as_array().unwrap().contains(&json!("view")));
+
+    // 2. Next step run without `time` continues from 1.0 s and stops when `reached` becomes true (at count == 25, 15 ticks later).
+    let w2 = handle(
+        &mut session,
+        &json!({ "op": "evaluate", "steps": 100, "dt": 0.1, "until": "reached" }),
+    )
+    .unwrap();
+    assert_eq!(w2["steps"], 15, "{w2}");
+    assert_eq!(w2["stopped"], "until", "{w2}");
+    assert_eq!(w2["until"], 1.0, "{w2}");
+    assert!((w2["time"].as_f64().unwrap() - 2.4).abs() < 1e-9);
+    let c_summary = handle(&mut session, &json!({ "op": "read", "node": "counter" })).unwrap();
+    assert_eq!(c_summary["summary"][0]["max"], 25.0);
+
+    // 3. Stepping with `until: "unstable"` stops immediately on NaN at count == 30 (5 ticks later).
+    let w3 = handle(
+        &mut session,
+        &json!({ "op": "evaluate", "steps": 100, "dt": 0.1, "until": "unstable" }),
+    )
+    .unwrap();
+    assert_eq!(w3["steps"], 5, "{w3}");
+    assert_eq!(w3["stopped"], "nonfinite", "{w3}");
+    assert_eq!(w3["until"], "NaN", "{w3}");
+
+    // 4. Cap the counter at 32 in a clockless scene: stepping 500 ticks stops early once settled!
+    handle(
+        &mut session,
+        &json!({ "op": "param", "name": "cap", "value": 32 }),
+    )
+    .unwrap();
+    let w4 = handle(
+        &mut session,
+        &json!({ "op": "evaluate", "steps": 500, "dt": 0.1 }),
+    )
+    .unwrap();
+    assert_eq!(w4["stopped"], "settled", "{w4}");
+    assert!(w4["steps"].as_u64().unwrap() <= 4, "{w4}");
+
+    // 5. Open `gate = 1` and run a Porch `evaluate`: viewport renders count == 32 cleanly.
+    handle(
+        &mut session,
+        &json!({ "op": "param", "name": "gate", "value": 1 }),
+    )
+    .unwrap();
+    let ev = handle(&mut session, &json!({ "op": "evaluate", "time": 4.0 })).unwrap();
+    assert!(ev["executed"].as_array().unwrap().contains(&json!("view")));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn summary_reports_rms_extrema_coordinates_and_nonfinite_places_for_trace() {
+    let dir =
+        std::env::temp_dir().join(format!("entelechy-protocol-summary-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let scene = "\
+kernel s.grid@1 {
+    requires { field.write; }
+    output result: Grid<Vec2>;
+    compute {
+        let c = coord();
+        let x = float(c.x - 1) * 3.0 + float(c.y) * 4.0;
+        if c.x == 2 && c.y == 1 {
+            return vec2(x, 0.0 / 0.0);
+        }
+        if c.x == 3 && c.y == 1 {
+            return vec2(x, 1.0 / 0.0);
+        }
+        return vec2(x, -2.0);
+    }
+}
+kernel s.pic@1 {
+    requires { field.read; field.write; }
+    input g: Grid<Vec2>;
+    output result: Image;
+    compute { return vec4(sample(g).x, 0.0, 0.0, 1.0); }
+}
+node g: s.grid@1 { domain = vec2(4, 2); }
+node pic: s.pic@1 { g <- g.result; domain = vec2(4, 2); }
+output result <- pic.result;
+";
+    std::fs::write(dir.join("scene.esn"), scene).unwrap();
+    let mut session = Session::open(
+        &dir.join("scene.esn"),
+        None,
+        entelechy_session::DEFAULT_BUDGET_WORDS,
+    );
+    session.sync();
+    handle(&mut session, &json!({ "op": "pin", "node": "g" })).unwrap();
+    handle(&mut session, &json!({ "op": "evaluate", "time": 0.0 })).unwrap();
+
+    let digest = handle(
+        &mut session,
+        &json!({ "op": "read", "node": "g", "format": "summary" }),
+    )
+    .unwrap();
+    let ch0 = &digest["summary"][0];
+    // At (0, 0): -3; at (3, 1): (3-1)*3 + 1*4 = 10.
+    assert_eq!(ch0["min"], -3.0);
+    assert_eq!(ch0["min_at"], json!([0, 0]));
+    assert_eq!(ch0["max"], 10.0);
+    assert_eq!(ch0["max_at"], json!([3, 1]));
+    assert!(ch0["rms"].as_f64().unwrap() > 0.0);
+    assert!(ch0.get("nonfinite").is_none());
+
+    let ch1 = &digest["summary"][1];
+    assert_eq!(ch1["nonfinite"], 2);
+    assert_eq!(ch1["nan"], 1);
+    assert_eq!(ch1["inf"], 1);
+    assert_eq!(ch1["first_nonfinite"], json!([2, 1]));
+    assert!((ch1["rms"].as_f64().unwrap() - 2.0).abs() < 1e-9);
+
+    // Feed `first_nonfinite` straight into `trace`!
+    let traced = handle(
+        &mut session,
+        &json!({ "op": "trace", "node": "g", "at": ch1["first_nonfinite"] }),
+    )
+    .unwrap();
+    assert_eq!(traced["at"], json!([2, 1, 0]));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+#[test]
+fn status_last_frame_and_catalog_report_objective_facts() {
+    let (dir, mut session) = session("status_catalog");
+    // Add a local kernel file beside the scene for `catalog`.
+    std::fs::write(
+            dir.join("helpers.ent"),
+            "/// Doubles a float row.\nkernel local.double@1 {\n    requires { field.read; field.write; }\n    input source: Rows<Float>;\n    output result: Rows<Float>;\n    compute { return sample(source) * 2.0; }\n}\n",
+        )
+        .unwrap();
+    session.sync();
+
+    let cat = handle(
+        &mut session,
+        &json!({ "op": "catalog", "package": "local", "query": "double" }),
+    )
+    .unwrap();
+    assert_eq!(cat["total"], 1);
+    assert_eq!(cat["entries"][0]["id"], "local.double@1");
+    assert_eq!(cat["entries"][0]["mode"], "map");
+
+    let before = handle(&mut session, &json!({ "op": "status" })).unwrap();
+    assert!(before["last_frame"].is_null());
+    assert!(before["failing"].is_null());
+
+    handle(&mut session, &json!({ "op": "evaluate", "measure": true })).unwrap();
+    let after = handle(&mut session, &json!({ "op": "status" })).unwrap();
+    assert_eq!(after["loaded"], true);
+    assert!(after["failing"].is_null());
+    assert!(after["last_frame"]["frame_ms"].as_f64().is_some());
+    assert_eq!(after["last_frame"]["downloaded_bytes"], 0);
+    assert!(!after["last_frame"]["nodes"].as_array().unwrap().is_empty());
+    assert!(after["memory"]["budget"].as_u64().unwrap() > 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn read_inspects_scene_inputs_before_any_frame() {
+    let dir = std::env::temp_dir().join(format!(
+        "entelechy-protocol-read-input-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let verts = entelechy_formats::file::encode(
+        &entelechy_kernel::Schema::new(vec![
+            entelechy_kernel::Scalar::Float,
+            entelechy_kernel::Scalar::Float,
+            entelechy_kernel::Scalar::Float,
+            entelechy_kernel::Scalar::Int,
+        ]),
+        entelechy_kernel::Domain::Rows(3),
+        &[
+            1.0f32.to_bits(),
+            2.0f32.to_bits(),
+            3.0f32.to_bits(),
+            5,
+            4.0f32.to_bits(),
+            5.0f32.to_bits(),
+            6.0f32.to_bits(),
+            2,
+            7.0f32.to_bits(),
+            8.0f32.to_bits(),
+            9.0f32.to_bits(),
+            5,
+        ],
+    );
+    std::fs::write(dir.join("verts.field"), verts).unwrap();
+    std::fs::write(
+        dir.join("k.ent"),
+        r#"struct Vertex { pos: Vec3; part: Int; }
+kernel test.read_part@1 {
+    requires { field.read; field.write; }
+    input verts: Rows<Vertex>;
+    output result: Rows<Int>;
+    compute { return sample(verts).part; }
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("scene.esn"),
+        r#"use "k.ent";
+input verts_in: Rows<Vertex> = "verts.field";
+node pass: test.read_part@1 {
+    verts <- verts_in;
+    domain = count(verts);
+}
+output result <- pass.result;
+"#,
+    )
+    .unwrap();
+    let mut session = Session::open(
+        &dir.join("scene.esn"),
+        None,
+        entelechy_session::DEFAULT_BUDGET_WORDS,
+    );
+    session.sync();
+
+    // Readable immediately before any `evaluate` call, with struct field names.
+    let summary = handle(&mut session, &json!({ "op": "read", "input": "verts_in" })).unwrap();
+    assert_eq!(summary["count"], 3);
+    assert_eq!(
+        summary["fields"],
+        json!(["pos.x", "pos.y", "pos.z", "part"])
+    );
+    assert_eq!(summary["summary"][3]["min"], 2.0);
+    assert_eq!(summary["summary"][3]["max"], 5.0);
+
+    let elems = handle(
+        &mut session,
+        &json!({ "op": "read", "input": "verts_in", "from": 1, "count": 2 }),
+    )
+    .unwrap();
+    assert_eq!(elems["values"][0], json!([4.0, 5.0, 6.0, 2]));
+    assert_eq!(elems["values"][1], json!([7.0, 8.0, 9.0, 5]));
+
+    // Unknown input suggests near miss.
+    let err = handle(&mut session, &json!({ "op": "read", "input": "vert_in" })).unwrap_err();
+    assert!(
+        err["message"].as_str().unwrap().contains("verts_in"),
+        "{err}"
+    );
+
+    // Mutually exclusive with `node`.
+    let conflict = handle(
+        &mut session,
+        &json!({ "op": "read", "input": "verts_in", "node": "pass" }),
+    )
+    .unwrap_err();
+    assert!(
+        conflict["message"]
+            .as_str()
+            .unwrap()
+            .contains("one of `input`, `node`"),
+        "{conflict}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn batch_param_sets_multiple_atomically_and_rejects_bad_batches_without_partial_writes() {
+    let dir = std::env::temp_dir().join(format!(
+        "entelechy-protocol-batch-param-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("scene.esn"),
+        r#"param r: Float = 0.0;
+param g: Float = 0.0;
+kernel test.paint@1 {
+    requires { field.write; }
+    param r: Float = 0.0;
+    param g: Float = 0.0;
+    output result: Image;
+    compute { return vec4(r, g, 0.0, 1.0); }
+}
+node paint: test.paint@1 {
+    r = r;
+    g = g;
+    domain = vec2(2, 2);
+}
+output result <- paint.result;
+"#,
+    )
+    .unwrap();
+    let mut session = Session::open(
+        &dir.join("scene.esn"),
+        None,
+        entelechy_session::DEFAULT_BUDGET_WORDS,
+    );
+    session.sync();
+
+    // Batch update sets both params in one call.
+    let batch = handle(
+        &mut session,
+        &json!({ "op": "param", "values": { "r": 0.75, "g": 0.25 } }),
+    )
+    .unwrap();
+    assert_eq!(batch["values"]["r"], 0.75);
+    assert_eq!(batch["values"]["g"], 0.25);
+
+    let _ = handle(&mut session, &json!({ "op": "evaluate" })).unwrap();
+    let sum = handle(
+        &mut session,
+        &json!({ "op": "read", "node": "paint", "format": "summary" }),
+    )
+    .unwrap();
+    assert_eq!(sum["summary"][0]["mean"], 0.75);
+    assert_eq!(sum["summary"][1]["mean"], 0.25);
+
+    // Unknown param in batch rejects atomically: `r` stays 0.75.
+    let err = handle(
+        &mut session,
+        &json!({ "op": "param", "values": { "r": 0.1, "missing": 1.0 } }),
+    )
+    .unwrap_err();
+    assert!(
+        err["message"].as_str().unwrap().contains("missing"),
+        "{err}"
+    );
+    assert_eq!(session.params().get("r"), Some(&Value::Float(0.75)));
+
+    // Type mismatch in batch rejects atomically: `r` stays 0.75.
+    let err = handle(
+        &mut session,
+        &json!({ "op": "param", "values": { "r": 0.2, "g": [1.0, 2.0] } }),
+    )
+    .unwrap_err();
+    assert!(err["message"].as_str().unwrap().contains("Float"), "{err}");
+    assert_eq!(session.params().get("r"), Some(&Value::Float(0.75)));
+
+    // Combining `name` and `values`, or empty `values`, is refused.
+    assert!(
+        handle(
+            &mut session,
+            &json!({ "op": "param", "name": "r", "value": 0.5, "values": { "g": 0.5 } })
+        )
+        .is_err()
+    );
+    assert!(handle(&mut session, &json!({ "op": "param", "values": {} })).is_err());
+
+    // Single-param form stays backwards-compatible.
+    let single = handle(
+        &mut session,
+        &json!({ "op": "param", "name": "r", "value": 0.5 }),
+    )
+    .unwrap();
+    assert_eq!(single["name"], "r");
+    assert_eq!(single["value"], 0.5);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn open_op_is_refused_cleanly_on_headless_serve() {
+    let (dir, mut session) = session("open-refused");
+    session.sync();
+    let err = handle(&mut session, &json!({ "op": "open", "scene": "other.esn" })).unwrap_err();
+    assert!(
+        err["message"]
+            .as_str()
+            .unwrap()
+            .contains("entelechy-player"),
+        "{err}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn read_encodes_sound_fields_as_wav_with_stats_and_refuses_pictures() {
+    let dir = std::env::temp_dir().join(format!(
+        "entelechy-protocol-read-wav-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("scene.esn"),
+        r#"kernel test.tone@1 {
+    requires { field.write; }
+    output result: Rows<Vec2>;
+    compute {
+        let s = sin(float(element()) * 0.25) * 0.5;
+        return vec2(s, -s);
+    }
+}
+node synth: test.tone@1 { domain = 128; }
+output sound <- synth.result to sound;
+"#,
+    )
+    .unwrap();
+    let mut sound_session = Session::open(
+        &dir.join("scene.esn"),
+        None,
+        entelechy_session::DEFAULT_BUDGET_WORDS,
+    );
+    sound_session.sync();
+    let _ = handle(&mut sound_session, &json!({ "op": "evaluate" })).unwrap();
+
+    let wav = handle(
+        &mut sound_session,
+        &json!({ "op": "read", "output": "sound", "format": "wav", "rate": 24000 }),
+    )
+    .unwrap();
+    assert_eq!(wav["format"], "wav");
+    assert_eq!(wav["frames"], 128);
+    assert_eq!(wav["channels"], 2);
+    assert_eq!(wav["rate"], 24000);
+    assert_eq!(wav["clipped"], 0);
+    assert!(wav["peak"].as_f64().unwrap() > 0.45 && wav["peak"].as_f64().unwrap() <= 0.51);
+    assert!(wav["rms"].as_f64().unwrap() > 0.2);
+    let b64 = wav["data"].as_str().unwrap();
+    // RIFF header starts with "UklGR" in base64.
+    assert!(
+        b64.starts_with("UklGR"),
+        "expected RIFF WAV base64, got {b64}"
+    );
+
+    // Invalid sample rate refused cleanly.
+    assert!(
+        handle(
+            &mut sound_session,
+            &json!({ "op": "read", "output": "sound", "format": "wav", "rate": 0 }),
+        )
+        .is_err()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Picture Field refuses `format: "wav"` cleanly.
+    let (pic_dir, mut pic_session) = session("wav-on-pic");
+    pic_session.sync();
+    let _ = handle(&mut pic_session, &json!({ "op": "evaluate" })).unwrap();
+    let err = handle(&mut pic_session, &json!({ "op": "read", "format": "wav" })).unwrap_err();
+    assert!(
+        err["message"].as_str().unwrap().contains("sound Field"),
+        "{err}"
+    );
+    let _ = std::fs::remove_dir_all(&pic_dir);
+}
+
+#[test]
+fn read_wav_materializes_offloaded_audio_output_without_advancing_state() {
+    let dir = std::env::temp_dir().join(format!(
+        "entelechy-protocol-offloaded-wav-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("scene.esn"),
+        r#"kernel test.tick0@1 {
+    requires { field.write; }
+    output result: Rows<Int>;
+    compute { return 0; }
+}
+kernel test.tick@1 {
+    requires { field.read; field.write; }
+    input prev: Rows<Int>;
+    output result: Rows<Int>;
+    compute { return at(prev, 0) + 1; }
+}
+kernel test.pic@1 {
+    requires { field.read; field.write; }
+    input st: Rows<Int>;
+    output result: Image;
+    compute { return vec4(float(at(st, 0)) * 0.1, 0.2, 0.3, 1.0); }
+}
+kernel test.tone@1 {
+    requires { field.read; field.write; time.read; }
+    input st: Rows<Int>;
+    param gain: Float = 1.0;
+    output result: Rows<Float>;
+    compute {
+        let amp = min(float(at(st, 0)) * 0.25 * gain, 0.9);
+        return sin(float(element()) * 0.2 + time() * 10.0) * amp;
+    }
+}
+kernel test.apu@1 {
+    requires { field.read; field.write; }
+    input mono: Rows<Float>;
+    output result: Rows<Vec2>;
+    compute {
+        let s = at(mono, element());
+        return vec2(s, -s);
+    }
+}
+param gain: Float = 1.0;
+node st0: test.tick0@1 { domain = 1; }
+node st: test.tick@1 { prev <~ st.result from st0.result; domain = 1; }
+node pic: test.pic@1 { st <- st.result; domain = vec2(4, 4); }
+node tone: test.tone@1 { st <- st.result; gain = gain; domain = 128; }
+node apu: test.apu@1 { mono <- tone.result; domain = 128; }
+output result <- pic.result;
+output sound <- apu.result to sound;
+"#,
+    )
+    .unwrap();
+    let mut s = Session::open(
+        &dir.join("scene.esn"),
+        None,
+        entelechy_session::DEFAULT_BUDGET_WORDS,
+    );
+    s.sync();
+
+    // Simulate `entelechy-player`'s dedicated audio-worker offload.
+    let slice = s
+        .audio_slice(&[])
+        .expect("scene has offloadable audio cone");
+    s.set_audio_offload(Some(&slice));
+    assert!(s.is_audio_offloaded());
+    assert!(s.is_offloaded_node(&entelechy_graph::NodeId("apu".into())));
+
+    // Main frame skips `apu`, advancing `st` from 0 -> 1.
+    let eval1 = handle(&mut s, &json!({ "op": "evaluate", "time": 0.25 })).unwrap();
+    let executed: Vec<&str> = eval1["executed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Json::as_str)
+        .collect();
+    assert!(
+        !executed.contains(&"apu"),
+        "apu should be offloaded: {executed:?}"
+    );
+
+    // Reading `output: "sound"` materializes `apu` on demand without advancing `st`!
+    let wav1 = handle(
+        &mut s,
+        &json!({ "op": "read", "output": "sound", "format": "wav", "rate": 48000 }),
+    )
+    .unwrap();
+    assert_eq!(wav1["format"], "wav");
+    assert_eq!(wav1["frames"], 128);
+    assert_eq!(wav1["channels"], 2);
+    let peak1 = wav1["peak"].as_f64().unwrap();
+    assert!(
+        (peak1 - 0.25).abs() < 0.03,
+        "expected peak ~0.25 on tick 1, got {peak1}"
+    );
+
+    // Verify `st` stayed at 1 (non-committing trial did not double-tick state!).
+    let st_read = handle(
+        &mut s,
+        &json!({ "op": "read", "node": "st", "from": 0, "count": 1 }),
+    )
+    .unwrap();
+    assert_eq!(st_read["values"][0], 1);
+
+    // Changing a graph param and reading `output: "sound"` again on the SAME tick
+    // refreshes the entire offloaded audio chain (`tone -> apu`) without advancing `st`!
+    let _ = handle(
+        &mut s,
+        &json!({ "op": "param", "name": "gain", "value": 2.0 }),
+    )
+    .unwrap();
+    let wav1_boosted = handle(
+        &mut s,
+        &json!({ "op": "read", "output": "sound", "format": "wav", "rate": 48000 }),
+    )
+    .unwrap();
+    let peak1_boosted = wav1_boosted["peak"].as_f64().unwrap();
+    assert!(
+        (peak1_boosted - 0.50).abs() < 0.03,
+        "expected refreshed peak ~0.50 after param change on tick 1, got {peak1_boosted}"
+    );
+    let st_read_again = handle(
+        &mut s,
+        &json!({ "op": "read", "node": "st", "from": 0, "count": 1 }),
+    )
+    .unwrap();
+    assert_eq!(st_read_again["values"][0], 1);
+    let _ = handle(
+        &mut s,
+        &json!({ "op": "param", "name": "gain", "value": 1.0 }),
+    )
+    .unwrap();
+
+    // Next main frame advances `st` to 2; reading `node: "apu"` must produce fresh peak ~0.50!
+    let _ = handle(&mut s, &json!({ "op": "evaluate", "time": 0.50 })).unwrap();
+    let wav2 = handle(
+        &mut s,
+        &json!({ "op": "read", "node": "apu", "format": "wav", "rate": 48000 }),
+    )
+    .unwrap();
+    let peak2 = wav2["peak"].as_f64().unwrap();
+    assert!(
+        (peak2 - 0.50).abs() < 0.03,
+        "expected fresh peak ~0.50 on tick 2, got {peak2}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

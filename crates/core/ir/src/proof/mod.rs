@@ -1,0 +1,197 @@
+//! Proof-Carrying Laws: compile-time static abstract interpretation and
+//! E-Graph symbolic conservation law verification over Entelechy IR (L3).
+//!
+//! Before a Kernel executes a single frame, [`prove_module`] derives machine-
+//! checkable mathematical certificates:
+//! - **Division-by-zero freedom** (`no_div_zero`), with path-sensitive `if`
+//!   branch condition refinement (e.g. `if denom > 0.001 { 1.0 / denom }`).
+//! - **Finiteness** (`finite_output`): proves no `0/0`, `sqrt(<0)`, `log(<=0)`,
+//!   `asin`/`acos` outside `[-1, 1]`, or floating-point overflow to infinity.
+//! - **Tight output interval bounds** (`output_bounds`): guaranteed `[lo, hi]`
+//!   range per output scalar, automatically leveraging typed Field storage
+//!   encodings (`unorm8`/`unorm16` in `[0, 1]`, `snorm8` in `[-1, 1]`).
+//! - **Reduction laws** (`reduce_laws`): proves commutativity and associativity
+//!   of `Mode::Reduce` `merge` functions.
+//! - **Symbolic conservation & inequality invariants** (`invariants`): proves
+//!   laws like `out.alice + out.bob == in.alice + in.bob` (currency/mass
+//!   conservation), `out.p1 + out.p2 == in.p1 + in.p2` (momentum conservation),
+//!   or `out >= 0.0` for all possible real inputs via E-Graph equality
+//!   saturation + interval arithmetic, or emits concrete counterexamples when
+//!   violated.
+
+mod additive;
+mod interp;
+mod interval;
+mod invariant;
+#[cfg(test)]
+mod tests;
+
+use std::collections::BTreeMap;
+
+use crate::egraph::{ProofVerdict, ReduceLawsProof, SaturateLimits, prove_reduce_laws};
+use crate::{IrHash, KernelId, Validated, number_names};
+
+pub use interval::Interval;
+
+use interp::IntervalInterp;
+use invariant::prove_invariant;
+
+/// Optional input/parameter range assumptions supplied to [`prove_module`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ProofAssumptions {
+    /// Range `[min, max]` for named parameters or inputs (e.g. `"mass"` ->
+    /// `(0.1, 100.0)` or `"src.x"` -> `(0.0, 1.0)`).
+    pub ranges: BTreeMap<String, (f64, f64)>,
+}
+
+/// Proven range for one scalar channel of a Kernel output.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScalarBound {
+    /// Logical scalar name (`""` for plain scalar, `"x"`/`"r"`/`"pos.x"` for
+    /// vectors and structs).
+    pub name: String,
+    /// Proven interval enclosure.
+    pub interval: Interval,
+}
+
+/// Proven bounds for one manifest output port.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OutputBound {
+    /// Output port name.
+    pub port: String,
+    /// Per-scalar interval bounds in schema order.
+    pub scalars: Vec<ScalarBound>,
+    /// Whether every scalar of this output is proven strictly finite.
+    pub finite: bool,
+}
+
+/// Proof outcome for one user-declared conservation or inequality invariant.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InvariantProof {
+    /// Original invariant expression text.
+    pub expression: String,
+    /// Proof verdict (`Proved`, `Disproved` with counterexample, or `Unknown`).
+    pub verdict: ProofVerdict,
+}
+
+/// Machine-checkable compile-time proof certificate for one Kernel module.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProofCertificate {
+    /// Kernel id proved.
+    pub kernel: KernelId,
+    /// Content-addressed semantic [`IrHash`] of the proved IR.
+    pub semantic_hash: IrHash,
+    /// Whether every division/remainder site is proven division-by-zero-free.
+    pub no_div_zero: ProofVerdict,
+    /// Number of division/remainder operations statically checked.
+    pub div_sites_checked: usize,
+    /// Whether every output scalar is proven strictly finite (no NaN or Inf).
+    pub finite_output: ProofVerdict,
+    /// Tightest proven interval bounds per output port and scalar.
+    pub output_bounds: Vec<OutputBound>,
+    /// Commutativity and associativity proof for `Mode::Reduce` Kernels.
+    pub reduce_laws: Option<ReduceLawsProof>,
+    /// Proofs of user-supplied conservation and inequality invariants.
+    pub invariants: Vec<InvariantProof>,
+}
+
+/// Runs compile-time static proof-carrying analysis and symbolic invariant
+/// verification on `module`.
+pub fn prove_module(
+    module: &Validated,
+    assumptions: &ProofAssumptions,
+    invariants: &[String],
+    limits: SaturateLimits,
+) -> ProofCertificate {
+    let semantic_hash = module.semantic_hash();
+    let opt = crate::optimize((**module).clone());
+
+    // 1. Path-sensitive interval abstract interpretation over `entry`.
+    let mut interp = IntervalInterp::new(&opt, assumptions);
+    let results = interp.eval_function(&opt.entry, &[]);
+
+    let mut output_bounds = Vec::with_capacity(opt.manifest.outputs.len());
+    let mut all_finite = true;
+    let mut non_finite_reasons = Vec::new();
+
+    for (port, abs) in opt.manifest.outputs.iter().zip(&results) {
+        let names =
+            number_names(port.ty.element, &opt.structs).unwrap_or_else(|| vec![String::new()]);
+        let intervals = abs.flatten_intervals();
+        let mut scalars = Vec::with_capacity(intervals.len());
+        let mut port_finite = true;
+        for (i, iv) in intervals.into_iter().enumerate() {
+            let name = names.get(i).cloned().unwrap_or_else(|| i.to_string());
+            if !iv.is_finite() {
+                port_finite = false;
+                all_finite = false;
+                let ch = if name.is_empty() {
+                    port.name.clone()
+                } else {
+                    format!("{}.{name}", port.name)
+                };
+                non_finite_reasons.push(format!(
+                    "`{ch}` interval [{}, {}] (nan={}, inf={})",
+                    iv.lo, iv.hi, iv.may_be_nan, iv.may_be_inf
+                ));
+            }
+            scalars.push(ScalarBound { name, interval: iv });
+        }
+        output_bounds.push(OutputBound {
+            port: port.name.clone(),
+            scalars,
+            finite: port_finite,
+        });
+    }
+
+    let no_div_zero = if interp.div_zero_risks.is_empty() {
+        ProofVerdict::Proved {
+            rules_used: vec!["interval_path_sensitive_div_check".to_owned()],
+            iterations: 1,
+            eclasses: interp.div_sites_checked,
+        }
+    } else {
+        ProofVerdict::Unknown {
+            reason: interp.div_zero_risks.join("; "),
+        }
+    };
+
+    let finite_output =
+        if all_finite && interp.domain_faults.is_empty() && interp.div_zero_risks.is_empty() {
+            ProofVerdict::Proved {
+                rules_used: vec!["interval_finiteness_soundness".to_owned()],
+                iterations: 1,
+                eclasses: output_bounds.iter().map(|b| b.scalars.len()).sum(),
+            }
+        } else {
+            let mut reasons = non_finite_reasons;
+            reasons.extend(interp.domain_faults.clone());
+            reasons.extend(interp.div_zero_risks.clone());
+            ProofVerdict::Unknown {
+                reason: reasons.join("; "),
+            }
+        };
+
+    // 2. Reduction laws for `Mode::Reduce`.
+    let reduce_laws = prove_reduce_laws(module, limits);
+
+    // 3. User-supplied symbolic conservation & inequality invariants.
+    let inv_proofs: Vec<InvariantProof> = invariants
+        .iter()
+        .map(|expr_text| InvariantProof {
+            expression: expr_text.clone(),
+            verdict: prove_invariant(&opt, &results, assumptions, expr_text, limits),
+        })
+        .collect();
+
+    ProofCertificate {
+        kernel: module.manifest.id.clone(),
+        semantic_hash,
+        no_div_zero,
+        div_sites_checked: interp.div_sites_checked,
+        finite_output,
+        output_bounds,
+        reduce_laws,
+        invariants: inv_proofs,
+    }
+}

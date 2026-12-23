@@ -618,7 +618,7 @@ impl Session {
                     return;
                 }
                 let Ok(landed) =
-                    super::docs::composable_within(store, dir, &home, &package_dirs, &whole)
+                    super::compose::composable_within(store, dir, &home, &package_dirs, &whole)
                 else {
                     skipped_whole.insert(whole);
                     return;
@@ -656,7 +656,7 @@ impl Session {
             }
             if root_published
                 && let Some(scene_text) = self.backing.docs().scene.text()
-                && let Some(reached) = super::docs::reached_documents(
+                && let Some(reached) = super::project::reached_documents(
                     store,
                     &root_canon,
                     scene_text,
@@ -734,8 +734,12 @@ impl Session {
             })
             .collect();
         if let Some(scene_text) = docs.scene.text()
-            && let Some(reached) =
-                super::docs::reached_documents(store, &root_canon, scene_text, docs.scene.library())
+            && let Some(reached) = super::project::reached_documents(
+                store,
+                &root_canon,
+                scene_text,
+                docs.scene.library(),
+            )
         {
             for path in reached {
                 if let Ok(landed) = self.composable(&store.whole(&path))
@@ -794,9 +798,12 @@ impl Session {
             .map(|(p, t)| (p.clone(), t.clone()))
             .collect();
         let overlay = Overlay::new(store, &overlay_entries);
-        if let Some(reached) =
-            super::docs::reached_documents(&overlay, &root_canon, scene_text, docs.scene.library())
-        {
+        if let Some(reached) = super::project::reached_documents(
+            &overlay,
+            &root_canon,
+            scene_text,
+            docs.scene.library(),
+        ) {
             for path in reached {
                 if let Ok(landed) = self.composable(&store.whole(&path))
                     && landed != root_canon

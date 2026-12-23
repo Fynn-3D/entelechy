@@ -14,15 +14,23 @@ use entelechy_kernel::{Backend, Context, Handle, KernelId, Runtime, Value};
 
 use crate::{Limits, SessionError};
 
+#[cfg(feature = "documents")]
+mod bake;
 mod bundled;
 #[cfg(feature = "documents")]
-mod docs;
+mod compose;
 mod grad;
 #[cfg(feature = "documents")]
 mod inspect;
+#[cfg(feature = "documents")]
+mod project;
 pub(crate) mod prove;
+#[cfg(feature = "documents")]
+mod publish;
 mod saves;
 pub(crate) mod solve;
+#[cfg(feature = "documents")]
+mod source;
 #[cfg(feature = "documents")]
 mod time;
 
