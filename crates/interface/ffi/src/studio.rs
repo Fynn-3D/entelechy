@@ -699,6 +699,7 @@ pub unsafe extern "C" fn entelechy_play_set_stage_card(
             }
         }
         s.studio.host.clear_pen_overlay();
+        s.blank_stage_sig = None;
         s.play.wake();
         0
     })

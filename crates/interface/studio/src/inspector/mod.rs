@@ -1023,6 +1023,11 @@ impl Inspector {
         }
     }
 
+    /// Active universe mirrored by `SESSION`, if set.
+    pub fn session_universe(&self) -> Option<&str> {
+        self.session_universe.as_deref()
+    }
+
     /// Updates the focused universe mirrored by `SESSION`. When switching
     /// universes in scoped mode (default), smoothly switches scroll and detail
     /// selection to match the newly focused universe (auto-showing any live

@@ -247,6 +247,9 @@ class EntelechyPlayer {
     this.composing = false;
     this.customPointerActive = false;
     this.lastStudioCursor = "default";
+    this.shownIdPtr = 0;
+    this.shownIdLen = 0;
+    this.soundFieldPtr = 0;
     this.cleanups = [];
     if (this.studio) {
       this.x.entelechy_play_set_studio(this.session, 1);
@@ -366,17 +369,20 @@ class EntelechyPlayer {
 
   syncStudioHostSideEffects() {
     if (!this.session) return;
+    const mem = this.entelechy.memory();
     if (typeof this.x.entelechy_play_studio_cursor === "function" && !this.customPointerActive) {
-      const cur = this.entelechy.text(this.x.entelechy_play_studio_cursor(this.session)) || "default";
+      const ptr = this.x.entelechy_play_studio_cursor(this.session);
+      const cur = ptr && mem[ptr] !== 0 ? this.entelechy.text(ptr) : "default";
       if (cur !== this.lastStudioCursor) {
         this.lastStudioCursor = cur;
         this.canvas.style.cursor = cur === "default" ? "" : cur;
       }
     }
     if (typeof this.x.entelechy_play_studio_take_copy === "function") {
-      const copied = this.entelechy.text(this.x.entelechy_play_studio_take_copy(this.session));
-      if (copied && navigator.clipboard?.writeText) {
-        navigator.clipboard.writeText(copied).catch(() => {});
+      const ptr = this.x.entelechy_play_studio_take_copy(this.session);
+      if (ptr && mem[ptr] !== 0 && navigator.clipboard?.writeText) {
+        const copied = this.entelechy.text(ptr);
+        if (copied) navigator.clipboard.writeText(copied).catch(() => {});
       }
     }
   }
@@ -430,6 +436,15 @@ class EntelechyPlayer {
     if (this.audio?.context) {
       this.audio.context.close().catch(() => {});
       this.audio = null;
+    }
+    if (this.shownIdPtr) {
+      try { this.x.entelechy_free(this.shownIdPtr, this.shownIdLen); } catch {}
+      this.shownIdPtr = 0;
+      this.shownIdLen = 0;
+    }
+    if (this.soundFieldPtr) {
+      try { this.x.entelechy_free(this.soundFieldPtr, 36); } catch {}
+      this.soundFieldPtr = 0;
     }
     if (this.entelechy?.session) {
       const s = this.entelechy.session;
@@ -738,7 +753,9 @@ class EntelechyPlayer {
 
   /// What the play said, to the page's console and to whoever listens.
   say() {
-    const said = this.entelechy.text(this.x.entelechy_play_said(this.session));
+    const ptr = this.x.entelechy_play_said(this.session);
+    if (!ptr || this.entelechy.memory()[ptr] === 0) return;
+    const said = this.entelechy.text(ptr);
     for (const line of said.split("\n").filter(Boolean)) {
       this.said.push(line);
       this.onsaid(line);
@@ -833,7 +850,18 @@ class EntelechyPlayer {
 
   /// The picture: from the device where it can, else drawn on the CPU.
   async show() {
-    const presented = await this.entelechy.withText(this.shown.id, (id) => this.present(this.session, id));
+    if (!this.shownIdPtr) {
+      const encoded = new TextEncoder().encode(`${this.shown.id}\0`);
+      const ptr = this.x.entelechy_alloc(encoded.length);
+      if (ptr) {
+        this.entelechy.memory().set(encoded, ptr);
+        this.shownIdPtr = ptr;
+        this.shownIdLen = encoded.length;
+      }
+    }
+    const presented = this.shownIdPtr
+      ? await this.present(this.session, this.shownIdPtr)
+      : await this.entelechy.withText(this.shown.id, (id) => this.present(this.session, id));
     this.shown.style.display = presented === 0 ? "block" : "none";
     if (presented === 0) return;
     const { width, height } = this.canvas;
@@ -854,22 +882,21 @@ class EntelechyPlayer {
   /// The frame's sound, to the card once it is open.
   async play() {
     if (!this.audioRunning() || !this.audio.node) return;
-    const field = this.x.entelechy_alloc(36);
-    try {
-      if ((await this.sound(this.session, field)) !== 0) return;
-      const at = new Uint32Array(this.x.memory.buffer, field, 9);
-      const [words, , , , count, stride] = at;
-      if (!count || !stride) return;
-      const samples = new Float32Array(new Float32Array(this.x.memory.buffer, words, count * stride));
-      if (!this.ring) {
-        this.ring = Math.max(count * BLOCKS_AHEAD, Math.floor(this.audio.context.sampleRate * 0.22), 9600);
-      }
-      this.audioPostedTotal += count;
-      this.audio.node.port.postMessage({ samples, channels: stride, gen: this.audioGen }, [samples.buffer]);
-      this.queuedAudioFrames();
-    } finally {
-      this.x.entelechy_free(field, 36);
+    if (!this.soundFieldPtr) {
+      this.soundFieldPtr = this.x.entelechy_alloc(36);
+      if (!this.soundFieldPtr) return;
     }
+    if ((await this.sound(this.session, this.soundFieldPtr)) !== 0) return;
+    const at = new Uint32Array(this.x.memory.buffer, this.soundFieldPtr, 9);
+    const [words, , , , count, stride] = at;
+    if (!count || !stride) return;
+    const samples = new Float32Array(new Float32Array(this.x.memory.buffer, words, count * stride));
+    if (!this.ring) {
+      this.ring = Math.max(count * BLOCKS_AHEAD, Math.floor(this.audio.context.sampleRate * 0.22), 9600);
+    }
+    this.audioPostedTotal += count;
+    this.audio.node.port.postMessage({ samples, channels: stride, gen: this.audioGen }, [samples.buffer]);
+    this.queuedAudioFrames();
   }
 
   /// Opens the sound card at the person's first touch, as a page may; the

@@ -241,6 +241,10 @@ struct Held {
     /// Last `(width, height, scale)` seen by `entelechy_play_frame`.
     #[cfg(feature = "full")]
     last_view: (f32, f32, f32),
+    /// Last `(win_w, win_h, pen_rev, insp_rev, hud_sig)` presented for a blank
+    /// empty/loading stage card so idle empty stages settle at 0 Hz.
+    #[cfg(feature = "full")]
+    blank_stage_sig: Option<(u32, u32, u64, u64, u64)>,
     /// Optional embedded hardware-independent Rust Studio UI (`CAPSULE | GRAPH | DEBUG | SESSION`).
     #[cfg(feature = "full")]
     studio: studio::StudioHost,
@@ -826,6 +830,8 @@ fn new_session(
             stage_cursor: (0.0, 0.0),
             #[cfg(feature = "full")]
             last_view: (0.0, 0.0, 1.0),
+            #[cfg(feature = "full")]
+            blank_stage_sig: None,
             #[cfg(feature = "full")]
             studio: studio::StudioHost::default(),
         }),

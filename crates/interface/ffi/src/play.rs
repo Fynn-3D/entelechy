@@ -508,9 +508,19 @@ pub unsafe extern "C" fn entelechy_play_frame(
         match s.play.frame(&mut s.session, scene_view) {
             Frame::Wait => {
                 #[cfg(feature = "full")]
-                if s.play.panel().is_some() {
+                if let Some(panel) = s.play.panel() {
+                    let hud_sig = entelechy_studio::host::panel_sig(&panel.pixels);
                     let _ = s.studio_prepare_frame(view);
-                    return 0;
+                    let win_w = view.window[0].round().max(1.0) as u32;
+                    let win_h = view.window[1].round().max(1.0) as u32;
+                    let pen_rev = s.studio.host.pen_panel().map_or(0, |(_, r)| r);
+                    let insp_rev = s.studio.host.inspector_overlay_rev();
+                    let sig = (win_w, win_h, pen_rev, insp_rev, hud_sig);
+                    if s.blank_stage_sig != Some(sig) || s.studio_wants_ui_redraw() {
+                        s.blank_stage_sig = Some(sig);
+                        return 0;
+                    }
+                    return 1;
                 }
                 #[cfg(feature = "full")]
                 if s.shown.is_some() && (studio_changed || s.studio_wants_ui_redraw()) {
@@ -521,6 +531,7 @@ pub unsafe extern "C" fn entelechy_play_frame(
             Frame::Shown(shown) => {
                 #[cfg(feature = "full")]
                 {
+                    s.blank_stage_sig = None;
                     let elapsed_ms = ((clock() - eval_started) * 1000.0) as f32;
                     s.studio.record_frame_ms(elapsed_ms);
                     *s.report.borrow_mut() = CString::default();

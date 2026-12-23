@@ -68,6 +68,14 @@ pub fn active_universe_name(session: &Session) -> Option<String> {
         .or_else(|| Some("main".to_owned()))
 }
 
+fn active_universe_cow<'a>(session: &'a Session, stage_branch: &'a Option<String>) -> &'a str {
+    session
+        .multiverse_head()
+        .and_then(|(b, ..)| b)
+        .or(stage_branch.as_deref())
+        .unwrap_or("main")
+}
+
 /// Maps an [`InspectorCursor`] + Atom Pen active state to a standard CSS cursor
 /// keyword (for browsers and WebView hosts).
 pub const fn cursor_to_css(cursor: InspectorCursor, pen_active: bool) -> &'static str {
@@ -225,6 +233,7 @@ pub struct StudioHost {
     ms_tick_s: Option<f64>,
     last_eval_s: Option<f64>,
     last_user_rev: u64,
+    last_mentions_rev: u64,
     cursor: InspectorCursor,
     cursor_pos: (f64, f64),
     modifiers: (bool, bool, bool, bool),
@@ -258,6 +267,7 @@ impl StudioHost {
             ms_tick_s: None,
             last_eval_s: None,
             last_user_rev: 0,
+            last_mentions_rev: u64::MAX,
             cursor: InspectorCursor::Default,
             cursor_pos: (0.0, 0.0),
             modifiers: (false, false, false, false),
@@ -375,6 +385,7 @@ impl StudioHost {
         self.pen_overlay = None;
         self.pen_drag = None;
         self.frozen_resize_dims = None;
+        self.last_mentions_rev = u64::MAX;
         self.inspector.on_scene_switch();
     }
 
@@ -660,17 +671,29 @@ impl StudioHost {
             return;
         }
         self.inspector.tick();
-        let selected_node = self.inspector.selected_graph_node().map(str::to_owned);
-        play.set_selected_node(selected_node.clone());
-        self.inspector.sync_mentions(play.attention().mentions());
+        {
+            let selected_node_str = self.inspector.selected_graph_node();
+            if play.attention().selected_node() != selected_node_str {
+                play.set_selected_node(selected_node_str.map(str::to_owned));
+            }
+        }
+        let mentions_rev = play.mentions_revision();
+        if mentions_rev != self.last_mentions_rev {
+            self.last_mentions_rev = mentions_rev;
+            self.inspector.sync_mentions(play.attention().mentions());
+        }
         play.set_telemetry_active(session, self.inspector.wants_debug_telemetry());
 
         let host_now = play.now();
-        let online_now = play.online_agents();
-        proto.online_agents = online_now.iter().map(|a| a.name.clone()).collect();
-        let active_u = active_universe_name(session);
-        self.inspector.set_session_universe(active_u.clone());
+        let st = session.stage_status();
+        let active_u = active_universe_cow(session, &st.focused_branch);
+        if self.inspector.session_universe() != Some(active_u) {
+            self.inspector
+                .set_session_universe(Some(active_u.to_owned()));
+        }
+        let selected_node_sig = fnv_opt_str(self.inspector.selected_graph_node());
 
+        let online_now = play.online_agents();
         let busy_rec = play
             .attention()
             .mentions()
@@ -679,12 +702,10 @@ impl StudioHost {
             .find(|m| {
                 m.role == play::attention::MentionRole::Human
                     && m.status == play::attention::MentionStatus::Working
-                    && active_u.as_deref().is_some_and(|u| {
-                        m.universe
-                            .as_deref()
-                            .unwrap_or("main")
-                            .eq_ignore_ascii_case(u)
-                    })
+                    && m.universe
+                        .as_deref()
+                        .unwrap_or("main")
+                        .eq_ignore_ascii_case(active_u)
             })
             .or_else(|| {
                 play.attention().mentions().iter().rev().find(|m| {
@@ -692,41 +713,36 @@ impl StudioHost {
                         && m.status == play::attention::MentionStatus::Working
                 })
             });
-        if let Some(busy_rec) = busy_rec {
-            proto.busy_agent = busy_rec
-                .claimed_by
-                .clone()
-                .or_else(|| Some(busy_rec.target.clone()));
-            proto.busy_progress = busy_rec.progress.clone();
-            proto.busy_elapsed_s = Some((host_now - busy_rec.at).max(0.0).floor() as u32);
-        } else if let Some(busy_a) = online_now.iter().find(|a| a.active_intent.is_some()) {
-            proto.busy_agent = Some(busy_a.name.clone());
-            proto.busy_progress = busy_a.progress.clone();
-            proto.busy_elapsed_s = None;
-        }
-        let working_tick = if proto.busy_agent.is_some() || play.attention().has_active_mentions() {
+        let busy_agent_ref: Option<&str> = if let Some(rec) = busy_rec {
+            Some(rec.claimed_by.as_deref().unwrap_or(rec.target.as_str()))
+        } else {
+            online_now
+                .iter()
+                .find(|a| a.active_intent.is_some())
+                .map(|a| a.name.as_str())
+        };
+        let working_tick = if busy_agent_ref.is_some() || play.attention().has_active_mentions() {
             (host_now * 4.0) as u64
         } else {
             0
         };
-        let active_strokes: Vec<u64> = play
-            .attention()
-            .strokes()
-            .iter()
-            .filter(|s| s.matches_universe(active_u.as_deref()))
-            .map(|s| s.id)
-            .collect();
-        let mut active_strokes_sig = 0xcbf2_9ce4_8422_2325u64 ^ (active_strokes.len() as u64);
-        for &sid in &active_strokes {
-            active_strokes_sig = fnv_bytes(active_strokes_sig, &sid.to_le_bytes());
+        let mut stroke_count = 0u64;
+        let mut active_strokes_sig = 0xcbf2_9ce4_8422_2325u64;
+        for s in play.attention().strokes() {
+            if s.matches_universe(Some(active_u)) {
+                stroke_count += 1;
+                active_strokes_sig = fnv_bytes(active_strokes_sig, &s.id.to_le_bytes());
+            }
         }
+        active_strokes_sig ^= stroke_count;
+
         let mut agents_sig = 0xcbf2_9ce4_8422_2325u64
-            ^ (proto.online_agents.len() as u64)
+            ^ (online_now.len() as u64)
             ^ (u64::from(proto.agent_running) << 32);
-        for name in &proto.online_agents {
-            agents_sig = fnv_bytes(agents_sig, name.as_bytes());
+        for agent in &online_now {
+            agents_sig = fnv_bytes(agents_sig, agent.name.as_bytes());
         }
-        if let Some(busy) = &proto.busy_agent {
+        if let Some(busy) = busy_agent_ref {
             agents_sig = fnv_bytes(agents_sig ^ 0x55AA, busy.as_bytes());
         }
         let scene_sig = session
@@ -773,7 +789,6 @@ impl StudioHost {
             PenColor::Cyan => 2,
             PenColor::Emerald => 3,
         };
-        let st = session.stage_status();
         let stage_branch_sig = fnv_opt_str(st.focused_branch.as_deref());
         let stage_worlds = st.total_branches.max(1);
         let key = InspectorOverlayKey {
@@ -793,9 +808,9 @@ impl StudioHost {
                 preview_sig,
                 pen_active,
                 pen_color_idx,
-                mentions_rev: play.mentions_revision(),
+                mentions_rev,
                 active_strokes_sig,
-                selected_node_sig: fnv_opt_str(selected_node.as_deref()),
+                selected_node_sig,
                 agents_sig,
                 stage_branch_sig,
                 stage_worlds,
@@ -854,6 +869,28 @@ impl StudioHost {
             self.inspector_overlay = Some((prev_key, panel));
         }
 
+        // Only allocate owned strings/vectors when a full panel repaint is needed.
+        proto.online_agents = online_now.iter().map(|a| a.name.clone()).collect();
+        if let Some(busy_rec) = busy_rec {
+            proto.busy_agent = busy_rec
+                .claimed_by
+                .clone()
+                .or_else(|| Some(busy_rec.target.clone()));
+            proto.busy_progress = busy_rec.progress.clone();
+            proto.busy_elapsed_s = Some((host_now - busy_rec.at).max(0.0).floor() as u32);
+        } else if let Some(busy_a) = online_now.iter().find(|a| a.active_intent.is_some()) {
+            proto.busy_agent = Some(busy_a.name.clone());
+            proto.busy_progress = busy_a.progress.clone();
+            proto.busy_elapsed_s = None;
+        }
+        let active_strokes: Vec<u64> = play
+            .attention()
+            .strokes()
+            .iter()
+            .filter(|s| s.matches_universe(Some(active_u)))
+            .map(|s| s.id)
+            .collect();
+        let selected_node = self.inspector.selected_graph_node().map(str::to_owned);
         let scene_name = session
             .capsule_trust()
             .map(|t| t.title.clone())
