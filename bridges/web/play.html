@@ -2,22 +2,22 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>Entelechy</title>
+<title>Entelechy Player</title>
 <!-- Entelechy in the page imports its host's functions as `entelechy`. -->
 <script type="importmap">{ "imports": { "entelechy": "./entelechy-host.mjs" } }</script>
 <style>
   html, body { margin: 0; height: 100%; background: #000000; overflow: hidden; user-select: none; }
   canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; outline: none; }
   #shown { pointer-events: none; display: none; }
-  /* Exact Minimalist Obsidian + Solar-Gold 6-Square Living Seed card matching native Rust Player (`hud::stage_card`) */
+  /* Brief pre-WASM boot card matching native Rust Player (`hud::stage_card`) pixel-for-pixel.
+     Once WASM boots, this veil fades out and the live Rust canvas owns 100% of the window. */
   #loading { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
     background: #000000; color: #ffffff; font: 500 11px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    transition: opacity .22s linear; z-index: 10; }
+    transition: opacity .20s linear; z-index: 10; }
   #loading.done { opacity: 0; pointer-events: none; }
   #loading .card { display: flex; flex-direction: column; align-items: center;
     width: min(348px, calc(100vw - 32px)); box-sizing: border-box; padding: 28px 20px;
     background: #050505; border: 1px solid #262626; }
-  #loading.resting .card { width: min(404px, calc(100vw - 32px)); }
   #loading .badge { font: 700 11px/1 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: #000000;
     background: #ffb000; padding: 4px 8px; letter-spacing: .04em; text-transform: lowercase; }
   #loading .emblem { width: 75px; height: 63px; margin-top: 16px; }
@@ -33,38 +33,23 @@
   #loading .name:empty { display: none; }
   #loading .bar { margin-top: 16px; width: min(260px, 100%); height: 2px; background: #262626; overflow: hidden; }
   #loading .bar i { display: block; height: 100%; width: 6%; background: #ffb000; transition: width .12s linear; }
-  #loading.resting .bar { background: #1a1a1a; height: 2px; display: flex; justify-content: center; }
-  #loading.resting .bar i { width: 24px !important; }
   #loading .what { margin-top: 14px; min-height: 1.4em; width: 100%; font-size: 11px; line-height: 1.45; color: #8c8c8c;
     text-align: center; text-transform: lowercase; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   #loading.failed .bar i { background: #ff3b30; width: 100% !important; }
   #loading.failed .what { color: #fca5a5; white-space: normal; overflow: visible; overflow-wrap: anywhere; }
   #loading .actions { display: none; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 14px; width: 100%; }
-  #loading.resting .actions:not(:empty),
   #loading.failed .actions:not(:empty) { display: flex; }
-  #loading .actions button, #loading .actions label.btn {
+  #loading .actions button {
     font: 600 11px/1.2 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     padding: 7px 12px; border: 1px solid #262626; background: #0c0c0c; color: #e6e6e6; cursor: pointer;
-    display: inline-flex; align-items: center; gap: 6px; text-transform: lowercase; }
-  #loading .actions button:hover, #loading .actions label.btn:hover { border-color: #ffb000; color: #ffb000; }
-  #loading .actions button.primary, #loading .actions label.btn.primary {
-    background: #ffb000; border-color: #ffb000; color: #000000; }
-  #loading .actions button.primary:hover, #loading .actions label.btn.primary:hover {
-    background: #ffc233; border-color: #ffc233; color: #000000; }
-  #loading .samples { display: none; flex-wrap: wrap; justify-content: center; gap: 6px; width: 100%;
-    margin-top: 12px; padding-top: 10px; border-top: 1px solid #1a1a1a; }
-  #loading.resting .samples:not(:empty) { display: flex; }
-  #loading .samples button { font: 500 11px/1.2 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    padding: 5px 9px; border: 1px solid #222222; background: #0a0a0a; color: #9a9a9a; cursor: pointer; }
-  #loading .samples button:hover { border-color: #ffb000; color: #ffffff; }
-  #loading .samples button.cap { border-color: #4a370a; color: #ffb000; }
-  #loading .samples button.cap:hover { border-color: #ffb000; color: #ffffff; }
-  #loading .hint { display: none; margin-top: 12px; font-size: 10.5px; color: #666666; text-align: center; }
-  #loading.resting .hint { display: block; }
-  #loading input[type=file] { display: none; }
+    text-transform: lowercase; }
+  #loading .actions button:hover { border-color: #ffb000; color: #ffb000; }
+  #loading .actions button.primary { background: #ffb000; border-color: #ffb000; color: #000000; }
+  #loading .actions button.primary:hover { background: #ffc233; border-color: #ffc233; color: #000000; }
+  #picker { display: none; }
   #drop-veil { position: fixed; inset: 0; z-index: 20; display: none; align-items: center; justify-content: center;
     background: rgba(5, 5, 5, .86); border: 2px dashed #ffb000; color: #ffb000; pointer-events: none;
-    font: 600 12px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; letter-spacing: .04em; }
+    font: 600 12px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; letter-spacing: .04em; text-transform: lowercase; }
   body.dragover #drop-veil { display: flex; }
   #prompt { position: absolute; left: 50%; bottom: 20px; transform: translateX(-50%); padding: 6px 14px;
     background: rgba(0, 0, 0, .9); border: 1px solid #3a3a3a; color: #ffffff;
@@ -76,26 +61,19 @@
 </head>
 <body data-pointer="free">
 <!--
-Unified Entelechy Web Player + Embedded Native Rust Studio:
-Runs the exact hardware-independent Rust `entelechy-studio` UI
-(CAPSULE | GRAPH | DEBUG | SESSION, Nebula/Ring/Flow/Seed star graph,
-7x7 geometric icons, dynamic bottom Hint bar, Command Palette, Atom Pen)
-directly inside WebAssembly over the same WebGPU/WebGL2/WASM-JIT presenter.
+Unified Entelechy Player in a page:
+Runs the exact same Rust `entelechy_studio::host::StudioHost`, `EMPTY_STAGE`,
+and `hud::stage_card` as native Rust `entelechy-player`.
 
-  play.html                                      -> Launchpad (drop .entc / folder or 1-click scene)
-  play.html?capsule=/capsules/megacity.entc      -> Open verified PQ .entc capsule + Rust Studio
-  play.html?scene=examples/voxel/scene.esn       -> Open live .esn scene + Rust Studio + hot-reload
-  play.html?replay=examples/ant/tests/ant.replay -> Headless/visual replay (Studio off unless studio=1)
-
-Hotkeys (identical to native Rust entelechy-player):
-  F12 / Ctrl+\   toggle Studio drawer    Shift+F12   mount/unmount Studio (minimal mode)
-  F10            DEBUG tab               F1 / Ctrl+P SESSION console
-  Ctrl+F         Studio search           :           command palette
-  F4 / Shift+F4  Atom Pen toggle/clear   F5 / F6     reset state / preview
+  play.html                                      -> Native Rust EMPTY_STAGE + Studio (Ctrl/Cmd+O or drop)
+  play.html?capsule=/capsules/megacity.entc      -> Verified PQ .entc capsule + Rust Studio
+  play.html?scene=examples/voxel/scene.esn       -> Live .esn scene + Rust Studio + hot-reload
+  play.html?replay=examples/ant/tests/ant.replay -> Visual replay (Studio off unless studio=1)
 -->
 <canvas id="view" tabindex="0"></canvas>
 <canvas id="shown"></canvas>
-<div id="drop-veil">DROP .entc CAPSULE OR .bundle TO OPEN</div>
+<input id="picker" type="file" accept=".entc,.bundle,.esn">
+<div id="drop-veil">drop a .esn / .entc / .bundle to open</div>
 <div id="prompt">Click to capture mouse · Esc to release</div>
 <div id="loading" data-stage="0">
   <div class="card">
@@ -117,10 +95,8 @@ Hotkeys (identical to native Rust entelechy-player):
     </svg>
     <div class="name"></div>
     <div class="bar"><i></i></div>
-    <div class="what">preparing world...</div>
+    <div class="what">preparing scene...</div>
     <div class="actions"></div>
-    <div class="samples"></div>
-    <div class="hint">F12 Studio · Shift+F12 Minimal · F4 Pen · : Command</div>
   </div>
 </div>
 <script src="entelechy.js"></script>
@@ -138,20 +114,18 @@ Hotkeys (identical to native Rust entelechy-player):
   const backend = query.get("on");
   const pointer = query.get("pointer") || "free";
   const glue = query.get("glue") || "../../target/page/entelechy_ffi.js";
-  // Mount the native Rust Studio by default for interactive worlds (matching native Player);
-  // replays keep pure canvas unless `?studio=1` is passed; `?studio=0` opens pure minimal Player.
   const studioDefault = query.has("studio") ? query.get("studio") !== "0" : !replay && !inWorker;
   document.body.dataset.pointer = pointer;
 
   const canvas = document.getElementById("view");
   const shown = document.getElementById("shown");
+  const picker = document.getElementById("picker");
   const loading = document.getElementById("loading");
   const badgeEl = loading.querySelector(".badge");
   const nameEl = loading.querySelector(".name");
   const barFill = loading.querySelector("i");
   const whatEl = loading.querySelector(".what");
   const actionsEl = loading.querySelector(".actions");
-  const samplesEl = loading.querySelector(".samples");
   const prefix = inWorker ? "worker" : "web";
 
   let activePlayer = null;
@@ -164,10 +138,9 @@ Hotkeys (identical to native Rust entelechy-player):
     return `${prefix} · loading`;
   };
   const showLoading = () => {
-    loading.classList.remove("done", "failed", "resting");
+    loading.classList.remove("done", "failed");
     document.body.classList.remove("ready");
     actionsEl.textContent = "";
-    samplesEl.textContent = "";
     high = 0.08;
     lastBadge = `${prefix} · loading`;
   };
@@ -211,7 +184,7 @@ Hotkeys (identical to native Rust entelechy-player):
     } else if (left === 0) {
       high = Math.max(high, 0.92);
     }
-    paint(high, detail || "preparing world...", lastBadge);
+    paint(high, detail || "preparing scene...", lastBadge);
   };
 
   const resetActivePlayer = () => {
@@ -224,7 +197,7 @@ Hotkeys (identical to native Rust entelechy-player):
 
   const handleError = (error) => {
     document.title = `Entelechy: ${error.message}`;
-    loading.classList.remove("done", "resting");
+    loading.classList.remove("done");
     loading.classList.add("failed");
     whatEl.textContent = error.message;
     actionsEl.textContent = "";
@@ -239,7 +212,7 @@ Hotkeys (identical to native Rust entelechy-player):
       console.warn(error.message);
     } else {
       badgeEl.textContent = `${prefix} · error`;
-      addAction("back to launchpad", false, () => { location.href = location.pathname; });
+      addAction("return to empty stage", false, () => { location.href = location.pathname; });
       console.error(error);
     }
   };
@@ -253,7 +226,7 @@ Hotkeys (identical to native Rust entelechy-player):
     if (trace) globalThis.entelechy_trace = true;
     const enforceComputeGpu = Boolean(!webgl && !force && backend !== "jit" && backend !== "cpu");
     try {
-      await told(0.18, "verifying post-quantum capsule & starting entelechy...", `${prefix} · loading`);
+      await told(0.18, "verifying post-quantum capsule...", `${prefix} · loading`);
       const player = await EntelechyPlayer.openBundle({
         glue,
         bytes,
@@ -269,8 +242,8 @@ Hotkeys (identical to native Rust entelechy-player):
       globalThis.player = player;
       const b = player.backendName();
       if (b) lastBadge = formatBadge(b);
-      const trustTitle = player.capsuleTrust?.title || titleLabel || "Entelechy";
-      document.title = `${trustTitle} · Entelechy`;
+      const trustTitle = player.capsuleTrust?.title || titleLabel || "Entelechy Player";
+      document.title = trustTitle;
       player.say();
       await told(0.95, "building first frame...", lastBadge);
       await player.step();
@@ -293,10 +266,9 @@ Hotkeys (identical to native Rust entelechy-player):
     }
     const chosen = scenes.find((s) => /(^|\/)scene\.esn$/i.test(s)) || scenes[0];
     if (!chosen) {
-      handleError(new Error("no .esn scene found in the selected folder"));
+      handleError(new Error("no .esn scene found in the selected files"));
       return;
     }
-    // Automatically attach repository std packages when served locally.
     try {
       const pkgList = await (await fetch("/list?roots=packages")).json();
       const pkgs = await Promise.all(
@@ -336,7 +308,26 @@ Hotkeys (identical to native Rust entelechy-player):
     }
   };
 
-  // Drag & drop any `.entc` capsule or `.bundle` right onto the Player window (like native Player).
+  // Native `Ctrl+O` / `Cmd+O` file open shortcut (identical to native Rust Player).
+  picker.addEventListener("change", async () => {
+    const chosen = Array.from(picker.files || []);
+    picker.value = "";
+    if (!chosen.length) return;
+    const cap = chosen.find((f) => /\.(entc|bundle)$/i.test(f.name));
+    if (cap) {
+      await openCapsuleBytes(new Uint8Array(await cap.arrayBuffer()), cap.name);
+      return;
+    }
+    await openFolderFiles(chosen);
+  });
+  window.addEventListener("keydown", (event) => {
+    if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.code === "KeyO") {
+      event.preventDefault();
+      picker.click();
+    }
+  });
+
+  // Drag & drop any `.entc` capsule, `.bundle`, or scene folder onto the Player window.
   let dragDepth = 0;
   window.addEventListener("dragenter", (e) => {
     e.preventDefault();
@@ -356,8 +347,7 @@ Hotkeys (identical to native Rust entelechy-player):
     if (!dropped.length) return;
     const cap = dropped.find((f) => /\.(entc|bundle)$/i.test(f.name));
     if (cap) {
-      const bytes = new Uint8Array(await cap.arrayBuffer());
-      await openCapsuleBytes(bytes, cap.name);
+      await openCapsuleBytes(new Uint8Array(await cap.arrayBuffer()), cap.name);
       return;
     }
     await openFolderFiles(dropped);
@@ -454,67 +444,31 @@ Hotkeys (identical to native Rust entelechy-player):
     return;
   }
 
-  // 3. Minimalist Obsidian Launchpad when opened with no URL parameters.
-  document.title = "Entelechy · Web Player & Studio";
-  loading.classList.add("resting");
-  loading.dataset.stage = "3";
-  badgeEl.textContent = `${prefix} · studio ready`;
-  whatEl.textContent = "drop a .entc capsule, open a folder, or launch a world";
-
-  const capLabel = document.createElement("label");
-  capLabel.className = "btn primary";
-  capLabel.textContent = "Open .entc / .bundle";
-  const capInput = document.createElement("input");
-  capInput.type = "file";
-  capInput.accept = ".entc,.bundle";
-  capInput.addEventListener("change", async () => {
-    const f = capInput.files?.[0];
-    if (f) await openCapsuleBytes(new Uint8Array(await f.arrayBuffer()), f.name);
-  });
-  capLabel.appendChild(capInput);
-  actionsEl.appendChild(capLabel);
-
-  const dirLabel = document.createElement("label");
-  dirLabel.className = "btn";
-  dirLabel.textContent = "Open Project Folder";
-  const dirInput = document.createElement("input");
-  dirInput.type = "file";
-  dirInput.webkitdirectory = true;
-  dirInput.multiple = true;
-  dirInput.addEventListener("change", async () => {
-    if (dirInput.files?.length) await openFolderFiles(Array.from(dirInput.files));
-  });
-  dirLabel.appendChild(dirInput);
-  actionsEl.appendChild(dirLabel);
-
-  // Discover any mounted `.entc` capsules on the local dev server first.
+  // 3. No target URL: boot the EXACT native Rust EMPTY_STAGE + Rust `hud::stage_card`
+  //    + live Studio (`F12`, `:`, `Ctrl/Cmd+O`, drag-and-drop), identical to launching
+  //    native `entelechy-player` with no arguments!
   try {
-    const res = await fetch("/capsules");
-    if (res.ok) {
-      const caps = await res.json();
-      for (const name of caps) {
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "cap";
-        btn.textContent = name;
-        btn.addEventListener("click", () => reloadWith({ capsule: `/capsules/${encodeURIComponent(name)}`, scene: null }));
-        samplesEl.appendChild(btn);
-      }
-    }
-  } catch {}
-
-  for (const [label, path] of [
-    ["voxel", "examples/voxel/scene.esn"],
-    ["life", "examples/life/scene.esn"],
-    ["text", "examples/text/scene.esn"],
-    ["ant", "examples/ant/scene.esn"],
-    ["sound", "examples/sound/scene.esn"],
-  ]) {
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.textContent = label;
-    btn.addEventListener("click", () => reloadWith({ scene: path, capsule: null }));
-    samplesEl.appendChild(btn);
+    if (webgl) globalThis.entelechy_webgl_only = true;
+    if (force) globalThis.entelechy_force_fallback = true;
+    await told(0.18, "starting entelechy...", `${prefix} · loading`);
+    const player = await EntelechyPlayer.openEmptyStage({
+      glue,
+      backend,
+      pointer,
+      canvas,
+      shown,
+      studio: studioDefault,
+      onloading,
+    });
+    activePlayer = player;
+    globalThis.player = player;
+    document.title = "Entelechy Player";
+    await player.step();
+    finishLoading();
+    canvas.focus();
+    player.run();
+  } catch (error) {
+    handleError(error);
   }
 })();
 </script>

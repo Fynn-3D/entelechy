@@ -1,58 +1,55 @@
 //! Optional Studio plugin slot (`StudioSlot`) embedded inside [`WindowRunner`].
 //!
-//! When the `studio` feature is enabled, `StudioSlot` owns the [`entelechy_studio`]
-//! state (Inspector drawer, command palette, overlay caches, and cursor state) and
-//! can be mounted or unmounted live (`--minimal`, `--studio`, or `Shift+F12`).
+//! When the `studio` feature is enabled, `StudioSlot` wraps the unified
+//! hardware-independent [`entelechy_studio::host::StudioHost`] shared verbatim
+//! with WebAssembly (`entelechy-ffi`) and can be mounted or unmounted live
+//! (`--minimal`, `--studio`, or `Shift+F12`).
 //! When compiled without `studio` (standalone `entelechy-runner` and ultra-slim
 //! Player builds), `StudioSlot` is a zero-sized type (ZST) and zero lines of
 //! `entelechy-studio` enter the binary.
 
 #[cfg(feature = "studio")]
-use std::time::{Duration, Instant};
+use std::ops::{Deref, DerefMut};
 
 use entelechy_session::play::{Placement, hud};
 
-use super::overlays::InspectorOverlayRef;
 #[cfg(feature = "studio")]
-use super::overlays::{CmdOverlayKey, InspectorOverlayKey};
+use super::clock;
+use super::overlays::InspectorOverlayRef;
 use super::{WindowHooks, WindowRunner};
 
 #[cfg(feature = "studio")]
 pub(super) struct StudioSlot {
-    pub(super) mounted: bool,
-    pub(super) cmd: crate::cmd::CommandPalette,
-    pub(super) inspector: crate::inspector::Inspector,
-    pub(super) cmd_overlay: Option<(CmdOverlayKey, hud::Panel)>,
-    pub(super) inspector_overlay: Option<(InspectorOverlayKey, hud::Panel)>,
-    pub(super) inspector_overlay_rev: u64,
-    pub(super) inspector_uploaded_rev: u64,
-    pub(super) inspector_dirty_rows: Option<(u32, u32)>,
-    pub(super) frame_ms: Option<f32>,
-    pub(super) ms_tick: Option<Instant>,
-    pub(super) cursor: crate::inspector::InspectorCursor,
-    pub(super) last_user_rev: u64,
+    pub(super) host: entelechy_studio::host::StudioHost,
 }
 
 #[cfg(not(feature = "studio"))]
 pub(super) struct StudioSlot;
+
+#[cfg(feature = "studio")]
+impl Deref for StudioSlot {
+    type Target = entelechy_studio::host::StudioHost;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.host
+    }
+}
+
+#[cfg(feature = "studio")]
+impl DerefMut for StudioSlot {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.host
+    }
+}
 
 impl StudioSlot {
     pub(super) fn new(mounted: bool) -> Self {
         #[cfg(feature = "studio")]
         {
             Self {
-                mounted,
-                cmd: crate::cmd::CommandPalette::default(),
-                inspector: crate::inspector::Inspector::default(),
-                cmd_overlay: None,
-                inspector_overlay: None,
-                inspector_overlay_rev: 0,
-                inspector_uploaded_rev: 0,
-                inspector_dirty_rows: None,
-                frame_ms: None,
-                ms_tick: None,
-                cursor: crate::inspector::InspectorCursor::Default,
-                last_user_rev: 0,
+                host: entelechy_studio::host::StudioHost::new(mounted),
             }
         }
         #[cfg(not(feature = "studio"))]
@@ -66,7 +63,7 @@ impl StudioSlot {
     pub(super) fn is_active(&self, standalone: bool) -> bool {
         #[cfg(feature = "studio")]
         {
-            self.mounted && !standalone
+            self.host.is_active(standalone)
         }
         #[cfg(not(feature = "studio"))]
         {
@@ -78,67 +75,61 @@ impl StudioSlot {
     #[inline]
     pub(super) fn cmd_panel(&self, standalone: bool) -> Option<&hud::Panel> {
         #[cfg(feature = "studio")]
-        if self.is_active(standalone) {
-            return self.cmd_overlay.as_ref().map(|(_, p)| p);
+        {
+            self.host.cmd_panel(standalone)
         }
-        let _ = standalone;
-        None
+        #[cfg(not(feature = "studio"))]
+        {
+            let _ = standalone;
+            None
+        }
     }
 
     #[inline]
     pub(super) fn inspector_panel(&self, standalone: bool) -> Option<&hud::Panel> {
         #[cfg(feature = "studio")]
-        if self.is_active(standalone) {
-            return self.inspector_overlay.as_ref().map(|(_, p)| p);
+        {
+            self.host.inspector_ref(standalone).map(|r| r.panel)
         }
-        let _ = standalone;
-        None
+        #[cfg(not(feature = "studio"))]
+        {
+            let _ = standalone;
+            None
+        }
     }
 
     #[inline]
     pub(super) fn mark_inspector_uploaded(&mut self) {
         #[cfg(feature = "studio")]
         {
-            self.inspector_uploaded_rev = self.inspector_overlay_rev;
+            self.host.mark_inspector_uploaded();
         }
-    }
-
-    #[cfg(feature = "studio")]
-    pub(super) fn record_inspector_partial_dirty(&mut self, dirty: (u32, u32)) {
-        if self.inspector_uploaded_rev == self.inspector_overlay_rev {
-            self.inspector_dirty_rows = Some(dirty);
-        } else if let Some((a0, a1)) = self.inspector_dirty_rows {
-            // Merge into still-pending partial upload so a narrower fast-path tick
-            // never clobbers an un-uploaded footer or wider canvas row band.
-            self.inspector_dirty_rows = Some((a0.min(dirty.0), a1.max(dirty.1)));
-        }
-        // If `inspector_dirty_rows` is `None` while `uploaded_rev != overlay_rev`,
-        // a full upload is still pending — preserve `None` so every row uploads!
-        self.inspector_overlay_rev = self.inspector_overlay_rev.wrapping_add(1).max(1);
     }
 
     #[inline]
     pub(super) fn inspector_ref(&self, standalone: bool) -> Option<InspectorOverlayRef<'_>> {
         #[cfg(feature = "studio")]
-        if self.is_active(standalone) {
-            return self
-                .inspector_overlay
-                .as_ref()
-                .map(|(_, panel)| InspectorOverlayRef {
-                    panel,
-                    rev: self.inspector_overlay_rev,
-                    dirty_rows: self.inspector_dirty_rows,
-                });
+        {
+            self.host
+                .inspector_ref(standalone)
+                .map(|r| InspectorOverlayRef {
+                    panel: r.panel,
+                    rev: r.rev,
+                    dirty_rows: r.dirty_rows,
+                })
         }
-        let _ = standalone;
-        None
+        #[cfg(not(feature = "studio"))]
+        {
+            let _ = standalone;
+            None
+        }
     }
 
     #[inline]
     pub(super) fn cmd_rev(&self, standalone: bool) -> u64 {
         #[cfg(feature = "studio")]
         if self.is_active(standalone) {
-            return self.cmd.revision();
+            return self.host.cmd.revision();
         }
         let _ = standalone;
         0
@@ -148,7 +139,7 @@ impl StudioSlot {
     pub(super) fn insp_rev(&self, standalone: bool) -> u64 {
         #[cfg(feature = "studio")]
         if self.is_active(standalone) {
-            return self.inspector_overlay_rev;
+            return self.host.inspector_overlay_rev();
         }
         let _ = standalone;
         0
@@ -158,7 +149,7 @@ impl StudioSlot {
     pub(super) fn insp_open(&self, standalone: bool) -> bool {
         #[cfg(feature = "studio")]
         {
-            self.is_active(standalone) && self.inspector.is_open()
+            self.is_active(standalone) && self.host.inspector.is_open()
         }
         #[cfg(not(feature = "studio"))]
         {
@@ -171,7 +162,7 @@ impl StudioSlot {
     pub(super) fn cmd_open(&self, standalone: bool) -> bool {
         #[cfg(feature = "studio")]
         {
-            self.is_active(standalone) && self.cmd.is_open()
+            self.is_active(standalone) && self.host.cmd.is_open()
         }
         #[cfg(not(feature = "studio"))]
         {
@@ -189,15 +180,18 @@ impl StudioSlot {
         scale_px: u32,
     ) -> Placement {
         #[cfg(feature = "studio")]
-        if self.is_active(standalone) {
-            return self.inspector.scene_viewport(win_w, win_h, scale_px);
+        {
+            self.host.scene_viewport(standalone, win_w, win_h, scale_px)
         }
-        let _ = (standalone, scale_px);
-        Placement {
-            x: 0,
-            y: 0,
-            width: win_w,
-            height: win_h,
+        #[cfg(not(feature = "studio"))]
+        {
+            let _ = (standalone, scale_px);
+            Placement {
+                x: 0,
+                y: 0,
+                width: win_w,
+                height: win_h,
+            }
         }
     }
 
@@ -210,15 +204,18 @@ impl StudioSlot {
         scale_px: u32,
     ) -> Placement {
         #[cfg(feature = "studio")]
-        if self.is_active(standalone) {
-            return self.inspector.stage_viewport(win_w, win_h, scale_px);
+        {
+            self.host.stage_viewport(standalone, win_w, win_h, scale_px)
         }
-        let _ = (standalone, scale_px);
-        Placement {
-            x: 0,
-            y: 0,
-            width: win_w,
-            height: win_h,
+        #[cfg(not(feature = "studio"))]
+        {
+            let _ = (standalone, scale_px);
+            Placement {
+                x: 0,
+                y: 0,
+                width: win_w,
+                height: win_h,
+            }
         }
     }
 
@@ -226,10 +223,7 @@ impl StudioSlot {
     pub(super) fn on_scene_switch(&mut self) {
         #[cfg(feature = "studio")]
         {
-            self.cmd_overlay = None;
-            self.inspector_overlay = None;
-            self.inspector_dirty_rows = None;
-            self.inspector.on_scene_switch();
+            self.host.on_scene_switch();
         }
     }
 
@@ -237,7 +231,7 @@ impl StudioSlot {
     pub(super) fn cancel_drags(&mut self) {
         #[cfg(feature = "studio")]
         {
-            self.inspector.cancel_drags();
+            self.host.inspector.cancel_drags();
         }
     }
 
@@ -245,7 +239,7 @@ impl StudioSlot {
     pub(super) fn toast(&mut self, standalone: bool, message: impl Into<String>, is_error: bool) {
         #[cfg(feature = "studio")]
         if self.is_active(standalone) {
-            self.cmd.show_toast(message, is_error);
+            self.host.cmd.show_toast(message, is_error);
         }
         #[cfg(not(feature = "studio"))]
         {
@@ -257,7 +251,7 @@ impl StudioSlot {
     pub(super) fn tick_toast(&mut self, standalone: bool) -> bool {
         #[cfg(feature = "studio")]
         if self.is_active(standalone) {
-            return self.cmd.tick_toast();
+            return self.host.cmd.tick_toast();
         }
         let _ = standalone;
         false
@@ -267,18 +261,7 @@ impl StudioSlot {
     pub(super) fn record_frame_ms(&mut self, standalone: bool, elapsed_ms: f32) {
         #[cfg(feature = "studio")]
         if self.is_active(standalone) {
-            let now = Instant::now();
-            if !self.inspector.is_ui_gesture_active()
-                && self
-                    .ms_tick
-                    .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(1))
-            {
-                self.ms_tick = Some(now);
-                self.frame_ms = Some(match self.frame_ms {
-                    Some(prev) => prev * 0.65 + elapsed_ms * 0.35,
-                    None => elapsed_ms,
-                });
-            }
+            self.host.record_frame_ms(elapsed_ms, clock());
         }
         #[cfg(not(feature = "studio"))]
         {
@@ -290,7 +273,8 @@ impl StudioSlot {
     pub(super) fn cursor_is_custom(&self, standalone: bool) -> bool {
         #[cfg(feature = "studio")]
         {
-            self.is_active(standalone) && self.cursor != crate::inspector::InspectorCursor::Default
+            self.is_active(standalone)
+                && self.host.cursor() != crate::inspector::InspectorCursor::Default
         }
         #[cfg(not(feature = "studio"))]
         {
@@ -303,7 +287,7 @@ impl StudioSlot {
     pub(super) fn reset_cursor(&mut self) {
         #[cfg(feature = "studio")]
         {
-            self.cursor = crate::inspector::InspectorCursor::Default;
+            self.host.reset_cursor();
         }
     }
 
@@ -311,7 +295,7 @@ impl StudioSlot {
     pub(super) fn wants_graph_animation(&self, standalone: bool) -> bool {
         #[cfg(feature = "studio")]
         {
-            self.is_active(standalone) && self.inspector.wants_graph_animation()
+            self.is_active(standalone) && self.host.inspector.wants_graph_animation()
         }
         #[cfg(not(feature = "studio"))]
         {
@@ -324,7 +308,7 @@ impl StudioSlot {
     pub(super) fn has_active_flash(&self, standalone: bool) -> bool {
         #[cfg(feature = "studio")]
         {
-            self.is_active(standalone) && self.inspector.has_active_flash()
+            self.is_active(standalone) && self.host.inspector.has_active_flash()
         }
         #[cfg(not(feature = "studio"))]
         {
@@ -336,11 +320,13 @@ impl StudioSlot {
     #[inline]
     pub(super) fn clear_stale_cmd_overlay(&mut self) -> bool {
         #[cfg(feature = "studio")]
-        if self.cmd_overlay.is_some() {
-            self.cmd_overlay = None;
-            return true;
+        {
+            self.host.clear_stale_cmd_overlay()
         }
-        false
+        #[cfg(not(feature = "studio"))]
+        {
+            false
+        }
     }
 }
 
@@ -356,7 +342,7 @@ impl<H: WindowHooks> WindowRunner<H> {
     pub fn studio_mounted(&self) -> bool {
         #[cfg(feature = "studio")]
         {
-            self.studio.mounted
+            self.studio.host.mounted
         }
         #[cfg(not(feature = "studio"))]
         {
@@ -368,36 +354,35 @@ impl<H: WindowHooks> WindowRunner<H> {
     #[cfg(feature = "studio")]
     #[inline]
     pub fn inspector_mut(&mut self) -> &mut crate::inspector::Inspector {
-        &mut self.studio.inspector
+        &mut self.studio.host.inspector
     }
 
     /// Mounts or unmounts the built-in Studio UI at runtime (`--minimal` / `Shift+F12`).
     pub fn set_studio_mounted(&mut self, mounted: bool) {
         #[cfg(feature = "studio")]
         {
-            if self.play.is_standalone() || self.studio.mounted == mounted {
+            if self.play.is_standalone() {
                 return;
             }
-            self.studio.mounted = mounted;
+            let had_custom_cursor =
+                self.studio.host.cursor() != crate::inspector::InspectorCursor::Default;
+            if !self
+                .studio
+                .host
+                .set_mounted(mounted, &mut self.session, &mut self.play)
+            {
+                return;
+            }
             if !mounted {
-                self.studio.cmd.close();
-                self.studio.inspector.cancel_drags();
-                self.studio.cmd_overlay = None;
-                self.studio.inspector_overlay = None;
-                self.studio.inspector_dirty_rows = None;
                 self.frozen_resize_dims = None;
                 self.pen_overlay = None;
                 self.stage_overlay = None;
-                if self.studio.cursor != crate::inspector::InspectorCursor::Default {
-                    self.studio.cursor = crate::inspector::InspectorCursor::Default;
-                    if !self.pen_cursor_applied
-                        && let Some(window) = &self.window
-                    {
-                        window.set_cursor(winit::window::CursorIcon::Default);
-                    }
+                if had_custom_cursor
+                    && !self.pen_cursor_applied
+                    && let Some(window) = &self.window
+                {
+                    window.set_cursor(winit::window::CursorIcon::Default);
                 }
-                self.play.set_selected_node(None);
-                self.play.set_telemetry_active(&mut self.session, false);
             } else {
                 self.pen_overlay = None;
                 self.stage_overlay = None;
@@ -430,6 +415,7 @@ impl<H: WindowHooks> WindowRunner<H> {
         if self.studio_active() {
             return self
                 .studio
+                .host
                 .cmd
                 .render_panel(&self.session, win_w, win_h, scale_px);
         }

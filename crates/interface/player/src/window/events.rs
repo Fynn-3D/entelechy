@@ -621,13 +621,14 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                         } else {
                             text.as_deref()
                         };
-                        let action = self.studio.inspector.on_key_ext(
+                        let host = &mut self.studio.host;
+                        let action = host.inspector.on_key_ext(
                             name,
                             typed,
                             shortcut,
                             self.modifiers.shift_key(),
                             &mut self.session,
-                            &self.studio.cmd,
+                            &host.cmd,
                             paste,
                         );
                         let _ = self.handle_inspector_action(action, event_loop);

@@ -402,7 +402,6 @@ impl<H: WindowHooks> WindowRunner<H> {
             Some(window) => {
                 let size = window.inner_size();
                 let scale = window.scale_factor() as f32;
-                let scale_px = scale.round().max(1.0) as u32;
                 let dims = if let Some(frozen) = self.frozen_resize_dims {
                     frozen
                 } else if size.width == 0 || size.height == 0 {
@@ -415,12 +414,33 @@ impl<H: WindowHooks> WindowRunner<H> {
                     };
                     [fw as f32, fh as f32]
                 } else {
-                    let vp = self.scene_viewport(size.width, size.height, scale_px);
-                    if vp.width > 0 && vp.height > 0 {
-                        [vp.width as f32, vp.height as f32]
-                    } else {
-                        [size.width as f32, size.height as f32]
-                    }
+                    #[cfg(feature = "studio")]
+                    let dims = {
+                        let raw = View {
+                            window: [size.width as f32, size.height as f32],
+                            scale,
+                            rate: 0.0,
+                            queued: 0,
+                        };
+                        self.studio
+                            .effective_scene_view(
+                                raw,
+                                self.play.is_standalone(),
+                                self.play.replaying(),
+                            )
+                            .window
+                    };
+                    #[cfg(not(feature = "studio"))]
+                    let dims = {
+                        let scale_px = scale.round().max(1.0) as u32;
+                        let vp = self.scene_viewport(size.width, size.height, scale_px);
+                        if vp.width > 0 && vp.height > 0 {
+                            [vp.width as f32, vp.height as f32]
+                        } else {
+                            [size.width as f32, size.height as f32]
+                        }
+                    };
+                    dims
                 };
                 (dims, scale)
             }
@@ -510,11 +530,10 @@ impl<H: WindowHooks> WindowRunner<H> {
         if !self.studio_active() || self.play.pen_active() {
             return;
         }
-        let want = self.studio.inspector.cursor_hint();
-        if want == self.studio.cursor {
+        if !self.studio.sync_cursor_hint() {
             return;
         }
-        self.studio.cursor = want;
+        let want = self.studio.cursor();
         let Some(window) = &self.window else {
             return;
         };
@@ -690,32 +709,5 @@ mod tests {
         assert!(!should_download_after_present_error(
             "the GPU device was lost (the device said: DX12 TDR)"
         ));
-    }
-
-    #[cfg(feature = "studio")]
-    #[test]
-    fn pending_inspector_dirty_rows_merge_instead_of_clobbering_un_uploaded_updates() {
-        let mut slot = super::studio::StudioSlot::new(true);
-        // 1. Pending full repaint (`dirty_rows = None`, `overlay_rev != uploaded_rev`)
-        //    must stay `None` even if a 24 Hz partial animation tick arrives before upload.
-        slot.inspector_overlay_rev = 1;
-        slot.inspector_dirty_rows = None;
-        slot.record_inspector_partial_dirty((40, 200));
-        assert_eq!(slot.inspector_dirty_rows, None);
-
-        // 2. Once uploaded, a canvas+footer hover band sets `Some((40, 540))`.
-        slot.mark_inspector_uploaded();
-        slot.record_inspector_partial_dirty((40, 540));
-        assert_eq!(slot.inspector_dirty_rows, Some((40, 540)));
-
-        // 3. If a narrower 24 Hz animation tick arrives before upload, the union keeps
-        //    the footer rows `(40, 540)` intact instead of clobbering to `(40, 200)`.
-        slot.record_inspector_partial_dirty((40, 200));
-        assert_eq!(slot.inspector_dirty_rows, Some((40, 540)));
-
-        // 4. After upload completes, the next pure animation tick resets tightly to `(40, 200)`.
-        slot.mark_inspector_uploaded();
-        slot.record_inspector_partial_dirty((40, 200));
-        assert_eq!(slot.inspector_dirty_rows, Some((40, 200)));
     }
 }

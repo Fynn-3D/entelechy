@@ -887,46 +887,24 @@ impl Inspector {
                     max_cols,
                     pal.muted,
                 );
-                return;
-            }
-            hud::draw_text_argb(
-                panel,
-                "no bound scene params on this node",
-                pane_x,
-                y + 2 * s,
-                s,
-                max_cols,
-                pal.muted,
-            );
-            y += 12 * s;
-            for (line, col) in &info_lines {
-                if y + 10 * s > pane_bottom {
-                    break;
-                }
-                hud::draw_text_argb(panel, line, pane_x, y + s, s, max_cols, *col);
-                y += 10 * s;
-            }
-            if let Some(ref detail) = selected_detail
-                && detail.kind == GraphNodeKind::Node
-                && y + 18 * s <= pane_bottom
-            {
-                y += 5 * s;
-                let btn_lbl = "view kernel source";
-                let btn_w = ((btn_lbl.len() as u32 * cell_w + 18) * s).min(pane_w);
-                self.draw_icon_label_button(
+            } else if info_lines.is_empty() {
+                hud::draw_text_argb(
                     panel,
-                    ox,
-                    oy,
+                    "no bound params on this node",
                     pane_x,
-                    y,
-                    btn_w,
-                    hdr_h,
-                    StudioIcon::DocKernel,
-                    Some(btn_lbl),
+                    y + 2 * s,
                     s,
-                    false,
-                    HitTarget::SetGraphPane(GraphPaneMode::Kernel),
+                    max_cols,
+                    pal.muted,
                 );
+            } else {
+                for (line, col) in &info_lines {
+                    if y + 10 * s > pane_bottom {
+                        break;
+                    }
+                    hud::draw_text_argb(panel, line, pane_x, y + s, s, max_cols, *col);
+                    y += 10 * s;
+                }
             }
             return;
         }

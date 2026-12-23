@@ -1,0 +1,1829 @@
+//! Unified hardware-independent [`StudioHost`] coordinator shared verbatim by
+//! Native Rust `entelechy-player` and WebAssembly / C ABI hosts (`entelechy-ffi`).
+//!
+//! Owns the Inspector, Command Palette, overlay dirty-key caches, exact
+//! row-diffing partial upload tracker, Atom Pen composite layer, maximized
+//! 3D-occlusion viewport throttling, keyboard shortcut routing, and `:inspector`
+//! command execution — eliminating duplicate host glue across desktop and web.
+
+use entelechy_session::Session;
+use entelechy_session::play::attention::PenColor;
+use entelechy_session::play::{self, Placement, Play, View, hud};
+
+use crate::cmd::{CommandOutcome, CommandPalette};
+use crate::graph_canvas::GraphLayoutMode;
+use crate::inspector::{
+    ConsoleLineKind, GraphPaneMode, Inspector, InspectorAction, InspectorCursor, InspectorDock,
+    InspectorFrameInfo, InspectorMouseButton, InspectorTab, ProtocolStatus,
+    is_global_console_command,
+};
+use crate::theme::InspectorTheme;
+
+/// Minimal 1×1 black scene opened by Native Rust Player and Web Player when
+/// launched with no target file so the live Rust `hud::stage_card` and mounted
+/// Studio (`F12`, `:`, drag-and-drop) run immediately on the real runtime.
+pub const EMPTY_STAGE: &str = "\
+node void: kernel {
+    requires { field.write; }
+    output result: Image;
+    domain = vec2(1, 1);
+    compute { return vec4(0.0, 0.0, 0.0, 1.0); }
+}
+output result <- void.result;
+";
+
+/// Platform-appropriate empty-stage prompt shown beneath the Living Seed card.
+pub const fn empty_stage_prompt(is_macos: bool) -> &'static str {
+    if is_macos {
+        "cmd+o or drop a .esn / .entc / .replay"
+    } else {
+        "ctrl+o or drop a .esn / .entc / .replay"
+    }
+}
+
+/// Builds the centered minimalist empty-stage [`hud::StageCard`] shared by
+/// Native Rust Player and Web Player.
+pub fn empty_stage_card(
+    badge: impl Into<String>,
+    error: Option<&str>,
+    is_macos: bool,
+) -> hud::StageCard {
+    hud::StageCard {
+        badge: badge.into(),
+        title: None,
+        progress: None,
+        failed: error.is_some(),
+        detail: error
+            .map(str::to_owned)
+            .unwrap_or_else(|| empty_stage_prompt(is_macos).to_owned()),
+    }
+}
+
+/// Returns the active Multiverse branch name for `session`, defaulting to `"main"`.
+pub fn active_universe_name(session: &Session) -> Option<String> {
+    session
+        .multiverse_head()
+        .and_then(|(b, ..)| b.map(str::to_owned))
+        .or_else(|| session.stage_status().focused_branch)
+        .or_else(|| Some("main".to_owned()))
+}
+
+/// Maps an [`InspectorCursor`] + Atom Pen active state to a standard CSS cursor
+/// keyword (for browsers and WebView hosts).
+pub const fn cursor_to_css(cursor: InspectorCursor, pen_active: bool) -> &'static str {
+    match cursor {
+        InspectorCursor::Grab => "grab",
+        InspectorCursor::Grabbing => "grabbing",
+        InspectorCursor::ResizeEW => "ew-resize",
+        InspectorCursor::ResizeNS => "ns-resize",
+        InspectorCursor::ResizeNWSE => "nwse-resize",
+        InspectorCursor::Default => {
+            if pen_active {
+                "crosshair"
+            } else {
+                "default"
+            }
+        }
+    }
+}
+
+/// Borrowed reference to the cached Inspector overlay panel + dirty row band.
+#[derive(Clone, Copy, Debug)]
+pub struct InspectorOverlayRef<'a> {
+    /// Alpha-keyed `0xAARRGGBB` Studio Inspector panel pixels.
+    pub panel: &'a hud::Panel,
+    /// Monotonic upload revision.
+    pub rev: u64,
+    /// Tight changed row range `(y0, y1)` for partial GPU buffer uploads.
+    pub dirty_rows: Option<(u32, u32)>,
+}
+
+/// Backend-neutral resolved overlay ready to hand to `entelechy_gpu::present::Overlay`
+/// or software blitting.
+#[derive(Clone, Copy, Debug)]
+pub struct ResolvedOverlay<'a> {
+    /// Pixel buffer (`0xAARRGGBB` when `keyed`, else `0x00RRGGBB`).
+    pub pixels: &'a [u32],
+    /// Panel width in physical pixels.
+    pub width: u32,
+    /// Panel height in physical pixels.
+    pub height: u32,
+    /// Whether the panel is centered in the window.
+    pub centered: bool,
+    /// Explicit top-left physical window pixel origin when `!centered`.
+    pub origin: Option<(u32, u32)>,
+    /// Whether top byte carries straight alpha (`0xAARRGGBB`).
+    pub keyed: bool,
+    /// Optional monotonic revision for GPU upload deduplication.
+    pub revision: Option<u64>,
+    /// Optional tight dirty row band `(y0, y1)` for incremental GPU uploads.
+    pub dirty_rows: Option<(u32, u32)>,
+}
+
+/// Outcome returned by [`StudioHost::handle_key_ext`] for the platform shell
+/// (Native `winit` or Web C ABI) to execute host-specific effects.
+#[derive(Debug)]
+pub enum StudioKeyResult {
+    /// Key was not consumed by Studio; forward it to the running scene.
+    PassThrough,
+    /// Key was handled completely inside Studio.
+    Consumed,
+    /// `Shift+F12` mounted (`true`) or unmounted (`false`) Studio at runtime.
+    MountedChanged(bool),
+    /// The Command Palette or `SESSION` console produced a [`CommandOutcome`].
+    CommandOutcome {
+        /// Parsed command outcome.
+        outcome: CommandOutcome,
+        /// `true` when submitted from the `SESSION` console instead of `:` bar.
+        from_console: bool,
+    },
+    /// Focused Inspector keyboard interaction produced an [`InspectorAction`].
+    InspectorAction(InspectorAction),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CmdOverlayKey {
+    width: u32,
+    height: u32,
+    scale: u32,
+    cmd_rev: u64,
+    focused_branch: Option<String>,
+    stage_page: usize,
+    total_branches: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct InspectorStaticKey {
+    width: u32,
+    height: u32,
+    scale: u32,
+    chrome_rev: u64,
+    theme: InspectorTheme,
+    open: bool,
+    paused: bool,
+    serving: bool,
+    listen_sig: u64,
+    ms_tenths: Option<u32>,
+    debug_tick: u64,
+    working_tick: u64,
+    preview_sig: u64,
+    pen_active: bool,
+    pen_color_idx: u8,
+    mentions_rev: u64,
+    active_strokes_sig: u64,
+    selected_node_sig: u64,
+    agents_sig: u64,
+    stage_branch_sig: u64,
+    stage_worlds: usize,
+    scene_sig: u64,
+    param_count: usize,
+    overrides_sig: u64,
+    capsule_sig: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct InspectorOverlayKey {
+    base: InspectorStaticKey,
+    canvas_rev: u64,
+    graph_tick: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PenOverlayKey {
+    width: u32,
+    height: u32,
+    scale: u32,
+    place: Placement,
+    pen_rev: u64,
+    universe: Option<String>,
+    cmd_rev: u64,
+    has_cmd: bool,
+    insp_rev: u64,
+    has_insp: bool,
+    hud_sig: Option<(u32, u32, u64)>,
+    mark_label: Option<(i32, i32, u8, String)>,
+}
+
+/// Hardware-independent Studio Host shared by Native Rust Player and Web Player.
+pub struct StudioHost {
+    /// Whether the built-in Studio layer is mounted (`--studio` / `Shift+F12`).
+    pub mounted: bool,
+    /// Collapsible `CAPSULE | GRAPH | DEBUG | SESSION` Studio Inspector.
+    pub inspector: Inspector,
+    /// Tmux/Vim-style `:` Command Palette + toast bar.
+    pub cmd: CommandPalette,
+    cmd_overlay: Option<(CmdOverlayKey, hud::Panel)>,
+    inspector_overlay: Option<(InspectorOverlayKey, hud::Panel)>,
+    inspector_prev_pixels: Vec<u32>,
+    inspector_prev_dims: (u32, u32),
+    inspector_overlay_rev: u64,
+    inspector_uploaded_rev: u64,
+    inspector_dirty_rows: Option<(u32, u32)>,
+    pen_overlay: Option<(PenOverlayKey, hud::Panel)>,
+    pen_overlay_rev: u64,
+    frame_ms: Option<f32>,
+    ms_tick_s: Option<f64>,
+    last_eval_s: Option<f64>,
+    last_user_rev: u64,
+    cursor: InspectorCursor,
+    cursor_pos: (f64, f64),
+    modifiers: (bool, bool, bool, bool),
+    pen_drag: Option<(Placement, (u32, u32))>,
+    frozen_resize_dims: Option<[f32; 2]>,
+}
+
+impl Default for StudioHost {
+    fn default() -> Self {
+        Self::new(false)
+    }
+}
+
+impl StudioHost {
+    /// Creates a new [`StudioHost`] with initial mount state `mounted`.
+    pub fn new(mounted: bool) -> Self {
+        Self {
+            mounted,
+            inspector: Inspector::default(),
+            cmd: CommandPalette::default(),
+            cmd_overlay: None,
+            inspector_overlay: None,
+            inspector_prev_pixels: Vec::new(),
+            inspector_prev_dims: (0, 0),
+            inspector_overlay_rev: 0,
+            inspector_uploaded_rev: 0,
+            inspector_dirty_rows: None,
+            pen_overlay: None,
+            pen_overlay_rev: 0,
+            frame_ms: None,
+            ms_tick_s: None,
+            last_eval_s: None,
+            last_user_rev: 0,
+            cursor: InspectorCursor::Default,
+            cursor_pos: (0.0, 0.0),
+            modifiers: (false, false, false, false),
+            pen_drag: None,
+            frozen_resize_dims: None,
+        }
+    }
+
+    /// Whether Studio is mounted and not suppressed by standalone/replay mode.
+    #[inline]
+    pub fn is_active(&self, suppressed: bool) -> bool {
+        self.mounted && !suppressed
+    }
+
+    /// Latest smoothed frame time in milliseconds, if measured.
+    #[inline]
+    pub fn frame_ms(&self) -> Option<f32> {
+        self.frame_ms
+    }
+
+    /// Timestamp (in host seconds) of the most recent scene evaluation.
+    #[inline]
+    pub fn last_eval_s(&self) -> Option<f64> {
+        self.last_eval_s
+    }
+
+    /// Current logical cursor shape requested by the Inspector.
+    #[inline]
+    pub fn cursor(&self) -> InspectorCursor {
+        self.cursor
+    }
+
+    /// Updates cached cursor shape from [`Inspector::cursor_hint`] and returns
+    /// whether it changed.
+    pub fn sync_cursor_hint(&mut self) -> bool {
+        let next = self.inspector.cursor_hint();
+        if next != self.cursor {
+            self.cursor = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Resets the tracked cursor hint to [`InspectorCursor::Default`].
+    #[inline]
+    pub fn reset_cursor(&mut self) {
+        self.cursor = InspectorCursor::Default;
+    }
+
+    /// Current pointer coordinates in physical window pixels.
+    #[inline]
+    pub fn cursor_pos(&self) -> (f64, f64) {
+        self.cursor_pos
+    }
+
+    /// Sets current modifier key flags `(shift, ctrl, alt, meta)`.
+    #[inline]
+    pub fn set_modifiers(&mut self, shift: bool, ctrl: bool, alt: bool, meta: bool) {
+        self.modifiers = (shift, ctrl, alt, meta);
+    }
+
+    /// Current modifier key flags `(shift, ctrl, alt, meta)`.
+    #[inline]
+    pub fn modifiers(&self) -> (bool, bool, bool, bool) {
+        self.modifiers
+    }
+
+    /// Whether a dock-edge resize froze scene evaluation dimensions.
+    #[inline]
+    pub fn frozen_resize_dims(&self) -> Option<[f32; 2]> {
+        self.frozen_resize_dims
+    }
+
+    /// Clears any frozen dock-resize dimensions.
+    #[inline]
+    pub fn clear_frozen_resize_dims(&mut self) {
+        self.frozen_resize_dims = None;
+    }
+
+    /// Mounts or unmounts Studio cleanly, clearing transient overlays and drags
+    /// when unmounted. Returns `true` if mount state changed.
+    pub fn set_mounted(&mut self, mounted: bool, session: &mut Session, play: &mut Play) -> bool {
+        if self.mounted == mounted {
+            return false;
+        }
+        self.mounted = mounted;
+        if !mounted {
+            self.cmd.close();
+            self.inspector.cancel_drags();
+            self.cmd_overlay = None;
+            self.inspector_overlay = None;
+            self.inspector_prev_pixels.clear();
+            self.inspector_prev_dims = (0, 0);
+            self.inspector_dirty_rows = None;
+            self.pen_overlay = None;
+            self.pen_drag = None;
+            self.frozen_resize_dims = None;
+            self.cursor = InspectorCursor::Default;
+            play.set_selected_node(None);
+            play.set_telemetry_active(session, false);
+        } else {
+            self.pen_overlay = None;
+        }
+        true
+    }
+
+    /// Resets Studio caches and transient UI state after switching scenes.
+    pub fn on_scene_switch(&mut self) {
+        self.cmd_overlay = None;
+        self.inspector_overlay = None;
+        self.inspector_prev_pixels.clear();
+        self.inspector_prev_dims = (0, 0);
+        self.inspector_dirty_rows = None;
+        self.pen_overlay = None;
+        self.pen_drag = None;
+        self.frozen_resize_dims = None;
+        self.inspector.on_scene_switch();
+    }
+
+    /// Releases any active drags / modifiers (e.g. on focus loss).
+    pub fn on_release(&mut self, play: &mut Play) {
+        if self.pen_drag.take().is_some() {
+            let _ = play.pen_end();
+        }
+        self.inspector.cancel_drags();
+        self.frozen_resize_dims = None;
+        self.modifiers = (false, false, false, false);
+        self.sync_cursor_hint();
+    }
+
+    /// Records a completed scene evaluation time (`elapsed_ms`) at host time `now_s`.
+    pub fn record_frame_ms(&mut self, elapsed_ms: f32, now_s: f64) {
+        self.last_eval_s = Some(now_s);
+        if !self.inspector.is_ui_gesture_active() && self.ms_tick_s.is_none_or(|t| now_s - t >= 1.0)
+        {
+            self.ms_tick_s = Some(now_s);
+            self.frame_ms = Some(match self.frame_ms {
+                Some(prev) => prev * 0.65 + elapsed_ms * 0.35,
+                None => elapsed_ms,
+            });
+        }
+    }
+
+    /// Marks the current Inspector overlay revision as uploaded to the GPU.
+    #[inline]
+    pub fn mark_inspector_uploaded(&mut self) {
+        self.inspector_uploaded_rev = self.inspector_overlay_rev;
+    }
+
+    /// Records a tight dirty row band `(y0, y1)` for incremental GPU upload.
+    pub fn record_inspector_partial_dirty(&mut self, dirty: (u32, u32)) {
+        if self.inspector_uploaded_rev == self.inspector_overlay_rev {
+            self.inspector_dirty_rows = Some(dirty);
+        } else if let Some((a0, a1)) = self.inspector_dirty_rows {
+            self.inspector_dirty_rows = Some((a0.min(dirty.0), a1.max(dirty.1)));
+        }
+        self.inspector_overlay_rev = self.inspector_overlay_rev.wrapping_add(1).max(1);
+    }
+
+    fn sync_prev_inspector_rows(&mut self, panel: &hud::Panel, y0: u32, y1: u32) {
+        if self.inspector_prev_dims != (panel.width, panel.height)
+            || self.inspector_prev_pixels.len() != panel.pixels.len()
+        {
+            self.inspector_prev_pixels.clear();
+            self.inspector_prev_pixels.extend_from_slice(&panel.pixels);
+            self.inspector_prev_dims = (panel.width, panel.height);
+            return;
+        }
+        let stride = panel.width as usize;
+        let start = (y0.min(panel.height) as usize).saturating_mul(stride);
+        let end = ((y1.min(panel.height) as usize).saturating_mul(stride)).min(panel.pixels.len());
+        if start < end {
+            self.inspector_prev_pixels[start..end].copy_from_slice(&panel.pixels[start..end]);
+        }
+    }
+
+    /// Monotonic Inspector overlay revision.
+    #[inline]
+    pub fn inspector_overlay_rev(&self) -> u64 {
+        self.inspector_overlay_rev
+    }
+
+    /// Monotonic Inspector user revision delta tracker (returns `true` if the
+    /// user mutated Inspector state since the last check).
+    pub fn take_inspector_user_changed(&mut self) -> bool {
+        let cur = self.inspector.revision();
+        let changed = cur != self.last_user_rev;
+        self.last_user_rev = cur;
+        changed
+    }
+
+    /// Cached command-palette / toast panel, if active.
+    #[inline]
+    pub fn cmd_panel(&self, suppressed: bool) -> Option<&hud::Panel> {
+        if self.is_active(suppressed) {
+            self.cmd_overlay.as_ref().map(|(_, p)| p)
+        } else {
+            None
+        }
+    }
+
+    /// Clears a stale command overlay when closing the palette/toast.
+    pub fn clear_stale_cmd_overlay(&mut self) -> bool {
+        self.cmd_overlay.take().is_some()
+    }
+
+    /// Cached Inspector panel reference + dirty row band, if active.
+    #[inline]
+    pub fn inspector_ref(&self, suppressed: bool) -> Option<InspectorOverlayRef<'_>> {
+        if self.is_active(suppressed) {
+            self.inspector_overlay
+                .as_ref()
+                .map(|(_, panel)| InspectorOverlayRef {
+                    panel,
+                    rev: self.inspector_overlay_rev,
+                    dirty_rows: self.inspector_dirty_rows,
+                })
+        } else {
+            None
+        }
+    }
+
+    /// Cached composited Atom Pen + multi-layer overlay, if active.
+    #[inline]
+    pub fn pen_panel(&self) -> Option<(&hud::Panel, u64)> {
+        self.pen_overlay
+            .as_ref()
+            .map(|(_, p)| (p, self.pen_overlay_rev))
+    }
+
+    /// Clears the composited pen overlay (e.g. when toggling Studio mount).
+    #[inline]
+    pub fn clear_pen_overlay(&mut self) {
+        self.pen_overlay = None;
+    }
+
+    /// Returns the scene presentation viewport taking the docked/maximized
+    /// Studio panel into account.
+    #[inline]
+    pub fn scene_viewport(
+        &self,
+        suppressed: bool,
+        win_w: u32,
+        win_h: u32,
+        scale_px: u32,
+    ) -> Placement {
+        if self.is_active(suppressed) {
+            self.inspector.scene_viewport(win_w, win_h, scale_px)
+        } else {
+            Placement {
+                x: 0,
+                y: 0,
+                width: win_w,
+                height: win_h,
+            }
+        }
+    }
+
+    /// Returns the Multiverse Stage presentation viewport taking the docked
+    /// Studio panel into account.
+    #[inline]
+    pub fn stage_viewport(
+        &self,
+        suppressed: bool,
+        win_w: u32,
+        win_h: u32,
+        scale_px: u32,
+    ) -> Placement {
+        if self.is_active(suppressed) {
+            self.inspector.stage_viewport(win_w, win_h, scale_px)
+        } else {
+            Placement {
+                x: 0,
+                y: 0,
+                width: win_w,
+                height: win_h,
+            }
+        }
+    }
+
+    /// Computes the effective scene evaluation [`View`] for one frame:
+    /// - Keeps pre-drag dimensions frozen during live dock-edge resizing so heavy
+    ///   3D GPU buffers are not reallocated on every pixel of drag.
+    /// - When Studio is **maximized** over `CAPSULE`, `GRAPH`, or `SESSION` (100%
+    ///   occluding the 3D scene while not replaying), caps the invisible 3D render
+    ///   target to a tiny `[160, 90]` instead of wasting full 1080p/1440p GPU
+    ///   raytracing behind an opaque full-screen panel — keeping audio & state
+    ///   locked at 60 Hz with minimal GPU load. (`DEBUG` keeps full resolution so
+    ///   GPU profiling stays truthful.)
+    pub fn effective_scene_view(&self, raw_view: View, suppressed: bool, replaying: bool) -> View {
+        if !self.is_active(suppressed) {
+            return raw_view;
+        }
+        let win_w = raw_view.window[0].round().max(1.0) as u32;
+        let win_h = raw_view.window[1].round().max(1.0) as u32;
+        let scale_px = raw_view.scale.round().max(1.0) as u32;
+        let window = if let Some(frozen) = self.frozen_resize_dims {
+            frozen
+        } else if self.inspector.is_maximized()
+            && !replaying
+            && !matches!(self.inspector.active_tab(), InspectorTab::Debug)
+        {
+            [
+                raw_view.window[0].clamp(1.0, 160.0),
+                raw_view.window[1].clamp(1.0, 90.0),
+            ]
+        } else {
+            let vp = self.scene_viewport(suppressed, win_w, win_h, scale_px);
+            if vp.width > 0 && vp.height > 0 {
+                [vp.width as f32, vp.height as f32]
+            } else {
+                raw_view.window
+            }
+        };
+        View { window, ..raw_view }
+    }
+
+    /// Whether Studio wants continuous UI redraws (open palette/toast, living
+    /// graph animation, AI touch flash, or active UI gesture).
+    #[inline]
+    pub fn wants_ui_redraw(&self, suppressed: bool, paused: bool) -> bool {
+        self.is_active(suppressed)
+            && (self.cmd.is_open()
+                || self.cmd.active_toast().is_some()
+                || (self.inspector.wants_graph_animation() && !paused)
+                || self.inspector.has_active_flash()
+                || self.inspector.is_ui_gesture_active())
+    }
+
+    /// Whether Studio requires an unlocked cursor (drawer, palette, or Atom Pen active).
+    #[inline]
+    pub fn wants_pointer_free(&self, suppressed: bool, play: &Play) -> bool {
+        self.is_active(suppressed)
+            && (self.inspector.is_open() || self.cmd.is_open() || play.pen_active())
+    }
+
+    /// Refreshes the command palette / toast overlay panel. Returns `true` if
+    /// the cached panel changed.
+    pub fn refresh_cmd_overlay(
+        &mut self,
+        session: &Session,
+        suppressed: bool,
+        win_w: u32,
+        win_h: u32,
+        scale_px: u32,
+    ) -> bool {
+        if !self.is_active(suppressed) {
+            return self.cmd_overlay.take().is_some();
+        }
+        self.cmd.tick_toast();
+        if !self.cmd.is_open() && self.cmd.active_toast().is_none() {
+            return self.cmd_overlay.take().is_some();
+        }
+        let st = session.stage_status();
+        let key = CmdOverlayKey {
+            width: win_w,
+            height: win_h,
+            scale: scale_px,
+            cmd_rev: self.cmd.revision(),
+            focused_branch: st.focused_branch,
+            stage_page: st.page,
+            total_branches: st.total_branches,
+        };
+        if self.cmd_overlay.as_ref().is_some_and(|(k, _)| *k == key) {
+            return false;
+        }
+        self.cmd_overlay = self
+            .cmd
+            .render_panel(session, win_w, win_h, scale_px)
+            .map(|p| (key, p));
+        true
+    }
+
+    /// Refreshes the Studio Inspector overlay panel using:
+    /// - Fast-Path 1: living graph animation tick (24 Hz docked; 12 Hz maximized on WASM)
+    /// - Fast-Path 2: pure graph canvas interaction (pan / zoom / node drag / hover)
+    /// - Full render + exact same-size row-diffing partial dirty-row detector
+    ///   (cuts GPU upload bandwidth 10×–70× on hovers, slider scrubs, and drags!)
+    #[allow(clippy::too_many_arguments)]
+    pub fn refresh_inspector_overlay(
+        &mut self,
+        session: &mut Session,
+        play: &mut Play,
+        mut proto: ProtocolStatus,
+        backend_label: &str,
+        suppressed: bool,
+        win_w: u32,
+        win_h: u32,
+        scale_px: u32,
+        now_s: f64,
+    ) {
+        if !self.is_active(suppressed) {
+            self.inspector_overlay = None;
+            self.inspector_prev_pixels.clear();
+            self.inspector_prev_dims = (0, 0);
+            self.inspector_dirty_rows = None;
+            play.set_selected_node(None);
+            play.set_telemetry_active(session, false);
+            return;
+        }
+        self.inspector.tick();
+        let selected_node = self.inspector.selected_graph_node().map(str::to_owned);
+        play.set_selected_node(selected_node.clone());
+        self.inspector.sync_mentions(play.attention().mentions());
+        play.set_telemetry_active(session, self.inspector.wants_debug_telemetry());
+
+        let host_now = play.now();
+        let online_now = play.online_agents();
+        proto.online_agents = online_now.iter().map(|a| a.name.clone()).collect();
+        let active_u = active_universe_name(session);
+        self.inspector.set_session_universe(active_u.clone());
+
+        let busy_rec = play
+            .attention()
+            .mentions()
+            .iter()
+            .rev()
+            .find(|m| {
+                m.role == play::attention::MentionRole::Human
+                    && m.status == play::attention::MentionStatus::Working
+                    && active_u.as_deref().is_some_and(|u| {
+                        m.universe
+                            .as_deref()
+                            .unwrap_or("main")
+                            .eq_ignore_ascii_case(u)
+                    })
+            })
+            .or_else(|| {
+                play.attention().mentions().iter().rev().find(|m| {
+                    m.role == play::attention::MentionRole::Human
+                        && m.status == play::attention::MentionStatus::Working
+                })
+            });
+        if let Some(busy_rec) = busy_rec {
+            proto.busy_agent = busy_rec
+                .claimed_by
+                .clone()
+                .or_else(|| Some(busy_rec.target.clone()));
+            proto.busy_progress = busy_rec.progress.clone();
+            proto.busy_elapsed_s = Some((host_now - busy_rec.at).max(0.0).floor() as u32);
+        } else if let Some(busy_a) = online_now.iter().find(|a| a.active_intent.is_some()) {
+            proto.busy_agent = Some(busy_a.name.clone());
+            proto.busy_progress = busy_a.progress.clone();
+            proto.busy_elapsed_s = None;
+        }
+        let working_tick = if proto.busy_agent.is_some() || play.attention().has_active_mentions() {
+            (host_now * 4.0) as u64
+        } else {
+            0
+        };
+        let active_strokes: Vec<u64> = play
+            .attention()
+            .strokes()
+            .iter()
+            .filter(|s| s.matches_universe(active_u.as_deref()))
+            .map(|s| s.id)
+            .collect();
+        let mut active_strokes_sig = 0xcbf2_9ce4_8422_2325u64 ^ (active_strokes.len() as u64);
+        for &sid in &active_strokes {
+            active_strokes_sig = fnv_bytes(active_strokes_sig, &sid.to_le_bytes());
+        }
+        let mut agents_sig = 0xcbf2_9ce4_8422_2325u64
+            ^ (proto.online_agents.len() as u64)
+            ^ (u64::from(proto.agent_running) << 32);
+        for name in &proto.online_agents {
+            agents_sig = fnv_bytes(agents_sig, name.as_bytes());
+        }
+        if let Some(busy) = &proto.busy_agent {
+            agents_sig = fnv_bytes(agents_sig ^ 0x55AA, busy.as_bytes());
+        }
+        let scene_sig = session
+            .capsule_trust()
+            .map(|t| fnv_opt_str(Some(t.title.as_str())))
+            .or_else(|| session.graph().map(|g| fnv_opt_str(Some(g.name.as_str()))))
+            .unwrap_or(0);
+        let param_count = session.graph().map_or(0, |g| g.params.len());
+        let mut overrides_sig = 0xcbf2_9ce4_8422_2325u64 ^ (session.params().len() as u64);
+        for (k, v) in session.params() {
+            overrides_sig = fnv_bytes(overrides_sig, k.as_bytes());
+            overrides_sig = fnv_value(overrides_sig, v);
+        }
+        let capsule_sig = session
+            .capsule_trust()
+            .map(|t| u64::from_le_bytes(t.world_hash[..8].try_into().unwrap_or([0; 8])))
+            .or_else(|| {
+                session
+                    .forked_from()
+                    .map(|h| u64::from_le_bytes(h[..8].try_into().unwrap_or([0; 8])) ^ 1)
+            })
+            .unwrap_or(0);
+        let ms_tenths = self.frame_ms.map(|m| (m * 10.0).round() as u32);
+        let debug_tick = if self.inspector.wants_debug_telemetry() {
+            (now_s * 4.0) as u64
+        } else {
+            0
+        };
+        let graph_anim_hz = if cfg!(target_arch = "wasm32") && self.inspector.is_maximized() {
+            12.0
+        } else {
+            24.0
+        };
+        let graph_tick = if self.inspector.wants_graph_animation() && !play.paused() {
+            (now_s * graph_anim_hz) as u64
+        } else {
+            0
+        };
+        let preview_sig = fnv_opt_str(play.preview_node().map(|n| n.0.as_ref()));
+        let pen_active = play.pen_active();
+        let pen_color_idx = match play.pen_color() {
+            PenColor::Crimson => 0,
+            PenColor::Gold => 1,
+            PenColor::Cyan => 2,
+            PenColor::Emerald => 3,
+        };
+        let st = session.stage_status();
+        let stage_branch_sig = fnv_opt_str(st.focused_branch.as_deref());
+        let stage_worlds = st.total_branches.max(1);
+        let key = InspectorOverlayKey {
+            base: InspectorStaticKey {
+                width: win_w,
+                height: win_h,
+                scale: scale_px,
+                chrome_rev: self.inspector.chrome_revision(),
+                theme: self.inspector.theme(),
+                open: self.inspector.is_open(),
+                paused: play.paused(),
+                serving: proto.serving,
+                listen_sig: fnv_opt_str(proto.listen_addr.as_deref()),
+                ms_tenths,
+                debug_tick,
+                working_tick,
+                preview_sig,
+                pen_active,
+                pen_color_idx,
+                mentions_rev: play.mentions_revision(),
+                active_strokes_sig,
+                selected_node_sig: fnv_opt_str(selected_node.as_deref()),
+                agents_sig,
+                stage_branch_sig,
+                stage_worlds,
+                scene_sig,
+                param_count,
+                overrides_sig,
+                capsule_sig,
+            },
+            canvas_rev: self.inspector.canvas_revision(),
+            graph_tick,
+        };
+        if self
+            .inspector_overlay
+            .as_ref()
+            .is_some_and(|(k, _)| *k == key)
+        {
+            return;
+        }
+        let anim_time = if play.paused() {
+            play.time() as f32
+        } else {
+            now_s as f32
+        };
+
+        // Fast-Path 1 & 2: living dataflow tick or pure graph canvas interaction.
+        if let Some((prev_key, mut panel)) = self.inspector_overlay.take() {
+            if prev_key.base == key.base
+                && prev_key.canvas_rev == key.canvas_rev
+                && prev_key.graph_tick != key.graph_tick
+                && let Some(dirty) = self
+                    .inspector
+                    .render_graph_animation_only(&mut panel, anim_time)
+            {
+                self.sync_prev_inspector_rows(&panel, dirty.0, dirty.1);
+                self.record_inspector_partial_dirty(dirty);
+                self.inspector_overlay = Some((key, panel));
+                return;
+            }
+            if prev_key.base == key.base && prev_key.canvas_rev != key.canvas_rev {
+                let info = InspectorFrameInfo {
+                    preview_node: play.preview_node().map(ToString::to_string),
+                    stats: play.stats_snapshot(),
+                    anim_time,
+                    ..Default::default()
+                };
+                if let Some(dirty) = self
+                    .inspector
+                    .render_graph_canvas_only(&mut panel, session, &info)
+                {
+                    self.sync_prev_inspector_rows(&panel, dirty.0, dirty.1);
+                    self.record_inspector_partial_dirty(dirty);
+                    self.inspector_overlay = Some((key, panel));
+                    return;
+                }
+            }
+            self.inspector_overlay = Some((prev_key, panel));
+        }
+
+        let scene_name = session
+            .capsule_trust()
+            .map(|t| t.title.clone())
+            .or_else(|| session.graph().map(|g| g.name.clone()))
+            .unwrap_or_else(|| "entelechy".to_owned());
+        let info = InspectorFrameInfo {
+            title: scene_name,
+            backend: backend_label.to_owned(),
+            frame_ms: self.frame_ms,
+            paused: play.paused(),
+            protocol: proto,
+            stats: play.stats_snapshot(),
+            preview_node: play.preview_node().map(ToString::to_string),
+            pen_active,
+            pen_color_idx,
+            active_strokes,
+            selected_node,
+            mentions: play.attention().mentions().iter().cloned().collect(),
+            stage_branch: st.focused_branch.unwrap_or_else(|| "main".to_owned()),
+            stage_worlds,
+            anim_time,
+            host_now,
+        };
+        let mut panel = self
+            .inspector_overlay
+            .take()
+            .map(|(_, p)| p)
+            .unwrap_or_default();
+        self.inspector
+            .render_into_panel(&mut panel, session, &info, win_w, win_h, scale_px);
+        if panel.width == 0 || panel.height == 0 {
+            self.inspector_overlay = None;
+            self.inspector_prev_pixels.clear();
+            self.inspector_prev_dims = (0, 0);
+            self.inspector_dirty_rows = None;
+            return;
+        }
+        // Compute tight changed row band when panel dimensions stayed identical
+        // (hovers, slider scrubs, scrollbar/splitter drags), slashing GPU upload
+        // bandwidth 10x–70x across BOTH Native Player and Web Player.
+        let same_dims = self.inspector_prev_dims == (panel.width, panel.height)
+            && self.inspector_prev_pixels.len() == panel.pixels.len()
+            && self.inspector_uploaded_rev == self.inspector_overlay_rev;
+        if same_dims {
+            let stride = panel.width as usize;
+            let h = panel.height as usize;
+            let mut y0 = 0usize;
+            while y0 < h {
+                let off = y0 * stride;
+                if panel.pixels[off..off + stride] != self.inspector_prev_pixels[off..off + stride]
+                {
+                    break;
+                }
+                y0 += 1;
+            }
+            if y0 == h {
+                self.inspector_overlay = Some((key, panel));
+                return;
+            }
+            let mut y1 = h;
+            while y1 > y0 {
+                let off = (y1 - 1) * stride;
+                if panel.pixels[off..off + stride] != self.inspector_prev_pixels[off..off + stride]
+                {
+                    break;
+                }
+                y1 -= 1;
+            }
+            let start = y0 * stride;
+            let end = y1 * stride;
+            self.inspector_prev_pixels[start..end].copy_from_slice(&panel.pixels[start..end]);
+            self.record_inspector_partial_dirty((y0 as u32, y1 as u32));
+            self.inspector_overlay = Some((key, panel));
+        } else {
+            self.inspector_prev_pixels.clear();
+            self.inspector_prev_pixels.extend_from_slice(&panel.pixels);
+            self.inspector_prev_dims = (panel.width, panel.height);
+            self.inspector_overlay_rev = self.inspector_overlay_rev.wrapping_add(1).max(1);
+            self.inspector_dirty_rows = None;
+            self.inspector_overlay = Some((key, panel));
+        }
+    }
+
+    /// Refreshes the full-window composited Atom Pen + HUD + Inspector + Command
+    /// Palette overlay only when multiple layers overlap or Atom Pen strokes/marks
+    /// are visible.
+    #[allow(clippy::too_many_arguments)]
+    pub fn refresh_pen_overlay(
+        &mut self,
+        session: &Session,
+        play: &Play,
+        suppressed: bool,
+        win_w: u32,
+        win_h: u32,
+        scale_px: u32,
+        place: Placement,
+        out_sz: (u32, u32),
+    ) {
+        if suppressed || win_w == 0 || win_h == 0 {
+            self.pen_overlay = None;
+            return;
+        }
+        let active_u = active_universe_name(session);
+        let now_s = play.now();
+        let mark_label_info = play
+            .attention()
+            .active_mark(&place, out_sz, now_s)
+            .and_then(|active| {
+                let label = play.attention().mark(now_s)?.label.as_ref()?.clone();
+                Some((active, label))
+            });
+        let mark_label_sig = mark_label_info.as_ref().map(|(m, label)| {
+            (
+                m.x.round() as i32,
+                m.y.round() as i32,
+                (m.alpha * 32.0).round() as u8,
+                label.clone(),
+            )
+        });
+        let need_pen = play.pen_active()
+            || play.attention().has_strokes_for(active_u.as_deref())
+            || mark_label_sig.is_some();
+        let has_insp = self.inspector_ref(suppressed).is_some();
+        let has_hud = play.panel().is_some();
+        let has_cmd = self.cmd_panel(suppressed).is_some();
+        let need_composite = need_pen || (has_insp && (has_hud || has_cmd));
+        if !need_composite {
+            self.pen_overlay = None;
+            return;
+        }
+        let hud_sig = play
+            .panel()
+            .map(|p| (p.width, p.height, panel_sig(&p.pixels)));
+        let cmd_rev = if self.is_active(suppressed) {
+            self.cmd.revision()
+        } else {
+            0
+        };
+        let insp_rev = if self.is_active(suppressed) {
+            self.inspector_overlay_rev
+        } else {
+            0
+        };
+        let key = PenOverlayKey {
+            width: win_w,
+            height: win_h,
+            scale: scale_px,
+            place,
+            pen_rev: play.pen_revision(),
+            universe: active_u.clone(),
+            cmd_rev,
+            has_cmd,
+            insp_rev,
+            has_insp,
+            hud_sig,
+            mark_label: mark_label_sig,
+        };
+        if self.pen_overlay.as_ref().is_some_and(|(k, _)| *k == key) {
+            return;
+        }
+        let mut panel = self.pen_overlay.take().map(|(_, p)| p).unwrap_or_default();
+        hud::reset_panel(&mut panel, win_w, win_h, 0, false, Some((0, 0)));
+        let att = play.attention();
+        let mut count = 0usize;
+        for stroke in att.strokes() {
+            if !stroke.matches_universe(active_u.as_deref()) {
+                continue;
+            }
+            count += 1;
+            let pts: Vec<(f32, f32)> = stroke
+                .points
+                .iter()
+                .map(|pt| pt.to_window(&place))
+                .collect();
+            hud::draw_stroke_keyed(
+                &mut panel,
+                &pts,
+                stroke.closed,
+                stroke.color.rgb24(),
+                scale_px,
+                Some(stroke.id),
+                None,
+            );
+        }
+        if let Some(active) = att.active_stroke() {
+            let matches = match (active.universe.as_deref(), active_u.as_deref()) {
+                (Some(mine), Some(u)) => mine == u,
+                (None, Some("main")) | (None, None) | (Some(_), None) => true,
+                (None, Some(_)) => false,
+            };
+            if matches {
+                let pts: Vec<(f32, f32)> = active
+                    .points
+                    .iter()
+                    .map(|pt| pt.to_window(&place))
+                    .collect();
+                hud::draw_stroke_keyed(
+                    &mut panel,
+                    &pts,
+                    false,
+                    active.color.rgb24(),
+                    scale_px,
+                    None,
+                    None,
+                );
+            }
+        }
+        if let Some((active, label)) = &mark_label_info {
+            hud::draw_mark_label_keyed(
+                &mut panel,
+                active.x,
+                active.y,
+                active.radius,
+                active.alpha,
+                label,
+                scale_px,
+                None,
+            );
+        }
+        if play.pen_active() {
+            let pill = hud::pen_status_pill(
+                play.pen_color().as_str(),
+                play.pen_color().rgb24(),
+                count,
+                win_w,
+                win_h,
+                scale_px,
+            );
+            hud::stamp_panel_keyed(&mut panel, &pill);
+        }
+        if let Some(hud_panel) = play.panel() {
+            hud::stamp_panel_keyed(&mut panel, hud_panel);
+        }
+        if let Some((_, insp_panel)) = &self.inspector_overlay
+            && self.is_active(suppressed)
+        {
+            hud::stamp_panel_alpha(&mut panel, insp_panel);
+        }
+        if let Some((_, cmd_panel)) = &self.cmd_overlay
+            && self.is_active(suppressed)
+        {
+            hud::stamp_panel_keyed(&mut panel, cmd_panel);
+        }
+        self.pen_overlay_rev = self.pen_overlay_rev.wrapping_add(1).max(1);
+        self.pen_overlay = Some((key, panel));
+    }
+
+    /// Resolves the single topmost overlay to hand to a GPU presenter.
+    pub fn resolve_overlay<'a>(
+        &'a self,
+        play: &'a Play,
+        suppressed: bool,
+    ) -> Option<ResolvedOverlay<'a>> {
+        if let Some((panel, rev)) = self.pen_panel() {
+            return Some(ResolvedOverlay {
+                pixels: &panel.pixels,
+                width: panel.width,
+                height: panel.height,
+                centered: false,
+                origin: Some((0, 0)),
+                keyed: true,
+                revision: Some(rev),
+                dirty_rows: None,
+            });
+        }
+        if let Some(insp) = self.inspector_ref(suppressed)
+            && self.cmd_panel(suppressed).is_none()
+            && play.panel().is_none()
+        {
+            return Some(ResolvedOverlay {
+                pixels: &insp.panel.pixels,
+                width: insp.panel.width,
+                height: insp.panel.height,
+                centered: false,
+                origin: insp.panel.origin,
+                keyed: true,
+                revision: Some(insp.rev),
+                dirty_rows: insp.dirty_rows,
+            });
+        }
+        let panel = self.cmd_panel(suppressed).or_else(|| play.panel())?;
+        Some(ResolvedOverlay {
+            pixels: &panel.pixels,
+            width: panel.width,
+            height: panel.height,
+            centered: panel.centered,
+            origin: panel.origin,
+            keyed: false,
+            revision: None,
+            dirty_rows: None,
+        })
+    }
+
+    /// Stamps active Studio / Atom Pen / HUD overlays into a CPU framebuffer.
+    pub fn stamp_cpu_pixels(
+        &self,
+        play: &Play,
+        suppressed: bool,
+        pixels: &mut [u32],
+        width: u32,
+        height: u32,
+    ) {
+        if let Some(mark) = play.active_reticle() {
+            hud::stamp_reticle(mark, pixels, width, height);
+        }
+        if let Some((panel, _)) = self.pen_panel() {
+            hud::stamp_keyed(panel, pixels, width, height);
+            return;
+        }
+        if let Some(panel) = play.panel() {
+            hud::stamp(panel, pixels, width, height);
+        }
+        if let Some(insp) = self.inspector_ref(suppressed) {
+            hud::stamp_keyed(insp.panel, pixels, width, height);
+        }
+        if let Some(panel) = self.cmd_panel(suppressed) {
+            hud::stamp(panel, pixels, width, height);
+        }
+    }
+
+    /// Routes pointer movement through Atom Pen / Command Palette / Inspector.
+    /// Returns `Some(action)` if Studio handled or evaluated the event, or
+    /// `None` if Studio is inactive.
+    pub fn handle_pointer(
+        &mut self,
+        x: f32,
+        y: f32,
+        suppressed: bool,
+        session: &mut Session,
+        play: &mut Play,
+    ) -> Option<InspectorAction> {
+        self.cursor_pos = (f64::from(x), f64::from(y));
+        if !self.is_active(suppressed) {
+            return None;
+        }
+        if let Some((place, out_size)) = self.pen_drag {
+            let [ox, oy] = play::to_output(&place, x, y, out_size.0, out_size.1);
+            let inside = place.width > 0
+                && place.height > 0
+                && x >= place.x as f32
+                && y >= place.y as f32
+                && x < (place.x + place.width) as f32
+                && y < (place.y + place.height) as f32;
+            let pt = play::attention::AttentionPoint::from_output(ox, oy, out_size, inside);
+            play.pen_move_at(pt);
+            return Some(InspectorAction::Consumed);
+        }
+        if self.cmd.is_open() {
+            return Some(InspectorAction::Consumed);
+        }
+        let action =
+            self.inspector
+                .on_cursor_moved(f64::from(x), f64::from(y), self.modifiers.0, session);
+        self.sync_cursor_hint();
+        if action == InspectorAction::PassThrough && play.pen_active() {
+            return Some(InspectorAction::Consumed);
+        }
+        Some(action)
+    }
+
+    /// Routes a mouse button press/release through Command Palette, Atom Pen,
+    /// dock-resize freezing, and Inspector.
+    #[allow(clippy::too_many_arguments)]
+    pub fn handle_button(
+        &mut self,
+        which: u8,
+        down: bool,
+        suppressed: bool,
+        win_w: u32,
+        win_h: u32,
+        scale_px: u32,
+        proto: &ProtocolStatus,
+        session: &mut Session,
+        play: &mut Play,
+    ) -> Option<InspectorAction> {
+        if !self.is_active(suppressed) {
+            return None;
+        }
+        if down && self.cmd.is_open() {
+            self.cmd.close();
+            play.wake();
+            return Some(InspectorAction::Consumed);
+        }
+        if !down && which == 0 && self.pen_drag.take().is_some() {
+            let _ = play.pen_end();
+            return Some(InspectorAction::Consumed);
+        }
+        if self.pen_drag.is_none() {
+            let was_resizing = self.inspector.is_resizing_dock();
+            let pre_resize_dims = if !was_resizing && down {
+                let vp = self.scene_viewport(suppressed, win_w, win_h, scale_px);
+                Some(if vp.width > 0 && vp.height > 0 {
+                    [vp.width as f32, vp.height as f32]
+                } else {
+                    [win_w as f32, win_h as f32]
+                })
+            } else {
+                None
+            };
+            let btn = match which {
+                0 => InspectorMouseButton::Left,
+                2 => InspectorMouseButton::Middle,
+                _ => InspectorMouseButton::Right,
+            };
+            let action = self.inspector.on_mouse_button(
+                self.cursor_pos.0,
+                self.cursor_pos.1,
+                down,
+                btn,
+                session,
+                proto,
+            );
+            if self.inspector.is_resizing_dock() {
+                if !was_resizing {
+                    self.frozen_resize_dims = pre_resize_dims;
+                }
+            } else {
+                self.frozen_resize_dims = None;
+            }
+            self.sync_cursor_hint();
+            if action != InspectorAction::PassThrough {
+                return Some(action);
+            }
+        }
+        if play.pen_active() {
+            match (which, down) {
+                (0, true) => {
+                    let sz = play.output_size();
+                    let place = play.placement();
+                    if place.width > 0 && place.height > 0 {
+                        let [ox, oy] = play::to_output(
+                            &place,
+                            self.cursor_pos.0 as f32,
+                            self.cursor_pos.1 as f32,
+                            sz.0,
+                            sz.1,
+                        );
+                        let pt = play::attention::AttentionPoint::from_output(ox, oy, sz, true);
+                        self.pen_drag = Some((place, sz));
+                        let u = active_universe_name(session);
+                        play.pen_begin_at(pt, u);
+                    }
+                }
+                (1, true) => {
+                    let u = active_universe_name(session);
+                    if play.pen_undo(u.as_deref()) {
+                        self.cmd.show_toast("pen: undone latest stroke", false);
+                    }
+                }
+                _ => {}
+            }
+            return Some(InspectorAction::Consumed);
+        }
+        Some(InspectorAction::PassThrough)
+    }
+
+    /// Routes mouse wheel scrolling through Command Palette / Inspector / Pen.
+    pub fn handle_wheel(
+        &mut self,
+        y: f32,
+        suppressed: bool,
+        session: &mut Session,
+        play: &Play,
+    ) -> Option<InspectorAction> {
+        if !self.is_active(suppressed) {
+            return None;
+        }
+        if self.cmd.is_open() {
+            return Some(InspectorAction::Consumed);
+        }
+        let action = self.inspector.on_wheel(
+            self.cursor_pos.0,
+            self.cursor_pos.1,
+            y,
+            self.modifiers.0,
+            session,
+        );
+        if action == InspectorAction::PassThrough && play.pen_active() {
+            return Some(InspectorAction::Consumed);
+        }
+        Some(action)
+    }
+
+    /// Routes IME committed text through Command Palette or Inspector.
+    pub fn handle_typed_ime(&mut self, typed: &str, suppressed: bool, play: &mut Play) -> bool {
+        if !self.is_active(suppressed) {
+            return false;
+        }
+        if self.cmd.is_open() {
+            self.cmd.insert_text(typed);
+            play.wake();
+            return true;
+        }
+        if self.inspector.insert_ime_text(typed) {
+            play.wake();
+            return true;
+        }
+        play.pen_active()
+    }
+
+    /// Unified keyboard router shared by Native Rust Player and Web Player:
+    /// handles `Shift+F12`, `F12`/`Ctrl+\`, `F10`, `F1`/`Ctrl+K`/`Ctrl+P`,
+    /// `Ctrl+F`, Command Palette keys, Inspector keyboard focus, `F4` Atom Pen
+    /// + pen hotkeys, and `:` to open the Command Palette.
+    #[allow(clippy::too_many_arguments)]
+    pub fn handle_key_ext(
+        &mut self,
+        name: &str,
+        typed: Option<&str>,
+        down: bool,
+        repeat: bool,
+        shift: bool,
+        ctrl: bool,
+        alt: bool,
+        meta: bool,
+        paste: Option<String>,
+        suppressed: bool,
+        session: &mut Session,
+        play: &mut Play,
+    ) -> StudioKeyResult {
+        self.modifiers = (shift, ctrl, alt, meta);
+        play.modifiers(shift, ctrl, alt, meta);
+        let shortcut = ctrl || meta;
+
+        // `Shift+F12`: mount or unmount the entire Studio UI layer cleanly.
+        if !suppressed && down && !repeat && shift && name == "F12" {
+            let next = !self.mounted;
+            self.set_mounted(next, session, play);
+            if next {
+                play.release_all();
+            }
+            play.wake();
+            self.sync_cursor_hint();
+            return StudioKeyResult::MountedChanged(next);
+        }
+
+        if !self.is_active(suppressed) {
+            return StudioKeyResult::PassThrough;
+        }
+
+        // Toggle Studio Inspector drawer (`F12` or `Ctrl/Cmd+\`).
+        if down && !repeat && (name == "F12" || (shortcut && name == "\\")) {
+            if !self.inspector.is_open() {
+                play.release_all();
+            }
+            self.inspector.toggle();
+            play.wake();
+            return StudioKeyResult::Consumed;
+        }
+
+        // `F10`: open/toggle `DEBUG` tab inside Studio.
+        if down && !repeat && name == "F10" {
+            if !self.inspector.is_open() {
+                play.release_all();
+            }
+            self.inspector.toggle_tab(InspectorTab::Debug);
+            play.wake();
+            return StudioKeyResult::Consumed;
+        }
+
+        // `F1` / `Ctrl/Cmd+K` / `Ctrl/Cmd+P`: open/toggle `SESSION` console tab.
+        if down
+            && !repeat
+            && (name == "F1"
+                || (shortcut && (name.eq_ignore_ascii_case("k") || name.eq_ignore_ascii_case("p"))))
+        {
+            if self.cmd.is_open() {
+                self.cmd.close();
+            }
+            if !self.inspector.is_open() {
+                play.release_all();
+            }
+            self.inspector.toggle_tab(InspectorTab::Session);
+            play.wake();
+            return StudioKeyResult::Consumed;
+        }
+
+        // `Ctrl/Cmd+F`: contextual Studio Search bar across CAPSULE/GRAPH/DEBUG/SESSION.
+        if down && !repeat && shortcut && name.eq_ignore_ascii_case("f") {
+            if self.cmd.is_open() {
+                self.cmd.close();
+            }
+            if !self.inspector.is_open() {
+                play.release_all();
+            }
+            self.inspector.open_search();
+            play.wake();
+            return StudioKeyResult::Consumed;
+        }
+
+        // Command Palette exclusive focus.
+        if self.cmd.is_open() {
+            if !down {
+                return StudioKeyResult::Consumed;
+            }
+            match name {
+                "Escape" => self.cmd.close(),
+                "Enter" => {
+                    let outcome = self.cmd.submit(session, play);
+                    play.wake();
+                    return StudioKeyResult::CommandOutcome {
+                        outcome,
+                        from_console: false,
+                    };
+                }
+                "Tab" => self.cmd.complete(session),
+                "Backspace" => self.cmd.backspace(),
+                "Delete" => self.cmd.delete(),
+                "ArrowLeft" => self.cmd.move_left(),
+                "ArrowRight" => self.cmd.move_right(),
+                "Home" => self.cmd.move_home(),
+                "End" => self.cmd.move_end(),
+                "ArrowUp" => self.cmd.move_up(session),
+                "ArrowDown" => self.cmd.move_down(session),
+                _ if shortcut && name.eq_ignore_ascii_case("u") => self.cmd.clear_input(),
+                _ if !shortcut => {
+                    if let Some(t) = typed {
+                        self.cmd.insert_text(t);
+                    }
+                }
+                _ => {}
+            }
+            play.wake();
+            return StudioKeyResult::Consumed;
+        }
+
+        // Inspector keyboard focus (Search, Session console, inline param edit).
+        if self.inspector.wants_keyboard() {
+            if !down {
+                return StudioKeyResult::Consumed;
+            }
+            let action = self
+                .inspector
+                .on_key_ext(name, typed, shortcut, shift, session, &self.cmd, paste);
+            play.wake();
+            return StudioKeyResult::InspectorAction(action);
+        }
+
+        // Native Atom Pen (`F4` toggle, `Shift+F4` clear).
+        if down && !repeat && name == "F4" {
+            if shift {
+                let u = active_universe_name(session);
+                let mut cleared = play.pen_clear(u.as_deref());
+                if cleared == 0 {
+                    cleared = play.pen_clear(None);
+                }
+                self.pen_drag = None;
+                let msg = if cleared == 0 {
+                    "pen: no strokes to clear".to_owned()
+                } else {
+                    format!("pen: cleared {cleared} stroke(s)")
+                };
+                self.cmd.show_toast(msg, false);
+            } else {
+                let on = play.toggle_pen();
+                self.pen_drag = None;
+                if on {
+                    play.release_all();
+                    self.cmd.show_toast(
+                        format!(
+                            "pen on · {} · drag circle · c color · z undo · x clear · f4/esc exit",
+                            play.pen_color().as_str()
+                        ),
+                        false,
+                    );
+                } else {
+                    self.cmd.show_toast("pen off", false);
+                }
+            }
+            self.sync_cursor_hint();
+            play.wake();
+            return StudioKeyResult::Consumed;
+        }
+
+        // Atom Pen active hotkeys.
+        if play.pen_active() {
+            let allow_through = matches!(name, "F2" | "F3" | "F5" | "F6" | "F7" | "F8" | "F9")
+                || (shortcut && !name.eq_ignore_ascii_case("z"));
+            if !allow_through {
+                if down && !repeat {
+                    match name {
+                        "Escape" => {
+                            self.pen_drag = None;
+                            play.set_pen_active(false);
+                            self.cmd.show_toast("pen off", false);
+                        }
+                        "Backspace" | "Delete" | "x" | "X" => {
+                            let u = active_universe_name(session);
+                            let n = play.pen_clear(u.as_deref());
+                            self.pen_drag = None;
+                            self.cmd
+                                .show_toast(format!("pen: cleared {n} stroke(s)"), false);
+                        }
+                        "z" | "Z" => {
+                            let u = active_universe_name(session);
+                            if play.pen_undo(u.as_deref()) {
+                                self.cmd.show_toast("pen: undone latest stroke", false);
+                            }
+                        }
+                        "c" | "C" => {
+                            let col = play.cycle_pen_color();
+                            self.cmd
+                                .show_toast(format!("pen color: {}", col.as_str()), false);
+                        }
+                        "1" | "2" | "3" | "4" => {
+                            let col = match name {
+                                "1" => PenColor::Crimson,
+                                "2" => PenColor::Gold,
+                                "3" => PenColor::Cyan,
+                                _ => PenColor::Emerald,
+                            };
+                            play.set_pen_color(col);
+                            self.cmd
+                                .show_toast(format!("pen color: {}", col.as_str()), false);
+                        }
+                        _ if typed == Some("@") => {
+                            if self.pen_drag.take().is_some() {
+                                let _ = play.pen_end();
+                            }
+                            play.set_pen_active(false);
+                            self.inspector.focus_session_mention("@agent ");
+                        }
+                        _ => {}
+                    }
+                    self.sync_cursor_hint();
+                    play.wake();
+                }
+                return StudioKeyResult::Consumed;
+            }
+        }
+
+        // Open tmux/Vim command bar on `:`.
+        if down && !repeat && !shortcut && typed == Some(":") {
+            play.release_all();
+            self.cmd.open();
+            play.wake();
+            return StudioKeyResult::Consumed;
+        }
+
+        StudioKeyResult::PassThrough
+    }
+
+    /// Executes [`CommandOutcome::Inspector`] uniformly across Native Player
+    /// and Web Player (`cap:`, `fit`, `labels`, `kernel`, `toggle-params`,
+    /// `max`, `theme`, layout mode, dock, tab, or toggle).
+    pub fn apply_inspector_command(&mut self, arg: Option<String>) {
+        if let Some(raw) = arg {
+            if let Some(rel) = raw.strip_prefix("cap:") {
+                self.inspector.open_capsule_item(rel);
+            } else if raw.eq_ignore_ascii_case("fit") {
+                self.inspector.open_tab(InspectorTab::Graph);
+                self.inspector.fit_graph();
+            } else if raw.eq_ignore_ascii_case("labels")
+                || raw.eq_ignore_ascii_case("label")
+                || raw.eq_ignore_ascii_case("lbl")
+            {
+                self.inspector.open_tab(InspectorTab::Graph);
+                let on = self.inspector.toggle_graph_labels();
+                self.cmd.show_toast(
+                    if on {
+                        "node labels: shown"
+                    } else {
+                        "node labels: hidden (hover still shows)"
+                    },
+                    false,
+                );
+            } else if raw.eq_ignore_ascii_case("kernel") || raw.eq_ignore_ascii_case("law") {
+                self.inspector.open_tab(InspectorTab::Graph);
+                self.inspector.set_graph_pane_mode(GraphPaneMode::Kernel);
+            } else if raw.eq_ignore_ascii_case("toggle-params") {
+                self.inspector.open_tab(InspectorTab::Graph);
+                self.inspector.toggle_graph_params();
+            } else if raw.eq_ignore_ascii_case("max")
+                || raw.eq_ignore_ascii_case("maximize")
+                || raw.eq_ignore_ascii_case("full")
+            {
+                self.inspector.toggle_maximize();
+            } else if raw.eq_ignore_ascii_case("theme") || raw.eq_ignore_ascii_case("skin") {
+                let next = self.inspector.cycle_theme();
+                self.cmd
+                    .show_toast(format!("theme: {}", next.label()), false);
+            } else if let Some(theme) = InspectorTheme::parse(&raw) {
+                self.inspector.set_theme(theme);
+                self.cmd
+                    .show_toast(format!("theme: {}", theme.label()), false);
+            } else if let Some(mode) = GraphLayoutMode::parse(&raw) {
+                self.inspector.set_graph_mode(mode);
+            } else if let Some(dock) = InspectorDock::parse(&raw) {
+                self.inspector.set_dock(dock);
+            } else if let Some(tab) = InspectorTab::parse(&raw) {
+                self.inspector.open_tab(tab);
+            } else {
+                self.inspector.toggle();
+            }
+        } else {
+            self.inspector.toggle();
+        }
+    }
+
+    /// Executes a `SESSION` console line through [`CommandPalette::execute_for_console`],
+    /// appending formatted output lines scoped to the active universe and returning
+    /// the resulting [`CommandOutcome`].
+    pub fn submit_console_command(
+        &mut self,
+        line: &str,
+        session: &mut Session,
+        play: &mut Play,
+    ) -> CommandOutcome {
+        let global_cmd = is_global_console_command(line);
+        let cmd_universe = if global_cmd {
+            None
+        } else {
+            active_universe_name(session)
+        };
+        let exec = self.cmd.execute_for_console(line, session, play);
+        for (text, is_err) in exec.lines {
+            self.inspector.push_console_line_in(
+                if is_err {
+                    ConsoleLineKind::Err
+                } else {
+                    ConsoleLineKind::Info
+                },
+                text,
+                cmd_universe.clone(),
+            );
+        }
+        exec.outcome
+    }
+}
+
+/// Fast 64-bit sample digest of a HUD pixel buffer for overlay cache keys.
+pub fn panel_sig(pixels: &[u32]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ (pixels.len() as u64);
+    let step = (pixels.len() / 64).max(1);
+    for &p in pixels.iter().step_by(step) {
+        h ^= u64::from(p);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+#[inline]
+fn fnv_bytes(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+#[inline]
+fn fnv_opt_str(s: Option<&str>) -> u64 {
+    match s {
+        Some(text) => fnv_bytes(0xcbf2_9ce4_8422_2325u64 ^ 1, text.as_bytes()),
+        None => 0,
+    }
+}
+
+fn fnv_value(mut h: u64, v: &entelechy_kernel::Value) -> u64 {
+    use entelechy_kernel::Value;
+    match v {
+        Value::Bool(b) => fnv_bytes(h, &[1, u8::from(*b)]),
+        Value::Int(i) => fnv_bytes(fnv_bytes(h, &[2]), &i.to_le_bytes()),
+        Value::Float(f) => fnv_bytes(fnv_bytes(h, &[3]), &f.to_bits().to_le_bytes()),
+        Value::Double(d) => fnv_bytes(fnv_bytes(h, &[4]), &d.to_bits().to_le_bytes()),
+        Value::Vec2(arr) => {
+            h = fnv_bytes(h, &[5]);
+            for f in arr {
+                h = fnv_bytes(h, &f.to_bits().to_le_bytes());
+            }
+            h
+        }
+        Value::Vec3(arr) => {
+            h = fnv_bytes(h, &[6]);
+            for f in arr {
+                h = fnv_bytes(h, &f.to_bits().to_le_bytes());
+            }
+            h
+        }
+        Value::Vec4(arr) => {
+            h = fnv_bytes(h, &[7]);
+            for f in arr {
+                h = fnv_bytes(h, &f.to_bits().to_le_bytes());
+            }
+            h
+        }
+        Value::IVec2(arr) => {
+            h = fnv_bytes(h, &[8]);
+            for i in arr {
+                h = fnv_bytes(h, &i.to_le_bytes());
+            }
+            h
+        }
+        Value::IVec3(arr) => {
+            h = fnv_bytes(h, &[9]);
+            for i in arr {
+                h = fnv_bytes(h, &i.to_le_bytes());
+            }
+            h
+        }
+        Value::IVec4(arr) => {
+            h = fnv_bytes(h, &[10]);
+            for i in arr {
+                h = fnv_bytes(h, &i.to_le_bytes());
+            }
+            h
+        }
+        other => fnv_bytes(fnv_bytes(h, &[255]), format!("{other}").as_bytes()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_inspector_dirty_rows_merge_instead_of_clobbering_un_uploaded_updates() {
+        let mut host = StudioHost::new(true);
+        // 1. Pending full repaint (`dirty_rows = None`, `overlay_rev != uploaded_rev`)
+        //    must stay `None` even if a partial animation tick arrives before upload.
+        host.inspector_overlay_rev = 1;
+        host.inspector_dirty_rows = None;
+        host.record_inspector_partial_dirty((40, 200));
+        assert_eq!(host.inspector_dirty_rows, None);
+
+        // 2. Once uploaded, a canvas+footer hover band sets `Some((40, 540))`.
+        host.mark_inspector_uploaded();
+        host.record_inspector_partial_dirty((40, 540));
+        assert_eq!(host.inspector_dirty_rows, Some((40, 540)));
+
+        // 3. If a narrower animation tick arrives before upload, the union keeps
+        //    the footer rows `(40, 540)` intact instead of clobbering to `(40, 200)`.
+        host.record_inspector_partial_dirty((40, 200));
+        assert_eq!(host.inspector_dirty_rows, Some((40, 540)));
+
+        // 4. After upload completes, the next pure animation tick resets tightly to `(40, 200)`.
+        host.mark_inspector_uploaded();
+        host.record_inspector_partial_dirty((40, 200));
+        assert_eq!(host.inspector_dirty_rows, Some((40, 200)));
+    }
+
+    #[test]
+    fn maximized_studio_throttles_occluded_3d_view_except_on_debug_and_replays() {
+        let mut host = StudioHost::new(true);
+        let raw = View {
+            window: [1920.0, 1080.0],
+            scale: 1.0,
+            rate: 48_000.0,
+            queued: 4000,
+        };
+        host.inspector.open_tab(InspectorTab::Graph);
+        host.inspector.set_maximized(true);
+
+        // Maximized GRAPH: 100% occluded -> compact 160x90 keeps audio alive with minimal GPU work.
+        let v_graph = host.effective_scene_view(raw, false, false);
+        assert_eq!(v_graph.window, [160.0, 90.0]);
+
+        // Maximized CAPSULE: also 100% occluded -> compact 160x90.
+        host.inspector.open_tab(InspectorTab::Capsule);
+        let v_cap = host.effective_scene_view(raw, false, false);
+        assert_eq!(v_cap.window, [160.0, 90.0]);
+
+        // Maximized DEBUG: keeps full resolution so GPU timings remain truthful.
+        host.inspector.open_tab(InspectorTab::Debug);
+        let v_dbg = host.effective_scene_view(raw, false, false);
+        assert_eq!(v_dbg.window, [1920.0, 1080.0]);
+
+        // Replays always keep full requested resolution.
+        host.inspector.open_tab(InspectorTab::Graph);
+        let v_rep = host.effective_scene_view(raw, false, true);
+        assert_eq!(v_rep.window, [1920.0, 1080.0]);
+    }
+}

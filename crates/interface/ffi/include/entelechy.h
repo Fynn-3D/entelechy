@@ -261,6 +261,12 @@ int entelechy_play_studio_wants_pointer_free(const EntelechySession *session);
 const char *entelechy_play_studio_cursor(const EntelechySession *session);
 /* Returns and clears pending clipboard text from Studio [copy] buttons (or ""). */
 const char *entelechy_play_studio_take_copy(EntelechySession *session);
+/* Canonical empty-stage `.esn` source shared with Native Rust Player. */
+const char *entelechy_play_empty_stage_source(void);
+/* Sets or clears the centered native Rust StageCard (badge == NULL clears;
+ * progress < 0.0 renders the resting empty-stage card). */
+int entelechy_play_set_stage_card(EntelechySession *session, const char *badge, const char *title,
+                                  const char *detail, float progress, int failed);
 /* Updates held modifier flags (shift, ctrl, alt, meta) for Studio & scene input. */
 void entelechy_play_modifiers(EntelechySession *session, int shift, int ctrl, int alt, int meta);
 /* Full keyboard event with modifiers and optional paste text for Studio hosts:

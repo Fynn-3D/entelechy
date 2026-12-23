@@ -508,6 +508,11 @@ pub unsafe extern "C" fn entelechy_play_frame(
         match s.play.frame(&mut s.session, scene_view) {
             Frame::Wait => {
                 #[cfg(feature = "full")]
+                if s.play.panel().is_some() {
+                    let _ = s.studio_prepare_frame(view);
+                    return 0;
+                }
+                #[cfg(feature = "full")]
                 if s.shown.is_some() && (studio_changed || s.studio_wants_ui_redraw()) {
                     return 0;
                 }
@@ -582,6 +587,17 @@ pub unsafe extern "C" fn entelechy_play_present(
             }
         }
         let Some((picture, _)) = s.shown else {
+            #[cfg(feature = "full")]
+            if s.play.panel().is_some() {
+                return match s.present_blank_with_studio_overlay(&canvas) {
+                    Ok(Some(())) => {
+                        s.studio.mark_inspector_uploaded();
+                        0
+                    }
+                    Ok(None) => 1,
+                    Err(message) => s.fail(message),
+                };
+            }
             return 1;
         };
         let started = clock();

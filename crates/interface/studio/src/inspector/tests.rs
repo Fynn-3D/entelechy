@@ -3249,18 +3249,15 @@ fn graph_resolves_kernel_source_and_ir_law_for_sealed_entc_capsules() {
 
     let mut insp = Inspector::default();
     insp.open_tab(InspectorTab::Graph);
-    // Select `hero` (a 0-param compute node) in default `Params` mode: keeps `[params]` pure
-    // and exposes a clickable `[view kernel source]` shortcut to switch to `GraphPaneMode::Kernel`.
+    // Select `hero` (a 0-param compute node) in default `Params` mode: keeps `[params]` pure.
     insp.graph.select(Some("hero".to_owned()));
     let _ = insp.render_panel(&forkable.session, &info, 1280, 720, 1);
     assert!(
         insp.layout
             .hits
             .iter()
-            .filter(|(_, t)| matches!(t, HitTarget::SetGraphPane(super::GraphPaneMode::Kernel)))
-            .count()
-            >= 2,
-        "expected both header [kernel] tab and [view kernel source] shortcut on 0-param node"
+            .any(|(_, t)| matches!(t, HitTarget::SetGraphPane(super::GraphPaneMode::Kernel))),
+        "expected header [kernel] tab on GRAPH right pane"
     );
 
     // Switching to `[kernel]` mode resolves the exact `.ent` source + doc comments from

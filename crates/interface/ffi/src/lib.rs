@@ -404,6 +404,47 @@ impl Held {
         Ok(Some((placed, (width, height))))
     }
 
+    #[cfg(all(feature = "full", target_arch = "wasm32", target_os = "unknown"))]
+    pub(crate) fn present_blank_with_studio_overlay(
+        &mut self,
+        canvas: &str,
+    ) -> Result<Option<()>, String> {
+        let Some(display) = &self.display else {
+            return Ok(None);
+        };
+        let overlay = studio::build_overlay(&self.studio, &self.play);
+        if let Some((window_width, window_height)) = display.webgl_canvas_size(canvas)? {
+            if self.presenter.as_ref().is_none_or(|(id, _)| id != canvas) {
+                let presenter = display
+                    .webgl_presenter(canvas)
+                    .expect("webgl_canvas_size answered");
+                self.presenter = Some((canvas.to_owned(), presenter));
+            }
+            let (_, presenter) = self.presenter.as_mut().expect("just made");
+            let shown = display.present_blank(presenter, window_width, window_height, overlay)?;
+            return Ok(shown.then_some(()));
+        }
+        let (window_width, window_height) =
+            Self::ensure_wgpu_presenter(display, &mut self.presenter, canvas)?;
+        let (_, presenter) = self.presenter.as_mut().expect("just made");
+        let shown = display.present_blank(presenter, window_width, window_height, overlay)?;
+        Ok(shown.then_some(()))
+    }
+
+    #[cfg(all(
+        feature = "full",
+        not(all(target_arch = "wasm32", target_os = "unknown"))
+    ))]
+    pub(crate) fn present_blank_with_studio_overlay(
+        &mut self,
+        _canvas: &str,
+    ) -> Result<Option<()>, String> {
+        Err(
+            "a picture is presented on a page's canvas; a program reads it with entelechy_output"
+                .into(),
+        )
+    }
+
     #[cfg(all(
         feature = "full",
         not(all(target_arch = "wasm32", target_os = "unknown"))

@@ -41,9 +41,7 @@ impl<H: WindowHooks> WindowRunner<H> {
         let insp_rev_before = self.studio.insp_rev(standalone);
         #[cfg(feature = "studio")]
         let insp_user_changed = if self.studio_active() {
-            let changed = self.studio.inspector.revision() != self.studio.last_user_rev;
-            self.studio.last_user_rev = self.studio.inspector.revision();
-            changed
+            self.studio.take_inspector_user_changed()
         } else {
             false
         };
@@ -78,7 +76,7 @@ impl<H: WindowHooks> WindowRunner<H> {
             let node_count = self.session.graph().map_or(0, |g| g.nodes.len());
             let gpu_ms = self.play.stats_snapshot().gpu_ms.unwrap_or(0.0) as f32;
             let heavy_scene = node_count >= 24
-                || self.studio.frame_ms.is_some_and(|ms| ms > 4.0)
+                || self.studio.frame_ms().is_some_and(|ms| ms > 4.0)
                 || self.last_full_frame_ms.is_some_and(|ms| ms > 8.0)
                 || gpu_ms > 4.0;
             let gesture_ui_priority = heavy_scene

@@ -1,8 +1,6 @@
 //! Overlay dirty-key hashing and HUD / palette / inspector / pen panel builders.
 
 use entelechy_gpu::present::{Overlay, Reticle};
-#[cfg(feature = "studio")]
-use entelechy_session::play;
 use entelechy_session::play::hud;
 use entelechy_session::play::{Placement, Play, View};
 
@@ -22,129 +20,6 @@ pub(super) struct StageOverlayKey {
     pub(super) insp_rev: u64,
     pub(super) insp_open: bool,
     pub(super) mark_label: Option<(i32, i32, u8, String)>,
-}
-
-#[cfg(feature = "studio")]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct CmdOverlayKey {
-    width: u32,
-    height: u32,
-    scale: u32,
-    cmd_rev: u64,
-    focused_branch: Option<String>,
-    stage_page: usize,
-    total_branches: usize,
-}
-
-#[cfg(feature = "studio")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct InspectorStaticKey {
-    width: u32,
-    height: u32,
-    scale: u32,
-    chrome_rev: u64,
-    theme: crate::theme::InspectorTheme,
-    open: bool,
-    paused: bool,
-    serving: bool,
-    listen_sig: u64,
-    ms_tenths: Option<u32>,
-    debug_tick: u64,
-    working_tick: u64,
-    preview_sig: u64,
-    pen_active: bool,
-    pen_color_idx: u8,
-    mentions_rev: u64,
-    active_strokes_sig: u64,
-    selected_node_sig: u64,
-    agents_sig: u64,
-    stage_branch_sig: u64,
-    stage_worlds: usize,
-    scene_sig: u64,
-    param_count: usize,
-    overrides_sig: u64,
-    capsule_sig: u64,
-}
-
-#[cfg(feature = "studio")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct InspectorOverlayKey {
-    base: InspectorStaticKey,
-    canvas_rev: u64,
-    graph_tick: u64,
-}
-
-#[cfg(feature = "studio")]
-#[inline]
-fn fnv_bytes(mut h: u64, bytes: &[u8]) -> u64 {
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h
-}
-
-#[cfg(feature = "studio")]
-#[inline]
-fn fnv_opt_str(s: Option<&str>) -> u64 {
-    match s {
-        Some(text) => fnv_bytes(0xcbf2_9ce4_8422_2325u64 ^ 1, text.as_bytes()),
-        None => 0,
-    }
-}
-
-#[cfg(feature = "studio")]
-fn fnv_value(mut h: u64, v: &entelechy_kernel::Value) -> u64 {
-    use entelechy_kernel::Value;
-    match v {
-        Value::Bool(b) => fnv_bytes(h, &[1, u8::from(*b)]),
-        Value::Int(i) => fnv_bytes(fnv_bytes(h, &[2]), &i.to_le_bytes()),
-        Value::Float(f) => fnv_bytes(fnv_bytes(h, &[3]), &f.to_bits().to_le_bytes()),
-        Value::Double(d) => fnv_bytes(fnv_bytes(h, &[4]), &d.to_bits().to_le_bytes()),
-        Value::Vec2(arr) => {
-            h = fnv_bytes(h, &[5]);
-            for f in arr {
-                h = fnv_bytes(h, &f.to_bits().to_le_bytes());
-            }
-            h
-        }
-        Value::Vec3(arr) => {
-            h = fnv_bytes(h, &[6]);
-            for f in arr {
-                h = fnv_bytes(h, &f.to_bits().to_le_bytes());
-            }
-            h
-        }
-        Value::Vec4(arr) => {
-            h = fnv_bytes(h, &[7]);
-            for f in arr {
-                h = fnv_bytes(h, &f.to_bits().to_le_bytes());
-            }
-            h
-        }
-        Value::IVec2(arr) => {
-            h = fnv_bytes(h, &[8]);
-            for i in arr {
-                h = fnv_bytes(h, &i.to_le_bytes());
-            }
-            h
-        }
-        Value::IVec3(arr) => {
-            h = fnv_bytes(h, &[9]);
-            for i in arr {
-                h = fnv_bytes(h, &i.to_le_bytes());
-            }
-            h
-        }
-        Value::IVec4(arr) => {
-            h = fnv_bytes(h, &[10]);
-            for i in arr {
-                h = fnv_bytes(h, &i.to_le_bytes());
-            }
-            h
-        }
-        other => fnv_bytes(fnv_bytes(h, &[255]), format!("{other}").as_bytes()),
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -182,13 +57,6 @@ pub(super) struct InspectorOverlayRef<'a> {
 impl<H: WindowHooks> WindowRunner<H> {
     #[cfg(feature = "studio")]
     pub(super) fn refresh_cmd_overlay(&mut self, view: View) -> bool {
-        if !self.studio_active() {
-            return self.studio.cmd_overlay.take().is_some();
-        }
-        self.studio.cmd.tick_toast();
-        if !self.studio.cmd.is_open() && self.studio.cmd.active_toast().is_none() {
-            return self.studio.cmd_overlay.take().is_some();
-        }
         let (win_w, win_h) = match &self.window {
             Some(window) => {
                 let s = window.inner_size();
@@ -200,30 +68,13 @@ impl<H: WindowHooks> WindowRunner<H> {
             ),
         };
         let scale_px = view.scale.round().max(1.0) as u32;
-        let st = self.session.stage_status();
-        let key = CmdOverlayKey {
-            width: win_w,
-            height: win_h,
-            scale: scale_px,
-            cmd_rev: self.studio.cmd.revision(),
-            focused_branch: st.focused_branch,
-            stage_page: st.page,
-            total_branches: st.total_branches,
-        };
-        let needs_rebuild = self
-            .studio
-            .cmd_overlay
-            .as_ref()
-            .is_none_or(|(k, _)| *k != key);
-        if needs_rebuild {
-            self.studio.cmd_overlay = self
-                .studio
-                .cmd
-                .render_panel(&self.session, win_w, win_h, scale_px)
-                .map(|panel| (key, panel));
-            return true;
-        }
-        false
+        self.studio.host.refresh_cmd_overlay(
+            &self.session,
+            self.play.is_standalone(),
+            win_w,
+            win_h,
+            scale_px,
+        )
     }
 
     #[cfg(not(feature = "studio"))]
@@ -233,27 +84,6 @@ impl<H: WindowHooks> WindowRunner<H> {
 
     #[cfg(feature = "studio")]
     pub(super) fn refresh_inspector_overlay(&mut self, view: View) {
-        if !self.studio_active() {
-            self.studio.inspector_overlay = None;
-            self.studio.inspector_dirty_rows = None;
-            self.play.set_selected_node(None);
-            self.play.set_telemetry_active(&mut self.session, false);
-            return;
-        }
-        self.studio.inspector.tick();
-        let selected_node = self
-            .studio
-            .inspector
-            .selected_graph_node()
-            .map(str::to_owned);
-        self.play.set_selected_node(selected_node.clone());
-        self.studio
-            .inspector
-            .sync_mentions(self.play.attention().mentions());
-        self.play.set_telemetry_active(
-            &mut self.session,
-            self.studio.inspector.wants_debug_telemetry(),
-        );
         let (win_w, win_h) = match &self.window {
             Some(window) => {
                 let s = window.inner_size();
@@ -265,261 +95,20 @@ impl<H: WindowHooks> WindowRunner<H> {
             ),
         };
         let scale_px = view.scale.round().max(1.0) as u32;
-        let mut proto = self.hooks.protocol_status();
-        let host_now = self.play.now();
-        let online_now = self.play.online_agents();
-        proto.online_agents = online_now.iter().map(|a| a.name.clone()).collect();
-        let active_u_now = self.active_universe_name();
-        self.studio
-            .inspector
-            .set_session_universe(active_u_now.clone());
-        let busy_rec = self
-            .play
-            .attention()
-            .mentions()
-            .iter()
-            .rev()
-            .find(|m| {
-                m.role == play::attention::MentionRole::Human
-                    && m.status == play::attention::MentionStatus::Working
-                    && active_u_now.as_deref().is_some_and(|u| {
-                        m.universe
-                            .as_deref()
-                            .unwrap_or("main")
-                            .eq_ignore_ascii_case(u)
-                    })
-            })
-            .or_else(|| {
-                self.play.attention().mentions().iter().rev().find(|m| {
-                    m.role == play::attention::MentionRole::Human
-                        && m.status == play::attention::MentionStatus::Working
-                })
-            });
-        if let Some(busy_rec) = busy_rec {
-            proto.busy_agent = busy_rec
-                .claimed_by
-                .clone()
-                .or_else(|| Some(busy_rec.target.clone()));
-            proto.busy_progress = busy_rec.progress.clone();
-            proto.busy_elapsed_s = Some((host_now - busy_rec.at).max(0.0).floor() as u32);
-        } else if let Some(busy_a) = online_now.iter().find(|a| a.active_intent.is_some()) {
-            proto.busy_agent = Some(busy_a.name.clone());
-            proto.busy_progress = busy_a.progress.clone();
-            proto.busy_elapsed_s = None;
-        }
-        let working_tick =
-            if proto.busy_agent.is_some() || self.play.attention().has_active_mentions() {
-                (host_now * 4.0) as u64
-            } else {
-                0
-            };
-        let active_u = self.active_universe_name();
-        let active_strokes: Vec<u64> = self
-            .play
-            .attention()
-            .strokes()
-            .iter()
-            .filter(|s| s.matches_universe(active_u.as_deref()))
-            .map(|s| s.id)
-            .collect();
-        let mut active_strokes_sig = 0xcbf2_9ce4_8422_2325u64 ^ (active_strokes.len() as u64);
-        for &sid in &active_strokes {
-            active_strokes_sig = fnv_bytes(active_strokes_sig, &sid.to_le_bytes());
-        }
-        let mut agents_sig = 0xcbf2_9ce4_8422_2325u64
-            ^ (proto.online_agents.len() as u64)
-            ^ (u64::from(proto.agent_running) << 32);
-        for name in &proto.online_agents {
-            agents_sig = fnv_bytes(agents_sig, name.as_bytes());
-        }
-        if let Some(busy) = &proto.busy_agent {
-            agents_sig = fnv_bytes(agents_sig ^ 0x55AA, busy.as_bytes());
-        }
-        let selected_node_sig = fnv_opt_str(selected_node.as_deref());
-        let mentions_rev = self.play.mentions_revision();
-        let scene_sig = self
-            .session
-            .capsule_trust()
-            .map(|t| fnv_opt_str(Some(t.title.as_str())))
-            .or_else(|| {
-                self.session
-                    .graph()
-                    .map(|g| fnv_opt_str(Some(g.name.as_str())))
-            })
-            .unwrap_or(0);
-        let param_count = self.session.graph().map(|g| g.params.len()).unwrap_or(0);
-        let mut overrides_sig = 0xcbf2_9ce4_8422_2325u64 ^ (self.session.params().len() as u64);
-        for (k, v) in self.session.params() {
-            overrides_sig = fnv_bytes(overrides_sig, k.as_bytes());
-            overrides_sig = fnv_value(overrides_sig, v);
-        }
-        let capsule_sig = self
-            .session
-            .capsule_trust()
-            .map(|t| u64::from_le_bytes(t.world_hash[..8].try_into().unwrap_or([0; 8])))
-            .or_else(|| {
-                self.session
-                    .forked_from()
-                    .map(|h| u64::from_le_bytes(h[..8].try_into().unwrap_or([0; 8])) ^ 1)
-            })
-            .unwrap_or(0);
-        let ms_tenths = self.studio.frame_ms.map(|m| (m * 10.0).round() as u32);
-        let debug_tick = if self.studio.inspector.wants_debug_telemetry() {
-            (clock() * 4.0) as u64
-        } else {
-            0
-        };
-        let graph_tick = if self.studio.inspector.wants_graph_animation() && !self.play.paused() {
-            (clock() * 24.0) as u64
-        } else {
-            0
-        };
-        let preview_sig = fnv_opt_str(self.play.preview_node().map(|n| n.0.as_ref()));
-        let pen_active = self.play.pen_active();
-        let pen_color_idx = match self.play.pen_color() {
-            play::attention::PenColor::Crimson => 0,
-            play::attention::PenColor::Gold => 1,
-            play::attention::PenColor::Cyan => 2,
-            play::attention::PenColor::Emerald => 3,
-        };
-        let st = self.session.stage_status();
-        let stage_branch_sig = fnv_opt_str(st.focused_branch.as_deref());
-        let stage_worlds = st.total_branches.max(1);
-        let key = InspectorOverlayKey {
-            base: InspectorStaticKey {
-                width: win_w,
-                height: win_h,
-                scale: scale_px,
-                chrome_rev: self.studio.inspector.chrome_revision(),
-                theme: self.studio.inspector.theme(),
-                open: self.studio.inspector.is_open(),
-                paused: self.play.paused(),
-                serving: proto.serving,
-                listen_sig: fnv_opt_str(proto.listen_addr.as_deref()),
-                ms_tenths,
-                debug_tick,
-                working_tick,
-                preview_sig,
-                pen_active,
-                pen_color_idx,
-                mentions_rev,
-                active_strokes_sig,
-                selected_node_sig,
-                agents_sig,
-                stage_branch_sig,
-                stage_worlds,
-                scene_sig,
-                param_count,
-                overrides_sig,
-                capsule_sig,
-            },
-            canvas_rev: self.studio.inspector.canvas_revision(),
-            graph_tick,
-        };
-        if self
-            .studio
-            .inspector_overlay
-            .as_ref()
-            .is_some_and(|(k, _)| *k == key)
-        {
-            return;
-        }
-        let anim_time = if self.play.paused() {
-            self.play.time() as f32
-        } else {
-            clock() as f32
-        };
-
-        // Fast-path 1 (24 Hz living dataflow tick): only `graph_tick` advanced;
-        // update only the cached graph canvas animation layer in place with a
-        // tight partial GPU row band.
-        if let Some((prev_key, panel)) = &mut self.studio.inspector_overlay
-            && prev_key.base == key.base
-            && prev_key.canvas_rev == key.canvas_rev
-            && prev_key.graph_tick != key.graph_tick
-            && let Some(dirty) = self
-                .studio
-                .inspector
-                .render_graph_animation_only(panel, anim_time)
-        {
-            *prev_key = key;
-            self.studio.record_inspector_partial_dirty(dirty);
-            return;
-        }
-
-        // Fast-path 2 (pure graph canvas interaction: pan, zoom, node drag, star hover):
-        // outer chrome, tabs, splitter, and parameter pane are untouched; repaint
-        // solely the graph canvas viewport in place and upload only its dirty rows.
-        if let Some((prev_key, panel)) = &mut self.studio.inspector_overlay
-            && prev_key.base == key.base
-            && prev_key.canvas_rev != key.canvas_rev
-        {
-            let info = crate::inspector::InspectorFrameInfo {
-                preview_node: self.play.preview_node().map(ToString::to_string),
-                stats: self.play.stats_snapshot(),
-                anim_time,
-                ..Default::default()
-            };
-            if let Some(dirty) =
-                self.studio
-                    .inspector
-                    .render_graph_canvas_only(panel, &self.session, &info)
-            {
-                *prev_key = key;
-                self.studio.record_inspector_partial_dirty(dirty);
-                return;
-            }
-        }
-
-        let scene_name = self
-            .session
-            .capsule_trust()
-            .map(|t| t.title.clone())
-            .or_else(|| self.session.graph().map(|g| g.name.clone()))
-            .unwrap_or_else(|| "entelechy".to_owned());
-        let preview_node = self.play.preview_node().map(ToString::to_string);
-        let stage_branch = st.focused_branch.unwrap_or_else(|| "main".to_owned());
-        let info = crate::inspector::InspectorFrameInfo {
-            title: scene_name,
-            backend: self.hooks.backend_name().to_owned(),
-            frame_ms: self.studio.frame_ms,
-            paused: self.play.paused(),
-            protocol: proto,
-            stats: self.play.stats_snapshot(),
-            preview_node,
-            pen_active,
-            pen_color_idx,
-            active_strokes,
-            selected_node,
-            mentions: self.play.attention().mentions().iter().cloned().collect(),
-            stage_branch,
-            stage_worlds,
-            anim_time,
-            host_now,
-        };
-        let mut panel = self
-            .studio
-            .inspector_overlay
-            .take()
-            .map(|(_, p)| p)
-            .unwrap_or_default();
-        self.studio.inspector.render_into_panel(
-            &mut panel,
-            &self.session,
-            &info,
+        let proto = self.hooks.protocol_status();
+        let backend_label = self.hooks.backend_name().to_owned();
+        let suppressed = self.play.is_standalone();
+        self.studio.host.refresh_inspector_overlay(
+            &mut self.session,
+            &mut self.play,
+            proto,
+            &backend_label,
+            suppressed,
             win_w,
             win_h,
             scale_px,
+            clock(),
         );
-        if panel.width == 0 || panel.height == 0 {
-            self.studio.inspector_overlay = None;
-            self.studio.inspector_dirty_rows = None;
-        } else {
-            self.studio.inspector_overlay_rev =
-                self.studio.inspector_overlay_rev.wrapping_add(1).max(1);
-            self.studio.inspector_dirty_rows = None;
-            self.studio.inspector_overlay = Some((key, panel));
-        }
     }
 
     #[cfg(not(feature = "studio"))]

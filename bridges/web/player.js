@@ -290,6 +290,54 @@ class EntelechyPlayer {
     return player;
   }
 
+  /// Opens the canonical native Rust `EMPTY_STAGE` (zero target file) with
+  /// the live Rust `hud::stage_card` and mounted Studio, matching launching
+  /// native `entelechy-player` with no arguments.
+  static async openEmptyStage({ glue, host, wasm, backend, pointer, canvas, shown, studio = true, onloading, onpreparing }) {
+    globalThis.entelechy_webgl_canvas = shown || null;
+    const entelechy = await EntelechyInPage.load(glue, host, wasm);
+    if (onloading) entelechy.onloading = onloading;
+    if (onpreparing) entelechy.onpreparing = onpreparing;
+    const src =
+      typeof entelechy.x.entelechy_play_empty_stage_source === "function"
+        ? entelechy.text(entelechy.x.entelechy_play_empty_stage_source())
+        : "node void: kernel { requires { field.write; } output result: Image; domain = vec2(1, 1); compute { return vec4(0.0, 0.0, 0.0, 1.0); } }\noutput result <- void.result;\n";
+    entelechy.put("__stage__/scene.esn", new TextEncoder().encode(src));
+    const on = backend || "best";
+    await entelechy.open("__stage__/scene.esn", on, { enforceComputeGpu: false });
+    const player = new EntelechyPlayer(entelechy, canvas, shown, pointer, studio);
+    const rawBackend = player.backendName();
+    const badge = rawBackend === "gpu" ? "web · webgpu" : rawBackend ? `web · ${rawBackend}` : "web · ready";
+    const isMac = /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent || "");
+    const prompt = isMac
+      ? "cmd+o or drop a .esn / .entc / .replay"
+      : "ctrl+o or drop a .esn / .entc / .replay";
+    player.setStageCard(badge, "", prompt, -1, false);
+    return player;
+  }
+
+  setStageCard(badge, title = "", detail = "", progress = -1, failed = false) {
+    if (!this.session || typeof this.x.entelechy_play_set_stage_card !== "function") return;
+    if (!badge) {
+      this.x.entelechy_play_set_stage_card(this.session, 0, 0, 0, -1, 0);
+      return;
+    }
+    this.entelechy.withText(badge, (badgePtr) =>
+      this.entelechy.withText(title || "", (titlePtr) =>
+        this.entelechy.withText(detail || "", (detailPtr) =>
+          this.x.entelechy_play_set_stage_card(
+            this.session,
+            badgePtr,
+            title ? titlePtr : 0,
+            detailPtr,
+            progress,
+            failed ? 1 : 0,
+          ),
+        ),
+      ),
+    );
+  }
+
   backendName() {
     return this.entelechy.backend();
   }

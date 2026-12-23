@@ -226,71 +226,7 @@ impl<H: WindowHooks> WindowRunner<H> {
                 self.cancel_active_agent_work(scope.as_deref(), from_console);
             }
             crate::cmd::CommandOutcome::Inspector(arg) => {
-                if let Some(raw) = arg {
-                    if let Some(rel) = raw.strip_prefix("cap:") {
-                        self.studio.inspector.open_capsule_item(rel);
-                    } else if raw.eq_ignore_ascii_case("fit") {
-                        self.studio
-                            .inspector
-                            .open_tab(crate::inspector::InspectorTab::Graph);
-                        self.studio.inspector.fit_graph();
-                    } else if raw.eq_ignore_ascii_case("labels")
-                        || raw.eq_ignore_ascii_case("label")
-                        || raw.eq_ignore_ascii_case("lbl")
-                    {
-                        self.studio
-                            .inspector
-                            .open_tab(crate::inspector::InspectorTab::Graph);
-                        let on = self.studio.inspector.toggle_graph_labels();
-                        self.studio.cmd.show_toast(
-                            if on {
-                                "node labels: shown"
-                            } else {
-                                "node labels: hidden (hover still shows)"
-                            },
-                            false,
-                        );
-                    } else if raw.eq_ignore_ascii_case("kernel") || raw.eq_ignore_ascii_case("law")
-                    {
-                        self.studio
-                            .inspector
-                            .open_tab(crate::inspector::InspectorTab::Graph);
-                        self.studio
-                            .inspector
-                            .set_graph_pane_mode(crate::inspector::GraphPaneMode::Kernel);
-                    } else if raw.eq_ignore_ascii_case("toggle-params") {
-                        self.studio
-                            .inspector
-                            .open_tab(crate::inspector::InspectorTab::Graph);
-                        self.studio.inspector.toggle_graph_params();
-                    } else if raw.eq_ignore_ascii_case("max")
-                        || raw.eq_ignore_ascii_case("maximize")
-                        || raw.eq_ignore_ascii_case("full")
-                    {
-                        self.studio.inspector.toggle_maximize();
-                    } else if raw.eq_ignore_ascii_case("theme") || raw.eq_ignore_ascii_case("skin")
-                    {
-                        let next = self.studio.inspector.cycle_theme();
-                        self.studio
-                            .cmd
-                            .show_toast(format!("theme: {}", next.label()), false);
-                    } else if let Some(theme) = crate::theme::InspectorTheme::parse(&raw) {
-                        self.studio.inspector.set_theme(theme);
-                        self.studio
-                            .cmd
-                            .show_toast(format!("theme: {}", theme.label()), false);
-                    } else if let Some(mode) = crate::graph_canvas::GraphLayoutMode::parse(&raw) {
-                        self.studio.inspector.set_graph_mode(mode);
-                    } else if let Some(dock) = crate::inspector::InspectorDock::parse(&raw) {
-                        self.studio.inspector.set_dock(dock);
-                    } else if let Some(parsed) = crate::inspector::InspectorTab::parse(&raw) {
-                        self.studio.inspector.open_tab(parsed);
-                    } else {
-                        self.studio.inspector.toggle();
-                    }
-                } else {
-                    self.studio.inspector.toggle();
-                }
+                self.studio.apply_inspector_command(arg);
                 self.request_ui_redraw();
             }
             crate::cmd::CommandOutcome::ProtocolJson(line) => {

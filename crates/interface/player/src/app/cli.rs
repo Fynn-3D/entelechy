@@ -4,15 +4,7 @@ use std::path::{Path, PathBuf};
 
 use entelechy_player::window::PointerMode;
 
-pub(crate) const EMPTY_STAGE: &str = "\
-node void: kernel {
-    requires { field.write; }
-    output result: Image;
-    domain = vec2(1, 1);
-    compute { return vec4(0.0, 0.0, 0.0, 1.0); }
-}
-output result <- void.result;
-";
+pub(crate) const EMPTY_STAGE: &str = entelechy_studio::host::EMPTY_STAGE;
 
 pub(crate) const USAGE: &str = "\
 usage:
@@ -586,9 +578,5 @@ fn listed(text: &str) -> Vec<String> {
 }
 
 pub(crate) fn empty_stage_prompt() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "cmd+o or drop a .esn / .entc / .replay"
-    } else {
-        "ctrl+o or drop a .esn / .entc / .replay"
-    }
+    entelechy_studio::host::empty_stage_prompt(cfg!(target_os = "macos"))
 }

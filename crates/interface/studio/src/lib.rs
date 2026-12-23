@@ -9,5 +9,6 @@
 
 pub mod cmd;
 pub mod graph_canvas;
+pub mod host;
 pub mod inspector;
 pub mod theme;
