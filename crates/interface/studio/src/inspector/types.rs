@@ -418,6 +418,7 @@ pub(super) enum HitTarget {
     GraphLayout(GraphLayoutMode),
     GraphFit,
     GraphToggleGroups,
+    GraphToggleLabels,
     GraphSelectNode(Option<String>),
     GraphExpandGroup(String),
     TogglePreviewFilter,

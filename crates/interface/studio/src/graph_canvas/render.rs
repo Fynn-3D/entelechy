@@ -75,7 +75,7 @@ impl GraphCanvas {
         ai_active_sig ^= ai_active_count;
 
         let show_timings = !matches!(self.mode, GraphLayoutMode::Nebula | GraphLayoutMode::Ring)
-            || self.zoom >= 0.72;
+            || (self.show_labels && self.zoom >= 0.72);
         let timings_sig = if !show_timings || gpu_timings.is_empty() {
             0
         } else {
@@ -121,6 +121,7 @@ impl GraphCanvas {
             ai_active_sig,
             timings_sig,
             search_sig,
+            show_labels: self.show_labels,
         };
 
         if self.static_cache.key.as_ref() != Some(&key) {
@@ -889,16 +890,16 @@ impl GraphCanvas {
                     || (!search_dimmed
                         && (it.has_memory
                             || matches!(it.kind, GraphNodeKind::Output | GraphNodeKind::Subgraph)));
-                // True night-sky pinpoint stars when zoomed out -> radiant close-up stars when zoomed in.
-                let zoom_r = (0.35 + self.zoom * 2.8).clamp(0.55, 5.6) * sf;
+                // Jewel-like night-sky stars when zoomed out -> radiant close-up stars when zoomed in.
+                let zoom_r = (0.72 + self.zoom * 3.15).clamp(1.05, 6.4) * sf;
                 let mag_mul = if focused {
-                    1.42
+                    1.44
                 } else if major {
-                    1.15
+                    1.18
                 } else if search_dimmed {
-                    0.62
+                    0.68
                 } else {
-                    0.78
+                    0.88
                 };
                 let base_r = zoom_r * mag_mul;
                 let hit_half = (base_r * 2.8).max(9.0 * sf).round() as i32;
@@ -978,109 +979,131 @@ impl GraphCanvas {
                     });
                 }
 
-                // Focused stars render on top in L2; non-focused stars smoothly gain
-                // crisp box-free star-chart typography when zoomed in (mid/near view).
-                let sub_line = if let Some(&ms) = timings_map.get(it.id.as_str()) {
-                    format!("{ms:.2}ms · {}", it.sub)
-                } else {
-                    it.sub.clone()
-                };
-                if focused {
-                    let lbl_col = if is_sel || is_ai || is_search_hit {
-                        pal.accent
-                    } else if is_pv {
-                        pal.ok
+                // Toggleable star names (`self.show_labels`):
+                // - ON: focused stars show crisp floating cosmic labels in L2, and
+                //   non-focused stars show box-free star-chart names with collision avoidance.
+                // - OFF: pure uninterrupted celestial sky & nebula with zero text clutter.
+                if self.show_labels {
+                    let sub_line = if let Some(&ms) = timings_map.get(it.id.as_str()) {
+                        format!("{ms:.2}ms · {}", it.sub)
                     } else {
-                        pal.ivory
+                        it.sub.clone()
                     };
-                    let border_col = if is_sel || is_ai || is_search_hit {
-                        pal.accent
-                    } else if is_pv {
-                        pal.ok
-                    } else {
-                        accent
-                    };
-                    self.static_cache.tooltips.push(CachedStarTooltip {
-                        cx: star_cx,
-                        cy: star_cy,
-                        base_r: base_r * (1.25 + 0.25 * star_near_t),
-                        label: it.label.clone(),
-                        sub: if self.zoom >= 0.60 {
-                            sub_line
+                    if focused {
+                        let lbl_col = if is_sel || is_ai || is_search_hit {
+                            pal.accent
+                        } else if is_pv {
+                            pal.ok
                         } else {
-                            String::new()
-                        },
-                        lbl_col,
-                        border_col,
-                    });
-                } else if self.zoom >= 0.54 && !search_dimmed {
-                    let max_chars = if self.zoom >= 0.90 { 22 } else { 16 };
-                    let lbl_cols = it.label.chars().count().min(max_chars);
-                    let lw = lbl_cols as u32 * t_char_w;
-                    let lx = (star_cx.round() as i32 - (lw / 2) as i32).clamp(
-                        clip.x0 + 2 * s as i32,
-                        (clip.x1 - lw as i32 - 2 * s as i32).max(clip.x0),
-                    );
-                    let ly =
-                        (star_cy + base_r * (1.65 + 0.35 * star_near_t) + 4.0 * sf).round() as i32;
-                    let show_sub = self.zoom >= 0.86 && !sub_line.is_empty();
-                    let lh = if show_sub {
-                        17 * text_scale
-                    } else {
-                        8 * text_scale
-                    } as i32;
-                    let lrect = (
-                        lx - 3 * s as i32,
-                        ly - s as i32,
-                        lx + lw as i32 + 3 * s as i32,
-                        ly + lh + s as i32,
-                    );
-                    let overlaps = placed_star_labels.iter().any(|&(ax0, ay0, ax1, ay1)| {
-                        lrect.0 < ax1 && lrect.2 > ax0 && lrect.1 < ay1 && lrect.3 > ay0
-                    });
-                    if !overlaps && ly >= clip.y0 && ly + lh <= clip.y1 && lx + lw as i32 <= clip.x1
-                    {
-                        placed_star_labels.push(lrect);
-                        let shadow = 0xCC05_070C;
-                        let title_col = if major { pal.ivory } else { pal.text };
-                        hud::draw_text_argb(
-                            panel,
-                            &it.label,
-                            (lx + text_scale as i32) as u32,
-                            (ly + text_scale as i32) as u32,
-                            text_scale,
-                            lbl_cols,
-                            shadow,
+                            pal.ivory
+                        };
+                        let border_col = if is_sel || is_ai || is_search_hit {
+                            pal.accent
+                        } else if is_pv {
+                            pal.ok
+                        } else {
+                            accent
+                        };
+                        self.static_cache.tooltips.push(CachedStarTooltip {
+                            cx: star_cx,
+                            cy: star_cy,
+                            base_r: base_r * (1.25 + 0.25 * star_near_t),
+                            label: it.label.clone(),
+                            sub: if self.zoom >= 0.60 {
+                                sub_line
+                            } else {
+                                String::new()
+                            },
+                            lbl_col,
+                            border_col,
+                        });
+                    } else if self.zoom >= 0.25 && !search_dimmed {
+                        let max_chars = if self.zoom >= 0.90 {
+                            22
+                        } else if self.zoom >= 0.50 {
+                            16
+                        } else {
+                            13
+                        };
+                        let lbl_cols = it.label.chars().count().min(max_chars);
+                        let lw = lbl_cols as u32 * t_char_w;
+                        let lx = (star_cx.round() as i32 - (lw / 2) as i32).clamp(
+                            clip.x0 + 2 * s as i32,
+                            (clip.x1 - lw as i32 - 2 * s as i32).max(clip.x0),
                         );
-                        hud::draw_text_argb(
-                            panel, &it.label, lx as u32, ly as u32, text_scale, lbl_cols, title_col,
+                        let ly = (star_cy + base_r * (1.65 + 0.35 * star_near_t) + 4.0 * sf).round()
+                            as i32;
+                        let show_sub = self.zoom >= 0.86 && !sub_line.is_empty();
+                        let lh = if show_sub {
+                            17 * text_scale
+                        } else {
+                            8 * text_scale
+                        } as i32;
+                        let pad_x = if self.zoom < 0.50 { 5 } else { 3 } * s as i32;
+                        let pad_y = if self.zoom < 0.50 { 3 } else { 1 } * s as i32;
+                        let lrect = (
+                            lx - pad_x,
+                            ly - pad_y,
+                            lx + lw as i32 + pad_x,
+                            ly + lh + pad_y,
                         );
-                        if show_sub {
-                            let sub_cols = sub_line.chars().count().min(max_chars);
-                            let sw_u = sub_cols as u32 * t_char_w;
-                            let sub_x = (star_cx.round() as i32 - (sw_u / 2) as i32).clamp(
-                                clip.x0 + 2 * s as i32,
-                                (clip.x1 - sw_u as i32 - 2 * s as i32).max(clip.x0),
-                            );
-                            let sub_y = ly + (9 * text_scale) as i32;
+                        let overlaps = placed_star_labels.iter().any(|&(ax0, ay0, ax1, ay1)| {
+                            lrect.0 < ax1 && lrect.2 > ax0 && lrect.1 < ay1 && lrect.3 > ay0
+                        });
+                        if !overlaps
+                            && ly >= clip.y0
+                            && ly + lh <= clip.y1
+                            && lx + lw as i32 <= clip.x1
+                        {
+                            placed_star_labels.push(lrect);
+                            let shadow = 0xCC05_070C;
+                            let title_col = if major {
+                                pal.ivory
+                            } else if self.zoom < 0.50 {
+                                pal.muted
+                            } else {
+                                pal.text
+                            };
                             hud::draw_text_argb(
                                 panel,
-                                &sub_line,
-                                (sub_x + text_scale as i32) as u32,
-                                (sub_y + text_scale as i32) as u32,
+                                &it.label,
+                                (lx + text_scale as i32) as u32,
+                                (ly + text_scale as i32) as u32,
                                 text_scale,
-                                sub_cols,
+                                lbl_cols,
                                 shadow,
                             );
                             hud::draw_text_argb(
-                                panel,
-                                &sub_line,
-                                sub_x as u32,
-                                sub_y as u32,
-                                text_scale,
-                                sub_cols,
-                                pal.muted,
+                                panel, &it.label, lx as u32, ly as u32, text_scale, lbl_cols,
+                                title_col,
                             );
+                            if show_sub {
+                                let sub_cols = sub_line.chars().count().min(max_chars);
+                                let sw_u = sub_cols as u32 * t_char_w;
+                                let sub_x = (star_cx.round() as i32 - (sw_u / 2) as i32).clamp(
+                                    clip.x0 + 2 * s as i32,
+                                    (clip.x1 - sw_u as i32 - 2 * s as i32).max(clip.x0),
+                                );
+                                let sub_y = ly + (9 * text_scale) as i32;
+                                hud::draw_text_argb(
+                                    panel,
+                                    &sub_line,
+                                    (sub_x + text_scale as i32) as u32,
+                                    (sub_y + text_scale as i32) as u32,
+                                    text_scale,
+                                    sub_cols,
+                                    shadow,
+                                );
+                                hud::draw_text_argb(
+                                    panel,
+                                    &sub_line,
+                                    sub_x as u32,
+                                    sub_y as u32,
+                                    text_scale,
+                                    sub_cols,
+                                    pal.muted,
+                                );
+                            }
                         }
                     }
                 }

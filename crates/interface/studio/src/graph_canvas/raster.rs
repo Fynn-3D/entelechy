@@ -212,7 +212,7 @@ pub(super) fn draw_celestial_star(
     } else {
         2.3 + 0.7 * near
     };
-    let corona_r = (r * corona_mult * (0.95 + 0.06 * breath)).clamp(2.4 * sf, 82.0 * sf);
+    let corona_r = (r * corona_mult * (0.95 + 0.06 * breath)).clamp(3.2 * sf, 86.0 * sf);
     let corona_step = if corona_r > 64.0 {
         4
     } else if corona_r > 20.0 {
@@ -228,20 +228,20 @@ pub(super) fn draw_celestial_star(
         corona_r,
         rgb,
         (if focused {
-            0.30 * (0.68 + 0.32 * near)
+            0.33 * (0.70 + 0.30 * near)
         } else if major {
-            0.16 * far_soft
+            0.20 * far_soft
         } else {
-            0.09 * far_soft
+            0.12 * far_soft
         }) * breath,
         corona_step,
     );
-    // Tight inner photosphere glint (barely-there sparkle from afar, radiant up close).
-    let inner_aura_r = (r * (1.60 + 0.35 * near)).clamp(1.5 * sf, 26.0 * sf);
+    // Tight inner photosphere glint (delicate jewel from afar, radiant up close).
+    let inner_aura_r = (r * (1.65 + 0.35 * near)).clamp(2.0 * sf, 28.0 * sf);
     let hot_rgb = (
-        rgb.0.saturating_add(44),
-        rgb.1.saturating_add(44),
-        rgb.2.saturating_add(44),
+        rgb.0.saturating_add(46),
+        rgb.1.saturating_add(46),
+        rgb.2.saturating_add(46),
     );
     draw_radial_glow_step(
         panel,
@@ -251,11 +251,11 @@ pub(super) fn draw_celestial_star(
         inner_aura_r,
         hot_rgb,
         (if focused {
-            0.34 * (0.68 + 0.32 * near)
+            0.36 * (0.70 + 0.30 * near)
         } else if major {
-            0.17 * far_soft
+            0.20 * far_soft
         } else {
-            0.09 * far_soft
+            0.12 * far_soft
         }) * breath,
         if inner_aura_r > 22.0 { 2 } else { 1 },
     );
@@ -338,11 +338,11 @@ pub(super) fn draw_celestial_star(
         }
     }
 
-    // 3. Pinpoint incandescent core -> soft chromatic rim (true night-sky starlight).
-    let disc_r = r.max(0.55 * sf);
-    let core_r = (disc_r * (0.38 + 0.10 * near)).max(0.45 * sf);
-    let mid_r = disc_r * 0.74;
-    let outer_r = disc_r + (0.42 + 0.45 * near) * sf;
+    // 3. Crisp incandescent core -> soft chromatic rim (true night-sky starlight).
+    let disc_r = r.max(0.95 * sf);
+    let core_r = (disc_r * (0.40 + 0.08 * near)).max(0.60 * sf);
+    let mid_r = disc_r * 0.76;
+    let outer_r = disc_r + (0.55 + 0.40 * near) * sf;
     let core_r2 = core_r * core_r;
     let outer_r2 = outer_r * outer_r;
     let inv_mid = 1.0 / (mid_r - core_r).max(0.001);
@@ -355,11 +355,11 @@ pub(super) fn draw_celestial_star(
     let stride = panel.width as usize;
     let alpha_mul = breath.clamp(0.24, 1.0);
     let core_brightness = if focused {
-        0.96 + 0.04 * near
+        1.0
     } else if major {
-        0.70 + 0.28 * near
+        0.78 + 0.22 * near
     } else {
-        0.54 + 0.38 * near
+        0.66 + 0.30 * near
     };
     for py in y0..=y1 {
         let dy = py as f32 - cy;

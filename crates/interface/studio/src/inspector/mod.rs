@@ -558,6 +558,18 @@ impl Inspector {
         self.bump();
     }
 
+    /// Whether celestial star labels are currently displayed in `Nebula` / `Ring`.
+    pub fn graph_labels_visible(&self) -> bool {
+        self.graph.show_labels()
+    }
+
+    /// Toggles celestial star names on or off in `Nebula` / `Ring` and returns the new state.
+    pub fn toggle_graph_labels(&mut self) -> bool {
+        let on = self.graph.toggle_labels();
+        self.bump();
+        on
+    }
+
     /// Currently selected visible node ID in the Houdini Graph inspector.
     pub fn selected_graph_node(&self) -> Option<&str> {
         self.graph.selected()

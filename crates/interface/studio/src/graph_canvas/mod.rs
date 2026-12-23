@@ -210,6 +210,7 @@ pub(super) struct StaticLayerKey {
     pub(super) ai_active_sig: u64,
     pub(super) timings_sig: u64,
     pub(super) search_sig: u64,
+    pub(super) show_labels: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -312,6 +313,8 @@ pub struct GraphCanvas {
     pub(super) ai_kernel_flash: BTreeMap<String, Instant>,
     /// Active lowercase search filter highlighting matching nodes/stars.
     pub(super) search_query: String,
+    /// Whether celestial star names & floating labels are displayed in `Nebula` / `Ring`.
+    pub(super) show_labels: bool,
     /// Last node click `(id, when)` for double-click preview flag.
     pub(super) last_click: Option<(String, Instant)>,
     /// 3-tier pixel cache (L0 Backdrop -> L1 Static Graph -> L2 24 Hz Dynamic).
@@ -343,6 +346,7 @@ impl Default for GraphCanvas {
             viewport: (0, 0, 0, 0),
             ai_kernel_flash: BTreeMap::new(),
             search_query: String::new(),
+            show_labels: true,
             last_click: None,
             static_cache: StaticLayerCache::default(),
         }
@@ -394,6 +398,22 @@ impl GraphCanvas {
     /// Schedules framing the whole graph cleanly inside the viewport on next render.
     pub fn request_fit(&mut self) {
         self.needs_fit = true;
+    }
+
+    /// Whether celestial star names & floating tooltips are currently visible.
+    pub fn show_labels(&self) -> bool {
+        self.show_labels
+    }
+
+    /// Sets celestial star label visibility (keeps L0 nebula backdrop cached).
+    pub fn set_show_labels(&mut self, show: bool) {
+        self.show_labels = show;
+    }
+
+    /// Toggles celestial star names on or off and returns the new state.
+    pub fn toggle_labels(&mut self) -> bool {
+        self.show_labels = !self.show_labels;
+        self.show_labels
     }
 
     /// Current camera world-space center `(cam_x, cam_y)`.

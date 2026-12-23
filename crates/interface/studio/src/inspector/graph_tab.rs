@@ -139,7 +139,7 @@ impl Inspector {
             (pad_x, gy, full_w, gh, Some((pad_x, py, full_w, ph)))
         };
 
-        // ---- 1. Graph Canvas Toolbar: [nebula | ring | flow | seed] ... [grp] [fit] ----
+        // ---- 1. Graph Canvas Toolbar: [nebula | ring | flow | seed] ... [lbl] [grp] [fit] ----
         let bar_h = 13 * s;
         let mut bx = gx;
         for mode in GraphLayoutMode::ALL {
@@ -161,12 +161,12 @@ impl Inspector {
             bx += bw + 3 * s;
         }
         let fit_w = (3 * cell_w + 8) * s;
-        let fit_x = gx + gw.saturating_sub(fit_w);
+        let mut right_x = gx + gw.saturating_sub(fit_w);
         self.draw_button(
             panel,
             ox,
             oy,
-            fit_x,
+            right_x,
             gy,
             fit_w,
             bar_h,
@@ -178,20 +178,45 @@ impl Inspector {
         self.graph.sync_layout(session);
         if self.graph.foldable_count() > 0 {
             let grp_w = (3 * cell_w + 8) * s;
-            let grp_x = fit_x.saturating_sub(grp_w + 3 * s);
-            self.draw_button(
-                panel,
-                ox,
-                oy,
-                grp_x,
-                gy,
-                grp_w,
-                bar_h,
-                "grp",
-                s,
-                self.graph.has_collapsed_groups(),
-                HitTarget::GraphToggleGroups,
-            );
+            let grp_x = right_x.saturating_sub(grp_w + 3 * s);
+            if grp_x > bx + 2 * s {
+                self.draw_button(
+                    panel,
+                    ox,
+                    oy,
+                    grp_x,
+                    gy,
+                    grp_w,
+                    bar_h,
+                    "grp",
+                    s,
+                    self.graph.has_collapsed_groups(),
+                    HitTarget::GraphToggleGroups,
+                );
+                right_x = grp_x;
+            }
+        }
+        if matches!(
+            self.graph.mode(),
+            GraphLayoutMode::Nebula | GraphLayoutMode::Ring
+        ) {
+            let lbl_w = (3 * cell_w + 8) * s;
+            let lbl_x = right_x.saturating_sub(lbl_w + 3 * s);
+            if lbl_x > bx + 2 * s {
+                self.draw_button(
+                    panel,
+                    ox,
+                    oy,
+                    lbl_x,
+                    gy,
+                    lbl_w,
+                    bar_h,
+                    "lbl",
+                    s,
+                    self.graph.show_labels(),
+                    HitTarget::GraphToggleLabels,
+                );
+            }
         }
 
         // Sync live search filter onto the Node Graph canvas.

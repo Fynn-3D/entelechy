@@ -302,7 +302,34 @@ fn lays_out_all_four_visual_modes_all_themes_and_extracts_houdini_node_params() 
         );
         assert!(
             !canvas.static_cache.tooltips.is_empty(),
-            "close-up focused star in {mode:?} must keep floating cosmic label"
+            "close-up focused star in {mode:?} must keep floating cosmic label when show_labels=true"
         );
+
+        // Toggle labels OFF: hides all star labels & tooltips without rebuilding L0 nebula backdrop.
+        let bd_before = canvas.static_cache.backdrop_rebuilds;
+        assert!(canvas.show_labels());
+        assert!(!canvas.toggle_labels());
+        canvas.render_into(
+            &mut panel,
+            &session,
+            0,
+            0,
+            360,
+            240,
+            1,
+            Some("sim"),
+            &[("sim".into(), 0.42)],
+            3.0,
+            InspectorTheme::Soul,
+        );
+        assert!(
+            canvas.static_cache.tooltips.is_empty(),
+            "hiding star labels in {mode:?} must suppress floating tooltips"
+        );
+        assert_eq!(
+            canvas.static_cache.backdrop_rebuilds, bd_before,
+            "toggling star labels must reuse cached L0 nebula backdrop"
+        );
+        assert!(canvas.toggle_labels());
     }
 }

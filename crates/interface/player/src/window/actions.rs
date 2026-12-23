@@ -234,6 +234,22 @@ impl<H: WindowHooks> WindowRunner<H> {
                             .inspector
                             .open_tab(crate::inspector::InspectorTab::Graph);
                         self.studio.inspector.fit_graph();
+                    } else if raw.eq_ignore_ascii_case("labels")
+                        || raw.eq_ignore_ascii_case("label")
+                        || raw.eq_ignore_ascii_case("lbl")
+                    {
+                        self.studio
+                            .inspector
+                            .open_tab(crate::inspector::InspectorTab::Graph);
+                        let on = self.studio.inspector.toggle_graph_labels();
+                        self.studio.cmd.show_toast(
+                            if on {
+                                "star labels: shown"
+                            } else {
+                                "star labels: hidden"
+                            },
+                            false,
+                        );
                     } else if raw.eq_ignore_ascii_case("kernel") || raw.eq_ignore_ascii_case("law")
                     {
                         self.studio

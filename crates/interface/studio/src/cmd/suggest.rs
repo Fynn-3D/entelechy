@@ -449,6 +449,10 @@ impl CommandPalette {
                     ("seed", "bottom-to-top Living Seed vertical DAG layout"),
                     ("fit", "frame whole graph in viewport"),
                     (
+                        "labels",
+                        "show or hide celestial star node names in nebula/ring",
+                    ),
+                    (
                         "kernel",
                         "inspect selected node's read-only `.ent` Kernel source",
                     ),

@@ -678,6 +678,11 @@ impl Inspector {
                 self.bump();
                 InspectorAction::Consumed
             }
+            HitTarget::GraphToggleLabels => {
+                self.graph.toggle_labels();
+                self.bump();
+                InspectorAction::Consumed
+            }
             HitTarget::GraphSelectNode(node_opt) => {
                 self.graph.select(node_opt);
                 self.param_scroll = 0;
