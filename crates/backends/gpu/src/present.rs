@@ -1058,8 +1058,8 @@ impl WgpuDisplay {
         };
         let submitted = self.run_guarded(|| {
             let mut frame_bytes = [0u8; 80];
-            for (chunk, &v) in frame_bytes.chunks_exact_mut(4).zip(&frame) {
-                chunk.copy_from_slice(&v.to_le_bytes());
+            for (chunk, &v) in frame_bytes.as_chunks_mut::<4>().0.iter_mut().zip(&frame) {
+                *chunk = v.to_le_bytes();
             }
             queue.write_buffer(&presenter.uniform, 0, &frame_bytes);
             self.upload_overlay(presenter, overlay);
@@ -1193,10 +1193,12 @@ impl WgpuDisplay {
             }
             presenter.overlay_scratch.resize(upload_bytes, 0);
             for (dst, &p) in presenter.overlay_scratch[..upload_bytes]
-                .chunks_exact_mut(4)
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
                 .zip(src_words)
             {
-                dst.copy_from_slice(&p.to_le_bytes());
+                *dst = p.to_le_bytes();
             }
             self.queue.write_buffer(
                 &presenter.overlay,
@@ -1314,8 +1316,8 @@ impl WgpuDisplay {
                     mark[3],
                 ];
                 let mut frame_bytes = [0u8; 80];
-                for (chunk, &v) in frame_bytes.chunks_exact_mut(4).zip(&frame) {
-                    chunk.copy_from_slice(&v.to_le_bytes());
+                for (chunk, &v) in frame_bytes.as_chunks_mut::<4>().0.iter_mut().zip(&frame) {
+                    *chunk = v.to_le_bytes();
                 }
                 queue.write_buffer(&presenter.tile_uniforms[idx], 0, &frame_bytes);
 
@@ -1381,8 +1383,8 @@ impl WgpuDisplay {
                     0.0,
                 ];
                 let mut frame_bytes = [0u8; 80];
-                for (chunk, &v) in frame_bytes.chunks_exact_mut(4).zip(&frame) {
-                    chunk.copy_from_slice(&v.to_le_bytes());
+                for (chunk, &v) in frame_bytes.as_chunks_mut::<4>().0.iter_mut().zip(&frame) {
+                    *chunk = v.to_le_bytes();
                 }
                 queue.write_buffer(&presenter.tile_uniforms[ov_idx], 0, &frame_bytes);
                 let hit = presenter.tile_bind_groups[ov_idx]
@@ -1537,8 +1539,7 @@ fn partial_upload_word_range(
 /// frames with an unchanged F10 HUD skip re-uploading hundreds of kilobytes.
 fn hash_overlay_pixels(pixels: &[u32]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (pixels.len() as u64);
-    let chunks = pixels.chunks_exact(2);
-    let rem = chunks.remainder();
+    let (chunks, rem) = pixels.as_chunks::<2>();
     for pair in chunks {
         let word = u64::from(pair[0]) | (u64::from(pair[1]) << 32);
         h = (h ^ word).wrapping_mul(0x0000_0100_0000_01b3);

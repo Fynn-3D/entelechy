@@ -2406,8 +2406,8 @@ mod page_pacing_tests {
         });
         let expected = [0x1122_3344u32, 0x5566_7788, 0x99aa_bbcc, 0xddee_ff00];
         let mut bytes = [0u8; 16];
-        for (dst, word) in bytes.chunks_exact_mut(4).zip(expected) {
-            dst.copy_from_slice(&word.to_le_bytes());
+        for (dst, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(expected) {
+            *dst = word.to_le_bytes();
         }
         backend.queue.write_buffer(&live, 0, &bytes);
         let live_image = DeviceImage::new(live, None, None);
