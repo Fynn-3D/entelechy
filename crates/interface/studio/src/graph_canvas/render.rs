@@ -133,6 +133,64 @@ impl GraphCanvas {
         self.render_dynamic_layer(panel, vx, vy, vw, vh, s, time_s);
     }
 
+    /// Zero-rebuild fast blit while the user is actively dragging the internal
+    /// pane splitter or dock resize edge: center-clips the already-cached L1
+    /// static graph buffer into `(vx, vy, vw, vh)` without rebuilding the L0
+    /// nebula glow or L1 edges on every pixel of drag. Returns `false` if no
+    /// compatible static cache is resident yet.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_live_resize(
+        &mut self,
+        panel: &mut hud::Panel,
+        vx: u32,
+        vy: u32,
+        vw: u32,
+        vh: u32,
+        s: u32,
+        theme: InspectorTheme,
+    ) -> bool {
+        let Some(ref cached_key) = self.static_cache.key else {
+            return false;
+        };
+        if cached_key.backdrop.mode != self.mode
+            || cached_key.backdrop.theme != theme
+            || cached_key.backdrop.scale != s
+        {
+            return false;
+        }
+        let src = &self.static_cache.panel;
+        if src.width == 0 || src.height == 0 || vw == 0 || vh == 0 {
+            return false;
+        }
+        self.viewport = (vx, vy, vw, vh);
+        let pal = theme.palette();
+        let bg = match self.mode {
+            GraphLayoutMode::Flow | GraphLayoutMode::Seed => pal.flow_bg,
+            GraphLayoutMode::Nebula | GraphLayoutMode::Ring => pal.cosmos_bg,
+        };
+        hud::fill_rect_argb(panel, vx, vy, vw, vh, bg);
+        let (src_x0, dst_x0, copy_w) = if src.width >= vw {
+            ((src.width - vw) / 2, vx, vw)
+        } else {
+            (0, vx + (vw - src.width) / 2, src.width)
+        };
+        let (src_y0, dst_y0, copy_h) = if src.height >= vh {
+            ((src.height - vh) / 2, vy, vh)
+        } else {
+            (0, vy + (vh - src.height) / 2, src.height)
+        };
+        let copy_w = copy_w.min(panel.width.saturating_sub(dst_x0)) as usize;
+        let copy_h = copy_h.min(panel.height.saturating_sub(dst_y0)) as usize;
+        let src_stride = src.width as usize;
+        let dst_stride = panel.width as usize;
+        for row in 0..copy_h {
+            let s0 = (src_y0 as usize + row) * src_stride + src_x0 as usize;
+            let d0 = (dst_y0 as usize + row) * dst_stride + dst_x0 as usize;
+            panel.pixels[d0..d0 + copy_w].copy_from_slice(&src.pixels[s0..s0 + copy_w]);
+        }
+        true
+    }
+
     /// Fast-path canvas-only repaint into the last rendered viewport `(vx, vy, vw, vh)`:
     /// updates L0/L1/L2 in place without re-rendering outer Inspector chrome or
     /// parameters, returning the dirty panel row band `(y0, y1)` for partial GPU upload.

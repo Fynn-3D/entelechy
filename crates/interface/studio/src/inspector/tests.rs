@@ -3249,12 +3249,27 @@ fn graph_resolves_kernel_source_and_ir_law_for_sealed_entc_capsules() {
 
     let mut insp = Inspector::default();
     insp.open_tab(InspectorTab::Graph);
-    // Select `hero` (a 0-param compute node) while still in default `Params` mode.
+    // Select `hero` (a 0-param compute node) in default `Params` mode: keeps `[params]` pure
+    // and exposes a clickable `[view kernel source]` shortcut to switch to `GraphPaneMode::Kernel`.
     insp.graph.select(Some("hero".to_owned()));
+    let _ = insp.render_panel(&forkable.session, &info, 1280, 720, 1);
+    assert!(
+        insp.layout
+            .hits
+            .iter()
+            .filter(|(_, t)| matches!(t, HitTarget::SetGraphPane(super::GraphPaneMode::Kernel)))
+            .count()
+            >= 2,
+        "expected both header [kernel] tab and [view kernel source] shortcut on 0-param node"
+    );
+
+    // Switching to `[kernel]` mode resolves the exact `.ent` source + doc comments from
+    // `capsule_sources()` and wires `[open in CAPSULE]` to `kernels/law.ent`.
+    insp.set_graph_pane_mode(super::GraphPaneMode::Kernel);
     let _ = insp.render_panel(&forkable.session, &info, 1280, 720, 1);
     let text = insp
         .selected_kernel_text()
-        .expect("kernel preview auto-populated for 0-param node");
+        .expect("kernel source resolved from sealed capsule");
     assert!(
         text.contains("/// Hero shader law doc comment")
             && text.contains("kernel cap.hero@1")
@@ -3267,15 +3282,6 @@ fn graph_resolves_kernel_source_and_ir_law_for_sealed_entc_capsules() {
             .iter()
             .any(|(_, t)| matches!(t, HitTarget::OpenCapsuleItem(rel) if rel == "kernels/law.ent")),
         "expected OpenCapsuleItem link to kernels/law.ent on sealed forkable capsule"
-    );
-
-    // Explicit `[kernel]` mode also resolves the exact source, and deselecting falls back to scene.esn.
-    insp.set_graph_pane_mode(super::GraphPaneMode::Kernel);
-    let _ = insp.render_panel(&forkable.session, &info, 1280, 720, 1);
-    assert!(
-        insp.selected_kernel_text()
-            .unwrap_or_default()
-            .contains("kernel cap.hero@1")
     );
     insp.graph.select(None);
     let _ = insp.render_panel(&forkable.session, &info, 1280, 720, 1);

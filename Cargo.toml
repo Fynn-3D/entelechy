@@ -74,3 +74,8 @@ strip = true
 # workers stay responsive at negligible code-size cost.
 [profile.small.package.entelechy-cpu]
 opt-level = 3
+
+# Keep embedded Studio UI & graph rasterization fast in WebAssembly without
+# affecting slim standalone builds (which omit `entelechy-studio`).
+[profile.small.package.entelechy-studio]
+opt-level = 2

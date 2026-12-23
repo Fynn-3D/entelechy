@@ -643,7 +643,10 @@ impl Inspector {
 
     /// Whether the living `GRAPH` dataflow breathing animation should tick.
     pub fn wants_graph_animation(&self) -> bool {
-        self.open && self.tab == InspectorTab::Graph
+        self.open
+            && self.tab == InspectorTab::Graph
+            && self.splitter_drag.is_none()
+            && self.panel_resize.is_none()
     }
 
     /// Whether the Inspector currently owns keyboard focus.

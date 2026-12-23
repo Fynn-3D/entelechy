@@ -253,19 +253,26 @@ impl Inspector {
         let cv_y = gy + bar_h + 3 * s;
         let cv_h = gh.saturating_sub(bar_h + 3 * s);
         if cv_h >= 24 * s && gw >= 24 * s {
-            self.graph.render_into(
-                panel,
-                session,
-                gx,
-                cv_y,
-                gw,
-                cv_h,
-                s,
-                info.preview_node.as_deref(),
-                &info.stats.busiest_nodes,
-                info.anim_time,
-                self.theme,
-            );
+            let live_resizing = self.splitter_drag.is_some() || self.panel_resize.is_some();
+            if !(live_resizing
+                && self
+                    .graph
+                    .render_live_resize(panel, gx, cv_y, gw, cv_h, s, self.theme))
+            {
+                self.graph.render_into(
+                    panel,
+                    session,
+                    gx,
+                    cv_y,
+                    gw,
+                    cv_h,
+                    s,
+                    info.preview_node.as_deref(),
+                    &info.stats.busiest_nodes,
+                    info.anim_time,
+                    self.theme,
+                );
+            }
             hud::stroke_rect_argb(panel, gx, cv_y, gw, cv_h, s, pal.border_subtle);
             self.layout.hits.push((
                 Rect {
@@ -882,111 +889,44 @@ impl Inspector {
                 );
                 return;
             }
-            if info_lines.is_empty() {
-                hud::draw_text_argb(
-                    panel,
-                    "no bound params on this node",
-                    pane_x,
-                    y + 2 * s,
-                    s,
-                    max_cols,
-                    pal.muted,
-                );
-                y += 11 * s;
-            } else {
-                for (line, col) in &info_lines {
-                    if y + 10 * s > pane_bottom {
-                        break;
-                    }
-                    hud::draw_text_argb(panel, line, pane_x, y + s, s, max_cols, *col);
-                    y += 10 * s;
+            hud::draw_text_argb(
+                panel,
+                "no bound scene params on this node",
+                pane_x,
+                y + 2 * s,
+                s,
+                max_cols,
+                pal.muted,
+            );
+            y += 12 * s;
+            for (line, col) in &info_lines {
+                if y + 10 * s > pane_bottom {
+                    break;
                 }
+                hud::draw_text_argb(panel, line, pane_x, y + s, s, max_cols, *col);
+                y += 10 * s;
             }
-            // When inspecting a compute node with zero bound scene parameters,
-            // surface its Kernel Law source directly below the wiring summary
-            // instead of leaving an empty void.
             if let Some(ref detail) = selected_detail
                 && detail.kind == GraphNodeKind::Node
-                && pane_bottom.saturating_sub(y + 6 * s) >= 44 * s
+                && y + 18 * s <= pane_bottom
             {
-                hud::fill_rect_argb(panel, pane_x, y + 2 * s, pane_w, s, pal.divider);
                 y += 5 * s;
-                let kview = self.ensure_kernel_view(session, Some(detail));
-                let btn_h = 11 * s;
-                let btn_w = 13 * s;
-                let mut right_x = pane_x + pane_w;
-                let copy_x = right_x.saturating_sub(btn_w);
-                self.draw_icon_button(
-                    panel,
-                    ox,
-                    oy,
-                    copy_x,
-                    y,
-                    btn_w,
-                    btn_h,
-                    StudioIcon::Copy,
-                    s,
-                    false,
-                    HitTarget::CopySelectedKernel,
-                );
-                right_x = copy_x.saturating_sub(3 * s);
-                if let Some(rel) = &kview.owner_item
-                    && right_x > pane_x + 48 * s
-                {
-                    let open_x = right_x.saturating_sub(btn_w);
-                    self.draw_icon_button(
-                        panel,
-                        ox,
-                        oy,
-                        open_x,
-                        y,
-                        btn_w,
-                        btn_h,
-                        StudioIcon::OpenCapsule,
-                        s,
-                        false,
-                        HitTarget::OpenCapsuleItem(rel.clone()),
-                    );
-                    right_x = open_x.saturating_sub(4 * s);
-                }
-                let meta_cols = (right_x.saturating_sub(pane_x) / char_w).max(6) as usize;
-                if !kview.meta_line.is_empty() {
-                    hud::draw_text_argb(
-                        panel,
-                        &kview.meta_line,
-                        pane_x,
-                        y + 2 * s,
-                        s,
-                        meta_cols,
-                        pal.secondary,
-                    );
-                }
-                y += btn_h + 3 * s;
-                let code_h = pane_bottom.saturating_sub(y);
-                let stats = render_code_viewport(
-                    self,
+                let btn_lbl = "view kernel source";
+                let btn_w = ((btn_lbl.len() as u32 * cell_w + 18) * s).min(pane_w);
+                self.draw_icon_label_button(
                     panel,
                     ox,
                     oy,
                     pane_x,
                     y,
-                    pane_w,
-                    code_h,
-                    &kview.source,
-                    kview.content_hash,
-                    kview.raw_lines,
-                    self.kernel_scroll,
-                    true,
-                    ScrollKind::GraphKernel,
-                    HitTarget::GraphKernelArea,
+                    btn_w,
+                    hdr_h,
+                    StudioIcon::DocKernel,
+                    Some(btn_lbl),
                     s,
+                    false,
+                    HitTarget::SetGraphPane(GraphPaneMode::Kernel),
                 );
-                self.layout.graph_kernel_visible = stats.visible;
-                self.layout.graph_kernel_total = stats.total;
-                let max_k_scroll = stats.total.saturating_sub(stats.visible.max(1));
-                if self.kernel_scroll > max_k_scroll {
-                    self.kernel_scroll = max_k_scroll;
-                }
             }
             return;
         }

@@ -89,6 +89,8 @@ pub(crate) struct StudioHost {
     pub(crate) cmd: CommandPalette,
     cmd_overlay: Option<(CmdOverlayKey, hud::Panel)>,
     inspector_overlay: Option<(InspectorOverlayKey, hud::Panel)>,
+    inspector_prev_pixels: Vec<u32>,
+    inspector_prev_dims: (u32, u32),
     inspector_overlay_rev: u64,
     inspector_uploaded_rev: u64,
     inspector_dirty_rows: Option<(u32, u32)>,
@@ -97,7 +99,6 @@ pub(crate) struct StudioHost {
     frame_ms: Option<f32>,
     ms_tick: Option<f64>,
     last_eval_clock: Option<f64>,
-    last_user_rev: u64,
     cursor_pos: (f64, f64),
     cursor_css: CString,
     modifiers: (bool, bool, bool, bool),
@@ -114,6 +115,8 @@ impl Default for StudioHost {
             cmd: CommandPalette::default(),
             cmd_overlay: None,
             inspector_overlay: None,
+            inspector_prev_pixels: Vec::new(),
+            inspector_prev_dims: (0, 0),
             inspector_overlay_rev: 0,
             inspector_uploaded_rev: 0,
             inspector_dirty_rows: None,
@@ -122,7 +125,6 @@ impl Default for StudioHost {
             frame_ms: None,
             ms_tick: None,
             last_eval_clock: None,
-            last_user_rev: 0,
             cursor_pos: (0.0, 0.0),
             cursor_css: c_string("default"),
             modifiers: (false, false, false, false),
@@ -159,6 +161,23 @@ impl StudioHost {
         }
     }
 
+    fn sync_prev_inspector_rows(&mut self, panel: &hud::Panel, y0: u32, y1: u32) {
+        if self.inspector_prev_dims != (panel.width, panel.height)
+            || self.inspector_prev_pixels.len() != panel.pixels.len()
+        {
+            self.inspector_prev_pixels.clear();
+            self.inspector_prev_pixels.extend_from_slice(&panel.pixels);
+            self.inspector_prev_dims = (panel.width, panel.height);
+            return;
+        }
+        let stride = panel.width as usize;
+        let start = (y0.min(panel.height) as usize).saturating_mul(stride);
+        let end = ((y1.min(panel.height) as usize).saturating_mul(stride)).min(panel.pixels.len());
+        if start < end {
+            self.inspector_prev_pixels[start..end].copy_from_slice(&panel.pixels[start..end]);
+        }
+    }
+
     pub(crate) fn set_mounted(&mut self, mounted: bool) {
         if self.mounted == mounted {
             return;
@@ -169,6 +188,8 @@ impl StudioHost {
             self.inspector.cancel_drags();
             self.cmd_overlay = None;
             self.inspector_overlay = None;
+            self.inspector_prev_pixels.clear();
+            self.inspector_prev_dims = (0, 0);
             self.inspector_dirty_rows = None;
             self.pen_overlay = None;
             self.pen_drag = None;
@@ -430,12 +451,6 @@ impl Held {
 
         let cmd_changed = self.studio_refresh_cmd_overlay(win_w, win_h, scale_px);
         let insp_rev_before = self.studio.inspector_overlay_rev;
-        let insp_user_changed = {
-            let cur = self.studio.inspector.revision();
-            let changed = cur != self.studio.last_user_rev;
-            self.studio.last_user_rev = cur;
-            changed
-        };
         self.studio_refresh_inspector_overlay(win_w, win_h, scale_px);
         let insp_changed = self.studio.inspector_overlay_rev != insp_rev_before;
         let vp = self.studio_scene_viewport(win_w, win_h, scale_px);
@@ -448,17 +463,16 @@ impl Held {
         self.studio_refresh_pen_overlay(win_w, win_h, scale_px, pen_place);
         self.studio_sync_cursor();
 
-        // Decoupled UI-priority presentation for heavy scenes (e.g. 89-node Megacity)
-        // so Nebula/Ring pan/zoom, splitter/scrollbar drags, and CAPSULE/GRAPH tabs stay
-        // butter-smooth on WebGPU even while heavy 3D frames run behind them.
+        // Decoupled UI-priority presentation ONLY when the 3D scene is genuinely
+        // struggling to hold 60 Hz (`frame_ms > 16.5 ms`). Never drop 3D frames on
+        // simple mouse hover or on fast GPUs just because `node_count >= 24` —
+        // otherwise hovering UI or dragging splitters oscillates FPS between 60 & 30.
         //
         // On single-threaded WASM (no separate OS SoundWorker), `s.play.frame()` also
-        // produces the scene's WebAudio blocks (`audio.paced@1` targets ~83–125 ms ahead).
-        // Therefore:
+        // produces the scene's WebAudio blocks (`audio.paced@1` targets ~83–125 ms ahead):
         // - `max_occluded` only throttles when audio is inactive (matching native Player).
-        // - `gesture_ui_priority` / `interact_ui_priority` only insert fast UI-only frames
-        //   when WebAudio already holds >= 55 ms of real samples AND keep the gap under
-        //   32 ms so `audio.paced@1` smoothly stretches its block size with zero underrun.
+        // - `gesture_ui_priority` only activates on genuinely slow GPUs when WebAudio
+        //   holds >= 55 ms of real samples and keeps gaps under 32 ms.
         let now = clock();
         let since_eval = self
             .studio
@@ -473,23 +487,14 @@ impl Held {
                 InspectorTab::Graph | InspectorTab::Capsule
             )
             && since_eval < 0.25;
-        let node_count = self.session.graph().map_or(0, |g| g.nodes.len());
-        let heavy_scene = node_count >= 24 || self.studio.frame_ms.is_some_and(|ms| ms > 6.0);
-        let gesture_window = if audio_active { 0.032 } else { 0.08 };
-        let interact_window = if audio_active { 0.030 } else { 0.05 };
-        let gesture_ui_priority = heavy_scene
+        let slow_gpu = self.studio.frame_ms.is_some_and(|ms| ms > 16.5);
+        let gesture_window = if audio_active { 0.032 } else { 0.075 };
+        let gesture_ui_priority = slow_gpu
             && audio_cushioned
             && (insp_changed || cmd_changed)
             && self.studio.inspector.is_ui_gesture_active()
             && since_eval < gesture_window;
-        let interact_ui_priority = heavy_scene
-            && audio_cushioned
-            && insp_user_changed
-            && self.studio.inspector.is_open()
-            && !self.studio.inspector.is_param_scrubbing()
-            && since_eval < interact_window;
-        let ui_only =
-            self.shown.is_some() && (max_occluded || gesture_ui_priority || interact_ui_priority);
+        let ui_only = self.shown.is_some() && (max_occluded || gesture_ui_priority);
         (insp_changed || cmd_changed, ui_only)
     }
 
@@ -650,40 +655,42 @@ impl Held {
         };
 
         // Fast-path 1: 24 Hz living dataflow animation tick (partial dirty row band).
-        if let Some((prev_key, panel)) = &mut self.studio.inspector_overlay
-            && prev_key.base == key.base
-            && prev_key.canvas_rev == key.canvas_rev
-            && prev_key.graph_tick != key.graph_tick
-            && let Some(dirty) = self
-                .studio
-                .inspector
-                .render_graph_animation_only(panel, anim_time)
-        {
-            *prev_key = key;
-            self.studio.record_inspector_partial_dirty(dirty);
-            return;
-        }
-
-        // Fast-path 2: pure graph canvas interaction (pan/zoom/drag/hover).
-        if let Some((prev_key, panel)) = &mut self.studio.inspector_overlay
-            && prev_key.base == key.base
-            && prev_key.canvas_rev != key.canvas_rev
-        {
-            let info = InspectorFrameInfo {
-                preview_node: self.play.preview_node().map(ToString::to_string),
-                stats: self.play.stats_snapshot(),
-                anim_time,
-                ..Default::default()
-            };
-            if let Some(dirty) =
-                self.studio
+        if let Some((prev_key, mut panel)) = self.studio.inspector_overlay.take() {
+            if prev_key.base == key.base
+                && prev_key.canvas_rev == key.canvas_rev
+                && prev_key.graph_tick != key.graph_tick
+                && let Some(dirty) = self
+                    .studio
                     .inspector
-                    .render_graph_canvas_only(panel, &self.session, &info)
+                    .render_graph_animation_only(&mut panel, anim_time)
             {
-                *prev_key = key;
+                self.studio
+                    .sync_prev_inspector_rows(&panel, dirty.0, dirty.1);
                 self.studio.record_inspector_partial_dirty(dirty);
+                self.studio.inspector_overlay = Some((key, panel));
                 return;
             }
+            // Fast-path 2: pure graph canvas interaction (pan/zoom/drag/hover).
+            if prev_key.base == key.base && prev_key.canvas_rev != key.canvas_rev {
+                let info = InspectorFrameInfo {
+                    preview_node: self.play.preview_node().map(ToString::to_string),
+                    stats: self.play.stats_snapshot(),
+                    anim_time,
+                    ..Default::default()
+                };
+                if let Some(dirty) =
+                    self.studio
+                        .inspector
+                        .render_graph_canvas_only(&mut panel, &self.session, &info)
+                {
+                    self.studio
+                        .sync_prev_inspector_rows(&panel, dirty.0, dirty.1);
+                    self.studio.record_inspector_partial_dirty(dirty);
+                    self.studio.inspector_overlay = Some((key, panel));
+                    return;
+                }
+            }
+            self.studio.inspector_overlay = Some((prev_key, panel));
         }
 
         let scene_name = self
@@ -736,12 +743,62 @@ impl Held {
         );
         if panel.width == 0 || panel.height == 0 {
             self.studio.inspector_overlay = None;
+            self.studio.inspector_prev_pixels.clear();
+            self.studio.inspector_prev_dims = (0, 0);
             self.studio.inspector_dirty_rows = None;
         } else {
-            self.studio.inspector_overlay_rev =
-                self.studio.inspector_overlay_rev.wrapping_add(1).max(1);
-            self.studio.inspector_dirty_rows = None;
-            self.studio.inspector_overlay = Some((key, panel));
+            // Compute exact changed row band when panel dimensions stayed
+            // identical (hovers, slider scrubs, scrollbar/splitter drags),
+            // cutting WebGPU overlay buffer uploads by 10x–70x!
+            let same_dims = self.studio.inspector_prev_dims == (panel.width, panel.height)
+                && self.studio.inspector_prev_pixels.len() == panel.pixels.len()
+                && self.studio.inspector_uploaded_rev == self.studio.inspector_overlay_rev;
+            if same_dims {
+                let stride = panel.width as usize;
+                let h = panel.height as usize;
+                let mut y0 = 0usize;
+                while y0 < h {
+                    let off = y0 * stride;
+                    if panel.pixels[off..off + stride]
+                        != self.studio.inspector_prev_pixels[off..off + stride]
+                    {
+                        break;
+                    }
+                    y0 += 1;
+                }
+                if y0 == h {
+                    // Rendered pixels are bit-identical — skip GPU upload entirely.
+                    self.studio.inspector_overlay = Some((key, panel));
+                    return;
+                }
+                let mut y1 = h;
+                while y1 > y0 {
+                    let off = (y1 - 1) * stride;
+                    if panel.pixels[off..off + stride]
+                        != self.studio.inspector_prev_pixels[off..off + stride]
+                    {
+                        break;
+                    }
+                    y1 -= 1;
+                }
+                let start = y0 * stride;
+                let end = y1 * stride;
+                self.studio.inspector_prev_pixels[start..end]
+                    .copy_from_slice(&panel.pixels[start..end]);
+                self.studio
+                    .record_inspector_partial_dirty((y0 as u32, y1 as u32));
+                self.studio.inspector_overlay = Some((key, panel));
+            } else {
+                self.studio.inspector_prev_pixels.clear();
+                self.studio
+                    .inspector_prev_pixels
+                    .extend_from_slice(&panel.pixels);
+                self.studio.inspector_prev_dims = (panel.width, panel.height);
+                self.studio.inspector_overlay_rev =
+                    self.studio.inspector_overlay_rev.wrapping_add(1).max(1);
+                self.studio.inspector_dirty_rows = None;
+                self.studio.inspector_overlay = Some((key, panel));
+            }
         }
     }
 

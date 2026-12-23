@@ -375,6 +375,19 @@ impl Inspector {
         {
             return Arc::clone(cached);
         }
+        // During active splitter or dock-edge drags, reuse the existing wrapped
+        // lines for the same document instead of re-wrapping and allocating on
+        // every pixel of width change (`draw_text_argb` clips cleanly to `text_cols`).
+        if (self.splitter_drag.is_some() || self.panel_resize.is_some())
+            && let Some(cached) = &self.code_layout_cache
+            && cached.key.text_hash == content_hash
+            && cached.key.text_len == text.len()
+            && cached.key.theme == self.theme
+            && cached.key.is_code == is_code
+            && cached.key.folds_sig == folds_sig
+        {
+            return Arc::clone(cached);
+        }
         // Reuse block list when only `folds_sig` / `text_cols` / `theme` changed for the same doc.
         let blocks = if let Some(prev) = &self.code_layout_cache
             && prev.key.text_hash == content_hash

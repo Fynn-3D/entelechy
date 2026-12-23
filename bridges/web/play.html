@@ -9,62 +9,62 @@
   html, body { margin: 0; height: 100%; background: #000000; overflow: hidden; user-select: none; }
   canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; outline: none; }
   #shown { pointer-events: none; display: none; }
-  /* Minimalist Obsidian + 6-Square Living Seed Boot & Launchpad (matching native Rust Player) */
+  /* Exact Minimalist Obsidian + Solar-Gold 6-Square Living Seed card matching native Rust Player (`hud::stage_card`) */
   #loading { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
-    background: #000000; color: #ffffff; font: 500 12px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    transition: opacity .24s linear; z-index: 10; }
+    background: #000000; color: #ffffff; font: 500 11px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    transition: opacity .22s linear; z-index: 10; }
   #loading.done { opacity: 0; pointer-events: none; }
-  #loading .card { display: flex; flex-direction: column; align-items: center; gap: 14px;
-    width: min(420px, calc(100vw - 32px)); box-sizing: border-box; padding: 28px 24px;
-    background: #060608; border: 1px solid #24242a; }
-  #loading .badge { font: 600 11px/1.2 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: #000000;
-    background: #c8a253; padding: 2px 8px; letter-spacing: .04em; }
-  #loading .emblem { width: 75px; height: 63px; }
+  #loading .card { display: flex; flex-direction: column; align-items: center;
+    width: min(348px, calc(100vw - 32px)); box-sizing: border-box; padding: 28px 20px;
+    background: #050505; border: 1px solid #262626; }
+  #loading.resting .card { width: min(404px, calc(100vw - 32px)); }
+  #loading .badge { font: 700 11px/1 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: #000000;
+    background: #ffb000; padding: 4px 8px; letter-spacing: .04em; text-transform: lowercase; }
+  #loading .emblem { width: 75px; height: 63px; margin-top: 16px; }
   #loading .tier path { transition: fill .16s linear; }
   #loading .t2 path { fill: #373737; }
   #loading .t3 path { fill: #282828; }
   #loading[data-stage="2"] .t2 path,
   #loading[data-stage="3"] .t2 path,
   #loading[data-stage="3"] .t3 path { fill: #ffffff; }
-  #loading .wm { font: 700 22px/1 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
-    letter-spacing: -.045em; color: #ffffff; margin-top: -2px; }
-  #loading .name { font: 500 13px/1.3 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    color: #ffffff; max-width: 100%; text-align: center; overflow-wrap: anywhere; }
+  #loading .wm { width: 134px; height: 26px; margin-top: 12px; display: block; }
+  #loading .name { margin-top: 14px; font: 500 11px/1.25 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    color: #ffffff; max-width: 100%; text-align: center; text-transform: lowercase; overflow-wrap: anywhere; }
   #loading .name:empty { display: none; }
-  #loading .bar { width: min(260px, 100%); height: 2px; background: #262626; overflow: hidden; }
-  #loading .bar i { display: block; height: 100%; width: 6%; background: #c8a253; transition: width .12s linear; }
+  #loading .bar { margin-top: 16px; width: min(260px, 100%); height: 2px; background: #262626; overflow: hidden; }
+  #loading .bar i { display: block; height: 100%; width: 6%; background: #ffb000; transition: width .12s linear; }
   #loading.resting .bar { background: #1a1a1a; height: 2px; display: flex; justify-content: center; }
   #loading.resting .bar i { width: 24px !important; }
-  #loading .what { min-height: 1.4em; width: 100%; font-size: 11px; line-height: 1.45; color: #8c8c96;
-    text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #loading .what { margin-top: 14px; min-height: 1.4em; width: 100%; font-size: 11px; line-height: 1.45; color: #8c8c8c;
+    text-align: center; text-transform: lowercase; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   #loading.failed .bar i { background: #ff3b30; width: 100% !important; }
   #loading.failed .what { color: #fca5a5; white-space: normal; overflow: visible; overflow-wrap: anywhere; }
-  #loading .actions { display: none; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 2px; width: 100%; }
+  #loading .actions { display: none; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 14px; width: 100%; }
   #loading.resting .actions:not(:empty),
   #loading.failed .actions:not(:empty) { display: flex; }
   #loading .actions button, #loading .actions label.btn {
     font: 600 11px/1.2 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    padding: 7px 12px; border: 1px solid #30323c; background: #101116; color: #e6e7ec; cursor: pointer;
-    display: inline-flex; align-items: center; gap: 6px; }
-  #loading .actions button:hover, #loading .actions label.btn:hover { border-color: #c8a253; color: #e2c683; }
+    padding: 7px 12px; border: 1px solid #262626; background: #0c0c0c; color: #e6e6e6; cursor: pointer;
+    display: inline-flex; align-items: center; gap: 6px; text-transform: lowercase; }
+  #loading .actions button:hover, #loading .actions label.btn:hover { border-color: #ffb000; color: #ffb000; }
   #loading .actions button.primary, #loading .actions label.btn.primary {
-    background: #c8a253; border-color: #c8a253; color: #09090b; }
+    background: #ffb000; border-color: #ffb000; color: #000000; }
   #loading .actions button.primary:hover, #loading .actions label.btn.primary:hover {
-    background: #d8b56a; border-color: #d8b56a; color: #09090b; }
+    background: #ffc233; border-color: #ffc233; color: #000000; }
   #loading .samples { display: none; flex-wrap: wrap; justify-content: center; gap: 6px; width: 100%;
-    padding-top: 8px; border-top: 1px solid #1b1c22; }
+    margin-top: 12px; padding-top: 10px; border-top: 1px solid #1a1a1a; }
   #loading.resting .samples:not(:empty) { display: flex; }
   #loading .samples button { font: 500 11px/1.2 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    padding: 5px 9px; border: 1px solid #23252e; background: #0c0d11; color: #9ea2b0; cursor: pointer; }
-  #loading .samples button:hover { border-color: #c8a253; color: #ffffff; }
-  #loading .samples button.cap { border-color: #3f3520; color: #d6b66f; }
-  #loading .samples button.cap:hover { border-color: #c8a253; color: #fff1cc; }
-  #loading .hint { display: none; font-size: 10.5px; color: #636774; text-align: center; }
+    padding: 5px 9px; border: 1px solid #222222; background: #0a0a0a; color: #9a9a9a; cursor: pointer; }
+  #loading .samples button:hover { border-color: #ffb000; color: #ffffff; }
+  #loading .samples button.cap { border-color: #4a370a; color: #ffb000; }
+  #loading .samples button.cap:hover { border-color: #ffb000; color: #ffffff; }
+  #loading .hint { display: none; margin-top: 12px; font-size: 10.5px; color: #666666; text-align: center; }
   #loading.resting .hint { display: block; }
   #loading input[type=file] { display: none; }
   #drop-veil { position: fixed; inset: 0; z-index: 20; display: none; align-items: center; justify-content: center;
-    background: rgba(6, 7, 10, .82); border: 2px dashed #c8a253; color: #e2c683; pointer-events: none;
-    font: 600 13px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; letter-spacing: .04em; }
+    background: rgba(5, 5, 5, .86); border: 2px dashed #ffb000; color: #ffb000; pointer-events: none;
+    font: 600 12px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; letter-spacing: .04em; }
   body.dragover #drop-veil { display: flex; }
   #prompt { position: absolute; left: 50%; bottom: 20px; transform: translateX(-50%); padding: 6px 14px;
     background: rgba(0, 0, 0, .9); border: 1px solid #3a3a3a; color: #ffffff;
@@ -108,11 +108,13 @@ Hotkeys (identical to native Rust entelechy-player):
         <path d="M10 12h10v10H10z M30 12h10v10H30z"/>
       </g>
       <g class="tier t1">
-        <rect x="20" y="22" width="10" height="10" fill="#c8a253"/>
+        <rect x="20" y="22" width="10" height="10" fill="#ffb000"/>
         <rect x="15" y="38" width="20" height="2" fill="#595959"/>
       </g>
     </svg>
-    <div class="wm">entelechy</div>
+    <svg class="wm" viewBox="0 0 67 13" shape-rendering="crispEdges" role="img" aria-label="entelechy">
+      <path fill="#ffffff" d="M1 3h5v1h-5zM0 4h2v1h-2zM5 4h2v1h-2zM0 5h2v1h-2zM5 5h2v1h-2zM0 6h7v1h-7zM0 7h2v1h-2zM0 8h2v1h-2zM5 8h2v1h-2zM1 9h5v1h-5zM8 3h2v1h-2zM11 3h3v1h-3zM8 4h3v1h-3zM13 4h2v1h-2zM8 5h2v1h-2zM13 5h2v1h-2zM8 6h2v1h-2zM13 6h2v1h-2zM8 7h2v1h-2zM13 7h2v1h-2zM8 8h2v1h-2zM13 8h2v1h-2zM8 9h2v1h-2zM13 9h2v1h-2zM17 1h2v1h-2zM17 2h2v1h-2zM16 3h5v1h-5zM17 4h2v1h-2zM17 5h2v1h-2zM17 6h2v1h-2zM17 7h2v1h-2zM17 8h2v1h-2zM18 9h4v1h-4zM24 3h5v1h-5zM23 4h2v1h-2zM28 4h2v1h-2zM23 5h2v1h-2zM28 5h2v1h-2zM23 6h7v1h-7zM23 7h2v1h-2zM23 8h2v1h-2zM28 8h2v1h-2zM24 9h5v1h-5zM31 0h2v1h-2zM31 1h2v1h-2zM31 2h2v1h-2zM31 3h2v1h-2zM31 4h2v1h-2zM31 5h2v1h-2zM31 6h2v1h-2zM31 7h2v1h-2zM31 8h2v1h-2zM32 9h3v1h-3zM37 3h5v1h-5zM36 4h2v1h-2zM41 4h2v1h-2zM36 5h2v1h-2zM41 5h2v1h-2zM36 6h7v1h-7zM36 7h2v1h-2zM36 8h2v1h-2zM41 8h2v1h-2zM37 9h5v1h-5zM45 3h5v1h-5zM44 4h2v1h-2zM49 4h2v1h-2zM44 5h2v1h-2zM44 6h2v1h-2zM44 7h2v1h-2zM44 8h2v1h-2zM49 8h2v1h-2zM45 9h5v1h-5zM52 0h2v1h-2zM52 1h2v1h-2zM52 2h2v1h-2zM52 3h2v1h-2zM55 3h3v1h-3zM52 4h3v1h-3zM57 4h2v1h-2zM52 5h2v1h-2zM57 5h2v1h-2zM52 6h2v1h-2zM57 6h2v1h-2zM52 7h2v1h-2zM57 7h2v1h-2zM52 8h2v1h-2zM57 8h2v1h-2zM52 9h2v1h-2zM57 9h2v1h-2zM60 3h2v1h-2zM65 3h2v1h-2zM60 4h2v1h-2zM65 4h2v1h-2zM60 5h2v1h-2zM65 5h2v1h-2zM60 6h2v1h-2zM65 6h2v1h-2zM60 7h2v1h-2zM65 7h2v1h-2zM61 8h6v1h-6zM65 9h2v1h-2zM65 10h2v1h-2zM60 11h2v1h-2zM65 11h2v1h-2zM61 12h5v1h-5z"/>
+    </svg>
     <div class="name"></div>
     <div class="bar"><i></i></div>
     <div class="what">preparing world...</div>
