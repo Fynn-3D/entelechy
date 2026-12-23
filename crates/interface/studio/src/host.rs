@@ -389,6 +389,37 @@ impl StudioHost {
         self.inspector.on_scene_switch();
     }
 
+    /// Exports the human's Studio mount state and Inspector workspace layout
+    /// (dock, size, theme, tab, split ratios, collapsed rails, graph mode) so
+    /// hosts that switch sessions (such as Web Player on `.entc` drop) preserve
+    /// the exact layout identically to Native Rust Player.
+    pub fn export_layout_state(&self) -> String {
+        let mut out = format!("mounted={}\n", u8::from(self.mounted));
+        out.push_str(&self.inspector.export_layout_state());
+        out
+    }
+
+    /// Restores Studio mount state and Inspector workspace layout previously
+    /// exported via [`Self::export_layout_state`].
+    pub fn import_layout_state(&mut self, text: &str, session: &mut Session, play: &mut Play) {
+        for line in text.lines() {
+            if let Some((k, v)) = line.split_once('=')
+                && k.trim() == "mounted"
+            {
+                let want = matches!(v.trim(), "1" | "true");
+                self.set_mounted(want, session, play);
+                break;
+            }
+        }
+        self.inspector.import_layout_state(text);
+        self.cmd_overlay = None;
+        self.inspector_overlay = None;
+        self.inspector_prev_pixels.clear();
+        self.inspector_prev_dims = (0, 0);
+        self.inspector_dirty_rows = None;
+        self.pen_overlay = None;
+    }
+
     /// Releases any active drags / modifiers (e.g. on focus loss).
     pub fn on_release(&mut self, play: &mut Play) {
         if self.pen_drag.take().is_some() {
@@ -1862,5 +1893,31 @@ mod tests {
         host.inspector.open_tab(InspectorTab::Graph);
         let v_rep = host.effective_scene_view(raw, false, true);
         assert_eq!(v_rep.window, [1920.0, 1080.0]);
+    }
+
+    #[test]
+    fn studio_host_layout_round_trips_across_session_recreation() {
+        let mut src = StudioHost::new(true);
+        src.inspector.set_graph_mode(GraphLayoutMode::Ring);
+        src.inspector.set_graph_pane_mode(GraphPaneMode::Kernel);
+        src.inspector.open_tab(InspectorTab::Capsule);
+        src.inspector.set_dock(InspectorDock::Right);
+        src.inspector.set_theme(InspectorTheme::Blender);
+        src.inspector.set_maximized(true);
+        src.inspector.toggle_capsule_tree();
+        let state = src.export_layout_state();
+
+        let mut dst = StudioHost::new(false);
+        dst.inspector.import_layout_state(&state);
+        assert!(dst.inspector.is_open());
+        assert!(dst.inspector.is_maximized());
+        assert_eq!(dst.inspector.dock(), InspectorDock::Right);
+        assert_eq!(dst.inspector.theme(), InspectorTheme::Blender);
+        assert_eq!(dst.inspector.active_tab(), InspectorTab::Capsule);
+        assert_eq!(dst.inspector.graph_mode(), GraphLayoutMode::Ring);
+        assert_eq!(dst.inspector.graph_pane_mode(), GraphPaneMode::Kernel);
+        assert!(state.contains("mounted=1"));
+        assert!(state.contains("capsule_tree_collapsed=1"));
+        assert!(state.contains("graph_mode=ring"));
     }
 }

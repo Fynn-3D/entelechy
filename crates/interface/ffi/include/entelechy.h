@@ -261,6 +261,12 @@ int entelechy_play_studio_wants_pointer_free(const EntelechySession *session);
 const char *entelechy_play_studio_cursor(const EntelechySession *session);
 /* Returns and clears pending clipboard text from Studio [copy] buttons (or ""). */
 const char *entelechy_play_studio_take_copy(EntelechySession *session);
+/* Serializes the active Studio workspace layout so hosts recreating sessions on
+ * drag-and-drop preserve dock/size/theme/tab/splits identically to Native Player. */
+const char *entelechy_play_studio_save_layout(EntelechySession *session);
+/* Restores a Studio workspace layout previously saved with
+ * entelechy_play_studio_save_layout. Returns 0 on success, -1 on error. */
+int entelechy_play_studio_load_layout(EntelechySession *session, const char *layout);
 /* Canonical empty-stage `.esn` source shared with Native Rust Player. */
 const char *entelechy_play_empty_stage_source(void);
 /* Sets or clears the centered native Rust StageCard (badge == NULL clears;

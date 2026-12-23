@@ -367,6 +367,27 @@ class EntelechyPlayer {
     return this.x.entelechy_play_studio_wants_pointer_free(this.session) === 1;
   }
 
+  /// Exports the active Studio workspace layout (dock, dimensions, maximized,
+  /// skin theme, active tab, pane splits, graph mode) so switching worlds via
+  /// drag-and-drop preserves the human's layout identically to Native Player.
+  async saveStudioLayout() {
+    if (!this.session || typeof this.x.entelechy_play_studio_save_layout !== "function") return "";
+    return this.entelechy.inTurn(() => {
+      if (!this.session) return "";
+      this.handOver();
+      const ptr = this.x.entelechy_play_studio_save_layout(this.session);
+      if (!ptr || this.entelechy.memory()[ptr] === 0) return "";
+      return this.entelechy.text(ptr);
+    });
+  }
+
+  /// Restores a Studio workspace layout previously captured by `saveStudioLayout`.
+  loadStudioLayout(layout) {
+    if (!layout || !this.session || typeof this.x.entelechy_play_studio_load_layout !== "function") return;
+    this.entelechy.withText(layout, (ptr) => this.x.entelechy_play_studio_load_layout(this.session, ptr));
+    this.studio = this.studioActive();
+  }
+
   syncStudioHostSideEffects() {
     if (!this.session) return;
     const mem = this.entelechy.memory();

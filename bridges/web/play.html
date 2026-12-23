@@ -129,6 +129,7 @@ and `hud::stage_card` as native Rust `entelechy-player`.
   const prefix = inWorker ? "worker" : "web";
 
   let activePlayer = null;
+  let savedStudioLayout = "";
   let high = 0.08;
   let lastBadge = `${prefix} · loading`;
 
@@ -187,9 +188,16 @@ and `hud::stage_card` as native Rust `entelechy-player`.
     paint(high, detail || "preparing scene...", lastBadge);
   };
 
-  const resetActivePlayer = () => {
+  const resetActivePlayer = async () => {
     if (activePlayer) {
-      activePlayer.dispose?.();
+      const prev = activePlayer;
+      prev.disposed = true;
+      prev.running = false;
+      try {
+        const layout = await prev.saveStudioLayout?.();
+        if (layout) savedStudioLayout = layout;
+      } catch {}
+      prev.dispose?.();
       activePlayer = null;
       globalThis.player = null;
     }
@@ -218,7 +226,7 @@ and `hud::stage_card` as native Rust `entelechy-player`.
   };
 
   const openCapsuleBytes = async (bytes, titleLabel) => {
-    resetActivePlayer();
+    await resetActivePlayer();
     showLoading();
     nameEl.textContent = titleLabel || "world.entc";
     if (webgl) globalThis.entelechy_webgl_only = true;
@@ -238,6 +246,7 @@ and `hud::stage_card` as native Rust `entelechy-player`.
         onloading,
         enforceComputeGpu,
       });
+      if (savedStudioLayout) player.loadStudioLayout(savedStudioLayout);
       activePlayer = player;
       globalThis.player = player;
       const b = player.backendName();
@@ -276,7 +285,7 @@ and `hud::stage_card` as native Rust `entelechy-player`.
       );
       files.push(...pkgs);
     } catch {}
-    resetActivePlayer();
+    await resetActivePlayer();
     showLoading();
     nameEl.textContent = chosen;
     try {
@@ -293,6 +302,7 @@ and `hud::stage_card` as native Rust `entelechy-player`.
         onloading,
         enforceComputeGpu: Boolean(!webgl && !force && backend !== "jit" && backend !== "cpu"),
       });
+      if (savedStudioLayout) player.loadStudioLayout(savedStudioLayout);
       activePlayer = player;
       globalThis.player = player;
       const b = player.backendName();

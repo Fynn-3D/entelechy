@@ -37,11 +37,12 @@ const EMPTY_STAGE_CS: &CStr = match CStr::from_bytes_until_nul(
 };
 
 /// FFI holder pairing the unified [`SharedStudioHost`] with C-string scratch
-/// buffers for cursor/clipboard queries.
+/// buffers for cursor/clipboard/layout queries.
 pub(crate) struct StudioHost {
     pub(crate) host: SharedStudioHost,
     cursor_css: CString,
     pending_copy: CString,
+    layout_buf: CString,
 }
 
 impl Default for StudioHost {
@@ -50,6 +51,7 @@ impl Default for StudioHost {
             host: SharedStudioHost::new(false),
             cursor_css: c_string("default"),
             pending_copy: CString::default(),
+            layout_buf: CString::default(),
         }
     }
 }
@@ -648,6 +650,54 @@ pub unsafe extern "C" fn entelechy_play_studio_take_copy(
     s.said.as_ptr()
 }
 
+/// Serializes the active Studio workspace layout (mount state, open/maximized,
+/// dock side/dimensions, floating geometry, skin theme, active tab, pane split
+/// ratios, collapsed rails, graph layout mode, and labels toggle) so hosts that
+/// recreate sessions on drag-and-drop preserve layout 1:1 with Native Player.
+///
+/// # Safety
+/// `session` is NULL or a live session.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn entelechy_play_studio_save_layout(
+    session: *mut EntelechySession,
+) -> *const c_char {
+    let Some(mut s) = (unsafe { enter(session) }) else {
+        return EMPTY.as_ptr();
+    };
+    let text = s.studio.host.export_layout_state();
+    s.studio.layout_buf = c_string(&text);
+    s.studio.layout_buf.as_ptr()
+}
+
+/// Restores a Studio workspace layout previously returned by
+/// [`entelechy_play_studio_save_layout`]. Returns `0` on success, `-1` on error.
+///
+/// # Safety
+/// `session` is a live session; `layout` is a NUL-terminated UTF-8 string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn entelechy_play_studio_load_layout(
+    session: *mut EntelechySession,
+    layout: *const c_char,
+) -> c_int {
+    let (Some(mut s), Some(layout)) = (unsafe { enter(session) }, unsafe { text(layout) }) else {
+        return -1;
+    };
+    let layout = layout.to_owned();
+    guarded(&mut s, |s| {
+        let Held {
+            session,
+            play,
+            studio,
+            ..
+        } = s;
+        studio.host.import_layout_state(&layout, session, play);
+        s.blank_stage_sig = None;
+        s.studio_sync_cursor();
+        s.play.wake();
+        0
+    })
+}
+
 /// Returns the canonical empty-stage `.esn` source shared with Native Rust
 /// Player so browser hosts open the exact same live empty stage with zero
 /// duplicated scene source.
@@ -867,6 +917,13 @@ mod tests {
         let px1 = unsafe { entelechy_play_pixels(sess, 640, 480) };
         assert!(!px1.is_null());
 
+        // Export layout while drawer is open, verify it restores onto a fresh session.
+        let saved = unsafe { CStr::from_ptr(entelechy_play_studio_save_layout(sess)) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert!(saved.contains("mounted=1") && saved.contains("open=1"));
+
         // Shift+F12 -> unmounts Studio cleanly.
         assert_eq!(
             unsafe {
@@ -886,6 +943,13 @@ mod tests {
             1
         );
         assert_eq!(unsafe { entelechy_play_studio_active(sess) }, 0);
+        let saved_c = CString::new(saved).unwrap();
+        assert_eq!(
+            unsafe { entelechy_play_studio_load_layout(sess, saved_c.as_ptr()) },
+            0
+        );
+        assert_eq!(unsafe { entelechy_play_studio_active(sess) }, 1);
+        assert_eq!(unsafe { entelechy_play_studio_wants_pointer_free(sess) }, 1);
         unsafe { entelechy_close(sess) };
     }
 }

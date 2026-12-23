@@ -279,6 +279,54 @@ try {
       const aotOk = typeof aotCheck === "string" && aotCheck.startsWith("ok:");
       console.log(`entelechy_bundle_wasm: ${aotOk ? `compiled ${aotCheck.slice(3)} valid PIC WebAssembly Kernels from ant.bundle` : aotCheck}`);
       if (!aotOk) log = log.replace("RESULT: ok", "RESULT: failed: entelechy_bundle_wasm");
+
+      // Dropping a bundle/capsule onto bare play.html preserves the active Studio
+      // workspace layout (open, dock, theme, tab, splits) across session switches.
+      const dropCheck = await play("on=jit", async ({ said, run }) => {
+        const readyDeadline = Date.now() + 30_000;
+        while (Date.now() < readyDeadline) {
+          if (await run("Boolean(globalThis.player && player.studioActive())")) break;
+          await sleep(150);
+        }
+        const before = await run(`(async () => {
+          if (!globalThis.player || !player.studioActive()) return { err: "empty stage studio not ready" };
+          player.loadStudioLayout("mounted=1\\nopen=1\\ndock=right\\ntheme=blender\\ntab=capsule\\nside_w=420.00\\ncapsule_split=0.4100\\ngraph_mode=ring\\n");
+          const prevSession = player.session;
+          const raw = Uint8Array.from(atob(${JSON.stringify(bundleB64)}), (c) => c.charCodeAt(0));
+          const dt = new DataTransfer();
+          dt.items.add(new File([raw], "ant.bundle"));
+          window.dispatchEvent(new DragEvent("drop", { dataTransfer: dt, bubbles: true, cancelable: true }));
+          return { prevSession };
+        })()`);
+        if (before?.err) return before.err;
+        const switchDeadline = Date.now() + 30_000;
+        while (Date.now() < switchDeadline) {
+          const switched = await run(
+            `Boolean(globalThis.player && player.session && player.session !== ${before.prevSession} && player.shownFrames > 0)`,
+          );
+          if (switched) break;
+          await sleep(150);
+        }
+        await until(said, /scene loaded/, 15);
+        const after = await run(`(async () => ({
+          active: player.studioActive(),
+          pointerFree: player.studioWantsPointerFree(),
+          layout: await player.saveStudioLayout(),
+        }))()`);
+        const preserved =
+          after?.active &&
+          after?.pointerFree &&
+          /open=1/.test(after.layout) &&
+          /dock=right/.test(after.layout) &&
+          /theme=blender/.test(after.layout) &&
+          /tab=capsule/.test(after.layout) &&
+          /side_w=420/.test(after.layout) &&
+          /graph_mode=ring/.test(after.layout);
+        return preserved ? "preserved" : `layout lost after drop: ${JSON.stringify(after)}`;
+      });
+      const dropOk = dropCheck === "preserved";
+      console.log(`play.html drop layout: ${dropOk ? "Studio layout preserved across bundle drop" : dropCheck}`);
+      if (!dropOk) log = log.replace("RESULT: ok", "RESULT: failed: play.html drop layout");
     }
   }
   for (const problem of devtools.problems) console.log(`page: ${problem}`);
