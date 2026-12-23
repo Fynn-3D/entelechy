@@ -200,11 +200,11 @@ impl Inspector {
             ),
             HitTarget::ToggleCapsuleTree => FooterHint::active(
                 if self.capsule_tree_collapsed {
-                    "FILES"
+                    "CAPSULE"
                 } else {
-                    "HIDE FILES"
+                    "HIDE TREE"
                 },
-                "expand or collapse the capsule file tree sidebar",
+                "expand or collapse the capsule sidebar",
             ),
             HitTarget::ToggleCapsuleGroup(gid) => {
                 let gname = match gid {
@@ -215,7 +215,7 @@ impl Inspector {
                     4 => "ASSETS",
                     _ => "GROUP",
                 };
-                FooterHint::active(gname, "click category header to fold or expand files")
+                FooterHint::active(gname, "click category header to fold or expand items")
             }
             HitTarget::SelectCapsuleItem(rel) => {
                 let lower = rel.to_ascii_lowercase();
@@ -488,7 +488,7 @@ impl Inspector {
             HitTarget::Scrollbar(kind) => FooterHint::active(
                 "SCROLL",
                 match kind {
-                    ScrollKind::CapsuleTree => "drag scrollbar to browse capsule files",
+                    ScrollKind::CapsuleTree => "drag scrollbar to browse capsule items",
                     ScrollKind::CapsuleContent => "drag scrollbar to browse document source",
                     ScrollKind::GraphKernel => "drag scrollbar to browse kernel source",
                     ScrollKind::Params => "drag scrollbar to browse parameters",
@@ -581,7 +581,14 @@ impl Inspector {
         }
 
         if m.float_grip {
-            let grip_col = if self.panel_resize.is_some() {
+            let grip_hot = self.panel_resize.is_some()
+                || self.hover_pos.is_some_and(|(hx, hy)| {
+                    matches!(
+                        self.layout.hit_test(hx, hy),
+                        Some(HitTarget::ResizeEdge(ResizeEdge::BottomRight))
+                    )
+                });
+            let grip_col = if grip_hot {
                 pal.accent
             } else {
                 pal.border_accent

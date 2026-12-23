@@ -799,8 +799,14 @@ impl Inspector {
             let icon_x = x + w.saturating_sub(7 * s) / 2;
             let glyph_x = x + w.saturating_sub(char_w) / 2;
             let ink = if hovered { pal.accent } else { pal.ivory };
-            if h >= 80 * s {
-                let letters = ["f", "i", "l", "e"];
+            let letters: &[&str] = if h >= 104 * s {
+                &["c", "a", "p", "s", "u", "l", "e"]
+            } else if h >= 64 * s {
+                &["c", "a", "p"]
+            } else {
+                &[]
+            };
+            if !letters.is_empty() {
                 let step = 10 * s;
                 let total_h = 22 * s + letters.len() as u32 * step;
                 let start_y = y + h.saturating_sub(total_h) / 2;
@@ -834,7 +840,7 @@ impl Inspector {
             let ink = if hovered { pal.accent } else { pal.ivory };
             let iy = y + h.saturating_sub(7 * s) / 2;
             draw_icon(panel, x + 5 * s, iy, s, ink, StudioIcon::TabCapsule);
-            let lbl = format!("{sel_rel} · {count} files");
+            let lbl = format!("{sel_rel} · {count} items");
             let cols = (w.saturating_sub(20 * s) / char_w).max(6) as usize;
             hud::draw_text_argb(panel, &lbl, x + 15 * s, iy, s, cols, ink);
         }

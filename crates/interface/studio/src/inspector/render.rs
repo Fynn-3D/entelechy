@@ -281,7 +281,14 @@ impl Inspector {
             Some((ox, oy)),
         );
 
-        let border_col = if active_drag.is_some() || self.panel_resize.is_some() {
+        let resize_hot = self.panel_resize.is_some()
+            || self.hover_pos.is_some_and(|(hx, hy)| {
+                self.layout
+                    .hits
+                    .iter()
+                    .any(|(r, t)| matches!(t, HitTarget::ResizeEdge(_)) && r.contains(hx, hy))
+            });
+        let border_col = if active_drag.is_some() || resize_hot {
             pal.accent
         } else {
             pal.border_accent
@@ -746,6 +753,41 @@ impl Inspector {
         });
         self.draw_footer_bar(&mut panel, session, info, false);
 
+        // Draw outer dock-edge resize grip handle (matching internal pane splitters
+        // so docked Bottom / Left / Right edges look unmistakably draggable).
+        if !is_max && active_drag.is_none() {
+            let grip_col = if resize_hot {
+                pal.accent
+            } else {
+                pal.border_accent
+            };
+            match visual_dock {
+                InspectorDock::Bottom => {
+                    let grip_w = (36 * s).min(width / 4);
+                    let grip_x = width.saturating_sub(grip_w) / 2;
+                    hud::fill_rect_argb(&mut panel, grip_x, 0, grip_w, 3 * s, grip_col);
+                }
+                InspectorDock::Right => {
+                    let grip_h = (32 * s).min(height / 4);
+                    let grip_y = height.saturating_sub(grip_h) / 2;
+                    hud::fill_rect_argb(&mut panel, 0, grip_y, 3 * s, grip_h, grip_col);
+                }
+                InspectorDock::Left => {
+                    let grip_h = (32 * s).min(height / 4);
+                    let grip_y = height.saturating_sub(grip_h) / 2;
+                    hud::fill_rect_argb(
+                        &mut panel,
+                        width.saturating_sub(3 * s),
+                        grip_y,
+                        3 * s,
+                        grip_h,
+                        grip_col,
+                    );
+                }
+                InspectorDock::Float => {}
+            }
+        }
+
         self.layout.hits.push((drawer_rect, HitTarget::DrawerBody));
         *out_panel = panel;
     }
@@ -887,7 +929,7 @@ impl Inspector {
         let max_cols = (box_w.saturating_sub(18 * s) / char_w).max(4) as usize;
         if self.search_query.is_empty() {
             let placeholder = match self.tab {
-                InspectorTab::Capsule => "find files & text...",
+                InspectorTab::Capsule => "find in capsule...",
                 InspectorTab::Graph if self.graph_pane_mode == super::GraphPaneMode::Kernel => {
                     "find in kernel..."
                 }
