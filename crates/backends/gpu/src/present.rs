@@ -540,8 +540,11 @@ impl Display {
             }
             #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
             (DisplayDriver::WebGl(_), PresenterDriver::WebGl(_)) => {
-                let _ = (window_width, window_height, overlay);
-                Ok(true)
+                let _ = (window_width, window_height);
+                // WebGL2 does not composite blank-stage HUD overlays on GPU;
+                // returning Ok(false) lets the host fall back to CPU pixel
+                // presentation so the empty-stage card & Studio still render.
+                Ok(overlay.is_none())
             }
             #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
             _ => Err("presenter belongs to a different GPU driver".to_string()),

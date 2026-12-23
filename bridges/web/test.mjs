@@ -280,16 +280,27 @@ try {
       console.log(`entelechy_bundle_wasm: ${aotOk ? `compiled ${aotCheck.slice(3)} valid PIC WebAssembly Kernels from ant.bundle` : aotCheck}`);
       if (!aotOk) log = log.replace("RESULT: ok", "RESULT: failed: entelechy_bundle_wasm");
 
-      // Dropping a bundle/capsule onto bare play.html preserves the active Studio
-      // workspace layout (open, dock, theme, tab, splits) across session switches.
+      // Bare play.html keeps the Rust empty-stage card visible past ResizeObserver's
+      // initial fire, and dropping a bundle preserves the active Studio layout.
       const dropCheck = await play("on=jit", async ({ said, run }) => {
         const readyDeadline = Date.now() + 30_000;
         while (Date.now() < readyDeadline) {
-          if (await run("Boolean(globalThis.player && player.studioActive())")) break;
+          if (await run("Boolean(globalThis.player && player.studioActive() && player.shownFrames > 0)")) break;
           await sleep(150);
         }
+        await sleep(400);
         const before = await run(`(async () => {
           if (!globalThis.player || !player.studioActive()) return { err: "empty stage studio not ready" };
+          const c = document.getElementById("view");
+          const ctx = c.getContext("2d");
+          const cx = Math.max(0, Math.floor(c.width / 2) - 100);
+          const cy = Math.max(0, Math.floor(c.height / 2) - 80);
+          const data = ctx.getImageData(cx, cy, Math.min(200, c.width - cx), Math.min(160, c.height - cy)).data;
+          let lit = 0;
+          for (let i = 0; i < data.length; i += 4) {
+            if (data[i] > 180 || data[i + 1] > 150 || data[i + 2] > 180) lit++;
+          }
+          if (lit < 50) return { err: "empty stage card disappeared after initial ResizeObserver (lit=" + lit + ")" };
           player.loadStudioLayout("mounted=1\\nopen=1\\ndock=right\\ntheme=blender\\ntab=capsule\\nside_w=420.00\\ncapsule_split=0.4100\\ngraph_mode=ring\\n");
           const prevSession = player.session;
           const raw = Uint8Array.from(atob(${JSON.stringify(bundleB64)}), (c) => c.charCodeAt(0));

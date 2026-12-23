@@ -700,8 +700,8 @@ class EntelechyPlayer {
       const width = Math.max(1, Math.round(this.canvas.clientWidth * scale()));
       const height = Math.max(1, Math.round(this.canvas.clientHeight * scale()));
       for (const canvas of [this.canvas, this.shown]) {
-        canvas.width = width;
-        canvas.height = height;
+        if (canvas.width !== width) canvas.width = width;
+        if (canvas.height !== height) canvas.height = height;
       }
     };
     const ro = new ResizeObserver(fit);
@@ -879,6 +879,9 @@ class EntelechyPlayer {
         this.shownIdPtr = ptr;
         this.shownIdLen = encoded.length;
       }
+    }
+    if (this.shown && this.backendName() === "gpu" && this.shown.style.display !== "block") {
+      this.shown.style.display = "block";
     }
     const presented = this.shownIdPtr
       ? await this.present(this.session, this.shownIdPtr)
@@ -1087,8 +1090,8 @@ class EntelechyWorkerPlayer {
     const scale = window.devicePixelRatio || 1;
     const width = Math.max(1, Math.round(this.canvas.clientWidth * scale));
     const height = Math.max(1, Math.round(this.canvas.clientHeight * scale));
-    this.canvas.width = width;
-    this.canvas.height = height;
+    if (this.canvas.width !== width) this.canvas.width = width;
+    if (this.canvas.height !== height) this.canvas.height = height;
     return { width, height, scale };
   }
 
