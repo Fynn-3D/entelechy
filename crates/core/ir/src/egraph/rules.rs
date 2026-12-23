@@ -944,15 +944,13 @@ fn collect_binary_rules(
                 "bool_comm",
             ));
         }
-        BinaryOp::Equal | BinaryOp::NotEqual => {
-            if ta == tb {
-                out.push(Action::AddAndUnion(
-                    cid,
-                    ty,
-                    ENode::Binary(op, b, a),
-                    "eq_comm",
-                ));
-            }
+        BinaryOp::Equal | BinaryOp::NotEqual if ta == tb => {
+            out.push(Action::AddAndUnion(
+                cid,
+                ty,
+                ENode::Binary(op, b, a),
+                "eq_comm",
+            ));
         }
         _ => {}
     }

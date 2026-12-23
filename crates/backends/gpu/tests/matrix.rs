@@ -425,15 +425,70 @@ fn extents_past_a_floats_integers_match_the_interpreter() {
     let Some(gpu) = GpuBackend::new().ok() else {
         return;
     };
-    let cases = entelechy_conformance::large_cases();
-    let failures = differences(&gpu, &cases);
+    let max_binding = gpu.device().limits().max_storage_buffer_binding_size;
+    let (fitting, oversized): (Vec<_>, Vec<_>) = entelechy_conformance::large_cases()
+        .into_iter()
+        .partition(|case| {
+            let module = compile(&case.source).unwrap();
+            let inputs_fit = case
+                .inputs
+                .iter()
+                .all(|(_, _, words)| (words.len() as u64) * 4 <= max_binding);
+            let out_bytes = if matches!(module.manifest.mode, entelechy_ir::Mode::Scatter { .. }) {
+                let pair_words =
+                    entelechy_gpu::wgsl::type_words(&module, module.entry.result_type());
+                (case.domain.count() as u64) * (pair_words as u64) * 4
+            } else {
+                let words = module.manifest.outputs[0]
+                    .ty
+                    .schema
+                    .storage_words(case.domain.count());
+                (words as u64) * 4
+            };
+            inputs_fit && out_bytes <= max_binding
+        });
+    assert!(
+        !fitting.is_empty(),
+        "every WebGPU adapter must fit at least one >2^24 case"
+    );
+    let failures = differences(&gpu, &fitting);
     assert!(
         failures.is_empty(),
         "{} of {} cases differ:\n{}",
         failures.len(),
-        cases.len(),
+        fitting.len(),
         failures.join("\n")
     );
+    for case in &oversized {
+        let module = compile(&case.source).unwrap();
+        let input_bytes: usize = case.inputs.iter().map(|(_, _, w)| w.len() * 4).sum();
+        let mut host = Host::new(input_bytes.saturating_mul(2) + (1 << 22));
+        let inputs = case
+            .inputs
+            .iter()
+            .map(|(schema, domain, words)| {
+                host.adopt(
+                    entelechy_abi::FieldData::from_values(schema.clone(), *domain, words).unwrap(),
+                )
+                .unwrap()
+            })
+            .collect();
+        let invocation = Invocation {
+            inputs,
+            params: case.params.clone(),
+            domain: case.domain,
+            context: case.context,
+        };
+        let mut scope = Scope::new(&mut host, all());
+        let prepared = Backend::prepare(&gpu, &module).unwrap();
+        let err = Backend::execute(&gpu, prepared.as_ref(), &module, &invocation, &mut scope)
+            .expect_err("oversized storage binding must return ExecutionError::Device");
+        assert!(
+            matches!(err, entelechy_rules::ExecutionError::Device(ref msg) if msg.contains("storage binding limit")),
+            "{}: expected storage binding limit error, got {err}",
+            case.name
+        );
+    }
 }
 
 #[test]

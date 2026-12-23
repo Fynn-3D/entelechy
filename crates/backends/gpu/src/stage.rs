@@ -560,6 +560,16 @@ impl WgpuBackend {
                 input_meta.push(Some((image_id, created_eval)));
             }
         }
+        let max_binding_bytes = self.device.limits().max_storage_buffer_binding_size;
+        let check_binding_size = |bytes: u64, what: &str| -> Result<(), ExecutionError> {
+            if bytes > max_binding_bytes {
+                return Err(ExecutionError::Device(format!(
+                    "`{}` binds {what} of {bytes} bytes, past the device's {max_binding_bytes} byte storage binding limit",
+                    module.manifest.id,
+                )));
+            }
+            Ok(())
+        };
         // What the pass binds for its inputs: each its own, except packed ones
         // (copied into pack buffers) and textured ones (mirrored to hardware
         // 2D/3D textures).
@@ -570,7 +580,62 @@ impl WgpuBackend {
                 && !pipeline.textured.contains(&index)
                 && let Some(buffer) = buffer
             {
+                if let Err(err) = check_binding_size(
+                    buffer.size(),
+                    &format!("input `{}`", module.manifest.inputs[index].name),
+                ) {
+                    for (_, mem_buf, _) in memory_outputs {
+                        self.spare.keep(mem_buf, None);
+                    }
+                    return Err(err);
+                }
                 bound_inputs.push((wgsl::INPUT_BINDING + index as u32, buffer.clone()));
+            }
+        }
+        // Validate output and scatter target binding sizes before mutating batch
+        // uniform/failure slabs or creating bind groups.
+        let output_schema_check = &module.manifest.outputs[0].ty.schema;
+        let map_bytes_check = if pipeline.emits {
+            16u64
+        } else if matches!(module.manifest.mode, Mode::Scatter { .. }) {
+            (element_count * wgsl::type_words(module, module.entry.result_type()) * 4) as u64
+        } else {
+            (output_schema_check.storage_words(element_count) * 4) as u64
+        };
+        if let Err(err) = check_binding_size(
+            map_bytes_check,
+            &format!("output `{}`", module.manifest.outputs[0].name),
+        ) {
+            for (_, mem_buf, _) in memory_outputs {
+                self.spare.keep(mem_buf, None);
+            }
+            return Err(err);
+        }
+        for port in module
+            .manifest
+            .outputs
+            .iter()
+            .take(wgsl::written_outputs(module))
+            .skip(1)
+        {
+            let bytes = (port.ty.schema.storage_words(element_count) * 4) as u64;
+            if let Err(err) = check_binding_size(bytes, &format!("output `{}`", port.name)) {
+                for (_, mem_buf, _) in memory_outputs {
+                    self.spare.keep(mem_buf, None);
+                }
+                return Err(err);
+            }
+        }
+        if let Mode::Scatter { base, .. } = module.manifest.mode
+            && pipeline.emits
+        {
+            let count = scope.size(invocation.inputs[base as usize])?.count();
+            let target_bytes = (count * output_schema_check.value_words() * 4).max(16) as u64;
+            if let Err(err) = check_binding_size(target_bytes, "scatter target") {
+                for (_, mem_buf, _) in memory_outputs {
+                    self.spare.keep(mem_buf, None);
+                }
+                return Err(err);
             }
         }
         let mut bound_textures: Vec<(u32, wgpu::TextureView)> =
@@ -647,7 +712,6 @@ impl WgpuBackend {
             }
         }
         type PackSliceCopy = (wgpu::Buffer, u64, u64);
-        let max_binding_bytes = self.device.limits().max_storage_buffer_binding_size;
         let now_eval = self.spare.current_eval();
         let mut pack_copies: Vec<(wgpu::Buffer, Vec<PackSliceCopy>)> =
             Vec::with_capacity(pipeline.packed.len());

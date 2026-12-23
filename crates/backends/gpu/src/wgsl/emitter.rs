@@ -954,6 +954,25 @@ impl Emitter<'_> {
                         };
                         format!("({whole}({}) {symbol} {})", widen(a), widen(b))
                     }
+                    // Prevent constant-folding float division by a literal 0.0 into
+                    // shader poison under fast-math while preserving exact `-0.0` bits.
+                    BinaryOp::Div
+                        if float_lanes(*ty)
+                            && self
+                                .const_f32s
+                                .get(&b.0)
+                                .is_some_and(|(lanes, n)| lanes[..usize::from(*n)].contains(&0.0)) =>
+                    {
+                        let one = match self.type_of(*b).lanes() {
+                            Some((n, _)) => format!("vec{n}<f32>(1.0)"),
+                            None => "1.0".to_owned(),
+                        };
+                        format!(
+                            "({} / select({one}, {}, {OPAQUE_ONE} == 1.0))",
+                            v(a),
+                            v(b)
+                        )
+                    }
                     _ => format!("({} {symbol} {})", v(a), v(b)),
                 }
             }

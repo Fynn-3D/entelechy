@@ -221,7 +221,7 @@ fn classify_alpha(ia: u32, ib: u32, ic: u32) -> u32 {
     if span > 2u {
         mip = min((32u - countLeadingZeros(span - 1u)) - 1u, setup.alpha_mips - 1u);
     }
-    let dim = textureDimensions(alpha_minmax, i32(mip));
+    let dim = max(base_dim >> vec2<u32>(mip, mip), vec2<u32>(1u, 1u));
     let tx0 = min(fx0 >> mip, dim.x - 1u);
     let tx1 = min(fx1 >> mip, dim.x - 1u);
     let ty0 = min(fy0 >> mip, dim.y - 1u);
@@ -256,7 +256,8 @@ fn hiz_occluded(ux0: u32, uy0: u32, ux1: u32, uy1: u32, min_z: f32) -> bool {
         mip = min((32u - countLeadingZeros(span - 1u)) - 1u, setup.hiz_mips - 1u);
     }
     let shift = mip + 1u;
-    let dim = textureDimensions(hiz, i32(mip));
+    let base_dim = textureDimensions(hiz, 0);
+    let dim = max(base_dim >> vec2<u32>(mip, mip), vec2<u32>(1u, 1u));
     let tx0 = min(ux0 >> shift, dim.x - 1u);
     let tx1 = min(ux1 >> shift, dim.x - 1u);
     let ty0 = min(uy0 >> shift, dim.y - 1u);

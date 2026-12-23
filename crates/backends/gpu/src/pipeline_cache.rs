@@ -196,10 +196,10 @@ mod native {
         }
         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         {
-            if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME") {
-                if !xdg.is_empty() {
-                    return Some(PathBuf::from(xdg).join("entelechy").join("pipeline-cache"));
-                }
+            if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME")
+                && !xdg.is_empty()
+            {
+                return Some(PathBuf::from(xdg).join("entelechy").join("pipeline-cache"));
             }
             std::env::var_os("HOME").map(|home| {
                 PathBuf::from(home)

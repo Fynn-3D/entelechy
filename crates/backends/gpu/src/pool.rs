@@ -269,11 +269,18 @@ impl Spare {
         size: u64,
         usage: wgpu::BufferUsages,
     ) -> wgpu::Buffer {
+        let max_storage = if usage.contains(wgpu::BufferUsages::STORAGE)
+            && size <= device.limits().max_storage_buffer_binding_size
+        {
+            device.limits().max_storage_buffer_binding_size
+        } else {
+            u64::MAX
+        };
         let mut held = self.held.lock().unwrap_or_else(|p| p.into_inner());
         let fits = |buffer: &wgpu::Buffer| {
             buffer.usage() == usage
                 && buffer.size() >= size
-                && buffer.size() <= size.saturating_mul(2).max(256)
+                && buffer.size() <= size.saturating_mul(2).max(256).min(max_storage)
         };
         // An unmarked buffer first, so marked ones wait for the Fields made
         // from theirs; of equals the last kept, so the few a frame needs at
