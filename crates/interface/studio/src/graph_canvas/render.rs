@@ -20,14 +20,14 @@ use crate::theme::InspectorTheme;
 use super::layout::fnv1a_step;
 use super::raster::{
     ClipRect, accum_nebula_glow, blend_pixel, composite_nebula_backdrop, cubic_intersects_clip,
-    draw_celestial_star, draw_cubic_bezier, draw_cubic_pulse, draw_quad_bezier, draw_quad_pulse,
-    draw_radial_glow, draw_radial_glow_step, fill_clipped_rect, quad_intersects_clip,
-    stroke_clipped_rect,
+    draw_celestial_star, draw_cubic_bezier, draw_cubic_pulse, draw_orbital_ring, draw_quad_bezier,
+    draw_quad_pulse, draw_radial_glow, draw_radial_glow_step, fill_clipped_rect,
+    quad_intersects_clip, stroke_clipped_rect,
 };
 use super::{
-    AI_NODE_FLASH, BackdropKey, CachedEdgePulse, CachedStarTooltip, CachedTwinkle, GraphCanvas,
-    GraphHit, GraphLayoutMode, GraphNodeKind, MAX_AMBIENT_PULSES, MAX_AMBIENT_TWINKLES, PulseCurve,
-    StaticLayerKey,
+    AI_NODE_FLASH, BackdropKey, CachedEdgePulse, CachedStarOrbiter, CachedStarTooltip,
+    CachedTwinkle, GraphCanvas, GraphHit, GraphLayoutMode, GraphNodeKind, MAX_AMBIENT_PULSES,
+    MAX_AMBIENT_TWINKLES, PulseCurve, StaticLayerKey,
 };
 
 impl GraphCanvas {
@@ -74,9 +74,9 @@ impl GraphCanvas {
         }
         ai_active_sig ^= ai_active_count;
 
-        let star_lod = matches!(self.mode, GraphLayoutMode::Nebula | GraphLayoutMode::Ring)
-            && self.zoom < 0.56;
-        let timings_sig = if star_lod || gpu_timings.is_empty() {
+        let show_timings = !matches!(self.mode, GraphLayoutMode::Nebula | GraphLayoutMode::Ring)
+            || self.zoom >= 0.72;
+        let timings_sig = if !show_timings || gpu_timings.is_empty() {
             0
         } else {
             let mut h = 0xcbf2_9ce4_8422_2325u64 ^ (gpu_timings.len() as u64);
@@ -284,7 +284,7 @@ impl GraphCanvas {
                 self.static_cache.nebula_acc.fill([0, 0, 0]);
 
                 let (core_x, core_y) = to_screen(0.0, 0.0);
-                let core_r = (210.0 * eff_scale).clamp(64.0 * sf, 280.0 * sf);
+                let core_r = (230.0 * eff_scale).clamp(72.0 * sf, 310.0 * sf);
                 accum_nebula_glow(
                     &mut self.static_cache.nebula_acc,
                     nw,
@@ -294,7 +294,7 @@ impl GraphCanvas {
                     core_y,
                     core_r,
                     pal.core_rgb1,
-                    0.13,
+                    0.18,
                 );
                 accum_nebula_glow(
                     &mut self.static_cache.nebula_acc,
@@ -302,12 +302,28 @@ impl GraphCanvas {
                     nh,
                     div,
                     core_x + core_r * 0.14,
-                    core_y - core_r * 0.1,
-                    core_r * 0.72,
+                    core_y - core_r * 0.10,
+                    core_r * 0.74,
                     pal.core_rgb2,
-                    0.085,
+                    0.125,
                 );
-                let pulse_core_r = (core_r * 0.45).min(130.0 * sf);
+                // Crisp luminous galactic nucleus glow for strong deep-space contrast.
+                accum_nebula_glow(
+                    &mut self.static_cache.nebula_acc,
+                    nw,
+                    nh,
+                    div,
+                    core_x,
+                    core_y,
+                    (core_r * 0.30).max(20.0 * sf),
+                    (
+                        pal.core_rgb1.0.saturating_add(55),
+                        pal.core_rgb1.1.saturating_add(55),
+                        pal.core_rgb1.2.saturating_add(55),
+                    ),
+                    0.14,
+                );
+                let pulse_core_r = (core_r * 0.48).min(140.0 * sf);
                 if core_x + pulse_core_r > 0.0
                     && core_x - pulse_core_r < vw as f32
                     && core_y + pulse_core_r > 0.0
@@ -316,10 +332,10 @@ impl GraphCanvas {
                     self.static_cache.core_glow = Some((core_x, core_y, pulse_core_r));
                 }
 
-                let stride = (self.items.len() / 16).max(1);
+                let stride = (self.items.len() / 22).max(1);
                 for it in self.items.iter().step_by(stride) {
                     let (sx, sy) = to_screen(it.x + it.w * 0.5, it.y + it.h * 0.5);
-                    let r = (76.0 * eff_scale).clamp(28.0 * sf, 120.0 * sf);
+                    let r = (86.0 * eff_scale).clamp(32.0 * sf, 140.0 * sf);
                     if sx + r < 0.0 || sx - r > vw as f32 || sy + r < 0.0 || sy - r > vh as f32 {
                         continue;
                     }
@@ -339,7 +355,7 @@ impl GraphCanvas {
                         sy,
                         r,
                         rgb,
-                        0.09,
+                        0.135,
                     );
                 }
 
@@ -353,41 +369,90 @@ impl GraphCanvas {
                     div,
                 );
 
-                // Deterministic parallax starfield.
+                // Ring mode: delicate concentric celestial orbital guide rings around origin.
                 let panel = &mut self.static_cache.backdrop_panel;
-                let px_off = -self.cam_x * eff_scale * 0.12;
-                let py_off = -self.cam_y * eff_scale * 0.12;
-                let cell = 64.0 * sf;
-                let c0x = (-px_off / cell).floor() as i32 - 1;
-                let c1x = ((vw as f32 - px_off) / cell).ceil() as i32 + 1;
-                let c0y = (-py_off / cell).floor() as i32 - 1;
-                let c1y = ((vh as f32 - py_off) / cell).ceil() as i32 + 1;
-                for gx in c0x..=c1x {
-                    for gy in c0y..=c1y {
-                        let h0 = gx
-                            .wrapping_mul(374_761_393)
-                            .wrapping_add(gy.wrapping_mul(668_265_263));
-                        let h1 = (h0 ^ (h0 >> 13)).wrapping_mul(1_274_126_177);
-                        let u = ((h1 ^ (h1 >> 16)) as u32) as f32 / 4_294_967_296.0;
-                        if u > 0.58 {
+                if self.mode == GraphLayoutMode::Ring {
+                    let mut ring_radii: Vec<i32> = Vec::new();
+                    for it in &self.items {
+                        let wx = it.x + it.w * 0.5;
+                        let wy = it.y + it.h * 0.5;
+                        let dist_q = ((wx.hypot(wy) / 14.0).round() as i32) * 14;
+                        if dist_q >= 24 && !ring_radii.contains(&dist_q) {
+                            ring_radii.push(dist_q);
+                        }
+                    }
+                    ring_radii.sort_unstable();
+                    for (ri, &world_r) in ring_radii.iter().take(10).enumerate() {
+                        let screen_r = world_r as f32 * eff_scale;
+                        if screen_r < 14.0 * sf || screen_r > (vw.max(vh) as f32) * 1.45 {
                             continue;
                         }
-                        let hx = ((h1.wrapping_mul(2_246_822_519_u32 as i32) as u32) % 1000) as f32
-                            / 1000.0;
-                        let hy = ((h1.wrapping_mul(3_266_489_917_u32 as i32) as u32) % 1000) as f32
-                            / 1000.0;
-                        let sx = (px_off + (gx as f32 + hx) * cell) as i32;
-                        let sy = (py_off + (gy as f32 + hy) * cell) as i32;
-                        if u < 0.11 {
-                            let halo = pal.star_halo_col;
-                            blend_pixel(panel, sx - 1, sy, clip, halo);
-                            blend_pixel(panel, sx + 1, sy, clip, halo);
-                            blend_pixel(panel, sx, sy - 1, clip, halo);
-                            blend_pixel(panel, sx, sy + 1, clip, halo);
-                            blend_pixel(panel, sx, sy, clip, 0xD200_0000 | pal.star_bg_rgb);
+                        let ring_rgb = if ri % 2 == 0 {
+                            pal.node_normal & 0x00FF_FFFF
                         } else {
-                            let alpha = ((0.18 + u * 0.42) * 255.0) as u32;
-                            blend_pixel(panel, sx, sy, clip, (alpha << 24) | pal.star_bg_rgb);
+                            pal.accent & 0x00FF_FFFF
+                        };
+                        draw_orbital_ring(
+                            panel,
+                            clip,
+                            core_x,
+                            core_y,
+                            screen_r,
+                            ring_rgb,
+                            0.14,
+                            ri % 2 == 1,
+                            false,
+                            sf,
+                        );
+                    }
+                }
+
+                // Dual-layer deterministic parallax deep-space starfield (distant dust + crisp glints).
+                for (layer_idx, (parallax, cell_mul, thresh, seed_off)) in [
+                    (0.07f32, 46.0f32, 0.42f32, 0i32),
+                    (0.16f32, 74.0f32, 0.52f32, 9173i32),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let px_off = -self.cam_x * eff_scale * parallax;
+                    let py_off = -self.cam_y * eff_scale * parallax;
+                    let cell = cell_mul * sf;
+                    let c0x = (-px_off / cell).floor() as i32 - 1;
+                    let c1x = ((vw as f32 - px_off) / cell).ceil() as i32 + 1;
+                    let c0y = (-py_off / cell).floor() as i32 - 1;
+                    let c1y = ((vh as f32 - py_off) / cell).ceil() as i32 + 1;
+                    for gx in c0x..=c1x {
+                        for gy in c0y..=c1y {
+                            let h0 = gx
+                                .wrapping_add(seed_off)
+                                .wrapping_mul(374_761_393)
+                                .wrapping_add(gy.wrapping_mul(668_265_263));
+                            let h1 = (h0 ^ (h0 >> 13)).wrapping_mul(1_274_126_177);
+                            let u = ((h1 ^ (h1 >> 16)) as u32) as f32 / 4_294_967_296.0;
+                            if u > thresh {
+                                continue;
+                            }
+                            let hx = ((h1.wrapping_mul(2_246_822_519_u32 as i32) as u32) % 1000)
+                                as f32
+                                / 1000.0;
+                            let hy = ((h1.wrapping_mul(3_266_489_917_u32 as i32) as u32) % 1000)
+                                as f32
+                                / 1000.0;
+                            let sx = (px_off + (gx as f32 + hx) * cell) as i32;
+                            let sy = (py_off + (gy as f32 + hy) * cell) as i32;
+                            if layer_idx == 1 && u < 0.13 {
+                                let halo = pal.star_halo_col;
+                                blend_pixel(panel, sx - 1, sy, clip, halo);
+                                blend_pixel(panel, sx + 1, sy, clip, halo);
+                                blend_pixel(panel, sx, sy - 1, clip, halo);
+                                blend_pixel(panel, sx, sy + 1, clip, halo);
+                                blend_pixel(panel, sx, sy, clip, 0xEC00_0000 | pal.star_bg_rgb);
+                            } else {
+                                let max_a = if layer_idx == 0 { 0.34 } else { 0.58 };
+                                let alpha = ((0.14 + (u / thresh) * max_a) * 255.0) as u32;
+                                blend_pixel(panel, sx, sy, clip, (alpha << 24) | pal.star_bg_rgb);
+                            }
                         }
                     }
                 }
@@ -432,6 +497,7 @@ impl GraphCanvas {
         self.static_cache.local_hits.clear();
         self.static_cache.pulses.clear();
         self.static_cache.twinkles.clear();
+        self.static_cache.orbiters.clear();
         self.static_cache.tooltips.clear();
         self.static_cache.scale = s;
         self.static_cache.theme = theme;
@@ -474,8 +540,10 @@ impl GraphCanvas {
         }
 
         let focus_id = self.selected.as_deref().or(self.hovered.as_deref());
-        let star_lod = matches!(self.mode, GraphLayoutMode::Nebula | GraphLayoutMode::Ring)
-            && self.zoom < 0.56;
+        // Nebula & Ring ALWAYS stay celestial stars across every zoom distance (never boxes);
+        // Flow & Seed render crisp engineering DAG cards with port connectors.
+        let cosmic_stars = matches!(self.mode, GraphLayoutMode::Nebula | GraphLayoutMode::Ring);
+        let star_near_t = ((self.zoom - 0.42) / 0.85).clamp(0.0, 1.0);
         let dense_edges = self.edges.len() > 60;
         let ambient_pulse_stride = (self.edges.len() / MAX_AMBIENT_PULSES).max(1);
 
@@ -514,7 +582,7 @@ impl GraphCanvas {
             } else {
                 (1.0 * sf).max(1.0)
             };
-            let fast_wire = (dense_edges || star_lod) && !hero_edge;
+            let fast_wire = (dense_edges || (cosmic_stars && self.zoom < 0.55)) && !hero_edge;
 
             let pulse_rgb = if e.state {
                 pal.pulse_state
@@ -744,21 +812,27 @@ impl GraphCanvas {
             }
         }
 
-        // 3. Node rendering: true celestial stars with diffraction spikes in Star-LOD,
-        // smoothly resolving into crisp labeled cards up close (with O(1) GPU timing lookup).
-        let timings_map: HashMap<&str, f64> = if !star_lod && !gpu_timings.is_empty() {
-            gpu_timings
-                .iter()
-                .map(|(name, ms)| (name.as_str(), *ms))
-                .collect()
-        } else {
-            HashMap::new()
-        };
+        // 3. Node rendering:
+        //    - Nebula & Ring: ALWAYS luminous celestial stars (far galaxy vista ->
+        //      close-up blazing stellar core + orbital halos + box-free floating labels).
+        //    - Flow & Seed: crisp engineering DAG cards with ports and status pips.
+        let timings_map: HashMap<&str, f64> =
+            if (!cosmic_stars || self.zoom >= 0.72) && !gpu_timings.is_empty() {
+                gpu_timings
+                    .iter()
+                    .map(|(name, ms)| (name.as_str(), *ms))
+                    .collect()
+            } else {
+                HashMap::new()
+            };
         let (cell_w, _) = hud::glyph_cell();
         let text_scale = if eff_scale >= 1.35 * sf { s } else { s.min(1) };
         self.static_cache.text_scale = text_scale;
         let t_char_w = cell_w * text_scale;
         let twinkle_stride = (self.items.len() / MAX_AMBIENT_TWINKLES).max(1);
+        let mut placed_star_labels: Vec<(i32, i32, i32, i32)> = Vec::new();
+        let pv_rgb_u = pal.ok & 0x00FF_FFFF;
+        let state_rgb_u = pal.wire_state & 0x00FF_FFFF;
 
         for (item_idx, it) in self.items.iter().enumerate() {
             let (sx0, sy0) = to_screen(it.x, it.y);
@@ -786,28 +860,32 @@ impl GraphCanvas {
                     GraphNodeKind::Input => pal.node_input,
                     GraphNodeKind::Output => pal.node_output,
                     GraphNodeKind::Subgraph => pal.accent,
+                    GraphNodeKind::Node if it.is_image => pal.ok,
                     GraphNodeKind::Node => pal.node_normal,
                 }
             };
 
-            if star_lod {
-                let major = is_sel
-                    || is_hov
-                    || is_pv
-                    || is_ai
-                    || is_search_hit
+            if cosmic_stars {
+                let focused = is_sel || is_hov || is_pv || is_ai || is_search_hit;
+                let is_sub = it.kind == GraphNodeKind::Subgraph;
+                let major = focused
                     || (!search_dimmed
                         && (it.has_memory
+                            || it.is_image
                             || matches!(it.kind, GraphNodeKind::Output | GraphNodeKind::Subgraph)));
-                let base_r = ((3.4 + (self.zoom / 0.56) * 2.2) * sf)
-                    * if major {
-                        1.28
-                    } else if search_dimmed {
-                        0.72
-                    } else {
-                        1.0
-                    };
-                let hit_half = (base_r * 2.2).max(9.0 * sf).round() as i32;
+                // Smooth far -> mid -> near radius ramp (capped heroically at high zoom).
+                let zoom_r = (3.4 + self.zoom.sqrt() * 5.2).clamp(3.6, 11.4) * sf;
+                let mag_mul = if focused {
+                    1.34
+                } else if major {
+                    1.18
+                } else if search_dimmed {
+                    0.70
+                } else {
+                    0.92
+                };
+                let base_r = zoom_r * mag_mul;
+                let hit_half = (base_r * 2.35).max(10.0 * sf).round() as i32;
                 let hx0 = (star_cx.round() as i32 - hit_half).max(clip.x0);
                 let hy0 = (star_cy.round() as i32 - hit_half).max(clip.y0);
                 let hx1 = (star_cx.round() as i32 + hit_half).min(clip.x1);
@@ -831,32 +909,67 @@ impl GraphCanvas {
                     ((accent >> 8) & 0xFF) as u8,
                     (accent & 0xFF) as u8,
                 );
-                let focused = is_sel || is_hov || is_pv || is_ai || is_search_hit;
-                let alpha = if search_dimmed { 0.34 } else { 0.92 };
+                let alpha = if search_dimmed { 0.34 } else { 0.96 };
                 draw_celestial_star(
-                    panel, clip, star_cx, star_cy, base_r, rgb, focused, major, alpha, sf,
+                    panel,
+                    clip,
+                    star_cx,
+                    star_cy,
+                    base_r,
+                    rgb,
+                    focused,
+                    major,
+                    star_near_t,
+                    it.has_memory && !search_dimmed,
+                    is_sub,
+                    is_pv,
+                    pv_rgb_u,
+                    state_rgb_u,
+                    alpha,
+                    sf,
                 );
                 if focused || major || (!search_dimmed && item_idx % twinkle_stride == 0) {
                     self.static_cache.twinkles.push(CachedTwinkle {
                         x: star_cx,
                         y: star_cy,
-                        radius: (base_r * if focused { 3.2 } else { 2.4 }).max(7.0 * sf),
+                        radius: (base_r * if focused { 3.5 } else { 2.6 })
+                            .clamp(7.0 * sf, 52.0 * sf),
                         rgb,
                         intensity: if focused {
-                            0.24
+                            0.28
                         } else if major {
-                            0.16
+                            0.18
                         } else {
-                            0.11
+                            0.12
                         },
                         phase: it.phase,
-                        speed: 1.9,
+                        speed: if focused { 2.4 } else { 1.8 },
+                    });
+                }
+                if is_sel || is_ai || is_pv || is_search_hit {
+                    let ring_r = (base_r * (2.15 + 0.25 * star_near_t) + 3.2 * sf).max(7.5 * sf);
+                    self.static_cache.orbiters.push(CachedStarOrbiter {
+                        cx: star_cx,
+                        cy: star_cy,
+                        ring_r,
+                        rgb,
+                        phase: it.phase,
+                        speed: if is_ai { 2.2 } else { 1.15 },
                     });
                 }
 
-                if is_hov || is_sel || is_ai || is_search_hit {
+                // Focused stars render on top in L2; non-focused stars smoothly gain
+                // crisp box-free star-chart typography when zoomed in (mid/near view).
+                let sub_line = if let Some(&ms) = timings_map.get(it.id.as_str()) {
+                    format!("{ms:.2}ms · {}", it.sub)
+                } else {
+                    it.sub.clone()
+                };
+                if focused {
                     let lbl_col = if is_sel || is_ai || is_search_hit {
                         pal.accent
+                    } else if is_pv {
+                        pal.ok
                     } else {
                         pal.ivory
                     };
@@ -870,11 +983,86 @@ impl GraphCanvas {
                     self.static_cache.tooltips.push(CachedStarTooltip {
                         cx: star_cx,
                         cy: star_cy,
-                        base_r,
+                        base_r: base_r * (1.25 + 0.25 * star_near_t),
                         label: it.label.clone(),
+                        sub: if self.zoom >= 0.60 {
+                            sub_line
+                        } else {
+                            String::new()
+                        },
                         lbl_col,
                         border_col,
                     });
+                } else if self.zoom >= 0.54 && !search_dimmed {
+                    let max_chars = if self.zoom >= 0.90 { 22 } else { 16 };
+                    let lbl_cols = it.label.chars().count().min(max_chars);
+                    let lw = lbl_cols as u32 * t_char_w;
+                    let lx = (star_cx.round() as i32 - (lw / 2) as i32).clamp(
+                        clip.x0 + 2 * s as i32,
+                        (clip.x1 - lw as i32 - 2 * s as i32).max(clip.x0),
+                    );
+                    let ly =
+                        (star_cy + base_r * (1.65 + 0.35 * star_near_t) + 4.0 * sf).round() as i32;
+                    let show_sub = self.zoom >= 0.86 && !sub_line.is_empty();
+                    let lh = if show_sub {
+                        17 * text_scale
+                    } else {
+                        8 * text_scale
+                    } as i32;
+                    let lrect = (
+                        lx - 3 * s as i32,
+                        ly - s as i32,
+                        lx + lw as i32 + 3 * s as i32,
+                        ly + lh + s as i32,
+                    );
+                    let overlaps = placed_star_labels.iter().any(|&(ax0, ay0, ax1, ay1)| {
+                        lrect.0 < ax1 && lrect.2 > ax0 && lrect.1 < ay1 && lrect.3 > ay0
+                    });
+                    if !overlaps && ly >= clip.y0 && ly + lh <= clip.y1 && lx + lw as i32 <= clip.x1
+                    {
+                        placed_star_labels.push(lrect);
+                        let shadow = 0xCC05_070C;
+                        let title_col = if major { pal.ivory } else { pal.text };
+                        hud::draw_text_argb(
+                            panel,
+                            &it.label,
+                            (lx + text_scale as i32) as u32,
+                            (ly + text_scale as i32) as u32,
+                            text_scale,
+                            lbl_cols,
+                            shadow,
+                        );
+                        hud::draw_text_argb(
+                            panel, &it.label, lx as u32, ly as u32, text_scale, lbl_cols, title_col,
+                        );
+                        if show_sub {
+                            let sub_cols = sub_line.chars().count().min(max_chars);
+                            let sw_u = sub_cols as u32 * t_char_w;
+                            let sub_x = (star_cx.round() as i32 - (sw_u / 2) as i32).clamp(
+                                clip.x0 + 2 * s as i32,
+                                (clip.x1 - sw_u as i32 - 2 * s as i32).max(clip.x0),
+                            );
+                            let sub_y = ly + (9 * text_scale) as i32;
+                            hud::draw_text_argb(
+                                panel,
+                                &sub_line,
+                                (sub_x + text_scale as i32) as u32,
+                                (sub_y + text_scale as i32) as u32,
+                                text_scale,
+                                sub_cols,
+                                shadow,
+                            );
+                            hud::draw_text_argb(
+                                panel,
+                                &sub_line,
+                                sub_x as u32,
+                                sub_y as u32,
+                                text_scale,
+                                sub_cols,
+                                pal.muted,
+                            );
+                        }
+                    }
                 }
                 continue;
             }
@@ -1194,7 +1382,23 @@ impl GraphCanvas {
             }
         }
 
-        // 4. Crisp topmost floating pill badges for hovered/selected/AI stars in Star-LOD.
+        // 3b. Living orbital beacon sparks gliding smoothly around focused/selected/AI stars.
+        for orb in &self.static_cache.orbiters {
+            let ang = time_s * orb.speed + orb.phase * std::f32::consts::TAU;
+            let sx = ox + orb.cx + orb.ring_r * ang.cos();
+            let sy = oy + orb.cy + orb.ring_r * ang.sin();
+            draw_radial_glow_step(panel, clip, sx, sy, 5.5 * sf, orb.rgb, 0.72, 1);
+            let ix = sx.round() as i32;
+            let iy = sy.round() as i32;
+            blend_pixel(panel, ix, iy, clip, 0xFFFF_FDF2);
+            if sf >= 1.5 {
+                blend_pixel(panel, ix + 1, iy, clip, 0xCCFF_FDF2);
+                blend_pixel(panel, ix, iy + 1, clip, 0xCCFF_FDF2);
+            }
+        }
+
+        // 4. Sleek box-free floating cosmic labels for hovered/selected/AI/search stars
+        //    (soft cosmic veil + thin spectral underline, zero harsh rectangular boxes).
         if !self.static_cache.tooltips.is_empty() {
             let (cell_w, _) = hud::glyph_cell();
             let text_scale = self.static_cache.text_scale.max(1);
@@ -1202,21 +1406,29 @@ impl GraphCanvas {
             for tip in &self.static_cache.tooltips {
                 let star_cx = ox + tip.cx;
                 let star_cy = oy + tip.cy;
-                let lbl_cols = tip.label.chars().count().min(20);
-                let pad_h = 4 * text_scale;
+                let lbl_cols = tip.label.chars().count().min(22);
+                let sub_cols = tip.sub.chars().count().min(24);
+                let has_sub = sub_cols > 0;
+                let pad_h = 5 * text_scale;
                 let pad_v = 2 * text_scale;
-                let lw = lbl_cols as u32 * t_char_w;
+                let lw = lbl_cols.max(sub_cols) as u32 * t_char_w;
                 let pill_w = lw + pad_h * 2;
-                let pill_h = 7 * text_scale + pad_v * 2;
+                let pill_h = if has_sub {
+                    17 * text_scale + pad_v * 2
+                } else {
+                    8 * text_scale + pad_v * 2
+                };
                 let px = (star_cx.round() as i32 - (pill_w / 2) as i32).clamp(
                     clip.x0 + 2 * s as i32,
                     (clip.x1 - pill_w as i32 - 2 * s as i32).max(clip.x0),
                 );
-                let mut py = (star_cy + tip.base_r * 1.65 + 4.0 * sf).round() as i32;
+                let mut py = (star_cy + tip.base_r * 1.75 + 4.0 * sf).round() as i32;
                 if py + pill_h as i32 + 2 * s as i32 > clip.y1 {
-                    py = (star_cy - tip.base_r * 1.65 - pill_h as f32 - 4.0 * sf).round() as i32;
+                    py = (star_cy - tip.base_r * 1.75 - pill_h as f32 - 4.0 * sf).round() as i32;
                 }
                 if py >= clip.y0 && py + pill_h as i32 <= clip.y1 && px + pill_w as i32 <= clip.x1 {
+                    // Subtle translucent cosmic veil + glowing accent top hairline (no box border!).
+                    let veil = (pal.tooltip_bg & 0x00FF_FFFF) | 0xA800_0000;
                     fill_clipped_rect(
                         panel,
                         clip,
@@ -1224,27 +1436,40 @@ impl GraphCanvas {
                         py,
                         px + pill_w as i32,
                         py + pill_h as i32,
-                        pal.tooltip_bg,
+                        veil,
                     );
-                    stroke_clipped_rect(
+                    fill_clipped_rect(
                         panel,
                         clip,
-                        px,
+                        px + pad_h as i32,
                         py,
-                        px + pill_w as i32,
-                        py + pill_h as i32,
-                        text_scale as i32,
-                        (tip.border_col & 0x00FF_FFFF) | 0xCC00_0000,
+                        px + pill_w as i32 - pad_h as i32,
+                        py + text_scale as i32,
+                        (tip.border_col & 0x00FF_FFFF) | 0xDD00_0000,
                     );
+                    let lbl_x = px as u32 + (pill_w.saturating_sub(lbl_cols as u32 * t_char_w)) / 2;
                     hud::draw_text_argb(
                         panel,
                         &tip.label,
-                        (px as u32) + pad_h,
-                        (py as u32) + pad_v,
+                        lbl_x,
+                        (py as u32) + pad_v + text_scale,
                         text_scale,
                         lbl_cols,
                         tip.lbl_col,
                     );
+                    if has_sub {
+                        let sub_x =
+                            px as u32 + (pill_w.saturating_sub(sub_cols as u32 * t_char_w)) / 2;
+                        hud::draw_text_argb(
+                            panel,
+                            &tip.sub,
+                            sub_x,
+                            (py as u32) + pad_v + 9 * text_scale,
+                            text_scale,
+                            sub_cols,
+                            pal.muted,
+                        );
+                    }
                 }
             }
         }

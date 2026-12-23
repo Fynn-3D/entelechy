@@ -101,6 +101,84 @@ pub(super) fn cubic_intersects_clip(
         && min_y <= clip.y1 as f32
 }
 
+/// Draws a smooth anti-aliased circular orbital ring (optionally dashed and/or
+/// adorned with 4 cardinal optical reticle ticks).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_orbital_ring(
+    panel: &mut hud::Panel,
+    clip: ClipRect,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    rgb_u: u32,
+    alpha: f32,
+    dashed: bool,
+    ticks: bool,
+    sf: f32,
+) {
+    if radius < 2.0 || alpha <= 0.01 {
+        return;
+    }
+    let pad = radius + 4.0 * sf;
+    if cx + pad < clip.x0 as f32
+        || cx - pad > clip.x1 as f32
+        || cy + pad < clip.y0 as f32
+        || cy - pad > clip.y1 as f32
+    {
+        return;
+    }
+    let segs = ((radius * std::f32::consts::TAU * 1.15).round() as usize).clamp(36, 360);
+    let step_ang = std::f32::consts::TAU / segs as f32;
+    let (ds, dc) = step_ang.sin_cos();
+    let mut rx = radius;
+    let mut ry = 0.0f32;
+    let base_a = (alpha.clamp(0.0, 1.0) * 255.0) as u32;
+    let col = (base_a << 24) | (rgb_u & 0x00FF_FFFF);
+    let soft_col = ((base_a * 45 / 100) << 24) | (rgb_u & 0x00FF_FFFF);
+    let dash_period = (segs / 18).max(4);
+    for i in 0..segs {
+        let draw = !dashed || (i % dash_period) < (dash_period * 58 / 100).max(2);
+        if draw {
+            let fx = cx + rx;
+            let fy = cy + ry;
+            let ix = fx.floor() as i32;
+            let iy = fy.floor() as i32;
+            blend_pixel(panel, ix, iy, clip, col);
+            if sf >= 1.5 {
+                let frac_x = fx - ix as f32;
+                let frac_y = fy - iy as f32;
+                let nx = if frac_x >= 0.5 { ix + 1 } else { ix - 1 };
+                let ny = if frac_y >= 0.5 { iy + 1 } else { iy - 1 };
+                blend_pixel(panel, nx, iy, clip, soft_col);
+                blend_pixel(panel, ix, ny, clip, soft_col);
+            }
+        }
+        let nx = rx * dc - ry * ds;
+        let ny = rx * ds + ry * dc;
+        rx = nx;
+        ry = ny;
+    }
+
+    if ticks {
+        let tick_len = (3.2 * sf).clamp(2.0, 7.0).ceil() as i32;
+        let ix = cx.round() as i32;
+        let iy = cy.round() as i32;
+        let r_in = (radius - 1.0 * sf).round() as i32;
+        let tick_col =
+            (((alpha * 1.15).clamp(0.0, 1.0) * 255.0) as u32) << 24 | (rgb_u & 0x00FF_FFFF);
+        for d in 0..=tick_len {
+            let o = r_in + d;
+            blend_pixel(panel, ix + o, iy, clip, tick_col);
+            blend_pixel(panel, ix - o, iy, clip, tick_col);
+            blend_pixel(panel, ix, iy + o, clip, tick_col);
+            blend_pixel(panel, ix, iy - o, clip, tick_col);
+        }
+    }
+}
+
+/// Draws a luminous celestial star with HDR nebula corona, tapered optical
+/// diffraction flares, incandescent multi-zone core, and optional orbital
+/// rings for state loops (`<~`), subgraphs (`grp:*`), preview beacons, and focus.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_celestial_star(
     panel: &mut hud::Panel,
@@ -111,12 +189,35 @@ pub(super) fn draw_celestial_star(
     rgb: (u8, u8, u8),
     focused: bool,
     major: bool,
+    near_t: f32,
+    has_memory: bool,
+    is_subgraph: bool,
+    is_pv: bool,
+    pv_rgb_u: u32,
+    state_rgb_u: u32,
     breath: f32,
     sf: f32,
 ) {
-    // 1. Soft colored nebula corona.
-    let corona_r = (r * if focused { 5.2 } else { 3.9 } * (0.94 + 0.08 * breath)).max(11.0 * sf);
-    draw_radial_glow(
+    let near = near_t.clamp(0.0, 1.0);
+    let rgb_u = (u32::from(rgb.0) << 16) | (u32::from(rgb.1) << 8) | u32::from(rgb.2);
+
+    // 1. Dual-zone HDR nebula corona: wide atmospheric bloom + tight hot inner photosphere.
+    let corona_mult = if focused {
+        5.8 + 0.8 * near
+    } else if major {
+        4.6 + 0.6 * near
+    } else {
+        3.7 + 0.5 * near
+    };
+    let corona_r = (r * corona_mult * (0.94 + 0.08 * breath)).clamp(11.0 * sf, 128.0 * sf);
+    let corona_step = if corona_r > 72.0 {
+        4
+    } else if corona_r > 22.0 {
+        2
+    } else {
+        1
+    };
+    draw_radial_glow_step(
         panel,
         clip,
         cx,
@@ -124,65 +225,130 @@ pub(super) fn draw_celestial_star(
         corona_r,
         rgb,
         (if focused {
-            0.44
+            0.52
         } else if major {
-            0.30
+            0.36
         } else {
-            0.22
+            0.26
         }) * breath,
+        corona_step,
+    );
+    // Tight warm-white inner photosphere flare for dramatic HDR punch.
+    let inner_aura_r = (r * (2.15 + 0.35 * near)).clamp(5.0 * sf, 42.0 * sf);
+    let hot_rgb = (
+        rgb.0.saturating_add(72),
+        rgb.1.saturating_add(72),
+        rgb.2.saturating_add(72),
+    );
+    draw_radial_glow_step(
+        panel,
+        clip,
+        cx,
+        cy,
+        inner_aura_r,
+        hot_rgb,
+        (if focused {
+            0.58
+        } else if major {
+            0.40
+        } else {
+            0.28
+        }) * breath,
+        if inner_aura_r > 24.0 { 2 } else { 1 },
     );
 
-    // 2. Crisp 4-point optical diffraction spikes (plus delicate diagonal rays on major stars).
-    let spike_len =
-        (r * if focused {
-            3.1
-        } else if major {
-            2.5
-        } else {
-            1.9
-        } * (0.90 + 0.14 * breath))
-            .max(5.0 * sf);
+    // 2. Optical diffraction spikes: crisp 4-point primary cross + 45° diagonal rays,
+    //    gaining tapered optical shoulder thickness up close for strong theatrical impact.
+    let spike_mult = if focused {
+        4.3 + 0.7 * near
+    } else if major {
+        3.4 + 0.5 * near
+    } else {
+        2.3 + 0.5 * near
+    };
+    let spike_len = (r * spike_mult * (0.92 + 0.12 * breath)).clamp(6.0 * sf, 96.0 * sf);
     let spike_steps = spike_len.ceil() as i32;
     let inv = 1.0 / spike_steps.max(1) as f32;
     let ix = cx.round() as i32;
     let iy = cy.round() as i32;
-    let spike_rgb = (u32::from(rgb.0.saturating_add(45)) << 16)
-        | (u32::from(rgb.1.saturating_add(45)) << 8)
-        | u32::from(rgb.2.saturating_add(45));
-    let rgb_u = (u32::from(rgb.0) << 16) | (u32::from(rgb.1) << 8) | u32::from(rgb.2);
-    let spike_scale = if focused { 0.95 * 235.0 } else { 0.72 * 235.0 };
-    let diag_scale = if focused { 0.95 * 145.0 } else { 0.72 * 145.0 };
-    let diag_max = (spike_steps * 6 / 10).max(2);
+    let spike_rgb = (u32::from(rgb.0.saturating_add(65)) << 16)
+        | (u32::from(rgb.1.saturating_add(65)) << 8)
+        | u32::from(rgb.2.saturating_add(65));
+    let spike_scale = (if focused {
+        0.98 * 245.0
+    } else if major {
+        0.84 * 240.0
+    } else {
+        0.70 * 235.0
+    }) * breath.clamp(0.25, 1.0);
+    let show_diag = major || focused || near > 0.30;
+    let diag_scale = (if focused {
+        0.95 * 180.0
+    } else if major {
+        0.78 * 155.0
+    } else {
+        0.55 * 130.0 * near
+    }) * breath.clamp(0.25, 1.0);
+    let diag_max = (spike_steps * 62 / 100).max(2);
+    let shoulder_max = if focused || major || near > 0.25 {
+        (spike_steps * 36 / 100).max(2)
+    } else {
+        0
+    };
     for d in 1..=spike_steps {
         let t = 1.0 - d as f32 * inv;
         let t2 = t * t;
-        let col = (((t2 * spike_scale) as u32) << 24) | spike_rgb;
-        blend_pixel(panel, ix - d, iy, clip, col);
-        blend_pixel(panel, ix + d, iy, clip, col);
-        blend_pixel(panel, ix, iy - d, clip, col);
-        blend_pixel(panel, ix, iy + d, clip, col);
-        if major && d <= diag_max {
-            let diag_col = (((t2 * diag_scale) as u32) << 24) | rgb_u;
-            blend_pixel(panel, ix - d, iy - d, clip, diag_col);
-            blend_pixel(panel, ix + d, iy - d, clip, diag_col);
-            blend_pixel(panel, ix - d, iy + d, clip, diag_col);
-            blend_pixel(panel, ix + d, iy + d, clip, diag_col);
+        let a = (t2 * spike_scale).min(255.0) as u32;
+        if a >= 4 {
+            let col = (a << 24) | spike_rgb;
+            blend_pixel(panel, ix - d, iy, clip, col);
+            blend_pixel(panel, ix + d, iy, clip, col);
+            blend_pixel(panel, ix, iy - d, clip, col);
+            blend_pixel(panel, ix, iy + d, clip, col);
+            // Tapered flanking shoulders near the bright center for crisp close-up flares.
+            if d <= shoulder_max {
+                let sa = (a * 38 / 100).min(255);
+                if sa >= 4 {
+                    let scol = (sa << 24) | rgb_u;
+                    blend_pixel(panel, ix - d, iy - 1, clip, scol);
+                    blend_pixel(panel, ix - d, iy + 1, clip, scol);
+                    blend_pixel(panel, ix + d, iy - 1, clip, scol);
+                    blend_pixel(panel, ix + d, iy + 1, clip, scol);
+                    blend_pixel(panel, ix - 1, iy - d, clip, scol);
+                    blend_pixel(panel, ix + 1, iy - d, clip, scol);
+                    blend_pixel(panel, ix - 1, iy + d, clip, scol);
+                    blend_pixel(panel, ix + 1, iy + d, clip, scol);
+                }
+            }
+        }
+        if show_diag && d <= diag_max {
+            let da = (t2 * diag_scale).min(255.0) as u32;
+            if da >= 4 {
+                let diag_col = (da << 24) | rgb_u;
+                blend_pixel(panel, ix - d, iy - d, clip, diag_col);
+                blend_pixel(panel, ix + d, iy - d, clip, diag_col);
+                blend_pixel(panel, ix - d, iy + d, clip, diag_col);
+                blend_pixel(panel, ix + d, iy + d, clip, diag_col);
+            }
         }
     }
 
-    // 3. Luminous colored star disc + incandescent ivory-white core (squared distance fast-path).
-    let disc_r = r.max(2.0 * sf);
-    let core_r = (disc_r * 0.56).max(1.1 * sf);
-    let outer_r = disc_r + 0.8;
+    // 3. Incandescent multi-zone star disc: white-hot nucleus -> bright chromosphere -> smooth limb.
+    let disc_r = r.max(2.1 * sf);
+    let core_r = (disc_r * (0.50 + 0.08 * near)).max(1.2 * sf);
+    let mid_r = disc_r * 0.80;
+    let outer_r = disc_r + 1.0;
     let core_r2 = core_r * core_r;
     let outer_r2 = outer_r * outer_r;
-    let inv_rim = 1.0 / (outer_r - core_r).max(0.001);
+    let inv_mid = 1.0 / (mid_r - core_r).max(0.001);
+    let inv_rim = 1.0 / (outer_r - mid_r).max(0.001);
     let rad = outer_r.ceil() as i32;
     let x0 = (ix - rad).max(clip.x0).max(0);
     let x1 = (ix + rad).min(clip.x1 - 1).min(panel.width as i32 - 1);
     let y0 = (iy - rad).max(clip.y0).max(0);
     let y1 = (iy + rad).min(clip.y1 - 1).min(panel.height as i32 - 1);
     let stride = panel.width as usize;
+    let alpha_mul = breath.clamp(0.28, 1.0);
     for py in y0..=y1 {
         let dy = py as f32 - cy;
         let dy2 = dy * dy;
@@ -191,40 +357,86 @@ pub(super) fn draw_celestial_star(
             let dx = px as f32 - cx;
             let d2 = dx * dx + dy2;
             if d2 <= core_r2 {
-                panel.pixels[row_base + px as usize] = 0xFFFF_FAEC;
+                let core_col = if alpha_mul >= 0.85 {
+                    0xFFFF_FDF2
+                } else {
+                    (((alpha_mul * 255.0) as u32) << 24) | 0x00FF_FDF2
+                };
+                let idx = row_base + px as usize;
+                panel.pixels[idx] = blend_word(panel.pixels[idx], core_col);
             } else if d2 < outer_r2 {
-                let w = ((outer_r - d2.sqrt()) * inv_rim).clamp(0.0, 1.0);
-                let a = (w * 245.0) as u32;
-                if a >= 8 {
-                    let idx = row_base + px as usize;
-                    panel.pixels[idx] = blend_word(panel.pixels[idx], (a << 24) | rgb_u);
+                let d = d2.sqrt();
+                let idx = row_base + px as usize;
+                if d <= mid_r {
+                    // Smooth blend from incandescent ivory core into vibrant spectral tint.
+                    let t = ((d - core_r) * inv_mid).clamp(0.0, 1.0);
+                    let rr = (255.0 * (1.0 - t) + f32::from(rgb.0) * t) as u32;
+                    let gg = (252.0 * (1.0 - t) + f32::from(rgb.1) * t) as u32;
+                    let bb = (240.0 * (1.0 - t) + f32::from(rgb.2) * t) as u32;
+                    let a = (252.0 * alpha_mul) as u32;
+                    panel.pixels[idx] =
+                        blend_word(panel.pixels[idx], (a << 24) | (rr << 16) | (gg << 8) | bb);
+                } else {
+                    let w = ((outer_r - d) * inv_rim).clamp(0.0, 1.0);
+                    let a = (w * w * 245.0 * alpha_mul) as u32;
+                    if a >= 6 {
+                        panel.pixels[idx] = blend_word(panel.pixels[idx], (a << 24) | rgb_u);
+                    }
                 }
             }
         }
     }
 
-    // 4. Crisp orbital ring when selected, hovered, previewed, or AI-touched (rotation recurrence).
-    if focused {
-        let ring_r = (disc_r * 1.9 + 2.5 * sf).max(6.0 * sf);
-        let segs = 28usize;
-        let step_ang = std::f32::consts::TAU / segs as f32;
-        let (ds, dc) = step_ang.sin_cos();
-        let mut rx = ring_r;
-        let mut ry = 0.0f32;
-        let ring_col = 0xCC00_0000 | rgb_u;
-        for _ in 0..segs {
-            blend_pixel(
-                panel,
-                (cx + rx).round() as i32,
-                (cy + ry).round() as i32,
-                clip,
-                ring_col,
-            );
-            let nx = rx * dc - ry * ds;
-            let ny = rx * ds + ry * dc;
-            rx = nx;
-            ry = ny;
+    // 4. Expressive celestial orbital halos (never rectangular boxes!).
+    if is_subgraph {
+        let sub_r = (disc_r * 1.85 + 2.0 * sf).max(6.5 * sf);
+        draw_orbital_ring(
+            panel,
+            clip,
+            cx,
+            cy,
+            sub_r,
+            rgb_u,
+            0.62 * alpha_mul,
+            false,
+            false,
+            sf,
+        );
+        // Three tiny satellite dots orbiting the folded star cluster.
+        for k in 0..3 {
+            let ang = k as f32 * (std::f32::consts::TAU / 3.0) - 0.5;
+            let sx = (cx + sub_r * ang.cos()).round() as i32;
+            let sy = (cy + sub_r * ang.sin()).round() as i32;
+            let dot = (((230.0 * alpha_mul) as u32) << 24) | 0x00FF_FAEC;
+            blend_pixel(panel, sx, sy, clip, dot);
+            if sf >= 1.5 {
+                blend_pixel(panel, sx + 1, sy, clip, dot);
+                blend_pixel(panel, sx, sy + 1, clip, dot);
+            }
         }
+    }
+    if has_memory {
+        let mem_r = (disc_r * (if is_subgraph { 2.35 } else { 1.95 }) + 2.2 * sf).max(6.5 * sf);
+        draw_orbital_ring(
+            panel,
+            clip,
+            cx,
+            cy,
+            mem_r,
+            state_rgb_u,
+            (0.55 + 0.25 * near) * alpha_mul,
+            true,
+            false,
+            sf,
+        );
+    }
+    if is_pv {
+        let pv_r = (disc_r * 2.15 + 3.0 * sf).max(7.5 * sf);
+        draw_orbital_ring(panel, clip, cx, cy, pv_r, pv_rgb_u, 0.85, false, false, sf);
+    }
+    if focused {
+        let ring_r = (disc_r * (2.15 + 0.25 * near) + 3.2 * sf).max(7.5 * sf);
+        draw_orbital_ring(panel, clip, cx, cy, ring_r, rgb_u, 0.88, false, true, sf);
     }
 }
 

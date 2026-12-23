@@ -239,12 +239,23 @@ pub(super) struct CachedTwinkle {
     pub(super) speed: f32,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct CachedStarOrbiter {
+    pub(super) cx: f32,
+    pub(super) cy: f32,
+    pub(super) ring_r: f32,
+    pub(super) rgb: (u8, u8, u8),
+    pub(super) phase: f32,
+    pub(super) speed: f32,
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct CachedStarTooltip {
     pub(super) cx: f32,
     pub(super) cy: f32,
     pub(super) base_r: f32,
     pub(super) label: String,
+    pub(super) sub: String,
     pub(super) lbl_col: u32,
     pub(super) border_col: u32,
 }
@@ -264,6 +275,7 @@ pub(super) struct StaticLayerCache {
     pub(super) local_hits: Vec<GraphHit>,
     pub(super) pulses: Vec<CachedEdgePulse>,
     pub(super) twinkles: Vec<CachedTwinkle>,
+    pub(super) orbiters: Vec<CachedStarOrbiter>,
     pub(super) tooltips: Vec<CachedStarTooltip>,
     /// Canvas-local `(x, y, radius)` of the galaxy core nucleus for subtle breathing shimmer.
     pub(super) core_glow: Option<(f32, f32, f32)>,

@@ -226,27 +226,83 @@ fn lays_out_all_four_visual_modes_all_themes_and_extracts_houdini_node_params() 
         Some(GraphLayoutMode::Seed)
     );
 
-    // Zooming far out in Nebula mode transitions nodes into celestial stars while keeping hits clickable.
-    canvas.set_mode(GraphLayoutMode::Nebula);
-    for _ in 0..8 {
-        canvas.zoom_at(180.0, 120.0, -1.0, 1);
+    // Both Nebula and Ring modes stay pure celestial stars from far galaxy vista to close-up zoom
+    // (never morphing into rectangular cards) while keeping hits clickable and orbiters alive.
+    for mode in [GraphLayoutMode::Nebula, GraphLayoutMode::Ring] {
+        canvas.set_mode(mode);
+        canvas.select(Some("sim".into()));
+        canvas.render_into(
+            &mut panel,
+            &session,
+            0,
+            0,
+            360,
+            240,
+            1,
+            Some("sim"),
+            &[("sim".into(), 0.42)],
+            2.0,
+            InspectorTheme::Soul,
+        );
+        for _ in 0..10 {
+            canvas.zoom_at(180.0, 120.0, -1.0, 1);
+        }
+        assert!(canvas.zoom < 0.56);
+        canvas.render_into(
+            &mut panel,
+            &session,
+            0,
+            0,
+            360,
+            240,
+            1,
+            Some("sim"),
+            &[("sim".into(), 0.42)],
+            2.5,
+            InspectorTheme::Anime,
+        );
+        assert!(
+            canvas.local_hits().len() >= 3,
+            "far-view celestial stars in {mode:?} should keep generous clickable hit rects"
+        );
+        assert!(
+            !canvas.static_cache.orbiters.is_empty(),
+            "focused star in {mode:?} should carry a live orbital spark"
+        );
+
+        // Zoom deep in (> 1.4x) centered on `sim`: stars must remain celestial stars
+        // (square star hit box, NOT wide rectangular card hit boxes) with floating labels.
+        assert!(canvas.focus_node(&session, "sim"));
+        for _ in 0..8 {
+            canvas.zoom_at(180.0, 120.0, 1.0, 1);
+        }
+        assert!(canvas.zoom > 1.2);
+        canvas.render_into(
+            &mut panel,
+            &session,
+            0,
+            0,
+            360,
+            240,
+            1,
+            Some("sim"),
+            &[("sim".into(), 0.42)],
+            2.8,
+            InspectorTheme::Soul,
+        );
+        let sim_hit = canvas
+            .local_hits()
+            .iter()
+            .find(|h| h.id == "sim")
+            .expect("close-up star hit");
+        assert!(
+            (sim_hit.rect.2 as i32 - sim_hit.rect.3 as i32).abs() <= 4,
+            "close-up {mode:?} star hit must stay roughly square (star, not wide card): {:?}",
+            sim_hit.rect
+        );
+        assert!(
+            !canvas.static_cache.tooltips.is_empty(),
+            "close-up focused star in {mode:?} must keep floating cosmic label"
+        );
     }
-    assert!(canvas.zoom < 0.56);
-    canvas.render_into(
-        &mut panel,
-        &session,
-        0,
-        0,
-        360,
-        240,
-        1,
-        Some("sim"),
-        &[],
-        2.5,
-        InspectorTheme::Anime,
-    );
-    assert!(
-        canvas.local_hits().len() >= 3,
-        "celestial star LOD should keep generous clickable hit rects for every star"
-    );
 }
