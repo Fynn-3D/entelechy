@@ -353,17 +353,20 @@ impl WebGlLazy {
                             for prev in programs {
                                 let _ = prev;
                             }
-                            let last = error
-                                .lines()
-                                .rev()
-                                .find(|l| !l.trim().is_empty())
-                                .unwrap_or("")
-                                .trim();
-                            let short: String = last.chars().take(160).collect();
-                            let mut unbuilt =
-                                self.unbuilt.lock().unwrap_or_else(|p| p.into_inner());
-                            if !unbuilt.iter().any(|(seen, _)| seen == &self.module) {
-                                unbuilt.push((self.module.clone(), short));
+                            let context_lost = error.contains("context was lost");
+                            if !context_lost {
+                                let last = error
+                                    .lines()
+                                    .rev()
+                                    .find(|l| !l.trim().is_empty())
+                                    .unwrap_or("")
+                                    .trim();
+                                let short: String = last.chars().take(160).collect();
+                                let mut unbuilt =
+                                    self.unbuilt.lock().unwrap_or_else(|p| p.into_inner());
+                                if !unbuilt.iter().any(|(seen, _)| seen == &self.module) {
+                                    unbuilt.push((self.module.clone(), short));
+                                }
                             }
                             return Err(format!(
                                 "the device's own compiler could not build `{}`: {error}",

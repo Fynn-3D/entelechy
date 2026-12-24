@@ -660,7 +660,7 @@ impl<'a> IntervalInterp<'a> {
                 });
                 if any_zero {
                     let bi = b.as_interval();
-                    self.div_zero_risks.push(format!(
+                    self.record_div_zero_risk(format!(
                         "{id}: divisor interval [{}, {}] contains 0",
                         bi.lo, bi.hi
                     ));
@@ -872,8 +872,7 @@ impl<'a> IntervalInterp<'a> {
                     }
                 });
                 if neg_risk {
-                    self.domain_faults
-                        .push(format!("{id}: sqrt operand may be negative"));
+                    self.record_domain_fault(format!("{id}: sqrt operand may be negative"));
                 }
                 res
             }
@@ -902,8 +901,7 @@ impl<'a> IntervalInterp<'a> {
                     }
                 });
                 if dom_risk {
-                    self.domain_faults
-                        .push(format!("{id}: log operand may be <= 0"));
+                    self.record_domain_fault(format!("{id}: log operand may be <= 0"));
                 }
                 res
             }
@@ -920,8 +918,9 @@ impl<'a> IntervalInterp<'a> {
                     }
                 });
                 if dom_risk {
-                    self.domain_faults
-                        .push(format!("{id}: inverse trig operand may exceed [-1, 1]"));
+                    self.record_domain_fault(format!(
+                        "{id}: inverse trig operand may exceed [-1, 1]"
+                    ));
                 }
                 res
             }
@@ -1009,8 +1008,7 @@ impl<'a> IntervalInterp<'a> {
                 self.div_sites_checked += 1;
                 let bs = b.as_scalar();
                 if bs.iv.contains_zero() && !bs.nonzero && bs.min_abs == 0.0 {
-                    self.div_zero_risks
-                        .push(format!("{id}: unsigned divisor may be 0"));
+                    self.record_div_zero_risk(format!("{id}: unsigned divisor may be 0"));
                 }
                 self.abstract_of_type(ty, Interval::non_negative())
             }
@@ -1019,6 +1017,18 @@ impl<'a> IntervalInterp<'a> {
                 [x],
             ) => x.clone(),
             _ => self.abstract_of_type(ty, Interval::any_finite()),
+        }
+    }
+
+    fn record_div_zero_risk(&mut self, msg: String) {
+        if !self.div_zero_risks.contains(&msg) {
+            self.div_zero_risks.push(msg);
+        }
+    }
+
+    fn record_domain_fault(&mut self, msg: String) {
+        if !self.domain_faults.contains(&msg) {
+            self.domain_faults.push(msg);
         }
     }
 }

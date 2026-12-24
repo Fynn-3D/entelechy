@@ -294,6 +294,8 @@ impl Emitter<'_> {
                     BinaryOp::Shl => format!("int(uint({}) << (uint({}) & 31u))", v(a), v(b)),
                     BinaryOp::Shr => format!("({} >> int(uint({}) & 31u))", v(a), v(b)),
                     BinaryOp::Ushr => format!("int(uint({}) >> (uint({}) & 31u))", v(a), v(b)),
+                    BinaryOp::And => format!("all(bvec2({}, {}))", v(a), v(b)),
+                    BinaryOp::Or => format!("any(bvec2({}, {}))", v(a), v(b)),
                     BinaryOp::Less
                     | BinaryOp::LessEqual
                     | BinaryOp::Greater
@@ -301,7 +303,7 @@ impl Emitter<'_> {
                         if self.type_of(*a) == Type::Float =>
                     {
                         format!(
-                            "(!is_nan({0}) && !is_nan({1}) && ({0} {symbol} {1}))",
+                            "all(bvec3(!is_nan({0}), !is_nan({1}), {0} {symbol} {1}))",
                             v(a),
                             v(b)
                         )
@@ -365,7 +367,7 @@ impl Emitter<'_> {
             } if speculable(then) && speculable(otherwise) && selectable(*ty) => {
                 let chosen = self.block(then, depth);
                 let other = self.block(otherwise, depth);
-                format!("({} ? {chosen} : {other})", v(condition))
+                select_expr(*ty, &v(condition), &chosen, &other)
             }
             Op::If {
                 condition,
@@ -410,6 +412,31 @@ impl Emitter<'_> {
                 otherwise,
             } => {
                 self.line(depth, &format!("{ty_name} v{};", id.0));
+                if arms.iter().any(|(values, _)| values.len() > 8) {
+                    let s = v(scrutinee);
+                    let mut first = true;
+                    for (values, block) in arms {
+                        if values.is_empty() {
+                            continue;
+                        }
+                        let cond = match_range_cond(&s, values);
+                        let head = if first { "if" } else { "} else if" };
+                        first = false;
+                        self.line(depth, &format!("{head} ({cond}) {{"));
+                        let result = self.block(block, depth + 1);
+                        self.line(depth + 1, &format!("v{} = {result};", id.0));
+                    }
+                    if first {
+                        let result = self.block(otherwise, depth);
+                        self.line(depth, &format!("v{} = {result};", id.0));
+                    } else {
+                        self.line(depth, "} else {");
+                        let result = self.block(otherwise, depth + 1);
+                        self.line(depth + 1, &format!("v{} = {result};", id.0));
+                        self.line(depth, "}");
+                    }
+                    return;
+                }
                 self.line(depth, &format!("switch ({}) {{", v(scrutinee)));
                 for (values, block) in arms {
                     for &val in &values[..values.len().saturating_sub(1)] {
@@ -440,7 +467,11 @@ impl Emitter<'_> {
             } => {
                 self.line(depth, &format!("{ty_name} v{} = {};", id.0, v(init)));
                 let limit = match bound {
-                    Some(bound) => format!("clamp({}, 0, {count})", v(bound)),
+                    Some(bound) => format!(
+                        "clamp({}, 0, {count} * int({OPAQUE_ONE_EXPR}))",
+                        v(bound)
+                    ),
+                    None if *count >= 2 => format!("({count} * int({OPAQUE_ONE_EXPR}))"),
                     None => format!("{count}"),
                 };
                 if self.module.accounted() {
@@ -471,10 +502,15 @@ impl Emitter<'_> {
             }
             Op::Each { count, body } => {
                 self.line(depth, &format!("{ty_name} v{};", id.0));
+                let limit = if *count >= 2 {
+                    format!("({count} * int({OPAQUE_ONE_EXPR}))")
+                } else {
+                    format!("{count}")
+                };
                 self.line(
                     depth,
                     &format!(
-                        "for (int it{0} = 0; it{0} < {count}; it{0} = it{0} + 1) {{",
+                        "for (int it{0} = 0; it{0} < {limit}; it{0} = it{0} + 1) {{",
                         id.0
                     ),
                 );
@@ -787,4 +823,57 @@ fn case_int(v: i32) -> String {
     } else {
         format!("{v}")
     }
+}
+
+/// Branchless GLSL ES 3.00 select for speculable scalar and vector `Op::If`
+/// expressions, avoiding CFG diamonds that explode ANGLE/SwiftShader compiles.
+fn select_expr(ty: Type, cond: &str, chosen: &str, other: &str) -> String {
+    match ty {
+        Type::Float => format!("mix({other}, {chosen}, {cond})"),
+        Type::Vec2 => format!("mix({other}, {chosen}, bvec2({cond}))"),
+        Type::Vec3 => format!("mix({other}, {chosen}, bvec3({cond}))"),
+        Type::Vec4 => format!("mix({other}, {chosen}, bvec4({cond}))"),
+        Type::Int => format!("sel_i32({cond}, {chosen}, {other})"),
+        Type::IVec2 => format!("sel_ivec2({cond}, {chosen}, {other})"),
+        Type::IVec3 => format!("sel_ivec3({cond}, {chosen}, {other})"),
+        Type::IVec4 => format!("sel_ivec4({cond}, {chosen}, {other})"),
+        Type::Bool => format!(
+            "any(bvec2(all(bvec2({cond}, {chosen})), all(bvec2(!{cond}, {other}))))"
+        ),
+        _ => format!("({cond} ? {chosen} : {other})"),
+    }
+}
+
+/// Compresses an `Op::Match` arm's integer values into contiguous inclusive
+/// range checks (`lo..=hi`) so wide character/code ranges do not emit dozens
+/// of fallthrough `case` labels.
+fn match_range_cond(scrutinee: &str, values: &[i32]) -> String {
+    let mut sorted: Vec<i32> = values.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut runs: Vec<(i32, i32)> = Vec::new();
+    for v in sorted {
+        if let Some((_, hi)) = runs.last_mut()
+            && i64::from(v) == i64::from(*hi) + 1
+        {
+            *hi = v;
+        } else {
+            runs.push((v, v));
+        }
+    }
+    let mut iter = runs.into_iter().map(|(lo, hi)| {
+        if lo == hi {
+            format!("({scrutinee} == {})", case_int(lo))
+        } else {
+            format!(
+                "all(bvec2({scrutinee} >= {}, {scrutinee} <= {}))",
+                case_int(lo),
+                case_int(hi)
+            )
+        }
+    });
+    let Some(first) = iter.next() else {
+        return "false".to_owned();
+    };
+    iter.fold(first, |acc, next| format!("any(bvec2({acc}, {next}))"))
 }

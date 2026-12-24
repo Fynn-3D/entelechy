@@ -1009,82 +1009,31 @@ impl Session {
 
     /// Whether the loaded scene requires a real compute GPU (`wgpu`) to run
     /// interactively without locking up a single-threaded browser main thread:
-    /// true for 3D worlds using `Volume` fields, `Group` workgroups, heavy
-    /// raymarching/SDF Kernels, or large multi-pass hardware rasterization.
+    /// true for 3D worlds using `Volume` fields, `Group` workgroups, hardware
+    /// ray tracing (`native.trace`), heavy parallel shaders over large domains,
+    /// or large multi-pass hardware rasterization.
     pub fn needs_compute_gpu(&self) -> bool {
         match &self.backing {
             #[cfg(feature = "documents")]
             Backing::Documents(_) => {}
-            Backing::Bundled(b) if b.needs_compute_gpu => return true,
+            Backing::Bundled(b) if b.graph.is_none() || self.pins.is_empty() => {
+                return b.needs_compute_gpu;
+            }
             Backing::Bundled(_) => {}
         }
         let Some(graph) = self.graph() else {
             return false;
         };
         let handles = self.backing.handles();
-        let output_seeds = graph.outputs.iter().filter_map(|(_, source)| match source {
-            entelechy_graph::Source::Node { node, .. } => Some(node.clone()),
-            entelechy_graph::Source::External(_) => None,
-        });
-        let fallback_seeds = graph
-            .fallbacks
-            .iter()
-            .filter(|(name, _)| !handles.contains_key(name))
-            .filter_map(|(_, source)| match source {
-                entelechy_graph::Source::Node { node, .. } => Some(node.clone()),
-                entelechy_graph::Source::External(_) => None,
-            });
-        let reached = graph.read_through(
-            self.pins
-                .iter()
-                .cloned()
-                .chain(output_seeds)
-                .chain(fallback_seeds),
-        );
-        let mut seen_kernels = BTreeSet::new();
-        let mut has_native_raster = false;
-        let mut has_non_map = false;
-        let mut sum_typical = 0u64;
-        for node in &graph.nodes {
-            if !reached.contains(&node.id) {
-                continue;
-            }
-            let Some(version) = self.runtime.kernel(&node.kernel) else {
-                continue;
-            };
-            if version.native().is_some() {
-                has_native_raster = true;
-                continue;
-            }
-            let manifest = version.manifest();
-            if matches!(manifest.mode, entelechy_ir::Mode::Group { .. }) {
-                return true;
-            }
-            if !matches!(
-                manifest.mode,
-                entelechy_ir::Mode::Map | entelechy_ir::Mode::Scan
-            ) {
-                has_non_map = true;
-            }
-            if manifest
-                .inputs
-                .iter()
-                .chain(&manifest.outputs)
-                .any(|port| port.shape() == entelechy_abi::Shape::Volume)
-            {
-                return true;
-            }
-            if seen_kernels.insert(version.id().clone())
-                && let Some(module) = version.module()
-            {
-                let typ = module.typical_work();
-                if typ > 6_000 {
-                    return true;
-                }
-                sum_typical = sum_typical.saturating_add(typ);
-            }
-        }
-        sum_typical > 20_000 || (has_native_raster && (reached.len() > 24 || has_non_map))
+        let overrides = self.backing.params();
+        graph_needs_compute_gpu(
+            graph,
+            &self.pins,
+            handles,
+            self.runtime.host(),
+            overrides,
+            |id| self.runtime.kernel(id).map(GateKernel::Version),
+        )
     }
 
     /// Shows what only shows from the processor while the device's
@@ -2739,3 +2688,319 @@ fn shown_kernels<'a>(
         .map(|(id, _)| id.clone())
         .collect()
 }
+
+/// Kernel reference seen by [`graph_needs_compute_gpu`]: either a published
+/// runtime [`entelechy_kernel::KernelVersion`] or a pre-publish bundled module
+/// / native op.
+pub(super) enum GateKernel<'a> {
+    Native(entelechy_kernel::NativeOp),
+    Borrowed(&'a entelechy_ir::Validated),
+    Version(Arc<entelechy_kernel::KernelVersion>),
+}
+
+impl GateKernel<'_> {
+    fn native(&self) -> Option<entelechy_kernel::NativeOp> {
+        match self {
+            Self::Native(op) => Some(*op),
+            Self::Borrowed(_) => None,
+            Self::Version(v) => v.native(),
+        }
+    }
+
+    fn module(&self) -> Option<&entelechy_ir::Validated> {
+        match self {
+            Self::Native(_) => None,
+            Self::Borrowed(m) => Some(m),
+            Self::Version(v) => v.module(),
+        }
+    }
+}
+
+/// Conservative reference viewport (`960 x 540`) used when estimating the
+/// domain of `window()`-sized shaders before a window opens.
+const GATE_REF_WINDOW: [f32; 2] = [960.0, 540.0];
+const GATE_FALLBACK_GRID_ELEMENTS: u64 = 960 * 540;
+const GATE_FALLBACK_ROWS_ELEMENTS: u64 = 4_096;
+/// Summed per-element work threshold across distinct large-domain parallel
+/// kernels before classifying a multi-pass scene as requiring a compute GPU.
+const GATE_SUM_TYPICAL_LIMIT: u64 = 20_000;
+/// Summed total element-operations across those same large-domain parallel
+/// kernels, preventing small serial/control kernels from triggering the gate.
+const GATE_SUM_PARALLEL_WORK_LIMIT: u64 = 64_000_000;
+/// Single-kernel per-element work threshold for large-domain parallel shaders.
+const GATE_SINGLE_TYPICAL_LIMIT: u64 = 6_000;
+
+struct GateEnv<'a> {
+    graph: &'a Graph,
+    domains: BTreeMap<entelechy_graph::NodeId, entelechy_abi::Domain>,
+    handles: &'a BTreeMap<String, Handle>,
+    host: &'a entelechy_kernel::Host,
+    overrides: &'a BTreeMap<String, Value>,
+}
+
+impl GateEnv<'_> {
+    fn source_domain(
+        &self,
+        source: &entelechy_graph::Source,
+        depth: usize,
+    ) -> Option<entelechy_abi::Domain> {
+        if depth > 16 {
+            return None;
+        }
+        match source {
+            entelechy_graph::Source::Node { node, .. } => self.domains.get(node).copied(),
+            entelechy_graph::Source::External(name) => {
+                if let Some(&handle) = self.handles.get(name) {
+                    self.host.domain(handle).ok()
+                } else if let Some((_, fb)) = self.graph.fallbacks.iter().find(|(n, _)| n == name) {
+                    self.source_domain(fb, depth + 1)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    fn binding_domain(&self, binding: &entelechy_graph::Binding) -> Option<entelechy_abi::Domain> {
+        match binding {
+            entelechy_graph::Binding::Now(source) => self.source_domain(source, 0),
+            entelechy_graph::Binding::Previous {
+                initial, source, ..
+            } => self
+                .source_domain(initial, 0)
+                .or_else(|| self.source_domain(source, 0)),
+        }
+    }
+
+    fn resolve_spec(
+        &self,
+        spec: &entelechy_graph::DomainSpec,
+        node: &entelechy_graph::Node,
+        manifest: Option<&entelechy_ir::Manifest>,
+    ) -> Option<entelechy_abi::Domain> {
+        match spec {
+            entelechy_graph::DomainSpec::Literal(domain) => Some(*domain),
+            entelechy_graph::DomainSpec::Expr(expr) => {
+                let port = |name: &str| node.inputs.get(name).and_then(|b| self.binding_domain(b));
+                let graph_param = |name: &str| {
+                    self.overrides.get(name).cloned().or_else(|| {
+                        self.graph
+                            .params
+                            .iter()
+                            .find(|p| p.name == name)
+                            .map(|p| p.default.clone())
+                    })
+                };
+                let param = |name: &str| match node.params.get(name) {
+                    Some(entelechy_graph::ParamValue::Literal(v)) => Some(v.clone()),
+                    Some(entelechy_graph::ParamValue::Graph(g)) => graph_param(g),
+                    None => graph_param(name).or_else(|| {
+                        manifest.and_then(|m| {
+                            m.params
+                                .iter()
+                                .find(|p| p.name == name)
+                                .map(|p| p.default.clone())
+                        })
+                    }),
+                };
+                let context = |name: &str| match name {
+                    "window" => Some(Value::Vec2(GATE_REF_WINDOW)),
+                    "scale" => Some(Value::Float(1.0)),
+                    _ => None,
+                };
+                let element = |_: &str, _: u32| None;
+                if let Ok(resolved) = expr.resolve(&port, &param, &context, &element) {
+                    return Some(resolved);
+                }
+                // Fall back to the static upper clamp of an indirect rows expression
+                // when the runtime `value(...)` count is unknown before Frame 1.
+                expr.indirect_rows_spec()
+                    .and_then(|indirect| indirect.max_expr)
+                    .and_then(|max_expr| max_expr.resolve(&port, &param, &context, &element).ok())
+            }
+        }
+    }
+}
+
+fn gate_fallback_elements(shape: Option<entelechy_abi::Shape>) -> u64 {
+    match shape {
+        Some(entelechy_abi::Shape::Grid) => GATE_FALLBACK_GRID_ELEMENTS,
+        Some(entelechy_abi::Shape::Rows) => GATE_FALLBACK_ROWS_ELEMENTS,
+        Some(entelechy_abi::Shape::Volume) => 64 * 64 * 64,
+        None => 1,
+    }
+}
+
+/// Single-owner compute-GPU gate shared by live document sessions and bundled
+/// `.entc` sessions: classifies whether the reached subgraph needs a compute
+/// GPU (`wgpu`) based on hardware ray tracing, `Volume` fields, `Group`
+/// workgroups, large multi-pass native rasterization, or heavy parallel shader
+/// work scaled by each node's resolved domain extent.
+pub(super) fn graph_needs_compute_gpu<'a>(
+    graph: &Graph,
+    pins: &[entelechy_graph::NodeId],
+    handles: &BTreeMap<String, Handle>,
+    host: &entelechy_kernel::Host,
+    overrides: &BTreeMap<String, Value>,
+    resolve: impl Fn(&KernelId) -> Option<GateKernel<'a>>,
+) -> bool {
+    let output_seeds = graph.outputs.iter().filter_map(|(_, source)| match source {
+        entelechy_graph::Source::Node { node, .. } => Some(node.clone()),
+        entelechy_graph::Source::External(_) => None,
+    });
+    let fallback_seeds = graph
+        .fallbacks
+        .iter()
+        .filter(|(name, _)| !handles.contains_key(name))
+        .filter_map(|(_, source)| match source {
+            entelechy_graph::Source::Node { node, .. } => Some(node.clone()),
+            entelechy_graph::Source::External(_) => None,
+        });
+    let reached = graph.read_through(
+        pins.iter()
+            .cloned()
+            .chain(output_seeds)
+            .chain(fallback_seeds),
+    );
+    let order = graph
+        .order()
+        .unwrap_or_else(|_| (0..graph.nodes.len()).collect());
+
+    let mut env = GateEnv {
+        graph,
+        domains: BTreeMap::new(),
+        handles,
+        host,
+        overrides,
+    };
+    let mut parallel_kernels: BTreeMap<KernelId, (u64, u64)> = BTreeMap::new();
+    let mut has_native_raster = false;
+    let mut has_non_map = false;
+
+    for at in order {
+        let node = &graph.nodes[at];
+        if !reached.contains(&node.id) {
+            continue;
+        }
+        let Some(kernel) = resolve(&node.kernel) else {
+            continue;
+        };
+        if let Some(op) = kernel.native() {
+            if matches!(
+                op,
+                entelechy_kernel::NativeOp::Trace | entelechy_kernel::NativeOp::TraceInstances
+            ) {
+                return true;
+            }
+            has_native_raster = true;
+            let native_domain = node
+                .domain
+                .as_ref()
+                .and_then(|spec| env.resolve_spec(spec, node, None))
+                .or_else(|| {
+                    ["canvas", "surface"]
+                        .into_iter()
+                        .find_map(|port| node.inputs.get(port))
+                        .and_then(|b| env.binding_domain(b))
+                });
+            if let Some(d) = native_domain {
+                env.domains.insert(node.id.clone(), d);
+            }
+            continue;
+        }
+        let Some(module) = kernel.module() else {
+            continue;
+        };
+        let manifest = &module.manifest;
+        if matches!(manifest.mode, entelechy_ir::Mode::Group { .. }) {
+            return true;
+        }
+        if !matches!(
+            manifest.mode,
+            entelechy_ir::Mode::Map | entelechy_ir::Mode::Scan
+        ) {
+            has_non_map = true;
+        }
+        if manifest
+            .inputs
+            .iter()
+            .chain(&manifest.outputs)
+            .any(|port| port.shape() == entelechy_abi::Shape::Volume)
+        {
+            return true;
+        }
+
+        let first_input_domain = manifest
+            .inputs
+            .first()
+            .and_then(|p| node.inputs.get(&p.name))
+            .or_else(|| node.inputs.values().next())
+            .and_then(|b| env.binding_domain(b));
+
+        let output_domain = match manifest.mode {
+            entelechy_ir::Mode::Reduce => Some(entelechy_abi::Domain::Rows(1)),
+            entelechy_ir::Mode::Scatter { base, .. } => node
+                .domain
+                .as_ref()
+                .and_then(|spec| env.resolve_spec(spec, node, Some(manifest)))
+                .or_else(|| {
+                    manifest
+                        .inputs
+                        .get(base as usize)
+                        .and_then(|p| node.inputs.get(&p.name))
+                        .and_then(|b| env.binding_domain(b))
+                }),
+            _ => node
+                .domain
+                .as_ref()
+                .and_then(|spec| env.resolve_spec(spec, node, Some(manifest)))
+                .or(first_input_domain),
+        };
+        if let Some(d) = output_domain {
+            env.domains.insert(node.id.clone(), d);
+        }
+
+        let run_elements = match manifest.mode {
+            entelechy_ir::Mode::Reduce | entelechy_ir::Mode::Scatter { .. } => first_input_domain
+                .map(|d| d.count() as u64)
+                .unwrap_or_else(|| {
+                    gate_fallback_elements(manifest.inputs.first().map(|p| p.shape()))
+                }),
+            _ => output_domain.map(|d| d.count() as u64).unwrap_or_else(|| {
+                gate_fallback_elements(
+                    manifest
+                        .outputs
+                        .first()
+                        .or_else(|| manifest.inputs.first())
+                        .map(|p| p.shape()),
+                )
+            }),
+        };
+
+        let typ = module.typical_work();
+        let node_work = run_elements.saturating_mul(typ);
+        if run_elements > entelechy_kernel::FEW_ELEMENTS
+            && typ > GATE_SINGLE_TYPICAL_LIMIT
+            && node_work > entelechy_kernel::HOST_BOUND_WORK
+        {
+            return true;
+        }
+        let entry = parallel_kernels
+            .entry(manifest.id.clone())
+            .or_insert((typ, 0u64));
+        entry.1 = entry.1.max(run_elements);
+    }
+
+    let mut sum_typical = 0u64;
+    let mut sum_parallel_work = 0u64;
+    for (typ, max_elements) in parallel_kernels.values().copied() {
+        let work = max_elements.saturating_mul(typ);
+        if max_elements > entelechy_kernel::FEW_ELEMENTS && work > entelechy_kernel::DEFAULT_SMALL {
+            sum_typical = sum_typical.saturating_add(typ);
+            sum_parallel_work = sum_parallel_work.saturating_add(work);
+        }
+    }
+    (sum_typical > GATE_SUM_TYPICAL_LIMIT && sum_parallel_work > GATE_SUM_PARALLEL_WORK_LIMIT)
+        || (has_native_raster && (reached.len() > 24 || has_non_map))
+}
+

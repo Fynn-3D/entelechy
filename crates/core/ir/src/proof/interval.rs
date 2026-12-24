@@ -293,8 +293,29 @@ impl Interval {
     }
 
     pub(super) fn square(self) -> Self {
-        if self.may_be_nan || self.may_be_inf {
+        if self.may_be_nan {
             return Self::top();
+        }
+        if self.may_be_inf {
+            let eff_lo = self.eff_lo();
+            let eff_hi = self.eff_hi();
+            let lo = if eff_lo <= 0.0 && eff_hi >= 0.0 {
+                0.0
+            } else {
+                let m = eff_lo.abs().min(eff_hi.abs());
+                let sq = m * m;
+                if sq.is_finite() {
+                    sq
+                } else {
+                    f32::MAX as f64
+                }
+            };
+            return Self {
+                lo,
+                hi: f64::INFINITY,
+                may_be_nan: false,
+                may_be_inf: true,
+            };
         }
         let a = self.lo.abs();
         let b = self.hi.abs();
@@ -319,15 +340,31 @@ impl Interval {
         if other.contains_zero() {
             return (Self::top(), false);
         }
-        if self.may_be_nan || other.may_be_nan || other.may_be_inf {
+        if self.may_be_nan || other.may_be_nan {
             return (Self::top(), true);
         }
-        let r_lo = 1.0 / other.hi;
-        let r_hi = 1.0 / other.lo;
+        let (r_lo, r_hi) = if other.may_be_inf {
+            if self.may_be_inf {
+                // `±Inf / ±Inf` produces NaN in IEEE-754.
+                return (Self::top(), true);
+            }
+            if other.lo > 0.0 {
+                (0.0, 1.0 / other.lo)
+            } else {
+                (1.0 / other.hi, 0.0)
+            }
+        } else {
+            (1.0 / other.hi, 1.0 / other.lo)
+        };
         if !r_lo.is_finite() || !r_hi.is_finite() {
             return (Self::top(), true);
         }
-        let recip = Interval::range(r_lo, r_hi);
+        let recip = Self {
+            lo: r_lo,
+            hi: r_hi,
+            may_be_nan: false,
+            may_be_inf: Self::exceeds_f32(r_lo) || Self::exceeds_f32(r_hi),
+        };
         (self.mul(recip), true)
     }
 
@@ -577,7 +614,7 @@ impl AbsScalar {
                     Self::from_interval(Interval {
                         lo: f64::NEG_INFINITY,
                         hi: f64::INFINITY,
-                        may_be_nan: self.iv.may_be_nan,
+                        may_be_nan: self.iv.may_be_nan || (self.iv.may_be_inf && other.iv.may_be_inf),
                         may_be_inf: true,
                     }),
                     true,
@@ -591,7 +628,7 @@ impl AbsScalar {
                 Self::from_interval(Interval {
                     lo: f64::NEG_INFINITY,
                     hi: f64::INFINITY,
-                    may_be_nan: self.iv.may_be_nan,
+                    may_be_nan: self.iv.may_be_nan || (self.iv.may_be_inf && other.iv.may_be_inf),
                     may_be_inf: true,
                 }),
                 true,

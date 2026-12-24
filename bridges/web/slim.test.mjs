@@ -280,4 +280,24 @@ assert.deepEqual(events, [
   ["btn", 0, 0],
 ]);
 console.log("ok: web player disables touch panning and isolates primary touch drag");
+
+// 8. Verify WebGL2 bridge packed sampler uniform name and context-loss guards
+//    in both `entelechy.js` and `single.js`.
+for (const bridgeFile of ["entelechy.js", "single.js"]) {
+  const src = readFileSync(resolve(here, bridgeFile), "utf8");
+  assert(
+    src.includes('getUniformLocation(prog, "u_inputs_packed")'),
+    `${bridgeFile} must bind packed sampler uniform "u_inputs_packed"`,
+  );
+  assert(
+    !src.includes('getUniformLocation(prog, "u_packed")'),
+    `${bridgeFile} must not look up mismatched uniform name "u_packed"`,
+  );
+  assert(
+    src.includes("gl.isContextLost()") && src.includes("WebGL2 context was lost"),
+    `${bridgeFile} must guard WebGL2 host operations against silent context loss`,
+  );
+}
+console.log("ok: webgl2 host binds u_inputs_packed and guards context loss");
 console.log("RESULT: ok");
+

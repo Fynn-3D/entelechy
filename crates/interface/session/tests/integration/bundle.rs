@@ -757,3 +757,156 @@ fn bundle_decodes_deep_else_if_dispatch_chain() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn compute_gpu_gate_scales_with_domain_and_matches_between_docs_and_bundle() {
+    let check_scene = |tag: &str, source: &str, expected_gate: bool| {
+        let dir = std::env::temp_dir().join(format!(
+            "entelechy-gpu-gate-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let scene_path = dir.join("scene.esn");
+        std::fs::write(&scene_path, source).unwrap();
+
+        let built = Session::build("cpu", Limits::default(), Wait::blocking()).unwrap();
+        let mut doc_session = Session::open_with(&scene_path, None, built.runtime);
+        let events = doc_session.sync();
+        assert!(
+            doc_session.graph().is_some(),
+            "{tag}: scene failed to load: {events:?}"
+        );
+        assert_eq!(
+            doc_session.needs_compute_gpu(),
+            expected_gate,
+            "{tag}: live document session gate mismatch"
+        );
+
+        let bundle = doc_session
+            .bundle_with_fonts(|_, _, _| unreachable!("no fonts"))
+            .unwrap();
+        let decoded = Bundle::decode(&bundle.encode()).unwrap();
+        let bundled =
+            Session::open_bundle(decoded, "cpu", Limits::default(), Wait::blocking(), true)
+                .unwrap()
+                .session;
+        assert_eq!(
+            bundled.needs_compute_gpu(),
+            expected_gate,
+            "{tag}: bundled session gate mismatch (before turns finish)"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    };
+
+    // 1. Small-domain (`domain = 1`) logic kernel with `loop 800` (`typical_work > 6_000`)
+    //    always runs on CPU (`<= FEW_ELEMENTS`) and must NOT demand a compute GPU.
+    check_scene(
+        "small-domain-loop",
+        r#"
+kernel g.logic@1 {
+    requires { field.write; }
+    output result: Rows<Float>;
+    compute {
+        let acc = loop 800 with s = 0.0 {
+            let x = float(index()) * 0.125;
+            let a = sin(x) + cos(x);
+            let b = a * a + 1.0;
+            let c = b * 0.5 + x * 0.25;
+            return s + c;
+        };
+        return acc;
+    }
+}
+node logic: g.logic@1 { domain = 1; }
+output result <- logic.result;
+"#,
+        false,
+    );
+
+    // 2. The exact same heavy kernel over a large 2D grid (`256 x 256`) MUST demand a compute GPU.
+    check_scene(
+        "large-grid-heavy-shader",
+        r#"
+kernel g.march@1 {
+    requires { field.write; }
+    output result: Grid<Float>;
+    compute {
+        let acc = loop 800 with s = 0.0 {
+            let x = float(index()) * 0.125;
+            let a = sin(x) + cos(x);
+            let b = a * a + 1.0;
+            let c = b * 0.5 + x * 0.25;
+            return s + c;
+        };
+        return acc;
+    }
+}
+node march: g.march@1 { domain = vec2(256, 256); }
+output result <- march.result;
+"#,
+        true,
+    );
+
+    // 3. `Group` workgroup kernel MUST demand a compute GPU.
+    check_scene(
+        "group-workgroup",
+        r#"
+kernel g.grp@1 {
+    requires { field.write; }
+    output result: Rows<Float>;
+    group 64 { return float(lane()); }
+}
+node grp: g.grp@1 { domain = 64; }
+output result <- grp.result;
+"#,
+        true,
+    );
+
+    // 4. `Volume` field kernel MUST demand a compute GPU.
+    check_scene(
+        "volume-field",
+        r#"
+kernel g.vol@1 {
+    requires { field.write; }
+    output result: Volume<Float>;
+    compute { return 1.0; }
+}
+node vol: g.vol@1 { domain = vec3(8, 8, 8); }
+output result <- vol.result;
+"#,
+        true,
+    );
+
+    // 5. `native.trace@1` ray tracing MUST demand a compute GPU in BOTH documents and bundles.
+    check_scene(
+        "native-trace",
+        r#"
+struct Ray { origin: Vec3; tmin: Float; dir: Vec3; tmax: Float; }
+struct Triangle { a: Int; b: Int; c: Int; }
+
+kernel g.rays@1 {
+    requires { field.write; }
+    output result: Grid<Ray>;
+    compute { return Ray { origin: vec3(0.0, 0.0, -2.0), tmin: 0.001, dir: vec3(0.0, 0.0, 1.0), tmax: 100.0 }; }
+}
+kernel g.verts@1 {
+    requires { field.write; }
+    output result: Rows<Vec3>;
+    compute { return vec3(float(element()), 0.0, 0.0); }
+}
+kernel g.tris@1 {
+    requires { field.write; }
+    output result: Rows<Triangle>;
+    compute { return Triangle { a: 0, b: 1, c: 2 }; }
+}
+node rays: g.rays@1 { domain = vec2(16, 16); }
+node verts: g.verts@1 { domain = 3; }
+node tris: g.tris@1 { domain = 1; }
+node hits: native.trace@1 { rays <- rays.result; vertices <- verts.result; triangles <- tris.result; }
+output result <- hits.hits;
+"#,
+        true,
+    );
+}
+

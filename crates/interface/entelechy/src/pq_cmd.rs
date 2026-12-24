@@ -489,12 +489,16 @@ pub fn verify(args: &[String]) -> Result<(), String> {
                 .proofs
                 .iter()
                 .map(|p| {
-                    serde_json::json!({
+                    let mut entry = serde_json::json!({
                         "kernel_id": p.kernel_id,
                         "kind": p.kind,
                         "summary": p.summary,
                         "digest": encode_hex(&p.digest),
-                    })
+                    });
+                    if let Some(detail) = proof_unknown_detail(&verified.bundle.modules, p) {
+                        entry["detail"] = serde_json::Value::String(detail);
+                    }
+                    entry
                 })
                 .collect();
             let packages_json: Vec<serde_json::Value> = t
@@ -560,6 +564,9 @@ pub fn verify(args: &[String]) -> Result<(), String> {
                 println!("proofs:       {}", t.proofs.len());
                 for p in &t.proofs {
                     println!("  proof: {} [{}] {}", p.kernel_id, p.kind, p.summary);
+                    if let Some(detail) = proof_unknown_detail(&verified.bundle.modules, p) {
+                        println!("    note: {detail}");
+                    }
                 }
             }
             if !t.packages.is_empty() {
@@ -1306,6 +1313,44 @@ fn format_list(items: &[String]) -> String {
     }
 }
 
+/// Derives a concise, human-readable witness note for an IR capsule proof whose
+/// signed summary contains an `unknown` verdict, without changing the signed
+/// proof summary or digest.
+fn proof_unknown_detail(
+    modules: &[entelechy_ir::Module],
+    proof: &entelechy_session::capsule::CapsuleProof,
+) -> Option<String> {
+    use entelechy_ir::egraph::{ProofVerdict, SaturateLimits};
+    use entelechy_ir::proof::{ProofAssumptions, prove_module};
+
+    if proof.kind != entelechy_session::capsule::IR_PROOF_KIND || !proof.summary.contains("unknown")
+    {
+        return None;
+    }
+    let module = modules
+        .iter()
+        .find(|m| m.manifest.id.to_string() == proof.kernel_id)?;
+    let validated = entelechy_ir::validate(module.clone()).ok()?;
+    let cert = prove_module(
+        &validated,
+        &ProofAssumptions::default(),
+        &[],
+        SaturateLimits::default(),
+    );
+    let raw = match (&cert.no_div_zero, &cert.finite_output) {
+        (_, ProofVerdict::Unknown { reason }) if !reason.is_empty() => reason.clone(),
+        (ProofVerdict::Unknown { reason }, _) if !reason.is_empty() => reason.clone(),
+        _ => "proved by current verifier".to_owned(),
+    };
+    const MAX_NOTE_CHARS: usize = 240;
+    if raw.chars().count() > MAX_NOTE_CHARS {
+        let head: String = raw.chars().take(MAX_NOTE_CHARS.saturating_sub(3)).collect();
+        Some(format!("{head}..."))
+    } else {
+        Some(raw)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1456,4 +1501,79 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn verify_proof_unknown_detail_surfaces_deduplicated_witness_and_skips_proved() {
+        let base = std::env::temp_dir().join(format!(
+            "entelechy-verify-note-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let src_dir = base.join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let kp = PqKeyPair::generate(SuiteId::MlDsa65).unwrap();
+        std::fs::write(
+            src_dir.join("scene.esn"),
+            concat!(
+                "kernel vn.safe@1 {\n",
+                "    requires { field.write; }\n",
+                "    output out: Rows<Float>;\n",
+                "    compute { return 1.0; }\n",
+                "}\n",
+                "kernel vn.risky@1 {\n",
+                "    requires { field.read; field.write; }\n",
+                "    input src: Rows<Float>;\n",
+                "    param d: Float = 1.0;\n",
+                "    output out: Rows<Float>;\n",
+                "    compute { return at(src, 0) / d; }\n",
+                "}\n",
+                "node s: vn.safe@1 { domain = 1; }\n",
+                "node r: vn.risky@1 { src <- s.out; domain = 1; }\n",
+                "output main <- r.out;\n",
+            ),
+        )
+        .unwrap();
+
+        let built = Session::build("cpu", Limits::default(), Wait::blocking()).unwrap();
+        let mut session = Session::open_in(
+            Arc::new(entelechy_session::Disk::default()),
+            &src_dir.join("scene.esn"),
+            None,
+            built.runtime,
+        );
+        let _ = session.sync();
+        let capsule = session
+            .pack_capsule(Some("Verify Note Test"), None, true, true, Vec::new(), &kp)
+            .unwrap();
+        let verified = Capsule::verify(&capsule.encode()).unwrap();
+
+        let safe = verified
+            .trust
+            .proofs
+            .iter()
+            .find(|p| p.kernel_id == "vn.safe@1")
+            .expect("safe proof");
+        assert!(
+            proof_unknown_detail(&verified.bundle.modules, safe).is_none(),
+            "proved kernel must not emit unknown note"
+        );
+
+        let risky = verified
+            .trust
+            .proofs
+            .iter()
+            .find(|p| p.kernel_id == "vn.risky@1")
+            .expect("risky proof");
+        let detail = proof_unknown_detail(&verified.bundle.modules, risky)
+            .expect("unknown proof must emit diagnostic note");
+        assert!(
+            detail.contains("divisor interval"),
+            "expected divisor interval witness in verify note, got: {detail}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
+

@@ -2259,3 +2259,237 @@ fn additive_and_int_loops_preserve_soundness_and_tight_bounds() {
         "nonlinear wrapping Int loop must stay finite within i32 range: {int_clean_cert:?}"
     );
 }
+
+#[test]
+fn square_and_div_on_inf_and_diagnostic_deduplication() {
+    use super::interval::Interval;
+
+    // 1. `square()` on non-NaN `[-inf, +inf]` is always `>= 0` and never NaN.
+    let inf_all = Interval {
+        lo: f64::NEG_INFINITY,
+        hi: f64::INFINITY,
+        may_be_nan: false,
+        may_be_inf: true,
+    };
+    let sq = inf_all.square();
+    assert!(!sq.may_be_nan, "x*x for non-NaN ±inf must not be NaN: {sq:?}");
+    assert!(sq.may_be_inf && sq.lo == 0.0 && sq.hi.is_infinite(), "{sq:?}");
+
+    let inf_pos = Interval {
+        lo: 3.0,
+        hi: f64::INFINITY,
+        may_be_nan: false,
+        may_be_inf: true,
+    };
+    let sq_pos = inf_pos.square();
+    assert!(!sq_pos.may_be_nan && sq_pos.lo == 9.0 && sq_pos.hi.is_infinite(), "{sq_pos:?}");
+
+    // 2. `div()` of a finite value by `[0.001, +inf]` is strictly finite and div-zero-free,
+    //    whereas `±inf / [0.001, +inf]` stays conservatively NaN (`inf / inf`).
+    let num = Interval::point(115.0);
+    let den = Interval {
+        lo: 0.001,
+        hi: f64::INFINITY,
+        may_be_nan: false,
+        may_be_inf: true,
+    };
+    let (q, safe) = num.div(den);
+    assert!(safe, "positive divisor [0.001, +inf] cannot be zero");
+    assert!(q.is_finite() && q.lo == 0.0 && (q.hi - 115_000.0).abs() < 1e-6, "{q:?}");
+
+    let (inf_q, inf_safe) = inf_pos.div(den);
+    assert!(inf_safe && inf_q.may_be_nan, "inf / inf must remain may_be_nan: {inf_q:?}");
+
+    // 3. End-to-end kernel: `x` widens to `±inf` via overflow, then `sqrt(max(x*x, 0.0001))`
+    //    and `115.0 / max(sqrt(...), 0.001)` must prove both `no_div_zero` AND `finite_output`!
+    let mut req = Capabilities::default();
+    req.insert(Capability::FieldWrite);
+    let golf_pattern = validate(Module {
+        manifest: Manifest {
+            id: "proof.inf_sq_div@1".parse::<KernelId>().unwrap(),
+            mode: Mode::Map,
+            requires: req,
+            inputs: vec![],
+            params: vec![Param {
+                name: "x".into(),
+                ty: Type::Float,
+                default: Value::Float(1.0),
+            }],
+            outputs: vec![Port {
+                name: "out".into(),
+                ty: PortType {
+                    element: Type::Float,
+                    shape: Shape::Rows,
+                    schema: Schema::new(vec![Scalar::Float]),
+                },
+            }],
+            memories: vec![],
+            budget: DEFAULT_BUDGET,
+        },
+        structs: vec![],
+        functions: vec![],
+        entry: Function {
+            name: "entry".into(),
+            args: vec![],
+            body: vec![
+                Instruction {
+                    id: ValueId(0),
+                    ty: Type::Float,
+                    op: Op::Param(0),
+                },
+                // `x * x` overflows unconstrained `[-1e18, 1e18]` to `[0, +inf]` (non-NaN).
+                Instruction {
+                    id: ValueId(1),
+                    ty: Type::Float,
+                    op: Op::Binary(BinaryOp::Mul, ValueId(0), ValueId(0)),
+                },
+                // Squaring a non-NaN `[0, +inf]` must STILL be `[0, +inf]` (non-NaN).
+                Instruction {
+                    id: ValueId(2),
+                    ty: Type::Float,
+                    op: Op::Binary(BinaryOp::Mul, ValueId(1), ValueId(1)),
+                },
+                Instruction {
+                    id: ValueId(3),
+                    ty: Type::Float,
+                    op: Op::Const(Value::Float(0.0001)),
+                },
+                Instruction {
+                    id: ValueId(4),
+                    ty: Type::Float,
+                    op: Op::Intrinsic(Intrinsic::Max, vec![ValueId(2), ValueId(3)]),
+                },
+                Instruction {
+                    id: ValueId(5),
+                    ty: Type::Float,
+                    op: Op::Intrinsic(Intrinsic::Sqrt, vec![ValueId(4)]),
+                },
+                Instruction {
+                    id: ValueId(6),
+                    ty: Type::Float,
+                    op: Op::Const(Value::Float(0.001)),
+                },
+                Instruction {
+                    id: ValueId(7),
+                    ty: Type::Float,
+                    op: Op::Intrinsic(Intrinsic::Max, vec![ValueId(5), ValueId(6)]),
+                },
+                Instruction {
+                    id: ValueId(8),
+                    ty: Type::Float,
+                    op: Op::Const(Value::Float(115.0)),
+                },
+                Instruction {
+                    id: ValueId(9),
+                    ty: Type::Float,
+                    op: Op::Binary(BinaryOp::Div, ValueId(8), ValueId(7)),
+                },
+            ],
+            results: vec![ValueId(9)],
+            bindings: vec![],
+        },
+        merge: None,
+        init: None,
+    })
+    .unwrap();
+    let golf_cert = prove_module(
+        &golf_pattern,
+        &ProofAssumptions::default(),
+        &[],
+        SaturateLimits::default(),
+    );
+    assert!(
+        golf_cert.no_div_zero.is_proved() && golf_cert.finite_output.is_proved(),
+        "finite / max(sqrt(max(x^4, 1e-4)), 1e-3) must prove div-zero-free and finite: {golf_cert:?}"
+    );
+
+    // 4. Loop executing an unguarded division 10 times must report the site ONCE, not 10x.
+    let loop_div = validate(Module {
+        manifest: Manifest {
+            id: "proof.dedup_div@1".parse::<KernelId>().unwrap(),
+            mode: Mode::Map,
+            requires: req,
+            inputs: vec![],
+            params: vec![Param {
+                name: "d".into(),
+                ty: Type::Float,
+                default: Value::Float(1.0),
+            }],
+            outputs: vec![Port {
+                name: "out".into(),
+                ty: PortType {
+                    element: Type::Float,
+                    shape: Shape::Rows,
+                    schema: Schema::new(vec![Scalar::Float]),
+                },
+            }],
+            memories: vec![],
+            budget: DEFAULT_BUDGET,
+        },
+        structs: vec![],
+        functions: vec![],
+        entry: Function {
+            name: "entry".into(),
+            args: vec![],
+            body: vec![
+                Instruction {
+                    id: ValueId(0),
+                    ty: Type::Float,
+                    op: Op::Param(0),
+                },
+                Instruction {
+                    id: ValueId(1),
+                    ty: Type::Float,
+                    op: Op::Const(Value::Float(1.0)),
+                },
+                Instruction {
+                    id: ValueId(2),
+                    ty: Type::Float,
+                    op: Op::Loop {
+                        count: 10,
+                        bound: None,
+                        init: ValueId(1),
+                        until: None,
+                        body: Block {
+                            body: vec![
+                                Instruction {
+                                    id: ValueId(3),
+                                    ty: Type::Float,
+                                    op: Op::Carried,
+                                },
+                                Instruction {
+                                    id: ValueId(4),
+                                    ty: Type::Float,
+                                    op: Op::Binary(BinaryOp::Div, ValueId(3), ValueId(0)),
+                                },
+                            ],
+                            result: ValueId(4),
+                        },
+                    },
+                },
+            ],
+            results: vec![ValueId(2)],
+            bindings: vec![],
+        },
+        merge: None,
+        init: None,
+    })
+    .unwrap();
+    let dedup_cert = prove_module(
+        &loop_div,
+        &ProofAssumptions::default(),
+        &[],
+        SaturateLimits::default(),
+    );
+    match &dedup_cert.no_div_zero {
+        ProofVerdict::Unknown { reason } => {
+            assert_eq!(
+                reason.matches("divisor interval").count(),
+                1,
+                "loop risk must be deduplicated to one entry: {reason}"
+            );
+        }
+        other => panic!("expected Unknown div-zero risk, got {other:?}"),
+    }
+}
+

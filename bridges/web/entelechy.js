@@ -1591,6 +1591,8 @@ void main() {
     gl.bindTexture(gl.TEXTURE_2D, null);
   }
 
+  const isLost = () => !gl || gl.isContextLost();
+
   return {
     open() {
       const desired = globalThis.entelechy_webgl_canvas || findCanvas("shown");
@@ -1689,7 +1691,9 @@ void main() {
     },
 
     createTexture(width, height) {
+      if (isLost()) return 0;
       const tex = makeRawTexture(width, height);
+      if (!tex || isLost()) return 0;
       const id = nextTexId++;
       textures.set(id, { tex, width, height });
       return id;
@@ -1699,17 +1703,20 @@ void main() {
       const entry = textures.get(id);
       if (!entry) return;
       textures.delete(id);
-      if (gl) gl.deleteTexture(entry.tex);
+      if (!isLost()) gl.deleteTexture(entry.tex);
     },
 
     uploadWords(id, startWord, words) {
+      if (isLost()) throw new Error("WebGL2 context was lost");
       const entry = textures.get(id);
       if (!entry) return;
       uploadInto(entry.tex, entry.width, startWord, words);
+      if (isLost()) throw new Error("WebGL2 context was lost");
     },
 
     copyWords(srcId, srcStartWord, dstId, dstStartWord, wordCount) {
       if (!wordCount) return;
+      if (isLost()) throw new Error("WebGL2 context was lost");
       const src = textures.get(srcId);
       const dst = textures.get(dstId);
       if (!src || !dst) return;
@@ -1729,28 +1736,40 @@ void main() {
         gl.framebufferTexture2D(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, null, 0);
         gl.framebufferTexture2D(gl.DRAW_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, null, 0);
         gl.bindFramebuffer(gl.FRAMEBUFFER, defaultFbo);
+        if (isLost()) throw new Error("WebGL2 context was lost");
         return;
       }
       const span = readSpanWords(src, srcStartWord >>> 0, wordCount >>> 0);
       uploadInto(dst.tex, dst.width, dstStartWord >>> 0, span);
+      if (isLost()) throw new Error("WebGL2 context was lost");
     },
 
     readWords(id, wordLen) {
+      if (isLost()) throw new Error("WebGL2 context was lost");
       const entry = textures.get(id);
       if (!entry || !wordLen) return new Uint32Array(0);
-      return readSpanWords(entry, 0, wordLen >>> 0);
+      const out = readSpanWords(entry, 0, wordLen >>> 0);
+      if (isLost()) throw new Error("WebGL2 context was lost");
+      return out;
     },
 
     compileProgram(fragSource, totalInputs, packedIndices, hasPacked, outputCount, hasFail) {
+      if (isLost()) return "WebGL2 context was lost";
       const fs = buildShader(gl.FRAGMENT_SHADER, fragSource);
-      if (fs.error) return fs.error;
+      if (fs.error) return isLost() ? "WebGL2 context was lost" : fs.error;
       const prog = gl.createProgram();
+      if (!prog || isLost()) {
+        gl.deleteShader(fs.shader);
+        return "WebGL2 context was lost";
+      }
       gl.attachShader(prog, vertShader);
       gl.attachShader(prog, fs.shader);
       gl.linkProgram(prog);
       gl.deleteShader(fs.shader);
       if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
-        const log = gl.getProgramInfoLog(prog) || "program link failed";
+        const log = isLost()
+          ? "WebGL2 context was lost"
+          : gl.getProgramInfoLog(prog) || "program link failed";
         gl.deleteProgram(prog);
         return log.trim();
       }
@@ -1773,7 +1792,7 @@ void main() {
         }
       }
       if (hasPacked) {
-        const loc = gl.getUniformLocation(prog, "u_packed");
+        const loc = gl.getUniformLocation(prog, "u_inputs_packed");
         if (loc !== null) {
           gl.uniform1i(loc, unit);
           bindings.push({ unit, inputIndex: -1, packed: true });
@@ -1781,6 +1800,10 @@ void main() {
         }
       }
       gl.useProgram(null);
+      if (isLost()) {
+        gl.deleteProgram(prog);
+        return "WebGL2 context was lost";
+      }
 
       const id = nextProgId++;
       const totalAtt = outputCount + (hasFail ? 1 : 0);
@@ -1791,6 +1814,7 @@ void main() {
     },
 
     runPass(progId, width, height, ctxBytes, paramsBytes, inputIds, packedId, outputIds, failId) {
+      if (isLost()) return "WebGL2 context was lost";
       const entry = programs.get(progId);
       if (!entry) return "unknown WebGL2 program";
 
@@ -1858,9 +1882,11 @@ void main() {
         gl.framebufferTexture2D(gl.DRAW_FRAMEBUFFER, gl.COLOR_ATTACHMENT0 + a, gl.TEXTURE_2D, null, 0);
       }
       gl.bindFramebuffer(gl.FRAMEBUFFER, defaultFbo);
+      if (isLost()) return "WebGL2 context was lost";
     },
 
     reduceFail(failId, width, height) {
+      if (isLost()) throw new Error("WebGL2 context was lost");
       const fTex = textures.get(failId);
       if (!fTex) return new Uint32Array(4);
       gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, drawFbo);
@@ -1881,6 +1907,7 @@ void main() {
       gl.readPixels(0, 0, 16, 16, gl.RGBA_INTEGER, gl.UNSIGNED_INT, reduceBuf);
       gl.framebufferTexture2D(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, null, 0);
       gl.bindFramebuffer(gl.FRAMEBUFFER, defaultFbo);
+      if (isLost()) throw new Error("WebGL2 context was lost");
 
       let best = 0;
       let lo = 0;
@@ -1896,6 +1923,7 @@ void main() {
     },
 
     sameTextures(idA, idB, wordLen) {
+      if (isLost()) throw new Error("WebGL2 context was lost");
       const a = textures.get(idA);
       const b = textures.get(idB);
       if (!a || !b) return false;
@@ -1927,6 +1955,7 @@ void main() {
       gl.readPixels(0, 0, 16, 16, gl.RGBA_INTEGER, gl.UNSIGNED_INT, reduceBuf);
       gl.framebufferTexture2D(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, null, 0);
       gl.bindFramebuffer(gl.FRAMEBUFFER, defaultFbo);
+      if (isLost()) throw new Error("WebGL2 context was lost");
 
       for (let i = 0; i < 1024; i += 4) {
         if (reduceBuf[i] !== 0) return false;
@@ -1942,7 +1971,7 @@ void main() {
 
     present(name, imageId, windowWidth, windowHeight, frameFloats12, overlayWords) {
       const img = textures.get(imageId);
-      if (!img || !gl) return false;
+      if (!img || isLost()) return false;
       const target = findCanvas(name) || gl.canvas;
       if (!target) return false;
       if (gl.canvas.width !== windowWidth || gl.canvas.height !== windowHeight) {
@@ -1977,6 +2006,7 @@ void main() {
       gl.bindTexture(gl.TEXTURE_2D, null);
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, null);
+      if (isLost()) return false;
 
       if (target !== gl.canvas) {
         const ctx2d = target.getContext && target.getContext("2d");
@@ -1987,11 +2017,11 @@ void main() {
         }
         ctx2d.drawImage(gl.canvas, 0, 0);
       }
-      return true;
+      return !isLost();
     },
 
     finish() {
-      if (gl) gl.finish();
+      if (!isLost()) gl.finish();
     },
   };
 }

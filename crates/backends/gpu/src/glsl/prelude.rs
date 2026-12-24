@@ -33,40 +33,52 @@ uint first_leading_bit_u32(uint x) {
 const CHECKED_HELPERS: &str = "
 int add_i32(int a, int b) {
     int r = int(uint(a) + uint(b));
-    if (((a ^ r) & (b ^ r)) < 0) { fail(1u); }
+    fail_if(((a ^ r) & (b ^ r)) < 0, 1u);
     return r;
 }
 int sub_i32(int a, int b) {
     int r = int(uint(a) - uint(b));
-    if (((a ^ b) & (a ^ r)) < 0) { fail(1u); }
+    fail_if(((a ^ b) & (a ^ r)) < 0, 1u);
     return r;
 }
 int mul_i32(int a, int b) {
     int r = int(uint(a) * uint(b));
-    if (mulhi_i32(a, b) != (r >> 31)) { fail(1u); }
+    fail_if(mulhi_i32(a, b) != (r >> 31), 1u);
     return r;
 }
 int div_i32(int a, int b) {
-    if (b == 0) { fail(2u); return a; }
-    if (a == (-2147483647 - 1) && b == -1) { fail(1u); return a; }
-    return whole_i32(a) / b;
+    bool dz = b == 0;
+    bool ov = all(bvec2(a == (-2147483647 - 1), b == -1));
+    fail_if(dz, 2u);
+    fail_if(ov, 1u);
+    bool bad = any(bvec2(dz, ov));
+    int safe_b = sel_i32(bad, 1, b);
+    return sel_i32(bad, a, whole_i32(a) / safe_b);
 }
 int rem_i32(int a, int b) {
-    if (b == 0) { fail(2u); return 0; }
-    if (a == (-2147483647 - 1) && b == -1) { fail(1u); return 0; }
-    return whole_i32(a) % b;
+    bool dz = b == 0;
+    bool ov = all(bvec2(a == (-2147483647 - 1), b == -1));
+    fail_if(dz, 2u);
+    fail_if(ov, 1u);
+    bool bad = any(bvec2(dz, ov));
+    int safe_b = sel_i32(bad, 1, b);
+    return sel_i32(bad, 0, whole_i32(a) % safe_b);
 }
 int neg_i32(int a) {
-    if (a == (-2147483647 - 1)) { fail(1u); }
+    fail_if(a == (-2147483647 - 1), 1u);
     return int(0u - uint(a));
 }
 uint udiv_checked(uint a, uint b) {
-    if (b == 0u) { fail(2u); return a; }
-    return udiv_u32(a, b);
+    bool dz = b == 0u;
+    fail_if(dz, 2u);
+    uint safe_b = sel_u32(dz, 1u, b);
+    return sel_u32(dz, a, udiv_u32(a, safe_b));
 }
 uint urem_checked(uint a, uint b) {
-    if (b == 0u) { fail(2u); return 0u; }
-    return urem_u32(a, b);
+    bool dz = b == 0u;
+    fail_if(dz, 2u);
+    uint safe_b = sel_u32(dz, 1u, b);
+    return sel_u32(dz, 0u, urem_u32(a, safe_b));
 }
 ";
 
@@ -326,16 +338,44 @@ uint failed_code;
 uint work;
 void begin_work() {{
     work = 0u;
+}}
+uint sel_u32(bool c, uint t, uint f) {{
+    uint m = 0u - uint(c);
+    return (t & m) | (f & ~m);
+}}
+int sel_i32(bool c, int t, int f) {{
+    return int(sel_u32(c, uint(t), uint(f)));
+}}
+ivec2 sel_ivec2(bool c, ivec2 t, ivec2 f) {{
+    uint m = 0u - uint(c);
+    return ivec2((uvec2(t) & m) | (uvec2(f) & ~m));
+}}
+ivec3 sel_ivec3(bool c, ivec3 t, ivec3 f) {{
+    uint m = 0u - uint(c);
+    return ivec3((uvec3(t) & m) | (uvec3(f) & ~m));
+}}
+ivec4 sel_ivec4(bool c, ivec4 t, ivec4 f) {{
+    uint m = 0u - uint(c);
+    return ivec4((uvec4(t) & m) | (uvec4(f) & ~m));
+}}
+uint lane_u32(uvec4 p, uint lane) {{
+    uint m0 = 0u - uint(lane == 0u);
+    uint m1 = 0u - uint(lane == 1u);
+    uint m2 = 0u - uint(lane == 2u);
+    uint m3 = 0u - uint(lane == 3u);
+    return (p.x & m0) | (p.y & m1) | (p.z & m2) | (p.w & m3);
 }}"
     );
     if can_fail(module) {
         let _ = writeln!(
             out,
-            "void fail(uint code) {{
-    if (!failed_here) {{
-        failed_here = true;
-        failed_code = code;
-    }}
+            "void fail_if(bool cond, uint code) {{
+    uint take = uint(cond) & (1u - uint(failed_here));
+    failed_code = failed_code | (code * take);
+    failed_here = any(bvec2(failed_here, cond));
+}}
+void fail(uint code) {{
+    fail_if(true, code);
 }}"
         );
         if module.accounted() {
@@ -356,7 +396,11 @@ void begin_work() {{
             );
         }
     } else {
-        let _ = writeln!(out, "void fail(uint code) {{}}");
+        let _ = writeln!(
+            out,
+            "void fail_if(bool cond, uint code) {{}}
+void fail(uint code) {{}}"
+        );
     }
 
     // Core bit, NaN, context, and whole-dividend helpers (callees before callers).
@@ -384,18 +428,13 @@ bool key_down(int code) {{
     if (code < 0 || code > 255) {{ return false; }}
     uint c = uint(code);
     uint slot = 2u + (c >> 7u);
-    uint lane = (c >> 5u) & 3u;
-    uvec4 v = u_ctx[slot];
-    uint word = (lane == 0u) ? v.x : ((lane == 1u) ? v.y : ((lane == 2u) ? v.z : v.w));
+    uint word = lane_u32(u_ctx[slot], (c >> 5u) & 3u);
     return ((word >> (c & 31u)) & 1u) == 1u;
 }}
 int typed_at(int k) {{
     if (k < 0 || k > 31) {{ return 0; }}
     uint c = uint(k);
-    uvec4 v = u_ctx[8u + (c >> 2u)];
-    uint lane = c & 3u;
-    uint word = (lane == 0u) ? v.x : ((lane == 1u) ? v.y : ((lane == 2u) ? v.z : v.w));
-    return int(word);
+    return int(lane_u32(u_ctx[8u + (c >> 2u)], c & 3u));
 }}
 vec2 stick_at(int which) {{
     if (which == 0) {{ return uintBitsToFloat(u_ctx[6].xy); }}
@@ -407,15 +446,19 @@ bool button_down(int code) {{
     if (code < 0 || code > 23) {{ return false; }}
     return ((uint(uintBitsToFloat(u_ctx[0].w)) >> uint(code)) & 1u) == 1u;
 }}
-int abs_i32(int x) {{ return (x < 0) ? int(0u - uint(x)) : x; }}
+int abs_i32(int x) {{ return sel_i32(x < 0, int(0u - uint(x)), x); }}
 ivec2 abs_i32x2(ivec2 x) {{ return ivec2(abs_i32(x.x), abs_i32(x.y)); }}
 ivec3 abs_i32x3(ivec3 x) {{ return ivec3(abs_i32(x.x), abs_i32(x.y), abs_i32(x.z)); }}
 ivec4 abs_i32x4(ivec4 x) {{ return ivec4(abs_i32(x.x), abs_i32(x.y), abs_i32(x.z), abs_i32(x.w)); }}
 int to_int(float x) {{
-    if (is_nan(x)) {{ return 0; }}
-    if (x >= 2147483648.0) {{ return 2147483647; }}
-    if (x <= -2147483648.0) {{ return (-2147483647 - 1); }}
-    return int(x);
+    bool nan = is_nan(x);
+    bool hi = all(bvec2(!nan, x >= 2147483648.0));
+    bool lo = all(bvec2(!nan, x <= -2147483648.0));
+    float safe = mix(x, 0.0, any(bvec3(nan, hi, lo)));
+    int r = int(safe);
+    r = sel_i32(lo, (-2147483647 - 1), r);
+    r = sel_i32(hi, 2147483647, r);
+    return sel_i32(nan, 0, r);
 }}
 ivec2 to_int2(vec2 v) {{ return ivec2(to_int(v.x), to_int(v.y)); }}
 ivec3 to_int3(vec3 v) {{ return ivec3(to_int(v.x), to_int(v.y), to_int(v.z)); }}
@@ -433,21 +476,21 @@ float pow_ref(float x, float y) {{
     float ay = uintBitsToFloat(ya);
     bool y_int = ya < 0x7F800000u && trunc(y) == y;
     bool y_odd = y_int && ay < 16777216.0 && ((uint(ay) & 1u) == 1u);
-    uint odd_sign = y_odd ? (xb & 0x80000000u) : 0u;
+    uint odd_sign = sel_u32(y_odd, xb & 0x80000000u, 0u);
     if (xa == 0u) {{
-        return uintBitsToFloat(odd_sign | (((yb >> 31u) == 1u) ? 0x7F800000u : 0u));
+        return uintBitsToFloat(odd_sign | sel_u32((yb >> 31u) == 1u, 0x7F800000u, 0u));
     }}
     if (ya == 0x7F800000u && xa == 0x3F800000u) {{ return 1.0; }}
     if (ya == 0x7F800000u) {{
-        return ((xa > 0x3F800000u) == ((yb >> 31u) == 0u)) ? uintBitsToFloat(whole_u32(0x7F800000u)) : 0.0;
+        return mix(0.0, uintBitsToFloat(whole_u32(0x7F800000u)), (xa > 0x3F800000u) == ((yb >> 31u) == 0u));
     }}
     if (xa == 0x7F800000u) {{
-        return uintBitsToFloat(odd_sign | (((yb >> 31u) == 1u) ? 0u : 0x7F800000u));
+        return uintBitsToFloat(odd_sign | sel_u32((yb >> 31u) == 1u, 0u, 0x7F800000u));
     }}
     if ((xb >> 31u) == 1u && !y_int) {{ return uintBitsToFloat(whole_u32(0x7FC00000u)); }}
     if ((xb >> 31u) == 1u) {{
         float p = pow(uintBitsToFloat(xa), y);
-        return y_odd ? (-p) : p;
+        return mix(p, -p, y_odd);
     }}
     return pow(x, y);
 }}
@@ -458,41 +501,16 @@ float atan2_ref(float y, float x) {{
     uint yb = floatBitsToUint(y);
     uint xb = floatBitsToUint(x);
     if ((yb & 0x7FFFFFFFu) == 0u && !is_nan(x)) {{
-        uint turn = ((xb >> 31u) == 1u) ? 0x40490FDBu : 0u;
+        uint turn = sel_u32((xb >> 31u) == 1u, 0x40490FDBu, 0u);
         return uintBitsToFloat((yb & 0x80000000u) | turn);
     }}
     return atan(y, x);
-}}
-float max_ref(float a, float b) {{
-    float tie = uintBitsToFloat(floatBitsToUint(a) & floatBitsToUint(b));
-    float m = (a == b) ? tie : max(a, b);
-    return is_nan(a) ? b : (is_nan(b) ? a : m);
-}}
-float min_ref(float a, float b) {{
-    float tie = uintBitsToFloat(floatBitsToUint(a) | floatBitsToUint(b));
-    float m = (a == b) ? tie : min(a, b);
-    return is_nan(a) ? b : (is_nan(b) ? a : m);
-}}
-float step_ref(float e, float x) {{
-    return (!is_nan(e) && !is_nan(x) && x >= e) ? 1.0 : 0.0;
-}}
-float smoothstep_ref(float l, float h, float x) {{
-    float t = min_ref(max_ref((x - l) / (h - l), 0.0), 1.0);
-    return t * t * (3.0 - 2.0 * t);
-}}
-vec2 max_ref2(vec2 a, vec2 b) {{ return vec2(max_ref(a.x, b.x), max_ref(a.y, b.y)); }}
-vec2 min_ref2(vec2 a, vec2 b) {{ return vec2(min_ref(a.x, b.x), min_ref(a.y, b.y)); }}
-vec2 step_ref2(vec2 e, vec2 x) {{ return vec2(step_ref(e.x, x.x), step_ref(e.y, x.y)); }}
-vec2 smoothstep_ref2(vec2 l, vec2 h, vec2 x) {{ return vec2(smoothstep_ref(l.x, h.x, x.x), smoothstep_ref(l.y, h.y, x.y)); }}
-vec3 max_ref3(vec3 a, vec3 b) {{ return vec3(max_ref(a.x, b.x), max_ref(a.y, b.y), max_ref(a.z, b.z)); }}
-vec3 min_ref3(vec3 a, vec3 b) {{ return vec3(min_ref(a.x, b.x), min_ref(a.y, b.y), min_ref(a.z, b.z)); }}
-vec3 step_ref3(vec3 e, vec3 x) {{ return vec3(step_ref(e.x, x.x), step_ref(e.y, x.y), step_ref(e.z, x.z)); }}
-vec3 smoothstep_ref3(vec3 l, vec3 h, vec3 x) {{ return vec3(smoothstep_ref(l.x, h.x, x.x), smoothstep_ref(l.y, h.y, x.y), smoothstep_ref(l.z, h.z, x.z)); }}
-vec4 max_ref4(vec4 a, vec4 b) {{ return vec4(max_ref(a.x, b.x), max_ref(a.y, b.y), max_ref(a.z, b.z), max_ref(a.w, b.w)); }}
-vec4 min_ref4(vec4 a, vec4 b) {{ return vec4(min_ref(a.x, b.x), min_ref(a.y, b.y), min_ref(a.z, b.z), min_ref(a.w, b.w)); }}
-vec4 step_ref4(vec4 e, vec4 x) {{ return vec4(step_ref(e.x, x.x), step_ref(e.y, x.y), step_ref(e.z, x.z), step_ref(e.w, x.w)); }}
-vec4 smoothstep_ref4(vec4 l, vec4 h, vec4 x) {{ return vec4(smoothstep_ref(l.x, h.x, x.x), smoothstep_ref(l.y, h.y, x.y), smoothstep_ref(l.z, h.z, x.z), smoothstep_ref(l.w, h.w, x.w)); }}
-float fmod_1(float x, float y) {{
+}}"
+    );
+    emit_float_ref_helpers(out);
+    let _ = writeln!(
+        out,
+        "float fmod_1(float x, float y) {{
     uint xb = floatBitsToUint(x) & 0x7FFFFFFFu;
     uint yb = floatBitsToUint(y) & 0x7FFFFFFFu;
     if (xb >= 0x7F800000u || yb > 0x7F800000u || yb == 0u) {{
@@ -511,19 +529,21 @@ float fmod_1(float x, float y) {{
     }} else {{
         r = x - q * y;
     }}
-    bool wrong = (r != 0.0) && ((r < 0.0) != (x < 0.0));
-    return wrong ? (r + sign(x) * abs(y)) : r;
+    bool wrong = all(bvec2(r != 0.0, (r < 0.0) != (x < 0.0)));
+    return mix(r, r + sign(x) * abs(y), wrong);
 }}
 vec2 fmod_2(vec2 x, vec2 y) {{ return vec2(fmod_1(x.x, y.x), fmod_1(x.y, y.y)); }}
 vec3 fmod_3(vec3 x, vec3 y) {{ return vec3(fmod_1(x.x, y.x), fmod_1(x.y, y.y), fmod_1(x.z, y.z)); }}
 vec4 fmod_4(vec4 x, vec4 y) {{ return vec4(fmod_1(x.x, y.x), fmod_1(x.y, y.y), fmod_1(x.z, y.z), fmod_1(x.w, y.w)); }}
 int rotl_i32(int x, int n) {{
     uint k = uint(n) & 31u;
-    return (k == 0u) ? x : int((uint(x) << k) | (uint(x) >> (32u - k)));
+    uint u = uint(x);
+    return int((u << k) | (u >> ((32u - k) & 31u)));
 }}
 int rotr_i32(int x, int n) {{
     uint k = uint(n) & 31u;
-    return (k == 0u) ? x : int((uint(x) >> k) | (uint(x) << (32u - k)));
+    uint u = uint(x);
+    return int((u >> k) | (u << ((32u - k) & 31u)));
 }}
 uint umulhi_u32(uint a, uint b) {{
     uint al = a & 0xFFFFu;
@@ -539,15 +559,14 @@ uint umulhi_u32(uint a, uint b) {{
 }}
 int mulhi_i32(int a, int b) {{
     uint u = umulhi_u32(uint(a), uint(b));
-    return int(u - ((a < 0) ? uint(b) : 0u) - ((b < 0) ? uint(a) : 0u));
+    return int(u - sel_u32(a < 0, uint(b), 0u) - sel_u32(b < 0, uint(a), 0u));
 }}
 uint udiv_u32(uint narrow, uint b) {{
     uint a = whole_u32(narrow);
-    if (b >= 0x80000000u) {{ return (a >= b) ? 1u : 0u; }}
+    if (b >= 0x80000000u) {{ return uint(a >= b); }}
     if (a < 0x80000000u) {{ return uint(int(a) / int(b)); }}
     uint q = uint(int(a >> 1u) / int(b)) << 1u;
-    if (a - q * b >= b) {{ q = q + 1u; }}
-    return q;
+    return q + uint(a - q * b >= b);
 }}
 uint urem_u32(uint a, uint b) {{
     return a - udiv_u32(a, b) * b;
@@ -574,8 +593,7 @@ uint urem_u32(uint a, uint b) {{
             "uint fetch_packed(uint w) {{
     uint t = w >> 2u;
     uvec4 p = texelFetch(u_inputs_packed, ivec2(int(t & {ROW_MASK}u), int(t >> {ROW_SHIFT}u)), 0);
-    uint lane = w & 3u;
-    return (lane == 0u) ? p.x : ((lane == 1u) ? p.y : ((lane == 2u) ? p.z : p.w));
+    return lane_u32(p, w & 3u);
 }}"
         );
     }
@@ -586,8 +604,7 @@ uint urem_u32(uint a, uint b) {{
                 "uint fetch_in{index}(uint w) {{
     uint t = w >> 2u;
     uvec4 p = texelFetch(u_in{index}, ivec2(int(t & {ROW_MASK}u), int(t >> {ROW_SHIFT}u)), 0);
-    uint lane = w & 3u;
-    return (lane == 0u) ? p.x : ((lane == 1u) ? p.y : ((lane == 2u) ? p.z : p.w));
+    return lane_u32(p, w & 3u);
 }}"
             );
         }
@@ -645,9 +662,9 @@ uint urem_u32(uint a, uint b) {{
                 "uint index_in{index}(vec2 c) {{
     uint w = u_ctx[{slot}].x;
     uint h = u_ctx[{slot}].y;
-    uint x = min(uint(is_nan(c.x) ? 0.0 : max(floor(c.x), 0.0)), w - 1u);
-    uint y = min(uint(is_nan(c.y) ? 0.0 : max(floor(c.y), 0.0)), h - 1u);
-    return y * w + x;
+    vec2 f = mix(max(floor(c), vec2(0.0)), vec2(0.0), is_nan2(c));
+    uvec2 u = min(uvec2(f), uvec2(w - 1u, h - 1u));
+    return u.y * w + u.x;
 }}"
             ),
             Shape::Volume => writeln!(
@@ -656,16 +673,74 @@ uint urem_u32(uint a, uint b) {{
     uint w = u_ctx[{slot}].x;
     uint h = u_ctx[{slot}].y;
     uint d = u_ctx[{slot}].z;
-    uint x = min(uint(is_nan(c.x) ? 0.0 : max(floor(c.x), 0.0)), w - 1u);
-    uint y = min(uint(is_nan(c.y) ? 0.0 : max(floor(c.y), 0.0)), h - 1u);
-    uint z = min(uint(is_nan(c.z) ? 0.0 : max(floor(c.z), 0.0)), d - 1u);
-    return (z * h + y) * w + x;
+    vec3 f = mix(max(floor(c), vec3(0.0)), vec3(0.0), is_nan3(c));
+    uvec3 u = min(uvec3(f), uvec3(w - 1u, h - 1u, d - 1u));
+    return (u.z * h + u.y) * w + u.x;
 }}"
             ),
         };
         emit_linear(out, module, index, port);
     }
     out.push('\n');
+}
+
+/// Branchless IEEE-754 `min`/`max`/`step`/`smoothstep` helpers for `float`,
+/// `vec2`, `vec3`, and `vec4` using GLSL ES 3.00 boolean `mix` so drivers
+/// lower them to straight-line select instructions instead of CFG diamonds.
+fn emit_float_ref_helpers(out: &mut String) {
+    let _ = writeln!(
+        out,
+        "float max_ref(float a, float b) {{
+    uint ua = floatBitsToUint(a);
+    uint ub = floatBitsToUint(b);
+    float tie = uintBitsToFloat(ua & ub);
+    float m = mix(max(a, b), tie, a == b);
+    return mix(mix(m, a, (ub & 0x7FFFFFFFu) > 0x7F800000u), b, (ua & 0x7FFFFFFFu) > 0x7F800000u);
+}}
+float min_ref(float a, float b) {{
+    uint ua = floatBitsToUint(a);
+    uint ub = floatBitsToUint(b);
+    float tie = uintBitsToFloat(ua | ub);
+    float m = mix(min(a, b), tie, a == b);
+    return mix(mix(m, a, (ub & 0x7FFFFFFFu) > 0x7F800000u), b, (ua & 0x7FFFFFFFu) > 0x7F800000u);
+}}
+float step_ref(float e, float x) {{
+    bool ok = all(bvec2(x >= e, max(floatBitsToUint(e) & 0x7FFFFFFFu, floatBitsToUint(x) & 0x7FFFFFFFu) <= 0x7F800000u));
+    return mix(0.0, 1.0, ok);
+}}
+float smoothstep_ref(float l, float h, float x) {{
+    float t = min_ref(max_ref((x - l) / (h - l), 0.0), 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}}"
+    );
+    for n in 2..=4 {
+        let _ = writeln!(
+            out,
+            "vec{n} max_ref{n}(vec{n} a, vec{n} b) {{
+    uvec{n} ua = floatBitsToUint(a);
+    uvec{n} ub = floatBitsToUint(b);
+    vec{n} tie = uintBitsToFloat(ua & ub);
+    vec{n} m = mix(max(a, b), tie, equal(a, b));
+    return mix(mix(m, a, greaterThan(ub & uvec{n}(0x7FFFFFFFu), uvec{n}(0x7F800000u))), b, greaterThan(ua & uvec{n}(0x7FFFFFFFu), uvec{n}(0x7F800000u)));
+}}
+vec{n} min_ref{n}(vec{n} a, vec{n} b) {{
+    uvec{n} ua = floatBitsToUint(a);
+    uvec{n} ub = floatBitsToUint(b);
+    vec{n} tie = uintBitsToFloat(ua | ub);
+    vec{n} m = mix(min(a, b), tie, equal(a, b));
+    return mix(mix(m, a, greaterThan(ub & uvec{n}(0x7FFFFFFFu), uvec{n}(0x7F800000u))), b, greaterThan(ua & uvec{n}(0x7FFFFFFFu), uvec{n}(0x7F800000u)));
+}}
+vec{n} step_ref{n}(vec{n} e, vec{n} x) {{
+    bvec{n} ge = greaterThanEqual(x, e);
+    bvec{n} ok = lessThanEqual(max(floatBitsToUint(e) & uvec{n}(0x7FFFFFFFu), floatBitsToUint(x) & uvec{n}(0x7FFFFFFFu)), uvec{n}(0x7F800000u));
+    return mix(vec{n}(0.0), vec{n}(1.0), notEqual(uvec{n}(ge) & uvec{n}(ok), uvec{n}(0u)));
+}}
+vec{n} smoothstep_ref{n}(vec{n} l, vec{n} h, vec{n} x) {{
+    vec{n} t = min_ref{n}(max_ref{n}((x - l) / (h - l), vec{n}(0.0)), vec{n}(1.0));
+    return t * t * (3.0 - 2.0 * t);
+}}"
+        );
+    }
 }
 
 pub(crate) fn input_source_glsl(
@@ -923,10 +998,10 @@ fn emit_linear(out: &mut String, module: &Module, index: usize, port: &entelechy
                 "{ty} linear_in{index}(float c) {{
     uint w = u_ctx[{slot}].x;
     uint h = 1u;
-    float t = is_nan(c) ? -1.0 : (c - 0.5);
+    float t = mix(c - 0.5, -1.0, is_nan(c));
     uint lower = min(uint(max(floor(t), 0.0)), w - 1u);
     uint upper = min(lower + 1u, w - 1u);
-    float f = (t < 0.0) ? 0.0 : clamp(t - floor(t), 0.0, 1.0);
+    float f = mix(clamp(t - floor(t), 0.0, 1.0), 0.0, t < 0.0);
     return {};
 }}",
                 mix(load("lower", "0u", "0u"), load("upper", "0u", "0u"), "f")
