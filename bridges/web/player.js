@@ -636,12 +636,17 @@ class EntelechyPlayer {
   releaseAll() {
     this.downByCode.clear();
     this.swallowedButton = null;
+    this.activeTouchId = null;
     this.hands.push(() => {
       if (this.x.entelechy_play_release) this.x.entelechy_play_release(this.session);
     });
   }
 
   listen() {
+    this.activeTouchId = null;
+    this.canvas.style.touchAction = "none";
+    this.canvas.style.webkitUserSelect = "none";
+    this.canvas.style.webkitTouchCallout = "none";
     const on = (target, type, fn, opts) => {
       target.addEventListener(type, fn, opts);
       this.cleanups.push(() => target.removeEventListener(type, fn, opts));
@@ -741,7 +746,14 @@ class EntelechyPlayer {
       ];
       return this.heldAt;
     };
+    on(this.canvas, "touchmove", (event) => {
+      event.preventDefault();
+    }, { passive: false });
     on(this.canvas, "pointermove", (event) => {
+      const isTouch = event.pointerType === "touch";
+      if (isTouch && this.activeTouchId !== null && event.pointerId !== this.activeTouchId) {
+        return;
+      }
       const s = scale();
       if (document.pointerLockElement === this.canvas) {
         const [dx, dy] = [event.movementX * s, event.movementY * s];
@@ -772,13 +784,20 @@ class EntelechyPlayer {
       }
     });
     on(this.canvas, "pointerdown", (event) => {
+      const isTouch = event.pointerType === "touch";
+      if (isTouch) {
+        if (this.activeTouchId !== null && this.activeTouchId !== event.pointerId) {
+          event.preventDefault();
+          return;
+        }
+        this.activeTouchId = event.pointerId;
+      }
       this.canvas.focus({ preventScroll: true });
       event.preventDefault();
       this.startSound().catch(() => {});
       const [x, y] = canvasPoint(event);
       this.heldAt = [x, y];
       const button = BUTTON[event.button] ?? 0;
-      const isTouch = event.pointerType === "touch";
       const wantsFree = this.studioWantsPointerFree();
       if (!isTouch && !wantsFree && (this.pointer === "lock" || this.pointer === "hold") && document.pointerLockElement !== this.canvas) {
         const swallow = this.pointer === "lock" && !this.lockFailedOnce;
@@ -803,12 +822,19 @@ class EntelechyPlayer {
       if (!this.running && !this.disposed) this.run();
     });
     const releasePointer = (event) => {
+      const isTouch = event.pointerType === "touch";
+      if (isTouch) {
+        if (this.activeTouchId !== null && event.pointerId !== this.activeTouchId) {
+          return;
+        }
+        this.activeTouchId = null;
+      }
       const button = BUTTON[event.button] ?? 0;
       if (this.swallowedButton === button) {
         this.swallowedButton = null;
         return;
       }
-      if (event.type === "pointerup" && (this.pointer !== "lock" || event.pointerType === "touch" || this.studioWantsPointerFree())) {
+      if (event.type === "pointerup" && (this.pointer !== "lock" || isTouch || this.studioWantsPointerFree())) {
         const [x, y] = canvasPoint(event);
         this.heldAt = [x, y];
         this.hands.push(() => this.x.entelechy_play_pointer(this.session, x, y));
@@ -1309,10 +1335,12 @@ class EntelechyWorkerPlayer {
   }
 
   listen() {
+    this.activeTouchId = null;
     const send = (message) => this.worker.postMessage(message);
     const releaseAll = () => {
       this.downByCode.clear();
       this.swallowedButton = null;
+      this.activeTouchId = null;
       send({ release: true });
     };
     window.addEventListener("keydown", (event) => {
@@ -1365,7 +1393,15 @@ class EntelechyWorkerPlayer {
     };
     // The page's canvas takes the pointer; the worker's draws over it.
     for (const target of [this.canvas, this.shown]) {
+      target.style.touchAction = "none";
+      target.style.webkitUserSelect = "none";
+      target.style.webkitTouchCallout = "none";
+      target.addEventListener("touchmove", (event) => event.preventDefault(), { passive: false });
       target.addEventListener("pointermove", (event) => {
+        const isTouch = event.pointerType === "touch";
+        if (isTouch && this.activeTouchId !== null && event.pointerId !== this.activeTouchId) {
+          return;
+        }
         const s = scale();
         if (document.pointerLockElement === this.canvas) {
           const [dx, dy] = [event.movementX * s, event.movementY * s];
@@ -1382,13 +1418,20 @@ class EntelechyWorkerPlayer {
         send({ pointer: at });
       });
       target.addEventListener("pointerdown", (event) => {
+        const isTouch = event.pointerType === "touch";
+        if (isTouch) {
+          if (this.activeTouchId !== null && this.activeTouchId !== event.pointerId) {
+            event.preventDefault();
+            return;
+          }
+          this.activeTouchId = event.pointerId;
+        }
         this.canvas.focus({ preventScroll: true });
         event.preventDefault();
         this.startSound().catch(() => {});
         const at = canvasPoint(event);
         this.heldAt = at;
         const button = BUTTON[event.button] ?? 0;
-        const isTouch = event.pointerType === "touch";
         if (!isTouch && (this.pointer === "lock" || this.pointer === "hold") && document.pointerLockElement !== this.canvas) {
           const swallow = this.pointer === "lock" && !this.lockFailedOnce;
           lockPointer(this.canvas, () => {
@@ -1410,12 +1453,19 @@ class EntelechyWorkerPlayer {
         send({ button, down: true });
       });
       const releasePointer = (event) => {
+        const isTouch = event.pointerType === "touch";
+        if (isTouch) {
+          if (this.activeTouchId !== null && event.pointerId !== this.activeTouchId) {
+            return;
+          }
+          this.activeTouchId = null;
+        }
         const button = BUTTON[event.button] ?? 0;
         if (this.swallowedButton === button) {
           this.swallowedButton = null;
           return;
         }
-        if (event.type === "pointerup" && (this.pointer !== "lock" || event.pointerType === "touch")) {
+        if (event.type === "pointerup" && (this.pointer !== "lock" || isTouch)) {
           const at = canvasPoint(event);
           this.heldAt = at;
           send({ pointer: at });

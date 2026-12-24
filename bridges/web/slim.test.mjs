@@ -172,4 +172,112 @@ for (let i = 0; i < pixels.length; i++) {
 assert(lit > 0, "slim JIT rendered an all-black frame");
 page.close();
 console.log(`ok: slim capsule rendered ${lit}/4096 lit pixels (suite=${trust.suite})`);
+
+// 7. Verify mobile continuous touch-drag guards in `play.html`, `single.html`,
+//    and `EntelechyPlayer.listen()` (`touch-action: none`, non-passive
+//    `touchmove` preventDefault, and primary-touch `activeTouchId` isolation).
+for (const pageFile of ["play.html", "single.html"]) {
+  const html = readFileSync(resolve(here, pageFile), "utf8");
+  assert(
+    html.includes("touch-action: none") && html.includes("overscroll-behavior: none"),
+    `${pageFile} must disable native touch panning and overscroll for continuous dragging`,
+  );
+}
+const mockListeners = (target) => {
+  const map = new Map();
+  target.addEventListener = (type, fn, opts) => {
+    if (!map.has(type)) map.set(type, []);
+    map.get(type).push({ fn, opts });
+  };
+  target.removeEventListener = (type, fn) => {
+    const list = map.get(type);
+    if (!list) return;
+    const at = list.findIndex((item) => item.fn === fn);
+    if (at >= 0) list.splice(at, 1);
+  };
+  target.emit = (type, ev) => {
+    for (const item of map.get(type) || []) item.fn(ev);
+  };
+  target._listeners = map;
+  return target;
+};
+const mockWindow = mockListeners({ devicePixelRatio: 1 });
+const mockDocument = mockListeners({ hidden: false, pointerLockElement: null });
+const mockCanvas = mockListeners({
+  width: 270,
+  height: 480,
+  clientWidth: 270,
+  clientHeight: 480,
+  style: {},
+  getBoundingClientRect: () => ({ left: 0, top: 0, width: 270, height: 480 }),
+  getContext: () => ({}),
+  focus: () => {},
+  setPointerCapture: () => {},
+});
+const mockShown = mockListeners({ width: 270, height: 480, style: {} });
+const playerSandbox = {
+  ...sandbox,
+  window: mockWindow,
+  document: mockDocument,
+  Element: class {},
+  ResizeObserver: class { observe() {} disconnect() {} },
+  navigator: { getGamepads: () => [] },
+  URL: { ...URL, createObjectURL: () => "blob:mock", revokeObjectURL: () => {} },
+  Entelechy: sandbox.Entelechy,
+};
+playerSandbox.globalThis = playerSandbox;
+vm.runInNewContext(readFileSync(resolve(here, "player.js"), "utf8"), playerSandbox, {
+  filename: "player.js",
+});
+const events = [];
+const stubPlayer = Object.create(playerSandbox.EntelechyPlayer.prototype);
+Object.assign(stubPlayer, {
+  canvas: mockCanvas,
+  shown: mockShown,
+  pointer: "free",
+  hands: [],
+  cleanups: [],
+  downByCode: new Map(),
+  swallowedButton: null,
+  heldAt: [0, 0],
+  running: true,
+  disposed: false,
+  entelechy: { session: 1 },
+  x: {
+    entelechy_play_pointer: (_s, x, y) => events.push(["move", x, y]),
+    entelechy_play_button: (_s, b, d) => events.push(["btn", b, d]),
+    entelechy_play_release: () => events.push(["release"]),
+  },
+  startSound: () => Promise.resolve(),
+  studioWantsPointerFree: () => false,
+  run: () => {},
+});
+stubPlayer.listen();
+assert.equal(mockCanvas.style.touchAction, "none", "listen() must set canvas.style.touchAction = 'none'");
+const tmRegs = mockCanvas._listeners.get("touchmove") || [];
+assert(
+  tmRegs.some((r) => r.opts && r.opts.passive === false),
+  "listen() must register non-passive touchmove guard",
+);
+let tmPrevented = false;
+mockCanvas.emit("touchmove", { preventDefault: () => { tmPrevented = true; } });
+assert.equal(tmPrevented, true, "touchmove must call preventDefault()");
+
+// Primary finger drags while a secondary finger presses and lifts; secondary finger must not interrupt drag.
+mockCanvas.emit("pointerdown", { pointerType: "touch", pointerId: 1, button: 0, clientX: 40, clientY: 100, preventDefault: () => {} });
+mockCanvas.emit("pointermove", { pointerType: "touch", pointerId: 1, clientX: 120, clientY: 100 });
+mockCanvas.emit("pointerdown", { pointerType: "touch", pointerId: 2, button: 0, clientX: 220, clientY: 300, preventDefault: () => {} });
+mockCanvas.emit("pointermove", { pointerType: "touch", pointerId: 2, clientX: 250, clientY: 320 });
+mockCanvas.emit("pointerup", { type: "pointerup", pointerType: "touch", pointerId: 2, button: 0, clientX: 250, clientY: 320 });
+mockCanvas.emit("pointermove", { pointerType: "touch", pointerId: 1, clientX: 200, clientY: 100 });
+mockCanvas.emit("pointerup", { type: "pointerup", pointerType: "touch", pointerId: 1, button: 0, clientX: 200, clientY: 100 });
+for (const fn of stubPlayer.hands) fn();
+assert.deepEqual(events, [
+  ["move", 40, 100],
+  ["btn", 0, 1],
+  ["move", 200, 100],
+  ["move", 200, 100],
+  ["btn", 0, 0],
+]);
+console.log("ok: web player disables touch panning and isolates primary touch drag");
 console.log("RESULT: ok");

@@ -907,6 +907,7 @@ class SinglePlayer {
   releaseAll() {
     this.downByCode.clear();
     this.swallowedButton = null;
+    this.activeTouchId = null;
     this.pads.clear();
     this.hand(() => {
       if (this.x.entelechy_play_release) this.x.entelechy_play_release(this.session);
@@ -917,6 +918,10 @@ class SinglePlayer {
     if (this._events) this._events.abort();
     this._events = new AbortController();
     const { signal } = this._events;
+    this.activeTouchId = null;
+    this.canvas.style.touchAction = "none";
+    this.canvas.style.webkitUserSelect = "none";
+    this.canvas.style.webkitTouchCallout = "none";
     const editable = (el) => !!(
       el && (
         el.isContentEditable ||
@@ -1008,7 +1013,14 @@ class SinglePlayer {
       ];
       return this.heldAt;
     };
+    this.canvas.addEventListener("touchmove", (event) => {
+      event.preventDefault();
+    }, { passive: false, signal });
     this.canvas.addEventListener("pointermove", (event) => {
+      const isTouch = event.pointerType === "touch";
+      if (isTouch && this.activeTouchId !== null && event.pointerId !== this.activeTouchId) {
+        return;
+      }
       const s = scale();
       if (document.pointerLockElement === this.canvas) {
         const [dx, dy] = [event.movementX * s, event.movementY * s];
@@ -1032,13 +1044,20 @@ class SinglePlayer {
       this.hand(() => this.x.entelechy_play_pointer(this.session, x, y));
     }, { signal });
     this.canvas.addEventListener("pointerdown", (event) => {
+      const isTouch = event.pointerType === "touch";
+      if (isTouch) {
+        if (this.activeTouchId !== null && this.activeTouchId !== event.pointerId) {
+          event.preventDefault();
+          return;
+        }
+        this.activeTouchId = event.pointerId;
+      }
       this.canvas.focus({ preventScroll: true });
       event.preventDefault();
       this.startSound().catch(() => {});
       const [x, y] = canvasPoint(event);
       this.heldAt = [x, y];
       const button = BUTTON[event.button] ?? 0;
-      const isTouch = event.pointerType === "touch";
       if (!isTouch && (this.pointer === "lock" || this.pointer === "hold") && document.pointerLockElement !== this.canvas) {
         const swallow = this.pointer === "lock" && !this.lockFailedOnce;
         lockPointer(this.canvas, () => {
@@ -1062,12 +1081,19 @@ class SinglePlayer {
       if (this.ready && !this.running) this.run();
     }, { signal });
     const releasePointer = (event) => {
+      const isTouch = event.pointerType === "touch";
+      if (isTouch) {
+        if (this.activeTouchId !== null && event.pointerId !== this.activeTouchId) {
+          return;
+        }
+        this.activeTouchId = null;
+      }
       const button = BUTTON[event.button] ?? 0;
       if (this.swallowedButton === button) {
         this.swallowedButton = null;
         return;
       }
-      if (event.type === "pointerup" && (this.pointer !== "lock" || event.pointerType === "touch")) {
+      if (event.type === "pointerup" && (this.pointer !== "lock" || isTouch)) {
         const [x, y] = canvasPoint(event);
         this.heldAt = [x, y];
         this.hand(() => this.x.entelechy_play_pointer(this.session, x, y));
