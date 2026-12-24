@@ -52,7 +52,11 @@ impl Session {
         }
         self.sync_head_if_dirty()?;
 
-        policy.enforce_bounds(&mut verified, usize::MAX, u64::MAX)?;
+        let (_clamped_words, clamped_work) = policy.enforce_bounds(
+            &mut verified,
+            self.runtime.host().budget_words(),
+            self.base_work,
+        )?;
 
         let VerifiedCapsule {
             bundle,
@@ -114,6 +118,7 @@ impl Session {
         let mut world = crate::session::World::new(Backing::Bundled(Box::new(bundled_scene)));
         world.capsule_trust = Some(trust);
         world.capsule_sources = sources;
+        world.sandbox_work = Some(clamped_work);
         self.multiverse.workspaces.insert(
             ws_key.clone(),
             BranchWorkspace {
@@ -1096,8 +1101,10 @@ output result <- void.result;\n";
         }
 
         let forked_from = self.world.forked_from;
+        let sandbox_work = self.world.sandbox_work;
         let mut isolated_world = crate::session::World::new(new_backing);
         isolated_world.forked_from = forked_from;
+        isolated_world.sandbox_work = sandbox_work;
         self.multiverse.workspaces.insert(
             ws_key.clone(),
             BranchWorkspace {
@@ -1359,6 +1366,7 @@ output result <- void.result;\n";
         self.repin_at = None;
         self.clear_finish_used_key();
         self.set_audio_offload(None);
+        self.apply_active_world_work_limit();
         Ok(())
     }
 }

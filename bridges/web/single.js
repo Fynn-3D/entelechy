@@ -1083,7 +1083,7 @@ class SinglePlayer {
     const releasePointer = (event) => {
       const isTouch = event.pointerType === "touch";
       if (isTouch) {
-        if (this.activeTouchId !== null && event.pointerId !== this.activeTouchId) {
+        if (this.activeTouchId !== event.pointerId) {
           return;
         }
         this.activeTouchId = null;
@@ -1100,8 +1100,27 @@ class SinglePlayer {
       }
       this.hand(() => this.x.entelechy_play_button(this.session, button, 0));
     };
+    const releaseActiveTouch = (event) => {
+      if (this.activeTouchId === null || event.pointerId !== this.activeTouchId) {
+        return;
+      }
+      this.activeTouchId = null;
+      if (this.swallowedButton === 0) {
+        this.swallowedButton = null;
+        return;
+      }
+      if (event.type === "pointerup") {
+        const [x, y] = canvasPoint(event);
+        this.heldAt = [x, y];
+        this.hand(() => this.x.entelechy_play_pointer(this.session, x, y));
+      }
+      this.hand(() => this.x.entelechy_play_button(this.session, 0, 0));
+    };
     this.canvas.addEventListener("pointerup", releasePointer, { signal });
     this.canvas.addEventListener("pointercancel", releasePointer, { signal });
+    this.canvas.addEventListener("lostpointercapture", releaseActiveTouch, { signal });
+    window.addEventListener("pointerup", releaseActiveTouch, { signal });
+    window.addEventListener("pointercancel", releaseActiveTouch, { signal });
     this.canvas.addEventListener("contextmenu", (event) => event.preventDefault(), { signal });
     this.canvas.addEventListener("wheel", (event) => {
       event.preventDefault();

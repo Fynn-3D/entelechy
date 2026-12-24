@@ -129,6 +129,7 @@ impl Session {
         let mut loaded = Self::open_bundle(verified.bundle, backend, clamped, wait, turns)?;
         loaded.session.world.capsule_trust = Some(verified.trust);
         loaded.session.world.capsule_sources = verified.sources;
+        loaded.session.world.sandbox_work = Some(clamped.work);
         Ok(loaded)
     }
 
@@ -141,9 +142,13 @@ impl Session {
         verified: VerifiedCapsule,
         turns: bool,
     ) -> Result<(Self, Vec<String>), String> {
+        let sandboxed = verified.trust.sandboxed;
         let (mut session, said) = Self::open_bundle_on(runtime, verified.bundle, turns)?;
         session.world.capsule_trust = Some(verified.trust);
         session.world.capsule_sources = verified.sources;
+        if sandboxed {
+            session.world.sandbox_work = Some(session.runtime.host().work());
+        }
         Ok((session, said))
     }
 
@@ -1679,5 +1684,175 @@ output picture <- secret_pass.proprietary_color;
         let dropped = session.universe_drop("azure").expect("drop azure");
         assert_eq!(dropped.dropped_branch, "azure");
         assert_eq!(session.stage_tile_count(), 2);
+    }
+
+    #[test]
+    fn multiverse_spawn_capsule_enforces_sandbox_work_and_memory_bounds() {
+        let pack_loop_capsule =
+            |loops: u32, extra_words: usize, title: &str, seed: u8| -> Vec<u8> {
+                let mem = Arc::new(crate::Memory::default());
+                let root = PathBuf::from("scene.esn");
+                mem.write(
+                    &PathBuf::from("kernels/work.ent"),
+                    format!(
+                        r#"kernel mv.work@1 {{
+    requires {{ field.write; time.read; }}
+    output out: Image;
+    compute {{
+        let seed = float(element()) * 0.001 + time();
+        let acc = loop {loops} with s = seed {{ sin(s) * 0.5 + 0.5 }};
+        return vec4(acc, 0.2, 0.4, 1.0);
+    }}
+}}
+"#
+                    )
+                    .as_bytes(),
+                )
+                .expect("write kernel");
+                mem.write(
+                    &root,
+                    br#"use "kernels/work.ent";
+
+node img: mv.work@1 {
+    domain = vec2(2, 2);
+}
+
+output result <- img.out;
+"#,
+                )
+                .expect("write scene");
+                let built =
+                    Session::build("cpu", Limits::default(), entelechy_gpu::Wait::blocking())
+                        .expect("cpu");
+                let mut s = Session::open_in(mem, &root, None, built.runtime);
+                let events = s.sync();
+                assert!(s.graph().is_some(), "scene must load: {events:?}");
+                let mut bundle = s.bundle_default_fonts().expect("bundle");
+                if extra_words > 0 {
+                    let field = entelechy_abi::FieldData::new(
+                        entelechy_abi::Schema::new(vec![entelechy_abi::Scalar::Int]),
+                        entelechy_abi::Domain::Rows(extra_words as u32),
+                    )
+                    .expect("extra field");
+                    bundle.inputs.push(("payload".into(), field));
+                }
+                let kp = PqKeyPair::from_seed(SuiteId::MlDsa65, &[seed; 48]);
+                Capsule::pack_and_sign(bundle, title.into(), None, Vec::new(), Vec::new(), &kp)
+                    .expect("pack")
+                    .encode()
+            };
+
+        // Open a trusted document session with a generous baseline work budget (500M).
+        let mem = Arc::new(crate::Memory::default());
+        let root = PathBuf::from("scene.esn");
+        mem.write(
+            &PathBuf::from("kernels/host.ent"),
+            br#"kernel host.ok@1 {
+    requires { field.write; time.read; }
+    output out: Image;
+    compute {
+        let seed = float(element()) * 0.001 + time();
+        let acc = loop 1500 with s = seed { sin(s) * 0.5 + 0.5 };
+        return vec4(acc, 0.5, 0.5, 1.0);
+    }
+}
+"#,
+        )
+        .expect("write host kernel");
+        mem.write(
+            &root,
+            br#"use "kernels/host.ent";
+
+node img: host.ok@1 {
+    domain = vec2(2, 2);
+}
+
+output result <- img.out;
+"#,
+        )
+        .expect("write host scene");
+        let high_limits = Limits {
+            words: 16_000_000,
+            work: 500_000_000,
+            small: 0,
+        };
+        let built =
+            Session::build("cpu", high_limits, entelechy_gpu::Wait::blocking()).expect("cpu");
+        let mut session = Session::open_in(mem, &root, None, built.runtime);
+        let events = session.sync();
+        assert!(
+            session.graph().is_some(),
+            "host scene must load: {events:?}"
+        );
+        assert_eq!(session.runtime().host().work(), 500_000_000);
+
+        // 1. Oversized bundled assets must be rejected before mounting on the shared stage.
+        let heavy_wire = pack_loop_capsule(4, 256, "Heavy Capsule", 0x61);
+        let heavy_verified = Capsule::verify(&heavy_wire).expect("verify heavy");
+        let tight_mem_policy = SandboxPolicy {
+            max_words: 64,
+            ..SandboxPolicy::zero_trust()
+        };
+        let err = session
+            .universe_spawn_capsule(
+                "heavy",
+                heavy_verified,
+                &tight_mem_policy,
+                false,
+                true,
+                None,
+            )
+            .expect_err("oversized bundled capsule must be refused");
+        assert!(
+            err.contains("exceeding sandbox cap"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(session.runtime().host().work(), 500_000_000);
+
+        // 2. Spawning a sandboxed capsule with a stricter work cap clamps host work ONLY
+        //    while that capsule world is active, and enforces it during execution.
+        //    (1500 >= WORK_BLOCK(1024) so work is accounted; 2*2*1500 = 6,000 > cap 2,000.)
+        let tight_wire = pack_loop_capsule(1500, 0, "Tight Work Capsule", 0x62);
+        let tight_verified = Capsule::verify(&tight_wire).expect("verify tight");
+        let tight_work_policy = SandboxPolicy {
+            max_work: 2_000,
+            ..SandboxPolicy::zero_trust()
+        };
+        session
+            .universe_spawn_capsule(
+                "tight",
+                tight_verified,
+                &tight_work_policy,
+                false,
+                true,
+                None,
+            )
+            .expect("spawn tight capsule");
+
+        // HEAD remained on `main`: trusted baseline work cap is preserved.
+        assert_eq!(session.runtime().host().work(), 500_000_000);
+
+        // Focusing the sandboxed capsule tile clamps host work to 2,000; switching back restores 500M.
+        session.stage_focus_index(1).expect("focus tight");
+        assert_eq!(session.runtime().host().work(), 2_000);
+        session.stage_focus_index(0).expect("focus main");
+        assert_eq!(session.runtime().host().work(), 500_000_000);
+
+        // Evaluating the mixed stage runs `main` (6,000 iters < 500M -> succeeds) while
+        // `tight` (6,000 iters > 2,000 -> fails with work-limit error), and leaves `main`
+        // restored to its 500M baseline afterwards.
+        let ctx = entelechy_abi::Context::default();
+        let frame = session.evaluate_stage_frame_with_sync(&ctx, &ctx, 64, 64, 1.0, false);
+        assert_eq!(frame.tiles.len(), 2);
+        assert!(
+            frame.tiles[0].error.is_none(),
+            "trusted main tile should succeed: {:?}",
+            frame.tiles[0].error
+        );
+        assert!(
+            frame.tiles[1].error.is_some(),
+            "sandboxed tight tile must fail under its 2,000-iteration work cap"
+        );
+        assert_eq!(session.runtime().host().work(), 500_000_000);
     }
 }

@@ -824,7 +824,7 @@ class EntelechyPlayer {
     const releasePointer = (event) => {
       const isTouch = event.pointerType === "touch";
       if (isTouch) {
-        if (this.activeTouchId !== null && event.pointerId !== this.activeTouchId) {
+        if (this.activeTouchId !== event.pointerId) {
           return;
         }
         this.activeTouchId = null;
@@ -841,8 +841,27 @@ class EntelechyPlayer {
       }
       this.hands.push(() => this.x.entelechy_play_button(this.session, button, 0));
     };
+    const releaseActiveTouch = (event) => {
+      if (this.activeTouchId === null || event.pointerId !== this.activeTouchId) {
+        return;
+      }
+      this.activeTouchId = null;
+      if (this.swallowedButton === 0) {
+        this.swallowedButton = null;
+        return;
+      }
+      if (event.type === "pointerup") {
+        const [x, y] = canvasPoint(event);
+        this.heldAt = [x, y];
+        this.hands.push(() => this.x.entelechy_play_pointer(this.session, x, y));
+      }
+      this.hands.push(() => this.x.entelechy_play_button(this.session, 0, 0));
+    };
     on(this.canvas, "pointerup", releasePointer);
     on(this.canvas, "pointercancel", releasePointer);
+    on(this.canvas, "lostpointercapture", releaseActiveTouch);
+    on(window, "pointerup", releaseActiveTouch);
+    on(window, "pointercancel", releaseActiveTouch);
     on(this.canvas, "contextmenu", (event) => event.preventDefault());
     on(this.canvas, "wheel", (event) => {
       event.preventDefault();
@@ -1392,6 +1411,24 @@ class EntelechyWorkerPlayer {
       return this.heldAt;
     };
     // The page's canvas takes the pointer; the worker's draws over it.
+    const releaseActiveTouch = (event) => {
+      if (this.activeTouchId === null || event.pointerId !== this.activeTouchId) {
+        return;
+      }
+      this.activeTouchId = null;
+      if (this.swallowedButton === 0) {
+        this.swallowedButton = null;
+        return;
+      }
+      if (event.type === "pointerup") {
+        const at = canvasPoint(event);
+        this.heldAt = at;
+        send({ pointer: at });
+      }
+      send({ button: 0, down: false });
+    };
+    window.addEventListener("pointerup", releaseActiveTouch);
+    window.addEventListener("pointercancel", releaseActiveTouch);
     for (const target of [this.canvas, this.shown]) {
       target.style.touchAction = "none";
       target.style.webkitUserSelect = "none";
@@ -1455,7 +1492,7 @@ class EntelechyWorkerPlayer {
       const releasePointer = (event) => {
         const isTouch = event.pointerType === "touch";
         if (isTouch) {
-          if (this.activeTouchId !== null && event.pointerId !== this.activeTouchId) {
+          if (this.activeTouchId !== event.pointerId) {
             return;
           }
           this.activeTouchId = null;
@@ -1474,6 +1511,7 @@ class EntelechyWorkerPlayer {
       };
       target.addEventListener("pointerup", releasePointer);
       target.addEventListener("pointercancel", releasePointer);
+      target.addEventListener("lostpointercapture", releaseActiveTouch);
       target.addEventListener("contextmenu", (event) => event.preventDefault());
       target.addEventListener("wheel", (event) => {
         event.preventDefault();

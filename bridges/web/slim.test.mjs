@@ -270,8 +270,13 @@ mockCanvas.emit("pointerdown", { pointerType: "touch", pointerId: 2, button: 0, 
 mockCanvas.emit("pointermove", { pointerType: "touch", pointerId: 2, clientX: 250, clientY: 320 });
 mockCanvas.emit("pointerup", { type: "pointerup", pointerType: "touch", pointerId: 2, button: 0, clientX: 250, clientY: 320 });
 mockCanvas.emit("pointermove", { pointerType: "touch", pointerId: 1, clientX: 200, clientY: 100 });
-mockCanvas.emit("pointerup", { type: "pointerup", pointerType: "touch", pointerId: 1, button: 0, clientX: 200, clientY: 100 });
+const primaryUp = { type: "pointerup", pointerType: "touch", pointerId: 1, button: 0, clientX: 200, clientY: 100 };
+mockCanvas.emit("pointerup", primaryUp);
+// Bubbled pointerup to window and subsequent lostpointercapture must be idempotent (no duplicate release).
+mockWindow.emit("pointerup", primaryUp);
+mockCanvas.emit("lostpointercapture", { type: "lostpointercapture", pointerType: "touch", pointerId: 1, button: 0 });
 for (const fn of stubPlayer.hands) fn();
+stubPlayer.hands.length = 0;
 assert.deepEqual(events, [
   ["move", 40, 100],
   ["btn", 0, 1],
@@ -279,7 +284,32 @@ assert.deepEqual(events, [
   ["move", 200, 100],
   ["btn", 0, 0],
 ]);
-console.log("ok: web player disables touch panning and isolates primary touch drag");
+
+// Lost pointer capture without pointerup must release activeTouchId so the next drag works.
+events.length = 0;
+mockCanvas.emit("pointerdown", { pointerType: "touch", pointerId: 3, button: 0, clientX: 30, clientY: 50, preventDefault: () => {} });
+mockCanvas.emit("lostpointercapture", { type: "lostpointercapture", pointerType: "", pointerId: 3, button: -1 });
+// Stale pointerup after capture loss must not emit a duplicate release.
+mockCanvas.emit("pointerup", { type: "pointerup", pointerType: "touch", pointerId: 3, button: 0, clientX: 30, clientY: 50 });
+mockCanvas.emit("pointerdown", { pointerType: "touch", pointerId: 4, button: 0, clientX: 80, clientY: 90, preventDefault: () => {} });
+// Finger lifts outside canvas when setPointerCapture failed: window pointerup releases it cleanly.
+mockWindow.emit("pointerup", { type: "pointerup", pointerType: "touch", pointerId: 4, button: 0, clientX: 95, clientY: 90 });
+for (const fn of stubPlayer.hands) fn();
+assert.deepEqual(events, [
+  ["move", 30, 50],
+  ["btn", 0, 1],
+  ["btn", 0, 0],
+  ["move", 80, 90],
+  ["btn", 0, 1],
+  ["move", 95, 90],
+  ["btn", 0, 0],
+]);
+const singleSrc = readFileSync(resolve(here, "single.js"), "utf8");
+assert(
+  singleSrc.includes('"lostpointercapture"') && singleSrc.includes('window.addEventListener("pointerup"'),
+  "single.js must release stuck touch drags on lostpointercapture and window pointerup",
+);
+console.log("ok: web player disables touch panning, isolates primary drag, and handles capture loss");
 
 // 8. Verify WebGL2 bridge packed sampler uniform name and context-loss guards
 //    in both `entelechy.js` and `single.js`.

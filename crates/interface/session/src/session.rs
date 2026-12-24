@@ -71,6 +71,9 @@ pub(crate) struct World {
     pub(crate) capsule_trust: Option<crate::capsule::CapsuleTrust>,
     pub(crate) capsule_sources: Vec<(String, String)>,
     pub(crate) forked_from: Option<[u8; 32]>,
+    /// Per-world zero-trust loop-iteration cap applied while this world is
+    /// active on a shared multiverse `Runtime`.
+    pub(crate) sandbox_work: Option<u64>,
 }
 
 impl World {
@@ -81,6 +84,7 @@ impl World {
             capsule_trust: None,
             capsule_sources: Vec::new(),
             forked_from: None,
+            sandbox_work: None,
         }
     }
 
@@ -101,6 +105,9 @@ pub struct Session {
     /// ([`Session::let_go_of_input_copies`]).
     pub(crate) copies_let_go: BTreeSet<Handle>,
     pub(super) runtime: Runtime,
+    /// Baseline per-run Host work cap this session opened with; restored when
+    /// switching back from a stricter sandboxed capsule `World`.
+    pub(crate) base_work: u64,
     /// Compiled VJP and fan-out accumulator Kernels cached across `grad` calls,
     /// keyed by `(KernelId, Generation, AdjointTarget)` so hot-reloads
     /// automatically invalidate stale VJP pipelines.
@@ -499,10 +506,12 @@ fn interleave_heavy_and_light(
 
 impl Session {
     pub(super) fn from_backing(runtime: Runtime, backing: Backing) -> Self {
+        let base_work = runtime.host().work();
         Self {
             world: World::new(backing),
             copies_let_go: BTreeSet::new(),
             runtime,
+            base_work,
             adjoint_cache: entelechy_graph::adjoint::AdjointCache::new(),
             used: BTreeMap::new(),
             used_ordered: BTreeMap::new(),
@@ -535,6 +544,17 @@ impl Session {
     /// The runtime, for inspection.
     pub fn runtime(&self) -> &Runtime {
         &self.runtime
+    }
+
+    /// Synchronizes the shared Host's per-run work cap to the active `World`:
+    /// sandboxed capsule worlds stay clamped to their policy ceiling while
+    /// trusted worlds restore `self.base_work`.
+    pub(crate) fn apply_active_world_work_limit(&mut self) {
+        let effective = self
+            .world
+            .sandbox_work
+            .map_or(self.base_work, |cap| self.base_work.min(cap));
+        self.runtime.host_mut().set_work(effective);
     }
 
     /// Monotonic committed evaluation frame counter (reset on [`Session::reset_state`]).
