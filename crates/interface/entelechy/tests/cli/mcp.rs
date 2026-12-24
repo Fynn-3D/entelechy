@@ -1811,3 +1811,325 @@ fn capsule_pack_from_attached_memory_stage_works_end_to_end() {
     let _ = server_thread.join();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn pure_memory_new_and_multi_universe_direct_capsule_pack() {
+    use entelechy_session::Store;
+    use std::sync::Arc;
+
+    let dir = temp_dir("mcp-ram-multiverse-entc");
+    let key_path = dir.join("creator.pqkey");
+
+    let mut mcp = McpProc::spawn(&[]);
+    mcp.request(
+        "initialize",
+        json!({ "protocolVersion": "2025-06-18", "capabilities": {} }),
+    );
+    mcp.notify("notifications/initialized");
+
+    let kg = mcp.call_tool(
+        "capsule",
+        json!({ "action": "keygen", "out": key_path.to_str().unwrap() }),
+    );
+    assert!(kg.get("isError").is_none(), "keygen failed: {kg}");
+
+    // 1. Boot a pure-memory local headless session via `new` WITHOUT `dir`.
+    let created = mcp.call_tool(
+        "new",
+        json!({
+            "kind": "picture",
+            "name": "seed",
+            "backend": "cpu",
+            "window": [32, 32],
+        }),
+    );
+    assert!(
+        created.get("isError").is_none(),
+        "pure-memory new failed: {created}"
+    );
+    let created_sc = &created["structuredContent"];
+    assert_eq!(created_sc["mode"], "memory");
+    assert_eq!(created_sc["name"], "seed");
+    assert_eq!(created_sc["scene"], "mem://seed/scene.esn");
+
+    let st_main = mcp.call_tool("status", json!({}));
+    assert_eq!(st_main["structuredContent"]["storage"], "memory");
+    assert_eq!(
+        st_main["structuredContent"]["scene"],
+        "mem://seed/scene.esn"
+    );
+
+    // Spawning a universe with a broken sibling `.ent` must fail fast with an honest `mem://` URI.
+    let bad_spawn = mcp.call_tool(
+        "universe",
+        json!({
+            "action": "spawn",
+            "name": "broken_mem",
+            "text": "use \"kernels/bad.ent\";\nnode pic: broken.k@1 { domain = vec2(8, 8); }\noutput result <- pic.result;\n",
+            "documents": [{
+                "path": "kernels/bad.ent",
+                "text": "kernel broken.k@1 { requires { nonexistent.cap; } output result: Image; compute { return vec4(1.0); } }\n",
+            }],
+        }),
+    );
+    assert_eq!(bad_spawn["isError"], true);
+    assert!(
+        bad_spawn
+            .to_string()
+            .contains("mem://broken_mem/kernels/bad.ent"),
+        "expected honest mem:// path in spawn error: {bad_spawn}"
+    );
+
+    // 2. Spawn 3 independent pure-RAM universes with sibling `.ent` files and zero disk source files.
+    let specs: [(&str, &str, [f64; 3]); 3] = [
+        ("u_red", "Crimson RAM World", [0.9, 0.1, 0.1]),
+        ("u_green", "Emerald RAM World", [0.1, 0.85, 0.2]),
+        ("u_blue", "Cobalt RAM World", [0.1, 0.25, 0.95]),
+    ];
+    for (branch, _title, [r, g, b]) in &specs {
+        let k_src = format!(
+            "kernel {branch}.paint@1 {{\n    requires {{ field.write; }}\n    output result: Image;\n    compute {{ return vec4({r:.2}, {g:.2}, {b:.2}, 1.0); }}\n}}\n"
+        );
+        let s_src = format!(
+            "use \"kernels/paint.ent\";\nnode pic: {branch}.paint@1 {{ domain = vec2(8, 8); }}\noutput result <- pic.result;\n"
+        );
+        let spawned = mcp.call_tool(
+            "universe",
+            json!({
+                "action": "spawn",
+                "name": branch,
+                "text": s_src,
+                "documents": [{ "path": "kernels/paint.ent", "text": k_src }],
+                "stage": true,
+            }),
+        );
+        assert!(
+            spawned.get("isError").is_none(),
+            "spawn {branch} failed: {spawned}"
+        );
+    }
+
+    // Hot-swap `u_blue` live in RAM without moving HEAD from `main`.
+    let pub_blue = mcp.call_tool(
+        "publish",
+        json!({
+            "universe": "u_blue",
+            "source": "kernel u_blue.paint@1 {\n    requires { field.write; }\n    output result: Image;\n    compute { return vec4(0.05, 0.40, 0.98, 1.0); }\n}"
+        }),
+    );
+    assert!(
+        pub_blue.get("isError").is_none(),
+        "publish u_blue failed: {pub_blue}"
+    );
+
+    // Verify each universe evaluates and renders its own distinct pixel colors & reports storage=memory.
+    let expected_rgb: [(&str, [f64; 3]); 3] = [
+        ("u_red", [0.9, 0.1, 0.1]),
+        ("u_green", [0.1, 0.85, 0.2]),
+        ("u_blue", [0.05, 0.40, 0.98]),
+    ];
+    for (branch, [er, eg, eb]) in expected_rgb {
+        let st = mcp.call_tool("status", json!({ "universe": branch }));
+        assert_eq!(st["structuredContent"]["storage"], "memory");
+        assert_eq!(
+            st["structuredContent"]["scene"],
+            format!("mem://{branch}/scene.esn")
+        );
+        let ev = mcp.call_tool("evaluate", json!({ "universe": branch }));
+        assert!(
+            ev.get("isError").is_none(),
+            "evaluate {branch} failed: {ev}"
+        );
+        let px = mcp.call_tool(
+            "read",
+            json!({ "universe": branch, "output": "result", "from": 0, "count": 1 }),
+        );
+        assert!(px.get("isError").is_none(), "read {branch} failed: {px}");
+        let rgba = px["structuredContent"]["values"][0].as_array().unwrap();
+        assert!(
+            (rgba[0].as_f64().unwrap() - er).abs() < 0.02,
+            "{branch}: {rgba:?}"
+        );
+        assert!(
+            (rgba[1].as_f64().unwrap() - eg).abs() < 0.02,
+            "{branch}: {rgba:?}"
+        );
+        assert!(
+            (rgba[2].as_f64().unwrap() - eb).abs() < 0.02,
+            "{branch}: {rgba:?}"
+        );
+    }
+
+    // Combining `scene` and `universe` on `capsule(pack)` must be rejected cleanly.
+    let bad_combo = mcp.call_tool(
+        "capsule",
+        json!({
+            "action": "pack",
+            "scene": "scene.esn",
+            "universe": "u_red",
+            "key": key_path.to_str().unwrap(),
+        }),
+    );
+    assert_eq!(bad_combo["isError"], true);
+
+    // 3. Pack all 3 universes directly from RAM into signed `.entc` capsules without moving HEAD!
+    let mut hashes = std::collections::BTreeSet::new();
+    for (branch, title, _) in &specs {
+        let out_path = dir.join(format!("{branch}.entc"));
+        let packed = mcp.call_tool(
+            "capsule",
+            json!({
+                "action": "pack",
+                "universe": branch,
+                "key": key_path.to_str().unwrap(),
+                "out": out_path.to_str().unwrap(),
+                "title": title,
+                "include_sources": true,
+                "include_proofs": true,
+            }),
+        );
+        assert!(
+            packed.get("isError").is_none(),
+            "pack {branch} failed: {packed}"
+        );
+        let sc = &packed["structuredContent"];
+        assert_eq!(sc["ok"], true);
+        assert_eq!(sc["verified"], true);
+        assert_eq!(sc["zero_trust"], true);
+        assert_eq!(sc["universe"], *branch);
+        assert_eq!(sc["capsule"]["title"], *title);
+        assert_eq!(sc["capsule"]["forkable"], true);
+        assert_eq!(sc["capsule"]["source_count"], 2);
+        assert!(out_path.is_file());
+        hashes.insert(sc["capsule"]["world_hash"].as_str().unwrap().to_owned());
+
+        let ver = mcp.call_tool("verify", json!({ "target": out_path.to_str().unwrap() }));
+        assert!(
+            ver.get("isError").is_none(),
+            "verify {branch} failed: {ver}"
+        );
+        assert_eq!(ver["structuredContent"]["verified"], true);
+    }
+    assert_eq!(
+        hashes.len(),
+        3,
+        "each packed universe must have a distinct world_hash"
+    );
+
+    // Verify the folded hot-swap landed inside `u_blue.entc` sources!
+    let blue_bytes = std::fs::read(dir.join("u_blue.entc")).unwrap();
+    let blue_verified = entelechy_session::capsule::Capsule::verify(&blue_bytes).unwrap();
+    assert!(
+        blue_verified
+            .sources
+            .iter()
+            .any(|(p, t)| p == "kernels/paint.ent" && t.contains("0.05, 0.40, 0.98")),
+        "expected hot-swapped u_blue kernel folded into u_blue.entc sources"
+    );
+
+    // HEAD must still be `main`, untouched by branch packing.
+    let u_st = mcp.call_tool("universe", json!({ "action": "status" }));
+    assert_eq!(u_st["structuredContent"]["head"]["branch"], "main");
+    assert_eq!(
+        u_st["structuredContent"]["branches"]
+            .as_object()
+            .unwrap()
+            .len(),
+        4
+    );
+
+    // Confirm zero `.esn`/`.ent` source files exist in `dir` — only `.pqkey` and `.entc` artifacts!
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        assert!(
+            ext == "pqkey" || ext == "entc",
+            "unexpected non-capsule file on disk: {}",
+            path.display()
+        );
+    }
+
+    // 4. Also verify `capsule(pack, universe: ...)` works in `Target::Attached` mode!
+    let (tx, rx) = std::sync::mpsc::channel();
+    let addr = entelechy_protocol::listen(
+        "127.0.0.1:0",
+        tx,
+        entelechy_protocol::websocket::Origins::default(),
+    )
+    .expect("listen attached multiverse server");
+    let server_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_flag = Arc::clone(&server_stop);
+    let server_thread = std::thread::spawn(move || {
+        let base = Arc::new(entelechy_session::Disk::default());
+        let kept = Arc::new(entelechy_session::Kept::new(base));
+        let stage = PathBuf::from("__stage__/scene.esn");
+        kept.write(
+            &stage,
+            b"kernel stage.seed@1 {\n requires { field.write; }\n output result: Image;\n compute { return vec4(0.1, 0.1, 0.1, 1.0); }\n}\nnode p: stage.seed@1 { domain = vec2(4, 4); }\noutput result <- p.result;\n",
+        )
+        .unwrap();
+        let runtime = entelechy_session::Warm::open("cpu", entelechy_session::Limits::default())
+            .unwrap()
+            .runtime();
+        let mut session = entelechy_session::Session::open_in(kept, &stage, None, runtime);
+        session.sync();
+        while !stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
+            match rx.recv_timeout(std::time::Duration::from_millis(20)) {
+                Ok(incoming) => {
+                    let _ = entelechy_protocol::answer(&mut session, incoming);
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    });
+
+    let attached = mcp.call_tool("attach", json!({ "address": addr.to_string() }));
+    assert!(
+        attached.get("isError").is_none(),
+        "attach failed: {attached}"
+    );
+    let att_spawn = mcp.call_tool(
+        "universe",
+        json!({
+            "action": "spawn",
+            "name": "att_gold",
+            "text": "kernel att.gold@1 {\n requires { field.write; }\n output result: Image;\n compute { return vec4(1.0, 0.8, 0.2, 1.0); }\n}\nnode g: att.gold@1 { domain = vec2(8, 8); }\noutput result <- g.result;\n",
+        }),
+    );
+    assert!(
+        att_spawn.get("isError").is_none(),
+        "attached spawn failed: {att_spawn}"
+    );
+    let att_out = dir.join("att_gold.entc");
+    let att_pack = mcp.call_tool(
+        "capsule",
+        json!({
+            "action": "pack",
+            "universe": "att_gold",
+            "key": key_path.to_str().unwrap(),
+            "out": att_out.to_str().unwrap(),
+            "title": "Attached Gold",
+        }),
+    );
+    assert!(
+        att_pack.get("isError").is_none(),
+        "attached branch pack failed: {att_pack}"
+    );
+    assert_eq!(att_pack["structuredContent"]["verified"], true);
+    assert_eq!(att_pack["structuredContent"]["universe"], "att_gold");
+    assert_eq!(
+        att_pack["structuredContent"]["capsule"]["title"],
+        "Attached Gold"
+    );
+    assert!(att_out.is_file());
+
+    // Attached `new` without `dir` must refuse with a clear hint.
+    let att_new_no_dir = mcp.call_tool("new", json!({ "kind": "picture" }));
+    assert_eq!(att_new_no_dir["isError"], true);
+
+    mcp.finish();
+    server_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = server_thread.join();
+    let _ = std::fs::remove_dir_all(&dir);
+}

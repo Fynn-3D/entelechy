@@ -58,6 +58,10 @@ pub(crate) fn capsule_tool() -> ToolSpec {
                     "type": "string",
                     "description": "For `pack`: optional `.esn` scene file to pack offline without disturbing the active live session. Omit to fold the active live session."
                 },
+                "universe": {
+                    "type": "string",
+                    "description": "For `pack`: optional Multiverse branch name to fold & sign into `.entc` without switching or disturbing HEAD."
+                },
                 "title": {
                     "type": "string",
                     "description": "For `pack`: optional human-readable world title (defaults to active capsule title or graph name)."
@@ -324,6 +328,17 @@ impl LocalMcpHost {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
+        let explicit_universe = args
+            .get("universe")
+            .and_then(Json::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if explicit_scene.is_some() && explicit_universe.is_some() {
+            return Err(json!({
+                "message": "cannot combine `scene` and `universe` on `capsule` action `pack`",
+            }));
+        }
         let explicit_title = args
             .get("title")
             .and_then(Json::as_str)
@@ -367,6 +382,7 @@ impl LocalMcpHost {
         enum PackOrigin {
             OfflineScene,
             LiveLocal,
+            Branch,
             Attached { root: String },
         }
 
@@ -408,10 +424,15 @@ impl LocalMcpHost {
             (cap.encode(), out, PackOrigin::OfflineScene)
         } else {
             let explicit_title_was_given = explicit_title.is_some();
-            let default_title = explicit_title.or_else(|| {
-                self.active_capsule
-                    .as_ref()
-                    .map(|origin| origin.title.clone())
+            let default_title = explicit_title.clone().or_else(|| {
+                explicit_universe
+                    .is_none()
+                    .then(|| {
+                        self.active_capsule
+                            .as_ref()
+                            .map(|origin| origin.title.clone())
+                    })
+                    .flatten()
             });
             match &mut self.target {
                 Target::Idle => {
@@ -420,44 +441,76 @@ impl LocalMcpHost {
                     }));
                 }
                 Target::Local(session) => {
-                    if session.capsule_trust().is_some() && session.forked_from().is_none() {
-                        return Err(json!({
-                            "message": "active session is a read-only compiled capsule bundle (not forked); pass `scene` or open a forkable `.entc` without `fork: false` to pack edits",
-                        }));
+                    if let Some(branch) = explicit_universe.as_deref() {
+                        let packed = session
+                            .with_universe(branch, false, |s| {
+                                if s.capsule_trust().is_some() && s.forked_from().is_none() {
+                                    return Err(json!({
+                                        "message": format!(
+                                            "universe `{branch}` is a read-only compiled capsule bundle (not forked); fork it first to pack edits"
+                                        ),
+                                    }));
+                                }
+                                let cap = s
+                                    .pack_capsule_with_options(
+                                        explicit_title.as_deref(),
+                                        explicit_parent,
+                                        pack_options,
+                                        Vec::new(),
+                                        &keypair,
+                                    )
+                                    .map_err(|m| json!({ "message": m }))?;
+                                Ok(cap.encode())
+                            })
+                            .map_err(|m| json!({ "message": m }))??;
+                        let out = explicit_out.unwrap_or_else(|| default_out_for_branch(branch));
+                        (packed, out, PackOrigin::Branch)
+                    } else {
+                        if session.capsule_trust().is_some() && session.forked_from().is_none() {
+                            return Err(json!({
+                                "message": "active session is a read-only compiled capsule bundle (not forked); pass `scene` or open a forkable `.entc` without `fork: false` to pack edits",
+                            }));
+                        }
+                        let cap = session
+                            .pack_capsule_with_options(
+                                default_title.as_deref(),
+                                explicit_parent,
+                                pack_options,
+                                Vec::new(),
+                                &keypair,
+                            )
+                            .map_err(|m| json!({ "message": m }))?;
+                        let out = explicit_out
+                            .or_else(|| {
+                                self.active_capsule
+                                    .as_ref()
+                                    .and_then(|o| o.local_path.clone())
+                            })
+                            .unwrap_or_else(|| default_out_for_scene(session.root()));
+                        (cap.encode(), out, PackOrigin::LiveLocal)
                     }
-                    let cap = session
-                        .pack_capsule_with_options(
-                            default_title.as_deref(),
-                            explicit_parent,
-                            pack_options,
-                            Vec::new(),
-                            &keypair,
-                        )
-                        .map_err(|m| json!({ "message": m }))?;
-                    let out = explicit_out
-                        .or_else(|| {
-                            self.active_capsule
-                                .as_ref()
-                                .and_then(|o| o.local_path.clone())
-                        })
-                        .unwrap_or_else(|| default_out_for_scene(session.root()));
-                    (cap.encode(), out, PackOrigin::LiveLocal)
                 }
                 Target::Attached(remote) => {
-                    let snap = remote.send(
-                        "document",
-                        &json!({ "all": true, "include_published": true }),
-                    )?;
-                    let status = remote.send("status", &json!({}))?;
+                    let mut doc_req = json!({ "all": true, "include_published": true });
+                    let mut status_req = json!({});
+                    if let Some(branch) = &explicit_universe {
+                        doc_req["universe"] = json!(branch);
+                        status_req["universe"] = json!(branch);
+                    }
+                    let snap = remote.send("document", &doc_req)?;
+                    let status = remote.send("status", &status_req)?;
                     let root_str = snap
                         .get("root")
                         .and_then(Json::as_str)
                         .unwrap_or("world.esn")
                         .to_owned();
-                    let same_attached_origin = self
-                        .active_capsule
-                        .as_ref()
-                        .filter(|o| o.attached_root.as_deref() == Some(root_str.as_str()));
+                    let same_attached_origin = if explicit_universe.is_some() {
+                        None
+                    } else {
+                        self.active_capsule
+                            .as_ref()
+                            .filter(|o| o.attached_root.as_deref() == Some(root_str.as_str()))
+                    };
                     let chained_parent = same_attached_origin.and_then(|o| o.world_hash);
                     let inherited_parent = match status.get("forked_from").and_then(Json::as_str) {
                         Some(raw) => Some(
@@ -562,9 +615,15 @@ impl LocalMcpHost {
                         )
                         .map_err(|m| json!({ "message": m }))?;
                     let out = explicit_out
+                        .or_else(|| explicit_universe.as_deref().map(default_out_for_branch))
                         .or_else(|| same_attached_origin.and_then(|o| o.local_path.clone()))
                         .unwrap_or_else(|| default_out_for_scene(Path::new(&root_str)));
-                    (cap.encode(), out, PackOrigin::Attached { root: root_str })
+                    let origin = if explicit_universe.is_some() {
+                        PackOrigin::Branch
+                    } else {
+                        PackOrigin::Attached { root: root_str }
+                    };
+                    (cap.encode(), out, origin)
                 }
             }
         };
@@ -610,7 +669,7 @@ impl LocalMcpHost {
                     attached_root: Some(root),
                 });
             }
-            PackOrigin::OfflineScene => {}
+            PackOrigin::OfflineScene | PackOrigin::Branch => {}
         }
 
         let mut out = json!({
@@ -623,6 +682,9 @@ impl LocalMcpHost {
             "zero_trust_note": zero_trust_note,
             "capsule": capsule_trust_json(&verified.trust, None),
         });
+        if let Some(branch) = &explicit_universe {
+            out["universe"] = json!(branch);
+        }
         if let Some(c) = &cached_path {
             out["cached_path"] = json!(c.display().to_string());
         }
@@ -637,6 +699,22 @@ pub(crate) fn local_capsule_path(target: &str) -> Option<PathBuf> {
         WorldUri::Local(path) => Some(path),
         WorldUri::Ent { .. } | WorldUri::Http(_) => None,
     }
+}
+
+fn default_out_for_branch(branch: &str) -> PathBuf {
+    let clean: String = branch
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let stem = clean.trim_matches('_');
+    let stem = if stem.is_empty() { "world" } else { stem };
+    PathBuf::from(format!("{stem}.entc"))
 }
 
 fn default_out_for_scene(scene: &Path) -> PathBuf {

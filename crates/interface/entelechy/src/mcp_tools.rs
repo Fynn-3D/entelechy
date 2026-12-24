@@ -18,17 +18,17 @@ pub(crate) fn delivery_tools() -> Vec<ToolSpec> {
         ToolSpec {
             name: "new",
             title: "Create New Project",
-            description: "Scaffold a runnable Entelechy project (`scene.esn`, `kernels/<name>.ent`, `tests/<name>.replay`, `README.md`) in a new directory and optionally open it immediately (switching an attached live Player in place, or opening a warm local session).".into(),
+            description: "Scaffold a runnable Entelechy project (`scene.esn`, `kernels/<name>.ent`, `tests/<name>.replay`, `README.md`) in a new directory — or omit `dir` to open a pure in-memory session with zero disk files (ideal for headless multiverse creation and direct `.entc` capsule packing).".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "dir": { "type": "string", "description": "Target directory to create (must not already contain `scene.esn`)." },
+                    "dir": { "type": "string", "description": "Optional target directory to create on disk (must not already contain `scene.esn`). Omit to start a zero-disk pure-memory local session." },
                     "kind": { "type": "string", "enum": ["picture", "sound", "game"], "description": "Starter template kind (default `picture`)." },
-                    "name": { "type": "string", "description": "Kernel namespace and file stem (defaults to directory name)." },
-                    "open": { "type": "boolean", "description": "Open the newly created scene right away (default true)." },
-                    "backend": { "type": "string", "enum": ["jit", "gpu", "cpu"], "description": "Backend when opening locally (ignored when attached to a live Player)." }
+                    "name": { "type": "string", "description": "Kernel namespace and file stem (defaults to directory name or `world`)." },
+                    "open": { "type": "boolean", "description": "Open the newly created scene right away (default true; always true when `dir` is omitted)." },
+                    "backend": { "type": "string", "enum": ["jit", "gpu", "cpu"], "description": "Backend when opening locally (ignored when attached to a live Player)." },
+                    "window": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2, "description": "Optional logical window size [width, height] for a pure-memory local session." }
                 },
-                "required": ["dir"],
                 "additionalProperties": false
             }),
         },
@@ -167,20 +167,120 @@ pub(crate) fn delivery_tools() -> Vec<ToolSpec> {
 
 impl LocalMcpHost {
     pub(crate) fn call_new(&mut self, args: &Json) -> Result<Json, Json> {
-        let Some(dir_str) = args
-            .get("dir")
-            .and_then(Json::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            return Err(json!({ "message": "`new` requires string `dir` path" }));
-        };
         let kind_str = args.get("kind").and_then(Json::as_str).unwrap_or("picture");
         let Some(kind) = crate::scaffold::Kind::from_name(kind_str) else {
             return Err(json!({
                 "message": format!("`kind` must be `picture`, `sound`, or `game`, not `{kind_str}`"),
             }));
         };
+        let explicit_dir = args
+            .get("dir")
+            .and_then(Json::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let Some(dir_str) = explicit_dir else {
+            if matches!(self.target, Target::Attached(_)) {
+                return Err(json!({
+                    "message": "omitting `dir` for a pure-memory session requires local headless mode (pass `dir` when attached to a live Player, or call `universe` with `action: \"spawn\"`)",
+                }));
+            }
+            let requested_name = args
+                .get("name")
+                .and_then(Json::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("world");
+            let (clean_name, files) = crate::scaffold::scene_files(kind, requested_name);
+
+            let mut opts = self.base_options.clone();
+            if let Some(backend) = args.get("backend").and_then(Json::as_str) {
+                validate_backend(backend).map_err(|m| json!({ "message": m }))?;
+                opts.backend = Some(backend.to_owned());
+            }
+            let window =
+                match args.get("window").and_then(Json::as_array) {
+                    Some(arr) if arr.len() == 2 => {
+                        let w = arr[0].as_f64().ok_or_else(
+                            || json!({ "message": "`window` must be [width, height]" }),
+                        )? as f32;
+                        let h = arr[1].as_f64().ok_or_else(
+                            || json!({ "message": "`window` must be [width, height]" }),
+                        )? as f32;
+                        if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+                            return Err(json!({
+                                "message": "`window` dimensions must be finite positive numbers",
+                            }));
+                        }
+                        Some(([w, h], 1.0))
+                    }
+                    Some(_) => {
+                        return Err(json!({ "message": "`window` must be [width, height]" }));
+                    }
+                    None => self.default_window,
+                };
+
+            let virtual_dir = std::env::temp_dir()
+                .join("entelechy-memory")
+                .join(std::process::id().to_string())
+                .join(&clean_name);
+            let scene_path = virtual_dir.join("scene.esn");
+            let kept = Arc::new(entelechy_session::Kept::new(opts.store()));
+            let mut file_names = Vec::with_capacity(files.len());
+            for (rel, text) in files {
+                let dest = virtual_dir.join(&rel);
+                Store::write(kept.as_ref(), &dest, text.as_bytes())
+                    .map_err(|e| json!({ "message": format!("{rel}: {e}") }))?;
+                file_names.push(rel);
+            }
+            opts.scene = Some(scene_path);
+            let backend_name = opts.backend.as_deref().unwrap_or("jit");
+            let runtime = entelechy_session::Session::runtime_for(backend_name, opts.limits)
+                .map_err(|m| json!({ "message": m }))?;
+            let mut session = opts
+                .open_over_in(runtime, kept)
+                .map_err(|m| json!({ "message": m }))?;
+            session.start_from_nothing_saved();
+            session.set_window(window);
+            session
+                .restrict_reads()
+                .map_err(|m| json!({ "message": m }))?;
+            let events = session.sync();
+            for event in &events {
+                match event {
+                    entelechy_session::Event::SceneRejected(err) => {
+                        return Err(json!({ "message": err.to_string() }));
+                    }
+                    entelechy_session::Event::Rejected { path, error } => {
+                        return Err(
+                            json!({ "message": format!("{}: {error}", session.display_path(path)) }),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            if session.graph().is_none() {
+                return Err(json!({ "message": "pure-memory starter scene did not load" }));
+            }
+            if session.runtime().has_device() {
+                session.set_clocked(true);
+            }
+            let scene_uri = session.scene_display_uri();
+            self.target = Target::Local(Box::new(session));
+            self.active_capsule = None;
+            self.last_frame = None;
+
+            let summary = self.compact_session_summary(None)?;
+            return Ok(json!({
+                "mode": "memory",
+                "kind": kind_str,
+                "name": clean_name,
+                "scene": scene_uri,
+                "files": file_names,
+                "summary": summary,
+            }));
+        };
+
         let dir = PathBuf::from(dir_str);
         let default_name = dir
             .file_name()

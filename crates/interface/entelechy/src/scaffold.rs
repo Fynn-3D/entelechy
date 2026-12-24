@@ -30,6 +30,24 @@ impl Kind {
     pub const NAMES: [&'static str; 3] = ["picture", "sound", "game"];
 }
 
+/// Generates starter files `(relative_path, text)` for `kind` and `name`
+/// purely in memory without touching disk, returning `(clean_name, files)`.
+pub fn scene_files(kind: Kind, name: &str) -> (String, Vec<(String, String)>) {
+    let clean_name = clean(name);
+    let (kernel, scene, replay, readme) = match kind {
+        Kind::Picture => picture(&clean_name),
+        Kind::Sound => sound(&clean_name),
+        Kind::Game => game(&clean_name),
+    };
+    let files = vec![
+        (format!("kernels/{clean_name}.ent"), kernel),
+        ("scene.esn".to_owned(), scene),
+        (format!("tests/{clean_name}.replay"), replay),
+        ("README.md".to_owned(), readme),
+    ];
+    (clean_name, files)
+}
+
 /// Writes a scene of this kind into `dir`, which must not hold one, and
 /// returns the files written in order.
 pub fn new_scene(dir: &Path, kind: Kind, name: &str) -> Result<Vec<String>, String> {
@@ -39,20 +57,9 @@ pub fn new_scene(dir: &Path, kind: Kind, name: &str) -> Result<Vec<String>, Stri
             dir.display()
         ));
     }
-    let name = clean(name);
     std::fs::create_dir_all(dir.join("kernels")).map_err(|e| format!("{}: {e}", dir.display()))?;
     std::fs::create_dir_all(dir.join("tests")).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let (kernel, scene, replay, readme) = match kind {
-        Kind::Picture => picture(&name),
-        Kind::Sound => sound(&name),
-        Kind::Game => game(&name),
-    };
-    let files = [
-        (format!("kernels/{name}.ent"), kernel),
-        ("scene.esn".to_owned(), scene),
-        (format!("tests/{name}.replay"), replay),
-        ("README.md".to_owned(), readme),
-    ];
+    let (_, files) = scene_files(kind, name);
     let mut written = Vec::new();
     for (path, text) in files {
         let full = dir.join(&path);

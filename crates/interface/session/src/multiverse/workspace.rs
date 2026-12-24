@@ -327,11 +327,8 @@ impl Session {
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             let virtual_dir = std::env::temp_dir()
                 .join("entelechy-universe")
-                .join(format!(
-                    "{}-{}",
-                    std::process::id(),
-                    req.name.replace('/', "_")
-                ));
+                .join(std::process::id().to_string())
+                .join(req.name.replace('/', "_"));
             let root = virtual_dir.join("scene.esn");
             let base = make_base_store(packages);
             let kept = Arc::new(entelechy_documents::store::Kept::new(base));
@@ -413,17 +410,18 @@ output result <- void.result;\n";
             self.last_report = None;
             self.failing = None;
             let events = self.sync_settled();
+            if let Some(why) = events.iter().find_map(|e| match e {
+                crate::Event::SceneRejected(d) => Some(d.to_string()),
+                crate::Event::Rejected { path, error } => {
+                    Some(format!("{}: {error}", self.display_path(path)))
+                }
+                _ => None,
+            }) {
+                return Err(why);
+            }
             if self.graph().is_none() {
-                let why = events
-                    .iter()
-                    .find_map(|e| match e {
-                        crate::Event::SceneRejected(d) => Some(d.to_string()),
-                        crate::Event::Rejected { path, error } => {
-                            Some(format!("{}: {error}", path.display()))
-                        }
-                        _ => None,
-                    })
-                    .or_else(|| self.why_no_scene())
+                let why = self
+                    .why_no_scene()
                     .unwrap_or_else(|| format!("spawned universe `{}` failed to load", req.name));
                 return Err(why);
             }

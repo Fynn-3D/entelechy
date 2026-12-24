@@ -642,18 +642,25 @@ impl Session {
             .unwrap_or_else(|| path.to_string_lossy().replace('\\', "/"))
     }
 
-    fn is_virtual_stage(&self) -> bool {
-        let Some(docs) = self.backing.try_docs() else {
-            return false;
-        };
-        if self.store().overlay_paths().is_none() {
-            return false;
+    fn virtual_memory_prefix(&self) -> Option<String> {
+        let docs = self.backing.try_docs()?;
+        self.store().overlay_paths()?;
+        let parent = docs.scene.root().parent()?;
+        let leaf = parent.file_name().and_then(|s| s.to_str())?;
+        if leaf == "__stage__" {
+            return Some("mem://stage".to_owned());
         }
-        docs.scene
-            .root()
-            .parent()
-            .and_then(Path::file_name)
-            .is_some_and(|name| name == "__stage__")
+        let is_virtual = docs.scene.root().components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::Normal(name)
+                    if name == "__memory__"
+                        || name == "entelechy-memory"
+                        || name == "__universe__"
+                        || name == "entelechy-universe"
+            )
+        });
+        is_virtual.then(|| format!("mem://{leaf}"))
     }
 
     /// Backing storage mode of the active session: `"capsule"`, `"fork"`,
@@ -665,7 +672,7 @@ impl Session {
             "fork"
         } else if self.organ_info().is_some() {
             "organ"
-        } else if self.is_virtual_stage() {
+        } else if self.virtual_memory_prefix().is_some() {
             "memory"
         } else if self.backing.try_docs().is_none() {
             "bundle"
@@ -676,7 +683,7 @@ impl Session {
 
     /// Canonical URI or path identifying the active root scene across read-only
     /// capsules (`ent://...`), live-forked capsule overlays (`fork://ent/...`),
-    /// pure-memory stages (`mem://stage/...`), and disk-backed projects.
+    /// pure-memory sessions/stages (`mem://...`), and disk-backed projects.
     pub fn scene_display_uri(&self) -> String {
         if let Some(trust) = self.capsule_trust() {
             return format!("ent://{}", trust.world_hash_hex());
@@ -686,18 +693,18 @@ impl Session {
 
     /// Formats `path` honestly for external consumers: paths inside a
     /// live-forked capsule overlay become `fork://ent/<world_hash>/<rel>`,
-    /// paths inside the pure-memory stage become `mem://stage/<rel>`, and
-    /// disk-backed paths remain unchanged.
+    /// paths inside a pure-memory stage or session become `mem://<name>/<rel>`,
+    /// and disk-backed paths remain unchanged.
     pub fn display_path(&self, path: &Path) -> String {
         if let Some(parent) = self.forked_from
             && let Some(rel) = self.relative_under_root(path)
         {
             return format!("fork://ent/{}/{rel}", crate::pq::encode_hex(&parent));
         }
-        if self.is_virtual_stage()
+        if let Some(prefix) = self.virtual_memory_prefix()
             && let Some(rel) = self.relative_under_root(path)
         {
-            return format!("mem://stage/{rel}");
+            return format!("{prefix}/{rel}");
         }
         path.display().to_string()
     }
