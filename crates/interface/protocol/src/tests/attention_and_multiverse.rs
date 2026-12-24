@@ -399,20 +399,20 @@ output cam <- cam.result;
         None,
         entelechy_session::DEFAULT_BUDGET_WORDS,
     );
-    let mut play = entelechy_session::play::Play::new(|| 10.0);
-    let view = entelechy_session::play::View {
+    let mut play = entelechy_stage::Play::new(|| 10.0);
+    let view = entelechy_stage::View {
         window: [640.0, 640.0],
         scale: 2.0,
         rate: 0.0,
         queued: 0,
     };
     let shown = match play.frame(&mut session, view) {
-        entelechy_session::play::Frame::Shown(shown) => shown,
+        entelechy_stage::Frame::Shown(shown) => shown,
         _ => panic!("expected shown frame"),
     };
     assert!(play.confirm(&mut session));
     play.landed(
-        Some(entelechy_session::play::Placement {
+        Some(entelechy_stage::Placement {
             x: 0,
             y: 0,
             width: 640,
@@ -483,7 +483,7 @@ output cam <- cam.result;
     play.set_pen_active(true);
     for i in 0..12 {
         let a = (i as f32 / 12.0) * std::f32::consts::TAU * 0.92;
-        let pt = entelechy_session::play::attention::AttentionPoint::from_output(
+        let pt = entelechy_stage::attention::AttentionPoint::from_output(
             32.0 + 10.0 * a.cos(),
             16.0 + 10.0 * a.sin(),
             (64, 64),
@@ -498,9 +498,9 @@ output cam <- cam.result;
     let committed = play.pen_end().expect("stroke #1 committed");
     assert!(committed.closed);
     // Second stroke in cyan so `stroke_id: 1` selects the earlier stroke cleanly.
-    play.set_pen_color(entelechy_session::play::attention::PenColor::Cyan);
+    play.set_pen_color(entelechy_stage::attention::PenColor::Cyan);
     play.pen_begin_at(
-        entelechy_session::play::attention::AttentionPoint::from_output(12.0, 48.0, (64, 64), true),
+        entelechy_stage::attention::AttentionPoint::from_output(12.0, 48.0, (64, 64), true),
         Some("main".into()),
     );
     let _ = play.pen_end().expect("stroke #2 committed");

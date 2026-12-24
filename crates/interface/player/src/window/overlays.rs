@@ -3,7 +3,7 @@
 //! [`entelechy_studio::host::StudioHost`].
 
 use entelechy_gpu::present::{Overlay, Reticle};
-use entelechy_session::play::{Placement, Play, View};
+use entelechy_stage::{Placement, Play, View};
 
 #[cfg(feature = "studio")]
 use super::clock;

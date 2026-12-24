@@ -8,7 +8,7 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use entelechy_session::play::hud;
+use entelechy_stage::hud;
 
 use crate::theme::{InspectorTheme, ThemePalette};
 

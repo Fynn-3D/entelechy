@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use entelechy_player::window::{SystemClipboard, WindowHooks, WindowRunner};
 use entelechy_session::Session;
-use entelechy_session::play::hud::{StageCard, loading_card};
-use entelechy_session::play::{Play, View};
+use entelechy_stage::hud::{StageCard, loading_card};
+use entelechy_stage::{Play, View};
 use serde_json::{Value as Json, json};
 use winit::event_loop::ActiveEventLoop;
 
@@ -545,7 +545,7 @@ impl WindowHooks for DevHooks {
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned);
                 if let Some(ref name) = agent {
-                    let norm = entelechy_session::play::attention::normalize_agent_name(name);
+                    let norm = entelechy_stage::attention::normalize_agent_name(name);
                     runner
                         .hooks
                         .client_agents
@@ -717,7 +717,7 @@ impl WindowHooks for DevHooks {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
             {
-                let norm = entelechy_session::play::attention::normalize_agent_name(name);
+                let norm = entelechy_stage::attention::normalize_agent_name(name);
                 runner
                     .hooks
                     .client_agents

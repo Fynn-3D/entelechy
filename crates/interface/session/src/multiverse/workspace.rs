@@ -111,16 +111,15 @@ impl Session {
             ws_key = format!("{name}#{n}");
         }
 
+        let mut world = crate::session::World::new(Backing::Bundled(Box::new(bundled_scene)));
+        world.capsule_trust = Some(trust);
+        world.capsule_sources = sources;
         self.multiverse.workspaces.insert(
             ws_key.clone(),
             BranchWorkspace {
-                backing: Some(Backing::Bundled(Box::new(bundled_scene))),
-                evaluator: Some(entelechy_graph::Evaluator::new()),
+                world: Some(world),
                 #[cfg(feature = "documents")]
                 overlay: None,
-                capsule_trust: Some(trust),
-                capsule_sources: sources,
-                forked_from: None,
             },
         );
 
@@ -185,15 +184,10 @@ impl Session {
                 let _ = self.install_universe_node(prev_node);
                 self.multiverse.head_branch = prev_branch;
                 self.multiverse.head_node = Some(prev_node);
-                if let Some(mut ws) = self.multiverse.workspaces.remove(&ws_key) {
-                    if let Some(backing) = ws.backing.take() {
-                        for handle in backing.handles().values().copied() {
-                            let _ = self.runtime.release(handle);
-                        }
-                    }
-                    if let Some(mut ev) = ws.evaluator.take() {
-                        ev.clear(&mut self.runtime);
-                    }
+                if let Some(ws) = self.multiverse.workspaces.remove(&ws_key)
+                    && let Some(world) = ws.world
+                {
+                    world.release_handles(&mut self.runtime);
                 }
                 Err(err)
             }
@@ -217,7 +211,7 @@ impl Session {
             && crate::capsule::transport::WorldUri::is_capsule_target(spec)
         {
             #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-            let bytes = match &self.backing {
+            let bytes = match &self.world.backing {
                 Backing::Documents(docs) => docs
                     .scene
                     .store()
@@ -268,7 +262,7 @@ impl Session {
 
         // Collect package search directories from the active session or env so
         // spawned universes can immediately `use` all standard `.entpkg` packages.
-        let mut packages = match &self.backing {
+        let mut packages = match &self.world.backing {
             Backing::Documents(docs) => docs.scene.store().packages().to_vec(),
             Backing::Bundled(_) => Vec::new(),
         };
@@ -280,7 +274,7 @@ impl Session {
             #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
             {
                 let _ = pkgs;
-                match &self.backing {
+                match &self.world.backing {
                     Backing::Documents(docs) => Arc::clone(docs.scene.store()),
                     Backing::Bundled(_) => Arc::new(crate::Memory::default()),
                 }
@@ -382,12 +376,8 @@ output result <- void.result;\n";
         self.multiverse.workspaces.insert(
             ws_key.clone(),
             BranchWorkspace {
-                backing: Some(new_backing),
-                evaluator: Some(entelechy_graph::Evaluator::new()),
+                world: Some(crate::session::World::new(new_backing)),
                 overlay,
-                capsule_trust: None,
-                capsule_sources: Vec::new(),
-                forked_from: None,
             },
         );
 
@@ -455,15 +445,10 @@ output result <- void.result;\n";
                 let _ = self.install_universe_node(prev_node);
                 self.multiverse.head_branch = prev_branch;
                 self.multiverse.head_node = Some(prev_node);
-                if let Some(mut ws) = self.multiverse.workspaces.remove(&ws_key) {
-                    if let Some(backing) = ws.backing.take() {
-                        for handle in backing.handles().values().copied() {
-                            let _ = self.runtime.release(handle);
-                        }
-                    }
-                    if let Some(mut ev) = ws.evaluator.take() {
-                        ev.clear(&mut self.runtime);
-                    }
+                if let Some(ws) = self.multiverse.workspaces.remove(&ws_key)
+                    && let Some(world) = ws.world
+                {
+                    world.release_handles(&mut self.runtime);
                 }
                 Err(err)
             }
@@ -523,7 +508,7 @@ output result <- void.result;\n";
         if !self.multiverse.is_active()
             && branch == DEFAULT_BRANCH
             && (self.graph().is_none()
-                || matches!(self.backing, crate::session::Backing::Bundled(_)))
+                || matches!(self.world.backing, crate::session::Backing::Bundled(_)))
         {
             return Ok(f(self));
         }
@@ -610,7 +595,7 @@ output result <- void.result;\n";
                 .ok_or_else(|| "detached HEAD: specify `target` branch to save".to_owned())?,
         };
         self.with_universe(&branch, false, |session| {
-            let Backing::Documents(docs) = &session.backing else {
+            let Backing::Documents(docs) = &session.world.backing else {
                 return Err("cannot save documents from a bundled session".into());
             };
             let root = docs.scene.root().to_path_buf();
@@ -719,7 +704,7 @@ output result <- void.result;\n";
             .filter(|s| !s.is_empty());
 
         let selected: BTreeMap<String, Vec<u8>> = self.with_universe(from, false, |session| {
-            let Backing::Documents(docs) = &session.backing else {
+            let Backing::Documents(docs) = &session.world.backing else {
                 return Err("cannot adopt files from a bundled session".into());
             };
             let root = docs.scene.root().to_path_buf();
@@ -808,7 +793,7 @@ output result <- void.result;\n";
         })??;
 
         self.ensure_branch_isolated(&into_branch)?;
-        let (into_dir, store) = match &self.backing {
+        let (into_dir, store) = match &self.world.backing {
             Backing::Documents(docs) => {
                 let dir = docs
                     .scene
@@ -913,13 +898,13 @@ output result <- void.result;\n";
         let into_scene_root = self.multiverse.nodes[&into_tip].scene_root.clone();
         let cross_workspace = src_workspace != into_workspace;
         let into_is_bundled = if self.multiverse.active_workspace == into_workspace {
-            matches!(self.backing, Backing::Bundled(_))
+            matches!(self.world.backing, Backing::Bundled(_))
         } else {
             self.multiverse
                 .workspaces
                 .get(&into_workspace)
-                .and_then(|ws| ws.backing.as_ref())
-                .is_some_and(|b| matches!(b, Backing::Bundled(_)))
+                .and_then(|ws| ws.world.as_ref())
+                .is_some_and(|w| matches!(w.backing, Backing::Bundled(_)))
         };
         if cross_workspace && into_is_bundled {
             return Err(
@@ -949,7 +934,7 @@ output result <- void.result;\n";
                     let prev_head_branch = self.multiverse.head_branch.clone();
                     let prev_head_node = self.multiverse.head_node;
                     self.switch_workspace_to(&into_workspace)?;
-                    if let Backing::Documents(into_docs) = &self.backing {
+                    if let Backing::Documents(into_docs) = &self.world.backing {
                         let into_root = into_docs.scene.root().to_path_buf();
                         let into_dir = into_root.parent().unwrap_or(Path::new(".")).to_path_buf();
                         let src_dir = src_scene_root
@@ -1064,7 +1049,7 @@ output result <- void.result;\n";
             self.switch_workspace_to(&src_ws_key)?;
         }
 
-        let (base_store, root, library, overrides, params, accepted) = match &self.backing {
+        let (base_store, root, library, overrides, params, accepted) = match &self.world.backing {
             Backing::Documents(docs) => (
                 Arc::clone(docs.scene.store()),
                 docs.scene.root().to_path_buf(),
@@ -1110,16 +1095,14 @@ output result <- void.result;\n";
             ws_key = format!("{branch}#{n}");
         }
 
-        let forked_from = self.forked_from;
+        let forked_from = self.world.forked_from;
+        let mut isolated_world = crate::session::World::new(new_backing);
+        isolated_world.forked_from = forked_from;
         self.multiverse.workspaces.insert(
             ws_key.clone(),
             BranchWorkspace {
-                backing: Some(new_backing),
-                evaluator: Some(entelechy_graph::Evaluator::new()),
+                world: Some(isolated_world),
                 overlay: Some(kept),
-                capsule_trust: None,
-                capsule_sources: Vec::new(),
-                forked_from,
             },
         );
 
@@ -1136,7 +1119,8 @@ output result <- void.result;\n";
                     n.context,
                 )
             };
-            self.evaluator
+            self.world
+                .evaluator
                 .install_committed_handles(&states, &mut self.runtime)
                 .map_err(|e| e.to_string())?;
             let reinstate_diff: Vec<(KernelId, Option<Arc<KernelVersion>>)> = kernels
@@ -1169,15 +1153,10 @@ output result <- void.result;\n";
                 let _ = self.install_universe_node(prev_node);
                 self.multiverse.head_branch = prev_branch;
                 self.multiverse.head_node = Some(prev_node);
-                if let Some(mut ws) = self.multiverse.workspaces.remove(&ws_key) {
-                    if let Some(backing) = ws.backing.take() {
-                        for handle in backing.handles().values().copied() {
-                            let _ = self.runtime.release(handle);
-                        }
-                    }
-                    if let Some(mut ev) = ws.evaluator.take() {
-                        ev.clear(&mut self.runtime);
-                    }
+                if let Some(ws) = self.multiverse.workspaces.remove(&ws_key)
+                    && let Some(world) = ws.world
+                {
+                    world.release_handles(&mut self.runtime);
                 }
                 Err(err)
             }
@@ -1190,10 +1169,11 @@ output result <- void.result;\n";
     }
 
     pub(super) fn current_scene_root(&self) -> Option<PathBuf> {
-        match &self.backing {
+        match &self.world.backing {
             #[cfg(feature = "documents")]
             Backing::Documents(docs) => Some(docs.scene.root().to_path_buf()),
             Backing::Bundled(_) => self
+                .world
                 .capsule_trust
                 .as_ref()
                 .map(|trust| PathBuf::from(&trust.title)),
@@ -1256,11 +1236,11 @@ output result <- void.result;\n";
                 released_handles += 1;
             }
             if ws_key == self.multiverse.active_workspace {
-                released_handles += self.evaluator.evict_outputs(&mut self.runtime);
+                released_handles += self.world.evaluator.evict_outputs(&mut self.runtime);
             } else if let Some(ws) = self.multiverse.workspaces.get_mut(&ws_key)
-                && let Some(ev) = ws.evaluator.as_mut()
+                && let Some(world) = ws.world.as_mut()
             {
-                released_handles += ev.evict_outputs(&mut self.runtime);
+                released_handles += world.evaluator.evict_outputs(&mut self.runtime);
             }
             slept.insert(branch.to_owned());
         } else {
@@ -1283,7 +1263,7 @@ output result <- void.result;\n";
 
     /// Evicts intermediate node outputs and cached tile thumbnails for every
     /// branch/workspace not currently mounted on the visible Multiverse Stage
-    /// page (and not currently active as `Session.evaluator`).
+    /// page (and not currently active as `Session.world`).
     pub(super) fn sleep_offstage_workspaces(&mut self) -> (Vec<String>, usize) {
         let mut visible_branches = BTreeSet::new();
         if self.multiverse.stage.is_grid_active() {
@@ -1330,9 +1310,9 @@ output result <- void.result;\n";
             .collect();
         for ws_key in parked_keys {
             let freed = if let Some(ws) = self.multiverse.workspaces.get_mut(&ws_key)
-                && let Some(ev) = ws.evaluator.as_mut()
+                && let Some(world) = ws.world.as_mut()
             {
-                ev.evict_outputs(&mut self.runtime)
+                world.evaluator.evict_outputs(&mut self.runtime)
             } else {
                 0
             };
@@ -1351,10 +1331,8 @@ output result <- void.result;\n";
         (slept.into_iter().collect(), released_handles)
     }
 
-    /// Swaps `(self.backing, self.evaluator)` and per-workspace PQ capsule
-    /// metadata with the workspace named `target_ws` in O(1), keeping every
-    /// inactive branch's compiled `Graph`, warm `Evaluator` caches, and PQ
-    /// provenance intact.
+    /// Swaps `self.world` (backing, warm evaluator, and PQ capsule provenance)
+    /// with the workspace named `target_ws` in a single O(1) exchange.
     pub(super) fn switch_workspace_to(&mut self, target_ws: &str) -> Result<(), String> {
         if self.multiverse.active_workspace == target_ws {
             return Ok(());
@@ -1364,32 +1342,19 @@ output result <- void.result;\n";
             .workspaces
             .get_mut(target_ws)
             .ok_or_else(|| format!("universe workspace `{target_ws}` does not exist"))?;
-        let next_backing = next_ws
-            .backing
+        let next_world = next_ws
+            .world
             .take()
-            .ok_or_else(|| format!("workspace `{target_ws}` backing is not parked"))?;
-        let next_evaluator = next_ws
-            .evaluator
-            .take()
-            .ok_or_else(|| format!("workspace `{target_ws}` evaluator is not parked"))?;
-        let next_trust = next_ws.capsule_trust.take();
-        let next_sources = std::mem::take(&mut next_ws.capsule_sources);
-        let next_forked_from = next_ws.forked_from.take();
+            .ok_or_else(|| format!("workspace `{target_ws}` world is not parked"))?;
 
         let prev_key =
             std::mem::replace(&mut self.multiverse.active_workspace, target_ws.to_owned());
-        let prev_backing = std::mem::replace(&mut self.backing, next_backing);
-        let prev_evaluator = std::mem::replace(&mut self.evaluator, next_evaluator);
-        let prev_trust = std::mem::replace(&mut self.capsule_trust, next_trust);
-        let prev_sources = std::mem::replace(&mut self.capsule_sources, next_sources);
-        let prev_forked_from = std::mem::replace(&mut self.forked_from, next_forked_from);
-
-        let prev_slot = self.multiverse.workspaces.entry(prev_key).or_default();
-        prev_slot.backing = Some(prev_backing);
-        prev_slot.evaluator = Some(prev_evaluator);
-        prev_slot.capsule_trust = prev_trust;
-        prev_slot.capsule_sources = prev_sources;
-        prev_slot.forked_from = prev_forked_from;
+        let prev_world = std::mem::replace(&mut self.world, next_world);
+        self.multiverse
+            .workspaces
+            .entry(prev_key)
+            .or_default()
+            .world = Some(prev_world);
 
         self.repin_at = None;
         self.clear_finish_used_key();

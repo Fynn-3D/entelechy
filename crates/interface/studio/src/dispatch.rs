@@ -12,7 +12,7 @@
 use std::path::PathBuf;
 
 use entelechy_session::Session;
-use entelechy_session::play::Play;
+use entelechy_stage::Play;
 
 use crate::cmd::CommandOutcome;
 use crate::host::{StudioHost, active_universe_name};

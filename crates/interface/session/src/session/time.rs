@@ -18,7 +18,7 @@ impl Session {
     /// request's channel while it is answered), returning the previous
     /// one. Records carry it.
     pub fn act_for(&mut self, origin: crate::Origin) -> crate::Origin {
-        match self.backing.try_docs_mut() {
+        match self.world.backing.try_docs_mut() {
             Some(docs) => std::mem::replace(&mut docs.origin, origin),
             None => origin,
         }
@@ -27,7 +27,7 @@ impl Session {
     /// Records the next scene loaded as the current request's change (a
     /// `compose`, a param that resizes the graph).
     pub fn claim_scene(&mut self) {
-        if let Some(docs) = self.backing.try_docs_mut() {
+        if let Some(docs) = self.world.backing.try_docs_mut() {
             docs.claim = super::Claim::Asked;
         }
     }
@@ -35,21 +35,22 @@ impl Session {
     /// The world's position: its revision (moved by every change but
     /// running) and the frames committed since.
     pub fn position(&self) -> (u64, u64) {
-        self.backing
+        self.world
+            .backing
             .try_docs()
             .map_or((0, self.eval_frames), |docs| docs.history.position())
     }
 
     /// The remembered changes after revision `since`, oldest first.
     pub fn changes_since(&self, since: u64) -> Vec<crate::Record> {
-        self.backing.try_docs().map_or_else(Vec::new, |docs| {
+        self.world.backing.try_docs().map_or_else(Vec::new, |docs| {
             docs.history.changes(since).cloned().collect()
         })
     }
 
     /// The attempts refused at or after revision `since`, oldest first.
     pub fn attempts_since(&self, since: u64) -> Vec<crate::Attempt> {
-        self.backing.try_docs().map_or_else(Vec::new, |docs| {
+        self.world.backing.try_docs().map_or_else(Vec::new, |docs| {
             docs.history.attempts(since).cloned().collect()
         })
     }
@@ -57,7 +58,7 @@ impl Session {
     /// Why no scene is loaded, when none is: the scene document's last
     /// refusal the history keeps, or that it has not loaded.
     pub fn why_no_scene(&self) -> Option<String> {
-        let Some(docs) = self.backing.try_docs() else {
+        let Some(docs) = self.world.backing.try_docs() else {
             return if self.graph().is_some() {
                 None
             } else {
@@ -92,6 +93,7 @@ impl Session {
                 Some(version.source().to_owned())
             }
             _ => self
+                .world
                 .backing
                 .docs()
                 .history
@@ -102,7 +104,8 @@ impl Session {
 
     /// A scene document a remembered change loaded, by its digest.
     pub fn scene_at(&self, digest: u64) -> Option<String> {
-        self.backing
+        self.world
+            .backing
             .docs()
             .history
             .scene_text(digest)
@@ -115,7 +118,7 @@ impl Session {
     /// loaded it.
     pub fn document_at(&self, path: &Path, digest: u64) -> Result<String, String> {
         let landed = self.composable(path)?;
-        let docs = self.backing.docs();
+        let docs = self.world.backing.docs();
         let root = self
             .store()
             .canonical(docs.scene.root())
@@ -137,7 +140,7 @@ impl Session {
     /// scene's directory that the running scene uses or places. Device Fields
     /// are brought back first.
     pub fn snapshot(&mut self) -> Result<crate::Snapshot, String> {
-        let Some(docs) = self.backing.try_docs() else {
+        let Some(docs) = self.world.backing.try_docs() else {
             return Err(
                 "snapshot requires a document-backed session; run `:fork [name]` first".into(),
             );
@@ -156,7 +159,7 @@ impl Session {
             })
             .collect();
         let mut states = Vec::new();
-        for (node, port, handle) in self.evaluator.committed_states() {
+        for (node, port, handle) in self.world.evaluator.committed_states() {
             self.runtime
                 .materialize(handle)
                 .map_err(|e| format!("{node}.{port}: {e}"))?;
@@ -179,7 +182,7 @@ impl Session {
             frame,
             laws,
             states,
-            scene: self.backing.docs().scene.text().map(str::to_owned),
+            scene: self.world.backing.docs().scene.text().map(str::to_owned),
             documents,
         })
     }
@@ -201,7 +204,7 @@ impl Session {
         // Disk edits are part of the world a refused restore returns to.
         self.sync_settled();
         let (history, scene_kept, kernels_kept, accepted_kept, origin) = {
-            let docs = self.backing.docs();
+            let docs = self.world.backing.docs();
             (
                 docs.history.clone(),
                 docs.scene.keep(),
@@ -227,7 +230,7 @@ impl Session {
         );
         match restored {
             Ok(report) => {
-                let docs = self.backing.docs_mut();
+                let docs = self.world.backing.docs_mut();
                 docs.compose_draft = None;
                 for id in &published {
                     if let Some(version) = self.runtime.kernel(id) {
@@ -250,7 +253,7 @@ impl Session {
             }
             Err(why) => {
                 let mut why = why;
-                let root = self.backing.docs().scene.root().to_path_buf();
+                let root = self.world.backing.docs().scene.root().to_path_buf();
                 let dir = root.parent().unwrap_or_else(|| Path::new("."));
                 let home = self
                     .store()
@@ -281,10 +284,10 @@ impl Session {
                         }
                     }
                 }
-                let store = Arc::clone(self.backing.docs().scene.store());
+                let store = Arc::clone(self.world.backing.docs().scene.store());
                 let stamp = store.stamp(&root);
                 {
-                    let docs = self.backing.docs_mut();
+                    let docs = self.world.backing.docs_mut();
                     docs.scene.put_back(scene_kept, stamp);
                     docs.scene.restamp_documents();
                     docs.kernels.put_back(kernels_kept, &mut self.runtime);
@@ -304,7 +307,7 @@ impl Session {
                 );
                 self.runtime.reinstate(back);
                 self.sync();
-                let docs = self.backing.docs_mut();
+                let docs = self.world.backing.docs_mut();
                 docs.history = history;
                 docs.history.refused(
                     format!("the snapshot of revision {}", snapshot.revision),
@@ -331,7 +334,7 @@ impl Session {
                 .scene
                 .as_deref()
                 .ok_or("the snapshot holds no scene to restore")?;
-            let root = self.backing.docs().scene.root().to_path_buf();
+            let root = self.world.backing.docs().scene.root().to_path_buf();
             let root_canon = self
                 .store()
                 .canonical(&root)
@@ -428,7 +431,7 @@ impl Session {
                 if let Some(refused) = refused {
                     return Err(refused.to_string());
                 }
-                let docs = self.backing.docs_mut();
+                let docs = self.world.backing.docs_mut();
                 for (path, doc_text) in &all_docs {
                     if *path != root_canon {
                         docs.accepted.insert(path.clone(), doc_text.clone());
@@ -436,7 +439,7 @@ impl Session {
                 }
             }
         }
-        if self.backing.docs().scene.graph().is_none() {
+        if self.world.backing.docs().scene.graph().is_none() {
             return Err("no scene is loaded".into());
         }
         if laws == crate::Laws::Snapshot {
@@ -483,9 +486,10 @@ impl Session {
                 }
             }
         }
-        let docs = self.backing.docs();
+        let docs = self.world.backing.docs();
         let graph = docs.scene.graph().ok_or("no scene is loaded")?;
-        self.evaluator
+        self.world
+            .evaluator
             .restore(
                 graph,
                 &mut self.runtime,
@@ -501,17 +505,17 @@ impl Session {
     /// Kernels being prepared, and the scene waiting for them, are
     /// published or refused.
     pub fn sync_settled(&mut self) -> Vec<Event> {
-        if self.backing.try_docs().is_none() {
+        if self.world.backing.try_docs().is_none() {
             return Vec::new();
         }
         let mut events = self.sync();
-        while self.backing.docs().scene.compiling() {
-            self.backing.docs_mut().scene.wait_compiled();
+        while self.world.backing.docs().scene.compiling() {
+            self.world.backing.docs_mut().scene.wait_compiled();
             events.extend(self.sync());
         }
         let mut landed = Vec::new();
         {
-            let docs = self.backing.docs_mut();
+            let docs = self.world.backing.docs_mut();
             docs.scene
                 .wait(&mut docs.kernels, &mut self.runtime, &mut landed);
         }
@@ -526,9 +530,9 @@ impl Session {
     pub(super) fn remember(&mut self, events: &[Event]) {
         use super::Claim;
         let waiting_now = self.scene_waiting();
-        let superseded = self.backing.docs_mut().scene.take_superseded();
-        let (claimant, landed) = match std::mem::take(&mut self.backing.docs_mut().claim) {
-            Claim::Asked => (Some(self.backing.docs().origin.clone()), None),
+        let superseded = self.world.backing.docs_mut().scene.take_superseded();
+        let (claimant, landed) = match std::mem::take(&mut self.world.backing.docs_mut().claim) {
+            Claim::Asked => (Some(self.world.backing.docs().origin.clone()), None),
             Claim::Waiting(origin, mut gathered) if !superseded => {
                 gathered.extend(events.iter().cloned());
                 (Some(origin), Some(gathered))
@@ -536,7 +540,7 @@ impl Session {
             Claim::Landed(events) => (None, Some(events)),
             Claim::Waiting(..) | Claim::None => (None, None),
         };
-        self.backing.docs_mut().claim = match (&claimant, landed) {
+        self.world.backing.docs_mut().claim = match (&claimant, landed) {
             (Some(origin), gathered) if waiting_now => {
                 Claim::Waiting(origin.clone(), gathered.unwrap_or_default())
             }
@@ -544,14 +548,14 @@ impl Session {
             _ => Claim::None,
         };
         let scene_origin = claimant.unwrap_or_else(|| {
-            crate::Origin::Document(self.backing.docs().scene.root().to_path_buf())
+            crate::Origin::Document(self.world.backing.docs().scene.root().to_path_buf())
         });
         let mut scene_loaded = false;
         let mut published_paths: Vec<PathBuf> = Vec::new();
         let mut seen_published: BTreeSet<PathBuf> = BTreeSet::new();
         let mut rejected_paths: BTreeSet<PathBuf> = BTreeSet::new();
         {
-            let docs = self.backing.docs_mut();
+            let docs = self.world.backing.docs_mut();
             let store = Arc::clone(docs.scene.store());
             let writes = &docs.writes;
             let document = |path: &Path| match writes.author(store.as_ref(), path) {
@@ -603,7 +607,7 @@ impl Session {
         }
         if !published_paths.is_empty() {
             let store = self.store();
-            let root = self.backing.docs().scene.root();
+            let root = self.world.backing.docs().scene.root();
             let dir = root.parent().unwrap_or_else(|| Path::new("."));
             let home = store.canonical(dir).unwrap_or_else(|_| store.whole(dir));
             let package_dirs: Vec<PathBuf> = store
@@ -657,21 +661,21 @@ impl Session {
                     root_published = true;
                 } else {
                     note(path, None);
-                    for (dep, stamp) in self.backing.docs().scene.depends_of(path) {
+                    for (dep, stamp) in self.world.backing.docs().scene.depends_of(path) {
                         note(dep, Some(stamp));
                     }
                 }
             }
             if root_published
-                && let Some(scene_text) = self.backing.docs().scene.text()
+                && let Some(scene_text) = self.world.backing.docs().scene.text()
                 && let Some(reached) = super::project::reached_documents(
                     store,
                     &root_canon,
                     scene_text,
-                    self.backing.docs().scene.library(),
+                    self.world.backing.docs().scene.library(),
                 )
             {
-                let docs = self.backing.docs();
+                let docs = self.world.backing.docs();
                 for dep in reached {
                     let has_refused = docs
                         .kernels
@@ -683,13 +687,14 @@ impl Session {
                     }
                 }
             }
-            let docs = self.backing.docs_mut();
+            let docs = self.world.backing.docs_mut();
             for (path, text) in updated {
                 docs.accepted.insert(path, text);
             }
         }
         if scene_loaded {
             let text = self
+                .world
                 .backing
                 .docs()
                 .scene
@@ -699,14 +704,15 @@ impl Session {
             let loaded = self.loaded_documents();
             let placed_set: BTreeSet<PathBuf> = {
                 let store = self.store();
-                self.backing
+                self.world
+                    .backing
                     .docs()
                     .scene
                     .placed()
                     .filter_map(|(path, _)| self.composable(&store.whole(path)).ok())
                     .collect()
             };
-            let docs = self.backing.docs_mut();
+            let docs = self.world.backing.docs_mut();
             for (path, body) in &loaded {
                 if rejected_paths.contains(path) {
                     continue;
@@ -721,7 +727,7 @@ impl Session {
 
     fn loaded_documents(&self) -> Vec<(PathBuf, String)> {
         let store = self.store();
-        let docs = self.backing.docs();
+        let docs = self.world.backing.docs();
         let root = docs.scene.root();
         let root_canon = store.canonical(root).unwrap_or_else(|_| store.whole(root));
         let mut loaded: Vec<(PathBuf, String)> = docs
@@ -771,7 +777,7 @@ impl Session {
     /// `(relative_path, text)` sorted by path. Uses the last accepted text
     /// when an unread or refused edit waits on disk.
     fn snapshot_documents(&self) -> Vec<(PathBuf, String)> {
-        let docs = self.backing.docs();
+        let docs = self.world.backing.docs();
         let Some(scene_text) = docs.scene.text() else {
             return Vec::new();
         };

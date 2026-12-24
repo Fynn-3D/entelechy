@@ -82,7 +82,7 @@ impl Session {
     /// through [`Session::read_file`], [`Session::write_file`] and
     /// [`Session::write_scene`], which check allowances first.
     pub(crate) fn store(&self) -> &dyn Store {
-        self.backing.docs().scene.store().as_ref()
+        self.world.backing.docs().scene.store().as_ref()
     }
 
     /// Opens `scene` in `store` on `backend` and reads it, reads
@@ -159,7 +159,8 @@ impl Session {
     /// The scene's font nodes, every level's: each the externals its
     /// glyphs, outlines and metrics are in, and where its codes come from.
     pub fn fonts(&self) -> &[entelechy_scene::FontNode] {
-        self.backing
+        self.world
+            .backing
             .try_docs()
             .map_or(&[], |docs| &docs.scene.files().fonts)
     }
@@ -167,28 +168,32 @@ impl Session {
     /// The outputs the scene gives Host devices (`to sound`, `to pointer`,
     /// ...), one a device.
     pub fn devices(&self) -> &[entelechy_scene::Present] {
-        self.backing
+        self.world
+            .backing
             .try_docs()
             .map_or(&[], |docs| &docs.scene.files().presented)
     }
 
     /// The scene's files nodes, at every level.
     pub fn file_nodes(&self) -> &[entelechy_scene::FilesNode] {
-        self.backing
+        self.world
+            .backing
             .try_docs()
             .map_or(&[], |docs| &docs.scene.files().file_nodes)
     }
 
     /// The scene's fields nodes, at every level.
     pub fn field_nodes(&self) -> &[entelechy_scene::FieldsNode] {
-        self.backing
+        self.world
+            .backing
             .try_docs()
             .map_or(&[], |docs| &docs.scene.files().field_nodes)
     }
 
     /// The scene document (empty path for compiled bundle/capsule sessions).
     pub fn root(&self) -> &Path {
-        self.backing
+        self.world
+            .backing
             .try_docs()
             .map_or_else(|| Path::new(""), |docs| docs.scene.root())
     }
@@ -198,7 +203,7 @@ impl Session {
     /// before a scene loads, which holds any name.
     pub fn param_type(&mut self, name: &str) -> Result<Option<String>, String> {
         self.settle_lowering();
-        let Some(docs) = self.backing.try_docs() else {
+        let Some(docs) = self.world.backing.try_docs() else {
             return Ok(None);
         };
         docs.scene
@@ -211,7 +216,7 @@ impl Session {
     /// timing. What it says is said by the next sync.
     pub(crate) fn settle_lowering(&mut self) {
         let mut events = Vec::new();
-        let docs = self.backing.docs_mut();
+        let docs = self.world.backing.docs_mut();
         docs.scene
             .land_lowering(&mut docs.kernels, &mut self.runtime, &mut events);
         docs.later.extend(events);
@@ -230,19 +235,19 @@ impl Session {
         let _ = self.settle();
         for pin in std::mem::take(&mut self.pins) {
             for inner in self.pinned_by(&pin) {
-                self.evaluator.unpin(&inner);
+                self.world.evaluator.unpin(&inner);
             }
         }
         self.repin_at = None;
         self.reset_state();
         {
-            let docs = self.backing.docs_mut();
+            let docs = self.world.backing.docs_mut();
             docs.inputs
                 .start_fed_over(docs.scene.files(), self.runtime.host_mut());
         }
         self.settle_lowering();
         {
-            let docs = self.backing.docs_mut();
+            let docs = self.world.backing.docs_mut();
             let overridden: Vec<String> = docs.scene.params().keys().cloned().collect();
             docs.scene.clear_params();
             for name in overridden {
@@ -255,7 +260,7 @@ impl Session {
 
     /// Every document the session currently watches.
     pub fn watched(&self) -> Vec<PathBuf> {
-        let Some(docs) = self.backing.try_docs() else {
+        let Some(docs) = self.world.backing.try_docs() else {
             return Vec::new();
         };
         docs.kernels
@@ -270,7 +275,11 @@ impl Session {
         let image = ppm::read(path).map_err(|e| SessionError::Image(path.to_path_buf(), e))?;
         let host = self.runtime.host_mut();
         let handle = host.adopt_image(image).map_err(SessionError::Host)?;
-        self.backing.docs_mut().inputs.hold(host, name, handle);
+        self.world
+            .backing
+            .docs_mut()
+            .inputs
+            .hold(host, name, handle);
         Ok(())
     }
 
@@ -305,24 +314,24 @@ impl Session {
     }
 
     pub(super) fn sync_apart(&mut self, apart: bool) -> Vec<Event> {
-        if self.backing.try_docs().is_none() {
+        if self.world.backing.try_docs().is_none() {
             return Vec::new();
         }
-        let mut events = std::mem::take(&mut self.backing.docs_mut().later);
+        let mut events = std::mem::take(&mut self.world.backing.docs_mut().later);
         // Where no thread can start (a page), the Kernels waiting are
         // prepared for a moment each sync ([`TURN`]), so the page and its
         // device get their turns between them; elsewhere the workers do.
         let began = entelechy_kernel::clock::now();
         while self.runtime.prepare_turn(1) > 0 && entelechy_kernel::clock::since(began) < TURN {}
-        let store = Arc::clone(self.backing.docs().scene.store());
+        let store = Arc::clone(self.world.backing.docs().scene.store());
         // Every document walks the files it reaches; a path is looked at
         // once a sync.
         store.sync_begins();
-        let reads = Arc::clone(&self.backing.docs().reads);
+        let reads = Arc::clone(&self.world.backing.docs().reads);
         let readable =
             |path: &Path| entelechy_documents::reads::lock(&reads).check(store.as_ref(), path);
         {
-            let docs = self.backing.docs_mut();
+            let docs = self.world.backing.docs_mut();
             docs.scene.sync(
                 &mut docs.kernels,
                 &mut self.runtime,
@@ -332,9 +341,9 @@ impl Session {
             );
         }
         // Externals the caller's overrides bind to files, bound when new.
-        let bound_now = self.backing.docs().scene.bound().to_vec();
+        let bound_now = self.world.backing.docs().scene.bound().to_vec();
         for (name, path) in bound_now {
-            if self.backing.docs().bound.get(&name) == Some(&path) {
+            if self.world.backing.docs().bound.get(&name) == Some(&path) {
                 continue;
             }
             match self.bind_external(&name, &path) {
@@ -344,7 +353,7 @@ impl Session {
                         path: path.clone(),
                         detail: "bound by the caller".into(),
                     });
-                    self.backing.docs_mut().bound.insert(name, path);
+                    self.world.backing.docs_mut().bound.insert(name, path);
                 }
                 Err(error) => events.push(Event::Rejected {
                     path: path.clone(),
@@ -356,10 +365,10 @@ impl Session {
         // out only while reads wait for them. A first load whose Kernels
         // still prepare in turns (a page) has no scene running yet: it reads
         // freely until it lands, and is fixed then.
-        let landing = self.backing.docs().scene.graph().is_none() && self.scene_waiting();
+        let landing = self.world.backing.docs().scene.graph().is_none() && self.scene_waiting();
         let read_from: Vec<PathBuf> =
             if entelechy_documents::reads::lock(&reads).wants_directories() && !landing {
-                let docs = self.backing.docs();
+                let docs = self.world.backing.docs();
                 let files = docs.scene.files();
                 docs.scene
                     .read_from()
@@ -390,7 +399,7 @@ impl Session {
             entelechy_documents::reads::lock(&reads).settle(store.as_ref(), &read_from);
         }
         let on_device = {
-            let docs = self.backing.docs_mut();
+            let docs = self.world.backing.docs_mut();
             let tables =
                 entelechy_documents::inputs::table_elements(docs.scene.graph(), &self.runtime);
             let unread: Vec<PathBuf> = if docs.nothing_saved {
@@ -415,7 +424,7 @@ impl Session {
         };
         self.copies_let_go.extend(on_device);
         {
-            let docs = self.backing.docs_mut();
+            let docs = self.world.backing.docs_mut();
             let clipboards = docs.scene.files().fed_by(crate::devices::CLIPBOARD);
             let already = clipboards.iter().all(|name| docs.inputs.holds(name));
             let inputs = &mut docs.inputs;
@@ -439,7 +448,7 @@ impl Session {
         self.sync_placements(&mut events);
         self.sync_shape(&mut events);
         {
-            let docs = self.backing.docs_mut();
+            let docs = self.world.backing.docs_mut();
             events.append(&mut docs.inputs.take_frame_events());
             events.append(&mut docs.writes.take_events());
         }
@@ -452,21 +461,21 @@ impl Session {
     /// there, until this run writes it: a replay starts from the same
     /// files whoever has played the scene before it.
     pub fn start_from_nothing_saved(&mut self) {
-        self.backing.docs_mut().nothing_saved = true;
+        self.world.backing.docs_mut().nothing_saved = true;
     }
 
     /// Allows the scene's outputs to be written to files in `dir` and
     /// under it (`output name <- source to "file";`). Outputs are written
     /// only where allowed.
     pub fn allow_writes(&mut self, dir: &Path) -> Result<(), String> {
-        let docs = self.backing.docs_mut();
+        let docs = self.world.backing.docs_mut();
         docs.writes.allow(docs.scene.store().as_ref(), dir)
     }
 
     /// Allows an output `to files` to remove and rename files in `dir` and
     /// under it; writing them still needs [`Session::allow_writes`].
     pub fn allow_deletes(&mut self, dir: &Path) -> Result<(), String> {
-        let docs = self.backing.docs_mut();
+        let docs = self.world.backing.docs_mut();
         docs.writes.allow_deletes(docs.scene.store().as_ref(), dir)
     }
 
@@ -476,19 +485,19 @@ impl Session {
     /// (`serve`, `--serve`, `entelechy_request`). Refused after the first
     /// sync; the directories are fixed as the scene first loads.
     pub fn restrict_reads(&mut self) -> Result<(), String> {
-        entelechy_documents::reads::lock(&self.backing.docs().reads).restrict()
+        entelechy_documents::reads::lock(&self.world.backing.docs().reads).restrict()
     }
 
     /// Allows the scene's inputs to be read from files in `dir` and under
     /// it, where reads are restricted ([`Session::restrict_reads`]).
     pub fn allow_reads(&mut self, dir: &Path) -> Result<(), String> {
-        entelechy_documents::reads::lock(&self.backing.docs().reads).allow(self.store(), dir)
+        entelechy_documents::reads::lock(&self.world.backing.docs().reads).allow(self.store(), dir)
     }
 
     /// Allows a write to the one file `path`, named by the person running
     /// the session (`--save`, `--out`). Its directory stays closed.
     pub fn allow_write_to(&mut self, path: &Path) -> Result<(), String> {
-        let docs = self.backing.docs_mut();
+        let docs = self.world.backing.docs_mut();
         docs.writes.allow_file(docs.scene.store().as_ref(), path)
     }
 
@@ -500,14 +509,14 @@ impl Session {
         &mut self,
         overrides: entelechy_documents::overrides::Overrides,
     ) -> Result<(), String> {
-        self.backing.docs_mut().scene.place(overrides)?;
+        self.world.backing.docs_mut().scene.place(overrides)?;
         self.repin_at = None;
         Ok(())
     }
 
     /// Where the caller places the scene's inputs and outputs.
     pub fn overrides(&self) -> &entelechy_documents::overrides::Overrides {
-        self.backing.docs().scene.overrides()
+        self.world.backing.docs().scene.overrides()
     }
 
     /// A folder the person chose for the scene: each of `names`, an input
@@ -522,16 +531,18 @@ impl Session {
         dir: &Path,
         grants: &[String],
     ) -> Result<(), String> {
-        if self.backing.docs().scene.graph().is_none() {
+        if self.world.backing.docs().scene.graph().is_none() {
             return Err("no scene runs to take a folder".into());
         }
         if !self.store().is_dir(dir) {
             return Err(format!("{} is not a directory", dir.display()));
         }
-        let mut overrides = self.backing.docs().scene.overrides().clone();
+        let mut overrides = self.world.backing.docs().scene.overrides().clone();
         for name in names {
-            match entelechy_documents::overrides::kind_of(self.backing.docs().scene.written(), name)
-            {
+            match entelechy_documents::overrides::kind_of(
+                self.world.backing.docs().scene.written(),
+                name,
+            ) {
                 Some(entelechy_documents::overrides::Kind::Directory) => {}
                 Some(entelechy_documents::overrides::Kind::File) => {
                     return Err(format!(
@@ -545,6 +556,7 @@ impl Session {
                 }
             }
             if self
+                .world
                 .backing
                 .docs()
                 .scene
@@ -562,10 +574,10 @@ impl Session {
             .chain(grants.iter().map(String::as_str))
             .map(|grant| crate::parse_allow(&format!("{grant}={}", dir.display())))
             .collect::<Result<Vec<_>, _>>()?;
-        self.backing.docs_mut().scene.place(overrides)?;
+        self.world.backing.docs_mut().scene.place(overrides)?;
         self.repin_at = None;
-        if let Some((before, _)) = self.backing.docs_mut().chosen.take() {
-            let docs = self.backing.docs_mut();
+        if let Some((before, _)) = self.world.backing.docs_mut().chosen.take() {
+            let docs = self.world.backing.docs_mut();
             let store = Arc::clone(docs.scene.store());
             docs.writes.revoke(store.as_ref(), &before);
             entelechy_documents::reads::lock(&docs.reads).revoke(store.as_ref(), &before);
@@ -573,13 +585,14 @@ impl Session {
         for allowance in &allowances {
             self.allow(allowance)?;
         }
-        self.backing.docs_mut().chosen = Some((dir.to_path_buf(), allowances));
+        self.world.backing.docs_mut().chosen = Some((dir.to_path_buf(), allowances));
         Ok(())
     }
 
     /// The folder last chosen ([`Session::choose_folder`]).
     pub fn chosen_folder(&self) -> Option<&Path> {
-        self.backing
+        self.world
+            .backing
             .try_docs()?
             .chosen
             .as_ref()
@@ -614,7 +627,11 @@ impl Session {
                 .map_err(|why| crate::Diagnostic::new(why.to_string()))
         };
         let readable = |path: &Path| self.allowed_read(path);
-        self.backing.docs().scene.check(text, &readable, &granted)
+        self.world
+            .backing
+            .docs()
+            .scene
+            .check(text, &readable, &granted)
     }
 
     /// Whether `path` may be read on the session's behalf: anywhere,
@@ -622,20 +639,20 @@ impl Session {
     /// where the scene's documents are or use, in a package directory, or
     /// where allowed.
     pub fn allowed_read(&self, path: &Path) -> Result<(), String> {
-        entelechy_documents::reads::lock(&self.backing.docs().reads).check(self.store(), path)
+        entelechy_documents::reads::lock(&self.world.backing.docs().reads).check(self.store(), path)
     }
 
     /// Where a write to `path` lands, if inside an allowed directory
     /// ([`Session::allow_writes`]). Callers acting for an agent ask this
     /// before every write.
     pub fn allowed_write(&self, path: &Path) -> Result<PathBuf, String> {
-        let docs = self.backing.docs();
+        let docs = self.world.backing.docs();
         docs.writes.place(docs.scene.store().as_ref(), path)
     }
 
     /// The scene document's text as it stands in the store.
     pub fn scene_text(&self) -> std::io::Result<String> {
-        let Some(docs) = self.backing.try_docs() else {
+        let Some(docs) = self.world.backing.try_docs() else {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
                 "bundled session has no scene document",
@@ -647,7 +664,7 @@ impl Session {
     /// Whether the active scene root is held in memory (`Kept` / `Memory`)
     /// rather than backed directly by disk.
     pub fn is_memory_backed(&self) -> bool {
-        let Some(docs) = self.backing.try_docs() else {
+        let Some(docs) = self.world.backing.try_docs() else {
             return true;
         };
         let root = docs.scene.root();
@@ -659,13 +676,13 @@ impl Session {
     /// Attaches metadata describing the mounted read-only Creation Organ base
     /// backing this session's editable overlay.
     pub fn set_organ_info(&mut self, info: Option<crate::OrganInfo>) {
-        self.backing.docs_mut().organ = info;
+        self.world.backing.docs_mut().organ = info;
     }
 
     /// Mounted read-only Creation Organ metadata, if this session runs over
     /// an organ overlay.
     pub fn organ_info(&self) -> Option<&crate::OrganInfo> {
-        self.backing.try_docs()?.organ.as_ref()
+        self.world.backing.try_docs()?.organ.as_ref()
     }
 
     /// Exports a deterministic pre-linked binary IR pack containing every

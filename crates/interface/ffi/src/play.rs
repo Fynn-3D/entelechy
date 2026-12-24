@@ -1,4 +1,4 @@
-//! The shared play (`entelechy_session::play`) through the C ABI. A host (a
+//! The shared play (`entelechy_stage`) through the C ABI. A host (a
 //! page, say) hands in keys, pointer, wheel and pads, asks for a frame,
 //! and shows the picture and plays the sound on its own devices. Key
 //! meanings, pad mapping, the frame data line and replays belong to the
@@ -8,7 +8,7 @@ use std::ffi::{CString, c_char, c_int};
 #[cfg(feature = "full")]
 use std::path::Path;
 
-use entelechy_session::play::{Frame, PadAxis, PadButton, PointerLook, View, hud};
+use entelechy_stage::{Frame, PadAxis, PadButton, PointerLook, View, hud};
 
 use crate::{EntelechyField, EntelechySession, c_string, clock, enter, guarded, text};
 #[cfg(feature = "full")]
@@ -538,7 +538,7 @@ pub unsafe extern "C" fn entelechy_play_pixels(
                 {
                     let (iw, ih) = (image.width(), image.height());
                     sizes[idx] = (iw, ih);
-                    let placed = entelechy_session::play::present_into(
+                    let placed = entelechy_stage::present_into(
                         image.pixels(),
                         iw,
                         ih,
@@ -585,7 +585,7 @@ pub unsafe extern "C" fn entelechy_play_pixels(
             let scale_px = s.last_view.2.round().max(1.0) as u32;
             s.studio_scene_viewport(width, height, scale_px)
         } else {
-            entelechy_session::play::Placement {
+            entelechy_stage::Placement {
                 x: 0,
                 y: 0,
                 width,
@@ -593,7 +593,7 @@ pub unsafe extern "C" fn entelechy_play_pixels(
             }
         };
         #[cfg(feature = "full")]
-        let placement = entelechy_session::play::present_into(
+        let placement = entelechy_stage::present_into(
             pixels,
             *shown_width,
             *shown_height,
@@ -603,7 +603,7 @@ pub unsafe extern "C" fn entelechy_play_pixels(
             &mut s.pixels,
         );
         #[cfg(not(feature = "full"))]
-        let placement = entelechy_session::play::present(
+        let placement = entelechy_stage::present(
             pixels,
             *shown_width,
             *shown_height,

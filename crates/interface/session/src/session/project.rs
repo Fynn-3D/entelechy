@@ -112,7 +112,7 @@ impl Session {
     /// Relative paths (forward slashes) currently written in the topmost
     /// writable [`crate::Kept`] overlay.
     pub fn overlay_relative_paths(&self) -> Vec<String> {
-        let Some(docs) = self.backing.try_docs() else {
+        let Some(docs) = self.world.backing.try_docs() else {
             return Vec::new();
         };
         let store = self.store();
@@ -141,7 +141,7 @@ impl Session {
     /// invalidate UI caches immediately with zero disk I/O). Returns `0` on
     /// disk-only or bundled sessions.
     pub fn overlay_stamp_signature(&self) -> u64 {
-        if self.backing.try_docs().is_none() {
+        if self.world.backing.try_docs().is_none() {
             return 0;
         }
         let store = self.store();
@@ -171,7 +171,7 @@ impl Session {
     /// `"scene.esn"`) that owns published Kernel `id`, when the session is
     /// document-backed and the owner sits inside the project directory.
     pub fn kernel_owner_relative(&self, id: &KernelId) -> Option<String> {
-        let docs = self.backing.try_docs()?;
+        let docs = self.world.backing.try_docs()?;
         let store = self.store();
         let dir = docs.scene.root().parent().unwrap_or_else(|| Path::new("."));
         let home = store.canonical(dir).unwrap_or_else(|_| store.whole(dir));
@@ -187,6 +187,7 @@ impl Session {
     /// scene-relative path (including newly adopted or locked overlay files).
     pub fn read_project_relative(&self, relative: &str) -> Result<String, String> {
         let docs = self
+            .world
             .backing
             .try_docs()
             .ok_or_else(|| "bundled session has no editable project store".to_owned())?;
@@ -210,7 +211,7 @@ impl Session {
     /// has no) owning document — i.e., Kernels live-patched in memory via
     /// [`Session::publish_source`] / `publish`.
     pub fn in_memory_kernels(&self) -> Vec<crate::InMemoryKernel> {
-        let Some(docs) = self.backing.try_docs() else {
+        let Some(docs) = self.world.backing.try_docs() else {
             return Vec::new();
         };
         let store = self.store();
@@ -263,7 +264,7 @@ impl Session {
             }
         }
 
-        let Some(docs) = self.backing.try_docs() else {
+        let Some(docs) = self.world.backing.try_docs() else {
             return Err("bundled session has no editable project store".to_owned());
         };
         let store = self.store();
@@ -569,24 +570,24 @@ impl Session {
         text: &str,
     ) -> Result<Result<(), crate::Diagnostic>, SessionError> {
         if let Err(why) = self.check_scene(text) {
-            let docs = self.backing.docs_mut();
+            let docs = self.world.backing.docs_mut();
             let subject = docs.scene.root().display().to_string();
             docs.history
                 .refused(subject, why.to_string(), Some(text), docs.origin.clone());
             return Ok(Err(why));
         }
-        let root = self.backing.docs().scene.root().to_path_buf();
+        let root = self.world.backing.docs().scene.root().to_path_buf();
         self.store()
             .write(&root, text.as_bytes())
             .map_err(|e| SessionError::Io(root, e))?;
-        self.backing.docs_mut().compose_draft = None;
+        self.world.backing.docs_mut().compose_draft = None;
         Ok(Ok(()))
     }
 
     /// Returns the staged candidate documents from the most recent refused
     /// `compose`, if any.
     pub fn compose_draft(&self) -> Option<&crate::ComposeDraft> {
-        self.backing.try_docs()?.compose_draft.as_ref()
+        self.world.backing.try_docs()?.compose_draft.as_ref()
     }
 
     /// Replaces the in-memory `compose` draft with `documents` (clearing it
@@ -595,7 +596,7 @@ impl Session {
         &mut self,
         documents: BTreeMap<PathBuf, crate::DraftDocument>,
     ) -> Option<crate::ComposeDraft> {
-        let docs = self.backing.try_docs_mut()?;
+        let docs = self.world.backing.try_docs_mut()?;
         if documents.is_empty() {
             docs.compose_draft = None;
             return None;
@@ -617,14 +618,14 @@ impl Session {
 
     /// Clears any staged `compose` draft, returning whether one was active.
     pub fn clear_compose_draft(&mut self) -> bool {
-        let Some(docs) = self.backing.try_docs_mut() else {
+        let Some(docs) = self.world.backing.try_docs_mut() else {
             return false;
         };
         docs.compose_draft.take().is_some()
     }
 
     fn relative_under_root(&self, path: &Path) -> Option<String> {
-        let docs = self.backing.try_docs()?;
+        let docs = self.world.backing.try_docs()?;
         let dir = docs.scene.root().parent().unwrap_or_else(|| Path::new("."));
         let store = self.store();
         let home = store.canonical(dir).unwrap_or_else(|_| store.whole(dir));
@@ -643,7 +644,7 @@ impl Session {
     }
 
     fn virtual_memory_prefix(&self) -> Option<String> {
-        let docs = self.backing.try_docs()?;
+        let docs = self.world.backing.try_docs()?;
         self.store().overlay_paths()?;
         let parent = docs.scene.root().parent()?;
         let leaf = parent.file_name().and_then(|s| s.to_str())?;
@@ -666,15 +667,15 @@ impl Session {
     /// Backing storage mode of the active session: `"capsule"`, `"fork"`,
     /// `"organ"`, `"memory"`, `"bundle"`, or `"disk"`.
     pub fn storage_mode(&self) -> &'static str {
-        if self.capsule_trust.is_some() {
+        if self.world.capsule_trust.is_some() {
             "capsule"
-        } else if self.forked_from.is_some() {
+        } else if self.world.forked_from.is_some() {
             "fork"
         } else if self.organ_info().is_some() {
             "organ"
         } else if self.virtual_memory_prefix().is_some() {
             "memory"
-        } else if self.backing.try_docs().is_none() {
+        } else if self.world.backing.try_docs().is_none() {
             "bundle"
         } else {
             "disk"
@@ -696,7 +697,7 @@ impl Session {
     /// paths inside a pure-memory stage or session become `mem://<name>/<rel>`,
     /// and disk-backed paths remain unchanged.
     pub fn display_path(&self, path: &Path) -> String {
-        if let Some(parent) = self.forked_from
+        if let Some(parent) = self.world.forked_from
             && let Some(rel) = self.relative_under_root(path)
         {
             return format!("fork://ent/{}/{rel}", crate::pq::encode_hex(&parent));

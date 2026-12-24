@@ -77,13 +77,13 @@ pub fn respond_line(session: &mut Session, line: &str) -> (String, bool) {
     respond_parsed(session, &parse_request(line))
 }
 
-/// Answers one request line with live [`entelechy_session::play::Play`] window
+/// Answers one request line with live [`entelechy_stage::Play`] window
 /// context so `attention` probes, crops, and targeting reticles work inside
 /// embedded hosts (such as browser WASM FFI) just like `entelechy-player`.
 pub fn respond_line_with_play(
     session: &mut Session,
-    play: &mut entelechy_session::play::Play,
-    view: entelechy_session::play::View,
+    play: &mut entelechy_stage::Play,
+    view: entelechy_stage::View,
     displayed: Option<entelechy_kernel::Handle>,
     line: &str,
 ) -> (String, bool) {

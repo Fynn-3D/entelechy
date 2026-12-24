@@ -22,9 +22,9 @@ use entelechy_player::window::{
 };
 use entelechy_session::bundle::{Bundle, Standalone, read_trailer};
 use entelechy_session::capsule::{Capsule, SandboxPolicy, is_capsule_bytes};
-use entelechy_session::play::hud::loading_card;
-use entelechy_session::play::{Frame, Play};
 use entelechy_session::{Limits, Session, Wait};
+use entelechy_stage::hud::loading_card;
+use entelechy_stage::{Frame, Play};
 use winit::event_loop::ActiveEventLoop;
 
 const USAGE: &str = "\
@@ -441,7 +441,7 @@ fn main() -> ExitCode {
     let window = args.window.or(app.window);
     if let Some(count) = args.frames {
         let (w, h) = window.unwrap_or((320, 180));
-        let view = entelechy_session::play::View {
+        let view = entelechy_stage::View {
             window: [w as f32, h as f32],
             scale: 1.0,
             rate: 48_000.0,

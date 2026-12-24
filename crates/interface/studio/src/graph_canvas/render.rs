@@ -13,7 +13,7 @@ use entelechy_kernel::clock::{Moment, now as clock_now};
 use std::collections::{HashMap, HashSet};
 
 use entelechy_session::Session;
-use entelechy_session::play::hud;
+use entelechy_stage::hud;
 
 use crate::theme::InspectorTheme;
 

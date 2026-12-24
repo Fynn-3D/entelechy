@@ -80,24 +80,24 @@ impl Session {
     /// Verified Post-Quantum trust metadata when this session was opened from
     /// a `.entc` capsule.
     pub fn capsule_trust(&self) -> Option<&CapsuleTrust> {
-        self.capsule_trust.as_ref()
+        self.world.capsule_trust.as_ref()
     }
 
     /// Signed relative project sources carried by a capsule session (empty
     /// when non-forkable or not opened from a capsule).
     pub fn capsule_sources(&self) -> &[(String, String)] {
-        &self.capsule_sources
+        &self.world.capsule_sources
     }
 
     /// Parent `world_hash` when this live document session was forked from a
     /// verified PQ capsule.
     pub fn forked_from(&self) -> Option<[u8; 32]> {
-        self.forked_from
+        self.world.forked_from
     }
 
     /// Records the parent `world_hash` this live session was forked from.
     pub fn set_forked_from(&mut self, parent_world_hash: Option<[u8; 32]>) {
-        self.forked_from = parent_world_hash;
+        self.world.forked_from = parent_world_hash;
     }
 
     /// Verifies a Post-Quantum World Capsule (`.entc`), enforces `policy`,
@@ -127,8 +127,8 @@ impl Session {
     ) -> Result<crate::LoadedBundle, String> {
         let clamped = enforce_limits(policy, &mut verified, limits)?;
         let mut loaded = Self::open_bundle(verified.bundle, backend, clamped, wait, turns)?;
-        loaded.session.capsule_trust = Some(verified.trust);
-        loaded.session.capsule_sources = verified.sources;
+        loaded.session.world.capsule_trust = Some(verified.trust);
+        loaded.session.world.capsule_sources = verified.sources;
         Ok(loaded)
     }
 
@@ -142,8 +142,8 @@ impl Session {
         turns: bool,
     ) -> Result<(Self, Vec<String>), String> {
         let (mut session, said) = Self::open_bundle_on(runtime, verified.bundle, turns)?;
-        session.capsule_trust = Some(verified.trust);
-        session.capsule_sources = verified.sources;
+        session.world.capsule_trust = Some(verified.trust);
+        session.world.capsule_sources = verified.sources;
         Ok((session, said))
     }
 
@@ -161,21 +161,21 @@ impl Session {
         fork_name: Option<&str>,
         under: Arc<dyn crate::Store>,
     ) -> Result<String, String> {
-        let Some(trust) = self.capsule_trust.clone() else {
+        let Some(trust) = self.world.capsule_trust.clone() else {
             return Err("active session is not a signed PQ capsule".into());
         };
-        if self.capsule_sources.is_empty() {
+        if self.world.capsule_sources.is_empty() {
             return Err(
                 "this PQ capsule carries no signed source documents and cannot be forked".into(),
             );
         }
-        let sources = self.capsule_sources.clone();
+        let sources = self.world.capsule_sources.clone();
         let (kept, root_scene) =
             materialize_fork_overlay(&sources, trust.world_hash, fork_name, under)?;
 
         // Carry over any baked `.field` binary inputs already held by the
         // bundled runtime so scenes with embedded field assets fork intact.
-        let handle_pairs: Vec<(String, entelechy_kernel::Handle)> = match &self.backing {
+        let handle_pairs: Vec<(String, entelechy_kernel::Handle)> = match &self.world.backing {
             crate::session::Backing::Bundled(b) => {
                 b.handles.iter().map(|(k, &h)| (k.clone(), h)).collect()
             }
@@ -193,12 +193,12 @@ impl Session {
 
         let kept_overlay = Arc::clone(&kept);
         let prev_backing = std::mem::replace(
-            &mut self.backing,
+            &mut self.world.backing,
             Self::make_docs_backing(kept, &root_scene, None),
         );
-        let prev_trust = self.capsule_trust.take();
-        let prev_sources = std::mem::take(&mut self.capsule_sources);
-        let prev_forked = self.forked_from;
+        let prev_trust = self.world.capsule_trust.take();
+        let prev_sources = std::mem::take(&mut self.world.capsule_sources);
+        let prev_forked = self.world.forked_from;
         let prev_background = self.background();
 
         self.start_from_nothing_saved();
@@ -220,10 +220,10 @@ impl Session {
         let loaded_ok =
             rejections.is_empty() && (self.graph().is_some() || (turns && self.scene_waiting()));
         if !loaded_ok {
-            self.backing = prev_backing;
-            self.capsule_trust = prev_trust;
-            self.capsule_sources = prev_sources;
-            self.forked_from = prev_forked;
+            self.world.backing = prev_backing;
+            self.world.capsule_trust = prev_trust;
+            self.world.capsule_sources = prev_sources;
+            self.world.forked_from = prev_forked;
             self.set_background(prev_background);
             let why = if rejections.is_empty() {
                 "forked capsule scene did not load".to_owned()
@@ -239,7 +239,7 @@ impl Session {
                 let _ = self.runtime.release(handle);
             }
         }
-        self.forked_from = Some(trust.world_hash);
+        self.world.forked_from = Some(trust.world_hash);
         let _ = self.restrict_reads();
         if self.multiverse.is_active() {
             let ws_key = self.multiverse.active_workspace.clone();
@@ -266,7 +266,7 @@ impl Session {
     /// automatically baking any declared `font` nodes using compact contours.
     #[cfg(feature = "documents")]
     pub fn bundle_default_fonts(&mut self) -> Result<Bundle, String> {
-        let store = Arc::clone(self.backing.docs().scene.store());
+        let store = Arc::clone(self.world.backing.docs().scene.store());
         let mut font_cache: BTreeMap<PathBuf, entelechy_formats::font::CompactFont> =
             BTreeMap::new();
         self.bundle_with_fonts(|_node, path, static_chars| {
@@ -291,7 +291,7 @@ impl Session {
     /// package-backed assets).
     #[cfg(feature = "documents")]
     pub fn used_package_lineage(&self) -> Vec<PackageLineage> {
-        let Some(docs) = self.backing.try_docs() else {
+        let Some(docs) = self.world.backing.try_docs() else {
             return Vec::new();
         };
         let store = docs.scene.store().as_ref();
@@ -400,7 +400,7 @@ impl Session {
                     .filter(|n| !n.is_empty())
             })
             .unwrap_or_else(|| "untitled-world".to_owned());
-        let parent = parent_world_hash.or(self.forked_from);
+        let parent = parent_world_hash.or(self.world.forked_from);
         let include_sources = options.include_sources && !options.strip_symbols;
         let packages = if options.strip_symbols {
             Vec::new()

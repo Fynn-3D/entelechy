@@ -1,4 +1,4 @@
-//! The Player's frame without a window (`entelechy_session::play`), shared by
+//! The Player's frame without a window (`entelechy_stage`), shared by
 //! every interface that plays a scene: keys, preview, frame-data line,
 //! pointer placement, the sound output, failures reported once, and
 //! replays played to their end.
@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use entelechy_session::Session;
-use entelechy_session::play::{Frame, Placement, Play, STEP, View};
+use entelechy_stage::{Frame, Placement, Play, STEP, View};
 
 const KERNELS: &str = "
 kernel t.zero@1 { requires { field.write; } output result: Rows<Int>; compute { return 0; } }
@@ -60,7 +60,7 @@ const VIEW: View = View {
     queued: 0,
 };
 
-fn shown(play: &mut Play, session: &mut Session) -> Box<entelechy_session::play::Shown> {
+fn shown(play: &mut Play, session: &mut Session) -> Box<entelechy_stage::Shown> {
     match play.frame(session, VIEW) {
         Frame::Shown(shown) => shown,
         Frame::Wait => panic!("a frame waited"),
@@ -439,7 +439,7 @@ fn a_locked_pointer_moves_past_the_edges_and_release_all_lets_buttons_go() {
     let mut play = Play::new(still);
     shown(&mut play, &mut session);
     play.landed(
-        Some(entelechy_session::play::Placement {
+        Some(entelechy_stage::Placement {
             x: 0,
             y: 0,
             width: 8,

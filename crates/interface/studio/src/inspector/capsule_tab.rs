@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use entelechy_session::Session;
-use entelechy_session::play::hud;
+use entelechy_stage::hud;
 
 use super::code_view::{contains_ci, fnv_bytes, fnv_str, render_code_viewport};
 use super::helpers::fmt_bytes;

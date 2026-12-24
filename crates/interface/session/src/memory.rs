@@ -55,7 +55,7 @@ impl Session {
         if !self.runtime.has_device() {
             return;
         }
-        let handles = self.backing.handles();
+        let handles = self.world.backing.handles();
         if !self.copies_let_go.is_empty() {
             self.copies_let_go
                 .retain(|handle| handles.values().any(|h| h == handle));

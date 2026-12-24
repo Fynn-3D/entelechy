@@ -6,7 +6,7 @@ use std::sync::{Arc, Weak};
 
 use entelechy_graph::{Binding, ParamValue, Source};
 use entelechy_session::Session;
-use entelechy_session::play::PreviewKind;
+use entelechy_stage::PreviewKind;
 
 use super::layout::{
     collect_node_graph_params, compute_positions, edge_phase, fnv1a_step, short_kernel_name,
@@ -196,7 +196,7 @@ impl GraphCanvas {
             if vis.starts_with("grp:") {
                 continue;
             }
-            let (_, pkind) = entelechy_session::play::preview_port_and_kind(session, &n.id);
+            let (_, pkind) = entelechy_stage::preview_port_and_kind(session, &n.id);
             let kernel_str = n.kernel.to_string();
             let k_short = short_kernel_name(&kernel_str);
             let phase = str_phase(&raw_id);
@@ -482,8 +482,7 @@ impl GraphCanvas {
                     .iter()
                     .find(|(n, _)| n == visible_id)
                     .map(|(_, ms)| *ms);
-                let (_, preview_kind) =
-                    entelechy_session::play::preview_port_and_kind(session, &node.id);
+                let (_, preview_kind) = entelechy_stage::preview_port_and_kind(session, &node.id);
 
                 Some(GraphNodeDetail {
                     id: item.id.clone(),

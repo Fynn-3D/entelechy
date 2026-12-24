@@ -32,8 +32,6 @@ use entelechy_kernel::{
     Context, Generation, Handle, KernelId, KernelVersion, PreparedCacheStats, Value,
 };
 
-use crate::session::Backing;
-
 use stage::MultiverseStage;
 pub use stage::{
     MAX_STAGE_TILES, StageBackground, StageConfig, StageFrame, StageStatus, StageTileFrame,
@@ -381,21 +379,16 @@ pub struct UniverseSleepResult {
     pub sharing: MultiverseSharing,
 }
 
-/// Private document backing + warm [`entelechy_graph::Evaluator`] for one
-/// full-topology universe workspace.
+/// Private [`World`] (document/bundle backing, warm evaluator, and PQ capsule
+/// provenance) for one full-topology universe workspace.
 ///
-/// While this workspace is active on [`crate::Session`], `backing` and
-/// `evaluator` are `None` because they live directly in `Session.backing` and
-/// `Session.evaluator` via O(1) swaps.
+/// While this workspace is active on [`crate::Session`], `world` is `None`
+/// because it lives directly in `Session.world` via an O(1) swap.
 #[derive(Default)]
 pub(crate) struct BranchWorkspace {
-    pub(super) backing: Option<Backing>,
-    pub(super) evaluator: Option<entelechy_graph::Evaluator>,
+    pub(super) world: Option<crate::session::World>,
     #[cfg(feature = "documents")]
     pub(super) overlay: Option<Arc<entelechy_documents::store::Kept>>,
-    pub(super) capsule_trust: Option<crate::capsule::CapsuleTrust>,
-    pub(super) capsule_sources: Vec<(String, String)>,
-    pub(super) forked_from: Option<[u8; 32]>,
 }
 
 /// Ephemeral live runtime state parked for a branch running on the 60 FPS
@@ -435,7 +428,7 @@ pub(crate) struct Multiverse {
     pub(super) branches: BTreeMap<String, UniverseId>,
     pub(super) head_branch: Option<String>,
     pub(super) head_node: Option<UniverseId>,
-    /// Workspace key currently installed into `Session.backing` and `Session.evaluator`.
+    /// Workspace key currently installed into `Session.world`.
     pub(super) active_workspace: String,
     /// Registered workspaces keyed by workspace name (`"main"`, `"dig_sand"`, ...).
     pub(super) workspaces: BTreeMap<String, BranchWorkspace>,
@@ -522,13 +515,11 @@ impl Multiverse {
             }
         }
         for (ws_name, ws) in &self.workspaces {
-            if let Some(backing) = &ws.backing {
-                for (name, &h) in backing.handles() {
+            if let Some(world) = &ws.world {
+                for (name, &h) in world.backing.handles() {
                     out.push((format!("ws:{ws_name}:input:{name}"), h));
                 }
-            }
-            if let Some(ev) = &ws.evaluator {
-                for holding in ev.holdings() {
+                for holding in world.evaluator.holdings() {
                     out.push((
                         format!("ws:{ws_name}:{}.{}", holding.node, holding.port),
                         holding.handle,
@@ -576,8 +567,8 @@ impl Multiverse {
         }
         self.workspaces
             .get(ws_key)
-            .and_then(|ws| ws.evaluator.as_ref())
-            .is_some_and(|ev| ev.cached_output_nodes() == 0)
+            .and_then(|ws| ws.world.as_ref())
+            .is_some_and(|w| w.evaluator.cached_output_nodes() == 0)
     }
 
     pub(crate) fn is_branch_dormant(&self, branch: &str) -> bool {
@@ -726,13 +717,11 @@ impl Multiverse {
             .collect();
         let mut evaluators = Vec::new();
         for ws_key in dead_ws {
-            if let Some(ws) = self.workspaces.remove(&ws_key) {
-                if let Some(backing) = ws.backing {
-                    to_release.extend(backing.handles().values().copied());
-                }
-                if let Some(ev) = ws.evaluator {
-                    evaluators.push(ev);
-                }
+            if let Some(ws) = self.workspaces.remove(&ws_key)
+                && let Some(world) = ws.world
+            {
+                to_release.extend(world.backing.handles().values().copied());
+                evaluators.push(world.evaluator);
             }
         }
         (dead.len(), to_release, evaluators)
@@ -763,11 +752,9 @@ impl Multiverse {
         }
         let mut evaluators = Vec::new();
         for ws in workspaces.into_values() {
-            if let Some(backing) = ws.backing {
-                handles.extend(backing.handles().values().copied());
-            }
-            if let Some(ev) = ws.evaluator {
-                evaluators.push(ev);
+            if let Some(world) = ws.world {
+                handles.extend(world.backing.handles().values().copied());
+                evaluators.push(world.evaluator);
             }
         }
         (handles, evaluators)

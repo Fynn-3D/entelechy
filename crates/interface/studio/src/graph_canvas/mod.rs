@@ -25,7 +25,7 @@ use std::time::Duration;
 use entelechy_kernel::clock::{Moment, now as clock_now};
 
 use entelechy_graph::Graph;
-use entelechy_session::play::{PreviewKind, hud};
+use entelechy_stage::{PreviewKind, hud};
 
 use crate::theme::InspectorTheme;
 use layout::subgraph_prefix;

@@ -448,8 +448,8 @@ what a check finds) the session answers.
 operate on the same underlying Runtime. A display, keys and a sound card
 are the Host's IO; a page is another Host, not another product.
 
-**Where.** [`play`](../crates/interface/session/src/play/mod.rs); held by
-[the play's tests](../crates/interface/session/tests/play.rs) and the web
+**Where.** [`stage`](../crates/interface/stage/src/lib.rs); held by
+[the play's tests](../crates/interface/stage/tests/integration/play.rs) and the web
 bridge's.
 
 ## The scene names the Host device an output or input meets
@@ -479,7 +479,7 @@ table stays as small as the Host is.
 **Where.** [`devices`](../crates/interface/documents/src/devices.rs),
 `Present` in [the scene's lowering](../crates/frontend/scene/src/lib.rs),
 `Session::presented` in [the session](../crates/interface/session/src/session.rs);
-held by [the pointer tests](../crates/interface/session/tests/pointer.rs)
+held by [the pointer tests](../crates/interface/stage/tests/integration/pointer.rs)
 and the lowering's.
 
 ## The pointer is drawn by a Kernel and shown by the system
@@ -496,10 +496,10 @@ behind the scene's frame, so a pointer drawn into the picture trails the
 hand. A browser takes no larger pointer than 128 by 128, and the pointer
 is the same in every interface.
 
-**Where.** [`play`](../crates/interface/session/src/play/mod.rs), the
+**Where.** [`stage`](../crates/interface/stage/src/lib.rs), the
 Player's `wear`, `entelechy_play_pointer_look` in
 [the C ABI](../crates/interface/ffi/src/play.rs), the web bridge's
-`pointerLook`; held by [the pointer tests](../crates/interface/session/tests/pointer.rs)
+`pointerLook`; held by [the pointer tests](../crates/interface/stage/tests/integration/pointer.rs)
 and the ABI's.
 
 ## A replay is a test; the framework tests itself

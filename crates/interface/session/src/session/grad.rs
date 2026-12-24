@@ -47,25 +47,26 @@ impl Session {
         config: BpttConfig,
     ) -> Result<GraphGradients, GraphAdjointError> {
         #[cfg(feature = "documents")]
-        if let Backing::Documents(docs) = &mut self.backing {
+        if let Backing::Documents(docs) = &mut self.world.backing {
             let store = Arc::clone(docs.scene.store());
             docs.inputs
                 .select_frames(store.as_ref(), self.runtime.host_mut(), context.time);
         }
         self.hold_progress();
         let graph = self
+            .world
             .backing
             .shared_graph()
             .cloned()
             .ok_or_else(|| GraphAdjointError::Invalid("no scene is loaded".to_owned()))?;
         differentiate_trajectory(
-            &mut self.evaluator,
+            &mut self.world.evaluator,
             &graph,
             &mut self.runtime,
             &mut self.adjoint_cache,
-            self.backing.handles(),
+            self.world.backing.handles(),
             context,
-            self.backing.params(),
+            self.world.backing.params(),
             seed,
             targets,
             config,

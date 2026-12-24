@@ -1,6 +1,6 @@
 //! The `entelechy-player` command: a window, sound card and pads over a live
 //! session. Frames, key meanings and the frame line are
-//! `entelechy_session::play`'s; the window loop is `entelechy_player::window`.
+//! `entelechy_stage`'s; the window loop is `entelechy_player::window`.
 
 mod app;
 
@@ -12,8 +12,8 @@ use std::sync::mpsc::channel;
 use entelechy_player::gamepad::Gamepad;
 use entelechy_player::window::{WindowConfig, WindowRunner};
 use entelechy_session::Warm;
-use entelechy_session::play::View;
-use entelechy_session::play::hud::loading_card;
+use entelechy_stage::View;
+use entelechy_stage::hud::loading_card;
 
 use app::agent::AgentSupervisor;
 use app::cli::{Target, USAGE, parse};

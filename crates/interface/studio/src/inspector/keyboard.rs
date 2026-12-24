@@ -183,11 +183,11 @@ impl Inspector {
                     && self.selected_mention.is_some_and(|id| {
                         self.mention_cache.iter().any(|m| {
                             m.id == id
-                                && m.role == entelechy_session::play::attention::MentionRole::Human
+                                && m.role == entelechy_stage::attention::MentionRole::Human
                                 && matches!(
                                     m.status,
-                                    entelechy_session::play::attention::MentionStatus::Pending
-                                        | entelechy_session::play::attention::MentionStatus::Working
+                                    entelechy_stage::attention::MentionStatus::Pending
+                                        | entelechy_stage::attention::MentionStatus::Working
                                 )
                         })
                     });

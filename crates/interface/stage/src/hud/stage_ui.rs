@@ -465,7 +465,7 @@ pub fn attention_pill(label: &str, scale: u32, origin: (u32, u32)) -> Panel {
 /// HUD overlay ([`multiverse_overlay`]).
 pub struct MultiverseTileBadge<'a> {
     /// Target sub-rectangle `(x, y, width, height)` in physical window pixels.
-    pub cell: crate::play::Placement,
+    pub cell: crate::Placement,
     /// Display label rendered in the tile's top-left pill (e.g. `"[1] dig_voxel · 2.4ms"`).
     pub label: &'a str,
     /// Whether this tile currently owns keyboard, pointer, gamepad, and audio focus.

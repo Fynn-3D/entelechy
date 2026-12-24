@@ -3,7 +3,7 @@
 
 use entelechy_kernel::Value;
 use entelechy_session::Session;
-use entelechy_session::play::hud;
+use entelechy_stage::hud;
 
 pub(super) fn fmt_bytes(bytes: u64) -> String {
     const KB: u64 = 1024;

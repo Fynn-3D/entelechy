@@ -90,7 +90,7 @@ impl Session {
     /// Relative save slot paths declared by a bundled scene (`output ... to "<slot>";`).
     /// Empty for document-backed sessions, which write through their own `Store`.
     pub fn save_slots(&self) -> Vec<&str> {
-        match &self.backing {
+        match &self.world.backing {
             #[cfg(feature = "documents")]
             Backing::Documents(_) => Vec::new(),
             Backing::Bundled(b) => b.saves.iter().map(|s| s.slot.as_str()).collect(),
@@ -102,7 +102,7 @@ impl Session {
     /// are loaded immediately before the first frame runs.
     pub fn allow_bundle_saves(&mut self, dir: &Path) -> Result<(), String> {
         let store: Arc<dyn Store> = Arc::new(Disk::default());
-        let slots: Vec<String> = match &mut self.backing {
+        let slots: Vec<String> = match &mut self.world.backing {
             #[cfg(feature = "documents")]
             Backing::Documents(_) => return Ok(()),
             Backing::Bundled(b) => {
@@ -114,7 +114,7 @@ impl Session {
             let path = dir.join(&slot);
             if let Ok(bytes) = store.read(&path)
                 && let Err(why) = self.load_save(&slot, &bytes)
-                && let Some(b) = self.backing.bundled_mut()
+                && let Some(b) = self.world.backing.bundled_mut()
             {
                 b.said.push(format!("save `{slot}`: {why}"));
             }
@@ -126,7 +126,7 @@ impl Session {
     /// matching `input ... else` bindings.
     pub fn load_save(&mut self, slot: &str, bytes: &[u8]) -> Result<(), String> {
         let clean = clean_save_slot(slot)?;
-        let (save, graph) = match &self.backing {
+        let (save, graph) = match &self.world.backing {
             #[cfg(feature = "documents")]
             Backing::Documents(_) => {
                 return Err("document-backed sessions load saves through their store".into());
@@ -198,11 +198,11 @@ impl Session {
             if adopted_first.is_none() {
                 adopted_first = Some(handle);
             }
-            if let Some(b) = self.backing.bundled_mut() {
+            if let Some(b) = self.world.backing.bundled_mut() {
                 hold_in(&mut b.handles, self.runtime.host_mut(), inp, handle);
             }
         }
-        if let Some(b) = self.backing.bundled_mut() {
+        if let Some(b) = self.world.backing.bundled_mut() {
             let state = b.save_state.entry(save.slot).or_default();
             if let Some(h) = adopted_first {
                 state.written = Some((h, save_digest(bytes)));
@@ -214,13 +214,13 @@ impl Session {
     /// Takes the latest confirmed bytes written to the `index`-th declared save
     /// slot since the last call, or `None` when that slot has not changed.
     pub fn take_dirty_save(&mut self, index: usize) -> Option<Vec<u8>> {
-        let b = self.backing.bundled_mut()?;
+        let b = self.world.backing.bundled_mut()?;
         let slot = b.saves.get(index)?.slot.clone();
         b.dirty_saves.remove(&slot)
     }
 
     pub(super) fn ask_bundled_saves(&mut self, outputs: &[(String, Handle)]) {
-        let Some(b) = self.backing.bundled_mut() else {
+        let Some(b) = self.world.backing.bundled_mut() else {
             return;
         };
         for save in &b.saves {
@@ -248,7 +248,7 @@ impl Session {
     }
 
     pub(super) fn write_bundled_confirmed(&mut self) {
-        let (saves, confirmed, graph) = match &self.backing {
+        let (saves, confirmed, graph) = match &self.world.backing {
             #[cfg(feature = "documents")]
             Backing::Documents(_) => return,
             Backing::Bundled(b) => {
@@ -258,7 +258,11 @@ impl Session {
                 let Some(graph) = b.graph.as_deref().cloned() else {
                     return;
                 };
-                (b.saves.clone(), self.evaluator.confirmed().to_vec(), graph)
+                (
+                    b.saves.clone(),
+                    self.world.evaluator.confirmed().to_vec(),
+                    graph,
+                )
             }
         };
         for save in saves {
@@ -269,7 +273,7 @@ impl Session {
             else {
                 continue;
             };
-            let prev_digest = match &self.backing {
+            let prev_digest = match &self.world.backing {
                 #[cfg(feature = "documents")]
                 Backing::Documents(_) => None,
                 Backing::Bundled(b) => match b.save_state.get(&save.slot).and_then(|s| s.written) {
@@ -278,7 +282,7 @@ impl Session {
                     None => None,
                 },
             };
-            let fetched = self.backing.bundled_mut().and_then(|b| {
+            let fetched = self.world.backing.bundled_mut().and_then(|b| {
                 let queue = &mut b.save_state.get_mut(&save.slot)?.asked;
                 let at = queue.iter().position(|(made, _)| *made == handle)?;
                 queue.drain(..at);
@@ -301,7 +305,7 @@ impl Session {
             let data = match data_res {
                 Ok(d) => d,
                 Err(why) => {
-                    if let Some(b) = self.backing.bundled_mut() {
+                    if let Some(b) = self.world.backing.bundled_mut() {
                         b.said.push(format!("save `{}`: {why}", save.output));
                     }
                     continue;
@@ -318,7 +322,7 @@ impl Session {
             let bytes = match encoded {
                 Ok(b) => b,
                 Err(why) => {
-                    if let Some(b) = self.backing.bundled_mut() {
+                    if let Some(b) = self.world.backing.bundled_mut() {
                         b.said.push(format!("save `{}`: {why}", save.output));
                     }
                     continue;
@@ -326,7 +330,7 @@ impl Session {
             };
             let digest = save_digest(&bytes);
             if prev_digest == Some(digest) {
-                if let Some(b) = self.backing.bundled_mut() {
+                if let Some(b) = self.world.backing.bundled_mut() {
                     b.save_state.entry(save.slot).or_default().written = Some((handle, digest));
                 }
                 continue;
@@ -339,12 +343,12 @@ impl Session {
                         data.clone()
                     };
                 if let Ok(in_handle) = self.runtime.host_mut().adopt(kept_data)
-                    && let Some(b) = self.backing.bundled_mut()
+                    && let Some(b) = self.world.backing.bundled_mut()
                 {
                     hold_in(&mut b.handles, self.runtime.host_mut(), inp, in_handle);
                 }
             }
-            if let Some(b) = self.backing.bundled_mut() {
+            if let Some(b) = self.world.backing.bundled_mut() {
                 if let Some((store, dir)) = &b.save_store {
                     let dst = dir.join(&save.slot);
                     if let Err(e) = store.write(&dst, &bytes) {

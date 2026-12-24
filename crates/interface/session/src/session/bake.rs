@@ -21,7 +21,7 @@ impl Session {
         if is_code_document(landed) || is_binary_asset_extension(landed) {
             return false;
         }
-        let docs = self.backing.docs();
+        let docs = self.world.backing.docs();
         let store = self.store();
         let root = docs.scene.root();
         let dir = root.parent().unwrap_or_else(|| Path::new("."));
@@ -65,7 +65,7 @@ impl Session {
         if !is_field_file(landed) {
             return false;
         }
-        let docs = self.backing.docs();
+        let docs = self.world.backing.docs();
         let store = self.store();
         for asset in &docs.scene.files().assets {
             if asset.bytes {
@@ -90,7 +90,7 @@ impl Session {
                 path.display()
             ));
         }
-        let docs = self.backing.docs();
+        let docs = self.world.backing.docs();
         let store = self.store();
         let dir = docs.scene.root().parent().unwrap_or_else(|| Path::new("."));
         let home = store.canonical(dir).unwrap_or_else(|_| store.whole(dir));
@@ -178,15 +178,16 @@ impl Session {
                     let context = self.last_context;
                     let mat_res = {
                         let graph = self
+                            .world
                             .backing
                             .graph()
                             .ok_or_else(|| "no scene is loaded".to_owned())?;
-                        self.evaluator.materialize_for_reading(
+                        self.world.evaluator.materialize_for_reading(
                             graph,
                             &mut self.runtime,
-                            self.backing.handles(),
+                            self.world.backing.handles(),
                             &context,
-                            self.backing.params(),
+                            self.world.backing.params(),
                             &producer,
                             &refresh,
                         )
@@ -264,15 +265,16 @@ impl Session {
         let context = self.last_context;
         let mat_res = {
             let graph = self
+                .world
                 .backing
                 .graph()
                 .ok_or_else(|| "no scene is loaded".to_owned())?;
-            self.evaluator.materialize_for_reading(
+            self.world.evaluator.materialize_for_reading(
                 graph,
                 &mut self.runtime,
-                self.backing.handles(),
+                self.world.backing.handles(),
                 &context,
-                self.backing.params(),
+                self.world.backing.params(),
                 &producer,
                 &refresh,
             )
@@ -348,7 +350,7 @@ impl Session {
             grants,
             fusion,
             words,
-        ) = match &self.backing {
+        ) = match &self.world.backing {
             Backing::Documents(docs) => {
                 let root = docs.scene.root().to_path_buf();
                 let base_dir = root.parent().unwrap_or(Path::new(".")).to_path_buf();

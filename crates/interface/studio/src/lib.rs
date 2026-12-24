@@ -3,8 +3,8 @@
 //! `CAPSULE | GRAPH | DEBUG | SESSION` Inspector, interactive Houdini-style
 //! node graph canvas, tmux/Vim-style command palette, and skins.
 //!
-//! Renders purely into [`entelechy_session::play::hud::Panel`] buffers over
-//! [`entelechy_session::Session`] and [`entelechy_session::play::Play`], with
+//! Renders purely into [`entelechy_stage::hud::Panel`] buffers over
+//! [`entelechy_session::Session`] and [`entelechy_stage::Play`], with
 //! zero windowing, audio, GPU, or third-party crate dependencies.
 
 pub mod cmd;

@@ -176,32 +176,6 @@ fn a_replay_reads_the_codes_its_frames_do_not_ask_for() {
 }
 
 #[test]
-fn the_players_frames_give_the_glyphs_a_frame_later() {
-    use entelechy_session::play::{Frame, Play, View};
-    let dir = scratch("play");
-    let mut session = open(&dir);
-    let mut play = Play::new(|| 0.0);
-    let view = View {
-        window: [8.0, 4.0],
-        scale: 1.0,
-        rate: 0.0,
-        queued: 0,
-    };
-    for _ in 0..2 {
-        assert!(
-            matches!(play.frame(&mut session, view), Frame::Shown(_)),
-            "{}",
-            play.status()
-        );
-    }
-    let handle = session.output(Some("result")).unwrap();
-    let words = session.field(handle).unwrap().values().to_vec();
-    let codes: Vec<i32> = words.chunks(8).map(|row| row[0] as i32).collect();
-    assert_eq!(codes, vec![111, -1, 73]);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn a_session_started_over_gives_the_glyphs_of_no_codes_until_it_is_given_codes_again() {
     let dir = scratch("over");
     let mut session = open(&dir);

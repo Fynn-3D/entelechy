@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use entelechy_graph::{Graph, NodeId};
 use entelechy_session::audio_slice::AudioSlice;
-use entelechy_session::play::View;
+use entelechy_stage::View;
 
 use crate::audio::Audio;
 use crate::sound_worker::PreparedWorker;

@@ -17,6 +17,7 @@ doctest = false
 
 [dependencies]
 entelechy-session = { version = "0.2.0", path = "../../interface/session" }
+entelechy-stage = { version = "0.2.0", path = "../../interface/stage" }
 entelechy-formats = { version = "0.2.0", path = "../../interface/formats" }
 entelechy-compiler = { version = "0.2.0", path = "../../frontend/compiler" }
 entelechy-graph = { version = "0.2.0", path = "../../core/graph" }

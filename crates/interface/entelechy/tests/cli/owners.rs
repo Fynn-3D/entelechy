@@ -59,6 +59,7 @@ const RULES: &[Rule] = &[
             "crates/interface/protocol/src",
             "crates/interface/ffi/src",
             "crates/interface/player/src",
+            "crates/interface/stage/src",
             "crates/interface/studio/src",
             "crates/interface/formats/src",
         ],

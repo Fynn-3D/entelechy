@@ -20,7 +20,7 @@ use std::time::Duration;
 use entelechy_kernel::clock::{Moment, now as clock_now};
 
 use entelechy_session::Session;
-use entelechy_session::play::hud;
+use entelechy_stage::hud;
 
 use tools::char_to_byte;
 pub use tools::{parse_param_value, tokenize};
@@ -269,7 +269,7 @@ pub fn parse_agent_mention(raw: &str) -> Option<ParsedMention> {
     }
     if rest.chars().next().is_some_and(char::is_whitespace) {
         let text = rest.trim().to_owned();
-        let explicit_strokes = entelechy_session::play::attention::extract_stroke_refs(&text);
+        let explicit_strokes = entelechy_stage::attention::extract_stroke_refs(&text);
         return Some(ParsedMention {
             target: "agent".to_owned(),
             text,
@@ -283,7 +283,7 @@ pub fn parse_agent_mention(raw: &str) -> Option<ParsedMention> {
         .unwrap_or(rest.len());
     if ident_end == 0 {
         let text = rest.trim().to_owned();
-        let explicit_strokes = entelechy_session::play::attention::extract_stroke_refs(&text);
+        let explicit_strokes = entelechy_stage::attention::extract_stroke_refs(&text);
         return Some(ParsedMention {
             target: "agent".to_owned(),
             text,
@@ -295,16 +295,16 @@ pub fn parse_agent_mention(raw: &str) -> Option<ParsedMention> {
     if !after.is_empty() && !after.chars().next().is_some_and(char::is_whitespace) {
         // E.g. `@火焰` is already handled above; `@100%提亮` is direct prose to `@agent`.
         let text = rest.trim().to_owned();
-        let explicit_strokes = entelechy_session::play::attention::extract_stroke_refs(&text);
+        let explicit_strokes = entelechy_stage::attention::extract_stroke_refs(&text);
         return Some(ParsedMention {
             target: "agent".to_owned(),
             text,
             explicit_strokes,
         });
     }
-    let target = entelechy_session::play::attention::normalize_agent_name(ident);
+    let target = entelechy_stage::attention::normalize_agent_name(ident);
     let text = after.trim().to_owned();
-    let explicit_strokes = entelechy_session::play::attention::extract_stroke_refs(&text);
+    let explicit_strokes = entelechy_stage::attention::extract_stroke_refs(&text);
     Some(ParsedMention {
         target,
         text,

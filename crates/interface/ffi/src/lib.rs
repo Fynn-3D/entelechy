@@ -168,7 +168,7 @@ struct Held {
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     presenter: Option<(String, entelechy_gpu::present::Presenter)>,
     /// The scene played: see `play.rs`.
-    play: entelechy_session::play::Play,
+    play: entelechy_stage::Play,
     /// The last frame's picture and sound, as the play names them.
     shown: Option<(Handle, Option<Handle>)>,
     /// True only when the most recent `entelechy_play_frame` evaluated a fresh
@@ -183,13 +183,13 @@ struct Held {
     /// The last picture read back, and its size; shown again when a frame
     /// fails or a picture cannot be read back.
     picture: (Vec<[f32; 4]>, (u32, u32)),
-    /// The sound heard now ([`entelechy_session::play::Play::heard`]), for
+    /// The sound heard now ([`entelechy_stage::Play::heard`]), for
     /// `entelechy_play_sound`.
     sound: Vec<u32>,
     /// The pointer's look a frame asked for and no call has taken
-    /// ([`entelechy_session::play::Play::pointer_look`]), and the picture
+    /// ([`entelechy_stage::Play::pointer_look`]), and the picture
     /// last handed out, for `entelechy_play_pointer_look`.
-    pointer_look: Option<entelechy_session::play::PointerLook>,
+    pointer_look: Option<entelechy_stage::PointerLook>,
     pointer_rgba: Vec<u8>,
     /// The samples the host's sound device holds, as it last said
     /// (`entelechy_play_sound_queued`), for the next frame's `queued()`.
@@ -222,11 +222,11 @@ pub use studio::*;
 
 /// Where a presented picture landed (`None`: the canvas took no frame)
 /// and its size.
-type Presented = (Option<entelechy_session::play::Placement>, (u32, u32));
+type Presented = (Option<entelechy_stage::Placement>, (u32, u32));
 
 /// Tile placements and image sizes returned from presenting a Multiverse Stage.
 #[cfg(feature = "full")]
-type PresentedStage = (Vec<entelechy_session::play::Placement>, Vec<(u32, u32)>);
+type PresentedStage = (Vec<entelechy_stage::Placement>, Vec<(u32, u32)>);
 
 thread_local! {
     static OPEN_ERROR: RefCell<CString> = RefCell::new(CString::default());
@@ -324,7 +324,7 @@ impl Held {
         &mut self,
         canvas: &str,
         handle: Handle,
-        viewport: entelechy_session::play::Placement,
+        viewport: entelechy_stage::Placement,
     ) -> Result<Option<Presented>, String> {
         let Some(display) = &self.display else {
             return Ok(None);
@@ -420,7 +420,7 @@ impl Held {
         &mut self,
         _canvas: &str,
         _handle: Handle,
-        _viewport: entelechy_session::play::Placement,
+        _viewport: entelechy_stage::Placement,
     ) -> Result<Option<Presented>, String> {
         Err(
             "a picture is presented on a page's canvas; a program reads it with entelechy_output"
@@ -727,7 +727,7 @@ fn waiting() -> entelechy_session::Wait {
 fn new_session(
     session: Session,
     display: Option<entelechy_gpu::present::Display>,
-    play: entelechy_session::play::Play,
+    play: entelechy_stage::Play,
 ) -> *mut EntelechySession {
     let progress = session.progress();
     let backend_name = session.runtime().backend_name();
@@ -1987,7 +1987,7 @@ unsafe fn open_bundle_inner(
                 turns,
             )?,
         };
-        let mut play = entelechy_session::play::Play::new(clock);
+        let mut play = entelechy_stage::Play::new(clock);
         for passed in loaded.passed_over {
             play.say(format!("backend passed over: {passed}"));
         }
@@ -2094,7 +2094,7 @@ fn opened(
         // Kernels, which prepare in turns); later replacements are prepared
         // off the caller's thread so frames go on.
         session.set_background(true);
-        let mut play = entelechy_session::play::Play::new(clock);
+        let mut play = entelechy_stage::Play::new(clock);
         for passed in passed_over {
             play.say(format!("backend passed over: {passed}"));
         }
@@ -2626,7 +2626,7 @@ pub unsafe extern "C" fn entelechy_request(
             "entelechy_request".into(),
         ));
         let (lw, lh, lscale) = s.last_view;
-        let view = entelechy_session::play::View {
+        let view = entelechy_stage::View {
             window: [lw, lh],
             scale: lscale,
             rate: 0.0,

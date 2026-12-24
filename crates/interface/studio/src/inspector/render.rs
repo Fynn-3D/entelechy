@@ -3,7 +3,7 @@
 //! shared scrollbar/button rendering primitives.
 
 use entelechy_session::Session;
-use entelechy_session::play::hud;
+use entelechy_stage::hud;
 
 use super::icons::{StudioIcon, draw_icon};
 use super::{

@@ -1,7 +1,7 @@
 //! Public and internal data types for the collapsible Studio Inspector.
 
 use entelechy_kernel::Value;
-use entelechy_session::play::hud;
+use entelechy_stage::hud;
 
 use crate::graph_canvas::GraphLayoutMode;
 
@@ -229,7 +229,7 @@ pub struct InspectorFrameInfo {
     /// Currently selected Node Graph node id (shown as `@agent` context chip).
     pub selected_node: Option<String>,
     /// World-level shared `@agent` mentions & replies snapshot from `Play::attention()`.
-    pub mentions: Vec<entelechy_session::play::attention::MentionRecord>,
+    pub mentions: Vec<entelechy_stage::attention::MentionRecord>,
     /// Active Multiverse branch label.
     pub stage_branch: String,
     /// Total live universes in the Multiverse DAG.

@@ -2,8 +2,8 @@
 
 use std::path::PathBuf;
 
-use entelechy_session::play::Play;
 use entelechy_session::{Session, StageBackground, StageConfig};
+use entelechy_stage::Play;
 
 use super::tools::tokenize;
 use super::{

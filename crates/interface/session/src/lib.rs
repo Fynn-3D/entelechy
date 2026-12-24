@@ -32,7 +32,6 @@ pub use multiverse::stage as multiverse_stage;
 mod observe;
 #[cfg(feature = "documents")]
 mod options;
-pub mod play;
 pub use entelechy_pq as pq;
 pub mod preparing;
 pub mod remember;

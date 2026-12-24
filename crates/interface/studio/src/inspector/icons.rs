@@ -4,7 +4,7 @@
 //! on a 7x7 logical grid multiplied by HiDPI `scale`, keeping zero external font
 //! or SVG dependencies and staying razor-sharp at both 1x and 2x Retina.
 
-use entelechy_session::play::hud;
+use entelechy_stage::hud;
 
 use crate::graph_canvas::GraphLayoutMode;
 

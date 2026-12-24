@@ -410,7 +410,7 @@ impl Session {
     }
 
     pub(super) fn take_bundle_said(&mut self) -> Vec<String> {
-        match &mut self.backing {
+        match &mut self.world.backing {
             #[cfg(feature = "documents")]
             Backing::Documents(_) => Vec::new(),
             Backing::Bundled(b) => std::mem::take(&mut b.said),
@@ -419,7 +419,7 @@ impl Session {
 
     /// Syncs a frame's changes and returns lines to report.
     pub fn sync_lines(&mut self) -> Vec<String> {
-        match &mut self.backing {
+        match &mut self.world.backing {
             #[cfg(feature = "documents")]
             Backing::Documents(_) => self
                 .sync_on_frame()
@@ -428,7 +428,7 @@ impl Session {
                 .collect(),
             Backing::Bundled(_) => {
                 if let Err(why) = self.sync_bundle_turn()
-                    && let Some(b) = self.backing.bundled_mut()
+                    && let Some(b) = self.world.backing.bundled_mut()
                 {
                     b.said.push(why);
                 }
@@ -452,7 +452,7 @@ impl Session {
     /// Advances one turn of preparation and returns lines to report, or why
     /// the scene failed to open.
     pub fn sync_turn_checked(&mut self) -> Result<Vec<String>, String> {
-        match &mut self.backing {
+        match &mut self.world.backing {
             #[cfg(feature = "documents")]
             Backing::Documents(_) => {
                 let events = self.sync_a_turn();
@@ -471,12 +471,17 @@ impl Session {
             }
             Backing::Bundled(_) => {
                 if let Err(why) = self.sync_bundle_turn() {
-                    if let Some(b) = self.backing.bundled_mut() {
+                    if let Some(b) = self.world.backing.bundled_mut() {
                         b.failed = Some(why.clone());
                     }
                     return Err(why);
                 }
-                if let Some(why) = self.backing.bundled_mut().and_then(|b| b.failed.clone()) {
+                if let Some(why) = self
+                    .world
+                    .backing
+                    .bundled_mut()
+                    .and_then(|b| b.failed.clone())
+                {
                     return Err(why);
                 }
                 Ok(self.take_bundle_said())
@@ -488,7 +493,7 @@ impl Session {
         let began = entelechy_kernel::clock::now();
         while self.runtime.prepare_turn(1) > 0 && entelechy_kernel::clock::since(began) < TURN {}
 
-        let ready = match &self.backing {
+        let ready = match &self.world.backing {
             #[cfg(feature = "documents")]
             Backing::Documents(_) => false,
             Backing::Bundled(b) => b.pending.is_some() && self.runtime.prepare_queued() == 0,
@@ -506,7 +511,7 @@ impl Session {
     }
 
     pub(crate) fn land_pending_bundle(&mut self) -> Result<(), String> {
-        let pending = match &mut self.backing {
+        let pending = match &mut self.world.backing {
             #[cfg(feature = "documents")]
             Backing::Documents(_) => return Ok(()),
             Backing::Bundled(b) => match b.pending.take() {
@@ -536,7 +541,7 @@ impl Session {
                 ));
             }
         }
-        if let Some(b) = self.backing.bundled_mut() {
+        if let Some(b) = self.world.backing.bundled_mut() {
             b.graph = Some(Arc::new(pending.graph));
             b.said.push("scene loaded".to_owned());
         }
@@ -549,11 +554,11 @@ impl Session {
     /// its declared type (`[[1, 0], [0, 1]]` for a `Mat2`); another layout
     /// is refused. Unknown names are kept for a later declaration.
     pub fn set_param(&mut self, name: &str, value: Value) -> Result<(), String> {
-        match &mut self.backing {
+        match &mut self.world.backing {
             #[cfg(feature = "documents")]
             Backing::Documents(_) => {
                 self.settle_lowering();
-                let docs = self.backing.docs_mut();
+                let docs = self.world.backing.docs_mut();
                 docs.scene.set_param(name, value)?;
                 docs.history.changed(
                     crate::Change::Param {
@@ -592,11 +597,11 @@ impl Session {
     /// and has the scene's `= clipboard` inputs hold it at once.
     pub fn place_clipboard(&mut self, text: &str) -> Result<(), String> {
         self.board.place(text)?;
-        match &mut self.backing {
+        match &mut self.world.backing {
             #[cfg(feature = "documents")]
             Backing::Documents(_) => {
                 let events = {
-                    let docs = self.backing.docs_mut();
+                    let docs = self.world.backing.docs_mut();
                     let clipboards = docs.scene.files().fed_by(crate::devices::CLIPBOARD);
                     let already = clipboards.iter().all(|name| docs.inputs.holds(name));
                     let inputs = &mut docs.inputs;
@@ -626,7 +631,7 @@ impl Session {
     }
 
     fn sync_bundled_clipboard(&mut self) {
-        let Some(b) = self.backing.bundled_mut() else {
+        let Some(b) = self.world.backing.bundled_mut() else {
             return;
         };
         if b.graph.is_none() {
@@ -650,13 +655,13 @@ impl Session {
     }
 
     pub(super) fn feed_bundled_fonts(&mut self) {
-        let count = match &self.backing {
+        let count = match &self.world.backing {
             #[cfg(feature = "documents")]
             Backing::Documents(_) => return,
             Backing::Bundled(b) => b.fonts.len(),
         };
         for idx in 0..count {
-            let (handle, seen) = match &self.backing {
+            let (handle, seen) = match &self.world.backing {
                 #[cfg(feature = "documents")]
                 Backing::Documents(_) => return,
                 Backing::Bundled(b) => {
@@ -686,7 +691,7 @@ impl Session {
                         Err("its `codes` are a `Rows<Int>` of characters".to_owned())
                     }
                 });
-            if let Some(b) = self.backing.bundled_mut() {
+            if let Some(b) = self.world.backing.bundled_mut() {
                 let font = &mut b.fonts[idx];
                 font.seen = Some(handle);
                 match codes {
@@ -730,7 +735,7 @@ impl Session {
                     .to_owned(),
             );
         }
-        let files = self.backing.docs().scene.files().clone();
+        let files = self.world.backing.docs().scene.files().clone();
         if !files.sequences.is_empty() {
             return Err(
                 "a scene with a frame sequence input cannot be exported as a single-file bundle"
@@ -753,8 +758,9 @@ impl Session {
         // standalone bundles (web, desktop, mobile) execute them natively.
         if graph.has_adjoints()
             && let Some(expanded) = self
+                .world
                 .evaluator
-                .expand_graph(&graph, &mut self.runtime, self.backing.handles())
+                .expand_graph(&graph, &mut self.runtime, self.world.backing.handles())
                 .map_err(|e| e.to_string())?
         {
             graph = (*expanded).clone();
@@ -830,7 +836,7 @@ impl Session {
             .chain(graph.texts.iter().map(|(name, _)| name.clone()))
             .collect();
 
-        let store = Arc::clone(self.backing.docs().scene.store());
+        let store = Arc::clone(self.world.backing.docs().scene.store());
         let one_path = |p: &Path| {
             let mut existing = store.whole(p);
             let mut rest = Vec::new();
@@ -848,6 +854,7 @@ impl Session {
             at
         };
         let scene_dir = self
+            .world
             .backing
             .docs()
             .scene
@@ -933,6 +940,7 @@ impl Session {
         }
 
         let handle_entries: Vec<(String, Handle)> = self
+            .world
             .backing
             .docs()
             .inputs
@@ -972,7 +980,7 @@ impl Session {
             .iter()
             .map(|f| (f.input.clone(), f.device.clone()))
             .collect();
-        let params = self.backing.docs().scene.params().clone();
+        let params = self.world.backing.docs().scene.params().clone();
 
         Ok(Bundle {
             modules,
@@ -1014,7 +1022,7 @@ impl Session {
             .collect();
         let node_map: BTreeMap<&entelechy_graph::NodeId, &entelechy_graph::Node> =
             graph.nodes.iter().map(|n| (&n.id, n)).collect();
-        let held = self.backing.docs().inputs.handles();
+        let held = self.world.backing.docs().inputs.handles();
 
         let mut needed_nodes = BTreeSet::new();
         let mut needed_exts = BTreeSet::new();

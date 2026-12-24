@@ -79,7 +79,7 @@ pub fn draw_mark_label_keyed(
     alpha: f32,
     label: &str,
     scale: u32,
-    clip: Option<crate::play::Placement>,
+    clip: Option<crate::Placement>,
 ) {
     if dst.width == 0 || dst.height == 0 || alpha <= 0.02 {
         return;
@@ -215,7 +215,7 @@ pub fn draw_stroke_keyed(
     rgb: u32,
     scale: u32,
     badge_id: Option<u64>,
-    clip: Option<crate::play::Placement>,
+    clip: Option<crate::Placement>,
 ) {
     if dst.width == 0 || dst.height == 0 || points.is_empty() {
         return;

@@ -6,6 +6,8 @@
 //! mapping, the picture and sound choice, replay driving and the
 //! frame-data line.
 
+#![warn(missing_docs)]
+
 pub mod attention;
 pub mod hud;
 pub mod pad;
@@ -80,9 +82,9 @@ pub fn preview_port_and_kind(session: &Session, node: &NodeId) -> (String, Previ
 pub use entelechy_rules::placement::{Placement, placement};
 pub use pad::{Pad, PadAxis, PadButton};
 
-use crate::Session;
+use entelechy_session::Session;
 #[cfg(feature = "documents")]
-use crate::replay::{Replay, Replayer};
+use entelechy_session::replay::{Replay, Replayer};
 
 /// Deduplicates a run of failures: the first frame of a failure is
 /// reported, repeats that differ only in numbers are quiet, and the
@@ -350,10 +352,10 @@ impl PointerLook {
     /// why it cannot be one.
     pub fn of(image: &entelechy_kernel::Image, hotspot: Option<[f32; 2]>) -> Result<Self, String> {
         let (width, height) = (image.width(), image.height());
-        if width > crate::POINTER_MOST || height > crate::POINTER_MOST {
+        if width > entelechy_session::POINTER_MOST || height > entelechy_session::POINTER_MOST {
             return Err(format!(
                 "the picture `to pointer` is {width}x{height} pixels; a pointer is at most {most}x{most}",
-                most = crate::POINTER_MOST
+                most = entelechy_session::POINTER_MOST
             ));
         }
         let rgba = image
@@ -1429,7 +1431,7 @@ impl Play {
                     .unwrap_or_else(|| displayed(session, &report));
                 let sound = sound(session, &report);
                 self.fault_place = None;
-                let frame_index = session.eval_frames;
+                let frame_index = session.eval_frames();
                 self.last_telemetry.frame_count = frame_index;
                 if self.hud || self.telemetry_active {
                     self.capture_frame_telemetry(session, &report, picture, &context, frame_index);
@@ -1998,7 +2000,7 @@ impl Play {
                 routed[0].backend,
                 routed.len(),
                 named.join(", "),
-                crate::bench::bytes_text(carried)
+                entelechy_session::bench::bytes_text(carried)
             )
         };
         let mib = |bytes: u64| format!("{:>6.1} MiB", bytes as f64 / (1024.0 * 1024.0));
@@ -2273,11 +2275,13 @@ mod tests {
         fn zero_clock() -> f64 {
             0.0
         }
-        let store = std::sync::Arc::new(crate::Memory::default());
+        let store = std::sync::Arc::new(entelechy_session::Memory::default());
         let scene = std::path::Path::new("scene.esn");
         store.put(scene, b"output result <- missing.result;\n".to_vec());
-        let runtime = crate::Session::runtime_for("cpu", crate::Limits::default()).unwrap();
-        let mut session = crate::Session::open_in(store.clone(), scene, None, runtime);
+        let runtime =
+            entelechy_session::Session::runtime_for("cpu", entelechy_session::Limits::default())
+                .unwrap();
+        let mut session = entelechy_session::Session::open_in(store.clone(), scene, None, runtime);
         let _ = session.sync();
         let mut play = Play::new(zero_clock);
         let view = View {
@@ -2359,7 +2363,7 @@ mod tests {
         fn zero_clock() -> f64 {
             0.0
         }
-        let store = std::sync::Arc::new(crate::Memory::default());
+        let store = std::sync::Arc::new(entelechy_session::Memory::default());
         let scene = std::path::Path::new("scene.esn");
         store.put(
             scene,
@@ -2375,7 +2379,7 @@ output sound <- snd.result to sound;
             Box::new(OverlappingCpu(entelechy_cpu::CpuBackend)),
             None,
         );
-        let mut session = crate::Session::open_in(store, scene, None, runtime);
+        let mut session = entelechy_session::Session::open_in(store, scene, None, runtime);
         let _ = session.sync();
         let mut play = Play::new(zero_clock);
         let view = View {
@@ -2403,15 +2407,17 @@ output sound <- snd.result to sound;
         fn zero_clock() -> f64 {
             0.0
         }
-        let store = std::sync::Arc::new(crate::Memory::default());
+        let store = std::sync::Arc::new(entelechy_session::Memory::default());
         let scene = std::path::Path::new("scene.esn");
         store.put(
             scene,
             b"node k: kernel { requires { field.write; } output result: Image; domain = vec2(4, 4); compute { return vec4(0.0, 0.0, 0.0, 1.0); } }\noutput result <- k.result;\n"
                 .to_vec(),
         );
-        let runtime = crate::Session::runtime_for("cpu", crate::Limits::default()).unwrap();
-        let mut session = crate::Session::open_in(store, scene, None, runtime);
+        let runtime =
+            entelechy_session::Session::runtime_for("cpu", entelechy_session::Limits::default())
+                .unwrap();
+        let mut session = entelechy_session::Session::open_in(store, scene, None, runtime);
         let _ = session.sync();
         let mut play = Play::new(zero_clock);
         play.key(&mut session, "F10", true);

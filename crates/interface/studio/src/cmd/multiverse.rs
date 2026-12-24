@@ -5,8 +5,8 @@ use std::path::PathBuf;
 
 #[cfg(feature = "documents")]
 use entelechy_session::UniverseSpawnRequest;
-use entelechy_session::play::Play;
 use entelechy_session::{Session, StageBackground, StageConfig};
+use entelechy_stage::Play;
 
 use super::dispatch::DispatchResult;
 use super::tools::{format_bytes, parse_param_value};

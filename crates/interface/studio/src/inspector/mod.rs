@@ -127,7 +127,7 @@ pub struct Inspector {
     selected_event: Option<u64>,
     selected_mention: Option<u64>,
     detail_scroll: usize,
-    mention_cache: Vec<entelechy_session::play::attention::MentionRecord>,
+    mention_cache: Vec<entelechy_stage::attention::MentionRecord>,
     stream: VecDeque<StreamEntry>,
     cmd_focused: bool,
     cmd_input: String,
@@ -459,13 +459,8 @@ impl Inspector {
     /// natural aspect ratio centered horizontally so fixed-height 3D render
     /// pipelines (`width = tall * (w.x / w.y)`) never get squashed into
     /// ultra-wide strips that distort camera FOV and double GPU pixel counts.
-    pub fn scene_viewport(
-        &self,
-        win_w: u32,
-        win_h: u32,
-        scale: u32,
-    ) -> entelechy_session::play::Placement {
-        let full = entelechy_session::play::Placement {
+    pub fn scene_viewport(&self, win_w: u32, win_h: u32, scale: u32) -> entelechy_stage::Placement {
+        let full = entelechy_stage::Placement {
             x: 0,
             y: 0,
             width: win_w,
@@ -479,17 +474,17 @@ impl Inspector {
             return full;
         }
         if self.maximized {
-            return entelechy_session::play::Placement::default();
+            return entelechy_stage::Placement::default();
         }
         let (_, _, w, h) = self.drawer_rect(win_w, win_h, scale);
         match self.dock {
-            InspectorDock::Right => entelechy_session::play::Placement {
+            InspectorDock::Right => entelechy_stage::Placement {
                 x: 0,
                 y: 0,
                 width: win_w.saturating_sub(w),
                 height: win_h,
             },
-            InspectorDock::Left => entelechy_session::play::Placement {
+            InspectorDock::Left => entelechy_stage::Placement {
                 x: w,
                 y: 0,
                 width: win_w.saturating_sub(w),
@@ -498,13 +493,13 @@ impl Inspector {
             InspectorDock::Bottom => {
                 let avail_h = win_h.saturating_sub(h);
                 if avail_h == 0 {
-                    return entelechy_session::play::Placement::default();
+                    return entelechy_stage::Placement::default();
                 }
                 let fit_w = ((u64::from(win_w) * u64::from(avail_h) + u64::from(win_h) / 2)
                     / u64::from(win_h))
                 .clamp(1, u64::from(win_w)) as u32;
                 let fit_x = win_w.saturating_sub(fit_w) / 2;
-                entelechy_session::play::Placement {
+                entelechy_stage::Placement {
                     x: fit_x,
                     y: 0,
                     width: fit_w,
@@ -518,12 +513,7 @@ impl Inspector {
     /// Returns the full unobstructed pane rectangle for multi-universe Stage
     /// tile grids (`Bottom` dock keeps full horizontal span so side-by-side
     /// universe tiles fill the whole top band).
-    pub fn stage_viewport(
-        &self,
-        win_w: u32,
-        win_h: u32,
-        scale: u32,
-    ) -> entelechy_session::play::Placement {
+    pub fn stage_viewport(&self, win_w: u32, win_h: u32, scale: u32) -> entelechy_stage::Placement {
         if self.open
             && !self.maximized
             && self.dock == InspectorDock::Bottom
@@ -532,7 +522,7 @@ impl Inspector {
             && win_h > 0
         {
             let (_, _, _, h) = self.drawer_rect(win_w, win_h, scale);
-            return entelechy_session::play::Placement {
+            return entelechy_stage::Placement {
                 x: 0,
                 y: 0,
                 width: win_w,
@@ -947,9 +937,9 @@ impl Inspector {
     /// into the unified `SESSION` stream in chronological order.
     pub fn sync_mentions(
         &mut self,
-        mentions: &VecDeque<entelechy_session::play::attention::MentionRecord>,
+        mentions: &VecDeque<entelechy_stage::attention::MentionRecord>,
     ) {
-        use entelechy_session::play::attention::{MentionRole, MentionStatus};
+        use entelechy_stage::attention::{MentionRole, MentionStatus};
         self.has_working_agent = mentions.iter().any(|m| {
             m.role == MentionRole::Human
                 && matches!(m.status, MentionStatus::Pending | MentionStatus::Working)
@@ -1310,11 +1300,11 @@ impl Inspector {
             if self.selected_event.is_none()
                 && self.selected_mention.is_none()
                 && let Some(live) = self.mention_cache.iter().rev().find(|m| {
-                    m.role == entelechy_session::play::attention::MentionRole::Human
+                    m.role == entelechy_stage::attention::MentionRole::Human
                         && matches!(
                             m.status,
-                            entelechy_session::play::attention::MentionStatus::Working
-                                | entelechy_session::play::attention::MentionStatus::Pending
+                            entelechy_stage::attention::MentionStatus::Working
+                                | entelechy_stage::attention::MentionStatus::Pending
                         )
                         && m.universe
                             .as_deref()

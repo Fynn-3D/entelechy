@@ -19,7 +19,7 @@ use entelechy_graph::{Graph, NodeId};
 use entelechy_session::Session;
 use entelechy_session::audio_slice::AudioSlice;
 pub use entelechy_session::bundle::PointerMode;
-use entelechy_session::play::{self, Placement, Play, View};
+use entelechy_stage::{self as play, Placement, Play, View};
 use winit::dpi::LogicalSize;
 use winit::event::MouseButton;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};

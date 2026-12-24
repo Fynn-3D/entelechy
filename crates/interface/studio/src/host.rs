@@ -6,9 +6,9 @@
 //! 3D-occlusion viewport throttling, keyboard shortcut routing, and `:inspector`
 //! command execution — eliminating duplicate host glue across desktop and web.
 
-use entelechy_session::play::attention::PenColor;
-use entelechy_session::play::{self, Placement, Play, View, hud};
 use entelechy_session::{Session, StageFrame};
+use entelechy_stage::attention::PenColor;
+use entelechy_stage::{self as play, Placement, Play, View, hud};
 
 use crate::cmd::{CommandOutcome, CommandPalette};
 use crate::graph_canvas::GraphLayoutMode;

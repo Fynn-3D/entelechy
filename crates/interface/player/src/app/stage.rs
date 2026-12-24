@@ -8,9 +8,9 @@ use std::time::{Duration, Instant};
 
 use entelechy_kernel::Progress;
 use entelechy_player::window::{SystemClipboard, clock};
-use entelechy_session::play::hud::StageCard;
-use entelechy_session::play::{Play, View};
 use entelechy_session::{Kept, Session, Store, Warm};
+use entelechy_stage::hud::StageCard;
+use entelechy_stage::{Play, View};
 
 use super::cli::{
     EMPTY_STAGE, ExtraWorld, Target, branch_name_for_extra, discover_packages, empty_stage_prompt,

@@ -2,7 +2,7 @@
 //! bars, Host/GPU VRAM map, and direct F6 Preview picker.
 
 use entelechy_session::Session;
-use entelechy_session::play::hud;
+use entelechy_stage::hud;
 
 use super::code_view::contains_ci;
 use super::helpers::fmt_bytes;
@@ -411,39 +411,38 @@ impl Inspector {
         if py + 20 * s > body_bottom {
             return;
         }
-        let mut all_nodes: Vec<(Option<String>, String, entelechy_session::play::PreviewKind)> =
-            vec![(
-                None,
-                "output (final)".to_owned(),
-                entelechy_session::play::PreviewKind::Image,
-            )];
+        let mut all_nodes: Vec<(Option<String>, String, entelechy_stage::PreviewKind)> = vec![(
+            None,
+            "output (final)".to_owned(),
+            entelechy_stage::PreviewKind::Image,
+        )];
         let mut img_nodes = 0usize;
         let mut total_nodes = 0usize;
         if let Some(graph) = session.graph() {
             total_nodes = graph.nodes.len();
             for node in &graph.nodes {
-                let (_, kind) = entelechy_session::play::preview_port_and_kind(session, &node.id);
-                if kind == entelechy_session::play::PreviewKind::Image {
+                let (_, kind) = entelechy_stage::preview_port_and_kind(session, &node.id);
+                if kind == entelechy_stage::PreviewKind::Image {
                     img_nodes += 1;
                 }
                 let id = node.id.to_string();
                 all_nodes.push((Some(id.clone()), id, kind));
             }
         }
-        let items: Vec<(Option<String>, String, entelechy_session::play::PreviewKind)> =
+        let items: Vec<(Option<String>, String, entelechy_stage::PreviewKind)> =
             if self.debug_preview_images_only {
                 all_nodes
                     .into_iter()
                     .filter(|(target, _, kind)| {
                         target.is_none()
-                            || *kind == entelechy_session::play::PreviewKind::Image
+                            || *kind == entelechy_stage::PreviewKind::Image
                             || info.preview_node.as_deref() == target.as_deref()
                     })
                     .collect()
             } else {
                 all_nodes
             };
-        let items: Vec<(Option<String>, String, entelechy_session::play::PreviewKind)> =
+        let items: Vec<(Option<String>, String, entelechy_stage::PreviewKind)> =
             if self.search_open && !self.search_query.trim().is_empty() {
                 let q = self.search_query.trim().to_lowercase();
                 let filtered: Vec<_> = items
@@ -562,8 +561,8 @@ impl Inspector {
                 (tag.len() as u32) * char_w + 4 * s
             };
             let tag_ink = match kind {
-                entelechy_session::play::PreviewKind::Image => pal.ok,
-                entelechy_session::play::PreviewKind::Grid => pal.secondary,
+                entelechy_stage::PreviewKind::Image => pal.ok,
+                entelechy_stage::PreviewKind::Grid => pal.secondary,
                 _ => pal.muted,
             };
             if !tag.is_empty() {
@@ -574,19 +573,11 @@ impl Inspector {
                 (StudioIcon::Preview, pal.accent)
             } else {
                 match kind {
-                    entelechy_session::play::PreviewKind::Image => (StudioIcon::DocAsset, pal.ok),
-                    entelechy_session::play::PreviewKind::Grid => {
-                        (StudioIcon::DocField, pal.secondary)
-                    }
-                    entelechy_session::play::PreviewKind::Volume => {
-                        (StudioIcon::Groups, pal.node_output)
-                    }
-                    entelechy_session::play::PreviewKind::Line => {
-                        (StudioIcon::DocTable, pal.node_normal)
-                    }
-                    entelechy_session::play::PreviewKind::Other => {
-                        (StudioIcon::DocKernel, pal.muted)
-                    }
+                    entelechy_stage::PreviewKind::Image => (StudioIcon::DocAsset, pal.ok),
+                    entelechy_stage::PreviewKind::Grid => (StudioIcon::DocField, pal.secondary),
+                    entelechy_stage::PreviewKind::Volume => (StudioIcon::Groups, pal.node_output),
+                    entelechy_stage::PreviewKind::Line => (StudioIcon::DocTable, pal.node_normal),
+                    entelechy_stage::PreviewKind::Other => (StudioIcon::DocKernel, pal.muted),
                 }
             };
             draw_icon(
@@ -599,7 +590,7 @@ impl Inspector {
             );
             let ink = if active {
                 pal.accent
-            } else if hovered || *kind == entelechy_session::play::PreviewKind::Image {
+            } else if hovered || *kind == entelechy_stage::PreviewKind::Image {
                 pal.ivory
             } else {
                 pal.text

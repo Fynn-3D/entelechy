@@ -89,7 +89,7 @@ fn the_busiest_nodes_follow_the_line_averaged_and_held_half_a_second() {
     let ms = Duration::from_millis;
     let mut stats = Stats::default();
     assert!(stats.busiest(3).is_empty(), "nothing told, nothing said");
-    stats.told(&crate::DeviceTimes {
+    stats.told(&entelechy_session::DeviceTimes {
         frame: 1,
         busy: ms(7),
         nodes: vec![
@@ -112,7 +112,7 @@ fn the_busiest_nodes_follow_the_line_averaged_and_held_half_a_second() {
     // The same frame told again changes nothing; later ones are held
     // until as many as a shown line averages are told, a frame without
     // a node counting it idle.
-    stats.told(&crate::DeviceTimes {
+    stats.told(&entelechy_session::DeviceTimes {
         frame: 1,
         busy: ms(7),
         nodes: Vec::new(),
@@ -121,7 +121,7 @@ fn the_busiest_nodes_follow_the_line_averaged_and_held_half_a_second() {
     assert!(stats.busiest(1)[0].ends_with("4.00"));
     for frame in 2..2 + u64::from(SHOWN_EVERY) {
         let look = if frame % 2 == 0 { ms(1) } else { ms(3) };
-        stats.told(&crate::DeviceTimes {
+        stats.told(&entelechy_session::DeviceTimes {
             frame,
             busy: ms(4),
             nodes: vec![(id("look"), look), (id("raster.drawn"), ms(2))],
@@ -152,7 +152,7 @@ fn draw_stroke_keyed_renders_anti_aliased_ink_and_badge_inside_clip() {
         centered: false,
         origin: Some((0, 0)),
     };
-    let clip = crate::play::Placement {
+    let clip = crate::Placement {
         x: 10,
         y: 10,
         width: 100,

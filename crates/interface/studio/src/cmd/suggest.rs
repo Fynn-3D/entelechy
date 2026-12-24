@@ -34,7 +34,7 @@ impl CommandPalette {
             let mut out = Vec::new();
             let mut seen = BTreeSet::new();
             for agent in online_agents {
-                let norm = entelechy_session::play::attention::normalize_agent_name(agent);
+                let norm = entelechy_stage::attention::normalize_agent_name(agent);
                 if norm == "agent" || !seen.insert(norm.clone()) {
                     continue;
                 }

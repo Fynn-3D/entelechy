@@ -16,7 +16,7 @@ impl Session {
     /// The events of the later sync on which a request's claimed scene
     /// landed, taken once. Empty when it landed on the request's own sync.
     pub fn take_landing(&mut self) -> Option<Vec<Event>> {
-        let docs = self.backing.docs_mut();
+        let docs = self.world.backing.docs_mut();
         match std::mem::take(&mut docs.claim) {
             Claim::Landed(events) => Some(events),
             other => {
@@ -35,7 +35,7 @@ impl Session {
         expect: Expect,
     ) -> Result<Publishing, crate::Diagnostic> {
         let compiled = {
-            let docs = self.backing.docs();
+            let docs = self.world.backing.docs();
             docs.scene.compile_source(source, &docs.kernels)
         };
         match compiled {
@@ -67,7 +67,7 @@ impl Session {
             });
         match &published {
             Ok(version) => {
-                let docs = self.backing.docs_mut();
+                let docs = self.world.backing.docs_mut();
                 docs.history.published(
                     version.id(),
                     version.generation(),
@@ -85,7 +85,7 @@ impl Session {
             .ok()
             .and_then(|document| document.kernels.first().and_then(|k| k.id.clone()))
             .map_or_else(|| "a Kernel".to_owned(), |id| id.value);
-        let docs = self.backing.docs_mut();
+        let docs = self.world.backing.docs_mut();
         docs.history.refused(
             subject,
             error.to_string(),
@@ -129,7 +129,7 @@ impl Session {
         let mut seen_ids = std::collections::BTreeSet::new();
         for (source, expect) in sources {
             let res = {
-                let docs = self.backing.docs();
+                let docs = self.world.backing.docs();
                 docs.scene.compile_source(source, &docs.kernels)
             };
             match res {
@@ -200,7 +200,7 @@ impl Session {
         }
         match self.runtime.publish_all(candidates) {
             Ok(versions) => {
-                let docs = self.backing.docs_mut();
+                let docs = self.world.backing.docs_mut();
                 for (version, source) in versions.iter().zip(&sources) {
                     docs.history.published(
                         version.id(),
@@ -242,14 +242,14 @@ impl Session {
         &self,
         source: &str,
     ) -> Result<entelechy_kernel::Candidate, crate::Diagnostic> {
-        let docs = self.backing.docs();
+        let docs = self.world.backing.docs();
         docs.scene
             .prepare_source(source, &docs.kernels, &self.runtime)
     }
 
     /// Retires a published Kernel; returns whether one was registered.
     pub fn retire_kernel(&mut self, id: &KernelId) -> bool {
-        let docs = self.backing.docs_mut();
+        let docs = self.world.backing.docs_mut();
         let retired = docs.kernels.retire_kernel(id, &mut self.runtime);
         if retired {
             docs.history.retired(id, docs.origin.clone());
@@ -318,7 +318,7 @@ impl Session {
         };
 
         let (base_store, root, library, overrides, params, grants, fusion, window, backend, words) = {
-            let docs = self.backing.docs();
+            let docs = self.world.backing.docs();
             (
                 Arc::clone(docs.scene.store()),
                 docs.scene.root().to_path_buf(),

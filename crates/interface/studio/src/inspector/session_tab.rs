@@ -3,7 +3,7 @@
 //! autocomplete popup, and sticky command / JSON input box.
 
 use entelechy_session::Session;
-use entelechy_session::play::hud;
+use entelechy_stage::hud;
 
 use super::code_view::contains_ci;
 use super::helpers::{ghost_suffix, short_from, wrap_text_cols};
@@ -258,11 +258,11 @@ impl Inspector {
             .mentions
             .iter()
             .filter(|m| {
-                m.role == entelechy_session::play::attention::MentionRole::Human
+                m.role == entelechy_stage::attention::MentionRole::Human
                     && matches!(
                         m.status,
-                        entelechy_session::play::attention::MentionStatus::Working
-                            | entelechy_session::play::attention::MentionStatus::Pending
+                        entelechy_stage::attention::MentionStatus::Working
+                            | entelechy_stage::attention::MentionStatus::Pending
                     )
             })
             .count();
@@ -273,11 +273,11 @@ impl Inspector {
             .iter()
             .rev()
             .find(|m| {
-                m.role == entelechy_session::play::attention::MentionRole::Human
+                m.role == entelechy_stage::attention::MentionRole::Human
                     && matches!(
                         m.status,
-                        entelechy_session::play::attention::MentionStatus::Working
-                            | entelechy_session::play::attention::MentionStatus::Pending
+                        entelechy_stage::attention::MentionStatus::Working
+                            | entelechy_stage::attention::MentionStatus::Pending
                     )
                     && m.universe
                         .as_deref()
@@ -286,11 +286,11 @@ impl Inspector {
             })
             .or_else(|| {
                 info.mentions.iter().rev().find(|m| {
-                    m.role == entelechy_session::play::attention::MentionRole::Human
+                    m.role == entelechy_stage::attention::MentionRole::Human
                         && matches!(
                             m.status,
-                            entelechy_session::play::attention::MentionStatus::Working
-                                | entelechy_session::play::attention::MentionStatus::Pending
+                            entelechy_stage::attention::MentionStatus::Working
+                                | entelechy_stage::attention::MentionStatus::Pending
                         )
                 })
             });
@@ -359,11 +359,11 @@ impl Inspector {
         let detail_line_h = 10 * s;
         let detail_cols = (side_w.saturating_sub(14 * s) / char_w).max(12) as usize;
         let is_live_mention = selected_mention.as_ref().is_some_and(|m| {
-            m.role == entelechy_session::play::attention::MentionRole::Human
+            m.role == entelechy_stage::attention::MentionRole::Human
                 && matches!(
                     m.status,
-                    entelechy_session::play::attention::MentionStatus::Pending
-                        | entelechy_session::play::attention::MentionStatus::Working
+                    entelechy_stage::attention::MentionStatus::Pending
+                        | entelechy_stage::attention::MentionStatus::Working
                 )
         });
         let detail_all_lines: Vec<String> = if let Some(ev) = &selected_ev {
@@ -797,7 +797,7 @@ impl Inspector {
                     let Some(m) = info.mentions.iter().find(|rec| rec.id == id) else {
                         continue;
                     };
-                    use entelechy_session::play::attention::{MentionRole, MentionStatus};
+                    use entelechy_stage::attention::{MentionRole, MentionStatus};
                     let is_human = m.role == MentionRole::Human;
                     let rect = Rect {
                         x: ox + stream_x + s,
@@ -960,7 +960,7 @@ impl Inspector {
                     !ev.ok,
                 )
             } else if let Some(m) = &selected_mention {
-                use entelechy_session::play::attention::MentionRole;
+                use entelechy_stage::attention::MentionRole;
                 let is_human = m.role == MentionRole::Human;
                 if is_live_mention {
                     let who = m.claimed_by.as_deref().unwrap_or(m.target.as_str());

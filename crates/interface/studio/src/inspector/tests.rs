@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use entelechy_kernel::Value;
 use entelechy_session::Session;
-use entelechy_session::play::hud;
+use entelechy_stage::hud;
 
 use crate::graph_canvas::GraphLayoutMode;
 
@@ -215,9 +215,9 @@ fn debug_tab_renders_gpu_hotspots_and_preview_picker() {
     assert!(insp.debug_preview_images_only);
 
     // End-to-end check: Play with telemetry active populates clock `t`, tick, win/out, and scheduler stats.
-    let mut play = entelechy_session::play::Play::new(|| 4.5);
+    let mut play = entelechy_stage::Play::new(|| 4.5);
     play.set_telemetry_active(&mut session, true);
-    let view = entelechy_session::play::View {
+    let view = entelechy_stage::View {
         window: [1280.0, 720.0],
         scale: 2.0,
         rate: 0.0,
@@ -321,7 +321,7 @@ fn params_tab_scrubs_toggles_and_resets_live_params() {
 #[test]
 fn protocol_cmd_inline_edit_and_debug_tab_routing() {
     let mut session = make_param_session();
-    let mut play = entelechy_session::play::Play::new(|| 0.0);
+    let mut play = entelechy_stage::Play::new(|| 0.0);
     let mut pal = crate::cmd::CommandPalette::default();
     let mut insp = Inspector::default();
 
@@ -512,9 +512,9 @@ fn cmd_tab_lists_commands_autocompletes_params_ghosts_and_json_templates() {
 fn draggable_scrollbar_and_preview_image_port_classification() {
     let mut session = make_param_session();
     let node_id = entelechy_graph::NodeId::from("n");
-    let (port, kind) = entelechy_session::play::preview_port_and_kind(&session, &node_id);
+    let (port, kind) = entelechy_stage::preview_port_and_kind(&session, &node_id);
     assert_eq!(port, "out");
-    assert_eq!(kind, entelechy_session::play::PreviewKind::Image);
+    assert_eq!(kind, entelechy_stage::PreviewKind::Image);
 
     let mut insp = Inspector::default();
     let info = InspectorFrameInfo {
@@ -1684,7 +1684,7 @@ fn benchmark_retina_ui_paths() {
 #[test]
 fn session_agent_mentions_autocomplete_and_cjk_bubbles_render_cleanly() {
     use crate::cmd::{CommandPalette, parse_agent_mention};
-    use entelechy_session::play::Play;
+    use entelechy_stage::Play;
 
     // 1. Parsing `@agent`, `@<name>`, direct CJK `@...`, and `#N` vs `#RRGGBB`.
     let m1 = parse_agent_mention("@gemini 把 #1 区域改成 #FF8800 暖色").expect("parsed");
@@ -1744,7 +1744,7 @@ fn session_agent_mentions_autocomplete_and_cjk_bubbles_render_cleanly() {
     play.attention_mut()
         .update_mention(
             Some(h.id),
-            Some(entelechy_session::play::attention::MentionStatus::Working),
+            Some(entelechy_stage::attention::MentionStatus::Working),
             Some("gemini"),
             Some("ok: observed 2 doc(s) · 0.90ms\nworking: writing kernels/fire.ent (420c)\n> let glow = vec3(1.0, 0.55, 0.12);"),
             None,
@@ -1897,7 +1897,7 @@ fn session_agent_mentions_autocomplete_and_cjk_bubbles_render_cleanly() {
         .attention()
         .mentions()
         .iter()
-        .find(|m| m.role == entelechy_session::play::attention::MentionRole::Agent)
+        .find(|m| m.role == entelechy_stage::attention::MentionRole::Agent)
         .expect("agent reply present")
         .id;
     assert_eq!(insp.selected_mention, Some(reply_id));
@@ -1922,8 +1922,8 @@ fn session_agent_mentions_autocomplete_and_cjk_bubbles_render_cleanly() {
 
 #[test]
 fn session_tab_scopes_stream_by_focused_universe_and_toggles_all_view() {
-    use entelechy_session::play::Play;
-    use entelechy_session::play::attention::MentionStatus;
+    use entelechy_stage::Play;
+    use entelechy_stage::attention::MentionStatus;
 
     let mut session = make_param_session();
     session

@@ -8,9 +8,9 @@
 
 use std::collections::BTreeMap;
 
-use entelechy_session::play::hud;
-use entelechy_session::play::{Placement, Play, View, placement};
 use entelechy_session::{Session, StageBackground, StageFrame};
+use entelechy_stage::hud;
+use entelechy_stage::{Placement, Play, View, placement};
 
 use crate::host::StudioHost;
 use crate::inspector::ProtocolStatus;
@@ -180,8 +180,8 @@ impl StageComposer {
             .mentions()
             .iter()
             .filter(|m| {
-                m.role == entelechy_session::play::attention::MentionRole::Human
-                    && m.status == entelechy_session::play::attention::MentionStatus::Working
+                m.role == entelechy_stage::attention::MentionRole::Human
+                    && m.status == entelechy_stage::attention::MentionStatus::Working
             })
             .map(|m| {
                 let branch = m.universe.as_deref().unwrap_or("main").to_owned();

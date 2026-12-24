@@ -18,10 +18,11 @@ doctest = false
 
 [features]
 default = ["documents"]
-documents = ["entelechy-session/documents"]
+documents = ["entelechy-session/documents", "entelechy-stage/documents"]
 
 [dependencies]
 entelechy-session = { version = "0.2.0", path = "../session", default-features = false }
+entelechy-stage = { version = "0.2.0", path = "../stage", default-features = false }
 entelechy-kernel = { version = "0.2.0", path = "../../core/kernel" }
 entelechy-graph = { version = "0.2.0", path = "../../core/graph", default-features = false }
 

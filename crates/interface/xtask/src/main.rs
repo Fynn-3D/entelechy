@@ -174,6 +174,8 @@ fn verify(all: bool) -> ExitCode {
                 "entelechy-documents",
                 "-p",
                 "entelechy-session",
+                "-p",
+                "entelechy-stage",
                 "--target",
                 "wasm32-unknown-unknown",
                 "--",

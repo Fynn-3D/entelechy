@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use entelechy_kernel::Value;
 use entelechy_session::Session;
-use entelechy_session::play::hud;
+use entelechy_stage::hud;
 
 use crate::graph_canvas::{GraphLayoutMode, GraphNodeKind};
 

@@ -1045,6 +1045,7 @@ dependencies = [
  "entelechy-kernel",
  "entelechy-protocol",
  "entelechy-session",
+ "entelechy-stage",
  "entelechy-studio",
  "js-sys",
  "wasm-bindgen",
@@ -1156,6 +1157,7 @@ dependencies = [
  "entelechy-kernel",
  "entelechy-protocol",
  "entelechy-session",
+ "entelechy-stage",
  "entelechy-studio",
  "gilrs",
  "rfd",
@@ -1184,6 +1186,7 @@ dependencies = [
  "entelechy-rules",
  "entelechy-scene",
  "entelechy-session",
+ "entelechy-stage",
  "serde_json",
 ]
 
@@ -1231,6 +1234,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "entelechy-stage"
+version = "0.2.0"
+dependencies = [
+ "entelechy-abi",
+ "entelechy-cpu",
+ "entelechy-documents",
+ "entelechy-formats",
+ "entelechy-graph",
+ "entelechy-import",
+ "entelechy-ir",
+ "entelechy-kernel",
+ "entelechy-rules",
+ "entelechy-session",
+]
+
+[[package]]
 name = "entelechy-std-packages"
 version = "0.2.0"
 
@@ -1241,6 +1260,7 @@ dependencies = [
  "entelechy-graph",
  "entelechy-kernel",
  "entelechy-session",
+ "entelechy-stage",
 ]
 
 [[package]]

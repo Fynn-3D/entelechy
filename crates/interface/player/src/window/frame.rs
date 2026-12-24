@@ -8,10 +8,10 @@ use std::time::Instant;
 #[cfg(feature = "studio")]
 use entelechy_gpu::present::{Overlay, Reticle, Tile};
 #[cfg(feature = "software-blit")]
-use entelechy_session::play;
+use entelechy_stage as play;
 #[cfg(all(feature = "software-blit", feature = "studio"))]
-use entelechy_session::play::hud;
-use entelechy_session::play::{Frame, Placement, View};
+use entelechy_stage::hud;
+use entelechy_stage::{Frame, Placement, View};
 
 use super::{WindowHooks, WindowRunner, clock, should_download_after_present_error};
 

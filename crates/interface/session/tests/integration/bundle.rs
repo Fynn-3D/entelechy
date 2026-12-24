@@ -761,10 +761,8 @@ fn bundle_decodes_deep_else_if_dispatch_chain() {
 #[test]
 fn compute_gpu_gate_scales_with_domain_and_matches_between_docs_and_bundle() {
     let check_scene = |tag: &str, source: &str, expected_gate: bool| {
-        let dir = std::env::temp_dir().join(format!(
-            "entelechy-gpu-gate-{tag}-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("entelechy-gpu-gate-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let scene_path = dir.join("scene.esn");
@@ -909,4 +907,3 @@ output result <- hits.hits;
         true,
     );
 }
-

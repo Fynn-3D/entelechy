@@ -18,7 +18,13 @@ impl Session {
     /// and the document; none for a Kernel no document publishes.
     pub fn shared_with(&self, kernel: &KernelId) -> Option<(PathBuf, String)> {
         use entelechy_language::StatementKind;
-        let path = self.backing.docs().kernels.owner(kernel)?.to_path_buf();
+        let path = self
+            .world
+            .backing
+            .docs()
+            .kernels
+            .owner(kernel)?
+            .to_path_buf();
         let text = self.store().read_text(&path).ok()?;
         let outline = entelechy_language::outline(&text).ok()?;
         let shared: Vec<&str> = outline
@@ -41,7 +47,7 @@ impl Session {
         let (node, port) = self.producer(node, port);
         observe::why_no_value(
             self.graph(),
-            &self.evaluator,
+            &self.world.evaluator,
             self.failing.as_deref(),
             &node,
             &port,
@@ -49,18 +55,18 @@ impl Session {
     }
 
     pub(super) fn place_by_rows(&mut self) {
-        let resized = match &mut self.backing {
+        let resized = match &mut self.world.backing {
             Backing::Documents(docs) => std::mem::take(&mut docs.resized),
             Backing::Bundled(_) => false,
         };
         if resized {
             let said = self.sync_apart(false);
-            self.backing.docs_mut().later.extend(said);
+            self.world.backing.docs_mut().later.extend(said);
         }
     }
 
     pub(super) fn follow_rows(&mut self) {
-        let rows = match &self.backing {
+        let rows = match &self.world.backing {
             Backing::Documents(docs) => {
                 if !self.scene_waiting()
                     && docs
@@ -80,7 +86,7 @@ impl Session {
                 None => Ok(0),
                 Some(handle) => self.row_count(handle, row.row),
             };
-            let docs = self.backing.docs_mut();
+            let docs = self.world.backing.docs_mut();
             match read {
                 Ok(count) if count == held => {}
                 Ok(count) => {
@@ -134,7 +140,7 @@ impl Session {
     }
 
     pub(super) fn write_confirmed(&mut self) {
-        let writes = match &self.backing {
+        let writes = match &self.world.backing {
             Backing::Documents(docs) => {
                 if docs.scene.files().writes.is_empty() {
                     return;
@@ -159,12 +165,12 @@ impl Session {
                 |(_, names)| names.clone(),
             )
         };
-        let docs = self.backing.docs_mut();
+        let docs = self.world.backing.docs_mut();
         let store = Arc::clone(docs.scene.store());
         docs.writes.after(
             store.as_ref(),
             &writes,
-            self.evaluator.confirmed(),
+            self.world.evaluator.confirmed(),
             &mut self.runtime,
             &names,
         );
@@ -186,15 +192,21 @@ impl Session {
         demand.extend(self.written_sources());
         let demand = &demand;
         self.last_context = *context;
-        let graph = self.backing.shared_graph().cloned().ok_or_else(no_scene)?;
+        let graph = self
+            .world
+            .backing
+            .shared_graph()
+            .cloned()
+            .ok_or_else(no_scene)?;
         let report = self
+            .world
             .evaluator
             .evaluate_for(
                 &graph,
                 &mut self.runtime,
-                self.backing.handles(),
+                self.world.backing.handles(),
                 context,
-                self.backing.params(),
+                self.world.backing.params(),
                 demand,
             )
             .map_err(|error| self.with_refusal(error));
@@ -219,10 +231,16 @@ impl Session {
             self.repin_at = None;
         }
         self.repin();
-        let graph = self.backing.shared_graph().cloned().ok_or_else(no_scene)?;
-        self.evaluator
+        let graph = self
+            .world
+            .backing
+            .shared_graph()
+            .cloned()
+            .ok_or_else(no_scene)?;
+        self.world
+            .evaluator
             .write(&graph, &mut self.runtime, node, port, words)?;
-        if let Backing::Documents(docs) = &mut self.backing {
+        if let Backing::Documents(docs) = &mut self.world.backing {
             docs.history.changed(
                 crate::Change::Written {
                     node: node.to_string(),
@@ -245,10 +263,16 @@ impl Session {
             self.repin_at = None;
         }
         self.repin();
-        let graph = self.backing.shared_graph().cloned().ok_or_else(no_scene)?;
-        self.evaluator
+        let graph = self
+            .world
+            .backing
+            .shared_graph()
+            .cloned()
+            .ok_or_else(no_scene)?;
+        self.world
+            .evaluator
             .reset_port(&graph, &mut self.runtime, node, port)?;
-        if let Backing::Documents(docs) = &mut self.backing {
+        if let Backing::Documents(docs) = &mut self.world.backing {
             docs.history.changed(
                 crate::Change::ResetPort {
                     node: node.to_string(),
@@ -261,21 +285,26 @@ impl Session {
     }
 
     pub(super) fn feed_field_nodes(&mut self) {
-        let count = match &self.backing {
+        let count = match &self.world.backing {
             Backing::Documents(docs) => docs.scene.files().field_nodes.len(),
             Backing::Bundled(_) => return,
         };
         for idx in 0..count {
-            let handle = match &self.backing.docs().scene.files().field_nodes[idx].paths {
+            let handle = match &self.world.backing.docs().scene.files().field_nodes[idx].paths {
                 entelechy_graph::Source::Node { node, port } => self.cached(node, port),
-                entelechy_graph::Source::External(name) => {
-                    self.backing.docs().inputs.handles().get(name).copied()
-                }
+                entelechy_graph::Source::External(name) => self
+                    .world
+                    .backing
+                    .docs()
+                    .inputs
+                    .handles()
+                    .get(name)
+                    .copied(),
             };
             let Some(handle) = handle else {
                 continue;
             };
-            let docs = self.backing.docs();
+            let docs = self.world.backing.docs();
             let node = &docs.scene.files().field_nodes[idx];
             if docs.inputs.field_node_saw(node, handle) {
                 continue;
@@ -300,7 +329,7 @@ impl Session {
                         )
                     }
                 });
-            let docs = self.backing.docs_mut();
+            let docs = self.world.backing.docs_mut();
             docs.inputs.give_field_paths(
                 store.as_ref(),
                 &readable,
@@ -313,21 +342,26 @@ impl Session {
     }
 
     pub(super) fn feed_file_nodes(&mut self) {
-        let count = match &self.backing {
+        let count = match &self.world.backing {
             Backing::Documents(docs) => docs.scene.files().file_nodes.len(),
             Backing::Bundled(_) => return,
         };
         for idx in 0..count {
-            let handle = match &self.backing.docs().scene.files().file_nodes[idx].paths {
+            let handle = match &self.world.backing.docs().scene.files().file_nodes[idx].paths {
                 entelechy_graph::Source::Node { node, port } => self.cached(node, port),
-                entelechy_graph::Source::External(name) => {
-                    self.backing.docs().inputs.handles().get(name).copied()
-                }
+                entelechy_graph::Source::External(name) => self
+                    .world
+                    .backing
+                    .docs()
+                    .inputs
+                    .handles()
+                    .get(name)
+                    .copied(),
             };
             let Some(handle) = handle else {
                 continue;
             };
-            let docs = self.backing.docs();
+            let docs = self.world.backing.docs();
             let node = &docs.scene.files().file_nodes[idx];
             if docs.inputs.file_node_saw(node, handle) {
                 continue;
@@ -352,7 +386,7 @@ impl Session {
                         )
                     }
                 });
-            let docs = self.backing.docs_mut();
+            let docs = self.world.backing.docs_mut();
             docs.inputs.give_paths(
                 store.as_ref(),
                 &readable,
@@ -365,21 +399,26 @@ impl Session {
     }
 
     pub(super) fn feed_document_fonts(&mut self) {
-        let count = match &self.backing {
+        let count = match &self.world.backing {
             Backing::Documents(docs) => docs.scene.files().fonts.len(),
             Backing::Bundled(_) => return,
         };
         for idx in 0..count {
-            let handle = match &self.backing.docs().scene.files().fonts[idx].codes {
+            let handle = match &self.world.backing.docs().scene.files().fonts[idx].codes {
                 entelechy_graph::Source::Node { node, port } => self.cached(node, port),
-                entelechy_graph::Source::External(name) => {
-                    self.backing.docs().inputs.handles().get(name).copied()
-                }
+                entelechy_graph::Source::External(name) => self
+                    .world
+                    .backing
+                    .docs()
+                    .inputs
+                    .handles()
+                    .get(name)
+                    .copied(),
             };
             let Some(handle) = handle else {
                 continue;
             };
-            let docs = self.backing.docs();
+            let docs = self.world.backing.docs();
             let font = &docs.scene.files().fonts[idx];
             if docs.inputs.font_saw(font, handle) {
                 continue;
@@ -397,7 +436,7 @@ impl Session {
                         Err("its `codes` are a `Rows<Int>` of characters".to_owned())
                     }
                 });
-            let docs = self.backing.docs_mut();
+            let docs = self.world.backing.docs_mut();
             docs.inputs
                 .give_codes(&font, handle, codes, self.runtime.host_mut());
         }
@@ -413,13 +452,13 @@ impl Session {
     ) -> Result<Vec<u8>, String> {
         self.confirm().map_err(|error| error.to_string())?;
         let (producer, out) = self.producer(node, port);
-        if self.evaluator.cached(&producer, &out).is_none() {
+        if self.world.evaluator.cached(&producer, &out).is_none() {
             return Err(self.why_no_value(node, port));
         }
-        let docs = self.backing.docs();
+        let docs = self.world.backing.docs();
         observe::encode(
             docs.scene.graph(),
-            &self.evaluator,
+            &self.world.evaluator,
             &mut self.runtime,
             node,
             port,
@@ -443,14 +482,14 @@ impl Session {
         let path = self.allowed_write(path)?;
         self.confirm().map_err(|error| error.to_string())?;
         let (producer, out) = self.producer(node, port);
-        if self.evaluator.cached(&producer, &out).is_none() {
+        if self.world.evaluator.cached(&producer, &out).is_none() {
             return Err(self.why_no_value(node, port));
         }
-        let docs = self.backing.docs();
+        let docs = self.world.backing.docs();
         observe::save(
             docs.scene.store().as_ref(),
             docs.scene.graph(),
-            &self.evaluator,
+            &self.world.evaluator,
             &mut self.runtime,
             node,
             port,
@@ -465,7 +504,7 @@ impl Session {
         port: &str,
     ) -> Result<usize, String> {
         let (node, port) = self.producer(node, port);
-        observe::element_count(&self.evaluator, &self.runtime, &node, &port)
+        observe::element_count(&self.world.evaluator, &self.runtime, &node, &port)
     }
 
     /// Runs one element of `node`'s Kernel on the interpreter and returns
@@ -483,12 +522,12 @@ impl Session {
         let (target, version) = observe::trace_target(self.graph(), &self.runtime, node)?;
         let pinned: Vec<entelechy_graph::NodeId> = observe::trace_sources(&target)
             .into_iter()
-            .filter(|source| !self.evaluator.pins().contains(source))
+            .filter(|source| !self.world.evaluator.pins().contains(source))
             .collect();
         for source in &pinned {
-            self.evaluator.pin(source.clone());
+            self.world.evaluator.pin(source.clone());
         }
-        if let Backing::Documents(docs) = &mut self.backing {
+        if let Backing::Documents(docs) = &mut self.world.backing {
             let store = Arc::clone(docs.scene.store());
             docs.inputs
                 .select_frames(store.as_ref(), self.runtime.host_mut(), context.time);
@@ -499,18 +538,18 @@ impl Session {
         }
         self.repin();
         let readers = BTreeSet::from([target.id.clone()]);
-        let tried = match self.backing.shared_graph().cloned() {
-            Some(graph) => self.evaluator.evaluate_trial_reading(
+        let tried = match self.world.backing.shared_graph().cloned() {
+            Some(graph) => self.world.evaluator.evaluate_trial_reading(
                 &graph,
                 &mut self.runtime,
-                self.backing.handles(),
+                self.world.backing.handles(),
                 context,
-                self.backing.params(),
+                self.world.backing.params(),
                 &readers,
             ),
             None => Err(no_scene()),
         };
-        let written = match &self.backing {
+        let written = match &self.world.backing {
             Backing::Documents(docs) => docs
                 .kernels
                 .unoptimized(&target.kernel, version.source())
@@ -521,13 +560,17 @@ impl Session {
             Backing::Bundled(_) => None,
         };
         let traced = tried.map_err(|error| error.to_string()).and_then(|_| {
-            let graph = self.backing.shared_graph().ok_or("no scene is loaded")?;
+            let graph = self
+                .world
+                .backing
+                .shared_graph()
+                .ok_or("no scene is loaded")?;
             observe::trace_element(
                 graph,
-                &self.evaluator,
+                &self.world.evaluator,
                 &mut self.runtime,
-                self.backing.handles(),
-                self.backing.params(),
+                self.world.backing.handles(),
+                self.world.backing.params(),
                 written.as_ref().map(|written| written.module()),
                 (&target, &version),
                 context,
@@ -535,7 +578,7 @@ impl Session {
             )
         });
         for source in pinned {
-            self.evaluator.unpin(&source);
+            self.world.evaluator.unpin(&source);
         }
         self.repin_at = None;
         traced.map(|(trace, module)| Traced {
@@ -569,7 +612,7 @@ impl Session {
             | entelechy_kernel::ExecutionError::Exhausted { x, y, .. } => (*x, *y),
             _ => return None,
         };
-        let fused = self.evaluator.fused_parts(node);
+        let fused = self.world.evaluator.fused_parts(node);
         fused
             .iter()
             .chain(std::iter::once(node))
@@ -591,7 +634,7 @@ impl Session {
             | entelechy_kernel::ExecutionError::Exhausted { x, y, .. } => (*x, *y),
             _ => return None,
         };
-        let fused = self.evaluator.fused_parts(node);
+        let fused = self.world.evaluator.fused_parts(node);
         for candidate in fused.iter().chain(std::iter::once(node)) {
             if let Ok(traced) = self.trace(candidate, [x, y, 0], context)
                 && traced.trace.fault.is_some()
@@ -613,8 +656,8 @@ impl Session {
     ) -> Result<(entelechy_ir::Type, Vec<u32>), String> {
         let (node, port) = self.producer(node, port);
         observe::element_field_at(
-            self.backing.graph(),
-            &self.evaluator,
+            self.world.backing.graph(),
+            &self.world.evaluator,
             &mut self.runtime,
             (&node, &port),
             index,
@@ -643,7 +686,7 @@ impl Session {
         port: &str,
     ) -> Result<Vec<String>, String> {
         let (node, port) = self.producer(node, port);
-        observe::element_names(self.backing.graph(), &self.runtime, (&node, &port))
+        observe::element_names(self.world.backing.graph(), &self.runtime, (&node, &port))
     }
 
     /// The fields of the struct `path` names in `node.port`'s element, in
@@ -655,16 +698,21 @@ impl Session {
         path: &[String],
     ) -> Result<Vec<String>, String> {
         let (node, port) = self.producer(node, port);
-        observe::element_fields(self.backing.graph(), &self.runtime, (&node, &port), path)
+        observe::element_fields(
+            self.world.backing.graph(),
+            &self.runtime,
+            (&node, &port),
+            path,
+        )
     }
 
     /// The names of the scene inputs currently loaded on this session, sorted.
     pub fn input_names(&self) -> Vec<String> {
-        self.backing.handles().keys().cloned().collect()
+        self.world.backing.handles().keys().cloned().collect()
     }
 
     fn loaded_input(&self, name: &str) -> Result<Handle, String> {
-        if let Some(handle) = self.backing.handles().get(name).copied() {
+        if let Some(handle) = self.world.backing.handles().get(name).copied() {
             return Ok(handle);
         }
         let known = self.input_names();
@@ -679,7 +727,13 @@ impl Session {
     /// without writing to disk.
     pub fn encode_input(&mut self, name: &str, path: &Path) -> Result<Vec<u8>, String> {
         let handle = self.loaded_input(name)?;
-        observe::encode_input(self.backing.graph(), &mut self.runtime, handle, name, path)
+        observe::encode_input(
+            self.world.backing.graph(),
+            &mut self.runtime,
+            handle,
+            name,
+            path,
+        )
     }
 
     /// How many elements a loaded scene input holds.
@@ -697,7 +751,7 @@ impl Session {
     ) -> Result<(entelechy_ir::Type, Vec<u32>), String> {
         let handle = self.loaded_input(name)?;
         observe::input_element_field_at(
-            self.backing.graph(),
+            self.world.backing.graph(),
             &mut self.runtime,
             handle,
             name,
@@ -710,14 +764,20 @@ impl Session {
     /// in order; none for a value that is not a struct.
     pub fn input_element_fields(&self, name: &str, path: &[String]) -> Result<Vec<String>, String> {
         let handle = self.loaded_input(name)?;
-        observe::input_element_fields(self.backing.graph(), &self.runtime, handle, name, path)
+        observe::input_element_fields(
+            self.world.backing.graph(),
+            &self.runtime,
+            handle,
+            name,
+            path,
+        )
     }
 
     /// The name of each number in an element of a loaded scene input, in the
     /// order a read gives them; one number alone is `""`.
     pub fn input_element_names(&self, name: &str) -> Result<Vec<String>, String> {
         let handle = self.loaded_input(name)?;
-        observe::input_element_names(self.backing.graph(), &self.runtime, handle, name)
+        observe::input_element_names(self.world.backing.graph(), &self.runtime, handle, name)
     }
 
     /// Writes a Field to a file in the format its extension names, as
@@ -726,7 +786,7 @@ impl Session {
     /// whoever asks.
     pub fn export(&mut self, handle: Handle, path: &Path) -> Result<(), SessionError> {
         let path = self.allowed_write(path).map_err(SessionError::Observe)?;
-        let store = Arc::clone(self.backing.docs().scene.store());
+        let store = Arc::clone(self.world.backing.docs().scene.store());
         observe::write(store.as_ref(), &mut self.runtime, handle, &path, None).map_err(|why| {
             match why {
                 observe::Written::Io(path, e) => SessionError::Io(path, e),

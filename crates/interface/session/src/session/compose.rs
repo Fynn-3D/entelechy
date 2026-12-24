@@ -56,6 +56,7 @@ impl Session {
     ) -> Result<PathBuf, String> {
         let store = self.store();
         let dir = self
+            .world
             .backing
             .docs()
             .scene
@@ -144,7 +145,7 @@ impl Session {
                             == Some(refusal.path.as_path())
                     })
                     .map(|(_, text)| text.as_str());
-                let docs = self.backing.docs_mut();
+                let docs = self.world.backing.docs_mut();
                 docs.history.refused(
                     refusal.path.display().to_string(),
                     refusal.diagnostic.to_string(),
@@ -156,8 +157,8 @@ impl Session {
         };
         let root = self
             .store()
-            .canonical(self.backing.docs().scene.root())
-            .unwrap_or_else(|_| self.backing.docs().scene.root().to_path_buf());
+            .canonical(self.world.backing.docs().scene.root())
+            .unwrap_or_else(|_| self.world.backing.docs().scene.root().to_path_buf());
         for (path, bytes) in &landed_fields {
             self.store()
                 .write(path, bytes)
@@ -171,7 +172,7 @@ impl Session {
                 .map_err(|e| SessionError::Io(path.clone(), e))?;
         }
         let written: Vec<(PathBuf, String)> = others.into_iter().chain(scene).collect();
-        let docs = self.backing.docs_mut();
+        let docs = self.world.backing.docs_mut();
         docs.compose_draft = None;
         if !written.is_empty() {
             docs.history.documents(&written, docs.origin.clone());
@@ -198,8 +199,8 @@ impl Session {
             diagnostic: crate::Diagnostic::new(message),
         };
         let root = store
-            .canonical(self.backing.docs().scene.root())
-            .unwrap_or_else(|_| self.backing.docs().scene.root().to_path_buf());
+            .canonical(self.world.backing.docs().scene.root())
+            .unwrap_or_else(|_| self.world.backing.docs().scene.root().to_path_buf());
         let batch_touches_scene = changes.iter().any(|(path, _)| {
             self.composable_in_batch(path, false).ok().as_deref() == Some(root.as_path())
         });
@@ -297,7 +298,7 @@ impl Session {
                 ));
             }
         }
-        let extra = self.backing.docs().scene.library();
+        let extra = self.world.backing.docs().scene.library();
         let reached = reached_documents(&overlay, &root, &root_text, extra);
         for (path, _) in &landed {
             if let Some(reached) = &reached
@@ -332,6 +333,7 @@ impl Session {
                 .map_err(|why| crate::Diagnostic::new(why.to_string()))
         };
         let checked_files = self
+            .world
             .backing
             .docs()
             .scene
@@ -459,11 +461,12 @@ impl Session {
             })
             .collect();
         events.extend(large);
-        let Some(graph) = self.backing.docs().scene.shared_graph().cloned() else {
+        let Some(graph) = self.world.backing.docs().scene.shared_graph().cloned() else {
             return;
         };
         let revision = self.runtime.revision();
         if self
+            .world
             .backing
             .docs()
             .shaped
@@ -472,7 +475,7 @@ impl Session {
         {
             return;
         }
-        let docs = self.backing.docs_mut();
+        let docs = self.world.backing.docs_mut();
         let published = docs.kernels.documents().into_iter().map(|path| {
             let ids = docs.kernels.ids_of(&path);
             (path, ids)
@@ -517,8 +520,8 @@ impl Session {
     }
 
     pub(super) fn sync_placements(&mut self, events: &mut Vec<Event>) {
-        let Some(graph) = self.backing.docs().scene.shared_graph().cloned() else {
-            let docs = self.backing.docs_mut();
+        let Some(graph) = self.world.backing.docs().scene.shared_graph().cloned() else {
+            let docs = self.world.backing.docs_mut();
             docs.placed.clear();
             docs.placed_at = None;
             return;
@@ -533,7 +536,7 @@ impl Session {
             .load(std::sync::atomic::Ordering::Acquire)
             > 0;
         if !building_before
-            && self.backing.docs().placed_at.as_ref().is_some_and(
+            && self.world.backing.docs().placed_at.as_ref().is_some_and(
                 |(known, at, known_handed, known_shown, known_building)| {
                     !*known_building
                         && Arc::ptr_eq(known, &graph)
@@ -546,7 +549,7 @@ impl Session {
             return;
         }
         let now = self.placements();
-        let docs = self.backing.docs_mut();
+        let docs = self.world.backing.docs_mut();
         for (node, placement) in &now {
             let before = docs.placed.get(node);
             if before == Some(&placement.routed) {

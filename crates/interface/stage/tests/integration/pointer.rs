@@ -1,5 +1,5 @@
 //! The Host's devices a scene gives its outputs to, the pointer above all
-//! (`entelechy_session::play::PointerLook`): the picture a scene gives `to
+//! (`entelechy_stage::PointerLook`): the picture a scene gives `to
 //! pointer` is the system's pointer in every interface, pointing with the
 //! pixel it gives `to pointer_tip`, else its middle; an interface is told
 //! when it changes and only then, one too large is said once and leaves
@@ -9,7 +9,7 @@
 use std::path::{Path, PathBuf};
 
 use entelechy_session::Session;
-use entelechy_session::play::{Frame, Play, PointerLook, View};
+use entelechy_stage::{Frame, Play, PointerLook, View};
 
 const KERNELS: &str = "
 kernel t.view@1 { requires { field.write; } output result: Image; compute { return vec4(0.0, 0.0, 0.0, 1.0); } }

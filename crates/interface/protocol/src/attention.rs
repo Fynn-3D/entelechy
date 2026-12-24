@@ -10,11 +10,11 @@ use entelechy_formats::base64::base64;
 use entelechy_formats::png;
 use entelechy_kernel::{Domain, Handle, Scalar, Schema};
 use entelechy_session::Session;
-use entelechy_session::play::attention::{
+use entelechy_stage::attention::{
     AgentPresence, AttentionEvent, AttentionEventKind, AttentionPoint, MentionRecord,
     MentionStatus, StrokeRecord,
 };
-use entelechy_session::play::{Play, View};
+use entelechy_stage::{Play, View};
 use serde_json::{Value as Json, json};
 
 use crate::request::Request;

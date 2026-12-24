@@ -6,7 +6,7 @@ use std::sync::mpsc::channel;
 use entelechy_kernel::Progress;
 use entelechy_player::window::WindowHooks;
 use entelechy_session::Warm;
-use entelechy_session::play::hud::loading_card;
+use entelechy_stage::hud::loading_card;
 
 use super::cli::{
     ExtraWorld, Target, branch_name_for_extra, branch_name_for_scene, discover_packages, parse,
@@ -43,7 +43,7 @@ fn empty_stage_renders_centered_logo_card_and_rests() {
         show_while_building: false,
     };
     let (mut session, mut play) = stage.open_empty(false).unwrap();
-    let view = entelechy_session::play::View {
+    let view = entelechy_stage::View {
         window: [960.0, 540.0],
         scale: 2.0,
         rate: 0.0,
@@ -51,7 +51,7 @@ fn empty_stage_renders_centered_logo_card_and_rests() {
     };
     assert!(matches!(
         play.frame(&mut session, view),
-        entelechy_session::play::Frame::Wait
+        entelechy_stage::Frame::Wait
     ));
     let panel = play.panel().expect("centered Entelechy card is rendered");
     assert!(panel.centered);
@@ -70,7 +70,7 @@ fn loading_card_lights_tiers_as_progress_advances() {
     let progress = Progress::default();
     let card0 = loading_card("native · gpu", "jukebox", &progress);
     assert_eq!(card0.progress, Some(0.08));
-    let rendered = entelechy_session::play::hud::stage_card(&card0, 2);
+    let rendered = entelechy_stage::hud::stage_card(&card0, 2);
     assert!(rendered.centered);
     assert_eq!(rendered.width, 348 * 2);
     assert!(
@@ -583,7 +583,7 @@ fn stage_loads_multiple_signed_entc_capsules_onto_multiverse_stage() {
         listen_bound: None,
         show_while_building: false,
     };
-    let view = entelechy_session::play::View {
+    let view = entelechy_stage::View {
         window: [256.0, 256.0],
         scale: 1.0,
         rate: 0.0,

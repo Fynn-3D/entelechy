@@ -1,7 +1,7 @@
 use super::*;
 use entelechy_kernel::Value;
-use entelechy_session::play::Play;
 use entelechy_session::{Session, UniverseSpawnRequest};
+use entelechy_stage::Play;
 
 fn test_session() -> Session {
     let simple = "\
@@ -128,12 +128,8 @@ fn command_palette_drives_fork_pagination_sleep_diff_and_param() {
     // Atom Pen command palette controls (`:pen`).
     pal.execute_line("pen gold".into(), &mut session, &mut play);
     assert!(play.pen_active());
-    assert_eq!(
-        play.pen_color(),
-        entelechy_session::play::attention::PenColor::Gold
-    );
-    let pt =
-        entelechy_session::play::attention::AttentionPoint::from_output(4.0, 4.0, (8, 8), true);
+    assert_eq!(play.pen_color(), entelechy_stage::attention::PenColor::Gold);
+    let pt = entelechy_stage::attention::AttentionPoint::from_output(4.0, 4.0, (8, 8), true);
     play.pen_begin_at(pt, Some("dig/e".into()));
     let _ = play.pen_end();
     assert_eq!(play.attention().strokes().len(), 1);

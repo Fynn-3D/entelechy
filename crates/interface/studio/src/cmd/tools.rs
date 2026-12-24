@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use entelechy_kernel::Value;
 use entelechy_session::Session;
-use entelechy_session::play::Play;
+use entelechy_stage::Play;
 
 use super::dispatch::DispatchResult;
 use super::{COMMANDS, CommandPalette, PaletteRow};
@@ -461,7 +461,7 @@ impl CommandPalette {
                 )))
             }
             other => {
-                if let Some(color) = entelechy_session::play::attention::PenColor::parse(other) {
+                if let Some(color) = entelechy_stage::attention::PenColor::parse(other) {
                     play.set_pen_color(color);
                     play.set_pen_active(true);
                     Ok(DispatchResult::Done(format!(

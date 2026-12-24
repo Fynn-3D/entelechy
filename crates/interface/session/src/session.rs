@@ -58,14 +58,49 @@ pub(super) const BEST: &[&str] = &["gpu", "cpu"];
 )))]
 pub(super) const BEST: &[&str] = &["gpu"];
 
+/// One live world's document/bundle backing, warm graph evaluator, and
+/// Post-Quantum capsule provenance.
+///
+/// [`Session`] holds the active `World` directly; inactive multiverse branches
+/// park their `World` inside [`crate::multiverse::BranchWorkspace`] and swap it
+/// with `Session` in one O(1) exchange so backing, evaluator, and PQ provenance
+/// can never drift out of sync.
+pub(crate) struct World {
+    pub(crate) backing: Backing,
+    pub(crate) evaluator: Evaluator,
+    pub(crate) capsule_trust: Option<crate::capsule::CapsuleTrust>,
+    pub(crate) capsule_sources: Vec<(String, String)>,
+    pub(crate) forked_from: Option<[u8; 32]>,
+}
+
+impl World {
+    pub(crate) fn new(backing: Backing) -> Self {
+        Self {
+            backing,
+            evaluator: Evaluator::new(),
+            capsule_trust: None,
+            capsule_sources: Vec::new(),
+            forked_from: None,
+        }
+    }
+
+    /// Releases every Host handle retained by this parked world's backing
+    /// inputs and warm evaluator cache.
+    pub(crate) fn release_handles(mut self, runtime: &mut Runtime) {
+        for handle in self.backing.handles().values().copied() {
+            let _ = runtime.release(handle);
+        }
+        self.evaluator.clear(runtime);
+    }
+}
+
 /// A scene, the Kernels it uses, and the runtime state built from them.
 pub struct Session {
-    pub(super) backing: Backing,
+    pub(crate) world: World,
     /// The inputs whose Host copies were let go once on a device
     /// ([`Session::let_go_of_input_copies`]).
     pub(crate) copies_let_go: BTreeSet<Handle>,
     pub(super) runtime: Runtime,
-    pub(super) evaluator: Evaluator,
     /// Compiled VJP and fan-out accumulator Kernels cached across `grad` calls,
     /// keyed by `(KernelId, Generation, AdjointTarget)` so hot-reloads
     /// automatically invalidate stale VJP pipelines.
@@ -142,14 +177,6 @@ pub struct Session {
     pub(super) eval_frames: u64,
     /// Content-addressed multiverse DAG retaining zero-copy universe snapshots.
     pub(super) multiverse: crate::multiverse::Multiverse,
-    /// Verified Post-Quantum provenance metadata when opened from a `.entc`
-    /// World Capsule.
-    pub(crate) capsule_trust: Option<crate::capsule::CapsuleTrust>,
-    /// Signed relative project sources carried by a forkable `.entc` capsule.
-    pub(crate) capsule_sources: Vec<(String, String)>,
-    /// Parent `world_hash` when this live document session was forked from a
-    /// verified PQ capsule.
-    pub(crate) forked_from: Option<[u8; 32]>,
 }
 
 impl Drop for Session {
@@ -473,10 +500,9 @@ fn interleave_heavy_and_light(
 impl Session {
     pub(super) fn from_backing(runtime: Runtime, backing: Backing) -> Self {
         Self {
-            backing,
+            world: World::new(backing),
             copies_let_go: BTreeSet::new(),
             runtime,
-            evaluator: Evaluator::new(),
             adjoint_cache: entelechy_graph::adjoint::AdjointCache::new(),
             used: BTreeMap::new(),
             used_ordered: BTreeMap::new(),
@@ -503,15 +529,17 @@ impl Session {
             state_epoch: 0,
             eval_frames: 0,
             multiverse: crate::multiverse::Multiverse::default(),
-            capsule_trust: None,
-            capsule_sources: Vec::new(),
-            forked_from: None,
         }
     }
 
     /// The runtime, for inspection.
     pub fn runtime(&self) -> &Runtime {
         &self.runtime
+    }
+
+    /// Monotonic committed evaluation frame counter (reset on [`Session::reset_state`]).
+    pub fn eval_frames(&self) -> u64 {
+        self.eval_frames
     }
 
     /// Builds a runtime over a named backend ([`Session::build`]),
@@ -620,22 +648,22 @@ impl Session {
 
     /// The current graph, if the scene loaded.
     pub fn graph(&self) -> Option<&Graph> {
-        self.backing.graph()
+        self.world.backing.graph()
     }
 
     /// Current graph parameter overrides.
     pub fn params(&self) -> &BTreeMap<String, Value> {
-        self.backing.params()
+        self.world.backing.params()
     }
 
     /// Names the run the next evaluations are, from its first frame.
     pub fn recall_as(&mut self, name: Option<String>) {
-        self.evaluator.recall_as(name);
+        self.world.evaluator.recall_as(name);
     }
 
     /// The bytes remembered runs hold.
     pub fn recalled_bytes(&self) -> usize {
-        self.evaluator.recalled_bytes()
+        self.world.evaluator.recalled_bytes()
     }
 
     /// The system's clipboard for the scene's `= clipboard` inputs and `to
@@ -670,7 +698,7 @@ impl Session {
         if self.runtime.prepares_in_turns() && self.runtime.prepare_queued() > 0 {
             return;
         }
-        let Some(shared) = self.backing.shared_graph().cloned() else {
+        let Some(shared) = self.world.backing.shared_graph().cloned() else {
             self.finish_used_key = None;
             return;
         };
@@ -685,15 +713,15 @@ impl Session {
         let routes_few = self.runtime.routes_few();
         let small_budget = self.runtime.small_budget();
         let prepares_in_turns = self.runtime.prepares_in_turns();
-        let fusion = self.evaluator.fusion();
+        let fusion = self.world.evaluator.fusion();
         let window_bits = [
             warm_context.window[0].to_bits(),
             warm_context.window[1].to_bits(),
         ];
         let scale_bits = warm_context.scale.to_bits();
         let in_flight_before = self.in_flight_finishes.load(Ordering::Acquire) > 0;
-        let handles = self.backing.handles();
-        let params = self.backing.params();
+        let handles = self.world.backing.handles();
+        let params = self.world.backing.params();
         if !in_flight_before
             && self.finish_used_key.as_ref().is_some_and(|cached| {
                 !cached.in_flight
@@ -714,8 +742,8 @@ impl Session {
             return;
         }
         self.repin();
-        let handles = self.backing.handles();
-        let params = self.backing.params();
+        let handles = self.world.backing.handles();
+        let params = self.world.backing.params();
         let output_seeds = shared
             .outputs
             .iter()
@@ -738,12 +766,20 @@ impl Session {
                 .chain(output_seeds)
                 .chain(fallback_seeds),
         );
-        let off =
-            self.evaluator
-                .runs_off_device(&shared, &self.runtime, handles, params, &warm_context);
-        let planned =
-            self.evaluator
-                .plan_ahead(&shared, &mut self.runtime, handles, params, &warm_context);
+        let off = self.world.evaluator.runs_off_device(
+            &shared,
+            &self.runtime,
+            handles,
+            params,
+            &warm_context,
+        );
+        let planned = self.world.evaluator.plan_ahead(
+            &shared,
+            &mut self.runtime,
+            handles,
+            params,
+            &warm_context,
+        );
         let graph: &Graph = &shared;
         // Per reached executing Kernel: `(version, raw_kernel_ids, needs_main, needs_ordered)`.
         // - Pre-fusing ahead of finishing lets us warm only the executing fused
@@ -846,13 +882,13 @@ impl Session {
                 window: window_bits,
                 scale: scale_bits,
                 pins: self.pins.clone(),
-                handles: self.backing.handles().clone(),
-                params: self.backing.params().clone(),
+                handles: self.world.backing.handles().clone(),
+                params: self.world.backing.params().clone(),
             });
             return;
         }
         let mut shown = if self.shown_while_building {
-            match &self.backing {
+            match &self.world.backing {
                 #[cfg(feature = "documents")]
                 Backing::Documents(docs) => shown_kernels(
                     graph,
@@ -926,8 +962,8 @@ impl Session {
             window: window_bits,
             scale: scale_bits,
             pins: self.pins.clone(),
-            handles: self.backing.handles().clone(),
-            params: self.backing.params().clone(),
+            handles: self.world.backing.handles().clone(),
+            params: self.world.backing.params().clone(),
         });
     }
 
@@ -1004,7 +1040,7 @@ impl Session {
     /// Whether this session was opened from a compiled [`crate::bundle::Bundle`]
     /// rather than source documents.
     pub fn is_bundled(&self) -> bool {
-        matches!(self.backing, Backing::Bundled(_))
+        matches!(self.world.backing, Backing::Bundled(_))
     }
 
     /// Whether the loaded scene requires a real compute GPU (`wgpu`) to run
@@ -1013,7 +1049,7 @@ impl Session {
     /// ray tracing (`native.trace`), heavy parallel shaders over large domains,
     /// or large multi-pass hardware rasterization.
     pub fn needs_compute_gpu(&self) -> bool {
-        match &self.backing {
+        match &self.world.backing {
             #[cfg(feature = "documents")]
             Backing::Documents(_) => {}
             Backing::Bundled(b) if b.graph.is_none() || self.pins.is_empty() => {
@@ -1024,8 +1060,8 @@ impl Session {
         let Some(graph) = self.graph() else {
             return false;
         };
-        let handles = self.backing.handles();
-        let overrides = self.backing.params();
+        let handles = self.world.backing.handles();
+        let overrides = self.world.backing.params();
         graph_needs_compute_gpu(
             graph,
             &self.pins,
@@ -1047,7 +1083,7 @@ impl Session {
     pub fn set_background(&mut self, enabled: bool) {
         self.runtime.set_background(enabled);
         #[cfg(feature = "documents")]
-        if let Backing::Documents(docs) = &mut self.backing {
+        if let Backing::Documents(docs) = &mut self.world.backing {
             docs.inputs.set_background(enabled);
         }
     }
@@ -1062,7 +1098,7 @@ impl Session {
     pub fn prepare_in_turns(&mut self) {
         self.runtime.prepare_in_turns();
         #[cfg(feature = "documents")]
-        if let Backing::Documents(docs) = &mut self.backing {
+        if let Backing::Documents(docs) = &mut self.world.backing {
             docs.inputs.set_background(true);
         }
     }
@@ -1087,7 +1123,7 @@ impl Session {
     /// thread can start, and one more while what they prepare for has yet
     /// to land; zero elsewhere.
     pub fn preparing_left(&self) -> usize {
-        let waiting = match &self.backing {
+        let waiting = match &self.world.backing {
             #[cfg(feature = "documents")]
             Backing::Documents(docs) => docs.scene.waiting() || docs.kernels.preparing(),
             Backing::Bundled(b) => b.pending.is_some(),
@@ -1104,7 +1140,7 @@ impl Session {
     pub fn scene_waiting(&self) -> bool {
         !self.finishing.is_empty()
             || !self.finishing_ordered.is_empty()
-            || match &self.backing {
+            || match &self.world.backing {
                 #[cfg(feature = "documents")]
                 Backing::Documents(docs) => docs.scene.waiting() || docs.kernels.preparing(),
                 Backing::Bundled(b) => b.pending.is_some(),
@@ -1113,7 +1149,7 @@ impl Session {
 
     /// The Field a scene input holds now.
     pub fn external(&self, name: &str) -> Option<Handle> {
-        self.backing.handles().get(name).copied()
+        self.world.backing.handles().get(name).copied()
     }
 
     /// The node and port that produce what `node.port` names.
@@ -1138,35 +1174,36 @@ impl Session {
     ) -> Result<(), EvaluateError> {
         let (producer, port_name) = self.producer(node, port);
         let producer = self
+            .world
             .evaluator
             .resolve_port_alias(&producer, &port_name)
             .map(|(n, _)| n)
             .unwrap_or(producer);
-        if self.evaluator.is_cold(&producer) {
-            let graph = self.backing.graph().ok_or_else(no_scene)?;
+        if self.world.evaluator.is_cold(&producer) {
+            let graph = self.world.backing.graph().ok_or_else(no_scene)?;
             let context = self.last_context;
-            return self.evaluator.warm_for_reading(
+            return self.world.evaluator.warm_for_reading(
                 graph,
                 &mut self.runtime,
-                self.backing.handles(),
+                self.world.backing.handles(),
                 &context,
-                self.backing.params(),
+                self.world.backing.params(),
                 &producer,
             );
         }
         if self.has_evaluated && self.is_offloaded_node(&producer) {
             let refresh = self.offloaded_nodes();
-            let graph = self.backing.graph().ok_or_else(no_scene)?;
+            let graph = self.world.backing.graph().ok_or_else(no_scene)?;
             let mut context = self.last_context;
             if context.rate <= 0.0 {
                 context.rate = 48_000.0;
             }
-            return self.evaluator.materialize_for_reading(
+            return self.world.evaluator.materialize_for_reading(
                 graph,
                 &mut self.runtime,
-                self.backing.handles(),
+                self.world.backing.handles(),
                 &context,
-                self.backing.params(),
+                self.world.backing.params(),
                 &producer,
                 &refresh,
             );
@@ -1177,17 +1214,17 @@ impl Session {
     /// The nodes whose outputs were let go cold
     /// ([`entelechy_graph::Evaluator::is_cold`]).
     pub fn cold_nodes(&self) -> Vec<entelechy_graph::NodeId> {
-        self.evaluator.cold_nodes()
+        self.world.evaluator.cold_nodes()
     }
 
     /// The scene's inputs, by name, and the Fields they are now.
     pub(crate) fn input_handles(&self) -> &BTreeMap<String, Handle> {
-        self.backing.handles()
+        self.world.backing.handles()
     }
 
     /// The Fields fields nodes hold of the files in, by node and path.
     pub(crate) fn chunk_handles(&self) -> Vec<(String, Handle)> {
-        match &self.backing {
+        match &self.world.backing {
             #[cfg(feature = "documents")]
             Backing::Documents(docs) => docs.inputs.chunk_handles().collect(),
             Backing::Bundled(_) => Vec::new(),
@@ -1196,20 +1233,20 @@ impl Session {
 
     /// Every Field the evaluator holds ([`entelechy_graph::Evaluator::holdings`]).
     pub(crate) fn holdings(&self) -> Vec<entelechy_graph::Holding> {
-        self.evaluator.holdings()
+        self.world.evaluator.holdings()
     }
 
     /// The Field last evaluated for what `node.port` names, if any.
     pub fn cached(&self, node: &entelechy_graph::NodeId, port: &str) -> Option<Handle> {
         let (node, port) = self.producer(node, port);
-        self.evaluator.cached(&node, &port)
+        self.world.evaluator.cached(&node, &port)
     }
 
     /// The node `node` runs fused into, if any
     /// ([`entelechy_graph::Evaluator::fused_into`]).
     pub fn fused_into(&self, node: &entelechy_graph::NodeId) -> Option<entelechy_graph::NodeId> {
         let (node, _) = self.producer(node, "result");
-        self.evaluator.fused_into(&node).cloned()
+        self.world.evaluator.fused_into(&node).cloned()
     }
 
     /// The state ports (`node.port`) whose initial source is a node running
@@ -1243,20 +1280,20 @@ impl Session {
     /// Waits for every `async` node's run and takes it in; see
     /// [`entelechy_graph::Evaluator::settle`].
     pub fn settle(&mut self) -> Result<Vec<entelechy_graph::NodeId>, EvaluateError> {
-        self.evaluator.settle(&mut self.runtime)
+        self.world.evaluator.settle(&mut self.runtime)
     }
 
     /// Whether any `async` node's run is still going.
     pub fn has_running(&self) -> bool {
-        self.evaluator.has_running()
+        self.world.evaluator.has_running()
     }
 
     /// Whether the session has no background work in flight: no `async`
     /// node running, no fused Kernel preparing, and no scene waiting to
     /// prepare or land.
     pub fn is_quiescent(&self) -> bool {
-        !self.evaluator.has_running()
-            && !self.evaluator.has_pending_fusions()
+        !self.world.evaluator.has_running()
+            && !self.world.evaluator.has_pending_fusions()
             && self.preparing_left() == 0
             && !self.scene_waiting()
     }
@@ -1266,7 +1303,7 @@ impl Session {
     /// image sequence.
     pub fn reads_clock_for(&self, demand: Option<&BTreeSet<entelechy_graph::NodeId>>) -> bool {
         #[cfg(feature = "documents")]
-        if let Backing::Documents(docs) = &self.backing
+        if let Backing::Documents(docs) = &self.world.backing
             && !docs.scene.files().sequences.is_empty()
         {
             return true;
@@ -1274,7 +1311,7 @@ impl Session {
         let Some(graph) = self.graph() else {
             return false;
         };
-        let handles = self.backing.handles();
+        let handles = self.world.backing.handles();
         let fallbacks = graph
             .fallbacks
             .iter()
@@ -1311,14 +1348,14 @@ impl Session {
     /// Whether later evaluations overlap the device's work on the frame
     /// before; see [`entelechy_graph::Evaluator::set_overlap`].
     pub fn set_overlap(&mut self, on: bool) -> Result<(), EvaluateError> {
-        let set = self.evaluator.set_overlap(on, &mut self.runtime);
+        let set = self.world.evaluator.set_overlap(on, &mut self.runtime);
         self.tally();
         set
     }
 
     /// Whether evaluations overlap ([`Session::set_overlap`]).
     pub fn overlaps(&self) -> bool {
-        self.evaluator.overlaps()
+        self.world.evaluator.overlaps()
     }
 
     /// Whether frames are clocked on the device as they run; see
@@ -1359,7 +1396,7 @@ impl Session {
     /// Confirms the frame in flight, if any; see
     /// [`entelechy_graph::Evaluator::confirm`].
     pub fn confirm(&mut self) -> Result<(), EvaluateError> {
-        let confirmed = self.evaluator.confirm(&mut self.runtime);
+        let confirmed = self.world.evaluator.confirm(&mut self.runtime);
         self.tally();
         #[cfg(feature = "documents")]
         self.write_confirmed();
@@ -1368,9 +1405,9 @@ impl Session {
     }
 
     fn tally(&mut self) {
-        let taken = self.evaluator.take_taken_back();
+        let taken = self.world.evaluator.take_taken_back();
         #[cfg(feature = "documents")]
-        if let Backing::Documents(docs) = &mut self.backing {
+        if let Backing::Documents(docs) = &mut self.world.backing {
             docs.history.taken_back(taken);
         }
         #[cfg(not(feature = "documents"))]
@@ -1382,11 +1419,11 @@ impl Session {
         let _ = time;
         #[cfg(feature = "documents")]
         self.place_by_rows();
-        if force_wait || !self.evaluator.overlaps() {
+        if force_wait || !self.world.evaluator.overlaps() {
             self.one_frame_in_flight();
         }
         #[cfg(feature = "documents")]
-        if let Backing::Documents(docs) = &mut self.backing
+        if let Backing::Documents(docs) = &mut self.world.backing
             && !docs.scene.files().sequences.is_empty()
         {
             let store = Arc::clone(docs.scene.store());
@@ -1403,7 +1440,7 @@ impl Session {
         self.has_evaluated = true;
         self.eval_frames = self.eval_frames.wrapping_add(1);
         #[cfg(feature = "documents")]
-        if let Backing::Documents(docs) = &mut self.backing {
+        if let Backing::Documents(docs) = &mut self.world.backing {
             docs.history.ran();
         }
         self.feed_fonts();
@@ -1419,19 +1456,24 @@ impl Session {
     pub fn evaluate(&mut self, context: &Context) -> Result<Report, EvaluateError> {
         self.before_tick(context.time, false);
         self.last_context = *context;
-        let current = self.backing.shared_graph().cloned().ok_or_else(no_scene)?;
+        let current = self
+            .world
+            .backing
+            .shared_graph()
+            .cloned()
+            .ok_or_else(no_scene)?;
         let graph = match &self.audio_offload {
             Some((for_graph, main_graph)) if Arc::ptr_eq(for_graph, &current) => {
                 Arc::clone(main_graph)
             }
             _ => current,
         };
-        let evaluated = self.evaluator.evaluate(
+        let evaluated = self.world.evaluator.evaluate(
             &graph,
             &mut self.runtime,
-            self.backing.handles(),
+            self.world.backing.handles(),
             context,
-            self.backing.params(),
+            self.world.backing.params(),
         );
         let report = match evaluated {
             Ok(report) => report,
@@ -1454,7 +1496,7 @@ impl Session {
     }
 
     pub(super) fn written_after(&mut self, report: &Report) {
-        match &mut self.backing {
+        match &mut self.world.backing {
             #[cfg(feature = "documents")]
             Backing::Documents(docs) => {
                 if !docs.scene.files().writes.is_empty() {
@@ -1462,7 +1504,7 @@ impl Session {
                         .ask(&docs.scene.files().writes, &report.outputs, &self.runtime);
                     self.write_confirmed();
                 }
-                if let Backing::Documents(docs) = &self.backing {
+                if let Backing::Documents(docs) = &self.world.backing {
                     self.board.after(
                         docs.scene
                             .files()
@@ -1499,7 +1541,7 @@ impl Session {
         let EvaluateError::Execution { node, .. } = error else {
             return said;
         };
-        let parts = self.evaluator.fused_parts(node);
+        let parts = self.world.evaluator.fused_parts(node);
         if parts.is_empty() {
             return said;
         }
@@ -1512,7 +1554,7 @@ impl Session {
 
     pub(super) fn with_refusal(&self, error: EvaluateError) -> EvaluateError {
         #[cfg(feature = "documents")]
-        if let Backing::Documents(docs) = &self.backing
+        if let Backing::Documents(docs) = &self.world.backing
             && let EvaluateError::UnknownKernel {
                 node,
                 kernel,
@@ -1532,7 +1574,7 @@ impl Session {
     }
 
     pub(super) fn hold_progress(&mut self) {
-        match &mut self.backing {
+        match &mut self.world.backing {
             #[cfg(feature = "documents")]
             Backing::Documents(docs) => {
                 if !docs
@@ -1594,7 +1636,7 @@ impl Session {
     /// Forgets committed state; `<~` bindings restart from their initial
     /// sources on the next evaluation.
     pub fn reset_state(&mut self) {
-        self.evaluator.reset_state(&mut self.runtime);
+        self.world.evaluator.reset_state(&mut self.runtime);
         self.has_evaluated = false;
         self.eval_frames = 0;
         self.last_report = None;
@@ -1602,7 +1644,7 @@ impl Session {
         self.audio_boundary_cache.clear();
         self.state_epoch = self.state_epoch.wrapping_add(1);
         #[cfg(feature = "documents")]
-        if let Backing::Documents(docs) = &mut self.backing {
+        if let Backing::Documents(docs) = &mut self.world.backing {
             docs.history
                 .changed(crate::Change::Reset, docs.origin.clone());
         }
@@ -1684,12 +1726,12 @@ impl Session {
 
     /// Enables or disables fusion of pointwise chains.
     pub fn set_fusion(&mut self, enabled: bool) {
-        self.evaluator.set_fusion(enabled);
+        self.world.evaluator.set_fusion(enabled);
     }
 
     /// Whether fusion is enabled.
     pub fn fusion(&self) -> bool {
-        self.evaluator.fusion()
+        self.world.evaluator.fusion()
     }
 
     /// Keeps what `node` names materialized so it can be read.
@@ -1707,7 +1749,12 @@ impl Session {
             self.repin_at = None;
         }
         self.repin();
-        let graph = self.backing.shared_graph().cloned().ok_or_else(no_scene)?;
+        let graph = self
+            .world
+            .backing
+            .shared_graph()
+            .cloned()
+            .ok_or_else(no_scene)?;
         let mut context = self.last_context;
         if context.window == [0.0, 0.0]
             && let Some((size, scale)) = self.window
@@ -1715,11 +1762,11 @@ impl Session {
             context.window = size;
             context.scale = scale;
         }
-        self.evaluator.plan_summary(
+        self.world.evaluator.plan_summary(
             &graph,
             &mut self.runtime,
-            self.backing.handles(),
-            self.backing.params(),
+            self.world.backing.handles(),
+            self.world.backing.params(),
             &context,
         )
     }
@@ -1728,7 +1775,7 @@ impl Session {
     pub fn unpin(&mut self, node: &entelechy_graph::NodeId) {
         self.pins.retain(|pinned| pinned != node);
         for inner in self.pinned_by(node) {
-            self.evaluator.unpin(&inner);
+            self.world.evaluator.unpin(&inner);
         }
         self.repin_at = None;
     }
@@ -1759,7 +1806,7 @@ impl Session {
 
     pub(super) fn repin(&mut self) {
         let key = (!self.scene_waiting())
-            .then(|| self.backing.shared_graph().cloned())
+            .then(|| self.world.backing.shared_graph().cloned())
             .flatten();
         if let (Some(current), Some(cached)) = (&key, &self.repin_at)
             && Arc::ptr_eq(current, cached)
@@ -1768,22 +1815,22 @@ impl Session {
         }
         for name in self.pins.clone() {
             for node in self.pinned_by(&name) {
-                self.evaluator.pin(node);
+                self.world.evaluator.pin(node);
             }
         }
         for node in self.fed_sources() {
-            self.evaluator.pin(node);
+            self.world.evaluator.pin(node);
         }
         for node in self.written_sources() {
-            self.evaluator.pin(node);
+            self.world.evaluator.pin(node);
         }
         #[cfg(feature = "documents")]
-        if let Backing::Documents(docs) = &self.backing {
+        if let Backing::Documents(docs) = &self.world.backing {
             let rows = docs.scene.times_rows();
             for (row, _) in rows {
                 let source = entelechy_graph::NodeId(row.source.0.as_str().into());
                 for node in self.pinned_by(&source) {
-                    self.evaluator.pin(node);
+                    self.world.evaluator.pin(node);
                 }
             }
         }
@@ -1791,15 +1838,17 @@ impl Session {
     }
 
     pub(super) fn await_written(&mut self) {
-        match &self.backing {
+        match &self.world.backing {
             #[cfg(feature = "documents")]
             Backing::Documents(docs) => {
                 let writes = &docs.scene.files().writes;
-                self.evaluator
+                self.world
+                    .evaluator
                     .await_outputs(writes.iter().map(|write| write.output.as_str()));
             }
             Backing::Bundled(b) => {
-                self.evaluator
+                self.world
+                    .evaluator
                     .await_outputs(b.saves.iter().map(|save| save.output.as_str()));
             }
         }
@@ -1816,7 +1865,7 @@ impl Session {
                 }
                 (_, entelechy_graph::Source::External(_)) => None,
             };
-        match &self.backing {
+        match &self.world.backing {
             #[cfg(feature = "documents")]
             Backing::Documents(docs) => docs
                 .scene
@@ -1834,7 +1883,7 @@ impl Session {
     }
 
     pub(super) fn fed_sources(&self) -> Vec<entelechy_graph::NodeId> {
-        match &self.backing {
+        match &self.world.backing {
             #[cfg(feature = "documents")]
             Backing::Documents(docs) => {
                 let files = docs.scene.files();
@@ -1866,7 +1915,7 @@ impl Session {
     }
 
     pub(super) fn feed_fonts(&mut self) {
-        match &self.backing {
+        match &self.world.backing {
             #[cfg(feature = "documents")]
             Backing::Documents(_) => self.feed_document_fonts(),
             Backing::Bundled(_) => self.feed_bundled_fonts(),
@@ -1897,7 +1946,7 @@ impl Session {
         report
             .outputs
             .iter()
-            .filter(|(name, _)| !self.backing.is_presented(name))
+            .filter(|(name, _)| !self.world.backing.is_presented(name))
             .map(|(_, handle)| *handle)
             .find(|handle| self.is_picture(*handle))
     }
@@ -1994,7 +2043,7 @@ impl Session {
     /// The Field of `report` the scene gives device `device`, when it
     /// gives one and the Field is of the structure the device takes.
     pub fn presented(&self, report: &Report, device: &str) -> Option<Handle> {
-        let output = self.backing.presented_output(device)?;
+        let output = self.world.backing.presented_output(device)?;
         let handle = report
             .outputs
             .iter()
@@ -2033,12 +2082,12 @@ impl Session {
 
     /// Name of the output declared `to sound`, if any.
     pub fn sound_output_name(&self) -> Option<&str> {
-        self.backing.presented_output(crate::devices::SOUND)
+        self.world.backing.presented_output(crate::devices::SOUND)
     }
 
     /// Shared handle to the currently loaded graph, for identity checks.
     pub fn shared_graph(&self) -> Option<Arc<Graph>> {
-        self.backing.shared_graph().cloned()
+        self.world.backing.shared_graph().cloned()
     }
 
     /// Whether at least one evaluation or warp tick has succeeded since the
@@ -2054,7 +2103,7 @@ impl Session {
         &self,
         extra_pinned: &[entelechy_graph::NodeId],
     ) -> Option<crate::audio_slice::AudioSlice> {
-        let graph = self.backing.graph()?;
+        let graph = self.world.backing.graph()?;
         let sound_output = self.sound_output_name()?;
         let mut pinned = self.pins.clone();
         pinned.extend(extra_pinned.iter().cloned());
@@ -2066,7 +2115,7 @@ impl Session {
     /// `slice`. Automatically disengages if the loaded graph changes.
     pub fn set_audio_offload(&mut self, slice: Option<&crate::audio_slice::AudioSlice>) {
         self.audio_offload = slice.and_then(|slice| {
-            let current = self.backing.shared_graph()?.clone();
+            let current = self.world.backing.shared_graph()?.clone();
             Some((current, Arc::clone(&slice.main_graph)))
         });
         if self.audio_offload.is_none() {
@@ -2080,7 +2129,7 @@ impl Session {
     /// for the active graph.
     pub fn is_audio_offloaded(&self) -> bool {
         matches!(
-            (&self.audio_offload, self.backing.shared_graph()),
+            (&self.audio_offload, self.world.backing.shared_graph()),
             (Some((for_graph, _)), Some(current)) if Arc::ptr_eq(for_graph, current)
         )
     }
@@ -2089,7 +2138,7 @@ impl Session {
     /// by the offloaded audio-worker `main_graph`.
     pub fn is_offloaded_node(&self, node: &entelechy_graph::NodeId) -> bool {
         matches!(
-            (&self.audio_offload, self.backing.shared_graph()),
+            (&self.audio_offload, self.world.backing.shared_graph()),
             (Some((for_graph, main_graph)), Some(current))
                 if Arc::ptr_eq(for_graph, current)
                     && current.nodes.iter().any(|n| n.id == *node)
@@ -2103,7 +2152,7 @@ impl Session {
         let Some((for_graph, main_graph)) = &self.audio_offload else {
             return BTreeSet::new();
         };
-        let Some(current) = self.backing.shared_graph() else {
+        let Some(current) = self.world.backing.shared_graph() else {
             return BTreeSet::new();
         };
         if !Arc::ptr_eq(for_graph, current) {
@@ -2161,7 +2210,7 @@ impl Session {
             boundaries.push((boundary.external.clone(), data.clone()));
         }
 
-        let handles = self.backing.handles();
+        let handles = self.world.backing.handles();
         let mut changed_externals = Vec::new();
         let mut ext_bytes = 0usize;
         for name in &slice.externals {
@@ -2182,7 +2231,7 @@ impl Session {
         Some(crate::audio_slice::AudioSnapshot {
             boundaries,
             changed_externals,
-            params: self.backing.params().clone(),
+            params: self.world.backing.params().clone(),
         })
     }
 
@@ -2251,7 +2300,7 @@ impl Session {
             boundaries.push((boundary.external.clone(), data));
         }
 
-        let handles = self.backing.handles();
+        let handles = self.world.backing.handles();
         let host = self.runtime.host();
         let mut changed_externals = Vec::new();
         let mut ext_bytes = 0usize;
@@ -2273,7 +2322,7 @@ impl Session {
         Some(crate::audio_slice::AudioSnapshot {
             boundaries,
             changed_externals,
-            params: self.backing.params().clone(),
+            params: self.world.backing.params().clone(),
         })
     }
 
@@ -2406,145 +2455,144 @@ impl Session {
         }
         self.repin();
 
-        let result =
-            (|| -> Result<StepOutcome, StepError> {
-                let mut demand: BTreeSet<entelechy_graph::NodeId> =
-                    requested_producers.into_iter().collect();
-                if let Some((_, (ref node, _))) = until_target {
-                    demand.insert(node.clone());
-                }
-                demand.extend(self.fed_sources());
-                demand.extend(self.written_sources());
+        let result = (|| -> Result<StepOutcome, StepError> {
+            let mut demand: BTreeSet<entelechy_graph::NodeId> =
+                requested_producers.into_iter().collect();
+            if let Some((_, (ref node, _))) = until_target {
+                demand.insert(node.clone());
+            }
+            demand.extend(self.fed_sources());
+            demand.extend(self.written_sources());
 
-                let start_time = if time_given {
-                    base_context.time
-                } else if self.has_evaluated {
-                    self.last_context.time + dt
-                } else {
-                    0.0
-                };
-                let clock_moves = dt != 0.0 && self.reads_clock_for(Some(&demand));
-                let began = entelechy_kernel::clock::now();
-                let mut active = 0u64;
-                let mut last_report: Option<entelechy_graph::StateStep> = None;
-                let mut final_time = start_time;
-                let mut stopped = StepStop::Steps;
-                let mut until_value = None;
-                let mut ran_steps = 0u64;
+            let start_time = if time_given {
+                base_context.time
+            } else if self.has_evaluated {
+                self.last_context.time + dt
+            } else {
+                0.0
+            };
+            let clock_moves = dt != 0.0 && self.reads_clock_for(Some(&demand));
+            let began = entelechy_kernel::clock::now();
+            let mut active = 0u64;
+            let mut last_report: Option<entelechy_graph::StateStep> = None;
+            let mut final_time = start_time;
+            let mut stopped = StepStop::Steps;
+            let mut until_value = None;
+            let mut ran_steps = 0u64;
 
-                let mut held_input = entelechy_abi::InputState::default();
-                held_input.pointer = base_context.input.pointer;
-                held_input.sticks = base_context.input.sticks;
-                held_input.pads = base_context.input.pads;
-                for button in 0..entelechy_abi::BUTTONS {
-                    if base_context.input.button(button) {
-                        held_input.set_button(button, true);
-                    }
+            let mut held_input = entelechy_abi::InputState::default();
+            held_input.pointer = base_context.input.pointer;
+            held_input.sticks = base_context.input.sticks;
+            held_input.pads = base_context.input.pads;
+            for button in 0..entelechy_abi::BUTTONS {
+                if base_context.input.button(button) {
+                    held_input.set_button(button, true);
                 }
-                for code in 0..256 {
-                    if base_context.input.key(code) {
-                        held_input.set_key(code, true);
-                    }
+            }
+            for code in 0..256 {
+                if base_context.input.key(code) {
+                    held_input.set_key(code, true);
                 }
+            }
 
-                for index in 0..steps {
-                    let mut step_context = *base_context;
-                    step_context.time = start_time + (index as f64) * dt;
-                    if index > 0 {
-                        step_context.input = held_input;
+            for index in 0..steps {
+                let mut step_context = *base_context;
+                step_context.time = start_time + (index as f64) * dt;
+                if index > 0 {
+                    step_context.input = held_input;
+                }
+                self.before_tick(step_context.time, false);
+                let graph = self.world.backing.shared_graph().cloned().ok_or_else(|| {
+                    StepError::Evaluate {
+                        step: index + 1,
+                        context: Box::new(step_context),
+                        error: Box::new(no_scene()),
                     }
-                    self.before_tick(step_context.time, false);
-                    let graph = self.backing.shared_graph().cloned().ok_or_else(|| {
-                        StepError::Evaluate {
+                })?;
+                let step = match self.world.evaluator.evaluate_state(
+                    &graph,
+                    &mut self.runtime,
+                    self.world.backing.handles(),
+                    &step_context,
+                    self.world.backing.params(),
+                    &demand,
+                ) {
+                    Ok(step) => step,
+                    Err(error) => {
+                        self.tally();
+                        let error = self.with_refusal(error);
+                        self.failing = Some(self.told(&error));
+                        return Err(StepError::Evaluate {
                             step: index + 1,
                             context: Box::new(step_context),
-                            error: Box::new(no_scene()),
-                        }
+                            error: Box::new(error),
+                        });
+                    }
+                };
+                self.last_context = step_context;
+                self.after_tick_committed();
+                final_time = step_context.time;
+                ran_steps = index + 1;
+                if !step.committed.is_empty() {
+                    active += 1;
+                }
+                #[cfg(feature = "documents")]
+                self.write_confirmed();
+                self.write_bundled_confirmed();
+                #[cfg(feature = "documents")]
+                self.follow_rows();
+
+                if let Some((label, (ref u_node, ref u_port))) = until_target {
+                    let handle = self.world.evaluator.cached(u_node, u_port).ok_or_else(|| {
+                        StepError::Message(format!(
+                            "`{label}` produced no value on step {}",
+                            index + 1
+                        ))
                     })?;
-                    let step = match self.evaluator.evaluate_state(
-                        &graph,
-                        &mut self.runtime,
-                        self.backing.handles(),
-                        &step_context,
-                        self.backing.params(),
-                        &demand,
-                    ) {
-                        Ok(step) => step,
-                        Err(error) => {
-                            self.tally();
-                            let error = self.with_refusal(error);
-                            self.failing = Some(self.told(&error));
-                            return Err(StepError::Evaluate {
-                                step: index + 1,
-                                context: Box::new(step_context),
-                                error: Box::new(error),
-                            });
-                        }
-                    };
-                    self.last_context = step_context;
-                    self.after_tick_committed();
-                    final_time = step_context.time;
-                    ran_steps = index + 1;
-                    if !step.committed.is_empty() {
-                        active += 1;
+                    let value = self
+                        .first_scalar(handle, label)
+                        .map_err(StepError::Message)?;
+                    until_value = Some(value);
+                    if !value.is_finite() {
+                        stopped = StepStop::NonFinite;
+                        last_report = Some(step);
+                        break;
                     }
-                    #[cfg(feature = "documents")]
-                    self.write_confirmed();
-                    self.write_bundled_confirmed();
-                    #[cfg(feature = "documents")]
-                    self.follow_rows();
-
-                    if let Some((label, (ref u_node, ref u_port))) = until_target {
-                        let handle = self.evaluator.cached(u_node, u_port).ok_or_else(|| {
-                            StepError::Message(format!(
-                                "`{label}` produced no value on step {}",
-                                index + 1
-                            ))
-                        })?;
-                        let value = self
-                            .first_scalar(handle, label)
-                            .map_err(StepError::Message)?;
-                        until_value = Some(value);
-                        if !value.is_finite() {
-                            stopped = StepStop::NonFinite;
-                            last_report = Some(step);
-                            break;
-                        }
-                        if value != 0.0 {
-                            stopped = StepStop::Until;
-                            last_report = Some(step);
-                            break;
-                        }
-                    }
-
-                    let settled_now = index > 0
-                        && !clock_moves
-                        && step.executed.is_empty()
-                        && step.committed.is_empty()
-                        && step.pending.is_empty()
-                        && !self.has_running()
-                        && !match &self.backing {
-                            #[cfg(feature = "documents")]
-                            Backing::Documents(docs) => docs.resized,
-                            Backing::Bundled(_) => false,
-                        };
-                    last_report = Some(step);
-                    if settled_now {
-                        stopped = StepStop::Settled;
+                    if value != 0.0 {
+                        stopped = StepStop::Until;
+                        last_report = Some(step);
                         break;
                     }
                 }
 
-                Ok(StepOutcome {
-                    steps: ran_steps,
-                    active,
-                    time: final_time,
-                    elapsed: entelechy_kernel::clock::since(began),
-                    stopped,
-                    until_value,
-                    last: last_report.expect("steps >= 1"),
-                })
-            })();
+                let settled_now = index > 0
+                    && !clock_moves
+                    && step.executed.is_empty()
+                    && step.committed.is_empty()
+                    && step.pending.is_empty()
+                    && !self.has_running()
+                    && !match &self.world.backing {
+                        #[cfg(feature = "documents")]
+                        Backing::Documents(docs) => docs.resized,
+                        Backing::Bundled(_) => false,
+                    };
+                last_report = Some(step);
+                if settled_now {
+                    stopped = StepStop::Settled;
+                    break;
+                }
+            }
+
+            Ok(StepOutcome {
+                steps: ran_steps,
+                active,
+                time: final_time,
+                elapsed: entelechy_kernel::clock::since(began),
+                stopped,
+                until_value,
+                last: last_report.expect("steps >= 1"),
+            })
+        })();
 
         for pin in &temporary_pins {
             self.unpin(pin);
@@ -3003,4 +3051,3 @@ pub(super) fn graph_needs_compute_gpu<'a>(
     (sum_typical > GATE_SUM_TYPICAL_LIMIT && sum_parallel_work > GATE_SUM_PARALLEL_WORK_LIMIT)
         || (has_native_raster && (reached.len() > 24 || has_non_map))
 }
-

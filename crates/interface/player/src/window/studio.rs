@@ -11,7 +11,7 @@
 #[cfg(feature = "studio")]
 use std::ops::{Deref, DerefMut};
 
-use entelechy_session::play::{Placement, Play};
+use entelechy_stage::{Placement, Play};
 
 #[cfg(feature = "studio")]
 use super::clock;
@@ -281,7 +281,7 @@ impl StudioSlot {
         #[cfg(not(feature = "studio"))]
         {
             let _ = standalone;
-            use entelechy_session::play::hud;
+            use entelechy_stage::hud;
             if let Some(mark) = play.active_reticle() {
                 hud::stamp_reticle(mark, pixels, width, height);
             }

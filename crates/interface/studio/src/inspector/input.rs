@@ -742,7 +742,7 @@ impl Inspector {
                 InspectorAction::Consumed
             }
             HitTarget::CopyMention(id) => {
-                use entelechy_session::play::attention::{MentionRole, MentionStatus};
+                use entelechy_stage::attention::{MentionRole, MentionStatus};
                 if let Some(m) = self.mention_cache.iter().find(|rec| rec.id == id) {
                     let text = if m.role == MentionRole::Human
                         && matches!(m.status, MentionStatus::Pending | MentionStatus::Working)

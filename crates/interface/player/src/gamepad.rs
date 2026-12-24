@@ -1,10 +1,10 @@
 //! The system's gamepads through gilrs (when the `gamepad` feature is enabled),
 //! each button and axis handed to the play by name, and how many are connected.
-//! Their meaning is `entelechy_session::play::pad`'s.
+//! Their meaning is `entelechy_stage::pad`'s.
 
 #[cfg(feature = "gamepad")]
 mod imp {
-    use entelechy_session::play::{PadAxis, PadButton, Play};
+    use entelechy_stage::{PadAxis, PadButton, Play};
     use gilrs::{Axis, Button, EventType, GamepadId, Gilrs};
 
     /// The connected pads, polled once per frame.
@@ -265,7 +265,7 @@ pub use imp::*;
 
 #[cfg(not(feature = "gamepad"))]
 mod stub {
-    use entelechy_session::play::Play;
+    use entelechy_stage::Play;
 
     /// No-op gamepad handle used in slim runners built without `gamepad`.
     pub struct Gamepad;

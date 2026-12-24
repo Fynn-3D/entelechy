@@ -31,6 +31,7 @@ default = [
 ]
 documents = [
     "entelechy-session/documents",
+    "entelechy-stage/documents",
     "entelechy-studio?/documents",
     "dep:entelechy-protocol",
     "dep:serde_json",
@@ -72,6 +73,7 @@ path = "src/runner.rs"
 
 [dependencies]
 entelechy-session = { version = "0.2.0", path = "../../interface/session", default-features = false }
+entelechy-stage = { version = "0.2.0", path = "../../interface/stage", default-features = false }
 entelechy-studio = { version = "0.2.0", path = "../../interface/studio", default-features = false, optional = true }
 entelechy-protocol = { version = "0.2.0", path = "../../interface/protocol", optional = true }
 entelechy-kernel = { version = "0.2.0", path = "../../core/kernel" }

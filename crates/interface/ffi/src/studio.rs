@@ -12,8 +12,8 @@ use std::sync::Arc;
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 use entelechy_gpu::present::{Overlay, Reticle};
-use entelechy_session::play::{Placement, View, hud};
 use entelechy_session::pq::{PqKeyPair, SuiteId};
+use entelechy_stage::{Placement, View, hud};
 use entelechy_studio::cmd::CommandOutcome;
 use entelechy_studio::dispatch::StudioEffect;
 use entelechy_studio::host::{
@@ -128,7 +128,7 @@ impl StudioHost {
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub(crate) fn build_overlay<'a>(
     studio: &'a StudioHost,
-    play: &'a entelechy_session::play::Play,
+    play: &'a entelechy_stage::Play,
 ) -> Option<Overlay<'a>> {
     let reticle = play.active_reticle().map(|m| Reticle {
         x: m.x,

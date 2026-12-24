@@ -97,6 +97,7 @@ impl Session {
     /// immediately releasing any Handles held by the previous parked frame.
     pub(super) fn park_live_head_ephemeral(&mut self, branch: &str) -> Result<(), String> {
         let states = self
+            .world
             .evaluator
             .capture_committed_handles(&mut self.runtime)
             .map_err(|e| e.to_string())?;
@@ -277,7 +278,7 @@ impl Session {
         if live_count != node.kernels.len() {
             return true;
         }
-        let live_states = self.evaluator.committed_states();
+        let live_states = self.world.evaluator.committed_states();
         if live_states.len() != node.states.len() {
             return true;
         }
@@ -296,6 +297,7 @@ impl Session {
         label: Option<String>,
     ) -> Result<UniverseId, String> {
         let states = self
+            .world
             .evaluator
             .capture_committed_handles(&mut self.runtime)
             .map_err(|e| e.to_string())?;
@@ -381,7 +383,8 @@ impl Session {
 
         // 1. Restore committed `<~` handles first (validates all handles atomically
         //    before mutating laws or params).
-        self.evaluator
+        self.world
+            .evaluator
             .install_committed_handles(target_states, &mut self.runtime)
             .map_err(|e| e.to_string())?;
 
@@ -454,11 +457,11 @@ impl Session {
     }
 
     pub(crate) fn apply_param_direct(&mut self, name: &str, value: Value) -> Result<(), String> {
-        match &mut self.backing {
+        match &mut self.world.backing {
             #[cfg(feature = "documents")]
             Backing::Documents(_) => {
                 self.settle_lowering();
-                self.backing.docs_mut().scene.set_param(name, value)?;
+                self.world.backing.docs_mut().scene.set_param(name, value)?;
                 Ok(())
             }
             Backing::Bundled(b) => {
@@ -472,11 +475,11 @@ impl Session {
         &mut self,
         params: &BTreeMap<String, Value>,
     ) -> Result<(), String> {
-        match &mut self.backing {
+        match &mut self.world.backing {
             #[cfg(feature = "documents")]
             Backing::Documents(_) => {
                 self.settle_lowering();
-                let docs = self.backing.docs_mut();
+                let docs = self.world.backing.docs_mut();
                 docs.scene.clear_params();
                 for (name, value) in params {
                     docs.scene.set_param(name, value.clone())?;

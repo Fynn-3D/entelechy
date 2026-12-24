@@ -45,12 +45,13 @@ const YARDSTICKS: [&str; 3] = [
 ];
 
 /// Interface crates that take no external dependency.
-const PLAIN_INTERFACES: [&str; 6] = [
+const PLAIN_INTERFACES: [&str; 7] = [
     "entelechy-formats",
     "entelechy-documents",
     "entelechy-pq",
     "entelechy-capsule",
     "entelechy-std-packages",
+    "entelechy-stage",
     "entelechy-studio",
 ];
 
@@ -566,5 +567,38 @@ fn studio_stays_pure_and_hardware_independent() {
     assert!(
         forbidden.is_empty(),
         "entelechy-studio must not depend directly on backends or protocol: {forbidden:?}"
+    );
+}
+
+/// `entelechy-stage` is a pure hardware-independent interactive stage layer
+/// sitting strictly above `entelechy-session` and below `entelechy-studio`:
+/// zero third-party dependencies, zero direct backend/protocol/studio
+/// dependencies, and `entelechy-session` never reaches back into it.
+#[test]
+fn stage_stays_pure_and_hardware_independent() {
+    let crates = crates();
+    let stage = &crates["entelechy-stage"];
+    assert!(
+        stage.outside.is_empty(),
+        "entelechy-stage must take no external dependencies: {:?}",
+        stage.outside
+    );
+    let forbidden: Vec<&String> = stage
+        .inside
+        .iter()
+        .filter(|dep| {
+            crates[*dep].layer == "backends"
+                || matches!(dep.as_str(), "entelechy-protocol" | "entelechy-studio")
+        })
+        .collect();
+    assert!(
+        forbidden.is_empty(),
+        "entelechy-stage must not depend directly on backends, protocol, or studio: {forbidden:?}"
+    );
+    let session = &crates["entelechy-session"];
+    assert!(
+        !session.inside.iter().any(|d| d == "entelechy-stage")
+            && !session.tests.iter().any(|d| d == "entelechy-stage"),
+        "entelechy-session must stay free of entelechy-stage UI/viewport state"
     );
 }

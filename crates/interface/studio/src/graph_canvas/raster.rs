@@ -3,7 +3,7 @@
 //! full-thickness capsule scans and zero-`sqrt` Xiaolin-Wu fast lines for
 //! 100+ node mega-graphs), and living dataflow pulse comets.
 
-use entelechy_session::play::hud;
+use entelechy_stage::hud;
 
 #[derive(Clone, Copy)]
 pub(super) struct ClipRect {

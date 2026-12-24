@@ -276,7 +276,7 @@ impl Stats {
     /// Records a clocked frame's device time node by node, once a frame:
     /// a node not in it is taken as idle. The first frame is shown at
     /// once, then each [`SHOWN_EVERY`] frames' average.
-    pub fn told(&mut self, times: &crate::DeviceTimes) {
+    pub fn told(&mut self, times: &entelechy_session::DeviceTimes) {
         if self.told == Some(times.frame) {
             return;
         }

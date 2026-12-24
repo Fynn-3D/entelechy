@@ -736,7 +736,7 @@ impl Session {
 
             #[cfg(feature = "documents")]
             if sync_due {
-                let events = if self.backing.try_docs().is_some() {
+                let events = if self.world.backing.try_docs().is_some() {
                     self.sync()
                 } else {
                     let _ = self.sync_lines();

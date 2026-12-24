@@ -45,8 +45,6 @@ mod package;
 mod placed;
 mod placed_sources;
 mod placed_uses;
-mod play;
-mod pointer;
 mod prime;
 mod progress;
 mod properties;

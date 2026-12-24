@@ -267,7 +267,7 @@ impl Session {
         };
 
         let original_params = self.params().clone();
-        let graph = self.backing.shared_graph().cloned();
+        let graph = self.world.backing.shared_graph().cloned();
         let param_defaults: BTreeMap<String, Value> = graph
             .as_ref()
             .map(|g| {
