@@ -2272,8 +2272,14 @@ fn square_and_div_on_inf_and_diagnostic_deduplication() {
         may_be_inf: true,
     };
     let sq = inf_all.square();
-    assert!(!sq.may_be_nan, "x*x for non-NaN ±inf must not be NaN: {sq:?}");
-    assert!(sq.may_be_inf && sq.lo == 0.0 && sq.hi.is_infinite(), "{sq:?}");
+    assert!(
+        !sq.may_be_nan,
+        "x*x for non-NaN ±inf must not be NaN: {sq:?}"
+    );
+    assert!(
+        sq.may_be_inf && sq.lo == 0.0 && sq.hi.is_infinite(),
+        "{sq:?}"
+    );
 
     let inf_pos = Interval {
         lo: 3.0,
@@ -2282,7 +2288,10 @@ fn square_and_div_on_inf_and_diagnostic_deduplication() {
         may_be_inf: true,
     };
     let sq_pos = inf_pos.square();
-    assert!(!sq_pos.may_be_nan && sq_pos.lo == 9.0 && sq_pos.hi.is_infinite(), "{sq_pos:?}");
+    assert!(
+        !sq_pos.may_be_nan && sq_pos.lo == 9.0 && sq_pos.hi.is_infinite(),
+        "{sq_pos:?}"
+    );
 
     // 2. `div()` of a finite value by `[0.001, +inf]` is strictly finite and div-zero-free,
     //    whereas `±inf / [0.001, +inf]` stays conservatively NaN (`inf / inf`).
@@ -2295,10 +2304,16 @@ fn square_and_div_on_inf_and_diagnostic_deduplication() {
     };
     let (q, safe) = num.div(den);
     assert!(safe, "positive divisor [0.001, +inf] cannot be zero");
-    assert!(q.is_finite() && q.lo == 0.0 && (q.hi - 115_000.0).abs() < 1e-6, "{q:?}");
+    assert!(
+        q.is_finite() && q.lo == 0.0 && (q.hi - 115_000.0).abs() < 1e-6,
+        "{q:?}"
+    );
 
     let (inf_q, inf_safe) = inf_pos.div(den);
-    assert!(inf_safe && inf_q.may_be_nan, "inf / inf must remain may_be_nan: {inf_q:?}");
+    assert!(
+        inf_safe && inf_q.may_be_nan,
+        "inf / inf must remain may_be_nan: {inf_q:?}"
+    );
 
     // 3. End-to-end kernel: `x` widens to `±inf` via overflow, then `sqrt(max(x*x, 0.0001))`
     //    and `115.0 / max(sqrt(...), 0.001)` must prove both `no_div_zero` AND `finite_output`!
@@ -2492,4 +2507,3 @@ fn square_and_div_on_inf_and_diagnostic_deduplication() {
         other => panic!("expected Unknown div-zero risk, got {other:?}"),
     }
 }
-

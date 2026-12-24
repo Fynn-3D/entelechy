@@ -304,11 +304,7 @@ impl Interval {
             } else {
                 let m = eff_lo.abs().min(eff_hi.abs());
                 let sq = m * m;
-                if sq.is_finite() {
-                    sq
-                } else {
-                    f32::MAX as f64
-                }
+                if sq.is_finite() { sq } else { f32::MAX as f64 }
             };
             return Self {
                 lo,
@@ -614,7 +610,8 @@ impl AbsScalar {
                     Self::from_interval(Interval {
                         lo: f64::NEG_INFINITY,
                         hi: f64::INFINITY,
-                        may_be_nan: self.iv.may_be_nan || (self.iv.may_be_inf && other.iv.may_be_inf),
+                        may_be_nan: self.iv.may_be_nan
+                            || (self.iv.may_be_inf && other.iv.may_be_inf),
                         may_be_inf: true,
                     }),
                     true,

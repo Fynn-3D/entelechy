@@ -1014,7 +1014,10 @@ mod tests {
         assert_eq!(passes.len(), 1);
         let src = &passes[0].source;
         // Packed sampler matches `bridges/web/entelechy.js` & `single.js` lookup name.
-        assert!(src.contains("uniform highp usampler2D u_inputs_packed;"), "{src}");
+        assert!(
+            src.contains("uniform highp usampler2D u_inputs_packed;"),
+            "{src}"
+        );
         assert!(src.contains("lane_u32(p, w & 3u)"), "{src}");
         // Branchless vectorized max/min/select helpers and float comparisons.
         assert!(src.contains("vec3 max_ref3("), "{src}");
@@ -1023,13 +1026,18 @@ mod tests {
         assert!(src.contains("all(bvec2("), "{src}");
         assert!(src.contains("void fail_if(bool cond, uint code)"), "{src}");
         // Loop bound uses runtime opaque one to prevent compiler unroll explosion.
-        assert!(src.contains(&format!("16 * int({OPAQUE_ONE_EXPR})")), "{src}");
+        assert!(
+            src.contains(&format!("16 * int({OPAQUE_ONE_EXPR})")),
+            "{src}"
+        );
         // Wide 32..=126 match compresses into a range check instead of 95 `case` labels.
         assert!(src.contains(">= 32"), "{src}");
         assert!(src.contains("<= 126"), "{src}");
-        assert!(!src.contains("case 65:"), "wide match should not emit 95 case labels:\n{src}");
+        assert!(
+            !src.contains("case 65:"),
+            "wide match should not emit 95 case labels:\n{src}"
+        );
         // Compact small match still emits a `switch`.
         assert!(src.contains("switch ("), "{src}");
     }
 }
-

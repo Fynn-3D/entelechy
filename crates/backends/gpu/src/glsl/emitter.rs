@@ -467,10 +467,9 @@ impl Emitter<'_> {
             } => {
                 self.line(depth, &format!("{ty_name} v{} = {};", id.0, v(init)));
                 let limit = match bound {
-                    Some(bound) => format!(
-                        "clamp({}, 0, {count} * int({OPAQUE_ONE_EXPR}))",
-                        v(bound)
-                    ),
+                    Some(bound) => {
+                        format!("clamp({}, 0, {count} * int({OPAQUE_ONE_EXPR}))", v(bound))
+                    }
                     None if *count >= 2 => format!("({count} * int({OPAQUE_ONE_EXPR}))"),
                     None => format!("{count}"),
                 };
@@ -837,9 +836,9 @@ fn select_expr(ty: Type, cond: &str, chosen: &str, other: &str) -> String {
         Type::IVec2 => format!("sel_ivec2({cond}, {chosen}, {other})"),
         Type::IVec3 => format!("sel_ivec3({cond}, {chosen}, {other})"),
         Type::IVec4 => format!("sel_ivec4({cond}, {chosen}, {other})"),
-        Type::Bool => format!(
-            "any(bvec2(all(bvec2({cond}, {chosen})), all(bvec2(!{cond}, {other}))))"
-        ),
+        Type::Bool => {
+            format!("any(bvec2(all(bvec2({cond}, {chosen})), all(bvec2(!{cond}, {other}))))")
+        }
         _ => format!("({cond} ? {chosen} : {other})"),
     }
 }
