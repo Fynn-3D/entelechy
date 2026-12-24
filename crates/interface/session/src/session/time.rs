@@ -137,7 +137,12 @@ impl Session {
     /// scene's directory that the running scene uses or places. Device Fields
     /// are brought back first.
     pub fn snapshot(&mut self) -> Result<crate::Snapshot, String> {
-        let (revision, frame) = self.backing.docs().history.position();
+        let Some(docs) = self.backing.try_docs() else {
+            return Err(
+                "snapshot requires a document-backed session; run `:fork [name]` first".into(),
+            );
+        };
+        let (revision, frame) = docs.history.position();
         let laws = self
             .runtime
             .kernels()
@@ -496,6 +501,9 @@ impl Session {
     /// Kernels being prepared, and the scene waiting for them, are
     /// published or refused.
     pub fn sync_settled(&mut self) -> Vec<Event> {
+        if self.backing.try_docs().is_none() {
+            return Vec::new();
+        }
         let mut events = self.sync();
         while self.backing.docs().scene.compiling() {
             self.backing.docs_mut().scene.wait_compiled();

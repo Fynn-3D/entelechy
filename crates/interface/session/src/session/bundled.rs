@@ -251,8 +251,8 @@ impl Session {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn start_bundle(
-        mut runtime: Runtime,
+    pub(crate) fn build_bundled_scene(
+        runtime: &mut Runtime,
         validated: &[entelechy_ir::Validated],
         graph: Graph,
         params: BTreeMap<String, Value>,
@@ -262,7 +262,7 @@ impl Session {
         fonts: Vec<BundledFont>,
         saves: Vec<BundledSave>,
         turns: bool,
-    ) -> Result<Self, String> {
+    ) -> Result<(BundledScene, BTreeSet<Handle>), String> {
         let fonts: Vec<BundledFontState> = fonts
             .into_iter()
             .map(|atlas| BundledFontState {
@@ -282,43 +282,52 @@ impl Session {
         }
         let mut handles = BTreeMap::new();
         let mut on_device = BTreeSet::new();
-        for (name, text) in &graph.texts {
-            let words: Vec<u32> = text.chars().map(|c| c as u32).collect();
-            let data = FieldData::from_storage(
-                Schema::new(vec![Scalar::Int]),
-                Domain::Rows(words.len() as u32),
-                words,
-            )
-            .map_err(|e| format!("input `{name}`'s text: {e}"))?;
-            let handle = runtime
-                .host_mut()
-                .adopt(data)
+        let adopted = (|| -> Result<(), String> {
+            for (name, text) in &graph.texts {
+                let words: Vec<u32> = text.chars().map(|c| c as u32).collect();
+                let data = FieldData::from_storage(
+                    Schema::new(vec![Scalar::Int]),
+                    Domain::Rows(words.len() as u32),
+                    words,
+                )
                 .map_err(|e| format!("input `{name}`'s text: {e}"))?;
-            hold_in(&mut handles, runtime.host_mut(), name, handle);
-        }
-        for (name, data) in small_inputs {
-            let handle = runtime
-                .host_mut()
-                .adopt(data)
-                .map_err(|e| format!("input `{name}`: {e}"))?;
-            hold_in(&mut handles, runtime.host_mut(), &name, handle);
-        }
-        for font in &fonts {
-            let fields = glyphs_from_atlas(&font.atlas, &[])?;
-            hold_font_fields(&mut handles, runtime.host_mut(), &font.atlas, fields)?;
-        }
-        // Upload and release large device-bound inputs in reverse allocation
-        // order before queuing shader turns so top-of-heap storage merges back
-        // into the linear allocator's wilderness without fragmentation holes.
-        for (name, data) in large_inputs.into_iter().rev() {
-            let handle = runtime
-                .host_mut()
-                .adopt(data)
-                .map_err(|e| format!("input `{name}`: {e}"))?;
-            if put_on_device(&mut runtime, handle) {
-                on_device.insert(handle);
+                let handle = runtime
+                    .host_mut()
+                    .adopt(data)
+                    .map_err(|e| format!("input `{name}`'s text: {e}"))?;
+                hold_in(&mut handles, runtime.host_mut(), name, handle);
             }
-            hold_in(&mut handles, runtime.host_mut(), &name, handle);
+            for (name, data) in small_inputs {
+                let handle = runtime
+                    .host_mut()
+                    .adopt(data)
+                    .map_err(|e| format!("input `{name}`: {e}"))?;
+                hold_in(&mut handles, runtime.host_mut(), &name, handle);
+            }
+            for font in &fonts {
+                let fields = glyphs_from_atlas(&font.atlas, &[])?;
+                hold_font_fields(&mut handles, runtime.host_mut(), &font.atlas, fields)?;
+            }
+            // Upload and release large device-bound inputs in reverse allocation
+            // order before queuing shader turns so top-of-heap storage merges back
+            // into the linear allocator's wilderness without fragmentation holes.
+            for (name, data) in large_inputs.into_iter().rev() {
+                let handle = runtime
+                    .host_mut()
+                    .adopt(data)
+                    .map_err(|e| format!("input `{name}`: {e}"))?;
+                if put_on_device(runtime, handle) {
+                    on_device.insert(handle);
+                }
+                hold_in(&mut handles, runtime.host_mut(), &name, handle);
+            }
+            Ok(())
+        })();
+        if let Err(err) = adopted {
+            for handle in handles.into_values() {
+                let _ = runtime.release(handle);
+            }
+            return Err(err);
         }
         let tickets: Vec<Ticket> = if turns {
             runtime.prepare_in_turns();
@@ -331,13 +340,8 @@ impl Session {
         };
         let by_id: BTreeMap<&KernelId, &entelechy_ir::Validated> =
             validated.iter().map(|m| (&m.manifest.id, m)).collect();
-        let needs_compute_gpu = super::graph_needs_compute_gpu(
-            &graph,
-            &[],
-            &handles,
-            runtime.host(),
-            &params,
-            |id| {
+        let needs_compute_gpu =
+            super::graph_needs_compute_gpu(&graph, &[], &handles, runtime.host(), &params, |id| {
                 by_id
                     .get(id)
                     .copied()
@@ -348,11 +352,9 @@ impl Session {
                             .and_then(|v| v.native())
                             .map(super::GateKernel::Native)
                     })
-            },
-        );
-        let mut session = Self::from_backing(
-            runtime,
-            Backing::Bundled(Box::new(BundledScene {
+            });
+        Ok((
+            BundledScene {
                 graph: None,
                 pending: Some(PendingBundle { graph, tickets }),
                 params,
@@ -367,8 +369,37 @@ impl Session {
                 said: Vec::new(),
                 failed: None,
                 needs_compute_gpu,
-            })),
-        );
+            },
+            on_device,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_bundle(
+        mut runtime: Runtime,
+        validated: &[entelechy_ir::Validated],
+        graph: Graph,
+        params: BTreeMap<String, Value>,
+        inputs: Vec<(String, FieldData)>,
+        presented: Vec<(String, String)>,
+        feeds: Vec<(String, String)>,
+        fonts: Vec<BundledFont>,
+        saves: Vec<BundledSave>,
+        turns: bool,
+    ) -> Result<Self, String> {
+        let (bundled_scene, on_device) = Self::build_bundled_scene(
+            &mut runtime,
+            validated,
+            graph,
+            params,
+            inputs,
+            presented,
+            feeds,
+            fonts,
+            saves,
+            turns,
+        )?;
+        let mut session = Self::from_backing(runtime, Backing::Bundled(Box::new(bundled_scene)));
         session.copies_let_go.extend(on_device);
         if turns {
             session.sync_bundle_turn()?;
@@ -474,7 +505,7 @@ impl Session {
         Ok(())
     }
 
-    fn land_pending_bundle(&mut self) -> Result<(), String> {
+    pub(crate) fn land_pending_bundle(&mut self) -> Result<(), String> {
         let pending = match &mut self.backing {
             #[cfg(feature = "documents")]
             Backing::Documents(_) => return Ok(()),

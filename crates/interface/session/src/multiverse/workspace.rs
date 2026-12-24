@@ -12,31 +12,247 @@ use std::sync::Arc;
 #[cfg(feature = "documents")]
 use entelechy_documents::store::Store;
 use entelechy_graph::NodeId;
-use entelechy_kernel::Handle;
-#[cfg(feature = "documents")]
-use entelechy_kernel::{Context, KernelId, KernelVersion};
+use entelechy_kernel::{Context, Expect, Handle, KernelId, KernelVersion};
 
 use crate::Session;
+use crate::bundle::Bundle;
+use crate::capsule::{SandboxPolicy, VerifiedCapsule};
 use crate::session::Backing;
 
-#[cfg(feature = "documents")]
 use super::diff::validate_branch_name;
-#[cfg(feature = "documents")]
 use super::stage::StageConfig;
-#[cfg(feature = "documents")]
 use super::{
-    BranchWorkspace, UniverseAdoptResult, UniverseId, UniverseSaveResult, UniverseSpawnRequest,
+    BranchWorkspace, DEFAULT_BRANCH, UniverseId, UniverseNode, UniverseSleepResult, UniverseSummary,
 };
-use super::{DEFAULT_BRANCH, UniverseNode, UniverseSleepResult, UniverseSummary};
+#[cfg(feature = "documents")]
+use super::{UniverseAdoptResult, UniverseSaveResult, UniverseSpawnRequest};
 
 impl Session {
+    /// Spawns a verified Post-Quantum `.entc` World Capsule into its own
+    /// read-only `Backing::Bundled` universe workspace sharing this `Session`'s
+    /// GPU device, Host memory, and `IrHash` pipeline cache.
+    ///
+    /// Enforces `policy` (capability denial, stripping saves/clipboard, and
+    /// marking `trust.sandboxed = true`) before adopting inputs or publishing
+    /// Kernels. Atomic: on any failure, the previous `HEAD` workspace and
+    /// Kernels are restored and all adopted handles are released.
+    pub fn universe_spawn_capsule(
+        &mut self,
+        name: &str,
+        mut verified: VerifiedCapsule,
+        policy: &SandboxPolicy,
+        checkout: bool,
+        stage: bool,
+        label: Option<String>,
+    ) -> Result<UniverseSummary, String> {
+        validate_branch_name(name)?;
+        self.ensure_multiverse()?;
+        if self.multiverse.branches.contains_key(name) {
+            return Err(format!("branch `{name}` already exists"));
+        }
+        self.sync_head_if_dirty()?;
+
+        policy.enforce_bounds(&mut verified, usize::MAX, u64::MAX)?;
+
+        let VerifiedCapsule {
+            bundle,
+            trust,
+            sources,
+        } = verified;
+        let Bundle {
+            modules,
+            graph,
+            params,
+            inputs,
+            dct_sources: _,
+            presented,
+            feeds,
+            fonts,
+            saves,
+        } = bundle;
+
+        let mut validated = Vec::with_capacity(modules.len());
+        for module in modules {
+            validated.push(entelechy_ir::validate(module).map_err(|e| e.to_string())?);
+        }
+        validated
+            .iter()
+            .try_for_each(|m| self.runtime.granted(m).map_err(|e| e.to_string()))?;
+
+        let (bundled_scene, on_device) = Self::build_bundled_scene(
+            &mut self.runtime,
+            &validated,
+            graph,
+            params,
+            inputs,
+            presented,
+            feeds,
+            fonts,
+            saves,
+            false,
+        )?;
+
+        let prev_branch = self.multiverse.head_branch.clone();
+        let prev_node = self
+            .multiverse
+            .head_node
+            .ok_or_else(|| "multiverse has no active HEAD".to_owned())?;
+
+        let mut ws_key = name.to_owned();
+        if self.multiverse.workspaces.contains_key(&ws_key) {
+            let mut n = 2usize;
+            while self
+                .multiverse
+                .workspaces
+                .contains_key(&format!("{name}#{n}"))
+            {
+                n += 1;
+            }
+            ws_key = format!("{name}#{n}");
+        }
+
+        self.multiverse.workspaces.insert(
+            ws_key.clone(),
+            BranchWorkspace {
+                backing: Some(Backing::Bundled(Box::new(bundled_scene))),
+                evaluator: Some(entelechy_graph::Evaluator::new()),
+                #[cfg(feature = "documents")]
+                overlay: None,
+                capsule_trust: Some(trust),
+                capsule_sources: sources,
+                forked_from: None,
+            },
+        );
+
+        let spawned = (|| -> Result<UniverseId, String> {
+            self.switch_workspace_to(&ws_key)?;
+            // Retire non-native Kernels from previous workspace before publishing
+            // so the spawned capsule captures only its own Kernel laws cleanly.
+            let clear_diff: Vec<(KernelId, Option<Arc<KernelVersion>>)> = self
+                .runtime
+                .kernels()
+                .filter(|v| v.native().is_none())
+                .map(|v| (v.id().clone(), None))
+                .collect();
+            if !clear_diff.is_empty() {
+                self.runtime.reinstate(clear_diff);
+            }
+            let mut candidates = Vec::with_capacity(validated.len());
+            for m in &validated {
+                let candidate = self
+                    .runtime
+                    .prepare_module(m.clone(), "")
+                    .map_err(|e| e.to_string())?;
+                candidates.push((candidate, Expect::Absent));
+            }
+            self.runtime
+                .publish_all(candidates)
+                .map(|_| ())
+                .map_err(|e| e.to_string())?;
+
+            self.eval_frames = 0;
+            self.last_context = Context::default();
+            self.has_evaluated = false;
+            self.last_report = None;
+            self.failing = None;
+            self.copies_let_go.extend(on_device);
+            self.land_pending_bundle()?;
+
+            let label = label.or_else(|| Some(format!("capsule {name}")));
+            self.capture_live_as_node(None, None, label)
+        })();
+
+        match spawned {
+            Ok(node_id) => {
+                self.multiverse.branches.insert(name.to_owned(), node_id);
+                if checkout {
+                    self.multiverse.head_branch = Some(name.to_owned());
+                    self.multiverse.head_node = Some(node_id);
+                } else {
+                    self.install_universe_node(prev_node)?;
+                    self.multiverse.head_branch = prev_branch;
+                    self.multiverse.head_node = Some(prev_node);
+                }
+                if stage {
+                    let _ = self.universe_stage(StageConfig {
+                        add: Some(name.to_owned()),
+                        ..StageConfig::default()
+                    });
+                }
+                Ok(self.multiverse.summary(&self.multiverse.nodes[&node_id]))
+            }
+            Err(err) => {
+                let _ = self.install_universe_node(prev_node);
+                self.multiverse.head_branch = prev_branch;
+                self.multiverse.head_node = Some(prev_node);
+                if let Some(mut ws) = self.multiverse.workspaces.remove(&ws_key) {
+                    if let Some(backing) = ws.backing.take() {
+                        for handle in backing.handles().values().copied() {
+                            let _ = self.runtime.release(handle);
+                        }
+                    }
+                    if let Some(mut ev) = ws.evaluator.take() {
+                        ev.clear(&mut self.runtime);
+                    }
+                }
+                Err(err)
+            }
+        }
+    }
+
     /// Spawns a new full-topology universe branch (`op: "universe", action: "spawn"`)
     /// with its own `.esn` graph, document store (either an independent project
     /// directory on disk or a zero-disk RAM `Kept` overlay), and warm
     /// [`entelechy_graph::Evaluator`], sharing the active `Session`'s GPU device,
     /// Host memory, and `IrHash` pipeline cache.
+    ///
+    /// When `req.scene` points to a `.entc` World Capsule (or `ent://` / capsule
+    /// URL on native), verifies its Post-Quantum signature and proof certificates
+    /// and mounts it under [`SandboxPolicy::zero_trust`] via
+    /// [`Self::universe_spawn_capsule`].
     #[cfg(feature = "documents")]
     pub fn universe_spawn(&mut self, req: UniverseSpawnRequest) -> Result<UniverseSummary, String> {
+        if let Some(scene_path) = &req.scene
+            && let Some(spec) = scene_path.to_str()
+            && crate::capsule::transport::WorldUri::is_capsule_target(spec)
+        {
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            let bytes = match &self.backing {
+                Backing::Documents(docs) => docs
+                    .scene
+                    .store()
+                    .read(scene_path)
+                    .map_err(|e| format!("{}: {e}", scene_path.display()))?,
+                Backing::Bundled(_) => {
+                    return Err(format!(
+                        "{}: cannot read capsule path from a bundled browser session",
+                        scene_path.display()
+                    ));
+                }
+            };
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            let bytes = {
+                let uri = crate::capsule::transport::WorldUri::parse(spec)?;
+                match crate::capsule::transport::fetch_capsule(&uri)? {
+                    crate::capsule::transport::FetchOutcome::Ready(bytes) => bytes,
+                    crate::capsule::transport::FetchOutcome::PaymentRequired(ch) => {
+                        return Err(ch.summary());
+                    }
+                }
+            };
+            let verified = crate::capsule::Capsule::verify(&bytes)?;
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            let _ = crate::capsule::transport::cache_put(&verified, &bytes);
+            return self.universe_spawn_capsule(
+                &req.name,
+                verified,
+                &SandboxPolicy::zero_trust(),
+                req.checkout,
+                req.stage,
+                req.label,
+            );
+        }
+
         validate_branch_name(&req.name)?;
         self.ensure_multiverse()?;
         if self.multiverse.branches.contains_key(&req.name) {
@@ -154,13 +370,27 @@ output result <- void.result;\n";
         }
 
         let new_backing = Self::make_docs_backing(store, &root, None);
-        let ws_key = req.name.clone();
+        let mut ws_key = req.name.clone();
+        if self.multiverse.workspaces.contains_key(&ws_key) {
+            let mut n = 2usize;
+            while self
+                .multiverse
+                .workspaces
+                .contains_key(&format!("{}#{n}", req.name))
+            {
+                n += 1;
+            }
+            ws_key = format!("{}#{n}", req.name);
+        }
         self.multiverse.workspaces.insert(
             ws_key.clone(),
             BranchWorkspace {
                 backing: Some(new_backing),
                 evaluator: Some(entelechy_graph::Evaluator::new()),
                 overlay,
+                capsule_trust: None,
+                capsule_sources: Vec::new(),
+                forked_from: None,
             },
         );
 
@@ -227,10 +457,15 @@ output result <- void.result;\n";
                 let _ = self.install_universe_node(prev_node);
                 self.multiverse.head_branch = prev_branch;
                 self.multiverse.head_node = Some(prev_node);
-                if let Some(mut ws) = self.multiverse.workspaces.remove(&ws_key)
-                    && let Some(mut ev) = ws.evaluator.take()
-                {
-                    ev.clear(&mut self.runtime);
+                if let Some(mut ws) = self.multiverse.workspaces.remove(&ws_key) {
+                    if let Some(backing) = ws.backing.take() {
+                        for handle in backing.handles().values().copied() {
+                            let _ = self.runtime.release(handle);
+                        }
+                    }
+                    if let Some(mut ev) = ws.evaluator.take() {
+                        ev.clear(&mut self.runtime);
+                    }
                 }
                 Err(err)
             }
@@ -679,6 +914,20 @@ output result <- void.result;\n";
         let into_workspace = self.multiverse.nodes[&into_tip].workspace.clone();
         let into_scene_root = self.multiverse.nodes[&into_tip].scene_root.clone();
         let cross_workspace = src_workspace != into_workspace;
+        let into_is_bundled = if self.multiverse.active_workspace == into_workspace {
+            matches!(self.backing, Backing::Bundled(_))
+        } else {
+            self.multiverse
+                .workspaces
+                .get(&into_workspace)
+                .and_then(|ws| ws.backing.as_ref())
+                .is_some_and(|b| matches!(b, Backing::Bundled(_)))
+        };
+        if cross_workspace && into_is_bundled {
+            return Err(
+                "cannot merge into a read-only compiled capsule; run `:fork [name]` first".into(),
+            );
+        }
 
         let mut retained = Vec::with_capacity(src_states.len());
         let mut states = BTreeMap::new();
@@ -830,7 +1079,10 @@ output result <- void.result;\n";
                 if switched_for_read {
                     let _ = self.install_universe_node(prev_node);
                 }
-                return Err("bundled sessions do not support isolated document workspaces".into());
+                return Err(
+                    "running a read-only compiled capsule; run `:fork [name]` first to edit or branch"
+                        .into(),
+                );
             }
         };
 
@@ -860,12 +1112,16 @@ output result <- void.result;\n";
             ws_key = format!("{branch}#{n}");
         }
 
+        let forked_from = self.forked_from;
         self.multiverse.workspaces.insert(
             ws_key.clone(),
             BranchWorkspace {
                 backing: Some(new_backing),
                 evaluator: Some(entelechy_graph::Evaluator::new()),
                 overlay: Some(kept),
+                capsule_trust: None,
+                capsule_sources: Vec::new(),
+                forked_from,
             },
         );
 
@@ -915,10 +1171,15 @@ output result <- void.result;\n";
                 let _ = self.install_universe_node(prev_node);
                 self.multiverse.head_branch = prev_branch;
                 self.multiverse.head_node = Some(prev_node);
-                if let Some(mut ws) = self.multiverse.workspaces.remove(&ws_key)
-                    && let Some(mut ev) = ws.evaluator.take()
-                {
-                    ev.clear(&mut self.runtime);
+                if let Some(mut ws) = self.multiverse.workspaces.remove(&ws_key) {
+                    if let Some(backing) = ws.backing.take() {
+                        for handle in backing.handles().values().copied() {
+                            let _ = self.runtime.release(handle);
+                        }
+                    }
+                    if let Some(mut ev) = ws.evaluator.take() {
+                        ev.clear(&mut self.runtime);
+                    }
                 }
                 Err(err)
             }
@@ -934,7 +1195,10 @@ output result <- void.result;\n";
         match &self.backing {
             #[cfg(feature = "documents")]
             Backing::Documents(docs) => Some(docs.scene.root().to_path_buf()),
-            Backing::Bundled(_) => None,
+            Backing::Bundled(_) => self
+                .capsule_trust
+                .as_ref()
+                .map(|trust| PathBuf::from(&trust.title)),
         }
     }
 
@@ -1089,9 +1353,10 @@ output result <- void.result;\n";
         (slept.into_iter().collect(), released_handles)
     }
 
-    /// Swaps `(self.backing, self.evaluator)` with the workspace named
-    /// `target_ws` in O(1), keeping every inactive branch's compiled `Graph`
-    /// and warm `Evaluator` caches intact.
+    /// Swaps `(self.backing, self.evaluator)` and per-workspace PQ capsule
+    /// metadata with the workspace named `target_ws` in O(1), keeping every
+    /// inactive branch's compiled `Graph`, warm `Evaluator` caches, and PQ
+    /// provenance intact.
     pub(super) fn switch_workspace_to(&mut self, target_ws: &str) -> Result<(), String> {
         if self.multiverse.active_workspace == target_ws {
             return Ok(());
@@ -1109,15 +1374,24 @@ output result <- void.result;\n";
             .evaluator
             .take()
             .ok_or_else(|| format!("workspace `{target_ws}` evaluator is not parked"))?;
+        let next_trust = next_ws.capsule_trust.take();
+        let next_sources = std::mem::take(&mut next_ws.capsule_sources);
+        let next_forked_from = next_ws.forked_from.take();
 
         let prev_key =
             std::mem::replace(&mut self.multiverse.active_workspace, target_ws.to_owned());
         let prev_backing = std::mem::replace(&mut self.backing, next_backing);
         let prev_evaluator = std::mem::replace(&mut self.evaluator, next_evaluator);
+        let prev_trust = std::mem::replace(&mut self.capsule_trust, next_trust);
+        let prev_sources = std::mem::replace(&mut self.capsule_sources, next_sources);
+        let prev_forked_from = std::mem::replace(&mut self.forked_from, next_forked_from);
 
         let prev_slot = self.multiverse.workspaces.entry(prev_key).or_default();
         prev_slot.backing = Some(prev_backing);
         prev_slot.evaluator = Some(prev_evaluator);
+        prev_slot.capsule_trust = prev_trust;
+        prev_slot.capsule_sources = prev_sources;
+        prev_slot.forked_from = prev_forked_from;
 
         self.repin_at = None;
         self.clear_finish_used_key();

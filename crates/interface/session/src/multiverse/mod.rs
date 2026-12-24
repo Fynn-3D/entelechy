@@ -393,6 +393,9 @@ pub(crate) struct BranchWorkspace {
     pub(super) evaluator: Option<entelechy_graph::Evaluator>,
     #[cfg(feature = "documents")]
     pub(super) overlay: Option<Arc<entelechy_documents::store::Kept>>,
+    pub(super) capsule_trust: Option<crate::capsule::CapsuleTrust>,
+    pub(super) capsule_sources: Vec<(String, String)>,
+    pub(super) forked_from: Option<[u8; 32]>,
 }
 
 /// Ephemeral live runtime state parked for a branch running on the 60 FPS
@@ -723,10 +726,13 @@ impl Multiverse {
             .collect();
         let mut evaluators = Vec::new();
         for ws_key in dead_ws {
-            if let Some(ws) = self.workspaces.remove(&ws_key)
-                && let Some(ev) = ws.evaluator
-            {
-                evaluators.push(ev);
+            if let Some(ws) = self.workspaces.remove(&ws_key) {
+                if let Some(backing) = ws.backing {
+                    to_release.extend(backing.handles().values().copied());
+                }
+                if let Some(ev) = ws.evaluator {
+                    evaluators.push(ev);
+                }
             }
         }
         (dead.len(), to_release, evaluators)
@@ -757,6 +763,9 @@ impl Multiverse {
         }
         let mut evaluators = Vec::new();
         for ws in workspaces.into_values() {
+            if let Some(backing) = ws.backing {
+                handles.extend(backing.handles().values().copied());
+            }
             if let Some(ev) = ws.evaluator {
                 evaluators.push(ev);
             }

@@ -29,12 +29,6 @@ impl Session {
         if self.graph().is_none() {
             return Err("no scene is loaded".into());
         }
-        if matches!(self.backing, crate::session::Backing::Bundled(_)) {
-            return Err(
-                "running a read-only compiled capsule; run `:fork [name]` first to edit or branch"
-                    .into(),
-            );
-        }
         self.multiverse.active_workspace = DEFAULT_BRANCH.to_owned();
         self.multiverse
             .workspaces
@@ -236,7 +230,7 @@ impl Session {
         self.commit_live_head(None, false)
     }
 
-    pub(super) fn commit_live_head(
+    pub(crate) fn commit_live_head(
         &mut self,
         label: Option<String>,
         force_new: bool,

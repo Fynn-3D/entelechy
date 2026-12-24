@@ -105,9 +105,15 @@ usage:
       so `@agent <message>` prompts in `SESSION` receive live replies while
       sharing Atom Pen strokes and Graph selection. Terminated cleanly on exit.";
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ExtraWorld {
+    Scene(PathBuf),
+    Capsule(String),
+}
+
 pub(crate) struct Options {
     pub(crate) session: entelechy_session::SessionOptions,
-    pub(crate) extra_scenes: Vec<PathBuf>,
+    pub(crate) extra_worlds: Vec<ExtraWorld>,
     pub(crate) scale: u32,
     pub(crate) window: Option<(u32, u32)>,
     pub(crate) serve: bool,
@@ -366,19 +372,7 @@ pub(crate) fn discover_packages(base: &[PathBuf], scene: Option<&Path>) -> Vec<P
     dirs
 }
 
-pub(crate) fn branch_name_for_scene(path: &Path, existing: &[String]) -> String {
-    let raw = if path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .is_some_and(|n| matches!(n, "scene.esn" | "main.esn"))
-    {
-        path.parent()
-            .and_then(|p| p.file_name())
-            .and_then(|s| s.to_str())
-            .unwrap_or("world")
-    } else {
-        path.file_stem().and_then(|s| s.to_str()).unwrap_or("world")
-    };
+fn dedup_branch_name(raw: &str, existing: &[String]) -> String {
     let mut base: String = raw
         .chars()
         .map(|c| {
@@ -388,6 +382,7 @@ pub(crate) fn branch_name_for_scene(path: &Path, existing: &[String]) -> String 
                 '_'
             }
         })
+        .take(56)
         .collect();
     if base.is_empty()
         || base == "main"
@@ -410,10 +405,51 @@ pub(crate) fn branch_name_for_scene(path: &Path, existing: &[String]) -> String 
     }
 }
 
+pub(crate) fn branch_name_for_scene(path: &Path, existing: &[String]) -> String {
+    let raw = if path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| matches!(n, "scene.esn" | "main.esn"))
+    {
+        path.parent()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("world")
+    } else {
+        path.file_stem().and_then(|s| s.to_str()).unwrap_or("world")
+    };
+    dedup_branch_name(raw, existing)
+}
+
+pub(crate) fn branch_name_for_extra(extra: &ExtraWorld, existing: &[String]) -> String {
+    match extra {
+        ExtraWorld::Scene(path) => branch_name_for_scene(path, existing),
+        ExtraWorld::Capsule(spec) => {
+            if let Some(rest) = spec.strip_prefix("ent://") {
+                let short = &rest[..rest.len().min(12)];
+                return dedup_branch_name(&format!("ent_{short}"), existing);
+            }
+            if spec.starts_with("http://") || spec.starts_with("https://") {
+                let without_query = spec.split(['?', '#']).next().unwrap_or(spec);
+                let leaf = without_query
+                    .rsplit('/')
+                    .find(|seg| !seg.is_empty())
+                    .unwrap_or("capsule");
+                let stem = Path::new(leaf)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(leaf);
+                return dedup_branch_name(stem, existing);
+            }
+            branch_name_for_scene(Path::new(spec), existing)
+        }
+    }
+}
+
 pub(crate) fn parse(args: &[String]) -> Result<Options, String> {
     let mut options = Options {
         session: entelechy_session::SessionOptions::from_environment(),
-        extra_scenes: Vec::new(),
+        extra_worlds: Vec::new(),
         scale: 2,
         window: None,
         serve: false,
@@ -431,10 +467,11 @@ pub(crate) fn parse(args: &[String]) -> Result<Options, String> {
         folder: Vec::new(),
         folder_allow: Vec::new(),
     };
+    let mut raw_extras: Vec<String> = Vec::new();
     let mut iter = args.iter().cloned();
     while let Some(arg) = iter.next() {
         if !arg.starts_with('-') && options.session.scene.is_some() {
-            options.extra_scenes.push(PathBuf::from(arg));
+            raw_extras.push(arg);
             continue;
         }
         if options.session.read(&arg, &mut || iter.next())? {
@@ -530,25 +567,27 @@ pub(crate) fn parse(args: &[String]) -> Result<Options, String> {
             Target::EmptyStage | Target::ForkedCapsule { .. } => {}
         }
     }
-    if !options.extra_scenes.is_empty() {
-        if options.replay.is_some() || options.organ.is_some() || options.capsule.is_some() {
-            return Err(
-                "multiple scenes cannot be combined with --replay, --organ, or a PQ capsule".into(),
-            );
+    if !raw_extras.is_empty() {
+        if options.replay.is_some() || options.organ.is_some() {
+            return Err("multiple worlds cannot be combined with --replay or --organ".into());
         }
-        let mut resolved_extras = Vec::with_capacity(options.extra_scenes.len());
-        for extra in &options.extra_scenes {
-            match resolve_path_target(extra)? {
-                Target::Scene(scene) | Target::OverlayScene(scene) => resolved_extras.push(scene),
+        let mut resolved_extras = Vec::with_capacity(raw_extras.len());
+        for extra in &raw_extras {
+            match resolve_spec_target(extra)? {
+                Target::Scene(scene) | Target::OverlayScene(scene) => {
+                    resolved_extras.push(ExtraWorld::Scene(scene));
+                }
+                Target::Capsule { spec, .. } => {
+                    resolved_extras.push(ExtraWorld::Capsule(spec));
+                }
                 _ => {
                     return Err(format!(
-                        "{}: additional Multiverse Stage arguments must be .esn scenes or project folders",
-                        extra.display()
+                        "{extra}: additional Multiverse Stage arguments must be .esn scenes, .entc capsules, or project folders"
                     ));
                 }
             }
         }
-        options.extra_scenes = resolved_extras;
+        options.extra_worlds = resolved_extras;
     }
     if let Some(replay) = &options.replay {
         options

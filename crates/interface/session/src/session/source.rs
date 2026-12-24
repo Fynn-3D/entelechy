@@ -305,6 +305,9 @@ impl Session {
     }
 
     pub(super) fn sync_apart(&mut self, apart: bool) -> Vec<Event> {
+        if self.backing.try_docs().is_none() {
+            return Vec::new();
+        }
         let mut events = std::mem::take(&mut self.backing.docs_mut().later);
         // Where no thread can start (a page), the Kernels waiting are
         // prepared for a moment each sync ([`TURN`]), so the page and its

@@ -13,7 +13,7 @@ use entelechy_session::play::{Play, View};
 use entelechy_session::{Kept, Session, Store, Warm};
 
 use super::cli::{
-    EMPTY_STAGE, Target, branch_name_for_scene, discover_packages, empty_stage_prompt,
+    EMPTY_STAGE, ExtraWorld, Target, branch_name_for_extra, discover_packages, empty_stage_prompt,
 };
 
 pub(crate) struct OpenedCapsuleInfo {
@@ -209,9 +209,80 @@ impl StageEnv {
         Ok((session, replay_to_run))
     }
 
+    fn spawn_extra_worlds(
+        session: &mut Session,
+        extra_worlds: &[ExtraWorld],
+        aborted: &AtomicBool,
+    ) {
+        if extra_worlds.is_empty() || session.why_no_scene().is_some() {
+            return;
+        }
+        let policy = entelechy_session::capsule::SandboxPolicy::zero_trust();
+        let mut used_names = vec!["main".to_owned()];
+        for extra in extra_worlds {
+            if aborted.load(Ordering::Acquire) {
+                return;
+            }
+            let name = branch_name_for_extra(extra, &used_names);
+            used_names.push(name.clone());
+            match extra {
+                ExtraWorld::Scene(path) => {
+                    if let Err(err) =
+                        session.universe_spawn(entelechy_session::UniverseSpawnRequest {
+                            name: name.clone(),
+                            scene: Some(path.clone()),
+                            dir: None,
+                            text: None,
+                            documents: Vec::new(),
+                            overlay: false,
+                            checkout: false,
+                            stage: true,
+                            label: Some(format!("cli {}", path.display())),
+                        })
+                    {
+                        eprintln!(
+                            "multiverse spawn `{name}` ({}) failed: {err}",
+                            path.display()
+                        );
+                    }
+                }
+                ExtraWorld::Capsule(spec) => {
+                    let spawned = (|| -> Result<(), String> {
+                        let uri = entelechy_session::capsule::transport::WorldUri::parse(spec)?;
+                        let bytes =
+                            match entelechy_session::capsule::transport::fetch_capsule(&uri)? {
+                                entelechy_session::capsule::transport::FetchOutcome::Ready(
+                                    bytes,
+                                ) => bytes,
+                                entelechy_session::capsule::transport::FetchOutcome::PaymentRequired(
+                                    ch,
+                                ) => return Err(ch.summary()),
+                            };
+                        let verified = entelechy_session::capsule::Capsule::verify(&bytes)?;
+                        let _ = entelechy_session::capsule::transport::cache_put(&verified, &bytes);
+                        session.universe_spawn_capsule(
+                            &name,
+                            verified,
+                            &policy,
+                            false,
+                            true,
+                            Some(format!("cli {spec}")),
+                        )?;
+                        Ok(())
+                    })();
+                    if let Err(err) = spawned {
+                        eprintln!("multiverse spawn `{name}` ({spec}) failed: {err}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn spawn_capsule_load(
         &self,
         capsule: CapsuleLoadTarget,
+        extra_worlds: Vec<ExtraWorld>,
         title: String,
         from_cli: bool,
         keep_hud: bool,
@@ -376,6 +447,12 @@ impl StageEnv {
                     if aborted_worker.load(Ordering::Acquire) {
                         return Err("aborted".into());
                     }
+
+                    Self::spawn_extra_worlds(&mut session, &extra_worlds, &aborted_worker);
+                    if aborted_worker.load(Ordering::Acquire) {
+                        return Err("aborted".into());
+                    }
+
                     let mut initial_size = None;
                     let mut play = Play::new(clock);
                     fusing_worker.store(true, Ordering::Release);
@@ -395,7 +472,17 @@ impl StageEnv {
                     if keep_hud {
                         play.set_hud(&mut session, true);
                     }
-                    play.say(trust_summary);
+                    if session.stage_is_active() {
+                        let st = session.stage_status();
+                        play.say(format!(
+                            "multiverse · {} worlds · p{}/{}",
+                            st.total_branches,
+                            st.page + 1,
+                            st.total_pages
+                        ));
+                    } else {
+                        play.say(trust_summary);
+                    }
                     Ok(LoadedScene {
                         session,
                         play,
@@ -427,20 +514,21 @@ impl StageEnv {
     pub(crate) fn spawn_load(
         &self,
         target: Target,
-        extra_scenes: Vec<PathBuf>,
+        extra_worlds: Vec<ExtraWorld>,
         from_cli: bool,
         keep_hud: bool,
         warm_view: View,
         label: Option<PathBuf>,
     ) -> Result<PendingLoad, String> {
-        let title = if extra_scenes.is_empty() {
+        let title = if extra_worlds.is_empty() {
             target.display_title().unwrap_or_else(|| "scene".to_owned())
         } else {
-            format!("Multiverse ({} worlds)", extra_scenes.len() + 1)
+            format!("Multiverse ({} worlds)", extra_worlds.len() + 1)
         };
         if let Target::Capsule { spec, fork_mode } = target {
             return self.spawn_capsule_load(
                 CapsuleLoadTarget { spec, fork_mode },
+                extra_worlds,
                 title,
                 from_cli,
                 keep_hud,
@@ -481,35 +569,12 @@ impl StageEnv {
                     return;
                 }
 
-                // Spawn any additional CLI scenes into parallel universe branches
-                // sharing this warm Host/GPU backend and stage them together.
-                if !extra_scenes.is_empty() && session.why_no_scene().is_none() {
-                    let mut used_names = vec!["main".to_owned()];
-                    for extra in &extra_scenes {
-                        if aborted_worker.load(Ordering::Acquire) {
-                            return;
-                        }
-                        let name = branch_name_for_scene(extra, &used_names);
-                        used_names.push(name.clone());
-                        if let Err(err) =
-                            session.universe_spawn(entelechy_session::UniverseSpawnRequest {
-                                name: name.clone(),
-                                scene: Some(extra.clone()),
-                                dir: None,
-                                text: None,
-                                documents: Vec::new(),
-                                overlay: false,
-                                checkout: false,
-                                stage: true,
-                                label: Some(format!("cli {}", extra.display())),
-                            })
-                        {
-                            eprintln!(
-                                "multiverse spawn `{name}` ({}) failed: {err}",
-                                extra.display()
-                            );
-                        }
-                    }
+                // Spawn any additional CLI scenes or `.entc` capsules into
+                // parallel universe branches sharing this warm Host/GPU backend
+                // and stage them together.
+                Self::spawn_extra_worlds(&mut session, &extra_worlds, &aborted_worker);
+                if aborted_worker.load(Ordering::Acquire) {
+                    return;
                 }
 
                 // Pre-warm fused pointwise GPU pipelines and device input uploads

@@ -138,8 +138,8 @@ fn main() -> ExitCode {
         (None, None, None, Some(scene)) => Target::Scene(scene.clone()),
         (None, None, None, None) => Target::EmptyStage,
     };
-    let stage_name = if !options.extra_scenes.is_empty() {
-        format!("multiverse · {} worlds", options.extra_scenes.len() + 1)
+    let stage_name = if !options.extra_worlds.is_empty() {
+        format!("multiverse · {} worlds", options.extra_worlds.len() + 1)
     } else {
         match &initial_target {
             Target::EmptyStage => "empty stage".to_owned(),
@@ -218,7 +218,7 @@ fn main() -> ExitCode {
         };
         let pending = match stage.spawn_load(
             initial_target,
-            options.extra_scenes.clone(),
+            options.extra_worlds.clone(),
             true,
             false,
             initial_view,

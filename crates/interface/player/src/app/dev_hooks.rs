@@ -875,6 +875,21 @@ impl WindowHooks for DevHooks {
         play: &mut Play,
         view: View,
     ) -> bool {
+        if session.multiverse_active() {
+            let packages = super::cli::discover_packages(&self.stage.base_options.packages, None);
+            let under: std::sync::Arc<dyn entelechy_session::Store> =
+                std::sync::Arc::new(entelechy_session::Disk::with_packages(packages));
+            return match session.fork_capsule_in_place(name.as_deref(), under) {
+                Ok(msg) => {
+                    play.say(msg);
+                    true
+                }
+                Err(why) => {
+                    play.say(format!("fork failed: {why}"));
+                    false
+                }
+            };
+        }
         let Some(trust) = session.capsule_trust().cloned() else {
             play.say("fork failed: active session is not a PQ capsule".into());
             return false;

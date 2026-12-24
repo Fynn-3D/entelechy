@@ -736,7 +736,12 @@ impl Session {
 
             #[cfg(feature = "documents")]
             if sync_due {
-                let events = self.sync();
+                let events = if self.backing.try_docs().is_some() {
+                    self.sync()
+                } else {
+                    let _ = self.sync_lines();
+                    Vec::new()
+                };
                 if !events.is_empty() && !is_focused && background == StageBackground::Frozen {
                     self.multiverse_invalidate_tile_output(branch);
                 }

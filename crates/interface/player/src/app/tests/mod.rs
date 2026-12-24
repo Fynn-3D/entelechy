@@ -9,8 +9,8 @@ use entelechy_session::Warm;
 use entelechy_session::play::hud::loading_card;
 
 use super::cli::{
-    Target, branch_name_for_scene, discover_packages, parse, resolve_path_target,
-    resolve_spec_target,
+    ExtraWorld, Target, branch_name_for_extra, branch_name_for_scene, discover_packages, parse,
+    resolve_path_target, resolve_spec_target,
 };
 use super::dev_hooks::DevHooks;
 use super::protocol_tap::{
@@ -124,8 +124,11 @@ fn parses_multiple_scenes_for_multiverse_stage_and_deduplicates_branch_names() {
         .to_string();
     let opts = parse(&[logo.clone(), text.clone()]).expect("multi-scene CLI parses cleanly");
     assert!(opts.session.scene.is_some());
-    assert_eq!(opts.extra_scenes.len(), 1);
-    assert!(opts.extra_scenes[0].ends_with("text/scene.esn"));
+    assert_eq!(opts.extra_worlds.len(), 1);
+    assert!(matches!(
+        &opts.extra_worlds[0],
+        ExtraWorld::Scene(p) if p.ends_with("text/scene.esn")
+    ));
 
     let mut used = vec!["main".to_owned()];
     let first = branch_name_for_scene(Path::new("/tmp/dig/scene.esn"), &used);
@@ -431,4 +434,204 @@ fn player_usage_documents_four_tab_inspector_and_entc_capsules() {
     assert!(usage.contains("<scene.esn|world.entc>"));
     assert!(usage.contains("chooses a .esn scene, .entc capsule"));
     assert!(usage.contains("dropping a .esn, .entc, .replay"));
+}
+
+#[test]
+fn parses_multiple_entc_capsules_and_mixed_worlds_for_multiverse_stage() {
+    let dir = std::env::temp_dir().join(format!("entelechy-player-mv-cli-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cap_a = dir.join("01_snake.entc");
+    let cap_b = dir.join("02_breakout.entc");
+    let cap_c = dir.join("03_pong.entc");
+    std::fs::write(&cap_a, b"stub").unwrap();
+    std::fs::write(&cap_b, b"stub").unwrap();
+    std::fs::write(&cap_c, b"stub").unwrap();
+
+    let logo = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../examples/logo/scene.esn")
+        .display()
+        .to_string();
+
+    // 1. Multiple local `.entc` capsules (matches `entelechy-player arcade30/capsules/*.entc`).
+    let opts = parse(&[
+        cap_a.display().to_string(),
+        cap_b.display().to_string(),
+        cap_c.display().to_string(),
+    ])
+    .expect("multi-.entc CLI parses cleanly");
+    assert!(opts.session.scene.is_none());
+    assert_eq!(opts.capsule.as_deref(), Some(cap_a.to_str().unwrap()));
+    assert_eq!(
+        opts.extra_worlds,
+        vec![
+            ExtraWorld::Capsule(cap_b.display().to_string()),
+            ExtraWorld::Capsule(cap_c.display().to_string()),
+        ]
+    );
+
+    // 2. Mixed `.esn` + `.entc` and `.entc` + `.esn`.
+    let mixed_a = parse(&[logo.clone(), cap_b.display().to_string()]).expect("esn + entc parses");
+    assert!(mixed_a.session.scene.is_some());
+    assert!(mixed_a.capsule.is_none());
+    assert_eq!(
+        mixed_a.extra_worlds,
+        vec![ExtraWorld::Capsule(cap_b.display().to_string())]
+    );
+
+    let mixed_b = parse(&[cap_a.display().to_string(), logo.clone()]).expect("entc + esn parses");
+    assert!(mixed_b.session.scene.is_none());
+    assert_eq!(mixed_b.capsule.as_deref(), Some(cap_a.to_str().unwrap()));
+    assert!(matches!(
+        mixed_b.extra_worlds.as_slice(),
+        [ExtraWorld::Scene(p)] if p.ends_with("logo/scene.esn")
+    ));
+
+    // 3. Remote `ent://` + `https://...entc` branch naming.
+    let ent = format!("ent://{}", "ab".repeat(32));
+    let url = "https://worlds.example.org/arcade/demo.entc?v=1".to_owned();
+    let remote = parse(&[ent.clone(), url.clone()]).expect("remote multi-capsule parses");
+    assert_eq!(remote.capsule.as_deref(), Some(ent.as_str()));
+    assert_eq!(remote.extra_worlds, vec![ExtraWorld::Capsule(url.clone())]);
+
+    let used = vec!["main".to_owned()];
+    assert_eq!(
+        branch_name_for_extra(&ExtraWorld::Capsule(cap_b.display().to_string()), &used),
+        "02_breakout"
+    );
+    assert_eq!(
+        branch_name_for_extra(&ExtraWorld::Capsule(ent), &used),
+        "ent_abababababab"
+    );
+    assert_eq!(
+        branch_name_for_extra(&ExtraWorld::Capsule(url), &used),
+        "demo"
+    );
+
+    // 4. Combining multiple worlds with `--organ` is still refused.
+    let err = parse(&[
+        "--organ".to_owned(),
+        "dummy".to_owned(),
+        logo,
+        cap_a.display().to_string(),
+    ])
+    .err()
+    .expect("multiple worlds + --organ must fail");
+    assert!(err.contains("--organ"), "unexpected error: {err}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stage_loads_multiple_signed_entc_capsules_onto_multiverse_stage() {
+    let dir =
+        std::env::temp_dir().join(format!("entelechy-player-mv-stage-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let write_signed_capsule = |stem: &str, title: &str, rgb: &str, seed: u8| -> PathBuf {
+        let proj = dir.join(stem);
+        std::fs::create_dir_all(&proj).unwrap();
+        let esn = proj.join("scene.esn");
+        std::fs::write(
+            &esn,
+            format!(
+                "node p: kernel {{\n\
+                    requires {{ field.write; }}\n\
+                    output picture: Image;\n\
+                    domain = vec2(16, 16);\n\
+                    compute {{ return vec4({rgb}, 1.0); }}\n\
+                }}\n\
+                output picture <- p.picture;\n"
+            ),
+        )
+        .unwrap();
+        let opts = entelechy_session::SessionOptions {
+            scene: Some(esn),
+            backend: Some("cpu".to_owned()),
+            ..Default::default()
+        };
+        let mut s = opts.open("cpu").expect("open temp scene");
+        let _ = s.sync();
+        let kp = entelechy_session::pq::PqKeyPair::from_seed(
+            entelechy_session::pq::SuiteId::MlDsa65,
+            &[seed; 48],
+        );
+        let cap = s
+            .pack_capsule(Some(title), None, true, true, Vec::new(), &kp)
+            .expect("pack capsule");
+        let out = dir.join(format!("{stem}.entc"));
+        std::fs::write(&out, cap.encode()).unwrap();
+        out
+    };
+
+    let cap1 = write_signed_capsule("01_alpha", "Alpha World", "0.9, 0.2, 0.1", 0x51);
+    let cap2 = write_signed_capsule("02_beta", "Beta World", "0.1, 0.3, 0.9", 0x52);
+
+    let (warm, _, _) = Warm::open_for_window(
+        "jit",
+        entelechy_session::Limits::default(),
+        entelechy_gpu::Wait::blocking(),
+    )
+    .unwrap();
+    let stage = StageEnv {
+        warm: Arc::new(warm),
+        backend_name: "jit",
+        base_options: entelechy_session::SessionOptions::default(),
+        organ_dirs: Vec::new(),
+        serve: false,
+        listen_bound: None,
+        show_while_building: false,
+    };
+    let view = entelechy_session::play::View {
+        window: [256.0, 256.0],
+        scale: 1.0,
+        rate: 0.0,
+        queued: 0,
+    };
+    let pending = stage
+        .spawn_load(
+            Target::Capsule {
+                spec: cap1.display().to_string(),
+                fork_mode: None,
+            },
+            vec![ExtraWorld::Capsule(cap2.display().to_string())],
+            true,
+            false,
+            view,
+            None,
+        )
+        .expect("spawn_load multi-capsule");
+    pending.go.store(true, std::sync::atomic::Ordering::Release);
+    let mut loaded = pending
+        .receiver
+        .recv()
+        .expect("loader thread replied")
+        .expect("multi-capsule load succeeded");
+
+    assert!(loaded.session.stage_is_active());
+    assert_eq!(loaded.session.stage_tile_count(), 2);
+    assert_eq!(
+        loaded.session.capsule_trust().map(|t| t.title.as_str()),
+        Some("Alpha World")
+    );
+    loaded.session.stage_focus_index(1).expect("focus tile 1");
+    assert_eq!(
+        loaded.session.capsule_trust().map(|t| t.title.as_str()),
+        Some("Beta World")
+    );
+
+    let ctx = entelechy_kernel::Context::default();
+    let frame = loaded
+        .session
+        .evaluate_stage_frame(&ctx, &ctx, 256, 256, 1.0);
+    assert_eq!(frame.tiles.len(), 2);
+    assert!(
+        frame
+            .tiles
+            .iter()
+            .all(|t| t.error.is_none() && t.picture.is_some())
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

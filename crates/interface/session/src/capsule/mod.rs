@@ -191,6 +191,7 @@ impl Session {
             materialize_fork_fields(kept.as_ref(), &root_scene, &sources, &bundle_inputs)?;
         }
 
+        let kept_overlay = Arc::clone(&kept);
         let prev_backing = std::mem::replace(
             &mut self.backing,
             Self::make_docs_backing(kept, &root_scene, None),
@@ -235,11 +236,25 @@ impl Session {
         // Release old bundled handles now that the writable document session owns fresh ones.
         if let crate::session::Backing::Bundled(old) = prev_backing {
             for handle in old.handles.into_values() {
-                let _ = self.runtime.host_mut().release(handle);
+                let _ = self.runtime.release(handle);
             }
         }
         self.forked_from = Some(trust.world_hash);
         let _ = self.restrict_reads();
+        if self.multiverse.is_active() {
+            let ws_key = self.multiverse.active_workspace.clone();
+            if !ws_key.is_empty() {
+                self.multiverse
+                    .workspaces
+                    .entry(ws_key)
+                    .or_default()
+                    .overlay = Some(kept_overlay);
+            }
+            let _ = self.commit_live_head(Some(format!("fork {}", trust.title)), true);
+            if let Some(head) = self.multiverse.head_branch.clone() {
+                self.multiverse_invalidate_tile_output(&head);
+            }
+        }
         Ok(format!(
             "forked `{}` into writable RAM overlay · parent ent://{}",
             trust.title,
@@ -1469,5 +1484,200 @@ output picture <- secret_pass.proprietary_color;
             "overridden param pixels must be bit-identical"
         );
         assert_ne!(out_a1, out_a2, "exposure override must affect output");
+    }
+
+    #[test]
+    fn multiverse_stage_spawns_multiple_pq_capsules_switches_provenance_sleeps_and_forks_in_place()
+    {
+        let pack_color_capsule = |tag: &str, title: &str, rgb: &str, seed_byte: u8| -> Vec<u8> {
+            let dir = std::env::temp_dir()
+                .join(format!("entelechy-mv-capsule-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("kernels")).unwrap();
+            // Intentionally use the SAME KernelId (`paint@1`) across capsules to verify
+            // per-workspace `Arc<KernelVersion>` switching with zero collisions.
+            std::fs::write(
+                dir.join("kernels/paint.ent"),
+                format!(
+                    "kernel paint@1 {{\n\
+                        requires {{ field.write; }}\n\
+                        output picture: Image;\n\
+                        compute {{ return vec4({rgb}, 1.0); }}\n\
+                    }}\n"
+                ),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("scene.esn"),
+                "use \"kernels/paint.ent\";\n\
+                 node p: paint@1 {\n\
+                     domain = vec2(8, 8);\n\
+                 }\n\
+                 output picture <- p.picture;\n",
+            )
+            .unwrap();
+            let opts = crate::SessionOptions {
+                scene: Some(dir.join("scene.esn")),
+                backend: Some("cpu".to_owned()),
+                ..Default::default()
+            };
+            let mut s = opts.open("cpu").expect("open temp scene");
+            let events = s.sync();
+            assert!(s.graph().is_some(), "temp scene must load: {events:?}");
+            let kp = PqKeyPair::from_seed(SuiteId::MlDsa65, &[seed_byte; 48]);
+            let cap = s
+                .pack_capsule(Some(title), None, true, true, Vec::new(), &kp)
+                .expect("pack capsule");
+            let _ = std::fs::remove_dir_all(&dir);
+            cap.encode()
+        };
+
+        let wire_a = pack_color_capsule("a", "Crimson World", "0.9, 0.1, 0.1", 0x11);
+        let wire_b = pack_color_capsule("b", "Emerald World", "0.1, 0.85, 0.2", 0x22);
+        let wire_c = pack_color_capsule("c", "Azure World", "0.1, 0.2, 0.95", 0x33);
+
+        let verified_a = Capsule::verify(&wire_a).expect("verify a");
+        let verified_b = Capsule::verify(&wire_b).expect("verify b");
+        let verified_c = Capsule::verify(&wire_c).expect("verify c");
+        let hash_a = verified_a.trust.world_hash;
+        let hash_b = verified_b.trust.world_hash;
+        let hash_c = verified_c.trust.world_hash;
+
+        // Write capsule C to disk to also verify `universe_spawn(scene: Some(path.entc))`.
+        let tmp_c =
+            std::env::temp_dir().join(format!("entelechy-mv-spawn-c-{}.entc", std::process::id()));
+        std::fs::write(&tmp_c, &wire_c).unwrap();
+
+        let policy = SandboxPolicy::zero_trust();
+        let mut session = Session::open_capsule(
+            &wire_a,
+            "cpu",
+            Limits::default(),
+            entelechy_gpu::Wait::blocking(),
+            false,
+            &policy,
+        )
+        .expect("open capsule A")
+        .session;
+
+        session
+            .universe_spawn_capsule("emerald", verified_b, &policy, false, true, None)
+            .expect("spawn capsule B onto stage");
+        session
+            .universe_spawn(crate::UniverseSpawnRequest {
+                name: "azure".to_owned(),
+                scene: Some(tmp_c.clone()),
+                stage: true,
+                ..crate::UniverseSpawnRequest::default()
+            })
+            .expect("spawn capsule C via universe_spawn(.entc)");
+        let _ = std::fs::remove_file(&tmp_c);
+
+        assert!(session.stage_is_active());
+        assert_eq!(session.stage_tile_count(), 3);
+        let st = session.stage_status();
+        assert_eq!(st.tiles[0].scene_root.as_deref(), Some("Crimson World"));
+        assert_eq!(st.tiles[1].scene_root.as_deref(), Some("Emerald World"));
+        assert_eq!(st.tiles[2].scene_root.as_deref(), Some("Azure World"));
+
+        // Evaluate all three tiles in one shared Session (including `sync_due = true`
+        // as used by the live 4 Hz hot-reload poll) and verify distinct outputs.
+        let ctx = entelechy_abi::Context::default();
+        let stage_frame = session.evaluate_stage_frame_with_sync(&ctx, &ctx, 256, 256, 1.0, true);
+        assert_eq!(stage_frame.tiles.len(), 3);
+        let pixels: Vec<Vec<u32>> = stage_frame
+            .tiles
+            .iter()
+            .map(|tile| {
+                assert!(
+                    tile.error.is_none(),
+                    "tile {} errored: {:?}",
+                    tile.branch,
+                    tile.error
+                );
+                let h = tile.picture.expect("tile must produce a picture");
+                session
+                    .runtime()
+                    .host()
+                    .data(h)
+                    .expect("read tile picture")
+                    .storage()
+                    .to_vec()
+            })
+            .collect();
+        assert_ne!(
+            pixels[0], pixels[1],
+            "Crimson vs Emerald pixels must differ"
+        );
+        assert_ne!(pixels[1], pixels[2], "Emerald vs Azure pixels must differ");
+        assert_ne!(pixels[0], pixels[2], "Crimson vs Azure pixels must differ");
+
+        // Switching focus swaps per-workspace PQ trust and signed sources in O(1).
+        assert_eq!(session.capsule_trust().map(|t| t.world_hash), Some(hash_a));
+        session.stage_focus_index(1).expect("focus emerald");
+        assert_eq!(session.capsule_trust().map(|t| t.world_hash), Some(hash_b));
+        assert!(
+            session
+                .capsule_sources()
+                .iter()
+                .any(|(p, src)| p == "kernels/paint.ent" && src.contains("0.1, 0.85, 0.2"))
+        );
+        session.stage_focus_index(2).expect("focus azure");
+        assert_eq!(session.capsule_trust().map(|t| t.world_hash), Some(hash_c));
+        session.stage_focus_index(0).expect("focus crimson");
+        assert_eq!(session.capsule_trust().map(|t| t.world_hash), Some(hash_a));
+
+        // Read-only guards remain active on sealed capsule workspaces.
+        assert!(
+            session
+                .universe_merge("emerald", Some("main"), None, false)
+                .is_err()
+        );
+        assert!(session.universe_save(Some("main"), None).is_err());
+
+        // Zero-trust policy rejects spawning a capsule requesting clipboard.read.
+        let mut bad_bundle = Capsule::verify(&wire_b).unwrap().bundle;
+        bad_bundle
+            .feeds
+            .push(("clip_in".to_owned(), crate::devices::CLIPBOARD.to_owned()));
+        let kp_bad = PqKeyPair::from_seed(SuiteId::MlDsa65, &[0x44; 48]);
+        let bad_cap = Capsule::pack_and_sign(
+            bad_bundle,
+            "Clipboard Probe".into(),
+            None,
+            Vec::new(),
+            Vec::new(),
+            &kp_bad,
+        )
+        .expect("pack bad");
+        let bad_verified = Capsule::verify(&bad_cap.encode()).expect("verify bad");
+        let err = session
+            .universe_spawn_capsule("bad", bad_verified, &policy, false, true, None)
+            .expect_err("zero-trust must reject clipboard.read capsule on stage");
+        assert!(err.contains("clipboard.read"), "unexpected error: {err}");
+
+        // Sleep + resume works cleanly across capsule branches.
+        let slept = session.universe_sleep(Some("azure")).expect("sleep azure");
+        assert!(slept.slept_branches.iter().any(|b| b == "azure"));
+
+        // Forking the focused capsule tile in-place makes THAT tile writable while
+        // keeping sibling capsule tiles sealed with their original PQ provenance.
+        session.stage_focus_index(1).expect("focus emerald");
+        let under: Arc<dyn crate::Store> = Arc::new(crate::Memory::default());
+        let fork_msg = session
+            .fork_capsule_in_place(Some("emerald_remix"), under)
+            .expect("in-place fork of focused tile");
+        assert!(fork_msg.contains("Emerald World"));
+        assert!(session.capsule_trust().is_none());
+        assert_eq!(session.forked_from(), Some(hash_b));
+
+        // Sibling tile 0 (`main`) still preserves its sealed Crimson PQ trust!
+        session.stage_focus_index(0).expect("focus crimson");
+        assert_eq!(session.capsule_trust().map(|t| t.world_hash), Some(hash_a));
+
+        // Dropping an inactive capsule branch releases its workspace cleanly.
+        let dropped = session.universe_drop("azure").expect("drop azure");
+        assert_eq!(dropped.dropped_branch, "azure");
+        assert_eq!(session.stage_tile_count(), 2);
     }
 }

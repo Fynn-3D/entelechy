@@ -375,7 +375,7 @@ impl CommandPalette {
         session: &mut Session,
     ) -> Result<DispatchResult, String> {
         let Some(name) = args.first() else {
-            return Err("usage: spawn <name> [scene_path]".into());
+            return Err("usage: spawn <name> [scene.esn|world.entc]".into());
         };
         let scene = (args.len() >= 2).then(|| PathBuf::from(args[1..].join(" ")));
         let sum = session.universe_spawn(UniverseSpawnRequest {
