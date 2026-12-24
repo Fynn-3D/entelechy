@@ -908,10 +908,10 @@ impl WindowHooks for DevHooks {
         play: &mut Play,
     ) -> Result<String, String> {
         if key == Path::new("auto") {
-            return Err(
-                "pass a .pqkey signing key on desktop (create one with `entelechy identity new creator.pqkey`)"
-                    .into(),
-            );
+            return Err(format!(
+                "pass a .pqkey signing key on desktop (run `:capsule {} creator.pqkey`; create one with `entelechy keygen --suite ml-dsa-65 --out creator.pqkey`)",
+                out.display()
+            ));
         }
         let disk = entelechy_session::Disk::default();
         let key_text = <dyn entelechy_session::Store>::read_text(&disk, &key)

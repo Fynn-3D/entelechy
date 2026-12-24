@@ -55,8 +55,10 @@ const PLAIN_INTERFACES: [&str; 6] = [
 ];
 
 /// The crates allowed `unsafe`: the JIT runs its code, the FFI reads a C
-/// caller's pointers, and the GPU opts into native `wgpu::ExperimentalFeatures`
-/// for hardware ray queries (`#![deny(unsafe_code)]` stays active crate-wide).
+/// caller's pointers, and the GPU keeps `#![deny(unsafe_code)]` crate-wide
+/// with two isolated native `wgpu` opt-ins
+/// (`wgpu::ExperimentalFeatures::enabled()` for hardware ray queries and
+/// `wgpu::Device::create_pipeline_cache` for persistent disk pipeline caches).
 /// The workspace's lints forbid it elsewhere.
 const UNSAFE: [&str; 3] = ["entelechy-jit", "entelechy-ffi", "entelechy-gpu"];
 
@@ -386,10 +388,12 @@ fn the_documents_run_on_the_runtime_they_are_given() {
     );
 }
 
-/// Only the two named crates set their own lints, and the workspace's
-/// still forbid `unsafe`.
+/// Only the three named crates set their own lints, the workspace's lints
+/// still forbid `unsafe` everywhere else, and `entelechy-gpu` keeps
+/// `#![deny(unsafe_code)]` crate-wide with only its two audited native `wgpu`
+/// opt-ins (`src/lib.rs` and `src/pipeline_cache.rs`).
 #[test]
-fn only_the_jit_and_the_ffi_may_be_unsafe() {
+fn only_the_named_crates_may_be_unsafe() {
     let workspace = std::fs::read_to_string(root().join("Cargo.toml"))
         .unwrap()
         .replace("\r\n", "\n");
@@ -412,6 +416,45 @@ fn only_the_jit_and_the_ffi_may_be_unsafe() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    let gpu_src = root().join("crates/backends/gpu/src");
+    let gpu_lib = std::fs::read_to_string(gpu_src.join("lib.rs")).unwrap();
+    assert!(
+        gpu_lib.starts_with("#![deny(unsafe_code)]"),
+        "entelechy-gpu/src/lib.rs must enforce `#![deny(unsafe_code)]` crate-wide"
+    );
+    fn collect_gpu_unsafe_allows(dir: &Path, base: &Path, found: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                collect_gpu_unsafe_allows(&path, base, found);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                let rel = path
+                    .strip_prefix(base)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let text = std::fs::read_to_string(&path).unwrap();
+                for (i, line) in text.lines().enumerate() {
+                    if line.contains("allow(unsafe_code)") {
+                        found.push(format!("{rel}:{}", i + 1));
+                    }
+                }
+            }
+        }
+    }
+    let mut gpu_allows = Vec::new();
+    collect_gpu_unsafe_allows(&gpu_src, &gpu_src, &mut gpu_allows);
+    gpu_allows.sort();
+    let files: Vec<&str> = gpu_allows
+        .iter()
+        .map(|entry| entry.split(':').next().unwrap_or(""))
+        .collect();
+    assert_eq!(
+        files,
+        vec!["lib.rs", "pipeline_cache.rs"],
+        "entelechy-gpu must keep `allow(unsafe_code)` isolated to its two audited native wgpu opt-ins, found {gpu_allows:?}"
+    );
 }
 
 /// Nothing under `crates/core` names a path or the filesystem outside its

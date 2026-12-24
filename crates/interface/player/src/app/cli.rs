@@ -8,7 +8,7 @@ pub(crate) const EMPTY_STAGE: &str = entelechy_studio::host::EMPTY_STAGE;
 
 pub(crate) const USAGE: &str = "\
 usage:
-  entelechy-player [<scene.esn>]... [--library <dir|file>] [--input <name>=<path>]...
+  entelechy-player [<scene.esn|world.entc>]... [--library <dir|file>] [--input <name>=<path>]...
               [--output <name>=<path>]... [--param <name>=<literal>]... [--scale <n>]
               [--folder <name,...> [--folder-allow <file.write,file.delete>]]
               [--replay <file.replay>] [--show-while-building]
@@ -17,26 +17,27 @@ usage:
               [--allow clipboard.read|clipboard.write]... [--grant <capability,...>]
       Open a window showing the scene output once its Kernels have first
       prepared, showing Entelechy's Living Seed emblem and live build progress
-      on the canvas while Kernels compile and build. Pass 2 or more scene paths
-      or project folders to launch them on the live paginated Multiverse Stage
-      sharing one GPU device and pipeline cache (click a tile or press
-      Cmd/Ctrl+1..9 to route keyboard/pointer/gamepad/audio focus, Cmd/Ctrl+[/]
-      or PageUp/PageDown to flip stage pages across 32+ worlds, double-click or
-      press F2 to toggle grid vs fullscreen, F3 to toggle live vs frozen
-      background tiles, F12 or Cmd/Ctrl+\\ (or the edge pill) to toggle the
-      draggable/dockable 3-tab Studio Inspector (default bottom-docked; 4 skins
-      soul/void/anime/blender via header swatch or `:theme`; GRAPH with
-      nebula/ring/flow/seed layouts, middle-mouse pan & Houdini contextual node
-      & scene params; DEBUG with FPS, clickable GPU hotspots, VRAM & Preview
-      picker; and SESSION with Human x AI live stream, MCP door & command/JSON
-      console), F10 to jump to DEBUG,
-      and F1 or Cmd/Ctrl+K/P to jump to SESSION). Without <scene.esn> or
+      on the canvas while Kernels compile and build. Pass 2 or more scene paths,
+      .entc capsules, or project folders to launch them on the live paginated
+      Multiverse Stage sharing one GPU device and pipeline cache (click a tile
+      or press Cmd/Ctrl+1..9 to route keyboard/pointer/gamepad/audio focus,
+      Cmd/Ctrl+[/] or PageUp/PageDown to flip stage pages across 32+ worlds,
+      double-click or press F2 to toggle grid vs fullscreen, F3 to toggle live
+      vs frozen background tiles, F12 or Cmd/Ctrl+\\ (or the edge pill) to
+      toggle the draggable/dockable 4-tab Studio Inspector (default
+      bottom-docked; 4 skins soul/void/anime/blender via header swatch or
+      `:theme`; CAPSULE with live/signed file tree, PQ provenance, & code
+      viewer; GRAPH with nebula/ring/flow/seed layouts, middle-mouse pan &
+      Houdini contextual node & scene params; DEBUG with FPS, clickable GPU
+      hotspots, VRAM & Preview picker; and SESSION with Human x AI live stream,
+      MCP door & command/JSON console), F10 to jump to DEBUG,
+      and F1 or Cmd/Ctrl+K/P to jump to SESSION). Without a target or
       --replay, open an empty resting stage; Cmd+O (Ctrl+O elsewhere, when
-      --folder is not set) chooses a .esn scene or .replay file, and dropping
-      a .esn, .replay, .ent or project folder onto the window switches to it
-      in place over the same warm backend. Kernel files are republished as
-      they change, the disk looked at four times a second; a rejected change
-      keeps the running version. The pointer
+      --folder is not set) chooses a .esn scene, .entc capsule, .replay, or
+      .ent file, and dropping a .esn, .entc, .replay, .ent or project folder
+      onto the window switches to it in place over the same warm backend.
+      Kernel files are republished as they change, the disk looked at four
+      times a second; a rejected change keeps the running version. The pointer
       and keys reach Kernels that declare `input.read`, and so do the
       window's size in pixels and its scale factor, which a node's `domain`
       may take as `window()`; --window opens the window at that logical size

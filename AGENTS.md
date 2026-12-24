@@ -318,9 +318,11 @@ generate native code. The interface layer (`entelechy-session`, `entelechy-proto
 the `entelechy` CLI, the Player, `entelechy-import`, `entelechy-export`, `entelechy-ffi`) is the
 only other place that may take them, for devices, for formats that are not
 worth decoding twice, and for the protocol's JSON; `entelechy-formats`, the codecs
-they share, and `entelechy-documents`, the documents a session runs, take none. `entelechy-jit` and `entelechy-ffi` are the
-two crates allowed `unsafe`: the JIT calls the code it produces, the FFI
-reads the pointers and strings a C caller hands it, and nothing else.
+they share, and `entelechy-documents`, the documents a session runs, take none. `entelechy-jit`, `entelechy-ffi`, and `entelechy-gpu` are the
+three crates allowed `unsafe`: the JIT calls the code it produces, the FFI
+reads the pointers and strings a C caller hands it, and the GPU keeps
+`#![deny(unsafe_code)]` crate-wide with two isolated native `wgpu` opt-ins
+(hardware ray queries and persistent disk pipeline caches), and nothing else.
 Bridges to other programs live in `bridges/<program>/`, written in that
 program's own language (Blender's Python, a browser's JavaScript, Godot's
 GDScript), outside the Rust workspace; they

@@ -47,8 +47,9 @@ js-sys = "0.3"
 wgpu = { version = "30", default-features = false }
 web-sys = { version = "0.3", features = ["Window", "Document", "Element", "HtmlCanvasElement", "OffscreenCanvas"] }
 
-# The one crate besides the JIT that takes `unsafe`: it reads the
-# pointers and strings a C caller hands it, and nothing else.
+# One of the three crates allowed `unsafe` (with the JIT and the GPU's two
+# isolated native `wgpu` opt-ins): it reads the pointers and strings a C caller
+# hands it, and nothing else.
 [lints.rust]
 unsafe_code = "allow"
 

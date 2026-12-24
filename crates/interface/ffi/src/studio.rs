@@ -72,37 +72,47 @@ impl Default for StudioHost {
     }
 }
 
-/// Mixes runtime/browser entropy into a 48-byte seed for an ephemeral ML-DSA-65
-/// signing keypair used when packing capsules in browser (`:capsule out.entc auto`).
-fn ephemeral_pq_keypair(session: &entelechy_session::Session) -> PqKeyPair {
-    let mut material = Vec::with_capacity(96);
-    material.extend_from_slice(&clock().to_bits().to_le_bytes());
-    material
-        .extend_from_slice(&(session.graph().map_or(0, |g| g.nodes.len()) as u64).to_le_bytes());
-    if let Some(parent) = session.forked_from() {
-        material.extend_from_slice(&parent);
+/// Reads 48 bytes of cryptographic randomness from Web Crypto
+/// (`globalThis.crypto.getRandomValues`) without falling back to `Math.random()`.
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+fn browser_csprng_48() -> Result<[u8; 48], String> {
+    use wasm_bindgen::{JsCast, JsValue};
+
+    let global = js_sys::global();
+    let crypto = js_sys::Reflect::get(&global, &JsValue::from_str("crypto"))
+        .map_err(|_| "Web Crypto API (`globalThis.crypto`) is unavailable".to_owned())?;
+    if crypto.is_undefined() || crypto.is_null() {
+        return Err("Web Crypto API (`globalThis.crypto`) is unavailable".to_owned());
     }
-    let stack_addr = (&material as *const Vec<u8>) as usize as u64;
-    material.extend_from_slice(&stack_addr.to_le_bytes());
+    let get_random_values = js_sys::Reflect::get(&crypto, &JsValue::from_str("getRandomValues"))
+        .map_err(|_| "Web Crypto `crypto.getRandomValues` is unavailable".to_owned())?
+        .dyn_into::<js_sys::Function>()
+        .map_err(|_| "Web Crypto `crypto.getRandomValues` is not callable".to_owned())?;
+    let buf = js_sys::Uint8Array::new_with_length(48);
+    get_random_values
+        .call1(&crypto, &buf)
+        .map_err(|_| "Web Crypto `crypto.getRandomValues` failed".to_owned())?;
+    let mut seed = [0u8; 48];
+    buf.copy_to(&mut seed);
+    if seed.iter().all(|&b| b == 0) {
+        return Err("Web Crypto `crypto.getRandomValues` returned all-zero entropy".to_owned());
+    }
+    Ok(seed)
+}
+
+/// Generates an ephemeral ML-DSA-65 signing keypair from cryptographic
+/// randomness (`globalThis.crypto.getRandomValues` in browsers, OS CSPRNG
+/// natively) for `:capsule out.entc auto`.
+fn ephemeral_pq_keypair() -> Result<PqKeyPair, String> {
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     {
-        material.extend_from_slice(&js_sys::Math::random().to_bits().to_le_bytes());
-        material.extend_from_slice(&js_sys::Math::random().to_bits().to_le_bytes());
+        let seed = browser_csprng_48()?;
+        Ok(PqKeyPair::from_seed(SuiteId::MlDsa65, &seed))
     }
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        material.extend_from_slice(&nanos.to_le_bytes());
+        PqKeyPair::generate(SuiteId::MlDsa65)
     }
-    let h1 = entelechy_session::pq::sha256(&material);
-    material.extend_from_slice(&h1);
-    let h2 = entelechy_session::pq::sha256(&material);
-    let mut seed = [0u8; 48];
-    seed[..32].copy_from_slice(&h1);
-    seed[32..48].copy_from_slice(&h2[..16]);
-    PqKeyPair::from_seed(SuiteId::MlDsa65, &seed)
 }
 
 impl StudioHost {
@@ -628,12 +638,13 @@ impl Held {
             .unwrap_or("world.entc")
             .to_owned();
         let kp_result = if key == Path::new("auto") {
-            let kp = self
-                .studio
-                .ephemeral_kp
-                .get_or_insert_with(|| ephemeral_pq_keypair(&self.session))
-                .clone();
-            Ok((kp, true))
+            match self.studio.ephemeral_kp.clone() {
+                Some(kp) => Ok((kp, true)),
+                None => ephemeral_pq_keypair().map(|kp| {
+                    self.studio.ephemeral_kp = Some(kp.clone());
+                    (kp, true)
+                }),
+            }
         } else {
             self.session
                 .read_file(key)
@@ -1367,5 +1378,22 @@ mod tests {
         assert!(leftover.is_empty());
 
         unsafe { entelechy_close(sess) };
+    }
+
+    #[test]
+    fn ephemeral_pq_keypair_uses_csprng_and_produces_valid_distinct_keys() {
+        let k1 = ephemeral_pq_keypair().expect("first ephemeral ML-DSA-65 keypair");
+        let k2 = ephemeral_pq_keypair().expect("second ephemeral ML-DSA-65 keypair");
+        assert_eq!(k1.suite, SuiteId::MlDsa65);
+        assert_eq!(k2.suite, SuiteId::MlDsa65);
+        assert_ne!(
+            k1.public.bytes, k2.public.bytes,
+            "fresh CSPRNG ephemeral keys must be distinct"
+        );
+        let msg = b"entelechy ephemeral key csprng check";
+        let ctx = b"entelechy.test";
+        let sig = k1.sign(msg, ctx).expect("ML-DSA-65 sign");
+        assert!(k1.public.verify(msg, ctx, &sig));
+        assert!(!k2.public.verify(msg, ctx, &sig));
     }
 }

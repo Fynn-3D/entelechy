@@ -236,10 +236,12 @@ Start Enter, Select Escape. F12 (or Cmd/Ctrl+`\` or the edge pill)
 toggles the unified, draggable, resizable, 2-pane split-dockable (`bottom`
 by default, plus `left` and `right` sharing the window cleanly without
 occluding the live scene, `float` overlaying freely, and full-window Maximize
-via the header icon, header double-click, or `:dock max`) 3-tab Studio
+via the header icon, header double-click, or `:dock max`) 4-tab Studio
 Inspector (with 4 theme skins — `soul`, `void`, `anime`, `blender` — switched
 via the header swatch button or `:theme <name>`, plus draggable scrollbars):
-`GRAPH` (Houdini-style interactive
+`CAPSULE` (virtual project & signed `.entc` capsule file tree with
+syntax-highlighted code viewer, folding, search, copy, and PQ trust/provenance
+inspection), `GRAPH` (Houdini-style interactive
 4-mode visual Node Graph — `nebula` spiral constellation, `ring` concentric
 orbits, `flow` left-to-right DAG, and `seed` bottom-to-top Living Seed
 vertical DAG — with left-drag or anywhere middle-mouse pan, cursor zoom into

@@ -425,8 +425,8 @@ pub fn packed_executable(
     })
 }
 
-/// Exports `scene` (`.esn` or `.bundle`) as a standalone `.entapp` envelope
-/// (`Standalone::encode`) ready to pair with `entelechy-runner`.
+/// Exports `scene` (`.esn`, `.bundle`, or `.entc`) as a standalone `.entapp`
+/// envelope (`Standalone::encode`) ready to pair with `entelechy-runner`.
 pub fn standalone_envelope(
     scene: &Path,
     out: &Path,

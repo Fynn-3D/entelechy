@@ -359,3 +359,76 @@ fn parses_minimal_and_studio_flags() {
     let studio_opts = parse(&["--minimal".to_owned(), "--studio".to_owned()]).expect("--studio");
     assert!(!studio_opts.minimal);
 }
+
+#[test]
+fn desktop_capsule_auto_points_to_real_keygen_command() {
+    let (warm, _, _) = Warm::open_for_window(
+        "jit",
+        entelechy_session::Limits::default(),
+        entelechy_gpu::Wait::blocking(),
+    )
+    .unwrap();
+    let stage = StageEnv {
+        warm: Arc::new(warm),
+        backend_name: "jit",
+        base_options: entelechy_session::SessionOptions::default(),
+        organ_dirs: Vec::new(),
+        serve: false,
+        listen_bound: None,
+        show_while_building: false,
+    };
+    let (mut session, mut play) = stage.open_empty(false).unwrap();
+    let mut hooks = DevHooks {
+        stage,
+        empty_stage: true,
+        loading: None,
+        pending_open: None,
+        requests: None,
+        requests_tx: None,
+        stdio_serving: false,
+        origins: Vec::new(),
+        protocol_taps: Vec::new(),
+        pending_watches: Vec::new(),
+        client_agents: std::collections::HashMap::new(),
+        agent_supervisor: None,
+        deferred: VecDeque::new(),
+        answers: entelechy_protocol::Answers::new(),
+        folder: Vec::new(),
+        folder_allow: Vec::new(),
+    };
+    let err = hooks
+        .pack_capsule(
+            PathBuf::from("world.entc"),
+            PathBuf::from("auto"),
+            None,
+            &mut session,
+            &mut play,
+        )
+        .expect_err("desktop `:capsule ... auto` must ask for an explicit .pqkey file");
+    assert!(
+        err.contains("entelechy keygen --suite ml-dsa-65 --out creator.pqkey"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        err.contains(":capsule world.entc creator.pqkey"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        !err.contains("identity new"),
+        "must not point to nonexistent `identity new`: {err}"
+    );
+}
+
+#[test]
+fn player_usage_documents_four_tab_inspector_and_entc_capsules() {
+    let usage = crate::USAGE;
+    assert!(usage.contains("4-tab Studio Inspector"));
+    assert!(!usage.contains("3-tab Studio Inspector"));
+    assert!(usage.contains("CAPSULE"));
+    assert!(usage.contains("GRAPH"));
+    assert!(usage.contains("DEBUG"));
+    assert!(usage.contains("SESSION"));
+    assert!(usage.contains("<scene.esn|world.entc>"));
+    assert!(usage.contains("chooses a .esn scene, .entc capsule"));
+    assert!(usage.contains("dropping a .esn, .entc, .replay"));
+}

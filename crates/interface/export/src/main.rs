@@ -54,19 +54,21 @@ usage:
       zero-trust sandbox). --web is where Entelechy for the web is (the
       directory holding bridges/web and target/page; the current directory by
       default).
-      To .app, .exe, .bin or .entapp: a scene (.esn) or bundle (.bundle) packed
-      with a prebuilt `entelechy-runner` binary (--runner <file>, else beside
-      entelechy-export) into a standalone native desktop application: a macOS
-      .app bundle (sealing the Mach-O signature and CodeResources), a
-      single-file Windows .exe, a single-file Unix .bin, or a standalone
-      .entapp envelope. --name sets the application title, --app-id the bundle
-      identifier (`run.entelechy.<slug>` by default), and --window <w>x<h> the
-      initial logical window size.
-      To .ios or .android: a scene (.esn) or bundle (.bundle) exported as a
-      self-contained Xcode project directory (.ios) or Android NDK
-      NativeActivity project directory (.android) over `entelechy.h` and
-      `scene.bundle`, using `bridges/ios` or `bridges/android` under --web
-      (current directory by default); --lib copies a prebuilt
+      To .app, .exe, .bin or .entapp: a scene (.esn), precompiled bundle
+      (.bundle), or signed .entc world capsule packed with a prebuilt
+      `entelechy-runner` binary (--runner <file>, else beside entelechy-export)
+      into a standalone native desktop application: a macOS .app bundle
+      (sealing the Mach-O signature and CodeResources), a single-file Windows
+      .exe, a single-file Unix .bin, or a standalone .entapp envelope (.entc
+      capsules are verified at launch). --name sets the application title,
+      --app-id the bundle identifier (`run.entelechy.<slug>` by default), and
+      --window <w>x<h> the initial logical window size.
+      To .ios or .android: a scene (.esn), precompiled bundle (.bundle), or
+      signed .entc world capsule exported as a self-contained Xcode project
+      directory (.ios) or Android NDK NativeActivity project directory
+      (.android) over `entelechy.h` and `scene.bundle`, using `bridges/ios` or
+      `bridges/android` under --web (current directory by default; .entc
+      capsules are verified at launch); --lib copies a prebuilt
       `libentelechy_ffi.a` or `libentelechy_ffi.so` into it.";
 
 fn main() -> ExitCode {
@@ -586,7 +588,34 @@ fn export(args: &[String]) -> Result<String, String> {
             })
         }
         other => Err(format!(
-            "`.{other}` is not a format export knows; write .glb, .wav, .mid, .png, .ttf, .otf, .woff, .bundle, .html, .app, .exe, .bin, .ios or .android"
+            "`.{other}` is not a format export knows; write .glb, .wav, .mid, .png, .ttf, .otf, .woff, .bundle, .html, .app, .exe, .bin, .entapp, .ios or .android"
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::USAGE;
+
+    #[test]
+    fn usage_documents_entc_across_web_desktop_and_mobile_targets() {
+        let html_section = USAGE
+            .split("To .html:")
+            .nth(1)
+            .and_then(|s| s.split("To .app,").next())
+            .expect("USAGE must contain a .html section");
+        let desktop_section = USAGE
+            .split("To .app, .exe, .bin or .entapp:")
+            .nth(1)
+            .and_then(|s| s.split("To .ios or .android:").next())
+            .expect("USAGE must contain a desktop section");
+        let mobile_section = USAGE
+            .split("To .ios or .android:")
+            .nth(1)
+            .expect("USAGE must contain a mobile section");
+
+        assert!(html_section.contains(".entc"));
+        assert!(desktop_section.contains(".entc"));
+        assert!(mobile_section.contains(".entc"));
     }
 }
