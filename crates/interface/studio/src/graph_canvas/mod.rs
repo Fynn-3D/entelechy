@@ -279,15 +279,23 @@ pub struct GraphNodeDetail {
     /// Committed `<~` state producer `(node_id, port_name)` pairs feeding this node
     /// (targeted by one-click `[reset state]` inside the `TOOL` pane).
     pub state_ports: Vec<(String, String)>,
+    /// Live RGB swatches sampled from an upstream `@palette` `Rows<Vec4>` Field:
+    /// `Some((target_param_name, rgb_swatches))`.
+    pub live_palette: Option<(String, Vec<[u8; 3]>)>,
+    /// Live tool slots sampled from an upstream `@toolbox` `Rows<IVec4>` Field:
+    /// `Some((target_param_name, slots))` where each slot is `[kind, icon, size, flags]`.
+    pub live_toolbox: Option<(String, Vec<[i32; 4]>)>,
 }
 
 impl GraphNodeDetail {
-    /// Returns `true` when this node exposes interactive tool or stateful
-    /// workbench capabilities (`@tool`, `requires input.read`, or `<~` state feedback),
-    /// unlocking the optional `[PARAMS | TOOL | KERNEL]` pane.
+    /// Returns `true` when this node (or folded `@tool` subgraph) exposes
+    /// interactive tool or stateful workbench capabilities (`@tool`,
+    /// `requires input.read`, or `<~` state feedback), unlocking the optional
+    /// `[PARAMS | TOOL | KERNEL]` pane.
     pub fn is_tool_node(&self) -> bool {
-        self.kind == GraphNodeKind::Node
-            && (self.tool_annotated || self.reads_input || !self.state_ports.is_empty())
+        (self.kind == GraphNodeKind::Node
+            && (self.tool_annotated || self.reads_input || !self.state_ports.is_empty()))
+            || (self.kind == GraphNodeKind::Subgraph && self.tool_annotated)
     }
 }
 

@@ -922,7 +922,9 @@ impl StudioHost {
             .capsule_trust()
             .map(|t| fnv_opt_str(Some(t.title.as_str())))
             .or_else(|| session.graph().map(|g| fnv_opt_str(Some(g.name.as_str()))))
-            .unwrap_or(0);
+            .unwrap_or(0)
+            ^ session.graph().map_or(0, |g| std::ptr::from_ref(g) as u64)
+            ^ u64::from(session.last_report().is_some());
         let param_count = session.graph().map_or(0, |g| g.params.len());
         let mut overrides_sig = 0xcbf2_9ce4_8422_2325u64 ^ (session.params().len() as u64);
         for (k, v) in session.params() {

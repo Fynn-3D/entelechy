@@ -1163,6 +1163,7 @@ fn convert_catalog_entries(
                 .into_iter()
                 .map(|p| (p.name, p.ty, p.default))
                 .collect(),
+            default_domain: entry.default_domain,
         });
     }
     out
@@ -1175,7 +1176,8 @@ fn append_runtime_kernels(session: &Session, out: &mut Vec<NodeSpawnSpec>) {
         if kv.native().is_some() {
             continue;
         }
-        if session.kernel_ui_meta(kv.id()).is_internal {
+        let ui_meta = session.kernel_ui_meta(kv.id());
+        if ui_meta.is_internal {
             continue;
         }
         let id = kv.id().to_string();
@@ -1205,6 +1207,7 @@ fn append_runtime_kernels(session: &Session, out: &mut Vec<NodeSpawnSpec>) {
                 .iter()
                 .map(|p| (p.name.clone(), p.ty.to_string(), format!("{}", p.default)))
                 .collect(),
+            default_domain: ui_meta.default_domain,
         });
     }
 }

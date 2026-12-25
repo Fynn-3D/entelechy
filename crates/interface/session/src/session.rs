@@ -1758,6 +1758,76 @@ impl Session {
         self.runtime().measurement_floor()
     }
 
+    /// Reads up to 64 Host-resident RGB swatches from a cached `Rows<Vec3>` or
+    /// `Rows<Vec4>` palette Field without triggering any GPU readback.
+    pub fn read_palette_rows(&self, node: &entelechy_graph::NodeId, port: &str) -> Vec<[u8; 3]> {
+        let Some(handle) = self.cached(node, port) else {
+            return Vec::new();
+        };
+        let host = self.runtime.host();
+        let Ok(entelechy_kernel::Domain::Rows(count)) = host.domain(handle) else {
+            return Vec::new();
+        };
+        let Ok(schema) = host.schema(handle) else {
+            return Vec::new();
+        };
+        let scalars = schema.scalars();
+        if scalars.len() < 3
+            || scalars[0] != entelechy_kernel::Scalar::Float
+            || scalars[1] != entelechy_kernel::Scalar::Float
+            || scalars[2] != entelechy_kernel::Scalar::Float
+        {
+            return Vec::new();
+        }
+        let n = (count as usize).min(64);
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let Ok(words) = host.element(handle, i as u32) else {
+                return Vec::new();
+            };
+            if words.len() < 3 {
+                return Vec::new();
+            }
+            let r = (f32::from_bits(words[0]).clamp(0.0, 1.0) * 255.0).round() as u8;
+            let g = (f32::from_bits(words[1]).clamp(0.0, 1.0) * 255.0).round() as u8;
+            let b = (f32::from_bits(words[2]).clamp(0.0, 1.0) * 255.0).round() as u8;
+            out.push([r, g, b]);
+        }
+        out
+    }
+
+    /// Reads up to 32 Host-resident tool slot descriptors `[kind, icon, size, flags]`
+    /// from a cached `Rows<Int>` or `Rows<IVec4>` toolbox Field with zero GPU readback.
+    pub fn read_toolbox_rows(&self, node: &entelechy_graph::NodeId, port: &str) -> Vec<[i32; 4]> {
+        let Some(handle) = self.cached(node, port) else {
+            return Vec::new();
+        };
+        let host = self.runtime.host();
+        let Ok(entelechy_kernel::Domain::Rows(count)) = host.domain(handle) else {
+            return Vec::new();
+        };
+        let Ok(schema) = host.schema(handle) else {
+            return Vec::new();
+        };
+        let scalars = schema.scalars();
+        if scalars.is_empty() || scalars[0] != entelechy_kernel::Scalar::Int {
+            return Vec::new();
+        }
+        let n = (count as usize).min(32);
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let Ok(words) = host.element(handle, i as u32) else {
+                return Vec::new();
+            };
+            let kind = words[0] as i32;
+            let icon = words.get(1).copied().map_or(kind, |w| w as i32);
+            let size = words.get(2).copied().map_or(0, |w| w as i32);
+            let flags = words.get(3).copied().map_or(0, |w| w as i32);
+            out.push([kind, icon, size, flags]);
+        }
+        out
+    }
+
     /// Whether a profile's numbers come from the device's own clock.
     pub fn measures_the_device(&self) -> bool {
         self.runtime().backend().measures_the_device()

@@ -45,6 +45,8 @@ pub struct NodeSpawnSpec {
     pub outputs: Vec<(String, String)>,
     /// Declared parameters `(name, type, default)`.
     pub params: Vec<(String, String, String)>,
+    /// Optional `@domain(...)` default `.esn` domain expression.
+    pub default_domain: Option<String>,
 }
 
 /// Optional wire context carried when the user drags a wire into empty space to
@@ -403,7 +405,15 @@ fn format_draft_node_decl(draft: &DraftNode, extra_domain_window: bool) -> Strin
             .iter()
             .any(|m| m.trim_start().starts_with("domain"))
     {
-        body_lines.push("    domain = window();".to_owned());
+        let is_rows = draft
+            .out_ports
+            .first()
+            .is_some_and(|(_, ty)| ty.trim().starts_with("Rows<"));
+        if is_rows {
+            body_lines.push("    domain = 1;".to_owned());
+        } else {
+            body_lines.push("    domain = window();".to_owned());
+        }
     }
     let header = if draft.is_graph {
         format!("node {}: graph \"{}\"", draft.id, draft.target_id)
@@ -1214,6 +1224,10 @@ impl GraphCanvas {
             }
         }
 
+        let mut extra_members = Vec::new();
+        if let Some(dom) = spec.default_domain {
+            extra_members.push(format!("domain = {dom};"));
+        }
         let draft = DraftNode {
             id: id.clone(),
             is_graph: spec.is_graph,
@@ -1227,7 +1241,7 @@ impl GraphCanvas {
             out_ports: spec.outputs,
             params: spec.params,
             bound_inputs,
-            extra_members: Vec::new(),
+            extra_members,
             deferred_outs,
         };
         self.draft_nodes.push(draft);

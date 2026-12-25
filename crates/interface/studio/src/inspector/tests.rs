@@ -4491,6 +4491,239 @@ output picture <- fx.result;
     );
 }
 
+#[test]
+fn live_palette_and_toolbox_fields_drive_dynamic_tool_panel_and_hot_swap() {
+    use super::GraphPaneMode;
+    use entelechy_session::Store;
+
+    let mem = Arc::new(entelechy_session::Memory::default());
+    let root = PathBuf::from("/virtual/lego_paint/scene.esn");
+    mem.write(
+        &PathBuf::from("/virtual/lego_paint/kernels/lego.ent"),
+        br#"
+struct Slot { kind: Int; icon: Int; size: Int; flags: Int; }
+
+kernel pal.three@1 {
+    requires { field.write; }
+    output result: Rows<Vec4>;
+    compute {
+        let i = element();
+        return match i {
+            0 => vec4(1.0, 0.0, 0.0, 1.0),
+            1 => vec4(0.0, 1.0, 0.0, 1.0),
+            _ => vec4(0.0, 0.0, 1.0, 1.0),
+        };
+    }
+}
+
+kernel pal.four@1 {
+    requires { field.write; }
+    output result: Rows<Vec4>;
+    compute {
+        let i = element();
+        let v = float(i + 1) / 4.0;
+        return vec4(v * 0.5, v, v * 0.2, 1.0);
+    }
+}
+
+kernel kit.two@1 {
+    requires { field.write; }
+    output result: Rows<Slot>;
+    compute {
+        let i = element();
+        return if i == 0 {
+            Slot { kind: 0, icon: 0, size: 2, flags: 0 }
+        } else {
+            Slot { kind: 7, icon: 7, size: 0, flags: 0 }
+        };
+    }
+}
+
+kernel kit.three@1 {
+    requires { field.write; }
+    output result: Rows<Slot>;
+    compute {
+        let i = element();
+        return match i {
+            0 => Slot { kind: 0, icon: 0, size: 0, flags: 0 },
+            1 => Slot { kind: 1, icon: 1, size: 0, flags: 0 },
+            _ => Slot { kind: 3, icon: 3, size: 0, flags: 1 },
+        };
+    }
+}
+
+@tool(category = "pixel")
+kernel lego.paint@1 {
+    requires { field.read; field.write; }
+    input canvas: Image;
+    @palette(param = "color_idx")
+    input palette: Rows<Vec4>;
+    @toolbox(param = "tool_slot")
+    input tools: Rows<Slot>;
+    param tool_slot: Int = 0;
+    param color_idx: Int = 0;
+    output result: Image;
+    compute {
+        let _ = at(tools, clamp(tool_slot, 0, max(count(tools) - 1, 0)));
+        let c = at(palette, clamp(color_idx, 0, max(count(palette) - 1, 0)));
+        return mix(sample(canvas), c, 0.5);
+    }
+}
+"#,
+    )
+    .unwrap();
+    mem.write(
+        &root,
+        br#"
+use "kernels/lego.ent";
+param tool_slot: Int = 0;
+param color_idx: Int = 0;
+node bg: kernel {
+    requires { field.write; }
+    output result: Image;
+    domain = vec2(4, 4);
+    compute { return vec4(0.0, 0.0, 0.0, 1.0); }
+}
+node pal: pal.three@1 { domain = 3; }
+node tools: kit.two@1 { domain = 2; }
+node paint: lego.paint@1 {
+    canvas <- bg.result;
+    palette <- pal.result;
+    tools <- tools.result;
+    tool_slot = tool_slot;
+    color_idx = color_idx;
+}
+output picture <- paint.result;
+"#,
+    )
+    .unwrap();
+
+    let runtime = Session::runtime_for("cpu", Default::default()).unwrap();
+    let mut session = Session::open_in(mem.clone(), &root, None, runtime);
+    let events = session.sync();
+    assert!(session.graph().is_some(), "lego scene failed: {events:?}");
+    session.evaluate(&Default::default()).unwrap();
+
+    let mut insp = Inspector::default();
+    insp.open_tab(InspectorTab::Graph);
+    let info = InspectorFrameInfo::default();
+    let proto = ProtocolStatus::default();
+    let _ = insp.render_panel(&session, &info, 1280, 760, 1);
+    let _ = insp.handle_hit_for_test_select(&mut session, "paint", &proto);
+    assert_eq!(insp.graph_pane_mode(), GraphPaneMode::Tool);
+    let _ = insp.render_panel(&session, &info, 1280, 760, 1);
+
+    // 1. Dynamically renders EXACTLY 2 tool icons (`Brush 2px`, `Fill`) and 3 palette swatches!
+    let tool_hits: Vec<(i32, String)> = insp
+        .layout
+        .hits
+        .iter()
+        .filter_map(|(_, t)| match t {
+            HitTarget::ParamSetInt { name, value, label } if name == "tool_slot" => {
+                Some((*value, label.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tool_hits.len(), 2);
+    assert_eq!(tool_hits[0], (0, "Brush 2px".to_owned()));
+    assert_eq!(tool_hits[1], (1, "Fill".to_owned()));
+
+    let pal_hits: Vec<i32> = insp
+        .layout
+        .hits
+        .iter()
+        .filter_map(|(_, t)| match t {
+            HitTarget::ParamSetInt { name, value, .. } if name == "color_idx" => Some(*value),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(pal_hits, vec![0, 1, 2]);
+
+    // Clicking tool #1 (`Fill`) sets `tool_slot = 1`!
+    let fill_rect = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| match t {
+            HitTarget::ParamSetInt { name, value: 1, .. } if name == "tool_slot" => Some(*r),
+            _ => None,
+        })
+        .expect("dynamic Fill icon");
+    let act = insp.on_mouse_button(
+        f64::from(fill_rect.x + 4),
+        f64::from(fill_rect.y + 4),
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &proto,
+    );
+    assert_eq!(
+        act,
+        InspectorAction::ParamChanged {
+            name: "tool_slot".to_owned(),
+            value: Value::Int(1)
+        }
+    );
+
+    // 2. Hot-swap upstream palette (3 -> 4 colors) and tools (2 -> 3 tools)!
+    mem.write(
+        &root,
+        br#"
+use "kernels/lego.ent";
+param tool_slot: Int = 0;
+param color_idx: Int = 0;
+node bg: kernel {
+    requires { field.write; }
+    output result: Image;
+    domain = vec2(4, 4);
+    compute { return vec4(0.0, 0.0, 0.0, 1.0); }
+}
+node pal: pal.four@1 { domain = 4; }
+node tools: kit.three@1 { domain = 3; }
+node paint: lego.paint@1 {
+    canvas <- bg.result;
+    palette <- pal.result;
+    tools <- tools.result;
+    tool_slot = tool_slot;
+    color_idx = color_idx;
+}
+output picture <- paint.result;
+"#,
+    )
+    .unwrap();
+    let _ = session.sync();
+    session.evaluate(&Default::default()).unwrap();
+    let _ = insp.render_panel(&session, &info, 1280, 760, 1);
+
+    let tool_hits2: Vec<(i32, String)> = insp
+        .layout
+        .hits
+        .iter()
+        .filter_map(|(_, t)| match t {
+            HitTarget::ParamSetInt { name, value, label } if name == "tool_slot" => {
+                Some((*value, label.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tool_hits2.len(), 3);
+    assert_eq!(tool_hits2[0].1, "Brush");
+    assert_eq!(tool_hits2[1].1, "Eraser");
+    assert_eq!(tool_hits2[2].1, "Rect");
+
+    let pal_hits2: Vec<i32> = insp
+        .layout
+        .hits
+        .iter()
+        .filter_map(|(_, t)| match t {
+            HitTarget::ParamSetInt { name, value, .. } if name == "color_idx" => Some(*value),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(pal_hits2, vec![0, 1, 2, 3]);
+}
+
 impl Inspector {
     #[cfg(test)]
     fn handle_hit_for_test_select(

@@ -107,6 +107,8 @@ pub struct CatalogEntry {
     pub outputs: Vec<PortEntry>,
     /// True when marked `@internal` or `@hidden` so node pickers omit helper plumbing.
     pub internal: bool,
+    /// Optional `@domain(...)` expression used by visual editors when spawning this node.
+    pub default_domain: Option<String>,
 }
 
 /// Filters for [`query`]. All supplied filters combine with logical AND.
@@ -438,6 +440,18 @@ fn index_kernel_file(
             a.name.value.eq_ignore_ascii_case("internal")
                 || a.name.value.eq_ignore_ascii_case("hidden")
         });
+        let default_domain = kernel.annotations.iter().find_map(|a| {
+            if !a.name.value.eq_ignore_ascii_case("domain") {
+                return None;
+            }
+            let arg = a.args.first()?;
+            match &arg.value {
+                entelechy_language::AnnotationValue::Int(i) => Some(i.to_string()),
+                entelechy_language::AnnotationValue::Str(s)
+                | entelechy_language::AnnotationValue::Ident(s) => Some(s.clone()),
+                _ => None,
+            }
+        });
 
         out.push(CatalogEntry {
             kind: CatalogKind::Kernel,
@@ -452,6 +466,7 @@ fn index_kernel_file(
             params,
             outputs,
             internal,
+            default_domain,
         });
     }
 }
@@ -515,6 +530,7 @@ fn index_graph_file(
         params,
         outputs,
         internal: false,
+        default_domain: None,
     });
 }
 

@@ -1013,6 +1013,8 @@ impl GraphCanvas {
                 tool_category: None,
                 param_ui_meta: BTreeMap::new(),
                 state_ports: Vec::new(),
+                live_palette: None,
+                live_toolbox: None,
             });
         }
 
@@ -1141,6 +1143,45 @@ impl GraphCanvas {
                     .map(|(_, ms)| *ms);
                 let (_, preview_kind) = entelechy_stage::preview_port_and_kind(session, &node.id);
 
+                let live_palette = ui_meta
+                    .palette_input
+                    .as_ref()
+                    .and_then(|(in_port, kparam)| {
+                        let target_param = match node.params.get(kparam) {
+                            Some(ParamValue::Graph(gname)) => gname.clone(),
+                            _ => kparam.clone(),
+                        };
+                        let bind = node.inputs.get(in_port)?;
+                        let src = match bind {
+                            Binding::Now(s) => s,
+                            Binding::Previous { source, .. } => source,
+                        };
+                        let Source::Node { node: sn, port: sp } = src else {
+                            return None;
+                        };
+                        let colors = session.read_palette_rows(sn, sp);
+                        (!colors.is_empty()).then_some((target_param, colors))
+                    });
+                let live_toolbox = ui_meta
+                    .toolbox_input
+                    .as_ref()
+                    .and_then(|(in_port, kparam)| {
+                        let target_param = match node.params.get(kparam) {
+                            Some(ParamValue::Graph(gname)) => gname.clone(),
+                            _ => kparam.clone(),
+                        };
+                        let bind = node.inputs.get(in_port)?;
+                        let src = match bind {
+                            Binding::Now(s) => s,
+                            Binding::Previous { source, .. } => source,
+                        };
+                        let Source::Node { node: sn, port: sp } = src else {
+                            return None;
+                        };
+                        let slots = session.read_toolbox_rows(sn, sp);
+                        (!slots.is_empty()).then_some((target_param, slots))
+                    });
+
                 Some(GraphNodeDetail {
                     id: item.id.clone(),
                     kind: GraphNodeKind::Node,
@@ -1161,6 +1202,8 @@ impl GraphCanvas {
                     tool_category: ui_meta.tool_category,
                     param_ui_meta: ui_meta.params,
                     state_ports,
+                    live_palette,
+                    live_toolbox,
                 })
             }
             GraphNodeKind::Subgraph => {
@@ -1179,6 +1222,8 @@ impl GraphCanvas {
                 let mut param_ui_meta: BTreeMap<String, entelechy_session::ParamUiMeta> =
                     BTreeMap::new();
                 let mut state_ports: Vec<(String, String)> = Vec::new();
+                let mut live_palette: Option<(String, Vec<[u8; 3]>)> = None;
+                let mut live_toolbox: Option<(String, Vec<[i32; 4]>)> = None;
 
                 for node in &graph.nodes {
                     let nid = node.id.to_string();
@@ -1225,6 +1270,44 @@ impl GraphCanvas {
                                 .as_ref()
                                 .and_then(|v| extract_kernel_doc_summary(v.source()));
                             primary_gen = kv.as_ref().map(|v| v.generation().0);
+                        }
+                    }
+                    if live_palette.is_none()
+                        && let Some((in_port, kparam)) = &child_ui.palette_input
+                        && let Some(bind) = node.inputs.get(in_port)
+                    {
+                        let target_param = match node.params.get(kparam) {
+                            Some(ParamValue::Graph(gname)) => gname.clone(),
+                            _ => kparam.clone(),
+                        };
+                        let src = match bind {
+                            Binding::Now(s) => s,
+                            Binding::Previous { source, .. } => source,
+                        };
+                        if let Source::Node { node: sn, port: sp } = src {
+                            let colors = session.read_palette_rows(sn, sp);
+                            if !colors.is_empty() {
+                                live_palette = Some((target_param, colors));
+                            }
+                        }
+                    }
+                    if live_toolbox.is_none()
+                        && let Some((in_port, kparam)) = &child_ui.toolbox_input
+                        && let Some(bind) = node.inputs.get(in_port)
+                    {
+                        let target_param = match node.params.get(kparam) {
+                            Some(ParamValue::Graph(gname)) => gname.clone(),
+                            _ => kparam.clone(),
+                        };
+                        let src = match bind {
+                            Binding::Now(s) => s,
+                            Binding::Previous { source, .. } => source,
+                        };
+                        if let Source::Node { node: sn, port: sp } = src {
+                            let slots = session.read_toolbox_rows(sn, sp);
+                            if !slots.is_empty() {
+                                live_toolbox = Some((target_param, slots));
+                            }
                         }
                     }
                     for bind in node.inputs.values() {
@@ -1286,6 +1369,8 @@ impl GraphCanvas {
                     tool_category,
                     param_ui_meta,
                     state_ports,
+                    live_palette,
+                    live_toolbox,
                 })
             }
             GraphNodeKind::Input | GraphNodeKind::Output => {
@@ -1322,6 +1407,8 @@ impl GraphCanvas {
                     tool_category: None,
                     param_ui_meta: BTreeMap::new(),
                     state_ports: Vec::new(),
+                    live_palette: None,
+                    live_toolbox: None,
                 })
             }
             GraphNodeKind::Draft => unreachable!("handled above"),

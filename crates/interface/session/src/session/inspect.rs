@@ -877,6 +877,15 @@ fn extract_kernel_ui_meta(kernel: &entelechy_language::Kernel) -> crate::KernelU
             || ann.name.value.eq_ignore_ascii_case("hidden")
         {
             meta.is_internal = true;
+        } else if ann.name.value.eq_ignore_ascii_case("domain") {
+            if let Some(arg) = ann.args.first() {
+                meta.default_domain = match &arg.value {
+                    entelechy_language::AnnotationValue::Int(i) => Some(i.to_string()),
+                    entelechy_language::AnnotationValue::Str(s)
+                    | entelechy_language::AnnotationValue::Ident(s) => Some(s.clone()),
+                    _ => None,
+                };
+            }
         } else if ann.name.value.eq_ignore_ascii_case("tool") {
             meta.is_tool = true;
             for arg in &ann.args {
@@ -888,6 +897,30 @@ fn extract_kernel_ui_meta(kernel: &entelechy_language::Kernel) -> crate::KernelU
                     }
                     _ => {}
                 }
+            }
+        }
+    }
+
+    for inp in &kernel.inputs {
+        for ann in &inp.annotations {
+            let aname = ann.name.value.to_ascii_lowercase();
+            let target_param =
+                ann.args
+                    .iter()
+                    .find_map(|arg| match arg.key.as_ref().map(|k| k.value.as_str()) {
+                        Some("param") | Some("target") | None => ann_str(&arg.value),
+                        _ => None,
+                    });
+            match aname.as_str() {
+                "palette" | "swatches" => {
+                    let param = target_param.unwrap_or_else(|| "color_idx".to_owned());
+                    meta.palette_input = Some((inp.name.value.clone(), param));
+                }
+                "toolbox" | "tools" => {
+                    let param = target_param.unwrap_or_else(|| "tool_slot".to_owned());
+                    meta.toolbox_input = Some((inp.name.value.clone(), param));
+                }
+                _ => {}
             }
         }
     }

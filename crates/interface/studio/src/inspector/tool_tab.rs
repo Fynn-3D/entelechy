@@ -316,6 +316,85 @@ impl Inspector {
             y += btn_h + 5 * s;
         }
 
+        let toolbox_param = detail.live_toolbox.as_ref().map(|(p, _)| p.as_str());
+        let palette_param = detail.live_palette.as_ref().map(|(p, _)| p.as_str());
+
+        // ---- 2a. Live Data-Driven `@toolbox` Array Toolbar (Plugged-in Tools Only!) ----
+        if let Some((tb_param, slots)) = &detail.live_toolbox
+            && !slots.is_empty()
+            && y + 26 * s < pane_bottom
+        {
+            let tb_item = items.iter().find(|it| it.name == tb_param);
+            let cur_slot = tb_item
+                .map(|it| match it.value {
+                    Value::Int(i) => i,
+                    Value::Long(l) => l as i32,
+                    _ => 0,
+                })
+                .unwrap_or(0)
+                .clamp(0, slots.len().saturating_sub(1) as i32);
+            let can_edit_tb = tb_item.is_none_or(|it| it.can_edit);
+            let tb_node_id = tb_item.and_then(|it| it.node_id);
+
+            let active_slot = slots[cur_slot as usize];
+            let (_, active_name) = StudioIcon::for_tool_kind(active_slot[1]);
+            let hdr = if active_slot[2] > 0 {
+                format!(
+                    "tools ({}) · {active_name} {}px",
+                    slots.len(),
+                    active_slot[2]
+                )
+            } else {
+                format!("tools ({}) · {active_name}", slots.len())
+            };
+            hud::draw_text_argb(panel, &hdr, pane_x, y, s, max_cols, pal.ivory);
+            y += 10 * s;
+
+            let btn_h = 16 * s;
+            let icon_w = 19 * s;
+            let gap = 3 * s;
+            let mut bx = pane_x;
+            for (slot_idx, slot) in slots.iter().enumerate() {
+                if bx > pane_x && bx + icon_w > pane_x + pane_w {
+                    bx = pane_x;
+                    y += btn_h + gap;
+                    if y + btn_h >= pane_bottom {
+                        break;
+                    }
+                }
+                let (icon, base_name) = StudioIcon::for_tool_kind(slot[1]);
+                let label = if slot[2] > 0 {
+                    format!("{base_name} {}px", slot[2])
+                } else {
+                    base_name.to_owned()
+                };
+                let active = slot_idx as i32 == cur_slot;
+                let hit = match tb_node_id {
+                    Some(nid) => HitTarget::NodeParamSetInt {
+                        node: nid.to_owned(),
+                        name: tb_param.clone(),
+                        value: slot_idx as i32,
+                        label,
+                    },
+                    None => HitTarget::ParamSetInt {
+                        name: tb_param.clone(),
+                        value: slot_idx as i32,
+                        label,
+                    },
+                };
+                if can_edit_tb {
+                    self.draw_icon_button(
+                        panel, ox, oy, bx, y, icon_w, btn_h, icon, s, active, hit,
+                    );
+                } else {
+                    hud::fill_rect_argb(panel, bx, y, icon_w, btn_h, pal.card_bg);
+                    hud::stroke_rect_argb(panel, bx, y, icon_w, btn_h, s, pal.border_subtle);
+                }
+                bx += icon_w + gap;
+            }
+            y += btn_h + 6 * s;
+        }
+
         // ---- 2. Enum / `@param(widget = "icons" | "pills")` Toolbars (Top Billing!) ----
         let enum_items: Vec<&ToolParamItem<'_>> = items
             .iter()
@@ -323,6 +402,8 @@ impl Inspector {
                 matches!(it.value, Value::Int(_) | Value::Long(_))
                     && !it.ui_meta.enum_variants.is_empty()
                     && !is_button_param(it)
+                    && Some(it.name) != toolbox_param
+                    && Some(it.name) != palette_param
             })
             .collect();
         for it in &enum_items {
@@ -459,12 +540,157 @@ impl Inspector {
             y += pill_h + 7 * s;
         }
 
+        // ---- 4a. Live Data-Driven `@palette` Swatch Deck (Wired Upstream `Rows<Vec4>`) ----
+        if let Some((pal_param, colors)) = &detail.live_palette
+            && !colors.is_empty()
+            && y + 24 * s < pane_bottom
+        {
+            let pal_item = items.iter().find(|it| it.name == pal_param);
+            let can_edit_pal = pal_item.is_none_or(|it| it.can_edit);
+            let pal_node_id = pal_item.and_then(|it| it.node_id);
+            let is_index_param =
+                pal_item.is_none_or(|it| matches!(it.value, Value::Int(_) | Value::Long(_)));
+
+            let cur_idx = if is_index_param {
+                pal_item
+                    .map(|it| match it.value {
+                        Value::Int(i) => i,
+                        Value::Long(l) => l as i32,
+                        _ => 0,
+                    })
+                    .unwrap_or(0)
+                    .clamp(0, colors.len().saturating_sub(1) as i32)
+            } else {
+                -1
+            };
+
+            let row_h = 12 * s;
+            let hdr = if is_index_param {
+                format!("palette ({}) · #{cur_idx}", colors.len())
+            } else {
+                format!("palette ({})", colors.len())
+            };
+            hud::draw_text_argb(
+                panel,
+                &hdr,
+                pane_x,
+                y + 2 * s,
+                s,
+                max_cols.min(20),
+                pal.ivory,
+            );
+
+            let active_rgb = if is_index_param && cur_idx >= 0 {
+                Some(colors[cur_idx as usize])
+            } else {
+                pal_item.and_then(|it| match &it.value {
+                    Value::Vec3(v) => Some([
+                        (v[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                        (v[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                        (v[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    ]),
+                    Value::Vec4(v) => Some([
+                        (v[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                        (v[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                        (v[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    ]),
+                    _ => None,
+                })
+            };
+            if let Some(rgb) = active_rgb {
+                let sw_w = 28 * s;
+                let sw_x = pane_x + pane_w.saturating_sub(sw_w);
+                let argb = 0xFF00_0000
+                    | (u32::from(rgb[0]) << 16)
+                    | (u32::from(rgb[1]) << 8)
+                    | u32::from(rgb[2]);
+                hud::fill_rect_argb(panel, sw_x, y + s, sw_w, row_h - 2 * s, argb);
+                hud::stroke_rect_argb(panel, sw_x, y + s, sw_w, row_h - 2 * s, s, pal.ivory);
+            }
+            y += row_h + 3 * s;
+
+            let tile_w = 14 * s;
+            let tile_h = 12 * s;
+            let gap = 3 * s;
+            let mut tx = pane_x;
+            for (ci, &rgb) in colors.iter().enumerate() {
+                if tx > pane_x && tx + tile_w > pane_x + pane_w {
+                    tx = pane_x;
+                    y += tile_h + gap;
+                    if y + tile_h >= pane_bottom {
+                        break;
+                    }
+                }
+                let col = 0xFF00_0000
+                    | (u32::from(rgb[0]) << 16)
+                    | (u32::from(rgb[1]) << 8)
+                    | u32::from(rgb[2]);
+                let active = if is_index_param {
+                    ci as i32 == cur_idx
+                } else {
+                    pal_item.is_some_and(|it| swatch_matches(&it.value, rgb))
+                };
+                hud::fill_rect_argb(panel, tx, y, tile_w, tile_h, col);
+                hud::stroke_rect_argb(
+                    panel,
+                    tx,
+                    y,
+                    tile_w,
+                    tile_h,
+                    s,
+                    if active { pal.ivory } else { pal.border_subtle },
+                );
+                if can_edit_pal {
+                    let hit = if is_index_param {
+                        let lbl = format!("#{ci} #{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2]);
+                        match pal_node_id {
+                            Some(nid) => HitTarget::NodeParamSetInt {
+                                node: nid.to_owned(),
+                                name: pal_param.clone(),
+                                value: ci as i32,
+                                label: lbl,
+                            },
+                            None => HitTarget::ParamSetInt {
+                                name: pal_param.clone(),
+                                value: ci as i32,
+                                label: lbl,
+                            },
+                        }
+                    } else {
+                        match pal_node_id {
+                            Some(nid) => HitTarget::NodeParamSetColor {
+                                node: nid.to_owned(),
+                                name: pal_param.clone(),
+                                rgb,
+                            },
+                            None => HitTarget::ParamSetColor {
+                                name: pal_param.clone(),
+                                rgb,
+                            },
+                        }
+                    };
+                    self.layout.hits.push((
+                        Rect {
+                            x: ox + tx,
+                            y: oy + y,
+                            w: tile_w,
+                            h: tile_h,
+                        },
+                        hit,
+                    ));
+                }
+                tx += tile_w + gap;
+            }
+            y += tile_h + 7 * s;
+        }
+
         // ---- 4. Live Color Swatches + 12-Color Quick Palette Deck ----
         let color_items: Vec<&ToolParamItem<'_>> = items
             .iter()
             .filter(|it| {
                 matches!(it.value, Value::Vec3(_) | Value::Vec4(_))
                     && is_color_param(it.name, &it.ui_meta)
+                    && Some(it.name) != palette_param
             })
             .collect();
         for it in &color_items {
@@ -600,6 +826,8 @@ impl Inspector {
                 matches!(it.value, Value::Int(_) | Value::Long(_))
                     && it.ui_meta.enum_variants.is_empty()
                     && !is_button_param(it)
+                    && Some(it.name) != toolbox_param
+                    && Some(it.name) != palette_param
             })
             .collect();
         for it in &int_items {

@@ -162,6 +162,14 @@ pub struct KernelUiMeta {
     pub tool_category: Option<String>,
     /// Optional `@tool(icon = "...")` semantic icon name.
     pub tool_icon: Option<String>,
+    /// Optional `@palette` / `@palette(param = "...")` input port binding:
+    /// `(input_port_name, target_param_name)` for live color swatch decks.
+    pub palette_input: Option<(String, String)>,
+    /// Optional `@toolbox` / `@toolbox(param = "...")` input port binding:
+    /// `(input_port_name, target_param_name)` for live dynamic tool arrays.
+    pub toolbox_input: Option<(String, String)>,
+    /// Optional `@domain(...)` default `.esn` domain expression for visual node spawning.
+    pub default_domain: Option<String>,
     /// Per-parameter UI metadata keyed by parameter name.
     pub params: std::collections::BTreeMap<String, ParamUiMeta>,
 }

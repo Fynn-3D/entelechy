@@ -122,6 +122,22 @@ impl StudioIcon {
             _ => Self::for_tool_variant(&key),
         }
     }
+
+    /// Maps a numeric `@toolbox` tool icon ID (`0..=8`) to `(icon, label)`.
+    pub(super) const fn for_tool_kind(kind: i32) -> (Self, &'static str) {
+        match kind {
+            0 => (Self::ToolBrush, "Brush"),
+            1 => (Self::ToolEraser, "Eraser"),
+            2 => (Self::ToolLine, "Line"),
+            3 => (Self::ToolRect, "Rect"),
+            4 => (Self::ToolCircle, "Circle"),
+            5 => (Self::ToolDither, "Dither"),
+            6 => (Self::ToolShade, "Shade"),
+            7 => (Self::ToolFill, "Fill"),
+            8 => (Self::ToolEyedrop, "Eyedrop"),
+            _ => (Self::Bolt, "Tool"),
+        }
+    }
 }
 
 impl StudioIcon {
