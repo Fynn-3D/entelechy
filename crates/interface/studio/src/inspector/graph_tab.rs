@@ -141,15 +141,17 @@ impl Inspector {
             (pad_x, gy, full_w, gh, Some((pad_x, py, full_w, ph)))
         };
 
-        // ---- 1. Graph Canvas Toolbar: [nebula | ring | flow | seed] ... [lbl] [grp] [fit] ----
+        // ---- 1. Graph Canvas Toolbar: [nebula | ring | flow | seed] ... [+][undo][redo][lbl][grp][fit] ----
         // Adaptive layout buttons show icon + short label when wide and gracefully
         // degrade to crisp icon-only buttons on narrow docked panels.
         self.graph.sync_layout(session);
         let bar_h = 13 * s;
         let icon_btn_w = 14 * s;
         let has_groups = self.graph.foldable_count() > 0;
-        let right_tools_w =
-            icon_btn_w * if has_groups { 3 } else { 2 } + (3 * s) * if has_groups { 2 } else { 1 };
+        let has_undo = self.graph.can_undo();
+        let has_redo = self.graph.can_redo();
+        let right_count = 3 + u32::from(has_groups) + u32::from(has_undo) + u32::from(has_redo);
+        let right_tools_w = icon_btn_w * right_count + (3 * s) * right_count.saturating_sub(1);
         let full_modes_w: u32 = GraphLayoutMode::ALL
             .iter()
             .map(|m| (m.label().len() as u32 * cell_w + 17) * s)
@@ -228,6 +230,61 @@ impl Inspector {
                 s,
                 self.graph.show_labels(),
                 HitTarget::GraphToggleLabels,
+            );
+            right_x = lbl_x;
+        }
+        if has_redo {
+            let redo_x = right_x.saturating_sub(icon_btn_w + 3 * s);
+            if redo_x > bx + 2 * s {
+                self.draw_icon_button(
+                    panel,
+                    ox,
+                    oy,
+                    redo_x,
+                    gy,
+                    icon_btn_w,
+                    bar_h,
+                    StudioIcon::Redo,
+                    s,
+                    false,
+                    HitTarget::GraphRedo,
+                );
+                right_x = redo_x;
+            }
+        }
+        if has_undo {
+            let undo_x = right_x.saturating_sub(icon_btn_w + 3 * s);
+            if undo_x > bx + 2 * s {
+                self.draw_icon_button(
+                    panel,
+                    ox,
+                    oy,
+                    undo_x,
+                    gy,
+                    icon_btn_w,
+                    bar_h,
+                    StudioIcon::Undo,
+                    s,
+                    false,
+                    HitTarget::GraphUndo,
+                );
+                right_x = undo_x;
+            }
+        }
+        let add_x = right_x.saturating_sub(icon_btn_w + 3 * s);
+        if add_x > bx + 2 * s {
+            self.draw_icon_button(
+                panel,
+                ox,
+                oy,
+                add_x,
+                gy,
+                icon_btn_w,
+                bar_h,
+                StudioIcon::Plus,
+                s,
+                self.graph.picker().is_some(),
+                HitTarget::GraphAddNode,
             );
         }
 
@@ -512,6 +569,24 @@ impl Inspector {
 
             match detail.kind {
                 GraphNodeKind::Node => {
+                    if session.scene_is_writable() && !detail.id.contains('.') {
+                        let del_w = 14 * s;
+                        let del_x = right_edge.saturating_sub(del_w);
+                        self.draw_icon_button(
+                            panel,
+                            ox,
+                            oy,
+                            del_x,
+                            list_y,
+                            del_w,
+                            hdr_h,
+                            StudioIcon::Clear,
+                            s,
+                            false,
+                            HitTarget::GraphDeleteSelected,
+                        );
+                        right_edge = del_x.saturating_sub(3 * s);
+                    }
                     let is_pv = info.preview_node.as_deref() == Some(detail.id.as_str());
                     let pv_w = 14 * s;
                     let pv_x = right_edge.saturating_sub(pv_w);
@@ -530,6 +605,24 @@ impl Inspector {
                         HitTarget::SelectPreviewNode(target),
                     );
                     right_edge = pv_x.saturating_sub(4 * s);
+                }
+                GraphNodeKind::Draft => {
+                    let del_w = 14 * s;
+                    let del_x = right_edge.saturating_sub(del_w);
+                    self.draw_icon_button(
+                        panel,
+                        ox,
+                        oy,
+                        del_x,
+                        list_y,
+                        del_w,
+                        hdr_h,
+                        StudioIcon::Clear,
+                        s,
+                        true,
+                        HitTarget::GraphDeleteSelected,
+                    );
+                    right_edge = del_x.saturating_sub(4 * s);
                 }
                 GraphNodeKind::Subgraph => {
                     if let Some(pfx) = detail.id.strip_prefix("grp:") {
@@ -593,6 +686,10 @@ impl Inspector {
                         detail.id.trim_start_matches("grp:"),
                         detail.child_nodes.len()
                     )
+                }
+                GraphNodeKind::Draft => {
+                    let k = detail.kernel.as_deref().unwrap_or("draft");
+                    format!("draft · {} · {k}", detail.id)
                 }
                 GraphNodeKind::Input => format!("input · {}", detail.id.trim_start_matches("in:")),
                 GraphNodeKind::Output => {
@@ -816,13 +913,63 @@ impl Inspector {
                 scoped_params
             };
 
-        let total = scoped_params.len();
+        let node_params_filtered: Vec<&crate::graph_canvas::NodeParamEntry> =
+            if let Some(ref detail) = selected_detail
+                && detail.kind == GraphNodeKind::Node
+            {
+                if self.search_open && !self.search_query.trim().is_empty() {
+                    let q = self.search_query.trim().to_lowercase();
+                    let filtered: Vec<&crate::graph_canvas::NodeParamEntry> = detail
+                        .node_params
+                        .iter()
+                        .filter(|p| contains_ci(&p.name, &q) || contains_ci(&p.ty, &q))
+                        .collect();
+                    if filtered.is_empty() {
+                        detail.node_params.iter().collect()
+                    } else {
+                        filtered
+                    }
+                } else {
+                    detail.node_params.iter().collect()
+                }
+            } else {
+                Vec::new()
+            };
+
+        enum ParamRow<'a> {
+            Scene(&'a entelechy_graph::GraphParam),
+            Node {
+                node_id: &'a str,
+                entry: &'a crate::graph_canvas::NodeParamEntry,
+                can_edit: bool,
+            },
+        }
+
+        let mut rows: Vec<ParamRow<'_>> =
+            Vec::with_capacity(scoped_params.len() + node_params_filtered.len());
+        for p in &scoped_params {
+            rows.push(ParamRow::Scene(p));
+        }
+        if let Some(ref detail) = selected_detail
+            && detail.kind == GraphNodeKind::Node
+        {
+            let can_edit = !detail.id.contains('.');
+            for entry in &node_params_filtered {
+                rows.push(ParamRow::Node {
+                    node_id: detail.id.as_str(),
+                    entry,
+                    can_edit,
+                });
+            }
+        }
+
+        let total = rows.len();
         self.layout.param_total_count = total;
 
-        // Reserve space at the bottom for compact node wiring / literal params when inspecting a node.
+        // Reserve space at the bottom for compact node wiring / draft params when inspecting a node.
         let mut info_lines: Vec<(String, u32)> = Vec::new();
         if let Some(ref detail) = selected_detail {
-            if !detail.literal_params.is_empty() {
+            if detail.node_params.is_empty() && !detail.literal_params.is_empty() {
                 let joined: Vec<String> = detail
                     .literal_params
                     .iter()
@@ -940,14 +1087,60 @@ impl Inspector {
 
         let now = clock_now();
         let mut y = list_y;
-        for param in &scoped_params[start..end] {
-            let val = overrides.get(&param.name).unwrap_or(&param.default);
-            let is_overridden = overrides.contains_key(&param.name);
-            let is_ai_flash = now.is_some_and(|now| {
-                self.param_ai_touch
-                    .get(&param.name)
-                    .is_some_and(|at| now.since(*at) < AI_TOUCH_FLASH)
-            });
+        for row in &rows[start..end] {
+            let (
+                node_opt,
+                name,
+                ty_str,
+                default_val,
+                val_owned,
+                is_overridden,
+                is_ai_flash,
+                can_edit,
+            ) = match row {
+                ParamRow::Scene(param) => {
+                    let val = overrides.get(&param.name).unwrap_or(&param.default).clone();
+                    let is_ov = overrides.contains_key(&param.name);
+                    let is_ai = now.is_some_and(|now| {
+                        self.param_ai_touch
+                            .get(&param.name)
+                            .is_some_and(|at| now.since(*at) < AI_TOUCH_FLASH)
+                    });
+                    (
+                        None,
+                        param.name.as_str(),
+                        param.ty.to_string(),
+                        &param.default,
+                        val,
+                        is_ov,
+                        is_ai,
+                        true,
+                    )
+                }
+                ParamRow::Node {
+                    node_id,
+                    entry,
+                    can_edit,
+                } => {
+                    let live_val = self
+                        .scrub
+                        .as_ref()
+                        .filter(|d| d.node.as_deref() == Some(*node_id) && d.name == entry.name)
+                        .map(|d| d.current_value.clone())
+                        .unwrap_or_else(|| entry.value.clone());
+                    (
+                        Some(*node_id),
+                        entry.name.as_str(),
+                        entry.ty.clone(),
+                        &entry.default,
+                        live_val,
+                        entry.is_overridden,
+                        false,
+                        *can_edit,
+                    )
+                }
+            };
+            let val = &val_owned;
 
             let card_h = row_h.saturating_sub(4 * s);
             hud::fill_rect_argb(panel, pane_x, y, card_w, card_h, pal.card_bg);
@@ -955,12 +1148,58 @@ impl Inspector {
                 hud::fill_rect_argb(panel, pane_x, y, 2 * s, card_h, pal.ok);
             } else if is_overridden {
                 hud::fill_rect_argb(panel, pane_x, y, 2 * s, card_h, pal.accent);
+            } else if node_opt.is_some() {
+                hud::fill_rect_argb(panel, pane_x, y, 2 * s, card_h, pal.border_subtle);
             }
 
             let name_x = pane_x + 6 * s;
             let line1_y = y + 3 * s;
             let mut right_edge = pane_x + card_w - 4 * s;
-            if is_overridden {
+            if let Some(nid) = node_opt {
+                if can_edit {
+                    let pw = 12 * s;
+                    let px = right_edge.saturating_sub(pw);
+                    self.draw_icon_button(
+                        panel,
+                        ox,
+                        oy,
+                        px,
+                        y + 2 * s,
+                        pw,
+                        11 * s,
+                        StudioIcon::Promote,
+                        s,
+                        false,
+                        HitTarget::NodeParamPromote {
+                            node: nid.to_owned(),
+                            name: name.to_owned(),
+                            ty: ty_str.clone(),
+                        },
+                    );
+                    right_edge = px.saturating_sub(3 * s);
+                    if is_overridden {
+                        let rw = 12 * s;
+                        let rx = right_edge.saturating_sub(rw);
+                        self.draw_icon_button(
+                            panel,
+                            ox,
+                            oy,
+                            rx,
+                            y + 2 * s,
+                            rw,
+                            11 * s,
+                            StudioIcon::Reset,
+                            s,
+                            false,
+                            HitTarget::NodeParamReset {
+                                node: nid.to_owned(),
+                                name: name.to_owned(),
+                            },
+                        );
+                        right_edge = rx.saturating_sub(4 * s);
+                    }
+                }
+            } else if is_overridden {
                 let rw = 12 * s;
                 let rx = right_edge.saturating_sub(rw);
                 self.draw_icon_button(
@@ -974,7 +1213,7 @@ impl Inspector {
                     StudioIcon::Reset,
                     s,
                     false,
-                    HitTarget::ParamReset(param.name.clone()),
+                    HitTarget::ParamReset(name.to_owned()),
                 );
                 right_edge = rx.saturating_sub(4 * s);
             }
@@ -987,7 +1226,6 @@ impl Inspector {
                 right_edge = sx.saturating_sub(4 * s);
             }
 
-            let ty_str = param.ty.to_string();
             let ty_w = (ty_str.len() as u32 * cell_w * s).min(64 * s);
             let ty_x = right_edge.saturating_sub(ty_w);
             hud::draw_text_argb(panel, &ty_str, ty_x, line1_y, s, ty_str.len(), pal.muted);
@@ -997,17 +1235,20 @@ impl Inspector {
                 pal.ok
             } else if is_overridden {
                 pal.accent
+            } else if node_opt.is_some() {
+                pal.text
             } else {
                 pal.ivory
             };
-            hud::draw_text_argb(panel, &param.name, name_x, line1_y, s, name_cols, name_ink);
+            hud::draw_text_argb(panel, name, name_x, line1_y, s, name_cols, name_ink);
 
             let ctrl_y = y + 13 * s;
             let ctrl_h = 11 * s;
             let ctrl_w = card_w.saturating_sub(10 * s);
 
             if let Some(edit) = &self.param_edit
-                && edit.name == param.name
+                && edit.node.as_deref() == node_opt
+                && edit.name == name
             {
                 let edit_rect = Rect {
                     x: ox + name_x,
@@ -1055,9 +1296,16 @@ impl Inspector {
                         hud::stroke_rect_argb(panel, name_x, ctrl_y, pill_w, ctrl_h, s, border);
                         let lbl = if *b { "true" } else { "false" };
                         hud::draw_text_argb(panel, lbl, name_x + 6 * s, ctrl_y + 2 * s, s, 5, ink);
-                        self.layout
-                            .hits
-                            .push((rect, HitTarget::ParamToggleBool(param.name.clone())));
+                        if can_edit {
+                            let target = match node_opt {
+                                Some(nid) => HitTarget::NodeParamToggleBool {
+                                    node: nid.to_owned(),
+                                    name: name.to_owned(),
+                                },
+                                None => HitTarget::ParamToggleBool(name.to_owned()),
+                            };
+                            self.layout.hits.push((rect, target));
+                        }
                     }
                     Value::Float(f) => {
                         self.render_scalar_scrub(
@@ -1068,10 +1316,12 @@ impl Inspector {
                             ctrl_y,
                             ctrl_w,
                             ctrl_h,
-                            &param.name,
+                            node_opt,
+                            name,
                             format_float(*f),
-                            scalar_fill_ratio(*f as f64, &param.default),
+                            scalar_fill_ratio(*f as f64, default_val),
                             is_ai_flash,
+                            can_edit,
                             s,
                         );
                     }
@@ -1084,10 +1334,12 @@ impl Inspector {
                             ctrl_y,
                             ctrl_w,
                             ctrl_h,
-                            &param.name,
+                            node_opt,
+                            name,
                             format_float(*d as f32),
-                            scalar_fill_ratio(*d, &param.default),
+                            scalar_fill_ratio(*d, default_val),
                             is_ai_flash,
+                            can_edit,
                             s,
                         );
                     }
@@ -1100,10 +1352,12 @@ impl Inspector {
                             ctrl_y,
                             ctrl_w,
                             ctrl_h,
-                            &param.name,
+                            node_opt,
+                            name,
                             format!("{i}"),
-                            scalar_fill_ratio(*i as f64, &param.default),
+                            scalar_fill_ratio(*i as f64, default_val),
                             is_ai_flash,
+                            can_edit,
                             s,
                         );
                     }
@@ -1116,9 +1370,11 @@ impl Inspector {
                             ctrl_y,
                             ctrl_w,
                             ctrl_h,
-                            &param.name,
+                            node_opt,
+                            name,
                             &v.iter().map(|x| format_float(*x)).collect::<Vec<_>>(),
                             is_ai_flash,
+                            can_edit,
                             s,
                         );
                     }
@@ -1131,9 +1387,11 @@ impl Inspector {
                             ctrl_y,
                             ctrl_w,
                             ctrl_h,
-                            &param.name,
+                            node_opt,
+                            name,
                             &v.iter().map(|x| format_float(*x)).collect::<Vec<_>>(),
                             is_ai_flash,
+                            can_edit,
                             s,
                         );
                     }
@@ -1146,9 +1404,11 @@ impl Inspector {
                             ctrl_y,
                             ctrl_w,
                             ctrl_h,
-                            &param.name,
+                            node_opt,
+                            name,
                             &v.iter().map(|x| format_float(*x)).collect::<Vec<_>>(),
                             is_ai_flash,
+                            can_edit,
                             s,
                         );
                     }
@@ -1161,9 +1421,11 @@ impl Inspector {
                             ctrl_y,
                             ctrl_w,
                             ctrl_h,
-                            &param.name,
+                            node_opt,
+                            name,
                             &v.iter().map(|x| x.to_string()).collect::<Vec<_>>(),
                             is_ai_flash,
+                            can_edit,
                             s,
                         );
                     }
@@ -1176,9 +1438,11 @@ impl Inspector {
                             ctrl_y,
                             ctrl_w,
                             ctrl_h,
-                            &param.name,
+                            node_opt,
+                            name,
                             &v.iter().map(|x| x.to_string()).collect::<Vec<_>>(),
                             is_ai_flash,
+                            can_edit,
                             s,
                         );
                     }
@@ -1191,9 +1455,11 @@ impl Inspector {
                             ctrl_y,
                             ctrl_w,
                             ctrl_h,
-                            &param.name,
+                            node_opt,
+                            name,
                             &v.iter().map(|x| x.to_string()).collect::<Vec<_>>(),
                             is_ai_flash,
+                            can_edit,
                             s,
                         );
                     }
@@ -1238,10 +1504,12 @@ impl Inspector {
         y: u32,
         w: u32,
         h: u32,
+        node: Option<&str>,
         name: &str,
         value_text: String,
         ratio: f32,
         ai_flash: bool,
+        can_edit: bool,
         s: u32,
     ) {
         let pal = self.theme.palette();
@@ -1256,7 +1524,7 @@ impl Inspector {
         let active = self
             .scrub
             .as_ref()
-            .is_some_and(|d| d.name == name && d.component.is_none());
+            .is_some_and(|d| d.node.as_deref() == node && d.name == name && d.component.is_none());
         let hovered = self.hover_pos.is_some_and(|(hx, hy)| rect.contains(hx, hy));
 
         hud::fill_rect_argb(panel, x, y, w, h, pal.track_bg);
@@ -1291,7 +1559,7 @@ impl Inspector {
         }
         let border = if active {
             pal.accent
-        } else if hovered {
+        } else if hovered && can_edit {
             pal.border_accent
         } else {
             pal.border_subtle
@@ -1299,13 +1567,20 @@ impl Inspector {
         hud::stroke_rect_argb(panel, x, y, w, h, s, border);
         let cols = (w.saturating_sub(8 * s) / char_w).max(4) as usize;
         hud::draw_text_argb(panel, &value_text, x + 4 * s, y + 2 * s, s, cols, pal.ivory);
-        self.layout.hits.push((
-            rect,
-            HitTarget::ParamScrub {
-                name: name.to_owned(),
-                component: None,
-            },
-        ));
+        if can_edit {
+            let target = match node {
+                Some(nid) => HitTarget::NodeParamScrub {
+                    node: nid.to_owned(),
+                    name: name.to_owned(),
+                    component: None,
+                },
+                None => HitTarget::ParamScrub {
+                    name: name.to_owned(),
+                    component: None,
+                },
+            };
+            self.layout.hits.push((rect, target));
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1318,9 +1593,11 @@ impl Inspector {
         y: u32,
         w: u32,
         h: u32,
+        node: Option<&str>,
         name: &str,
         values: &[String],
         ai_flash: bool,
+        can_edit: bool,
         s: u32,
     ) {
         let pal = self.theme.palette();
@@ -1337,17 +1614,16 @@ impl Inspector {
                 w: chip_w,
                 h,
             };
-            let active = self
-                .scrub
-                .as_ref()
-                .is_some_and(|d| d.name == name && d.component == Some(idx));
+            let active = self.scrub.as_ref().is_some_and(|d| {
+                d.node.as_deref() == node && d.name == name && d.component == Some(idx)
+            });
             let hovered = self.hover_pos.is_some_and(|(hx, hy)| rect.contains(hx, hy));
             hud::fill_rect_argb(panel, cx, y, chip_w, h, pal.track_bg);
             let border = if active {
                 pal.accent
             } else if ai_flash {
                 pal.ok
-            } else if hovered {
+            } else if hovered && can_edit {
                 pal.border_accent
             } else {
                 pal.border_subtle
@@ -1356,13 +1632,20 @@ impl Inspector {
             let label = format!("{}:{}", component_label(idx), val_str);
             let cols = (chip_w.saturating_sub(4 * s) / char_w).max(3) as usize;
             hud::draw_text_argb(panel, &label, cx + 2 * s, y + 2 * s, s, cols, pal.ivory);
-            self.layout.hits.push((
-                rect,
-                HitTarget::ParamScrub {
-                    name: name.to_owned(),
-                    component: Some(idx),
-                },
-            ));
+            if can_edit {
+                let target = match node {
+                    Some(nid) => HitTarget::NodeParamScrub {
+                        node: nid.to_owned(),
+                        name: name.to_owned(),
+                        component: Some(idx),
+                    },
+                    None => HitTarget::ParamScrub {
+                        name: name.to_owned(),
+                        component: Some(idx),
+                    },
+                };
+                self.layout.hits.push((rect, target));
+            }
         }
     }
     fn ensure_kernel_view(
@@ -1597,6 +1880,22 @@ fn resolve_selected_kernel(
                 let owner = scene_owner();
                 let body = format!("// Scene External Input\ninput {name};\n");
                 return (format!("scene input · {name}"), body, owner);
+            }
+            GraphNodeKind::Draft => {
+                let target = detail.kernel.as_deref().unwrap_or("?");
+                let ins: Vec<String> = detail
+                    .inputs
+                    .iter()
+                    .map(|(p, src, _)| format!("    {p} <- {src};"))
+                    .collect();
+                let body = format!(
+                    "// Uncommitted Canvas Draft Node\n\
+                     // Connect all required input sockets on the graph canvas to commit.\n\
+                     node {}: {target} {{\n{}\n}}\n",
+                    detail.id,
+                    ins.join("\n")
+                );
+                return (format!("draft · {target}"), body, scene_owner());
             }
             GraphNodeKind::Output => {
                 let name = detail.id.trim_start_matches("out:");

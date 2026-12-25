@@ -771,6 +771,89 @@ pub unsafe extern "C" fn entelechy_play_studio_wants_pointer_free(
     }) as c_int
 }
 
+/// Returns `1` when a Studio text entry box (Command Palette, Node Picker
+/// search, Studio Find bar, inline param edit, or `SESSION` console) currently
+/// holds focus so mobile/touch hosts can summon the OS virtual keyboard / IME.
+///
+/// # Safety
+/// `session` is NULL or a live session.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn entelechy_play_studio_wants_text_input(
+    session: *const EntelechySession,
+) -> c_int {
+    unsafe { enter(session) }.is_some_and(|s| s.studio.host.wants_text_input(s.play.replaying()))
+        as c_int
+}
+
+/// Returns `1` when the `GRAPH` canvas is actively open without a text input
+/// focused so browser hosts can reserve graph hotkeys (`Ctrl+D`/`A`/`Z`/`Y`/`C`/`V`)
+/// cleanly without triggering browser bookmarks or clipboard popups.
+///
+/// # Safety
+/// `session` is NULL or a live session.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn entelechy_play_studio_wants_graph_keys(
+    session: *const EntelechySession,
+) -> c_int {
+    unsafe { enter(session) }.is_some_and(|s| s.studio.host.wants_graph_keys(s.play.replaying()))
+        as c_int
+}
+
+/// Enables (`1`) or disables (`0`) touch-ergonomic Studio hit radii & gestures
+/// dynamically as pointer events arrive from fingers vs desktop mice.
+///
+/// # Safety
+/// `session` is NULL or a live session.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn entelechy_play_studio_set_touch(
+    session: *mut EntelechySession,
+    touch: c_int,
+) {
+    if let Some(mut s) = unsafe { enter(session) } {
+        s.studio.host.set_touch_mode(touch != 0);
+    }
+}
+
+/// Pans the active Studio `GRAPH` canvas by `(dx, dy)` physical canvas pixels
+/// (for two-finger touch panning). Returns `1` if consumed, `0` otherwise.
+///
+/// # Safety
+/// `session` is NULL or a live session.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn entelechy_play_studio_pan(
+    session: *mut EntelechySession,
+    dx: f32,
+    dy: f32,
+) -> c_int {
+    let Some(mut s) = (unsafe { enter(session) }) else {
+        return 0;
+    };
+    let suppressed = s.play.replaying();
+    let Held { play, studio, .. } = &mut *s;
+    studio.host.handle_pan(dx, dy, suppressed, play) as c_int
+}
+
+/// Smoothly zooms the active Studio `GRAPH` canvas around `(x, y)` physical
+/// canvas pixels by multiplicative `factor` (two-finger pinch or trackpad
+/// pinch-to-zoom). Returns `1` if consumed, `0` otherwise.
+///
+/// # Safety
+/// `session` is NULL or a live session.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn entelechy_play_studio_zoom(
+    session: *mut EntelechySession,
+    x: f32,
+    y: f32,
+    factor: f32,
+) -> c_int {
+    let Some(mut s) = (unsafe { enter(session) }) else {
+        return 0;
+    };
+    let suppressed = s.play.replaying();
+    let Held { play, studio, .. } = &mut *s;
+    studio.host.handle_zoom(x, y, factor, suppressed, play) as c_int
+}
+
 /// Returns the CSS cursor name requested by Studio (`"default"`, `"grab"`,
 /// `"grabbing"`, `"ew-resize"`, `"ns-resize"`, `"nwse-resize"`, `"crosshair"`).
 ///
@@ -1395,5 +1478,105 @@ mod tests {
         let sig = k1.sign(msg, ctx).expect("ML-DSA-65 sign");
         assert!(k1.public.verify(msg, ctx, &sig));
         assert!(!k2.public.verify(msg, ctx, &sig));
+    }
+
+    #[test]
+    fn studio_web_touch_pan_zoom_and_keyboard_focus_hooks_round_trip() {
+        let files = entelechy_files();
+        let path = CString::new("scene.esn").unwrap();
+        let src = unsafe { CStr::from_ptr(entelechy_play_empty_stage_source()) }.to_bytes();
+        assert_eq!(
+            unsafe { entelechy_files_put(files, path.as_ptr(), src.as_ptr(), src.len()) },
+            0
+        );
+        let cpu = CString::new("cpu").unwrap();
+        let sess = unsafe { entelechy_open_files(files, path.as_ptr(), cpu.as_ptr()) };
+        assert!(!sess.is_null());
+        unsafe { entelechy_files_free(files) };
+
+        assert_eq!(unsafe { entelechy_play_set_studio(sess, 1) }, 0);
+        assert_eq!(unsafe { entelechy_play_studio_wants_text_input(sess) }, 0);
+        assert_eq!(unsafe { entelechy_play_studio_wants_graph_keys(sess) }, 0);
+
+        // Open Studio drawer (defaults to `GRAPH` tab) -> graph keys claimed, text input still idle.
+        let f12 = CString::new("F12").unwrap();
+        assert_eq!(
+            unsafe {
+                entelechy_play_key_ext(
+                    sess,
+                    f12.as_ptr(),
+                    std::ptr::null(),
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    std::ptr::null(),
+                )
+            },
+            1
+        );
+        assert_eq!(
+            unsafe { entelechy_play_frame(sess, 800.0, 600.0, 1.0, 0.0) },
+            0
+        );
+        assert_eq!(unsafe { entelechy_play_studio_wants_graph_keys(sess) }, 1);
+        assert_eq!(unsafe { entelechy_play_studio_wants_text_input(sess) }, 0);
+
+        // Toggle touch mode & verify continuous two-finger pan / pinch-zoom return consumed (1).
+        unsafe { entelechy_play_studio_set_touch(sess, 1) };
+        assert_eq!(unsafe { entelechy_play_studio_pan(sess, 32.0, -16.0) }, 1);
+        assert_eq!(
+            unsafe { entelechy_play_studio_zoom(sess, 400.0, 480.0, 1.25) },
+            1
+        );
+
+        // Press Tab to open Node Picker -> `wants_text_input` flips to 1 (summons mobile keyboard!),
+        // and `wants_graph_keys` flips to 0 so typing goes to the search box.
+        let tab = CString::new("Tab").unwrap();
+        assert_eq!(
+            unsafe {
+                entelechy_play_key_ext(
+                    sess,
+                    tab.as_ptr(),
+                    std::ptr::null(),
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    std::ptr::null(),
+                )
+            },
+            1
+        );
+        assert_eq!(unsafe { entelechy_play_studio_wants_text_input(sess) }, 1);
+        assert_eq!(unsafe { entelechy_play_studio_wants_graph_keys(sess) }, 0);
+
+        // Press Escape -> Picker closes, `wants_text_input` returns to 0 (dismisses mobile keyboard).
+        let esc = CString::new("Escape").unwrap();
+        assert_eq!(
+            unsafe {
+                entelechy_play_key_ext(
+                    sess,
+                    esc.as_ptr(),
+                    std::ptr::null(),
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    std::ptr::null(),
+                )
+            },
+            1
+        );
+        assert_eq!(unsafe { entelechy_play_studio_wants_text_input(sess) }, 0);
+        assert_eq!(unsafe { entelechy_play_studio_wants_graph_keys(sess) }, 1);
+
+        unsafe { entelechy_close(sess) };
     }
 }

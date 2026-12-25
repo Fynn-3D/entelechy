@@ -281,6 +281,37 @@ impl StudioHost {
                     refresh_stage: false,
                 })
             }
+            InspectorAction::GraphEdited { summary, committed } => {
+                self.cmd.show_toast(summary.clone(), false);
+                if committed {
+                    let active_u = active_universe_name(session);
+                    self.inspector.push_protocol_event_in(
+                        "compose", "studio", "", true, summary, 0.0, active_u,
+                    );
+                    self.stage.invalidate_badges();
+                    if session.stage_is_active()
+                        || session.graph().is_some_and(|g| {
+                            g.nodes.len() > 1
+                                || g.nodes.first().is_some_and(|n| n.id.0.as_str() != "void")
+                        })
+                    {
+                        play.set_stage_card(None);
+                    }
+                }
+                play.wake();
+                Some(StudioEffect::Redraw {
+                    stop_audio: committed,
+                    refresh_stage: committed,
+                })
+            }
+            InspectorAction::GraphEditRejected(err) => {
+                self.cmd.show_toast(err, true);
+                play.wake();
+                Some(StudioEffect::Redraw {
+                    stop_audio: false,
+                    refresh_stage: false,
+                })
+            }
             InspectorAction::CancelAgent => {
                 Some(self.cancel_active_agent_work(None, false, session, play))
             }

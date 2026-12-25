@@ -32,6 +32,9 @@ pub(super) enum StudioIcon {
     LayoutFlow,
     LayoutSeed,
     // Graph & viewport tools
+    Plus,
+    Undo,
+    Redo,
     Labels,
     Groups,
     Fit,
@@ -51,6 +54,7 @@ pub(super) enum StudioIcon {
     UnfoldAll,
     OpenCapsule,
     Reset,
+    Promote,
     Bolt,
     Signal,
     Universe,
@@ -407,6 +411,15 @@ pub(super) fn draw_icon(
             px(panel, 2, 5, 3, 1);
             px(panel, 1, 4, 1, 1);
         }
+        StudioIcon::Promote => {
+            // Upward promotion arrow onto a scene-level bar.
+            px(panel, 3, 0, 1, 5);
+            px(panel, 2, 1, 1, 1);
+            px(panel, 4, 1, 1, 1);
+            px(panel, 1, 2, 1, 1);
+            px(panel, 5, 2, 1, 1);
+            px(panel, 1, 6, 5, 1);
+        }
         StudioIcon::Bolt => {
             // GPU performance hotspot lightning bolt.
             px(panel, 4, 0, 1, 1);
@@ -460,6 +473,27 @@ pub(super) fn draw_icon(
             px(panel, 1, 1, 5, 1);
             hud::stroke_rect_argb(panel, ix + s, iy + 2 * s, 5 * s, 5 * s, s, ink);
             px(panel, 3, 3, 1, 3);
+        }
+        StudioIcon::Plus => {
+            // Crisp add-node `+` cross.
+            px(panel, 3, 1, 1, 5);
+            px(panel, 1, 3, 5, 1);
+        }
+        StudioIcon::Undo => {
+            // Curved left-arrow undo glyph.
+            px(panel, 2, 1, 1, 1);
+            px(panel, 1, 2, 5, 1);
+            px(panel, 2, 3, 1, 1);
+            px(panel, 5, 3, 1, 2);
+            px(panel, 2, 5, 4, 1);
+        }
+        StudioIcon::Redo => {
+            // Curved right-arrow redo glyph.
+            px(panel, 4, 1, 1, 1);
+            px(panel, 1, 2, 5, 1);
+            px(panel, 4, 3, 1, 1);
+            px(panel, 1, 3, 1, 2);
+            px(panel, 1, 5, 4, 1);
         }
     }
 }

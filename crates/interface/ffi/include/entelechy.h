@@ -256,6 +256,22 @@ int entelechy_play_studio_active(const EntelechySession *session);
 /* Whether Studio (drawer, command palette, or Atom Pen) needs an unlocked
  * cursor so the host skips pointer-lock capture, 1 or 0. */
 int entelechy_play_studio_wants_pointer_free(const EntelechySession *session);
+/* Whether a Studio text box (Command Palette, Node Picker search, Find bar,
+ * inline param edit, or SESSION input) holds keyboard focus so mobile hosts
+ * can summon the OS virtual keyboard / IME, 1 or 0. */
+int entelechy_play_studio_wants_text_input(const EntelechySession *session);
+/* Whether the GRAPH canvas is active without a text box focused so browser
+ * hosts can claim graph shortcuts (Ctrl+D/A/Z/Y/C/V) cleanly, 1 or 0. */
+int entelechy_play_studio_wants_graph_keys(const EntelechySession *session);
+/* Enables (touch != 0) or disables (touch == 0) touch-ergonomic Studio hit
+ * radii and gestures dynamically as touch vs mouse pointers arrive. */
+void entelechy_play_studio_set_touch(EntelechySession *session, int touch);
+/* Pans the active Studio GRAPH canvas by (dx, dy) physical canvas pixels
+ * (for two-finger touch panning); returns 1 if consumed, 0 otherwise. */
+int entelechy_play_studio_pan(EntelechySession *session, float dx, float dy);
+/* Smoothly zooms the active Studio GRAPH canvas around (x, y) physical canvas
+ * pixels by multiplicative `factor` (pinch-to-zoom); returns 1 if consumed. */
+int entelechy_play_studio_zoom(EntelechySession *session, float x, float y, float factor);
 /* CSS cursor name requested by Studio ("default", "grab", "grabbing",
  * "ew-resize", "ns-resize", "nwse-resize", "crosshair"). */
 const char *entelechy_play_studio_cursor(const EntelechySession *session);

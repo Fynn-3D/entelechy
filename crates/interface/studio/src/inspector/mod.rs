@@ -88,6 +88,11 @@ pub struct Inspector {
     // Graph + Houdini Params / Kernel tab state
     graph: GraphCanvas,
     graph_drag: Option<GraphDrag>,
+    space_held: bool,
+    shift_held: bool,
+    ctrl_held: bool,
+    touch_mode: bool,
+    portrait_auto_folded: bool,
     last_preview_node: Option<String>,
     graph_pane_mode: GraphPaneMode,
     param_scroll: usize,
@@ -194,6 +199,11 @@ impl Default for Inspector {
             scroll_drag: None,
             graph: GraphCanvas::default(),
             graph_drag: None,
+            space_held: false,
+            shift_held: false,
+            ctrl_held: false,
+            touch_mode: false,
+            portrait_auto_folded: false,
             last_preview_node: None,
             graph_pane_mode: GraphPaneMode::Params,
             param_scroll: 0,
@@ -350,12 +360,76 @@ impl Inspector {
         self.scrub.is_some()
     }
 
+    /// Synchronizes modifier key states (`Shift`, `Ctrl/Cmd`) from the host shell.
+    pub fn set_modifiers(&mut self, shift: bool, ctrl_or_meta: bool) {
+        self.shift_held = shift;
+        self.ctrl_held = ctrl_or_meta;
+    }
+
+    /// Synchronizes `Space` pan-mode hold state for Blender/Pixel-Composer canvas panning.
+    pub fn set_space_held(&mut self, held: bool) {
+        if self.space_held != held {
+            self.space_held = held;
+            self.bump_canvas();
+        }
+    }
+
+    /// Enables or disables touch-ergonomic mode (wider finger hit targets,
+    /// single-finger empty-canvas pan, portrait-friendly drawer sizing).
+    pub fn set_touch_mode(&mut self, touch: bool) {
+        if self.touch_mode != touch {
+            self.touch_mode = touch;
+            self.graph.set_touch_mode(touch);
+            self.bump();
+        }
+    }
+
+    /// Whether touch-ergonomic mode is currently active.
+    pub fn is_touch_mode(&self) -> bool {
+        self.touch_mode
+    }
+
+    /// Pans the active `GRAPH` canvas by `(dx_px, dy_px)` physical pixels
+    /// (for two-finger touch panning without mutating node selection).
+    pub fn pan_graph_by(&mut self, dx_px: f64, dy_px: f64) -> bool {
+        if !self.open || self.tab != InspectorTab::Graph {
+            return false;
+        }
+        let s = self.layout.scale.max(1);
+        self.last_graph_wheel = clock_now();
+        self.graph.pan_by(dx_px, dy_px, s);
+        self.bump_canvas();
+        true
+    }
+
+    /// Smoothly zooms the active `GRAPH` canvas around physical window
+    /// coordinates `(px, py)` by multiplicative `factor` (two-finger pinch or
+    /// trackpad pinch-to-zoom).
+    pub fn zoom_graph_by(&mut self, px: f64, py: f64, factor: f32) -> bool {
+        if !self.open || self.tab != InspectorTab::Graph || !self.contains_point(px, py) {
+            return false;
+        }
+        let Some(bounds) = self.layout.bounds else {
+            return false;
+        };
+        let lx = (px - bounds.x as f64).max(0.0);
+        let ly = (py - bounds.y as f64).max(0.0);
+        self.last_graph_wheel = clock_now();
+        self.graph
+            .zoom_by_factor(lx, ly, factor, self.layout.scale.max(1));
+        self.bump_canvas();
+        true
+    }
+
     /// Whether a pure UI-geometry gesture is actively in flight (graph pan or
-    /// node drag, recent graph zoom wheel, panel drag/resize, splitter drag, or
-    /// scrollbar drag — explicitly excluding live parameter scrubs so scene
-    /// parameter edits always render live).
+    /// node drag, box selection, wire drag/cut, recent graph zoom wheel, panel
+    /// drag/resize, splitter drag, or scrollbar drag — explicitly excluding
+    /// live parameter scrubs so scene parameter edits always render live).
     pub fn is_ui_gesture_active(&self) -> bool {
         self.graph_drag.is_some()
+            || self.graph.wire_drag().is_some()
+            || self.graph.box_select().is_some()
+            || self.graph.wire_cut().is_some()
             || self.panel_drag.is_some()
             || self.panel_resize.is_some()
             || self.splitter_drag.is_some()
@@ -418,8 +492,10 @@ impl Inspector {
                 (0, 0, w, win_h)
             }
             InspectorDock::Bottom => {
-                let max_h = ((win_h as f32) * 0.72) as u32;
-                let default_h = ((win_h as f32) * 0.40).round() as u32;
+                let portrait_phone = win_w < 520 * s && win_h > win_w;
+                let max_h = ((win_h as f32) * if portrait_phone { 0.80 } else { 0.72 }) as u32;
+                let default_h =
+                    ((win_h as f32) * if portrait_phone { 0.54 } else { 0.40 }).round() as u32;
                 let desired = self
                     .bottom_h_logical
                     .map(|lh| (lh * s as f32).round() as u32)
@@ -606,11 +682,25 @@ impl Inspector {
                 ResizeEdge::BottomRight => InspectorCursor::ResizeNWSE,
             };
         }
+        if self.graph.wire_drag().is_some() || self.graph.wire_cut().is_some() {
+            return InspectorCursor::Crosshair;
+        }
         if self.panel_drag.is_some() || self.graph_drag.is_some() {
             return InspectorCursor::Grabbing;
         }
+        if self.graph.box_select().is_some() {
+            return InspectorCursor::Default;
+        }
         if !self.open {
             return InspectorCursor::Default;
+        }
+        if self.tab == InspectorTab::Graph {
+            if self.graph.picker().is_some() || self.graph.context_menu().is_some() {
+                return InspectorCursor::Default;
+            }
+            if self.graph.hovered_port().is_some() {
+                return InspectorCursor::Crosshair;
+            }
         }
         let Some((hx, hy)) = self.hover_pos else {
             return InspectorCursor::Default;
@@ -621,7 +711,14 @@ impl Inspector {
             Some(HitTarget::ResizeEdge(ResizeEdge::Top))
             | Some(HitTarget::PaneSplitter { wide: false, .. }) => InspectorCursor::ResizeNS,
             Some(HitTarget::ResizeEdge(ResizeEdge::BottomRight)) => InspectorCursor::ResizeNWSE,
-            Some(HitTarget::HeaderDrag | HitTarget::GraphCanvas) => InspectorCursor::Grab,
+            Some(HitTarget::HeaderDrag) => InspectorCursor::Grab,
+            Some(HitTarget::GraphCanvas) => {
+                if self.space_held || self.graph.hovered().is_some() {
+                    InspectorCursor::Grab
+                } else {
+                    InspectorCursor::Default
+                }
+            }
             _ => InspectorCursor::Default,
         }
     }
@@ -641,7 +738,11 @@ impl Inspector {
 
     /// Whether the Inspector currently owns keyboard focus.
     pub fn wants_keyboard(&self) -> bool {
-        self.open && (self.search_focused || self.cmd_focused || self.param_edit.is_some())
+        self.open
+            && (self.search_focused
+                || self.cmd_focused
+                || self.param_edit.is_some()
+                || (self.tab == InspectorTab::Graph && self.graph.picker().is_some()))
     }
 
     /// Whether the unified Studio Search bar (`Ctrl/Cmd+F`) is currently visible.
@@ -731,6 +832,9 @@ impl Inspector {
         self.scrub.is_some()
             || self.scroll_drag.is_some()
             || self.graph_drag.is_some()
+            || self.graph.wire_drag().is_some()
+            || self.graph.box_select().is_some()
+            || self.graph.wire_cut().is_some()
             || self.splitter_drag.is_some()
     }
 
@@ -852,7 +956,14 @@ impl Inspector {
 
     /// Releases keyboard focus back to the 3D scene while keeping the drawer open.
     pub fn blur_keyboard(&mut self) {
-        if self.search_focused || self.cmd_focused || self.param_edit.is_some() {
+        let closed_picker = self.graph.close_picker();
+        let closed_menu = self.graph.close_context_menu();
+        if self.search_focused
+            || self.cmd_focused
+            || self.param_edit.is_some()
+            || closed_picker
+            || closed_menu
+        {
             self.search_focused = false;
             self.cmd_focused = false;
             self.param_edit = None;
@@ -870,6 +981,13 @@ impl Inspector {
         changed |= self.panel_resize.take().is_some();
         changed |= self.splitter_drag.take().is_some();
         changed |= self.graph_drag.take().is_some();
+        changed |= self.graph.cancel_wire_drag();
+        changed |= self.graph.cancel_box_select();
+        changed |= self.graph.cancel_wire_cut();
+        let _ = self.graph.take_splice_target();
+        self.space_held = false;
+        self.shift_held = false;
+        self.ctrl_held = false;
         if changed {
             self.bump();
         }

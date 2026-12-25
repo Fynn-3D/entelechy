@@ -32,6 +32,68 @@ pub(super) fn current_param_value(session: &Session, name: &str) -> Option<Value
         .map(|p| p.default.clone())
 }
 
+/// Resolves the effective current value of a node-local Kernel parameter
+/// (explicit literal override in `.esn` shaped to the Kernel's declared param
+/// type, or the Kernel manifest default).
+pub(super) fn current_node_param_value(
+    session: &Session,
+    node_id: &str,
+    name: &str,
+) -> Option<Value> {
+    let graph = session.graph()?;
+    let node = graph.nodes.iter().find(|n| &*n.id.0 == node_id)?;
+    let default_val = session.runtime().kernel(&node.kernel).and_then(|kv| {
+        kv.manifest()
+            .params
+            .iter()
+            .find(|p| p.name == name)
+            .map(|p| p.default.clone())
+    });
+    if let Some(entelechy_graph::ParamValue::Literal(v)) = node.params.get(name) {
+        return Some(
+            default_val
+                .as_ref()
+                .and_then(|d| v.shaped_like(d))
+                .unwrap_or_else(|| v.clone()),
+        );
+    }
+    default_val
+}
+
+/// Parses a user-typed literal and coerces it into `template`'s value shape.
+pub(super) fn parse_value_like(raw: &str, template: &Value, name: &str) -> Result<Value, String> {
+    let s = raw.trim();
+    let parsed = if s.eq_ignore_ascii_case("true") {
+        Value::Bool(true)
+    } else if s.eq_ignore_ascii_case("false") {
+        Value::Bool(false)
+    } else if s.contains(',') {
+        let parts: Result<Vec<f32>, _> = s
+            .trim_matches(|c| c == '(' || c == ')' || c == '[' || c == ']')
+            .split(',')
+            .map(|p| p.trim().parse::<f32>())
+            .collect();
+        let nums = parts.map_err(|_| format!("invalid vector value `{raw}` for `{name}`"))?;
+        match nums.as_slice() {
+            [x, y] => Value::Vec2([*x, *y]),
+            [x, y, z] => Value::Vec3([*x, *y, *z]),
+            [x, y, z, w] => Value::Vec4([*x, *y, *z, *w]),
+            _ => return Err(format!("vector value `{raw}` must have 2, 3, or 4 values")),
+        }
+    } else if let Ok(i) = s.parse::<i32>()
+        && !s.contains('.')
+    {
+        Value::Int(i)
+    } else if let Ok(f) = s.parse::<f32>() {
+        Value::Float(f)
+    } else {
+        return Err(format!("cannot parse `{raw}` for `{name}`"));
+    };
+    parsed
+        .shaped_like(template)
+        .ok_or_else(|| format!("value `{raw}` does not match `{name}` type"))
+}
+
 pub(super) fn component_label(idx: usize) -> char {
     match idx {
         0 => 'x',

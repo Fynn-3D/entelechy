@@ -64,6 +64,52 @@ impl Inspector {
             return hint;
         }
 
+        if self.graph.wire_cut().is_some() {
+            let n = self.graph.wire_cut_intersections().len();
+            return FooterHint::active(
+                "KNIFE CUT",
+                format!("release right-button to cut {n} crossed wire(s) · esc cancel"),
+            );
+        }
+
+        if let Some(edge) = self.graph.splice_target() {
+            return FooterHint::active(
+                "SPLICE",
+                format!(
+                    "release to insert node into {}.{} -> {}.{}",
+                    edge.from_node, edge.from_port, edge.to_node, edge.to_port
+                ),
+            );
+        }
+
+        if self.graph.box_select().is_some() {
+            return FooterHint::active(
+                "BOX SELECT",
+                "drag across nodes to multi-select (hold Shift to add) · esc cancel",
+            );
+        }
+
+        if self.graph.picker().is_some() {
+            return FooterHint::active(
+                "ADD NODE",
+                "type to filter · up/dn pick · enter place · esc cancel",
+            );
+        }
+
+        if let Some(drag) = self.graph.wire_drag() {
+            let detail = match &drag.snap_target {
+                Some(t) => format!(
+                    "release to wire {}.{} -> {}.{} ({})",
+                    drag.anchor_node, drag.anchor_port, t.node_id, t.port, t.ty
+                ),
+                None => format!(
+                    "drag from {}.{} ({}) · drop on compatible socket or empty space to add node · esc cancel",
+                    drag.anchor_node, drag.anchor_port, drag.anchor_ty
+                ),
+            };
+            return FooterHint::active("WIRE", detail);
+        }
+
         if self.search_focused {
             return match self.tab {
                 InspectorTab::Capsule | InspectorTab::Graph => FooterHint::active(
@@ -86,15 +132,26 @@ impl Inspector {
                 "ctrl+f find · click v/> fold · wheel scroll · f12 hide",
             ),
             InspectorTab::Graph => {
-                if self.graph_params_collapsed {
+                let sel_n = self.graph.selected_set().len();
+                if sel_n > 1 {
+                    FooterHint::active(
+                        format!("{sel_n} SELECTED"),
+                        "drag move all · ctrl+d duplicate · ctrl+c/v copy · f focus · del delete",
+                    )
+                } else if self.touch_mode {
+                    FooterHint::idle(
+                        "TOUCH GRAPH",
+                        "drag pan · pinch zoom · hold menu · drag port wire · tap [+] add",
+                    )
+                } else if self.graph_params_collapsed {
                     FooterHint::idle(
                         "GRAPH",
-                        "ctrl+f find · click star inspect · mid-drag pan · wheel zoom",
+                        "drag box-select · mid/space pan · tab add · ctrl+d dup · ctrl+rdrag cut",
                     )
                 } else {
                     FooterHint::idle(
                         "GRAPH",
-                        "ctrl+f find · click inspect · dbl-click preview · mid-drag pan",
+                        "drag box-select · mid/space pan · tab add · ctrl+d dup · del bypass",
                     )
                 }
             }
@@ -297,8 +354,54 @@ impl Inspector {
             HitTarget::GraphFit => {
                 FooterHint::active("FIT VIEW", "center and frame entire graph · :graph fit")
             }
+            HitTarget::GraphAddNode => FooterHint::active(
+                "ADD NODE",
+                "browse Catalog Kernels & preset graphs to place on canvas · Tab / Shift+A",
+            ),
+            HitTarget::GraphUndo => FooterHint::active(
+                "UNDO",
+                self.graph
+                    .undo_summary()
+                    .map(|s| format!("undo {s} · Ctrl+Z"))
+                    .unwrap_or_else(|| "undo last graph edit · Ctrl+Z".to_owned()),
+            ),
+            HitTarget::GraphRedo => FooterHint::active(
+                "REDO",
+                self.graph
+                    .redo_summary()
+                    .map(|s| format!("redo {s} · Ctrl+Shift+Z"))
+                    .unwrap_or_else(|| "redo graph edit · Ctrl+Shift+Z".to_owned()),
+            ),
+            HitTarget::GraphDeleteSelected => FooterHint::active(
+                "DELETE",
+                "remove selected node (auto-bypasses matching upstream wire when possible) · Del",
+            ),
             HitTarget::GraphCanvas => {
-                if let Some(hov_id) = self.graph.hovered() {
+                if let Some(drag) = self.graph.wire_drag() {
+                    let msg = match &drag.snap_target {
+                        Some(t) => format!(
+                            "snap {}.{} -> {}.{} ({}) · release to connect",
+                            drag.anchor_node, drag.anchor_port, t.node_id, t.port, t.ty
+                        ),
+                        None => format!(
+                            "wiring {}.{} ({}) · drop on glowing socket or blank canvas to add node",
+                            drag.anchor_node, drag.anchor_port, drag.anchor_ty
+                        ),
+                    };
+                    FooterHint::active("WIRE", msg)
+                } else if let Some(hp) = self.graph.hovered_port() {
+                    let dir = match hp.direction {
+                        crate::graph_canvas::PortDirection::Input => "in",
+                        crate::graph_canvas::PortDirection::Output => "out",
+                    };
+                    FooterHint::active(
+                        format!("PORT · {}", hp.port.to_ascii_uppercase()),
+                        format!(
+                            "{}.{} [{dir} : {}] · drag to wire · right-click options",
+                            hp.node_id, hp.port, hp.ty
+                        ),
+                    )
+                } else if let Some(hov_id) = self.graph.hovered() {
                     if let Some(detail) =
                         self.graph
                             .inspect_node(session, hov_id, &info.stats.busiest_nodes)
@@ -308,21 +411,25 @@ impl Inspector {
                                 let k = detail.kernel.as_deref().unwrap_or("kernel");
                                 if let Some(ms) = detail.gpu_ms {
                                     format!(
-                                        "{k} ({ms:.2}ms) · click inspect · dbl-click pv · drag move"
+                                        "{k} ({ms:.2}ms) · click inspect · dbl-click pv · right-click menu · del remove"
                                     )
                                 } else {
-                                    format!("{k} · click inspect · dbl-click preview · drag move")
+                                    format!("{k} · click inspect · dbl-click preview · right-click menu · del remove")
                                 }
+                            }
+                            GraphNodeKind::Draft => {
+                                let k = detail.kernel.as_deref().unwrap_or("draft");
+                                format!("{k} · draft node · wire remaining inputs to activate · del remove")
                             }
                             GraphNodeKind::Subgraph => format!(
                                 "subgraph ({} nodes) · click inspect · dbl-click expand",
                                 detail.child_nodes.len()
                             ),
                             GraphNodeKind::Input => {
-                                "external input · click inspect connections · drag move".to_owned()
+                                "external input · drag socket to wire · click inspect".to_owned()
                             }
                             GraphNodeKind::Output => {
-                                "scene output · click inspect · dbl-click final view".to_owned()
+                                "scene output · drop output wire here to switch display · dbl-click final view".to_owned()
                             }
                         };
                         FooterHint::active(detail.id.to_ascii_uppercase(), meta)
@@ -332,10 +439,18 @@ impl Inspector {
                             "click inspect · dbl-click preview · drag move",
                         )
                     }
+                } else if let Some(he) = self.graph.hovered_edge() {
+                    FooterHint::active(
+                        "WIRE",
+                        format!(
+                            "{}.{} -> {}.{} · right-click disconnect",
+                            he.from_node, he.from_port, he.to_node, he.to_port
+                        ),
+                    )
                 } else {
                     FooterHint::active(
                         "CANVAS",
-                        "drag pan · wheel zoom · click node inspect · mid-drag pan anywhere",
+                        "left-drag box-select · mid/space-drag pan · tab/rclick add · ctrl+rdrag cut",
                     )
                 }
             }
@@ -449,6 +564,43 @@ impl Inspector {
                 FooterHint::active(
                     format!("{}{axis}", name.to_ascii_uppercase()),
                     "drag L/R to scrub (Shift = fine) · click to type value",
+                )
+            }
+            HitTarget::NodeParamToggleBool { node, name } => FooterHint::active(
+                format!(
+                    "{}.{}",
+                    node.to_ascii_uppercase(),
+                    name.to_ascii_uppercase()
+                ),
+                "click to toggle node literal boolean in .esn (Ctrl+Z undo)",
+            ),
+            HitTarget::NodeParamReset { node, name } => FooterHint::active(
+                "RESET LAW",
+                format!("remove `{node}.{name}` override and restore Kernel default"),
+            ),
+            HitTarget::NodeParamPromote { node, name, .. } => FooterHint::active(
+                "PROMOTE",
+                format!("promote `{node}.{name}` into a live scene param for 60 FPS scrubbing"),
+            ),
+            HitTarget::NodeParamScrub {
+                node,
+                name,
+                component,
+            } => {
+                let axis = match component {
+                    Some(0) => ".x",
+                    Some(1) => ".y",
+                    Some(2) => ".z",
+                    Some(_) => ".w",
+                    None => "",
+                };
+                FooterHint::active(
+                    format!(
+                        "{}.{}{axis}",
+                        node.to_ascii_uppercase(),
+                        name.to_ascii_uppercase()
+                    ),
+                    "drag L/R to edit node literal (commits on release) · click to type · click [^] to promote",
                 )
             }
             HitTarget::ParamEditBox => FooterHint::active(

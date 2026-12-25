@@ -4,7 +4,8 @@
 use entelechy_session::Session;
 
 use super::helpers::{
-    backspace_at, current_param_value, delete_at, ghost_suffix, insert_at, replace_component,
+    backspace_at, current_node_param_value, current_param_value, delete_at, ghost_suffix,
+    insert_at, parse_value_like, replace_component,
 };
 use super::{ConsoleLineKind, Inspector, InspectorAction, MAX_CMD_HISTORY};
 
@@ -155,6 +156,10 @@ impl Inspector {
     ) -> InspectorAction {
         if !self.wants_keyboard() {
             return InspectorAction::PassThrough;
+        }
+
+        if self.open && self.tab == super::InspectorTab::Graph && self.graph.picker().is_some() {
+            return self.handle_picker_key(key_name, text, shortcut, session, clipboard_text);
         }
 
         if shortcut && key_name.eq_ignore_ascii_case("f") {
@@ -455,6 +460,14 @@ impl Inspector {
 
     /// Inserts committed IME text into whichever Inspector input box is focused.
     pub fn insert_ime_text(&mut self, text: &str) -> bool {
+        if self.open
+            && self.tab == super::InspectorTab::Graph
+            && let Some(picker) = self.graph.picker_mut()
+        {
+            picker.insert_text(text);
+            self.bump_canvas();
+            return true;
+        }
         if self.open && self.search_focused {
             insert_at(&mut self.search_query, &mut self.search_cursor, text);
             self.search_match_idx = 0;
@@ -476,6 +489,227 @@ impl Inspector {
             return true;
         }
         false
+    }
+
+    fn handle_picker_key(
+        &mut self,
+        key_name: &str,
+        text: Option<&str>,
+        shortcut: bool,
+        session: &mut Session,
+        clipboard_text: Option<String>,
+    ) -> InspectorAction {
+        match key_name {
+            "Escape" => {
+                self.graph.close_picker();
+                self.bump();
+                InspectorAction::Consumed
+            }
+            "Enter" => {
+                let picked = self.graph.picker().and_then(|p| p.take_selected());
+                self.graph.close_picker();
+                if let Some((spec, world_pos, wire_ctx)) = picked {
+                    let out = self
+                        .graph
+                        .add_catalog_node(session, spec, world_pos, wire_ctx);
+                    self.finish_graph_edit(out)
+                } else {
+                    self.bump();
+                    InspectorAction::Consumed
+                }
+            }
+            "ArrowUp" => {
+                if let Some(p) = self.graph.picker_mut() {
+                    p.move_up();
+                    self.bump_canvas();
+                }
+                InspectorAction::Consumed
+            }
+            "ArrowDown" => {
+                if let Some(p) = self.graph.picker_mut() {
+                    p.move_down();
+                    self.bump_canvas();
+                }
+                InspectorAction::Consumed
+            }
+            "ArrowLeft" => {
+                if let Some(p) = self.graph.picker_mut() {
+                    p.move_left();
+                    self.bump_canvas();
+                }
+                InspectorAction::Consumed
+            }
+            "ArrowRight" => {
+                if let Some(p) = self.graph.picker_mut() {
+                    p.move_right();
+                    self.bump_canvas();
+                }
+                InspectorAction::Consumed
+            }
+            "Backspace" => {
+                if let Some(p) = self.graph.picker_mut() {
+                    p.backspace();
+                    self.bump_canvas();
+                }
+                InspectorAction::Consumed
+            }
+            "Delete" => {
+                if let Some(p) = self.graph.picker_mut() {
+                    p.delete();
+                    self.bump_canvas();
+                }
+                InspectorAction::Consumed
+            }
+            _ if shortcut && key_name.eq_ignore_ascii_case("v") => {
+                if let Some(clip) = clipboard_text
+                    && let Some(p) = self.graph.picker_mut()
+                {
+                    p.insert_text(&clip);
+                    self.bump_canvas();
+                }
+                InspectorAction::Consumed
+            }
+            _ if !shortcut => {
+                if let Some(t) = text
+                    && !t.is_empty()
+                    && let Some(p) = self.graph.picker_mut()
+                {
+                    p.insert_text(t);
+                    self.bump_canvas();
+                }
+                InspectorAction::Consumed
+            }
+            _ => InspectorAction::Consumed,
+        }
+    }
+
+    /// Handles direct `GRAPH` tab editing shortcuts while no text box is focused
+    /// (`Tab` / `Shift+A` add node, `Ctrl+A` select all, `Ctrl+D` duplicate,
+    /// `Ctrl+C`/`Ctrl+V` copy/paste, `Delete`/`Backspace` delete selected,
+    /// `F` focus selection, `Shift+R` reset layout, `Ctrl+Z`/`Ctrl+Shift+Z`/`Ctrl+Y`
+    /// undo/redo, `Esc` cancel active drag/menu/selection).
+    pub fn on_graph_shortcut(
+        &mut self,
+        key_name: &str,
+        shift: bool,
+        shortcut: bool,
+        session: &mut Session,
+    ) -> Option<InspectorAction> {
+        if !self.open || self.tab != super::InspectorTab::Graph {
+            return None;
+        }
+        match key_name {
+            "Escape" => {
+                let cancelled = self.graph.cancel_wire_drag()
+                    | self.graph.cancel_box_select()
+                    | self.graph.cancel_wire_cut()
+                    | self.graph.close_context_menu();
+                if cancelled {
+                    let _ = self.graph.take_splice_target();
+                    self.bump();
+                    return Some(InspectorAction::Consumed);
+                }
+                if !self.graph.selected_set().is_empty() || self.graph.selected().is_some() {
+                    self.graph.select(None);
+                    self.param_scroll = 0;
+                    self.kernel_scroll = 0;
+                    self.bump();
+                    return Some(InspectorAction::Consumed);
+                }
+                None
+            }
+            "Tab" if !shortcut => {
+                self.open_graph_picker_at_hover(session);
+                Some(InspectorAction::Consumed)
+            }
+            _ if shift && !shortcut && key_name.eq_ignore_ascii_case("a") => {
+                self.open_graph_picker_at_hover(session);
+                Some(InspectorAction::Consumed)
+            }
+            _ if shortcut && key_name.eq_ignore_ascii_case("a") => {
+                self.graph.select_all();
+                self.bump();
+                Some(InspectorAction::Consumed)
+            }
+            _ if shortcut && key_name.eq_ignore_ascii_case("c") => {
+                let out = self.graph.copy_selected(session);
+                Some(self.finish_graph_edit(out))
+            }
+            _ if shortcut && key_name.eq_ignore_ascii_case("v") => {
+                let anchor = self.hover_graph_world_pos();
+                let out = self.graph.paste_clipboard(session, anchor);
+                Some(self.finish_graph_edit(out))
+            }
+            _ if shortcut && key_name.eq_ignore_ascii_case("d") => {
+                let out = self.graph.duplicate_selected(session);
+                Some(self.finish_graph_edit(out))
+            }
+            "Delete" | "Backspace" if !shortcut => {
+                if self.graph.selected().is_none() && self.graph.selected_set().is_empty() {
+                    return None;
+                }
+                let out = self.graph.delete_selected(session);
+                Some(self.finish_graph_edit(out))
+            }
+            _ if !shortcut && !shift && key_name.eq_ignore_ascii_case("f") => {
+                self.graph.focus_selection();
+                self.bump_canvas();
+                Some(InspectorAction::Consumed)
+            }
+            _ if shift && !shortcut && key_name.eq_ignore_ascii_case("r") => {
+                self.graph.reset_layout();
+                self.bump();
+                Some(InspectorAction::Consumed)
+            }
+            _ if shortcut && key_name.eq_ignore_ascii_case("z") => {
+                let out = if shift {
+                    self.graph.redo(session)
+                } else {
+                    self.graph.undo(session)
+                };
+                Some(self.finish_graph_edit(out))
+            }
+            _ if shortcut && key_name.eq_ignore_ascii_case("y") => {
+                let out = self.graph.redo(session);
+                Some(self.finish_graph_edit(out))
+            }
+            _ => None,
+        }
+    }
+
+    fn hover_graph_world_pos(&self) -> Option<(f32, f32)> {
+        let (bounds, (hx, hy)) = (self.layout.bounds?, self.hover_pos?);
+        if !matches!(
+            self.layout.hit_test(hx, hy),
+            Some(super::HitTarget::GraphCanvas)
+        ) {
+            return None;
+        }
+        let lx = hx.saturating_sub(bounds.x);
+        let ly = hy.saturating_sub(bounds.y);
+        let s = self.layout.scale.max(1);
+        Some(self.graph.screen_to_world(lx as f64, ly as f64, s))
+    }
+
+    fn open_graph_picker_at_hover(&mut self, session: &Session) {
+        if let (Some(bounds), Some((hx, hy))) = (self.layout.bounds, self.hover_pos)
+            && matches!(
+                self.layout.hit_test(hx, hy),
+                Some(super::HitTarget::GraphCanvas)
+            )
+        {
+            let lx = hx.saturating_sub(bounds.x);
+            let ly = hy.saturating_sub(bounds.y);
+            let s = self.layout.scale.max(1);
+            if let Some((cx, cy)) = self.graph.panel_to_canvas(lx, ly) {
+                let world_pos = self.graph.screen_to_world(lx as f64, ly as f64, s);
+                self.graph.open_picker(session, cx, cy, world_pos, None);
+                self.bump();
+                return;
+            }
+        }
+        self.graph.open_picker_centered(session);
+        self.bump();
     }
 
     fn handle_search_key(
@@ -589,27 +823,48 @@ impl Inspector {
             }
             "Enter" => {
                 let raw = edit.input.trim();
-                let next_val = if let Some(comp) = edit.component {
-                    current_param_value(session, &edit.name)
-                        .and_then(|cur| replace_component(&cur, comp, raw))
-                } else {
-                    crate::cmd::parse_param_value(session, &edit.name, raw).ok()
-                };
-                if let Some(val) = next_val
-                    && session.set_param(&edit.name, val.clone()).is_ok()
-                {
-                    self.bump();
-                    InspectorAction::ParamChanged {
-                        name: edit.name,
-                        value: val,
+                if let Some(node_id) = edit.node {
+                    let next_val = current_node_param_value(session, &node_id, &edit.name)
+                        .and_then(|cur| match edit.component {
+                            Some(comp) => replace_component(&cur, comp, raw),
+                            None => parse_value_like(raw, &cur, &edit.name).ok(),
+                        });
+                    if let Some(val) = next_val {
+                        let out = self
+                            .graph
+                            .set_node_literal_param(session, &node_id, &edit.name, val);
+                        self.finish_graph_edit(out)
+                    } else {
+                        self.push_console_line(
+                            ConsoleLineKind::Err,
+                            format!("invalid value `{raw}` for `{node_id}.{}`", edit.name),
+                        );
+                        self.bump();
+                        InspectorAction::Consumed
                     }
                 } else {
-                    self.push_console_line(
-                        ConsoleLineKind::Err,
-                        format!("invalid value `{raw}` for param `{}`", edit.name),
-                    );
-                    self.bump();
-                    InspectorAction::Consumed
+                    let next_val = if let Some(comp) = edit.component {
+                        current_param_value(session, &edit.name)
+                            .and_then(|cur| replace_component(&cur, comp, raw))
+                    } else {
+                        crate::cmd::parse_param_value(session, &edit.name, raw).ok()
+                    };
+                    if let Some(val) = next_val
+                        && session.set_param(&edit.name, val.clone()).is_ok()
+                    {
+                        self.bump();
+                        InspectorAction::ParamChanged {
+                            name: edit.name,
+                            value: val,
+                        }
+                    } else {
+                        self.push_console_line(
+                            ConsoleLineKind::Err,
+                            format!("invalid value `{raw}` for param `{}`", edit.name),
+                        );
+                        self.bump();
+                        InspectorAction::Consumed
+                    }
                 }
             }
             "Backspace" => {

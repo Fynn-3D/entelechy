@@ -8,7 +8,14 @@ use entelechy_kernel::clock::now as clock_now;
 use entelechy_kernel::Value;
 use entelechy_session::Session;
 
-use super::helpers::{current_param_value, format_edit_value, nudge_value, scrub_value};
+use crate::graph_canvas::{
+    ContextMenuAction, ContextMenuItem, GraphContextMenu, GraphEditOutcome, GraphNodeKind,
+    PickerClick, PortDirection, WireSpawnContext,
+};
+
+use super::helpers::{
+    current_node_param_value, current_param_value, format_edit_value, nudge_value, scrub_value,
+};
 use super::{
     GraphDrag, GraphPaneMode, HitTarget, Inspector, InspectorAction, InspectorDock,
     InspectorMouseButton, InspectorTab, PanelDrag, PanelResize, ParamInlineEdit, ProtocolStatus,
@@ -27,6 +34,7 @@ impl Inspector {
     ) -> InspectorAction {
         let ux = px.max(0.0) as u32;
         let uy = py.max(0.0) as u32;
+        self.shift_held = shift;
 
         if let Some(mut sp) = self.splitter_drag {
             let s = self.layout.scale.max(1) as f64;
@@ -120,6 +128,37 @@ impl Inspector {
             return InspectorAction::Consumed;
         }
 
+        if self.graph.wire_drag().is_some() {
+            if let Some(bounds) = self.layout.bounds {
+                let lx = (px - bounds.x as f64).max(0.0);
+                let ly = (py - bounds.y as f64).max(0.0);
+                self.graph
+                    .update_wire_drag(lx, ly, self.layout.scale.max(1));
+                self.bump_canvas();
+            }
+            return InspectorAction::Consumed;
+        }
+
+        if self.graph.box_select().is_some() {
+            if let Some(bounds) = self.layout.bounds {
+                let lx = (px - bounds.x as f64).max(0.0);
+                let ly = (py - bounds.y as f64).max(0.0);
+                self.graph.update_box_select(lx, ly);
+                self.bump_canvas();
+            }
+            return InspectorAction::Consumed;
+        }
+
+        if self.graph.wire_cut().is_some() {
+            if let Some(bounds) = self.layout.bounds {
+                let lx = (px - bounds.x as f64).max(0.0);
+                let ly = (py - bounds.y as f64).max(0.0);
+                self.graph.update_wire_cut(lx, ly);
+                self.bump_canvas();
+            }
+            return InspectorAction::Consumed;
+        }
+
         if let Some(mut drag) = self.graph_drag.take() {
             let s = self.layout.scale.max(1);
             if !drag.moved {
@@ -132,7 +171,12 @@ impl Inspector {
                 let dx = px - drag.last_px;
                 let dy = py - drag.last_py;
                 if let Some(id) = &drag.node_id {
-                    self.graph.drag_node_by(id, dx, dy, s);
+                    self.graph.drag_nodes_by(id, dx, dy, s);
+                    if self.graph.selected_set().len() <= 1 || !self.graph.is_selected(id) {
+                        self.graph.update_splice_target(id);
+                    } else {
+                        let _ = self.graph.take_splice_target();
+                    }
                 } else {
                     self.graph.pan_by(dx, dy, s);
                 }
@@ -158,12 +202,20 @@ impl Inspector {
             let action = if drag.moved {
                 if let Some(next_val) =
                     scrub_value(&drag.start_value, drag.component, dx_logical, shift)
-                    && session.set_param(&drag.name, next_val.clone()).is_ok()
                 {
-                    self.bump();
-                    InspectorAction::ParamChanged {
-                        name: drag.name.clone(),
-                        value: next_val,
+                    drag.current_value = next_val.clone();
+                    if drag.node.is_some() {
+                        // Preview smoothly at 60 FPS; commit once atomically into `.esn` on release.
+                        self.bump();
+                        InspectorAction::Consumed
+                    } else if session.set_param(&drag.name, next_val.clone()).is_ok() {
+                        self.bump();
+                        InspectorAction::ParamChanged {
+                            name: drag.name.clone(),
+                            value: next_val,
+                        }
+                    } else {
+                        InspectorAction::Consumed
                     }
                 } else {
                     InspectorAction::Consumed
@@ -179,16 +231,48 @@ impl Inspector {
         let next_hover = inside.then_some((ux, uy));
         let mut graph_hover_changed = false;
         if self.open && self.tab == InspectorTab::Graph {
-            let hit_node = if let (Some(bounds), Some((hx, hy))) = (self.layout.bounds, next_hover)
+            if let (Some(bounds), Some((hx, hy))) = (self.layout.bounds, next_hover)
+                && let Some((cx, cy)) = self
+                    .graph
+                    .panel_to_canvas(hx.saturating_sub(bounds.x), hy.saturating_sub(bounds.y))
+            {
+                if let Some(picker) = self.graph.picker_mut() {
+                    if picker.on_hover(cx, cy) {
+                        self.bump_canvas();
+                    }
+                    self.hover_pos = next_hover;
+                    return InspectorAction::Consumed;
+                }
+                if let Some(menu) = self.graph.context_menu_mut() {
+                    if menu.on_hover(cx, cy) {
+                        self.bump_canvas();
+                    }
+                    self.hover_pos = next_hover;
+                    return InspectorAction::Consumed;
+                }
+            }
+
+            let (hit_port, hit_node, hit_edge) = if let (Some(bounds), Some((hx, hy))) =
+                (self.layout.bounds, next_hover)
                 && matches!(self.layout.hit_test(hx, hy), Some(HitTarget::GraphCanvas))
             {
                 let lx = hx.saturating_sub(bounds.x);
                 let ly = hy.saturating_sub(bounds.y);
-                self.graph.hit_test_node(lx, ly).map(|h| h.id.clone())
+                let s = self.layout.scale.max(1);
+                if let Some(port) = self.graph.hit_test_port(lx, ly, s).cloned() {
+                    (Some(port), None, None)
+                } else if let Some(node) = self.graph.hit_test_node(lx, ly) {
+                    (None, Some(node.id.clone()), None)
+                } else {
+                    let edge = self.graph.hit_test_edge(lx, ly, s).cloned();
+                    (None, None, edge)
+                }
             } else {
-                None
+                (None, None, None)
             };
-            graph_hover_changed = self.graph.set_hovered(hit_node);
+            graph_hover_changed |= self.graph.set_hovered_port(hit_port);
+            graph_hover_changed |= self.graph.set_hovered(hit_node);
+            graph_hover_changed |= self.graph.set_hovered_edge(hit_edge);
         }
         if next_hover != self.hover_pos || graph_hover_changed {
             let prev_target = self
@@ -228,10 +312,88 @@ impl Inspector {
     ) -> InspectorAction {
         let is_left = button == InspectorMouseButton::Left;
         let is_middle = button == InspectorMouseButton::Middle;
+        let is_right = button == InspectorMouseButton::Right;
 
         if !pressed {
-            // Release of Middle-Mouse canvas pan: end pan cleanly with no selection side effect.
-            if is_middle && self.graph_drag.as_ref().is_some_and(|d| d.middle_pan) {
+            if is_left && let Some(drag) = self.graph.take_wire_drag() {
+                if let Some(target) = drag.snap_target {
+                    let outcome = match drag.anchor_dir {
+                        PortDirection::Output => self.graph.connect_ports(
+                            session,
+                            &drag.anchor_node,
+                            &drag.anchor_port,
+                            &target.node_id,
+                            &target.port,
+                        ),
+                        PortDirection::Input => self.graph.connect_ports(
+                            session,
+                            &target.node_id,
+                            &target.port,
+                            &drag.anchor_node,
+                            &drag.anchor_port,
+                        ),
+                    };
+                    return self.finish_graph_edit(outcome);
+                }
+                let s = self.layout.scale.max(1);
+                let dist = (drag.cursor_cx - drag.start_cx).hypot(drag.cursor_cy - drag.start_cy);
+                if dist >= 10.0 * s as f32
+                    && let Some(bounds) = self.layout.bounds
+                {
+                    let lx = (px - bounds.x as f64).max(0.0);
+                    let ly = (py - bounds.y as f64).max(0.0);
+                    let world_pos = self.graph.screen_to_world(lx, ly, s);
+                    let (cx, cy) = self.graph.panel_to_canvas(lx as u32, ly as u32).unwrap_or((
+                        drag.cursor_cx.max(0.0) as u32,
+                        drag.cursor_cy.max(0.0) as u32,
+                    ));
+                    let ctx = WireSpawnContext {
+                        anchor_node: drag.anchor_node,
+                        anchor_port: drag.anchor_port,
+                        anchor_ty: drag.anchor_ty,
+                        anchor_norm_ty: drag.anchor_norm_ty,
+                        anchor_dir: drag.anchor_dir,
+                        anchor_is_draft: drag.anchor_is_draft,
+                    };
+                    self.graph
+                        .open_picker(session, cx, cy, world_pos, Some(ctx));
+                    self.bump();
+                    return InspectorAction::Consumed;
+                }
+                self.graph.select(Some(drag.anchor_node));
+                self.param_scroll = 0;
+                self.kernel_scroll = 0;
+                self.bump();
+                return InspectorAction::Consumed;
+            }
+            if is_right && self.graph.wire_cut().is_some() {
+                if let Some(outcome) = self.graph.finish_wire_cut(session) {
+                    return self.finish_graph_edit(outcome);
+                }
+                self.bump_canvas();
+                return InspectorAction::Consumed;
+            }
+            if is_left && let Some(bs) = self.graph.box_select() {
+                let s = self.layout.scale.max(1) as f32;
+                let dist = (bs.cur_cx - bs.start_cx).hypot(bs.cur_cy - bs.start_cy);
+                if dist < 4.0 * s {
+                    self.graph.cancel_box_select();
+                    if !bs.additive {
+                        self.graph.clear_click_history();
+                        self.graph.select(None);
+                        self.param_scroll = 0;
+                        self.kernel_scroll = 0;
+                    }
+                } else {
+                    self.graph.finish_box_select();
+                    self.param_scroll = 0;
+                    self.kernel_scroll = 0;
+                }
+                self.bump();
+                return InspectorAction::Consumed;
+            }
+            // Release of Middle-Mouse or Space+Left canvas pan: end pan cleanly with no selection side effect.
+            if (is_middle || is_left) && self.graph_drag.as_ref().is_some_and(|d| d.middle_pan) {
                 self.graph_drag = None;
                 self.bump_canvas();
                 return InspectorAction::Consumed;
@@ -299,43 +461,51 @@ impl Inspector {
                 && self.graph_drag.as_ref().is_some_and(|d| !d.middle_pan)
                 && let Some(drag) = self.graph_drag.take()
             {
+                let splice_edge = self.graph.take_splice_target();
                 if !drag.moved {
                     match drag.node_id {
                         Some(id) => {
-                            let is_double = self.graph.record_click(&id);
-                            if let Some(pfx) = id.strip_prefix("grp:") {
-                                if is_double {
-                                    self.graph.expand_group(pfx);
-                                } else {
-                                    self.graph.select(Some(id));
-                                }
-                                self.param_scroll = 0;
-                                self.kernel_scroll = 0;
-                            } else if id.starts_with("out:") {
-                                self.graph.select(Some(id));
-                                self.param_scroll = 0;
-                                self.kernel_scroll = 0;
-                                if is_double {
-                                    self.bump();
-                                    return InspectorAction::SelectPreviewNode(None);
-                                }
-                            } else if id.starts_with("in:") {
-                                self.graph.select(Some(id));
+                            if self.shift_held {
+                                self.graph.toggle_select(id);
                                 self.param_scroll = 0;
                                 self.kernel_scroll = 0;
                             } else {
-                                self.graph.select(Some(id.clone()));
-                                self.param_scroll = 0;
-                                self.kernel_scroll = 0;
-                                if is_double {
-                                    let next_pv =
-                                        if self.last_preview_node.as_deref() == Some(id.as_str()) {
+                                let is_double = self.graph.record_click(&id);
+                                if let Some(pfx) = id.strip_prefix("grp:") {
+                                    if is_double {
+                                        self.graph.expand_group(pfx);
+                                    } else {
+                                        self.graph.select(Some(id));
+                                    }
+                                    self.param_scroll = 0;
+                                    self.kernel_scroll = 0;
+                                } else if id.starts_with("out:") {
+                                    self.graph.select(Some(id));
+                                    self.param_scroll = 0;
+                                    self.kernel_scroll = 0;
+                                    if is_double {
+                                        self.bump();
+                                        return InspectorAction::SelectPreviewNode(None);
+                                    }
+                                } else if id.starts_with("in:") {
+                                    self.graph.select(Some(id));
+                                    self.param_scroll = 0;
+                                    self.kernel_scroll = 0;
+                                } else {
+                                    self.graph.select(Some(id.clone()));
+                                    self.param_scroll = 0;
+                                    self.kernel_scroll = 0;
+                                    if is_double {
+                                        let next_pv = if self.last_preview_node.as_deref()
+                                            == Some(id.as_str())
+                                        {
                                             None
                                         } else {
                                             Some(id)
                                         };
-                                    self.bump();
-                                    return InspectorAction::SelectPreviewNode(next_pv);
+                                        self.bump();
+                                        return InspectorAction::SelectPreviewNode(next_pv);
+                                    }
                                 }
                             }
                         }
@@ -347,6 +517,9 @@ impl Inspector {
                         }
                     }
                     self.bump();
+                } else if let (Some(id), Some(edge)) = (drag.node_id, splice_edge) {
+                    let out = self.graph.splice_node_onto_edge(session, &id, &edge);
+                    return self.finish_graph_edit(out);
                 } else {
                     self.bump_canvas();
                 }
@@ -358,17 +531,32 @@ impl Inspector {
             }
             if is_left && let Some(drag) = self.scrub.take() {
                 if !drag.moved {
-                    let cur = current_param_value(session, &drag.name)
-                        .unwrap_or_else(|| drag.start_value.clone());
+                    let cur = match &drag.node {
+                        Some(nid) => current_node_param_value(session, nid, &drag.name)
+                            .unwrap_or_else(|| drag.start_value.clone()),
+                        None => current_param_value(session, &drag.name)
+                            .unwrap_or_else(|| drag.start_value.clone()),
+                    };
                     let text = format_edit_value(&cur, drag.component);
                     let cursor = text.chars().count();
                     self.param_edit = Some(ParamInlineEdit {
+                        node: drag.node,
                         name: drag.name,
                         component: drag.component,
                         input: text,
                         cursor,
                     });
                     self.cmd_focused = false;
+                } else if let Some(nid) = drag.node
+                    && drag.current_value != drag.start_value
+                {
+                    let out = self.graph.set_node_literal_param(
+                        session,
+                        &nid,
+                        &drag.name,
+                        drag.current_value,
+                    );
+                    return self.finish_graph_edit(out);
                 }
                 self.bump();
                 return InspectorAction::Consumed;
@@ -408,8 +596,285 @@ impl Inspector {
             return InspectorAction::Consumed;
         }
 
+        if is_right {
+            if self.graph.cancel_wire_drag() || self.graph.cancel_box_select() {
+                self.bump_canvas();
+                return InspectorAction::Consumed;
+            }
+            if self.open
+                && self.tab == InspectorTab::Graph
+                && matches!(self.layout.hit_test(ux, uy), Some(HitTarget::GraphCanvas))
+                && let Some(bounds) = self.layout.bounds
+            {
+                let lx = ux.saturating_sub(bounds.x);
+                let ly = uy.saturating_sub(bounds.y);
+                if self.ctrl_held {
+                    self.graph.begin_wire_cut(lx as f64, ly as f64);
+                    self.bump_canvas();
+                    return InspectorAction::Consumed;
+                }
+                self.graph.close_picker();
+                self.graph.close_context_menu();
+                let s = self.layout.scale.max(1);
+                let world_pos = self.graph.screen_to_world(lx as f64, ly as f64, s);
+                if let Some((cx, cy)) = self.graph.panel_to_canvas(lx, ly) {
+                    if let Some(port) = self.graph.hit_test_port(lx, ly, s).cloned() {
+                        let mut items = Vec::new();
+                        match port.direction {
+                            PortDirection::Input => {
+                                if port.bound {
+                                    items.push(ContextMenuItem {
+                                        label: format!("disconnect {}", port.port),
+                                        accent: true,
+                                        action: ContextMenuAction::DisconnectInput {
+                                            node: port.node_id.clone(),
+                                            port: port.port.clone(),
+                                        },
+                                    });
+                                }
+                            }
+                            PortDirection::Output => {
+                                if !port.is_draft && !port.node_id.starts_with("out:") {
+                                    items.push(ContextMenuItem {
+                                        label: "set as primary output".to_owned(),
+                                        accent: false,
+                                        action: ContextMenuAction::SetAsOutput {
+                                            node: port.node_id.clone(),
+                                            port: port.port.clone(),
+                                        },
+                                    });
+                                }
+                            }
+                        }
+                        if !port.is_draft
+                            && !port.node_id.starts_with("in:")
+                            && !port.node_id.starts_with("out:")
+                        {
+                            items.push(ContextMenuItem {
+                                label: "inspect kernel".to_owned(),
+                                accent: false,
+                                action: ContextMenuAction::InspectKernel(port.node_id.clone()),
+                            });
+                        }
+                        if items.is_empty() {
+                            self.graph.open_picker(session, cx, cy, world_pos, None);
+                        } else {
+                            self.graph.open_context_menu(GraphContextMenu::new(
+                                cx,
+                                cy,
+                                format!("{}.{} : {}", port.node_id, port.port, port.ty),
+                                items,
+                            ));
+                        }
+                        self.bump();
+                        return InspectorAction::Consumed;
+                    }
+                    if let Some(node_hit) = self.graph.hit_test_node(lx, ly).cloned() {
+                        if !self.graph.is_selected(&node_hit.id) {
+                            self.graph.select(Some(node_hit.id.clone()));
+                        }
+                        let multi_count = self.graph.selected_set().len();
+                        let mut items = Vec::new();
+                        match node_hit.kind {
+                            GraphNodeKind::Node => {
+                                let is_pv =
+                                    self.last_preview_node.as_deref() == Some(node_hit.id.as_str());
+                                items.push(ContextMenuItem {
+                                    label: if is_pv {
+                                        "stop preview".to_owned()
+                                    } else {
+                                        "preview node output".to_owned()
+                                    },
+                                    accent: false,
+                                    action: ContextMenuAction::PreviewNode(if is_pv {
+                                        None
+                                    } else {
+                                        Some(node_hit.id.clone())
+                                    }),
+                                });
+                                if let Some(out_port) = self.graph.primary_output_port(&node_hit.id)
+                                {
+                                    items.push(ContextMenuItem {
+                                        label: "set as primary output".to_owned(),
+                                        accent: false,
+                                        action: ContextMenuAction::SetAsOutput {
+                                            node: node_hit.id.clone(),
+                                            port: out_port,
+                                        },
+                                    });
+                                }
+                                items.push(ContextMenuItem {
+                                    label: "inspect kernel".to_owned(),
+                                    accent: false,
+                                    action: ContextMenuAction::InspectKernel(node_hit.id.clone()),
+                                });
+                                if !node_hit.id.contains('.') {
+                                    items.push(ContextMenuItem {
+                                        label: if multi_count > 1 {
+                                            format!("duplicate {multi_count} nodes (ctrl+d)")
+                                        } else {
+                                            "duplicate node (ctrl+d)".to_owned()
+                                        },
+                                        accent: false,
+                                        action: ContextMenuAction::DuplicateSelected,
+                                    });
+                                    items.push(ContextMenuItem {
+                                        label: if multi_count > 1 {
+                                            format!("delete {multi_count} selected")
+                                        } else {
+                                            "delete node (bypass)".to_owned()
+                                        },
+                                        accent: true,
+                                        action: if multi_count > 1 {
+                                            ContextMenuAction::DeleteSelected
+                                        } else {
+                                            ContextMenuAction::DeleteNode(node_hit.id.clone())
+                                        },
+                                    });
+                                }
+                            }
+                            GraphNodeKind::Draft => {
+                                items.push(ContextMenuItem {
+                                    label: "duplicate draft (ctrl+d)".to_owned(),
+                                    accent: false,
+                                    action: ContextMenuAction::DuplicateSelected,
+                                });
+                                items.push(ContextMenuItem {
+                                    label: if multi_count > 1 {
+                                        format!("delete {multi_count} selected")
+                                    } else {
+                                        "delete draft".to_owned()
+                                    },
+                                    accent: true,
+                                    action: if multi_count > 1 {
+                                        ContextMenuAction::DeleteSelected
+                                    } else {
+                                        ContextMenuAction::DeleteNode(node_hit.id.clone())
+                                    },
+                                });
+                            }
+                            GraphNodeKind::Subgraph => {
+                                if let Some(pfx) = node_hit.id.strip_prefix("grp:") {
+                                    items.push(ContextMenuItem {
+                                        label: format!("expand {pfx}.*"),
+                                        accent: false,
+                                        action: ContextMenuAction::ExpandGroup(pfx.to_owned()),
+                                    });
+                                }
+                            }
+                            GraphNodeKind::Input => {
+                                if let Some(out_port) = self.graph.primary_output_port(&node_hit.id)
+                                {
+                                    items.push(ContextMenuItem {
+                                        label: "set as primary output".to_owned(),
+                                        accent: false,
+                                        action: ContextMenuAction::SetAsOutput {
+                                            node: node_hit.id.clone(),
+                                            port: out_port,
+                                        },
+                                    });
+                                }
+                            }
+                            GraphNodeKind::Output => {
+                                items.push(ContextMenuItem {
+                                    label: "show final output".to_owned(),
+                                    accent: false,
+                                    action: ContextMenuAction::PreviewNode(None),
+                                });
+                            }
+                        }
+                        if !items.is_empty() {
+                            self.graph.open_context_menu(GraphContextMenu::new(
+                                cx,
+                                cy,
+                                node_hit.id,
+                                items,
+                            ));
+                            self.bump();
+                            return InspectorAction::Consumed;
+                        }
+                    }
+                    if let Some(edge) = self.graph.hit_test_edge(lx, ly, s).cloned() {
+                        let items = vec![ContextMenuItem {
+                            label: format!("disconnect {}.{}", edge.to_node, edge.to_port),
+                            accent: true,
+                            action: ContextMenuAction::DisconnectInput {
+                                node: edge.to_node.clone(),
+                                port: edge.to_port.clone(),
+                            },
+                        }];
+                        self.graph.open_context_menu(GraphContextMenu::new(
+                            cx,
+                            cy,
+                            format!("{}.{} -> {}", edge.from_node, edge.from_port, edge.to_node),
+                            items,
+                        ));
+                        self.bump();
+                        return InspectorAction::Consumed;
+                    }
+                    self.graph.open_picker(session, cx, cy, world_pos, None);
+                    self.bump();
+                }
+            }
+            return InspectorAction::Consumed;
+        }
+
         if !is_left {
             return InspectorAction::Consumed;
+        }
+
+        // Handle active Node Picker or Context Menu clicks before normal canvas hit-testing.
+        if self.open && self.tab == InspectorTab::Graph {
+            if self.graph.picker().is_some() {
+                if let Some(bounds) = self.layout.bounds
+                    && let Some((cx, cy)) = self
+                        .graph
+                        .panel_to_canvas(ux.saturating_sub(bounds.x), uy.saturating_sub(bounds.y))
+                    && let Some(picker) = self.graph.picker()
+                {
+                    match picker.on_click(cx, cy) {
+                        PickerClick::Pick {
+                            spec,
+                            world_pos,
+                            wire_ctx,
+                        } => {
+                            self.graph.close_picker();
+                            let out = self.graph.add_catalog_node(
+                                session,
+                                *spec,
+                                world_pos,
+                                wire_ctx.map(|w| *w),
+                            );
+                            return self.finish_graph_edit(out);
+                        }
+                        PickerClick::Inside => {
+                            self.bump_canvas();
+                            return InspectorAction::Consumed;
+                        }
+                        PickerClick::Outside => {}
+                    }
+                }
+                self.graph.close_picker();
+                self.bump();
+                return InspectorAction::Consumed;
+            }
+            if self.graph.context_menu().is_some() {
+                if let Some(bounds) = self.layout.bounds
+                    && let Some((cx, cy)) = self
+                        .graph
+                        .panel_to_canvas(ux.saturating_sub(bounds.x), uy.saturating_sub(bounds.y))
+                    && let Some(action) = self
+                        .graph
+                        .context_menu()
+                        .and_then(|menu| menu.on_click(cx, cy))
+                {
+                    self.graph.close_context_menu();
+                    return self.execute_context_menu_action(action, session);
+                }
+                self.graph.close_context_menu();
+                self.bump();
+                return InspectorAction::Consumed;
+            }
         }
 
         let Some(target) = self.layout.hit_test(ux, uy).cloned() else {
@@ -625,21 +1090,66 @@ impl Inspector {
                 InspectorAction::Consumed
             }
             HitTarget::GraphCanvas => {
-                let hit_id = self.layout.bounds.and_then(|b| {
-                    let lx = ux.saturating_sub(b.x);
-                    let ly = uy.saturating_sub(b.y);
-                    self.graph.hit_test_node(lx, ly).map(|h| h.id.clone())
-                });
-                self.graph_drag = Some(GraphDrag {
-                    node_id: hit_id,
-                    middle_pan: false,
-                    start_px: px,
-                    start_py: py,
-                    last_px: px,
-                    last_py: py,
-                    moved: false,
-                });
-                self.bump_canvas();
+                if self.space_held {
+                    self.graph_drag = Some(GraphDrag {
+                        node_id: None,
+                        middle_pan: true,
+                        start_px: px,
+                        start_py: py,
+                        last_px: px,
+                        last_py: py,
+                        moved: true,
+                    });
+                    self.bump_canvas();
+                    return InspectorAction::Consumed;
+                }
+                if let Some(bounds) = self.layout.bounds {
+                    let lx = ux.saturating_sub(bounds.x);
+                    let ly = uy.saturating_sub(bounds.y);
+                    let s = self.layout.scale.max(1);
+                    if let Some(port) = self.graph.hit_test_port(lx, ly, s).cloned() {
+                        self.graph.begin_wire_drag(port);
+                        self.bump_canvas();
+                        return InspectorAction::Consumed;
+                    }
+                    if let Some(hit) = self.graph.hit_test_node(lx, ly) {
+                        let id = hit.id.clone();
+                        if !self.shift_held && !self.graph.is_selected(&id) {
+                            self.graph.select(Some(id.clone()));
+                        }
+                        self.graph_drag = Some(GraphDrag {
+                            node_id: Some(id),
+                            middle_pan: false,
+                            start_px: px,
+                            start_py: py,
+                            last_px: px,
+                            last_py: py,
+                            moved: false,
+                        });
+                        self.bump_canvas();
+                        return InspectorAction::Consumed;
+                    }
+                    if self.touch_mode {
+                        // On touch screens, single-finger drag on empty canvas pans cleanly
+                        // (tap still deselects when `!moved`, two-finger pinch zooms/pans).
+                        self.graph_drag = Some(GraphDrag {
+                            node_id: None,
+                            middle_pan: false,
+                            start_px: px,
+                            start_py: py,
+                            last_px: px,
+                            last_py: py,
+                            moved: false,
+                        });
+                    } else {
+                        // Desktop mouse: empty canvas left-drag starts marquee box selection
+                        // (Blender / Pixel Composer standard).
+                        self.graph
+                            .begin_box_select(lx as f64, ly as f64, self.shift_held);
+                    }
+                    self.bump_canvas();
+                    return InspectorAction::Consumed;
+                }
                 InspectorAction::Consumed
             }
             HitTarget::PaneSplitter { kind, wide } => {
@@ -686,6 +1196,27 @@ impl Inspector {
                 self.graph.toggle_labels();
                 self.bump();
                 InspectorAction::Consumed
+            }
+            HitTarget::GraphAddNode => {
+                if self.graph.picker().is_some() {
+                    self.graph.close_picker();
+                } else {
+                    self.graph.open_picker_centered(session);
+                }
+                self.bump();
+                InspectorAction::Consumed
+            }
+            HitTarget::GraphUndo => {
+                let out = self.graph.undo(session);
+                self.finish_graph_edit(out)
+            }
+            HitTarget::GraphRedo => {
+                let out = self.graph.redo(session);
+                self.finish_graph_edit(out)
+            }
+            HitTarget::GraphDeleteSelected => {
+                let out = self.graph.delete_selected(session);
+                self.finish_graph_edit(out)
             }
             HitTarget::GraphSelectNode(node_opt) => {
                 self.graph.select(node_opt);
@@ -838,10 +1369,55 @@ impl Inspector {
             HitTarget::ParamScrub { name, component } => {
                 if let Some(cur) = current_param_value(session, &name) {
                     self.scrub = Some(ScrubDrag {
+                        node: None,
                         name,
                         component,
                         start_x: px,
-                        start_value: cur,
+                        start_value: cur.clone(),
+                        current_value: cur,
+                        moved: false,
+                    });
+                    self.bump();
+                }
+                InspectorAction::Consumed
+            }
+            HitTarget::NodeParamToggleBool { node, name } => {
+                let next = match current_node_param_value(session, &node, &name) {
+                    Some(Value::Bool(b)) => Value::Bool(!b),
+                    _ => Value::Bool(true),
+                };
+                let out = self
+                    .graph
+                    .set_node_literal_param(session, &node, &name, next);
+                self.finish_graph_edit(out)
+            }
+            HitTarget::NodeParamReset { node, name } => {
+                let out = self.graph.reset_node_literal_param(session, &node, &name);
+                self.finish_graph_edit(out)
+            }
+            HitTarget::NodeParamPromote { node, name, ty } => {
+                if let Some(cur) = current_node_param_value(session, &node, &name) {
+                    let out = self
+                        .graph
+                        .promote_node_param(session, &node, &name, &ty, cur);
+                    self.finish_graph_edit(out)
+                } else {
+                    InspectorAction::Consumed
+                }
+            }
+            HitTarget::NodeParamScrub {
+                node,
+                name,
+                component,
+            } => {
+                if let Some(cur) = current_node_param_value(session, &node, &name) {
+                    self.scrub = Some(ScrubDrag {
+                        node: Some(node),
+                        name,
+                        component,
+                        start_x: px,
+                        start_value: cur.clone(),
+                        current_value: cur,
                         moved: false,
                     });
                     self.bump();
@@ -983,6 +1559,7 @@ impl Inspector {
         }
         let ux = px.max(0.0) as u32;
         let uy = py.max(0.0) as u32;
+        self.shift_held = shift;
         let steps = if delta_y > 0.0 {
             1i32
         } else if delta_y < 0.0 {
@@ -992,6 +1569,17 @@ impl Inspector {
         };
 
         if self.tab == InspectorTab::Graph {
+            if let Some(bounds) = self.layout.bounds
+                && let Some((cx, cy)) = self
+                    .graph
+                    .panel_to_canvas(ux.saturating_sub(bounds.x), uy.saturating_sub(bounds.y))
+                && let Some(picker) = self.graph.picker_mut()
+                && picker.contains(cx, cy)
+            {
+                picker.scroll_by(steps);
+                self.bump_canvas();
+                return InspectorAction::Consumed;
+            }
             if matches!(self.layout.hit_test(ux, uy), Some(HitTarget::GraphCanvas))
                 && let Some(bounds) = self.layout.bounds
             {
@@ -1013,6 +1601,19 @@ impl Inspector {
                     name,
                     value: next_val,
                 };
+            }
+            if let Some(HitTarget::NodeParamScrub {
+                node,
+                name,
+                component,
+            }) = self.layout.hit_test(ux, uy).cloned()
+                && let Some(cur) = current_node_param_value(session, &node, &name)
+                && let Some(next_val) = nudge_value(&cur, component, steps, shift)
+            {
+                let out = self
+                    .graph
+                    .set_node_literal_param(session, &node, &name, next_val);
+                return self.finish_graph_edit(out);
             }
         }
 
@@ -1159,5 +1760,91 @@ impl Inspector {
             }
         }
         InspectorAction::Consumed
+    }
+
+    pub(super) fn finish_graph_edit(&mut self, outcome: GraphEditOutcome) -> InspectorAction {
+        match outcome {
+            GraphEditOutcome::Committed { summary, select } => {
+                if select.is_some() {
+                    self.param_scroll = 0;
+                    self.kernel_scroll = 0;
+                }
+                self.bump();
+                InspectorAction::GraphEdited {
+                    summary,
+                    committed: true,
+                }
+            }
+            GraphEditOutcome::DraftUpdated { summary, select } => {
+                if select.is_some() {
+                    self.param_scroll = 0;
+                    self.kernel_scroll = 0;
+                }
+                self.bump();
+                InspectorAction::GraphEdited {
+                    summary,
+                    committed: false,
+                }
+            }
+            GraphEditOutcome::Rejected(err) => {
+                self.bump();
+                InspectorAction::GraphEditRejected(err)
+            }
+        }
+    }
+
+    fn execute_context_menu_action(
+        &mut self,
+        action: ContextMenuAction,
+        session: &mut Session,
+    ) -> InspectorAction {
+        match action {
+            ContextMenuAction::OpenPicker { cx, cy, world_pos } => {
+                self.graph.open_picker(session, cx, cy, world_pos, None);
+                self.bump();
+                InspectorAction::Consumed
+            }
+            ContextMenuAction::PreviewNode(node) => {
+                self.bump();
+                InspectorAction::SelectPreviewNode(node)
+            }
+            ContextMenuAction::SetAsOutput { node, port } => {
+                let out = self.graph.set_as_primary_output(session, &node, &port);
+                self.finish_graph_edit(out)
+            }
+            ContextMenuAction::InspectKernel(node) => {
+                self.graph.select(Some(node));
+                self.set_graph_pane_mode(GraphPaneMode::Kernel);
+                InspectorAction::Consumed
+            }
+            ContextMenuAction::DuplicateSelected => {
+                let out = self.graph.duplicate_selected(session);
+                self.finish_graph_edit(out)
+            }
+            ContextMenuAction::DisconnectInput { node, port } => {
+                let out = self.graph.disconnect_input(session, &node, &port);
+                self.finish_graph_edit(out)
+            }
+            ContextMenuAction::DeleteNode(node) => {
+                let out = self.graph.delete_node(session, &node);
+                self.finish_graph_edit(out)
+            }
+            ContextMenuAction::DeleteSelected => {
+                let out = self.graph.delete_selected(session);
+                self.finish_graph_edit(out)
+            }
+            ContextMenuAction::ExpandGroup(pfx) => {
+                self.graph.expand_group(&pfx);
+                self.param_scroll = 0;
+                self.kernel_scroll = 0;
+                self.bump();
+                InspectorAction::Consumed
+            }
+            ContextMenuAction::ResetLayout => {
+                self.graph.reset_layout();
+                self.bump();
+                InspectorAction::Consumed
+            }
+        }
     }
 }

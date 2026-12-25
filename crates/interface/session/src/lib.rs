@@ -75,6 +75,10 @@ pub use entelechy_ir::egraph::{
 pub use entelechy_ir::proof::{
     Interval, InvariantProof, OutputBound, ProofAssumptions, ProofCertificate, ScalarBound,
 };
+#[cfg(feature = "documents")]
+pub use entelechy_scene::edit as scene_edit;
+#[cfg(feature = "documents")]
+pub use entelechy_scene::literal_text as scene_literal_text;
 pub use multiverse::{
     DEFAULT_BRANCH, KernelAlphaEquiv, KernelDiff, MAX_STAGE_TILES, MultiverseSharing,
     MultiverseStatus, MultiverseTree, StageBackground, StageConfig, StageFrame, StageStatus,

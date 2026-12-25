@@ -11,12 +11,42 @@
 //! cache (L0 Backdrop -> L1 Static Graph -> L2 24 Hz Dynamic Layer) and zero
 //! external UI dependencies.
 
+mod edit;
 mod layout;
+mod picker;
 mod raster;
 mod render;
 mod sync;
 #[cfg(test)]
 mod tests;
+
+pub use edit::{
+    DraftBinding, DraftNode, GraphEditOutcome, NodeSpawnSpec, WireSpawnContext,
+    field_types_compatible, normalize_field_type,
+};
+pub use picker::{ContextMenuAction, ContextMenuItem, GraphContextMenu, NodePicker, PickerClick};
+
+/// Active marquee box-selection rectangle in canvas-local coordinates.
+#[derive(Clone, Copy, Debug)]
+pub struct BoxSelect {
+    /// Drag start X in canvas-local physical pixels.
+    pub start_cx: f32,
+    /// Drag start Y in canvas-local physical pixels.
+    pub start_cy: f32,
+    /// Current pointer X in canvas-local physical pixels.
+    pub cur_cx: f32,
+    /// Current pointer Y in canvas-local physical pixels.
+    pub cur_cy: f32,
+    /// True when `Shift` was held to add to the existing selection.
+    pub additive: bool,
+}
+
+/// Active `Ctrl+Right-Drag` knife-cut stroke crossing wires in canvas-local pixels.
+#[derive(Clone, Debug)]
+pub struct WireCut {
+    /// Polyline points traced by the pointer in canvas-local coordinates.
+    pub points: Vec<(f32, f32)>,
+}
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Weak;
@@ -84,6 +114,125 @@ pub enum GraphNodeKind {
     Subgraph,
     /// Named scene output (`out:*`).
     Output,
+    /// Uncommitted canvas draft node awaiting required input wiring.
+    Draft,
+}
+
+/// Direction of a node port socket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PortDirection {
+    /// Consuming input socket.
+    Input,
+    /// Producing output socket.
+    Output,
+}
+
+/// Metadata for one rendered input or output port on a [`GraphItem`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GraphPort {
+    /// Port name as declared on the Kernel, subgraph, input, or output.
+    pub name: String,
+    /// Human-readable Field type (`Image`, `Grid<Float>`, `Rows<Vec3>`, ...).
+    pub ty: String,
+    /// Normalized type key used for compatibility checks and socket colors.
+    pub norm_ty: String,
+    /// Socket direction.
+    pub direction: PortDirection,
+    /// For input ports: whether a connection is currently attached.
+    pub bound: bool,
+    /// For input ports: whether the connection carries `<~` previous-frame state.
+    pub is_state: bool,
+    /// For input ports: compact source expression label when bound.
+    pub source_label: Option<String>,
+}
+
+/// Canvas-local hit anchor for one rendered node port socket (`Flow` / `Seed`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct GraphPortHit {
+    /// Owning visible node id (`sim`, `in:tex`, `out:result`, or draft id).
+    pub node_id: String,
+    /// Port name.
+    pub port: String,
+    /// Declared Field type string.
+    pub ty: String,
+    /// Normalized Field type string.
+    pub norm_ty: String,
+    /// Socket direction.
+    pub direction: PortDirection,
+    /// True when the owning item is an uncommitted canvas draft node.
+    pub is_draft: bool,
+    /// True when this input socket currently has an incoming connection.
+    pub bound: bool,
+    /// True when this input socket carries `<~` committed state.
+    pub is_state: bool,
+    /// Canvas-local center X in physical pixels.
+    pub cx: f32,
+    /// Canvas-local center Y in physical pixels.
+    pub cy: f32,
+}
+
+/// Canvas-local sampled curve used for zero-alloc edge hover, splice, and knife hit-testing.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GraphEdgeHit {
+    /// Producing visible node id.
+    pub from_node: String,
+    /// Producing output port name.
+    pub from_port: String,
+    /// Consuming visible node id.
+    pub to_node: String,
+    /// Consuming input port name.
+    pub to_port: String,
+    /// True when the wire carries `<~` state.
+    pub is_state: bool,
+    /// True when either endpoint is an uncommitted canvas draft node.
+    pub is_draft: bool,
+    /// Precomputed canvas-local AABB `[min_x, min_y, max_x, max_y]` for O(1) rejection.
+    pub aabb: [f32; 4],
+    /// Fixed stack-allocated 10-point sampled polyline (zero per-edge heap allocation).
+    pub pts: [(f32, f32); 10],
+}
+
+/// Active interactive wire drag session from a port socket.
+#[derive(Clone, Debug)]
+pub struct WireDrag {
+    /// Visible node id where the wire drag started.
+    pub anchor_node: String,
+    /// Port name where the wire drag started.
+    pub anchor_port: String,
+    /// Declared Field type on the anchor port.
+    pub anchor_ty: String,
+    /// Normalized Field type on the anchor port.
+    pub anchor_norm_ty: String,
+    /// Direction of the anchor port.
+    pub anchor_dir: PortDirection,
+    /// Whether the anchor belongs to a draft node.
+    pub anchor_is_draft: bool,
+    /// Canvas-local anchor center X.
+    pub start_cx: f32,
+    /// Canvas-local anchor center Y.
+    pub start_cy: f32,
+    /// Current canvas-local pointer X.
+    pub cursor_cx: f32,
+    /// Current canvas-local pointer Y.
+    pub cursor_cy: f32,
+    /// Compatible target socket currently snapped under the pointer, if any.
+    pub snap_target: Option<GraphPortHit>,
+}
+
+/// One node-level kernel parameter (not bound to a scene `GraphParam`) exposed
+/// for direct editing and one-click promotion to a live scene parameter.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NodeParamEntry {
+    /// Kernel parameter name.
+    pub name: String,
+    /// Declared type string (`Float`, `Int`, `Bool`, `Vec3`, ...).
+    pub ty: String,
+    /// Effective current value (node literal override or kernel manifest default).
+    pub value: entelechy_kernel::Value,
+    /// Kernel manifest default value.
+    pub default: entelechy_kernel::Value,
+    /// True when the node explicitly overrides the kernel default in `.esn`.
+    pub is_overridden: bool,
 }
 
 /// Houdini-style inspection snapshot for a selected node, subgraph, or I/O star.
@@ -105,6 +254,8 @@ pub struct GraphNodeDetail {
     pub graph_params: Vec<String>,
     /// Fixed node literal overrides and kernel manifest default parameters.
     pub literal_params: Vec<(String, String)>,
+    /// Structured editable node-level parameters not yet bound to a scene `GraphParam`.
+    pub node_params: Vec<NodeParamEntry>,
     /// Bound inputs `(port_name, source_label, is_state_previous)`.
     pub inputs: Vec<(String, String, bool)>,
     /// Output port labels from the kernel manifest.
@@ -148,6 +299,10 @@ pub struct GraphItem {
     pub x: f32,
     /// Current world Y including user drag offset.
     pub y: f32,
+    /// Declared input port sockets in display order.
+    pub in_ports: Vec<GraphPort>,
+    /// Declared output port sockets in display order.
+    pub out_ports: Vec<GraphPort>,
     /// Deterministic `[0, 1)` phase for organic breathing animation.
     pub(super) phase: f32,
 }
@@ -157,10 +312,16 @@ pub struct GraphItem {
 pub struct GraphEdge {
     /// Producing visible item ID.
     pub from: String,
+    /// Producing output port name (empty when merged across multiple ports in star views).
+    pub from_port: String,
     /// Consuming visible item ID.
     pub to: String,
+    /// Consuming input port name (empty when merged across multiple ports in star views).
+    pub to_port: String,
     /// True when the wire carries `<~` committed previous-frame state.
     pub state: bool,
+    /// True when this edge involves an uncommitted canvas draft node.
+    pub is_draft: bool,
     /// Number of merged port wires between the same pair.
     pub count: usize,
     /// Pre-resolved index into `GraphCanvas::items` for `from`.
@@ -207,8 +368,13 @@ pub(super) struct BackdropKey {
 pub(super) struct StaticLayerKey {
     pub(super) backdrop: BackdropKey,
     pub(super) selected: Option<String>,
+    pub(super) selected_sig: u64,
     pub(super) hovered: Option<String>,
+    pub(super) hovered_port: Option<(String, String, PortDirection)>,
+    pub(super) hovered_edge: Option<(String, String, String, String)>,
+    pub(super) wire_anchor: Option<(String, String, PortDirection)>,
     pub(super) preview_node: Option<String>,
+    pub(super) draft_rev: u64,
     pub(super) ai_active_sig: u64,
     pub(super) timings_sig: u64,
     pub(super) search_sig: u64,
@@ -276,6 +442,10 @@ pub(super) struct StaticLayerCache {
     pub(super) nebula_acc: Vec<[u8; 3]>,
     /// Canvas-local hit boxes (queried directly with zero per-frame cloning).
     pub(super) local_hits: Vec<GraphHit>,
+    /// Canvas-local port socket hit anchors (`Flow` / `Seed`).
+    pub(super) local_port_hits: Vec<GraphPortHit>,
+    /// Canvas-local wire polylines for hover & right-click hit-testing (`Flow` / `Seed`).
+    pub(super) local_edge_hits: Vec<GraphEdgeHit>,
     pub(super) pulses: Vec<CachedEdgePulse>,
     pub(super) twinkles: Vec<CachedTwinkle>,
     pub(super) orbiters: Vec<CachedStarOrbiter>,
@@ -292,6 +462,7 @@ pub(super) struct StaticLayerCache {
 pub struct GraphCanvas {
     pub(super) mode: GraphLayoutMode,
     pub(super) selected: Option<String>,
+    pub(super) selected_set: BTreeSet<String>,
     pub(super) hovered: Option<String>,
     pub(super) collapsed_groups: BTreeSet<String>,
     pub(super) collapsed_rev: u64,
@@ -319,6 +490,37 @@ pub struct GraphCanvas {
     pub(super) show_labels: bool,
     /// Last node click `(id, when)` for double-click preview flag.
     pub(super) last_click: Option<(String, Moment)>,
+    /// Uncommitted canvas draft nodes staged before all required inputs are wired.
+    pub(super) draft_nodes: Vec<DraftNode>,
+    pub(super) draft_rev: u64,
+    /// Desired world-space placement for newly committed nodes so they land under cursor.
+    pub(super) pending_drop_pos: BTreeMap<String, (f32, f32)>,
+    /// Per-scene Undo / Redo snapshot stack for interactive graph topology edits.
+    undo_stack: Vec<edit::GraphUndoEntry>,
+    redo_stack: Vec<edit::GraphUndoEntry>,
+    /// Active interactive wire drag session from a port socket, if any.
+    pub(super) wire_drag: Option<WireDrag>,
+    /// Currently hovered port socket (`Flow` / `Seed`).
+    pub(super) hovered_port: Option<GraphPortHit>,
+    /// Currently hovered wire (`Flow` / `Seed`).
+    pub(super) hovered_edge: Option<GraphEdgeHit>,
+    /// Active searchable Node Picker overlay floating over the canvas.
+    pub(super) picker: Option<NodePicker>,
+    /// Cached + background-prewarmed Catalog index (eliminates open-picker stutter).
+    catalog_index: picker::CatalogIndex,
+    /// Active lightweight right-click Context Menu floating over the canvas.
+    pub(super) context_menu: Option<GraphContextMenu>,
+    /// Active marquee box selection rectangle, if dragging across empty canvas.
+    pub(super) box_select: Option<BoxSelect>,
+    /// Active `Ctrl+Right-Drag` knife wire-cut gesture, if tracing across wires.
+    pub(super) wire_cut: Option<WireCut>,
+    /// Highlighted wire under a single dragged node ready for drop-on-wire auto-splice.
+    pub(super) splice_target: Option<GraphEdgeHit>,
+    /// In-canvas node clipboard for `Ctrl+C` / `Ctrl+V` / `Ctrl+D`.
+    node_clipboard: Vec<edit::ClipboardNode>,
+    /// True when the latest pointer interaction came from a finger touch screen
+    /// (expands socket/wire/star hit targets without affecting desktop mice).
+    touch_mode: bool,
     /// 3-tier pixel cache (L0 Backdrop -> L1 Static Graph -> L2 24 Hz Dynamic).
     pub(super) static_cache: StaticLayerCache,
 }
@@ -328,6 +530,7 @@ impl Default for GraphCanvas {
         Self {
             mode: GraphLayoutMode::Nebula,
             selected: None,
+            selected_set: BTreeSet::new(),
             hovered: None,
             collapsed_groups: BTreeSet::new(),
             collapsed_rev: 0,
@@ -350,6 +553,22 @@ impl Default for GraphCanvas {
             search_query: String::new(),
             show_labels: true,
             last_click: None,
+            draft_nodes: Vec::new(),
+            draft_rev: 0,
+            pending_drop_pos: BTreeMap::new(),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            wire_drag: None,
+            hovered_port: None,
+            hovered_edge: None,
+            picker: None,
+            catalog_index: picker::CatalogIndex::default(),
+            context_menu: None,
+            box_select: None,
+            wire_cut: None,
+            splice_target: None,
+            node_clipboard: Vec::new(),
+            touch_mode: false,
             static_cache: StaticLayerCache::default(),
         }
     }
@@ -359,6 +578,21 @@ impl GraphCanvas {
     /// Active visual layout mode (`Nebula`, `Ring`, `Flow`, or `Seed`).
     pub fn mode(&self) -> GraphLayoutMode {
         self.mode
+    }
+
+    /// Enables or disables touch-expanded hit radii for fingers/tablets.
+    pub fn set_touch_mode(&mut self, touch: bool) {
+        self.touch_mode = touch;
+    }
+
+    /// Whether touch-expanded hit radii are active.
+    pub fn is_touch_mode(&self) -> bool {
+        self.touch_mode
+    }
+
+    /// Current camera zoom scale factor.
+    pub fn zoom(&self) -> f32 {
+        self.zoom
     }
 
     /// Switches the visual layout mode and schedules an auto-fit.
@@ -372,14 +606,109 @@ impl GraphCanvas {
         }
     }
 
-    /// Currently selected visible node ID, or `None` when viewing scene-level params.
+    /// Currently selected primary visible node ID, or `None` when viewing scene-level params.
     pub fn selected(&self) -> Option<&str> {
         self.selected.as_deref()
     }
 
-    /// Selects a specific visible node ID (or `None` to return to scene-level params).
+    /// All currently selected visible node IDs (for multi-select drag, duplicate, and batch delete).
+    pub fn selected_set(&self) -> &BTreeSet<String> {
+        &self.selected_set
+    }
+
+    /// Returns `true` when `id` is part of the current selection.
+    pub fn is_selected(&self, id: &str) -> bool {
+        self.selected.as_deref() == Some(id) || self.selected_set.contains(id)
+    }
+
+    /// Selects a single visible node ID (replacing any multi-selection), or
+    /// `None` to clear selection and return to scene-level params.
     pub fn select(&mut self, id: Option<String>) {
+        self.selected_set.clear();
+        if let Some(ref s) = id {
+            self.selected_set.insert(s.clone());
+        }
         self.selected = id;
+    }
+
+    /// Toggles `id` inside the multi-selection set (`Shift+Click` behavior).
+    pub fn toggle_select(&mut self, id: String) {
+        if self.selected_set.remove(&id) {
+            if self.selected.as_deref() == Some(id.as_str()) {
+                self.selected = self.selected_set.iter().next().cloned();
+            }
+        } else {
+            self.selected_set.insert(id.clone());
+            self.selected = Some(id);
+        }
+    }
+
+    /// Selects every visible item on the canvas (`Ctrl+A`).
+    pub fn select_all(&mut self) {
+        self.selected_set.clear();
+        for it in &self.items {
+            self.selected_set.insert(it.id.clone());
+        }
+        if self
+            .selected
+            .as_deref()
+            .is_none_or(|s| !self.selected_set.contains(s))
+        {
+            self.selected = self.items.first().map(|it| it.id.clone());
+        }
+    }
+
+    /// Resets manual node offsets for the active layout mode and auto-fits the view.
+    pub fn reset_layout(&mut self) {
+        let mode = self.mode;
+        self.node_offsets.retain(|(m, _), _| *m != mode);
+        for it in &mut self.items {
+            if it.kind != GraphNodeKind::Draft {
+                it.x = it.base_x;
+                it.y = it.base_y;
+            }
+        }
+        self.drag_rev = self.drag_rev.wrapping_add(1);
+        self.needs_fit = true;
+        self.invalidate_caches();
+    }
+
+    /// Centers and frames the currently selected node(s) (`F` key), or frames the
+    /// whole graph when nothing is selected.
+    pub fn focus_selection(&mut self) {
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        let mut count = 0usize;
+        for it in &self.items {
+            if self.is_selected(&it.id) {
+                min_x = min_x.min(it.x);
+                min_y = min_y.min(it.y);
+                max_x = max_x.max(it.x + it.w);
+                max_y = max_y.max(it.y + it.h);
+                count += 1;
+            }
+        }
+        if count == 0 {
+            self.request_fit();
+            return;
+        }
+        self.cam_x = (min_x + max_x) * 0.5;
+        self.cam_y = (min_y + max_y) * 0.5;
+        let (_, _, vw, vh) = self.viewport;
+        if vw > 0 && vh > 0 {
+            let s = self.static_cache.scale.max(1) as f32;
+            let bw = (max_x - min_x).max(160.0);
+            let bh = (max_y - min_y).max(96.0);
+            let avail_w = (vw as f32 - 48.0 * s).max(40.0) / s;
+            let avail_h = (vh as f32 - 48.0 * s).max(40.0) / s;
+            self.zoom = (avail_w / bw).min(avail_h / bh).clamp(0.45, 1.35);
+        } else if self.zoom < 0.72 {
+            self.zoom = 0.72;
+        }
+        self.needs_fit = false;
+        self.static_cache.key = None;
     }
 
     /// Currently hovered visible node ID.
@@ -503,23 +832,44 @@ impl GraphCanvas {
         !self.ai_kernel_flash.is_empty()
     }
 
-    /// Prunes expired AI node pulse highlights; returns `true` if any expired.
+    /// Prunes expired AI node pulse highlights and polls background Catalog indexing;
+    /// returns `true` when visual state changed.
     pub fn tick(&mut self) -> bool {
+        let mut changed = false;
+        if self.catalog_index.poll() {
+            changed = true;
+        }
         if self.ai_kernel_flash.is_empty() {
-            return false;
+            return changed;
         }
         let Some(now) = clock_now() else {
-            return false;
+            return changed;
         };
         let before = self.ai_kernel_flash.len();
         self.ai_kernel_flash
             .retain(|_, at| now.since(*at) < AI_NODE_FLASH);
-        self.ai_kernel_flash.len() != before
+        changed || self.ai_kernel_flash.len() != before
+    }
+
+    /// Starts non-blocking background Catalog prewarming for `session` and
+    /// refreshes an open [`NodePicker`] seamlessly once indexing completes.
+    pub fn warm_catalog(&mut self, session: &entelechy_session::Session) -> bool {
+        let landed = self.catalog_index.poll();
+        self.catalog_index.warm(session, false);
+        if landed && self.picker.is_some() {
+            let (entries, loading) = self.catalog_index.snapshot_entries(session);
+            if let Some(picker) = &mut self.picker {
+                picker.update_entries(entries, loading);
+            }
+            return true;
+        }
+        landed
     }
 
     /// Resets transient selection and camera state after a scene switch.
     pub fn on_scene_switch(&mut self) {
         self.selected = None;
+        self.selected_set.clear();
         self.hovered = None;
         self.collapsed_groups.clear();
         self.collapsed_rev = self.collapsed_rev.wrapping_add(1);
@@ -532,6 +882,21 @@ impl GraphCanvas {
         self.ai_kernel_flash.clear();
         self.search_query.clear();
         self.last_click = None;
+        self.draft_nodes.clear();
+        self.draft_rev = self.draft_rev.wrapping_add(1);
+        self.pending_drop_pos.clear();
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.wire_drag = None;
+        self.hovered_port = None;
+        self.hovered_edge = None;
+        self.picker = None;
+        self.catalog_index.invalidate();
+        self.context_menu = None;
+        self.box_select = None;
+        self.wire_cut = None;
+        self.splice_target = None;
+        self.node_clipboard.clear();
         self.invalidate_caches();
     }
 
@@ -566,10 +931,22 @@ impl GraphCanvas {
         self.needs_fit = false;
     }
 
-    /// Zooms the camera smoothly around a panel-local cursor coordinate `(lx, ly)`.
+    /// Zooms the camera smoothly around a panel-local cursor coordinate `(lx, ly)`
+    /// by discrete mouse-wheel ticks.
     pub fn zoom_at(&mut self, lx: f64, ly: f64, delta_steps: f32, scale: u32) {
+        let factor = if delta_steps > 0.0 {
+            1.14_f32
+        } else {
+            1.0 / 1.14
+        };
+        self.zoom_by_factor(lx, ly, factor, scale);
+    }
+
+    /// Zooms the camera continuously around panel-local `(lx, ly)` by a
+    /// multiplicative `factor` (e.g. two-finger pinch ratio or trackpad zoom).
+    pub fn zoom_by_factor(&mut self, lx: f64, ly: f64, factor: f32, scale: u32) {
         let (vx, vy, vw, vh) = self.viewport;
-        if vw == 0 || vh == 0 {
+        if vw == 0 || vh == 0 || !factor.is_finite() || factor <= 0.0 {
             return;
         }
         let s = scale.max(1) as f32;
@@ -579,23 +956,33 @@ impl GraphCanvas {
         let wx = self.cam_x + (lx as f32 - cx) / old_scale;
         let wy = self.cam_y + (ly as f32 - cy) / old_scale;
 
-        let factor = if delta_steps > 0.0 {
-            1.14_f32
-        } else {
-            1.0 / 1.14
-        };
-        self.zoom = (self.zoom * factor).clamp(0.16, 2.4);
+        let clamped_factor = factor.clamp(0.5, 2.0);
+        self.zoom = (self.zoom * clamped_factor).clamp(0.16, 2.4);
         let new_scale = (self.zoom * s).max(0.05);
         self.cam_x = wx - (lx as f32 - cx) / new_scale;
         self.cam_y = wy - (ly as f32 - cy) / new_scale;
         self.needs_fit = false;
     }
 
-    /// Moves a single node's per-mode drag offset by `(dx_px, dy_px)` physical pixels.
+    /// Moves a single node's per-mode drag offset (or draft world position) by
+    /// `(dx_px, dy_px)` physical pixels.
     pub fn drag_node_by(&mut self, id: &str, dx_px: f64, dy_px: f64, scale: u32) {
         let denom = (self.zoom * scale.max(1) as f32).max(0.05) as f64;
         let dwx = (dx_px / denom) as f32;
         let dwy = (dy_px / denom) as f32;
+        if let Some(draft) = self.draft_nodes.iter_mut().find(|d| d.id == id) {
+            draft.world_x += dwx;
+            draft.world_y += dwy;
+            if let Some(it) = self.items.iter_mut().find(|n| n.id == id) {
+                it.base_x = draft.world_x;
+                it.base_y = draft.world_y;
+                it.x = draft.world_x;
+                it.y = draft.world_y;
+            }
+            self.drag_rev = self.drag_rev.wrapping_add(1);
+            self.needs_fit = false;
+            return;
+        }
         let entry = self
             .node_offsets
             .entry((self.mode, id.to_owned()))
@@ -610,19 +997,474 @@ impl GraphCanvas {
         self.needs_fit = false;
     }
 
-    /// Hit-tests a panel-local point `(lx, ly)` directly against cached
-    /// canvas-local node hit boxes with zero per-frame allocations.
-    pub fn hit_test_node(&self, lx: u32, ly: u32) -> Option<&GraphHit> {
+    /// Moves `primary_id` (and every other node currently in `selected_set` when
+    /// `primary_id` is part of a multi-selection) by `(dx_px, dy_px)` physical pixels.
+    pub fn drag_nodes_by(&mut self, primary_id: &str, dx_px: f64, dy_px: f64, scale: u32) {
+        if self.selected_set.len() > 1 && self.selected_set.contains(primary_id) {
+            let ids: Vec<String> = self.selected_set.iter().cloned().collect();
+            for id in ids {
+                self.drag_node_by(&id, dx_px, dy_px, scale);
+            }
+        } else {
+            self.drag_node_by(primary_id, dx_px, dy_px, scale);
+        }
+    }
+
+    /// Active marquee box selection rectangle, if currently dragging.
+    pub fn box_select(&self) -> Option<BoxSelect> {
+        self.box_select
+    }
+
+    /// Begins a marquee box selection at panel-local `(lx, ly)`.
+    pub fn begin_box_select(&mut self, lx: f64, ly: f64, additive: bool) {
+        let (vx, vy, _, _) = self.viewport;
+        let cx = (lx as f32) - vx as f32;
+        let cy = (ly as f32) - vy as f32;
+        self.box_select = Some(BoxSelect {
+            start_cx: cx,
+            start_cy: cy,
+            cur_cx: cx,
+            cur_cy: cy,
+            additive,
+        });
+    }
+
+    /// Updates the active marquee box selection corner in panel-local coordinates.
+    pub fn update_box_select(&mut self, lx: f64, ly: f64) {
+        let (vx, vy, _, _) = self.viewport;
+        if let Some(bs) = &mut self.box_select {
+            bs.cur_cx = (lx as f32) - vx as f32;
+            bs.cur_cy = (ly as f32) - vy as f32;
+        }
+    }
+
+    /// Finishes the marquee box selection, updating `selected_set` with every
+    /// visible node intersecting the rectangle. Returns the number of selected nodes.
+    pub fn finish_box_select(&mut self) -> usize {
+        let Some(bs) = self.box_select.take() else {
+            return self.selected_set.len();
+        };
+        let x0 = bs.start_cx.min(bs.cur_cx);
+        let y0 = bs.start_cy.min(bs.cur_cy);
+        let x1 = bs.start_cx.max(bs.cur_cx);
+        let y1 = bs.start_cy.max(bs.cur_cy);
+        if !bs.additive {
+            self.selected_set.clear();
+            self.selected = None;
+        }
+        for hit in &self.static_cache.local_hits {
+            let (rx, ry, rw, rh) = hit.rect;
+            let hx0 = rx as f32;
+            let hy0 = ry as f32;
+            let hx1 = (rx + rw) as f32;
+            let hy1 = (ry + rh) as f32;
+            if hx0 <= x1 && hx1 >= x0 && hy0 <= y1 && hy1 >= y0 {
+                self.selected_set.insert(hit.id.clone());
+                self.selected = Some(hit.id.clone());
+            }
+        }
+        self.selected_set.len()
+    }
+
+    /// Cancels an active marquee box selection without modifying selection.
+    pub fn cancel_box_select(&mut self) -> bool {
+        self.box_select.take().is_some()
+    }
+
+    /// Active `Ctrl+Right-Drag` wire-cut gesture, if tracing across wires.
+    pub fn wire_cut(&self) -> Option<&WireCut> {
+        self.wire_cut.as_ref()
+    }
+
+    /// Begins a knife wire-cut gesture at panel-local `(lx, ly)`.
+    pub fn begin_wire_cut(&mut self, lx: f64, ly: f64) {
+        let (vx, vy, _, _) = self.viewport;
+        let pt = ((lx as f32) - vx as f32, (ly as f32) - vy as f32);
+        self.context_menu = None;
+        self.picker = None;
+        self.wire_cut = Some(WireCut { points: vec![pt] });
+    }
+
+    /// Appends a point to the active knife wire-cut stroke.
+    pub fn update_wire_cut(&mut self, lx: f64, ly: f64) {
+        let (vx, vy, _, _) = self.viewport;
+        let pt = ((lx as f32) - vx as f32, (ly as f32) - vy as f32);
+        if let Some(wc) = &mut self.wire_cut
+            && wc
+                .points
+                .last()
+                .is_none_or(|p| (pt.0 - p.0).hypot(pt.1 - p.1) >= 3.0)
+        {
+            wc.points.push(pt);
+        }
+    }
+
+    /// Cancels an active knife wire-cut gesture.
+    pub fn cancel_wire_cut(&mut self) -> bool {
+        self.wire_cut.take().is_some()
+    }
+
+    /// Returns all rendered wires currently crossed by the active knife stroke.
+    pub fn wire_cut_intersections(&self) -> Vec<GraphEdgeHit> {
+        let Some(wc) = &self.wire_cut else {
+            return Vec::new();
+        };
+        if wc.points.len() < 2 {
+            return Vec::new();
+        }
+        let mut cmin_x = f32::INFINITY;
+        let mut cmin_y = f32::INFINITY;
+        let mut cmax_x = f32::NEG_INFINITY;
+        let mut cmax_y = f32::NEG_INFINITY;
+        for &(px, py) in &wc.points {
+            cmin_x = cmin_x.min(px);
+            cmin_y = cmin_y.min(py);
+            cmax_x = cmax_x.max(px);
+            cmax_y = cmax_y.max(py);
+        }
+        let mut hit = Vec::new();
+        for edge in &self.static_cache.local_edge_hits {
+            if edge.aabb[2] < cmin_x
+                || edge.aabb[0] > cmax_x
+                || edge.aabb[3] < cmin_y
+                || edge.aabb[1] > cmax_y
+            {
+                continue;
+            }
+            if polyline_intersects_polyline(&wc.points, &edge.pts) {
+                hit.push(edge.clone());
+            }
+        }
+        hit
+    }
+
+    /// Currently highlighted wire under a dragged node for drop-on-wire auto-splice.
+    pub fn splice_target(&self) -> Option<&GraphEdgeHit> {
+        self.splice_target.as_ref()
+    }
+
+    /// Clears and returns any active drop-on-wire splice target.
+    pub fn take_splice_target(&mut self) -> Option<GraphEdgeHit> {
+        self.splice_target.take()
+    }
+
+    /// Updates the drop-on-wire splice highlight while dragging a single node `node_id`.
+    pub fn update_splice_target(&mut self, node_id: &str) {
+        self.splice_target = self.find_splice_candidate(node_id);
+    }
+
+    /// Converts panel-local physical coordinates `(lx, ly)` to canvas-local coordinates.
+    pub fn panel_to_canvas(&self, lx: u32, ly: u32) -> Option<(u32, u32)> {
         let (vx, vy, vw, vh) = self.viewport;
         if lx < vx || ly < vy || lx >= vx.saturating_add(vw) || ly >= vy.saturating_add(vh) {
             return None;
         }
-        let cx = lx - vx;
-        let cy = ly - vy;
-        self.static_cache.local_hits.iter().rev().find(|h| {
+        Some((lx - vx, ly - vy))
+    }
+
+    /// Converts panel-local physical coordinates `(lx, ly)` into graph world coordinates.
+    pub fn screen_to_world(&self, lx: f64, ly: f64, scale: u32) -> (f32, f32) {
+        let (vx, vy, vw, vh) = self.viewport;
+        if vw == 0 || vh == 0 {
+            return (self.cam_x, self.cam_y);
+        }
+        let cx = vx as f32 + vw as f32 * 0.5;
+        let cy = vy as f32 + vh as f32 * 0.5;
+        let eff = (self.zoom * scale.max(1) as f32).max(0.05);
+        (
+            self.cam_x + (lx as f32 - cx) / eff,
+            self.cam_y + (ly as f32 - cy) / eff,
+        )
+    }
+
+    /// Hit-tests a panel-local point `(lx, ly)` directly against cached
+    /// canvas-local node hit boxes with zero per-frame allocations. In touch
+    /// mode, falls back to a finger-padded radius around compact stars/cards.
+    pub fn hit_test_node(&self, lx: u32, ly: u32) -> Option<&GraphHit> {
+        let (cx, cy) = self.panel_to_canvas(lx, ly)?;
+        if let Some(exact) = self.static_cache.local_hits.iter().rev().find(|h| {
             let (rx, ry, rw, rh) = h.rect;
             cx >= rx && cy >= ry && cx < rx.saturating_add(rw) && cy < ry.saturating_add(rh)
-        })
+        }) {
+            return Some(exact);
+        }
+        if !self.touch_mode {
+            return None;
+        }
+        let pad = 7u32.saturating_mul(self.static_cache.scale.max(1));
+        let fx = cx as f32;
+        let fy = cy as f32;
+        let mut best: Option<(f32, &GraphHit)> = None;
+        for h in self.static_cache.local_hits.iter().rev() {
+            let (rx, ry, rw, rh) = h.rect;
+            let x0 = rx.saturating_sub(pad);
+            let y0 = ry.saturating_sub(pad);
+            let x1 = rx.saturating_add(rw).saturating_add(pad);
+            let y1 = ry.saturating_add(rh).saturating_add(pad);
+            if cx >= x0 && cy >= y0 && cx < x1 && cy < y1 {
+                let mid_x = rx as f32 + rw as f32 * 0.5;
+                let mid_y = ry as f32 + rh as f32 * 0.5;
+                let d2 = (fx - mid_x).powi(2) + (fy - mid_y).powi(2);
+                if best.is_none_or(|(bd, _)| d2 < bd) {
+                    best = Some((d2, h));
+                }
+            }
+        }
+        best.map(|(_, h)| h)
+    }
+
+    /// Hit-tests a panel-local point `(lx, ly)` against rendered port sockets
+    /// (`Flow` / `Seed` cards and `Nebula` / `Ring` orbital satellites) using
+    /// an adaptive mouse or finger-touch radius for smooth wiring.
+    pub fn hit_test_port(&self, lx: u32, ly: u32, scale: u32) -> Option<&GraphPortHit> {
+        let (cx, cy) = self.panel_to_canvas(lx, ly)?;
+        let fx = cx as f32;
+        let fy = cy as f32;
+        let base_r = if self.touch_mode { 18.0 } else { 8.5 };
+        let max_r = (base_r * scale.max(1) as f32).max(base_r);
+        let max_d2 = max_r * max_r;
+        let mut best: Option<(f32, &GraphPortHit)> = None;
+        for p in &self.static_cache.local_port_hits {
+            let dx = fx - p.cx;
+            let dy = fy - p.cy;
+            let d2 = dx * dx + dy * dy;
+            if d2 <= max_d2 && best.is_none_or(|(bd, _)| d2 < bd) {
+                best = Some((d2, p));
+            }
+        }
+        best.map(|(_, hit)| hit)
+    }
+
+    /// Hit-tests a panel-local point `(lx, ly)` against rendered port-to-port
+    /// wire curves across all 4 layout modes using O(1) AABB rejection first.
+    pub fn hit_test_edge(&self, lx: u32, ly: u32, scale: u32) -> Option<&GraphEdgeHit> {
+        let (cx, cy) = self.panel_to_canvas(lx, ly)?;
+        let fx = cx as f32;
+        let fy = cy as f32;
+        let base_r = if self.touch_mode { 14.0 } else { 6.5 };
+        let max_r = (base_r * scale.max(1) as f32).max(base_r);
+        let max_d2 = max_r * max_r;
+        let mut best: Option<(f32, &GraphEdgeHit)> = None;
+        for e in &self.static_cache.local_edge_hits {
+            if fx < e.aabb[0] - max_r
+                || fx > e.aabb[2] + max_r
+                || fy < e.aabb[1] - max_r
+                || fy > e.aabb[3] + max_r
+            {
+                continue;
+            }
+            for win in e.pts.windows(2) {
+                let d2 = point_to_segment_dist2(fx, fy, win[0], win[1]);
+                if d2 <= max_d2 && best.is_none_or(|(bd, _)| d2 < bd) {
+                    best = Some((d2, e));
+                }
+            }
+        }
+        best.map(|(_, hit)| hit)
+    }
+
+    /// Currently hovered port socket, if any.
+    pub fn hovered_port(&self) -> Option<&GraphPortHit> {
+        self.hovered_port.as_ref()
+    }
+
+    /// Updates hovered port socket; returns `true` when hover changed.
+    pub fn set_hovered_port(&mut self, next: Option<GraphPortHit>) -> bool {
+        let same = match (&self.hovered_port, &next) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                a.node_id == b.node_id && a.port == b.port && a.direction == b.direction
+            }
+            _ => false,
+        };
+        if !same {
+            self.hovered_port = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Currently hovered wire, if any.
+    pub fn hovered_edge(&self) -> Option<&GraphEdgeHit> {
+        self.hovered_edge.as_ref()
+    }
+
+    /// Updates hovered wire; returns `true` when hover changed.
+    pub fn set_hovered_edge(&mut self, next: Option<GraphEdgeHit>) -> bool {
+        let same = match (&self.hovered_edge, &next) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                a.from_node == b.from_node
+                    && a.from_port == b.from_port
+                    && a.to_node == b.to_node
+                    && a.to_port == b.to_port
+            }
+            _ => false,
+        };
+        if !same {
+            self.hovered_edge = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Active wire drag state, if the user is dragging a wire from a socket.
+    pub fn wire_drag(&self) -> Option<&WireDrag> {
+        self.wire_drag.as_ref()
+    }
+
+    /// Starts dragging a new wire from port socket `port`.
+    pub fn begin_wire_drag(&mut self, port: GraphPortHit) {
+        self.context_menu = None;
+        self.picker = None;
+        self.wire_drag = Some(WireDrag {
+            anchor_node: port.node_id,
+            anchor_port: port.port,
+            anchor_ty: port.ty,
+            anchor_norm_ty: port.norm_ty,
+            anchor_dir: port.direction,
+            anchor_is_draft: port.is_draft,
+            start_cx: port.cx,
+            start_cy: port.cy,
+            cursor_cx: port.cx,
+            cursor_cy: port.cy,
+            snap_target: None,
+        });
+    }
+
+    /// Updates active wire drag cursor in panel-local coordinates and snaps
+    /// magnetically to any compatible opposite-direction socket within reach.
+    pub fn update_wire_drag(&mut self, lx: f64, ly: f64, scale: u32) {
+        let (vx, vy, _, _) = self.viewport;
+        let cx = (lx as f32) - vx as f32;
+        let cy = (ly as f32) - vy as f32;
+        let snap_mult = if self.touch_mode {
+            24.0
+        } else if matches!(self.mode, GraphLayoutMode::Nebula | GraphLayoutMode::Ring) {
+            17.0
+        } else {
+            14.0
+        };
+        let snap_r = (snap_mult * scale.max(1) as f32).max(snap_mult);
+        let snap_d2 = snap_r * snap_r;
+
+        let Some(ref drag) = self.wire_drag else {
+            return;
+        };
+        let wanted_dir = match drag.anchor_dir {
+            PortDirection::Output => PortDirection::Input,
+            PortDirection::Input => PortDirection::Output,
+        };
+        let mut best: Option<(f32, GraphPortHit)> = None;
+        for p in &self.static_cache.local_port_hits {
+            if p.direction != wanted_dir || p.node_id == drag.anchor_node {
+                continue;
+            }
+            if !field_types_compatible(&drag.anchor_ty, &p.ty) {
+                continue;
+            }
+            let dx = cx - p.cx;
+            let dy = cy - p.cy;
+            let d2 = dx * dx + dy * dy;
+            if d2 <= snap_d2 && best.as_ref().is_none_or(|(bd, _)| d2 < *bd) {
+                best = Some((d2, p.clone()));
+            }
+        }
+        if let Some(ref mut drag) = self.wire_drag {
+            drag.cursor_cx = cx;
+            drag.cursor_cy = cy;
+            drag.snap_target = best.map(|(_, p)| p);
+        }
+    }
+
+    /// Completes and takes the active wire drag session.
+    pub fn take_wire_drag(&mut self) -> Option<WireDrag> {
+        self.wire_drag.take()
+    }
+
+    /// Cancels an active wire drag session, returning `true` if one was active.
+    pub fn cancel_wire_drag(&mut self) -> bool {
+        self.wire_drag.take().is_some()
+    }
+
+    /// Active searchable Node Picker overlay, if open.
+    pub fn picker(&self) -> Option<&NodePicker> {
+        self.picker.as_ref()
+    }
+
+    /// Mutable access to the active Node Picker overlay.
+    pub fn picker_mut(&mut self) -> Option<&mut NodePicker> {
+        self.picker.as_mut()
+    }
+
+    /// Opens the searchable Node Picker at canvas-local `(cx, cy)` and world
+    /// placement `(wx, wy)`, optionally carrying a dragged wire context.
+    /// Uses the cached + background-prewarmed Catalog index so opening never stalls
+    /// and preserves the user's active visual mode (`Nebula`, `Ring`, `Flow`, or `Seed`).
+    pub fn open_picker(
+        &mut self,
+        session: &entelechy_session::Session,
+        cx: u32,
+        cy: u32,
+        world_pos: (f32, f32),
+        wire_ctx: Option<WireSpawnContext>,
+    ) {
+        self.context_menu = None;
+        self.wire_drag = None;
+        self.box_select = None;
+        self.wire_cut = None;
+        let (entries, loading) = self.catalog_index.snapshot_entries(session);
+        self.picker = Some(NodePicker::from_entries(
+            entries, loading, cx, cy, world_pos, wire_ctx,
+        ));
+    }
+
+    /// Opens the searchable Node Picker centered inside the canvas viewport.
+    pub fn open_picker_centered(&mut self, session: &entelechy_session::Session) {
+        let (_, _, vw, vh) = self.viewport;
+        let cx = vw / 2;
+        let cy = vh / 3;
+        let world_pos = (self.cam_x - 60.0, self.cam_y - 18.0);
+        self.open_picker(session, cx, cy, world_pos, None);
+    }
+
+    /// Closes the Node Picker overlay, returning `true` if it was open.
+    pub fn close_picker(&mut self) -> bool {
+        self.picker.take().is_some()
+    }
+
+    /// Active right-click Context Menu overlay, if open.
+    pub fn context_menu(&self) -> Option<&GraphContextMenu> {
+        self.context_menu.as_ref()
+    }
+
+    /// Mutable access to the active right-click Context Menu overlay.
+    pub fn context_menu_mut(&mut self) -> Option<&mut GraphContextMenu> {
+        self.context_menu.as_mut()
+    }
+
+    /// Opens a lightweight right-click Context Menu over the canvas.
+    pub fn open_context_menu(&mut self, menu: GraphContextMenu) {
+        self.picker = None;
+        self.wire_drag = None;
+        self.context_menu = Some(menu);
+    }
+
+    /// Closes the active right-click Context Menu, returning `true` if open.
+    pub fn close_context_menu(&mut self) -> bool {
+        self.context_menu.take().is_some()
+    }
+
+    /// Returns cached canvas-local port socket hit anchors from the last render.
+    pub fn local_port_hits(&self) -> &[GraphPortHit] {
+        &self.static_cache.local_port_hits
+    }
+
+    /// Returns cached canvas-local edge hit polylines from the last render.
+    pub fn local_edge_hits(&self) -> &[GraphEdgeHit] {
+        &self.static_cache.local_edge_hits
     }
 
     /// Sets the active case-insensitive node search filter on the canvas.
@@ -731,4 +1573,56 @@ impl GraphCanvas {
         self.static_cache.backdrop_key = None;
         self.static_cache.key = None;
     }
+}
+
+fn point_to_segment_dist2(px: f32, py: f32, a: (f32, f32), b: (f32, f32)) -> f32 {
+    let vx = b.0 - a.0;
+    let vy = b.1 - a.1;
+    let len2 = vx * vx + vy * vy;
+    if len2 <= 1e-6 {
+        let dx = px - a.0;
+        let dy = py - a.1;
+        return dx * dx + dy * dy;
+    }
+    let t = (((px - a.0) * vx + (py - a.1) * vy) / len2).clamp(0.0, 1.0);
+    let qx = a.0 + t * vx;
+    let qy = a.1 + t * vy;
+    let dx = px - qx;
+    let dy = py - qy;
+    dx * dx + dy * dy
+}
+
+fn segments_intersect(a: (f32, f32), b: (f32, f32), c: (f32, f32), d: (f32, f32)) -> bool {
+    let min_ax = a.0.min(b.0);
+    let max_ax = a.0.max(b.0);
+    let min_ay = a.1.min(b.1);
+    let max_ay = a.1.max(b.1);
+    let min_cx = c.0.min(d.0);
+    let max_cx = c.0.max(d.0);
+    let min_cy = c.1.min(d.1);
+    let max_cy = c.1.max(d.1);
+    if max_ax < min_cx || max_cx < min_ax || max_ay < min_cy || max_cy < min_ay {
+        return false;
+    }
+    let cross = |o: (f32, f32), p: (f32, f32), q: (f32, f32)| -> f32 {
+        (p.0 - o.0) * (q.1 - o.1) - (p.1 - o.1) * (q.0 - o.0)
+    };
+    let d1 = cross(a, b, c);
+    let d2 = cross(a, b, d);
+    let d3 = cross(c, d, a);
+    let d4 = cross(c, d, b);
+    let sep_ab = (d1 > 0.0 && d2 > 0.0) || (d1 < 0.0 && d2 < 0.0);
+    let sep_cd = (d3 > 0.0 && d4 > 0.0) || (d3 < 0.0 && d4 < 0.0);
+    !sep_ab && !sep_cd
+}
+
+fn polyline_intersects_polyline(a: &[(f32, f32)], b: &[(f32, f32)]) -> bool {
+    for wa in a.windows(2) {
+        for wb in b.windows(2) {
+            if segments_intersect(wa[0], wa[1], wb[0], wb[1]) {
+                return true;
+            }
+        }
+    }
+    false
 }

@@ -17,6 +17,7 @@ use entelechy_stage::hud;
 
 use crate::theme::InspectorTheme;
 
+use super::edit::{field_types_compatible, port_type_color};
 use super::layout::fnv1a_step;
 use super::raster::{
     ClipRect, accum_nebula_glow, blend_pixel, composite_nebula_backdrop, cubic_intersects_clip,
@@ -26,8 +27,9 @@ use super::raster::{
 };
 use super::{
     AI_NODE_FLASH, BackdropKey, CachedEdgePulse, CachedStarOrbiter, CachedStarTooltip,
-    CachedTwinkle, GraphCanvas, GraphHit, GraphLayoutMode, GraphNodeKind, MAX_AMBIENT_PULSES,
-    MAX_AMBIENT_TWINKLES, PulseCurve, StaticLayerKey,
+    CachedTwinkle, GraphCanvas, GraphEdgeHit, GraphHit, GraphItem, GraphLayoutMode, GraphNodeKind,
+    GraphPortHit, MAX_AMBIENT_PULSES, MAX_AMBIENT_TWINKLES, PortDirection, PulseCurve,
+    StaticLayerKey,
 };
 
 impl GraphCanvas {
@@ -53,6 +55,7 @@ impl GraphCanvas {
             self.invalidate_caches();
             return;
         }
+        self.warm_catalog(session);
         self.sync_layout(session);
 
         if self.needs_fit {
@@ -114,11 +117,36 @@ impl GraphCanvas {
             }
             h
         };
+        let mut selected_sig = 0xcbf2_9ce4_8422_2325u64 ^ (self.selected_set.len() as u64);
+        for id in &self.selected_set {
+            for b in id.bytes() {
+                selected_sig = fnv1a_step(selected_sig, b);
+            }
+            selected_sig = fnv1a_step(selected_sig, 0xFE);
+        }
         let key = StaticLayerKey {
             backdrop,
             selected: self.selected.clone(),
+            selected_sig,
             hovered: self.hovered.clone(),
+            hovered_port: self
+                .hovered_port
+                .as_ref()
+                .map(|p| (p.node_id.clone(), p.port.clone(), p.direction)),
+            hovered_edge: self.hovered_edge.as_ref().map(|e| {
+                (
+                    e.from_node.clone(),
+                    e.from_port.clone(),
+                    e.to_node.clone(),
+                    e.to_port.clone(),
+                )
+            }),
+            wire_anchor: self
+                .wire_drag
+                .as_ref()
+                .map(|w| (w.anchor_node.clone(), w.anchor_port.clone(), w.anchor_dir)),
             preview_node: preview_node.map(str::to_owned),
+            draft_rev: self.draft_rev,
             ai_active_sig,
             timings_sig,
             search_sig,
@@ -235,7 +263,11 @@ impl GraphCanvas {
     /// topmost tooltips directly into `panel` at the last rendered viewport.
     /// Returns the dirty panel row band `(y0, y1)` when updated, or `None` if
     /// no matching static layer cache is resident.
-    pub fn render_animation_only(&self, panel: &mut hud::Panel, time_s: f32) -> Option<(u32, u32)> {
+    pub fn render_animation_only(
+        &mut self,
+        panel: &mut hud::Panel,
+        time_s: f32,
+    ) -> Option<(u32, u32)> {
         self.static_cache.key.as_ref()?;
         let (vx, vy, vw, vh) = self.viewport;
         if vw == 0
@@ -414,7 +446,7 @@ impl GraphCanvas {
                     let rgb = match it.kind {
                         GraphNodeKind::Input => pal.wisp_input,
                         GraphNodeKind::Output => pal.wisp_output,
-                        GraphNodeKind::Subgraph => pal.wisp_accent,
+                        GraphNodeKind::Subgraph | GraphNodeKind::Draft => pal.wisp_accent,
                         GraphNodeKind::Node if it.is_image => pal.wisp_image,
                         GraphNodeKind::Node => pal.wisp_normal,
                     };
@@ -570,6 +602,8 @@ impl GraphCanvas {
             None => HashSet::new(),
         };
         self.static_cache.local_hits.clear();
+        self.static_cache.local_port_hits.clear();
+        self.static_cache.local_edge_hits.clear();
         self.static_cache.pulses.clear();
         self.static_cache.twinkles.clear();
         self.static_cache.orbiters.clear();
@@ -630,11 +664,21 @@ impl GraphCanvas {
             let is_in = focus_id == Some(e.to.as_str());
             let is_out = focus_id == Some(e.from.as_str());
             let is_connected = is_in || is_out;
+            let is_hov_edge = self.hovered_edge.as_ref().is_some_and(|he| {
+                he.from_node == e.from
+                    && he.from_port == e.from_port
+                    && he.to_node == e.to
+                    && he.to_port == e.to_port
+            });
             let ai_edge = (!a.kernel.is_empty() && active_ai_kernels.contains(a.kernel.as_str()))
                 || (!b.kernel.is_empty() && active_ai_kernels.contains(b.kernel.as_str()));
-            let hero_edge = is_connected || e.state || ai_edge;
+            let hero_edge = is_connected || is_hov_edge || e.state || e.is_draft || ai_edge;
 
-            let col = if e.state {
+            let col = if is_hov_edge {
+                pal.accent
+            } else if e.is_draft {
+                pal.wire_state
+            } else if e.state {
                 if is_connected || focus_id.is_none() {
                     pal.wire_state
                 } else {
@@ -652,12 +696,15 @@ impl GraphCanvas {
                 pal.wire_normal
             };
 
-            let thickness = if hero_edge || e.count > 1 {
+            let thickness = if is_hov_edge {
+                (2.1 * sf).max(2.0)
+            } else if hero_edge || e.count > 1 {
                 (1.4 * sf).max(1.0)
             } else {
                 (1.0 * sf).max(1.0)
             };
             let fast_wire = (dense_edges || (cosmic_stars && self.zoom < 0.55)) && !hero_edge;
+            let dashed = e.state || e.is_draft;
 
             let pulse_rgb = if e.state {
                 pal.pulse_state
@@ -754,9 +801,22 @@ impl GraphCanvas {
                             (bx, by),
                             col,
                             thickness,
-                            e.state,
+                            dashed,
                             fast_wire,
                         );
+                        if !e.to_port.is_empty() {
+                            let (pts, aabb) = sample_quad_polyline((ax, ay), (qx, qy), (bx, by));
+                            self.static_cache.local_edge_hits.push(GraphEdgeHit {
+                                from_node: e.from.clone(),
+                                from_port: e.from_port.clone(),
+                                to_node: e.to.clone(),
+                                to_port: e.to_port.clone(),
+                                is_state: e.state,
+                                is_draft: e.is_draft,
+                                aabb,
+                                pts,
+                            });
+                        }
                         if show_pulse {
                             self.static_cache.pulses.push(CachedEdgePulse {
                                 curve: PulseCurve::Quad((ax, ay), (qx, qy), (bx, by)),
@@ -792,9 +852,22 @@ impl GraphCanvas {
                             (bx, by),
                             col,
                             thickness,
-                            e.state,
+                            dashed,
                             fast_wire,
                         );
+                        if !e.to_port.is_empty() {
+                            let (pts, aabb) = sample_quad_polyline((ax, ay), (qx, qy), (bx, by));
+                            self.static_cache.local_edge_hits.push(GraphEdgeHit {
+                                from_node: e.from.clone(),
+                                from_port: e.from_port.clone(),
+                                to_node: e.to.clone(),
+                                to_port: e.to_port.clone(),
+                                is_state: e.state,
+                                is_draft: e.is_draft,
+                                aabb,
+                                pts,
+                            });
+                        }
                         if show_pulse {
                             self.static_cache.pulses.push(CachedEdgePulse {
                                 curve: PulseCurve::Quad((ax, ay), (qx, qy), (bx, by)),
@@ -808,8 +881,12 @@ impl GraphCanvas {
                     }
                 }
                 GraphLayoutMode::Flow => {
-                    let (x1, y1) = to_screen(a.x + a.w, a.y + a.h * 0.5);
-                    let (x2, y2) = to_screen(b.x, b.y + b.h * 0.5);
+                    let (wx1, wy1) =
+                        find_port_world_pos(a, &e.from_port, PortDirection::Output, self.mode);
+                    let (wx2, wy2) =
+                        find_port_world_pos(b, &e.to_port, PortDirection::Input, self.mode);
+                    let (x1, y1) = to_screen(wx1, wy1);
+                    let (x2, y2) = to_screen(wx2, wy2);
                     let ahead = x2 - x1;
                     let back = ahead <= 6.0 * eff_scale;
                     let reach = if back {
@@ -835,9 +912,22 @@ impl GraphCanvas {
                             (x2, y2),
                             col,
                             thickness,
-                            e.state,
+                            dashed,
                             fast_wire,
                         );
+                        if !e.to_port.is_empty() {
+                            let (pts, aabb) = sample_cubic_polyline((x1, y1), c1, c2, (x2, y2));
+                            self.static_cache.local_edge_hits.push(GraphEdgeHit {
+                                from_node: e.from.clone(),
+                                from_port: e.from_port.clone(),
+                                to_node: e.to.clone(),
+                                to_port: e.to_port.clone(),
+                                is_state: e.state,
+                                is_draft: e.is_draft,
+                                aabb,
+                                pts,
+                            });
+                        }
                         if show_pulse {
                             self.static_cache.pulses.push(CachedEdgePulse {
                                 curve: PulseCurve::Cubic((x1, y1), c1, c2, (x2, y2)),
@@ -851,8 +941,12 @@ impl GraphCanvas {
                     }
                 }
                 GraphLayoutMode::Seed => {
-                    let (x1, y1) = to_screen(a.x + a.w * 0.5, a.y);
-                    let (x2, y2) = to_screen(b.x + b.w * 0.5, b.y + b.h);
+                    let (wx1, wy1) =
+                        find_port_world_pos(a, &e.from_port, PortDirection::Output, self.mode);
+                    let (wx2, wy2) =
+                        find_port_world_pos(b, &e.to_port, PortDirection::Input, self.mode);
+                    let (x1, y1) = to_screen(wx1, wy1);
+                    let (x2, y2) = to_screen(wx2, wy2);
                     let rise = y1 - y2;
                     let back = rise <= 6.0 * eff_scale;
                     let (c1, c2) = if back {
@@ -874,9 +968,22 @@ impl GraphCanvas {
                             (x2, y2),
                             col,
                             thickness,
-                            e.state,
+                            dashed,
                             fast_wire,
                         );
+                        if !e.to_port.is_empty() {
+                            let (pts, aabb) = sample_cubic_polyline((x1, y1), c1, c2, (x2, y2));
+                            self.static_cache.local_edge_hits.push(GraphEdgeHit {
+                                from_node: e.from.clone(),
+                                from_port: e.from_port.clone(),
+                                to_node: e.to.clone(),
+                                to_port: e.to_port.clone(),
+                                is_state: e.state,
+                                is_draft: e.is_draft,
+                                aabb,
+                                pts,
+                            });
+                        }
                         if show_pulse {
                             self.static_cache.pulses.push(CachedEdgePulse {
                                 curve: PulseCurve::Cubic((x1, y1), c1, c2, (x2, y2)),
@@ -921,7 +1028,8 @@ impl GraphCanvas {
             let star_cx = sx0 + sw * 0.5;
             let star_cy = sy0 + sh * 0.5;
 
-            let is_sel = self.selected.as_deref() == Some(it.id.as_str());
+            let is_sel = self.selected.as_deref() == Some(it.id.as_str())
+                || self.selected_set.contains(&it.id);
             let is_hov = self.hovered.as_deref() == Some(it.id.as_str());
             let is_pv = preview_node == Some(it.id.as_str());
             let is_ai = !it.kernel.is_empty() && active_ai_kernels.contains(it.kernel.as_str());
@@ -939,7 +1047,7 @@ impl GraphCanvas {
                 match it.kind {
                     GraphNodeKind::Input => pal.node_input,
                     GraphNodeKind::Output => pal.node_output,
-                    GraphNodeKind::Subgraph => pal.accent,
+                    GraphNodeKind::Subgraph | GraphNodeKind::Draft => pal.accent,
                     GraphNodeKind::Node if it.is_image => pal.ok,
                     GraphNodeKind::Node => pal.node_normal,
                 }
@@ -1039,6 +1147,186 @@ impl GraphCanvas {
                         phase: it.phase,
                         speed: if is_ai { 2.2 } else { 1.15 },
                     });
+                }
+
+                // Celestial orbital satellite sockets for native Nebula/Ring editing:
+                // Idle stars stay pure deep-space constellations; hovered, selected,
+                // draft, or wire-compatible stars reveal glowing orbital port satellites
+                // (inputs on left arc, outputs on right arc) for direct drag-to-wire.
+                let is_draft = it.kind == GraphNodeKind::Draft;
+                let orbit_r = (base_r * 1.55 + 6.5 * sf).clamp(10.0 * sf, 22.0 * sf);
+                if is_draft {
+                    draw_orbital_ring(
+                        panel,
+                        clip,
+                        star_cx,
+                        star_cy,
+                        orbit_r,
+                        pal.accent & 0x00FF_FFFF,
+                        0.76,
+                        true,
+                        false,
+                        sf,
+                    );
+                }
+                let is_hov_port_owner = self
+                    .hovered_port
+                    .as_ref()
+                    .is_some_and(|hp| hp.node_id == it.id);
+                let is_drag_anchor_star = self
+                    .wire_drag
+                    .as_ref()
+                    .is_some_and(|d| d.anchor_node == it.id);
+                let has_compat_drag_port = self.wire_drag.as_ref().is_some_and(|drag| {
+                    drag.anchor_node != it.id
+                        && match drag.anchor_dir {
+                            PortDirection::Output => it
+                                .in_ports
+                                .iter()
+                                .any(|p| field_types_compatible(&drag.anchor_ty, &p.ty)),
+                            PortDirection::Input => it
+                                .out_ports
+                                .iter()
+                                .any(|p| field_types_compatible(&p.ty, &drag.anchor_ty)),
+                        }
+                });
+                let show_satellites = (!it.in_ports.is_empty() || !it.out_ports.is_empty())
+                    && (is_hov
+                        || is_sel
+                        || is_draft
+                        || is_hov_port_owner
+                        || is_drag_anchor_star
+                        || has_compat_drag_port);
+                if show_satellites {
+                    if !is_draft {
+                        draw_orbital_ring(
+                            panel,
+                            clip,
+                            star_cx,
+                            star_cy,
+                            orbit_r,
+                            accent & 0x00FF_FFFF,
+                            if has_compat_drag_port { 0.42 } else { 0.22 },
+                            false,
+                            false,
+                            sf,
+                        );
+                    }
+                    let sat_r = (2.6 * sf).clamp(2.2 * sf, 4.2 * sf);
+                    for (ports, dir) in [
+                        (&it.in_ports, PortDirection::Input),
+                        (&it.out_ports, PortDirection::Output),
+                    ] {
+                        let count = ports.len();
+                        for (p_idx, p) in ports.iter().enumerate() {
+                            let (psx, psy) =
+                                star_satellite_pos(star_cx, star_cy, orbit_r, p_idx, count, dir);
+                            if psx < clip.x0 as f32 - 12.0 * sf
+                                || psx > clip.x1 as f32 + 12.0 * sf
+                                || psy < clip.y0 as f32 - 12.0 * sf
+                                || psy > clip.y1 as f32 + 12.0 * sf
+                            {
+                                continue;
+                            }
+                            self.static_cache.local_port_hits.push(GraphPortHit {
+                                node_id: it.id.clone(),
+                                port: p.name.clone(),
+                                ty: p.ty.clone(),
+                                norm_ty: p.norm_ty.clone(),
+                                direction: dir,
+                                is_draft,
+                                bound: p.bound,
+                                is_state: p.is_state,
+                                cx: psx,
+                                cy: psy,
+                            });
+
+                            let is_hov_port = self.hovered_port.as_ref().is_some_and(|hp| {
+                                hp.node_id == it.id && hp.port == p.name && hp.direction == dir
+                            });
+                            let (is_compat_target, is_dim_target, is_drag_anchor) =
+                                if let Some(drag) = &self.wire_drag {
+                                    let same_anchor = drag.anchor_node == it.id
+                                        && drag.anchor_port == p.name
+                                        && drag.anchor_dir == dir;
+                                    if same_anchor {
+                                        (false, false, true)
+                                    } else if drag.anchor_dir != dir
+                                        && drag.anchor_node != it.id
+                                        && field_types_compatible(&drag.anchor_ty, &p.ty)
+                                    {
+                                        (true, false, false)
+                                    } else {
+                                        (false, true, false)
+                                    }
+                                } else {
+                                    (false, false, false)
+                                };
+
+                            let mut sock_col = port_type_color(&p.norm_ty, pal);
+                            if p.is_state {
+                                sock_col = pal.accent;
+                            }
+                            if is_dim_target {
+                                sock_col = (sock_col & 0x00FF_FFFF) | 0x3600_0000;
+                            }
+                            let hollow = dir == PortDirection::Input && !p.bound;
+                            let r = if is_hov_port || is_drag_anchor {
+                                sat_r * 1.48
+                            } else if is_compat_target {
+                                sat_r * 1.35
+                            } else {
+                                sat_r
+                            };
+                            if is_hov_port || is_compat_target || is_drag_anchor {
+                                let srgb = (
+                                    ((sock_col >> 16) & 0xFF) as u8,
+                                    ((sock_col >> 8) & 0xFF) as u8,
+                                    (sock_col & 0xFF) as u8,
+                                );
+                                draw_radial_glow_step(
+                                    panel,
+                                    clip,
+                                    psx,
+                                    psy,
+                                    r * 2.6,
+                                    srgb,
+                                    if is_compat_target { 0.48 } else { 0.36 },
+                                    1,
+                                );
+                            }
+                            draw_port_socket(
+                                panel,
+                                clip,
+                                psx,
+                                psy,
+                                r,
+                                sock_col,
+                                pal.cosmos_bg,
+                                hollow,
+                                sf,
+                            );
+                            if is_hov_port {
+                                let dir_tag = match dir {
+                                    PortDirection::Input => "in",
+                                    PortDirection::Output => "out",
+                                };
+                                self.static_cache.tooltips.push(CachedStarTooltip {
+                                    cx: psx,
+                                    cy: psy,
+                                    base_r: r + 2.0 * sf,
+                                    label: format!("{} ({dir_tag}: {})", p.name, p.ty),
+                                    sub: p
+                                        .source_label
+                                        .as_deref()
+                                        .map(|src| format!("<- {src}"))
+                                        .unwrap_or_default(),
+                                    lbl_col: pal.ivory,
+                                    border_col: sock_col,
+                                });
+                            }
+                        }
+                    }
                 }
 
                 // Toggleable node names (`self.show_labels`), with HOVER ALWAYS visible:
@@ -1230,7 +1518,7 @@ impl GraphCanvas {
                 }
             }
 
-            // Fill clipped card body + left semantic stripe + border.
+            // Fill clipped card body + left semantic stripe + border (dashed for draft nodes).
             fill_clipped_rect(panel, clip, rx0, ry0, rx1, ry1, fill);
             let stripe_w = (2 * s).max(1) as i32;
             fill_clipped_rect(
@@ -1242,39 +1530,193 @@ impl GraphCanvas {
                 ry1,
                 accent,
             );
-            let border = if is_sel || is_pv || is_ai || is_hov {
+            let border = if is_sel || is_pv || is_ai || is_hov || it.kind == GraphNodeKind::Draft {
                 accent
             } else {
                 (accent & 0x00FF_FFFF) | 0x6600_0000
             };
-            stroke_clipped_rect(panel, clip, rx0, ry0, rx1, ry1, s as i32, border);
+            if it.kind == GraphNodeKind::Draft {
+                draw_dashed_rect(panel, clip, rx0, ry0, rx1, ry1, s as i32, border);
+            } else {
+                stroke_clipped_rect(panel, clip, rx0, ry0, rx1, ry1, s as i32, border);
+            }
 
-            // Subtle Houdini-style top/bottom port connector pips in vertical Seed layout.
-            if self.mode == GraphLayoutMode::Seed {
-                let port_w = (4 * s) as i32;
-                let half_h = s as i32;
-                let mid_x = (rx0 + rx1 - port_w) / 2;
-                if it.kind != GraphNodeKind::Input {
-                    fill_clipped_rect(
-                        panel,
-                        clip,
-                        mid_x,
-                        ry1 - half_h,
-                        mid_x + port_w,
-                        ry1 + half_h,
-                        border,
-                    );
-                }
-                if it.kind != GraphNodeKind::Output {
-                    fill_clipped_rect(
-                        panel,
-                        clip,
-                        mid_x,
-                        ry0 - half_h,
-                        mid_x + port_w,
-                        ry0 + half_h,
-                        accent,
-                    );
+            // Render interactive typed port sockets (`Flow`: left/right rows, `Seed`: bottom/top)
+            // and register zero-alloc canvas-local socket hit anchors.
+            let is_draft = it.kind == GraphNodeKind::Draft;
+            let show_port_names = self.mode == GraphLayoutMode::Flow
+                && eff_scale >= 0.62 * sf
+                && (self.show_labels || is_hov || is_sel || is_draft);
+            let sock_r = (3.1 * eff_scale.clamp(0.65 * sf, 1.45 * sf)).clamp(2.2 * sf, 5.2 * sf);
+            let card_mid_x = (rx0 + rx1) / 2;
+
+            for (ports, dir) in [
+                (&it.in_ports, PortDirection::Input),
+                (&it.out_ports, PortDirection::Output),
+            ] {
+                let count = ports.len();
+                for (p_idx, p) in ports.iter().enumerate() {
+                    let (pwx, pwy) = port_world_pos(it, p_idx, count, dir, self.mode);
+                    let (psx, psy) = to_screen(pwx, pwy);
+                    if psx < clip.x0 as f32 - 12.0 * sf
+                        || psx > clip.x1 as f32 + 12.0 * sf
+                        || psy < clip.y0 as f32 - 12.0 * sf
+                        || psy > clip.y1 as f32 + 12.0 * sf
+                    {
+                        continue;
+                    }
+
+                    self.static_cache.local_port_hits.push(GraphPortHit {
+                        node_id: it.id.clone(),
+                        port: p.name.clone(),
+                        ty: p.ty.clone(),
+                        norm_ty: p.norm_ty.clone(),
+                        direction: dir,
+                        is_draft,
+                        bound: p.bound,
+                        is_state: p.is_state,
+                        cx: psx,
+                        cy: psy,
+                    });
+
+                    let is_hov_port = self.hovered_port.as_ref().is_some_and(|hp| {
+                        hp.node_id == it.id && hp.port == p.name && hp.direction == dir
+                    });
+                    let (is_compat_target, is_dim_target, is_drag_anchor) =
+                        if let Some(drag) = &self.wire_drag {
+                            let same_anchor = drag.anchor_node == it.id
+                                && drag.anchor_port == p.name
+                                && drag.anchor_dir == dir;
+                            if same_anchor {
+                                (false, false, true)
+                            } else if drag.anchor_dir != dir
+                                && drag.anchor_node != it.id
+                                && field_types_compatible(&drag.anchor_ty, &p.ty)
+                            {
+                                (true, false, false)
+                            } else {
+                                (false, true, false)
+                            }
+                        } else {
+                            (false, false, false)
+                        };
+
+                    let mut sock_col = port_type_color(&p.norm_ty, pal);
+                    if p.is_state {
+                        sock_col = pal.accent;
+                    }
+                    if is_dim_target {
+                        sock_col = (sock_col & 0x00FF_FFFF) | 0x3A00_0000;
+                    }
+                    let hollow = dir == PortDirection::Input && !p.bound;
+                    let r = if is_hov_port || is_drag_anchor {
+                        sock_r * 1.45
+                    } else if is_compat_target {
+                        sock_r * 1.32
+                    } else {
+                        sock_r
+                    };
+
+                    if is_hov_port || is_compat_target || is_drag_anchor {
+                        let rgb = (
+                            ((sock_col >> 16) & 0xFF) as u8,
+                            ((sock_col >> 8) & 0xFF) as u8,
+                            (sock_col & 0xFF) as u8,
+                        );
+                        draw_radial_glow_step(
+                            panel,
+                            clip,
+                            psx,
+                            psy,
+                            r * 2.4,
+                            rgb,
+                            if is_compat_target { 0.42 } else { 0.34 },
+                            1,
+                        );
+                    }
+                    draw_port_socket(panel, clip, psx, psy, r, sock_col, pal.flow_bg, hollow, sf);
+
+                    if show_port_names {
+                        let lbl_y = (psy.round() as i32) - (4 * text_scale) as i32;
+                        if lbl_y >= clip.y0 && lbl_y + (8 * text_scale) as i32 <= clip.y1 {
+                            let p_col = if is_hov_port || is_compat_target {
+                                pal.ivory
+                            } else if hollow {
+                                pal.accent
+                            } else {
+                                pal.muted
+                            };
+                            match dir {
+                                PortDirection::Input => {
+                                    let lx = rx0 + stripe_w + (4 * s) as i32;
+                                    let max_x = if it.out_ports.is_empty() {
+                                        rx1 - (4 * s) as i32
+                                    } else {
+                                        card_mid_x - (2 * s) as i32
+                                    };
+                                    if lx >= clip.x0 && max_x > lx + t_char_w as i32 {
+                                        let cols =
+                                            ((max_x - lx) as u32 / t_char_w).min(10) as usize;
+                                        if cols >= 2 {
+                                            hud::draw_text_argb(
+                                                panel,
+                                                &p.name,
+                                                lx as u32,
+                                                lbl_y as u32,
+                                                text_scale,
+                                                cols,
+                                                p_col,
+                                            );
+                                        }
+                                    }
+                                }
+                                PortDirection::Output => {
+                                    let min_x = if it.in_ports.is_empty() {
+                                        rx0 + stripe_w + (4 * s) as i32
+                                    } else {
+                                        card_mid_x + (2 * s) as i32
+                                    };
+                                    let right_x = rx1 - (5 * s) as i32;
+                                    if right_x > min_x + t_char_w as i32 && right_x <= clip.x1 {
+                                        let max_cols =
+                                            ((right_x - min_x) as u32 / t_char_w).min(10) as usize;
+                                        let draw_cols = p.name.chars().count().min(max_cols);
+                                        if draw_cols >= 2 {
+                                            let lx = right_x - (draw_cols as u32 * t_char_w) as i32;
+                                            if lx >= clip.x0 {
+                                                hud::draw_text_argb(
+                                                    panel,
+                                                    &p.name,
+                                                    lx as u32,
+                                                    lbl_y as u32,
+                                                    text_scale,
+                                                    draw_cols,
+                                                    p_col,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if is_hov_port && !show_port_names {
+                        let tag = format!("{}: {}", p.name, p.ty);
+                        self.static_cache.tooltips.push(CachedStarTooltip {
+                            cx: psx,
+                            cy: psy,
+                            base_r: r + 2.0 * sf,
+                            label: tag,
+                            sub: p
+                                .source_label
+                                .as_deref()
+                                .map(|src| format!("<- {src}"))
+                                .unwrap_or_default(),
+                            lbl_col: pal.ivory,
+                            border_col: sock_col,
+                        });
+                    }
                 }
             }
 
@@ -1412,7 +1854,7 @@ impl GraphCanvas {
 
     #[allow(clippy::too_many_arguments)]
     fn render_dynamic_layer(
-        &self,
+        &mut self,
         panel: &mut hud::Panel,
         vx: u32,
         vy: u32,
@@ -1606,6 +2048,189 @@ impl GraphCanvas {
                 }
             }
         }
+
+        // 5. Active interactive wire drag preview curve + magnetic socket snap halo.
+        if let Some(drag) = &mut self.wire_drag {
+            if let Some(live_anchor) = self.static_cache.local_port_hits.iter().find(|p| {
+                p.node_id == drag.anchor_node
+                    && p.port == drag.anchor_port
+                    && p.direction == drag.anchor_dir
+            }) {
+                drag.start_cx = live_anchor.cx;
+                drag.start_cy = live_anchor.cy;
+            }
+            let (end_cx, end_cy, snapped) = match &drag.snap_target {
+                Some(t) => (t.cx, t.cy, true),
+                None => (drag.cursor_cx, drag.cursor_cy, false),
+            };
+            let p0 = (ox + drag.start_cx, oy + drag.start_cy);
+            let p3 = (ox + end_cx, oy + end_cy);
+            let (out_pt, in_pt) = match drag.anchor_dir {
+                PortDirection::Output => (p0, p3),
+                PortDirection::Input => (p3, p0),
+            };
+            let wire_col = if snapped {
+                pal.ok
+            } else {
+                port_type_color(&drag.anchor_norm_ty, pal)
+            };
+            let pulse_rgb = (
+                ((wire_col >> 16) & 0xFF) as u8,
+                ((wire_col >> 8) & 0xFF) as u8,
+                (wire_col & 0xFF) as u8,
+            );
+            let t = (time_s * 1.15).fract();
+            if matches!(self.mode, GraphLayoutMode::Nebula | GraphLayoutMode::Ring) {
+                let qx = (out_pt.0 + in_pt.0) * 0.5 + (out_pt.1 - in_pt.1) * 0.18;
+                let qy = (out_pt.1 + in_pt.1) * 0.5 + (in_pt.0 - out_pt.0) * 0.18;
+                draw_quad_bezier(
+                    panel,
+                    clip,
+                    out_pt,
+                    (qx, qy),
+                    in_pt,
+                    wire_col,
+                    (2.0 * sf).max(2.0),
+                    !snapped,
+                    false,
+                );
+                draw_quad_pulse(panel, clip, out_pt, (qx, qy), in_pt, t, pulse_rgb, 0.95, sf);
+            } else {
+                let (c1, c2) = match self.mode {
+                    GraphLayoutMode::Seed => {
+                        let rise = (out_pt.1 - in_pt.1).abs();
+                        let reach = (28.0 * sf).max(rise * 0.45);
+                        ((out_pt.0, out_pt.1 - reach), (in_pt.0, in_pt.1 + reach))
+                    }
+                    _ => {
+                        let span = (in_pt.0 - out_pt.0).abs();
+                        let reach = (32.0 * sf).max(span * 0.45);
+                        ((out_pt.0 + reach, out_pt.1), (in_pt.0 - reach, in_pt.1))
+                    }
+                };
+                draw_cubic_bezier(
+                    panel,
+                    clip,
+                    out_pt,
+                    c1,
+                    c2,
+                    in_pt,
+                    wire_col,
+                    (2.0 * sf).max(2.0),
+                    !snapped,
+                    false,
+                );
+                draw_cubic_pulse(panel, clip, out_pt, c1, c2, in_pt, t, pulse_rgb, 0.95, sf);
+            }
+            if snapped {
+                draw_radial_glow_step(panel, clip, p3.0, p3.1, 10.0 * sf, pulse_rgb, 0.55, 1);
+                draw_port_socket(
+                    panel,
+                    clip,
+                    p3.0,
+                    p3.1,
+                    4.4 * sf,
+                    pal.ok,
+                    if matches!(self.mode, GraphLayoutMode::Nebula | GraphLayoutMode::Ring) {
+                        pal.cosmos_bg
+                    } else {
+                        pal.flow_bg
+                    },
+                    false,
+                    sf,
+                );
+            }
+        }
+
+        // 5b. Drop-on-wire auto-splice highlight (bright emerald wire under dragged node).
+        if let Some(edge) = &self.splice_target {
+            draw_polyline_highlight(
+                panel,
+                clip,
+                ox,
+                oy,
+                &edge.pts,
+                pal.ok,
+                (2.6 * sf).max(2.0),
+                sf,
+            );
+        }
+
+        // 5c. Active marquee box-selection rectangle + live intersecting-node preview outline.
+        if let Some(bs) = self.box_select {
+            let bx0 = (ox + bs.start_cx.min(bs.cur_cx)).round() as i32;
+            let by0 = (oy + bs.start_cy.min(bs.cur_cy)).round() as i32;
+            let bx1 = (ox + bs.start_cx.max(bs.cur_cx)).round() as i32;
+            let by1 = (oy + bs.start_cy.max(bs.cur_cy)).round() as i32;
+            if bx1 > bx0 + 2 && by1 > by0 + 2 {
+                let fill = (pal.accent & 0x00FF_FFFF) | 0x2600_0000;
+                let border = (pal.accent & 0x00FF_FFFF) | 0xD800_0000;
+                fill_clipped_rect(panel, clip, bx0, by0, bx1, by1, fill);
+                stroke_clipped_rect(panel, clip, bx0, by0, bx1, by1, s as i32, border);
+
+                let lx0 = bs.start_cx.min(bs.cur_cx);
+                let ly0 = bs.start_cy.min(bs.cur_cy);
+                let lx1 = bs.start_cx.max(bs.cur_cx);
+                let ly1 = bs.start_cy.max(bs.cur_cy);
+                for hit in &self.static_cache.local_hits {
+                    let (rx, ry, rw, rh) = hit.rect;
+                    if (rx as f32) <= lx1
+                        && ((rx + rw) as f32) >= lx0
+                        && (ry as f32) <= ly1
+                        && ((ry + rh) as f32) >= ly0
+                    {
+                        stroke_clipped_rect(
+                            panel,
+                            clip,
+                            vx as i32 + rx as i32,
+                            vy as i32 + ry as i32,
+                            vx as i32 + (rx + rw) as i32,
+                            vy as i32 + (ry + rh) as i32,
+                            s as i32,
+                            pal.accent,
+                        );
+                    }
+                }
+            }
+        }
+
+        // 5d. Active `Ctrl+Right-Drag` knife wire-cut stroke + crimson crossed-wire preview.
+        if let Some(wc) = &self.wire_cut {
+            let crossed = self.wire_cut_intersections();
+            for edge in &crossed {
+                draw_polyline_highlight(
+                    panel,
+                    clip,
+                    ox,
+                    oy,
+                    &edge.pts,
+                    pal.err,
+                    (2.4 * sf).max(2.0),
+                    sf,
+                );
+            }
+            if wc.points.len() >= 2 {
+                draw_polyline_highlight(
+                    panel,
+                    clip,
+                    ox,
+                    oy,
+                    &wc.points,
+                    pal.err,
+                    (1.8 * sf).max(1.5),
+                    sf,
+                );
+            }
+        }
+
+        // 6. Topmost floating Node Picker or right-click Context Menu.
+        let theme = self.static_cache.theme;
+        if let Some(picker) = &mut self.picker {
+            picker.render(panel, vx, vy, vw, vh, s, theme);
+        }
+        if let Some(menu) = &mut self.context_menu {
+            menu.render(panel, vx, vy, vw, vh, s, theme);
+        }
     }
 
     fn fit_to_viewport(&mut self, vw: u32, vh: u32, s: u32) {
@@ -1633,5 +2258,282 @@ impl GraphCanvas {
         self.cam_x = (min_x + max_x) * 0.5;
         self.cam_y = (min_y + max_y) * 0.5;
         self.zoom = (avail_w / bw).min(avail_h / bh).clamp(0.32, 1.35);
+    }
+}
+
+fn port_world_pos(
+    it: &GraphItem,
+    idx: usize,
+    count: usize,
+    dir: PortDirection,
+    mode: GraphLayoutMode,
+) -> (f32, f32) {
+    let n = count.max(1) as f32;
+    match mode {
+        GraphLayoutMode::Seed => {
+            let x = it.x + it.w * ((idx as f32 + 1.0) / (n + 1.0));
+            let y = match dir {
+                PortDirection::Input => it.y + it.h,
+                PortDirection::Output => it.y,
+            };
+            (x, y)
+        }
+        _ => {
+            let x = match dir {
+                PortDirection::Input => it.x,
+                PortDirection::Output => it.x + it.w,
+            };
+            let y = if count <= 1 {
+                if it.h >= 39.0 {
+                    it.y + 31.0
+                } else {
+                    it.y + it.h * 0.5
+                }
+            } else {
+                it.y + 26.0 + (idx as f32 + 0.5) * 13.0
+            };
+            (x, y)
+        }
+    }
+}
+
+fn find_port_world_pos(
+    it: &GraphItem,
+    port_name: &str,
+    dir: PortDirection,
+    mode: GraphLayoutMode,
+) -> (f32, f32) {
+    let ports = match dir {
+        PortDirection::Input => &it.in_ports,
+        PortDirection::Output => &it.out_ports,
+    };
+    if let Some(idx) = ports.iter().position(|p| p.name == port_name) {
+        return port_world_pos(it, idx, ports.len(), dir, mode);
+    }
+    match mode {
+        GraphLayoutMode::Seed => (
+            it.x + it.w * 0.5,
+            match dir {
+                PortDirection::Input => it.y + it.h,
+                PortDirection::Output => it.y,
+            },
+        ),
+        _ => (
+            match dir {
+                PortDirection::Input => it.x,
+                PortDirection::Output => it.x + it.w,
+            },
+            it.y + it.h * 0.5,
+        ),
+    }
+}
+
+fn sample_quad_polyline(
+    p0: (f32, f32),
+    q: (f32, f32),
+    p2: (f32, f32),
+) -> ([(f32, f32); 10], [f32; 4]) {
+    let mut pts = [(0.0f32, 0.0f32); 10];
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for (i, slot) in pts.iter_mut().enumerate() {
+        let t = i as f32 / 9.0;
+        let u = 1.0 - t;
+        let x = u * u * p0.0 + 2.0 * u * t * q.0 + t * t * p2.0;
+        let y = u * u * p0.1 + 2.0 * u * t * q.1 + t * t * p2.1;
+        *slot = (x, y);
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x);
+        max_y = max_y.max(y);
+    }
+    (pts, [min_x, min_y, max_x, max_y])
+}
+
+fn star_satellite_pos(
+    cx: f32,
+    cy: f32,
+    orbit_r: f32,
+    idx: usize,
+    count: usize,
+    dir: PortDirection,
+) -> (f32, f32) {
+    let base_angle = match dir {
+        PortDirection::Input => std::f32::consts::PI,
+        PortDirection::Output => 0.0,
+    };
+    let offset = if count <= 1 {
+        0.0
+    } else {
+        let spread = (0.42 * (count.saturating_sub(1) as f32)).min(1.15);
+        let frac = idx as f32 / (count - 1) as f32 - 0.5;
+        match dir {
+            PortDirection::Input => -frac * spread,
+            PortDirection::Output => frac * spread,
+        }
+    };
+    let ang = base_angle + offset;
+    (cx + orbit_r * ang.cos(), cy + orbit_r * ang.sin())
+}
+
+fn sample_cubic_polyline(
+    p0: (f32, f32),
+    c1: (f32, f32),
+    c2: (f32, f32),
+    p3: (f32, f32),
+) -> ([(f32, f32); 10], [f32; 4]) {
+    let mut pts = [(0.0f32, 0.0f32); 10];
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for (i, slot) in pts.iter_mut().enumerate() {
+        let t = i as f32 / 9.0;
+        let u = 1.0 - t;
+        let x =
+            u * u * u * p0.0 + 3.0 * u * u * t * c1.0 + 3.0 * u * t * t * c2.0 + t * t * t * p3.0;
+        let y =
+            u * u * u * p0.1 + 3.0 * u * u * t * c1.1 + 3.0 * u * t * t * c2.1 + t * t * t * p3.1;
+        *slot = (x, y);
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x);
+        max_y = max_y.max(y);
+    }
+    (pts, [min_x, min_y, max_x, max_y])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_port_socket(
+    panel: &mut hud::Panel,
+    clip: ClipRect,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    col: u32,
+    bg_col: u32,
+    hollow: bool,
+    sf: f32,
+) {
+    let outer_r = radius + 0.8 * sf;
+    let inner_r = (radius - 1.35 * sf).max(0.8 * sf);
+    let x0 = (cx - outer_r - 1.0).floor() as i32;
+    let x1 = (cx + outer_r + 1.0).ceil() as i32;
+    let y0 = (cy - outer_r - 1.0).floor() as i32;
+    let y1 = (cy + outer_r + 1.0).ceil() as i32;
+    let base_a = ((col >> 24) & 0xFF) as f32 / 255.0;
+    let rgb = col & 0x00FF_FFFF;
+    let ring_dark = (bg_col & 0x00FF_FFFF) | 0xE600_0000;
+
+    for y in y0..=y1 {
+        if y < clip.y0 || y >= clip.y1 {
+            continue;
+        }
+        let dy = y as f32 + 0.5 - cy;
+        for x in x0..=x1 {
+            if x < clip.x0 || x >= clip.x1 {
+                continue;
+            }
+            let dx = x as f32 + 0.5 - cx;
+            let d = dx.hypot(dy);
+            if d > outer_r + 0.6 {
+                continue;
+            }
+            if d > radius {
+                let aa = (outer_r + 0.5 - d).clamp(0.0, 1.0);
+                let a = (aa * 230.0) as u32;
+                blend_pixel(panel, x, y, clip, (a << 24) | (ring_dark & 0x00FF_FFFF));
+            } else if hollow && d < inner_r {
+                blend_pixel(panel, x, y, clip, ring_dark);
+            } else {
+                let edge_aa = (radius + 0.5 - d).clamp(0.0, 1.0);
+                let a = (edge_aa * base_a * 255.0) as u32;
+                blend_pixel(panel, x, y, clip, (a << 24) | rgb);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_dashed_rect(
+    panel: &mut hud::Panel,
+    clip: ClipRect,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    t: i32,
+    col: u32,
+) {
+    let dash = (5 * t).max(4);
+    let gap = (3 * t).max(3);
+    let step = dash + gap;
+    let mut x = x0;
+    while x < x1 {
+        let seg = (x + dash).min(x1);
+        fill_clipped_rect(panel, clip, x, y0, seg, y0 + t, col);
+        fill_clipped_rect(panel, clip, x, y1 - t, seg, y1, col);
+        x += step;
+    }
+    let mut y = y0;
+    while y < y1 {
+        let seg = (y + dash).min(y1);
+        fill_clipped_rect(panel, clip, x0, y, x0 + t, seg, col);
+        fill_clipped_rect(panel, clip, x1 - t, y, x1, seg, col);
+        y += step;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_polyline_highlight(
+    panel: &mut hud::Panel,
+    clip: ClipRect,
+    ox: f32,
+    oy: f32,
+    pts: &[(f32, f32)],
+    col: u32,
+    thickness: f32,
+    sf: f32,
+) {
+    let rad = (thickness * 0.5).max(0.8);
+    let rgb = (
+        ((col >> 16) & 0xFF) as u8,
+        ((col >> 8) & 0xFF) as u8,
+        (col & 0xFF) as u8,
+    );
+    for win in pts.windows(2) {
+        let a = (ox + win[0].0, oy + win[0].1);
+        let b = (ox + win[1].0, oy + win[1].1);
+        let dist = (b.0 - a.0).hypot(b.1 - a.1);
+        let steps = (dist / (1.0 * sf).max(1.0)).ceil().max(1.0) as usize;
+        for i in 0..=steps {
+            let t = i as f32 / steps as f32;
+            let px = a.0 + (b.0 - a.0) * t;
+            let py = a.1 + (b.1 - a.1) * t;
+            let r_i = rad.ceil() as i32;
+            let ix0 = px.round() as i32;
+            let iy0 = py.round() as i32;
+            for dy in -r_i..=r_i {
+                for dx in -r_i..=r_i {
+                    let d = (dx as f32).hypot(dy as f32);
+                    if d <= rad + 0.5 {
+                        let aa = ((rad + 0.5 - d).clamp(0.0, 1.0) * 235.0) as u32;
+                        blend_pixel(
+                            panel,
+                            ix0 + dx,
+                            iy0 + dy,
+                            clip,
+                            (aa << 24) | (col & 0x00FF_FFFF),
+                        );
+                    }
+                }
+            }
+        }
+        if steps > 2 {
+            let mid = ((a.0 + b.0) * 0.5, (a.1 + b.1) * 0.5);
+            draw_radial_glow_step(panel, clip, mid.0, mid.1, 6.0 * sf, rgb, 0.25, 2);
+        }
     }
 }

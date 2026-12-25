@@ -86,6 +86,7 @@ pub const fn cursor_to_css(cursor: InspectorCursor, pen_active: bool) -> &'stati
         InspectorCursor::ResizeEW => "ew-resize",
         InspectorCursor::ResizeNS => "ns-resize",
         InspectorCursor::ResizeNWSE => "nwse-resize",
+        InspectorCursor::Crosshair => "crosshair",
         InspectorCursor::Default => {
             if pen_active {
                 "crosshair"
@@ -355,6 +356,69 @@ impl StudioHost {
     #[inline]
     pub fn set_modifiers(&mut self, shift: bool, ctrl: bool, alt: bool, meta: bool) {
         self.modifiers = (shift, ctrl, alt, meta);
+        self.inspector.set_modifiers(shift, ctrl || meta);
+    }
+
+    /// Enables or disables touch-ergonomic Studio hit radii & gestures
+    /// (called dynamically by touch-capable hosts without affecting desktop mice).
+    #[inline]
+    pub fn set_touch_mode(&mut self, touch: bool) {
+        self.inspector.set_touch_mode(touch);
+    }
+
+    /// Whether a Studio text entry field (Command Palette, Node Picker search,
+    /// Studio Find bar, inline parameter editor, or `SESSION` console input)
+    /// currently holds keyboard focus — signals mobile browsers to summon the
+    /// soft virtual keyboard / IME.
+    #[inline]
+    pub fn wants_text_input(&self, suppressed: bool) -> bool {
+        self.is_active(suppressed) && (self.cmd.is_open() || self.inspector.wants_keyboard())
+    }
+
+    /// Whether the `GRAPH` canvas is actively open without a text input box
+    /// focused, so browser hosts can claim graph hotkeys (`Ctrl+D`/`A`/`Z`/`Y`/`C`/`V`)
+    /// without triggering browser bookmarks/select-all or clipboard prompts.
+    #[inline]
+    pub fn wants_graph_keys(&self, suppressed: bool) -> bool {
+        self.is_active(suppressed)
+            && self.inspector.is_open()
+            && self.inspector.active_tab() == InspectorTab::Graph
+            && !self.cmd.is_open()
+            && !self.inspector.wants_keyboard()
+    }
+
+    /// Routes a continuous two-finger pan delta `(dx, dy)` into the `GRAPH` canvas.
+    pub fn handle_pan(&mut self, dx: f32, dy: f32, suppressed: bool, play: &mut Play) -> bool {
+        if !self.is_active(suppressed) || self.cmd.is_open() {
+            return false;
+        }
+        if self.inspector.pan_graph_by(f64::from(dx), f64::from(dy)) {
+            play.wake();
+            return true;
+        }
+        false
+    }
+
+    /// Routes a continuous pinch-zoom `factor` centered at `(x, y)` into the `GRAPH` canvas.
+    pub fn handle_zoom(
+        &mut self,
+        x: f32,
+        y: f32,
+        factor: f32,
+        suppressed: bool,
+        play: &mut Play,
+    ) -> bool {
+        if !self.is_active(suppressed) || self.cmd.is_open() {
+            return false;
+        }
+        if self
+            .inspector
+            .zoom_graph_by(f64::from(x), f64::from(y), factor)
+        {
+            play.wake();
+            return true;
+        }
+        false
     }
 
     /// Current modifier key flags `(shift, ctrl, alt, meta)`.
@@ -1576,6 +1640,7 @@ impl StudioHost {
         play: &mut Play,
     ) -> StudioKeyResult {
         self.modifiers = (shift, ctrl, alt, meta);
+        self.inspector.set_modifiers(shift, ctrl || meta);
         play.modifiers(shift, ctrl, alt, meta);
         let shortcut = ctrl || meta;
 
@@ -1701,7 +1766,7 @@ impl StudioHost {
                 };
             }
 
-            // Inspector keyboard focus (Search, Session console, inline param edit).
+            // Inspector keyboard focus (Search, Session console, inline param edit, Node Picker).
             if self.inspector.wants_keyboard() {
                 if !down {
                     return StudioKeyResult::Consumed {
@@ -1711,6 +1776,37 @@ impl StudioHost {
                 let action = self
                     .inspector
                     .on_key_ext(name, typed, shortcut, shift, session, &self.cmd, paste);
+                play.wake();
+                return StudioKeyResult::InspectorAction(action);
+            }
+
+            // `Space` hold in `GRAPH` tab enables Blender/Pixel-Composer hand-panning.
+            if name == "Space"
+                && self.inspector.is_open()
+                && self.inspector.active_tab() == InspectorTab::Graph
+                && !self.inspector.wants_keyboard()
+                && !self.cmd.is_open()
+            {
+                self.inspector.set_space_held(down);
+                self.sync_cursor_hint();
+                play.wake();
+                return StudioKeyResult::Consumed {
+                    release_pointer: false,
+                };
+            }
+
+            // Direct `GRAPH` canvas editing hotkeys (`Tab` / `Shift+A` add node,
+            // `Delete` / `Backspace` remove selected node(s), `Ctrl+D` duplicate,
+            // `Ctrl+C` / `Ctrl+V` copy/paste, `Ctrl+A` select all, `F` focus,
+            // `Shift+R` reset layout, `Ctrl+Z` / `Ctrl+Shift+Z` undo/redo,
+            // `Esc` cancel wire drag / box select / knife cut / context menu).
+            if down
+                && self.inspector.is_open()
+                && self.inspector.active_tab() == InspectorTab::Graph
+                && let Some(action) = self
+                    .inspector
+                    .on_graph_shortcut(name, shift, shortcut, session)
+            {
                 play.wake();
                 return StudioKeyResult::InspectorAction(action);
             }

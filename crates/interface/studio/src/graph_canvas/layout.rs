@@ -359,16 +359,18 @@ pub(super) fn compute_positions(
         }
         GraphLayoutMode::Flow => {
             let mut cur_x = 0.0f32;
-            let col_gap = 58.0f32;
+            let col_gap = 62.0f32;
             let row_gap = 18.0f32;
             for &rk in &ranks {
                 let ids = &order_by_rank[&rk];
                 let col_w = ids.iter().map(|&i| items[i].w).fold(92.0f32, f32::max);
-                let total_h =
-                    ids.len() as f32 * CARD_H + ids.len().saturating_sub(1) as f32 * row_gap;
-                for (k, &i) in ids.iter().enumerate() {
+                let total_h: f32 = ids.iter().map(|&i| items[i].h).sum::<f32>()
+                    + ids.len().saturating_sub(1) as f32 * row_gap;
+                let mut cur_y = -total_h * 0.5;
+                for &i in ids {
                     items[i].base_x = cur_x;
-                    items[i].base_y = -total_h * 0.5 + k as f32 * (CARD_H + row_gap);
+                    items[i].base_y = cur_y;
+                    cur_y += items[i].h + row_gap;
                 }
                 cur_x += col_w + col_gap;
             }
@@ -380,22 +382,33 @@ pub(super) fn compute_positions(
         GraphLayoutMode::Seed => {
             // Bottom-to-top vertical Living Seed DAG: rank 0 roots at the bottom,
             // higher ranks rising upward symmetrically to outputs crowning the top.
-            let col_gap = 24.0f32;
-            let row_gap = 46.0f32;
-            let total_h =
-                ranks.len() as f32 * CARD_H + ranks.len().saturating_sub(1) as f32 * row_gap;
-            let mut cur_y = total_h * 0.5 - CARD_H;
-            for &rk in &ranks {
+            let col_gap = 26.0f32;
+            let row_gap = 48.0f32;
+            let row_heights: Vec<f32> = ranks
+                .iter()
+                .map(|rk| {
+                    order_by_rank[rk]
+                        .iter()
+                        .map(|&i| items[i].h)
+                        .fold(CARD_H, f32::max)
+                })
+                .collect();
+            let total_h: f32 =
+                row_heights.iter().sum::<f32>() + ranks.len().saturating_sub(1) as f32 * row_gap;
+            let mut cur_y = total_h * 0.5;
+            for (r_idx, &rk) in ranks.iter().enumerate() {
                 let ids = &order_by_rank[&rk];
+                let rh = row_heights[r_idx];
+                cur_y -= rh;
                 let row_w: f32 = ids.iter().map(|&i| items[i].w).sum::<f32>()
                     + ids.len().saturating_sub(1) as f32 * col_gap;
                 let mut cur_x = -row_w * 0.5;
                 for &i in ids {
                     items[i].base_x = cur_x;
-                    items[i].base_y = cur_y;
+                    items[i].base_y = cur_y + (rh - items[i].h) * 0.5;
                     cur_x += items[i].w + col_gap;
                 }
-                cur_y -= CARD_H + row_gap;
+                cur_y -= row_gap;
             }
         }
     }

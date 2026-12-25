@@ -223,6 +223,7 @@ class EntelechyPlayer {
     this.sound = promising("entelechy_play_sound");
     this.running = false;
     this.disposed = false;
+    this.inStep = false;
     this.shownFrames = 0;
     this.pads = new Map();
     this.audio = null;
@@ -254,6 +255,14 @@ class EntelechyPlayer {
     this.composing = false;
     this.customPointerActive = false;
     this.lastStudioCursor = "default";
+    this.lastTouchMode = false;
+    this.touchPoints = new Map();
+    this.touchGesture = null;
+    this.longPressTimer = 0;
+    this.longPressOrigin = null;
+    this.longPressFired = false;
+    this.imeInput = null;
+    this.imeComposing = false;
     this.onStudioAction = null;
     this.onStudioDownload = null;
     this.lastStudioDownload = null;
@@ -305,12 +314,18 @@ class EntelechyPlayer {
 
   /// Opens the canonical native Rust `EMPTY_STAGE` (zero target file) with
   /// the live Rust `hud::stage_card` and mounted Studio, matching launching
-  /// native `entelechy-player` with no arguments.
-  static async openEmptyStage({ glue, host, wasm, backend, pointer, canvas, shown, studio = true, onloading, onpreparing }) {
+  /// native `entelechy-player` with no arguments. Optional `files` (such as
+  /// `/packages/*.entpkg`) are mounted before opening so the Node Picker
+  /// Catalog is populated immediately on Web empty stages.
+  static async openEmptyStage({ glue, host, wasm, files = [], backend, pointer, canvas, shown, studio = true, onloading, onpreparing }) {
     globalThis.entelechy_webgl_canvas = shown || null;
     const entelechy = await EntelechyInPage.load(glue, host, wasm);
     if (onloading) entelechy.onloading = onloading;
     if (onpreparing) entelechy.onpreparing = onpreparing;
+    for (const [path, bytes] of files || []) {
+      if (typeof bytes === "number") entelechy.putElsewhere(path, bytes);
+      else entelechy.put(path, bytes);
+    }
     const src =
       typeof entelechy.x.entelechy_play_empty_stage_source === "function"
         ? entelechy.text(entelechy.x.entelechy_play_empty_stage_source())
@@ -377,6 +392,49 @@ class EntelechyPlayer {
     return this.x.entelechy_play_studio_wants_pointer_free(this.session) === 1;
   }
 
+  studioWantsTextInput() {
+    if (!this.session || typeof this.x.entelechy_play_studio_wants_text_input !== "function") return false;
+    return this.x.entelechy_play_studio_wants_text_input(this.session) === 1;
+  }
+
+  studioWantsGraphKeys() {
+    if (!this.session || typeof this.x.entelechy_play_studio_wants_graph_keys !== "function") return false;
+    return this.x.entelechy_play_studio_wants_graph_keys(this.session) === 1;
+  }
+
+  setStudioTouchMode(touch) {
+    const next = Boolean(touch);
+    this.lastTouchMode = next;
+    if (!this.session || typeof this.x.entelechy_play_studio_set_touch !== "function") return;
+    this.x.entelechy_play_studio_set_touch(this.session, next ? 1 : 0);
+  }
+
+  studioPan(dx, dy) {
+    if (!this.session || typeof this.x.entelechy_play_studio_pan !== "function") return false;
+    return this.x.entelechy_play_studio_pan(this.session, dx, dy) === 1;
+  }
+
+  studioZoom(x, y, factor) {
+    if (!this.session || typeof this.x.entelechy_play_studio_zoom !== "function") return false;
+    return this.x.entelechy_play_studio_zoom(this.session, x, y, factor) === 1;
+  }
+
+  syncVirtualKeyboard() {
+    if (!this.imeInput) return;
+    const want = this.lastTouchMode && this.studioWantsTextInput();
+    if (want) {
+      if (document.activeElement !== this.imeInput) {
+        try {
+          this.imeInput.focus({ preventScroll: true });
+        } catch {
+          try { this.imeInput.focus(); } catch {}
+        }
+      }
+    } else if (document.activeElement === this.imeInput) {
+      try { this.imeInput.blur(); } catch {}
+    }
+  }
+
   /// Sets or clears the live MCP bridge listen address displayed in Studio's
   /// `SESSION` tab (e.g. `"127.0.0.1:7788"` when bridged by `serve.mjs --mcp`).
   setProtocolBridge(listenAddr) {
@@ -420,6 +478,7 @@ class EntelechyPlayer {
         this.canvas.style.cursor = cur === "default" ? "" : cur;
       }
     }
+    this.syncVirtualKeyboard();
     if (typeof this.x.entelechy_play_studio_take_copy === "function") {
       const ptr = this.x.entelechy_play_studio_take_copy(this.session);
       if (ptr && mem[ptr] !== 0 && navigator.clipboard?.writeText) {
@@ -548,6 +607,16 @@ class EntelechyPlayer {
       clearTimeout(this.answerTimer);
       this.answerTimer = 0;
     }
+    if (this.longPressTimer) {
+      clearTimeout(this.longPressTimer);
+      this.longPressTimer = 0;
+    }
+    this.touchPoints.clear();
+    this.touchGesture = null;
+    if (this.imeInput) {
+      try { this.imeInput.remove(); } catch {}
+      this.imeInput = null;
+    }
     for (const off of this.cleanups) {
       try { off(); } catch {}
     }
@@ -637,6 +706,14 @@ class EntelechyPlayer {
     this.downByCode.clear();
     this.swallowedButton = null;
     this.activeTouchId = null;
+    this.touchPoints.clear();
+    this.touchGesture = null;
+    this.longPressFired = false;
+    this.longPressOrigin = null;
+    if (this.longPressTimer) {
+      clearTimeout(this.longPressTimer);
+      this.longPressTimer = 0;
+    }
     this.hands.push(() => {
       if (this.x.entelechy_play_release) this.x.entelechy_play_release(this.session);
     });
@@ -661,10 +738,112 @@ class EntelechyPlayer {
       const sc = event.ctrlKey || event.metaKey;
       if (key === "F1" || key === "F4" || key === "F10" || key === "F12") return true;
       if (sc && (key === "\\" || key === "F" || key === "K" || key === "P")) return true;
+      if (sc && (this.studioWantsGraphKeys() || this.studioWantsTextInput())) {
+        if (
+          key === "A" ||
+          key === "C" ||
+          key === "D" ||
+          key === "V" ||
+          key === "Z" ||
+          key === "Y" ||
+          key === "U"
+        ) {
+          return true;
+        }
+      }
+      if ((key === "Backspace" || key === "Delete") && (this.studioWantsGraphKeys() || this.studioWantsTextInput())) {
+        return true;
+      }
       return false;
     };
+
+    // Off-screen 16px input proxy so iOS Safari and Android Chrome summon the
+    // OS soft virtual keyboard & CJK IME whenever a Studio text box is focused
+    // (16px font-size prevents iOS Safari from auto-zooming the viewport).
+    if (this.studio && typeof document !== "undefined" && document.body) {
+      const ime = document.createElement("input");
+      ime.type = "text";
+      ime.autocomplete = "off";
+      ime.autocapitalize = "off";
+      ime.spellcheck = false;
+      ime.setAttribute("autocorrect", "off");
+      ime.setAttribute("enterkeyhint", "done");
+      ime.setAttribute("aria-label", "Studio input");
+      Object.assign(ime.style, {
+        position: "fixed",
+        left: "0px",
+        top: "0px",
+        width: "2px",
+        height: "2px",
+        opacity: "0.001",
+        fontSize: "16px",
+        color: "transparent",
+        background: "transparent",
+        caretColor: "transparent",
+        border: "0",
+        padding: "0",
+        outline: "none",
+        userSelect: "text",
+        webkitUserSelect: "text",
+        pointerEvents: "none",
+        zIndex: "-1",
+      });
+      document.body.appendChild(ime);
+      this.imeInput = ime;
+      on(ime, "compositionstart", () => {
+        this.imeComposing = true;
+      });
+      on(ime, "compositionend", (event) => {
+        this.imeComposing = false;
+        const committed = event.data || ime.value || "";
+        ime.value = "";
+        if (committed) {
+          this.hands.push(() => this.typed(committed));
+          if (!this.running && !this.disposed) this.run();
+        }
+      });
+      on(ime, "input", () => {
+        if (this.imeComposing) return;
+        const val = ime.value;
+        ime.value = "";
+        if (val) {
+          this.hands.push(() => this.typed(val));
+          if (!this.running && !this.disposed) this.run();
+        }
+      });
+      on(ime, "keydown", (event) => {
+        const key = codeKey(event);
+        const mods = modsOf(event);
+        const special =
+          key === "Backspace" ||
+          key === "Delete" ||
+          key === "Enter" ||
+          key === "Escape" ||
+          key === "Tab" ||
+          key === "ArrowLeft" ||
+          key === "ArrowRight" ||
+          key === "ArrowUp" ||
+          key === "ArrowDown" ||
+          key === "Home" ||
+          key === "End";
+        if (special) {
+          event.preventDefault();
+          event.stopPropagation();
+          this.hands.push(() => this.keyExt(key, "", true, event.repeat, mods, ""));
+          if (key === "Enter" || key === "Escape") {
+            setTimeout(() => this.syncVirtualKeyboard(), 30);
+          }
+          if (!this.running && !this.disposed) this.run();
+        } else if (!event.ctrlKey && !event.metaKey) {
+          // Let `input` / `compositionend` deliver the text cleanly without double-firing `window` keydown.
+          event.stopPropagation();
+        }
+      });
+    }
+
     on(window, "compositionstart", () => { this.composing = true; });
     on(window, "compositionend", (event) => {
+      if (event.target === this.imeInput) return;
       this.composing = false;
       if (event.data) {
         const committed = event.data;
@@ -672,6 +851,7 @@ class EntelechyPlayer {
       }
     });
     on(window, "keydown", (event) => {
+      if (event.target === this.imeInput) return;
       const key = codeKey(event);
       const mods = modsOf(event);
       const hasExt = typeof this.x.entelechy_play_key_ext === "function";
@@ -683,7 +863,16 @@ class EntelechyPlayer {
       this.startSound().catch(() => {});
       const text = this.composing ? "" : written(event);
       const sc = event.ctrlKey || event.metaKey;
-      if (hasExt && sc && key === "V" && !event.repeat && navigator.clipboard?.readText) {
+      // Only touch system clipboard when a text box is focused; graph node paste
+      // (`Ctrl+V` on canvas) uses Studio's in-memory clipboard with zero permission prompt.
+      if (
+        hasExt &&
+        sc &&
+        key === "V" &&
+        !event.repeat &&
+        this.studioWantsTextInput() &&
+        navigator.clipboard?.readText
+      ) {
         event.preventDefault();
         navigator.clipboard.readText()
           .then((clip) => {
@@ -704,6 +893,7 @@ class EntelechyPlayer {
       if (!this.running && !this.disposed) this.run();
     });
     on(window, "keyup", (event) => {
+      if (event.target === this.imeInput) return;
       const key = (event.code && this.downByCode.get(event.code)) || codeKey(event);
       const mods = modsOf(event);
       if (event.code) this.downByCode.delete(event.code);
@@ -746,13 +936,70 @@ class EntelechyPlayer {
       ];
       return this.heldAt;
     };
+    const clearLongPress = () => {
+      if (this.longPressTimer) {
+        clearTimeout(this.longPressTimer);
+        this.longPressTimer = 0;
+      }
+      this.longPressOrigin = null;
+    };
+    const syncTouchModeQueued = (isTouch) => {
+      if (this.lastTouchMode !== isTouch) {
+        this.lastTouchMode = isTouch;
+        this.hands.push(() => this.setStudioTouchMode(isTouch));
+      }
+    };
+    // On mobile touch tap release, flush queued hands synchronously ONLY when
+    // no async WASM frame is currently suspended (`!this.inStep`) so
+    // `studioWantsTextInput()` updates inside iOS Safari's user-gesture stack.
+    const flushTouchKeyboardHint = () => {
+      if (!this.lastTouchMode || !this.imeInput) return;
+      if (this.session && !this.inStep && this.hands.length > 0) {
+        try { this.handOver(); } catch {}
+      }
+      this.syncVirtualKeyboard();
+    };
     on(this.canvas, "touchmove", (event) => {
       event.preventDefault();
     }, { passive: false });
     on(this.canvas, "pointermove", (event) => {
       const isTouch = event.pointerType === "touch";
-      if (isTouch && this.activeTouchId !== null && event.pointerId !== this.activeTouchId) {
-        return;
+      syncTouchModeQueued(isTouch);
+      if (isTouch) {
+        if (!this.touchPoints.has(event.pointerId)) return;
+        const pt = canvasPoint(event);
+        this.touchPoints.set(event.pointerId, pt);
+        if (this.touchGesture?.mode === "pinch" && this.touchPoints.size >= 2) {
+          const pts = Array.from(this.touchPoints.values());
+          const midX = (pts[0][0] + pts[1][0]) * 0.5;
+          const midY = (pts[0][1] + pts[1][1]) * 0.5;
+          const dist = Math.max(1, Math.hypot(pts[1][0] - pts[0][0], pts[1][1] - pts[0][1]));
+          const dx = midX - this.touchGesture.midX;
+          const dy = midY - this.touchGesture.midY;
+          const factor = dist / this.touchGesture.dist;
+          this.touchGesture.midX = midX;
+          this.touchGesture.midY = midY;
+          this.touchGesture.dist = dist;
+          const wantsStudio = this.studioWantsPointerFree();
+          const pinchFn = () => {
+            if (wantsStudio) {
+              if (Math.abs(dx) > 0.01 || Math.abs(dy) > 0.01) this.studioPan(dx, dy);
+              if (Math.abs(factor - 1.0) > 0.002) this.studioZoom(midX, midY, factor);
+            } else if (Math.abs(factor - 1.0) > 0.004) {
+              this.x.entelechy_play_wheel(this.session, 0, Math.log(factor) * 8.0);
+            }
+          };
+          this.hands.push(pinchFn);
+          return;
+        }
+        if (this.longPressFired) return;
+        if (this.longPressOrigin) {
+          const moved = Math.hypot(pt[0] - this.longPressOrigin[0], pt[1] - this.longPressOrigin[1]);
+          if (moved > 10 * scale()) clearLongPress();
+        }
+        if (this.activeTouchId !== null && event.pointerId !== this.activeTouchId) {
+          return;
+        }
       }
       const s = scale();
       if (document.pointerLockElement === this.canvas) {
@@ -785,21 +1032,69 @@ class EntelechyPlayer {
     });
     on(this.canvas, "pointerdown", (event) => {
       const isTouch = event.pointerType === "touch";
-      if (isTouch) {
-        if (this.activeTouchId !== null && this.activeTouchId !== event.pointerId) {
-          event.preventDefault();
-          return;
-        }
-        this.activeTouchId = event.pointerId;
-      }
+      syncTouchModeQueued(isTouch);
       this.canvas.focus({ preventScroll: true });
       event.preventDefault();
       this.startSound().catch(() => {});
       const [x, y] = canvasPoint(event);
       this.heldAt = [x, y];
+      if (isTouch) {
+        if (this.touchPoints.size >= 2 && !this.touchPoints.has(event.pointerId)) {
+          return;
+        }
+        this.touchPoints.set(event.pointerId, [x, y]);
+        if (this.canvas.setPointerCapture) {
+          try { this.canvas.setPointerCapture(event.pointerId); } catch {}
+        }
+        if (this.touchPoints.size === 2) {
+          // Second finger landed: promote cleanly into two-finger pan + pinch-zoom.
+          clearLongPress();
+          if (this.activeTouchId !== null) {
+            this.activeTouchId = null;
+            this.hands.push(() => {
+              if (this.x.entelechy_play_release) this.x.entelechy_play_release(this.session);
+            });
+          }
+          const pts = Array.from(this.touchPoints.values());
+          const midX = (pts[0][0] + pts[1][0]) * 0.5;
+          const midY = (pts[0][1] + pts[1][1]) * 0.5;
+          const dist = Math.max(1, Math.hypot(pts[1][0] - pts[0][0], pts[1][1] - pts[0][1]));
+          this.touchGesture = { mode: "pinch", midX, midY, dist };
+          if (!this.running && !this.disposed) this.run();
+          return;
+        }
+        this.activeTouchId = event.pointerId;
+        this.touchGesture = null;
+        this.longPressFired = false;
+        this.hands.push(() => this.x.entelechy_play_pointer(this.session, x, y));
+        this.hands.push(() => this.x.entelechy_play_button(this.session, 0, 1));
+        clearLongPress();
+        if (this.studioActive() && this.studioWantsPointerFree()) {
+          this.longPressOrigin = [x, y];
+          this.longPressTimer = setTimeout(() => {
+            this.longPressTimer = 0;
+            if (this.disposed || this.touchPoints.size !== 1 || this.activeTouchId !== event.pointerId) return;
+            this.longPressFired = true;
+            this.longPressOrigin = null;
+            if (navigator.vibrate) {
+              try { navigator.vibrate(12); } catch {}
+            }
+            this.hands.push(() => {
+              if (this.x.entelechy_play_release) this.x.entelechy_play_release(this.session);
+              this.x.entelechy_play_pointer(this.session, x, y);
+              this.x.entelechy_play_button(this.session, 1, 1);
+              this.x.entelechy_play_button(this.session, 1, 0);
+            });
+            if (!this.running && !this.disposed) this.run();
+          }, 450);
+        }
+        if (!this.running && !this.disposed) this.run();
+        return;
+      }
+
       const button = BUTTON[event.button] ?? 0;
       const wantsFree = this.studioWantsPointerFree();
-      if (!isTouch && !wantsFree && (this.pointer === "lock" || this.pointer === "hold") && document.pointerLockElement !== this.canvas) {
+      if (!wantsFree && (this.pointer === "lock" || this.pointer === "hold") && document.pointerLockElement !== this.canvas) {
         const swallow = this.pointer === "lock" && !this.lockFailedOnce;
         lockPointer(this.canvas, () => {
           this.lockFailedOnce = true;
@@ -815,26 +1110,50 @@ class EntelechyPlayer {
           this.canvas.setPointerCapture(event.pointerId);
         } catch {}
       }
-      if (this.pointer !== "lock" || isTouch || wantsFree) {
+      if (this.pointer !== "lock" || wantsFree) {
         this.hands.push(() => this.x.entelechy_play_pointer(this.session, x, y));
       }
       this.hands.push(() => this.x.entelechy_play_button(this.session, button, 1));
       if (!this.running && !this.disposed) this.run();
     });
     const releasePointer = (event) => {
-      const isTouch = event.pointerType === "touch";
+      const isTouch = event.pointerType === "touch" || this.touchPoints.has(event.pointerId);
       if (isTouch) {
+        clearLongPress();
+        this.touchPoints.delete(event.pointerId);
+        if (this.touchGesture?.mode === "pinch") {
+          if (this.touchPoints.size === 0) {
+            this.touchGesture = null;
+          }
+          return;
+        }
+        if (this.longPressFired) {
+          if (this.touchPoints.size === 0) {
+            this.longPressFired = false;
+            this.activeTouchId = null;
+          }
+          flushTouchKeyboardHint();
+          return;
+        }
         if (this.activeTouchId !== event.pointerId) {
           return;
         }
         this.activeTouchId = null;
+        if (event.type === "pointerup") {
+          const [x, y] = canvasPoint(event);
+          this.heldAt = [x, y];
+          this.hands.push(() => this.x.entelechy_play_pointer(this.session, x, y));
+        }
+        this.hands.push(() => this.x.entelechy_play_button(this.session, 0, 0));
+        flushTouchKeyboardHint();
+        return;
       }
       const button = BUTTON[event.button] ?? 0;
       if (this.swallowedButton === button) {
         this.swallowedButton = null;
         return;
       }
-      if (event.type === "pointerup" && (this.pointer !== "lock" || isTouch || this.studioWantsPointerFree())) {
+      if (event.type === "pointerup" && (this.pointer !== "lock" || this.studioWantsPointerFree())) {
         const [x, y] = canvasPoint(event);
         this.heldAt = [x, y];
         this.hands.push(() => this.x.entelechy_play_pointer(this.session, x, y));
@@ -842,20 +1161,10 @@ class EntelechyPlayer {
       this.hands.push(() => this.x.entelechy_play_button(this.session, button, 0));
     };
     const releaseActiveTouch = (event) => {
-      if (this.activeTouchId === null || event.pointerId !== this.activeTouchId) {
+      if (!this.touchPoints.has(event.pointerId) && this.activeTouchId !== event.pointerId) {
         return;
       }
-      this.activeTouchId = null;
-      if (this.swallowedButton === 0) {
-        this.swallowedButton = null;
-        return;
-      }
-      if (event.type === "pointerup") {
-        const [x, y] = canvasPoint(event);
-        this.heldAt = [x, y];
-        this.hands.push(() => this.x.entelechy_play_pointer(this.session, x, y));
-      }
-      this.hands.push(() => this.x.entelechy_play_button(this.session, 0, 0));
+      releasePointer(event);
     };
     on(this.canvas, "pointerup", releasePointer);
     on(this.canvas, "pointercancel", releasePointer);
@@ -865,6 +1174,18 @@ class EntelechyPlayer {
     on(this.canvas, "contextmenu", (event) => event.preventDefault());
     on(this.canvas, "wheel", (event) => {
       event.preventDefault();
+      // Trackpad pinch-to-zoom arrives as `wheel` with `ctrlKey === true` in modern browsers.
+      if (event.ctrlKey && this.studioActive() && typeof this.x.entelechy_play_studio_zoom === "function") {
+        const [x, y] = canvasPoint(event);
+        const factor = Math.exp(-event.deltaY * 0.01);
+        this.hands.push(() => {
+          if (!this.studioZoom(x, y, factor)) {
+            const unit = event.deltaMode === 1 ? 1 : 1 / 40;
+            this.x.entelechy_play_wheel(this.session, event.deltaX * unit, -event.deltaY * unit);
+          }
+        });
+        return;
+      }
       const unit = event.deltaMode === 1 ? 1 : 1 / 40;
       // Lines, y positive away from the person.
       const [x, y] = [event.deltaX * unit, -event.deltaY * unit];
@@ -1011,44 +1332,49 @@ class EntelechyPlayer {
   }
 
   async stepNow() {
-    if (!this.handOver()) return;
-    this.pollPads();
-    await this.answerNow();
-    this.say();
-    // With sound, the card sets the pace, as the Player's ring does: a
-    // frame is made while its ring has room for a frame's worth at 60 Hz,
-    // and asked again soon while it has not.
-    const audioActive = this.audioRunning();
-    const queued = audioActive ? this.queuedAudioFrames() : 0;
-    if (audioActive && this.ring && queued + this.audio.context.sampleRate / 60 > this.ring) return AHEAD;
-    const rate = audioActive ? this.audio.context.sampleRate : 0;
-    const scale = window.devicePixelRatio || 1;
-    // What the card holds, which the frame's `queued()` reads.
-    this.x.entelechy_play_sound_queued(this.session, queued);
-    const framed = await this.frame(this.session, this.canvas.width, this.canvas.height, scale, rate);
-    this.say();
-    if (framed === 0) {
-      this.failed = null;
-      this.shownFrames++;
-      await this.play();
-      await this.show();
-      const look = this.entelechy.pointerLook();
-      if (look === "system") this.customPointerActive = false;
-      else if (look !== null) this.customPointerActive = true;
-      wear(this.canvas, look);
-    } else if (framed < 0) {
-      // The title holds what the page has room for; the console the whole.
-      const error = this.entelechy.text(this.x.entelechy_error(this.session));
-      document.title = `Entelechy: ${error}`;
-      if (error !== this.failed) {
-        console.error(`Entelechy: ${error}`);
-        this.failed = error;
-        if (typeof this.onframeerror === "function") {
-          try { this.onframeerror(error); } catch {}
+    this.inStep = true;
+    try {
+      if (!this.handOver()) return;
+      this.pollPads();
+      await this.answerNow();
+      this.say();
+      // With sound, the card sets the pace, as the Player's ring does: a
+      // frame is made while its ring has room for a frame's worth at 60 Hz,
+      // and asked again soon while it has not.
+      const audioActive = this.audioRunning();
+      const queued = audioActive ? this.queuedAudioFrames() : 0;
+      if (audioActive && this.ring && queued + this.audio.context.sampleRate / 60 > this.ring) return AHEAD;
+      const rate = audioActive ? this.audio.context.sampleRate : 0;
+      const scale = window.devicePixelRatio || 1;
+      // What the card holds, which the frame's `queued()` reads.
+      this.x.entelechy_play_sound_queued(this.session, queued);
+      const framed = await this.frame(this.session, this.canvas.width, this.canvas.height, scale, rate);
+      this.say();
+      if (framed === 0) {
+        this.failed = null;
+        this.shownFrames++;
+        await this.play();
+        await this.show();
+        const look = this.entelechy.pointerLook();
+        if (look === "system") this.customPointerActive = false;
+        else if (look !== null) this.customPointerActive = true;
+        wear(this.canvas, look);
+      } else if (framed < 0) {
+        // The title holds what the page has room for; the console the whole.
+        const error = this.entelechy.text(this.x.entelechy_error(this.session));
+        document.title = `Entelechy: ${error}`;
+        if (error !== this.failed) {
+          console.error(`Entelechy: ${error}`);
+          this.failed = error;
+          if (typeof this.onframeerror === "function") {
+            try { this.onframeerror(error); } catch {}
+          }
         }
       }
+      this.syncStudioHostSideEffects();
+    } finally {
+      this.inStep = false;
     }
-    this.syncStudioHostSideEffects();
   }
 
   /// The picture: from the device where it can, else drawn on the CPU.

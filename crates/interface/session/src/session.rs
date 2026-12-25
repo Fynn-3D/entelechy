@@ -1063,6 +1063,19 @@ impl Session {
         matches!(self.world.backing, Backing::Bundled(_))
     }
 
+    /// Whether the active root `.esn` scene document can be edited in place
+    /// (document-backed, non-bundled, and not a read-only verified `.entc` capsule).
+    pub fn scene_is_writable(&self) -> bool {
+        #[cfg(feature = "documents")]
+        {
+            self.world.backing.try_docs().is_some() && self.world.capsule_trust.is_none()
+        }
+        #[cfg(not(feature = "documents"))]
+        {
+            false
+        }
+    }
+
     /// Whether the loaded scene requires a real compute GPU (`wgpu`) to run
     /// interactively without locking up a single-threaded browser main thread:
     /// true for 3D worlds using `Volume` fields, `Group` workgroups, hardware

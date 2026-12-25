@@ -3293,7 +3293,7 @@ fn graph_resolves_kernel_source_and_ir_law_for_sealed_entc_capsules() {
         .pack_capsule(Some("Closed World"), None, false, true, Vec::new(), &kp)
         .expect("pack no-source capsule")
         .encode();
-    let nosrc = Session::open_capsule(
+    let mut nosrc = Session::open_capsule(
         &nosrc_wire,
         "cpu",
         entelechy_session::Limits::default(),
@@ -3317,5 +3317,505 @@ fn graph_resolves_kernel_source_and_ir_law_for_sealed_entc_capsules() {
             && ir_law.contains("output out: Image;")
             && ir_law.contains("proof ["),
         "expected structured IR Kernel Law + proof for --no-source capsule, got:\n{ir_law}"
+    );
+
+    // 3. Read-only verified `.entc` capsule must refuse interactive graph edits cleanly
+    //    and guide the user to `[fork]` without mutating the running world.
+    let refused = insp2.graph.delete_node(&mut nosrc.session, "hero");
+    assert!(
+        matches!(refused, crate::graph_canvas::GraphEditOutcome::Rejected(ref m) if m.contains("fork")),
+        "expected fork guidance on read-only capsule, got {refused:?}"
+    );
+}
+
+#[cfg(feature = "documents")]
+#[test]
+fn inspector_mouse_socket_wire_drag_tab_picker_and_undo_shortcuts() {
+    use entelechy_session::Store;
+
+    let mem = Arc::new(entelechy_session::Memory::default());
+    let root = PathBuf::from("/virtual/insp_wire_test/scene.esn");
+    let kern = PathBuf::from("/virtual/insp_wire_test/kernels/ops.ent");
+    mem.write(
+        &kern,
+        b"kernel op.gen@1 {\n\
+            requires { field.write; }\n\
+            output out: Image;\n\
+            compute { return vec4(0.3, 0.5, 0.7, 1.0); }\n\
+          }\n\
+          kernel op.inv@1 {\n\
+            requires { field.read; field.write; }\n\
+            input src: Image;\n\
+            output out: Image;\n\
+            compute { let c = sample(src); return vec4(1.0 - c.x, 1.0 - c.y, 1.0 - c.z, 1.0); }\n\
+          }\n",
+    )
+    .unwrap();
+    mem.write(
+        &root,
+        b"use \"kernels/ops.ent\";\n\
+          node gen: op.gen@1 { domain = vec2(8, 8); }\n\
+          node inv: op.inv@1 { src <- gen.out; }\n\
+          output result <- inv.out;\n",
+    )
+    .unwrap();
+    let built = Session::build(
+        "cpu",
+        entelechy_session::Limits::default(),
+        entelechy_session::Wait::blocking(),
+    )
+    .unwrap();
+    let mut session = Session::open_in(mem, &root, None, built.runtime);
+    let _ = session.sync();
+    assert!(session.graph().is_some());
+
+    let mut insp = Inspector::default();
+    insp.open_tab(InspectorTab::Graph);
+    insp.set_graph_mode(GraphLayoutMode::Flow);
+    let info = InspectorFrameInfo {
+        title: "ops".to_owned(),
+        backend: "cpu".to_owned(),
+        anim_time: 1.0,
+        ..InspectorFrameInfo::default()
+    };
+    let proto = ProtocolStatus::default();
+    let cmd = crate::cmd::CommandPalette::default();
+
+    let _ = insp.render_panel(&session, &info, 1280, 720, 1);
+    let bounds = insp.layout.bounds.expect("panel bounds");
+    let (vx, vy, _, _) = insp.graph.viewport();
+
+    // 1. Hovering a port socket yields `InspectorCursor::Crosshair`.
+    let gen_out = insp
+        .graph
+        .local_port_hits()
+        .iter()
+        .find(|p| p.node_id == "gen" && p.port == "out")
+        .cloned()
+        .expect("gen.out socket");
+    let out_in = insp
+        .graph
+        .local_port_hits()
+        .iter()
+        .find(|p| p.node_id == "out:result")
+        .cloned()
+        .expect("out:result socket");
+
+    let gx = f64::from(bounds.x + vx) + f64::from(gen_out.cx);
+    let gy = f64::from(bounds.y + vy) + f64::from(gen_out.cy);
+    let ox = f64::from(bounds.x + vx) + f64::from(out_in.cx);
+    let oy = f64::from(bounds.y + vy) + f64::from(out_in.cy);
+
+    let _ = insp.on_cursor_moved(gx, gy, false, &mut session);
+    assert_eq!(insp.cursor_hint(), InspectorCursor::Crosshair);
+
+    // 2. Press left button on `gen.out`, drag onto `out:result`, and release -> commits `.esn`.
+    let press = insp.on_mouse_button(
+        gx,
+        gy,
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &proto,
+    );
+    assert_eq!(press, InspectorAction::Consumed);
+    assert!(insp.graph.wire_drag().is_some());
+    let _ = insp.on_cursor_moved(ox, oy, false, &mut session);
+    let rel = insp.on_mouse_button(
+        ox,
+        oy,
+        false,
+        InspectorMouseButton::Left,
+        &mut session,
+        &proto,
+    );
+    assert!(
+        matches!(
+            rel,
+            InspectorAction::GraphEdited {
+                committed: true,
+                ..
+            }
+        ),
+        "releasing snapped wire must emit committed GraphEdited action: {rel:?}"
+    );
+    assert!(
+        session
+            .scene_text()
+            .unwrap()
+            .contains("output result <- gen.out;")
+    );
+
+    // 3. `Ctrl+Z` via `on_graph_shortcut` undoes the rewire cleanly.
+    let undo_act = insp
+        .on_graph_shortcut("z", false, true, &mut session)
+        .expect("ctrl+z handled");
+    assert!(matches!(
+        undo_act,
+        InspectorAction::GraphEdited {
+            committed: true,
+            ..
+        }
+    ));
+    assert!(
+        session
+            .scene_text()
+            .unwrap()
+            .contains("output result <- inv.out;")
+    );
+
+    // 4. `Tab` opens the Node Picker, typing filters it, and `Enter` places a node!
+    let tab_act = insp
+        .on_graph_shortcut("Tab", false, false, &mut session)
+        .expect("tab handled");
+    assert_eq!(tab_act, InspectorAction::Consumed);
+    assert!(insp.wants_keyboard());
+    let _ = insp.on_key_ext("g", Some("g"), false, false, &mut session, &cmd, None);
+    let _ = insp.on_key_ext("e", Some("e"), false, false, &mut session, &cmd, None);
+    let _ = insp.on_key_ext("n", Some("n"), false, false, &mut session, &cmd, None);
+    let _ = insp.render_panel(&session, &info, 1280, 720, 1);
+    let enter_act = insp.on_key_ext("Enter", None, false, false, &mut session, &cmd, None);
+    assert!(
+        matches!(
+            enter_act,
+            InspectorAction::GraphEdited {
+                committed: true,
+                ..
+            }
+        ),
+        "picking a zero-input source kernel from Tab picker must commit immediately: {enter_act:?}"
+    );
+    assert!(
+        session
+            .graph()
+            .unwrap()
+            .nodes
+            .iter()
+            .any(|n| &*n.id.0 == "gen_2"),
+        "expected newly spawned `gen_2` node"
+    );
+
+    // 5. `Delete` shortcut removes the newly selected `gen_2` node cleanly.
+    let del_act = insp
+        .on_graph_shortcut("Delete", false, false, &mut session)
+        .expect("delete handled");
+    assert!(matches!(
+        del_act,
+        InspectorAction::GraphEdited {
+            committed: true,
+            ..
+        }
+    ));
+    assert!(
+        !session
+            .graph()
+            .unwrap()
+            .nodes
+            .iter()
+            .any(|n| &*n.id.0 == "gen_2")
+    );
+
+    // 6. `Space` + left-drag pans canvas cleanly; `Ctrl+A` selects all; `F` focuses selection.
+    let cam_before = insp.graph.camera_center();
+    insp.set_space_held(true);
+    let cx = f64::from(bounds.x + vx + 10);
+    let cy = f64::from(bounds.y + vy + 10);
+    let _ = insp.on_mouse_button(
+        cx,
+        cy,
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &proto,
+    );
+    let _ = insp.on_cursor_moved(cx + 32.0, cy + 18.0, false, &mut session);
+    let _ = insp.on_mouse_button(
+        cx + 32.0,
+        cy + 18.0,
+        false,
+        InspectorMouseButton::Left,
+        &mut session,
+        &proto,
+    );
+    insp.set_space_held(false);
+    let cam_after = insp.graph.camera_center();
+    assert!(
+        (cam_after.0 - cam_before.0).abs() > 1.0,
+        "Space+Left-drag must pan graph camera"
+    );
+
+    let sel_all = insp
+        .on_graph_shortcut("a", false, true, &mut session)
+        .expect("ctrl+a handled");
+    assert_eq!(sel_all, InspectorAction::Consumed);
+    assert!(insp.graph.selected_set().len() >= 3);
+    let focus = insp
+        .on_graph_shortcut("f", false, false, &mut session)
+        .expect("f focus handled");
+    assert_eq!(focus, InspectorAction::Consumed);
+}
+
+#[cfg(feature = "documents")]
+#[test]
+fn inspector_edits_and_promotes_node_literal_params_end_to_end() {
+    use entelechy_session::Store;
+    let mem = Arc::new(entelechy_session::Memory::default());
+    let root = PathBuf::from("/virtual/node_lit_param_ui/scene.esn");
+    let kern = PathBuf::from("/virtual/node_lit_param_ui/kernels/k.ent");
+    mem.write(
+        &kern,
+        b"kernel lit.k@1 {\n\
+          requires { field.write; }\n\
+          param gain: Float = 1.0;\n\
+          param enabled: Bool = true;\n\
+          param tint: Vec3 = vec3(0.2, 0.6, 0.9);\n\
+          output out: Image;\n\
+          compute {\n\
+              if !enabled { return vec4(0.0, 0.0, 0.0, 1.0); }\n\
+              return vec4(tint * gain, 1.0);\n\
+          }\n\
+        }\n",
+    )
+    .unwrap();
+    // Only `gain` is bound to a scene param; `enabled` and `tint` stay node-local defaults.
+    mem.write(
+        &root,
+        b"use \"kernels/k.ent\";\n\
+          param gain: Float = 1.0;\n\
+          node n: lit.k@1 { domain = vec2(4, 4); gain = gain; }\n\
+          output main <- n.out;\n",
+    )
+    .unwrap();
+    let built = Session::build(
+        "cpu",
+        entelechy_session::Limits::default(),
+        entelechy_session::Wait::blocking(),
+    )
+    .unwrap();
+    let mut session = Session::open_in(mem, &root, None, built.runtime);
+    let _ = session.sync();
+    assert!(session.graph().is_some());
+
+    let mut insp = Inspector::default();
+    insp.open_tab(InspectorTab::Graph);
+    insp.graph.select(Some("n".to_owned()));
+    let info = InspectorFrameInfo {
+        title: "lit".into(),
+        backend: "cpu".into(),
+        ..Default::default()
+    };
+    let proto = ProtocolStatus::default();
+    let cmd = crate::cmd::CommandPalette::default();
+    let _ = insp.render_panel(&session, &info, 1280, 720, 1);
+
+    // 1. Click node-local bool toggle for `enabled` -> commits `enabled = false;` into `.esn`.
+    let bool_rect = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| match t {
+            HitTarget::NodeParamToggleBool { node, name } if node == "n" && name == "enabled" => {
+                Some(*r)
+            }
+            _ => None,
+        })
+        .expect("NodeParamToggleBool hit rect for n.enabled");
+    let act = insp.on_mouse_button(
+        f64::from(bool_rect.x + 6),
+        f64::from(bool_rect.y + 4),
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &proto,
+    );
+    assert!(matches!(
+        act,
+        InspectorAction::GraphEdited {
+            committed: true,
+            ..
+        }
+    ));
+    assert!(session.scene_text().unwrap().contains("enabled = false;"));
+
+    // 2. Click node-local vector chip `tint.x` (no drag) -> opens inline edit box, type `0.85` + Enter.
+    let _ = insp.render_panel(&session, &info, 1280, 720, 1);
+    let tint_x_rect = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| match t {
+            HitTarget::NodeParamScrub {
+                node,
+                name,
+                component: Some(0),
+            } if node == "n" && name == "tint" => Some(*r),
+            _ => None,
+        })
+        .expect("NodeParamScrub hit rect for n.tint.x");
+    let tx = f64::from(tint_x_rect.x + 6);
+    let ty = f64::from(tint_x_rect.y + 4);
+    let _ = insp.on_mouse_button(
+        tx,
+        ty,
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &proto,
+    );
+    let _ = insp.on_mouse_button(
+        tx,
+        ty,
+        false,
+        InspectorMouseButton::Left,
+        &mut session,
+        &proto,
+    );
+    assert!(insp.wants_keyboard());
+    let _ = insp.on_key_ext("u", None, true, false, &mut session, &cmd, None);
+    for ch in ["0", ".", "8", "5"] {
+        let _ = insp.on_key_ext(ch, Some(ch), false, false, &mut session, &cmd, None);
+    }
+    let enter = insp.on_key_ext("Enter", None, false, false, &mut session, &cmd, None);
+    assert!(matches!(
+        enter,
+        InspectorAction::GraphEdited {
+            committed: true,
+            ..
+        }
+    ));
+    assert!(
+        session
+            .scene_text()
+            .unwrap()
+            .contains("tint = vec3(0.85, 0.6, 0.9);"),
+        "expected inline node param edit in .esn, got:\n{}",
+        session.scene_text().unwrap()
+    );
+
+    // 3. Click `[↑]` Promote button on `n.enabled` -> moves `enabled` to live scene `GraphParam`!
+    let _ = insp.render_panel(&session, &info, 1280, 720, 1);
+    let prom_rect = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| match t {
+            HitTarget::NodeParamPromote { node, name, .. } if node == "n" && name == "enabled" => {
+                Some(*r)
+            }
+            _ => None,
+        })
+        .expect("NodeParamPromote hit rect for n.enabled");
+    let prom_act = insp.on_mouse_button(
+        f64::from(prom_rect.x + 4),
+        f64::from(prom_rect.y + 4),
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &proto,
+    );
+    assert!(matches!(
+        prom_act,
+        InspectorAction::GraphEdited {
+            committed: true,
+            ..
+        }
+    ));
+    let txt = session.scene_text().unwrap();
+    assert!(txt.contains("param enabled: Bool = false;"));
+    assert!(txt.contains("enabled = enabled;"));
+
+    let _ = insp.render_panel(&session, &info, 1280, 720, 1);
+    assert!(
+        insp.layout
+            .hits
+            .iter()
+            .any(|(_, t)| matches!(t, HitTarget::ParamToggleBool(n) if n == "enabled")),
+        "promoted param must immediately appear as a live 60 FPS scene ParamToggleBool"
+    );
+}
+
+#[test]
+fn touch_mode_expands_hit_targets_pans_on_empty_drag_pinches_and_adapts_portrait() {
+    let mut session = make_param_session();
+    let mut insp = Inspector::default();
+    insp.open_tab(InspectorTab::Graph);
+    insp.graph.set_mode(GraphLayoutMode::Flow);
+    insp.set_touch_mode(true);
+    let info = InspectorFrameInfo {
+        title: "touch".into(),
+        backend: "cpu".into(),
+        ..Default::default()
+    };
+    let proto = ProtocolStatus::default();
+
+    // 1. Portrait mobile viewport (390x844 @ 2x) auto-folds params pane so full width goes to graph.
+    let _ = insp.render_panel(&session, &info, 780, 1688, 2);
+    assert!(
+        insp.is_graph_params_collapsed(),
+        "narrow portrait touch viewport should auto-fold params rail for breathing room"
+    );
+    let bounds = insp.layout.bounds.expect("drawer bounds");
+    assert!(
+        bounds.h >= 860,
+        "portrait bottom drawer should open taller (~54% of height), got {}",
+        bounds.h
+    );
+
+    // 2. Expanded touch port radius hits at 14 logical px (outside desktop 8.5px radius).
+    let (vx, vy, _, _) = insp.graph.viewport();
+    let port = insp
+        .graph
+        .local_port_hits()
+        .first()
+        .cloned()
+        .expect("rendered flow port");
+    let offset_lx = vx + (port.cx as u32) + 28; // 14 logical px at 2x scale
+    let offset_ly = vy + (port.cy as u32);
+    assert!(
+        insp.graph.hit_test_port(offset_lx, offset_ly, 2).is_some(),
+        "touch mode must hit port socket at 14 logical px offset"
+    );
+    insp.set_touch_mode(false);
+    assert!(
+        insp.graph.hit_test_port(offset_lx, offset_ly, 2).is_none(),
+        "desktop mouse mode must keep crisp 8.5 logical px port radius"
+    );
+    insp.set_touch_mode(true);
+
+    // 3. Single-finger drag on empty canvas pans cleanly in touch mode (no marquee box select).
+    let cam0 = insp.graph.camera_center();
+    let ex = f64::from(bounds.x + vx + 8);
+    let ey = f64::from(bounds.y + vy + 8);
+    let _ = insp.on_mouse_button(
+        ex,
+        ey,
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &proto,
+    );
+    assert!(insp.graph.box_select().is_none());
+    let _ = insp.on_cursor_moved(ex + 40.0, ey + 24.0, false, &mut session);
+    let _ = insp.on_mouse_button(
+        ex + 40.0,
+        ey + 24.0,
+        false,
+        InspectorMouseButton::Left,
+        &mut session,
+        &proto,
+    );
+    let cam1 = insp.graph.camera_center();
+    assert!(
+        (cam1.0 - cam0.0).abs() > 1.0,
+        "single-finger empty drag in touch mode must pan graph camera"
+    );
+
+    // 4. Two-finger continuous pan & pinch-zoom APIs move camera & zoom smoothly.
+    let zoom0 = insp.graph.zoom();
+    assert!(insp.pan_graph_by(24.0, -18.0));
+    assert!(insp.zoom_graph_by(ex + 120.0, ey + 120.0, 1.35));
+    assert!(
+        insp.graph.zoom() > zoom0 * 1.25,
+        "pinch-zoom factor 1.35 must scale graph zoom continuously"
     );
 }

@@ -569,4 +569,56 @@ impl Session {
             .collect();
         docs.placed_at = Some((graph, revision, handed, shown, building_before));
     }
+
+    /// Atomically validates, writes, claims, and hot-syncs a replacement root
+    /// `.esn` scene document. Isolates the active Multiverse branch workspace
+    /// first when branching is active so edits never leak into sibling worlds.
+    pub fn apply_scene_text(&mut self, next_text: &str) -> Result<String, String> {
+        if !self.scene_is_writable() {
+            return Err(if self.capsule_trust().is_some() {
+                "read-only capsule: click [fork] or run :fork to edit graph".to_owned()
+            } else {
+                "session has no editable scene document".to_owned()
+            });
+        }
+        let active_branch = self.multiverse.head_branch.clone();
+        if let Some(branch) = active_branch.as_deref()
+            && self.multiverse.is_active()
+        {
+            self.ensure_branch_isolated(branch)?;
+        }
+        match self.write_scene(next_text).map_err(|e| e.to_string())? {
+            Ok(()) => {
+                self.claim_scene();
+                let _ = self.sync();
+                if let Some(branch) = active_branch.as_deref()
+                    && self.multiverse.is_active()
+                {
+                    let _ = self.sync_head_if_dirty();
+                    self.multiverse_invalidate_tile_output(branch);
+                }
+                Ok(next_text.to_owned())
+            }
+            Err(diag) => Err(diag.to_string()),
+        }
+    }
+
+    /// Applies ordered structured [`entelechy_scene::edit::Edit`] operations to
+    /// the active root `.esn` scene document and hot-syncs the running graph
+    /// atomically. Leaves the live world untouched if any edit or check fails.
+    pub fn apply_scene_edits(
+        &mut self,
+        edits: &[entelechy_scene::edit::Edit],
+    ) -> Result<String, String> {
+        if !self.scene_is_writable() {
+            return Err(if self.capsule_trust().is_some() {
+                "read-only capsule: click [fork] or run :fork to edit graph".to_owned()
+            } else {
+                "session has no editable scene document".to_owned()
+            });
+        }
+        let current = self.scene_text().map_err(|e| e.to_string())?;
+        let next_text = entelechy_scene::edit::edit(&current, edits).map_err(|e| e.to_string())?;
+        self.apply_scene_text(&next_text)
+    }
 }

@@ -425,3 +425,1019 @@ fn lays_out_all_four_visual_modes_all_themes_and_extracts_houdini_node_params() 
         canvas.set_show_labels(true);
     }
 }
+
+#[cfg(feature = "documents")]
+fn make_editable_fx_session() -> Session {
+    use entelechy_session::Store;
+    let mem = Arc::new(entelechy_session::Memory::default());
+    let root = PathBuf::from("/virtual/graph_wiring_test/scene.esn");
+    let kern = PathBuf::from("/virtual/graph_wiring_test/kernels/fx.ent");
+    mem.write(
+        &kern,
+        b"/// Generates a flat RGB test image.\n\
+          kernel fx.solid@1 {\n\
+            requires { field.write; }\n\
+            param color: Vec4 = vec4(0.2, 0.4, 0.6, 1.0);\n\
+            output result: Image;\n\
+            compute { return color; }\n\
+          }\n\
+          /// Multiplies an image by a tint factor.\n\
+          kernel fx.tint@1 {\n\
+            requires { field.read; field.write; }\n\
+            input src: Image;\n\
+            param scale: Float = 1.5;\n\
+            output result: Image;\n\
+            compute { return sample(src) * scale; }\n\
+          }\n\
+          /// Blends two images evenly.\n\
+          kernel fx.mix@1 {\n\
+            requires { field.read; field.write; }\n\
+            input a: Image;\n\
+            input b: Image;\n\
+            output result: Image;\n\
+            compute { return (sample(a) + sample(b)) * 0.5; }\n\
+          }\n\
+          /// Emits a 1D rows buffer (incompatible with Image).\n\
+          kernel fx.rows@1 {\n\
+            requires { field.write; }\n\
+            output data: Rows<Float>;\n\
+            compute { return 1.0; }\n\
+          }\n",
+    )
+    .unwrap();
+    mem.write(
+        &root,
+        b"use \"kernels/fx.ent\";\n\
+          node solid: fx.solid@1 { domain = vec2(8, 8); }\n\
+          node tint: fx.tint@1 { src <- solid.result; }\n\
+          node rows_src: fx.rows@1 { domain = 4; }\n\
+          output result <- tint.result;\n",
+    )
+    .unwrap();
+    let built = Session::build(
+        "cpu",
+        entelechy_session::Limits::default(),
+        entelechy_session::Wait::blocking(),
+    )
+    .unwrap();
+    let mut session = Session::open_in(mem, &root, None, built.runtime);
+    let events = session.sync();
+    assert!(
+        session.graph().is_some(),
+        "editable fx scene failed: {:?} ({events:?})",
+        session.why_no_scene()
+    );
+    session
+}
+
+#[cfg(feature = "documents")]
+#[test]
+fn interactive_wiring_draft_promotion_bypass_delete_and_undo_redo_close_m1_loop() {
+    let mut session = make_editable_fx_session();
+    let mut canvas = GraphCanvas::default();
+    let mut panel = hud::Panel {
+        width: 560,
+        height: 320,
+        pixels: vec![0xFF00_0000; 560 * 320],
+        centered: false,
+        origin: Some((0, 0)),
+    };
+
+    // 1. Flow & Seed modes render typed port sockets and register zero-alloc socket hits.
+    for mode in [GraphLayoutMode::Flow, GraphLayoutMode::Seed] {
+        canvas.set_mode(mode);
+        canvas.render_into(
+            &mut panel,
+            &session,
+            0,
+            0,
+            560,
+            320,
+            1,
+            None,
+            &[],
+            0.5,
+            InspectorTheme::Soul,
+        );
+        assert!(
+            canvas.local_port_hits().iter().any(|p| p.node_id == "solid"
+                && p.port == "result"
+                && p.direction == PortDirection::Output
+                && p.norm_ty == "grid<vec4>"),
+            "mode {mode:?} must expose solid.result output socket"
+        );
+        assert!(
+            canvas.local_port_hits().iter().any(|p| p.node_id == "tint"
+                && p.port == "src"
+                && p.direction == PortDirection::Input
+                && p.bound),
+            "mode {mode:?} must expose tint.src bound input socket"
+        );
+        assert!(
+            !canvas.local_edge_hits().is_empty(),
+            "mode {mode:?} must cache interactive edge hit polylines"
+        );
+    }
+
+    // 2. Type compatibility check & magnetic snap during live wire drag.
+    canvas.set_mode(GraphLayoutMode::Flow);
+    canvas.render_into(
+        &mut panel,
+        &session,
+        0,
+        0,
+        560,
+        320,
+        1,
+        None,
+        &[],
+        0.6,
+        InspectorTheme::Soul,
+    );
+    assert!(field_types_compatible("Image", "Grid<Vec4>"));
+    assert!(!field_types_compatible("Image", "Rows<Float>"));
+
+    // Reject incompatible type wiring cleanly without mutating `.esn`.
+    let bad = canvas.connect_ports(&mut session, "rows_src", "data", "tint", "src");
+    assert!(
+        matches!(bad, GraphEditOutcome::Rejected(ref m) if m.contains("type mismatch")),
+        "expected type mismatch rejection, got {bad:?}"
+    );
+
+    // Reject cycle creation cleanly.
+    let cyc = canvas.connect_ports(&mut session, "tint", "result", "tint", "src");
+    assert!(matches!(cyc, GraphEditOutcome::Rejected(_)));
+
+    // Magnetic snap from `solid.result` onto `out:result` and commit output rewire.
+    let solid_out = canvas
+        .local_port_hits()
+        .iter()
+        .find(|p| {
+            p.node_id == "solid" && p.port == "result" && p.direction == PortDirection::Output
+        })
+        .cloned()
+        .expect("solid.result socket");
+    let out_in = canvas
+        .local_port_hits()
+        .iter()
+        .find(|p| p.node_id == "out:result" && p.direction == PortDirection::Input)
+        .cloned()
+        .expect("out:result socket");
+    canvas.begin_wire_drag(solid_out);
+    canvas.update_wire_drag(f64::from(out_in.cx), f64::from(out_in.cy), 1);
+    assert_eq!(
+        canvas
+            .wire_drag()
+            .and_then(|d| d.snap_target.as_ref())
+            .map(|t| t.node_id.as_str()),
+        Some("out:result"),
+        "wire drag must magnetically snap to compatible output socket"
+    );
+    let drag = canvas.take_wire_drag().expect("active drag");
+    let snap = drag.snap_target.expect("snapped target");
+    let rewired = canvas.connect_ports(
+        &mut session,
+        &drag.anchor_node,
+        &drag.anchor_port,
+        &snap.node_id,
+        &snap.port,
+    );
+    assert!(matches!(rewired, GraphEditOutcome::Committed { .. }));
+    assert!(
+        session
+            .scene_text()
+            .unwrap()
+            .contains("output result <- solid.result;"),
+        "scene.esn must reflect rewired output"
+    );
+
+    // 3. Undo restores `output result <- tint.result;` and Redo reapplies it.
+    assert!(canvas.can_undo());
+    let undone = canvas.undo(&mut session);
+    assert!(matches!(undone, GraphEditOutcome::Committed { .. }));
+    assert!(
+        session
+            .scene_text()
+            .unwrap()
+            .contains("output result <- tint.result;")
+    );
+    assert!(canvas.can_redo());
+    let redone = canvas.redo(&mut session);
+    assert!(matches!(redone, GraphEditOutcome::Committed { .. }));
+    assert!(
+        session
+            .scene_text()
+            .unwrap()
+            .contains("output result <- solid.result;")
+    );
+    // Restore tint as output before testing bypass delete.
+    assert!(matches!(
+        canvas.set_as_primary_output(&mut session, "tint", "result"),
+        GraphEditOutcome::Committed { .. }
+    ));
+
+    // 4. Multi-input node from Node Picker starts as a live canvas DraftNode and
+    //    auto-promotes atomically into `.esn` the moment its second input is wired!
+    canvas.open_picker(&session, 120, 80, (40.0, 20.0), None);
+    {
+        let picker = canvas.picker_mut().expect("picker open");
+        picker.insert_text("mix");
+        assert!(picker.match_count() >= 1);
+    }
+    let (mix_spec, world_pos, wire_ctx) = canvas
+        .picker()
+        .and_then(|p| p.take_selected())
+        .expect("fx.mix@1 in picker");
+    canvas.close_picker();
+    assert_eq!(mix_spec.id, "fx.mix@1");
+
+    let placed = canvas.add_catalog_node(&mut session, mix_spec, world_pos, wire_ctx);
+    assert!(
+        matches!(placed, GraphEditOutcome::DraftUpdated { .. }),
+        "2-input node without wires must stage cleanly as a canvas draft: {placed:?}"
+    );
+    assert_eq!(canvas.draft_nodes().len(), 1);
+    let draft_id = canvas.draft_nodes()[0].id.clone();
+
+    // Render draft card + wire first input (`a <- solid.result`): stays draft.
+    canvas.render_into(
+        &mut panel,
+        &session,
+        0,
+        0,
+        560,
+        320,
+        1,
+        None,
+        &[],
+        0.9,
+        InspectorTheme::Soul,
+    );
+    assert!(
+        canvas
+            .items()
+            .iter()
+            .any(|it| it.id == draft_id && it.kind == GraphNodeKind::Draft)
+    );
+    let wire_a = canvas.connect_ports(&mut session, "solid", "result", &draft_id, "a");
+    assert!(matches!(wire_a, GraphEditOutcome::DraftUpdated { .. }));
+    assert_eq!(canvas.draft_nodes().len(), 1);
+
+    // Wire second input (`b <- tint.result`): auto-promotes atomically into `.esn`!
+    let wire_b = canvas.connect_ports(&mut session, "tint", "result", &draft_id, "b");
+    assert!(
+        matches!(wire_b, GraphEditOutcome::Committed { .. }),
+        "connecting final required input must promote draft atomically: {wire_b:?}"
+    );
+    assert!(canvas.draft_nodes().is_empty());
+    assert!(
+        session
+            .graph()
+            .expect("live graph")
+            .nodes
+            .iter()
+            .any(|n| &*n.id.0 == draft_id.as_str()),
+        "promoted node must exist in live compiled graph"
+    );
+
+    // Route the promoted `mix` node to output and evaluate a real frame!
+    assert!(matches!(
+        canvas.set_as_primary_output(&mut session, &draft_id, "result"),
+        GraphEditOutcome::Committed { .. }
+    ));
+    let report = session
+        .evaluate(&entelechy_graph::Context::default())
+        .expect("evaluated edited graph");
+    assert!(session.picture_of(&report).is_some());
+
+    // 5. Auto-bypass delete on `mix` splices `solid.result` directly back to `output result`.
+    let del_mix = canvas.delete_node(&mut session, &draft_id);
+    assert!(
+        matches!(del_mix, GraphEditOutcome::Committed { ref summary, .. } if summary.contains("bypassed")),
+        "deleting a mid-chain node must auto-bypass matching upstream input: {del_mix:?}"
+    );
+    assert!(
+        !session
+            .graph()
+            .expect("live graph")
+            .nodes
+            .iter()
+            .any(|n| &*n.id.0 == draft_id.as_str())
+    );
+    let report_after = session
+        .evaluate(&entelechy_graph::Context::default())
+        .expect("evaluated bypassed graph");
+    assert!(session.picture_of(&report_after).is_some());
+
+    // 6. Wire-to-void Node Picker auto-wires a 1-input node (`fx.tint@1`) in a single atomic commit.
+    let ctx = WireSpawnContext {
+        anchor_node: "solid".to_owned(),
+        anchor_port: "result".to_owned(),
+        anchor_ty: "Image".to_owned(),
+        anchor_norm_ty: "grid<vec4>".to_owned(),
+        anchor_dir: PortDirection::Output,
+        anchor_is_draft: false,
+    };
+    canvas.open_picker(&session, 200, 120, (80.0, 40.0), Some(ctx));
+    {
+        let p = canvas.picker_mut().expect("wire picker");
+        p.insert_text("tint");
+    }
+    let (tint_spec, pos, wire_ctx) = canvas.picker().and_then(|p| p.take_selected()).unwrap();
+    canvas.close_picker();
+    let spawned = canvas.add_catalog_node(&mut session, tint_spec, pos, wire_ctx);
+    assert!(
+        matches!(spawned, GraphEditOutcome::Committed { .. }),
+        "1-input node dropped from a compatible wire must commit immediately: {spawned:?}"
+    );
+    assert!(
+        session
+            .graph()
+            .unwrap()
+            .nodes
+            .iter()
+            .any(|n| &*n.id.0 == "tint_2"),
+        "unique node id `tint_2` should be allocated and compiled"
+    );
+}
+
+#[cfg(feature = "documents")]
+#[test]
+fn box_select_multi_drag_duplicate_splice_knife_cut_and_cached_picker() {
+    let mut session = make_editable_fx_session();
+    let mut canvas = GraphCanvas::default();
+    let mut panel = hud::Panel {
+        width: 640,
+        height: 360,
+        pixels: vec![0xFF00_0000; 640 * 360],
+        centered: false,
+        origin: Some((0, 0)),
+    };
+    canvas.set_mode(GraphLayoutMode::Flow);
+    canvas.render_into(
+        &mut panel,
+        &session,
+        0,
+        0,
+        640,
+        360,
+        1,
+        None,
+        &[],
+        0.5,
+        InspectorTheme::Soul,
+    );
+
+    // 1. Marquee box-select across entire canvas selects multiple nodes; multi-drag moves all.
+    canvas.begin_box_select(0.0, 0.0, false);
+    canvas.update_box_select(640.0, 360.0);
+    let selected_n = canvas.finish_box_select();
+    assert!(
+        selected_n >= 3,
+        "full-canvas marquee must select at least 3 nodes, got {selected_n}"
+    );
+    let before_solid = canvas
+        .items()
+        .iter()
+        .find(|i| i.id == "solid")
+        .map(|i| (i.x, i.y))
+        .unwrap();
+    let before_tint = canvas
+        .items()
+        .iter()
+        .find(|i| i.id == "tint")
+        .map(|i| (i.x, i.y))
+        .unwrap();
+    canvas.drag_nodes_by("solid", 20.0, -10.0, 1);
+    let after_solid = canvas
+        .items()
+        .iter()
+        .find(|i| i.id == "solid")
+        .map(|i| (i.x, i.y))
+        .unwrap();
+    let after_tint = canvas
+        .items()
+        .iter()
+        .find(|i| i.id == "tint")
+        .map(|i| (i.x, i.y))
+        .unwrap();
+    assert!(
+        (after_solid.0 - before_solid.0).abs() > 1.0 && (after_tint.0 - before_tint.0).abs() > 1.0,
+        "dragging one node in a multi-selection must move every selected node together"
+    );
+
+    // Reset layout restores base positions cleanly.
+    canvas.reset_layout();
+    let reset_solid = canvas
+        .items()
+        .iter()
+        .find(|i| i.id == "solid")
+        .map(|i| (i.x, i.y))
+        .unwrap();
+    assert!((reset_solid.0 - before_solid.0).abs() < 0.01);
+
+    // 2. Duplicate multi-selected pair (`solid` + `tint`) clones both and remaps internal wire!
+    canvas.select(Some("solid".to_owned()));
+    canvas.toggle_select("tint".to_owned());
+    assert_eq!(canvas.selected_set().len(), 2);
+    let dup = canvas.duplicate_selected(&mut session);
+    assert!(
+        matches!(dup, GraphEditOutcome::Committed { .. }),
+        "duplicating selected subgraph must commit atomically: {dup:?}"
+    );
+    let text = session.scene_text().unwrap();
+    assert!(
+        text.contains("node solid_2:") && text.contains("node tint_2:"),
+        "expected cloned nodes `solid_2` and `tint_2` in:\n{text}"
+    );
+    assert!(
+        text.contains("src <- solid_2.result;"),
+        "internal wire between duplicated nodes must remap to cloned source:\n{text}"
+    );
+
+    // Batch delete removes both newly selected clones in one atomic transaction!
+    let batch_del = canvas.delete_selected(&mut session);
+    assert!(
+        matches!(batch_del, GraphEditOutcome::Committed { .. }),
+        "batch delete of isolated cloned subgraph must commit cleanly: {batch_del:?}"
+    );
+    assert!(
+        !session
+            .graph()
+            .unwrap()
+            .nodes
+            .iter()
+            .any(|n| &*n.id.0 == "solid_2" || &*n.id.0 == "tint_2")
+    );
+
+    // 3. Drop-on-wire auto-splice: route `solid -> out:result`, place a draft `fx.tint@1`,
+    //    and splice it directly onto the `solid -> out:result` wire!
+    assert!(matches!(
+        canvas.set_as_primary_output(&mut session, "solid", "result"),
+        GraphEditOutcome::Committed { .. }
+    ));
+    canvas.render_into(
+        &mut panel,
+        &session,
+        0,
+        0,
+        640,
+        360,
+        1,
+        None,
+        &[],
+        0.7,
+        InspectorTheme::Soul,
+    );
+    let wire_to_out = canvas
+        .local_edge_hits()
+        .iter()
+        .find(|e| e.from_node == "solid" && e.to_node == "out:result")
+        .cloned()
+        .expect("solid -> out:result wire");
+
+    // Open cached Node Picker, select `fx.tint@1` (1-input -> stages as draft).
+    canvas.open_picker(&session, 180, 120, (0.0, 0.0), None);
+    canvas.picker_mut().unwrap().insert_text("tint");
+    let (tint_spec, pos, _) = canvas.picker().unwrap().take_selected().unwrap();
+    canvas.close_picker();
+    let staged = canvas.add_catalog_node(&mut session, tint_spec, pos, None);
+    assert!(matches!(staged, GraphEditOutcome::DraftUpdated { .. }));
+    let draft_id = canvas.draft_nodes()[0].id.clone();
+
+    canvas.render_into(
+        &mut panel,
+        &session,
+        0,
+        0,
+        640,
+        360,
+        1,
+        None,
+        &[],
+        0.8,
+        InspectorTheme::Soul,
+    );
+    let spliced = canvas.splice_node_onto_edge(&mut session, &draft_id, &wire_to_out);
+    assert!(
+        matches!(spliced, GraphEditOutcome::Committed { .. }),
+        "splicing a 1-input draft onto a compatible wire must promote & rewire atomically: {spliced:?}"
+    );
+    let after_splice = session.scene_text().unwrap();
+    assert!(
+        after_splice.contains(&format!("output result <- {draft_id}.result;")),
+        "output must now flow through spliced node:\n{after_splice}"
+    );
+
+    // 4. Knife wire-cut (`Ctrl+Right-Drag`) crosses a draft input wire and disconnects it cleanly.
+    canvas.open_picker(&session, 200, 120, (90.0, 40.0), None);
+    canvas.picker_mut().unwrap().insert_text("mix");
+    let (mix_spec, mpos, _) = canvas.picker().unwrap().take_selected().unwrap();
+    canvas.close_picker();
+    let _ = canvas.add_catalog_node(&mut session, mix_spec, mpos, None);
+    let mix_id = canvas.draft_nodes()[0].id.clone();
+    let _ = canvas.connect_ports(&mut session, "solid", "result", &mix_id, "a");
+    canvas.render_into(
+        &mut panel,
+        &session,
+        0,
+        0,
+        640,
+        360,
+        1,
+        None,
+        &[],
+        1.0,
+        InspectorTheme::Soul,
+    );
+    let draft_edge = canvas
+        .local_edge_hits()
+        .iter()
+        .find(|e| e.to_node == mix_id && e.to_port == "a")
+        .cloned()
+        .expect("rendered draft input wire");
+    let mid = draft_edge.pts[draft_edge.pts.len() / 2];
+    canvas.begin_wire_cut(f64::from(mid.0) - 20.0, f64::from(mid.1) - 20.0);
+    canvas.update_wire_cut(f64::from(mid.0) + 20.0, f64::from(mid.1) + 20.0);
+    assert!(
+        !canvas.wire_cut_intersections().is_empty(),
+        "knife stroke crossing wire midpoint must detect intersection"
+    );
+    let cut_res = canvas
+        .finish_wire_cut(&mut session)
+        .expect("knife cut produced edit");
+    assert!(
+        matches!(cut_res, GraphEditOutcome::DraftUpdated { .. }),
+        "knife cut must detach crossed draft wire: {cut_res:?}"
+    );
+    assert!(
+        canvas.draft_node(&mix_id).unwrap().bound_inputs.is_empty(),
+        "draft input `a` must be disconnected after knife cut"
+    );
+}
+
+#[cfg(feature = "documents")]
+#[test]
+fn nebula_and_ring_stars_support_orbital_satellite_wiring_and_in_place_editing() {
+    let mut session = make_editable_fx_session();
+    let mut canvas = GraphCanvas::default();
+    let mut panel = hud::Panel {
+        width: 560,
+        height: 320,
+        pixels: vec![0xFF00_0000; 560 * 320],
+        centered: false,
+        origin: Some((0, 0)),
+    };
+
+    for mode in [GraphLayoutMode::Nebula, GraphLayoutMode::Ring] {
+        canvas.set_mode(mode);
+        canvas.select(None);
+        canvas.set_hovered(None);
+        canvas.render_into(
+            &mut panel,
+            &session,
+            0,
+            0,
+            560,
+            320,
+            1,
+            None,
+            &[],
+            0.5,
+            InspectorTheme::Soul,
+        );
+        // Idle deep-space stars stay pure with zero visual socket clutter, while wires stay interactive.
+        assert!(
+            canvas.local_port_hits().is_empty(),
+            "idle {mode:?} stars must keep zero orbital socket clutter"
+        );
+        assert!(
+            !canvas.local_edge_hits().is_empty(),
+            "{mode:?} star wires must be sampled for hover, splice, and knife cut"
+        );
+        let backdrop_before = canvas.backdrop_rebuilds();
+
+        // Hovering `solid` star reveals its orbital output satellite without rebuilding L0 backdrop.
+        canvas.set_hovered(Some("solid".to_owned()));
+        canvas.render_into(
+            &mut panel,
+            &session,
+            0,
+            0,
+            560,
+            320,
+            1,
+            None,
+            &[],
+            0.6,
+            InspectorTheme::Soul,
+        );
+        assert_eq!(
+            canvas.backdrop_rebuilds(),
+            backdrop_before,
+            "revealing orbital satellites in {mode:?} must not rebuild L0 backdrop"
+        );
+        let solid_out = canvas
+            .local_port_hits()
+            .iter()
+            .find(|p| {
+                p.node_id == "solid" && p.port == "result" && p.direction == PortDirection::Output
+            })
+            .cloned()
+            .expect("solid orbital output satellite");
+
+        // Starting a star-wire drag automatically lights up compatible target star satellites!
+        canvas.begin_wire_drag(solid_out);
+        canvas.render_into(
+            &mut panel,
+            &session,
+            0,
+            0,
+            560,
+            320,
+            1,
+            None,
+            &[],
+            0.7,
+            InspectorTheme::Soul,
+        );
+        let out_in = canvas
+            .local_port_hits()
+            .iter()
+            .find(|p| p.node_id == "out:result" && p.direction == PortDirection::Input)
+            .cloned()
+            .expect("compatible out:result star satellite during wire drag");
+        canvas.update_wire_drag(f64::from(out_in.cx), f64::from(out_in.cy), 1);
+        assert_eq!(
+            canvas
+                .wire_drag()
+                .and_then(|d| d.snap_target.as_ref())
+                .map(|t| t.node_id.as_str()),
+            Some("out:result"),
+            "star-wire drag in {mode:?} must magnetically snap to compatible star satellite"
+        );
+        canvas.cancel_wire_drag();
+
+        // Opening Node Picker & placing a draft star keeps the user in Nebula/Ring (never jumps to Flow).
+        canvas.open_picker(&session, 160, 120, (40.0, 20.0), None);
+        assert_eq!(canvas.mode(), mode);
+        canvas.picker_mut().unwrap().insert_text("mix");
+        let (mix_spec, pos, _) = canvas.picker().unwrap().take_selected().unwrap();
+        canvas.close_picker();
+        let res = canvas.add_catalog_node(&mut session, mix_spec, pos, None);
+        assert!(matches!(res, GraphEditOutcome::DraftUpdated { .. }));
+        assert_eq!(
+            canvas.mode(),
+            mode,
+            "placing a node in {mode:?} must remain in {mode:?}"
+        );
+        let draft_id = canvas.draft_nodes()[0].id.clone();
+        canvas.render_into(
+            &mut panel,
+            &session,
+            0,
+            0,
+            560,
+            320,
+            1,
+            None,
+            &[],
+            0.8,
+            InspectorTheme::Soul,
+        );
+        assert!(
+            canvas
+                .local_port_hits()
+                .iter()
+                .any(|p| p.node_id == draft_id && p.direction == PortDirection::Input),
+            "draft star in {mode:?} must display orbital input satellites"
+        );
+        let _ = canvas.delete_node(&mut session, &draft_id);
+    }
+}
+
+#[cfg(feature = "documents")]
+#[test]
+fn output_rewire_and_bypass_preserve_to_device_clause() {
+    use entelechy_session::Store;
+    let mem = Arc::new(entelechy_session::Memory::default());
+    let root = PathBuf::from("/virtual/audio_dev_test/scene.esn");
+    let kern = PathBuf::from("/virtual/audio_dev_test/kernels/audio.ent");
+    mem.write(
+        &kern,
+        b"kernel dev.osc@1 {\n\
+          requires { field.write; }\n\
+          output result: Rows<Vec2>;\n\
+          compute { return vec2(0.1, 0.1); }\n\
+        }\n\
+        kernel dev.gain@1 {\n\
+          requires { field.read; field.write; }\n\
+          input src: Rows<Vec2>;\n\
+          param amt: Float = 0.5;\n\
+          output result: Rows<Vec2>;\n\
+          compute { return sample(src) * amt; }\n\
+        }\n",
+    )
+    .unwrap();
+    mem.write(
+        &root,
+        b"use \"kernels/audio.ent\";\n\
+          node osc: dev.osc@1 { domain = 64; }\n\
+          node amp: dev.gain@1 { src <- osc.result; }\n\
+          output mix <- amp.result to sound;\n",
+    )
+    .unwrap();
+    let built = Session::build(
+        "cpu",
+        entelechy_session::Limits::default(),
+        entelechy_session::Wait::blocking(),
+    )
+    .unwrap();
+    let mut session = Session::open_in(mem, &root, None, built.runtime);
+    let _ = session.sync();
+    assert!(session.graph().is_some(), "{:?}", session.why_no_scene());
+
+    // Direct rewire of `out:mix` preserves `to sound;`.
+    let mut canvas = GraphCanvas::default();
+    canvas.sync_layout(&session);
+    let rewire = canvas.connect_ports(&mut session, "osc", "result", "out:mix", "mix");
+    assert!(
+        matches!(rewire, GraphEditOutcome::Committed { .. }),
+        "rewire failed: {rewire:?}"
+    );
+    let txt = session.scene_text().unwrap();
+    assert!(
+        txt.contains("output mix <- osc.result to sound;"),
+        "expected `to sound;` preserved after rewire, got:\n{txt}"
+    );
+
+    // Undo back to `amp.result`, then bypass-delete `amp` -> `to sound;` still preserved!
+    let _ = canvas.undo(&mut session);
+    assert!(
+        session
+            .scene_text()
+            .unwrap()
+            .contains("output mix <- amp.result to sound;")
+    );
+    let del = canvas.delete_node(&mut session, "amp");
+    assert!(
+        matches!(del, GraphEditOutcome::Committed { .. }),
+        "bypass delete failed: {del:?}"
+    );
+    let txt2 = session.scene_text().unwrap();
+    assert!(
+        txt2.contains("output mix <- osc.result to sound;"),
+        "expected `to sound;` preserved after bypass-delete, got:\n{txt2}"
+    );
+
+    // Lex-safe formatter ignores `// to fake` comments and preserves file targets.
+    let sample = "// output kept <- fake to bogus;\n\
+                  output kept <- a.out to \"saves/state.field\";\n\
+                  output plain <- tone.out;\n";
+    assert_eq!(
+        edit::format_output_stmt(sample, "kept", "b.out"),
+        "output kept <- b.out to \"saves/state.field\";"
+    );
+    assert_eq!(
+        edit::format_output_stmt(sample, "plain", "other.out"),
+        "output plain <- other.out;"
+    );
+}
+
+#[cfg(feature = "documents")]
+#[test]
+fn duplicate_preserves_state_feedback_inline_kernel_and_undo_prunes_stale_drafts() {
+    // 1. State feedback `<~` duplication (single node self-remaps, multi-node remaps both).
+    let mut session = make_graph_session();
+    let mut canvas = GraphCanvas::default();
+    canvas.sync_layout(&session);
+    canvas.select(Some("sim".to_owned()));
+    let dup1 = canvas.duplicate_selected(&mut session);
+    assert!(
+        matches!(dup1, GraphEditOutcome::Committed { .. }),
+        "duplicating `<~` state node must succeed: {dup1:?}"
+    );
+    let txt = session.scene_text().unwrap();
+    assert!(
+        txt.contains("prev <~ sim_2.result from init.result;"),
+        "duplicated state node must remap self-feedback to `sim_2.result`, got:\n{txt}"
+    );
+
+    // Multi-select `init` + `sim` and duplicate together -> remaps BOTH `source` and `initial`.
+    canvas.select(Some("init".to_owned()));
+    canvas.toggle_select("sim".to_owned());
+    let dup2 = canvas.duplicate_selected(&mut session);
+    assert!(
+        matches!(dup2, GraphEditOutcome::Committed { .. }),
+        "duplicating init+sim pair must succeed: {dup2:?}"
+    );
+    let txt2 = session.scene_text().unwrap();
+    assert!(
+        txt2.contains("prev <~ sim_3.result from init_2.result;"),
+        "paired state duplication must remap both source & initial, got:\n{txt2}"
+    );
+
+    // 2. Inline `node void: kernel { ... }` duplication works cleanly.
+    use entelechy_session::Store;
+    let mem = Arc::new(entelechy_session::Memory::default());
+    let root = PathBuf::from("/virtual/inline_clone/scene.esn");
+    mem.write(
+        &root,
+        b"node void: kernel {\n\
+            requires { field.write; }\n\
+            output result: Image;\n\
+            compute { return vec4(0.05, 0.06, 0.08, 1.0); }\n\
+          }\n\
+          output result <- void.result;\n",
+    )
+    .unwrap();
+    let built = Session::build(
+        "cpu",
+        entelechy_session::Limits::default(),
+        entelechy_session::Wait::blocking(),
+    )
+    .unwrap();
+    let mut inline_sess = Session::open_in(mem, &root, None, built.runtime);
+    let _ = inline_sess.sync();
+    assert!(inline_sess.graph().is_some());
+    let mut inline_cv = GraphCanvas::default();
+    inline_cv.sync_layout(&inline_sess);
+    inline_cv.select(Some("void".to_owned()));
+    let dup_inline = inline_cv.duplicate_selected(&mut inline_sess);
+    assert!(
+        matches!(dup_inline, GraphEditOutcome::Committed { .. }),
+        "duplicating inline kernel node must succeed: {dup_inline:?}"
+    );
+    assert!(
+        inline_sess
+            .graph()
+            .unwrap()
+            .nodes
+            .iter()
+            .any(|n| &*n.id.0 == "void_2"),
+        "expected cloned inline kernel node `void_2`"
+    );
+
+    // 3. Undo prunes stale draft references cleanly when an upstream live node disappears.
+    let mut fx_sess = make_editable_fx_session();
+    let mut fx_cv = GraphCanvas::default();
+    fx_cv.set_mode(GraphLayoutMode::Flow);
+    fx_cv.sync_layout(&fx_sess);
+    fx_cv.select(Some("solid".to_owned()));
+    let d_solid = fx_cv.duplicate_selected(&mut fx_sess);
+    assert!(matches!(d_solid, GraphEditOutcome::Committed { .. }));
+    fx_cv.sync_layout(&fx_sess);
+
+    fx_cv.open_picker(&fx_sess, 100, 100, (120.0, 80.0), None);
+    fx_cv.picker_mut().unwrap().insert_text("mix");
+    let (mix_spec, pos, _) = fx_cv.picker().unwrap().take_selected().unwrap();
+    fx_cv.close_picker();
+    let added = fx_cv.add_catalog_node(&mut fx_sess, mix_spec, pos, None);
+    assert!(matches!(added, GraphEditOutcome::DraftUpdated { .. }));
+    let draft_id = fx_cv.draft_nodes()[0].id.clone();
+    fx_cv.sync_layout(&fx_sess);
+
+    let wired = fx_cv.connect_ports(&mut fx_sess, "solid_2", "result", &draft_id, "a");
+    assert!(matches!(wired, GraphEditOutcome::DraftUpdated { .. }));
+    assert!(
+        fx_cv
+            .draft_node(&draft_id)
+            .unwrap()
+            .bound_inputs
+            .contains_key("a")
+    );
+
+    // Undo removing `solid_2` must automatically prune the dangling binding from `draft_id`.
+    let undone = fx_cv.undo(&mut fx_sess);
+    assert!(matches!(undone, GraphEditOutcome::Committed { .. }));
+    assert!(
+        fx_cv.draft_node(&draft_id).unwrap().bound_inputs.is_empty(),
+        "undo removing `solid_2` must prune stale draft input binding"
+    );
+}
+
+#[cfg(feature = "documents")]
+#[test]
+fn node_literal_params_edit_reset_and_promote_with_undo() {
+    let mut session = make_graph_session();
+    let mut canvas = GraphCanvas::default();
+    canvas.sync_layout(&session);
+
+    // `sim` binds `gain = gain` (GraphParam) and leaves `damp` at Kernel default (0.95).
+    let d0 = canvas.inspect_node(&session, "sim", &[]).unwrap();
+    let damp0 = d0
+        .node_params
+        .iter()
+        .find(|p| p.name == "damp")
+        .expect("unbound kernel param `damp` in node_params");
+    assert!(!damp0.is_overridden);
+    assert_eq!(damp0.value, entelechy_kernel::Value::Float(0.95));
+
+    // Edit `sim.damp` directly in `.esn`.
+    let set_out = canvas.set_node_literal_param(
+        &mut session,
+        "sim",
+        "damp",
+        entelechy_kernel::Value::Float(0.75),
+    );
+    assert!(matches!(set_out, GraphEditOutcome::Committed { .. }));
+    assert!(session.scene_text().unwrap().contains("damp = 0.75;"));
+    canvas.sync_layout(&session);
+    let d1 = canvas.inspect_node(&session, "sim", &[]).unwrap();
+    let damp1 = d1.node_params.iter().find(|p| p.name == "damp").unwrap();
+    assert!(damp1.is_overridden);
+    assert_eq!(damp1.value, entelechy_kernel::Value::Float(0.75));
+
+    // Reset `sim.damp` back to Kernel default.
+    let rst_out = canvas.reset_node_literal_param(&mut session, "sim", "damp");
+    assert!(matches!(rst_out, GraphEditOutcome::Committed { .. }));
+    assert!(!session.scene_text().unwrap().contains("damp = 0.75;"));
+    canvas.sync_layout(&session);
+    let d2 = canvas.inspect_node(&session, "sim", &[]).unwrap();
+    assert!(
+        !d2.node_params
+            .iter()
+            .find(|p| p.name == "damp")
+            .unwrap()
+            .is_overridden
+    );
+
+    // Promote `sim.damp` to a top-level live scene `GraphParam` in one atomic transaction.
+    let prom_out = canvas.promote_node_param(
+        &mut session,
+        "sim",
+        "damp",
+        "Float",
+        entelechy_kernel::Value::Float(0.8),
+    );
+    assert!(
+        matches!(prom_out, GraphEditOutcome::Committed { .. }),
+        "promote failed: {prom_out:?}"
+    );
+    let txt = session.scene_text().unwrap();
+    assert!(
+        txt.contains("param damp: Float = 0.8;"),
+        "missing scene param:\n{txt}"
+    );
+    assert!(
+        txt.contains("damp = damp;"),
+        "missing member binding:\n{txt}"
+    );
+    canvas.sync_layout(&session);
+    let d3 = canvas.inspect_node(&session, "sim", &[]).unwrap();
+    assert!(d3.graph_params.contains(&"damp".to_owned()));
+    assert!(!d3.node_params.iter().any(|p| p.name == "damp"));
+
+    // Undo reverts both the scene `param` declaration and node binding atomically.
+    let undo_out = canvas.undo(&mut session);
+    assert!(matches!(undo_out, GraphEditOutcome::Committed { .. }));
+    let txt_after = session.scene_text().unwrap();
+    assert!(!txt_after.contains("param damp: Float"));
+}
+
+#[test]
+fn edge_hit_aabb_bounds_polyline_and_accelerates_hit_test() {
+    let session = make_graph_session();
+    let mut canvas = GraphCanvas::default();
+    canvas.set_mode(GraphLayoutMode::Flow);
+    let mut panel = hud::Panel {
+        width: 480,
+        height: 260,
+        pixels: vec![0xFF00_0000; 480 * 260],
+        centered: false,
+        origin: Some((0, 0)),
+    };
+    canvas.render_into(
+        &mut panel,
+        &session,
+        0,
+        0,
+        480,
+        260,
+        1,
+        None,
+        &[],
+        0.0,
+        InspectorTheme::Soul,
+    );
+    let edge = canvas
+        .local_edge_hits()
+        .first()
+        .cloned()
+        .expect("rendered flow edge hit");
+    for &(x, y) in &edge.pts {
+        assert!(x >= edge.aabb[0] - 0.01 && x <= edge.aabb[2] + 0.01);
+        assert!(y >= edge.aabb[1] - 0.01 && y <= edge.aabb[3] + 0.01);
+    }
+    let mid = edge.pts[5];
+    assert!(
+        canvas
+            .hit_test_edge(mid.0 as u32, mid.1 as u32, 1)
+            .is_some(),
+        "midpoint on sampled edge must hit"
+    );
+    assert!(
+        canvas.hit_test_edge(2, 2, 1).is_none(),
+        "distant corner must fast-reject via AABB"
+    );
+}

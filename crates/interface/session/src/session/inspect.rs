@@ -814,4 +814,15 @@ impl Session {
     ) -> entelechy_documents::catalog::CatalogResult {
         entelechy_documents::catalog::query(self.store(), self.root().parent(), query)
     }
+
+    /// Returns a thread-safe `(store, scene_dir)` handle for background
+    /// Catalog indexing without blocking the UI thread, or `None` on bundled
+    /// sessions without a document store.
+    pub fn catalog_source(&self) -> Option<(Arc<dyn crate::Store>, Option<PathBuf>)> {
+        let docs = self.world.backing.try_docs()?;
+        Some((
+            Arc::clone(docs.scene.store()),
+            docs.scene.root().parent().map(Path::to_path_buf),
+        ))
+    }
 }

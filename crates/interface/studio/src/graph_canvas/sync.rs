@@ -1,5 +1,6 @@
-//! Graph topology synchronization (`sync_layout`), subgraph auto-folding, and
-//! Houdini-style node-to-parameter queries (`inspect_node`).
+//! Graph topology synchronization (`sync_layout`), port socket metadata
+//! extraction, draft-node merging, subgraph auto-folding, and Houdini-style
+//! node-to-parameter queries (`inspect_node`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Weak};
@@ -8,11 +9,15 @@ use entelechy_graph::{Binding, ParamValue, Source};
 use entelechy_session::Session;
 use entelechy_stage::PreviewKind;
 
+use super::edit::{describe_domain_schema, normalize_field_type};
 use super::layout::{
     collect_node_graph_params, compute_positions, edge_phase, fnv1a_step, short_kernel_name,
     str_phase, subgraph_prefix,
 };
-use super::{CARD_H, GraphCanvas, GraphEdge, GraphItem, GraphNodeDetail, GraphNodeKind};
+use super::{
+    CARD_H, GraphCanvas, GraphEdge, GraphItem, GraphLayoutMode, GraphNodeDetail, GraphNodeKind,
+    GraphPort, NodeParamEntry, PortDirection,
+};
 
 impl GraphCanvas {
     /// Synchronizes graph topology & layout cache with `session`.
@@ -28,7 +33,7 @@ impl GraphCanvas {
             return;
         };
 
-        // O(1) pointer fast-path when graph Arc, layout mode, and collapsed set are unchanged.
+        // O(1) pointer fast-path when graph Arc, layout mode, collapsed set, and drafts are unchanged.
         if self.cached_mode == self.mode
             && self.cached_collapsed_rev == self.collapsed_rev
             && !self.items.is_empty()
@@ -75,17 +80,32 @@ impl GraphCanvas {
                 for b in port.bytes() {
                     base_sig = fnv1a_step(base_sig, b);
                 }
-                base_sig = fnv1a_step(
-                    base_sig,
-                    match bind {
-                        Binding::Now(_) => 1,
-                        Binding::Previous { .. } => 2,
-                    },
-                );
+                match bind {
+                    Binding::Now(src) => {
+                        base_sig = fnv1a_step(base_sig, 1);
+                        for b in src.to_string().bytes() {
+                            base_sig = fnv1a_step(base_sig, b);
+                        }
+                    }
+                    Binding::Previous {
+                        source, initial, ..
+                    } => {
+                        base_sig = fnv1a_step(base_sig, 2);
+                        for b in source.to_string().bytes() {
+                            base_sig = fnv1a_step(base_sig, b);
+                        }
+                        for b in initial.to_string().bytes() {
+                            base_sig = fnv1a_step(base_sig, b);
+                        }
+                    }
+                }
             }
         }
-        for (out_name, _) in &graph.outputs {
+        for (out_name, src) in &graph.outputs {
             for b in out_name.bytes() {
+                base_sig = fnv1a_step(base_sig, b);
+            }
+            for b in src.to_string().bytes() {
                 base_sig = fnv1a_step(base_sig, b);
             }
         }
@@ -108,9 +128,19 @@ impl GraphCanvas {
                 full_sig = fnv1a_step(full_sig, b);
             }
         }
+        for b in self.draft_rev.to_le_bytes() {
+            full_sig = fnv1a_step(full_sig, b);
+        }
         if full_sig == self.layout_sig && !self.items.is_empty() {
             for it in &mut self.items {
-                if let Some(&(ox, oy)) = self.node_offsets.get(&(self.mode, it.id.clone())) {
+                if it.kind == GraphNodeKind::Draft {
+                    if let Some(d) = self.draft_nodes.iter().find(|d| d.id == it.id) {
+                        it.base_x = d.world_x;
+                        it.base_y = d.world_y;
+                        it.x = d.world_x;
+                        it.y = d.world_y;
+                    }
+                } else if let Some(&(ox, oy)) = self.node_offsets.get(&(self.mode, it.id.clone())) {
                     it.x = it.base_x + ox;
                     it.y = it.base_y + oy;
                 }
@@ -135,10 +165,47 @@ impl GraphCanvas {
             raw.to_owned()
         };
 
+        // Pre-index live node output types so `out:*` and external inputs infer exact types.
+        let mut node_out_types: HashMap<(String, String), String> = HashMap::new();
+        let mut ext_inferred_types: HashMap<String, String> = HashMap::new();
+        for n in &graph.nodes {
+            let nid = n.id.to_string();
+            if let Some(kv) = session.runtime().kernel(&n.kernel) {
+                let m = kv.manifest();
+                for out in &m.outputs {
+                    node_out_types.insert((nid.clone(), out.name.clone()), out.ty.to_string());
+                }
+                for inp in &m.inputs {
+                    if let Some(bind) = n.inputs.get(&inp.name) {
+                        let src = match bind {
+                            Binding::Now(s) => s,
+                            Binding::Previous { initial, .. } => initial,
+                        };
+                        if let Source::External(ext) = src {
+                            ext_inferred_types
+                                .entry(ext.clone())
+                                .or_insert_with(|| inp.ty.to_string());
+                        }
+                    }
+                }
+            }
+        }
+
         let mut items_map: BTreeMap<String, GraphItem> = BTreeMap::new();
         for ext in &graph.externals {
             let id = format!("in:{ext}");
             let phase = str_phase(&id);
+            let ext_ty = session
+                .external(ext)
+                .and_then(|h| {
+                    let host = session.runtime().host();
+                    let dom = host.domain(h).ok()?;
+                    let schema = host.schema(h).ok()?;
+                    Some(describe_domain_schema(dom, schema))
+                })
+                .or_else(|| ext_inferred_types.get(ext).cloned())
+                .unwrap_or_else(|| "*".to_owned());
+            let norm_ty = normalize_field_type(&ext_ty);
             items_map.insert(
                 id.clone(),
                 GraphItem {
@@ -150,13 +217,23 @@ impl GraphCanvas {
                     group_prefix: None,
                     rank: 0,
                     has_memory: false,
-                    is_image: false,
+                    is_image: norm_ty == "grid<vec4>",
                     w: 112.0,
                     h: CARD_H,
                     base_x: 0.0,
                     base_y: 0.0,
                     x: 0.0,
                     y: 0.0,
+                    in_ports: Vec::new(),
+                    out_ports: vec![GraphPort {
+                        name: ext.clone(),
+                        ty: ext_ty,
+                        norm_ty,
+                        direction: PortDirection::Output,
+                        bound: true,
+                        is_state: false,
+                        source_label: None,
+                    }],
                     phase,
                 },
             );
@@ -184,6 +261,8 @@ impl GraphCanvas {
                         base_y: 0.0,
                         x: 0.0,
                         y: 0.0,
+                        in_ports: Vec::new(),
+                        out_ports: Vec::new(),
                         phase,
                     },
                 );
@@ -200,6 +279,68 @@ impl GraphCanvas {
             let kernel_str = n.kernel.to_string();
             let k_short = short_kernel_name(&kernel_str);
             let phase = str_phase(&raw_id);
+
+            let mut in_ports = Vec::new();
+            let mut out_ports = Vec::new();
+            let mut seen_in = HashSet::new();
+
+            if let Some(kv) = session.runtime().kernel(&n.kernel) {
+                let m = kv.manifest();
+                for inp in &m.inputs {
+                    seen_in.insert(inp.name.clone());
+                    let bind = n.inputs.get(&inp.name);
+                    let (bound, is_state, source_label) = match bind {
+                        Some(Binding::Now(src)) => (true, false, Some(src.to_string())),
+                        Some(Binding::Previous { source, .. }) => {
+                            (true, true, Some(source.to_string()))
+                        }
+                        None => (false, false, None),
+                    };
+                    let ty = inp.ty.to_string();
+                    let norm_ty = normalize_field_type(&ty);
+                    in_ports.push(GraphPort {
+                        name: inp.name.clone(),
+                        ty,
+                        norm_ty,
+                        direction: PortDirection::Input,
+                        bound,
+                        is_state,
+                        source_label,
+                    });
+                }
+                for out in &m.outputs {
+                    let ty = out.ty.to_string();
+                    let norm_ty = normalize_field_type(&ty);
+                    out_ports.push(GraphPort {
+                        name: out.name.clone(),
+                        ty,
+                        norm_ty,
+                        direction: PortDirection::Output,
+                        bound: true,
+                        is_state: false,
+                        source_label: None,
+                    });
+                }
+            }
+            for (port, bind) in &n.inputs {
+                if seen_in.contains(port) {
+                    continue;
+                }
+                let (is_state, source_label) = match bind {
+                    Binding::Now(src) => (false, Some(src.to_string())),
+                    Binding::Previous { source, .. } => (true, Some(source.to_string())),
+                };
+                in_ports.push(GraphPort {
+                    name: port.clone(),
+                    ty: "*".to_owned(),
+                    norm_ty: "*".to_owned(),
+                    direction: PortDirection::Input,
+                    bound: true,
+                    is_state,
+                    source_label,
+                });
+            }
+
             items_map.insert(
                 raw_id.clone(),
                 GraphItem {
@@ -218,14 +359,28 @@ impl GraphCanvas {
                     base_y: 0.0,
                     x: 0.0,
                     y: 0.0,
+                    in_ports,
+                    out_ports,
                     phase,
                 },
             );
         }
 
-        for (out_name, _) in &graph.outputs {
+        for (out_name, src) in &graph.outputs {
             let id = format!("out:{out_name}");
             let phase = str_phase(&id);
+            let out_ty = match src {
+                Source::Node { node, port } => node_out_types
+                    .get(&(node.to_string(), port.clone()))
+                    .cloned()
+                    .unwrap_or_else(|| "*".to_owned()),
+                Source::External(ext) => items_map
+                    .get(&format!("in:{ext}"))
+                    .and_then(|it| it.out_ports.first())
+                    .map(|p| p.ty.clone())
+                    .unwrap_or_else(|| "*".to_owned()),
+            };
+            let norm_ty = normalize_field_type(&out_ty);
             items_map.insert(
                 id.clone(),
                 GraphItem {
@@ -244,14 +399,94 @@ impl GraphCanvas {
                     base_y: 0.0,
                     x: 0.0,
                     y: 0.0,
+                    in_ports: vec![GraphPort {
+                        name: out_name.clone(),
+                        ty: out_ty,
+                        norm_ty,
+                        direction: PortDirection::Input,
+                        bound: true,
+                        is_state: false,
+                        source_label: Some(src.to_string()),
+                    }],
+                    out_ports: Vec::new(),
                     phase,
                 },
             );
         }
 
-        let mut edge_map: BTreeMap<(String, String), GraphEdge> = BTreeMap::new();
+        // Merge uncommitted canvas draft nodes into visible items.
+        for draft in &self.draft_nodes {
+            if items_map.contains_key(&draft.id) {
+                continue;
+            }
+            let phase = str_phase(&draft.id);
+            let in_ports = draft
+                .in_ports
+                .iter()
+                .map(|(name, ty)| {
+                    let b = draft.bound_inputs.get(name);
+                    GraphPort {
+                        name: name.clone(),
+                        ty: ty.clone(),
+                        norm_ty: normalize_field_type(ty),
+                        direction: PortDirection::Input,
+                        bound: b.is_some(),
+                        is_state: false,
+                        source_label: b.map(|x| x.src_expr.clone()),
+                    }
+                })
+                .collect();
+            let out_ports = draft
+                .out_ports
+                .iter()
+                .map(|(name, ty)| GraphPort {
+                    name: name.clone(),
+                    ty: ty.clone(),
+                    norm_ty: normalize_field_type(ty),
+                    direction: PortDirection::Output,
+                    bound: true,
+                    is_state: false,
+                    source_label: None,
+                })
+                .collect();
+            items_map.insert(
+                draft.id.clone(),
+                GraphItem {
+                    id: draft.id.clone(),
+                    label: draft.id.clone(),
+                    sub: format!("draft · {}", draft.sub),
+                    kind: GraphNodeKind::Draft,
+                    kernel: draft.target_id.clone(),
+                    group_prefix: None,
+                    rank: 1,
+                    has_memory: false,
+                    is_image: draft
+                        .out_ports
+                        .iter()
+                        .any(|(_, t)| normalize_field_type(t) == "grid<vec4>"),
+                    w: 128.0,
+                    h: CARD_H,
+                    base_x: draft.world_x,
+                    base_y: draft.world_y,
+                    x: draft.world_x,
+                    y: draft.world_y,
+                    in_ports,
+                    out_ports,
+                    phase,
+                },
+            );
+        }
+
+        let per_port_edges = matches!(self.mode, GraphLayoutMode::Flow | GraphLayoutMode::Seed);
+        let mut edge_map: BTreeMap<(String, String, String, String, bool), GraphEdge> =
+            BTreeMap::new();
         let mut state_nodes: HashSet<String> = HashSet::new();
-        let mut push_edge = |raw_from: String, raw_to: String, is_state: bool| {
+        let mut push_edge = |raw_from: String,
+                             from_port: String,
+                             raw_to: String,
+                             to_port: String,
+                             is_state: bool,
+                             is_draft: bool| {
             let from = map_vis(&raw_from, &self.collapsed_groups);
             let to = map_vis(&raw_to, &self.collapsed_groups);
             if is_state {
@@ -264,7 +499,12 @@ impl GraphCanvas {
             {
                 return;
             }
-            let key = (from.clone(), to.clone());
+            let (k_fp, k_tp, k_st) = if per_port_edges {
+                (from_port.clone(), to_port.clone(), is_state)
+            } else {
+                (String::new(), String::new(), false)
+            };
+            let key = (from.clone(), k_fp.clone(), to.clone(), k_tp.clone(), k_st);
             if let Some(prev) = edge_map.get_mut(&key) {
                 prev.count += 1;
                 if !is_state {
@@ -276,8 +516,11 @@ impl GraphCanvas {
                     key,
                     GraphEdge {
                         from,
+                        from_port,
                         to,
+                        to_port,
                         state: is_state,
+                        is_draft,
                         count: 1,
                         from_idx: 0,
                         to_idx: 0,
@@ -287,38 +530,75 @@ impl GraphCanvas {
             }
         };
 
-        let source_raw = |src: &Source| -> String {
+        let source_raw = |src: &Source| -> (String, String) {
             match src {
-                Source::External(name) => format!("in:{name}"),
-                Source::Node { node, .. } => node.to_string(),
+                Source::External(name) => (format!("in:{name}"), name.clone()),
+                Source::Node { node, port } => (node.to_string(), port.clone()),
             }
         };
 
         for n in &graph.nodes {
             let dst = n.id.to_string();
-            for bind in n.inputs.values() {
+            for (to_port, bind) in &n.inputs {
                 match bind {
-                    Binding::Now(src) => push_edge(source_raw(src), dst.clone(), false),
+                    Binding::Now(src) => {
+                        let (from, fp) = source_raw(src);
+                        push_edge(from, fp, dst.clone(), to_port.clone(), false, false);
+                    }
                     Binding::Previous {
                         source, initial, ..
                     } => {
-                        push_edge(source_raw(source), dst.clone(), true);
-                        push_edge(source_raw(initial), dst.clone(), false);
+                        let (from_s, fp_s) = source_raw(source);
+                        push_edge(from_s, fp_s, dst.clone(), to_port.clone(), true, false);
+                        let (from_i, fp_i) = source_raw(initial);
+                        push_edge(from_i, fp_i, dst.clone(), to_port.clone(), false, false);
                     }
                 }
             }
         }
         for (out_name, src) in &graph.outputs {
-            push_edge(source_raw(src), format!("out:{out_name}"), false);
+            let (from, fp) = source_raw(src);
+            push_edge(
+                from,
+                fp,
+                format!("out:{out_name}"),
+                out_name.clone(),
+                false,
+                false,
+            );
+        }
+
+        // Draft input wires and queued downstream wires.
+        for draft in &self.draft_nodes {
+            for (to_port, bind) in &draft.bound_inputs {
+                push_edge(
+                    bind.src_node.clone(),
+                    bind.src_port.clone(),
+                    draft.id.clone(),
+                    to_port.clone(),
+                    false,
+                    true,
+                );
+            }
+            for (dst_node, dst_port, draft_out) in &draft.deferred_outs {
+                push_edge(
+                    draft.id.clone(),
+                    draft_out.clone(),
+                    dst_node.clone(),
+                    dst_port.clone(),
+                    false,
+                    true,
+                );
+            }
         }
 
         let mut edges: Vec<GraphEdge> = edge_map.into_values().collect();
 
-        // Topological rank relaxation (24 passes) on non-state edges.
+        // Topological rank relaxation (24 passes) on non-state, non-draft edges.
         for _ in 0..24 {
             let mut changed = false;
             for e in &edges {
-                if e.state {
+                if e.state || e.is_draft {
                     continue;
                 }
                 let ra = items_map.get(&e.from).map(|i| i.rank).unwrap_or(0);
@@ -336,19 +616,21 @@ impl GraphCanvas {
         // Pull un-fed initializers right before their first consumer.
         let fed: HashSet<&str> = edges
             .iter()
-            .filter(|e| !e.state)
+            .filter(|e| !e.state && !e.is_draft)
             .map(|e| e.to.as_str())
             .collect();
         let all_ids: Vec<String> = items_map.keys().cloned().collect();
         for _ in 0..3 {
             for id in &all_ids {
                 let kind = items_map[id].kind;
-                if kind == GraphNodeKind::Input || fed.contains(id.as_str()) {
+                if matches!(kind, GraphNodeKind::Input | GraphNodeKind::Draft)
+                    || fed.contains(id.as_str())
+                {
                     continue;
                 }
                 let min_reader = edges
                     .iter()
-                    .filter(|e| !e.state && e.from == *id)
+                    .filter(|e| !e.state && !e.is_draft && e.from == *id)
                     .filter_map(|e| items_map.get(&e.to).map(|i| i.rank))
                     .min();
                 if let Some(r) = min_reader
@@ -374,9 +656,49 @@ impl GraphCanvas {
             it.has_memory = state_nodes.contains(&it.id);
             let lbl_chars = it.label.chars().count().min(18) as f32;
             let sub_chars = it.sub.chars().count().min(20) as f32;
-            it.w = (lbl_chars * 6.5 + 22.0)
-                .max(sub_chars * 6.0 + 18.0)
-                .clamp(92.0, 168.0);
+            let base_w = (lbl_chars * 6.5 + 22.0).max(sub_chars * 6.0 + 18.0);
+            match self.mode {
+                GraphLayoutMode::Flow => {
+                    let max_in_c = it
+                        .in_ports
+                        .iter()
+                        .map(|p| p.name.chars().count().min(10))
+                        .max()
+                        .unwrap_or(0) as f32;
+                    let max_out_c = it
+                        .out_ports
+                        .iter()
+                        .map(|p| p.name.chars().count().min(10))
+                        .max()
+                        .unwrap_or(0) as f32;
+                    let port_w = if max_in_c > 0.0 || max_out_c > 0.0 {
+                        (max_in_c + max_out_c) * 5.8 + 26.0
+                    } else {
+                        0.0
+                    };
+                    it.w = base_w.max(port_w).clamp(104.0, 188.0);
+                    let rows = it.in_ports.len().max(it.out_ports.len());
+                    it.h = match rows {
+                        0 => CARD_H,
+                        1 => 40.0,
+                        n => 26.0 + n as f32 * 13.0 + 4.0,
+                    };
+                }
+                GraphLayoutMode::Seed => {
+                    let sockets = it.in_ports.len().max(it.out_ports.len()) as f32;
+                    let socket_w = if sockets > 1.0 {
+                        sockets * 22.0 + 20.0
+                    } else {
+                        0.0
+                    };
+                    it.w = base_w.max(socket_w).clamp(96.0, 184.0);
+                    it.h = CARD_H;
+                }
+                GraphLayoutMode::Nebula | GraphLayoutMode::Ring => {
+                    it.w = base_w.clamp(92.0, 168.0);
+                    it.h = CARD_H;
+                }
+            }
         }
 
         // Pre-resolve integer item indices on every edge for O(1) rendering lookups.
@@ -395,8 +717,28 @@ impl GraphCanvas {
             true
         });
 
+        // Compute automatic layout for committed items while keeping drafts pinned where placed.
+        let draft_positions: HashMap<String, (f32, f32)> = self
+            .draft_nodes
+            .iter()
+            .map(|d| (d.id.clone(), (d.world_x, d.world_y)))
+            .collect();
         compute_positions(&mut items, &edges, self.mode);
         for it in &mut items {
+            if let Some(&(wx, wy)) = draft_positions.get(&it.id) {
+                it.base_x = wx;
+                it.base_y = wy;
+                it.x = wx;
+                it.y = wy;
+                continue;
+            }
+            if let Some((wx, wy)) = self.pending_drop_pos.remove(&it.id) {
+                let off = (wx - it.base_x, wy - it.base_y);
+                self.node_offsets.insert((self.mode, it.id.clone()), off);
+                it.x = wx;
+                it.y = wy;
+                continue;
+            }
             let (ox, oy) = self
                 .node_offsets
                 .get(&(self.mode, it.id.clone()))
@@ -406,11 +748,13 @@ impl GraphCanvas {
             it.y = it.base_y + oy;
         }
 
-        // Drop stale selection if node disappeared after compose.
+        // Drop stale selection entries if nodes disappeared after compose.
+        self.selected_set
+            .retain(|id| items.iter().any(|i| i.id == *id));
         if let Some(sel) = &self.selected
             && !items.iter().any(|i| i.id == *sel)
         {
-            self.selected = None;
+            self.selected = self.selected_set.iter().next().cloned();
         }
 
         self.items = items;
@@ -428,8 +772,49 @@ impl GraphCanvas {
         visible_id: &str,
         gpu_timings: &[(String, f64)],
     ) -> Option<GraphNodeDetail> {
-        let graph = session.graph()?;
         let item = self.items.iter().find(|i| i.id == visible_id)?;
+        if item.kind == GraphNodeKind::Draft {
+            let draft = self.draft_nodes.iter().find(|d| d.id == visible_id)?;
+            let inputs = draft
+                .in_ports
+                .iter()
+                .map(|(p, ty)| {
+                    let label = draft
+                        .bound_inputs
+                        .get(p)
+                        .map(|b| b.src_expr.clone())
+                        .unwrap_or_else(|| format!("<unconnected: {ty}>"));
+                    (p.clone(), label, false)
+                })
+                .collect();
+            let outputs = draft
+                .out_ports
+                .iter()
+                .map(|(p, ty)| format!("{p}: {ty}"))
+                .collect();
+            let literal_params = draft
+                .params
+                .iter()
+                .map(|(n, _, def)| (n.clone(), def.clone()))
+                .collect();
+            return Some(GraphNodeDetail {
+                id: item.id.clone(),
+                kind: GraphNodeKind::Draft,
+                kernel: Some(draft.target_id.clone()),
+                generation: None,
+                gpu_ms: None,
+                preview_kind: PreviewKind::Other,
+                graph_params: Vec::new(),
+                literal_params,
+                node_params: Vec::new(),
+                inputs,
+                outputs,
+                child_nodes: Vec::new(),
+                is_state_holder: false,
+            });
+        }
+
+        let graph = session.graph()?;
         let declared_param_order: Vec<&str> =
             graph.params.iter().map(|p| p.name.as_str()).collect();
         let declared_set: HashSet<&str> = declared_param_order.iter().copied().collect();
@@ -446,6 +831,7 @@ impl GraphCanvas {
                     .collect();
 
                 let mut literal_params: Vec<(String, String)> = Vec::new();
+                let mut node_params: Vec<NodeParamEntry> = Vec::new();
                 let mut seen_kparams: HashSet<String> = HashSet::new();
                 for (k, v) in &node.params {
                     seen_kparams.insert(k.clone());
@@ -459,14 +845,55 @@ impl GraphCanvas {
                 if let Some(kv) = &kv {
                     let manifest = kv.manifest();
                     for p in &manifest.params {
-                        if !seen_kparams.contains(&p.name) {
-                            literal_params.push((p.name.clone(), format!("{}", p.default)));
+                        match node.params.get(&p.name) {
+                            Some(ParamValue::Graph(_)) => {
+                                // Already surfaced as an editable scene `GraphParam` above.
+                            }
+                            Some(ParamValue::Literal(val)) => {
+                                let typed =
+                                    val.shaped_like(&p.default).unwrap_or_else(|| val.clone());
+                                node_params.push(NodeParamEntry {
+                                    name: p.name.clone(),
+                                    ty: format!("{}", p.ty),
+                                    value: typed,
+                                    default: p.default.clone(),
+                                    is_overridden: true,
+                                });
+                            }
+                            None => {
+                                literal_params.push((p.name.clone(), format!("{}", p.default)));
+                                node_params.push(NodeParamEntry {
+                                    name: p.name.clone(),
+                                    ty: format!("{}", p.ty),
+                                    value: p.default.clone(),
+                                    default: p.default.clone(),
+                                    is_overridden: false,
+                                });
+                            }
                         }
                     }
                     for o in &manifest.outputs {
                         outputs.push(format!("{}: {}", o.name, o.ty));
                     }
                 }
+                // Preserve any literal override whose parameter wasn't listed in manifest.
+                for (k, v) in &node.params {
+                    if let ParamValue::Literal(val) = v
+                        && !node_params.iter().any(|np| np.name == *k)
+                    {
+                        node_params.push(NodeParamEntry {
+                            name: k.clone(),
+                            ty: val
+                                .ty()
+                                .map(|t| t.to_string())
+                                .unwrap_or_else(|| "Value".to_owned()),
+                            value: val.clone(),
+                            default: val.clone(),
+                            is_overridden: true,
+                        });
+                    }
+                }
+                let _ = seen_kparams;
 
                 let inputs: Vec<(String, String, bool)> = node
                     .inputs
@@ -493,6 +920,7 @@ impl GraphCanvas {
                     preview_kind,
                     graph_params,
                     literal_params,
+                    node_params,
                     inputs,
                     outputs,
                     child_nodes: Vec::new(),
@@ -531,6 +959,7 @@ impl GraphCanvas {
                     preview_kind: PreviewKind::Other,
                     graph_params,
                     literal_params: Vec::new(),
+                    node_params: Vec::new(),
                     inputs: Vec::new(),
                     outputs: Vec::new(),
                     child_nodes: children,
@@ -560,12 +989,14 @@ impl GraphCanvas {
                     },
                     graph_params: Vec::new(),
                     literal_params: Vec::new(),
+                    node_params: Vec::new(),
                     inputs,
                     outputs: Vec::new(),
                     child_nodes: Vec::new(),
                     is_state_holder: false,
                 })
             }
+            GraphNodeKind::Draft => unreachable!("handled above"),
         }
     }
 }

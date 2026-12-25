@@ -2,6 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
 <title>Entelechy Player</title>
 <!-- Entelechy in the page imports its host's functions as `entelechy`. -->
 <script type="importmap">{ "imports": { "entelechy": "./entelechy-host.mjs" } }</script>
@@ -652,13 +653,16 @@ and `hud::stage_card` as native Rust `entelechy-player`.
 
   // 3. No target URL: boot the EXACT native Rust EMPTY_STAGE + Rust `hud::stage_card`
   //    + live Studio (`F12`, `:`, `Ctrl/Cmd+O`, drag-and-drop), identical to launching
-  //    native `entelechy-player` with no arguments!
+  //    native `entelechy-player` with no arguments! Also mount served `packages/`
+  //    when available so the Node Picker Catalog is populated immediately.
   try {
     if (webgl) globalThis.entelechy_webgl_only = true;
     if (force) globalThis.entelechy_force_fallback = true;
     await told(0.18, "starting entelechy...", `${prefix} · loading`);
+    const pkgs = await loadCachedPackages();
     const player = await EntelechyPlayer.openEmptyStage({
       glue,
+      files: pkgs,
       backend,
       pointer,
       canvas,

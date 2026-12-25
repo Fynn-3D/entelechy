@@ -69,6 +69,8 @@ pub enum InspectorCursor {
     ResizeNS,
     /// Hovering or dragging a floating corner resize grip.
     ResizeNWSE,
+    /// Hovering a node port socket or actively dragging a connection wire.
+    Crosshair,
 }
 
 /// Active tab inside the unified 4-tab Studio Inspector drawer.
@@ -270,6 +272,15 @@ pub enum InspectorAction {
     },
     /// All overridden scene parameters were reset to their declared defaults.
     ParamsReset(usize),
+    /// A Node Graph topology edit succeeded (either committed to `.esn` or updated a canvas draft).
+    GraphEdited {
+        /// Short human-readable summary for toast and `SESSION` timeline.
+        summary: String,
+        /// `true` when `.esn` was committed and hot-synced; `false` for canvas-local draft edits.
+        committed: bool,
+    },
+    /// A Node Graph topology edit was refused cleanly without harming the running scene.
+    GraphEditRejected(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -419,6 +430,10 @@ pub(super) enum HitTarget {
     GraphFit,
     GraphToggleGroups,
     GraphToggleLabels,
+    GraphAddNode,
+    GraphUndo,
+    GraphRedo,
+    GraphDeleteSelected,
     GraphSelectNode(Option<String>),
     GraphExpandGroup(String),
     TogglePreviewFilter,
@@ -434,6 +449,24 @@ pub(super) enum HitTarget {
     ParamReset(String),
     ParamResetAll,
     ParamScrub {
+        name: String,
+        component: Option<usize>,
+    },
+    NodeParamToggleBool {
+        node: String,
+        name: String,
+    },
+    NodeParamReset {
+        node: String,
+        name: String,
+    },
+    NodeParamPromote {
+        node: String,
+        name: String,
+        ty: String,
+    },
+    NodeParamScrub {
+        node: String,
         name: String,
         component: Option<usize>,
     },
@@ -507,15 +540,20 @@ impl InspectorLayout {
 
 #[derive(Clone, Debug)]
 pub(super) struct ScrubDrag {
+    /// `None` for a live scene `GraphParam`; `Some(node_id)` for a node-local
+    /// literal parameter (previews smoothly during drag, commits once on release).
+    pub(super) node: Option<String>,
     pub(super) name: String,
     pub(super) component: Option<usize>,
     pub(super) start_x: f64,
     pub(super) start_value: Value,
+    pub(super) current_value: Value,
     pub(super) moved: bool,
 }
 
 #[derive(Clone, Debug)]
 pub(super) struct ParamInlineEdit {
+    pub(super) node: Option<String>,
     pub(super) name: String,
     pub(super) component: Option<usize>,
     pub(super) input: String,

@@ -396,6 +396,80 @@ try {
       console.log(`play.html SESSION cmd loop: ${cmdLoopOk ? `:capsule (${cmdLoop.slice(3)} B) -> drop verify -> :fork RAM overlay closed` : cmdLoop}`);
       if (!cmdLoopOk) log = log.replace("RESULT: ok", "RESULT: failed: play.html SESSION cmd loop");
 
+      // Web & Mobile/Touch Studio Graph authoring E2E:
+      // verifies Web shortcuts (`F12`, `Ctrl+A`, `Ctrl+D`, `Ctrl+Z`), empty-stage
+      // served packages in Node Picker (`Tab`), touch mode pan/pinch-zoom, and
+      // automatic mobile virtual keyboard (`imeInput`) focus/blur synchronization.
+      const graphWebCheck = await play("on=jit", async ({ run }) => {
+        const readyDeadline = Date.now() + 30_000;
+        while (Date.now() < readyDeadline) {
+          if (await run("Boolean(globalThis.player && player.studioActive() && player.shownFrames > 0)")) break;
+          await sleep(150);
+        }
+        return run(`(async () => {
+          const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+          // 1. Open Studio drawer (F12) -> GRAPH tab active, graph keys claimed.
+          window.dispatchEvent(new KeyboardEvent("keydown", { key: "F12", code: "F12", bubbles: true, cancelable: true }));
+          window.dispatchEvent(new KeyboardEvent("keyup", { key: "F12", code: "F12", bubbles: true, cancelable: true }));
+          await wait(250);
+          if (!player.studioWantsGraphKeys()) return "F12 did not activate GRAPH keys";
+
+          // 2. Ctrl+A + Ctrl+D duplicates inline void node cleanly (and prevents browser bookmark!).
+          const dEv = new KeyboardEvent("keydown", { key: "d", code: "KeyD", ctrlKey: true, bubbles: true, cancelable: true });
+          const aEv = new KeyboardEvent("keydown", { key: "a", code: "KeyA", ctrlKey: true, bubbles: true, cancelable: true });
+          window.dispatchEvent(aEv);
+          if (!aEv.defaultPrevented) return "Ctrl+A was not preventDefault-ed in Web GRAPH";
+          await wait(120);
+          window.dispatchEvent(dEv);
+          if (!dEv.defaultPrevented) return "Ctrl+D was not preventDefault-ed in Web GRAPH";
+          await wait(300);
+          const g1 = await player.call("graph");
+          if (!g1?.nodes?.some((n) => n.id === "void_2")) {
+            return "Ctrl+D did not duplicate inline node on Web empty stage: " + JSON.stringify(g1?.nodes?.map((n) => n.id));
+          }
+
+          // 3. Ctrl+Z undoes duplication cleanly.
+          const zEv = new KeyboardEvent("keydown", { key: "z", code: "KeyZ", ctrlKey: true, bubbles: true, cancelable: true });
+          window.dispatchEvent(zEv);
+          if (!zEv.defaultPrevented) return "Ctrl+Z was not preventDefault-ed in Web GRAPH";
+          await wait(300);
+          const g2 = await player.call("graph");
+          if (g2?.nodes?.some((n) => n.id === "void_2")) {
+            return "Ctrl+Z did not undo Web graph duplication";
+          }
+
+          // 4. Touch mode: pan/pinch C ABI + Node Picker (Tab) auto-focuses 16px mobile IME input and blurs on Escape.
+          player.setStudioTouchMode(true);
+          const panned = player.studioPan(24, -12);
+          const zoomed = player.studioZoom(Math.floor(player.canvas.width / 2), Math.floor(player.canvas.height * 0.78), 1.2);
+          if (!panned || !zoomed) return "touch pan/zoom failed (pan=" + panned + ", zoom=" + zoomed + ")";
+          window.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", code: "Tab", bubbles: true, cancelable: true }));
+          await wait(250);
+          if (!player.studioWantsTextInput()) return "Tab picker did not request text input";
+          if (!player.imeInput || document.activeElement !== player.imeInput) {
+            return (
+              "mobile virtual keyboard proxy did not auto-focus on touch text input (hasIme=" +
+              Boolean(player.imeInput) +
+              ", touch=" +
+              player.lastTouchMode +
+              ", active=" +
+              (document.activeElement?.tagName || "none") +
+              ", hasFocus=" +
+              document.hasFocus() +
+              ")"
+            );
+          }
+          player.imeInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true, cancelable: true }));
+          await wait(250);
+          if (player.studioWantsTextInput()) return "Escape on imeInput did not close picker";
+          if (document.activeElement === player.imeInput) return "imeInput did not blur after closing picker";
+          return "ok";
+        })()`);
+      });
+      const graphWebOk = graphWebCheck === "ok";
+      console.log(`play.html Web/Touch GRAPH authoring: ${graphWebOk ? "Ctrl+A/D/Z, touch pan/pinch, and mobile IME proxy verified end-to-end" : graphWebCheck}`);
+      if (!graphWebOk) log = log.replace("RESULT: ok", "RESULT: failed: play.html Web/Touch GRAPH authoring");
+
       // Native `entelechy mcp --attach` driving a live Chrome Web Player tab via
       // `serve.mjs --mcp` TCP <-> WebSocket relay (status + PNG frame + attention).
       const mcpBin =

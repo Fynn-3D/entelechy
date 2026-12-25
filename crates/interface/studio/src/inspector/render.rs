@@ -59,6 +59,15 @@ impl Inspector {
             self.render_collapsed_pill(panel, info, win_w, win_h, s);
             return;
         }
+        if self.touch_mode
+            && !self.portrait_auto_folded
+            && self.tab == InspectorTab::Graph
+            && win_w < 480 * s
+            && win_h > win_w
+        {
+            self.graph_params_collapsed = true;
+            self.portrait_auto_folded = true;
+        }
         self.render_drawer(panel, session, info, win_w, win_h, s);
     }
 
@@ -97,7 +106,7 @@ impl Inspector {
     /// parameters. Returns the dirty panel row band `(y0, y1)` for partial GPU
     /// upload, or `None` when a full [`Self::render_into_panel`] pass is needed.
     pub fn render_graph_animation_only(
-        &self,
+        &mut self,
         panel: &mut hud::Panel,
         anim_time: f32,
     ) -> Option<(u32, u32)> {
