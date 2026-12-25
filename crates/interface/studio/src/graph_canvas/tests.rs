@@ -1441,3 +1441,207 @@ fn edge_hit_aabb_bounds_polyline_and_accelerates_hit_test() {
         "distant corner must fast-reject via AABB"
     );
 }
+
+#[cfg(feature = "documents")]
+#[test]
+fn kernel_docs_surface_in_inspector_picker_and_drafts() {
+    use entelechy_session::Store;
+    let mem = Arc::new(entelechy_session::Memory::default());
+    let root = PathBuf::from("/virtual/doc_surface_test/scene.esn");
+    let kern = PathBuf::from("/virtual/doc_surface_test/kernels/glow.ent");
+    mem.write(
+        &kern,
+        b"// Non-doc header comment should be ignored.\n\
+          /// Soft neon glow pass\n\
+          /// with warm edge lift.\n\
+          ///\n\
+          /// Second paragraph stays out of 1-line summary.\n\
+          kernel fx.glow@1 {\n\
+              requires { field.read; field.write; }\n\
+              input src: Image;\n\
+              output result: Image;\n\
+              compute { return sample(src); }\n\
+          }\n\
+          /// Solid backdrop generator.\n\
+          kernel fx.bg@1 {\n\
+              requires { field.write; }\n\
+              output result: Image;\n\
+              compute { return vec4(0.1, 0.2, 0.3, 1.0); }\n\
+          }\n",
+    )
+    .unwrap();
+    mem.write(
+        &root,
+        b"use \"kernels/glow.ent\";\n\
+          node bg: fx.bg@1 { domain = vec2(8, 8); }\n\
+          node glow: fx.glow@1 { src <- bg.result; }\n\
+          output result <- glow.result;\n",
+    )
+    .unwrap();
+    let built = Session::build(
+        "cpu",
+        entelechy_session::Limits::default(),
+        entelechy_session::Wait::blocking(),
+    )
+    .unwrap();
+    let mut session = Session::open_in(mem, &root, None, built.runtime);
+    let _ = session.sync();
+    assert!(session.graph().is_some(), "{:?}", session.why_no_scene());
+
+    let mut canvas = GraphCanvas::default();
+    canvas.sync_layout(&session);
+
+    // 1. Live node detail extracts first paragraph of leading `///` doc comments.
+    let d_glow = canvas.inspect_node(&session, "glow", &[]).unwrap();
+    assert_eq!(
+        d_glow.doc.as_deref(),
+        Some("Soft neon glow pass with warm edge lift.")
+    );
+    let d_bg = canvas.inspect_node(&session, "bg", &[]).unwrap();
+    assert_eq!(d_bg.doc.as_deref(), Some("Solid backdrop generator."));
+
+    // 2. NodePicker surfaces runtime kernel `///` docs and carries them onto staged drafts.
+    canvas.open_picker(&session, 160, 100, (80.0, 40.0), None);
+    canvas.picker_mut().unwrap().insert_text("glow");
+    let (spec, pos, _) = canvas.picker().unwrap().take_selected().unwrap();
+    canvas.close_picker();
+    assert_eq!(
+        spec.doc.as_deref(),
+        Some("Soft neon glow pass with warm edge lift.")
+    );
+    let staged = canvas.add_catalog_node(&mut session, spec, pos, None);
+    assert!(matches!(staged, GraphEditOutcome::DraftUpdated { .. }));
+    let draft_id = canvas.draft_nodes()[0].id.clone();
+    canvas.sync_layout(&session);
+    let d_draft = canvas.inspect_node(&session, &draft_id, &[]).unwrap();
+    assert_eq!(
+        d_draft.doc.as_deref(),
+        Some("Soft neon glow pass with warm edge lift.")
+    );
+}
+
+#[cfg(feature = "documents")]
+#[test]
+fn shared_human_and_ai_undo_captures_protocol_compose_and_reverts_cleanly() {
+    let mut session = make_editable_fx_session();
+    let mut canvas = GraphCanvas::default();
+    canvas.sync_layout(&session);
+    assert!(!canvas.can_undo(), "initial baseline must not push undo");
+    assert!(
+        !canvas.observe_scene_changes(&session),
+        "steady-frame observation with no revision change is O(1) false"
+    );
+
+    // 1. AI Creation Protocol composes a new `glow` node via `Origin::Protocol`.
+    let prev_origin = session.act_for(entelechy_session::Origin::Protocol("mcp".into()));
+    use entelechy_session::scene_edit::{Edit, StatementKind, Target};
+    let ai_edits = vec![
+        Edit {
+            target: Target::Statement {
+                kind: StatementKind::Node,
+                name: "glow".to_owned(),
+            },
+            text: Some("node glow: fx.tint@1 { src <- tint.result; }".to_owned()),
+        },
+        Edit {
+            target: Target::Statement {
+                kind: StatementKind::Output,
+                name: "result".to_owned(),
+            },
+            text: Some("output result <- glow.result;".to_owned()),
+        },
+    ];
+    let _ = session.apply_scene_edits(&ai_edits).expect("ai compose");
+    let _ = session.act_for(prev_origin);
+    assert!(
+        session
+            .graph()
+            .unwrap()
+            .nodes
+            .iter()
+            .any(|n| &*n.id.0 == "glow")
+    );
+
+    // 2. Observing the session captures the AI compose into the shared Undo stack.
+    assert!(
+        canvas.observe_scene_changes(&session),
+        "external protocol compose must be recorded into shared Undo stack"
+    );
+    assert!(canvas.can_undo());
+    let summary = canvas.undo_summary().expect("undo summary").to_owned();
+    assert!(
+        summary.contains("ai compose") && summary.contains("+glow"),
+        "expected human-readable AI compose summary, got `{summary}`"
+    );
+    assert!(
+        !canvas.observe_scene_changes(&session),
+        "re-observing the same revision must not duplicate Undo entries"
+    );
+
+    // 3. Human presses Ctrl+Z -> reverts AI compose atomically, Ctrl+Y -> restores it!
+    let undone = canvas.undo(&mut session);
+    assert!(
+        matches!(undone, GraphEditOutcome::Committed { .. }),
+        "undoing AI compose must commit cleanly: {undone:?}"
+    );
+    assert!(
+        !session
+            .graph()
+            .unwrap()
+            .nodes
+            .iter()
+            .any(|n| &*n.id.0 == "glow"),
+        "undo must remove AI-composed `glow` node"
+    );
+    assert!(
+        !canvas.observe_scene_changes(&session),
+        "human undo must sync baseline so it is never re-recorded as external edit"
+    );
+
+    let redone = canvas.redo(&mut session);
+    assert!(matches!(redone, GraphEditOutcome::Committed { .. }));
+    assert!(
+        session
+            .graph()
+            .unwrap()
+            .nodes
+            .iter()
+            .any(|n| &*n.id.0 == "glow"),
+        "redo must restore AI-composed `glow` node"
+    );
+
+    // 4. Even if human presses Ctrl+Z immediately after a second AI compose BEFORE
+    //    the next render tick calls `observe_scene_changes`, `undo()` catches and reverts it!
+    let prev_origin2 = session.act_for(entelechy_session::Origin::Protocol("socket 2".into()));
+    let _ = session
+        .apply_scene_edits(&[Edit {
+            target: Target::Statement {
+                kind: StatementKind::Node,
+                name: "extra".to_owned(),
+            },
+            text: Some("node extra: fx.tint@1 { src <- glow.result; }".to_owned()),
+        }])
+        .expect("second ai compose");
+    let _ = session.act_for(prev_origin2);
+    assert!(
+        session
+            .graph()
+            .unwrap()
+            .nodes
+            .iter()
+            .any(|n| &*n.id.0 == "extra")
+    );
+    let immediate_undo = canvas.undo(&mut session);
+    assert!(
+        matches!(immediate_undo, GraphEditOutcome::Committed { ref summary, .. } if summary.contains("ai compose") && summary.contains("+extra")),
+        "same-tick undo must catch and revert latest AI compose: {immediate_undo:?}"
+    );
+    assert!(
+        !session
+            .graph()
+            .unwrap()
+            .nodes
+            .iter()
+            .any(|n| &*n.id.0 == "extra")
+    );
+}

@@ -244,6 +244,8 @@ pub struct GraphNodeDetail {
     pub kind: GraphNodeKind,
     /// Kernel ID (for compute nodes).
     pub kernel: Option<String>,
+    /// Concise leading `///` documentation summary for the node's Kernel, if any.
+    pub doc: Option<String>,
     /// Live published kernel generation (when loaded in runtime).
     pub generation: Option<u64>,
     /// Live GPU execution time in milliseconds (when telemetry is available).
@@ -498,6 +500,13 @@ pub struct GraphCanvas {
     /// Per-scene Undo / Redo snapshot stack for interactive graph topology edits.
     undo_stack: Vec<edit::GraphUndoEntry>,
     redo_stack: Vec<edit::GraphUndoEntry>,
+    /// Last observed `(scene_uri, universe_branch, scene_text)` for detecting
+    /// AI protocol / external `compose` edits into the shared Undo stack.
+    #[cfg(feature = "documents")]
+    pub(super) last_known_scene: Option<(String, String, String)>,
+    /// Last `session.position().0` checked by `observe_scene_changes` (O(1) steady-frame guard).
+    #[cfg(feature = "documents")]
+    pub(super) last_observed_rev: u64,
     /// Active interactive wire drag session from a port socket, if any.
     pub(super) wire_drag: Option<WireDrag>,
     /// Currently hovered port socket (`Flow` / `Seed`).
@@ -558,6 +567,10 @@ impl Default for GraphCanvas {
             pending_drop_pos: BTreeMap::new(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            #[cfg(feature = "documents")]
+            last_known_scene: None,
+            #[cfg(feature = "documents")]
+            last_observed_rev: u64::MAX,
             wire_drag: None,
             hovered_port: None,
             hovered_edge: None,
@@ -887,6 +900,11 @@ impl GraphCanvas {
         self.pending_drop_pos.clear();
         self.undo_stack.clear();
         self.redo_stack.clear();
+        #[cfg(feature = "documents")]
+        {
+            self.last_known_scene = None;
+            self.last_observed_rev = u64::MAX;
+        }
         self.wire_drag = None;
         self.hovered_port = None;
         self.hovered_edge = None;

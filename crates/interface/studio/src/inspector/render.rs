@@ -48,6 +48,9 @@ impl Inspector {
         self.layout.scale = s;
         self.last_win = (win_w, win_h);
         self.last_preview_node = info.preview_node.clone();
+        if self.graph.observe_scene_changes(session) {
+            self.bump();
+        }
         if win_w < 80 * s || win_h < 60 * s {
             panel.width = 0;
             panel.height = 0;

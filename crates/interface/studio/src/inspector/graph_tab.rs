@@ -707,6 +707,12 @@ impl Inspector {
                 pal.accent,
             );
             list_y += hdr_h + 4 * s;
+            if let Some(doc) = detail.doc.as_deref()
+                && list_y + 11 * s < pane_bottom
+            {
+                hud::draw_text_argb(panel, doc, pane_x, list_y, s, max_cols, pal.text);
+                list_y += 11 * s;
+            }
 
             graph
                 .params

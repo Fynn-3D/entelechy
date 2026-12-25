@@ -90,6 +90,8 @@ pub struct DraftNode {
     pub use_stmt: Option<String>,
     /// Short card subtitle.
     pub sub: String,
+    /// Optional leading `///` documentation summary from Catalog/Kernel.
+    pub doc: Option<String>,
     /// World-space top-left X coordinate where the user placed this draft.
     pub world_x: f32,
     /// World-space top-left Y coordinate where the user placed this draft.
@@ -151,6 +153,8 @@ pub(super) struct ClipboardNode {
     use_stmt: Option<String>,
     #[cfg(feature = "documents")]
     sub: String,
+    #[cfg(feature = "documents")]
+    doc: Option<String>,
     #[cfg(feature = "documents")]
     world_x: f32,
     #[cfg(feature = "documents")]
@@ -559,6 +563,70 @@ impl GraphCanvas {
     }
 
     #[cfg(feature = "documents")]
+    fn record_committed_scene(&mut self, session: &Session, text: String) {
+        self.last_observed_rev = session.position().0;
+        let uri = session.scene_display_uri();
+        let branch = session
+            .multiverse_head()
+            .and_then(|(b, ..)| b)
+            .unwrap_or("main")
+            .to_owned();
+        self.last_known_scene = Some((uri, branch, text));
+    }
+
+    /// Observes `session` in O(1) steady-frame time (`session.position().0` check)
+    /// and captures any external or AI Creation Protocol `compose` `.esn` edit
+    /// directly into the shared Studio Undo stack so `Ctrl+Z` reverts AI edits too.
+    /// Returns `true` when a new external Undo step was recorded.
+    #[cfg(feature = "documents")]
+    pub fn observe_scene_changes(&mut self, session: &Session) -> bool {
+        let rev = session.position().0;
+        let branch = session
+            .multiverse_head()
+            .and_then(|(b, ..)| b)
+            .unwrap_or("main");
+        if rev == self.last_observed_rev
+            && self
+                .last_known_scene
+                .as_ref()
+                .is_some_and(|(_, b, _)| b == branch)
+        {
+            return false;
+        }
+        let prev_rev = self.last_observed_rev;
+        self.last_observed_rev = rev;
+        if !session.scene_is_writable() {
+            self.last_known_scene = None;
+            return false;
+        }
+        let Ok(cur_text) = session.scene_text() else {
+            return false;
+        };
+        let uri = session.scene_display_uri();
+        let mut recorded = false;
+        if let Some((prev_uri, prev_branch, prev_text)) = &self.last_known_scene
+            && *prev_uri == uri
+            && *prev_branch == branch
+            && *prev_text != cur_text
+        {
+            let summary = summarize_external_scene_change(session, prev_rev, prev_text, &cur_text);
+            self.push_undo(prev_text.clone(), cur_text.clone(), summary);
+            recorded = true;
+        }
+        self.last_known_scene = Some((uri, branch.to_owned(), cur_text));
+        if recorded {
+            self.prune_stale_draft_refs(session);
+        }
+        recorded
+    }
+
+    /// Observes external/AI scene changes (no-op without the `documents` feature).
+    #[cfg(not(feature = "documents"))]
+    pub fn observe_scene_changes(&mut self, _session: &Session) -> bool {
+        false
+    }
+
+    #[cfg(feature = "documents")]
     fn bump_drafts(&mut self) {
         self.draft_rev = self.draft_rev.wrapping_add(1);
         self.layout_sig = 0;
@@ -719,7 +787,8 @@ impl GraphCanvas {
 
         match session.apply_scene_edits(&edits) {
             Ok(after) => {
-                self.push_undo(before, after, summary.clone());
+                self.push_undo(before, after.clone(), summary.clone());
+                self.record_committed_scene(session, after);
                 self.select(Some(focus_id.clone()));
                 self.layout_sig = 0;
                 self.cached_graph = None;
@@ -818,7 +887,8 @@ impl GraphCanvas {
         let summary = format!("disconnected {node_id}.{port_name}");
         match session.apply_scene_edits(&edits) {
             Ok(after) => {
-                self.push_undo(before, after, summary.clone());
+                self.push_undo(before, after.clone(), summary.clone());
+                self.record_committed_scene(session, after);
                 self.layout_sig = 0;
                 self.cached_graph = None;
                 self.invalidate_caches();
@@ -960,6 +1030,7 @@ impl GraphCanvas {
             target_id: spec.id,
             use_stmt: spec.use_stmt,
             sub,
+            doc: spec.doc.as_deref().and_then(super::sync::first_doc_line),
             world_x: world_pos.0,
             world_y: world_pos.1,
             in_ports: spec.inputs,
@@ -1127,6 +1198,7 @@ impl GraphCanvas {
         };
         let summary = format!("added node {}", draft.id);
         self.push_undo(before, after.clone(), summary);
+        self.record_committed_scene(session, after.clone());
         Ok(after)
     }
 
@@ -1311,7 +1383,8 @@ impl GraphCanvas {
         };
         match session.apply_scene_edits(&edits) {
             Ok(after) => {
-                self.push_undo(before, after, summary.clone());
+                self.push_undo(before, after.clone(), summary.clone());
+                self.record_committed_scene(session, after);
                 if self.selected.as_deref() == Some(node_id) {
                     self.selected = None;
                 }
@@ -1334,16 +1407,20 @@ impl GraphCanvas {
         GraphEditOutcome::Rejected("graph editing requires a document-backed build".to_owned())
     }
 
-    /// Undoes the most recent graph topology edit recorded by Studio.
+    /// Undoes the most recent graph topology edit recorded by Studio
+    /// (including external/AI protocol `compose` edits captured since baseline).
     #[cfg(feature = "documents")]
     pub fn undo(&mut self, session: &mut Session) -> GraphEditOutcome {
+        self.observe_scene_changes(session);
         let Some(entry) = self.undo_stack.pop() else {
             return GraphEditOutcome::Rejected("nothing to undo".to_owned());
         };
         match session.apply_scene_text(&entry.before) {
             Ok(_) => {
                 let msg = format!("undo: {}", entry.summary);
+                let restored = entry.before.clone();
                 self.redo_stack.push(entry);
+                self.record_committed_scene(session, restored);
                 self.prune_stale_draft_refs(session);
                 self.layout_sig = 0;
                 self.cached_graph = None;
@@ -1375,7 +1452,9 @@ impl GraphCanvas {
         match session.apply_scene_text(&entry.after) {
             Ok(_) => {
                 let msg = format!("redo: {}", entry.summary);
+                let restored = entry.after.clone();
                 self.undo_stack.push(entry);
+                self.record_committed_scene(session, restored);
                 self.prune_stale_draft_refs(session);
                 self.layout_sig = 0;
                 self.cached_graph = None;
@@ -1466,7 +1545,8 @@ impl GraphCanvas {
         let summary = format!("{node_id}.{param_name} = {lit}");
         match session.apply_scene_edits(&edits) {
             Ok(after) => {
-                self.push_undo(before, after, summary.clone());
+                self.push_undo(before, after.clone(), summary.clone());
+                self.record_committed_scene(session, after);
                 self.layout_sig = 0;
                 self.cached_graph = None;
                 self.invalidate_caches();
@@ -1527,7 +1607,8 @@ impl GraphCanvas {
         let summary = format!("reset {node_id}.{param_name} to default");
         match session.apply_scene_edits(&edits) {
             Ok(after) => {
-                self.push_undo(before, after, summary.clone());
+                self.push_undo(before, after.clone(), summary.clone());
+                self.record_committed_scene(session, after);
                 self.layout_sig = 0;
                 self.cached_graph = None;
                 self.invalidate_caches();
@@ -1601,7 +1682,8 @@ impl GraphCanvas {
         let summary = format!("promoted {node_id}.{param_name} -> param {gp_name}");
         match session.apply_scene_edits(&edits) {
             Ok(after) => {
-                self.push_undo(before, after, summary.clone());
+                self.push_undo(before, after.clone(), summary.clone());
+                self.record_committed_scene(session, after);
                 self.layout_sig = 0;
                 self.cached_graph = None;
                 self.invalidate_caches();
@@ -1861,7 +1943,8 @@ impl GraphCanvas {
         );
         match session.apply_scene_edits(&edits) {
             Ok(after) => {
-                self.push_undo(before, after, summary.clone());
+                self.push_undo(before, after.clone(), summary.clone());
+                self.record_committed_scene(session, after);
                 self.select(Some(node_id.to_owned()));
                 self.layout_sig = 0;
                 self.cached_graph = None;
@@ -2011,7 +2094,8 @@ impl GraphCanvas {
         let summary = format!("deleted {total} node(s)");
         match session.apply_scene_edits(&edits) {
             Ok(after) => {
-                self.push_undo(before, after, summary.clone());
+                self.push_undo(before, after.clone(), summary.clone());
+                self.record_committed_scene(session, after);
                 self.node_offsets
                     .retain(|(_, id), _| !target_set.contains(id));
                 self.select(None);
@@ -2072,6 +2156,7 @@ impl GraphCanvas {
                     target_id: draft.target_id.clone(),
                     use_stmt: draft.use_stmt.clone(),
                     sub: draft.sub.clone(),
+                    doc: draft.doc.clone(),
                     world_x: draft.world_x,
                     world_y: draft.world_y,
                     in_ports: draft.in_ports.clone(),
@@ -2148,6 +2233,7 @@ impl GraphCanvas {
                 target_id: node.kernel.to_string(),
                 use_stmt: None,
                 sub: super::layout::short_kernel_name(&node.kernel.to_string()),
+                doc: None,
                 world_x: wx,
                 world_y: wy,
                 in_ports: Vec::new(),
@@ -2216,6 +2302,7 @@ impl GraphCanvas {
                 target_id: c.target_id.clone(),
                 use_stmt: c.use_stmt.clone(),
                 sub: c.sub.clone(),
+                doc: c.doc.clone(),
                 world_x: 0.0,
                 world_y: 0.0,
                 in_ports: Vec::new(),
@@ -2280,6 +2367,7 @@ impl GraphCanvas {
                     target_id: c.target_id.clone(),
                     use_stmt: c.use_stmt.clone(),
                     sub: c.sub.clone(),
+                    doc: c.doc.clone(),
                     world_x: nx,
                     world_y: ny,
                     in_ports: c.in_ports.clone(),
@@ -2387,7 +2475,8 @@ impl GraphCanvas {
         let summary = format!("duplicated {} node(s)", new_ids.len());
         match session.apply_scene_edits(&new_live_edits) {
             Ok(after) => {
-                self.push_undo(before, after, summary.clone());
+                self.push_undo(before, after.clone(), summary.clone());
+                self.record_committed_scene(session, after);
                 for (id, pos) in new_live_positions {
                     self.pending_drop_pos.insert(id, pos);
                 }
@@ -3027,6 +3116,116 @@ fn has_top_level_arrow(stmt: &str) -> bool {
         i += 1;
     }
     false
+}
+
+/// Produces a compact human-readable Undo summary for an external or AI
+/// protocol scene edit (`ai compose (+bloom, +glow)`, `file edit`, etc.).
+#[cfg(feature = "documents")]
+fn summarize_external_scene_change(
+    session: &Session,
+    prev_rev: u64,
+    before: &str,
+    after: &str,
+) -> String {
+    let changes = if prev_rev == u64::MAX {
+        Vec::new()
+    } else {
+        session.changes_since(prev_rev)
+    };
+    let actor = if changes
+        .iter()
+        .any(|r| matches!(r.origin, entelechy_session::Origin::Protocol(_)))
+    {
+        "ai compose"
+    } else if changes
+        .iter()
+        .any(|r| matches!(r.origin, entelechy_session::Origin::Document(_)))
+    {
+        "file edit"
+    } else {
+        "scene compose"
+    };
+    let prev_nodes = extract_top_level_node_ids(before);
+    let next_nodes = extract_top_level_node_ids(after);
+    let mut delta: Vec<String> = Vec::new();
+    for id in next_nodes.difference(&prev_nodes).take(3) {
+        delta.push(format!("+{id}"));
+    }
+    for id in prev_nodes.difference(&next_nodes).take(3) {
+        delta.push(format!("-{id}"));
+    }
+    if delta.is_empty() {
+        actor.to_owned()
+    } else {
+        format!("{actor} ({})", delta.join(", "))
+    }
+}
+
+/// Extracts top-level `node <id>:` identifiers lex-safely for concise diff summaries.
+#[cfg(feature = "documents")]
+fn extract_top_level_node_ids(scene_text: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let bytes = scene_text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    while i < len {
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'"' {
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if bytes[i] == b'{' {
+            depth += 1;
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'}' {
+            depth = depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        if depth == 0
+            && scene_text[i..].starts_with("node")
+            && (i == 0 || !is_ident_byte(bytes[i - 1]))
+            && (i + 4 >= len || !is_ident_byte(bytes[i + 4]))
+        {
+            let mut j = i + 4;
+            while j < len && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            let start = j;
+            while j < len && is_ident_byte(bytes[j]) {
+                j += 1;
+            }
+            if j > start {
+                let name = &scene_text[start..j];
+                while j < len && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < len && bytes[j] == b':' {
+                    out.insert(name.to_owned());
+                }
+            }
+        }
+        i += 1;
+    }
+    out
 }
 
 #[cfg(feature = "documents")]

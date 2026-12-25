@@ -409,17 +409,27 @@ impl Inspector {
                         let meta = match detail.kind {
                             GraphNodeKind::Node => {
                                 let k = detail.kernel.as_deref().unwrap_or("kernel");
+                                let doc_pfx = detail
+                                    .doc
+                                    .as_deref()
+                                    .map(|d| format!("{d} · "))
+                                    .unwrap_or_default();
                                 if let Some(ms) = detail.gpu_ms {
                                     format!(
-                                        "{k} ({ms:.2}ms) · click inspect · dbl-click pv · right-click menu · del remove"
+                                        "{doc_pfx}{k} ({ms:.2}ms) · click inspect · dbl-click pv · right-click menu"
                                     )
                                 } else {
-                                    format!("{k} · click inspect · dbl-click preview · right-click menu · del remove")
+                                    format!("{doc_pfx}{k} · click inspect · dbl-click pv · right-click menu")
                                 }
                             }
                             GraphNodeKind::Draft => {
                                 let k = detail.kernel.as_deref().unwrap_or("draft");
-                                format!("{k} · draft node · wire remaining inputs to activate · del remove")
+                                let doc_pfx = detail
+                                    .doc
+                                    .as_deref()
+                                    .map(|d| format!("{d} · "))
+                                    .unwrap_or_default();
+                                format!("{doc_pfx}{k} · draft · wire remaining inputs to activate")
                             }
                             GraphNodeKind::Subgraph => format!(
                                 "subgraph ({} nodes) · click inspect · dbl-click expand",

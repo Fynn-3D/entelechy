@@ -781,20 +781,24 @@ impl NodePicker {
             s,
             pal.divider,
         );
-        let footer = self
+        let (footer, footer_col) = self
             .matches
             .get(self.selected)
             .and_then(|m| self.entries.get(m.idx))
             .map(|e| {
-                e.doc
+                if let Some(doc) = e
+                    .doc
                     .as_deref()
                     .and_then(|d| d.lines().next())
                     .map(str::trim)
                     .filter(|d| !d.is_empty())
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| e.id.clone())
+                {
+                    (doc.to_owned(), pal.text)
+                } else {
+                    (e.id.clone(), pal.muted)
+                }
             })
-            .unwrap_or_else(|| "enter place · esc cancel".to_owned());
+            .unwrap_or_else(|| ("enter place · esc cancel".to_owned(), pal.muted));
         hud::draw_text_argb(
             panel,
             &footer,
@@ -802,7 +806,7 @@ impl NodePicker {
             doc_y + s,
             s,
             doc_cols,
-            pal.muted,
+            footer_col,
         );
     }
 }
@@ -1082,12 +1086,13 @@ fn append_runtime_kernels(session: &Session, out: &mut Vec<NodeSpawnSpec>) {
             continue;
         }
         let m = kv.manifest();
+        let doc = super::sync::extract_kernel_doc_summary(kv.source());
         out.push(NodeSpawnSpec {
             is_graph: false,
             id,
             package: None,
             use_stmt: None,
-            doc: None,
+            doc,
             inputs: m
                 .inputs
                 .iter()

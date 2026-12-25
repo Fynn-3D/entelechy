@@ -22,6 +22,7 @@ use super::{
 impl GraphCanvas {
     /// Synchronizes graph topology & layout cache with `session`.
     pub fn sync_layout(&mut self, session: &Session) {
+        self.observe_scene_changes(session);
         let Some(shared_graph) = session.shared_graph() else {
             self.items.clear();
             self.edges.clear();
@@ -801,6 +802,7 @@ impl GraphCanvas {
                 id: item.id.clone(),
                 kind: GraphNodeKind::Draft,
                 kernel: Some(draft.target_id.clone()),
+                doc: draft.doc.as_deref().and_then(first_doc_line),
                 generation: None,
                 gpu_ms: None,
                 preview_kind: PreviewKind::Other,
@@ -840,6 +842,9 @@ impl GraphCanvas {
                     }
                 }
                 let kv = session.runtime().kernel(&node.kernel);
+                let doc = kv
+                    .as_ref()
+                    .and_then(|v| extract_kernel_doc_summary(v.source()));
                 let generation = kv.as_ref().map(|v| v.generation().0);
                 let mut outputs = Vec::new();
                 if let Some(kv) = &kv {
@@ -915,6 +920,7 @@ impl GraphCanvas {
                     id: item.id.clone(),
                     kind: GraphNodeKind::Node,
                     kernel: Some(node.kernel.to_string()),
+                    doc,
                     generation,
                     gpu_ms,
                     preview_kind,
@@ -954,6 +960,7 @@ impl GraphCanvas {
                     id: item.id.clone(),
                     kind: GraphNodeKind::Subgraph,
                     kernel: None,
+                    doc: None,
                     generation: None,
                     gpu_ms: any_ms.then_some(sum_ms),
                     preview_kind: PreviewKind::Other,
@@ -980,6 +987,7 @@ impl GraphCanvas {
                     id: item.id.clone(),
                     kind: item.kind,
                     kernel: None,
+                    doc: None,
                     generation: None,
                     gpu_ms: None,
                     preview_kind: if item.kind == GraphNodeKind::Output {
@@ -998,5 +1006,50 @@ impl GraphCanvas {
             }
             GraphNodeKind::Draft => unreachable!("handled above"),
         }
+    }
+}
+
+/// Extracts the first non-empty trimmed line of a doc string for 1-line UI slots.
+pub(super) fn first_doc_line(doc: &str) -> Option<String> {
+    doc.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(str::to_owned)
+}
+
+/// Extracts a concise single-line summary from leading `///` doc comments
+/// directly above a `kernel ...` declaration in `.ent` source text.
+pub(super) fn extract_kernel_doc_summary(source: &str) -> Option<String> {
+    let mut doc_lines: Vec<&str> = Vec::new();
+    let mut found_kernel = false;
+    for line in source.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("///") {
+            doc_lines.push(rest.trim());
+        } else if let Some(after) = trimmed.strip_prefix("kernel")
+            && (after.is_empty()
+                || after.starts_with(' ')
+                || after.starts_with('\t')
+                || after.starts_with('{'))
+        {
+            found_kernel = true;
+            break;
+        } else {
+            doc_lines.clear();
+        }
+    }
+    if !found_kernel {
+        return None;
+    }
+    let joined: String = doc_lines
+        .into_iter()
+        .take_while(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let clean = joined.trim();
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean.to_owned())
     }
 }

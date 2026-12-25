@@ -3819,3 +3819,133 @@ fn touch_mode_expands_hit_targets_pans_on_empty_drag_pinches_and_adapts_portrait
         "pinch-zoom factor 1.35 must scale graph zoom continuously"
     );
 }
+
+#[cfg(feature = "documents")]
+#[test]
+fn collapsed_studio_captures_ai_compose_for_ctrl_z_and_surfaces_kernel_docs() {
+    use entelechy_session::Store;
+    let mem = Arc::new(entelechy_session::Memory::default());
+    let root = PathBuf::from("/virtual/ai_co_create_ui/scene.esn");
+    let kern = PathBuf::from("/virtual/ai_co_create_ui/kernels/fx.ent");
+    mem.write(
+        &kern,
+        b"/// Generates a crisp studio test plate.\n\
+          kernel co.plate@1 {\n\
+              requires { field.write; }\n\
+              output out: Image;\n\
+              compute { return vec4(0.2, 0.4, 0.8, 1.0); }\n\
+          }\n\
+          /// Applies a subtle warm boost.\n\
+          kernel co.warm@1 {\n\
+              requires { field.read; field.write; }\n\
+              input src: Image;\n\
+              output out: Image;\n\
+              compute { return sample(src) * vec4(1.1, 1.0, 0.9, 1.0); }\n\
+          }\n",
+    )
+    .unwrap();
+    mem.write(
+        &root,
+        b"use \"kernels/fx.ent\";\n\
+          node plate: co.plate@1 { domain = vec2(8, 8); }\n\
+          output main <- plate.out;\n",
+    )
+    .unwrap();
+    let built = Session::build(
+        "cpu",
+        entelechy_session::Limits::default(),
+        entelechy_session::Wait::blocking(),
+    )
+    .unwrap();
+    let mut session = Session::open_in(mem, &root, None, built.runtime);
+    let _ = session.sync();
+    assert!(session.graph().is_some());
+
+    // Start with Studio COLLAPSED into the corner pill (typical user flow while talking to AI).
+    let mut insp = Inspector::default();
+    assert!(!insp.is_open());
+    let info = InspectorFrameInfo {
+        title: "co".into(),
+        backend: "cpu".into(),
+        ..Default::default()
+    };
+    let _ = insp.render_panel(&session, &info, 1280, 720, 1);
+    assert!(!insp.graph.can_undo());
+
+    // AI composes a new `warm` node over Creation Protocol while Studio stays collapsed!
+    let prev = session.act_for(entelechy_session::Origin::Protocol("mcp".into()));
+    use entelechy_session::scene_edit::{Edit, StatementKind, Target};
+    let _ = session
+        .apply_scene_edits(&[
+            Edit {
+                target: Target::Statement {
+                    kind: StatementKind::Node,
+                    name: "warm".to_owned(),
+                },
+                text: Some("node warm: co.warm@1 { src <- plate.out; }".to_owned()),
+            },
+            Edit {
+                target: Target::Statement {
+                    kind: StatementKind::Output,
+                    name: "main".to_owned(),
+                },
+                text: Some("output main <- warm.out;".to_owned()),
+            },
+        ])
+        .expect("ai protocol compose");
+    let _ = session.act_for(prev);
+
+    // Next collapsed pill render automatically records the AI compose into shared Undo.
+    let _ = insp.render_panel(&session, &info, 1280, 720, 1);
+    assert!(
+        insp.graph.can_undo(),
+        "collapsed Studio must observe AI compose into shared Undo stack"
+    );
+    assert!(
+        insp.graph
+            .undo_summary()
+            .is_some_and(|s| s.contains("ai compose") && s.contains("+warm"))
+    );
+
+    // Open GRAPH tab, inspect & hover `warm`: doc surfaces in both Inspector detail & bottom Hint bar!
+    insp.open_tab(InspectorTab::Graph);
+    insp.graph.select(Some("warm".to_owned()));
+    let _ = insp.render_panel(&session, &info, 1280, 720, 1);
+    let cv_rect = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| matches!(t, HitTarget::GraphCanvas).then_some(*r))
+        .expect("graph canvas rect");
+    insp.hover_pos = Some((cv_rect.x + 12, cv_rect.y + 12));
+    insp.graph.set_hovered(Some("warm".to_owned()));
+    let detail = insp.graph.inspect_node(&session, "warm", &[]).unwrap();
+    assert_eq!(detail.doc.as_deref(), Some("Applies a subtle warm boost."));
+    let hint = insp.resolve_footer_hint(&session, &info);
+    assert!(
+        hint.detail.contains("Applies a subtle warm boost."),
+        "hovering a documented node must surface its `///` doc in bottom Hint bar, got `{}`",
+        hint.detail
+    );
+
+    // Press Ctrl+Z in GRAPH tab -> reverts the AI compose cleanly!
+    let undo_act = insp
+        .on_graph_shortcut("z", false, true, &mut session)
+        .expect("ctrl+z handled");
+    assert!(matches!(
+        undo_act,
+        InspectorAction::GraphEdited {
+            committed: true,
+            ref summary
+        } if summary.contains("ai compose") && summary.contains("+warm")
+    ));
+    assert!(
+        !session
+            .graph()
+            .unwrap()
+            .nodes
+            .iter()
+            .any(|n| &*n.id.0 == "warm"),
+        "Ctrl+Z must revert AI-composed `warm` node"
+    );
+}
