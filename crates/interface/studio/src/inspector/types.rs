@@ -219,6 +219,8 @@ pub struct InspectorFrameInfo {
     pub frame_ms: Option<f32>,
     /// Whether the scene clock is currently paused.
     pub paused: bool,
+    /// Whether the scene is currently in power-saving resting quiescence.
+    pub resting: bool,
     /// Live Creation Protocol status.
     pub protocol: ProtocolStatus,
     /// Upgraded F10 telemetry snapshot (populated while `DEBUG` tab is active).

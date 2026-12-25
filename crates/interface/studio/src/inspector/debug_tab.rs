@@ -102,7 +102,9 @@ impl Inspector {
                 pal.secondary
             },
         );
-        let fps_str = if st.fps >= 1.0 {
+        let fps_str = if info.resting {
+            "idle (power-save)".to_owned()
+        } else if st.fps >= 1.0 {
             format!("{:.0} fps ({:.1}ms)", st.fps, st.interval_ms)
         } else if let Some(ms) = info.frame_ms {
             format!("frame {:.1}ms", ms)

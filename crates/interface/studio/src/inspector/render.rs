@@ -500,6 +500,12 @@ impl Inspector {
             };
             let timing = if info.paused {
                 "paused".to_owned()
+            } else if info.resting {
+                format!(
+                    "{} idle {:.1}ms",
+                    info.backend,
+                    info.stats.gpu_ms.unwrap_or(info.stats.cpu_ms)
+                )
             } else if info.stats.fps >= 1.0 {
                 format!(
                     "{} {:.0}fps {:.1}ms",
