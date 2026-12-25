@@ -1177,19 +1177,18 @@ impl GraphCanvas {
                     .wire_drag
                     .as_ref()
                     .is_some_and(|d| d.anchor_node == it.id);
-                let has_compat_drag_port = self.wire_drag.as_ref().is_some_and(|drag| {
-                    drag.anchor_node != it.id
-                        && match drag.anchor_dir {
-                            PortDirection::Output => it
-                                .in_ports
-                                .iter()
-                                .any(|p| field_types_compatible(&drag.anchor_ty, &p.ty)),
-                            PortDirection::Input => it
-                                .out_ports
-                                .iter()
-                                .any(|p| field_types_compatible(&p.ty, &drag.anchor_ty)),
-                        }
-                });
+                let has_compat_drag_port =
+                    self.wire_drag.as_ref().is_some_and(|drag| {
+                        drag.anchor_node != it.id
+                            && match drag.anchor_dir {
+                                PortDirection::Output => it.in_ports.iter().any(|p| {
+                                    field_types_compatible(&drag.anchor_norm_ty, &p.norm_ty)
+                                }),
+                                PortDirection::Input => it.out_ports.iter().any(|p| {
+                                    field_types_compatible(&p.norm_ty, &drag.anchor_norm_ty)
+                                }),
+                            }
+                    });
                 let show_satellites = (!it.in_ports.is_empty() || !it.out_ports.is_empty())
                     && (is_hov
                         || is_sel
@@ -1252,8 +1251,9 @@ impl GraphCanvas {
                                     if same_anchor {
                                         (false, false, true)
                                     } else if drag.anchor_dir != dir
-                                        && field_types_compatible(&drag.anchor_ty, &p.ty)
+                                        && field_types_compatible(&drag.anchor_norm_ty, &p.norm_ty)
                                         && (drag.anchor_node != it.id
+                                            || (drag.anchor_is_draft && is_draft)
                                             || (!drag.anchor_is_draft
                                                 && !is_draft
                                                 && (dir != PortDirection::Input || p.bound)))
@@ -1593,8 +1593,9 @@ impl GraphCanvas {
                             if same_anchor {
                                 (false, false, true)
                             } else if drag.anchor_dir != dir
-                                && field_types_compatible(&drag.anchor_ty, &p.ty)
+                                && field_types_compatible(&drag.anchor_norm_ty, &p.norm_ty)
                                 && (drag.anchor_node != it.id
+                                    || (drag.anchor_is_draft && is_draft)
                                     || (!drag.anchor_is_draft
                                         && !is_draft
                                         && (dir != PortDirection::Input || p.bound)))
@@ -1707,8 +1708,12 @@ impl GraphCanvas {
                         }
                     }
 
-                    if is_hov_port && !show_port_names {
-                        let tag = format!("{}: {}", p.name, p.ty);
+                    if is_hov_port {
+                        let dir_tag = match dir {
+                            PortDirection::Input => "in",
+                            PortDirection::Output => "out",
+                        };
+                        let tag = format!("{} ({dir_tag}: {})", p.name, p.ty);
                         self.static_cache.tooltips.push(CachedStarTooltip {
                             cx: psx,
                             cy: psy,

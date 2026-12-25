@@ -342,6 +342,39 @@ impl Inspector {
                 {
                     let lx = (px - bounds.x as f64).max(0.0);
                     let ly = (py - bounds.y as f64).max(0.0);
+                    if let Some(hit_port) =
+                        self.graph.hit_test_port(lx as u32, ly as u32, s).cloned()
+                    {
+                        let same_socket = hit_port.node_id == drag.anchor_node
+                            && hit_port.port == drag.anchor_port
+                            && hit_port.direction == drag.anchor_dir;
+                        if !same_socket {
+                            let msg = if hit_port.direction == drag.anchor_dir {
+                                let dir_s = match drag.anchor_dir {
+                                    PortDirection::Input => "input",
+                                    PortDirection::Output => "output",
+                                };
+                                format!(
+                                    "cannot connect {dir_s} `{}.{}` to {dir_s} `{}.{}`",
+                                    drag.anchor_node,
+                                    drag.anchor_port,
+                                    hit_port.node_id,
+                                    hit_port.port
+                                )
+                            } else {
+                                format!(
+                                    "type mismatch: `{}.{}` ({}) vs `{}.{}` ({})",
+                                    drag.anchor_node,
+                                    drag.anchor_port,
+                                    drag.anchor_ty,
+                                    hit_port.node_id,
+                                    hit_port.port,
+                                    hit_port.ty
+                                )
+                            };
+                            return self.finish_graph_edit(GraphEditOutcome::Rejected(msg));
+                        }
+                    }
                     let world_pos = self.graph.screen_to_world(lx, ly, s);
                     let (cx, cy) = self.graph.panel_to_canvas(lx as u32, ly as u32).unwrap_or((
                         drag.cursor_cx.max(0.0) as u32,

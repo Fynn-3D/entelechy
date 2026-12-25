@@ -41,12 +41,34 @@ pub struct NodeSpawnSpec {
     pub doc: Option<String>,
     /// Declared input ports `(name, display_type)`.
     pub inputs: Vec<(String, String)>,
+    /// Canonical structural input type keys matching `inputs` by index.
+    pub in_norm_tys: Vec<String>,
     /// Declared output ports `(name, display_type)`.
     pub outputs: Vec<(String, String)>,
+    /// Canonical structural output type keys matching `outputs` by index.
+    pub out_norm_tys: Vec<String>,
     /// Declared parameters `(name, type, default)`.
     pub params: Vec<(String, String, String)>,
     /// Optional `@domain(...)` default `.esn` domain expression.
     pub default_domain: Option<String>,
+}
+
+impl NodeSpawnSpec {
+    /// Returns the structural normalized type key for input port `idx`.
+    pub(super) fn in_norm_ty(&self, idx: usize) -> String {
+        self.in_norm_tys
+            .get(idx)
+            .cloned()
+            .unwrap_or_else(|| normalize_field_type(&self.inputs[idx].1))
+    }
+
+    /// Returns the structural normalized type key for output port `idx`.
+    pub(super) fn out_norm_ty(&self, idx: usize) -> String {
+        self.out_norm_tys
+            .get(idx)
+            .cloned()
+            .unwrap_or_else(|| normalize_field_type(&self.outputs[idx].1))
+    }
 }
 
 /// Optional wire context carried when the user drags a wire into empty space to
@@ -76,6 +98,10 @@ pub struct DraftBinding {
     pub src_port: String,
     /// `.esn` source expression (`"init.result"` or `"tex"`).
     pub src_expr: String,
+    /// True when this input carries `<~` previous-frame state feedback (e.g. a draft self-loop).
+    pub is_state: bool,
+    /// Optional explicit `from <init_expr>` initializer captured for `<~` state feedback.
+    pub init_expr: Option<String>,
 }
 
 /// An uncommitted node staged on the Studio canvas until its required input
@@ -100,8 +126,12 @@ pub struct DraftNode {
     pub world_y: f32,
     /// Declared input ports `(name, display_type)`.
     pub in_ports: Vec<(String, String)>,
+    /// Canonical structural input type keys matching `in_ports` by index.
+    pub in_norm_tys: Vec<String>,
     /// Declared output ports `(name, display_type)`.
     pub out_ports: Vec<(String, String)>,
+    /// Canonical structural output type keys matching `out_ports` by index.
+    pub out_norm_tys: Vec<String>,
     /// Declared parameters `(name, type, default)`.
     pub params: Vec<(String, String, String)>,
     /// Input port bindings currently attached to this draft.
@@ -112,6 +142,24 @@ pub struct DraftNode {
     /// Downstream rewires queued to apply atomically when this draft promotes:
     /// `(dst_visible_id, dst_port_name, draft_output_port)`.
     pub deferred_outs: Vec<(String, String, String)>,
+}
+
+impl DraftNode {
+    /// Returns the structural normalized type key for input port `idx`.
+    pub(super) fn in_norm_ty(&self, idx: usize) -> String {
+        self.in_norm_tys
+            .get(idx)
+            .cloned()
+            .unwrap_or_else(|| normalize_field_type(&self.in_ports[idx].1))
+    }
+
+    /// Returns the structural normalized type key for output port `idx`.
+    pub(super) fn out_norm_ty(&self, idx: usize) -> String {
+        self.out_norm_tys
+            .get(idx)
+            .cloned()
+            .unwrap_or_else(|| normalize_field_type(&self.out_ports[idx].1))
+    }
 }
 
 /// Snapshot pair stored in the Studio graph Undo / Redo stack.
@@ -167,7 +215,11 @@ pub(super) struct ClipboardNode {
     #[cfg(feature = "documents")]
     in_ports: Vec<(String, String)>,
     #[cfg(feature = "documents")]
+    in_norm_tys: Vec<String>,
+    #[cfg(feature = "documents")]
     out_ports: Vec<(String, String)>,
+    #[cfg(feature = "documents")]
+    out_norm_tys: Vec<String>,
     #[cfg(feature = "documents")]
     params: Vec<(String, String, String)>,
     /// Input wiring preserved verbatim (`<-` and `<~` state feedback) with
@@ -218,6 +270,99 @@ pub fn normalize_field_type(ty: &str) -> String {
     } else {
         compact
     }
+}
+
+/// Canonical structural layout key for a compiled Field `(Shape, Schema)`.
+/// Structurally identical structs across different `.ent` files or `.entpkg`
+/// packages produce the exact same key, matching Entelechy IR semantics.
+pub(super) fn structural_schema_key(
+    shape: entelechy_kernel::Shape,
+    schema: &entelechy_kernel::Schema,
+) -> String {
+    let shape_s = match shape {
+        entelechy_kernel::Shape::Grid => "grid",
+        entelechy_kernel::Shape::Rows => "rows",
+        entelechy_kernel::Shape::Volume => "volume",
+    };
+    let scalars: Vec<&'static str> = schema
+        .scalars()
+        .iter()
+        .map(|s| match s {
+            entelechy_kernel::Scalar::Float => "float",
+            entelechy_kernel::Scalar::Int => "int",
+            entelechy_kernel::Scalar::Bool => "bool",
+            entelechy_kernel::Scalar::Double => "double",
+            entelechy_kernel::Scalar::Long => "long",
+        })
+        .collect();
+    let elem = match scalars.as_slice() {
+        ["float"] => "float".to_owned(),
+        ["float", "float"] => "vec2".to_owned(),
+        ["float", "float", "float"] => "vec3".to_owned(),
+        ["float", "float", "float", "float"] => "vec4".to_owned(),
+        ["int"] => "int".to_owned(),
+        ["int", "int"] => "ivec2".to_owned(),
+        ["int", "int", "int"] => "ivec3".to_owned(),
+        ["bool"] => "bool".to_owned(),
+        ["double", "double"] => "double".to_owned(),
+        ["long", "long"] => "long".to_owned(),
+        _ => scalars.join(","),
+    };
+    if schema.is_wide() {
+        format!("{shape_s}<{elem}>")
+    } else if let Some(enc) = schema.uniform_encoding() {
+        format!("{shape_s}<{elem}as{enc}>")
+    } else {
+        let encs: Vec<String> = schema.encodings().iter().map(|e| e.to_string()).collect();
+        format!("{shape_s}<{elem}as{}>", encs.join(","))
+    }
+}
+
+/// Canonical structural layout key for a Host-resident `(Domain, Schema)`.
+pub(super) fn structural_domain_schema_key(
+    dom: entelechy_kernel::Domain,
+    schema: &entelechy_kernel::Schema,
+) -> String {
+    let shape = match dom {
+        entelechy_kernel::Domain::Grid(_, _) => entelechy_kernel::Shape::Grid,
+        entelechy_kernel::Domain::Rows(_) => entelechy_kernel::Shape::Rows,
+        entelechy_kernel::Domain::Volume(_, _, _) => entelechy_kernel::Shape::Volume,
+    };
+    structural_schema_key(shape, schema)
+}
+
+/// Formats a live [`entelechy_kernel::KernelVersion`] port into
+/// `(human_display_type, structural_norm_key)`, resolving `Type::Struct(idx)`
+/// to the real declared struct name instead of internal `S0`.
+pub(super) fn format_manifest_port_type(
+    kv: &entelechy_kernel::KernelVersion,
+    is_input: bool,
+    idx: usize,
+) -> (String, String) {
+    let port = if is_input {
+        &kv.manifest().inputs[idx]
+    } else {
+        &kv.manifest().outputs[idx]
+    };
+    let norm = structural_schema_key(port.ty.shape, &port.ty.schema);
+    if port.ty.is_image() {
+        return ("Image".to_owned(), norm);
+    }
+    let elem_raw = port.ty.element.to_string();
+    let elem_name = elem_raw
+        .strip_prefix('S')
+        .and_then(|s| s.parse::<usize>().ok())
+        .and_then(|si| kv.module().and_then(|m| m.structs.get(si)))
+        .map(|sd| sd.name.as_str())
+        .unwrap_or(elem_raw.as_str());
+    let display = if port.ty.schema.is_wide() {
+        format!("{}<{elem_name}>", port.ty.shape)
+    } else if let Some(enc) = port.ty.schema.uniform_encoding() {
+        format!("{}<{elem_name} as {enc}>", port.ty.shape)
+    } else {
+        format!("{}<{elem_name} as {}>", port.ty.shape, port.ty.schema)
+    };
+    (display, norm)
 }
 
 /// Returns `true` when two Field port types can be wired together.
@@ -381,19 +526,67 @@ fn scene_has_use(scene_text: &str, use_path: &str) -> bool {
     })
 }
 
+/// Finds a compatible committed non-state input source on `draft` to serve as
+/// the initial `from <expr>` seed for a draft self-loop (`<~`) port.
+#[cfg(feature = "documents")]
+fn find_draft_state_init(
+    draft: &DraftNode,
+    port_name: &str,
+    draft_ids: &BTreeSet<&str>,
+) -> Option<String> {
+    if let Some(init) = draft
+        .bound_inputs
+        .get(port_name)
+        .and_then(|b| b.init_expr.as_ref())
+    {
+        return Some(init.clone());
+    }
+    let target_norm = draft
+        .in_ports
+        .iter()
+        .enumerate()
+        .find(|(_, (p, _))| p == port_name)
+        .map(|(i, _)| draft.in_norm_ty(i))
+        .unwrap_or_else(|| "*".to_owned());
+    for (idx, (other_port, _)) in draft.in_ports.iter().enumerate() {
+        if other_port == port_name {
+            continue;
+        }
+        let Some(b) = draft.bound_inputs.get(other_port) else {
+            continue;
+        };
+        if b.is_state || draft_ids.contains(b.src_node.as_str()) {
+            continue;
+        }
+        if field_types_compatible(&draft.in_norm_ty(idx), &target_norm) {
+            return Some(b.src_expr.clone());
+        }
+    }
+    None
+}
+
 /// Formats a complete top-level `node <id>: ... { ... }` declaration.
 #[cfg(feature = "documents")]
 fn format_draft_node_decl(draft: &DraftNode, extra_domain_window: bool) -> String {
+    let empty_drafts = BTreeSet::new();
     let mut body_lines: Vec<String> = Vec::new();
+    let format_bind = |port: &str, bind: &DraftBinding| -> String {
+        if bind.is_state
+            && let Some(init) = find_draft_state_init(draft, port, &empty_drafts)
+        {
+            return format!("    {port} <~ {} from {init};", bind.src_expr);
+        }
+        format!("    {port} <- {};", bind.src_expr)
+    };
     for (port, _) in &draft.in_ports {
         if let Some(bind) = draft.bound_inputs.get(port) {
-            body_lines.push(format!("    {port} <- {};", bind.src_expr));
+            body_lines.push(format_bind(port, bind));
         }
     }
     // Include any bound input whose port wasn't listed in `in_ports`.
     for (port, bind) in &draft.bound_inputs {
         if !draft.in_ports.iter().any(|(p, _)| p == port) {
-            body_lines.push(format!("    {port} <- {};", bind.src_expr));
+            body_lines.push(format_bind(port, bind));
         }
     }
     for member in &draft.extra_members {
@@ -428,19 +621,23 @@ fn format_draft_node_decl(draft: &DraftNode, extra_domain_window: bool) -> Strin
 }
 
 /// Returns `true` when `draft` has all declared input ports bound to committed
-/// (non-draft) sources.
+/// (non-draft) sources (or valid `<~` self-loops with a committed initializer).
 #[cfg(feature = "documents")]
 fn draft_is_ready(draft: &DraftNode, all_drafts: &[DraftNode]) -> bool {
     let draft_ids: BTreeSet<&str> = all_drafts.iter().map(|d| d.id.as_str()).collect();
     draft.in_ports.iter().all(|(port, _)| {
-        draft
-            .bound_inputs
-            .get(port)
-            .is_some_and(|b| !draft_ids.contains(b.src_node.as_str()))
+        let Some(b) = draft.bound_inputs.get(port) else {
+            return false;
+        };
+        if b.is_state && b.src_node == draft.id {
+            find_draft_state_init(draft, port, &draft_ids).is_some()
+        } else {
+            !draft_ids.contains(b.src_node.as_str())
+        }
     })
 }
 
-/// Resolves the output Field type string of `src` inside `session`.
+/// Resolves the structural output Field type key of `src` inside `session`.
 #[cfg(feature = "documents")]
 fn resolve_source_type(session: &Session, src: &Source) -> String {
     match src {
@@ -448,7 +645,7 @@ fn resolve_source_type(session: &Session, src: &Source) -> String {
             if let Some(handle) = session.external(name) {
                 let host = session.runtime().host();
                 if let (Ok(dom), Ok(schema)) = (host.domain(handle), host.schema(handle)) {
-                    return describe_domain_schema(dom, schema);
+                    return structural_domain_schema_key(dom, schema);
                 }
             }
             "*".to_owned()
@@ -461,8 +658,9 @@ fn resolve_source_type(session: &Session, src: &Source) -> String {
                 kv.manifest()
                     .outputs
                     .iter()
-                    .find(|o| o.name == *port)
-                    .map(|o| o.ty.to_string())
+                    .enumerate()
+                    .find(|(_, o)| o.name == *port)
+                    .map(|(i, _)| format_manifest_port_type(&kv, false, i).1)
             })
             .unwrap_or_else(|| "*".to_owned()),
     }
@@ -681,12 +879,16 @@ impl GraphCanvas {
             return GraphEditOutcome::Rejected("source has no output port".to_owned());
         }
 
-        // Validate Field type compatibility from cached visible port metadata.
+        // Validate structural Field type compatibility from cached visible port metadata.
         let src_ty = self.find_port_type(from_node, from_port, PortDirection::Output);
         let dst_ty = self.find_port_type(to_node, to_port, PortDirection::Input);
-        if let (Some(st), Some(dt)) = (src_ty.as_deref(), dst_ty.as_deref())
-            && !field_types_compatible(st, dt)
+        let src_norm = self.find_port_norm_type(from_node, from_port, PortDirection::Output);
+        let dst_norm = self.find_port_norm_type(to_node, to_port, PortDirection::Input);
+        if let (Some(sn), Some(dn)) = (src_norm.as_deref(), dst_norm.as_deref())
+            && !field_types_compatible(sn, dn)
         {
+            let st = src_ty.as_deref().unwrap_or(sn);
+            let dt = dst_ty.as_deref().unwrap_or(dn);
             return GraphEditOutcome::Rejected(format!(
                 "type mismatch: `{from_node}.{from_port}` ({st}) cannot feed `{to_node}.{to_port}` ({dt})"
             ));
@@ -694,24 +896,49 @@ impl GraphCanvas {
 
         let from_is_draft = self.draft_nodes.iter().any(|d| d.id == from_node);
         let to_is_draft = self.draft_nodes.iter().any(|d| d.id == to_node);
-        if from_node == to_node && (from_is_draft || to_is_draft) {
-            return GraphEditOutcome::Rejected(format!(
-                "connect an initial source into `{to_node}.{to_port}` first, then loop `{from_node}.{from_port}` back for `<~` feedback"
-            ));
-        }
         let src_expr = format_source_expr(from_node, from_port);
 
-        // Case 1: Target is an uncommitted canvas draft node.
+        // Case 1: Target is an uncommitted canvas draft node (including draft `<~` self-loops!).
         if to_is_draft {
+            let is_self_loop = from_node == to_node;
             if let Some(draft) = self.draft_nodes.iter_mut().find(|d| d.id == to_node) {
-                draft.bound_inputs.insert(
-                    to_port.to_owned(),
-                    DraftBinding {
-                        src_node: from_node.to_owned(),
-                        src_port: from_port.to_owned(),
-                        src_expr,
-                    },
-                );
+                if is_self_loop {
+                    let existing_init = draft.bound_inputs.get(to_port).and_then(|prev| {
+                        if prev.is_state {
+                            prev.init_expr.clone()
+                        } else {
+                            Some(prev.src_expr.clone())
+                        }
+                    });
+                    draft.bound_inputs.insert(
+                        to_port.to_owned(),
+                        DraftBinding {
+                            src_node: from_node.to_owned(),
+                            src_port: from_port.to_owned(),
+                            src_expr,
+                            is_state: true,
+                            init_expr: existing_init,
+                        },
+                    );
+                } else if let Some(prev) = draft.bound_inputs.get_mut(to_port)
+                    && prev.is_state
+                    && prev.init_expr.is_none()
+                    && !from_is_draft
+                {
+                    // Supplying a committed initial seed onto an already self-looped draft port!
+                    prev.init_expr = Some(src_expr);
+                } else {
+                    draft.bound_inputs.insert(
+                        to_port.to_owned(),
+                        DraftBinding {
+                            src_node: from_node.to_owned(),
+                            src_port: from_port.to_owned(),
+                            src_expr,
+                            is_state: false,
+                            init_expr: None,
+                        },
+                    );
+                }
             }
             self.bump_drafts();
             if let Some(outcome) = self.try_promote_ready_drafts(session) {
@@ -721,7 +948,13 @@ impl GraphCanvas {
                 .draft_node(to_node)
                 .map(|d| d.in_ports.len().saturating_sub(d.bound_inputs.len()))
                 .unwrap_or(0);
-            let msg = if remaining > 0 {
+            let msg = if is_self_loop {
+                if remaining > 0 {
+                    format!("looped {to_node}.{to_port} <~ · {remaining} input(s) left")
+                } else {
+                    format!("looped {to_node}.{to_port} <~ · wire an initial source to activate")
+                }
+            } else if remaining > 0 {
                 format!("wired {to_node}.{to_port} · {remaining} input(s) left")
             } else {
                 format!("wired {to_node}.{to_port} · waiting on upstream draft")
@@ -995,16 +1228,20 @@ impl GraphCanvas {
                 .map(|it| (it.x, it.y))
                 .unwrap_or((self.cam_x, self.cam_y));
             let m = kv.manifest();
-            let in_ports: Vec<(String, String)> = m
-                .inputs
-                .iter()
-                .map(|p| (p.name.clone(), p.ty.to_string()))
-                .collect();
-            let out_ports: Vec<(String, String)> = m
-                .outputs
-                .iter()
-                .map(|p| (p.name.clone(), p.ty.to_string()))
-                .collect();
+            let mut in_ports = Vec::with_capacity(m.inputs.len());
+            let mut in_norm_tys = Vec::with_capacity(m.inputs.len());
+            for (idx, p) in m.inputs.iter().enumerate() {
+                let (disp, norm) = format_manifest_port_type(&kv, true, idx);
+                in_ports.push((p.name.clone(), disp));
+                in_norm_tys.push(norm);
+            }
+            let mut out_ports = Vec::with_capacity(m.outputs.len());
+            let mut out_norm_tys = Vec::with_capacity(m.outputs.len());
+            for (idx, p) in m.outputs.iter().enumerate() {
+                let (disp, norm) = format_manifest_port_type(&kv, false, idx);
+                out_ports.push((p.name.clone(), disp));
+                out_norm_tys.push(norm);
+            }
             let params: Vec<(String, String, String)> = m
                 .params
                 .iter()
@@ -1026,6 +1263,8 @@ impl GraphCanvas {
                             src_node,
                             src_port,
                             src_expr: src.to_string(),
+                            is_state: false,
+                            init_expr: None,
                         },
                     );
                 }
@@ -1041,7 +1280,9 @@ impl GraphCanvas {
                 world_x: wx,
                 world_y: wy,
                 in_ports,
+                in_norm_tys,
                 out_ports,
+                out_norm_tys,
                 params,
                 bound_inputs,
                 extra_members,
@@ -1176,13 +1417,16 @@ impl GraphCanvas {
         if let Some(ctx) = wire_ctx {
             match ctx.anchor_dir {
                 PortDirection::Output => {
-                    // Connect upstream output into the first compatible input of the new node.
+                    // Connect upstream output into the first structurally compatible input of the new node.
                     let chosen_in = spec
                         .inputs
                         .iter()
-                        .find(|(_, ty)| field_types_compatible(&ctx.anchor_ty, ty))
-                        .or_else(|| spec.inputs.first())
-                        .map(|(name, _)| name.clone());
+                        .enumerate()
+                        .find(|(i, _)| {
+                            field_types_compatible(&ctx.anchor_norm_ty, &spec.in_norm_ty(*i))
+                        })
+                        .or_else(|| spec.inputs.first().map(|p| (0, p)))
+                        .map(|(_, (name, _))| name.clone());
                     if let Some(in_port) = chosen_in {
                         bound_inputs.insert(
                             in_port,
@@ -1190,18 +1434,23 @@ impl GraphCanvas {
                                 src_node: ctx.anchor_node.clone(),
                                 src_port: ctx.anchor_port.clone(),
                                 src_expr: format_source_expr(&ctx.anchor_node, &ctx.anchor_port),
+                                is_state: false,
+                                init_expr: None,
                             },
                         );
                     }
                 }
                 PortDirection::Input => {
-                    // Connect first compatible output of the new node into the waiting target input.
+                    // Connect first structurally compatible output of the new node into the waiting target input.
                     let chosen_out = spec
                         .outputs
                         .iter()
-                        .find(|(_, ty)| field_types_compatible(ty, &ctx.anchor_ty))
-                        .or_else(|| spec.outputs.first())
-                        .map(|(name, _)| name.clone());
+                        .enumerate()
+                        .find(|(i, _)| {
+                            field_types_compatible(&spec.out_norm_ty(*i), &ctx.anchor_norm_ty)
+                        })
+                        .or_else(|| spec.outputs.first().map(|p| (0, p)))
+                        .map(|(_, (name, _))| name.clone());
                     if let Some(out_port) = chosen_out {
                         if let Some(dst_draft) = self
                             .draft_nodes
@@ -1214,6 +1463,8 @@ impl GraphCanvas {
                                     src_node: id.clone(),
                                     src_port: out_port.clone(),
                                     src_expr: format!("{id}.{out_port}"),
+                                    is_state: false,
+                                    init_expr: None,
                                 },
                             );
                         } else {
@@ -1238,7 +1489,9 @@ impl GraphCanvas {
             world_x: world_pos.0,
             world_y: world_pos.1,
             in_ports: spec.inputs,
+            in_norm_tys: spec.in_norm_tys,
             out_ports: spec.outputs,
+            out_norm_tys: spec.out_norm_tys,
             params: spec.params,
             bound_inputs,
             extra_members,
@@ -1940,6 +2193,24 @@ impl GraphCanvas {
             .map(|p| p.ty.clone())
     }
 
+    #[cfg(feature = "documents")]
+    fn find_port_norm_type(
+        &self,
+        node_id: &str,
+        port_name: &str,
+        direction: PortDirection,
+    ) -> Option<String> {
+        let item = self.items.iter().find(|it| it.id == node_id)?;
+        let ports = match direction {
+            PortDirection::Input => &item.in_ports,
+            PortDirection::Output => &item.out_ports,
+        };
+        ports
+            .iter()
+            .find(|p| p.name == port_name)
+            .map(|p| p.norm_ty.clone())
+    }
+
     /// Returns a primary output port name on `node_id` if one is known.
     pub fn primary_output_port(&self, node_id: &str) -> Option<String> {
         let item = self.items.iter().find(|it| it.id == node_id)?;
@@ -1986,21 +2257,21 @@ impl GraphCanvas {
             {
                 continue;
             }
-            let edge_ty = self
+            let edge_norm_ty = self
                 .items
                 .iter()
                 .find(|it| it.id == edge.from_node)
                 .and_then(|it| it.out_ports.iter().find(|p| p.name == edge.from_port))
-                .map(|p| p.ty.as_str())
+                .map(|p| p.norm_ty.as_str())
                 .unwrap_or("*");
             let has_in = item
                 .in_ports
                 .iter()
-                .any(|p| field_types_compatible(edge_ty, &p.ty));
+                .any(|p| field_types_compatible(edge_norm_ty, &p.norm_ty));
             let has_out = item
                 .out_ports
                 .iter()
-                .any(|p| field_types_compatible(&p.ty, edge_ty));
+                .any(|p| field_types_compatible(&p.norm_ty, edge_norm_ty));
             if !has_in || !has_out {
                 continue;
             }
@@ -2033,10 +2304,13 @@ impl GraphCanvas {
         let edge_ty = self
             .find_port_type(&edge.from_node, &edge.from_port, PortDirection::Output)
             .unwrap_or_else(|| "*".to_owned());
+        let edge_norm_ty = self
+            .find_port_norm_type(&edge.from_node, &edge.from_port, PortDirection::Output)
+            .unwrap_or_else(|| "*".to_owned());
         let Some(in_port) = item
             .in_ports
             .iter()
-            .find(|p| field_types_compatible(&edge_ty, &p.ty))
+            .find(|p| field_types_compatible(&edge_norm_ty, &p.norm_ty))
             .map(|p| p.name.clone())
         else {
             return GraphEditOutcome::Rejected(format!(
@@ -2046,7 +2320,7 @@ impl GraphCanvas {
         let Some(out_port) = item
             .out_ports
             .iter()
-            .find(|p| field_types_compatible(&p.ty, &edge_ty))
+            .find(|p| field_types_compatible(&p.norm_ty, &edge_norm_ty))
             .map(|p| p.name.clone())
         else {
             return GraphEditOutcome::Rejected(format!(
@@ -2064,6 +2338,8 @@ impl GraphCanvas {
                     src_node: edge.from_node.clone(),
                     src_port: edge.from_port.clone(),
                     src_expr: upstream_expr,
+                    is_state: false,
+                    init_expr: None,
                 },
             );
             draft
@@ -2119,15 +2395,9 @@ impl GraphCanvas {
         let mut edits = vec![Edit {
             target: Target::Member {
                 node: esn_self.to_owned(),
-                member: in_port,
+                member: in_port.clone(),
             },
-            text: Some(format!("{} <- {upstream_expr};", {
-                item.in_ports
-                    .iter()
-                    .find(|p| field_types_compatible(&edge_ty, &p.ty))
-                    .map(|p| p.name.as_str())
-                    .unwrap_or("src")
-            })),
+            text: Some(format!("{in_port} <- {upstream_expr};")),
         }];
         let node_out_expr = format!("{esn_self}.{out_port}");
         if let Some(out_name) = edge.to_node.strip_prefix("out:") {
@@ -2371,7 +2641,9 @@ impl GraphCanvas {
                     world_x: draft.world_x,
                     world_y: draft.world_y,
                     in_ports: draft.in_ports.clone(),
+                    in_norm_tys: draft.in_norm_tys.clone(),
                     out_ports: draft.out_ports.clone(),
+                    out_norm_tys: draft.out_norm_tys.clone(),
                     params: draft.params.clone(),
                     inputs,
                     extra_members: draft.extra_members.clone(),
@@ -2448,7 +2720,9 @@ impl GraphCanvas {
                 world_x: wx,
                 world_y: wy,
                 in_ports: Vec::new(),
+                in_norm_tys: Vec::new(),
                 out_ports: Vec::new(),
+                out_norm_tys: Vec::new(),
                 params: Vec::new(),
                 inputs,
                 extra_members,
@@ -2517,7 +2791,9 @@ impl GraphCanvas {
                 world_x: 0.0,
                 world_y: 0.0,
                 in_ports: Vec::new(),
+                in_norm_tys: Vec::new(),
                 out_ports: Vec::new(),
+                out_norm_tys: Vec::new(),
                 params: Vec::new(),
                 bound_inputs: BTreeMap::new(),
                 extra_members: Vec::new(),
@@ -2569,6 +2845,8 @@ impl GraphCanvas {
                                 src_node,
                                 src_port,
                                 src_expr,
+                                is_state: false,
+                                init_expr: None,
                             },
                         );
                     }
@@ -2583,7 +2861,9 @@ impl GraphCanvas {
                     world_x: nx,
                     world_y: ny,
                     in_ports: c.in_ports.clone(),
+                    in_norm_tys: c.in_norm_tys.clone(),
                     out_ports: c.out_ports.clone(),
+                    out_norm_tys: c.out_norm_tys.clone(),
                     params: c.params.clone(),
                     bound_inputs,
                     extra_members: c.extra_members.clone(),

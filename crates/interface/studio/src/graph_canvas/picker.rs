@@ -13,7 +13,12 @@ use entelechy_stage::hud;
 use crate::theme::InspectorTheme;
 
 use super::PortDirection;
-use super::edit::{NodeSpawnSpec, WireSpawnContext, field_types_compatible, spawn_subtitle};
+#[cfg(feature = "documents")]
+use super::edit::normalize_field_type;
+use super::edit::{
+    NodeSpawnSpec, WireSpawnContext, field_types_compatible, format_manifest_port_type,
+    spawn_subtitle,
+};
 use super::raster::{ClipRect, fill_clipped_rect, stroke_clipped_rect};
 
 const MAX_PICKER_ROWS: usize = 8;
@@ -153,6 +158,28 @@ impl CatalogIndex {
     pub(super) fn snapshot_entries(&mut self, session: &Session) -> (Vec<NodeSpawnSpec>, bool) {
         self.warm(session, false);
         let mut out = self.cached.clone();
+        // Enrich cached catalog specs from any compiled live runtime Kernels so
+        // their structural `norm_ty` keys match live IR `Schema` bit-for-bit.
+        for spec in &mut out {
+            if spec.is_graph {
+                continue;
+            }
+            if let Ok(kid) = spec.id.parse::<entelechy_kernel::KernelId>()
+                && let Some(kv) = session.runtime().kernel(&kid)
+            {
+                let m = kv.manifest();
+                if m.inputs.len() == spec.inputs.len() {
+                    spec.in_norm_tys = (0..m.inputs.len())
+                        .map(|i| format_manifest_port_type(&kv, true, i).1)
+                        .collect();
+                }
+                if m.outputs.len() == spec.outputs.len() {
+                    spec.out_norm_tys = (0..m.outputs.len())
+                        .map(|i| format_manifest_port_type(&kv, false, i).1)
+                        .collect();
+                }
+            }
+        }
         append_runtime_kernels(session, &mut out);
         (out, self.is_loading())
     }
@@ -510,14 +537,11 @@ impl NodePicker {
             let compatible = match &self.wire_ctx {
                 None => true,
                 Some(ctx) => match ctx.anchor_dir {
-                    PortDirection::Output => entry
-                        .inputs
-                        .iter()
-                        .any(|(_, ty)| field_types_compatible(&ctx.anchor_ty, ty)),
-                    PortDirection::Input => entry
-                        .outputs
-                        .iter()
-                        .any(|(_, ty)| field_types_compatible(ty, &ctx.anchor_ty)),
+                    PortDirection::Output => (0..entry.inputs.len())
+                        .any(|i| field_types_compatible(&ctx.anchor_norm_ty, &entry.in_norm_ty(i))),
+                    PortDirection::Input => (0..entry.outputs.len()).any(|i| {
+                        field_types_compatible(&entry.out_norm_ty(i), &ctx.anchor_norm_ty)
+                    }),
                 },
             };
 
@@ -1150,14 +1174,30 @@ fn convert_catalog_entries(
         } else {
             Some(entry.use_stmt)
         };
+        let mut inputs = Vec::with_capacity(entry.inputs.len());
+        let mut in_norm_tys = Vec::with_capacity(entry.inputs.len());
+        for p in entry.inputs {
+            let norm = p.structural.unwrap_or_else(|| normalize_field_type(&p.ty));
+            inputs.push((p.name, p.ty));
+            in_norm_tys.push(norm);
+        }
+        let mut outputs = Vec::with_capacity(entry.outputs.len());
+        let mut out_norm_tys = Vec::with_capacity(entry.outputs.len());
+        for p in entry.outputs {
+            let norm = p.structural.unwrap_or_else(|| normalize_field_type(&p.ty));
+            outputs.push((p.name, p.ty));
+            out_norm_tys.push(norm);
+        }
         out.push(NodeSpawnSpec {
             is_graph,
             id: entry.id,
             package: entry.package,
             use_stmt,
             doc: entry.doc,
-            inputs: entry.inputs.into_iter().map(|p| (p.name, p.ty)).collect(),
-            outputs: entry.outputs.into_iter().map(|p| (p.name, p.ty)).collect(),
+            inputs,
+            in_norm_tys,
+            outputs,
+            out_norm_tys,
             params: entry
                 .params
                 .into_iter()
@@ -1186,22 +1226,30 @@ fn append_runtime_kernels(session: &Session, out: &mut Vec<NodeSpawnSpec>) {
         }
         let m = kv.manifest();
         let doc = super::sync::extract_kernel_doc_summary(kv.source());
+        let mut inputs = Vec::with_capacity(m.inputs.len());
+        let mut in_norm_tys = Vec::with_capacity(m.inputs.len());
+        for (idx, p) in m.inputs.iter().enumerate() {
+            let (disp, norm) = format_manifest_port_type(kv, true, idx);
+            inputs.push((p.name.clone(), disp));
+            in_norm_tys.push(norm);
+        }
+        let mut outputs = Vec::with_capacity(m.outputs.len());
+        let mut out_norm_tys = Vec::with_capacity(m.outputs.len());
+        for (idx, p) in m.outputs.iter().enumerate() {
+            let (disp, norm) = format_manifest_port_type(kv, false, idx);
+            outputs.push((p.name.clone(), disp));
+            out_norm_tys.push(norm);
+        }
         out.push(NodeSpawnSpec {
             is_graph: false,
             id,
             package: None,
             use_stmt: None,
             doc,
-            inputs: m
-                .inputs
-                .iter()
-                .map(|p| (p.name.clone(), p.ty.to_string()))
-                .collect(),
-            outputs: m
-                .outputs
-                .iter()
-                .map(|p| (p.name.clone(), p.ty.to_string()))
-                .collect(),
+            inputs,
+            in_norm_tys,
+            outputs,
+            out_norm_tys,
             params: m
                 .params
                 .iter()

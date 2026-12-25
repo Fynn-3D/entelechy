@@ -9,7 +9,10 @@ use entelechy_graph::{Binding, ParamValue, Source};
 use entelechy_session::Session;
 use entelechy_stage::PreviewKind;
 
-use super::edit::{describe_domain_schema, normalize_field_type};
+use super::edit::{
+    describe_domain_schema, format_manifest_port_type, normalize_field_type,
+    structural_domain_schema_key,
+};
 use super::layout::{
     collect_node_graph_params, compute_positions, edge_phase, fnv1a_step, short_kernel_name,
     str_phase, subgraph_prefix,
@@ -165,17 +168,19 @@ impl GraphCanvas {
             raw.to_owned()
         };
 
-        // Pre-index live node output types so `out:*` and external inputs infer exact types.
-        let mut node_out_types: HashMap<(String, String), String> = HashMap::new();
-        let mut ext_inferred_types: HashMap<String, String> = HashMap::new();
+        // Pre-index live node output `(display_ty, structural_norm_ty)` so `out:*`
+        // and external inputs inherit exact structural compatibility keys.
+        let mut node_out_types: HashMap<(String, String), (String, String)> = HashMap::new();
+        let mut ext_inferred_types: HashMap<String, (String, String)> = HashMap::new();
         for n in &graph.nodes {
             let nid = n.id.to_string();
             if let Some(kv) = session.runtime().kernel(&n.kernel) {
                 let m = kv.manifest();
-                for out in &m.outputs {
-                    node_out_types.insert((nid.clone(), out.name.clone()), out.ty.to_string());
+                for (o_idx, out) in m.outputs.iter().enumerate() {
+                    let pair = format_manifest_port_type(&kv, false, o_idx);
+                    node_out_types.insert((nid.clone(), out.name.clone()), pair);
                 }
-                for inp in &m.inputs {
+                for (i_idx, inp) in m.inputs.iter().enumerate() {
                     if let Some(bind) = n.inputs.get(&inp.name) {
                         let src = match bind {
                             Binding::Now(s) => s,
@@ -184,7 +189,7 @@ impl GraphCanvas {
                         if let Source::External(ext) = src {
                             ext_inferred_types
                                 .entry(ext.clone())
-                                .or_insert_with(|| inp.ty.to_string());
+                                .or_insert_with(|| format_manifest_port_type(&kv, true, i_idx));
                         }
                     }
                 }
@@ -195,17 +200,19 @@ impl GraphCanvas {
         for ext in &graph.externals {
             let id = format!("in:{ext}");
             let phase = str_phase(&id);
-            let ext_ty = session
+            let (ext_ty, norm_ty) = session
                 .external(ext)
                 .and_then(|h| {
                     let host = session.runtime().host();
                     let dom = host.domain(h).ok()?;
                     let schema = host.schema(h).ok()?;
-                    Some(describe_domain_schema(dom, schema))
+                    Some((
+                        describe_domain_schema(dom, schema),
+                        structural_domain_schema_key(dom, schema),
+                    ))
                 })
                 .or_else(|| ext_inferred_types.get(ext).cloned())
-                .unwrap_or_else(|| "*".to_owned());
-            let norm_ty = normalize_field_type(&ext_ty);
+                .unwrap_or_else(|| ("*".to_owned(), "*".to_owned()));
             items_map.insert(
                 id.clone(),
                 GraphItem {
@@ -266,7 +273,7 @@ impl GraphCanvas {
                 // Inspect child nodes to surface `@tool` identity and clean boundary ports.
                 let mut tool_cat: Option<String> = None;
                 let mut is_tool_grp = false;
-                let mut tool_outputs: Vec<(String, String)> = Vec::new();
+                let mut tool_outputs: Vec<(String, String, String)> = Vec::new();
                 for n in &graph.nodes {
                     let nid = n.id.to_string();
                     if !nid.starts_with(&dot_pfx) {
@@ -279,10 +286,10 @@ impl GraphCanvas {
                             tool_cat = uim.tool_category;
                         }
                         if let Some(kv) = session.runtime().kernel(&n.kernel) {
-                            for o in &kv.manifest().outputs {
-                                let pair = (o.name.clone(), o.ty.to_string());
-                                if !tool_outputs.iter().any(|(n, _)| n == &pair.0) {
-                                    tool_outputs.push(pair);
+                            for (o_idx, o) in kv.manifest().outputs.iter().enumerate() {
+                                let (disp, norm) = format_manifest_port_type(&kv, false, o_idx);
+                                if !tool_outputs.iter().any(|(n, _, _)| n == &o.name) {
+                                    tool_outputs.push((o.name.clone(), disp, norm));
                                 }
                             }
                         }
@@ -293,9 +300,9 @@ impl GraphCanvas {
                 let mut in_ports: Vec<GraphPort> = Vec::new();
                 if let Some(decls) = subgraph_in_decls.get(pfx) {
                     for (pname, src_expr) in decls {
-                        let ty = infer_expr_type(src_expr, &node_out_types, &ext_inferred_types)
-                            .unwrap_or_else(|| "Image".to_owned());
-                        let norm_ty = normalize_field_type(&ty);
+                        let (ty, norm_ty) =
+                            infer_expr_type(src_expr, &node_out_types, &ext_inferred_types)
+                                .unwrap_or_else(|| ("Image".to_owned(), "grid<vec4>".to_owned()));
                         in_ports.push(GraphPort {
                             name: pname.clone(),
                             ty,
@@ -326,17 +333,17 @@ impl GraphCanvas {
                                 continue;
                             }
                             if seen_in.insert(port.clone()) {
-                                let ty = kv
+                                let (ty, norm_ty) = kv
                                     .as_ref()
                                     .and_then(|v| {
                                         v.manifest()
                                             .inputs
                                             .iter()
-                                            .find(|i| i.name == *port)
-                                            .map(|i| i.ty.to_string())
+                                            .enumerate()
+                                            .find(|(_, i)| i.name == *port)
+                                            .map(|(ii, _)| format_manifest_port_type(v, true, ii))
                                     })
-                                    .unwrap_or_else(|| "*".to_owned());
-                                let norm_ty = normalize_field_type(&ty);
+                                    .unwrap_or_else(|| ("*".to_owned(), "*".to_owned()));
                                 in_ports.push(GraphPort {
                                     name: port.clone(),
                                     ty,
@@ -354,9 +361,8 @@ impl GraphCanvas {
                 // Boundary output sockets (outgoing external wires + primary `@tool` outputs).
                 let mut out_ports: Vec<GraphPort> = Vec::new();
                 let mut seen_out = HashSet::new();
-                let mut add_out = |name: String, ty: String| {
+                let mut add_out = |name: String, ty: String, norm_ty: String| {
                     if seen_out.insert(name.clone()) {
-                        let norm_ty = normalize_field_type(&ty);
                         out_ports.push(GraphPort {
                             name,
                             ty,
@@ -383,11 +389,11 @@ impl GraphCanvas {
                             if let Source::Node { node, port } = src
                                 && node.to_string().starts_with(&dot_pfx)
                             {
-                                let ty = node_out_types
+                                let (ty, norm_ty) = node_out_types
                                     .get(&(node.to_string(), port.clone()))
                                     .cloned()
-                                    .unwrap_or_else(|| "*".to_owned());
-                                add_out(port.clone(), ty);
+                                    .unwrap_or_else(|| ("*".to_owned(), "*".to_owned()));
+                                add_out(port.clone(), ty, norm_ty);
                             }
                         }
                     }
@@ -396,15 +402,15 @@ impl GraphCanvas {
                     if let Source::Node { node, port } = src
                         && node.to_string().starts_with(&dot_pfx)
                     {
-                        let ty = node_out_types
+                        let (ty, norm_ty) = node_out_types
                             .get(&(node.to_string(), port.clone()))
                             .cloned()
-                            .unwrap_or_else(|| "*".to_owned());
-                        add_out(port.clone(), ty);
+                            .unwrap_or_else(|| ("*".to_owned(), "*".to_owned()));
+                        add_out(port.clone(), ty, norm_ty);
                     }
                 }
-                for (name, ty) in tool_outputs {
-                    add_out(name, ty);
+                for (name, ty, norm_ty) in tool_outputs {
+                    add_out(name, ty, norm_ty);
                 }
 
                 let is_image = out_ports.iter().any(|p| p.norm_ty == "grid<vec4>");
@@ -460,7 +466,7 @@ impl GraphCanvas {
 
             if let Some(kv) = session.runtime().kernel(&n.kernel) {
                 let m = kv.manifest();
-                for inp in &m.inputs {
+                for (i_idx, inp) in m.inputs.iter().enumerate() {
                     seen_in.insert(inp.name.clone());
                     let bind = n.inputs.get(&inp.name);
                     let (bound, is_state, source_label) = match bind {
@@ -470,8 +476,7 @@ impl GraphCanvas {
                         }
                         None => (false, false, None),
                     };
-                    let ty = inp.ty.to_string();
-                    let norm_ty = normalize_field_type(&ty);
+                    let (ty, norm_ty) = format_manifest_port_type(&kv, true, i_idx);
                     in_ports.push(GraphPort {
                         name: inp.name.clone(),
                         ty,
@@ -482,9 +487,8 @@ impl GraphCanvas {
                         source_label,
                     });
                 }
-                for out in &m.outputs {
-                    let ty = out.ty.to_string();
-                    let norm_ty = normalize_field_type(&ty);
+                for (o_idx, out) in m.outputs.iter().enumerate() {
+                    let (ty, norm_ty) = format_manifest_port_type(&kv, false, o_idx);
                     out_ports.push(GraphPort {
                         name: out.name.clone(),
                         ty,
@@ -543,18 +547,17 @@ impl GraphCanvas {
         for (out_name, src) in &graph.outputs {
             let id = format!("out:{out_name}");
             let phase = str_phase(&id);
-            let out_ty = match src {
+            let (out_ty, norm_ty) = match src {
                 Source::Node { node, port } => node_out_types
                     .get(&(node.to_string(), port.clone()))
                     .cloned()
-                    .unwrap_or_else(|| "*".to_owned()),
+                    .unwrap_or_else(|| ("*".to_owned(), "*".to_owned())),
                 Source::External(ext) => items_map
                     .get(&format!("in:{ext}"))
                     .and_then(|it| it.out_ports.first())
-                    .map(|p| p.ty.clone())
-                    .unwrap_or_else(|| "*".to_owned()),
+                    .map(|p| (p.ty.clone(), p.norm_ty.clone()))
+                    .unwrap_or_else(|| ("*".to_owned(), "*".to_owned())),
             };
-            let norm_ty = normalize_field_type(&out_ty);
             items_map.insert(
                 id.clone(),
                 GraphItem {
@@ -597,15 +600,16 @@ impl GraphCanvas {
             let in_ports = draft
                 .in_ports
                 .iter()
-                .map(|(name, ty)| {
+                .enumerate()
+                .map(|(idx, (name, ty))| {
                     let b = draft.bound_inputs.get(name);
                     GraphPort {
                         name: name.clone(),
                         ty: ty.clone(),
-                        norm_ty: normalize_field_type(ty),
+                        norm_ty: draft.in_norm_ty(idx),
                         direction: PortDirection::Input,
                         bound: b.is_some(),
-                        is_state: false,
+                        is_state: b.is_some_and(|x| x.is_state),
                         source_label: b.map(|x| x.src_expr.clone()),
                     }
                 })
@@ -613,10 +617,11 @@ impl GraphCanvas {
             let out_ports = draft
                 .out_ports
                 .iter()
-                .map(|(name, ty)| GraphPort {
+                .enumerate()
+                .map(|(idx, (name, ty))| GraphPort {
                     name: name.clone(),
                     ty: ty.clone(),
-                    norm_ty: normalize_field_type(ty),
+                    norm_ty: draft.out_norm_ty(idx),
                     direction: PortDirection::Output,
                     bound: true,
                     is_state: false,
@@ -772,7 +777,7 @@ impl GraphCanvas {
                     bind.src_port.clone(),
                     draft.id.clone(),
                     to_port.clone(),
-                    false,
+                    bind.is_state,
                     true,
                 );
             }
@@ -1096,8 +1101,9 @@ impl GraphCanvas {
                             }
                         }
                     }
-                    for o in &manifest.outputs {
-                        outputs.push(format!("{}: {}", o.name, o.ty));
+                    for (o_idx, o) in manifest.outputs.iter().enumerate() {
+                        let (disp, _) = format_manifest_port_type(kv, false, o_idx);
+                        outputs.push(format!("{}: {disp}", o.name));
                     }
                 }
                 // Preserve any literal override whose parameter wasn't listed in manifest.
@@ -1512,12 +1518,13 @@ fn extract_subgraph_wire_inputs(scene_text: &str, node_name: &str) -> Vec<(Strin
     out
 }
 
-/// Infers a Field display type for an `.esn` source expression (`node.port` or `ext`).
+/// Infers a Field `(display_type, structural_norm_key)` for an `.esn` source
+/// expression (`node.port` or `ext`).
 fn infer_expr_type(
     src_expr: &str,
-    node_out_types: &HashMap<(String, String), String>,
-    ext_inferred_types: &HashMap<String, String>,
-) -> Option<String> {
+    node_out_types: &HashMap<(String, String), (String, String)>,
+    ext_inferred_types: &HashMap<String, (String, String)>,
+) -> Option<(String, String)> {
     if let Some((n, p)) = src_expr.split_once('.') {
         if let Some(ty) = node_out_types.get(&(n.to_owned(), p.to_owned())) {
             return Some(ty.clone());

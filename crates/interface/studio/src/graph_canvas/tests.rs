@@ -1847,3 +1847,201 @@ fn loop_wire_drag_upgrades_initialized_input_to_temporal_state_feedback() {
         GraphEditOutcome::Committed { .. }
     ));
 }
+
+#[cfg(feature = "documents")]
+#[test]
+fn structural_struct_ports_snap_across_live_and_draft_and_draft_self_loop_promotes() {
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use entelechy_session::Store;
+    let store = Arc::new(entelechy_session::Memory::default());
+    let root = PathBuf::from("/virtual/struct_wiring_test/scene.esn");
+    store
+        .write(
+            Path::new("/virtual/struct_wiring_test/tools.ent"),
+            b"struct ToolSlot { kind: Int; icon: Int; size: Int; flags: Int; }
+@domain(1)
+kernel tool.brush@1 {
+    requires { field.write; }
+    output result: Rows<ToolSlot>;
+    compute { return ToolSlot { kind: 0, icon: 0, size: 0, flags: 0 }; }
+}
+@domain(\"count(a) + count(b)\")
+kernel tool.merge@1 {
+    requires { field.read; field.write; }
+    input a: Rows<ToolSlot>;
+    input b: Rows<ToolSlot>;
+    output result: Rows<ToolSlot>;
+    compute { return if element() < count(a) { at(a, element()) } else { at(b, element() - count(a)) }; }
+}
+",
+        )
+        .unwrap();
+    store
+        .write(
+            Path::new("/virtual/struct_wiring_test/paint.ent"),
+            b"struct PaintToolSlot { kind: Int; icon: Int; size: Int; flags: Int; }
+kernel solid.bg@1 {
+    requires { field.write; }
+    output result: Image;
+    compute { return vec4(0.1, 0.2, 0.3, 1.0); }
+}
+kernel pixel.paint@1 {
+    requires { field.read; field.write; }
+    input bg: Image;
+    input prev: Image;
+    input tools: Rows<PaintToolSlot>;
+    output result: Image;
+    output strokes: Image;
+    compute {
+        let s = sample(prev);
+        let b = sample(bg);
+        let k = float(at(tools, 0).kind) * 0.01;
+        return { result: vec4(b.rgb + vec3(k, k, k), 1.0), strokes: s };
+    }
+}
+",
+        )
+        .unwrap();
+    store
+        .write(
+            &root,
+            b"use \"tools.ent\";
+use \"paint.ent\";
+
+node bg: solid.bg@1 {
+    domain = vec2(8, 8);
+}
+
+node brush: tool.brush@1 {
+    domain = 1;
+}
+
+output picture <- bg.result;
+",
+        )
+        .unwrap();
+
+    let built = Session::build(
+        "cpu",
+        entelechy_session::Limits::default(),
+        entelechy_session::Wait::blocking(),
+    )
+    .unwrap();
+    let mut session = Session::open_in(store, &root, None, built.runtime);
+    let events = session.sync();
+    assert!(
+        session.graph().is_some(),
+        "struct wiring scene failed: {:?} ({events:?})",
+        session.why_no_scene()
+    );
+    let mut canvas = GraphCanvas::default();
+    canvas.set_mode(GraphLayoutMode::Flow);
+    let mut panel = hud::Panel {
+        width: 640,
+        height: 360,
+        pixels: vec![0xFF00_0000; 640 * 360],
+        centered: false,
+        origin: Some((0, 0)),
+    };
+    canvas.sync_layout(&session);
+
+    // 1. Live `brush.result` must display real struct name `Rows<ToolSlot>` (not `Rows<S0>`)
+    //    and carry canonical structural key `rows<int,int,int,int>`.
+    let brush_item = canvas
+        .items()
+        .iter()
+        .find(|i| i.id == "brush")
+        .expect("brush item");
+    assert_eq!(brush_item.out_ports[0].ty, "Rows<ToolSlot>");
+    assert_eq!(brush_item.out_ports[0].norm_ty, "rows<int,int,int,int>");
+
+    // 2. Spawn `pixel.paint@1` (which uses a DIFFERENT struct name `PaintToolSlot`!) via picker
+    //    and wire: `bg.result -> paint.bg`, `brush.result -> paint.tools`, AND self-loop
+    //    `paint.strokes -> paint.prev` directly on the DraftNode!
+    canvas.open_picker(&session, 120, 80, (120.0, 40.0), None);
+    canvas.picker_mut().unwrap().insert_text("paint");
+    let (spec, pos, ctx) = canvas
+        .picker()
+        .unwrap()
+        .take_selected()
+        .expect("paint spec in picker");
+    assert_eq!(spec.id, "pixel.paint@1");
+    canvas.close_picker();
+    let placed = canvas.add_catalog_node(&mut session, spec, pos, ctx);
+    assert!(matches!(placed, GraphEditOutcome::DraftUpdated { .. }));
+
+    canvas.render_into(
+        &mut panel,
+        &session,
+        0,
+        0,
+        640,
+        360,
+        1,
+        None,
+        &[],
+        0.5,
+        InspectorTheme::Soul,
+    );
+
+    // Magnetic snap from live `brush.result` (`Rows<ToolSlot>`) to draft `paint.tools` (`Rows<PaintToolSlot>`).
+    let brush_out = canvas
+        .local_port_hits()
+        .iter()
+        .find(|p| {
+            p.node_id == "brush" && p.port == "result" && p.direction == PortDirection::Output
+        })
+        .cloned()
+        .expect("brush.result socket");
+    let paint_tools_in = canvas
+        .local_port_hits()
+        .iter()
+        .find(|p| p.node_id == "paint" && p.port == "tools" && p.direction == PortDirection::Input)
+        .cloned()
+        .expect("paint.tools draft socket");
+    canvas.begin_wire_drag(brush_out);
+    canvas.update_wire_drag(
+        f64::from(paint_tools_in.cx),
+        f64::from(paint_tools_in.cy),
+        1,
+    );
+    assert_eq!(
+        canvas
+            .wire_drag()
+            .and_then(|d| d.snap_target.as_ref())
+            .map(|t| (t.node_id.as_str(), t.port.as_str())),
+        Some(("paint", "tools")),
+        "structurally identical Rows<ToolSlot> must snap onto draft Rows<PaintToolSlot>"
+    );
+    canvas.cancel_wire_drag();
+
+    // Wire `brush.result -> paint.tools`, `paint.strokes -> paint.prev` (draft self-loop!), then `bg.result -> paint.bg` -> promotes atomically!
+    let w1 = canvas.connect_ports(&mut session, "brush", "result", "paint", "tools");
+    assert!(
+        matches!(w1, GraphEditOutcome::DraftUpdated { .. }),
+        "wiring cross-name struct port must succeed: {w1:?}"
+    );
+    let w2 = canvas.connect_ports(&mut session, "paint", "strokes", "paint", "prev");
+    assert!(
+        matches!(w2, GraphEditOutcome::DraftUpdated { .. }),
+        "draft self-loop must stage cleanly: {w2:?}"
+    );
+    let w3 = canvas.connect_ports(&mut session, "bg", "result", "paint", "bg");
+    assert!(
+        matches!(w3, GraphEditOutcome::Committed { .. }),
+        "binding final bg input must promote draft with `<~` self-loop: {w3:?}"
+    );
+    let txt = session.scene_text().unwrap();
+    assert!(
+        txt.contains("prev <~ paint.strokes from bg.result;"),
+        "expected promoted `<~` self-loop with `from bg.result`, got:\n{txt}"
+    );
+    assert!(
+        session
+            .evaluate(&entelechy_kernel::Context::default())
+            .is_ok(),
+        "promoted structurally-wired paint scene must evaluate cleanly"
+    );
+}

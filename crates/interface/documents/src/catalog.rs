@@ -40,6 +40,9 @@ pub struct PortEntry {
     pub name: String,
     /// Declared Field type as written (e.g. `Image`, `Rows<Vec3>`).
     pub ty: String,
+    /// Canonical structural Field layout key (`grid<vec4>`, `rows<int,int,int,int>`, ...),
+    /// allowing structurally identical structs across `.ent` files to match cleanly.
+    pub structural: Option<String>,
     /// Leading `///` doc comment, if any.
     pub doc: Option<String>,
 }
@@ -402,6 +405,7 @@ fn index_kernel_file(
             .iter()
             .map(|p| PortEntry {
                 name: p.name.value.clone(),
+                structural: resolve_port_structural(&p.ty.value, &document.structs),
                 ty: p.ty.value.clone(),
                 doc: port_docs
                     .get(p.name.value.as_str())
@@ -429,6 +433,7 @@ fn index_kernel_file(
             .iter()
             .map(|p| PortEntry {
                 name: p.name.value.clone(),
+                structural: resolve_port_structural(&p.ty.value, &document.structs),
                 ty: p.ty.value.clone(),
                 doc: port_docs
                     .get(p.name.value.as_str())
@@ -489,6 +494,7 @@ fn index_graph_file(
         .iter()
         .map(|p| PortEntry {
             name: p.name.value.clone(),
+            structural: resolve_port_structural(&p.ty.value, &document.structs),
             ty: p.ty.value.clone(),
             doc: None,
         })
@@ -512,6 +518,7 @@ fn index_graph_file(
         .iter()
         .map(|(name, _)| PortEntry {
             name: name.value.clone(),
+            structural: None,
             ty: "Field".to_owned(),
             doc: None,
         })
@@ -565,6 +572,124 @@ fn top_doc(text: &str) -> Option<String> {
     }
     let joined = lines.join("\n").trim().to_owned();
     (!joined.is_empty()).then_some(joined)
+}
+
+/// Resolves a `.ent`/`.esn` declared port type string against file-local struct
+/// declarations into a canonical structural layout key (`grid<vec4>`,
+/// `rows<int,int,int,int>`, etc.) matching Entelechy IR's flattened `Schema`.
+fn resolve_port_structural(ty: &str, structs: &[entelechy_language::StructDecl]) -> Option<String> {
+    let trimmed = ty.trim();
+    if trimmed.eq_ignore_ascii_case("image") {
+        return Some("grid<vec4>".to_owned());
+    }
+    let open = trimmed.find('<')?;
+    let close = trimmed.rfind('>')?;
+    if close <= open {
+        return None;
+    }
+    let shape = trimmed[..open].trim().to_ascii_lowercase();
+    if !matches!(shape.as_str(), "grid" | "rows" | "volume") {
+        return None;
+    }
+    let inner = trimmed[open + 1..close].trim();
+    let (elem_raw, enc_suffix) = match inner.find(" as ") {
+        Some(idx) => {
+            let enc: String = inner[idx + 4..]
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect::<String>()
+                .to_ascii_lowercase();
+            (inner[..idx].trim(), Some(enc))
+        }
+        None => (inner, None),
+    };
+    let mut scalars = Vec::new();
+    flatten_ast_type(elem_raw, structs, 0, &mut scalars)?;
+    Some(format_canonical_structural_key(
+        &shape,
+        &scalars,
+        enc_suffix.as_deref(),
+    ))
+}
+
+fn flatten_ast_type(
+    ty: &str,
+    structs: &[entelechy_language::StructDecl],
+    depth: usize,
+    out: &mut Vec<&'static str>,
+) -> Option<()> {
+    if depth > 16 || out.len() > 256 {
+        return None;
+    }
+    let t = ty.trim();
+    if let Some(inner) = t.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+        && let Some((elem, cnt_raw)) = inner.rsplit_once(';')
+    {
+        let cnt: usize = cnt_raw.trim().parse().ok()?;
+        if cnt == 0 || cnt > 256 {
+            return None;
+        }
+        for _ in 0..cnt {
+            flatten_ast_type(elem, structs, depth + 1, out)?;
+        }
+        return Some(());
+    }
+    match t {
+        "Float" => out.push("float"),
+        "Int" => out.push("int"),
+        "Bool" => out.push("bool"),
+        "Double" => {
+            out.push("double");
+            out.push("double");
+        }
+        "Long" => {
+            out.push("long");
+            out.push("long");
+        }
+        "Vec2" => out.extend(["float"; 2]),
+        "Vec3" => out.extend(["float"; 3]),
+        "Vec4" => out.extend(["float"; 4]),
+        "IVec2" => out.extend(["int"; 2]),
+        "IVec3" => out.extend(["int"; 3]),
+        "IVec4" => out.extend(["int"; 4]),
+        "DVec2" => out.extend(["double"; 4]),
+        "DVec3" => out.extend(["double"; 6]),
+        "DVec4" => out.extend(["double"; 8]),
+        "Mat2" => out.extend(["float"; 4]),
+        "Mat3" => out.extend(["float"; 9]),
+        "Mat4" => out.extend(["float"; 16]),
+        other => {
+            let def = structs.iter().find(|s| s.name.value == other)?;
+            for (_, fty) in &def.fields {
+                flatten_ast_type(&fty.value, structs, depth + 1, out)?;
+            }
+        }
+    }
+    Some(())
+}
+
+fn format_canonical_structural_key(
+    shape: &str,
+    scalars: &[&str],
+    enc_suffix: Option<&str>,
+) -> String {
+    let elem = match scalars {
+        ["float"] => "float".to_owned(),
+        ["float", "float"] => "vec2".to_owned(),
+        ["float", "float", "float"] => "vec3".to_owned(),
+        ["float", "float", "float", "float"] => "vec4".to_owned(),
+        ["int"] => "int".to_owned(),
+        ["int", "int"] => "ivec2".to_owned(),
+        ["int", "int", "int"] => "ivec3".to_owned(),
+        ["bool"] => "bool".to_owned(),
+        ["double", "double"] => "double".to_owned(),
+        ["long", "long"] => "long".to_owned(),
+        _ => scalars.join(","),
+    };
+    match enc_suffix {
+        Some(enc) if !enc.is_empty() => format!("{shape}<{elem}as{enc}>"),
+        _ => format!("{shape}<{elem}>"),
+    }
 }
 
 fn normalize_type(ty: &str) -> String {
@@ -790,5 +915,38 @@ mod tests {
         assert_eq!(by_query.entries.len(), 1);
         assert_eq!(by_query.entries[0].kind, CatalogKind::Graph);
         assert_eq!(by_query.entries[0].id, "demo.entpkg/graphs/bloom.esn");
+    }
+
+    #[test]
+    fn resolves_structural_keys_for_distinct_struct_names() {
+        let mem = Memory::default();
+        mem.put(
+            Path::new("tools.ent"),
+            b"struct ToolSlot { kind: Int; icon: Int; size: Int; flags: Int; }\nkernel tool.brush@1 {\n    requires { field.write; }\n    output result: Rows<ToolSlot>;\n    compute { return ToolSlot { kind: 0, icon: 0, size: 0, flags: 0 }; }\n}\n".to_vec(),
+        );
+        mem.put(
+            Path::new("paint.ent"),
+            b"struct PaintToolSlot { kind: Int; icon: Int; size: Int; flags: Int; }\nkernel pixel.paint@1 {\n    requires { field.read; field.write; }\n    input bg: Image;\n    input tools: Rows<PaintToolSlot>;\n    output result: Image;\n    compute { return sample(bg); }\n}\n".to_vec(),
+        );
+        let res = query(&mem, Some(Path::new("")), &CatalogQuery::default());
+        let brush = res
+            .entries
+            .iter()
+            .find(|e| e.id == "tool.brush@1")
+            .expect("tool.brush@1");
+        let paint = res
+            .entries
+            .iter()
+            .find(|e| e.id == "pixel.paint@1")
+            .expect("pixel.paint@1");
+        assert_eq!(
+            brush.outputs[0].structural.as_deref(),
+            Some("rows<int,int,int,int>")
+        );
+        assert_eq!(
+            paint.inputs[1].structural.as_deref(),
+            Some("rows<int,int,int,int>")
+        );
+        assert_eq!(paint.inputs[0].structural.as_deref(), Some("grid<vec4>"));
     }
 }

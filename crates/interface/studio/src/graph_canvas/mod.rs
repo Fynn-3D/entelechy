@@ -1269,7 +1269,7 @@ impl GraphCanvas {
         let (cx, cy) = self.panel_to_canvas(lx, ly)?;
         let fx = cx as f32;
         let fy = cy as f32;
-        let base_r = if self.touch_mode { 18.0 } else { 8.5 };
+        let base_r = if self.touch_mode { 18.0 } else { 9.5 };
         let max_r = (base_r * scale.max(1) as f32).max(base_r);
         let max_d2 = max_r * max_r;
         let mut best: Option<(f32, &GraphPortHit)> = None;
@@ -1392,9 +1392,9 @@ impl GraphCanvas {
         let snap_mult = if self.touch_mode {
             24.0
         } else if matches!(self.mode, GraphLayoutMode::Nebula | GraphLayoutMode::Ring) {
-            17.0
+            18.0
         } else {
-            14.0
+            16.0
         };
         let snap_r = (snap_mult * scale.max(1) as f32).max(snap_mult);
         let snap_d2 = snap_r * snap_r;
@@ -1412,16 +1412,18 @@ impl GraphCanvas {
                 continue;
             }
             if p.node_id == drag.anchor_node {
-                // Allow self-loop magnetic snap on committed live nodes to form
-                // `<~` temporal state feedback loops (e.g. `paint.result -> paint.prev`).
-                let can_self_loop = !drag.anchor_is_draft
-                    && !p.is_draft
-                    && (p.direction != PortDirection::Input || p.bound);
+                // Allow self-loop magnetic snap on both committed live nodes and
+                // draft nodes to form `<~` temporal state feedback loops
+                // (e.g. `paint.strokes -> paint.prev`).
+                let can_self_loop = (drag.anchor_is_draft && p.is_draft)
+                    || (!drag.anchor_is_draft
+                        && !p.is_draft
+                        && (p.direction != PortDirection::Input || p.bound));
                 if !can_self_loop {
                     continue;
                 }
             }
-            if !field_types_compatible(&drag.anchor_ty, &p.ty) {
+            if !field_types_compatible(&drag.anchor_norm_ty, &p.norm_ty) {
                 continue;
             }
             let dx = cx - p.cx;
