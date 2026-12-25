@@ -813,6 +813,8 @@ impl GraphCanvas {
                 outputs,
                 child_nodes: Vec::new(),
                 is_state_holder: false,
+                reads_input: false,
+                state_ports: Vec::new(),
             });
         }
 
@@ -846,6 +848,12 @@ impl GraphCanvas {
                     .as_ref()
                     .and_then(|v| extract_kernel_doc_summary(v.source()));
                 let generation = kv.as_ref().map(|v| v.generation().0);
+                let reads_input = kv.as_ref().is_some_and(|v| {
+                    v.manifest()
+                        .requires
+                        .iter()
+                        .any(|c| c.name() == "input.read")
+                });
                 let mut outputs = Vec::new();
                 if let Some(kv) = &kv {
                     let manifest = kv.manifest();
@@ -900,12 +908,19 @@ impl GraphCanvas {
                 }
                 let _ = seen_kparams;
 
+                let mut state_ports: Vec<(String, String)> = Vec::new();
                 let inputs: Vec<(String, String, bool)> = node
                     .inputs
                     .iter()
                     .map(|(port, bind)| match bind {
                         Binding::Now(src) => (port.clone(), src.to_string(), false),
                         Binding::Previous { source, .. } => {
+                            if let Source::Node { node: sn, port: sp } = source {
+                                let pair = (sn.to_string(), sp.clone());
+                                if !state_ports.contains(&pair) {
+                                    state_ports.push(pair);
+                                }
+                            }
                             (port.clone(), source.to_string(), true)
                         }
                     })
@@ -931,6 +946,8 @@ impl GraphCanvas {
                     outputs,
                     child_nodes: Vec::new(),
                     is_state_holder: item.has_memory,
+                    reads_input,
+                    state_ports,
                 })
             }
             GraphNodeKind::Subgraph => {
@@ -971,6 +988,8 @@ impl GraphCanvas {
                     outputs: Vec::new(),
                     child_nodes: children,
                     is_state_holder: item.has_memory,
+                    reads_input: false,
+                    state_ports: Vec::new(),
                 })
             }
             GraphNodeKind::Input | GraphNodeKind::Output => {
@@ -1002,6 +1021,8 @@ impl GraphCanvas {
                     outputs: Vec::new(),
                     child_nodes: Vec::new(),
                     is_state_holder: false,
+                    reads_input: false,
+                    state_ports: Vec::new(),
                 })
             }
             GraphNodeKind::Draft => unreachable!("handled above"),

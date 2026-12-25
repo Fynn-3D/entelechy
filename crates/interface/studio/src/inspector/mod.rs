@@ -22,6 +22,7 @@ mod render;
 mod session_tab;
 #[cfg(test)]
 mod tests;
+mod tool_tab;
 mod types;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -1156,6 +1157,7 @@ impl Inspector {
         };
         let pane = match self.graph_pane_mode {
             GraphPaneMode::Params => "params",
+            GraphPaneMode::Tool => "tool",
             GraphPaneMode::Kernel => "kernel",
         };
         let mut out = format!(
@@ -1334,6 +1336,8 @@ impl Inspector {
                 "graph_pane" => {
                     self.graph_pane_mode = if v.eq_ignore_ascii_case("kernel") {
                         GraphPaneMode::Kernel
+                    } else if v.eq_ignore_ascii_case("tool") {
+                        GraphPaneMode::Tool
                     } else {
                         GraphPaneMode::Params
                     };

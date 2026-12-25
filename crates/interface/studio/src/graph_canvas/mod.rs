@@ -266,6 +266,20 @@ pub struct GraphNodeDetail {
     pub child_nodes: Vec<String>,
     /// Whether this node participates in a `<~` committed state loop.
     pub is_state_holder: bool,
+    /// True when the node's Kernel declares `input.read` (interactive viewport tool).
+    pub reads_input: bool,
+    /// Committed `<~` state producer `(node_id, port_name)` pairs feeding this node
+    /// (targeted by one-click `[reset state]` inside the `TOOL` pane).
+    pub state_ports: Vec<(String, String)>,
+}
+
+impl GraphNodeDetail {
+    /// Returns `true` when this node exposes interactive tool or stateful
+    /// workbench capabilities (`requires input.read` or `<~` state feedback),
+    /// unlocking the optional `[PARAMS | TOOL | KERNEL]` pane.
+    pub fn is_tool_node(&self) -> bool {
+        self.kind == GraphNodeKind::Node && (self.reads_input || !self.state_ports.is_empty())
+    }
 }
 
 /// One laid-out visible node/star in world coordinates.
@@ -1377,8 +1391,18 @@ impl GraphCanvas {
         };
         let mut best: Option<(f32, GraphPortHit)> = None;
         for p in &self.static_cache.local_port_hits {
-            if p.direction != wanted_dir || p.node_id == drag.anchor_node {
+            if p.direction != wanted_dir {
                 continue;
+            }
+            if p.node_id == drag.anchor_node {
+                // Allow self-loop magnetic snap on committed live nodes to form
+                // `<~` temporal state feedback loops (e.g. `paint.result -> paint.prev`).
+                let can_self_loop = !drag.anchor_is_draft
+                    && !p.is_draft
+                    && (p.direction != PortDirection::Input || p.bound);
+                if !can_self_loop {
+                    continue;
+                }
             }
             if !field_types_compatible(&drag.anchor_ty, &p.ty) {
                 continue;

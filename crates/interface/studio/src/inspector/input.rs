@@ -1381,6 +1381,67 @@ impl Inspector {
                 }
                 InspectorAction::Consumed
             }
+            HitTarget::ParamStepInt { name, delta } => {
+                let next = match current_param_value(session, &name) {
+                    Some(Value::Int(i)) => Some(Value::Int(i.saturating_add(delta))),
+                    Some(Value::Long(l)) => Some(Value::Long(l.saturating_add(i64::from(delta)))),
+                    _ => None,
+                };
+                if let Some(val) = next
+                    && session.set_param(&name, val.clone()).is_ok()
+                {
+                    self.bump();
+                    InspectorAction::ParamChanged { name, value: val }
+                } else {
+                    InspectorAction::Consumed
+                }
+            }
+            HitTarget::ParamSetColor { name, rgb } => {
+                let r = (f32::from(rgb[0]) / 255.0 * 1000.0).round() / 1000.0;
+                let g = (f32::from(rgb[1]) / 255.0 * 1000.0).round() / 1000.0;
+                let b = (f32::from(rgb[2]) / 255.0 * 1000.0).round() / 1000.0;
+                let next = match current_param_value(session, &name) {
+                    Some(Value::Vec4(v)) => Some(Value::Vec4([r, g, b, v[3]])),
+                    Some(Value::Vec3(_)) => Some(Value::Vec3([r, g, b])),
+                    _ => None,
+                };
+                if let Some(val) = next
+                    && session.set_param(&name, val.clone()).is_ok()
+                {
+                    self.bump();
+                    InspectorAction::ParamChanged { name, value: val }
+                } else {
+                    InspectorAction::Consumed
+                }
+            }
+            HitTarget::NodeResetState { node, ports } => {
+                #[cfg(feature = "documents")]
+                let reset_ok = {
+                    let mut ok = 0usize;
+                    for (src_node, src_port) in &ports {
+                        if session
+                            .reset_port(&entelechy_graph::NodeId::from(src_node.as_str()), src_port)
+                            .is_ok()
+                        {
+                            ok += 1;
+                        }
+                    }
+                    ok
+                };
+                #[cfg(not(feature = "documents"))]
+                let reset_ok = {
+                    let _ = &ports;
+                    0usize
+                };
+                if reset_ok == 0 {
+                    session.reset_state();
+                }
+                self.bump();
+                InspectorAction::GraphEdited {
+                    summary: format!("reset state of `{node}`"),
+                    committed: false,
+                }
+            }
             HitTarget::NodeParamToggleBool { node, name } => {
                 let next = match current_node_param_value(session, &node, &name) {
                     Some(Value::Bool(b)) => Value::Bool(!b),
@@ -1390,6 +1451,39 @@ impl Inspector {
                     .graph
                     .set_node_literal_param(session, &node, &name, next);
                 self.finish_graph_edit(out)
+            }
+            HitTarget::NodeParamStepInt { node, name, delta } => {
+                let next = match current_node_param_value(session, &node, &name) {
+                    Some(Value::Int(i)) => Some(Value::Int(i.saturating_add(delta))),
+                    Some(Value::Long(l)) => Some(Value::Long(l.saturating_add(i64::from(delta)))),
+                    _ => None,
+                };
+                if let Some(val) = next {
+                    let out = self
+                        .graph
+                        .set_node_literal_param(session, &node, &name, val);
+                    self.finish_graph_edit(out)
+                } else {
+                    InspectorAction::Consumed
+                }
+            }
+            HitTarget::NodeParamSetColor { node, name, rgb } => {
+                let r = (f32::from(rgb[0]) / 255.0 * 1000.0).round() / 1000.0;
+                let g = (f32::from(rgb[1]) / 255.0 * 1000.0).round() / 1000.0;
+                let b = (f32::from(rgb[2]) / 255.0 * 1000.0).round() / 1000.0;
+                let next = match current_node_param_value(session, &node, &name) {
+                    Some(Value::Vec4(v)) => Some(Value::Vec4([r, g, b, v[3]])),
+                    Some(Value::Vec3(_)) => Some(Value::Vec3([r, g, b])),
+                    _ => None,
+                };
+                if let Some(val) = next {
+                    let out = self
+                        .graph
+                        .set_node_literal_param(session, &node, &name, val);
+                    self.finish_graph_edit(out)
+                } else {
+                    InspectorAction::Consumed
+                }
             }
             HitTarget::NodeParamReset { node, name } => {
                 let out = self.graph.reset_node_literal_param(session, &node, &name);

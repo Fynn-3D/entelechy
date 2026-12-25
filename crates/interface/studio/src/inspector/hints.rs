@@ -487,6 +487,10 @@ impl Inspector {
                 GraphPaneMode::Params => {
                     FooterHint::active("PARAMS", "edit live scene & node parameters in real time")
                 }
+                GraphPaneMode::Tool => FooterHint::active(
+                    "TOOL",
+                    "interactive tool workbench: toggles, swatches, steppers & state reset · :graph tool",
+                ),
                 GraphPaneMode::Kernel => FooterHint::active(
                     "KERNEL",
                     "inspect selected node's live .ent law source · :graph kernel",
@@ -576,6 +580,21 @@ impl Inspector {
                     "drag L/R to scrub (Shift = fine) · click to type value",
                 )
             }
+            HitTarget::ParamStepInt { name, delta } => FooterHint::active(
+                if *delta < 0 { "STEP -" } else { "STEP +" },
+                format!("step scene param `{name}` by {delta:+}"),
+            ),
+            HitTarget::ParamSetColor { name, rgb } => FooterHint::active(
+                "SWATCH",
+                format!(
+                    "set scene color `{name}` to #{:02x}{:02x}{:02x}",
+                    rgb[0], rgb[1], rgb[2]
+                ),
+            ),
+            HitTarget::NodeResetState { node, .. } => FooterHint::active(
+                "RESET STATE",
+                format!("clear committed `<~` state of `{node}` (restarts from `from`)"),
+            ),
             HitTarget::NodeParamToggleBool { node, name } => FooterHint::active(
                 format!(
                     "{}.{}",
@@ -583,6 +602,17 @@ impl Inspector {
                     name.to_ascii_uppercase()
                 ),
                 "click to toggle node literal boolean in .esn (Ctrl+Z undo)",
+            ),
+            HitTarget::NodeParamStepInt { node, name, delta } => FooterHint::active(
+                if *delta < 0 { "STEP -" } else { "STEP +" },
+                format!("step `{node}.{name}` by {delta:+} directly in .esn"),
+            ),
+            HitTarget::NodeParamSetColor { node, name, rgb } => FooterHint::active(
+                "SWATCH",
+                format!(
+                    "set `{node}.{name}` to #{:02x}{:02x}{:02x} directly in .esn",
+                    rgb[0], rgb[1], rgb[2]
+                ),
             ),
             HitTarget::NodeParamReset { node, name } => FooterHint::active(
                 "RESET LAW",

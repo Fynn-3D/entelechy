@@ -89,12 +89,15 @@ pub enum InspectorTab {
     Session,
 }
 
-/// Contextual right-pane mode inside the `GRAPH` tab (`[params | kernel]`).
+/// Contextual right-pane mode inside the `GRAPH` tab (`[params | tool | kernel]`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum GraphPaneMode {
     /// Houdini-style live parameter scrubbers, vector chips, and color swatches.
     #[default]
     Params,
+    /// ABI-driven interactive tool workbench shown for nodes declaring `input.read`
+    /// or `<~` state feedback (live state reset, big tool toggles, color swatches, steppers).
+    Tool,
     /// Read-only Kernel `.ent` source X-Ray (line numbers, IrHash, capabilities).
     Kernel,
 }
@@ -452,9 +455,31 @@ pub(super) enum HitTarget {
         name: String,
         component: Option<usize>,
     },
+    ParamStepInt {
+        name: String,
+        delta: i32,
+    },
+    ParamSetColor {
+        name: String,
+        rgb: [u8; 3],
+    },
+    NodeResetState {
+        node: String,
+        ports: Vec<(String, String)>,
+    },
     NodeParamToggleBool {
         node: String,
         name: String,
+    },
+    NodeParamStepInt {
+        node: String,
+        name: String,
+        delta: i32,
+    },
+    NodeParamSetColor {
+        node: String,
+        name: String,
+        rgb: [u8; 3],
     },
     NodeParamReset {
         node: String,

@@ -1252,8 +1252,11 @@ impl GraphCanvas {
                                     if same_anchor {
                                         (false, false, true)
                                     } else if drag.anchor_dir != dir
-                                        && drag.anchor_node != it.id
                                         && field_types_compatible(&drag.anchor_ty, &p.ty)
+                                        && (drag.anchor_node != it.id
+                                            || (!drag.anchor_is_draft
+                                                && !is_draft
+                                                && (dir != PortDirection::Input || p.bound)))
                                     {
                                         (true, false, false)
                                     } else {
@@ -1590,8 +1593,11 @@ impl GraphCanvas {
                             if same_anchor {
                                 (false, false, true)
                             } else if drag.anchor_dir != dir
-                                && drag.anchor_node != it.id
                                 && field_types_compatible(&drag.anchor_ty, &p.ty)
+                                && (drag.anchor_node != it.id
+                                    || (!drag.anchor_is_draft
+                                        && !is_draft
+                                        && (dir != PortDirection::Input || p.bound)))
                             {
                                 (true, false, false)
                             } else {
@@ -2059,9 +2065,9 @@ impl GraphCanvas {
                 drag.start_cx = live_anchor.cx;
                 drag.start_cy = live_anchor.cy;
             }
-            let (end_cx, end_cy, snapped) = match &drag.snap_target {
-                Some(t) => (t.cx, t.cy, true),
-                None => (drag.cursor_cx, drag.cursor_cy, false),
+            let (end_cx, end_cy, snapped, is_self_loop) = match &drag.snap_target {
+                Some(t) => (t.cx, t.cy, true, t.node_id == drag.anchor_node),
+                None => (drag.cursor_cx, drag.cursor_cy, false, false),
             };
             let p0 = (ox + drag.start_cx, oy + drag.start_cy);
             let p3 = (ox + end_cx, oy + end_cy);
@@ -2069,7 +2075,9 @@ impl GraphCanvas {
                 PortDirection::Output => (p0, p3),
                 PortDirection::Input => (p3, p0),
             };
-            let wire_col = if snapped {
+            let wire_col = if is_self_loop {
+                pal.accent
+            } else if snapped {
                 pal.ok
             } else {
                 port_type_color(&drag.anchor_norm_ty, pal)
@@ -2080,7 +2088,26 @@ impl GraphCanvas {
                 (wire_col & 0xFF) as u8,
             );
             let t = (time_s * 1.15).fract();
-            if matches!(self.mode, GraphLayoutMode::Nebula | GraphLayoutMode::Ring) {
+            if is_self_loop {
+                // Overhead temporal feedback arc when snapping a node's output back onto its own input!
+                let arch = 34.0 * sf;
+                let span = 22.0 * sf;
+                let c1 = (out_pt.0 + span, out_pt.1 - arch);
+                let c2 = (in_pt.0 - span, in_pt.1 - arch);
+                draw_cubic_bezier(
+                    panel,
+                    clip,
+                    out_pt,
+                    c1,
+                    c2,
+                    in_pt,
+                    wire_col,
+                    (2.2 * sf).max(2.0),
+                    true,
+                    false,
+                );
+                draw_cubic_pulse(panel, clip, out_pt, c1, c2, in_pt, t, pulse_rgb, 0.98, sf);
+            } else if matches!(self.mode, GraphLayoutMode::Nebula | GraphLayoutMode::Ring) {
                 let qx = (out_pt.0 + in_pt.0) * 0.5 + (out_pt.1 - in_pt.1) * 0.18;
                 let qy = (out_pt.1 + in_pt.1) * 0.5 + (in_pt.0 - out_pt.0) * 0.18;
                 draw_quad_bezier(

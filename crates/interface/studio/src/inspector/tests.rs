@@ -3949,3 +3949,185 @@ fn collapsed_studio_captures_ai_compose_for_ctrl_z_and_surfaces_kernel_docs() {
         "Ctrl+Z must revert AI-composed `warm` node"
     );
 }
+
+#[cfg(feature = "documents")]
+#[test]
+fn abi_driven_tool_pane_unlocks_for_interactive_nodes_with_swatches_steppers_and_state_reset() {
+    use super::GraphPaneMode;
+    use entelechy_session::Store;
+    let mem = Arc::new(entelechy_session::Memory::default());
+    let root = PathBuf::from("/virtual/tool_pane_ui/scene.esn");
+    let kern = PathBuf::from("/virtual/tool_pane_ui/kernels/tool.ent");
+    mem.write(
+        &kern,
+        b"/// Pure non-interactive blank canvas generator.\n\
+          kernel tl.blank@1 {\n\
+              requires { field.write; }\n\
+              output out: Image;\n\
+              compute { return vec4(0.0, 0.0, 0.0, 0.0); }\n\
+          }\n\
+          /// Interactive pixel brush reading pointer + state.\n\
+          kernel tl.brush@1 {\n\
+              requires { field.read; field.write; input.read; }\n\
+              input prev: Image;\n\
+              param brush_px: Int = 2;\n\
+              param color: Vec3 = vec3(1.0, 0.9, 0.38);\n\
+              param mirror_x: Bool = true;\n\
+              param erase: Bool = false;\n\
+              output out: Image;\n\
+              compute {\n\
+                  let c = sample(prev);\n\
+                  if !pointer_down() { return c; }\n\
+                  return if erase { vec4(0.0, 0.0, 0.0, 0.0) } else { vec4(color, 1.0) };\n\
+              }\n\
+          }\n",
+    )
+    .unwrap();
+    mem.write(
+        &root,
+        b"use \"kernels/tool.ent\";\n\
+          node blank: tl.blank@1 { domain = vec2(8, 8); }\n\
+          node brush: tl.brush@1 { prev <~ brush.out from blank.out; }\n\
+          output main <- brush.out;\n",
+    )
+    .unwrap();
+    let built = Session::build(
+        "cpu",
+        entelechy_session::Limits::default(),
+        entelechy_session::Wait::blocking(),
+    )
+    .unwrap();
+    let mut session = Session::open_in(mem, &root, None, built.runtime);
+    let _ = session.sync();
+    assert!(session.graph().is_some());
+
+    let mut insp = Inspector::default();
+    insp.open_tab(InspectorTab::Graph);
+    let info = InspectorFrameInfo {
+        title: "tool".into(),
+        backend: "cpu".into(),
+        ..Default::default()
+    };
+    let proto = ProtocolStatus::default();
+
+    // 1. Selecting pure non-interactive node `blank` keeps `[params | kernel]` (no `[tool]`).
+    insp.graph.select(Some("blank".to_owned()));
+    let _ = insp.render_panel(&session, &info, 1280, 720, 1);
+    assert!(
+        !insp
+            .layout
+            .hits
+            .iter()
+            .any(|(_, t)| matches!(t, HitTarget::SetGraphPane(GraphPaneMode::Tool))),
+        "non-tool node must not expose the optional TOOL tab"
+    );
+
+    // 2. Selecting interactive stateful node `brush` unlocks `[params | tool | kernel]`!
+    insp.graph.select(Some("brush".to_owned()));
+    let _ = insp.render_panel(&session, &info, 1280, 720, 1);
+    let tool_btn = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| matches!(t, HitTarget::SetGraphPane(GraphPaneMode::Tool)).then_some(*r))
+        .expect("interactive tool node must expose [tool] tab");
+    let _ = insp.on_mouse_button(
+        f64::from(tool_btn.x + 6),
+        f64::from(tool_btn.y + 4),
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &proto,
+    );
+    assert_eq!(insp.graph_pane_mode(), GraphPaneMode::Tool);
+
+    // 3. TOOL pane renders [reset state], big Bool toggle (`erase`), 12-color swatch, and Int `+` stepper!
+    let _ = insp.render_panel(&session, &info, 1280, 720, 1);
+
+    let step_inc = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| match t {
+            HitTarget::NodeParamStepInt {
+                node,
+                name,
+                delta: 1,
+            } if node == "brush" && name == "brush_px" => Some(*r),
+            _ => None,
+        })
+        .expect("Int [+] stepper for brush.brush_px");
+    let step_act = insp.on_mouse_button(
+        f64::from(step_inc.x + 4),
+        f64::from(step_inc.y + 4),
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &proto,
+    );
+    assert!(matches!(
+        step_act,
+        InspectorAction::GraphEdited {
+            committed: true,
+            ..
+        }
+    ));
+    assert!(session.scene_text().unwrap().contains("brush_px = 3;"));
+
+    let _ = insp.render_panel(&session, &info, 1280, 720, 1);
+    let swatch = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| match t {
+            HitTarget::NodeParamSetColor { node, name, rgb }
+                if node == "brush" && name == "color" && *rgb == [64, 224, 248] =>
+            {
+                Some(*r)
+            }
+            _ => None,
+        })
+        .expect("Electric Cyan swatch for brush.color");
+    let col_act = insp.on_mouse_button(
+        f64::from(swatch.x + 4),
+        f64::from(swatch.y + 4),
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &proto,
+    );
+    assert!(matches!(
+        col_act,
+        InspectorAction::GraphEdited {
+            committed: true,
+            ..
+        }
+    ));
+    assert!(session.scene_text().unwrap().contains("color = vec3("));
+
+    let _ = insp.render_panel(&session, &info, 1280, 720, 1);
+    let reset_btn = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| match t {
+            HitTarget::NodeResetState { node, .. } if node == "brush" => Some(*r),
+            _ => None,
+        })
+        .expect("one-click [reset] state button for stateful brush node");
+    let rst_act = insp.on_mouse_button(
+        f64::from(reset_btn.x + 4),
+        f64::from(reset_btn.y + 4),
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &proto,
+    );
+    assert!(matches!(
+        rst_act,
+        InspectorAction::GraphEdited {
+            committed: false,
+            ref summary
+        } if summary.contains("reset state of `brush`")
+    ));
+}

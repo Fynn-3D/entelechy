@@ -2043,6 +2043,9 @@ impl StudioHost {
             } else if raw.eq_ignore_ascii_case("kernel") || raw.eq_ignore_ascii_case("law") {
                 self.inspector.open_tab(InspectorTab::Graph);
                 self.inspector.set_graph_pane_mode(GraphPaneMode::Kernel);
+            } else if raw.eq_ignore_ascii_case("tool") {
+                self.inspector.open_tab(InspectorTab::Graph);
+                self.inspector.set_graph_pane_mode(GraphPaneMode::Tool);
             } else if raw.eq_ignore_ascii_case("toggle-params") {
                 self.inspector.open_tab(InspectorTab::Graph);
                 self.inspector.toggle_graph_params();

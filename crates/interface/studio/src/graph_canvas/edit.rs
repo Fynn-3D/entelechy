@@ -104,6 +104,9 @@ pub struct DraftNode {
     pub params: Vec<(String, String, String)>,
     /// Input port bindings currently attached to this draft.
     pub bound_inputs: BTreeMap<String, DraftBinding>,
+    /// Preserved non-input node members (e.g. tuned literal params like `amp = 2.84;`)
+    /// carried across live-to-draft demotion and copy/paste.
+    pub extra_members: Vec<String>,
     /// Downstream rewires queued to apply atomically when this draft promotes:
     /// `(dst_visible_id, dst_port_name, draft_output_port)`.
     pub deferred_outs: Vec<(String, String, String)>,
@@ -389,7 +392,15 @@ fn format_draft_node_decl(draft: &DraftNode, extra_domain_window: bool) -> Strin
             body_lines.push(format!("    {port} <- {};", bind.src_expr));
         }
     }
-    if extra_domain_window {
+    for member in &draft.extra_members {
+        body_lines.push(format!("    {member}"));
+    }
+    if extra_domain_window
+        && !draft
+            .extra_members
+            .iter()
+            .any(|m| m.trim_start().starts_with("domain"))
+    {
         body_lines.push("    domain = window();".to_owned());
     }
     let header = if draft.is_graph {
@@ -646,11 +657,6 @@ impl GraphCanvas {
         to_node: &str,
         to_port: &str,
     ) -> GraphEditOutcome {
-        if from_node == to_node {
-            return GraphEditOutcome::Rejected(format!(
-                "cannot wire `{from_node}` directly into itself with `<-`"
-            ));
-        }
         if is_placed_subgraph_node(to_node) {
             return GraphEditOutcome::Rejected(format!(
                 "`{to_node}` belongs to a placed subgraph; edit its subgraph `.esn`"
@@ -676,6 +682,11 @@ impl GraphCanvas {
 
         let from_is_draft = self.draft_nodes.iter().any(|d| d.id == from_node);
         let to_is_draft = self.draft_nodes.iter().any(|d| d.id == to_node);
+        if from_node == to_node && (from_is_draft || to_is_draft) {
+            return GraphEditOutcome::Rejected(format!(
+                "connect an initial source into `{to_node}.{to_port}` first, then loop `{from_node}.{from_port}` back for `<~` feedback"
+            ));
+        }
         let src_expr = format_source_expr(from_node, from_port);
 
         // Case 1: Target is an uncommitted canvas draft node.
@@ -741,15 +752,49 @@ impl GraphCanvas {
                 "session has no editable scene document".to_owned()
             });
         }
-        if !to_node.starts_with("out:")
+
+        // Self-loops (`paint.result -> paint.prev`) and backward graph cycles
+        // (`b.out -> a.prev`) automatically upgrade an already-initialized input
+        // port into Entelechy's native temporal state feedback (`<~ ... from ...;`).
+        let is_feedback_loop = !to_node.starts_with("out:")
             && !from_node.starts_with("in:")
-            && let Some(graph) = session.graph()
-            && would_create_cycle(graph, from_node, to_node)
-        {
-            return GraphEditOutcome::Rejected(format!(
-                "cannot connect `{from_node}` -> `{to_node}`: would form a cycle"
-            ));
-        }
+            && (from_node == to_node
+                || session
+                    .graph()
+                    .is_some_and(|g| would_create_cycle(g, from_node, to_node)));
+
+        let feedback_stmt = if is_feedback_loop {
+            let existing = session
+                .graph()
+                .and_then(|g| g.nodes.iter().find(|n| &*n.id.0 == to_node))
+                .and_then(|n| n.inputs.get(to_port));
+            match existing {
+                Some(Binding::Now(init)) => Some((
+                    format!("{to_port} <~ {src_expr} from {init};"),
+                    format!("state feedback {to_node}.{to_port} <~ {src_expr} from {init}"),
+                )),
+                Some(Binding::Previous {
+                    initial, migration, ..
+                }) => {
+                    let stmt = if let Some(mig) = migration {
+                        format!("{to_port} <~ {src_expr} from {initial} migrate {mig};")
+                    } else {
+                        format!("{to_port} <~ {src_expr} from {initial};")
+                    };
+                    Some((
+                        stmt,
+                        format!("state feedback {to_node}.{to_port} <~ {src_expr} from {initial}"),
+                    ))
+                }
+                None => {
+                    return GraphEditOutcome::Rejected(format!(
+                        "connect an initial source into `{to_node}.{to_port}` first, then loop `{from_node}.{from_port}` back for `<~` state feedback"
+                    ));
+                }
+            }
+        } else {
+            None
+        };
 
         let before = match session.scene_text() {
             Ok(t) => t,
@@ -770,6 +815,15 @@ impl GraphCanvas {
                 format!("output {out_name} <- {src_expr}"),
                 to_node.to_owned(),
             )
+        } else if let Some((stmt, sum)) = feedback_stmt {
+            let edit = Edit {
+                target: Target::Member {
+                    node: to_node.to_owned(),
+                    member: to_port.to_owned(),
+                },
+                text: Some(stmt),
+            };
+            (vec![edit], sum, to_node.to_owned())
         } else {
             let edit = Edit {
                 target: Target::Member {
@@ -876,6 +930,137 @@ impl GraphCanvas {
             Ok(t) => t,
             Err(e) => return GraphEditOutcome::Rejected(e.to_string()),
         };
+
+        // Guard against leaving a required Kernel input unbound in `.esn`, which
+        // lowers syntactically but halts `evaluate()` with `MissingInput` and
+        // freezes the viewport! Unused/leaf nodes demote cleanly into a DraftNode
+        // (preserving tuned params & position); nodes feeding downstream stay safe.
+        if let Some(graph) = session.graph().cloned()
+            && let Some(node) = graph.nodes.iter().find(|n| &*n.id.0 == node_id)
+            && let Some(kv) = session.runtime().kernel(&node.kernel)
+            && kv.manifest().inputs.iter().any(|p| p.name == port_name)
+        {
+            let feeds_live = graph.outputs.iter().any(|(_, src)| {
+                matches!(src, Source::Node { node: sn, .. } if &*sn.0 == node_id)
+            }) || graph.nodes.iter().any(|other| {
+                &*other.id.0 != node_id
+                    && other.inputs.values().any(|bind| match bind {
+                        Binding::Now(Source::Node { node: sn, .. }) => &*sn.0 == node_id,
+                        Binding::Previous {
+                            source, initial, ..
+                        } => {
+                            matches!(source, Source::Node { node: sn, .. } if &*sn.0 == node_id)
+                                || matches!(initial, Source::Node { node: sn, .. } if &*sn.0 == node_id)
+                        }
+                        _ => false,
+                    })
+            });
+
+            let has_state_input = node
+                .inputs
+                .iter()
+                .any(|(p, b)| p != port_name && matches!(b, Binding::Previous { .. }));
+            let decl_src = inspect_node_decl_source(&before, node_id, &node.inputs);
+            let is_inline = matches!(decl_src, Some(NodeDeclSource::InlineKernelBlock(_)));
+
+            if feeds_live || has_state_input || is_inline {
+                return GraphEditOutcome::Rejected(format!(
+                    "`{node_id}.{port_name}` is required by its Kernel · drag a new wire onto it to replace, or Delete `{node_id}` to bypass"
+                ));
+            }
+
+            let extra_members = match decl_src {
+                Some(NodeDeclSource::StandardMembers(m)) => m,
+                _ => Vec::new(),
+            };
+            let (wx, wy) = self
+                .items
+                .iter()
+                .find(|it| it.id == node_id)
+                .map(|it| (it.x, it.y))
+                .unwrap_or((self.cam_x, self.cam_y));
+            let m = kv.manifest();
+            let in_ports: Vec<(String, String)> = m
+                .inputs
+                .iter()
+                .map(|p| (p.name.clone(), p.ty.to_string()))
+                .collect();
+            let out_ports: Vec<(String, String)> = m
+                .outputs
+                .iter()
+                .map(|p| (p.name.clone(), p.ty.to_string()))
+                .collect();
+            let params: Vec<(String, String, String)> = m
+                .params
+                .iter()
+                .map(|p| (p.name.clone(), p.ty.to_string(), format!("{}", p.default)))
+                .collect();
+            let mut bound_inputs = BTreeMap::new();
+            for (p, bind) in &node.inputs {
+                if p == port_name {
+                    continue;
+                }
+                if let Binding::Now(src) = bind {
+                    let (src_node, src_port) = match src {
+                        Source::Node { node: sn, port: sp } => (sn.to_string(), sp.clone()),
+                        Source::External(ext) => (format!("in:{ext}"), ext.clone()),
+                    };
+                    bound_inputs.insert(
+                        p.clone(),
+                        DraftBinding {
+                            src_node,
+                            src_port,
+                            src_expr: src.to_string(),
+                        },
+                    );
+                }
+            }
+            let kernel_id = node.kernel.to_string();
+            let draft = DraftNode {
+                id: node_id.to_owned(),
+                is_graph: false,
+                target_id: kernel_id.clone(),
+                use_stmt: None,
+                sub: super::layout::short_kernel_name(&kernel_id),
+                doc: super::sync::extract_kernel_doc_summary(kv.source()),
+                world_x: wx,
+                world_y: wy,
+                in_ports,
+                out_ports,
+                params,
+                bound_inputs,
+                extra_members,
+                deferred_outs: Vec::new(),
+            };
+            use entelechy_session::scene_edit::{Edit, StatementKind, Target};
+            let edits = vec![Edit {
+                target: Target::Statement {
+                    kind: StatementKind::Node,
+                    name: node_id.to_owned(),
+                },
+                text: None,
+            }];
+            let summary = format!("detached {node_id}.{port_name} (staged as draft)");
+            return match session.apply_scene_edits(&edits) {
+                Ok(after) => {
+                    self.push_undo(before, after.clone(), summary.clone());
+                    self.record_committed_scene(session, after);
+                    self.draft_nodes.retain(|d| d.id != node_id);
+                    self.draft_nodes.push(draft);
+                    self.bump_drafts();
+                    self.select(Some(node_id.to_owned()));
+                    self.layout_sig = 0;
+                    self.cached_graph = None;
+                    self.invalidate_caches();
+                    GraphEditOutcome::Committed {
+                        summary,
+                        select: Some(node_id.to_owned()),
+                    }
+                }
+                Err(err) => GraphEditOutcome::Rejected(err),
+            };
+        }
+
         use entelechy_session::scene_edit::{Edit, Target};
         let edits = vec![Edit {
             target: Target::Member {
@@ -1037,6 +1222,7 @@ impl GraphCanvas {
             out_ports: spec.outputs,
             params: spec.params,
             bound_inputs,
+            extra_members: Vec::new(),
             deferred_outs,
         };
         self.draft_nodes.push(draft);
@@ -1596,6 +1782,7 @@ impl GraphCanvas {
             Ok(t) => t,
             Err(e) => return GraphEditOutcome::Rejected(e.to_string()),
         };
+
         use entelechy_session::scene_edit::{Edit, Target};
         let edits = vec![Edit {
             target: Target::Member {
@@ -2163,7 +2350,7 @@ impl GraphCanvas {
                     out_ports: draft.out_ports.clone(),
                     params: draft.params.clone(),
                     inputs,
-                    extra_members: Vec::new(),
+                    extra_members: draft.extra_members.clone(),
                     inline_kernel_block: None,
                 });
                 continue;
@@ -2309,6 +2496,7 @@ impl GraphCanvas {
                 out_ports: Vec::new(),
                 params: Vec::new(),
                 bound_inputs: BTreeMap::new(),
+                extra_members: Vec::new(),
                 deferred_outs: Vec::new(),
             });
             id_map.insert(c.orig_id.clone(), new_id);
@@ -2374,6 +2562,7 @@ impl GraphCanvas {
                     out_ports: c.out_ports.clone(),
                     params: c.params.clone(),
                     bound_inputs,
+                    extra_members: c.extra_members.clone(),
                     deferred_outs: Vec::new(),
                 });
             } else if let Some(block) = &c.inline_kernel_block {

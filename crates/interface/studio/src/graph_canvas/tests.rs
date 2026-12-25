@@ -564,9 +564,29 @@ fn interactive_wiring_draft_promotion_bypass_delete_and_undo_redo_close_m1_loop(
         "expected type mismatch rejection, got {bad:?}"
     );
 
-    // Reject cycle creation cleanly.
+    // Self-loop on an initialized input upgrades cleanly to `<~` temporal state feedback
+    // and undoes back to its original `<-` binding.
     let cyc = canvas.connect_ports(&mut session, "tint", "result", "tint", "src");
-    assert!(matches!(cyc, GraphEditOutcome::Rejected(_)));
+    assert!(
+        matches!(cyc, GraphEditOutcome::Committed { ref summary, .. } if summary.contains("<~"))
+    );
+    assert!(matches!(
+        canvas.undo(&mut session),
+        GraphEditOutcome::Committed { .. }
+    ));
+    canvas.render_into(
+        &mut panel,
+        &session,
+        0,
+        0,
+        560,
+        320,
+        1,
+        None,
+        &[],
+        0.5,
+        InspectorTheme::Soul,
+    );
 
     // Magnetic snap from `solid.result` onto `out:result` and commit output rewire.
     let solid_out = canvas
@@ -1644,4 +1664,186 @@ fn shared_human_and_ai_undo_captures_protocol_compose_and_reverts_cleanly() {
             .iter()
             .any(|n| &*n.id.0 == "extra")
     );
+}
+
+#[cfg(feature = "documents")]
+#[test]
+fn disconnecting_required_input_demotes_leaf_to_draft_and_blocks_in_use_node() {
+    let mut session = make_editable_fx_session();
+    let mut canvas = GraphCanvas::default();
+    canvas.set_mode(GraphLayoutMode::Flow);
+    canvas.sync_layout(&session);
+
+    // 1. Disconnecting a required input on an in-use node (`tint` feeds `output result`)
+    //    must be cleanly refused BEFORE writing a broken `.esn` that halts `evaluate()`.
+    let blocked = canvas.disconnect_input(&mut session, "tint", "src");
+    assert!(
+        matches!(blocked, GraphEditOutcome::Rejected(ref m) if m.contains("required")),
+        "disconnecting required input on in-use node must refuse cleanly: {blocked:?}"
+    );
+    assert!(
+        session
+            .evaluate(&entelechy_kernel::Context::default())
+            .is_ok(),
+        "session evaluation must remain healthy after refused disconnect"
+    );
+
+    // 2. Add a leaf node `extra` with tuned literal param `strength = 0.75;`, then
+    //    disconnect `extra.src`: must demote `extra` to a DraftNode preserving `strength = 0.75;`
+    //    so evaluation NEVER freezes with `MissingInput`, and re-wiring promotes it back intact!
+    use entelechy_session::scene_edit::{Edit, StatementKind, Target};
+    let _ = session
+        .apply_scene_edits(&[Edit {
+            target: Target::Statement {
+                kind: StatementKind::Node,
+                name: "extra".to_owned(),
+            },
+            text: Some(
+                "node extra: fx.tint@1 {\n    src <- solid.result;\n    scale = 0.75;\n}"
+                    .to_owned(),
+            ),
+        }])
+        .expect("add leaf node extra");
+    canvas.sync_layout(&session);
+
+    let demoted = canvas.disconnect_input(&mut session, "extra", "src");
+    assert!(
+        matches!(demoted, GraphEditOutcome::Committed { ref summary, .. } if summary.contains("draft")),
+        "disconnecting required input on unused leaf node must demote cleanly to draft: {demoted:?}"
+    );
+    assert!(
+        session
+            .evaluate(&entelechy_kernel::Context::default())
+            .is_ok(),
+        "viewport evaluation must keep running cleanly after leaf disconnect"
+    );
+    let draft = canvas
+        .draft_node("extra")
+        .expect("leaf node `extra` staged as DraftNode");
+    assert!(
+        draft
+            .extra_members
+            .iter()
+            .any(|m| m.contains("scale = 0.75")),
+        "demoted draft must preserve tuned literal params: {:?}",
+        draft.extra_members
+    );
+
+    // Re-wiring `extra.src` auto-promotes `extra` back into `.esn` with `scale = 0.75;` intact!
+    canvas.sync_layout(&session);
+    let promoted = canvas.connect_ports(&mut session, "tint", "result", "extra", "src");
+    assert!(
+        matches!(promoted, GraphEditOutcome::Committed { .. }),
+        "re-wiring demoted draft must auto-promote back into .esn: {promoted:?}"
+    );
+    let txt = session.scene_text().unwrap();
+    assert!(
+        txt.contains("src <- tint.result;") && txt.contains("scale = 0.75;"),
+        "re-promoted node must keep both new wire and preserved literal param:\n{txt}"
+    );
+    assert!(
+        session
+            .evaluate(&entelechy_kernel::Context::default())
+            .is_ok(),
+        "re-promoted scene must evaluate cleanly"
+    );
+}
+
+#[cfg(feature = "documents")]
+#[test]
+fn loop_wire_drag_upgrades_initialized_input_to_temporal_state_feedback() {
+    let mut session = make_editable_fx_session();
+    let mut canvas = GraphCanvas::default();
+    canvas.set_mode(GraphLayoutMode::Flow);
+    let mut panel = hud::Panel {
+        width: 640,
+        height: 360,
+        pixels: vec![0xFF00_0000; 640 * 360],
+        centered: false,
+        origin: Some((0, 0)),
+    };
+    canvas.render_into(
+        &mut panel,
+        &session,
+        0,
+        0,
+        640,
+        360,
+        1,
+        None,
+        &[],
+        0.5,
+        InspectorTheme::Soul,
+    );
+
+    // 1. Magnetic self-loop snap: dragging `tint.result` toward `tint.src` (already bound to `solid.result`)
+    //    must magnetically snap onto `tint.src`!
+    let tint_out = canvas
+        .local_port_hits()
+        .iter()
+        .find(|p| p.node_id == "tint" && p.port == "result" && p.direction == PortDirection::Output)
+        .cloned()
+        .expect("tint.result output socket");
+    let tint_in = canvas
+        .local_port_hits()
+        .iter()
+        .find(|p| p.node_id == "tint" && p.port == "src" && p.direction == PortDirection::Input)
+        .cloned()
+        .expect("tint.src bound input socket");
+    canvas.begin_wire_drag(tint_out);
+    canvas.update_wire_drag(f64::from(tint_in.cx), f64::from(tint_in.cy), 1);
+    let snap = canvas
+        .wire_drag()
+        .and_then(|d| d.snap_target.as_ref())
+        .cloned()
+        .expect("self-loop magnetic snap onto bound input");
+    assert_eq!(snap.node_id, "tint");
+    assert_eq!(snap.port, "src");
+    canvas.cancel_wire_drag();
+
+    // 2. Committing the self-loop upgrades `src <- solid.result;` into `src <~ tint.result from solid.result;`!
+    let looped = canvas.connect_ports(&mut session, "tint", "result", "tint", "src");
+    assert!(
+        matches!(looped, GraphEditOutcome::Committed { ref summary, .. } if summary.contains("<~")),
+        "self-loop on initialized input must upgrade to `<~` state feedback: {looped:?}"
+    );
+    let txt = session.scene_text().unwrap();
+    assert!(
+        txt.contains("src <~ tint.result from solid.result;"),
+        "expected `<~` feedback wire in .esn, got:\n{txt}"
+    );
+    assert!(
+        session
+            .evaluate(&entelechy_kernel::Context::default())
+            .is_ok(),
+        "temporal feedback scene must evaluate cleanly"
+    );
+
+    // 3. Multi-node backward cycle (`tint_2.result -> tint.src`) also upgrades cleanly to `<~`!
+    canvas.sync_layout(&session);
+    canvas.select(Some("tint".to_owned()));
+    let _ = canvas.duplicate_selected(&mut session);
+    let _ = canvas.connect_ports(&mut session, "tint", "result", "tint_2", "src");
+    let multi_loop = canvas.connect_ports(&mut session, "tint_2", "result", "tint", "src");
+    assert!(
+        matches!(multi_loop, GraphEditOutcome::Committed { ref summary, .. } if summary.contains("<~")),
+        "multi-node backward wire must upgrade to `<~` feedback: {multi_loop:?}"
+    );
+    assert!(
+        session
+            .scene_text()
+            .unwrap()
+            .contains("src <~ tint_2.result from solid.result;")
+    );
+    assert!(
+        session
+            .evaluate(&entelechy_kernel::Context::default())
+            .is_ok()
+    );
+
+    // 4. Undo reverts feedback cleanly.
+    assert!(matches!(
+        canvas.undo(&mut session),
+        GraphEditOutcome::Committed { .. }
+    ));
 }

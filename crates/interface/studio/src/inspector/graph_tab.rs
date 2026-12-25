@@ -286,6 +286,48 @@ impl Inspector {
                 self.graph.picker().is_some(),
                 HitTarget::GraphAddNode,
             );
+            right_x = add_x;
+        }
+        if let Some(pv_node) = info.preview_node.as_deref() {
+            let pv_lbl = format!("pv:{pv_node} x");
+            let pv_w = (pv_lbl.chars().count() as u32) * cell_w * s + 10 * s;
+            let gap_avail = right_x.saturating_sub(bx + 4 * s);
+            if pv_w <= gap_avail {
+                let pv_x = bx + 2 * s;
+                let pv_rect = Rect {
+                    x: ox + pv_x,
+                    y: oy + gy,
+                    w: pv_w,
+                    h: bar_h,
+                };
+                let pv_hov = self.hover_pos.is_some_and(|(hx, hy)| {
+                    hx >= pv_rect.x
+                        && hx < pv_rect.x + pv_rect.w
+                        && hy >= pv_rect.y
+                        && hy < pv_rect.y + pv_rect.h
+                });
+                hud::fill_rect_argb(
+                    panel,
+                    pv_x,
+                    gy,
+                    pv_w,
+                    bar_h,
+                    if pv_hov { pal.accent } else { pal.pill_bg },
+                );
+                hud::stroke_rect_argb(panel, pv_x, gy, pv_w, bar_h, s, pal.ok);
+                hud::draw_text_argb(
+                    panel,
+                    &pv_lbl,
+                    pv_x + 5 * s,
+                    gy + bar_h.saturating_sub(7 * s) / 2,
+                    s,
+                    pv_lbl.chars().count(),
+                    if pv_hov { pal.glass_bg } else { pal.ok },
+                );
+                self.layout
+                    .hits
+                    .push((pv_rect, HitTarget::SelectPreviewNode(None)));
+            }
         }
 
         // Sync live search filter onto the Node Graph canvas.
@@ -331,6 +373,17 @@ impl Inspector {
                 );
             }
             hud::stroke_rect_argb(panel, gx, cv_y, gw, cv_h, s, pal.border_subtle);
+            if let Some(err) = session.failing()
+                && cv_h >= 20 * s
+                && gw >= 40 * s
+            {
+                let rib_h = 15 * s;
+                let msg = format!("! {}", err.lines().next().unwrap_or(err));
+                hud::fill_rect_argb(panel, gx + s, cv_y + s, gw - 2 * s, rib_h, 0xE63A_0E16);
+                hud::fill_rect_argb(panel, gx + s, cv_y + s + rib_h, gw - 2 * s, s, pal.err);
+                let max_c = ((gw.saturating_sub(12 * s)) / (cell_w * s).max(1)).max(6) as usize;
+                hud::draw_text_argb(panel, &msg, gx + 6 * s, cv_y + 4 * s, s, max_c, pal.err);
+            }
             self.layout.hits.push((
                 Rect {
                     x: ox + gx,
@@ -760,39 +813,89 @@ impl Inspector {
             graph.params.iter().collect()
         };
 
-        // Contextual mode toggle strip: [sliders params] [kernel] ... ([open] [fold] [copy] in Kernel mode)
+        // Contextual mode toggle strip: [sliders params] ([bolt tool]) [kernel] ...
+        let is_tool_node = selected_detail
+            .as_ref()
+            .is_some_and(crate::graph_canvas::GraphNodeDetail::is_tool_node);
+        let effective_mode = if self.graph_pane_mode == GraphPaneMode::Tool && !is_tool_node {
+            GraphPaneMode::Params
+        } else {
+            self.graph_pane_mode
+        };
         let params_w = (6 * cell_w + 17) * s;
+        let tool_w = (4 * cell_w + 17) * s;
         let kernel_w = (6 * cell_w + 17) * s;
+        let mut tab_x = pane_x;
         self.draw_icon_label_button(
             panel,
             ox,
             oy,
-            pane_x,
+            tab_x,
             list_y,
             params_w,
             hdr_h,
             StudioIcon::Sliders,
             Some("params"),
             s,
-            self.graph_pane_mode == GraphPaneMode::Params,
+            effective_mode == GraphPaneMode::Params,
             HitTarget::SetGraphPane(GraphPaneMode::Params),
         );
+        tab_x += params_w + 3 * s;
+        if is_tool_node {
+            self.draw_icon_label_button(
+                panel,
+                ox,
+                oy,
+                tab_x,
+                list_y,
+                tool_w,
+                hdr_h,
+                StudioIcon::Bolt,
+                Some("tool"),
+                s,
+                effective_mode == GraphPaneMode::Tool,
+                HitTarget::SetGraphPane(GraphPaneMode::Tool),
+            );
+            tab_x += tool_w + 3 * s;
+        }
         self.draw_icon_label_button(
             panel,
             ox,
             oy,
-            pane_x + params_w + 3 * s,
+            tab_x,
             list_y,
             kernel_w,
             hdr_h,
             StudioIcon::DocKernel,
             Some("kernel"),
             s,
-            self.graph_pane_mode == GraphPaneMode::Kernel,
+            effective_mode == GraphPaneMode::Kernel,
             HitTarget::SetGraphPane(GraphPaneMode::Kernel),
         );
+        let mode_strip_end = tab_x + kernel_w;
 
-        if self.graph_pane_mode == GraphPaneMode::Kernel {
+        if effective_mode == GraphPaneMode::Tool
+            && let Some(ref detail) = selected_detail
+        {
+            list_y += hdr_h + 6 * s;
+            self.render_tool_pane(
+                panel,
+                session,
+                info,
+                detail,
+                &scoped_params,
+                ox,
+                oy,
+                pane_x,
+                list_y,
+                pane_w,
+                pane_bottom,
+                s,
+            );
+            return;
+        }
+
+        if effective_mode == GraphPaneMode::Kernel {
             let kview = self.ensure_kernel_view(session, selected_detail.as_ref());
             self.layout.param_total_count = 0;
             self.layout.visible_param_rows = 0;
@@ -856,7 +959,7 @@ impl Inspector {
             k_right = copy_x.saturating_sub(3 * s);
             if stats.foldable_blocks > 0 {
                 let fold_x = k_right.saturating_sub(k_btn_w);
-                if fold_x > pane_x + params_w + kernel_w + 6 * s {
+                if fold_x > mode_strip_end + 3 * s {
                     self.draw_icon_button(
                         panel,
                         ox,
@@ -879,7 +982,7 @@ impl Inspector {
             }
             if let Some(rel) = &kview.owner_item {
                 let open_x = k_right.saturating_sub(k_btn_w);
-                if open_x > pane_x + params_w + kernel_w + 6 * s {
+                if open_x > mode_strip_end + 3 * s {
                     self.draw_icon_button(
                         panel,
                         ox,
