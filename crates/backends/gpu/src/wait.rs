@@ -178,6 +178,20 @@ pub(crate) fn discard_texture(texture: wgpu::Texture) {
     }
 }
 
+/// Unmaps a readback buffer inside a native validation error scope so a
+/// buffer destroyed during device loss cannot trigger an uncaptured `wgpu`
+/// panic. Returns `true` when unmapping succeeded and the buffer may be
+/// recycled into a pool.
+pub(crate) fn unmap_read(device: &wgpu::Device, wait: Wait, buffer: &wgpu::Buffer) -> bool {
+    if wait.parks_with_host() {
+        buffer.unmap();
+        return true;
+    }
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    buffer.unmap();
+    wait.block_on(scope.pop()).is_none()
+}
+
 /// How to wait: block, or park with the host until it is woken.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Wait(Option<Parking>);
@@ -246,10 +260,17 @@ impl Wait {
     ) -> Result<(), String> {
         let (sender, receiver) = std::sync::mpsc::channel();
         let wake = self.wake();
+        let scope = (!self.parks_with_host())
+            .then(|| device.push_error_scope(wgpu::ErrorFilter::Validation));
         slice.map_async(wgpu::MapMode::Read, move |result| {
             let _ = sender.send(result);
             wake();
         });
+        if let Some(scope) = scope
+            && let Some(error) = self.block_on(scope.pop())
+        {
+            return Err(error.to_string());
+        }
         // A browser may answer a mapping only when it next looks at the device
         // (Firefox: on a submission, else a tenth of a second later); an empty
         // submission makes it look now.
@@ -271,10 +292,17 @@ impl Wait {
     ) -> Result<(), String> {
         let (sender, receiver) = std::sync::mpsc::channel();
         let wake = self.wake();
+        let scope = (!self.parks_with_host())
+            .then(|| device.push_error_scope(wgpu::ErrorFilter::Validation));
         slice.map_async(wgpu::MapMode::Read, move |result| {
             let _ = sender.send(result);
             wake();
         });
+        if let Some(scope) = scope
+            && let Some(error) = self.block_on(scope.pop())
+        {
+            return Err(error.to_string());
+        }
         if self.parks_with_host() {
             queue.submit(std::iter::empty());
         }
@@ -462,5 +490,34 @@ mod tests {
                 .unwrap();
         }
         assert!(!waiter.thread.is_finished(), "the waiter died");
+    }
+
+    #[test]
+    fn unmap_and_map_read_guard_destroyed_buffer_without_panicking() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+            return;
+        };
+        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&Default::default()))
+        else {
+            return;
+        };
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("output"),
+            size: 16,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        buffer.destroy();
+
+        assert!(
+            !unmap_read(&device, Wait::blocking(), &buffer),
+            "unmapping a destroyed buffer must report false inside the validation scope"
+        );
+        let mapped = Wait::blocking().map_read(&device, &queue, buffer.slice(..));
+        assert!(
+            mapped.is_err(),
+            "mapping a destroyed buffer must return an error instead of panicking"
+        );
     }
 }

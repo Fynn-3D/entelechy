@@ -279,8 +279,13 @@ impl BatchFailureReadback {
                                 .get_mapped_range()
                                 .map(|range| range.to_vec())
                                 .map_err(|error| error.to_string());
-                            staging.unmap();
-                            self.spare.keep(staging, None);
+                            let unmapped =
+                                crate::wait::unmap_read(&self.device, self.wait, &staging);
+                            if copied.is_ok() && unmapped {
+                                self.spare.keep(staging, None);
+                            } else {
+                                crate::wait::discard(staging);
+                            }
                             match copied {
                                 Ok(bytes) => {
                                     let out = read(&bytes);
@@ -289,8 +294,9 @@ impl BatchFailureReadback {
                                     return Ok(out);
                                 }
                                 Err(error) => {
-                                    *state = FailureReadbackState::Resolved(Err(error.clone()));
-                                    return Err(ExecutionError::Device(error));
+                                    let full = crate::told(&self.heard, error);
+                                    *state = FailureReadbackState::Resolved(Err(full.clone()));
+                                    return Err(ExecutionError::Device(full));
                                 }
                             }
                         }
@@ -343,6 +349,7 @@ pub(crate) struct BatchHub {
     page_queue: PageQueue,
     pending_checks: Arc<Mutex<Vec<Box<dyn Check>>>>,
     heard: Arc<Mutex<Vec<String>>>,
+    device_lost: Arc<AtomicBool>,
     waiter_control: WaiterControl,
     uniform_align: usize,
     storage_align: usize,
@@ -362,6 +369,7 @@ impl BatchHub {
         page_queue: PageQueue,
         pending_checks: Arc<Mutex<Vec<Box<dyn Check>>>>,
         heard: Arc<Mutex<Vec<String>>>,
+        device_lost: Arc<AtomicBool>,
         waiter_control: WaiterControl,
     ) -> Arc<Self> {
         let limits = device.limits();
@@ -379,6 +387,7 @@ impl BatchHub {
             page_queue,
             pending_checks,
             heard,
+            device_lost,
             waiter_control,
             uniform_align,
             storage_align,
@@ -873,6 +882,18 @@ impl BatchHub {
                 ops,
             )
         };
+        if self.device_lost.load(Ordering::Relaxed) {
+            for buffer in keep_buffers {
+                crate::wait::discard(buffer);
+            }
+            for texture in keep_textures {
+                crate::wait::discard_texture(texture);
+            }
+            return Err(ExecutionError::Device(crate::told(
+                &self.heard,
+                "the GPU device was lost".to_owned(),
+            )));
+        }
         let encoding = self.waiter_control.begin_encoding();
         let scopes = Scopes::push(&self.device);
         if !uniform_data.is_empty()
@@ -967,7 +988,7 @@ fn recycle_vec(slot: &mut Vec<u8>, mut finished: Vec<u8>) {
 
 #[cfg(test)]
 mod tests {
-    use super::recycle_vec;
+    use super::*;
 
     /// Recycling keeps a larger capacity when the slot is idle and never overwrites concurrently staged bytes.
     #[test]
@@ -982,5 +1003,78 @@ mod tests {
         recycle_vec(&mut idle, large);
         assert!(idle.is_empty());
         assert!(idle.capacity() >= 1024);
+    }
+
+    #[test]
+    fn failure_readback_guards_destroyed_staging_and_lost_device() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+            return;
+        };
+        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&Default::default()))
+        else {
+            return;
+        };
+        let wait = Wait::blocking();
+        let spare = Spare::default();
+        let heard = Arc::new(Mutex::new(vec!["simulated GPU reset".to_owned()]));
+        let device_lost = Arc::new(AtomicBool::new(false));
+        let hub = BatchHub::new(
+            device.clone(),
+            queue.clone(),
+            wait,
+            Spent::default(),
+            spare.clone(),
+            SpareTextures::default(),
+            crate::texture::SpareMirrors::default(),
+            PageQueue::default(),
+            Arc::default(),
+            Arc::clone(&heard),
+            Arc::clone(&device_lost),
+            WaiterControl::default(),
+        );
+
+        let readback = BatchFailureReadback::new(&hub);
+        let staging = spare.take(
+            &device,
+            crate::wgsl::FAILURE_BYTES,
+            wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        );
+        let sub = queue.submit(std::iter::empty());
+        let asked = wait.ask_map_now(&queue, staging.slice(..crate::wgsl::FAILURE_BYTES));
+        let _ = device.poll(wgpu::PollType::Wait {
+            submission_index: Some(sub.clone()),
+            timeout: None,
+        });
+        // Simulate a GPU device loss destroying the mapped `"output"` buffer
+        // right before `with_bytes` reads and unmaps it.
+        staging.destroy();
+        readback.mark_in_flight(sub, staging, crate::wgsl::FAILURE_BYTES, asked);
+
+        let err = readback
+            .read_slot(0)
+            .expect_err("destroyed staging buffer must return a device error without panicking");
+        let msg = err.to_string();
+        assert!(msg.contains("simulated GPU reset"), "unexpected err: {msg}");
+        assert_eq!(
+            spare.bytes(),
+            0,
+            "destroyed staging buffer must not be returned to the spare pool"
+        );
+
+        // Once the device is marked lost, flushing an open batch fails cleanly
+        // and clears pending batch state.
+        let enc = hub.take_or_open();
+        hub.finish_node(enc, 1, Vec::new(), Vec::new(), None)
+            .expect("recording into open batch before loss");
+        device_lost.store(true, Ordering::Relaxed);
+        let flush_err = hub
+            .flush()
+            .expect_err("flushing after device loss must return a clean device error");
+        assert!(
+            flush_err.to_string().contains("GPU device was lost"),
+            "unexpected flush err: {flush_err}"
+        );
+        assert!(!hub.is_open(), "lost-device flush must clear open encoder");
     }
 }

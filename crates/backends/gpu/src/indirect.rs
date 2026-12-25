@@ -287,15 +287,18 @@ impl Check for IndirectDomainCheck {
             })
             .map_err(|e| ExecutionError::Device(crate::told(&self.heard, e)))?;
         self.page_queue.clear();
-        let bad = {
-            let view = staging
-                .slice(..16)
-                .get_mapped_range()
-                .map_err(|e| ExecutionError::Device(e.to_string()))?;
-            u32::from_le_bytes([view[0], view[1], view[2], view[3]]) != 0
-        };
-        staging.unmap();
-        self.spare.keep(staging, None);
+        let copied = staging
+            .slice(..16)
+            .get_mapped_range()
+            .map(|view| u32::from_le_bytes([view[0], view[1], view[2], view[3]]) != 0)
+            .map_err(|e| e.to_string());
+        let unmapped = crate::wait::unmap_read(&self.device, self.wait, &staging);
+        if copied.is_ok() && unmapped {
+            self.spare.keep(staging, None);
+        } else {
+            crate::wait::discard(staging);
+        }
+        let bad = copied.map_err(|e| ExecutionError::Device(crate::told(&self.heard, e)))?;
         if bad {
             return Err(ExecutionError::Device(
                 "indirect domain resolved to a non-positive row count".into(),

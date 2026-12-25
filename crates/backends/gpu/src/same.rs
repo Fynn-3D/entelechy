@@ -182,15 +182,14 @@ impl WgpuBackend {
                     .map_read_after(&self.device, &self.queue, same.back.slice(..), &submitted)
             })
             .map_err(|error| crate::told(&self.heard, error))?;
-        let word = {
-            let view = same
-                .back
-                .slice(..)
-                .get_mapped_range()
-                .map_err(|error| error.to_string())?;
-            u32::from_le_bytes([view[0], view[1], view[2], view[3]])
-        };
-        same.back.unmap();
+        let copied = same
+            .back
+            .slice(..)
+            .get_mapped_range()
+            .map(|view| u32::from_le_bytes([view[0], view[1], view[2], view[3]]))
+            .map_err(|error| error.to_string());
+        let _ = crate::wait::unmap_read(&self.device, self.wait, &same.back);
+        let word = copied.map_err(|error| crate::told(&self.heard, error))?;
         Ok(word == 0)
     }
 }

@@ -42,14 +42,17 @@ impl entelechy_rules::Downloading for Coming {
             })
             .map_err(|error| crate::told(&self.heard, error))?;
         self.page_queue.clear();
-        let words = crate::words_of(
-            &slice
-                .get_mapped_range()
-                .map_err(|error| error.to_string())?[..self.byte_len],
-        );
-        staging.unmap();
-        self.spare.keep(staging, None);
-        Ok(words)
+        let copied = slice
+            .get_mapped_range()
+            .map(|view| crate::words_of(&view[..self.byte_len]))
+            .map_err(|error| error.to_string());
+        let unmapped = crate::wait::unmap_read(&self.device, self.wait, &staging);
+        if copied.is_ok() && unmapped {
+            self.spare.keep(staging, None);
+        } else {
+            crate::wait::discard(staging);
+        }
+        copied.map_err(|error| crate::told(&self.heard, error))
     }
 }
 

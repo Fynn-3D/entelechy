@@ -179,19 +179,27 @@ impl Check for FailureCheck {
             })
             .map_err(|error| ExecutionError::Device(crate::told(&self.heard, error)))?;
         self.page_queue.clear();
-        let (word, blocks, left, total) = {
-            let bytes = slice
-                .get_mapped_range()
-                .map_err(|error| ExecutionError::Device(error.to_string()))?;
-            let at =
-                |k: usize| u32::from_le_bytes([bytes[k], bytes[k + 1], bytes[k + 2], bytes[k + 3]]);
-            (at(0), at(4), at(12), at(16))
-        };
-        back.unmap();
-        self.pile
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push((word_buffer, back));
+        let copied = slice
+            .get_mapped_range()
+            .map(|bytes| {
+                let at = |k: usize| {
+                    u32::from_le_bytes([bytes[k], bytes[k + 1], bytes[k + 2], bytes[k + 3]])
+                };
+                (at(0), at(4), at(12), at(16))
+            })
+            .map_err(|error| error.to_string());
+        let unmapped = crate::wait::unmap_read(&self.device, self.wait, &back);
+        if copied.is_ok() && unmapped {
+            self.pile
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push((word_buffer, back));
+        } else {
+            crate::wait::discard(word_buffer);
+            crate::wait::discard(back);
+        }
+        let (word, blocks, left, total) =
+            copied.map_err(|error| ExecutionError::Device(crate::told(&self.heard, error)))?;
         // Named in order: an element's own failure; then the first element
         // whose whole sum does not fit, as the reference totals them; then,
         // past the run's total with no element failing, the run itself.

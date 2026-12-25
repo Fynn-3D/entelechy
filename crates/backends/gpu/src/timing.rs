@@ -149,7 +149,7 @@ impl WgpuBackend {
             let (begin, end) = (ticks(0), ticks(bytes.len() - 8));
             let period = self.queue.get_timestamp_period() as f64;
             drop(bytes);
-            read.unmap();
+            let _ = crate::wait::unmap_read(&self.device, self.wait, &read);
             // A driver may take the queries and write nothing: then the wait is
             // the answer.
             let (answer, kind) = if end > begin {
@@ -345,9 +345,13 @@ impl Frames {
     }
 
     /// The latest frame whose runs are all done, each run's busy time.
-    pub(crate) fn done(&self) -> Option<entelechy_rules::ClockedFrame> {
+    pub(crate) fn done(
+        &self,
+        device: &wgpu::Device,
+        wait: crate::Wait,
+    ) -> Option<entelechy_rules::ClockedFrame> {
         if self.stamps() {
-            if let Some(frame) = lock(&self.stamped).done() {
+            if let Some(frame) = lock(&self.stamped).done(device, wait) {
                 *lock(&self.last) = Some(frame);
             }
             return lock(&self.last).clone();
@@ -526,7 +530,11 @@ impl Stamped {
 
     /// The latest frame read back, if one has been since last asked: each
     /// run its first stamp to its last.
-    fn done(&mut self) -> Option<entelechy_rules::ClockedFrame> {
+    fn done(
+        &mut self,
+        device: &wgpu::Device,
+        wait: crate::Wait,
+    ) -> Option<entelechy_rules::ClockedFrame> {
         let mut latest = None;
         while let Some((_, _, stamps)) = self.ended.front() {
             let state = stamps.as_ref().map_or(MAPPED, |s| {
@@ -549,7 +557,7 @@ impl Stamped {
             if let Some(stamps) = stamps {
                 let stamped = counts.len().min(STAMPED_RUNS as usize);
                 let bytes = (stamped * RUN_STAMPS as usize * 8) as u64;
-                if let Ok(read) = stamps.read.slice(..bytes).get_mapped_range() {
+                let read_ok = if let Ok(read) = stamps.read.slice(..bytes).get_mapped_range() {
                     let tick = |at: usize| {
                         u64::from_le_bytes(read[at * 8..at * 8 + 8].try_into().unwrap_or([0; 8]))
                     };
@@ -570,9 +578,14 @@ impl Stamped {
                             ((last - first) as f64 * self.period) as u64,
                         );
                     }
+                    true
+                } else {
+                    whole = false;
+                    false
+                };
+                if crate::wait::unmap_read(device, wait, &stamps.read) && read_ok {
+                    self.spare.push(stamps);
                 }
-                stamps.read.unmap();
-                self.spare.push(stamps);
             }
             if whole {
                 latest = Some(entelechy_rules::ClockedFrame {

@@ -408,16 +408,18 @@ impl WgpuBackend {
             return Err(ExecutionError::Device(told(&self.heard, error)));
         }
         self.page_queue.clear();
-        let words = {
-            let view = staging
-                .slice(..size)
-                .get_mapped_range()
-                .map_err(|error| ExecutionError::Device(error.to_string()))?;
-            words_of(&view[..byte_len])
-        };
-        staging.unmap();
-        self.spare.keep(staging, None);
-        Ok(words)
+        let copied = staging
+            .slice(..size)
+            .get_mapped_range()
+            .map(|view| words_of(&view[..byte_len]))
+            .map_err(|error| error.to_string());
+        let unmapped = crate::wait::unmap_read(&self.device, self.wait, &staging);
+        if copied.is_ok() && unmapped {
+            self.spare.keep(staging, None);
+        } else {
+            crate::wait::discard(staging);
+        }
+        copied.map_err(|error| ExecutionError::Device(told(&self.heard, error)))
     }
 
     /// Whether hardware ray tracing (`EXPERIMENTAL_RAY_QUERY` BLAS/TLAS) is
@@ -665,6 +667,7 @@ impl WgpuBackend {
             page_queue.clone(),
             Arc::clone(&pending_checks),
             Arc::clone(&heard),
+            Arc::clone(&device_lost),
             waiter_control.clone(),
         );
         let make_sampler = |label: &str, xy_mode: wgpu::AddressMode, anisotropy_clamp: u16| {
@@ -988,12 +991,15 @@ impl Backend for WgpuBackend {
     }
 
     fn end_frame(&self) -> Option<u64> {
+        if self.device_lost.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
         let _ = self.batch.flush();
         self.frames.end_frame(&self.device, &self.queue)
     }
 
     fn clocked_frame(&self) -> Option<entelechy_rules::ClockedFrame> {
-        self.frames.done()
+        self.frames.done(&self.device, self.wait)
     }
 
     fn evaluation_begun(&self) {
