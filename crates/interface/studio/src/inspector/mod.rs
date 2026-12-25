@@ -76,6 +76,8 @@ pub struct Inspector {
     debug_split_ratio: f32,
     session_split_ratio: f32,
     graph_params_collapsed: bool,
+    graph_canvas_collapsed: bool,
+    prev_dock_before_solo: Option<InspectorDock>,
     last_splitter_click: Option<Moment>,
     last_header_click: Option<Moment>,
     last_graph_wheel: Option<Moment>,
@@ -188,6 +190,8 @@ impl Default for Inspector {
             debug_split_ratio: 0.52,
             session_split_ratio: 0.52,
             graph_params_collapsed: false,
+            graph_canvas_collapsed: false,
+            prev_dock_before_solo: None,
             last_splitter_click: None,
             last_header_click: None,
             last_graph_wheel: None,
@@ -309,6 +313,51 @@ impl Inspector {
     /// Folds or unfolds the contextual Parameter Pane inside the `GRAPH` tab.
     pub fn toggle_graph_params(&mut self) {
         self.set_graph_params_collapsed(!self.graph_params_collapsed);
+    }
+
+    /// Whether the `GRAPH` canvas is collapsed so the `TOOL` / `PARAMS` pane
+    /// runs as a sleek compact side palette without occluding the live artwork.
+    pub fn is_graph_canvas_solo(&self) -> bool {
+        self.graph_canvas_collapsed
+    }
+
+    /// Toggles compact Tool-Solo mode: hides the Node Graph canvas and docks a
+    /// narrow right-edge tool palette (restoring the previous dock on exit).
+    pub fn toggle_graph_canvas_solo(&mut self) {
+        self.graph_canvas_collapsed = !self.graph_canvas_collapsed;
+        if self.graph_canvas_collapsed {
+            self.graph_params_collapsed = false;
+            self.maximized = false;
+            if self.dock == InspectorDock::Bottom {
+                self.prev_dock_before_solo = Some(self.dock);
+                self.dock = InspectorDock::Right;
+            }
+        } else {
+            if let Some(prev) = self.prev_dock_before_solo.take() {
+                self.dock = prev;
+            }
+            self.graph.request_fit();
+        }
+        self.bump();
+    }
+
+    /// Automatically focuses the `TOOL` workbench when the user selects a node
+    /// whose Kernel carries an explicit `@tool` annotation.
+    pub(super) fn auto_focus_tool_for_node(
+        &mut self,
+        session: &entelechy_session::Session,
+        node_id: &str,
+    ) {
+        let Some(graph) = session.graph() else {
+            return;
+        };
+        let Some(node) = graph.nodes.iter().find(|n| &*n.id.0 == node_id) else {
+            return;
+        };
+        if session.kernel_ui_meta(&node.kernel).is_tool {
+            self.graph_pane_mode = GraphPaneMode::Tool;
+            self.graph_params_collapsed = false;
+        }
     }
 
     /// Active contextual right-pane mode inside `GRAPH` (`Params` or `Kernel`).
@@ -477,19 +526,28 @@ impl Inspector {
         } else {
             self.dock
         };
+        let compact_tool = self.tab == InspectorTab::Graph && self.graph_canvas_collapsed;
         match visual_dock {
             InspectorDock::Right => {
                 let max_w = ((win_w as f32) * 0.65) as u32;
-                let w = ((self.side_w_logical * s as f32).round() as u32)
-                    .clamp(240 * s, max_w.max(240 * s))
-                    .min(win_w);
+                let w = if compact_tool {
+                    (246 * s).min(win_w)
+                } else {
+                    ((self.side_w_logical * s as f32).round() as u32)
+                        .clamp(240 * s, max_w.max(240 * s))
+                        .min(win_w)
+                };
                 (win_w.saturating_sub(w), 0, w, win_h)
             }
             InspectorDock::Left => {
                 let max_w = ((win_w as f32) * 0.65) as u32;
-                let w = ((self.side_w_logical * s as f32).round() as u32)
-                    .clamp(240 * s, max_w.max(240 * s))
-                    .min(win_w);
+                let w = if compact_tool {
+                    (246 * s).min(win_w)
+                } else {
+                    ((self.side_w_logical * s as f32).round() as u32)
+                        .clamp(240 * s, max_w.max(240 * s))
+                        .min(win_w)
+                };
                 (0, 0, w, win_h)
             }
             InspectorDock::Bottom => {
@@ -996,6 +1054,10 @@ impl Inspector {
 
     /// Clears transient drag/edit state after a scene switch.
     pub fn on_scene_switch(&mut self) {
+        self.graph_canvas_collapsed = false;
+        if let Some(prev) = self.prev_dock_before_solo.take() {
+            self.dock = prev;
+        }
         self.param_scroll = 0;
         self.kernel_scroll = 0;
         self.kernel_view_cache = None;

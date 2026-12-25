@@ -111,14 +111,13 @@ impl GraphCanvas {
             }
         }
 
-        // Auto-fold large scenes (>20 nodes) once per scene so the initial constellation stays clean.
+        // Auto-fold explicit dotted-prefix subgraphs (>=3 nodes sharing a prefix)
+        // once per scene so encapsulated helper modules stay sleek by default.
         if self.auto_folded_sig != Some(base_sig) {
             self.auto_folded_sig = Some(base_sig);
             self.collapsed_groups.clear();
-            if graph.nodes.len() > 20 {
-                for g in &self.foldable_groups {
-                    self.collapsed_groups.insert(g.clone());
-                }
+            for g in &self.foldable_groups {
+                self.collapsed_groups.insert(g.clone());
             }
             self.needs_fit = true;
         }

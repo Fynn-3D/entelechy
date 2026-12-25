@@ -425,6 +425,7 @@ pub(super) enum HitTarget {
         wide: bool,
     },
     ToggleGraphParams,
+    ToggleGraphCanvasSolo,
     SetGraphPane(GraphPaneMode),
     CopySelectedKernel,
     OpenCapsuleItem(String),

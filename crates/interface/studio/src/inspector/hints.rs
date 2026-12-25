@@ -483,6 +483,18 @@ impl Inspector {
                 },
                 "fold or unfold contextual Params / Kernel inspector · :graph params",
             ),
+            HitTarget::ToggleGraphCanvasSolo => FooterHint::active(
+                if self.graph_canvas_collapsed {
+                    "SHOW GRAPH"
+                } else {
+                    "TOOL SOLO"
+                },
+                if self.graph_canvas_collapsed {
+                    "restore full Node Graph + Inspector split view"
+                } else {
+                    "hide Node Graph into a slim right-edge Tool Palette (zero canvas overlap)"
+                },
+            ),
             HitTarget::SetGraphPane(mode) => match mode {
                 GraphPaneMode::Params => {
                     FooterHint::active("PARAMS", "edit live scene & node parameters in real time")

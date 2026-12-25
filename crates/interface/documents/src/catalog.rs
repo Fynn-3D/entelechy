@@ -105,6 +105,8 @@ pub struct CatalogEntry {
     pub params: Vec<ParamEntry>,
     /// Output ports in declaration order.
     pub outputs: Vec<PortEntry>,
+    /// True when marked `@internal` or `@hidden` so node pickers omit helper plumbing.
+    pub internal: bool,
 }
 
 /// Filters for [`query`]. All supplied filters combine with logical AND.
@@ -432,6 +434,11 @@ fn index_kernel_file(
             })
             .collect();
 
+        let internal = kernel.annotations.iter().any(|a| {
+            a.name.value.eq_ignore_ascii_case("internal")
+                || a.name.value.eq_ignore_ascii_case("hidden")
+        });
+
         out.push(CatalogEntry {
             kind: CatalogKind::Kernel,
             id: id.value.clone(),
@@ -444,6 +451,7 @@ fn index_kernel_file(
             inputs,
             params,
             outputs,
+            internal,
         });
     }
 }
@@ -506,6 +514,7 @@ fn index_graph_file(
         inputs,
         params,
         outputs,
+        internal: false,
     });
 }
 

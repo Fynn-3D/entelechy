@@ -58,6 +58,24 @@ impl Inspector {
         let full_w = width.saturating_sub(pad_x * 2);
         let wide = width >= 560 * s;
 
+        if self.graph_canvas_collapsed {
+            self.graph.sync_layout(session);
+            self.render_houdini_param_pane(
+                panel,
+                session,
+                info,
+                ox,
+                oy,
+                pad_x,
+                body_y + 4 * s,
+                full_w,
+                body_h.saturating_sub(8 * s),
+                wide,
+                s,
+            );
+            return;
+        }
+
         let (gx, gy, gw, gh, param_pane) = if self.graph_params_collapsed {
             if wide {
                 let rail_w = 16 * s;
@@ -873,6 +891,34 @@ impl Inspector {
             HitTarget::SetGraphPane(GraphPaneMode::Kernel),
         );
         let mode_strip_end = tab_x + kernel_w;
+
+        // Compact Tool-Solo toggle ([solo] hides Graph Canvas for an unobstructed
+        // right-edge tool dock; [graph] restores the full node graph).
+        if is_tool_node || self.graph_canvas_collapsed {
+            let (s_icon, s_lbl, s_accent) = if self.graph_canvas_collapsed {
+                (StudioIcon::TabGraph, "graph", true)
+            } else {
+                (StudioIcon::Fit, "solo", false)
+            };
+            let sw = (s_lbl.len() as u32 * cell_w + 17) * s;
+            let sx = pane_x + pane_w.saturating_sub(sw);
+            if sx >= mode_strip_end + 4 * s {
+                self.draw_icon_label_button(
+                    panel,
+                    ox,
+                    oy,
+                    sx,
+                    list_y,
+                    sw,
+                    hdr_h,
+                    s_icon,
+                    Some(s_lbl),
+                    s,
+                    s_accent,
+                    HitTarget::ToggleGraphCanvasSolo,
+                );
+            }
+        }
 
         if effective_mode == GraphPaneMode::Tool
             && let Some(ref detail) = selected_detail

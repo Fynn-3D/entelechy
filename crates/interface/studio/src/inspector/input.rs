@@ -493,6 +493,7 @@ impl Inspector {
                                     self.kernel_scroll = 0;
                                 } else {
                                     self.graph.select(Some(id.clone()));
+                                    self.auto_focus_tool_for_node(session, &id);
                                     self.param_scroll = 0;
                                     self.kernel_scroll = 0;
                                     if is_double {
@@ -830,7 +831,7 @@ impl Inspector {
                     && let Some((cx, cy)) = self
                         .graph
                         .panel_to_canvas(ux.saturating_sub(bounds.x), uy.saturating_sub(bounds.y))
-                    && let Some(picker) = self.graph.picker()
+                    && let Some(picker) = self.graph.picker_mut()
                 {
                     match picker.on_click(cx, cy) {
                         PickerClick::Pick {
@@ -1175,6 +1176,10 @@ impl Inspector {
                 self.toggle_graph_params();
                 InspectorAction::Consumed
             }
+            HitTarget::ToggleGraphCanvasSolo => {
+                self.toggle_graph_canvas_solo();
+                InspectorAction::Consumed
+            }
             HitTarget::GraphLayout(mode) => {
                 self.graph.set_mode(mode);
                 self.bump();
@@ -1219,6 +1224,9 @@ impl Inspector {
                 self.finish_graph_edit(out)
             }
             HitTarget::GraphSelectNode(node_opt) => {
+                if let Some(ref nid) = node_opt {
+                    self.auto_focus_tool_for_node(session, nid);
+                }
                 self.graph.select(node_opt);
                 self.param_scroll = 0;
                 self.kernel_scroll = 0;

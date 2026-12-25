@@ -4180,3 +4180,189 @@ fn abi_driven_tool_pane_unlocks_for_interactive_nodes_with_swatches_steppers_and
         } if summary.contains("reset state of `brush`")
     ));
 }
+
+#[test]
+fn internal_kernels_hidden_and_tool_solo_button_actions_work() {
+    use super::GraphPaneMode;
+    use entelechy_session::Store;
+
+    let mem = Arc::new(entelechy_session::Memory::default());
+    let root = PathBuf::from("/virtual/solo_test/scene.esn");
+    mem.write(
+        &PathBuf::from("/virtual/solo_test/kernels/tools.ent"),
+        br#"
+@internal
+kernel demo.helper_zeros@1 {
+    requires { field.write; }
+    output result: Rows<Int>;
+    compute { return 0; }
+}
+
+@tool(category = "pixel")
+kernel demo.pro_brush@1 {
+    requires { field.read; field.write; input.read; }
+    input prev: Image;
+    @param(widget = "button", icon = "undo")
+    param undo: Int = 0;
+    @param(widget = "button", icon = "fit")
+    param fit_view: Int = 0;
+    output result: Image;
+    compute { return sample(prev); }
+}
+"#,
+    )
+    .unwrap();
+    mem.write(
+        &PathBuf::from("/virtual/solo_test/sub.esn"),
+        br#"
+use "kernels/tools.ent";
+node a: demo.helper_zeros@1 { domain = 1; }
+node b: demo.helper_zeros@1 { domain = 1; }
+node c: demo.helper_zeros@1 { domain = 1; }
+output out <- c.result;
+"#,
+    )
+    .unwrap();
+    mem.write(
+        &root,
+        br#"
+use "kernels/tools.ent";
+param undo: Int = 0;
+param fit_view: Int = 0;
+node bg: kernel {
+    requires { field.write; }
+    output result: Image;
+    domain = vec2(4, 4);
+    compute { return vec4(0.0, 0.0, 0.0, 1.0); }
+}
+node sys: graph "sub.esn" {}
+node paint: demo.pro_brush@1 {
+    prev <~ paint.result from bg.result;
+    undo = undo;
+    fit_view = fit_view;
+}
+output picture <- paint.result;
+"#,
+    )
+    .unwrap();
+
+    let runtime = Session::runtime_for("cpu", Default::default()).unwrap();
+    let mut session = Session::open_in(mem, &root, None, runtime);
+    let events = session.sync();
+    assert!(
+        session.graph().is_some(),
+        "solo test scene failed: {events:?}"
+    );
+
+    let mut insp = Inspector::default();
+    insp.open_tab(InspectorTab::Graph);
+    let info = InspectorFrameInfo::default();
+    let proto = ProtocolStatus::default();
+    let _ = insp.render_panel(&session, &info, 1280, 760, 1);
+
+    // 1. Explicit dotted subgraph `sys.*` (>=3 nodes) auto-folds into one card even on a small scene.
+    assert!(
+        insp.graph.has_collapsed_groups(),
+        "dotted subgraph sys.* must auto-fold cleanly on initial scene load"
+    );
+
+    // 2. `@internal` kernels must never appear inside the Node Picker.
+    insp.graph.open_picker_centered(&session);
+    {
+        let picker = insp.graph.picker_mut().expect("picker open");
+        picker.insert_text("helper_zeros");
+        assert_eq!(
+            picker.match_count(),
+            0,
+            "@internal demo.helper_zeros@1 must be hidden from Node Picker"
+        );
+    }
+    insp.graph.close_picker();
+    insp.graph.open_picker_centered(&session);
+    {
+        let picker = insp.graph.picker_mut().expect("picker open");
+        picker.insert_text("pro_brush");
+        assert_eq!(
+            picker.match_count(),
+            1,
+            "non-@internal demo.pro_brush@1 must appear in Node Picker"
+        );
+    }
+    insp.graph.close_picker();
+
+    // 3. Selecting `@tool` node auto-focuses `GraphPaneMode::Tool`!
+    let sel_act = insp.handle_hit_for_test_select(&mut session, "paint", &proto);
+    assert_eq!(sel_act, InspectorAction::Consumed);
+    assert_eq!(insp.graph_pane_mode(), GraphPaneMode::Tool);
+
+    // 4. `@param(widget = "button")` renders clickable action trigger incrementing `undo` by +1!
+    let _ = insp.render_panel(&session, &info, 1280, 760, 1);
+    let undo_btn = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| match t {
+            HitTarget::ParamStepInt {
+                name,
+                delta: 1,
+                min: None,
+                max: None,
+            } if name == "undo" => Some(*r),
+            _ => None,
+        })
+        .expect("declarative @param(widget = \"button\") trigger for undo");
+    let act = insp.on_mouse_button(
+        f64::from(undo_btn.x + 6),
+        f64::from(undo_btn.y + 4),
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &proto,
+    );
+    assert_eq!(
+        act,
+        InspectorAction::ParamChanged {
+            name: "undo".to_owned(),
+            value: Value::Int(1)
+        }
+    );
+
+    // 5. Clicking `[solo]` collapses Graph Canvas into a sleek 246px Right-docked Tool Palette!
+    let solo_btn = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| matches!(t, HitTarget::ToggleGraphCanvasSolo).then_some(*r))
+        .expect("[solo] button in TOOL mode strip");
+    let _ = insp.on_mouse_button(
+        f64::from(solo_btn.x + 6),
+        f64::from(solo_btn.y + 4),
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &proto,
+    );
+    assert!(insp.is_graph_canvas_solo());
+    assert_eq!(insp.dock(), InspectorDock::Right);
+    let (_, _, solo_w, _) = insp.drawer_rect(1280, 760, 1);
+    assert_eq!(solo_w, 246);
+    // Toggling off restores Bottom dock cleanly!
+    insp.toggle_graph_canvas_solo();
+    assert!(!insp.is_graph_canvas_solo());
+    assert_eq!(insp.dock(), InspectorDock::Bottom);
+}
+
+impl Inspector {
+    #[cfg(test)]
+    fn handle_hit_for_test_select(
+        &mut self,
+        session: &mut Session,
+        node_id: &str,
+        _proto: &ProtocolStatus,
+    ) -> InspectorAction {
+        self.auto_focus_tool_for_node(session, node_id);
+        self.graph.select(Some(node_id.to_owned()));
+        self.bump();
+        InspectorAction::Consumed
+    }
+}

@@ -873,7 +873,11 @@ fn ann_num(val: &entelechy_language::AnnotationValue) -> Option<f64> {
 fn extract_kernel_ui_meta(kernel: &entelechy_language::Kernel) -> crate::KernelUiMeta {
     let mut meta = crate::KernelUiMeta::default();
     for ann in &kernel.annotations {
-        if ann.name.value.eq_ignore_ascii_case("tool") {
+        if ann.name.value.eq_ignore_ascii_case("internal")
+            || ann.name.value.eq_ignore_ascii_case("hidden")
+        {
+            meta.is_internal = true;
+        } else if ann.name.value.eq_ignore_ascii_case("tool") {
             meta.is_tool = true;
             for arg in &ann.args {
                 match arg.key.as_ref().map(|k| k.value.as_str()) {

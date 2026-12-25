@@ -113,14 +113,54 @@ impl Inspector {
         self.layout.param_total_count = 0;
         self.layout.visible_param_rows = 0;
 
-        // ---- 1. Capability Status & One-Click State Reset Bar ----
-        let bar_h = 14 * s;
+        // ---- 1. Capability Status & One-Click Action Bar (`@param(widget="button")` + `[reset]`) ----
+        // Gather all parameters bound to this tool node (scene-promoted + node-local).
+        let mut items: Vec<ToolParamItem<'_>> = Vec::new();
+        for p in scoped_params {
+            let val = overrides
+                .get(&p.name)
+                .cloned()
+                .unwrap_or_else(|| p.default.clone());
+            let ui_meta = detail
+                .param_ui_meta
+                .get(&p.name)
+                .cloned()
+                .unwrap_or_default();
+            items.push(ToolParamItem {
+                name: &p.name,
+                node_id: None,
+                value: val,
+                can_edit: true,
+                ui_meta,
+            });
+        }
+        for np in &detail.node_params {
+            let np_ref: &NodeParamEntry = np;
+            items.push(ToolParamItem {
+                name: &np_ref.name,
+                node_id: Some(&detail.id),
+                value: np_ref.value.clone(),
+                can_edit: can_edit_node,
+                ui_meta: np_ref.ui_meta.clone(),
+            });
+        }
+
+        let is_button_param = |it: &ToolParamItem<'_>| {
+            matches!(it.value, Value::Int(_) | Value::Long(_))
+                && it.ui_meta.widget.as_deref().is_some_and(|w| {
+                    w.eq_ignore_ascii_case("button") || w.eq_ignore_ascii_case("action")
+                })
+        };
+        let button_items: Vec<&ToolParamItem<'_>> =
+            items.iter().filter(|it| is_button_param(it)).collect();
+
+        let bar_h = 13 * s;
         if y + bar_h < pane_bottom {
             let mut bx = pane_x;
             let mut right_edge = pane_x + pane_w;
 
             if !detail.state_ports.is_empty() {
-                let rst_w = (5 * cell_w + 17) * s;
+                let rst_w = (5 * cell_w + 15) * s;
                 let rst_x = right_edge.saturating_sub(rst_w);
                 self.draw_icon_label_button(
                     panel,
@@ -205,38 +245,75 @@ impl Inspector {
                     );
                 }
             }
-            y += bar_h + 6 * s;
+            y += bar_h + 4 * s;
         }
 
-        // Gather all parameters bound to this tool node (scene-promoted + node-local).
-        let mut items: Vec<ToolParamItem<'_>> = Vec::new();
-        for p in scoped_params {
-            let val = overrides
-                .get(&p.name)
-                .cloned()
-                .unwrap_or_else(|| p.default.clone());
-            let ui_meta = detail
-                .param_ui_meta
-                .get(&p.name)
-                .cloned()
-                .unwrap_or_default();
-            items.push(ToolParamItem {
-                name: &p.name,
-                node_id: None,
-                value: val,
-                can_edit: true,
-                ui_meta,
-            });
-        }
-        for np in &detail.node_params {
-            let np_ref: &NodeParamEntry = np;
-            items.push(ToolParamItem {
-                name: &np_ref.name,
-                node_id: Some(&detail.id),
-                value: np_ref.value.clone(),
-                can_edit: can_edit_node,
-                ui_meta: np_ref.ui_meta.clone(),
-            });
+        // ---- 1b. Declarative `@param(widget = "button")` Action Triggers (Undo / Redo / Fit ...) ----
+        if !button_items.is_empty() && y + 14 * s < pane_bottom {
+            let btn_h = 14 * s;
+            let gap = 3 * s;
+            let mut bx = pane_x;
+            for it in &button_items {
+                let icon = it
+                    .ui_meta
+                    .icon
+                    .as_deref()
+                    .and_then(StudioIcon::for_action_icon)
+                    .or_else(|| StudioIcon::for_action_icon(it.name));
+                let short_lbl = it.name.trim_end_matches("_view").trim_end_matches("_cmd");
+                let bw = if icon.is_some() {
+                    ((short_lbl.chars().count() as u32) * char_w + 16 * s).min(pane_w)
+                } else {
+                    ((short_lbl.chars().count() as u32) * char_w + 10 * s).min(pane_w)
+                };
+                if bx > pane_x && bx + bw > pane_x + pane_w {
+                    bx = pane_x;
+                    y += btn_h + gap;
+                    if y + btn_h >= pane_bottom {
+                        break;
+                    }
+                }
+                let hit = match it.node_id {
+                    Some(nid) => HitTarget::NodeParamStepInt {
+                        node: nid.to_owned(),
+                        name: it.name.to_owned(),
+                        delta: 1,
+                        min: None,
+                        max: None,
+                    },
+                    None => HitTarget::ParamStepInt {
+                        name: it.name.to_owned(),
+                        delta: 1,
+                        min: None,
+                        max: None,
+                    },
+                };
+                if it.can_edit {
+                    if let Some(ic) = icon {
+                        self.draw_icon_label_button(
+                            panel,
+                            ox,
+                            oy,
+                            bx,
+                            y,
+                            bw,
+                            btn_h,
+                            ic,
+                            Some(short_lbl),
+                            s,
+                            false,
+                            hit,
+                        );
+                    } else {
+                        self.draw_button(panel, ox, oy, bx, y, bw, btn_h, short_lbl, s, false, hit);
+                    }
+                } else {
+                    hud::fill_rect_argb(panel, bx, y, bw, btn_h, pal.card_bg);
+                    hud::stroke_rect_argb(panel, bx, y, bw, btn_h, s, pal.border_subtle);
+                }
+                bx += bw + gap;
+            }
+            y += btn_h + 5 * s;
         }
 
         // ---- 2. Enum / `@param(widget = "icons" | "pills")` Toolbars (Top Billing!) ----
@@ -245,6 +322,7 @@ impl Inspector {
             .filter(|it| {
                 matches!(it.value, Value::Int(_) | Value::Long(_))
                     && !it.ui_meta.enum_variants.is_empty()
+                    && !is_button_param(it)
             })
             .collect();
         for it in &enum_items {
@@ -328,7 +406,7 @@ impl Inspector {
                 }
                 bx += bw + gap;
             }
-            y += btn_h + 7 * s;
+            y += btn_h + 5 * s;
         }
 
         // ---- 3. Big Tactile Bool Tool Toggle Pills ----
@@ -336,8 +414,8 @@ impl Inspector {
             .iter()
             .filter(|it| matches!(it.value, Value::Bool(_)))
             .collect();
-        if !bool_items.is_empty() && y + 16 * s < pane_bottom {
-            let pill_h = 15 * s;
+        if !bool_items.is_empty() && y + 14 * s < pane_bottom {
+            let pill_h = 14 * s;
             let mut px = pane_x;
             for it in &bool_items {
                 let on = matches!(it.value, Value::Bool(true));
@@ -521,6 +599,7 @@ impl Inspector {
             .filter(|it| {
                 matches!(it.value, Value::Int(_) | Value::Long(_))
                     && it.ui_meta.enum_variants.is_empty()
+                    && !is_button_param(it)
             })
             .collect();
         for it in &int_items {

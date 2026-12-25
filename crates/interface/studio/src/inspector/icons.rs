@@ -105,6 +105,23 @@ impl StudioIcon {
             _ => None,
         }
     }
+
+    /// Maps an `@param(icon = "...")` or action parameter name onto a crisp
+    /// 7x7 action/tool icon.
+    pub(super) fn for_action_icon(name: &str) -> Option<Self> {
+        let key = name.trim().to_ascii_lowercase();
+        match key.as_str() {
+            "undo" | "back" | "revert" => Some(Self::Undo),
+            "redo" | "forward" => Some(Self::Redo),
+            "fit" | "fit_view" | "home" | "center" | "frame" => Some(Self::Fit),
+            "reset" | "restart" => Some(Self::Reset),
+            "clear" | "trash" | "delete" => Some(Self::Clear),
+            "plus" | "add" | "new" => Some(Self::Plus),
+            "play" | "step" | "run" => Some(Self::DocReplay),
+            "bolt" | "action" | "trigger" | "apply" => Some(Self::Bolt),
+            _ => Self::for_tool_variant(&key),
+        }
+    }
 }
 
 impl StudioIcon {

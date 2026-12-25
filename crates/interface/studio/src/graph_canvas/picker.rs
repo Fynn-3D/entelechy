@@ -184,6 +184,11 @@ pub struct NodePicker {
     pub(super) entries: Vec<NodeSpawnSpec>,
     /// True while background package scanning is still appending entries.
     pub(super) loading: bool,
+    /// When true and local project Kernels exist, list only local Kernels by default
+    /// (falling back to all packages when a typed query has zero local hits).
+    pub(super) local_only: bool,
+    /// True once the user explicitly clicked the `[local | all]` scope toggle pill.
+    pub(super) scope_user_set: bool,
     /// Ranked indices into `entries`.
     pub(super) matches: Vec<PickerMatch>,
     /// Selected row index inside `matches`.
@@ -192,6 +197,8 @@ pub struct NodePicker {
     pub(super) scroll: usize,
     /// Cached canvas-local popup bounds `(x, y, w, h)` from last render.
     pub(super) box_rect: (u32, u32, u32, u32),
+    /// Cached canvas-local clickable scope pill bounds `(x, y, w, h)`.
+    pub(super) scope_rect: (u32, u32, u32, u32),
     /// Cached canvas-local row rects `(rect, match_idx)` from last render.
     pub(super) row_rects: Vec<((u32, u32, u32, u32), usize)>,
 }
@@ -294,6 +301,7 @@ impl NodePicker {
         world_pos: (f32, f32),
         wire_ctx: Option<WireSpawnContext>,
     ) -> Self {
+        let local_only = entries.iter().any(|e| e.package.is_none());
         let mut picker = Self {
             anchor_cx,
             anchor_cy,
@@ -303,10 +311,13 @@ impl NodePicker {
             cursor: 0,
             entries,
             loading,
+            local_only,
+            scope_user_set: false,
             matches: Vec::new(),
             selected: 0,
             scroll: 0,
             box_rect: (0, 0, 0, 0),
+            scope_rect: (0, 0, 0, 0),
             row_rects: Vec::new(),
         };
         picker.refilter();
@@ -316,6 +327,9 @@ impl NodePicker {
     /// Replaces the entry pool once a background Catalog scan finishes, keeping
     /// the user's typed filter intact.
     pub(super) fn update_entries(&mut self, entries: Vec<NodeSpawnSpec>, loading: bool) {
+        if !self.scope_user_set {
+            self.local_only = entries.iter().any(|e| e.package.is_none());
+        }
         self.entries = entries;
         self.loading = loading;
         self.refilter();
@@ -432,7 +446,14 @@ impl NodePicker {
     }
 
     /// Resolves a canvas-local click inside or outside the picker.
-    pub fn on_click(&self, cx: u32, cy: u32) -> PickerClick {
+    pub fn on_click(&mut self, cx: u32, cy: u32) -> PickerClick {
+        let (sx, sy, sw, sh) = self.scope_rect;
+        if sw > 0 && sh > 0 && cx >= sx && cy >= sy && cx < sx + sw && cy < sy + sh {
+            self.local_only = !self.local_only;
+            self.scope_user_set = true;
+            self.refilter();
+            return PickerClick::Inside;
+        }
         for &((rx, ry, rw, rh), m_idx) in &self.row_rects {
             if cx >= rx
                 && cy >= ry
@@ -560,6 +581,13 @@ impl NodePicker {
             scored.retain(|m| m.compatible);
         }
 
+        if self.local_only {
+            let has_local = scored.iter().any(|m| self.entries[m.idx].package.is_none());
+            if has_local {
+                scored.retain(|m| self.entries[m.idx].package.is_none());
+            }
+        }
+
         scored.sort_by(|a, b| {
             b.compatible
                 .cmp(&a.compatible)
@@ -585,6 +613,7 @@ impl NodePicker {
         theme: InspectorTheme,
     ) {
         self.row_rects.clear();
+        self.scope_rect = (0, 0, 0, 0);
         if vw < 96 * s || vh < 72 * s {
             self.box_rect = (0, 0, 0, 0);
             return;
@@ -593,8 +622,11 @@ impl NodePicker {
         let (cell_w, _) = hud::glyph_cell();
         let char_w = cell_w * s;
         let pad = 6 * s;
-        let hdr_h = if self.wire_ctx.is_some() || self.loading {
-            11 * s
+        let local_count = self.entries.iter().filter(|e| e.package.is_none()).count();
+        let has_pkg = self.entries.iter().any(|e| e.package.is_some());
+        let show_scope = local_count > 0 && has_pkg;
+        let hdr_h = if self.wire_ctx.is_some() || self.loading || show_scope {
+            12 * s
         } else {
             0
         };
@@ -642,30 +674,89 @@ impl NodePicker {
         let inner_w = box_w.saturating_sub(pad * 2);
         let mut cy = vy + by + pad;
 
-        if let Some(ctx) = &self.wire_ctx {
-            let dir = match ctx.anchor_dir {
-                PortDirection::Output => "from",
-                PortDirection::Input => "into",
-            };
-            let suffix = if self.loading { " · indexing..." } else { "" };
-            let hdr = format!(
-                "wire {dir} {}.{} ({}){suffix}",
-                ctx.anchor_node, ctx.anchor_port, ctx.anchor_ty
-            );
-            let cols = (inner_w / char_w).max(8) as usize;
-            hud::draw_text_argb(panel, &hdr, inner_x, cy, s, cols, pal.accent);
-            cy += hdr_h;
-        } else if self.loading {
-            let cols = (inner_w / char_w).max(8) as usize;
-            hud::draw_text_argb(
-                panel,
-                "indexing packages in background...",
-                inner_x,
-                cy,
-                s,
-                cols,
-                pal.muted,
-            );
+        if hdr_h > 0 {
+            let mut hdr_avail_w = inner_w;
+            if show_scope {
+                let lbl = if self.local_only {
+                    format!("local({local_count}) · +all")
+                } else {
+                    format!("all({}) · local", self.entries.len())
+                };
+                let pill_w = ((lbl.chars().count() as u32) * char_w + 8 * s).min(inner_w / 2);
+                let pill_h = 10 * s;
+                let pill_x = inner_x + inner_w.saturating_sub(pill_w);
+                hud::fill_rect_argb(
+                    panel,
+                    pill_x,
+                    cy,
+                    pill_w,
+                    pill_h,
+                    if self.local_only {
+                        pal.pill_bg
+                    } else {
+                        pal.card_bg
+                    },
+                );
+                hud::stroke_rect_argb(
+                    panel,
+                    pill_x,
+                    cy,
+                    pill_w,
+                    pill_h,
+                    s,
+                    if self.local_only {
+                        pal.border_accent
+                    } else {
+                        pal.border_subtle
+                    },
+                );
+                let pcols = (pill_w.saturating_sub(6 * s) / char_w).max(4) as usize;
+                hud::draw_text_argb(
+                    panel,
+                    &lbl,
+                    pill_x + 4 * s,
+                    cy + s,
+                    s,
+                    pcols,
+                    if self.local_only {
+                        pal.accent
+                    } else {
+                        pal.text
+                    },
+                );
+                self.scope_rect = (pill_x - vx, cy - vy, pill_w, pill_h);
+                hdr_avail_w = inner_w.saturating_sub(pill_w + 4 * s);
+            }
+            let cols = (hdr_avail_w / char_w).max(6) as usize;
+            if let Some(ctx) = &self.wire_ctx {
+                let dir = match ctx.anchor_dir {
+                    PortDirection::Output => "from",
+                    PortDirection::Input => "into",
+                };
+                let suffix = if self.loading { " · ..." } else { "" };
+                let hdr = format!(
+                    "wire {dir} {}.{} ({}){suffix}",
+                    ctx.anchor_node, ctx.anchor_port, ctx.anchor_ty
+                );
+                hud::draw_text_argb(panel, &hdr, inner_x, cy + s, s, cols, pal.accent);
+            } else if self.loading {
+                hud::draw_text_argb(
+                    panel,
+                    "indexing packages...",
+                    inner_x,
+                    cy + s,
+                    s,
+                    cols,
+                    pal.muted,
+                );
+            } else {
+                let hdr = if self.local_only {
+                    "capsule nodes"
+                } else {
+                    "all catalog nodes"
+                };
+                hud::draw_text_argb(panel, hdr, inner_x, cy + s, s, cols, pal.muted);
+            }
             cy += hdr_h;
         }
 
@@ -1047,6 +1138,9 @@ fn convert_catalog_entries(
     let mut out = Vec::with_capacity(entries.len());
     let mut seen: BTreeSet<String> = BTreeSet::new();
     for entry in entries {
+        if entry.internal {
+            continue;
+        }
         if !seen.insert(entry.id.clone()) {
             continue;
         }
@@ -1079,6 +1173,9 @@ fn append_runtime_kernels(session: &Session, out: &mut Vec<NodeSpawnSpec>) {
     let mut seen: BTreeSet<String> = out.iter().map(|e| e.id.clone()).collect();
     for kv in session.runtime().kernels() {
         if kv.native().is_some() {
+            continue;
+        }
+        if session.kernel_ui_meta(kv.id()).is_internal {
             continue;
         }
         let id = kv.id().to_string();

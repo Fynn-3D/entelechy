@@ -156,6 +156,8 @@ pub struct InMemoryKernel {
 pub struct KernelUiMeta {
     /// True when the Kernel carries an explicit `@tool` annotation.
     pub is_tool: bool,
+    /// True when the Kernel carries `@internal` / `@hidden` (plumbing helper).
+    pub is_internal: bool,
     /// Optional `@tool(category = "...")` label.
     pub tool_category: Option<String>,
     /// Optional `@tool(icon = "...")` semantic icon name.
