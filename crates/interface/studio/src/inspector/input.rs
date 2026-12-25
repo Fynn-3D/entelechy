@@ -475,6 +475,7 @@ impl Inspector {
                                     if is_double {
                                         self.graph.expand_group(pfx);
                                     } else {
+                                        self.auto_focus_tool_for_node(session, &id);
                                         self.graph.select(Some(id));
                                     }
                                     self.param_scroll = 0;

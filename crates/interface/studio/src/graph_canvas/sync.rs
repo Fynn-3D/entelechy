@@ -239,30 +239,204 @@ impl GraphCanvas {
             );
         }
 
+        // Extract declared wire input ports for placed subgraphs from `.esn` source
+        // so folded subgraph cards expose their exact external interface sockets.
+        #[cfg(feature = "documents")]
+        let scene_text_opt = session.scene_text().ok();
+        #[cfg(not(feature = "documents"))]
+        let scene_text_opt: Option<String> = None;
+
+        // Pre-index folded subgraph input member names (`grp:<pfx>` -> [(port, src_expr)]).
+        let mut subgraph_in_decls: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        for pfx in &self.collapsed_groups {
+            if let Some(ref txt) = scene_text_opt {
+                let members = extract_subgraph_wire_inputs(txt, pfx);
+                if !members.is_empty() {
+                    subgraph_in_decls.insert(pfx.clone(), members);
+                }
+            }
+        }
+
         for pfx in &self.collapsed_groups {
             if let Some(&cnt) = prefix_counts.get(pfx) {
                 let id = format!("grp:{pfx}");
                 let phase = str_phase(&id);
+                let dot_pfx = format!("{pfx}.");
+
+                // Inspect child nodes to surface `@tool` identity and clean boundary ports.
+                let mut tool_cat: Option<String> = None;
+                let mut is_tool_grp = false;
+                let mut tool_outputs: Vec<(String, String)> = Vec::new();
+                for n in &graph.nodes {
+                    let nid = n.id.to_string();
+                    if !nid.starts_with(&dot_pfx) {
+                        continue;
+                    }
+                    let uim = session.kernel_ui_meta(&n.kernel);
+                    if uim.is_tool {
+                        is_tool_grp = true;
+                        if tool_cat.is_none() {
+                            tool_cat = uim.tool_category;
+                        }
+                        if let Some(kv) = session.runtime().kernel(&n.kernel) {
+                            for o in &kv.manifest().outputs {
+                                let pair = (o.name.clone(), o.ty.to_string());
+                                if !tool_outputs.iter().any(|(n, _)| n == &pair.0) {
+                                    tool_outputs.push(pair);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Boundary input sockets (from declared subgraph wires or incoming edges).
+                let mut in_ports: Vec<GraphPort> = Vec::new();
+                if let Some(decls) = subgraph_in_decls.get(pfx) {
+                    for (pname, src_expr) in decls {
+                        let ty = infer_expr_type(src_expr, &node_out_types, &ext_inferred_types)
+                            .unwrap_or_else(|| "Image".to_owned());
+                        let norm_ty = normalize_field_type(&ty);
+                        in_ports.push(GraphPort {
+                            name: pname.clone(),
+                            ty,
+                            norm_ty,
+                            direction: PortDirection::Input,
+                            bound: true,
+                            is_state: false,
+                            source_label: Some(src_expr.clone()),
+                        });
+                    }
+                } else {
+                    let mut seen_in = HashSet::new();
+                    for n in &graph.nodes {
+                        if !n.id.to_string().starts_with(&dot_pfx) {
+                            continue;
+                        }
+                        let kv = session.runtime().kernel(&n.kernel);
+                        for (port, bind) in &n.inputs {
+                            let src = match bind {
+                                Binding::Now(s) => s,
+                                Binding::Previous { initial, .. } => initial,
+                            };
+                            let raw_from = match src {
+                                Source::External(e) => format!("in:{e}"),
+                                Source::Node { node, .. } => node.to_string(),
+                            };
+                            if map_vis(&raw_from, &self.collapsed_groups) == id {
+                                continue;
+                            }
+                            if seen_in.insert(port.clone()) {
+                                let ty = kv
+                                    .as_ref()
+                                    .and_then(|v| {
+                                        v.manifest()
+                                            .inputs
+                                            .iter()
+                                            .find(|i| i.name == *port)
+                                            .map(|i| i.ty.to_string())
+                                    })
+                                    .unwrap_or_else(|| "*".to_owned());
+                                let norm_ty = normalize_field_type(&ty);
+                                in_ports.push(GraphPort {
+                                    name: port.clone(),
+                                    ty,
+                                    norm_ty,
+                                    direction: PortDirection::Input,
+                                    bound: true,
+                                    is_state: false,
+                                    source_label: Some(src.to_string()),
+                                });
+                            }
+                        }
+                    }
+                }
+
+                // Boundary output sockets (outgoing external wires + primary `@tool` outputs).
+                let mut out_ports: Vec<GraphPort> = Vec::new();
+                let mut seen_out = HashSet::new();
+                let mut add_out = |name: String, ty: String| {
+                    if seen_out.insert(name.clone()) {
+                        let norm_ty = normalize_field_type(&ty);
+                        out_ports.push(GraphPort {
+                            name,
+                            ty,
+                            norm_ty,
+                            direction: PortDirection::Output,
+                            bound: true,
+                            is_state: false,
+                            source_label: None,
+                        });
+                    }
+                };
+                for consumer in &graph.nodes {
+                    if consumer.id.to_string().starts_with(&dot_pfx) {
+                        continue;
+                    }
+                    for bind in consumer.inputs.values() {
+                        let srcs: [&Source; 2] = match bind {
+                            Binding::Now(s) => [s, s],
+                            Binding::Previous {
+                                source, initial, ..
+                            } => [source, initial],
+                        };
+                        for src in srcs {
+                            if let Source::Node { node, port } = src
+                                && node.to_string().starts_with(&dot_pfx)
+                            {
+                                let ty = node_out_types
+                                    .get(&(node.to_string(), port.clone()))
+                                    .cloned()
+                                    .unwrap_or_else(|| "*".to_owned());
+                                add_out(port.clone(), ty);
+                            }
+                        }
+                    }
+                }
+                for (_, src) in &graph.outputs {
+                    if let Source::Node { node, port } = src
+                        && node.to_string().starts_with(&dot_pfx)
+                    {
+                        let ty = node_out_types
+                            .get(&(node.to_string(), port.clone()))
+                            .cloned()
+                            .unwrap_or_else(|| "*".to_owned());
+                        add_out(port.clone(), ty);
+                    }
+                }
+                for (name, ty) in tool_outputs {
+                    add_out(name, ty);
+                }
+
+                let is_image = out_ports.iter().any(|p| p.norm_ty == "grid<vec4>");
+                let sub = if is_tool_grp {
+                    match tool_cat.as_deref() {
+                        Some(cat) if !cat.is_empty() => format!("@tool · {cat}"),
+                        _ => "@tool".to_owned(),
+                    }
+                } else {
+                    format!("{cnt} nodes")
+                };
+
                 items_map.insert(
                     id.clone(),
                     GraphItem {
                         id,
-                        label: format!("[+] {pfx}"),
-                        sub: format!("{cnt} nodes"),
+                        label: pfx.clone(),
+                        sub,
                         kind: GraphNodeKind::Subgraph,
                         kernel: String::new(),
                         group_prefix: Some(pfx.clone()),
                         rank: 1,
                         has_memory: false,
-                        is_image: false,
+                        is_image,
                         w: 120.0,
                         h: CARD_H,
                         base_x: 0.0,
                         base_y: 0.0,
                         x: 0.0,
                         y: 0.0,
-                        in_ports: Vec::new(),
-                        out_ports: Vec::new(),
+                        in_ports,
+                        out_ports,
                         phase,
                     },
                 );
@@ -493,12 +667,34 @@ impl GraphCanvas {
                 state_nodes.insert(from.clone());
                 state_nodes.insert(to.clone());
             }
-            if (from == to && !is_state)
+            if (from == to && (from.starts_with("grp:") || !is_state))
                 || !items_map.contains_key(&from)
                 || !items_map.contains_key(&to)
             {
                 return;
             }
+            // Remap incoming edge port names on folded subgraphs to their declared
+            // `.esn` boundary port so multiple internal consumers share one clean wire.
+            let mapped_to_port = if let Some(pfx) = to.strip_prefix("grp:")
+                && let Some(decls) = subgraph_in_decls.get(pfx)
+            {
+                let src_dot = if let Some(ext) = from.strip_prefix("in:") {
+                    ext.to_owned()
+                } else if let Some(fpfx) = from.strip_prefix("grp:") {
+                    format!("{fpfx}.{from_port}")
+                } else {
+                    format!("{from}.{from_port}")
+                };
+                decls
+                    .iter()
+                    .find(|(_, expr)| expr == &src_dot)
+                    .or_else(|| decls.first())
+                    .map(|(pname, _)| pname.clone())
+                    .unwrap_or(to_port)
+            } else {
+                to_port
+            };
+            let to_port = mapped_to_port;
             let (k_fp, k_tp, k_st) = if per_port_edges {
                 (from_port.clone(), to_port.clone(), is_state)
             } else {
@@ -974,42 +1170,122 @@ impl GraphCanvas {
                 let mut children = Vec::new();
                 let mut sum_ms = 0.0;
                 let mut any_ms = false;
+                let mut reads_input = false;
+                let mut tool_annotated = false;
+                let mut tool_category: Option<String> = None;
+                let mut primary_kernel: Option<String> = None;
+                let mut primary_doc: Option<String> = None;
+                let mut primary_gen: Option<u64> = None;
+                let mut param_ui_meta: BTreeMap<String, entelechy_session::ParamUiMeta> =
+                    BTreeMap::new();
+                let mut state_ports: Vec<(String, String)> = Vec::new();
+
                 for node in &graph.nodes {
                     let nid = node.id.to_string();
-                    if nid.starts_with(&dot_pfx) {
-                        collect_node_graph_params(node, &declared_set, &mut bound_set);
-                        if let Some((_, ms)) = gpu_timings.iter().find(|(n, _)| n == &nid) {
-                            sum_ms += *ms;
-                            any_ms = true;
-                        }
-                        children.push(nid);
+                    if !nid.starts_with(&dot_pfx) {
+                        continue;
                     }
+                    collect_node_graph_params(node, &declared_set, &mut bound_set);
+                    if let Some((_, ms)) = gpu_timings.iter().find(|(n, _)| n == &nid) {
+                        sum_ms += *ms;
+                        any_ms = true;
+                    }
+                    let kv = session.runtime().kernel(&node.kernel);
+                    let child_ui = session.kernel_ui_meta(&node.kernel);
+                    if kv.as_ref().is_some_and(|v| {
+                        v.manifest()
+                            .requires
+                            .iter()
+                            .any(|c| c.name() == "input.read")
+                    }) {
+                        reads_input = true;
+                    }
+                    // Merge parameter UI metadata (explicit `@tool` child takes precedence).
+                    for (kname, pmeta) in &child_ui.params {
+                        let target_name = match node.params.get(kname) {
+                            Some(ParamValue::Graph(gname)) => gname.clone(),
+                            _ => kname.clone(),
+                        };
+                        if child_ui.is_tool {
+                            param_ui_meta.insert(target_name, pmeta.clone());
+                        } else {
+                            param_ui_meta
+                                .entry(target_name)
+                                .or_insert_with(|| pmeta.clone());
+                        }
+                    }
+                    if child_ui.is_tool {
+                        tool_annotated = true;
+                        if tool_category.is_none() {
+                            tool_category = child_ui.tool_category;
+                        }
+                        if primary_kernel.is_none() {
+                            primary_kernel = Some(node.kernel.to_string());
+                            primary_doc = kv
+                                .as_ref()
+                                .and_then(|v| extract_kernel_doc_summary(v.source()));
+                            primary_gen = kv.as_ref().map(|v| v.generation().0);
+                        }
+                    }
+                    for bind in node.inputs.values() {
+                        if let Binding::Previous {
+                            source: Source::Node { node: sn, port: sp },
+                            ..
+                        } = bind
+                        {
+                            let pair = (sn.to_string(), sp.clone());
+                            if !state_ports.contains(&pair) {
+                                state_ports.push(pair);
+                            }
+                        }
+                    }
+                    children.push(nid);
                 }
                 let graph_params: Vec<String> = declared_param_order
                     .iter()
                     .filter(|p| bound_set.contains(**p))
                     .map(|p| (*p).to_owned())
                     .collect();
+                let inputs = item
+                    .in_ports
+                    .iter()
+                    .map(|p| {
+                        (
+                            p.name.clone(),
+                            p.source_label.clone().unwrap_or_else(|| p.ty.clone()),
+                            p.is_state,
+                        )
+                    })
+                    .collect();
+                let outputs = item
+                    .out_ports
+                    .iter()
+                    .map(|p| format!("{}: {}", p.name, p.ty))
+                    .collect();
                 Some(GraphNodeDetail {
                     id: item.id.clone(),
                     kind: GraphNodeKind::Subgraph,
-                    kernel: None,
-                    doc: None,
-                    generation: None,
+                    kernel: primary_kernel,
+                    doc: primary_doc,
+                    generation: primary_gen,
                     gpu_ms: any_ms.then_some(sum_ms),
-                    preview_kind: PreviewKind::Other,
+                    preview_kind: if item.is_image {
+                        PreviewKind::Image
+                    } else {
+                        PreviewKind::Other
+                    },
                     graph_params,
                     literal_params: Vec::new(),
                     node_params: Vec::new(),
-                    inputs: Vec::new(),
-                    outputs: Vec::new(),
+                    inputs,
+                    outputs,
                     child_nodes: children,
                     is_state_holder: item.has_memory,
-                    reads_input: false,
-                    tool_annotated: false,
-                    tool_category: None,
-                    param_ui_meta: BTreeMap::new(),
-                    state_ports: Vec::new(),
+                    reads_input,
+                    tool_annotated,
+                    tool_category,
+                    param_ui_meta,
+                    state_ports,
                 })
             }
             GraphNodeKind::Input | GraphNodeKind::Output => {
@@ -1098,5 +1374,75 @@ pub(super) fn extract_kernel_doc_summary(source: &str) -> Option<String> {
         None
     } else {
         Some(clean.to_owned())
+    }
+}
+
+/// Extracts `(port_name, src_expr)` wire bindings from a top-level
+/// `node <name>: graph "..." { ... }` block in `.esn` source text.
+fn extract_subgraph_wire_inputs(scene_text: &str, node_name: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let header_pat = format!("node {node_name}:");
+    let Some(start) = scene_text.find(&header_pat) else {
+        return out;
+    };
+    let rest = &scene_text[start..];
+    let Some(open) = rest.find('{') else {
+        return out;
+    };
+    let body = &rest[open + 1..];
+    let mut depth = 1usize;
+    let mut end_idx = body.len();
+    for (i, ch) in body.char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    end_idx = i;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    for stmt in body[..end_idx].split(';') {
+        let s = stmt.trim();
+        let (lhs, rhs) = if let Some((l, r)) = s.split_once("<-") {
+            (l.trim(), r.trim())
+        } else if let Some((l, r)) = s.split_once("<~") {
+            let src = r.split("from").next().unwrap_or(r).trim();
+            (l.trim(), src)
+        } else {
+            continue;
+        };
+        if !lhs.is_empty()
+            && !rhs.is_empty()
+            && lhs.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            out.push((lhs.to_owned(), rhs.to_owned()));
+        }
+    }
+    out
+}
+
+/// Infers a Field display type for an `.esn` source expression (`node.port` or `ext`).
+fn infer_expr_type(
+    src_expr: &str,
+    node_out_types: &HashMap<(String, String), String>,
+    ext_inferred_types: &HashMap<String, String>,
+) -> Option<String> {
+    if let Some((n, p)) = src_expr.split_once('.') {
+        if let Some(ty) = node_out_types.get(&(n.to_owned(), p.to_owned())) {
+            return Some(ty.clone());
+        }
+        let dot_pfx = format!("{n}.");
+        for ((nid, pname), ty) in node_out_types {
+            if nid.starts_with(&dot_pfx) && pname == p {
+                return Some(ty.clone());
+            }
+        }
+        None
+    } else {
+        ext_inferred_types.get(src_expr).cloned()
     }
 }

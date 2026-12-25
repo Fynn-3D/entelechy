@@ -4352,6 +4352,145 @@ output picture <- paint.result;
     assert_eq!(insp.dock(), InspectorDock::Bottom);
 }
 
+#[test]
+fn folded_tool_subgraph_exposes_tool_pane_clean_sockets_and_wire_splicing() {
+    use super::GraphPaneMode;
+    use entelechy_session::Store;
+
+    let mem = Arc::new(entelechy_session::Memory::default());
+    let root = PathBuf::from("/virtual/grp_tool/scene.esn");
+    mem.write(
+        &PathBuf::from("/virtual/grp_tool/kernels/lib.ent"),
+        br#"
+@internal
+kernel g.helper@1 {
+    requires { field.write; }
+    output result: Rows<Int>;
+    compute { return 0; }
+}
+
+@internal
+@tool(category = "pixel")
+kernel g.paint_core@1 {
+    requires { field.read; field.write; input.read; }
+    input prev: Image;
+    input helper_a: Rows<Int>;
+    input helper_b: Rows<Int>;
+    @param(widget = "button", icon = "undo")
+    param undo: Int = 0;
+    output preview: Image;
+    output canvas: Image;
+    compute {
+        let _ = at(helper_a, 0) + at(helper_b, 0) + undo;
+        let c = sample(prev);
+        return { preview: c, canvas: c };
+    }
+}
+
+kernel g.fx@1 {
+    requires { field.read; field.write; }
+    input src: Image;
+    output result: Image;
+    compute { return sample(src); }
+}
+"#,
+    )
+    .unwrap();
+    mem.write(
+        &PathBuf::from("/virtual/grp_tool/kernels/paint_sub.esn"),
+        br#"
+use "lib.ent";
+input canvas: Image;
+param undo: Int = 0;
+node h1: g.helper@1 { domain = 1; }
+node h2: g.helper@1 { domain = 1; }
+node core: g.paint_core@1 {
+    prev <~ core.canvas from canvas;
+    helper_a <- h1.result;
+    helper_b <- h2.result;
+    undo = undo;
+}
+output preview <- core.preview;
+output canvas <- core.canvas;
+"#,
+    )
+    .unwrap();
+    mem.write(
+        &root,
+        br#"
+use "kernels/lib.ent";
+param undo: Int = 0;
+node bg: kernel {
+    requires { field.write; }
+    output result: Image;
+    domain = vec2(8, 8);
+    compute { return vec4(0.1, 0.2, 0.3, 1.0); }
+}
+node paint: graph "kernels/paint_sub.esn" {
+    canvas <- bg.result;
+    undo = undo;
+}
+node fx: g.fx@1 {
+    src <- paint.preview;
+}
+node extra: g.fx@1 {
+    src <- bg.result;
+}
+output picture <- fx.result;
+"#,
+    )
+    .unwrap();
+
+    let runtime = Session::runtime_for("cpu", Default::default()).unwrap();
+    let mut session = Session::open_in(mem, &root, None, runtime);
+    let events = session.sync();
+    assert!(
+        session.graph().is_some(),
+        "grp_tool scene failed: {events:?}"
+    );
+
+    let mut insp = Inspector::default();
+    insp.open_tab(InspectorTab::Graph);
+    let info = InspectorFrameInfo::default();
+    let proto = ProtocolStatus::default();
+    let _ = insp.render_panel(&session, &info, 1280, 760, 1);
+
+    // 1. Folded subgraph `grp:paint` surfaces `@tool`, button metadata, and clean boundary ports!
+    let detail = insp
+        .graph
+        .inspect_node(&session, "grp:paint", &[])
+        .expect("grp:paint folded card");
+    assert!(
+        detail.tool_annotated,
+        "folded subgraph must surface child @tool"
+    );
+    assert_eq!(detail.tool_category.as_deref(), Some("pixel"));
+    assert!(detail.param_ui_meta.contains_key("undo"));
+    assert_eq!(detail.inputs.len(), 1);
+    assert_eq!(detail.inputs[0].0, "canvas");
+    assert!(detail.outputs.iter().any(|o| o.starts_with("preview:")));
+    assert!(detail.outputs.iter().any(|o| o.starts_with("canvas:")));
+
+    // 2. Selecting `grp:paint` auto-focuses `GraphPaneMode::Tool`!
+    let _ = insp.handle_hit_for_test_select(&mut session, "grp:paint", &proto);
+    assert_eq!(insp.graph_pane_mode(), GraphPaneMode::Tool);
+
+    // 3. Wiring directly from `grp:paint.canvas` into `extra.src` writes `src <- paint.canvas;`!
+    let wire_out = insp
+        .graph
+        .connect_ports(&mut session, "grp:paint", "canvas", "extra", "src");
+    assert!(matches!(
+        wire_out,
+        crate::graph_canvas::GraphEditOutcome::Committed { .. }
+    ));
+    assert!(
+        session
+            .scene_text()
+            .unwrap()
+            .contains("src <- paint.canvas;")
+    );
+}
+
 impl Inspector {
     #[cfg(test)]
     fn handle_hit_for_test_select(

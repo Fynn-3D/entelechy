@@ -752,11 +752,16 @@ impl Inspector {
                     format!("{}{k_tag}{ms_tag}", detail.id)
                 }
                 GraphNodeKind::Subgraph => {
-                    format!(
-                        "{} ({} nodes)",
-                        detail.id.trim_start_matches("grp:"),
-                        detail.child_nodes.len()
-                    )
+                    let clean = detail.id.trim_start_matches("grp:");
+                    if detail.tool_annotated {
+                        let ms_tag = detail
+                            .gpu_ms
+                            .map(|ms| format!(" · {ms:.2}ms"))
+                            .unwrap_or_default();
+                        format!("{clean} · @tool{ms_tag}")
+                    } else {
+                        format!("{clean} ({} nodes)", detail.child_nodes.len())
+                    }
                 }
                 GraphNodeKind::Draft => {
                     let k = detail.kernel.as_deref().unwrap_or("draft");

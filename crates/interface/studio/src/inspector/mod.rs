@@ -342,7 +342,7 @@ impl Inspector {
     }
 
     /// Automatically focuses the `TOOL` workbench when the user selects a node
-    /// whose Kernel carries an explicit `@tool` annotation.
+    /// (or folded subgraph) whose Kernel carries an explicit `@tool` annotation.
     pub(super) fn auto_focus_tool_for_node(
         &mut self,
         session: &entelechy_session::Session,
@@ -351,10 +351,21 @@ impl Inspector {
         let Some(graph) = session.graph() else {
             return;
         };
-        let Some(node) = graph.nodes.iter().find(|n| &*n.id.0 == node_id) else {
-            return;
+        let is_tool = if let Some(pfx) = node_id.strip_prefix("grp:") {
+            let dot_pfx = format!("{pfx}.");
+            graph
+                .nodes
+                .iter()
+                .filter(|n| n.id.0.starts_with(&dot_pfx))
+                .any(|n| session.kernel_ui_meta(&n.kernel).is_tool)
+        } else {
+            graph
+                .nodes
+                .iter()
+                .find(|n| &*n.id.0 == node_id)
+                .is_some_and(|n| session.kernel_ui_meta(&n.kernel).is_tool)
         };
-        if session.kernel_ui_meta(&node.kernel).is_tool {
+        if is_tool {
             self.graph_pane_mode = GraphPaneMode::Tool;
             self.graph_params_collapsed = false;
         }

@@ -246,6 +246,8 @@ pub(crate) fn port_type_color(norm_ty: &str, pal: &ThemePalette) -> u32 {
 pub fn format_source_expr(src_node: &str, src_port: &str) -> String {
     if let Some(ext) = src_node.strip_prefix("in:") {
         ext.to_owned()
+    } else if let Some(pfx) = src_node.strip_prefix("grp:") {
+        format!("{pfx}.{src_port}")
     } else {
         format!("{src_node}.{src_port}")
     }
@@ -662,10 +664,10 @@ impl GraphCanvas {
                 "`{to_node}` belongs to a placed subgraph; edit its subgraph `.esn`"
             ));
         }
-        if to_node.starts_with("in:") || to_node.starts_with("grp:") {
+        if to_node.starts_with("in:") {
             return GraphEditOutcome::Rejected("target has no editable input ports".to_owned());
         }
-        if from_node.starts_with("out:") || from_node.starts_with("grp:") {
+        if from_node.starts_with("out:") {
             return GraphEditOutcome::Rejected("source has no output port".to_owned());
         }
 
@@ -757,7 +759,9 @@ impl GraphCanvas {
         // (`b.out -> a.prev`) automatically upgrade an already-initialized input
         // port into Entelechy's native temporal state feedback (`<~ ... from ...;`).
         let is_feedback_loop = !to_node.starts_with("out:")
+            && !to_node.starts_with("grp:")
             && !from_node.starts_with("in:")
+            && !from_node.starts_with("grp:")
             && (from_node == to_node
                 || session
                     .graph()
@@ -825,16 +829,17 @@ impl GraphCanvas {
             };
             (vec![edit], sum, to_node.to_owned())
         } else {
+            let esn_to = to_node.strip_prefix("grp:").unwrap_or(to_node);
             let edit = Edit {
                 target: Target::Member {
-                    node: to_node.to_owned(),
+                    node: esn_to.to_owned(),
                     member: to_port.to_owned(),
                 },
                 text: Some(format!("{to_port} <- {src_expr};")),
             };
             (
                 vec![edit],
-                format!("wired {to_node}.{to_port} <- {src_expr}"),
+                format!("wired {esn_to}.{to_port} <- {src_expr}"),
                 to_node.to_owned(),
             )
         };
@@ -1361,9 +1366,10 @@ impl GraphCanvas {
                         text: Some(format_output_stmt(&before, out_name, &src_expr)),
                     });
                 } else if !self.draft_nodes.iter().any(|d| d.id == *dst_node) {
+                    let esn_dst = dst_node.strip_prefix("grp:").unwrap_or(dst_node);
                     edits.push(Edit {
                         target: Target::Member {
-                            node: dst_node.clone(),
+                            node: esn_dst.to_owned(),
                             member: dst_port.clone(),
                         },
                         text: Some(format!("{dst_port} <- {src_expr};")),
@@ -2081,6 +2087,8 @@ impl GraphCanvas {
         }
         if let Some(graph) = session.graph()
             && !edge.from_node.starts_with("in:")
+            && !edge.from_node.starts_with("grp:")
+            && !node_id.starts_with("grp:")
             && would_create_cycle(graph, &edge.from_node, node_id)
         {
             return GraphEditOutcome::Rejected(format!(
@@ -2092,10 +2100,11 @@ impl GraphCanvas {
             Ok(t) => t,
             Err(e) => return GraphEditOutcome::Rejected(e.to_string()),
         };
+        let esn_self = node_id.strip_prefix("grp:").unwrap_or(node_id);
         use entelechy_session::scene_edit::{Edit, StatementKind, Target};
         let mut edits = vec![Edit {
             target: Target::Member {
-                node: node_id.to_owned(),
+                node: esn_self.to_owned(),
                 member: in_port,
             },
             text: Some(format!("{} <- {upstream_expr};", {
@@ -2106,7 +2115,7 @@ impl GraphCanvas {
                     .unwrap_or("src")
             })),
         }];
-        let node_out_expr = format!("{node_id}.{out_port}");
+        let node_out_expr = format!("{esn_self}.{out_port}");
         if let Some(out_name) = edge.to_node.strip_prefix("out:") {
             edits.push(Edit {
                 target: Target::Statement {
@@ -2116,9 +2125,10 @@ impl GraphCanvas {
                 text: Some(format_output_stmt(&before, out_name, &node_out_expr)),
             });
         } else {
+            let esn_to = edge.to_node.strip_prefix("grp:").unwrap_or(&edge.to_node);
             edits.push(Edit {
                 target: Target::Member {
-                    node: edge.to_node.clone(),
+                    node: esn_to.to_owned(),
                     member: edge.to_port.clone(),
                 },
                 text: Some(format!("{} <- {node_out_expr};", edge.to_port)),
