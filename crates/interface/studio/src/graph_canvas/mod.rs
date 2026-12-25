@@ -279,6 +279,10 @@ pub struct GraphNodeDetail {
     /// Committed `<~` state producer `(node_id, port_name)` pairs feeding this node
     /// (targeted by one-click `[reset state]` inside the `TOOL` pane).
     pub state_ports: Vec<(String, String)>,
+    /// Suggested 1-click `(from_out_port, to_in_port)` self-feedback loop when
+    /// this node holds a stateless `<-` feedback input (`prev` / `state`) with
+    /// a compatible output port and no active `<~` loop yet.
+    pub suggested_state_loop: Option<(String, String)>,
     /// Live RGB swatches sampled from an upstream `@palette` `Rows<Vec4>` Field:
     /// `Some((target_param_name, rgb_swatches))`.
     pub live_palette: Option<(String, Vec<[u8; 3]>)>,

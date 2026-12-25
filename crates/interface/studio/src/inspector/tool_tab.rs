@@ -180,6 +180,29 @@ impl Inspector {
                     },
                 );
                 right_edge = rst_x.saturating_sub(4 * s);
+            } else if can_edit_node && let Some((from_port, to_port)) = &detail.suggested_state_loop
+            {
+                let lbl = "+ <~ loop";
+                let btn_w = (lbl.chars().count() as u32 * cell_w + 10) * s;
+                let btn_x = right_edge.saturating_sub(btn_w);
+                self.draw_button(
+                    panel,
+                    ox,
+                    oy,
+                    btn_x,
+                    y,
+                    btn_w,
+                    bar_h,
+                    lbl,
+                    s,
+                    true,
+                    HitTarget::NodeEnableStateLoop {
+                        node: detail.id.clone(),
+                        from_port: from_port.clone(),
+                        to_port: to_port.clone(),
+                    },
+                );
+                right_edge = btn_x.saturating_sub(4 * s);
             }
 
             if detail.tool_annotated {

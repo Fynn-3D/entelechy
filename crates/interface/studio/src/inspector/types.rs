@@ -475,6 +475,11 @@ pub(super) enum HitTarget {
         node: String,
         ports: Vec<(String, String)>,
     },
+    NodeEnableStateLoop {
+        node: String,
+        from_port: String,
+        to_port: String,
+    },
     NodeParamToggleBool {
         node: String,
         name: String,

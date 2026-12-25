@@ -2017,21 +2017,26 @@ output picture <- bg.result;
     );
     canvas.cancel_wire_drag();
 
-    // Wire `brush.result -> paint.tools`, `paint.strokes -> paint.prev` (draft self-loop!), then `bg.result -> paint.bg` -> promotes atomically!
+    // `pixel.paint@1` auto-pre-loops its `prev` feedback port to `paint.strokes` on spawn!
+    // Wiring ONLY `brush.result -> paint.tools` and `bg.result -> paint.bg` immediately promotes
+    // it with `prev <~ paint.strokes from bg.result;` — zero extra manual loop step required!
+    let draft_paint = canvas.draft_node("paint").expect("draft paint");
+    let prev_bind = draft_paint
+        .bound_inputs
+        .get("prev")
+        .expect("prev auto-pre-looped on spawn");
+    assert!(prev_bind.is_state);
+    assert_eq!(prev_bind.src_expr, "paint.strokes");
+
     let w1 = canvas.connect_ports(&mut session, "brush", "result", "paint", "tools");
     assert!(
         matches!(w1, GraphEditOutcome::DraftUpdated { .. }),
         "wiring cross-name struct port must succeed: {w1:?}"
     );
-    let w2 = canvas.connect_ports(&mut session, "paint", "strokes", "paint", "prev");
+    let w2 = canvas.connect_ports(&mut session, "bg", "result", "paint", "bg");
     assert!(
-        matches!(w2, GraphEditOutcome::DraftUpdated { .. }),
-        "draft self-loop must stage cleanly: {w2:?}"
-    );
-    let w3 = canvas.connect_ports(&mut session, "bg", "result", "paint", "bg");
-    assert!(
-        matches!(w3, GraphEditOutcome::Committed { .. }),
-        "binding final bg input must promote draft with `<~` self-loop: {w3:?}"
+        matches!(w2, GraphEditOutcome::Committed { .. }),
+        "binding final bg input must promote draft with auto `<~` self-loop: {w2:?}"
     );
     let txt = session.scene_text().unwrap();
     assert!(
@@ -2043,5 +2048,28 @@ output picture <- bg.result;
             .evaluate(&entelechy_kernel::Context::default())
             .is_ok(),
         "promoted structurally-wired paint scene must evaluate cleanly"
+    );
+
+    // Also verify 1-click self-loop suggestion when a live node has stateless `prev <- bg.result;`.
+    let _ = canvas.connect_ports(&mut session, "bg", "result", "paint", "prev");
+    canvas.sync_layout(&session);
+    assert_eq!(
+        canvas.suggest_self_loop_ports("paint", None),
+        Some(("strokes".to_owned(), "prev".to_owned()))
+    );
+    let detail = canvas
+        .inspect_node(&session, "paint", &[])
+        .expect("paint detail");
+    assert_eq!(
+        detail.suggested_state_loop,
+        Some(("strokes".to_owned(), "prev".to_owned()))
+    );
+    let upgraded = canvas.connect_ports(&mut session, "paint", "strokes", "paint", "prev");
+    assert!(matches!(upgraded, GraphEditOutcome::Committed { .. }));
+    assert!(
+        session
+            .scene_text()
+            .unwrap()
+            .contains("prev <~ paint.strokes from bg.result;")
     );
 }

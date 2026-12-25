@@ -526,6 +526,49 @@ fn scene_has_use(scene_text: &str, use_path: &str) -> bool {
     })
 }
 
+/// Picks the most semantic self-feedback output port on a node whose
+/// structural type matches `in_norm_ty` (preferring `strokes`, `state`, `next`,
+/// `feedback`, `accum`, or `history`, falling back to the first compatible output).
+fn pick_feedback_output_port(
+    outputs: &[(String, String)],
+    out_norm_tys: &[String],
+    in_norm_ty: &str,
+) -> Option<String> {
+    let norm_at = |i: usize| -> String {
+        out_norm_tys
+            .get(i)
+            .cloned()
+            .unwrap_or_else(|| normalize_field_type(&outputs[i].1))
+    };
+    const PREFERRED: [&str; 6] = ["strokes", "state", "next", "feedback", "accum", "history"];
+    for pref in PREFERRED {
+        if let Some((i, (name, _))) = outputs
+            .iter()
+            .enumerate()
+            .find(|(_, (n, _))| n.eq_ignore_ascii_case(pref))
+            && field_types_compatible(&norm_at(i), in_norm_ty)
+        {
+            return Some(name.clone());
+        }
+    }
+    outputs
+        .iter()
+        .enumerate()
+        .find(|(i, _)| field_types_compatible(&norm_at(*i), in_norm_ty))
+        .map(|(_, (name, _))| name.clone())
+}
+
+/// Returns `true` when an input port name conventionally holds previous-frame
+/// temporal feedback state (`prev`, `prev_*`, `state`, `history`).
+pub(super) fn is_conventional_feedback_input(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == "prev"
+        || lower.starts_with("prev_")
+        || lower == "state"
+        || lower == "history"
+        || lower == "feedback"
+}
+
 /// Finds a compatible committed non-state input source on `draft` to serve as
 /// the initial `from <expr>` seed for a draft self-loop (`<~`) port.
 #[cfg(feature = "documents")]
@@ -1475,6 +1518,33 @@ impl GraphCanvas {
             }
         }
 
+        // Auto-pre-loop temporal feedback inputs (`prev`) on newly spawned
+        // stateful Kernels (e.g. `pixel.paint@1`, `pixel.trail@1`) so users only
+        // wire external inputs (`bg`, `palette`, `tools`) and immediately get
+        // working `<~` persistence without an extra hidden step.
+        if !spec.is_graph {
+            for (in_idx, (in_name, _)) in spec.inputs.iter().enumerate() {
+                if bound_inputs.contains_key(in_name) || !is_conventional_feedback_input(in_name) {
+                    continue;
+                }
+                let in_norm = spec.in_norm_ty(in_idx);
+                if let Some(out_port) =
+                    pick_feedback_output_port(&spec.outputs, &spec.out_norm_tys, &in_norm)
+                {
+                    bound_inputs.insert(
+                        in_name.clone(),
+                        DraftBinding {
+                            src_node: id.clone(),
+                            src_port: out_port.clone(),
+                            src_expr: format!("{id}.{out_port}"),
+                            is_state: true,
+                            init_expr: None,
+                        },
+                    );
+                }
+            }
+        }
+
         let mut extra_members = Vec::new();
         if let Some(dom) = spec.default_domain {
             extra_members.push(format!("domain = {dom};"));
@@ -2209,6 +2279,42 @@ impl GraphCanvas {
             .iter()
             .find(|p| p.name == port_name)
             .map(|p| p.norm_ty.clone())
+    }
+
+    /// Suggests a `(from_out_port, to_in_port)` self-feedback loop on `node_id`
+    /// when a live or draft node has a non-state input port alongside a
+    /// structurally compatible output port (for 1-click context menu and `TOOL`
+    /// pane self-feedback activation).
+    pub fn suggest_self_loop_ports(
+        &self,
+        node_id: &str,
+        prefer_in_port: Option<&str>,
+    ) -> Option<(String, String)> {
+        let item = self.items.iter().find(|it| it.id == node_id)?;
+        if !matches!(item.kind, GraphNodeKind::Node | GraphNodeKind::Draft)
+            || is_placed_subgraph_node_any(node_id)
+        {
+            return None;
+        }
+        let target_in = if let Some(pname) = prefer_in_port {
+            item.in_ports.iter().find(|p| {
+                p.name == pname && !p.is_state && (item.kind == GraphNodeKind::Draft || p.bound)
+            })
+        } else {
+            item.in_ports.iter().find(|p| {
+                !p.is_state
+                    && (item.kind == GraphNodeKind::Draft || p.bound)
+                    && is_conventional_feedback_input(&p.name)
+            })
+        }?;
+        let out_pairs: Vec<(String, String)> = item
+            .out_ports
+            .iter()
+            .map(|p| (p.name.clone(), p.ty.clone()))
+            .collect();
+        let out_norms: Vec<String> = item.out_ports.iter().map(|p| p.norm_ty.clone()).collect();
+        let out_port = pick_feedback_output_port(&out_pairs, &out_norms, &target_in.norm_ty)?;
+        Some((out_port, target_in.name.clone()))
     }
 
     /// Returns a primary output port name on `node_id` if one is known.

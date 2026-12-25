@@ -613,6 +613,16 @@ impl Inspector {
                 "RESET STATE",
                 format!("clear committed `<~` state of `{node}` (restarts from `from`)"),
             ),
+            HitTarget::NodeEnableStateLoop {
+                node,
+                from_port,
+                to_port,
+            } => FooterHint::active(
+                "ENABLE <~ LOOP",
+                format!(
+                    "wire `{node}.{to_port} <~ {node}.{from_port}` so strokes/state persist across frames"
+                ),
+            ),
             HitTarget::NodeParamToggleBool { node, name } => FooterHint::active(
                 format!(
                     "{}.{}",

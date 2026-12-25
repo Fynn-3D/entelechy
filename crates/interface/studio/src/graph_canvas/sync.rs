@@ -1018,6 +1018,7 @@ impl GraphCanvas {
                 tool_category: None,
                 param_ui_meta: BTreeMap::new(),
                 state_ports: Vec::new(),
+                suggested_state_loop: None,
                 live_palette: None,
                 live_toolbox: None,
             });
@@ -1188,6 +1189,12 @@ impl GraphCanvas {
                         (!slots.is_empty()).then_some((target_param, slots))
                     });
 
+                let suggested_state_loop = if state_ports.is_empty() {
+                    self.suggest_self_loop_ports(visible_id, None)
+                } else {
+                    None
+                };
+
                 Some(GraphNodeDetail {
                     id: item.id.clone(),
                     kind: GraphNodeKind::Node,
@@ -1208,6 +1215,7 @@ impl GraphCanvas {
                     tool_category: ui_meta.tool_category,
                     param_ui_meta: ui_meta.params,
                     state_ports,
+                    suggested_state_loop,
                     live_palette,
                     live_toolbox,
                 })
@@ -1375,6 +1383,7 @@ impl GraphCanvas {
                     tool_category,
                     param_ui_meta,
                     state_ports,
+                    suggested_state_loop: None,
                     live_palette,
                     live_toolbox,
                 })
@@ -1413,6 +1422,7 @@ impl GraphCanvas {
                     tool_category: None,
                     param_ui_meta: BTreeMap::new(),
                     state_ports: Vec::new(),
+                    suggested_state_loop: None,
                     live_palette: None,
                     live_toolbox: None,
                 })

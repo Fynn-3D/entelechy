@@ -262,6 +262,15 @@ pub enum ContextMenuAction {
         /// Target input port name.
         port: String,
     },
+    /// Enable `<~` temporal self-feedback on a node (`to_port <~ node.from_port`).
+    LoopBack {
+        /// Target node visible id.
+        node: String,
+        /// Producing output port name on `node`.
+        from_port: String,
+        /// Consuming input port name on `node`.
+        to_port: String,
+    },
     /// Delete a draft node or committed node (with automatic bypass when possible).
     DeleteNode(String),
     /// Delete all currently selected nodes.

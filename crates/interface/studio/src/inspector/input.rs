@@ -657,6 +657,21 @@ impl Inspector {
                         let mut items = Vec::new();
                         match port.direction {
                             PortDirection::Input => {
+                                if !port.is_state
+                                    && let Some((from_port, to_port)) = self
+                                        .graph
+                                        .suggest_self_loop_ports(&port.node_id, Some(&port.port))
+                                {
+                                    items.push(ContextMenuItem {
+                                        label: format!("loop <~ {from_port}"),
+                                        accent: false,
+                                        action: ContextMenuAction::LoopBack {
+                                            node: port.node_id.clone(),
+                                            from_port,
+                                            to_port,
+                                        },
+                                    });
+                                }
                                 if port.bound {
                                     items.push(ContextMenuItem {
                                         label: format!("disconnect {}", port.port),
@@ -743,6 +758,19 @@ impl Inspector {
                                     accent: false,
                                     action: ContextMenuAction::InspectKernel(node_hit.id.clone()),
                                 });
+                                if let Some((from_port, to_port)) =
+                                    self.graph.suggest_self_loop_ports(&node_hit.id, None)
+                                {
+                                    items.push(ContextMenuItem {
+                                        label: format!("enable <~ ({to_port} <~ {from_port})"),
+                                        accent: false,
+                                        action: ContextMenuAction::LoopBack {
+                                            node: node_hit.id.clone(),
+                                            from_port,
+                                            to_port,
+                                        },
+                                    });
+                                }
                                 if !node_hit.id.contains('.') {
                                     items.push(ContextMenuItem {
                                         label: if multi_count > 1 {
@@ -1512,6 +1540,16 @@ impl Inspector {
                     committed: false,
                 }
             }
+            HitTarget::NodeEnableStateLoop {
+                node,
+                from_port,
+                to_port,
+            } => {
+                let out = self
+                    .graph
+                    .connect_ports(session, &node, &from_port, &node, &to_port);
+                self.finish_graph_edit(out)
+            }
             HitTarget::NodeParamToggleBool { node, name } => {
                 let next = match current_node_param_value(session, &node, &name) {
                     Some(Value::Bool(b)) => Value::Bool(!b),
@@ -2016,6 +2054,16 @@ impl Inspector {
             }
             ContextMenuAction::DisconnectInput { node, port } => {
                 let out = self.graph.disconnect_input(session, &node, &port);
+                self.finish_graph_edit(out)
+            }
+            ContextMenuAction::LoopBack {
+                node,
+                from_port,
+                to_port,
+            } => {
+                let out = self
+                    .graph
+                    .connect_ports(session, &node, &from_port, &node, &to_port);
                 self.finish_graph_edit(out)
             }
             ContextMenuAction::DeleteNode(node) => {

@@ -744,13 +744,38 @@ impl GraphCanvas {
 
             if e.from_idx == e.to_idx {
                 let (p0, c1, c2, p3) = if self.mode == GraphLayoutMode::Seed {
-                    let (x1, y1) = to_screen(a.x + a.w, a.y + a.h * 0.25);
-                    let (x2, y2) = to_screen(a.x + a.w, a.y + a.h * 0.75);
-                    let bow = (24.0 * eff_scale).clamp(10.0 * sf, 38.0 * sf);
+                    let (wx1, wy1) =
+                        find_port_world_pos(a, &e.from_port, PortDirection::Output, self.mode);
+                    let (wx2, wy2) =
+                        find_port_world_pos(a, &e.to_port, PortDirection::Input, self.mode);
+                    let (x1, y1) = to_screen(wx1, wy1);
+                    let (x2, y2) = to_screen(wx2, wy2);
+                    let bow = (36.0 * eff_scale).clamp(16.0 * sf, 52.0 * sf);
+                    let (_, right_x) = (0.0f32, to_screen(a.x + a.w, a.y).0);
+                    let side_x = right_x + bow;
                     (
                         (x1, y1),
-                        (x1 + bow, y1 - bow * 0.35),
-                        (x2 + bow, y2 + bow * 0.35),
+                        (side_x, y1 - bow * 0.45),
+                        (side_x, y2 + bow * 0.45),
+                        (x2, y2),
+                    )
+                } else if self.mode == GraphLayoutMode::Flow {
+                    // Route Flow self-loop directly from the producing output socket
+                    // (e.g. `strokes`) cleanly over the card top into the input socket (`prev`).
+                    let (wx1, wy1) =
+                        find_port_world_pos(a, &e.from_port, PortDirection::Output, self.mode);
+                    let (wx2, wy2) =
+                        find_port_world_pos(a, &e.to_port, PortDirection::Input, self.mode);
+                    let (x1, y1) = to_screen(wx1, wy1);
+                    let (x2, y2) = to_screen(wx2, wy2);
+                    let (_, top_y) = to_screen(a.x, a.y);
+                    let lift = (28.0 * eff_scale).clamp(14.0 * sf, 42.0 * sf);
+                    let swing = (26.0 * eff_scale).clamp(12.0 * sf, 40.0 * sf);
+                    let apex_y = top_y - lift;
+                    (
+                        (x1, y1),
+                        (x1 + swing, apex_y),
+                        (x2 - swing, apex_y),
                         (x2, y2),
                     )
                 } else {
@@ -766,6 +791,19 @@ impl GraphCanvas {
                 };
                 if cubic_intersects_clip(p0, c1, c2, p3, clip, thickness + 6.0 * sf) {
                     draw_cubic_bezier(panel, clip, p0, c1, c2, p3, col, thickness, true, false);
+                    if !e.to_port.is_empty() {
+                        let (pts, aabb) = sample_cubic_polyline(p0, c1, c2, p3);
+                        self.static_cache.local_edge_hits.push(GraphEdgeHit {
+                            from_node: e.from.clone(),
+                            from_port: e.from_port.clone(),
+                            to_node: e.to.clone(),
+                            to_port: e.to_port.clone(),
+                            is_state: e.state,
+                            is_draft: e.is_draft,
+                            aabb,
+                            pts,
+                        });
+                    }
                     if show_pulse {
                         self.static_cache.pulses.push(CachedEdgePulse {
                             curve: PulseCurve::Cubic(p0, c1, c2, p3),
@@ -1548,7 +1586,7 @@ impl GraphCanvas {
             // and register zero-alloc canvas-local socket hit anchors.
             let is_draft = it.kind == GraphNodeKind::Draft;
             let show_port_names = self.mode == GraphLayoutMode::Flow
-                && eff_scale >= 0.62 * sf
+                && eff_scale >= 0.45 * sf
                 && (self.show_labels || is_hov || is_sel || is_draft);
             let sock_r = (3.1 * eff_scale.clamp(0.65 * sf, 1.45 * sf)).clamp(2.2 * sf, 5.2 * sf);
             let card_mid_x = (rx0 + rx1) / 2;
@@ -2095,8 +2133,8 @@ impl GraphCanvas {
             let t = (time_s * 1.15).fract();
             if is_self_loop {
                 // Overhead temporal feedback arc when snapping a node's output back onto its own input!
-                let arch = 34.0 * sf;
-                let span = 22.0 * sf;
+                let arch = 56.0 * sf;
+                let span = 32.0 * sf;
                 let c1 = (out_pt.0 + span, out_pt.1 - arch);
                 let c2 = (in_pt.0 - span, in_pt.1 - arch);
                 draw_cubic_bezier(
