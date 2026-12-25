@@ -61,6 +61,50 @@ pub(super) enum StudioIcon {
     Stop,
     Help,
     Clear,
+    // Generic creative tool icons (matched semantically from enum / @param annotations)
+    ToolBrush,
+    ToolEraser,
+    ToolLine,
+    ToolRect,
+    ToolCircle,
+    ToolDither,
+    ToolShade,
+    ToolFill,
+    ToolEyedrop,
+    ToolMirrorOff,
+    ToolMirrorX,
+    ToolMirrorY,
+    ToolMirrorQuad,
+}
+
+impl StudioIcon {
+    /// Resolves a semantic tool or mode variant name (e.g. from an `enum` variant
+    /// or `@param(icon = "...")`) to a crisp 7x7 geometric pixel icon.
+    pub(super) fn for_tool_variant(name: &str) -> Option<Self> {
+        let k = name.trim().to_ascii_lowercase();
+        match k.as_str() {
+            "brush" | "pen" | "paint" | "draw" | "pencil" => Some(Self::ToolBrush),
+            "eraser" | "erase" | "rubber" => Some(Self::ToolEraser),
+            "line" | "segment" | "stroke" => Some(Self::ToolLine),
+            "rect" | "rectangle" | "box" | "square" => Some(Self::ToolRect),
+            "circle" | "ellipse" | "oval" | "disc" | "ring" => Some(Self::ToolCircle),
+            "dither" | "spray" | "stipple" | "bayer" | "noise" => Some(Self::ToolDither),
+            "shade" | "shading" | "tone" | "light" | "dodge" => Some(Self::ToolShade),
+            "fill" | "bucket" | "flood" | "pour" => Some(Self::ToolFill),
+            "eyedrop" | "eyedropper" | "pick" | "picker" | "sample" => Some(Self::ToolEyedrop),
+            "off" | "none" | "single" => Some(Self::ToolMirrorOff),
+            "mirrorx" | "mirror_x" | "flipx" | "flip_x" | "horiz" | "horizontal" => {
+                Some(Self::ToolMirrorX)
+            }
+            "mirrory" | "mirror_y" | "flipy" | "flip_y" | "vert" | "vertical" => {
+                Some(Self::ToolMirrorY)
+            }
+            "quad" | "mirrorquad" | "mirror_quad" | "kaleido" | "both" | "4way" => {
+                Some(Self::ToolMirrorQuad)
+            }
+            _ => None,
+        }
+    }
 }
 
 impl StudioIcon {
@@ -494,6 +538,120 @@ pub(super) fn draw_icon(
             px(panel, 4, 3, 1, 1);
             px(panel, 1, 3, 1, 2);
             px(panel, 1, 5, 4, 1);
+        }
+        StudioIcon::ToolBrush => {
+            // Diagonal pixel artist brush (handle top-right, bristles bottom-left).
+            px(panel, 5, 0, 2, 2);
+            px(panel, 4, 1, 1, 2);
+            px(panel, 3, 2, 1, 2);
+            px(panel, 1, 4, 2, 2);
+            px(panel, 0, 5, 1, 2);
+            px(panel, 1, 6, 1, 1);
+        }
+        StudioIcon::ToolEraser => {
+            // Angled block eraser with crisp base line.
+            px(panel, 3, 1, 3, 1);
+            px(panel, 2, 2, 4, 1);
+            px(panel, 1, 3, 4, 1);
+            px(panel, 1, 4, 3, 1);
+            px(panel, 0, 5, 7, 1);
+        }
+        StudioIcon::ToolLine => {
+            // Crisp diagonal pixel line with endpoint anchors.
+            px(panel, 0, 5, 2, 2);
+            px(panel, 2, 4, 1, 1);
+            px(panel, 3, 3, 1, 1);
+            px(panel, 4, 2, 1, 1);
+            px(panel, 5, 0, 2, 2);
+        }
+        StudioIcon::ToolRect => {
+            // Crisp hollow 5x5 rectangle frame.
+            hud::stroke_rect_argb(panel, ix + s, iy + s, 5 * s, 5 * s, s, ink);
+        }
+        StudioIcon::ToolCircle => {
+            // Crisp 7x7 pixel circle outline.
+            px(panel, 2, 0, 3, 1);
+            px(panel, 2, 6, 3, 1);
+            px(panel, 0, 2, 1, 3);
+            px(panel, 6, 2, 1, 3);
+            px(panel, 1, 1, 1, 1);
+            px(panel, 5, 1, 1, 1);
+            px(panel, 1, 5, 1, 1);
+            px(panel, 5, 5, 1, 1);
+        }
+        StudioIcon::ToolDither => {
+            // Ordered Bayer checkerboard spray stipple.
+            px(panel, 0, 0, 1, 1);
+            px(panel, 2, 0, 1, 1);
+            px(panel, 4, 0, 1, 1);
+            px(panel, 6, 0, 1, 1);
+            px(panel, 1, 2, 1, 1);
+            px(panel, 3, 2, 1, 1);
+            px(panel, 5, 2, 1, 1);
+            px(panel, 0, 4, 1, 1);
+            px(panel, 2, 4, 1, 1);
+            px(panel, 4, 4, 1, 1);
+            px(panel, 6, 4, 1, 1);
+            px(panel, 1, 6, 1, 1);
+            px(panel, 3, 6, 1, 1);
+            px(panel, 5, 6, 1, 1);
+        }
+        StudioIcon::ToolShade => {
+            // Half-lit contrast sphere (shading / hue-shift ink).
+            px(panel, 2, 0, 3, 1);
+            px(panel, 1, 1, 1, 1);
+            px(panel, 0, 2, 1, 3);
+            px(panel, 1, 5, 1, 1);
+            px(panel, 2, 6, 3, 1);
+            px(panel, 4, 1, 2, 5);
+            px(panel, 6, 2, 1, 3);
+        }
+        StudioIcon::ToolFill => {
+            // Tilted paint bucket pouring a droplet on the right.
+            px(panel, 2, 0, 2, 1);
+            px(panel, 1, 1, 1, 2);
+            px(panel, 0, 3, 5, 1);
+            px(panel, 1, 4, 4, 2);
+            px(panel, 2, 6, 2, 1);
+            px(panel, 6, 4, 1, 2);
+        }
+        StudioIcon::ToolEyedrop => {
+            // Diagonal color pipette dropper.
+            px(panel, 5, 0, 2, 2);
+            px(panel, 4, 1, 1, 1);
+            px(panel, 3, 2, 2, 1);
+            px(panel, 2, 3, 2, 1);
+            px(panel, 1, 4, 2, 1);
+            px(panel, 0, 5, 2, 2);
+        }
+        StudioIcon::ToolMirrorOff => {
+            // Single centered pixel block (no symmetry).
+            px(panel, 2, 2, 3, 3);
+        }
+        StudioIcon::ToolMirrorX => {
+            // Vertical symmetry axis with left/right mirrored blocks.
+            px(panel, 3, 0, 1, 2);
+            px(panel, 3, 3, 1, 1);
+            px(panel, 3, 5, 1, 2);
+            px(panel, 0, 2, 2, 3);
+            px(panel, 5, 2, 2, 3);
+        }
+        StudioIcon::ToolMirrorY => {
+            // Horizontal symmetry axis with top/bottom mirrored blocks.
+            px(panel, 0, 3, 2, 1);
+            px(panel, 3, 3, 1, 1);
+            px(panel, 5, 3, 2, 1);
+            px(panel, 2, 0, 3, 2);
+            px(panel, 2, 5, 3, 2);
+        }
+        StudioIcon::ToolMirrorQuad => {
+            // Four-way kaleidoscope mirror blocks across center cross.
+            px(panel, 0, 0, 2, 2);
+            px(panel, 5, 0, 2, 2);
+            px(panel, 0, 5, 2, 2);
+            px(panel, 5, 5, 2, 2);
+            px(panel, 3, 1, 1, 5);
+            px(panel, 1, 3, 5, 1);
         }
     }
 }

@@ -1666,6 +1666,12 @@ impl Session {
         }
     }
 
+    /// Returns empty UI metadata in stripped builds without `documents`.
+    #[cfg(not(feature = "documents"))]
+    pub fn kernel_ui_meta(&self, _id: &entelechy_kernel::KernelId) -> crate::KernelUiMeta {
+        crate::KernelUiMeta::default()
+    }
+
     /// Forgets committed state; `<~` bindings restart from their initial
     /// sources on the next evaluation.
     pub fn reset_state(&mut self) {

@@ -738,6 +738,8 @@ form Volume
   Volume<T>
 form and
   a && b   a || b   !a
+form annotation
+  @tool(category = "pixel")   @param(widget = "icons", min = 1, max = 8)
 form array
   [a, b, c]   [value; n]   a[i]
 form as

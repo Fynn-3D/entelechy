@@ -284,6 +284,33 @@ impl Session {
         Ok(())
     }
 
+    /// Returns structured UI/tool metadata parsed from the Kernel's `@tool`,
+    /// `@param`, `@color`, `@range`, and `enum` declarations.
+    pub fn kernel_ui_meta(&self, id: &entelechy_kernel::KernelId) -> crate::KernelUiMeta {
+        let Some(version) = self.runtime.kernel(id) else {
+            return crate::KernelUiMeta::default();
+        };
+        let kernel = match &self.world.backing {
+            Backing::Documents(docs) => docs
+                .kernels
+                .ast(id, version.source())
+                .cloned()
+                .or_else(|| docs.scene.resolve_source(version.source()).ok())
+                .or_else(|| {
+                    entelechy_language::parse_document(version.source())
+                        .ok()
+                        .and_then(|mut d| d.kernels.pop())
+                }),
+            Backing::Bundled(_) => entelechy_language::parse_document(version.source())
+                .ok()
+                .and_then(|mut d| d.kernels.pop()),
+        };
+        let Some(kernel) = kernel else {
+            return crate::KernelUiMeta::default();
+        };
+        extract_kernel_ui_meta(&kernel)
+    }
+
     pub(super) fn feed_field_nodes(&mut self) {
         let count = match &self.world.backing {
             Backing::Documents(docs) => docs.scene.files().field_nodes.len(),
@@ -825,4 +852,118 @@ impl Session {
             docs.scene.root().parent().map(Path::to_path_buf),
         ))
     }
+}
+
+fn ann_str(val: &entelechy_language::AnnotationValue) -> Option<String> {
+    match val {
+        entelechy_language::AnnotationValue::Str(s)
+        | entelechy_language::AnnotationValue::Ident(s) => Some(s.clone()),
+        _ => None,
+    }
+}
+
+fn ann_num(val: &entelechy_language::AnnotationValue) -> Option<f64> {
+    match val {
+        entelechy_language::AnnotationValue::Int(i) => Some(*i as f64),
+        entelechy_language::AnnotationValue::Float(f) => Some(*f),
+        _ => None,
+    }
+}
+
+fn extract_kernel_ui_meta(kernel: &entelechy_language::Kernel) -> crate::KernelUiMeta {
+    let mut meta = crate::KernelUiMeta::default();
+    for ann in &kernel.annotations {
+        if ann.name.value.eq_ignore_ascii_case("tool") {
+            meta.is_tool = true;
+            for arg in &ann.args {
+                match arg.key.as_ref().map(|k| k.value.as_str()) {
+                    Some("category") | Some("cat") => meta.tool_category = ann_str(&arg.value),
+                    Some("icon") => meta.tool_icon = ann_str(&arg.value),
+                    None if meta.tool_category.is_none() => {
+                        meta.tool_category = ann_str(&arg.value);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let mut enum_map: std::collections::BTreeMap<&str, Vec<(String, i32)>> =
+        std::collections::BTreeMap::new();
+    for ty_alias in &kernel.types {
+        if let Some(vars) = ty_alias.variants() {
+            enum_map.insert(
+                ty_alias.name.value.as_str(),
+                vars.into_iter().map(|(n, v)| (n.to_owned(), v)).collect(),
+            );
+        }
+    }
+
+    for param in &kernel.params {
+        let mut pmeta = crate::ParamUiMeta::default();
+        if let Some(vars) = enum_map.get(param.ty.value.as_str()) {
+            pmeta.enum_variants = vars.clone();
+        }
+        for ann in &param.annotations {
+            let aname = ann.name.value.to_ascii_lowercase();
+            match aname.as_str() {
+                "color" => {
+                    pmeta.widget = Some("color".to_owned());
+                }
+                "range" => {
+                    let mut pos = ann.args.iter().filter(|a| a.key.is_none());
+                    if let Some(a0) = pos.next().and_then(|a| ann_num(&a.value)) {
+                        pmeta.min = Some(a0);
+                    }
+                    if let Some(a1) = pos.next().and_then(|a| ann_num(&a.value)) {
+                        pmeta.max = Some(a1);
+                    }
+                    if let Some(a2) = pos.next().and_then(|a| ann_num(&a.value)) {
+                        pmeta.step = Some(a2);
+                    }
+                    for arg in &ann.args {
+                        match arg.key.as_ref().map(|k| k.value.as_str()) {
+                            Some("min") => pmeta.min = ann_num(&arg.value),
+                            Some("max") => pmeta.max = ann_num(&arg.value),
+                            Some("step") => pmeta.step = ann_num(&arg.value),
+                            _ => {}
+                        }
+                    }
+                }
+                "group" => {
+                    if let Some(g) = ann.args.first().and_then(|a| ann_str(&a.value)) {
+                        pmeta.group = Some(g);
+                    }
+                }
+                "param" | "ui" | "tool" => {
+                    for arg in &ann.args {
+                        match arg.key.as_ref().map(|k| k.value.as_str()) {
+                            Some("widget") | Some("ui") => pmeta.widget = ann_str(&arg.value),
+                            Some("icon") => pmeta.icon = ann_str(&arg.value),
+                            Some("group") => pmeta.group = ann_str(&arg.value),
+                            Some("min") => pmeta.min = ann_num(&arg.value),
+                            Some("max") => pmeta.max = ann_num(&arg.value),
+                            Some("step") => pmeta.step = ann_num(&arg.value),
+                            None if pmeta.widget.is_none() => {
+                                pmeta.widget = ann_str(&arg.value);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let has_any = pmeta.widget.is_some()
+            || pmeta.icon.is_some()
+            || pmeta.group.is_some()
+            || pmeta.min.is_some()
+            || pmeta.max.is_some()
+            || pmeta.step.is_some()
+            || !pmeta.enum_variants.is_empty();
+        if has_any {
+            meta.params.insert(param.name.value.clone(), pmeta);
+        }
+    }
+    meta
 }

@@ -1381,10 +1381,26 @@ impl Inspector {
                 }
                 InspectorAction::Consumed
             }
-            HitTarget::ParamStepInt { name, delta } => {
+            HitTarget::ParamStepInt {
+                name,
+                delta,
+                min,
+                max,
+            } => {
+                let clamp_i32 = |v: i32| {
+                    let lo = min.unwrap_or(i32::MIN);
+                    let hi = max.unwrap_or(i32::MAX);
+                    v.clamp(lo, hi)
+                };
                 let next = match current_param_value(session, &name) {
-                    Some(Value::Int(i)) => Some(Value::Int(i.saturating_add(delta))),
-                    Some(Value::Long(l)) => Some(Value::Long(l.saturating_add(i64::from(delta)))),
+                    Some(Value::Int(i)) => Some(Value::Int(clamp_i32(i.saturating_add(delta)))),
+                    Some(Value::Long(l)) => {
+                        let lo = min.map(i64::from).unwrap_or(i64::MIN);
+                        let hi = max.map(i64::from).unwrap_or(i64::MAX);
+                        Some(Value::Long(
+                            l.saturating_add(i64::from(delta)).clamp(lo, hi),
+                        ))
+                    }
                     _ => None,
                 };
                 if let Some(val) = next
@@ -1392,6 +1408,18 @@ impl Inspector {
                 {
                     self.bump();
                     InspectorAction::ParamChanged { name, value: val }
+                } else {
+                    InspectorAction::Consumed
+                }
+            }
+            HitTarget::ParamSetInt { name, value, .. } => {
+                let next = match current_param_value(session, &name) {
+                    Some(Value::Long(_)) => Value::Long(i64::from(value)),
+                    _ => Value::Int(value),
+                };
+                if session.set_param(&name, next.clone()).is_ok() {
+                    self.bump();
+                    InspectorAction::ParamChanged { name, value: next }
                 } else {
                     InspectorAction::Consumed
                 }
@@ -1452,10 +1480,27 @@ impl Inspector {
                     .set_node_literal_param(session, &node, &name, next);
                 self.finish_graph_edit(out)
             }
-            HitTarget::NodeParamStepInt { node, name, delta } => {
+            HitTarget::NodeParamStepInt {
+                node,
+                name,
+                delta,
+                min,
+                max,
+            } => {
+                let clamp_i32 = |v: i32| {
+                    let lo = min.unwrap_or(i32::MIN);
+                    let hi = max.unwrap_or(i32::MAX);
+                    v.clamp(lo, hi)
+                };
                 let next = match current_node_param_value(session, &node, &name) {
-                    Some(Value::Int(i)) => Some(Value::Int(i.saturating_add(delta))),
-                    Some(Value::Long(l)) => Some(Value::Long(l.saturating_add(i64::from(delta)))),
+                    Some(Value::Int(i)) => Some(Value::Int(clamp_i32(i.saturating_add(delta)))),
+                    Some(Value::Long(l)) => {
+                        let lo = min.map(i64::from).unwrap_or(i64::MIN);
+                        let hi = max.map(i64::from).unwrap_or(i64::MAX);
+                        Some(Value::Long(
+                            l.saturating_add(i64::from(delta)).clamp(lo, hi),
+                        ))
+                    }
                     _ => None,
                 };
                 if let Some(val) = next {
@@ -1466,6 +1511,18 @@ impl Inspector {
                 } else {
                     InspectorAction::Consumed
                 }
+            }
+            HitTarget::NodeParamSetInt {
+                node, name, value, ..
+            } => {
+                let next = match current_node_param_value(session, &node, &name) {
+                    Some(Value::Long(_)) => Value::Long(i64::from(value)),
+                    _ => Value::Int(value),
+                };
+                let out = self
+                    .graph
+                    .set_node_literal_param(session, &node, &name, next);
+                self.finish_graph_edit(out)
             }
             HitTarget::NodeParamSetColor { node, name, rgb } => {
                 let r = (f32::from(rgb[0]) / 255.0 * 1000.0).round() / 1000.0;

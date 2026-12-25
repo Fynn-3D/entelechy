@@ -2,11 +2,21 @@
 //! above a declaration are its doc. They are comments to the grammar: the
 //! text, not the parse, holds them.
 
-/// The `///` lines directly above line `line` (from 1), joined; `None`
-/// when there are none. Blank lines and `//` lines end the doc.
+/// The `///` lines directly above line `line` (from 1), skipping over any
+/// directly preceding `@...` annotation lines; `None` when there are none.
+/// Blank lines and `//` lines end the doc.
 fn doc_above(text: &str, line: u32) -> Option<String> {
     let lines: Vec<&str> = text.lines().collect();
     let mut at = (line as usize).checked_sub(1)?;
+    // Skip any `@...` annotation lines directly above the declaration.
+    while at > 0 {
+        let prev = lines.get(at - 1).map(|l| l.trim_start()).unwrap_or("");
+        if prev.starts_with('@') {
+            at -= 1;
+        } else {
+            break;
+        }
+    }
     let mut doc = Vec::new();
     while at > 0 {
         at -= 1;
@@ -142,6 +152,46 @@ mod tests {
                 ("flags".to_owned(), "The flags.".to_owned()),
                 ("by".to_owned(), "How far.".to_owned())
             ]
+        );
+    }
+
+    #[test]
+    fn annotations_parse_cleanly_and_preserve_leading_docs() {
+        let text = "type Tool = enum { Brush, Eraser };\n\n\
+            /// Interactive pixel painter.\n\
+            @tool(category = \"pixel\")\n\
+            kernel px.paint@1 {\n\
+                requires { field.read; field.write; input.read; }\n\
+                input prev: Image;\n\
+                /// Active brush tool.\n\
+                @param(widget = \"icons\")\n\
+                param tool: Tool = Tool.Brush;\n\
+                @param(min = 1, max = 8, step = 1)\n\
+                param brush_px: Int = 2;\n\
+                @color\n\
+                param color: Vec3 = vec3(1.0, 0.9, 0.4);\n\
+                output result: Image;\n\
+                compute { return sample(prev); }\n\
+            }\n";
+        let doc = crate::parse_document(text).expect("annotated kernel parses");
+        assert_eq!(doc.kernels.len(), 1);
+        let k = &doc.kernels[0];
+        assert_eq!(k.annotations.len(), 1);
+        assert_eq!(k.annotations[0].name.value, "tool");
+        assert_eq!(k.params[0].annotations[0].name.value, "param");
+        assert_eq!(k.params[1].annotations[0].args.len(), 3);
+        assert_eq!(k.params[2].annotations[0].name.value, "color");
+
+        let cut = &text[with_doc(text, k.range.clone())];
+        assert!(
+            cut.starts_with("/// Interactive pixel painter.\n@tool("),
+            "cut must carry both leading /// doc and @tool annotation:\n{cut}"
+        );
+        let docs = kernel_docs(cut);
+        assert_eq!(docs.doc.as_deref(), Some("Interactive pixel painter."));
+        assert_eq!(
+            docs.ports,
+            [("tool".to_owned(), "Active brush tool.".to_owned())]
         );
     }
 }

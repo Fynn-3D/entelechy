@@ -149,6 +149,41 @@ pub struct InMemoryKernel {
     pub source: String,
 }
 
+/// Declarative UI and tool metadata extracted from a Kernel's `@tool` / `@param`
+/// annotations and `enum` parameter types (stripped before IR lowering; empty in
+/// stripped builds without `documents`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct KernelUiMeta {
+    /// True when the Kernel carries an explicit `@tool` annotation.
+    pub is_tool: bool,
+    /// Optional `@tool(category = "...")` label.
+    pub tool_category: Option<String>,
+    /// Optional `@tool(icon = "...")` semantic icon name.
+    pub tool_icon: Option<String>,
+    /// Per-parameter UI metadata keyed by parameter name.
+    pub params: std::collections::BTreeMap<String, ParamUiMeta>,
+}
+
+/// Declarative UI metadata for one Kernel parameter (from `@param(...)`,
+/// `@color`, `@range(...)`, `@ui(...)`, `@group(...)`, and `enum` types).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ParamUiMeta {
+    /// Explicit widget hint (`"icons"`, `"pills"`, `"color"`, `"slider"`, ...).
+    pub widget: Option<String>,
+    /// Optional semantic icon name (`@param(icon = "...")`).
+    pub icon: Option<String>,
+    /// Optional parameter group label (`@param(group = "...")` or `@group("...")`).
+    pub group: Option<String>,
+    /// Optional lower numeric bound (`min = ...` or `@range(min, max)`).
+    pub min: Option<f64>,
+    /// Optional upper numeric bound (`max = ...` or `@range(min, max)`).
+    pub max: Option<f64>,
+    /// Optional step increment (`step = ...`).
+    pub step: Option<f64>,
+    /// Declared `enum` variant `(name, int_value)` pairs in declaration order.
+    pub enum_variants: Vec<(String, i32)>,
+}
+
 /// Metadata for a mounted read-only Creation Organ base paired with a
 /// differential editable overlay (`Kept`).
 #[cfg(feature = "documents")]

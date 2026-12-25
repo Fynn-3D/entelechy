@@ -520,11 +520,53 @@ pub struct Spanned<T> {
     pub span: Span,
 }
 
+/// A declarative compile-time metadata annotation on a Kernel, parameter, or port:
+/// `@tool`, `@color`, `@range(1, 8)`, `@param(widget = "icons", min = 1, max = 8)`.
+///
+/// Annotations carry structured UI, tool, or catalog metadata and are stripped
+/// before IR lowering, adding zero runtime, backend, or exported-capsule overhead.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Annotation {
+    /// Annotation name without the leading `@` (e.g. `"tool"`, `"param"`, `"color"`).
+    pub name: Spanned<String>,
+    /// Optional positional or `key = value` literal arguments inside `(...)`.
+    pub args: Vec<AnnotationArg>,
+    /// Byte range covering `@name` through the closing `)` if present.
+    pub range: Range<usize>,
+}
+
+/// One argument inside an [`Annotation`]: positional (`1`, `"icons"`) or named (`min = 1`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct AnnotationArg {
+    /// Argument name (`min` in `min = 1`), or `None` for positional arguments.
+    pub key: Option<Spanned<String>>,
+    /// Constant literal value.
+    pub value: AnnotationValue,
+}
+
+/// Constant literal value permitted inside an [`Annotation`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum AnnotationValue {
+    /// Quoted string literal (`"icons"`, `"pixel"`).
+    Str(String),
+    /// Bare identifier (`icons`, `color`).
+    Ident(String),
+    /// Signed integer literal (`1`, `-4`).
+    Int(i64),
+    /// Floating-point literal (`0.5`, `-1.0`).
+    Float(f64),
+    /// Boolean literal (`true`, `false`).
+    Bool(bool),
+}
+
 /// A parsed Kernel.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Kernel {
-    /// Byte range of the whole `kernel ... }` item in its document.
+    /// Byte range of the whole `kernel ... }` item in its document (including
+    /// any leading `@...` annotations).
     pub range: Range<usize>,
+    /// Declarative `@...` annotations attached to this Kernel.
+    pub annotations: Vec<Annotation>,
     /// The raw id text, e.g. `image.grayscale@1`; `None` for an anonymous
     /// inline Kernel.
     pub id: Option<Spanned<String>>,
@@ -681,8 +723,10 @@ pub struct StructDecl {
 
 /// `input name: Type;` or `output name: Type;`, with wiring on inline
 /// Kernel inputs: `input name: Type <- source;`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PortDecl {
+    /// Declarative `@...` annotations attached to this port.
+    pub annotations: Vec<Annotation>,
     /// Port name.
     pub name: Spanned<String>,
     /// Type name as written.
@@ -743,6 +787,8 @@ pub struct RequireDecl {
 /// `param name: Type = default;`
 #[derive(Clone, Debug, PartialEq)]
 pub struct ParamDecl {
+    /// Declarative `@...` annotations attached to this parameter.
+    pub annotations: Vec<Annotation>,
     /// Parameter name.
     pub name: Spanned<String>,
     /// Type name as written.

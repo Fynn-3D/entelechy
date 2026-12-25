@@ -1,14 +1,15 @@
-//! ABI-driven `TOOL` right-pane workbench for interactive and stateful nodes.
+//! ABI- and annotation-driven `TOOL` right-pane workbench for interactive and
+//! stateful nodes.
 //!
 //! Automatically unlocks as `[params | tool | kernel]` whenever the selected
-//! node's Kernel declares `input.read` (viewport pointer/keys/wheel) or carries
-//! `<~` committed state feedback. Every control is derived purely from the
-//! Kernel's typed manifest, `///` docs, and live scene state — zero hardcoded
-//! domain logic.
+//! node carries `@tool`, declares `input.read`, or holds `<~` committed state
+//! feedback. Every icon strip, color swatch, bounded stepper, and toggle is
+//! derived purely from the Kernel's `@tool` / `@param(...)` / `@color` /
+//! `@range(...)` annotations and `enum` types — zero hardcoded domain logic.
 
 use entelechy_graph::GraphParam;
 use entelechy_kernel::Value;
-use entelechy_session::Session;
+use entelechy_session::{ParamUiMeta, Session};
 use entelechy_stage::hud;
 
 use crate::graph_canvas::{GraphNodeDetail, NodeParamEntry};
@@ -32,8 +33,12 @@ pub(super) const TOOL_SWATCHES: [[u8; 3]; 12] = [
     [24, 24, 38],    // Deep Ink
 ];
 
-/// Returns `true` when a `Vec3` / `Vec4` parameter name semantically represents a color.
-pub(super) fn is_color_param_name(name: &str) -> bool {
+/// Returns `true` when a `Vec3` / `Vec4` parameter represents a color either by
+/// explicit `@color` / `@param(widget = "color")` annotation or by name fallback.
+pub(super) fn is_color_param(name: &str, ui_meta: &ParamUiMeta) -> bool {
+    if let Some(w) = ui_meta.widget.as_deref() {
+        return w.eq_ignore_ascii_case("color");
+    }
     let lower = name.to_ascii_lowercase();
     lower.contains("col")
         || lower.contains("tint")
@@ -77,10 +82,11 @@ struct ToolParamItem<'a> {
     node_id: Option<&'a str>,
     value: Value,
     can_edit: bool,
+    ui_meta: ParamUiMeta,
 }
 
 impl Inspector {
-    /// Renders the ABI-driven `TOOL` workbench inside the `GRAPH` right pane.
+    /// Renders the `@tool` / ABI-driven `TOOL` workbench inside the `GRAPH` right pane.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn render_tool_pane(
         &mut self,
@@ -136,7 +142,27 @@ impl Inspector {
                 right_edge = rst_x.saturating_sub(4 * s);
             }
 
-            if detail.reads_input {
+            if detail.tool_annotated {
+                let lbl = match detail.tool_category.as_deref() {
+                    Some(cat) if !cat.is_empty() => format!("@TOOL {cat}"),
+                    _ => "@TOOL".to_owned(),
+                };
+                let bw = (lbl.chars().count() as u32) * char_w + 10 * s;
+                if bx + bw <= right_edge {
+                    hud::fill_rect_argb(panel, bx, y, bw, bar_h, pal.pill_bg);
+                    hud::stroke_rect_argb(panel, bx, y, bw, bar_h, s, pal.accent);
+                    hud::draw_text_argb(
+                        panel,
+                        &lbl,
+                        bx + 5 * s,
+                        y + bar_h.saturating_sub(7 * s) / 2,
+                        s,
+                        lbl.chars().count(),
+                        pal.accent,
+                    );
+                    bx += bw + 4 * s;
+                }
+            } else if detail.reads_input {
                 let lbl = "LIVE INPUT";
                 let bw = (lbl.len() as u32) * char_w + 14 * s;
                 if bx + bw <= right_edge {
@@ -167,7 +193,7 @@ impl Inspector {
                 let bw = (lbl.len() as u32) * char_w + 10 * s;
                 if bx + bw <= right_edge {
                     hud::fill_rect_argb(panel, bx, y, bw, bar_h, pal.pill_bg);
-                    hud::stroke_rect_argb(panel, bx, y, bw, bar_h, s, pal.accent);
+                    hud::stroke_rect_argb(panel, bx, y, bw, bar_h, s, pal.ok);
                     hud::draw_text_argb(
                         panel,
                         lbl,
@@ -175,7 +201,7 @@ impl Inspector {
                         y + bar_h.saturating_sub(7 * s) / 2,
                         s,
                         lbl.len(),
-                        pal.accent,
+                        pal.ok,
                     );
                 }
             }
@@ -189,11 +215,17 @@ impl Inspector {
                 .get(&p.name)
                 .cloned()
                 .unwrap_or_else(|| p.default.clone());
+            let ui_meta = detail
+                .param_ui_meta
+                .get(&p.name)
+                .cloned()
+                .unwrap_or_default();
             items.push(ToolParamItem {
                 name: &p.name,
                 node_id: None,
                 value: val,
                 can_edit: true,
+                ui_meta,
             });
         }
         for np in &detail.node_params {
@@ -203,10 +235,103 @@ impl Inspector {
                 node_id: Some(&detail.id),
                 value: np_ref.value.clone(),
                 can_edit: can_edit_node,
+                ui_meta: np_ref.ui_meta.clone(),
             });
         }
 
-        // ---- 2. Big Tactile Bool Tool Toggle Pills ----
+        // ---- 2. Enum / `@param(widget = "icons" | "pills")` Toolbars (Top Billing!) ----
+        let enum_items: Vec<&ToolParamItem<'_>> = items
+            .iter()
+            .filter(|it| {
+                matches!(it.value, Value::Int(_) | Value::Long(_))
+                    && !it.ui_meta.enum_variants.is_empty()
+            })
+            .collect();
+        for it in &enum_items {
+            if y + 28 * s >= pane_bottom {
+                break;
+            }
+            let cur_i = match it.value {
+                Value::Int(i) => i,
+                Value::Long(l) => l as i32,
+                _ => 0,
+            };
+            let active_label = it
+                .ui_meta
+                .enum_variants
+                .iter()
+                .find(|(_, v)| *v == cur_i)
+                .map(|(n, _)| n.as_str())
+                .unwrap_or("");
+            let hdr = if active_label.is_empty() {
+                it.name.to_owned()
+            } else {
+                format!("{} · {active_label}", it.name)
+            };
+            hud::draw_text_argb(panel, &hdr, pane_x, y, s, max_cols, pal.ivory);
+            y += 10 * s;
+
+            let wants_icons =
+                it.ui_meta.widget.as_deref().is_some_and(|w| {
+                    w.eq_ignore_ascii_case("icons") || w.eq_ignore_ascii_case("icon")
+                }) || it
+                    .ui_meta
+                    .enum_variants
+                    .iter()
+                    .all(|(n, _)| StudioIcon::for_tool_variant(n).is_some());
+
+            let btn_h = 16 * s;
+            let icon_w = 19 * s;
+            let gap = 3 * s;
+            let mut bx = pane_x;
+            for (var_name, var_val) in &it.ui_meta.enum_variants {
+                let active = *var_val == cur_i;
+                let maybe_icon = wants_icons
+                    .then(|| StudioIcon::for_tool_variant(var_name))
+                    .flatten();
+                let bw = if maybe_icon.is_some() {
+                    icon_w
+                } else {
+                    ((var_name.chars().count() as u32) * char_w + 10 * s).min(pane_w)
+                };
+                if bx > pane_x && bx + bw > pane_x + pane_w {
+                    bx = pane_x;
+                    y += btn_h + gap;
+                    if y + btn_h >= pane_bottom {
+                        break;
+                    }
+                }
+                let hit = match it.node_id {
+                    Some(nid) => HitTarget::NodeParamSetInt {
+                        node: nid.to_owned(),
+                        name: it.name.to_owned(),
+                        value: *var_val,
+                        label: var_name.clone(),
+                    },
+                    None => HitTarget::ParamSetInt {
+                        name: it.name.to_owned(),
+                        value: *var_val,
+                        label: var_name.clone(),
+                    },
+                };
+                if it.can_edit {
+                    if let Some(icon) = maybe_icon {
+                        self.draw_icon_button(
+                            panel, ox, oy, bx, y, bw, btn_h, icon, s, active, hit,
+                        );
+                    } else {
+                        self.draw_button(panel, ox, oy, bx, y, bw, btn_h, var_name, s, active, hit);
+                    }
+                } else {
+                    hud::fill_rect_argb(panel, bx, y, bw, btn_h, pal.card_bg);
+                    hud::stroke_rect_argb(panel, bx, y, bw, btn_h, s, pal.border_subtle);
+                }
+                bx += bw + gap;
+            }
+            y += btn_h + 7 * s;
+        }
+
+        // ---- 3. Big Tactile Bool Tool Toggle Pills ----
         let bool_items: Vec<&ToolParamItem<'_>> = items
             .iter()
             .filter(|it| matches!(it.value, Value::Bool(_)))
@@ -256,11 +381,12 @@ impl Inspector {
             y += pill_h + 7 * s;
         }
 
-        // ---- 3. Live Color Swatches + 12-Color Quick Palette Deck ----
+        // ---- 4. Live Color Swatches + 12-Color Quick Palette Deck ----
         let color_items: Vec<&ToolParamItem<'_>> = items
             .iter()
             .filter(|it| {
-                matches!(it.value, Value::Vec3(_) | Value::Vec4(_)) && is_color_param_name(it.name)
+                matches!(it.value, Value::Vec3(_) | Value::Vec4(_))
+                    && is_color_param(it.name, &it.ui_meta)
             })
             .collect();
         for it in &color_items {
@@ -278,7 +404,6 @@ impl Inspector {
                 pal.ivory,
             );
 
-            // Live current color swatch preview bar.
             let sw_x = pane_x + ((it.name.chars().count().min(14) as u32) + 1) * char_w;
             let sw_w = 24 * s;
             if let Some(argb) = value_to_argb_swatch(&it.value)
@@ -296,7 +421,6 @@ impl Inspector {
                 );
             }
 
-            // Inline R / G / B scrub chips right-aligned for fine color tweaking.
             let comps = match &it.value {
                 Value::Vec3(v) => [v[0], v[1], v[2]],
                 Value::Vec4(v) => [v[0], v[1], v[2]],
@@ -337,7 +461,6 @@ impl Inspector {
             }
             y += row_h + 4 * s;
 
-            // 12-Color quick-pick swatch grid.
             let tile_w = 14 * s;
             let tile_h = 12 * s;
             let gap = 3 * s;
@@ -392,34 +515,53 @@ impl Inspector {
             y += tile_h + 8 * s;
         }
 
-        // ---- 4. Tactile [-] val [+] Steppers for Int Params ----
+        // ---- 5. Bounded Tactile [-] val [+] Steppers for Non-Enum Int Params ----
         let int_items: Vec<&ToolParamItem<'_>> = items
             .iter()
-            .filter(|it| matches!(it.value, Value::Int(_) | Value::Long(_)))
+            .filter(|it| {
+                matches!(it.value, Value::Int(_) | Value::Long(_))
+                    && it.ui_meta.enum_variants.is_empty()
+            })
             .collect();
         for it in &int_items {
             let row_h = 15 * s;
             if y + row_h >= pane_bottom {
                 break;
             }
+            let min_i = it.ui_meta.min.map(|v| v.round() as i32);
+            let max_i = it.ui_meta.max.map(|v| v.round() as i32);
+            let step_i = it
+                .ui_meta
+                .step
+                .map(|v| (v.round() as i32).max(1))
+                .unwrap_or(1);
+
             let step_w = 15 * s;
             let val_w = 34 * s;
             let ctrl_w = step_w * 2 + val_w + 4 * s;
             let ctrl_x = pane_x + pane_w.saturating_sub(ctrl_w);
             let lbl_cols = (ctrl_x.saturating_sub(pane_x + 4 * s) / char_w).max(4) as usize;
-            hud::draw_text_argb(panel, it.name, pane_x, y + 4 * s, s, lbl_cols, pal.text);
+            let lbl = match (min_i, max_i) {
+                (Some(lo), Some(hi)) => format!("{} ({lo}..{hi})", it.name),
+                _ => it.name.to_owned(),
+            };
+            hud::draw_text_argb(panel, &lbl, pane_x, y + 4 * s, s, lbl_cols, pal.text);
 
             let (dec_hit, inc_hit, scrub_hit) = match it.node_id {
                 Some(nid) => (
                     HitTarget::NodeParamStepInt {
                         node: nid.to_owned(),
                         name: it.name.to_owned(),
-                        delta: -1,
+                        delta: -step_i,
+                        min: min_i,
+                        max: max_i,
                     },
                     HitTarget::NodeParamStepInt {
                         node: nid.to_owned(),
                         name: it.name.to_owned(),
-                        delta: 1,
+                        delta: step_i,
+                        min: min_i,
+                        max: max_i,
                     },
                     HitTarget::NodeParamScrub {
                         node: nid.to_owned(),
@@ -430,11 +572,15 @@ impl Inspector {
                 None => (
                     HitTarget::ParamStepInt {
                         name: it.name.to_owned(),
-                        delta: -1,
+                        delta: -step_i,
+                        min: min_i,
+                        max: max_i,
                     },
                     HitTarget::ParamStepInt {
                         name: it.name.to_owned(),
-                        delta: 1,
+                        delta: step_i,
+                        min: min_i,
+                        max: max_i,
                     },
                     HitTarget::ParamScrub {
                         name: it.name.to_owned(),
@@ -485,13 +631,13 @@ impl Inspector {
             y += row_h + 5 * s;
         }
 
-        // ---- 5. Precision Scrubbers for Remaining Float / Vector Params ----
+        // ---- 6. Precision Scrubbers for Remaining Float / Vector Params ----
         let other_items: Vec<&ToolParamItem<'_>> = items
             .iter()
             .filter(|it| {
                 !matches!(it.value, Value::Bool(_) | Value::Int(_) | Value::Long(_))
                     && !(matches!(it.value, Value::Vec3(_) | Value::Vec4(_))
-                        && is_color_param_name(it.name))
+                        && is_color_param(it.name, &it.ui_meta))
             })
             .collect();
         for it in &other_items {
@@ -544,7 +690,7 @@ impl Inspector {
             y += row_h + 4 * s;
         }
 
-        // ---- 6. Interaction Guide Footer ----
+        // ---- 7. Interaction Guide Footer ----
         if y + 12 * s < pane_bottom {
             let tip = if detail.reads_input {
                 "viewport pointer & keys feed this node live"

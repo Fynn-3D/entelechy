@@ -205,6 +205,30 @@ holds every builtin and form, and [`surface.rs`](../crates/frontend/compiler/tes
 fails when it grows; the scene syntax is held by
 [the scene documents' surface](../crates/frontend/scene/tests/surface/).
 
+## Declarative annotations (`@name`) carry metadata without growing the IR
+
+A `kernel`, `param`, `input`, `output`, or `memory` declaration may carry
+leading `@name` or `@name(arg, key = value, ...)` annotations holding
+constant literal metadata (for example `@tool`, `@param(widget = "icons",
+min = 1, max = 8)`, `@color`, `@range(1, 8)`). Annotations are parsed by
+the frontend and kept on the AST, then stripped completely before IR
+lowering. The owner approved this form so interactive toolbars, color
+swatches, ranges, and icon strips stay cleanly separated from `///`
+human documentation prose without adding any IR instruction, backend rule,
+or runtime cost.
+
+**Why.** Prose `///` comments are for humans to read, not a hidden UI DSL.
+Types alone (even `enum`s) cannot tell Studio whether a `Vec3` is a color
+or a coordinate, what slider bounds a parameter expects, or whether a
+Kernel reading `input.read` is an interactive creation tool versus a
+viewport presenter reading `window()`. One orthogonal `@name(...)` form
+solves all of these across every domain while leaving the IR, backends,
+and stripped runtimes untouched.
+
+**Where.** `Annotation` in [`language`](../crates/frontend/language/src/lib.rs),
+`Parser::annotations` in [`parser.rs`](../crates/frontend/language/src/parser.rs),
+and Studio's `TOOL` workbench in [`tool_tab.rs`](../crates/interface/studio/src/inspector/tool_tab.rs).
+
 ## A Kernel that walks an input names it
 
 A reduction, a scan, a scatter and a prefix run their body once per

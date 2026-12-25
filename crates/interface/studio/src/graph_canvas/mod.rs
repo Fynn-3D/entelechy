@@ -233,6 +233,8 @@ pub struct NodeParamEntry {
     pub default: entelechy_kernel::Value,
     /// True when the node explicitly overrides the kernel default in `.esn`.
     pub is_overridden: bool,
+    /// Declarative `@param(...)` / `@color` / `@range(...)` / `enum` UI metadata.
+    pub ui_meta: entelechy_session::ParamUiMeta,
 }
 
 /// Houdini-style inspection snapshot for a selected node, subgraph, or I/O star.
@@ -268,6 +270,12 @@ pub struct GraphNodeDetail {
     pub is_state_holder: bool,
     /// True when the node's Kernel declares `input.read` (interactive viewport tool).
     pub reads_input: bool,
+    /// True when the node's Kernel carries an explicit `@tool` annotation.
+    pub tool_annotated: bool,
+    /// Optional `@tool(category = "...")` label.
+    pub tool_category: Option<String>,
+    /// Declarative UI/tool metadata per parameter name (covers both scene-bound and node-local params).
+    pub param_ui_meta: BTreeMap<String, entelechy_session::ParamUiMeta>,
     /// Committed `<~` state producer `(node_id, port_name)` pairs feeding this node
     /// (targeted by one-click `[reset state]` inside the `TOOL` pane).
     pub state_ports: Vec<(String, String)>,
@@ -275,10 +283,11 @@ pub struct GraphNodeDetail {
 
 impl GraphNodeDetail {
     /// Returns `true` when this node exposes interactive tool or stateful
-    /// workbench capabilities (`requires input.read` or `<~` state feedback),
+    /// workbench capabilities (`@tool`, `requires input.read`, or `<~` state feedback),
     /// unlocking the optional `[PARAMS | TOOL | KERNEL]` pane.
     pub fn is_tool_node(&self) -> bool {
-        self.kind == GraphNodeKind::Node && (self.reads_input || !self.state_ports.is_empty())
+        self.kind == GraphNodeKind::Node
+            && (self.tool_annotated || self.reads_input || !self.state_ports.is_empty())
     }
 }
 

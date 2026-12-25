@@ -924,6 +924,17 @@ impl Kernels {
         }
     }
 
+    /// Returns the resolved, trimmed [`entelechy_language::Kernel`] AST for `id`
+    /// when its active published source matches `source` (carrying `@...`
+    /// annotations and reached `enum` declarations).
+    pub fn ast(&self, id: &KernelId, source: &str) -> Option<&entelechy_language::Kernel> {
+        self.documents.iter().find_map(|(_, state)| {
+            (state.kernels.get(id).map(String::as_str) == Some(source))
+                .then(|| state.asts.get(id))
+                .flatten()
+        })
+    }
+
     /// The Kernel its document holds compiled unoptimized, where each
     /// value is written, and the document it is written in, when the
     /// version running is the one the document wrote (`source`, the

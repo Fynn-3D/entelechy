@@ -2,11 +2,11 @@
 
 use crate::lexer::{Lexeme, Token, tokenize};
 use crate::{
-    BinaryOp, BindingDecl, Block, CarryDecl, Document, Expr, ExprKind, FnDecl, FramesDecl,
-    GroupDecl, Kernel, MatchArm, MergeDecl, NodeBlock, NodeDecl, NodeKind, NodeMember,
-    NodeMemberAt, Outline, PackageDecl, ParamDecl, ParseError, PortDecl, PrefixDecl, PresentDecl,
-    RequireDecl, ScatterDecl, SourceRef, Span, Spanned, Statement, StatementKind, StructDecl,
-    TypeAlias, Use, WriteDecl,
+    Annotation, AnnotationArg, AnnotationValue, BinaryOp, BindingDecl, Block, CarryDecl, Document,
+    Expr, ExprKind, FnDecl, FramesDecl, GroupDecl, Kernel, MatchArm, MergeDecl, NodeBlock,
+    NodeDecl, NodeKind, NodeMember, NodeMemberAt, Outline, PackageDecl, ParamDecl, ParseError,
+    PortDecl, PrefixDecl, PresentDecl, RequireDecl, ScatterDecl, SourceRef, Span, Spanned,
+    Statement, StatementKind, StructDecl, TypeAlias, Use, WriteDecl,
 };
 
 /// Parses a document: `use`, `kernel`, `input`, `output`, and `node` items.
@@ -48,6 +48,20 @@ fn read_document(source: &str) -> Result<(Document, Outline), ParseError> {
     };
     loop {
         let start = parser.start();
+        let annotations = parser.annotations()?;
+        if !annotations.is_empty()
+            && !matches!(
+                parser.peek(),
+                Token::Ident(w) if matches!(w.as_str(), "kernel" | "param" | "input")
+            )
+        {
+            return Err(ParseError {
+                span: annotations[0].name.span,
+                message:
+                    "annotations (`@...`) apply to `kernel`, `param`, `input`, `output`, or `memory` declarations"
+                        .into(),
+            });
+        }
         let kind = match parser.peek().clone() {
             Token::Eof => break,
             Token::Ident(word) if word == "use" => {
@@ -77,7 +91,9 @@ fn read_document(source: &str) -> Result<(Document, Outline), ParseError> {
                 StatementKind::Package
             }
             Token::Ident(word) if word == "kernel" => {
-                document.kernels.push(parser.kernel(false)?);
+                document
+                    .kernels
+                    .push(parser.kernel(false, annotations, start)?);
                 StatementKind::Kernel
             }
             Token::Ident(word) if word == "struct" => {
@@ -97,12 +113,12 @@ fn read_document(source: &str) -> Result<(Document, Outline), ParseError> {
             }
             Token::Ident(word) if word == "input" => {
                 parser.next();
-                document.inputs.push(parser.port(false)?);
+                document.inputs.push(parser.port(false, annotations)?);
                 StatementKind::Input
             }
             Token::Ident(word) if word == "param" => {
                 parser.next();
-                document.params.push(parser.param()?);
+                document.params.push(parser.param(annotations)?);
                 StatementKind::Param
             }
             Token::Ident(word) if word == "require" => {
@@ -477,10 +493,88 @@ impl Parser {
         })
     }
 
+    /// Parses zero or more leading `@name` / `@name(arg, key = value, ...)` annotations.
+    fn annotations(&mut self) -> Result<Vec<Annotation>, ParseError> {
+        let mut out = Vec::new();
+        while self.is_punct("@") {
+            let start = self.start();
+            self.next();
+            let name = self.raw_ident("an annotation name after `@`")?;
+            let mut args = Vec::new();
+            if self.eat_punct("(") {
+                while !self.is_punct(")") {
+                    let is_named = matches!(self.peek(), Token::Ident(_))
+                        && matches!(
+                            self.tokens.get(self.position + 1).map(|l| &l.token),
+                            Some(Token::Punct("="))
+                        );
+                    let key = if is_named {
+                        let k = self.raw_ident("an annotation argument name")?;
+                        self.expect_punct("=")?;
+                        Some(k)
+                    } else {
+                        None
+                    };
+                    let value = self.annotation_value()?;
+                    args.push(AnnotationArg { key, value });
+                    if !self.eat_punct(",") {
+                        break;
+                    }
+                }
+                self.expect_punct(")")?;
+            }
+            let end = self.previous_end();
+            out.push(Annotation {
+                name,
+                args,
+                range: start..end,
+            });
+        }
+        Ok(out)
+    }
+
+    fn annotation_value(&mut self) -> Result<AnnotationValue, ParseError> {
+        let neg = self.eat_punct("-");
+        let (token, span) = self.next();
+        if neg {
+            return match token {
+                Token::Int(v) | Token::Long(v) => Ok(AnnotationValue::Int(v.wrapping_neg())),
+                Token::Float(v) | Token::Double(v) => Ok(AnnotationValue::Float(-v)),
+                other => Err(ParseError {
+                    span,
+                    message: format!(
+                        "expected a number after `-` in annotation, found {}",
+                        other.describe()
+                    ),
+                }),
+            };
+        }
+        match token {
+            Token::Str(s) => Ok(AnnotationValue::Str(s)),
+            Token::Int(v) | Token::Long(v) => Ok(AnnotationValue::Int(v)),
+            Token::Float(v) | Token::Double(v) => Ok(AnnotationValue::Float(v)),
+            Token::Ident(w) if w == "true" => Ok(AnnotationValue::Bool(true)),
+            Token::Ident(w) if w == "false" => Ok(AnnotationValue::Bool(false)),
+            Token::Ident(w) => Ok(AnnotationValue::Ident(w)),
+            other => Err(ParseError {
+                span,
+                message: format!(
+                    "expected a string, number, bool, or identifier in annotation, found {}",
+                    other.describe()
+                ),
+            }),
+        }
+    }
+
     /// Parses `kernel [id@version] { ... }`. Inline Kernels (inside a node)
     /// may omit the id, wire their inputs, and set `domain`.
-    fn kernel(&mut self, inline: bool) -> Result<Kernel, ParseError> {
-        let start = self.start();
+    fn kernel(
+        &mut self,
+        inline: bool,
+        annotations: Vec<Annotation>,
+        decl_start: usize,
+    ) -> Result<Kernel, ParseError> {
+        let start = decl_start;
         self.keyword("kernel")?;
         let id = if self.is_punct("{") {
             if !inline {
@@ -529,10 +623,21 @@ impl Parser {
         let mut group = None;
         let mut over = None;
         while !self.is_punct("}") {
+            let item_anns = self.annotations()?;
             let span = self.span();
             let Token::Ident(keyword) = self.peek().clone() else {
                 return Err(self.unexpected("a kernel item"));
             };
+            if !item_anns.is_empty()
+                && !matches!(keyword.as_str(), "input" | "output" | "memory" | "param")
+            {
+                return Err(ParseError {
+                    span: item_anns[0].name.span,
+                    message:
+                        "annotations inside a kernel apply to `param`, `input`, `output`, or `memory` declarations"
+                            .into(),
+                });
+            }
             match keyword.as_str() {
                 "requires" => {
                     if requires.is_some() {
@@ -564,15 +669,15 @@ impl Parser {
                 }
                 "input" => {
                     self.next();
-                    inputs.push(self.port(inline)?);
+                    inputs.push(self.port(inline, item_anns)?);
                 }
                 "output" => {
                     self.next();
-                    outputs.push(self.port(false)?);
+                    outputs.push(self.port(false, item_anns)?);
                 }
                 "memory" => {
                     self.next();
-                    memories.push(self.port(false)?);
+                    memories.push(self.port(false, item_anns)?);
                 }
                 "domain" if inline => {
                     let statement_start = self.start();
@@ -587,7 +692,7 @@ impl Parser {
                 }
                 "param" => {
                     self.next();
-                    let param = self.param()?;
+                    let param = self.param(item_anns)?;
                     // A node sets these itself; a parameter so named could
                     // not be set.
                     if matches!(param.name.value.as_str(), "domain" | "async" | "awake") {
@@ -741,6 +846,7 @@ impl Parser {
         let end = self.previous_end();
         Ok(Kernel {
             range: start..end,
+            annotations,
             id,
             domain,
             domain_range,
@@ -1022,7 +1128,8 @@ impl Parser {
             Some(Token::Punct("."))
         );
         if self.is_keyword("kernel") && !dotted {
-            let kernel = self.kernel(true)?;
+            let start = self.start();
+            let kernel = self.kernel(true, Vec::new(), start)?;
             return Ok(NodeDecl {
                 name,
                 kind: NodeKind::Inline(Box::new(kernel)),
@@ -1325,7 +1432,7 @@ impl Parser {
 
     /// `name: Type;`, or with `wired`, optionally `name: Type <- source;` or
     /// `name: Type <~ source from initial;`.
-    fn port(&mut self, wired: bool) -> Result<PortDecl, ParseError> {
+    fn port(&mut self, wired: bool, annotations: Vec<Annotation>) -> Result<PortDecl, ParseError> {
         let name = self.ident("a port name")?;
         self.expect_punct(":")?;
         let ty = self.port_type()?;
@@ -1435,6 +1542,7 @@ impl Parser {
         };
         self.expect_punct(";")?;
         Ok(PortDecl {
+            annotations,
             name,
             ty,
             binding,
@@ -1451,7 +1559,7 @@ impl Parser {
         })
     }
 
-    fn param(&mut self) -> Result<ParamDecl, ParseError> {
+    fn param(&mut self, annotations: Vec<Annotation>) -> Result<ParamDecl, ParseError> {
         let name = self.ident("a parameter name")?;
         self.expect_punct(":")?;
         let ty = self.type_name()?;
@@ -1461,6 +1569,7 @@ impl Parser {
         let default_range = default_start..self.previous_end();
         self.expect_punct(";")?;
         Ok(ParamDecl {
+            annotations,
             name,
             ty,
             default,

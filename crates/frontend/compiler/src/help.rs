@@ -381,6 +381,12 @@ pub fn forms() -> Vec<Form> {
             "In a Kernel, a value the node that runs it may set (`gain = 0.5;`), with its default; in a scene, a value the caller sets (`--param`, the protocol's `param`) and its nodes read by name.",
         ),
         form(
+            "annotation",
+            "kernel",
+            "@tool(category = \"pixel\")   @param(widget = \"icons\", min = 1, max = 8)",
+            "Compile-time declarative metadata attached directly before a `kernel`, `param`, `input`, `output`, or `memory` declaration. Stripped before IR lowering with zero runtime, backend, or capsule overhead; read by Studio and tooling to present interactive toolbars, color swatches, ranges, and icon strips.",
+        ),
+        form(
             "output",
             "kernel",
             "output result: Grid<Vec4>;   output shown <- node.port;   output kept <- node.port to \"saves/n.field\";",

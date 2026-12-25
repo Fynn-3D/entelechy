@@ -814,6 +814,9 @@ impl GraphCanvas {
                 child_nodes: Vec::new(),
                 is_state_holder: false,
                 reads_input: false,
+                tool_annotated: false,
+                tool_category: None,
+                param_ui_meta: BTreeMap::new(),
                 state_ports: Vec::new(),
             });
         }
@@ -844,6 +847,7 @@ impl GraphCanvas {
                     }
                 }
                 let kv = session.runtime().kernel(&node.kernel);
+                let mut ui_meta = session.kernel_ui_meta(&node.kernel);
                 let doc = kv
                     .as_ref()
                     .and_then(|v| extract_kernel_doc_summary(v.source()));
@@ -858,9 +862,17 @@ impl GraphCanvas {
                 if let Some(kv) = &kv {
                     let manifest = kv.manifest();
                     for p in &manifest.params {
+                        let p_meta = ui_meta.params.get(&p.name).cloned().unwrap_or_default();
                         match node.params.get(&p.name) {
-                            Some(ParamValue::Graph(_)) => {
-                                // Already surfaced as an editable scene `GraphParam` above.
+                            Some(ParamValue::Graph(gname)) => {
+                                // Already surfaced as an editable scene `GraphParam` above;
+                                // alias UI metadata under the scene param name too.
+                                if gname != &p.name {
+                                    ui_meta
+                                        .params
+                                        .entry(gname.clone())
+                                        .or_insert_with(|| p_meta.clone());
+                                }
                             }
                             Some(ParamValue::Literal(val)) => {
                                 let typed =
@@ -871,6 +883,7 @@ impl GraphCanvas {
                                     value: typed,
                                     default: p.default.clone(),
                                     is_overridden: true,
+                                    ui_meta: p_meta,
                                 });
                             }
                             None => {
@@ -881,6 +894,7 @@ impl GraphCanvas {
                                     value: p.default.clone(),
                                     default: p.default.clone(),
                                     is_overridden: false,
+                                    ui_meta: p_meta,
                                 });
                             }
                         }
@@ -903,6 +917,7 @@ impl GraphCanvas {
                             value: val.clone(),
                             default: val.clone(),
                             is_overridden: true,
+                            ui_meta: ui_meta.params.get(k).cloned().unwrap_or_default(),
                         });
                     }
                 }
@@ -947,6 +962,9 @@ impl GraphCanvas {
                     child_nodes: Vec::new(),
                     is_state_holder: item.has_memory,
                     reads_input,
+                    tool_annotated: ui_meta.is_tool,
+                    tool_category: ui_meta.tool_category,
+                    param_ui_meta: ui_meta.params,
                     state_ports,
                 })
             }
@@ -989,6 +1007,9 @@ impl GraphCanvas {
                     child_nodes: children,
                     is_state_holder: item.has_memory,
                     reads_input: false,
+                    tool_annotated: false,
+                    tool_category: None,
+                    param_ui_meta: BTreeMap::new(),
                     state_ports: Vec::new(),
                 })
             }
@@ -1022,6 +1043,9 @@ impl GraphCanvas {
                     child_nodes: Vec::new(),
                     is_state_holder: false,
                     reads_input: false,
+                    tool_annotated: false,
+                    tool_category: None,
+                    param_ui_meta: BTreeMap::new(),
                     state_ports: Vec::new(),
                 })
             }
@@ -1047,6 +1071,9 @@ pub(super) fn extract_kernel_doc_summary(source: &str) -> Option<String> {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("///") {
             doc_lines.push(rest.trim());
+        } else if trimmed.starts_with('@') {
+            // Declarative annotations (`@tool`, `@param(...)`) sit between
+            // leading `///` docs and the `kernel` declaration.
         } else if let Some(after) = trimmed.strip_prefix("kernel")
             && (after.is_empty()
                 || after.starts_with(' ')

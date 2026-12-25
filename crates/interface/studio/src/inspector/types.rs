@@ -458,6 +458,13 @@ pub(super) enum HitTarget {
     ParamStepInt {
         name: String,
         delta: i32,
+        min: Option<i32>,
+        max: Option<i32>,
+    },
+    ParamSetInt {
+        name: String,
+        value: i32,
+        label: String,
     },
     ParamSetColor {
         name: String,
@@ -475,6 +482,14 @@ pub(super) enum HitTarget {
         node: String,
         name: String,
         delta: i32,
+        min: Option<i32>,
+        max: Option<i32>,
+    },
+    NodeParamSetInt {
+        node: String,
+        name: String,
+        value: i32,
+        label: String,
     },
     NodeParamSetColor {
         node: String,

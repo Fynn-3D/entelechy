@@ -580,9 +580,15 @@ impl Inspector {
                     "drag L/R to scrub (Shift = fine) · click to type value",
                 )
             }
-            HitTarget::ParamStepInt { name, delta } => FooterHint::active(
+            HitTarget::ParamStepInt { name, delta, .. } => FooterHint::active(
                 if *delta < 0 { "STEP -" } else { "STEP +" },
                 format!("step scene param `{name}` by {delta:+}"),
+            ),
+            HitTarget::ParamSetInt {
+                name, value, label, ..
+            } => FooterHint::active(
+                label.to_ascii_uppercase(),
+                format!("select `{label}` (`{name} = {value}`)"),
             ),
             HitTarget::ParamSetColor { name, rgb } => FooterHint::active(
                 "SWATCH",
@@ -603,9 +609,20 @@ impl Inspector {
                 ),
                 "click to toggle node literal boolean in .esn (Ctrl+Z undo)",
             ),
-            HitTarget::NodeParamStepInt { node, name, delta } => FooterHint::active(
+            HitTarget::NodeParamStepInt {
+                node, name, delta, ..
+            } => FooterHint::active(
                 if *delta < 0 { "STEP -" } else { "STEP +" },
                 format!("step `{node}.{name}` by {delta:+} directly in .esn"),
+            ),
+            HitTarget::NodeParamSetInt {
+                node,
+                name,
+                value,
+                label,
+            } => FooterHint::active(
+                label.to_ascii_uppercase(),
+                format!("select `{label}` (`{node}.{name} = {value}` in .esn)"),
             ),
             HitTarget::NodeParamSetColor { node, name, rgb } => FooterHint::active(
                 "SWATCH",

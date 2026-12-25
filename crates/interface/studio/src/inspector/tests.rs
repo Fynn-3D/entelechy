@@ -3960,25 +3960,30 @@ fn abi_driven_tool_pane_unlocks_for_interactive_nodes_with_swatches_steppers_and
     let kern = PathBuf::from("/virtual/tool_pane_ui/kernels/tool.ent");
     mem.write(
         &kern,
-        b"/// Pure non-interactive blank canvas generator.\n\
+        b"type BrushTool = enum { Brush, Eraser, Line, Fill };\n\
+          /// Pure non-interactive blank canvas generator.\n\
           kernel tl.blank@1 {\n\
               requires { field.write; }\n\
               output out: Image;\n\
               compute { return vec4(0.0, 0.0, 0.0, 0.0); }\n\
           }\n\
           /// Interactive pixel brush reading pointer + state.\n\
+          @tool(category = \"pixel\")\n\
           kernel tl.brush@1 {\n\
               requires { field.read; field.write; input.read; }\n\
               input prev: Image;\n\
+              @param(widget = \"icons\")\n\
+              param tool: BrushTool = BrushTool.Brush;\n\
+              @param(min = 1, max = 3, step = 1)\n\
               param brush_px: Int = 2;\n\
-              param color: Vec3 = vec3(1.0, 0.9, 0.38);\n\
+              @color\n\
+              param hue_rgb: Vec3 = vec3(1.0, 0.9, 0.38);\n\
               param mirror_x: Bool = true;\n\
-              param erase: Bool = false;\n\
               output out: Image;\n\
               compute {\n\
                   let c = sample(prev);\n\
                   if !pointer_down() { return c; }\n\
-                  return if erase { vec4(0.0, 0.0, 0.0, 0.0) } else { vec4(color, 1.0) };\n\
+                  return if tool == BrushTool.Eraser { vec4(0.0, 0.0, 0.0, 0.0) } else { vec4(hue_rgb, 1.0) };\n\
               }\n\
           }\n",
     )
@@ -4022,9 +4027,13 @@ fn abi_driven_tool_pane_unlocks_for_interactive_nodes_with_swatches_steppers_and
         "non-tool node must not expose the optional TOOL tab"
     );
 
-    // 2. Selecting interactive stateful node `brush` unlocks `[params | tool | kernel]`!
+    // 2. Selecting `@tool` node `brush` unlocks `[params | tool | kernel]`!
     insp.graph.select(Some("brush".to_owned()));
     let _ = insp.render_panel(&session, &info, 1280, 720, 1);
+    let detail = insp.graph.inspect_node(&session, "brush", &[]).unwrap();
+    assert!(detail.tool_annotated);
+    assert_eq!(detail.tool_category.as_deref(), Some("pixel"));
+
     let tool_btn = insp
         .layout
         .hits
@@ -4041,9 +4050,41 @@ fn abi_driven_tool_pane_unlocks_for_interactive_nodes_with_swatches_steppers_and
     );
     assert_eq!(insp.graph_pane_mode(), GraphPaneMode::Tool);
 
-    // 3. TOOL pane renders [reset state], big Bool toggle (`erase`), 12-color swatch, and Int `+` stepper!
+    // 3. TOOL pane renders icon buttons from `enum BrushTool` + `@param(widget = "icons")`!
     let _ = insp.render_panel(&session, &info, 1280, 720, 1);
+    let fill_icon = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| match t {
+            HitTarget::NodeParamSetInt {
+                node,
+                name,
+                value: 3,
+                label,
+            } if node == "brush" && name == "tool" && label == "Fill" => Some(*r),
+            _ => None,
+        })
+        .expect("enum `Fill` icon button for brush.tool");
+    let fill_act = insp.on_mouse_button(
+        f64::from(fill_icon.x + 4),
+        f64::from(fill_icon.y + 4),
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &proto,
+    );
+    assert!(matches!(
+        fill_act,
+        InspectorAction::GraphEdited {
+            committed: true,
+            ..
+        }
+    ));
+    assert!(session.scene_text().unwrap().contains("tool = 3;"));
 
+    // 4. Bounded Int [+] stepper respects `@param(min = 1, max = 3, step = 1)` clamping!
+    let _ = insp.render_panel(&session, &info, 1280, 720, 1);
     let step_inc = insp
         .layout
         .hits
@@ -4053,11 +4094,13 @@ fn abi_driven_tool_pane_unlocks_for_interactive_nodes_with_swatches_steppers_and
                 node,
                 name,
                 delta: 1,
+                min: Some(1),
+                max: Some(3),
             } if node == "brush" && name == "brush_px" => Some(*r),
             _ => None,
         })
-        .expect("Int [+] stepper for brush.brush_px");
-    let step_act = insp.on_mouse_button(
+        .expect("bounded Int [+] stepper for brush.brush_px");
+    let _ = insp.on_mouse_button(
         f64::from(step_inc.x + 4),
         f64::from(step_inc.y + 4),
         true,
@@ -4065,15 +4108,20 @@ fn abi_driven_tool_pane_unlocks_for_interactive_nodes_with_swatches_steppers_and
         &mut session,
         &proto,
     );
-    assert!(matches!(
-        step_act,
-        InspectorAction::GraphEdited {
-            committed: true,
-            ..
-        }
-    ));
+    assert!(session.scene_text().unwrap().contains("brush_px = 3;"));
+    // Clicking + again clamps cleanly at max = 3!
+    let _ = insp.render_panel(&session, &info, 1280, 720, 1);
+    let _ = insp.on_mouse_button(
+        f64::from(step_inc.x + 4),
+        f64::from(step_inc.y + 4),
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &proto,
+    );
     assert!(session.scene_text().unwrap().contains("brush_px = 3;"));
 
+    // 5. `@color` unlocks the 12-color swatch deck even on a param named `hue_rgb`!
     let _ = insp.render_panel(&session, &info, 1280, 720, 1);
     let swatch = insp
         .layout
@@ -4081,13 +4129,13 @@ fn abi_driven_tool_pane_unlocks_for_interactive_nodes_with_swatches_steppers_and
         .iter()
         .find_map(|(r, t)| match t {
             HitTarget::NodeParamSetColor { node, name, rgb }
-                if node == "brush" && name == "color" && *rgb == [64, 224, 248] =>
+                if node == "brush" && name == "hue_rgb" && *rgb == [64, 224, 248] =>
             {
                 Some(*r)
             }
             _ => None,
         })
-        .expect("Electric Cyan swatch for brush.color");
+        .expect("Electric Cyan swatch for `@color` param brush.hue_rgb");
     let col_act = insp.on_mouse_button(
         f64::from(swatch.x + 4),
         f64::from(swatch.y + 4),
@@ -4103,8 +4151,9 @@ fn abi_driven_tool_pane_unlocks_for_interactive_nodes_with_swatches_steppers_and
             ..
         }
     ));
-    assert!(session.scene_text().unwrap().contains("color = vec3("));
+    assert!(session.scene_text().unwrap().contains("hue_rgb = vec3("));
 
+    // 6. One-click [reset] clears committed `<~` state of `brush`.
     let _ = insp.render_panel(&session, &info, 1280, 720, 1);
     let reset_btn = insp
         .layout
