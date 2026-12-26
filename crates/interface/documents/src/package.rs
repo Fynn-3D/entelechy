@@ -21,6 +21,36 @@ pub fn parse_package_id(id: &str) -> (String, u32) {
     }
 }
 
+/// Normalizes CRLF line endings to canonical LF for UTF-8 text package files
+/// so `.entpkg` archives and `pkg_hash` values are byte-for-byte identical
+/// across Windows (`core.autocrlf=true`), macOS, and Linux checkouts.
+fn canonical_package_bytes(rel: &str, bytes: Vec<u8>) -> Vec<u8> {
+    let is_text = Path::new(rel)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "ent" | "esn" | "csv" | "json" | "md" | "txt" | "replay" | "toml"
+            )
+        });
+    if !is_text || !bytes.windows(2).any(|w| w == b"\r\n") {
+        return bytes;
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b'\r' && bytes[i + 1] == b'\n' {
+            out.push(b'\n');
+            i += 2;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
 /// Collects every non-hidden file under a package root `dir` through `store`
 /// as sorted `(relative_forward_path, bytes)` pairs.
 pub fn collect_package_files(
@@ -55,6 +85,7 @@ pub fn collect_package_files(
                     let bytes = store
                         .read(&path)
                         .map_err(|e| format!("{}: {e}", path.display()))?;
+                    let bytes = canonical_package_bytes(&rel, bytes);
                     out.push((rel, bytes));
                 }
                 None => {}
@@ -169,3 +200,53 @@ pub const LAYOUT: [Part; 6] = [
         doc: "A package not beside the document is found by its name: beside the package the document is in, so packages kept together name one another; then in each directory of `ENTELECHY_PACKAGES`; then in `packages/` beside the program; then in the local package cache shelf and native builds' built-in standard atom packages. Among files handed in (a page), in `packages/` among them.",
     },
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::Memory;
+
+    #[test]
+    fn collect_package_files_normalizes_crlf_for_text_but_preserves_binary() {
+        let lf = Memory::default();
+        lf.put(
+            Path::new("demo.entpkg/package.esn"),
+            b"package demo@1 {\n    language = 1;\n}\n".to_vec(),
+        );
+        lf.put(
+            Path::new("demo.entpkg/kernels/a.ent"),
+            b"// hi\nfn f() -> Int { return 1; }\n".to_vec(),
+        );
+        lf.put(
+            Path::new("demo.entpkg/assets/blob.field"),
+            vec![0x00, b'\r', b'\n', 0xFF],
+        );
+
+        let crlf = Memory::default();
+        crlf.put(
+            Path::new("demo.entpkg/package.esn"),
+            b"package demo@1 {\r\n    language = 1;\r\n}\r\n".to_vec(),
+        );
+        crlf.put(
+            Path::new("demo.entpkg/kernels/a.ent"),
+            b"// hi\r\nfn f() -> Int { return 1; }\r\n".to_vec(),
+        );
+        crlf.put(
+            Path::new("demo.entpkg/assets/blob.field"),
+            vec![0x00, b'\r', b'\n', 0xFF],
+        );
+
+        let lf_files = collect_package_files(&lf, Path::new("demo.entpkg")).unwrap();
+        let crlf_files = collect_package_files(&crlf, Path::new("demo.entpkg")).unwrap();
+        assert_eq!(lf_files, crlf_files);
+        assert_eq!(
+            compute_package_hash(&lf_files).unwrap(),
+            compute_package_hash(&crlf_files).unwrap()
+        );
+        let blob = crlf_files
+            .iter()
+            .find(|(p, _)| p == "assets/blob.field")
+            .unwrap();
+        assert_eq!(blob.1, vec![0x00, b'\r', b'\n', 0xFF]);
+    }
+}

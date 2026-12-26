@@ -3,8 +3,6 @@
 //! `sqrt(N)` checkpointing), `IVec4` fixed-point `Op::Emit` scatter, and the
 //! real 289-weight `examples/neural-live` Fourier MLP (`neural_live.loss@1`).
 
-use std::path::Path;
-
 use entelechy_abi::{
     Capabilities, Capability, Context, Domain, FieldData, Host, Invocation, Scalar, Schema, Scope,
     Value,
@@ -187,17 +185,8 @@ kernel ad.jit_check@1 {
 
 #[test]
 fn jit_matches_cpu_bit_identically_on_neural_live_loss_auto_adjoint() {
-    let repo = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap();
-    let enc_src =
-        std::fs::read_to_string(repo.join("packages/neural.entpkg/kernels/encoding.ent")).unwrap();
-    let net_src =
-        std::fs::read_to_string(repo.join("examples/neural-live/kernels/network.ent")).unwrap();
+    let enc_src = include_str!("../../../../packages/neural.entpkg/kernels/encoding.ent");
+    let net_src = include_str!("../../../../examples/neural-live/kernels/network.ent");
     let strip = |s: &str| -> String {
         s.lines()
             .filter(|l| {
@@ -207,7 +196,7 @@ fn jit_matches_cpu_bit_identically_on_neural_live_loss_auto_adjoint() {
             .collect::<Vec<_>>()
             .join("\n")
     };
-    let combined = format!("{}\n{}", strip(&enc_src), strip(&net_src));
+    let combined = format!("{}\n{}", strip(enc_src), strip(net_src));
     let extract = |want: &str| -> Validated {
         let mut decls = String::new();
         let mut target_kernel = String::new();

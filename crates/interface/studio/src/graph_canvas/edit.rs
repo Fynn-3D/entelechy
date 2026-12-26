@@ -1411,7 +1411,7 @@ impl GraphCanvas {
             g.outputs
                 .iter()
                 .find(|(n, _)| n == "result")
-                .or_else(|| g.outputs.first())
+                .or_else(|| g.primary_output())
                 .map(|(n, _)| n.clone())
         }) else {
             return GraphEditOutcome::Rejected("scene declares no output".to_owned());
@@ -1492,7 +1492,7 @@ impl GraphCanvas {
                         .find(|(i, _)| {
                             field_types_compatible(&spec.out_norm_ty(*i), &ctx.anchor_norm_ty)
                         })
-                        .or_else(|| spec.outputs.first().map(|p| (0, p)))
+                        .or_else(|| spec.outputs.iter().enumerate().next())
                         .map(|(_, (name, _))| name.clone());
                     if let Some(out_port) = chosen_out {
                         if let Some(dst_draft) = self
@@ -2938,8 +2938,8 @@ impl GraphCanvas {
                                 (mapped.clone(), sp.clone(), format!("{mapped}.{sp}"))
                             }
                             None => {
-                                if let Some((n, p)) = raw_expr.rsplit_once('.') {
-                                    (n.to_owned(), p.to_owned(), raw_expr.clone())
+                                if let Some((n, p)) = entelechy_graph::split_port(raw_expr) {
+                                    (n.to_string(), p, raw_expr.clone())
                                 } else {
                                     (format!("in:{raw_expr}"), raw_expr.clone(), raw_expr.clone())
                                 }

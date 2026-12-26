@@ -1535,13 +1535,14 @@ fn infer_expr_type(
     node_out_types: &HashMap<(String, String), (String, String)>,
     ext_inferred_types: &HashMap<String, (String, String)>,
 ) -> Option<(String, String)> {
-    if let Some((n, p)) = src_expr.split_once('.') {
-        if let Some(ty) = node_out_types.get(&(n.to_owned(), p.to_owned())) {
+    if let Some((n, p)) = entelechy_graph::split_port(src_expr) {
+        let node_name = n.to_string();
+        if let Some(ty) = node_out_types.get(&(node_name.clone(), p.clone())) {
             return Some(ty.clone());
         }
-        let dot_pfx = format!("{n}.");
+        let dot_pfx = format!("{node_name}.");
         for ((nid, pname), ty) in node_out_types {
-            if nid.starts_with(&dot_pfx) && pname == p {
+            if nid.starts_with(&dot_pfx) && pname == &p {
                 return Some(ty.clone());
             }
         }
