@@ -357,6 +357,13 @@ fn esn_grad_node_real_neural_live_self_training_and_standalone_bundle() {
     let neural_pkg = repo_root.join("packages/neural.entpkg");
     let neural_live_kernels = repo_root.join("examples/neural-live/kernels");
 
+    let esn_path = |path: &Path| -> String {
+        let text = path.to_string_lossy();
+        text.strip_prefix(r"\\?\")
+            .unwrap_or(&text)
+            .replace('\\', "/")
+    };
+
     // Uses the REAL 289-weight Fourier MLP `neural_live.loss@1` + `packages/neural.entpkg`
     // with ZERO hand-written backprop Kernels — just 4 lines of `.esn` `grad`!
     let scene_src = format!(
@@ -406,8 +413,8 @@ node loss: neural_live.loss@1 {{
 output loss <- loss.result;
 output weights <- weights.result;
 "#,
-        neural_pkg.display(),
-        neural_live_kernels.display(),
+        esn_path(&neural_pkg),
+        esn_path(&neural_live_kernels),
     );
     let scene_path = dir.join("scene.esn");
     std::fs::write(&scene_path, &scene_src).unwrap();

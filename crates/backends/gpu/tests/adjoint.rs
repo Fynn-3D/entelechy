@@ -925,6 +925,8 @@ fn neural_live_loss_auto_adjoint_matches_handwritten_grads_on_cpu_and_gpu() {
         compile(&extract_single_kernel(&combined, "neural_live.loss@1")).expect("compile loss");
 
     let mut cpu_auto_grads = Vec::new();
+    let mut cpu_weights_data: Option<FieldData> = None;
+    let mut cpu_anchors_data: Option<FieldData> = None;
 
     for (name, mut rt) in make_runtimes() {
         let pub_mod = |rt: &mut Runtime, m: entelechy_ir::Validated| {
@@ -1034,11 +1036,47 @@ fn neural_live_loss_auto_adjoint_matches_handwritten_grads_on_cpu_and_gpu() {
         );
 
         if name == "cpu" {
+            rt.materialize(weights).unwrap();
+            rt.materialize(anchors).unwrap();
+            cpu_weights_data = Some(rt.host().data(weights).unwrap().clone());
+            cpu_anchors_data = Some(rt.host().data(anchors).unwrap().clone());
             cpu_auto_grads = auto_grads;
         } else {
+            // Evaluate GPU auto-adjoint at the exact same `(anchors, weights)`
+            // point as CPU: `neural_live.init_weights@1` uses a chaotic float
+            // hash (`live_hash`) where legal GPU FMA/MAD contraction of
+            // `(e + 11.37) * 0.1031` (e.g. DXC on Windows DX12) amplifies a
+            // 1-ULP difference into distinct initial weights.
+            let shared_w = rt
+                .host_mut()
+                .adopt(cpu_weights_data.clone().unwrap())
+                .unwrap();
+            let shared_a = rt
+                .host_mut()
+                .adopt(cpu_anchors_data.clone().unwrap())
+                .unwrap();
+            let shared_auto_h = execute_adjoint_kernel(
+                &NodeId::from("loss"),
+                &v_loss,
+                AdjointTarget::Input(1),
+                &Invocation {
+                    inputs: vec![shared_a, shared_w],
+                    params: Vec::new(),
+                    domain: Domain::Rows(256),
+                    context: ctx,
+                },
+                &[seed_h],
+                &mut cache,
+                &mut rt,
+            )
+            .unwrap();
+            let shared_auto = read_f32s(&mut rt, shared_auto_h);
+            let _ = rt.release(shared_auto_h);
+            let _ = rt.release(shared_w);
+            let _ = rt.release(shared_a);
             assert_close(
                 "gpu vs cpu auto-adjoint(neural_live.loss@1)",
-                &auto_grads,
+                &shared_auto,
                 &cpu_auto_grads,
                 2e-4,
             );

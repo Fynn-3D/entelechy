@@ -30,6 +30,15 @@ fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")
 }
 
+/// Formats a filesystem path for an `.esn` double-quoted `use "..."` literal
+/// across platforms (strips Windows verbatim `\\?\` prefix and uses `/`).
+fn esn_path(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    text.strip_prefix(r"\\?\")
+        .unwrap_or(&text)
+        .replace('\\', "/")
+}
+
 fn read_f32s(session: &mut Session, output: &str) -> Vec<f32> {
     let h = session.output(Some(output)).expect("output handle");
     session
@@ -161,7 +170,7 @@ node img: neural.splat_composite@1 {{
 output actions <- actions.actions;
 output img <- img.image;
 "#,
-            neural_pkg.display()
+            esn_path(&neural_pkg)
         ),
     )
     .unwrap();
