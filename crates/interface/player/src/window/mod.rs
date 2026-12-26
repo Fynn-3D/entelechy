@@ -103,6 +103,11 @@ pub trait WindowHooks: Sized {
         false
     }
 
+    /// Whether deferred protocol requests are still queued for the next turn.
+    fn has_deferred(&self) -> bool {
+        false
+    }
+
     /// Whether a scene is currently compiling/building in the background.
     fn is_loading(&self) -> bool {
         false

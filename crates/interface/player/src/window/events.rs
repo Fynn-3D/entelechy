@@ -484,7 +484,11 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
             self.pace_resting_redraw(event_loop, Duration::from_millis(16));
             return;
         }
-        if self.play.resting() && !has_pad && !self.studio.cmd_open(self.play.is_standalone()) {
+        if self.play.resting()
+            && !self.hooks.has_deferred()
+            && !has_pad
+            && !self.studio.cmd_open(self.play.is_standalone())
+        {
             let now_s = self.play.now();
             let mark_alive = self.play.attention().mark(now_s).is_some();
             if mark_alive || self.studio.pen_has_mark_label() {

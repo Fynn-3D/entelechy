@@ -894,7 +894,7 @@ pub fn operations() -> Vec<Operation> {
                 may(
                     "dt",
                     Ty::Num,
-                    "seconds between ticks when stepping; 1/60 when not given",
+                    "seconds between ticks when stepping; 1/60 when not given (without `steps` or `until`, advances 1 tick by `dt`)",
                 ),
                 may(
                     "until",

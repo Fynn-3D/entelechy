@@ -141,19 +141,28 @@ fn step_with_context(
     context: &entelechy_kernel::Context,
     time_given: bool,
 ) -> Result<(Json, f64), Json> {
+    let until = request.get("until").and_then(Json::as_str);
     let steps = match request.get("steps") {
         Some(val) => {
             let n = val
                 .as_i64()
                 .ok_or_else(|| failure("`steps` must be a positive integer"))?;
-            if n <= 0 {
+            if !(1..=100_000).contains(&n) {
                 return Err(failure(format!(
                     "`steps` must be between 1 and 100000, got {n}"
                 )));
             }
             n as u64
         }
-        None => 100_000,
+        // Only condition-driven stepping (`until` without `steps`) uses the
+        // safety ceiling; passing `dt` alone advances a single causal tick.
+        None => {
+            if until.is_some() {
+                100_000
+            } else {
+                1
+            }
+        }
     };
     let dt = request
         .get("dt")
@@ -172,7 +181,6 @@ fn step_with_context(
                 .collect()
         })
         .unwrap_or_default();
-    let until = request.get("until").and_then(Json::as_str);
     let outcome = session
         .step_state(context, time_given, steps, dt, &nodes, until)
         .map_err(|err| match err {

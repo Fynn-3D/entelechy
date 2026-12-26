@@ -524,7 +524,15 @@ impl WindowHooks for DevHooks {
             answers.poll(&mut served)
         };
         drain_protocol_taps(runner);
+        const MAX_PROTOCOL_DRAIN: Duration = Duration::from_millis(40);
+        let drain_started = Instant::now();
+        let mut processed = 0usize;
         while let Some(mut incoming) = pending.pop_front() {
+            if should_yield_protocol_drain(processed, drain_started.elapsed(), MAX_PROTOCOL_DRAIN) {
+                pending.push_front(incoming);
+                runner.hooks.deferred = pending;
+                break;
+            }
             if incoming.op() == Some("attention")
                 && let Ok((id, req)) = incoming.parsed.as_ref()
                 && let Some(watch_ms) = req.get("watch_ms").and_then(Json::as_u64)
@@ -784,6 +792,7 @@ impl WindowHooks for DevHooks {
             });
             let mut served = ServedRunner(runner);
             quit |= answers.answer(&mut served, incoming);
+            processed += 1;
         }
         runner.hooks.answers = answers;
         drain_protocol_taps(runner);
@@ -819,6 +828,10 @@ impl WindowHooks for DevHooks {
 
     fn is_serving(&self) -> bool {
         self.requests.is_some()
+    }
+
+    fn has_deferred(&self) -> bool {
+        !self.deferred.is_empty()
     }
 
     fn is_loading(&self) -> bool {
@@ -1154,11 +1167,18 @@ impl entelechy_protocol::Served for ServedRunner<'_> {
         if entelechy_protocol::steps_asked(request) {
             let view = self.0.view();
             let window_ctx = self.0.play.context(view);
+            let ignored = window_step_ignored_fields(request);
             let result =
                 entelechy_protocol::step_for_window(&mut self.0.session, request, &window_ctx).map(
-                    |(answer, advanced)| {
+                    |(mut answer, advanced)| {
                         self.0.play.advance_clock(advanced);
                         let _ = self.0.frame();
+                        if !ignored.is_empty() {
+                            answer["ignored"] = serde_json::json!(ignored);
+                            answer["note"] = serde_json::json!(
+                                "the window's input is the person's: the Player steps under it and reads none of the fields named in `ignored`; pass `\"universe\": \"<branch>\"` or use `entelechy serve` to drive synthetic input"
+                            );
+                        }
                         answer
                     },
                 );
@@ -1191,7 +1211,7 @@ impl entelechy_protocol::Served for ServedRunner<'_> {
                     if !ignored.is_empty() {
                         answer["ignored"] = serde_json::json!(ignored);
                         answer["note"] = serde_json::json!(
-                            "the window's input and clock are the person's: the Player runs each evaluate under them and reads none of the fields named in `ignored`; `entelechy serve` takes them"
+                            "the window's input and clock are the person's: the Player runs each evaluate under them and reads none of the fields named in `ignored`; pass `\"universe\": \"<branch>\"` or use `entelechy serve` to drive synthetic input"
                         );
                     }
                     answer
@@ -1200,5 +1220,67 @@ impl entelechy_protocol::Served for ServedRunner<'_> {
             _ => Err(serde_json::json!({ "message": self.0.play.status() })),
         };
         Some((entelechy_protocol::envelope(id, result), false))
+    }
+}
+
+/// Yields the protocol drain loop once at least one request has been answered
+/// and the per-turn wall-clock slice is spent, keeping OS window events responsive.
+fn should_yield_protocol_drain(processed: usize, elapsed: Duration, budget: Duration) -> bool {
+    processed > 0 && elapsed >= budget
+}
+
+/// Context fields ignored by a stepping `evaluate` on the Player window
+/// (`time` is honored by `step_for_window`; input and window fields are the person's).
+fn window_step_ignored_fields(request: &Json) -> Vec<&'static str> {
+    entelechy_protocol::context_given(request)
+        .into_iter()
+        .filter(|field| *field != "time")
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protocol_drain_yields_after_budget() {
+        let budget = Duration::from_millis(40);
+        // Always allow at least one request to make forward progress.
+        assert!(!should_yield_protocol_drain(
+            0,
+            Duration::from_millis(100),
+            budget
+        ));
+        assert!(!should_yield_protocol_drain(
+            1,
+            Duration::from_millis(39),
+            budget
+        ));
+        assert!(should_yield_protocol_drain(
+            1,
+            Duration::from_millis(40),
+            budget
+        ));
+        assert!(should_yield_protocol_drain(
+            5,
+            Duration::from_millis(60),
+            budget
+        ));
+    }
+
+    #[test]
+    fn window_step_ignored_fields_excludes_time_and_reports_input() {
+        let req = json!({
+            "op": "evaluate",
+            "steps": 5,
+            "dt": 0.016,
+            "time": 1.5,
+            "keys": [88, 37],
+            "pointer": [10.0, 20.0]
+        });
+        let ignored = window_step_ignored_fields(&req);
+        assert!(!ignored.contains(&"time"));
+        assert!(ignored.contains(&"keys"));
+        assert!(ignored.contains(&"pointer"));
     }
 }

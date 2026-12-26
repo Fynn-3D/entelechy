@@ -421,6 +421,87 @@ output result <- view.result;
 }
 
 #[test]
+fn evaluate_dt_without_steps_or_until_advances_single_tick() {
+    let dir = std::env::temp_dir().join(format!(
+        "entelechy-protocol-dt-single-step-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let scene = "\
+kernel d.zero@1 {
+    requires { field.write; }
+    output result: Rows<Int>;
+    compute { return 0; }
+}
+kernel d.inc@1 {
+    requires { field.read; field.write; }
+    input prev: Rows<Int>;
+    output result: Rows<Int>;
+    compute { return at(prev, 0) + 1; }
+}
+kernel d.reached@1 {
+    requires { field.read; field.write; }
+    input count: Rows<Int>;
+    output result: Rows<Float>;
+    compute { return if at(count, 0) >= 8 { 1.0 } else { 0.0 }; }
+}
+node seed: d.zero@1 { domain = 1; }
+node counter: d.inc@1 { prev <~ counter.result from seed.result; domain = 1; }
+node reached: d.reached@1 { count <- counter.result; domain = 1; }
+output result <- reached.result;
+";
+    std::fs::write(dir.join("scene.esn"), scene).unwrap();
+    let mut session = Session::open(
+        &dir.join("scene.esn"),
+        None,
+        entelechy_session::DEFAULT_BUDGET_WORDS,
+    );
+    session.sync();
+
+    // Passing `dt` alone (without `steps` or `until`) advances exactly 1 tick.
+    let s1 = handle(&mut session, &json!({ "op": "evaluate", "dt": 0.1 })).unwrap();
+    assert_eq!(s1["steps"], 1, "{s1}");
+    assert_eq!(s1["stopped"], "steps", "{s1}");
+    assert!((s1["time"].as_f64().unwrap() - 0.0).abs() < 1e-9, "{s1}");
+
+    let s2 = handle(&mut session, &json!({ "op": "evaluate", "dt": 0.25 })).unwrap();
+    assert_eq!(s2["steps"], 1, "{s2}");
+    assert!((s2["time"].as_f64().unwrap() - 0.25).abs() < 1e-9, "{s2}");
+    let c2 = handle(&mut session, &json!({ "op": "read", "node": "counter" })).unwrap();
+    assert_eq!(c2["summary"][0]["max"], 2.0);
+
+    // `step_for_window` with `dt` alone also advances 1 tick and reports `advanced == dt`.
+    let win_ctx = entelechy_kernel::Context::default();
+    let (w1, advanced) = crate::step_for_window(
+        &mut session,
+        &json!({ "op": "evaluate", "dt": 0.05 }),
+        &win_ctx,
+    )
+    .unwrap();
+    assert_eq!(w1["steps"], 1, "{w1}");
+    assert!((advanced - 0.05).abs() < 1e-9, "{advanced}");
+
+    // `until` without `steps` still uses the 100,000-step ceiling until satisfied.
+    let u = handle(
+        &mut session,
+        &json!({ "op": "evaluate", "dt": 0.1, "until": "reached" }),
+    )
+    .unwrap();
+    assert_eq!(u["steps"], 5, "{u}");
+    assert_eq!(u["stopped"], "until", "{u}");
+
+    // Out-of-range `steps` is refused up front.
+    let err = handle(&mut session, &json!({ "op": "evaluate", "steps": 100_001 })).unwrap_err();
+    assert!(
+        err["message"].as_str().unwrap().contains("1 and 100000"),
+        "{err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn summary_reports_rms_extrema_coordinates_and_nonfinite_places_for_trace() {
     let dir =
         std::env::temp_dir().join(format!("entelechy-protocol-summary-{}", std::process::id()));
