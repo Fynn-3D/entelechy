@@ -393,9 +393,11 @@ class SinglePlayer {
     this.decoder = new TextDecoder();
     this.line = Promise.resolve();
     this.running = false;
+    this.stopped = false;
     this.pads = new Map();
     this.audio = null;
     this.startingSound = null;
+    this.startingAudioContext = null;
     this.held = 0;
     this.audioPostedTotal = 0;
     this.audioGen = 0;
@@ -1484,25 +1486,44 @@ class SinglePlayer {
   }
 
   async startSound(force = false) {
-    if (!force && this.audioMuted) return;
+    if (this.stopped || (!force && this.audioMuted)) return;
     if (this.audio) {
       if (this.audio.context.state === "suspended") {
-        await this.audio.context.resume();
-        this.resetAudioQueue();
+        this.audio.context.resume().then(() => {
+          if (this.audio?.context?.state === "running") {
+            this.resetAudioQueue();
+            this.wake();
+          }
+        }).catch(() => {});
       }
       return;
     }
-    if (this.startingSound) return this.startingSound;
-    this.startingSound = (async () => {
-      let context;
-      try {
-        context = new AudioContext({ latencyHint: "playback" });
-      } catch {
-        context = new AudioContext();
+    if (this.startingSound) {
+      if (this.startingAudioContext?.state === "suspended") {
+        this.startingAudioContext.resume().catch(() => {});
       }
+      return this.startingSound;
+    }
+    let context;
+    try {
+      context = new AudioContext({ latencyHint: "playback" });
+    } catch {
+      context = new AudioContext();
+    }
+    this.startingAudioContext = context;
+    // Call resume() synchronously inside the active user gesture BEFORE any
+    // async worklet load so strict mobile/iframe autoplay policies unlock audio
+    // without losing transient activation or deadlocking on a stalled resume().
+    if (context.state === "suspended") {
+      context.resume().catch(() => {});
+    }
+    this.startingSound = (async () => {
       try {
         await context.audioWorklet.addModule(WORKLET_URL);
-        if (context.state === "suspended") await context.resume();
+        if (this.stopped || (!force && this.audioMuted)) {
+          await context.close().catch(() => {});
+          return;
+        }
         const node = new AudioWorkletNode(context, "entelechy-sound", { outputChannelCount: [2] });
         this.audioGen += 1;
         this.audioPostedTotal = 0;
@@ -1526,12 +1547,17 @@ class SinglePlayer {
         });
         node.connect(context.destination);
         this.audio = { context, node };
+        if (context.state === "suspended") {
+          context.resume().catch(() => {});
+        }
         const described = `${context.sampleRate} Hz`;
         this.hand(() => this.withText(described, (text) => this.x.entelechy_play_sound_opened(this.session, text)));
+        if (context.state === "running") this.wake();
       } catch (error) {
         await context.close().catch(() => {});
         throw error;
       } finally {
+        this.startingAudioContext = null;
         this.startingSound = null;
       }
     })();
@@ -1540,6 +1566,7 @@ class SinglePlayer {
 
   async run() {
     if (this.running) return;
+    this.stopped = false;
     this.running = true;
     while (this.running) {
       let stepped;
@@ -1561,6 +1588,7 @@ class SinglePlayer {
   }
 
   stop() {
+    this.stopped = true;
     this.running = false;
     if (this._events) {
       this._events.abort();
@@ -1569,6 +1597,10 @@ class SinglePlayer {
     if (this._resizeObserver) {
       this._resizeObserver.disconnect();
       this._resizeObserver = null;
+    }
+    if (this.startingAudioContext) {
+      try { this.startingAudioContext.close().catch(() => {}); } catch {}
+      this.startingAudioContext = null;
     }
     if (this.audio?.context) {
       try { this.audio.context.close().catch(() => {}); } catch {}

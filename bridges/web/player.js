@@ -227,6 +227,8 @@ class EntelechyPlayer {
     this.shownFrames = 0;
     this.pads = new Map();
     this.audio = null;
+    this.startingSound = null;
+    this.startingAudioContext = null;
     this.held = 0;
     this.audioPostedTotal = 0;
     this.audioGen = 0;
@@ -622,6 +624,10 @@ class EntelechyPlayer {
     }
     this.cleanups = [];
     this.canvas.style.cursor = "";
+    if (this.startingAudioContext) {
+      this.startingAudioContext.close().catch(() => {});
+      this.startingAudioContext = null;
+    }
     if (this.audio?.context) {
       this.audio.context.close().catch(() => {});
       this.audio = null;
@@ -1434,25 +1440,40 @@ class EntelechyPlayer {
   /// Opens the sound card at the person's first touch, as a page may; the
   /// play hears of it between frames.
   async startSound(force = false) {
-    if (!force && this.audioMuted) return;
+    if (this.disposed || (!force && this.audioMuted)) return;
     if (this.audio) {
       if (this.audio.context.state === "suspended") {
-        await this.audio.context.resume();
-        this.resetAudioQueue();
+        this.audio.context.resume().then(() => {
+          if (this.audio?.context?.state === "running") {
+            this.resetAudioQueue();
+          }
+        }).catch(() => {});
       }
       return;
     }
-    if (this.startingSound) return this.startingSound;
-    this.startingSound = (async () => {
-      let context;
-      try {
-        context = new AudioContext({ latencyHint: "playback" });
-      } catch {
-        context = new AudioContext();
+    if (this.startingSound) {
+      if (this.startingAudioContext?.state === "suspended") {
+        this.startingAudioContext.resume().catch(() => {});
       }
+      return this.startingSound;
+    }
+    let context;
+    try {
+      context = new AudioContext({ latencyHint: "playback" });
+    } catch {
+      context = new AudioContext();
+    }
+    this.startingAudioContext = context;
+    if (context.state === "suspended") {
+      context.resume().catch(() => {});
+    }
+    this.startingSound = (async () => {
       try {
         await context.audioWorklet.addModule(WORKLET_URL);
-        if (context.state === "suspended") await context.resume();
+        if (this.disposed || (!force && this.audioMuted)) {
+          await context.close().catch(() => {});
+          return;
+        }
         const node = new AudioWorkletNode(context, "entelechy-sound", { outputChannelCount: [2] });
         this.audioGen += 1;
         this.audioPostedTotal = 0;
@@ -1469,16 +1490,22 @@ class EntelechyPlayer {
           }
         };
         context.addEventListener("statechange", () => {
-          if (this.audio?.context === context) this.resetAudioQueue();
+          if (this.audio?.context === context) {
+            this.resetAudioQueue();
+          }
         });
         node.connect(context.destination);
         this.audio = { context, node };
+        if (context.state === "suspended") {
+          context.resume().catch(() => {});
+        }
         const described = `${context.sampleRate} Hz`;
         this.hands.push(() => this.entelechy.withText(described, (text) => this.x.entelechy_play_sound_opened(this.session, text)));
       } catch (error) {
         await context.close().catch(() => {});
         throw error;
       } finally {
+        this.startingAudioContext = null;
         this.startingSound = null;
       }
     })();
@@ -1548,6 +1575,8 @@ class EntelechyWorkerPlayer {
     this.onfirstframe = null;
     this.backend = "";
     this.audio = null;
+    this.startingSound = null;
+    this.startingAudioContext = null;
     this.asked = new Map();
     this.next = 0;
     this.pads = "";
@@ -1883,26 +1912,39 @@ class EntelechyWorkerPlayer {
   /// hands its worklet's port to the worker, which plays into it.
   async startSound() {
     if (this.audio) {
-      if (this.audio.context.state === "suspended") await this.audio.context.resume();
+      if (this.audio.context.state === "suspended") {
+        this.audio.context.resume().catch(() => {});
+      }
       return;
     }
-    if (this.startingSound) return this.startingSound;
-    this.startingSound = (async () => {
-      let context;
-      try {
-        context = new AudioContext({ latencyHint: "playback" });
-      } catch {
-        context = new AudioContext();
+    if (this.startingSound) {
+      if (this.startingAudioContext?.state === "suspended") {
+        this.startingAudioContext.resume().catch(() => {});
       }
+      return this.startingSound;
+    }
+    let context;
+    try {
+      context = new AudioContext({ latencyHint: "playback" });
+    } catch {
+      context = new AudioContext();
+    }
+    this.startingAudioContext = context;
+    if (context.state === "suspended") {
+      context.resume().catch(() => {});
+    }
+    this.startingSound = (async () => {
       try {
         await context.audioWorklet.addModule(WORKLET_URL);
-        if (context.state === "suspended") await context.resume();
         const node = new AudioWorkletNode(context, "entelechy-sound", { outputChannelCount: [2] });
         node.connect(context.destination);
         this.audio = { context, node };
         context.addEventListener("statechange", () => {
           this.worker.postMessage({ soundRunning: context.state === "running" });
         });
+        if (context.state === "suspended") {
+          context.resume().catch(() => {});
+        }
         this.worker.postMessage(
           { sound: node.port, rate: context.sampleRate, running: context.state === "running" },
           [node.port],
@@ -1911,6 +1953,7 @@ class EntelechyWorkerPlayer {
         await context.close().catch(() => {});
         throw error;
       } finally {
+        this.startingAudioContext = null;
         this.startingSound = null;
       }
     })();

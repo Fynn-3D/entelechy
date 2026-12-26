@@ -242,14 +242,25 @@ Object.assign(stubPlayer, {
   heldAt: [0, 0],
   running: true,
   disposed: false,
+  lastTouchMode: false,
+  touchPoints: new Map(),
+  touchGesture: null,
+  activeTouchId: null,
+  longPressTimer: 0,
+  longPressOrigin: null,
+  longPressFired: false,
   entelechy: { session: 1 },
   x: {
     entelechy_play_pointer: (_s, x, y) => events.push(["move", x, y]),
     entelechy_play_button: (_s, b, d) => events.push(["btn", b, d]),
     entelechy_play_release: () => events.push(["release"]),
+    entelechy_play_wheel: (_s, dx, dy) => events.push(["wheel", dx, Math.sign(dy)]),
   },
   startSound: () => Promise.resolve(),
+  studioActive: () => false,
   studioWantsPointerFree: () => false,
+  setStudioTouchMode: () => {},
+  syncVirtualKeyboard: () => {},
   run: () => {},
 });
 stubPlayer.listen();
@@ -263,12 +274,9 @@ let tmPrevented = false;
 mockCanvas.emit("touchmove", { preventDefault: () => { tmPrevented = true; } });
 assert.equal(tmPrevented, true, "touchmove must call preventDefault()");
 
-// Primary finger drags while a secondary finger presses and lifts; secondary finger must not interrupt drag.
+// Primary single-finger drag coalesces pointer moves and handles idempotent window pointerup + lostpointercapture.
 mockCanvas.emit("pointerdown", { pointerType: "touch", pointerId: 1, button: 0, clientX: 40, clientY: 100, preventDefault: () => {} });
 mockCanvas.emit("pointermove", { pointerType: "touch", pointerId: 1, clientX: 120, clientY: 100 });
-mockCanvas.emit("pointerdown", { pointerType: "touch", pointerId: 2, button: 0, clientX: 220, clientY: 300, preventDefault: () => {} });
-mockCanvas.emit("pointermove", { pointerType: "touch", pointerId: 2, clientX: 250, clientY: 320 });
-mockCanvas.emit("pointerup", { type: "pointerup", pointerType: "touch", pointerId: 2, button: 0, clientX: 250, clientY: 320 });
 mockCanvas.emit("pointermove", { pointerType: "touch", pointerId: 1, clientX: 200, clientY: 100 });
 const primaryUp = { type: "pointerup", pointerType: "touch", pointerId: 1, button: 0, clientX: 200, clientY: 100 };
 mockCanvas.emit("pointerup", primaryUp);
@@ -284,6 +292,23 @@ assert.deepEqual(events, [
   ["move", 200, 100],
   ["btn", 0, 0],
 ]);
+
+// Two-finger pinch promotes cleanly via release + wheel and clears gesture state once both fingers lift.
+events.length = 0;
+mockCanvas.emit("pointerdown", { pointerType: "touch", pointerId: 10, button: 0, clientX: 50, clientY: 100, preventDefault: () => {} });
+mockCanvas.emit("pointerdown", { pointerType: "touch", pointerId: 11, button: 0, clientX: 150, clientY: 100, preventDefault: () => {} });
+mockCanvas.emit("pointermove", { pointerType: "touch", pointerId: 11, clientX: 220, clientY: 100 });
+mockCanvas.emit("pointerup", { type: "pointerup", pointerType: "touch", pointerId: 11, button: 0, clientX: 220, clientY: 100 });
+mockCanvas.emit("pointerup", { type: "pointerup", pointerType: "touch", pointerId: 10, button: 0, clientX: 50, clientY: 100 });
+for (const fn of stubPlayer.hands) fn();
+stubPlayer.hands.length = 0;
+assert.deepEqual(events, [
+  ["move", 50, 100],
+  ["btn", 0, 1],
+  ["release"],
+  ["wheel", 0, 1],
+]);
+assert.equal(stubPlayer.touchGesture, null, "pinch gesture must reset when all touch points lift");
 
 // Lost pointer capture without pointerup must release activeTouchId so the next drag works.
 events.length = 0;
@@ -309,7 +334,7 @@ assert(
   singleSrc.includes('"lostpointercapture"') && singleSrc.includes('window.addEventListener("pointerup"'),
   "single.js must release stuck touch drags on lostpointercapture and window pointerup",
 );
-console.log("ok: web player disables touch panning, isolates primary drag, and handles capture loss");
+console.log("ok: web player disables touch panning, handles drag/pinch, and recovers capture loss");
 
 // 8. Verify WebGL2 bridge packed sampler uniform name and context-loss guards
 //    in both `entelechy.js` and `single.js`.
@@ -329,5 +354,105 @@ for (const bridgeFile of ["entelechy.js", "single.js"]) {
   );
 }
 console.log("ok: webgl2 host binds u_inputs_packed and guards context loss");
+
+// 9. Verify startSound() calls AudioContext.resume() synchronously BEFORE
+//    awaiting audioWorklet.addModule() and never deadlocks when an initial
+//    autoplay-blocked resume() promise stays pending.
+{
+  const order = [];
+  let releaseWorklet;
+  let unblockResume;
+  let resumeCalls = 0;
+  let stateListeners = [];
+  class MockAudioContext {
+    constructor() {
+      this.state = "suspended";
+      this.sampleRate = 48000;
+      this.currentTime = 0;
+      this.destination = {};
+      this.audioWorklet = {
+        addModule: () => new Promise((r) => {
+          order.push("addModule");
+          releaseWorklet = r;
+        }),
+      };
+    }
+    resume() {
+      resumeCalls += 1;
+      order.push(`resume#${resumeCalls}`);
+      if (resumeCalls < 3) {
+        // Autoplay-blocked: stays pending forever without a real gesture.
+        return new Promise(() => {});
+      }
+      return new Promise((r) => {
+        unblockResume = () => {
+          this.state = "running";
+          for (const fn of stateListeners) fn();
+          r();
+        };
+      });
+    }
+    addEventListener(type, fn) {
+      if (type === "statechange") stateListeners.push(fn);
+    }
+    close() { return Promise.resolve(); }
+  }
+  class MockAudioWorkletNode {
+    constructor() {
+      this.port = { postMessage() {}, onmessage: null };
+    }
+    connect() {}
+  }
+  const prevAC = playerSandbox.AudioContext;
+  const prevAWN = playerSandbox.AudioWorkletNode;
+  playerSandbox.AudioContext = MockAudioContext;
+  playerSandbox.AudioWorkletNode = MockAudioWorkletNode;
+
+  const audioStub = Object.create(playerSandbox.EntelechyPlayer.prototype);
+  audioStub.audio = null;
+  audioStub.startingSound = null;
+  audioStub.startingAudioContext = null;
+  audioStub.audioMuted = false;
+  audioStub.audioGen = 0;
+  audioStub.audioPostedTotal = 0;
+  audioStub.audioReport = { fill: 0, received: 0, at: 0 };
+  audioStub.hands = [];
+  audioStub.wake = () => {};
+  audioStub.resetAudioQueue = () => {};
+  audioStub.queuedAudioFrames = () => 0;
+  audioStub.entelechy = { session: 1, withText: (_s, fn) => fn(0) };
+  audioStub.x = { entelechy_play_sound_opened() {} };
+
+  // First call: resume#1 MUST run synchronously before addModule().
+  const p1 = audioStub.startSound();
+  assert.deepEqual(order.slice(0, 2), ["resume#1", "addModule"], "resume() must run synchronously before addModule()");
+
+  // Second gesture while addModule is still loading must invoke resume#2 synchronously.
+  audioStub.startSound();
+  assert.equal(resumeCalls, 2, "gesture during in-flight startSound must retry resume()");
+
+  // Complete addModule while resume() is still autoplay-blocked: startSound must resolve (no deadlock!).
+  releaseWorklet();
+  await p1;
+  assert(audioStub.audio !== null, "audio node must finish wiring even while context is still suspended");
+  assert.equal(audioStub.startingSound, null, "startingSound must clear so subsequent gestures can unlock");
+
+  // Third gesture unlocks AudioContext to running cleanly.
+  const prevCalls = resumeCalls;
+  audioStub.startSound();
+  assert(resumeCalls > prevCalls, "subsequent gesture must call resume() on suspended audio context");
+  if (unblockResume) unblockResume();
+  assert.equal(audioStub.audio.context.state, "running", "subsequent gesture must unlock suspended AudioContext");
+
+  assert(
+    singleSrc.includes("this.startingAudioContext = context;") &&
+      singleSrc.indexOf("context.resume()") < singleSrc.indexOf("context.audioWorklet.addModule"),
+    "single.js must call context.resume() before awaiting audioWorklet.addModule",
+  );
+
+  playerSandbox.AudioContext = prevAC;
+  playerSandbox.AudioWorkletNode = prevAWN;
+}
+console.log("ok: web player unlocks AudioContext synchronously and never deadlocks on suspended resume");
 console.log("RESULT: ok");
 
