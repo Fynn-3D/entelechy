@@ -13,7 +13,7 @@ use crate::graph_canvas::{GraphLayoutMode, GraphNodeKind};
 use super::render::draw_tapered_v;
 use super::{
     DockBlend, GraphPaneMode, HitTarget, Inspector, InspectorDock, InspectorFrameInfo,
-    InspectorTab, ResizeEdge, ScrollKind, SplitterKind,
+    InspectorTab, PaneCollapse, ResizeEdge, ScrollKind, SplitterKind,
 };
 
 /// Resolved two-tone content for the bottom Hint bar.
@@ -485,14 +485,65 @@ impl Inspector {
             HitTarget::PaneSplitter { kind, .. } => FooterHint::active(
                 "SPLIT",
                 match kind {
-                    SplitterKind::Graph => "drag to resize graph/inspector · dbl-click fold pane",
-                    SplitterKind::Capsule => {
-                        "drag to resize file tree/source · dbl-click fold tree"
+                    SplitterKind::Graph => {
+                        "drag to resize or snap-fold either pane · dbl-click fold params"
                     }
-                    SplitterKind::Debug => "drag to resize telemetry and preview list",
-                    SplitterKind::Session => "drag to resize timeline and detail viewer",
+                    SplitterKind::Capsule => {
+                        "drag to resize or snap-fold either pane · dbl-click reset"
+                    }
+                    SplitterKind::Debug => {
+                        "drag to resize or snap-fold either pane · dbl-click reset"
+                    }
+                    SplitterKind::Session => {
+                        "drag to resize or snap-fold either pane · dbl-click reset"
+                    }
                 },
             ),
+            HitTarget::SplitterFold { kind, side } => {
+                let (tag, body) = match (kind, *side) {
+                    (SplitterKind::Graph, PaneCollapse::First) => {
+                        ("SOLO PARAMS", "fold Node Graph to edge · full-width Params")
+                    }
+                    (SplitterKind::Graph, PaneCollapse::Second) => {
+                        ("SOLO GRAPH", "fold Params to edge · full-width Node Graph")
+                    }
+                    (SplitterKind::Graph, PaneCollapse::None) => {
+                        ("RESTORE", "restore split Node Graph + Params view")
+                    }
+                    (SplitterKind::Capsule, PaneCollapse::First) => {
+                        ("SOLO SOURCE", "fold file tree to edge · full-width source")
+                    }
+                    (SplitterKind::Capsule, PaneCollapse::Second) => {
+                        ("SOLO TREE", "fold source viewer to edge · full-width tree")
+                    }
+                    (SplitterKind::Capsule, PaneCollapse::None) => {
+                        ("RESTORE", "restore split file tree + source view")
+                    }
+                    (SplitterKind::Debug, PaneCollapse::First) => (
+                        "SOLO PREVIEW",
+                        "fold telemetry to edge · full-width preview list",
+                    ),
+                    (SplitterKind::Debug, PaneCollapse::Second) => (
+                        "SOLO TELEMETRY",
+                        "fold preview list to edge · full-width telemetry",
+                    ),
+                    (SplitterKind::Debug, PaneCollapse::None) => {
+                        ("RESTORE", "restore split telemetry + preview view")
+                    }
+                    (SplitterKind::Session, PaneCollapse::First) => (
+                        "SOLO DETAIL",
+                        "fold stream to edge · full-width detail viewer",
+                    ),
+                    (SplitterKind::Session, PaneCollapse::Second) => (
+                        "SOLO STREAM",
+                        "fold detail to edge · full-width live stream",
+                    ),
+                    (SplitterKind::Session, PaneCollapse::None) => {
+                        ("RESTORE", "restore split stream + detail view")
+                    }
+                };
+                FooterHint::active(tag, body)
+            }
             HitTarget::ToggleGraphParams => FooterHint::active(
                 if self.graph_params_collapsed {
                     "SHOW PANE"

@@ -151,6 +151,28 @@ pub(super) fn vec_color_swatch(val: &Value) -> Option<u32> {
     Some((to_u8(rgb.0) << 16) | (to_u8(rgb.1) << 8) | to_u8(rgb.2))
 }
 
+/// Whether a live scene parameter value meaningfully differs from its authored
+/// default (using a small floating-point epsilon so resetting a param or
+/// scrubbing it back to default clears the modified badge and reset icon).
+pub(super) fn value_differs_from_default(cur: &Value, default: &Value) -> bool {
+    const EPS_F32: f32 = 1e-5;
+    const EPS_F64: f64 = 1e-6;
+    match (cur, default) {
+        (Value::Float(a), Value::Float(b)) => (a - b).abs() > EPS_F32,
+        (Value::Double(a), Value::Double(b)) => (a - b).abs() > EPS_F64,
+        (Value::Vec2(a), Value::Vec2(b)) => {
+            a.iter().zip(b.iter()).any(|(x, y)| (x - y).abs() > EPS_F32)
+        }
+        (Value::Vec3(a), Value::Vec3(b)) => {
+            a.iter().zip(b.iter()).any(|(x, y)| (x - y).abs() > EPS_F32)
+        }
+        (Value::Vec4(a), Value::Vec4(b)) => {
+            a.iter().zip(b.iter()).any(|(x, y)| (x - y).abs() > EPS_F32)
+        }
+        _ => cur != default,
+    }
+}
+
 pub(super) fn scalar_fill_ratio(
     cur: f64,
     default: &Value,

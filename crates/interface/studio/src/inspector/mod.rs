@@ -37,9 +37,10 @@ use capsule_tab::{CapsuleSnapshotCache, CapsuleTreeSearchCache};
 use code_view::{CodeLayoutCache, CodeSearchCache};
 use graph_tab::KernelViewCache;
 use types::{
-    ConsoleLine, FooterMetrics, GraphDrag, HitTarget, InspectorLayout, MotionTargets, PanelDrag,
-    PanelResize, ParamInlineEdit, Rect, ResizeEdge, ScrollKind, ScrollbarDrag, ScrollbarMetrics,
-    ScrubDrag, SplitterDrag, SplitterKind, StreamEntry, UiMotion,
+    CollapsedEdgeSide, ConsoleLine, FooterMetrics, GraphDrag, HitTarget, InspectorLayout,
+    MotionTargets, PaneCollapse, PanelDrag, PanelResize, ParamInlineEdit, Rect, ResizeEdge,
+    ScrollKind, ScrollbarDrag, ScrollbarMetrics, ScrubDrag, SplitterDrag, SplitterKind,
+    StreamEntry, UiMotion,
 };
 pub use types::{
     ConsoleLineKind, DockBlend, GraphPaneMode, InspectorAction, InspectorCursor, InspectorDock,
@@ -85,6 +86,7 @@ pub struct Inspector {
     session_split_ratio: f32,
     graph_params_collapsed: bool,
     graph_canvas_collapsed: bool,
+    graph_tool_solo: bool,
     prev_dock_before_solo: Option<InspectorDock>,
     last_splitter_click: Option<Moment>,
     last_header_click: Option<Moment>,
@@ -119,6 +121,9 @@ pub struct Inspector {
     capsule_tree_scroll: usize,
     capsule_view_scroll: usize,
     capsule_tree_collapsed: bool,
+    capsule_view_collapsed: bool,
+    debug_collapse: PaneCollapse,
+    session_collapse: PaneCollapse,
     capsule_folded_groups: BTreeSet<u8>,
     capsule_cache: Option<Arc<CapsuleSnapshotCache>>,
     capsule_tree_search_cache: Option<Arc<CapsuleTreeSearchCache>>,
@@ -205,6 +210,7 @@ impl Default for Inspector {
             session_split_ratio: 0.52,
             graph_params_collapsed: false,
             graph_canvas_collapsed: false,
+            graph_tool_solo: false,
             prev_dock_before_solo: None,
             last_splitter_click: None,
             last_header_click: None,
@@ -237,6 +243,9 @@ impl Default for Inspector {
             capsule_tree_scroll: 0,
             capsule_view_scroll: 0,
             capsule_tree_collapsed: false,
+            capsule_view_collapsed: false,
+            debug_collapse: PaneCollapse::None,
+            session_collapse: PaneCollapse::None,
             capsule_folded_groups: BTreeSet::new(),
             capsule_cache: None,
             capsule_tree_search_cache: None,
@@ -415,6 +424,7 @@ impl Inspector {
     /// narrow right-edge tool palette (restoring the previous dock on exit).
     pub fn toggle_graph_canvas_solo(&mut self) {
         self.graph_canvas_collapsed = !self.graph_canvas_collapsed;
+        self.graph_tool_solo = self.graph_canvas_collapsed;
         if self.graph_canvas_collapsed {
             self.graph_params_collapsed = false;
             self.maximized = false;
@@ -427,6 +437,68 @@ impl Inspector {
                 self.dock = prev;
             }
             self.graph.request_fit();
+        }
+        self.bump();
+    }
+
+    /// Returns the bidirectional collapse state of an internal 2-pane splitter.
+    fn splitter_collapse(&self, kind: SplitterKind) -> PaneCollapse {
+        match kind {
+            SplitterKind::Graph => {
+                if self.graph_canvas_collapsed {
+                    PaneCollapse::First
+                } else if self.graph_params_collapsed {
+                    PaneCollapse::Second
+                } else {
+                    PaneCollapse::None
+                }
+            }
+            SplitterKind::Capsule => {
+                if self.capsule_tree_collapsed {
+                    PaneCollapse::First
+                } else if self.capsule_view_collapsed {
+                    PaneCollapse::Second
+                } else {
+                    PaneCollapse::None
+                }
+            }
+            SplitterKind::Debug => self.debug_collapse,
+            SplitterKind::Session => self.session_collapse,
+        }
+    }
+
+    /// Sets the bidirectional collapse state of an internal 2-pane splitter
+    /// (`First`, `Second`, or `None` to restore both panes at the saved ratio).
+    fn set_splitter_collapse(&mut self, kind: SplitterKind, side: PaneCollapse) {
+        if self.splitter_collapse(kind) == side {
+            return;
+        }
+        match kind {
+            SplitterKind::Graph => {
+                self.graph_canvas_collapsed = side == PaneCollapse::First;
+                self.graph_params_collapsed = side == PaneCollapse::Second;
+                if side != PaneCollapse::First {
+                    self.graph_tool_solo = false;
+                    if let Some(prev) = self.prev_dock_before_solo.take() {
+                        self.dock = prev;
+                    }
+                }
+                if self.graph_params_collapsed {
+                    self.param_edit = None;
+                    self.scrub = None;
+                }
+                self.graph.request_fit();
+            }
+            SplitterKind::Capsule => {
+                self.capsule_tree_collapsed = side == PaneCollapse::First;
+                self.capsule_view_collapsed = side == PaneCollapse::Second;
+            }
+            SplitterKind::Debug => {
+                self.debug_collapse = side;
+            }
+            SplitterKind::Session => {
+                self.session_collapse = side;
+            }
         }
         self.bump();
     }
@@ -485,10 +557,13 @@ impl Inspector {
         if self.graph_params_collapsed != collapsed {
             self.graph_params_collapsed = collapsed;
             if collapsed {
+                self.graph_canvas_collapsed = false;
+                self.graph_tool_solo = false;
                 self.param_edit = None;
                 self.scrub = None;
                 self.splitter_drag = None;
             }
+            self.graph.request_fit();
             self.bump();
         }
     }
@@ -632,7 +707,8 @@ impl Inspector {
         } else {
             self.dock
         };
-        let compact_tool = self.tab == InspectorTab::Graph && self.graph_canvas_collapsed;
+        let compact_tool =
+            self.tab == InspectorTab::Graph && self.graph_canvas_collapsed && self.graph_tool_solo;
         match visual_dock {
             InspectorDock::Right => {
                 let max_w = ((win_w as f32) * 0.65) as u32;
@@ -974,11 +1050,15 @@ impl Inspector {
 
     /// Collapses or expands the left file tree pane inside `CAPSULE`.
     pub fn toggle_capsule_tree(&mut self) {
-        self.capsule_tree_collapsed = !self.capsule_tree_collapsed;
-        if self.capsule_tree_collapsed {
+        let next = if self.capsule_tree_collapsed {
+            PaneCollapse::None
+        } else {
+            PaneCollapse::First
+        };
+        if next != PaneCollapse::None {
             self.splitter_drag = None;
         }
-        self.bump();
+        self.set_splitter_collapse(SplitterKind::Capsule, next);
     }
 
     /// Collapses or expands one category group inside the `CAPSULE` file tree.
@@ -1247,6 +1327,10 @@ impl Inspector {
     /// Clears transient drag/edit state after a scene switch.
     pub fn on_scene_switch(&mut self) {
         self.graph_canvas_collapsed = false;
+        self.graph_tool_solo = false;
+        self.capsule_view_collapsed = false;
+        self.debug_collapse = PaneCollapse::None;
+        self.session_collapse = PaneCollapse::None;
         if let Some(prev) = self.prev_dock_before_solo.take() {
             self.dock = prev;
         }

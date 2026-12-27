@@ -15,11 +15,13 @@ use crate::graph_canvas::{
 
 use super::helpers::{
     current_node_param_value, current_param_value, format_edit_value, nudge_value, scrub_value,
+    value_differs_from_default,
 };
 use super::{
     GraphDrag, GraphPaneMode, HitTarget, Inspector, InspectorAction, InspectorDock,
-    InspectorMouseButton, InspectorTab, PanelDrag, PanelResize, ParamInlineEdit, ProtocolStatus,
-    Rect, ResizeEdge, ScrollKind, ScrollbarDrag, ScrubDrag, SplitterDrag, SplitterKind,
+    InspectorMouseButton, InspectorTab, PaneCollapse, PanelDrag, PanelResize, ParamInlineEdit,
+    ProtocolStatus, Rect, ResizeEdge, ScrollKind, ScrollbarDrag, ScrubDrag, SplitterDrag,
+    SplitterKind,
 };
 
 impl Inspector {
@@ -58,13 +60,25 @@ impl Inspector {
             if sp.moved {
                 let span = sp.span_px.max(120.0);
                 let next = sp.start_ratio + (delta / span) as f32;
-                match sp.kind {
-                    SplitterKind::Capsule => self.capsule_split_ratio = next.clamp(0.16, 0.65),
-                    SplitterKind::Graph => self.graph_split_ratio = next.clamp(0.22, 0.80),
-                    SplitterKind::Debug => self.debug_split_ratio = next.clamp(0.30, 0.72),
-                    SplitterKind::Session => self.session_split_ratio = next.clamp(0.28, 0.75),
+                // Magnetic bidirectional drag-to-fold: dragging past either
+                // extreme collapses that side cleanly while preserving the
+                // saved split ratio; dragging back inside unfolds live.
+                if next < 0.11 {
+                    self.set_splitter_collapse(sp.kind, PaneCollapse::First);
+                } else if next > 0.89 {
+                    self.set_splitter_collapse(sp.kind, PaneCollapse::Second);
+                } else {
+                    if self.splitter_collapse(sp.kind) != PaneCollapse::None {
+                        self.set_splitter_collapse(sp.kind, PaneCollapse::None);
+                    }
+                    match sp.kind {
+                        SplitterKind::Capsule => self.capsule_split_ratio = next.clamp(0.16, 0.65),
+                        SplitterKind::Graph => self.graph_split_ratio = next.clamp(0.22, 0.80),
+                        SplitterKind::Debug => self.debug_split_ratio = next.clamp(0.30, 0.72),
+                        SplitterKind::Session => self.session_split_ratio = next.clamp(0.28, 0.75),
+                    }
+                    self.bump();
                 }
-                self.bump();
             }
             self.splitter_drag = Some(sp);
             return InspectorAction::Consumed;
@@ -1284,6 +1298,11 @@ impl Inspector {
                 self.bump();
                 InspectorAction::Consumed
             }
+            HitTarget::SplitterFold { kind, side } => {
+                self.splitter_drag = None;
+                self.set_splitter_collapse(kind, side);
+                InspectorAction::Consumed
+            }
             HitTarget::ToggleGraphParams => {
                 self.toggle_graph_params();
                 InspectorAction::Consumed
@@ -1468,7 +1487,11 @@ impl Inspector {
                         let overrides = session.params();
                         g.params
                             .iter()
-                            .filter(|p| overrides.contains_key(&p.name))
+                            .filter(|p| {
+                                overrides
+                                    .get(&p.name)
+                                    .is_some_and(|v| value_differs_from_default(v, &p.default))
+                            })
                             .map(|p| (p.name.clone(), p.default.clone()))
                             .collect()
                     })

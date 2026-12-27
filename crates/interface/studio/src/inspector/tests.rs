@@ -5423,3 +5423,251 @@ fn drag_release_and_cancel_never_leave_cursor_or_opacity_drag_stuck() {
         "releasing a scrub outside Studio must immediately reset cursor_hint to Default"
     );
 }
+
+#[test]
+fn reset_hides_icon_and_splitters_fold_bidirectionally_with_seamless_edges() {
+    let mut session = make_param_session();
+    let mut insp = Inspector::default();
+    insp.open_tab(InspectorTab::Graph);
+    insp.set_glass_opacity(0.0);
+    let info = InspectorFrameInfo {
+        title: "demo".into(),
+        backend: "cpu".into(),
+        ..Default::default()
+    };
+
+    // 1. Modify a param -> Reset icon + Reset All appear; click Reset -> BOTH disappear immediately.
+    session.set_param("gain", Value::Float(2.75)).unwrap();
+    let _ = insp.render_panel(&session, &info, 1280, 720, 1);
+    let rst_gain = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| match t {
+            HitTarget::ParamReset(n) if n == "gain" => Some(*r),
+            _ => None,
+        })
+        .expect("reset icon visible while gain != default");
+    assert!(
+        insp.layout
+            .hits
+            .iter()
+            .any(|(_, t)| matches!(t, HitTarget::ParamResetAll))
+    );
+    let _ = insp.on_mouse_button(
+        f64::from(rst_gain.x + rst_gain.w / 2),
+        f64::from(rst_gain.y + rst_gain.h / 2),
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &info.protocol,
+    );
+    let _ = insp.render_panel(&session, &info, 1280, 720, 1);
+    assert!(
+        !insp
+            .layout
+            .hits
+            .iter()
+            .any(|(_, t)| matches!(t, HitTarget::ParamReset(n) if n == "gain")),
+        "single-param reset icon must vanish once value matches default"
+    );
+    assert!(
+        !insp
+            .layout
+            .hits
+            .iter()
+            .any(|(_, t)| matches!(t, HitTarget::ParamResetAll)),
+        "reset-all button must vanish once no params differ from default"
+    );
+
+    // 2. Hovering the GRAPH splitter reveals bidirectional fold micro-chevrons;
+    //    clicking First folds the Graph Canvas -> full-width Params solo with a
+    //    seamless 8px left micro-triangle edge, and clicking it restores both panes.
+    let saved_ratio = insp.graph_split_ratio;
+    let sp = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| {
+            matches!(
+                t,
+                HitTarget::PaneSplitter {
+                    kind: SplitterKind::Graph,
+                    wide: true
+                }
+            )
+            .then_some(*r)
+        })
+        .expect("graph splitter");
+    let _ = insp.on_cursor_moved(
+        f64::from(sp.x + sp.w / 2),
+        f64::from(sp.y + sp.h / 2),
+        false,
+        &mut session,
+    );
+    let _ = insp.render_panel(&session, &info, 1280, 720, 1);
+    let fold_first = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| {
+            matches!(
+                t,
+                HitTarget::SplitterFold {
+                    kind: SplitterKind::Graph,
+                    side: super::PaneCollapse::First
+                }
+            )
+            .then_some(*r)
+        })
+        .expect("hovering splitter must reveal First fold chevron");
+    let _ = insp.on_mouse_button(
+        f64::from(fold_first.x + fold_first.w / 2),
+        f64::from(fold_first.y + fold_first.h / 2),
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &info.protocol,
+    );
+    assert!(insp.is_graph_canvas_solo());
+    let solo_params_panel = insp.render_panel(&session, &info, 1280, 720, 1);
+    let solo_bounds = insp.layout.bounds.expect("bounds");
+    // Unfold handle sits on the far-left edge and stays razor-slim (8px) & box-free at rest.
+    let unfold_graph = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| {
+            matches!(
+                t,
+                HitTarget::SplitterFold {
+                    kind: SplitterKind::Graph,
+                    side: super::PaneCollapse::None
+                }
+            )
+            .then_some(*r)
+        })
+        .expect("seamless left unfold edge when graph canvas is folded");
+    assert_eq!(unfold_graph.w, 8);
+    // Clear hover off the edge and verify the collapsed edge has zero opaque rectangle fill.
+    let _ = insp.on_cursor_moved(
+        f64::from(unfold_graph.x + 120),
+        f64::from(unfold_graph.y + 40),
+        false,
+        &mut session,
+    );
+    let _ = solo_params_panel;
+    let resting_solo = insp.render_panel(&session, &info, 1280, 720, 1);
+    let rx = (unfold_graph.x + 6).saturating_sub(solo_bounds.x);
+    let ry = (unfold_graph.y + 4).saturating_sub(solo_bounds.y);
+    assert_eq!(
+        (resting_solo.pixels[(ry * resting_solo.width + rx) as usize] >> 24) & 0xFF,
+        0,
+        "collapsed edge background must stay 0% box-free at rest on sheer glass"
+    );
+    // Click left edge -> restores both panes at the exact saved split ratio.
+    let _ = insp.on_mouse_button(
+        f64::from(unfold_graph.x + 4),
+        f64::from(unfold_graph.y + unfold_graph.h / 2),
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &info.protocol,
+    );
+    assert!(!insp.is_graph_canvas_solo());
+    assert!((insp.graph_split_ratio - saved_ratio).abs() < 1e-4);
+
+    // 3. Magnetic drag-to-fold past right extreme (> 89%) collapses Params cleanly too.
+    let _ = insp.render_panel(&session, &info, 1280, 720, 1);
+    let sp2 = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| {
+            matches!(
+                t,
+                HitTarget::PaneSplitter {
+                    kind: SplitterKind::Graph,
+                    wide: true
+                }
+            )
+            .then_some(*r)
+        })
+        .expect("restored graph splitter");
+    let sx = f64::from(sp2.x + sp2.w / 2);
+    let sy = f64::from(sp2.y + sp2.h / 2);
+    let _ = insp.on_mouse_button(
+        sx,
+        sy,
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &info.protocol,
+    );
+    let _ = insp.on_cursor_moved(1260.0, sy, false, &mut session);
+    let _ = insp.on_mouse_button(
+        1260.0,
+        sy,
+        false,
+        InspectorMouseButton::Left,
+        &mut session,
+        &info.protocol,
+    );
+    assert!(
+        insp.is_graph_params_collapsed(),
+        "dragging splitter past right edge must magnetically collapse Params pane"
+    );
+
+    // 4. DEBUG tab also folds bidirectionally (First -> Preview solo, Second -> Telemetry solo).
+    insp.open_tab(InspectorTab::Debug);
+    let _ = insp.render_panel(&session, &info, 1280, 720, 1);
+    let dbg_sp = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| {
+            matches!(
+                t,
+                HitTarget::PaneSplitter {
+                    kind: SplitterKind::Debug,
+                    wide: true
+                }
+            )
+            .then_some(*r)
+        })
+        .expect("debug wide splitter");
+    let _ = insp.on_mouse_button(
+        f64::from(dbg_sp.x + dbg_sp.w / 2),
+        f64::from(dbg_sp.y + dbg_sp.h / 2),
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &info.protocol,
+    );
+    let _ = insp.on_cursor_moved(
+        20.0,
+        f64::from(dbg_sp.y + dbg_sp.h / 2),
+        false,
+        &mut session,
+    );
+    let _ = insp.on_mouse_button(
+        20.0,
+        f64::from(dbg_sp.y + dbg_sp.h / 2),
+        false,
+        InspectorMouseButton::Left,
+        &mut session,
+        &info.protocol,
+    );
+    assert_eq!(
+        insp.splitter_collapse(SplitterKind::Debug),
+        super::PaneCollapse::First
+    );
+    let _ = insp.render_panel(&session, &info, 1280, 720, 1);
+    assert!(insp.layout.hits.iter().any(|(_, t)| matches!(
+        t,
+        HitTarget::SplitterFold {
+            kind: SplitterKind::Debug,
+            side: super::PaneCollapse::None
+        }
+    )));
+}

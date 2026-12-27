@@ -429,6 +429,27 @@ pub(super) enum SplitterKind {
     Session,
 }
 
+/// Bidirectional collapse state for an internal 2-pane Studio splitter.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum PaneCollapse {
+    /// Both panes visible and resizable via the internal splitter.
+    #[default]
+    None,
+    /// First pane (Left when wide, Top when stacked) collapsed to the edge.
+    First,
+    /// Second pane (Right when wide, Bottom when stacked) collapsed to the edge.
+    Second,
+}
+
+/// Which edge of the active tab hosts a seamless collapsed pane handle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CollapsedEdgeSide {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct SplitterDrag {
     pub(super) kind: SplitterKind,
@@ -472,6 +493,10 @@ pub(super) enum HitTarget {
     PaneSplitter {
         kind: SplitterKind,
         wide: bool,
+    },
+    SplitterFold {
+        kind: SplitterKind,
+        side: PaneCollapse,
     },
     ToggleGraphParams,
     ToggleGraphCanvasSolo,

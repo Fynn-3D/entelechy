@@ -14,7 +14,8 @@ use super::helpers::fmt_bytes;
 use super::icons::{StudioIcon, draw_icon};
 use super::render::{blend_rect_argb, draw_tapered_h, draw_tapered_v};
 use super::{
-    HitTarget, Inspector, InspectorFrameInfo, InspectorTab, Rect, ScrollKind, SplitterKind,
+    CollapsedEdgeSide, HitTarget, Inspector, InspectorFrameInfo, InspectorTab, PaneCollapse, Rect,
+    ScrollKind, SplitterKind,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -763,109 +764,6 @@ impl Inspector {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn render_collapsed_capsule_tree_rail(
-        &mut self,
-        panel: &mut hud::Panel,
-        ox: u32,
-        oy: u32,
-        x: u32,
-        y: u32,
-        w: u32,
-        h: u32,
-        wide: bool,
-        count: usize,
-        sel_rel: &str,
-        s: u32,
-    ) {
-        let pal = self.theme.palette();
-        let (cell_w, _) = hud::glyph_cell();
-        let char_w = cell_w * s;
-        let rect = Rect {
-            x: ox + x,
-            y: oy + y,
-            w,
-            h,
-        };
-        let hovered = self.hover_pos.is_some_and(|(hx, hy)| rect.contains(hx, hy));
-        let bg = if hovered {
-            crate::theme::scale_alpha(pal.row_sel_bg, 3, 4)
-        } else {
-            crate::theme::scale_alpha(pal.card_bg, 2, 5)
-        };
-        let border = if hovered {
-            pal.accent
-        } else {
-            crate::theme::scale_alpha(pal.muted, 1, 5)
-        };
-        blend_rect_argb(panel, x, y, w, h, bg);
-        if wide {
-            draw_tapered_v(
-                panel,
-                x + w.saturating_sub(if hovered { 2 * s } else { s }),
-                y + 2 * s,
-                if hovered { 2 * s } else { s },
-                h.saturating_sub(4 * s),
-                border,
-            );
-            let icon_x = x + w.saturating_sub(7 * s) / 2;
-            let glyph_x = x + w.saturating_sub(char_w) / 2;
-            let ink = if hovered { pal.accent } else { pal.ivory };
-            let letters: &[&str] = if h >= 104 * s {
-                &["c", "a", "p", "s", "u", "l", "e"]
-            } else if h >= 64 * s {
-                &["c", "a", "p"]
-            } else {
-                &[]
-            };
-            if !letters.is_empty() {
-                let step = 10 * s;
-                let total_h = 22 * s + letters.len() as u32 * step;
-                let start_y = y + h.saturating_sub(total_h) / 2;
-                draw_icon(panel, icon_x, start_y, s, ink, StudioIcon::TabCapsule);
-                draw_icon(
-                    panel,
-                    icon_x,
-                    start_y + 11 * s,
-                    s,
-                    ink,
-                    StudioIcon::ChevronRight,
-                );
-                for (i, ch) in letters.iter().enumerate() {
-                    let c = if hovered { pal.ivory } else { pal.muted };
-                    hud::draw_text_argb(
-                        panel,
-                        ch,
-                        glyph_x,
-                        start_y + 22 * s + i as u32 * step,
-                        s,
-                        1,
-                        c,
-                    );
-                }
-            } else {
-                let cy = y + h.saturating_sub(7 * s) / 2;
-                draw_icon(panel, icon_x, cy, s, ink, StudioIcon::ChevronRight);
-            }
-        } else {
-            draw_tapered_h(
-                panel,
-                x + 2 * s,
-                y + h.saturating_sub(if hovered { 2 * s } else { s }),
-                w.saturating_sub(4 * s),
-                if hovered { 2 * s } else { s },
-                border,
-            );
-            let ink = if hovered { pal.accent } else { pal.ivory };
-            let iy = y + h.saturating_sub(7 * s) / 2;
-            draw_icon(panel, x + 5 * s, iy, s, ink, StudioIcon::TabCapsule);
-            let lbl = format!("{sel_rel} · {count} items");
-            let cols = (w.saturating_sub(20 * s) / char_w).max(6) as usize;
-            hud::draw_text_argb(panel, &lbl, x + 15 * s, iy, s, cols, ink);
-        }
-        self.layout.hits.push((rect, HitTarget::ToggleCapsuleTree));
-    }
-
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn render_capsule_tab(
         &mut self,
         panel: &mut hud::Panel,
@@ -960,45 +858,83 @@ impl Inspector {
         }
 
         let wide = width >= 480 * s;
-        let (tree_pane, view_x, view_y, view_w, view_h) = if self.capsule_tree_collapsed {
+        let edge_t = 8 * s;
+        let edge_gap = 2 * s;
+        let (tree_pane, view_pane) = if self.capsule_tree_collapsed {
             if wide {
-                let rail_w = 16 * s;
-                let rail_gap = 4 * s;
-                self.render_collapsed_capsule_tree_rail(
+                self.draw_collapsed_pane_edge(
                     panel,
                     ox,
                     oy,
                     pad_x,
                     top_y,
-                    rail_w,
+                    edge_t,
                     avail_h,
-                    true,
-                    entries.len(),
-                    sel_rel,
+                    CollapsedEdgeSide::Left,
+                    false,
+                    HitTarget::ToggleCapsuleTree,
                     s,
                 );
-                let vx = pad_x + rail_w + rail_gap;
-                let vw = full_w.saturating_sub(rail_w + rail_gap);
-                (None, vx, top_y, vw, avail_h)
+                let vx = pad_x + edge_t + edge_gap;
+                let vw = full_w.saturating_sub(edge_t + edge_gap);
+                (None, Some((vx, top_y, vw, avail_h)))
             } else {
-                let rail_h = 14 * s;
-                let rail_gap = 4 * s;
-                self.render_collapsed_capsule_tree_rail(
+                self.draw_collapsed_pane_edge(
                     panel,
                     ox,
                     oy,
                     pad_x,
                     top_y,
                     full_w,
-                    rail_h,
+                    edge_t,
+                    CollapsedEdgeSide::Top,
                     false,
-                    entries.len(),
-                    sel_rel,
+                    HitTarget::ToggleCapsuleTree,
                     s,
                 );
-                let vy = top_y + rail_h + rail_gap;
-                let vh = avail_h.saturating_sub(rail_h + rail_gap);
-                (None, pad_x, vy, full_w, vh)
+                let vy = top_y + edge_t + edge_gap;
+                let vh = avail_h.saturating_sub(edge_t + edge_gap);
+                (None, Some((pad_x, vy, full_w, vh)))
+            }
+        } else if self.capsule_view_collapsed {
+            if wide {
+                let tw = full_w.saturating_sub(edge_t + edge_gap).max(48 * s);
+                self.draw_collapsed_pane_edge(
+                    panel,
+                    ox,
+                    oy,
+                    pad_x + tw + edge_gap,
+                    top_y,
+                    edge_t,
+                    avail_h,
+                    CollapsedEdgeSide::Right,
+                    false,
+                    HitTarget::SplitterFold {
+                        kind: SplitterKind::Capsule,
+                        side: PaneCollapse::None,
+                    },
+                    s,
+                );
+                (Some((pad_x, top_y, tw, avail_h)), None)
+            } else {
+                let th = avail_h.saturating_sub(edge_t + edge_gap).max(48 * s);
+                self.draw_collapsed_pane_edge(
+                    panel,
+                    ox,
+                    oy,
+                    pad_x,
+                    top_y + th + edge_gap,
+                    full_w,
+                    edge_t,
+                    CollapsedEdgeSide::Bottom,
+                    false,
+                    HitTarget::SplitterFold {
+                        kind: SplitterKind::Capsule,
+                        side: PaneCollapse::None,
+                    },
+                    s,
+                );
+                (Some((pad_x, top_y, full_w, th)), None)
             }
         } else if wide {
             let gap = 10 * s;
@@ -1022,7 +958,10 @@ impl Inspector {
                 SplitterKind::Capsule,
                 s,
             );
-            (Some((pad_x, top_y, tw, avail_h)), vx, top_y, vw, avail_h)
+            (
+                Some((pad_x, top_y, tw, avail_h)),
+                Some((vx, top_y, vw, avail_h)),
+            )
         } else {
             let gap = 9 * s;
             let usable_h = avail_h.saturating_sub(gap);
@@ -1045,7 +984,10 @@ impl Inspector {
                 SplitterKind::Capsule,
                 s,
             );
-            (Some((pad_x, top_y, full_w, th)), pad_x, vy, full_w, vh)
+            (
+                Some((pad_x, top_y, full_w, th)),
+                Some((pad_x, vy, full_w, vh)),
+            )
         };
 
         let hdr_h = 13 * s;
@@ -1376,7 +1318,12 @@ impl Inspector {
             self.layout.capsule_tree_visible = 0;
         }
 
-        // ---- 2. Right Read-Only X-Ray Viewer ----
+        // ---- 2. Right Read-Only X-Ray Viewer (when unfolded) ----
+        let Some((view_x, view_y, view_w, view_h)) = view_pane else {
+            self.layout.capsule_content_visible = 0;
+            self.layout.capsule_content_total = 0;
+            return;
+        };
         let entry = &entries[sel_idx];
         let code_y = view_y + hdr_h + 4 * s;
         let code_h = view_h.saturating_sub(hdr_h + 4 * s);

@@ -7,8 +7,9 @@ use entelechy_stage::hud;
 
 use super::icons::{StudioIcon, draw_icon};
 use super::{
-    DockBlend, FooterMetrics, HitTarget, Inspector, InspectorDock, InspectorFrameInfo,
-    InspectorTab, PEN_SWATCH_RGB, Rect, ResizeEdge, ScrollKind, ScrollbarMetrics, SplitterKind,
+    CollapsedEdgeSide, DockBlend, FooterMetrics, HitTarget, Inspector, InspectorDock,
+    InspectorFrameInfo, InspectorTab, PEN_SWATCH_RGB, PaneCollapse, Rect, ResizeEdge, ScrollKind,
+    ScrollbarMetrics, SplitterKind,
 };
 
 #[inline]
@@ -188,6 +189,61 @@ pub(crate) fn draw_tapered_h(
         for row in y0..y1 {
             let idx = row * stride + col;
             panel.pixels[idx] = blend_word_argb(panel.pixels[idx], src);
+        }
+    }
+}
+
+/// Draws a crisp geometric micro-triangle centered at `(cx, cy)` pointing
+/// inward away from `edge` (`Left` -> `▸`, `Right` -> `◂`, `Top` -> `▾`, `Bottom` -> `▴`).
+pub(super) fn draw_micro_triangle(
+    panel: &mut hud::Panel,
+    cx: u32,
+    cy: u32,
+    half_base: u32,
+    edge: CollapsedEdgeSide,
+    col: u32,
+) {
+    let depth = half_base.max(1);
+    match edge {
+        CollapsedEdgeSide::Left => {
+            // Points Right (`▸`)
+            let x0 = cx.saturating_sub(depth / 2);
+            for i in 0..=depth {
+                let half = depth - i;
+                let y0 = cy.saturating_sub(half);
+                let h = half * 2 + 1;
+                blend_rect_argb(panel, x0 + i, y0, 1, h, col);
+            }
+        }
+        CollapsedEdgeSide::Right => {
+            // Points Left (`◂`)
+            let tip_x = cx.saturating_sub(depth / 2);
+            for i in 0..=depth {
+                let half = i;
+                let y0 = cy.saturating_sub(half);
+                let h = half * 2 + 1;
+                blend_rect_argb(panel, tip_x + i, y0, 1, h, col);
+            }
+        }
+        CollapsedEdgeSide::Top => {
+            // Points Down (`▾`)
+            let y0 = cy.saturating_sub(depth / 2);
+            for i in 0..=depth {
+                let half = depth - i;
+                let x0 = cx.saturating_sub(half);
+                let w = half * 2 + 1;
+                blend_rect_argb(panel, x0, y0 + i, w, 1, col);
+            }
+        }
+        CollapsedEdgeSide::Bottom => {
+            // Points Up (`▴`)
+            let tip_y = cy.saturating_sub(depth / 2);
+            for i in 0..=depth {
+                let half = i;
+                let x0 = cx.saturating_sub(half);
+                let w = half * 2 + 1;
+                blend_rect_argb(panel, x0, tip_y + i, w, 1, col);
+            }
         }
     }
 }
@@ -1647,23 +1703,24 @@ impl Inspector {
         let pal = self.theme.palette();
         let hit_rect = if wide {
             Rect {
-                x: ox + x + s,
+                x: ox + x,
                 y: oy + y,
-                w: w.saturating_sub(2 * s).max(6 * s),
+                w: w.max(6 * s),
                 h,
             }
         } else {
             Rect {
                 x: ox + x,
-                y: oy + y + s,
+                y: oy + y,
                 w,
-                h: h.saturating_sub(2 * s).max(6 * s),
+                h: h.max(6 * s),
             }
         };
-        let hot = self.splitter_drag.is_some_and(|d| d.kind == kind)
-            || self
-                .hover_pos
-                .is_some_and(|(hx, hy)| hit_rect.contains(hx, hy));
+        let dragging = self.splitter_drag.is_some_and(|d| d.kind == kind);
+        let hovered = self
+            .hover_pos
+            .is_some_and(|(hx, hy)| hit_rect.contains(hx, hy));
+        let hot = dragging || hovered;
         let glow_t = if hot {
             if self.motion.ticked_by_host {
                 self.motion.splitter_hot.max(0.18)
@@ -1702,6 +1759,52 @@ impl Inspector {
                     crate::theme::scale_alpha(pal.muted, 1, 6),
                 );
             }
+            // Hover-only whisper bidirectional fold chevrons flanking the center grab zone
+            // (never covering the exact center so drag and double-click stay unobstructed).
+            if hovered && !dragging && h >= 56 * s {
+                let mid_y = y + h / 2;
+                let btn_w = w.max(8 * s);
+                let btn_h = 12 * s;
+                let bx = x + w.saturating_sub(btn_w) / 2;
+                let first_y = mid_y.saturating_sub(16 * s + btn_h / 2);
+                let second_y = mid_y + 16 * s - btn_h / 2;
+                for (by, dir, side) in [
+                    (first_y, CollapsedEdgeSide::Right, PaneCollapse::First),
+                    (second_y, CollapsedEdgeSide::Left, PaneCollapse::Second),
+                ] {
+                    let b_rect = Rect {
+                        x: ox + bx,
+                        y: oy + by,
+                        w: btn_w,
+                        h: btn_h,
+                    };
+                    let b_hov = self
+                        .hover_pos
+                        .is_some_and(|(hx, hy)| b_rect.contains(hx, hy));
+                    if b_hov {
+                        blend_rect_argb(
+                            panel,
+                            bx,
+                            by,
+                            btn_w,
+                            btn_h,
+                            crate::theme::scale_alpha_f32(
+                                pal.row_sel_bg,
+                                self.mist_alpha(0.45, 0.80),
+                            ),
+                        );
+                    }
+                    let tri_col = if b_hov {
+                        pal.ivory
+                    } else {
+                        crate::theme::scale_alpha(pal.ivory, 3, 4)
+                    };
+                    draw_micro_triangle(panel, bx + btn_w / 2, by + btn_h / 2, 2 * s, dir, tri_col);
+                    self.layout
+                        .hits
+                        .push((b_rect, HitTarget::SplitterFold { kind, side }));
+                }
+            }
         } else {
             let div_y = y + h / 2;
             if glow_t > 0.02 {
@@ -1731,10 +1834,191 @@ impl Inspector {
                     crate::theme::scale_alpha(pal.muted, 1, 6),
                 );
             }
+            if hovered && !dragging && w >= 56 * s {
+                let mid_x = x + w / 2;
+                let btn_w = 12 * s;
+                let btn_h = h.max(8 * s);
+                let by = y + h.saturating_sub(btn_h) / 2;
+                let first_x = mid_x.saturating_sub(16 * s + btn_w / 2);
+                let second_x = mid_x + 16 * s - btn_w / 2;
+                for (bx, dir, side) in [
+                    (first_x, CollapsedEdgeSide::Bottom, PaneCollapse::First),
+                    (second_x, CollapsedEdgeSide::Top, PaneCollapse::Second),
+                ] {
+                    let b_rect = Rect {
+                        x: ox + bx,
+                        y: oy + by,
+                        w: btn_w,
+                        h: btn_h,
+                    };
+                    let b_hov = self
+                        .hover_pos
+                        .is_some_and(|(hx, hy)| b_rect.contains(hx, hy));
+                    if b_hov {
+                        blend_rect_argb(
+                            panel,
+                            bx,
+                            by,
+                            btn_w,
+                            btn_h,
+                            crate::theme::scale_alpha_f32(
+                                pal.row_sel_bg,
+                                self.mist_alpha(0.45, 0.80),
+                            ),
+                        );
+                    }
+                    let tri_col = if b_hov {
+                        pal.ivory
+                    } else {
+                        crate::theme::scale_alpha(pal.ivory, 3, 4)
+                    };
+                    draw_micro_triangle(panel, bx + btn_w / 2, by + btn_h / 2, 2 * s, dir, tri_col);
+                    self.layout
+                        .hits
+                        .push((b_rect, HitTarget::SplitterFold { kind, side }));
+                }
+            }
         }
         self.layout
             .hits
             .push((hit_rect, HitTarget::PaneSplitter { kind, wide }));
+    }
+
+    /// Renders a razor-slim, box-free seamless collapsed pane edge handle:
+    /// zero rectangular strip and zero stacked vertical letters — only a
+    /// gossamer full-length tapered light filament and a minimalist centered
+    /// floating micro-triangle pointing inward (matching the minimized Studio
+    /// corner triangle). On hover, a soft directional accent aura dissolves
+    /// inward from the edge.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw_collapsed_pane_edge(
+        &mut self,
+        panel: &mut hud::Panel,
+        ox: u32,
+        oy: u32,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        side: CollapsedEdgeSide,
+        has_status: bool,
+        target: HitTarget,
+        s: u32,
+    ) {
+        let pal = self.theme.palette();
+        let rect = Rect {
+            x: ox + x,
+            y: oy + y,
+            w,
+            h,
+        };
+        let hovered = self.hover_pos.is_some_and(|(hx, hy)| rect.contains(hx, hy));
+
+        // 1. Hover-only directional inward light aura (0 -> peak -> 0, zero hard box).
+        if hovered {
+            let rgb = pal.accent & 0x00FF_FFFF;
+            let peak_a = 46.0_f32;
+            match side {
+                CollapsedEdgeSide::Left | CollapsedEdgeSide::Right => {
+                    let span = w.max(1);
+                    for dx in 0..span {
+                        let t = if side == CollapsedEdgeSide::Left {
+                            1.0 - (dx as f32 / span as f32)
+                        } else {
+                            (dx + 1) as f32 / span as f32
+                        };
+                        let a = (peak_a * t * t).round().clamp(0.0, 255.0) as u32;
+                        if a > 0 {
+                            blend_rect_argb(panel, x + dx, y, 1, h, (a << 24) | rgb);
+                        }
+                    }
+                }
+                CollapsedEdgeSide::Top | CollapsedEdgeSide::Bottom => {
+                    let span = h.max(1);
+                    for dy in 0..span {
+                        let t = if side == CollapsedEdgeSide::Top {
+                            1.0 - (dy as f32 / span as f32)
+                        } else {
+                            (dy + 1) as f32 / span as f32
+                        };
+                        let a = (peak_a * t * t).round().clamp(0.0, 255.0) as u32;
+                        if a > 0 {
+                            blend_rect_argb(panel, x, y + dy, w, 1, (a << 24) | rgb);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Gossamer tapered light filament running gracefully along the collapsed border.
+        let line_col = if hovered {
+            crate::theme::scale_alpha(pal.accent, 4, 5)
+        } else if has_status {
+            crate::theme::scale_alpha(pal.accent, 2, 5)
+        } else {
+            crate::theme::scale_alpha(pal.muted, 1, 4)
+        };
+        let line_t = if hovered { (2 * s).max(1) } else { s };
+        match side {
+            CollapsedEdgeSide::Left => {
+                draw_tapered_v(
+                    panel,
+                    x,
+                    y + 6 * s,
+                    line_t,
+                    h.saturating_sub(12 * s),
+                    line_col,
+                );
+            }
+            CollapsedEdgeSide::Right => {
+                draw_tapered_v(
+                    panel,
+                    x + w.saturating_sub(line_t),
+                    y + 6 * s,
+                    line_t,
+                    h.saturating_sub(12 * s),
+                    line_col,
+                );
+            }
+            CollapsedEdgeSide::Top => {
+                draw_tapered_h(
+                    panel,
+                    x + 6 * s,
+                    y,
+                    w.saturating_sub(12 * s),
+                    line_t,
+                    line_col,
+                );
+            }
+            CollapsedEdgeSide::Bottom => {
+                draw_tapered_h(
+                    panel,
+                    x + 6 * s,
+                    y + h.saturating_sub(line_t),
+                    w.saturating_sub(12 * s),
+                    line_t,
+                    line_col,
+                );
+            }
+        }
+
+        // 3. Minimalist floating inward-pointing micro-triangle at the center.
+        let nudge = if hovered { s } else { 0 };
+        let (cx, cy) = match side {
+            CollapsedEdgeSide::Left => (x + w / 2 + nudge, y + h / 2),
+            CollapsedEdgeSide::Right => (x + w / 2 - nudge.min(w / 2), y + h / 2),
+            CollapsedEdgeSide::Top => (x + w / 2, y + h / 2 + nudge),
+            CollapsedEdgeSide::Bottom => (x + w / 2, y + h / 2 - nudge.min(h / 2)),
+        };
+        let tri_col = if hovered {
+            pal.ivory
+        } else if has_status {
+            pal.accent
+        } else {
+            crate::theme::scale_alpha(pal.ivory, 3, 5)
+        };
+        draw_micro_triangle(panel, cx, cy, 2 * s, side, tri_col);
+        self.layout.hits.push((rect, target));
     }
 
     #[allow(clippy::too_many_arguments)]
