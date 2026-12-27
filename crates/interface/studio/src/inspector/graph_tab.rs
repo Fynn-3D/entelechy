@@ -403,7 +403,7 @@ impl Inspector {
                 );
             }
             let outer_glass = if !self.maximized {
-                crate::theme::scale_alpha(pal.glass_bg, 7, 8)
+                crate::theme::scale_alpha_f32(pal.glass_bg, self.glass_opacity)
             } else {
                 pal.glass_bg
             };

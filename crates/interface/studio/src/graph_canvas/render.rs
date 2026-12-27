@@ -102,7 +102,7 @@ impl GraphCanvas {
             scale: s,
             mode: self.mode,
             theme,
-            overlay_glass: self.overlay_glass,
+            glass_alpha_scale: self.glass_alpha_scale,
             layout_sig: self.layout_sig,
             drag_rev: self.drag_rev,
             cam_x_bits: self.cam_x.to_bits(),
@@ -197,8 +197,8 @@ impl GraphCanvas {
             GraphLayoutMode::Flow | GraphLayoutMode::Seed => pal.flow_bg,
             GraphLayoutMode::Nebula | GraphLayoutMode::Ring => pal.cosmos_bg,
         };
-        let bg = if self.overlay_glass {
-            crate::theme::scale_alpha(raw_bg, 7, 8)
+        let bg = if self.glass_alpha_scale < 255 {
+            crate::theme::scale_alpha(raw_bg, u32::from(self.glass_alpha_scale), 255)
         } else {
             raw_bg
         };
@@ -261,8 +261,8 @@ impl GraphCanvas {
             theme,
         );
         let pal = theme.palette();
-        let outer = if self.overlay_glass {
-            crate::theme::scale_alpha(pal.glass_bg, 7, 8)
+        let outer = if self.glass_alpha_scale < 255 {
+            crate::theme::scale_alpha(pal.glass_bg, u32::from(self.glass_alpha_scale), 255)
         } else {
             pal.glass_bg
         };
@@ -295,8 +295,8 @@ impl GraphCanvas {
         let pal = self.static_cache.theme.palette();
         self.blit_static_layer(panel, vx, vy);
         self.render_dynamic_layer(panel, vx, vy, vw, vh, s, time_s);
-        let outer = if self.overlay_glass {
-            crate::theme::scale_alpha(pal.glass_bg, 7, 8)
+        let outer = if self.glass_alpha_scale < 255 {
+            crate::theme::scale_alpha(pal.glass_bg, u32::from(self.glass_alpha_scale), 255)
         } else {
             pal.glass_bg
         };
@@ -340,8 +340,8 @@ impl GraphCanvas {
             GraphLayoutMode::Flow | GraphLayoutMode::Seed => pal.flow_bg,
             GraphLayoutMode::Nebula | GraphLayoutMode::Ring => pal.cosmos_bg,
         };
-        let bg = if self.overlay_glass {
-            crate::theme::scale_alpha(raw_bg, 7, 8)
+        let bg = if self.glass_alpha_scale < 255 {
+            crate::theme::scale_alpha(raw_bg, u32::from(self.glass_alpha_scale), 255)
         } else {
             raw_bg
         };

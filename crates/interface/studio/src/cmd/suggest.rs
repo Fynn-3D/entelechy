@@ -545,6 +545,26 @@ impl CommandPalette {
                     })
                     .collect()
             }
+            "opacity" | "alpha" => {
+                const LEVELS: &[(&str, &str)] = &[
+                    ("35", "ultra-sheer ghost glass over full-viewport Player"),
+                    ("55", "airy translucent overlay"),
+                    ("72", "balanced medium glass"),
+                    ("88", "deep seamless default (reset)"),
+                    ("100", "solid studio backdrop"),
+                ];
+                LEVELS
+                    .iter()
+                    .filter(|(t, _)| t.starts_with(&needle))
+                    .map(|(t, d)| PaletteRow {
+                        primary: format!("opacity {t}"),
+                        detail: (*d).to_owned(),
+                        completion: Some(format!("opacity {t}")),
+                        quick_exec: Some(format!("opacity {t}")),
+                        active: false,
+                    })
+                    .collect()
+            }
             "serve" | "listen" | "mcp" => {
                 const PORTS: &[(&str, &str)] = &[
                     ("7788", "default local TCP/WS Creation Protocol port"),

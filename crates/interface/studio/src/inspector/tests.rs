@@ -5042,3 +5042,77 @@ fn damped_micro_motion_glides_on_hover_wheel_ai_pulse_and_settles_to_zero_cpu() 
         "settled AI resonance pulse must return cleanly to 0% idle CPU"
     );
 }
+
+#[test]
+fn adjustable_glass_opacity_scrubs_wheels_resets_and_persists_in_layout() {
+    let mut session = make_param_session();
+    let info = InspectorFrameInfo {
+        title: "opacity".into(),
+        backend: "gpu".into(),
+        ..Default::default()
+    };
+    let mut insp = Inspector::default();
+    insp.open_tab(InspectorTab::Graph);
+    let p_default = insp.render_panel(&session, &info, 1280, 720, 1);
+    let default_body_a = (p_default.pixels[40 * p_default.width as usize + 40] >> 24) & 0xFF;
+
+    let slider = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| matches!(t, HitTarget::GlassOpacity).then_some(*r))
+        .expect("header glass opacity slider");
+
+    // Drag to left edge -> sheer low opacity (~20%).
+    let _ = insp.on_mouse_button(
+        f64::from(slider.x + 2),
+        f64::from(slider.y + 4),
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &info.protocol,
+    );
+    assert!(insp.is_ui_gesture_active());
+    let _ = insp.on_mouse_button(
+        f64::from(slider.x + 2),
+        f64::from(slider.y + 4),
+        false,
+        InspectorMouseButton::Left,
+        &mut session,
+        &info.protocol,
+    );
+    assert!((insp.glass_opacity() - 0.20).abs() < 0.02);
+    let p_sheer = insp.render_panel(&session, &info, 1280, 720, 1);
+    let sheer_body_a = (p_sheer.pixels[40 * p_sheer.width as usize + 40] >> 24) & 0xFF;
+    assert!(
+        sheer_body_a < default_body_a / 2,
+        "lowering opacity must proportionally lower panel glass alpha (sheer={sheer_body_a}, default={default_body_a})"
+    );
+
+    // Wheel up steps opacity by +5%.
+    let _ = insp.on_wheel(
+        f64::from(slider.x + 6),
+        f64::from(slider.y + 4),
+        1.0,
+        false,
+        &mut session,
+    );
+    assert!((insp.glass_opacity() - 0.25).abs() < 0.02);
+
+    // Layout export/import preserves exact custom glass_opacity.
+    let saved = insp.export_layout_state();
+    let mut restored = Inspector::default();
+    restored.import_layout_state(&saved);
+    assert!((restored.glass_opacity() - insp.glass_opacity()).abs() < 0.01);
+
+    // Right-click resets straight back to default seamless 88%.
+    let _ = insp.on_mouse_button(
+        f64::from(slider.x + 6),
+        f64::from(slider.y + 4),
+        true,
+        InspectorMouseButton::Right,
+        &mut session,
+        &info.protocol,
+    );
+    assert!((insp.glass_opacity() - 0.875).abs() < 0.005);
+}

@@ -36,6 +36,12 @@ impl Inspector {
         let uy = py.max(0.0) as u32;
         self.shift_held = shift;
 
+        if let Some((rx, rw)) = self.opacity_drag {
+            let next = self.opacity_from_x(px, rx, rw);
+            self.set_glass_opacity(next);
+            return InspectorAction::Consumed;
+        }
+
         if let Some(mut sp) = self.splitter_drag {
             let s = self.layout.scale.max(1) as f64;
             let delta = if sp.wide {
@@ -560,6 +566,10 @@ impl Inspector {
                 }
                 return InspectorAction::Consumed;
             }
+            if is_left && self.opacity_drag.take().is_some() {
+                self.bump();
+                return InspectorAction::Consumed;
+            }
             if is_left && self.scroll_drag.take().is_some() {
                 self.bump();
                 return InspectorAction::Consumed;
@@ -632,6 +642,10 @@ impl Inspector {
         }
 
         if is_right {
+            if matches!(self.layout.hit_test(ux, uy), Some(HitTarget::GlassOpacity)) {
+                self.set_glass_opacity(super::DEFAULT_GLASS_OPACITY);
+                return InspectorAction::Consumed;
+            }
             if self.graph.cancel_wire_drag() || self.graph.cancel_box_select() {
                 self.bump_canvas();
                 return InspectorAction::Consumed;
@@ -967,6 +981,7 @@ impl Inspector {
                 | HitTarget::StartServe
                 | HitTarget::SetDock(_)
                 | HitTarget::ToggleDockBlend
+                | HitTarget::GlassOpacity
                 | HitTarget::ToggleFullscreen
                 | HitTarget::CycleTheme
                 | HitTarget::ToggleMaximize
@@ -1016,6 +1031,20 @@ impl Inspector {
             }
             HitTarget::CycleTheme => {
                 self.cycle_theme();
+                InspectorAction::Consumed
+            }
+            HitTarget::GlassOpacity => {
+                if let Some((rect, _)) = self
+                    .layout
+                    .hits
+                    .iter()
+                    .find(|(_, t)| matches!(t, HitTarget::GlassOpacity))
+                    .cloned()
+                {
+                    self.opacity_drag = Some((rect.x, rect.w));
+                    let next = self.opacity_from_x(px, rect.x, rect.w);
+                    self.set_glass_opacity(next);
+                }
                 InspectorAction::Consumed
             }
             HitTarget::SetDock(dock) => {
@@ -1807,6 +1836,12 @@ impl Inspector {
         } else {
             return InspectorAction::Consumed;
         };
+
+        if matches!(self.layout.hit_test(ux, uy), Some(HitTarget::GlassOpacity)) {
+            let next = self.glass_opacity + (steps as f32) * 0.05;
+            self.set_glass_opacity(next);
+            return InspectorAction::Consumed;
+        }
 
         if self.tab == InspectorTab::Graph {
             if let Some(bounds) = self.layout.bounds

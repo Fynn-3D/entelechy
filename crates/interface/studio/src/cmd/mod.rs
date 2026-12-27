@@ -133,6 +133,11 @@ const COMMANDS: &[CommandSpec] = &[
         summary: "switch Studio Inspector & Node Graph skin (soul, void, anime, blender)",
     },
     CommandSpec {
+        name: "opacity",
+        usage: "opacity [20..100]",
+        summary: "adjust Studio glass translucency percentage (or omit to reset to 88%)",
+    },
+    CommandSpec {
         name: "fork",
         usage: "fork [name] [from] [k=v...]",
         summary: "CoW-fork a universe, or fork a PQ capsule into a live editable world",

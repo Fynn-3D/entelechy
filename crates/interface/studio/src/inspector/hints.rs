@@ -218,6 +218,13 @@ impl Inspector {
                 format!("THEME · {}", self.theme.label().to_ascii_uppercase()),
                 "cycle Studio skin (soul / void / anime / blender) · :theme",
             ),
+            HitTarget::GlassOpacity => {
+                let pct = (self.glass_opacity * 100.0).round() as u32;
+                FooterHint::active(
+                    format!("OPACITY · {pct}%"),
+                    "drag or scroll wheel to adjust glass opacity · right-click resets (88%) · :opacity",
+                )
+            }
             HitTarget::SetDock(mode) => FooterHint::active(
                 format!("DOCK · {}", mode.label().to_ascii_uppercase()),
                 match mode {
@@ -781,12 +788,7 @@ impl Inspector {
         let (cell_w, _) = hud::glyph_cell();
         let char_w = cell_w * s;
 
-        let footer_bg = if m.seamless {
-            crate::theme::scale_alpha(pal.header_bg, 7, 8)
-        } else {
-            pal.header_bg
-        };
-        hud::fill_rect_argb(panel, m.chrome_x, m.y, m.chrome_w, m.h, footer_bg);
+        hud::fill_rect_argb(panel, m.chrome_x, m.y, m.chrome_w, m.h, m.bg_argb);
         let right_reserve = if m.float_grip { 14 * s } else { 0 };
         let avail_w = (m.chrome_x + m.chrome_w).saturating_sub(m.pad_x + right_reserve + 4 * s);
         let max_cols = (avail_w / char_w) as usize;

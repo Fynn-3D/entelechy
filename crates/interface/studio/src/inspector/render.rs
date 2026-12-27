@@ -577,7 +577,7 @@ impl Inspector {
         } else {
             0.0
         };
-        let base_bg = crate::theme::scale_alpha(pal.pill_bg, 7, 8);
+        let base_bg = crate::theme::scale_alpha_f32(pal.pill_bg, self.glass_opacity.max(0.50));
         let mut panel = std::mem::take(out_panel);
         hud::reset_panel(&mut panel, w, h, base_bg, false, Some((ox, oy)));
         if hover_t > 0.01 {
@@ -751,14 +751,20 @@ impl Inspector {
         }
 
         let overlaid = !is_max;
-        self.graph.set_overlay_glass(overlaid);
+        let glass_op = if overlaid { self.glass_opacity } else { 1.0 };
+        let chrome_op = if overlaid {
+            (self.glass_opacity + 0.04).min(1.0)
+        } else {
+            1.0
+        };
+        self.graph.set_glass_opacity(glass_op);
         let shell_bg = if overlaid {
-            crate::theme::scale_alpha(pal.glass_bg, 7, 8)
+            crate::theme::scale_alpha_f32(pal.glass_bg, glass_op)
         } else {
             pal.glass_bg
         };
         let header_bg = if overlaid {
-            crate::theme::scale_alpha(pal.header_bg, 7, 8)
+            crate::theme::scale_alpha_f32(pal.header_bg, chrome_op)
         } else {
             pal.header_bg
         };
@@ -898,6 +904,12 @@ impl Inspector {
             &mut panel, ox, oy, theme_bx, close_y, dock_btn_w, close_h, s,
         );
         cursor_right = theme_bx.saturating_sub(dock_gap);
+
+        // Live Studio glass opacity scrubber right beside the Theme swatch.
+        let op_w = 26 * s;
+        let op_bx = cursor_right.saturating_sub(op_w + 2 * s);
+        self.draw_opacity_slider(&mut panel, ox, oy, op_bx, close_y, op_w, close_h, s);
+        cursor_right = op_bx.saturating_sub(dock_gap);
 
         let mut header_right = cursor_right.saturating_sub(4 * s);
         if let Some(trust) = session.capsule_trust()
@@ -1074,13 +1086,13 @@ impl Inspector {
             let hovered = self.hover_pos.is_some_and(|(hx, hy)| rect.contains(hx, hy));
             let bg = if active {
                 if overlaid {
-                    crate::theme::scale_alpha(pal.row_sel_bg, 7, 8)
+                    crate::theme::scale_alpha_f32(pal.row_sel_bg, chrome_op)
                 } else {
                     pal.row_sel_bg
                 }
             } else if hovered {
                 if overlaid {
-                    crate::theme::scale_alpha(pal.row_hover_bg, 7, 8)
+                    crate::theme::scale_alpha_f32(pal.row_hover_bg, chrome_op)
                 } else {
                     pal.row_hover_bg
                 }
@@ -1230,7 +1242,7 @@ impl Inspector {
             pad_x: chrome_x + pad_x,
             scale: s,
             float_grip: !is_max && visual_dock == InspectorDock::Float,
-            seamless: overlaid,
+            bg_argb: header_bg,
         });
         self.draw_footer_bar(&mut panel, session, info, false);
 
@@ -1389,7 +1401,7 @@ impl Inspector {
             y,
             w,
             h,
-            crate::theme::scale_alpha(pal.header_bg, 7, 8),
+            crate::theme::scale_alpha_f32(pal.header_bg, (self.glass_opacity + 0.04).min(1.0)),
         );
 
         let btn_h = 12 * s;
@@ -1831,6 +1843,73 @@ impl Inspector {
         hud::fill_rect_argb(panel, ix + 3 * s, iy, 4 * s, 4 * s, pal.secondary);
         hud::fill_rect_argb(panel, ix + 2 * s, iy + 2 * s, 3 * s, 3 * s, pal.accent);
         self.layout.hits.push((rect, HitTarget::CycleTheme));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_opacity_slider(
+        &mut self,
+        panel: &mut hud::Panel,
+        ox: u32,
+        oy: u32,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        s: u32,
+    ) {
+        let pal = self.theme.palette();
+        let rect = Rect {
+            x: ox + x,
+            y: oy + y,
+            w,
+            h,
+        };
+        let dragging = self.opacity_drag.is_some();
+        let hovered = dragging || self.hover_pos.is_some_and(|(hx, hy)| rect.contains(hx, hy));
+        if hovered {
+            blend_rect_argb(
+                panel,
+                x,
+                y,
+                w,
+                h,
+                crate::theme::scale_alpha(pal.btn_hover_bg, 2, 3),
+            );
+        }
+        let pad = 2 * s;
+        let track_x = x + pad;
+        let track_w = w.saturating_sub(pad * 2).max(4 * s);
+        let track_y = y + h.saturating_sub(2 * s) / 2;
+        draw_tapered_h(panel, track_x, track_y, track_w, 2 * s, 0x2AFF_FFFF);
+
+        let frac = ((self.glass_opacity - super::MIN_GLASS_OPACITY)
+            / (1.0 - super::MIN_GLASS_OPACITY))
+            .clamp(0.0, 1.0);
+        let fill_w = ((track_w as f32) * frac).round() as u32;
+        let fill_col = if hovered {
+            pal.accent
+        } else {
+            crate::theme::scale_alpha(pal.ivory, 3, 5)
+        };
+        if fill_w > 0 {
+            blend_rect_argb(panel, track_x, track_y, fill_w, 2 * s, fill_col);
+        }
+        let pip_h = if hovered { 7 * s } else { 5 * s };
+        let pip_w = 2 * s;
+        let pip_x = track_x
+            + fill_w
+                .saturating_sub(pip_w / 2)
+                .min(track_w.saturating_sub(pip_w));
+        let pip_y = y + h.saturating_sub(pip_h) / 2;
+        blend_rect_argb(
+            panel,
+            pip_x,
+            pip_y,
+            pip_w,
+            pip_h,
+            if hovered { pal.ivory } else { fill_col },
+        );
+        self.layout.hits.push((rect, HitTarget::GlassOpacity));
     }
 
     #[allow(clippy::too_many_arguments)]

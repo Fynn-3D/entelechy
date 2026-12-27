@@ -2269,6 +2269,17 @@ impl StudioHost {
                 || raw.eq_ignore_ascii_case("full")
             {
                 self.inspector.toggle_maximize();
+            } else if let Some(rest) = raw.strip_prefix("opacity:") {
+                let next = if rest == "reset" {
+                    crate::inspector::DEFAULT_GLASS_OPACITY
+                } else {
+                    rest.parse::<f32>()
+                        .unwrap_or(crate::inspector::DEFAULT_GLASS_OPACITY)
+                };
+                self.inspector.set_glass_opacity(next);
+                let pct = (self.inspector.glass_opacity() * 100.0).round() as u32;
+                self.cmd
+                    .show_toast(format!("studio opacity: {pct}%"), false);
             } else if raw.eq_ignore_ascii_case("theme") || raw.eq_ignore_ascii_case("skin") {
                 let next = self.inspector.cycle_theme();
                 self.cmd

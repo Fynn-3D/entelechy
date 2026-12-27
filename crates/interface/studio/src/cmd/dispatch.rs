@@ -525,6 +525,27 @@ impl CommandPalette {
                     .or_else(|| Some("theme".to_owned()));
                 Ok(DispatchResult::Inspector(target))
             }
+            "opacity" | "alpha" => {
+                let target = match args.first() {
+                    None => Some("opacity:reset".to_owned()),
+                    Some(raw) => {
+                        let clean = raw.trim().trim_end_matches('%');
+                        let parsed: f32 = clean.parse().map_err(|_| {
+                            format!(
+                                "`opacity` takes a number in 20..=100 (or 0.20..=1.0), not `{raw}`"
+                            )
+                        })?;
+                        let frac = if parsed > 1.0 { parsed / 100.0 } else { parsed };
+                        if !(0.0..=1.0).contains(&frac) {
+                            return Err(format!(
+                                "`opacity` must be in 20..=100 (or 0.20..=1.0), got `{raw}`"
+                            ));
+                        }
+                        Some(format!("opacity:{:.3}", frac.clamp(0.20, 1.0)))
+                    }
+                };
+                Ok(DispatchResult::Inspector(target))
+            }
             "graph" | "nebula" => {
                 let target = match args.first().map(|s| s.to_ascii_lowercase()) {
                     Some(ref s) if s == "params" || s == "param" => {

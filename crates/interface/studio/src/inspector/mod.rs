@@ -53,6 +53,8 @@ const AI_TOUCH_FLASH: Duration = Duration::from_millis(2500);
 const GRAPH_WHEEL_COOLDOWN: Duration = Duration::from_millis(120);
 
 const PEN_SWATCH_RGB: [u32; 4] = [0x00FF_4B5C, 0x00FF_B000, 0x0038_D8FF, 0x003F_E08A];
+pub(crate) const DEFAULT_GLASS_OPACITY: f32 = 0.875;
+pub(super) const MIN_GLASS_OPACITY: f32 = 0.20;
 
 /// Interactive collapsible, draggable, and multi-dockable Studio Inspector
 /// owned by `WindowRunner`.
@@ -62,6 +64,8 @@ pub struct Inspector {
     tab: InspectorTab,
     dock: InspectorDock,
     dock_blend: DockBlend,
+    glass_opacity: f32,
+    opacity_drag: Option<(u32, u32)>,
     theme: InspectorTheme,
     maximized: bool,
     side_w_logical: f32,
@@ -179,6 +183,8 @@ impl Default for Inspector {
             tab: InspectorTab::Graph,
             dock: InspectorDock::Bottom,
             dock_blend: DockBlend::Overlay,
+            glass_opacity: DEFAULT_GLASS_OPACITY,
+            opacity_drag: None,
             theme: InspectorTheme::Soul,
             maximized: false,
             side_w_logical: 364.0,
@@ -339,6 +345,34 @@ impl Inspector {
         self.theme = next;
         self.bump();
         next
+    }
+
+    /// Current Studio glass opacity multiplier in `0.20..=1.00` (default `0.875`).
+    pub fn glass_opacity(&self) -> f32 {
+        self.glass_opacity
+    }
+
+    /// Adjusts Studio glass translucency live (`0.20..=1.00`) across drawer,
+    /// header, footer, node graph canvas, and collapsed corner pill.
+    pub fn set_glass_opacity(&mut self, opacity: f32) {
+        let clamped = if opacity.is_finite() {
+            opacity.clamp(MIN_GLASS_OPACITY, 1.0)
+        } else {
+            DEFAULT_GLASS_OPACITY
+        };
+        if (self.glass_opacity - clamped).abs() > 0.001 {
+            self.glass_opacity = clamped;
+            self.bump();
+        }
+    }
+
+    /// Maps horizontal pointer position `px` across the header opacity track
+    /// `(rx, rw)` into `MIN_GLASS_OPACITY..=1.0`.
+    pub(super) fn opacity_from_x(&self, px: f64, rx: u32, rw: u32) -> f32 {
+        let pad = 2.0 * self.layout.scale.max(1) as f64;
+        let span = (rw as f64 - pad * 2.0).max(1.0);
+        let t = ((px - (rx as f64 + pad)) / span).clamp(0.0, 1.0) as f32;
+        MIN_GLASS_OPACITY + t * (1.0 - MIN_GLASS_OPACITY)
     }
 
     /// Whether the Houdini contextual Parameter Pane inside the `GRAPH` tab is
@@ -535,6 +569,7 @@ impl Inspector {
             || self.panel_resize.is_some()
             || self.splitter_drag.is_some()
             || self.scroll_drag.is_some()
+            || self.opacity_drag.is_some()
             || self
                 .last_graph_wheel
                 .is_some_and(|at| at.elapsed() < GRAPH_WHEEL_COOLDOWN)
@@ -788,6 +823,9 @@ impl Inspector {
 
     /// Desired OS pointer cursor for the current hover or drag state.
     pub fn cursor_hint(&self) -> InspectorCursor {
+        if self.opacity_drag.is_some() {
+            return InspectorCursor::ResizeEW;
+        }
         if let Some(sp) = self.splitter_drag {
             return if sp.wide {
                 InspectorCursor::ResizeEW
@@ -827,7 +865,8 @@ impl Inspector {
         };
         match self.layout.hit_test(hx, hy) {
             Some(HitTarget::ResizeEdge(ResizeEdge::Left | ResizeEdge::Right))
-            | Some(HitTarget::PaneSplitter { wide: true, .. }) => InspectorCursor::ResizeEW,
+            | Some(HitTarget::PaneSplitter { wide: true, .. })
+            | Some(HitTarget::GlassOpacity) => InspectorCursor::ResizeEW,
             Some(HitTarget::ResizeEdge(ResizeEdge::Top))
             | Some(HitTarget::PaneSplitter { wide: false, .. }) => InspectorCursor::ResizeNS,
             Some(HitTarget::ResizeEdge(ResizeEdge::BottomRight)) => InspectorCursor::ResizeNWSE,
@@ -956,6 +995,7 @@ impl Inspector {
             || self.graph.box_select().is_some()
             || self.graph.wire_cut().is_some()
             || self.splitter_drag.is_some()
+            || self.opacity_drag.is_some()
     }
 
     pub(super) fn cmd_popup_visible(&self) -> bool {
@@ -1116,6 +1156,7 @@ impl Inspector {
             || self.param_edit.is_some()
             || self.scrub.is_some()
             || self.scroll_drag.is_some()
+            || self.opacity_drag.is_some()
             || self.panel_drag.is_some()
             || self.panel_resize.is_some()
             || self.splitter_drag.is_some()
@@ -1127,6 +1168,7 @@ impl Inspector {
             self.param_edit = None;
             self.scrub = None;
             self.scroll_drag = None;
+            self.opacity_drag = None;
             self.panel_drag = None;
             self.panel_resize = None;
             self.splitter_drag = None;
@@ -1351,6 +1393,7 @@ impl Inspector {
              maximized={}\n\
              dock={dock}\n\
              dock_blend={}\n\
+             glass_opacity={:.3}\n\
              theme={}\n\
              tab={tab}\n\
              side_w={:.2}\n\
@@ -1370,6 +1413,7 @@ impl Inspector {
             u8::from(self.open),
             u8::from(self.maximized),
             self.dock_blend.label(),
+            self.glass_opacity,
             self.theme.label(),
             self.side_w_logical,
             self.float_w_logical,
@@ -1446,6 +1490,14 @@ impl Inspector {
                         && x.is_finite()
                     {
                         self.side_w_logical = x.clamp(240.0, 2400.0);
+                        changed = true;
+                    }
+                }
+                "glass_opacity" => {
+                    if let Ok(x) = v.parse::<f32>()
+                        && x.is_finite()
+                    {
+                        self.glass_opacity = x.clamp(MIN_GLASS_OPACITY, 1.0);
                         changed = true;
                     }
                 }

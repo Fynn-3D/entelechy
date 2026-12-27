@@ -393,7 +393,7 @@ pub(super) struct BackdropKey {
     pub(super) scale: u32,
     pub(super) mode: GraphLayoutMode,
     pub(super) theme: InspectorTheme,
-    pub(super) overlay_glass: bool,
+    pub(super) glass_alpha_scale: u8,
     pub(super) layout_sig: u64,
     pub(super) drag_rev: u64,
     pub(super) cam_x_bits: u32,
@@ -566,9 +566,10 @@ pub struct GraphCanvas {
     /// True when the latest pointer interaction came from a finger touch screen
     /// (expands socket/wire/star hit targets without affecting desktop mice).
     touch_mode: bool,
-    /// True when rendering inside an overlay-docked or floating Studio glass
-    /// surface so the canvas backdrop softens its alpha slightly over the live scene.
-    pub(super) overlay_glass: bool,
+    /// Quantized alpha multiplier (`0..=255`) matching Studio's live glass
+    /// opacity (`255` when maximized / opaque) so the canvas backdrop blends
+    /// seamlessly with the outer drawer.
+    pub(super) glass_alpha_scale: u8,
     /// 3-tier pixel cache (L0 Backdrop -> L1 Static Graph -> L2 24 Hz Dynamic).
     pub(super) static_cache: StaticLayerCache,
 }
@@ -621,7 +622,7 @@ impl Default for GraphCanvas {
             splice_target: None,
             node_clipboard: Vec::new(),
             touch_mode: false,
-            overlay_glass: true,
+            glass_alpha_scale: 223,
             static_cache: StaticLayerCache::default(),
         }
     }
@@ -633,10 +634,10 @@ impl GraphCanvas {
         self.mode
     }
 
-    /// Sets whether the graph canvas backdrop uses softer translucent glass
-    /// alpha for overlay-docked rendering over a full-viewport live scene.
-    pub fn set_overlay_glass(&mut self, overlay: bool) {
-        self.overlay_glass = overlay;
+    /// Sets the canvas backdrop's alpha multiplier (`0.20..=1.0`, or `1.0` when
+    /// maximized) to match Studio's live adjustable glass opacity.
+    pub fn set_glass_opacity(&mut self, opacity: f32) {
+        self.glass_alpha_scale = (opacity.clamp(0.20, 1.0) * 255.0).round() as u8;
     }
 
     /// Enables or disables touch-expanded hit radii for fingers/tablets.

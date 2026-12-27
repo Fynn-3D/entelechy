@@ -448,6 +448,7 @@ pub(super) enum HitTarget {
     ToggleMaximize,
     ToggleFullscreen,
     ToggleDockBlend,
+    GlassOpacity,
     CycleTheme,
     SetDock(InspectorDock),
     HeaderDrag,
@@ -591,7 +592,7 @@ pub(super) struct FooterMetrics {
     pub(super) pad_x: u32,
     pub(super) scale: u32,
     pub(super) float_grip: bool,
-    pub(super) seamless: bool,
+    pub(super) bg_argb: u32,
 }
 
 #[derive(Clone, Debug, Default)]
