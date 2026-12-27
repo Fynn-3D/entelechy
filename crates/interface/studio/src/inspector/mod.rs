@@ -428,6 +428,8 @@ impl Inspector {
         if self.graph_canvas_collapsed {
             self.graph_params_collapsed = false;
             self.maximized = false;
+            self.graph.clear_viewport();
+            self.graph_drag = None;
             if self.dock == InspectorDock::Bottom {
                 self.prev_dock_before_solo = Some(self.dock);
                 self.dock = InspectorDock::Right;
@@ -477,6 +479,10 @@ impl Inspector {
             SplitterKind::Graph => {
                 self.graph_canvas_collapsed = side == PaneCollapse::First;
                 self.graph_params_collapsed = side == PaneCollapse::Second;
+                if self.graph_canvas_collapsed {
+                    self.graph.clear_viewport();
+                    self.graph_drag = None;
+                }
                 if side != PaneCollapse::First {
                     self.graph_tool_solo = false;
                     if let Some(prev) = self.prev_dock_before_solo.take() {
@@ -599,7 +605,9 @@ impl Inspector {
     pub fn set_space_held(&mut self, held: bool) {
         if self.space_held != held {
             self.space_held = held;
-            self.bump_canvas();
+            if self.open && self.tab == InspectorTab::Graph && !self.graph_canvas_collapsed {
+                self.bump_canvas();
+            }
         }
     }
 
@@ -621,7 +629,7 @@ impl Inspector {
     /// Pans the active `GRAPH` canvas by `(dx_px, dy_px)` physical pixels
     /// (for two-finger touch panning without mutating node selection).
     pub fn pan_graph_by(&mut self, dx_px: f64, dy_px: f64) -> bool {
-        if !self.open || self.tab != InspectorTab::Graph {
+        if !self.open || self.tab != InspectorTab::Graph || self.graph_canvas_collapsed {
             return false;
         }
         let s = self.layout.scale.max(1);
@@ -635,7 +643,11 @@ impl Inspector {
     /// coordinates `(px, py)` by multiplicative `factor` (two-finger pinch or
     /// trackpad pinch-to-zoom).
     pub fn zoom_graph_by(&mut self, px: f64, py: f64, factor: f32) -> bool {
-        if !self.open || self.tab != InspectorTab::Graph || !self.contains_point(px, py) {
+        if !self.open
+            || self.tab != InspectorTab::Graph
+            || self.graph_canvas_collapsed
+            || !self.contains_point(px, py)
+        {
             return false;
         }
         let Some(bounds) = self.layout.bounds else {
@@ -949,7 +961,7 @@ impl Inspector {
         if !self.open {
             return InspectorCursor::Default;
         }
-        if self.tab == InspectorTab::Graph {
+        if self.tab == InspectorTab::Graph && !self.graph_canvas_collapsed {
             if self.graph.picker().is_some() || self.graph.context_menu().is_some() {
                 return InspectorCursor::Default;
             }
@@ -990,6 +1002,7 @@ impl Inspector {
     pub fn wants_graph_animation(&self) -> bool {
         self.open
             && self.tab == InspectorTab::Graph
+            && !self.graph_canvas_collapsed
             && self.splitter_drag.is_none()
             && self.panel_resize.is_none()
     }
@@ -1000,7 +1013,9 @@ impl Inspector {
             && (self.search_focused
                 || self.cmd_focused
                 || self.param_edit.is_some()
-                || (self.tab == InspectorTab::Graph && self.graph.picker().is_some()))
+                || (self.tab == InspectorTab::Graph
+                    && !self.graph_canvas_collapsed
+                    && self.graph.picker().is_some()))
     }
 
     /// Whether the unified Studio Search bar (`Ctrl/Cmd+F`) is currently visible.
@@ -1176,7 +1191,7 @@ impl Inspector {
     /// Whether any AI-touched param, node flash, or micro-motion envelope is still active.
     pub fn has_active_flash(&self) -> bool {
         let now = clock_now();
-        self.graph.has_active_flash()
+        (!self.graph_canvas_collapsed && self.graph.has_active_flash())
             || self.motion.is_active(self.motion_targets(), now)
             || now.is_some_and(|now| {
                 self.param_ai_touch
@@ -1210,7 +1225,11 @@ impl Inspector {
         }
         if param_changed || motion_changed {
             self.bump();
-        } else if graph_changed {
+        } else if graph_changed
+            && self.open
+            && self.tab == InspectorTab::Graph
+            && !self.graph_canvas_collapsed
+        {
             self.bump_canvas();
         }
     }
@@ -1324,16 +1343,9 @@ impl Inspector {
         }
     }
 
-    /// Clears transient drag/edit state after a scene switch.
+    /// Clears transient drag/edit/scene-cache state after a scene or capsule switch
+    /// while preserving the human's workspace layout (dock, splits, and collapsed panes).
     pub fn on_scene_switch(&mut self) {
-        self.graph_canvas_collapsed = false;
-        self.graph_tool_solo = false;
-        self.capsule_view_collapsed = false;
-        self.debug_collapse = PaneCollapse::None;
-        self.session_collapse = PaneCollapse::None;
-        if let Some(prev) = self.prev_dock_before_solo.take() {
-            self.dock = prev;
-        }
         self.param_scroll = 0;
         self.kernel_scroll = 0;
         self.kernel_view_cache = None;
@@ -1516,7 +1528,12 @@ impl Inspector {
              debug_split={:.4}\n\
              session_split={:.4}\n\
              capsule_tree_collapsed={}\n\
+             capsule_view_collapsed={}\n\
+             graph_canvas_collapsed={}\n\
+             graph_tool_solo={}\n\
              graph_params_collapsed={}\n\
+             debug_collapse={}\n\
+             session_collapse={}\n\
              graph_pane={pane}\n\
              graph_mode={}\n\
              graph_labels={}\n\
@@ -1535,7 +1552,12 @@ impl Inspector {
             self.debug_split_ratio,
             self.session_split_ratio,
             u8::from(self.capsule_tree_collapsed),
+            u8::from(self.capsule_view_collapsed),
+            u8::from(self.graph_canvas_collapsed),
+            u8::from(self.graph_tool_solo),
             u8::from(self.graph_params_collapsed),
+            self.debug_collapse.label(),
+            self.session_collapse.label(),
             self.graph.mode().label(),
             u8::from(self.graph.show_labels()),
             u8::from(self.debug_preview_images_only),
@@ -1685,11 +1707,49 @@ impl Inspector {
                 }
                 "capsule_tree_collapsed" => {
                     self.capsule_tree_collapsed = parse_bool(v);
+                    if self.capsule_tree_collapsed {
+                        self.capsule_view_collapsed = false;
+                    }
+                    changed = true;
+                }
+                "capsule_view_collapsed" => {
+                    self.capsule_view_collapsed = parse_bool(v);
+                    if self.capsule_view_collapsed {
+                        self.capsule_tree_collapsed = false;
+                    }
+                    changed = true;
+                }
+                "graph_canvas_collapsed" => {
+                    self.graph_canvas_collapsed = parse_bool(v);
+                    if self.graph_canvas_collapsed {
+                        self.graph_params_collapsed = false;
+                        self.graph.clear_viewport();
+                    }
+                    changed = true;
+                }
+                "graph_tool_solo" => {
+                    self.graph_tool_solo = parse_bool(v) && self.graph_canvas_collapsed;
                     changed = true;
                 }
                 "graph_params_collapsed" => {
                     self.graph_params_collapsed = parse_bool(v);
+                    if self.graph_params_collapsed {
+                        self.graph_canvas_collapsed = false;
+                        self.graph_tool_solo = false;
+                    }
                     changed = true;
+                }
+                "debug_collapse" => {
+                    if let Some(c) = PaneCollapse::parse(v) {
+                        self.debug_collapse = c;
+                        changed = true;
+                    }
+                }
+                "session_collapse" => {
+                    if let Some(c) = PaneCollapse::parse(v) {
+                        self.session_collapse = c;
+                        changed = true;
+                    }
                 }
                 "graph_pane" => {
                     self.graph_pane_mode = if v.eq_ignore_ascii_case("kernel") {

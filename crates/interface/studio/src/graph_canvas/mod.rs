@@ -941,8 +941,25 @@ impl GraphCanvas {
         landed
     }
 
+    /// Clears cached viewport/hit bounds and closes transient popups/drags when
+    /// the graph canvas pane is hidden or collapsed so stale fast-path blits or
+    /// coordinate hits can never paint over the sibling pane.
+    pub fn clear_viewport(&mut self) {
+        self.viewport = (0, 0, 0, 0);
+        self.hovered = None;
+        self.hovered_port = None;
+        self.hovered_edge = None;
+        self.picker = None;
+        self.context_menu = None;
+        self.wire_drag = None;
+        self.box_select = None;
+        self.wire_cut = None;
+        self.splice_target = None;
+    }
+
     /// Resets transient selection and camera state after a scene switch.
     pub fn on_scene_switch(&mut self) {
+        self.viewport = (0, 0, 0, 0);
         self.selected = None;
         self.selected_set.clear();
         self.hovered = None;

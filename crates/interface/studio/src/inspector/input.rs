@@ -261,7 +261,7 @@ impl Inspector {
         let inside = self.contains_point(px, py);
         let next_hover = inside.then_some((ux, uy));
         let mut graph_hover_changed = false;
-        if self.open && self.tab == InspectorTab::Graph {
+        if self.open && self.tab == InspectorTab::Graph && !self.graph_canvas_collapsed {
             if let (Some(bounds), Some((hx, hy))) = (self.layout.bounds, next_hover)
                 && let Some((cx, cy)) = self
                     .graph
@@ -680,6 +680,7 @@ impl Inspector {
             }
             if self.open
                 && self.tab == InspectorTab::Graph
+                && !self.graph_canvas_collapsed
                 && matches!(self.layout.hit_test(ux, uy), Some(HitTarget::GraphCanvas))
                 && let Some(bounds) = self.layout.bounds
             {
@@ -929,7 +930,7 @@ impl Inspector {
         }
 
         // Handle active Node Picker or Context Menu clicks before normal canvas hit-testing.
-        if self.open && self.tab == InspectorTab::Graph {
+        if self.open && self.tab == InspectorTab::Graph && !self.graph_canvas_collapsed {
             if self.graph.picker().is_some() {
                 if let Some(bounds) = self.layout.bounds
                     && let Some((cx, cy)) = self
@@ -1879,26 +1880,28 @@ impl Inspector {
         }
 
         if self.tab == InspectorTab::Graph {
-            if let Some(bounds) = self.layout.bounds
-                && let Some((cx, cy)) = self
-                    .graph
-                    .panel_to_canvas(ux.saturating_sub(bounds.x), uy.saturating_sub(bounds.y))
-                && let Some(picker) = self.graph.picker_mut()
-                && picker.contains(cx, cy)
-            {
-                picker.scroll_by(steps);
-                self.bump_canvas();
-                return InspectorAction::Consumed;
-            }
-            if matches!(self.layout.hit_test(ux, uy), Some(HitTarget::GraphCanvas))
-                && let Some(bounds) = self.layout.bounds
-            {
-                let lx = (px - bounds.x as f64).max(0.0);
-                let ly = (py - bounds.y as f64).max(0.0);
-                self.last_graph_wheel = clock_now();
-                self.graph.zoom_at(lx, ly, steps as f32, self.layout.scale);
-                self.bump_canvas();
-                return InspectorAction::Consumed;
+            if !self.graph_canvas_collapsed {
+                if let Some(bounds) = self.layout.bounds
+                    && let Some((cx, cy)) = self
+                        .graph
+                        .panel_to_canvas(ux.saturating_sub(bounds.x), uy.saturating_sub(bounds.y))
+                    && let Some(picker) = self.graph.picker_mut()
+                    && picker.contains(cx, cy)
+                {
+                    picker.scroll_by(steps);
+                    self.bump_canvas();
+                    return InspectorAction::Consumed;
+                }
+                if matches!(self.layout.hit_test(ux, uy), Some(HitTarget::GraphCanvas))
+                    && let Some(bounds) = self.layout.bounds
+                {
+                    let lx = (px - bounds.x as f64).max(0.0);
+                    let ly = (py - bounds.y as f64).max(0.0);
+                    self.last_graph_wheel = clock_now();
+                    self.graph.zoom_at(lx, ly, steps as f32, self.layout.scale);
+                    self.bump_canvas();
+                    return InspectorAction::Consumed;
+                }
             }
             if let Some(HitTarget::ParamScrub { name, component }) =
                 self.layout.hit_test(ux, uy).cloned()

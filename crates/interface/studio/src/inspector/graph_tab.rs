@@ -62,6 +62,7 @@ impl Inspector {
         let wide = width >= 560 * s;
 
         if self.graph_canvas_collapsed {
+            self.graph.clear_viewport();
             self.graph.sync_layout(session);
             let edge_t = 8 * s;
             let edge_gap = 2 * s;

@@ -5671,3 +5671,129 @@ fn reset_hides_icon_and_splitters_fold_bidirectionally_with_seamless_edges() {
         }
     )));
 }
+
+#[test]
+fn collapsed_graph_canvas_never_flickers_and_pane_folds_persist_across_scene_switches() {
+    let mut session = make_param_session();
+    let info = InspectorFrameInfo {
+        title: "demo".to_owned(),
+        backend: "cpu".to_owned(),
+        anim_time: 0.5,
+        ..Default::default()
+    };
+    let mut insp = Inspector::default();
+    insp.open_tab(InspectorTab::Graph);
+    insp.set_dock(InspectorDock::Bottom);
+
+    // 1. Render expanded GRAPH tab first so the graph viewport and L1 static cache are hot.
+    let mut panel = insp.render_panel(&session, &info, 1280, 720, 1);
+    assert!(insp.wants_graph_animation());
+    assert!(insp.graph.viewport().2 > 0 && insp.graph.viewport().3 > 0);
+    assert!(
+        insp.render_graph_animation_only(&mut panel, 0.75).is_some(),
+        "expanded graph canvas must support 24 Hz animation fast-path"
+    );
+
+    // 2. Collapse Graph Canvas (`PaneCollapse::First`) -> full-width Params pane.
+    insp.set_splitter_collapse(SplitterKind::Graph, super::PaneCollapse::First);
+    assert!(insp.is_graph_canvas_solo());
+    assert!(!insp.wants_graph_animation());
+    assert_eq!(insp.graph.viewport(), (0, 0, 0, 0));
+
+    insp.render_into_panel(&mut panel, &session, &info, 1280, 720, 1);
+    let clean_pixels = panel.pixels.clone();
+
+    // Neither 24 Hz animation nor canvas fast-path may ever blit stale graph over Params.
+    assert!(
+        insp.render_graph_animation_only(&mut panel, 1.25).is_none(),
+        "collapsed graph canvas must never blit cached animation frames over Params"
+    );
+    assert!(
+        insp.render_graph_canvas_only(&mut panel, &session, &info)
+            .is_none(),
+        "collapsed graph canvas must never blit canvas-only repaints over Params"
+    );
+    assert_eq!(panel.pixels, clean_pixels);
+
+    // Graph gestures and shortcuts must ignore the hidden canvas without spawning popups.
+    assert!(!insp.pan_graph_by(24.0, 12.0));
+    assert!(!insp.zoom_graph_by(640.0, 600.0, 1.2));
+    assert!(
+        insp.on_graph_shortcut("Tab", false, false, &mut session)
+            .is_none(),
+        "Tab shortcut must not open an invisible node picker while Graph canvas is folded"
+    );
+    assert!(insp.graph.picker().is_none());
+    assert!(!insp.wants_keyboard());
+
+    // 3. Fold panes across all 4 tabs and verify `on_scene_switch()` preserves every fold.
+    insp.set_splitter_collapse(SplitterKind::Capsule, super::PaneCollapse::Second);
+    insp.set_splitter_collapse(SplitterKind::Debug, super::PaneCollapse::First);
+    insp.set_splitter_collapse(SplitterKind::Session, super::PaneCollapse::Second);
+
+    insp.on_scene_switch();
+    assert_eq!(
+        insp.splitter_collapse(SplitterKind::Graph),
+        super::PaneCollapse::First,
+        "folded Graph canvas must survive loading a new scene or capsule"
+    );
+    assert_eq!(
+        insp.splitter_collapse(SplitterKind::Capsule),
+        super::PaneCollapse::Second,
+        "folded Capsule viewer must survive loading a new scene or capsule"
+    );
+    assert_eq!(
+        insp.splitter_collapse(SplitterKind::Debug),
+        super::PaneCollapse::First,
+        "folded Debug pane must survive loading a new scene or capsule"
+    );
+    assert_eq!(
+        insp.splitter_collapse(SplitterKind::Session),
+        super::PaneCollapse::Second,
+        "folded Session pane must survive loading a new scene or capsule"
+    );
+    assert!(!insp.wants_graph_animation());
+
+    // 4. Layout export/import round-trips all 4 bidirectional collapse states verbatim.
+    let saved = insp.export_layout_state();
+    let mut restored = Inspector::default();
+    restored.import_layout_state(&saved);
+    assert_eq!(
+        restored.splitter_collapse(SplitterKind::Graph),
+        super::PaneCollapse::First
+    );
+    assert_eq!(
+        restored.splitter_collapse(SplitterKind::Capsule),
+        super::PaneCollapse::Second
+    );
+    assert_eq!(
+        restored.splitter_collapse(SplitterKind::Debug),
+        super::PaneCollapse::First
+    );
+    assert_eq!(
+        restored.splitter_collapse(SplitterKind::Session),
+        super::PaneCollapse::Second
+    );
+    assert!(!restored.wants_graph_animation());
+
+    // Also confirm opposite fold sides survive `on_scene_switch` + layout round-trip.
+    insp.set_splitter_collapse(SplitterKind::Graph, super::PaneCollapse::Second);
+    insp.set_splitter_collapse(SplitterKind::Capsule, super::PaneCollapse::First);
+    insp.on_scene_switch();
+    assert!(insp.is_graph_params_collapsed());
+    assert_eq!(
+        insp.splitter_collapse(SplitterKind::Capsule),
+        super::PaneCollapse::First
+    );
+    let saved_alt = insp.export_layout_state();
+    let mut restored_alt = Inspector::default();
+    restored_alt.import_layout_state(&saved_alt);
+    assert_eq!(
+        restored_alt.splitter_collapse(SplitterKind::Graph),
+        super::PaneCollapse::Second
+    );
+    assert_eq!(
+        restored_alt.splitter_collapse(SplitterKind::Capsule),
+        super::PaneCollapse::First
+    );
+}

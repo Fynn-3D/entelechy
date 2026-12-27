@@ -441,6 +441,25 @@ pub(super) enum PaneCollapse {
     Second,
 }
 
+impl PaneCollapse {
+    pub(super) const fn label(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::First => "first",
+            Self::Second => "second",
+        }
+    }
+
+    pub(super) fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "none" | "0" | "both" | "open" => Some(Self::None),
+            "first" | "1" | "left" | "top" => Some(Self::First),
+            "second" | "2" | "right" | "bottom" => Some(Self::Second),
+            _ => None,
+        }
+    }
+}
+
 /// Which edge of the active tab hosts a seamless collapsed pane handle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum CollapsedEdgeSide {

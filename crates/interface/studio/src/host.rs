@@ -446,6 +446,7 @@ impl StudioHost {
         self.is_active(suppressed)
             && self.inspector.is_open()
             && self.inspector.active_tab() == InspectorTab::Graph
+            && !self.inspector.is_graph_canvas_solo()
             && !self.cmd.is_open()
             && !self.inspector.wants_keyboard()
     }
@@ -2915,5 +2916,90 @@ mod tests {
                 toast: "copied to clipboard".into(),
             })
         );
+    }
+
+    #[test]
+    fn studio_host_overlay_stays_stable_when_graph_canvas_folded_and_across_scene_switch() {
+        use entelechy_session::{Memory, Store};
+        use std::path::Path;
+        use std::sync::Arc;
+
+        let store = Arc::new(Memory::default());
+        store
+            .write(Path::new("scene.esn"), EMPTY_STAGE.as_bytes())
+            .expect("write scene");
+        let runtime = Session::runtime_for("cpu", Default::default()).expect("cpu runtime");
+        let mut session = Session::open_in(store, Path::new("scene.esn"), None, runtime);
+        let _ = session.sync_settled();
+        let mut play = Play::new(|| 0.0);
+        let proto = ProtocolStatus::default();
+        let mut host = StudioHost::new(true);
+        host.inspector.open_tab(InspectorTab::Graph);
+
+        // 1. Render expanded GRAPH tab so the L1 graph cache is populated.
+        host.refresh_inspector_overlay(
+            &mut session,
+            &mut play,
+            proto.clone(),
+            "cpu",
+            false,
+            1280,
+            720,
+            1,
+            1.0,
+        );
+        host.mark_inspector_uploaded();
+        assert!(host.inspector.wants_graph_animation());
+        assert!(host.wants_graph_keys(false));
+
+        // 2. Collapse Graph Canvas and render the soloed Params pane.
+        host.inspector.toggle_graph_canvas_solo();
+        assert!(!host.inspector.wants_graph_animation());
+        assert!(!host.wants_graph_keys(false));
+        host.refresh_inspector_overlay(
+            &mut session,
+            &mut play,
+            proto.clone(),
+            "cpu",
+            false,
+            1280,
+            720,
+            1,
+            1.1,
+        );
+        host.mark_inspector_uploaded();
+        let rev_after_fold = host.inspector_overlay_rev();
+        let clean_pixels = host
+            .inspector_ref(false)
+            .expect("folded inspector panel")
+            .panel
+            .pixels
+            .clone();
+
+        // 3. Advancing host timestamps across many 24 Hz ticks must neither bump rev nor overwrite Params.
+        for step in 1..=12 {
+            let t = 1.1 + f64::from(step) * 0.05;
+            host.refresh_inspector_overlay(
+                &mut session,
+                &mut play,
+                proto.clone(),
+                "cpu",
+                false,
+                1280,
+                720,
+                1,
+                t,
+            );
+            assert_eq!(host.inspector_overlay_rev(), rev_after_fold);
+            assert_eq!(
+                host.inspector_ref(false).unwrap().panel.pixels,
+                clean_pixels
+            );
+        }
+
+        // 4. Switching scenes/capsules preserves folded state and never re-enables ghost animation.
+        host.on_scene_switch();
+        assert!(host.inspector.is_graph_canvas_solo());
+        assert!(!host.inspector.wants_graph_animation());
     }
 }

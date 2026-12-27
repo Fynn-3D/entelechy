@@ -158,7 +158,11 @@ impl Inspector {
             return InspectorAction::PassThrough;
         }
 
-        if self.open && self.tab == super::InspectorTab::Graph && self.graph.picker().is_some() {
+        if self.open
+            && self.tab == super::InspectorTab::Graph
+            && !self.graph_canvas_collapsed
+            && self.graph.picker().is_some()
+        {
             return self.handle_picker_key(key_name, text, shortcut, session, clipboard_text);
         }
 
@@ -462,6 +466,7 @@ impl Inspector {
     pub fn insert_ime_text(&mut self, text: &str) -> bool {
         if self.open
             && self.tab == super::InspectorTab::Graph
+            && !self.graph_canvas_collapsed
             && let Some(picker) = self.graph.picker_mut()
         {
             picker.insert_text(text);
@@ -595,7 +600,7 @@ impl Inspector {
         shortcut: bool,
         session: &mut Session,
     ) -> Option<InspectorAction> {
-        if !self.open || self.tab != super::InspectorTab::Graph {
+        if !self.open || self.tab != super::InspectorTab::Graph || self.graph_canvas_collapsed {
             return None;
         }
         match key_name {

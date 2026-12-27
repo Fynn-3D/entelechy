@@ -562,6 +562,7 @@ impl Inspector {
         if self.touch_mode
             && !self.portrait_auto_folded
             && self.tab == InspectorTab::Graph
+            && !self.graph_canvas_collapsed
             && win_w < 480 * s
             && win_h > win_w
         {
@@ -582,7 +583,7 @@ impl Inspector {
         session: &Session,
         info: &InspectorFrameInfo,
     ) -> Option<(u32, u32)> {
-        if !self.open || self.tab != InspectorTab::Graph {
+        if !self.open || self.tab != InspectorTab::Graph || self.graph_canvas_collapsed {
             return None;
         }
         let (cy0, cy1) = self.graph.render_cached_viewport(
@@ -610,7 +611,7 @@ impl Inspector {
         panel: &mut hud::Panel,
         anim_time: f32,
     ) -> Option<(u32, u32)> {
-        if !self.open || self.tab != InspectorTab::Graph {
+        if !self.open || self.tab != InspectorTab::Graph || self.graph_canvas_collapsed {
             return None;
         }
         self.graph.render_animation_only(panel, anim_time)
