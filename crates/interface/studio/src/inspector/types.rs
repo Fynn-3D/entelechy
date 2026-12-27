@@ -293,6 +293,12 @@ pub struct InspectorFrameInfo {
     /// Non-default Player Backdrop zoom percentage (`Some(pct)` when panned or
     /// zoomed away from 100% Fit; `None` at resting default for zero UI noise).
     pub backdrop_zoom_pct: Option<u32>,
+    /// Whether live Pixel / Field Probe mode (`Alt+I`) is armed.
+    pub probe_active: bool,
+    /// Whether the active Pixel / Field Probe is pinned to a fixed scene pixel.
+    pub probe_locked: bool,
+    /// Most recent Pixel / Field Probe sample, when active.
+    pub probe_sample: Option<crate::probe::ProbeSample>,
 }
 
 /// Host-level action emitted by mouse/keyboard interaction with the Inspector.
@@ -338,6 +344,10 @@ pub enum InspectorAction {
     BackdropChanged,
     /// User clicked the Backdrop status badge to smoothly reset Backdrop to 100% Fit.
     BackdropReset,
+    /// Toggle live Pixel / Field Probe mode (`Alt+I` or `DEBUG` `[probe]` button).
+    ToggleProbe,
+    /// Release a pinned Pixel / Field Probe back to live hover tracking.
+    UnlockProbe,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -544,6 +554,10 @@ pub(super) enum HitTarget {
     GraphExpandGroup(String),
     TogglePreviewFilter,
     SelectPreviewNode(Option<String>),
+    ToggleProbe,
+    UnlockProbe,
+    CopyProbeHex(String),
+    CopyProbeVec4(String),
     StartServe,
     CopyMcp,
     SelectProtocolEvent(u64),

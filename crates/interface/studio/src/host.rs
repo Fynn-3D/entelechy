@@ -216,6 +216,8 @@ struct InspectorStaticKey {
     overrides_sig: u64,
     capsule_sig: u64,
     backdrop_zoom_pct: Option<u32>,
+    probe_rev: u64,
+    wave_rev: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -239,6 +241,7 @@ struct PenOverlayKey {
     has_insp: bool,
     hud_sig: Option<(u32, u32, u64)>,
     mark_label: Option<(i32, i32, u8, String)>,
+    probe_rev: u64,
 }
 
 /// Hardware-independent Studio Host shared by Native Rust Player and Web Player.
@@ -251,6 +254,8 @@ pub struct StudioHost {
     pub cmd: CommandPalette,
     /// Unified Multiverse Stage compositor (tile badges, clipped pen strokes, Studio overlay).
     pub stage: StageComposer,
+    /// Live Player canvas Pixel / Field Probe (strictly zero GPU readback when inactive).
+    pub probe: crate::probe::PixelProbe,
     cmd_overlay: Option<(CmdOverlayKey, hud::Panel)>,
     inspector_overlay: Option<(InspectorOverlayKey, hud::Panel)>,
     inspector_prev_pixels: Vec<u32>,
@@ -308,6 +313,7 @@ impl StudioHost {
             inspector: Inspector::default(),
             cmd: CommandPalette::default(),
             stage: StageComposer::new(),
+            probe: crate::probe::PixelProbe::default(),
             cmd_overlay: None,
             inspector_overlay: None,
             inspector_prev_pixels: Vec::new(),
@@ -575,7 +581,18 @@ impl StudioHost {
         let next = if self.backdrop_drag.is_some() {
             InspectorCursor::Grabbing
         } else {
-            self.inspector.cursor_hint()
+            let insp = self.inspector.cursor_hint();
+            if insp != InspectorCursor::Default {
+                insp
+            } else if self.probe.active
+                && !self
+                    .inspector
+                    .contains_point(self.cursor_pos.0, self.cursor_pos.1)
+            {
+                InspectorCursor::Crosshair
+            } else {
+                InspectorCursor::Default
+            }
         };
         if next != self.cursor {
             self.cursor = next;
@@ -583,6 +600,41 @@ impl StudioHost {
         } else {
             false
         }
+    }
+
+    /// Samples the live scene output pixel when the Pixel / Field Probe is armed.
+    /// Strictly zero GPU readbacks and zero allocations when `probe.active` is `false`.
+    #[inline]
+    pub fn sample_probe_if_due(
+        &mut self,
+        suppressed: bool,
+        session: &mut Session,
+        play: &Play,
+        handle: entelechy_kernel::Handle,
+        now_s: f64,
+    ) -> bool {
+        if !self.is_active(suppressed) || !self.probe.active {
+            return false;
+        }
+        let place = play.placed_rect();
+        let out_sz = play.output_size();
+        let over_insp = self
+            .inspector
+            .contains_point(self.cursor_pos.0, self.cursor_pos.1);
+        let source_label = play
+            .preview_node()
+            .map(|n| format!("preview:{n}"))
+            .unwrap_or_else(|| "output".to_owned());
+        self.probe.sample_if_due(
+            session,
+            handle,
+            out_sz,
+            place,
+            self.cursor_pos,
+            over_insp,
+            &source_label,
+            now_s,
+        )
     }
 
     /// Resets the tracked cursor hint to [`InspectorCursor::Default`].
@@ -748,6 +800,7 @@ impl StudioHost {
             self.backdrop_glide = None;
             self.backdrop = BackdropTransform::IDENTITY;
             self.backdrop_rev = self.backdrop_rev.wrapping_add(1);
+            self.probe.reset();
             self.frozen_resize_dims = None;
             self.scene_buttons = 0;
             self.studio_buttons = 0;
@@ -773,6 +826,7 @@ impl StudioHost {
         self.backdrop_glide = None;
         self.backdrop = BackdropTransform::IDENTITY;
         self.backdrop_rev = self.backdrop_rev.wrapping_add(1);
+        self.probe.reset();
         self.frozen_resize_dims = None;
         self.scene_buttons = 0;
         self.studio_buttons = 0;
@@ -831,6 +885,7 @@ impl StudioHost {
     /// Records a completed scene evaluation time (`elapsed_ms`) at host time `now_s`.
     pub fn record_frame_ms(&mut self, elapsed_ms: f32, now_s: f64) {
         self.last_eval_s = Some(now_s);
+        self.inspector.record_frame_sample(elapsed_ms);
         if !self.inspector.is_ui_gesture_active() && self.ms_tick_s.is_none_or(|t| now_s - t >= 1.0)
         {
             self.ms_tick_s = Some(now_s);
@@ -1043,7 +1098,10 @@ impl StudioHost {
     #[inline]
     pub fn wants_pointer_free(&self, suppressed: bool, play: &Play) -> bool {
         self.is_active(suppressed)
-            && (self.inspector.is_open() || self.cmd.is_open() || play.pen_active())
+            && (self.inspector.is_open()
+                || self.cmd.is_open()
+                || play.pen_active()
+                || self.probe.active)
     }
 
     /// Refreshes the command palette / toast overlay panel. Returns `true` if
@@ -1288,6 +1346,14 @@ impl StudioHost {
                 overrides_sig,
                 capsule_sig,
                 backdrop_zoom_pct,
+                probe_rev: self.probe.rev(),
+                wave_rev: if self.inspector.is_open()
+                    && self.inspector.active_tab() == InspectorTab::Debug
+                {
+                    self.inspector.frame_wave_rev()
+                } else {
+                    0
+                },
             },
             canvas_rev: self.inspector.canvas_revision(),
             graph_tick,
@@ -1391,6 +1457,9 @@ impl StudioHost {
             anim_time,
             host_now,
             backdrop_zoom_pct,
+            probe_active: self.probe.active,
+            probe_locked: self.probe.locked.is_some(),
+            probe_sample: self.probe.sample.clone(),
         };
         let mut panel = self
             .inspector_overlay
@@ -1489,13 +1558,15 @@ impl StudioHost {
                 label.clone(),
             )
         });
+        let need_probe =
+            self.is_active(suppressed) && self.probe.active && self.probe.sample.is_some();
         let need_pen = play.pen_active()
             || play.attention().has_strokes_for(active_u.as_deref())
             || mark_label_sig.is_some();
         let has_insp = self.inspector_ref(suppressed).is_some();
         let has_hud = play.panel().is_some();
         let has_cmd = self.cmd_panel(suppressed).is_some();
-        let need_composite = need_pen || (has_insp && (has_hud || has_cmd));
+        let need_composite = need_pen || need_probe || (has_insp && (has_hud || has_cmd));
         if !need_composite {
             self.pen_overlay = None;
             return;
@@ -1531,6 +1602,7 @@ impl StudioHost {
             has_insp,
             hud_sig,
             mark_label: mark_label_sig,
+            probe_rev: if need_probe { self.probe.rev() } else { 0 },
         };
         if self.pen_overlay.as_ref().is_some_and(|(k, _)| *k == key) {
             return;
@@ -1604,6 +1676,17 @@ impl StudioHost {
                 scale_px,
             );
             hud::stamp_panel_keyed(&mut panel, &pill);
+        }
+        if need_probe {
+            self.probe.draw_canvas_overlay(
+                &mut panel,
+                place,
+                out_sz,
+                win_w,
+                win_h,
+                scale_px,
+                self.inspector.theme(),
+            );
         }
         if let Some(hud_panel) = play.panel() {
             hud::stamp_panel_keyed(&mut panel, hud_panel);
@@ -1760,6 +1843,10 @@ impl StudioHost {
         // If a drag originated inside Studio (scrollbar, slider, resize edge,
         // splitter, or button), never leak pointer motion into the scene.
         if self.studio_buttons != 0 || play.pen_active() {
+            return Some(InspectorAction::Consumed);
+        }
+        if self.is_active(suppressed) && self.probe.active && self.probe.locked.is_none() {
+            play.wake();
             return Some(InspectorAction::Consumed);
         }
         Some(InspectorAction::PassThrough)
@@ -1971,6 +2058,42 @@ impl StudioHost {
 
         let res = if res != StudioButtonResult::PassThrough {
             res
+        } else if active
+            && self.probe.active
+            && down
+            && !session.stage_is_active()
+            && !play.pen_active()
+        {
+            match which {
+                0 => {
+                    let place = play.placed_rect();
+                    let out_sz = play.output_size();
+                    if let Some((px, py)) = crate::probe::PixelProbe::window_to_pixel(
+                        self.cursor_pos.0,
+                        self.cursor_pos.1,
+                        place,
+                        out_sz,
+                    ) {
+                        self.probe.lock_at(px, py);
+                        self.cmd
+                            .show_toast(format!("probe pinned at ({px}, {py})"), false);
+                        play.wake();
+                    }
+                    StudioButtonResult::Inspector(InspectorAction::Consumed)
+                }
+                1 => {
+                    if self.probe.unlock() {
+                        self.cmd.show_toast("probe unpinned (live hover)", false);
+                    } else {
+                        self.probe.set_active(false);
+                        self.cmd.show_toast("pixel probe: off", false);
+                    }
+                    self.sync_cursor_hint();
+                    play.wake();
+                    StudioButtonResult::Inspector(InspectorAction::Consumed)
+                }
+                _ => StudioButtonResult::PassThrough,
+            }
         } else if play.pen_active() {
             let mut pen_res = StudioButtonResult::Inspector(InspectorAction::Consumed);
             match (which, down) {
@@ -2338,6 +2461,39 @@ impl StudioHost {
                 };
             }
 
+            // `Alt+I`: toggle live HDR Pixel / Field Probe over Player canvas.
+            if down && !repeat && alt && !shortcut && !shift && name.eq_ignore_ascii_case("i") {
+                let on = self.probe.toggle();
+                self.cmd.show_toast(
+                    if on {
+                        "pixel probe: on (hover canvas · click to pin · Alt+I off)"
+                    } else {
+                        "pixel probe: off (zero GPU readbacks)"
+                    },
+                    false,
+                );
+                self.sync_cursor_hint();
+                play.wake();
+                return StudioKeyResult::Consumed {
+                    release_pointer: on,
+                };
+            }
+
+            // `Escape` when Pixel Probe is active unpins first, then disarms cleanly.
+            if down && !repeat && name == "Escape" && self.probe.active {
+                if self.probe.unlock() {
+                    self.cmd.show_toast("probe unpinned (live hover)", false);
+                } else {
+                    self.probe.set_active(false);
+                    self.cmd.show_toast("pixel probe: off", false);
+                }
+                self.sync_cursor_hint();
+                play.wake();
+                return StudioKeyResult::Consumed {
+                    release_pointer: false,
+                };
+            }
+
             // Blender-style Backdrop hotkeys (`Alt+Home` / `Alt+0` fit reset,
             // `Alt+1` crisp 1:1 native pixels, `Alt+=` / `Alt+-` zoom in/out).
             if down
@@ -2670,6 +2826,36 @@ impl StudioHost {
                 || raw.eq_ignore_ascii_case("full")
             {
                 self.inspector.toggle_maximize();
+            } else if let Some(rest) = raw.strip_prefix("probe:") {
+                match rest {
+                    "on" => {
+                        self.probe.set_active(true);
+                        self.cmd.show_toast("pixel probe: on (Alt+I)", false);
+                    }
+                    "off" => {
+                        self.probe.set_active(false);
+                        self.cmd.show_toast("pixel probe: off", false);
+                    }
+                    "unlock" => {
+                        if self.probe.unlock() {
+                            self.cmd.show_toast("probe unpinned (live hover)", false);
+                        } else {
+                            self.cmd.show_toast("probe is not pinned", false);
+                        }
+                    }
+                    _ => {
+                        let on = self.probe.toggle();
+                        self.cmd.show_toast(
+                            if on {
+                                "pixel probe: on (hover canvas · click pins)"
+                            } else {
+                                "pixel probe: off"
+                            },
+                            false,
+                        );
+                    }
+                }
+                self.sync_cursor_hint();
             } else if let Some(rest) = raw.strip_prefix("backdrop:") {
                 if rest == "fit" {
                     self.glide_backdrop_reset();
@@ -3586,5 +3772,161 @@ mod tests {
 
         host.on_scene_switch();
         assert!(host.backdrop_transform(false).is_identity());
+    }
+
+    #[test]
+    fn pixel_probe_and_debug_frame_wave_end_to_end() {
+        use entelechy_session::{Memory, Store};
+        use std::path::Path;
+        use std::sync::Arc;
+
+        let src = "\
+node paint: kernel {
+    requires { field.write; }
+    output result: Image;
+    domain = vec2(64, 64);
+    compute { return vec4(0.25, 0.5, 0.75, 1.0); }
+}
+output result <- paint.result;
+";
+        let store = Arc::new(Memory::default());
+        store
+            .write(Path::new("scene.esn"), src.as_bytes())
+            .expect("write scene");
+        let runtime = Session::runtime_for("cpu", Default::default()).expect("cpu runtime");
+        let mut session = Session::open_in(store, Path::new("scene.esn"), None, runtime);
+        let _ = session.sync_settled();
+        let mut play = Play::new(|| 1.0);
+        let report = session
+            .evaluate(&play.context(View {
+                window: [320.0, 180.0],
+                scale: 1.0,
+                rate: 0.0,
+                queued: 0,
+            }))
+            .expect("evaluate demo");
+        play.landed_rect(
+            Some(PlacedRect {
+                x: 0.0,
+                y: 0.0,
+                width: 320.0,
+                height: 180.0,
+            }),
+            (64, 64),
+        );
+        let proto = ProtocolStatus::default();
+        let mut host = StudioHost::new(true);
+
+        // 1. Probe off => strictly zero sampling work.
+        assert!(!host.sample_probe_if_due(false, &mut session, &play, report.output, 1.0));
+        assert!(host.probe.sample.is_none());
+
+        // 2. `Alt+I` arms Probe, samples live pixel, and renders canvas micro-loupe overlay.
+        let key = host.handle_key_ext(
+            "i",
+            None,
+            true,
+            false,
+            false,
+            false,
+            true,
+            false,
+            None,
+            false,
+            &mut session,
+            &mut play,
+        );
+        assert!(matches!(key, StudioKeyResult::Consumed { .. }));
+        assert!(host.probe.active);
+        host.cursor_pos = (160.0, 90.0);
+        assert!(host.sample_probe_if_due(false, &mut session, &play, report.output, 1.1));
+        let s1 = host.probe.sample.as_ref().expect("sampled pixel");
+        assert_eq!((s1.px, s1.py), (32, 32));
+        assert!((s1.rgba[0] - 0.25).abs() < 1e-4);
+        assert!((s1.rgba[1] - 0.50).abs() < 1e-4);
+        assert!((s1.rgba[2] - 0.75).abs() < 1e-4);
+        // Repeated call on identical handle + pixel is deduplicated cleanly.
+        assert!(!host.sample_probe_if_due(false, &mut session, &play, report.output, 1.2));
+
+        // 3. Plain Left-click on bare canvas pins pixel; Escape unpins first, then disarms.
+        host.set_modifiers(false, false, false, false);
+        let pin = host.handle_button(
+            0,
+            true,
+            false,
+            320,
+            180,
+            1,
+            (64, 64),
+            1.2,
+            &proto,
+            &mut session,
+            &mut play,
+        );
+        assert_eq!(
+            pin,
+            StudioButtonResult::Inspector(InspectorAction::Consumed)
+        );
+        assert_eq!(host.probe.locked, Some((32, 32)));
+        let _ = host.handle_button(
+            0,
+            false,
+            false,
+            320,
+            180,
+            1,
+            (64, 64),
+            1.2,
+            &proto,
+            &mut session,
+            &mut play,
+        );
+        let _ = host.handle_key_ext(
+            "Escape",
+            None,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            None,
+            false,
+            &mut session,
+            &mut play,
+        );
+        assert!(host.probe.active && host.probe.locked.is_none());
+
+        // 4. DEBUG tab renders FrameWave oscilloscope + Pixel Probe card cleanly.
+        for i in 1..=20 {
+            host.record_frame_ms(4.0 + i as f32 * 0.5, 1.0 + i as f64 * 0.016);
+        }
+        host.inspector.open_tab(InspectorTab::Debug);
+        host.refresh_inspector_overlay(
+            &mut session,
+            &mut play,
+            proto,
+            "cpu",
+            false,
+            1280,
+            720,
+            1,
+            1.5,
+        );
+        assert!(host.inspector_ref(false).is_some());
+        host.refresh_pen_overlay(
+            &session,
+            &play,
+            false,
+            1280,
+            720,
+            1,
+            play.placed_rect(),
+            (64, 64),
+        );
+        assert!(host.pen_panel().is_some());
+
+        host.on_scene_switch();
+        assert!(!host.probe.active && host.probe.sample.is_none());
     }
 }

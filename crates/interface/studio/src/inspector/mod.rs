@@ -148,6 +148,7 @@ pub struct Inspector {
     // Debug tab state
     debug_preview_scroll: usize,
     debug_preview_images_only: bool,
+    frame_wave: crate::probe::FrameWave,
     // Unified Session tab state (AI Protocol + Human Console co-creation stream)
     protocol_events: VecDeque<ProtocolEvent>,
     protocol_seq: u64,
@@ -275,6 +276,7 @@ impl Default for Inspector {
             search_match_idx: 0,
             debug_preview_scroll: 0,
             debug_preview_images_only: false,
+            frame_wave: crate::probe::FrameWave::default(),
             protocol_events: VecDeque::with_capacity(MAX_PROTOCOL_EVENTS),
             protocol_seq: 0,
             protocol_ok_count: 0,
@@ -1446,6 +1448,19 @@ impl Inspector {
         }
     }
 
+    /// Records one evaluated frame duration (in ms) into the `DEBUG`
+    /// zero-allocation oscilloscope ring buffer.
+    #[inline]
+    pub fn record_frame_sample(&mut self, ms: f32) {
+        self.frame_wave.push(ms);
+    }
+
+    /// Monotonic revision of the `DEBUG` frame-time oscilloscope buffer.
+    #[inline]
+    pub fn frame_wave_rev(&self) -> u64 {
+        self.frame_wave.rev()
+    }
+
     /// Clears transient drag/edit/scene-cache state after a scene or capsule switch
     /// while preserving the human's workspace layout (dock, splits, and collapsed panes).
     pub fn on_scene_switch(&mut self) {
@@ -1469,6 +1484,7 @@ impl Inspector {
         self.search_cursor = 0;
         self.search_match_idx = 0;
         self.debug_preview_scroll = 0;
+        self.frame_wave.clear();
         self.scrub = None;
         self.scroll_drag = None;
         self.panel_drag = None;

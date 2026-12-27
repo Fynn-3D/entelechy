@@ -597,6 +597,24 @@ impl CommandPalette {
                     })
                     .collect()
             }
+            "probe" | "eyedrop" | "pixel" => {
+                const MODES: &[(&str, &str)] = &[
+                    ("on", "arm live HDR pixel probe over Player canvas (Alt+I)"),
+                    ("off", "disable pixel probe (zero GPU readbacks)"),
+                    ("unlock", "release pinned pixel back to live cursor hover"),
+                ];
+                MODES
+                    .iter()
+                    .filter(|(t, _)| t.starts_with(&needle))
+                    .map(|(t, d)| PaletteRow {
+                        primary: format!("probe {t}"),
+                        detail: (*d).to_owned(),
+                        completion: Some(format!("probe {t}")),
+                        quick_exec: Some(format!("probe {t}")),
+                        active: false,
+                    })
+                    .collect()
+            }
             "serve" | "listen" | "mcp" => {
                 const PORTS: &[(&str, &str)] = &[
                     ("7788", "default local TCP/WS Creation Protocol port"),

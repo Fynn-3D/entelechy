@@ -143,6 +143,11 @@ const COMMANDS: &[CommandSpec] = &[
         summary: "pan/zoom Player backdrop view (Alt+Mid-Drag pan, Alt+Wheel zoom, Alt+Home reset)",
     },
     CommandSpec {
+        name: "probe",
+        usage: "probe [on|off|unlock]",
+        summary: "toggle live HDR Pixel / Field Probe over Player canvas (Alt+I)",
+    },
+    CommandSpec {
         name: "fork",
         usage: "fork [name] [from] [k=v...]",
         summary: "CoW-fork a universe, or fork a PQ capsule into a live editable world",

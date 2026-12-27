@@ -633,6 +633,25 @@ impl Inspector {
                 },
                 "toggle preview list between Image outputs and all graph nodes",
             ),
+            HitTarget::ToggleProbe => FooterHint::active(
+                if info.probe_active {
+                    "PROBE ON"
+                } else {
+                    "PIXEL PROBE"
+                },
+                "inspect linear HDR RGBA, sRGB hex, and UV under cursor (Alt+I · click pins pixel)",
+            ),
+            HitTarget::UnlockProbe => FooterHint::active(
+                "UNPIN PROBE",
+                "release locked pixel and resume live hover sampling",
+            ),
+            HitTarget::CopyProbeHex(_) => {
+                FooterHint::active("COPY HEX", "copy sampled sRGB #RRGGBB color to clipboard")
+            }
+            HitTarget::CopyProbeVec4(_) => FooterHint::active(
+                "COPY VEC4",
+                "copy linear HDR vec4(r, g, b, a) literal for .ent kernels",
+            ),
             HitTarget::SelectPreviewNode(None) => {
                 FooterHint::active("FINAL OUT", "restore live viewport to final scene output")
             }

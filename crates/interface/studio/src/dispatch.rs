@@ -334,6 +334,33 @@ impl StudioHost {
                     refresh_stage: false,
                 })
             }
+            InspectorAction::ToggleProbe => {
+                let on = self.probe.toggle();
+                self.cmd.show_toast(
+                    if on {
+                        "pixel probe: on (hover canvas · click to pin)"
+                    } else {
+                        "pixel probe: off"
+                    },
+                    false,
+                );
+                self.sync_cursor_hint();
+                play.wake();
+                Some(StudioEffect::Redraw {
+                    stop_audio: false,
+                    refresh_stage: false,
+                })
+            }
+            InspectorAction::UnlockProbe => {
+                if self.probe.unlock() {
+                    self.cmd.show_toast("probe unpinned (live hover)", false);
+                }
+                play.wake();
+                Some(StudioEffect::Redraw {
+                    stop_audio: false,
+                    refresh_stage: false,
+                })
+            }
             InspectorAction::CancelAgent => {
                 Some(self.cancel_active_agent_work(None, false, session, play))
             }

@@ -12,5 +12,6 @@ pub mod dispatch;
 pub mod graph_canvas;
 pub mod host;
 pub mod inspector;
+pub mod probe;
 pub mod stage;
 pub mod theme;

@@ -331,7 +331,340 @@ impl Inspector {
                 left_cols.saturating_sub(2),
                 if fr.let_go > 0 { pal.err } else { pal.muted },
             );
-            y += card1_h + 5 * s;
+            y += card1_h + 3 * s;
+
+            // Reserve guaranteed vertical room so GPU hotspots never disappear on
+            // compact bottom drawers (e.g., 1280x720@2x Retina = ~95 logical px body).
+            let hotspot_reserve = if st.busiest_nodes.is_empty() {
+                0
+            } else {
+                26 * s
+            };
+
+            // 1b. Live Frame-Time Oscilloscope Waveform (96-frame zero-alloc ring).
+            let wave_h = if !self.frame_wave.is_empty() {
+                if avail_h >= 150 * s { 28 * s } else { 20 * s }
+            } else {
+                22 * s
+            };
+            let show_wave = !self.frame_wave.is_empty()
+                && y + wave_h + 18 * s + hotspot_reserve <= body_bottom
+                || (self.frame_wave.is_empty()
+                    && y + wave_h + 20 * s + hotspot_reserve <= body_bottom);
+            if show_wave {
+                blend_rect_argb(
+                    panel,
+                    left_x,
+                    y,
+                    left_w,
+                    wave_h,
+                    crate::theme::scale_alpha(pal.card_bg, 2, 5),
+                );
+                let w_inner_x = left_x + 6 * s;
+                let w_inner_w = left_w.saturating_sub(12 * s);
+                if let Some(ws) = self.frame_wave.stats() {
+                    let stat_txt = format!(
+                        "avg {:.1} · p95 {:.1} · max {:.1}ms",
+                        ws.avg, ws.p95, ws.max
+                    );
+                    let st_w = stat_txt.len() as u32 * char_w;
+                    let st_x = (left_x + left_w.saturating_sub(6 * s)).saturating_sub(st_w);
+                    hud::draw_text_argb(
+                        panel,
+                        &stat_txt,
+                        st_x,
+                        y + 2 * s,
+                        s,
+                        stat_txt.len(),
+                        pal.muted,
+                    );
+                    let lbl_cols =
+                        (st_x.saturating_sub(w_inner_x + 4 * s) / char_w).max(4) as usize;
+                    hud::draw_text_argb(
+                        panel,
+                        "frame wave",
+                        w_inner_x,
+                        y + 2 * s,
+                        s,
+                        lbl_cols,
+                        pal.secondary,
+                    );
+
+                    let plot_y = y + 10 * s;
+                    let plot_h = wave_h.saturating_sub(12 * s).max(5 * s);
+                    let ceil_ms = (ws.max * 1.15).max(20.0);
+                    // 16.67ms (60Hz) and 8.33ms (120Hz) reference hairlines.
+                    for &(ref_ms, ref_col) in &[
+                        (16.67f32, crate::theme::scale_alpha(pal.node_output, 2, 7)),
+                        (8.33f32, crate::theme::scale_alpha(pal.ok, 2, 7)),
+                    ] {
+                        if ref_ms < ceil_ms {
+                            let gy = plot_y + plot_h
+                                - (((ref_ms / ceil_ms) * plot_h as f32).round() as u32)
+                                    .clamp(1, plot_h);
+                            let step = (4 * s).max(2);
+                            let mut gx = w_inner_x;
+                            while gx + s < w_inner_x + w_inner_w {
+                                blend_rect_argb(
+                                    panel,
+                                    gx,
+                                    gy,
+                                    (2 * s).min(w_inner_x + w_inner_w - gx),
+                                    1,
+                                    ref_col,
+                                );
+                                gx += step;
+                            }
+                        }
+                    }
+
+                    let count = self.frame_wave.len();
+                    let bar_step =
+                        (w_inner_w as f32 / crate::probe::FRAME_WAVE_CAP as f32).max(1.0);
+                    let bar_w = (bar_step.floor() as u32).max(1);
+                    let offset_slots = crate::probe::FRAME_WAVE_CAP.saturating_sub(count);
+                    for i in 0..count {
+                        let ms = self.frame_wave.get(i);
+                        let bx =
+                            w_inner_x + (((offset_slots + i) as f32) * bar_step).floor() as u32;
+                        if bx >= w_inner_x + w_inner_w {
+                            break;
+                        }
+                        let bw = bar_w.min(w_inner_x + w_inner_w - bx);
+                        let bh = (((ms / ceil_ms).clamp(0.0, 1.0)) * plot_h as f32)
+                            .ceil()
+                            .max(1.0) as u32;
+                        let by = plot_y + plot_h.saturating_sub(bh);
+                        let base_col = if ms <= 8.35 {
+                            pal.ok
+                        } else if ms <= 16.70 {
+                            pal.accent
+                        } else if ms <= 33.40 {
+                            pal.node_output
+                        } else {
+                            pal.err
+                        };
+                        blend_rect_argb(
+                            panel,
+                            bx,
+                            by,
+                            bw,
+                            bh,
+                            crate::theme::scale_alpha(base_col, 5, 11),
+                        );
+                        blend_rect_argb(
+                            panel,
+                            bx,
+                            by,
+                            bw,
+                            s.min(bh),
+                            crate::theme::scale_alpha(base_col, 9, 10),
+                        );
+                    }
+                } else {
+                    hud::draw_text_argb(
+                        panel,
+                        "frame wave · waiting for evaluated frames...",
+                        w_inner_x,
+                        y + 7 * s,
+                        s,
+                        left_cols.saturating_sub(2),
+                        pal.muted,
+                    );
+                }
+                y += wave_h + 3 * s;
+            }
+
+            // 1c. Live Pixel / Field Probe Card (zero GPU readbacks while off).
+            let has_sample = info.probe_active && info.probe_sample.is_some();
+            let probe_h = if has_sample { 38 * s } else { 15 * s };
+            if y + probe_h + hotspot_reserve <= body_bottom || info.probe_active {
+                blend_rect_argb(
+                    panel,
+                    left_x,
+                    y,
+                    left_w,
+                    probe_h,
+                    crate::theme::scale_alpha(
+                        if info.probe_active {
+                            pal.row_sel_bg
+                        } else {
+                            pal.card_bg
+                        },
+                        2,
+                        5,
+                    ),
+                );
+                if info.probe_active {
+                    draw_tapered_v(panel, left_x, y, 2 * s, probe_h, pal.accent);
+                }
+                let p_pad = left_x + 6 * s;
+                let mut btn_right = left_x + left_w.saturating_sub(4 * s);
+                let btn_y = y + 2 * s;
+                let btn_h = 11 * s;
+
+                let toggle_lbl = if info.probe_active { "on" } else { "probe" };
+                let toggle_w = (toggle_lbl.len() as u32 * cell_w + 17) * s;
+                btn_right = btn_right.saturating_sub(toggle_w);
+                self.draw_icon_label_button(
+                    panel,
+                    ox,
+                    oy,
+                    btn_right,
+                    btn_y,
+                    toggle_w,
+                    btn_h,
+                    StudioIcon::ToolEyedrop,
+                    Some(toggle_lbl),
+                    s,
+                    info.probe_active,
+                    HitTarget::ToggleProbe,
+                );
+
+                if let Some(sample) = info.probe_sample.as_ref().filter(|_| info.probe_active) {
+                    let v4_w = (2 * cell_w + 17) * s;
+                    btn_right = btn_right.saturating_sub(v4_w + 3 * s);
+                    self.draw_icon_label_button(
+                        panel,
+                        ox,
+                        oy,
+                        btn_right,
+                        btn_y,
+                        v4_w,
+                        btn_h,
+                        StudioIcon::Copy,
+                        Some("v4"),
+                        s,
+                        false,
+                        HitTarget::CopyProbeVec4(sample.format_vec4()),
+                    );
+                    let hex_w = (3 * cell_w + 17) * s;
+                    btn_right = btn_right.saturating_sub(hex_w + 3 * s);
+                    self.draw_icon_label_button(
+                        panel,
+                        ox,
+                        oy,
+                        btn_right,
+                        btn_y,
+                        hex_w,
+                        btn_h,
+                        StudioIcon::Copy,
+                        Some("hex"),
+                        s,
+                        false,
+                        HitTarget::CopyProbeHex(sample.hex_rgb()),
+                    );
+                    if info.probe_locked {
+                        let unpin_w = (5 * cell_w + 17) * s;
+                        btn_right = btn_right.saturating_sub(unpin_w + 3 * s);
+                        self.draw_icon_label_button(
+                            panel,
+                            ox,
+                            oy,
+                            btn_right,
+                            btn_y,
+                            unpin_w,
+                            btn_h,
+                            StudioIcon::Reset,
+                            Some("unpin"),
+                            s,
+                            true,
+                            HitTarget::UnlockProbe,
+                        );
+                    }
+                }
+
+                draw_icon(
+                    panel,
+                    p_pad,
+                    y + 4 * s,
+                    s,
+                    if info.probe_active {
+                        pal.accent
+                    } else {
+                        pal.secondary
+                    },
+                    StudioIcon::ToolEyedrop,
+                );
+                let title_str = if info.probe_locked {
+                    "pixel probe · pinned"
+                } else if info.probe_active {
+                    "pixel probe · hover canvas"
+                } else {
+                    "pixel probe · Alt+I"
+                };
+                let title_cols =
+                    (btn_right.saturating_sub(p_pad + 13 * s) / char_w).max(4) as usize;
+                hud::draw_text_argb(
+                    panel,
+                    title_str,
+                    p_pad + 10 * s,
+                    y + 3 * s,
+                    s,
+                    title_cols,
+                    if info.probe_active {
+                        pal.accent
+                    } else {
+                        pal.muted
+                    },
+                );
+
+                if let Some(sample) = info.probe_sample.as_ref().filter(|_| info.probe_active) {
+                    let sw = 16 * s;
+                    let sy = y + 17 * s;
+                    hud::fill_rect_argb(panel, p_pad, sy, sw, sw, sample.swatch_argb());
+                    hud::stroke_rect_argb(
+                        panel,
+                        p_pad,
+                        sy,
+                        sw,
+                        sw,
+                        1,
+                        crate::theme::scale_alpha(pal.ivory, 2, 5),
+                    );
+                    let tx = p_pad + sw + 6 * s;
+                    let t_cols = (left_x + left_w.saturating_sub(5 * s))
+                        .saturating_sub(tx)
+                        .checked_div(char_w)
+                        .unwrap_or(6)
+                        .max(6) as usize;
+                    let (u, v) = sample.uv();
+                    let badge = if sample.has_non_finite() {
+                        " NaN!"
+                    } else if sample.is_hdr() {
+                        " HDR"
+                    } else {
+                        ""
+                    };
+                    let l1 = format!(
+                        "({},{}) uv({:.3},{:.3}) {} Y{:.3}{badge}",
+                        sample.px,
+                        sample.py,
+                        u,
+                        v,
+                        sample.hex_rgb(),
+                        sample.luminance()
+                    );
+                    let l2 = format!(
+                        "R{:.4} G{:.4} B{:.4} A{:.3} · {}",
+                        sample.rgba[0],
+                        sample.rgba[1],
+                        sample.rgba[2],
+                        sample.rgba[3],
+                        sample.source
+                    );
+                    hud::draw_text_argb(panel, &l1, tx, sy, s, t_cols, pal.ivory);
+                    let l2_col = if sample.has_non_finite() {
+                        pal.err
+                    } else if sample.is_hdr() {
+                        pal.node_output
+                    } else {
+                        pal.text
+                    };
+                    hud::draw_text_argb(panel, &l2, tx, sy + 10 * s, s, t_cols, l2_col);
+                }
+                y += probe_h + 4 * s;
+            }
 
             // 2. GPU Node Hotspots (visual accent heat bars).
             draw_icon(panel, left_x, y, s, pal.accent, StudioIcon::Bolt);

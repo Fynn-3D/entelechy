@@ -45,11 +45,17 @@ impl<H: WindowHooks> WindowRunner<H> {
         let standalone = self.play.is_standalone();
         let backdrop_glided = self.studio.tick_backdrop(standalone);
         let backdrop_changed = backdrop_glided | self.studio.take_backdrop_changed(standalone);
+        let probe_changed = if let Some(output) = self.last_output {
+            self.studio
+                .sample_probe_if_due(standalone, &mut self.session, &self.play, output)
+        } else {
+            false
+        };
         let cmd_changed = self.refresh_cmd_overlay(view);
         let insp_rev_before = self.studio.insp_rev(standalone);
         #[cfg(feature = "studio")]
         let insp_user_changed = if self.studio_active() {
-            self.studio.take_inspector_user_changed() || backdrop_changed
+            self.studio.take_inspector_user_changed() || backdrop_changed || probe_changed
         } else {
             false
         };
@@ -69,7 +75,7 @@ impl<H: WindowHooks> WindowRunner<H> {
                 standalone,
                 &self.session,
                 &self.play,
-                insp_changed || cmd_changed || backdrop_changed,
+                insp_changed || cmd_changed || backdrop_changed || probe_changed,
                 insp_user_changed,
                 self.hooks.is_serving(),
                 audio_active,
@@ -93,6 +99,7 @@ impl<H: WindowHooks> WindowRunner<H> {
                     && (insp_changed
                         || cmd_changed
                         || backdrop_changed
+                        || probe_changed
                         || self.studio.cmd_open(standalone))
                 {
                     if let Some(output) = self.last_output {
@@ -115,6 +122,12 @@ impl<H: WindowHooks> WindowRunner<H> {
                 let elapsed_ms = eval_start.elapsed().as_secs_f32() * 1000.0;
                 self.studio.record_frame_ms(standalone, elapsed_ms);
                 self.last_output = Some(shown.picture);
+                let _ = self.studio.sample_probe_if_due(
+                    standalone,
+                    &mut self.session,
+                    &self.play,
+                    shown.picture,
+                );
                 // Feed or synchronize audio before swapchain presentation so
                 // VSync or display waits never delay the sound ring.
                 self.sync_audio_after_frame(view, shown.sound);

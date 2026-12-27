@@ -579,6 +579,26 @@ impl CommandPalette {
                 };
                 Ok(DispatchResult::Inspector(target))
             }
+            "probe" | "eyedrop" | "pixel" => {
+                let target = match args.first().map(|s| s.trim().to_ascii_lowercase()) {
+                    None => Some("probe:toggle".to_owned()),
+                    Some(ref s) if matches!(s.as_str(), "on" | "1" | "true") => {
+                        Some("probe:on".to_owned())
+                    }
+                    Some(ref s) if matches!(s.as_str(), "off" | "0" | "false" | "clear") => {
+                        Some("probe:off".to_owned())
+                    }
+                    Some(ref s) if matches!(s.as_str(), "unlock" | "unpin") => {
+                        Some("probe:unlock".to_owned())
+                    }
+                    Some(other) => {
+                        return Err(format!(
+                            "`probe` takes `on`, `off`, or `unlock`, not `{other}`"
+                        ));
+                    }
+                };
+                Ok(DispatchResult::Inspector(target))
+            }
             "graph" | "nebula" => {
                 let target = match args.first().map(|s| s.to_ascii_lowercase()) {
                     Some(ref s) if s == "params" || s == "param" => {

@@ -1636,6 +1636,10 @@ impl Inspector {
                 self.bump();
                 InspectorAction::Consumed
             }
+            HitTarget::ToggleProbe => InspectorAction::ToggleProbe,
+            HitTarget::UnlockProbe => InspectorAction::UnlockProbe,
+            HitTarget::CopyProbeHex(hex) => InspectorAction::CopyText(hex),
+            HitTarget::CopyProbeVec4(v4) => InspectorAction::CopyText(v4),
             HitTarget::SelectPreviewNode(node) => InspectorAction::SelectPreviewNode(node),
             HitTarget::StartServe => InspectorAction::StartServe(None),
             HitTarget::CopyMcp => match protocol.attach_command() {
