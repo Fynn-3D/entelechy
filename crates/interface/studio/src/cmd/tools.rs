@@ -517,6 +517,7 @@ pub(super) fn is_zero_arg_command(name: &str) -> bool {
             | "trust"
             | "serve"
             | "stop"
+            | "fullscreen"
             | "help"
             | "quit"
     )
@@ -525,9 +526,8 @@ pub(super) fn is_zero_arg_command(name: &str) -> bool {
 pub(super) fn command_completion(name: &str) -> String {
     match name {
         "ls" | "tree" | "grid" | "live" | "frozen" | "mem" | "pause" | "reset" | "debug"
-        | "hud" | "trust" | "serve" | "stop" | "inspector" | "graph" | "dock" | "help" | "quit" => {
-            name.to_owned()
-        }
+        | "hud" | "trust" | "serve" | "stop" | "inspector" | "graph" | "dock" | "fullscreen"
+        | "help" | "quit" => name.to_owned(),
         _ => format!("{name} "),
     }
 }

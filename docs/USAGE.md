@@ -214,7 +214,9 @@ active remix into a child capsule inheriting its `parent_world_hash`). It takes 
 `--input`, `--output`, `--backend`, `--memory`, `--work`, `--small`,
 `--allow` and `--grant`, and:
 
-- `--scale <n>`, `--window <w>x<h>`: the initial magnification and size.
+- `--scale <n>`, `--window <w>x<h>`, `--fullscreen`: the initial magnification,
+  logical window size, or native borderless fullscreen launch (`F11` /
+  `Alt+Enter` / `:fullscreen` toggles fullscreen at any time).
 - `--no-audio` leaves the sound card closed.
 - `--show-while-building` opens the window before the device has built
   what only shows, drawing it on the processor meanwhile.
@@ -232,13 +234,19 @@ gives `to sound` the sound card plays, and what it gives `to pointer` is
 the system's pointer over the window, pointing with what it gives `to
 pointer_tip`. A gamepad is
 keys too: the D-pad and left stick are the arrows, South Z, East X,
-Start Enter, Select Escape. F12 (or Cmd/Ctrl+`\` or the edge pill)
-toggles the unified, draggable, resizable, 2-pane split-dockable (`bottom`
-by default, plus `left` and `right` sharing the window cleanly without
-occluding the live scene, `float` overlaying freely, and full-window Maximize
-via the header icon, header double-click, or `:dock max`) 4-tab Studio
-Inspector (with 4 theme skins — `soul`, `void`, `anime`, `blender` — switched
-via the header swatch button or `:theme <name>`, plus draggable scrollbars):
+Start Enter, Select Escape. F11 (or Alt+Enter or `:fullscreen`) toggles
+native borderless fullscreen Player while keeping integrated Studio
+docking available. F12 (or Cmd/Ctrl+`\` or the edge pill)
+toggles the unified, draggable, resizable, dockable (`bottom` by default,
+plus `left`, `right`, `float`, and full-window Maximize via the header
+icon, header double-click, or `:dock max`) 4-tab Studio Inspector — by
+default in **integrated Overlay mode** so the Player stays 100%
+full-viewport beneath the translucent docked glass drawer with zero
+letterboxing or viewport resets, and optionally switchable to 2-pane
+**Split mode** via the header blend button, `Ctrl/Cmd+Shift+\`, or
+`:dock split` (with 4 theme skins — `soul`, `void`, `anime`, `blender` —
+switched via the header swatch button or `:theme <name>`, plus draggable
+scrollbars):
 `CAPSULE` (virtual project & signed `.entc` capsule file tree with
 syntax-highlighted code viewer, folding, search, copy, and PQ trust/provenance
 inspection), `GRAPH` (Houdini-style interactive

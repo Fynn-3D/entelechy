@@ -178,6 +178,15 @@ impl CommandPalette {
                 self.bump();
                 CommandOutcome::Inspector(tab)
             }
+            Ok(DispatchResult::ToggleFullscreen(state)) => {
+                self.open = false;
+                self.input.clear();
+                self.cursor = 0;
+                self.output_rows = None;
+                self.feedback = None;
+                self.bump();
+                CommandOutcome::ToggleFullscreen(state)
+            }
             Ok(DispatchResult::Quit) => {
                 self.open = false;
                 self.bump();
@@ -293,6 +302,10 @@ impl CommandPalette {
                 lines: Vec::new(),
                 outcome: CommandOutcome::Inspector(tab),
             },
+            Ok(DispatchResult::ToggleFullscreen(state)) => ConsoleExecution {
+                lines: Vec::new(),
+                outcome: CommandOutcome::ToggleFullscreen(state),
+            },
             Ok(DispatchResult::Quit) => ConsoleExecution {
                 lines: vec![("closing player...".into(), false)],
                 outcome: CommandOutcome::Quit,
@@ -328,6 +341,7 @@ impl CommandPalette {
                     | "pagesize"
                     | "play"
                     | "cancel"
+                    | "fs"
                     | "?"
             )
             && let Ok(st) = session.universe_status()
@@ -474,6 +488,29 @@ impl CommandPalette {
                 let target = args.first().map(|s| s.to_ascii_lowercase());
                 Ok(DispatchResult::Inspector(target))
             }
+            "fullscreen" | "fs" => {
+                let state = match args.first().map(|s| s.trim().to_ascii_lowercase()) {
+                    None => None,
+                    Some(ref s) if matches!(s.as_str(), "toggle") => None,
+                    Some(ref s) if matches!(s.as_str(), "on" | "1" | "true" | "enter") => {
+                        Some(true)
+                    }
+                    Some(ref s)
+                        if matches!(
+                            s.as_str(),
+                            "off" | "0" | "false" | "exit" | "window" | "windowed"
+                        ) =>
+                    {
+                        Some(false)
+                    }
+                    Some(other) => {
+                        return Err(format!(
+                            "`fullscreen` takes `on`, `off`, or no argument, not `{other}`"
+                        ));
+                    }
+                };
+                Ok(DispatchResult::ToggleFullscreen(state))
+            }
             "docs" | "files" | "space" => {
                 let target = args
                     .first()
@@ -522,5 +559,6 @@ pub(super) enum DispatchResult {
     AgentControl(String),
     CancelAgent(Option<String>),
     Inspector(Option<String>),
+    ToggleFullscreen(Option<bool>),
     Quit,
 }

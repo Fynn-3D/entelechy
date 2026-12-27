@@ -13,8 +13,8 @@ use entelechy_stage::{self as play, Placement, Play, View, hud};
 use crate::cmd::{CommandOutcome, CommandPalette};
 use crate::graph_canvas::GraphLayoutMode;
 use crate::inspector::{
-    ConsoleLineKind, GraphPaneMode, Inspector, InspectorAction, InspectorCursor, InspectorDock,
-    InspectorFrameInfo, InspectorMouseButton, InspectorTab, ProtocolStatus,
+    ConsoleLineKind, DockBlend, GraphPaneMode, Inspector, InspectorAction, InspectorCursor,
+    InspectorDock, InspectorFrameInfo, InspectorMouseButton, InspectorTab, ProtocolStatus,
     is_global_console_command,
 };
 use crate::stage::{StageClickOutcome, StageComposer};
@@ -195,6 +195,7 @@ struct InspectorStaticKey {
     open: bool,
     paused: bool,
     resting: bool,
+    fullscreen: bool,
     serving: bool,
     listen_sig: u64,
     ms_tenths: Option<u32>,
@@ -267,6 +268,15 @@ pub struct StudioHost {
     modifiers: (bool, bool, bool, bool),
     pen_drag: Option<(Placement, (u32, u32))>,
     frozen_resize_dims: Option<[f32; 2]>,
+    fullscreen: bool,
+    /// Bitmask (`1 << which`) of mouse buttons pressed inside the live scene
+    /// (outside Studio) and not yet released, ensuring Studio never swallows
+    /// their matching release or steals pointer moves mid-scene-drag.
+    scene_buttons: u8,
+    /// Bitmask (`1 << which`) of mouse buttons pressed inside Studio / Atom Pen
+    /// and not yet released, locking pointer, wheel, and release strictly to
+    /// Studio even if a drag crosses out over the live scene.
+    studio_buttons: u8,
 }
 
 impl Default for StudioHost {
@@ -302,7 +312,59 @@ impl StudioHost {
             modifiers: (false, false, false, false),
             pen_drag: None,
             frozen_resize_dims: None,
+            fullscreen: false,
+            scene_buttons: 0,
+            studio_buttons: 0,
         }
+    }
+
+    /// Whether the host Player window is currently in OS/browser fullscreen mode.
+    #[inline]
+    pub fn is_fullscreen(&self) -> bool {
+        self.fullscreen
+    }
+
+    /// Synchronizes the host Player window's fullscreen state into Studio chrome.
+    #[inline]
+    pub fn set_fullscreen(&mut self, fullscreen: bool) {
+        self.fullscreen = fullscreen;
+    }
+
+    /// Whether any mouse button pressed inside the live scene is still held.
+    #[inline]
+    pub fn has_scene_pointer_capture(&self) -> bool {
+        self.scene_buttons != 0
+    }
+
+    /// Whether any mouse button pressed inside Studio / Atom Pen is still held.
+    #[inline]
+    pub fn has_studio_pointer_capture(&self) -> bool {
+        self.studio_buttons != 0
+    }
+
+    /// Whether either Studio or the live scene currently holds a captured mouse button.
+    #[inline]
+    pub fn has_any_pointer_capture(&self) -> bool {
+        (self.scene_buttons | self.studio_buttons) != 0
+    }
+
+    /// Bitmask (`1 << which`) of currently held Studio-captured mouse buttons.
+    #[inline]
+    pub fn held_studio_buttons(&self) -> u8 {
+        self.studio_buttons
+    }
+
+    /// Returns and clears the bitmask (`1 << which`) of currently held scene-captured mouse buttons.
+    #[inline]
+    pub fn take_scene_buttons(&mut self) -> u8 {
+        std::mem::take(&mut self.scene_buttons)
+    }
+
+    /// Clears both Studio and scene pointer-button capture bitmasks (e.g. on OS pointer lock transitions).
+    #[inline]
+    pub fn clear_pointer_capture(&mut self) {
+        self.scene_buttons = 0;
+        self.studio_buttons = 0;
     }
 
     /// Whether Studio is mounted and not suppressed by standalone/replay mode.
@@ -499,6 +561,8 @@ impl StudioHost {
             self.pen_overlay = None;
             self.pen_drag = None;
             self.frozen_resize_dims = None;
+            self.scene_buttons = 0;
+            self.studio_buttons = 0;
             self.cursor = InspectorCursor::Default;
             play.set_selected_node(None);
             play.set_telemetry_active(session, false);
@@ -518,6 +582,8 @@ impl StudioHost {
         self.pen_overlay = None;
         self.pen_drag = None;
         self.frozen_resize_dims = None;
+        self.scene_buttons = 0;
+        self.studio_buttons = 0;
         self.last_mentions_rev = u64::MAX;
         self.stage.clear();
         self.inspector.on_scene_switch();
@@ -562,6 +628,8 @@ impl StudioHost {
         }
         self.inspector.cancel_drags();
         self.frozen_resize_dims = None;
+        self.scene_buttons = 0;
+        self.studio_buttons = 0;
         self.modifiers = (false, false, false, false);
         self.sync_cursor_hint();
     }
@@ -977,6 +1045,7 @@ impl StudioHost {
                 open: self.inspector.is_open(),
                 paused: play.paused(),
                 resting: play.resting(),
+                fullscreen: self.fullscreen,
                 serving: proto.serving,
                 listen_sig: fnv_opt_str(proto.listen_addr.as_deref()),
                 ms_tenths,
@@ -1079,6 +1148,7 @@ impl StudioHost {
             frame_ms: self.frame_ms,
             paused: play.paused(),
             resting: play.resting(),
+            fullscreen: self.fullscreen,
             protocol: proto,
             stats: play.stats_snapshot(),
             preview_node: play.preview_node().map(ToString::to_string),
@@ -1389,9 +1459,9 @@ impl StudioHost {
         }
     }
 
-    /// Routes pointer movement through Atom Pen / Command Palette / Inspector.
-    /// Returns `Some(action)` if Studio or Atom Pen handled or evaluated the
-    /// event, or `None` when suppressed.
+    /// Routes pointer movement through Atom Pen / Command Palette / Inspector,
+    /// honoring strict per-button capture so neither Studio drags leak into the
+    /// live scene nor live-scene drags get hijacked when crossing over Studio.
     pub fn handle_pointer(
         &mut self,
         x: f32,
@@ -1402,7 +1472,14 @@ impl StudioHost {
     ) -> Option<InspectorAction> {
         self.cursor_pos = (f64::from(x), f64::from(y));
         if suppressed {
+            self.scene_buttons = 0;
+            self.studio_buttons = 0;
             return None;
+        }
+        // If a drag originated in the live scene, keep all pointer motion with
+        // the scene until its buttons are released so Studio never steals focus.
+        if self.scene_buttons != 0 {
+            return Some(InspectorAction::PassThrough);
         }
         if let Some((place, out_size)) = self.pen_drag {
             let [ox, oy] = play::to_output(&place, x, y, out_size.0, out_size.1);
@@ -1431,7 +1508,9 @@ impl StudioHost {
                 return Some(action);
             }
         }
-        if play.pen_active() {
+        // If a drag originated inside Studio (scrollbar, slider, resize edge,
+        // splitter, or button), never leak pointer motion into the scene.
+        if self.studio_buttons != 0 || play.pen_active() {
             return Some(InspectorAction::Consumed);
         }
         Some(InspectorAction::PassThrough)
@@ -1439,7 +1518,8 @@ impl StudioHost {
 
     /// Routes a mouse button press/release through Command Palette, Inspector,
     /// dock-resize freezing, Atom Pen (single-universe & Multiverse tiles), and
-    /// Multiverse Stage tile focus/double-click zoom.
+    /// Multiverse Stage tile focus/double-click zoom, preserving strict
+    /// per-button ownership capture from press through release.
     #[allow(clippy::too_many_arguments)]
     pub fn handle_button(
         &mut self,
@@ -1456,19 +1536,98 @@ impl StudioHost {
         play: &mut Play,
     ) -> StudioButtonResult {
         if suppressed {
+            self.scene_buttons = 0;
+            self.studio_buttons = 0;
             return StudioButtonResult::PassThrough;
         }
+        let bit = 1u8.checked_shl(u32::from(which)).unwrap_or(0);
         let active = self.is_active(suppressed);
-        if active && down && self.cmd.is_open() {
+
+        // 1. Release of a button captured by the live scene MUST always reach
+        //    the scene even if the pointer moved inside the Studio panel.
+        if !down && (self.scene_buttons & bit) != 0 {
+            self.scene_buttons &= !bit;
+            return StudioButtonResult::PassThrough;
+        }
+
+        // 2. Release of a button captured by Studio MUST always finish inside
+        //    Studio and NEVER leak an orphan mouse-up into the scene.
+        if !down && (self.studio_buttons & bit) != 0 {
+            self.studio_buttons &= !bit;
+            if which == 0 && self.pen_drag.take().is_some() {
+                let _ = play.pen_end();
+                return StudioButtonResult::Inspector(InspectorAction::Consumed);
+            }
+            if active && self.pen_drag.is_none() {
+                let btn = match which {
+                    0 => InspectorMouseButton::Left,
+                    2 => InspectorMouseButton::Middle,
+                    _ => InspectorMouseButton::Right,
+                };
+                let action = self.inspector.on_mouse_button(
+                    self.cursor_pos.0,
+                    self.cursor_pos.1,
+                    false,
+                    btn,
+                    session,
+                    proto,
+                );
+                if !self.inspector.is_resizing_dock() {
+                    self.frozen_resize_dims = None;
+                }
+                self.sync_cursor_hint();
+                let final_action = if action == InspectorAction::PassThrough {
+                    InspectorAction::Consumed
+                } else {
+                    action
+                };
+                return StudioButtonResult::Inspector(final_action);
+            }
+            return StudioButtonResult::Inspector(InspectorAction::Consumed);
+        }
+
+        // 3. Secondary press while the live scene already owns a drag stays with the scene.
+        if down && self.scene_buttons != 0 {
+            self.scene_buttons |= bit;
+            return StudioButtonResult::PassThrough;
+        }
+
+        // 4. Secondary press while Studio already owns a drag stays isolated in Studio.
+        if down && self.studio_buttons != 0 {
+            self.studio_buttons |= bit;
+            if active && self.pen_drag.is_none() {
+                let btn = match which {
+                    0 => InspectorMouseButton::Left,
+                    2 => InspectorMouseButton::Middle,
+                    _ => InspectorMouseButton::Right,
+                };
+                let action = self.inspector.on_mouse_button(
+                    self.cursor_pos.0,
+                    self.cursor_pos.1,
+                    true,
+                    btn,
+                    session,
+                    proto,
+                );
+                self.sync_cursor_hint();
+                let final_action = if action == InspectorAction::PassThrough {
+                    InspectorAction::Consumed
+                } else {
+                    action
+                };
+                return StudioButtonResult::Inspector(final_action);
+            }
+            return StudioButtonResult::Inspector(InspectorAction::Consumed);
+        }
+
+        let res = if active && down && self.cmd.is_open() {
             self.cmd.close();
             play.wake();
-            return StudioButtonResult::Inspector(InspectorAction::Consumed);
-        }
-        if !down && which == 0 && self.pen_drag.take().is_some() {
+            StudioButtonResult::Inspector(InspectorAction::Consumed)
+        } else if !down && which == 0 && self.pen_drag.take().is_some() {
             let _ = play.pen_end();
-            return StudioButtonResult::Inspector(InspectorAction::Consumed);
-        }
-        if active && self.pen_drag.is_none() {
+            StudioButtonResult::Inspector(InspectorAction::Consumed)
+        } else if active && self.pen_drag.is_none() {
             let was_resizing = self.inspector.is_resizing_dock();
             let pre_resize_dims = if !was_resizing && down {
                 let vp = self.scene_viewport(suppressed, win_w, win_h, scale_px);
@@ -1502,10 +1661,18 @@ impl StudioHost {
             }
             self.sync_cursor_hint();
             if action != InspectorAction::PassThrough {
-                return StudioButtonResult::Inspector(action);
+                StudioButtonResult::Inspector(action)
+            } else {
+                StudioButtonResult::PassThrough
             }
-        }
-        if play.pen_active() {
+        } else {
+            StudioButtonResult::PassThrough
+        };
+
+        let res = if res != StudioButtonResult::PassThrough {
+            res
+        } else if play.pen_active() {
+            let mut pen_res = StudioButtonResult::Inspector(InspectorAction::Consumed);
             match (which, down) {
                 (0, true) => {
                     let target = if let Some(hit) = self.stage.pen_target_at(
@@ -1538,7 +1705,7 @@ impl StudioHost {
                         self.pen_drag = Some((place, sz));
                         play.pen_begin_at(pt, u);
                         if focus_changed {
-                            return StudioButtonResult::PenFocusedStage;
+                            pen_res = StudioButtonResult::PenFocusedStage;
                         }
                     }
                 }
@@ -1550,9 +1717,8 @@ impl StudioHost {
                 }
                 _ => {}
             }
-            return StudioButtonResult::Inspector(InspectorAction::Consumed);
-        }
-        if down && which == 0 {
+            pen_res
+        } else if down && which == 0 {
             match self.stage.handle_tile_click(
                 self.cursor_pos.0,
                 self.cursor_pos.1,
@@ -1560,19 +1726,28 @@ impl StudioHost {
                 session,
                 play,
             ) {
-                StageClickOutcome::Focused(idx) => {
-                    return StudioButtonResult::StageFocused(idx);
+                StageClickOutcome::Focused(idx) => StudioButtonResult::StageFocused(idx),
+                StageClickOutcome::ToggledZoom(idx) => StudioButtonResult::StageToggledZoom(idx),
+                StageClickOutcome::NotHit | StageClickOutcome::FocusedAlready(_) => {
+                    StudioButtonResult::PassThrough
                 }
-                StageClickOutcome::ToggledZoom(idx) => {
-                    return StudioButtonResult::StageToggledZoom(idx);
-                }
-                StageClickOutcome::NotHit | StageClickOutcome::FocusedAlready(_) => {}
+            }
+        } else {
+            StudioButtonResult::PassThrough
+        };
+
+        if down {
+            if res == StudioButtonResult::PassThrough {
+                self.scene_buttons |= bit;
+            } else {
+                self.studio_buttons |= bit;
             }
         }
-        StudioButtonResult::PassThrough
+        res
     }
 
-    /// Routes mouse wheel scrolling through Command Palette / Inspector / Pen.
+    /// Routes mouse wheel scrolling through Command Palette / Inspector / Pen,
+    /// honoring active pointer button captures.
     pub fn handle_wheel(
         &mut self,
         y: f32,
@@ -1582,6 +1757,12 @@ impl StudioHost {
     ) -> Option<InspectorAction> {
         if suppressed {
             return None;
+        }
+        if self.scene_buttons != 0 {
+            return Some(InspectorAction::PassThrough);
+        }
+        if self.studio_buttons != 0 {
+            return Some(InspectorAction::Consumed);
         }
         if self.is_active(suppressed) {
             if self.cmd.is_open() {
@@ -1658,6 +1839,7 @@ impl StudioHost {
             let next = !self.mounted;
             self.set_mounted(next, session, play);
             if next {
+                self.scene_buttons = 0;
                 play.release_all();
             }
             play.wake();
@@ -1668,11 +1850,32 @@ impl StudioHost {
         let active = self.is_active(suppressed);
 
         if active {
+            // `Ctrl/Cmd+Shift+\`: toggle Overlay (full-viewport Player) vs Split (2-pane) docking.
+            if down && !repeat && shortcut && shift && name == "\\" {
+                let next = self.inspector.toggle_dock_blend();
+                self.cmd.show_toast(
+                    match next {
+                        DockBlend::Overlay => "studio dock: overlay (full-viewport player)",
+                        DockBlend::Split => "studio dock: split (2-pane)",
+                    },
+                    false,
+                );
+                self.scene_buttons = 0;
+                play.release_all();
+                play.wake();
+                return StudioKeyResult::Consumed {
+                    release_pointer: true,
+                };
+            }
+
             // Toggle Studio Inspector drawer (`F12` or `Ctrl/Cmd+\`).
-            if down && !repeat && (name == "F12" || (shortcut && name == "\\")) {
+            if down && !repeat && (name == "F12" || (shortcut && !shift && name == "\\")) {
                 let opening = !self.inspector.is_open();
                 if opening {
+                    self.scene_buttons = 0;
                     play.release_all();
+                } else {
+                    self.studio_buttons = 0;
                 }
                 self.inspector.toggle();
                 play.wake();
@@ -1685,7 +1888,10 @@ impl StudioHost {
             if down && !repeat && name == "F10" {
                 let opening = !self.inspector.is_open();
                 if opening {
+                    self.scene_buttons = 0;
                     play.release_all();
+                } else {
+                    self.studio_buttons = 0;
                 }
                 self.inspector.toggle_tab(InspectorTab::Debug);
                 play.wake();
@@ -1706,7 +1912,10 @@ impl StudioHost {
                 }
                 let opening = !self.inspector.is_open();
                 if opening {
+                    self.scene_buttons = 0;
                     play.release_all();
+                } else {
+                    self.studio_buttons = 0;
                 }
                 self.inspector.toggle_tab(InspectorTab::Session);
                 play.wake();
@@ -1722,6 +1931,7 @@ impl StudioHost {
                 }
                 let opening = !self.inspector.is_open();
                 if opening {
+                    self.scene_buttons = 0;
                     play.release_all();
                 }
                 self.inspector.open_search();
@@ -2069,6 +2279,15 @@ impl StudioHost {
                     .show_toast(format!("theme: {}", theme.label()), false);
             } else if let Some(mode) = GraphLayoutMode::parse(&raw) {
                 self.inspector.set_graph_mode(mode);
+            } else if let Some(blend) = DockBlend::parse(&raw) {
+                self.inspector.set_dock_blend(blend);
+                self.cmd.show_toast(
+                    match blend {
+                        DockBlend::Overlay => "studio dock: overlay (full-viewport player)",
+                        DockBlend::Split => "studio dock: split (2-pane)",
+                    },
+                    false,
+                );
             } else if let Some(dock) = InspectorDock::parse(&raw) {
                 self.inspector.set_dock(dock);
             } else if let Some(tab) = InspectorTab::parse(&raw) {
@@ -2262,6 +2481,7 @@ mod tests {
         src.inspector.set_graph_pane_mode(GraphPaneMode::Kernel);
         src.inspector.open_tab(InspectorTab::Capsule);
         src.inspector.set_dock(InspectorDock::Right);
+        src.inspector.set_dock_blend(DockBlend::Split);
         src.inspector.set_theme(InspectorTheme::Blender);
         src.inspector.set_maximized(true);
         src.inspector.toggle_capsule_tree();
@@ -2272,13 +2492,278 @@ mod tests {
         assert!(dst.inspector.is_open());
         assert!(dst.inspector.is_maximized());
         assert_eq!(dst.inspector.dock(), InspectorDock::Right);
+        assert_eq!(dst.inspector.dock_blend(), DockBlend::Split);
         assert_eq!(dst.inspector.theme(), InspectorTheme::Blender);
         assert_eq!(dst.inspector.active_tab(), InspectorTab::Capsule);
         assert_eq!(dst.inspector.graph_mode(), GraphLayoutMode::Ring);
         assert_eq!(dst.inspector.graph_pane_mode(), GraphPaneMode::Kernel);
         assert!(state.contains("mounted=1"));
+        assert!(state.contains("dock_blend=split"));
         assert!(state.contains("capsule_tree_collapsed=1"));
         assert!(state.contains("graph_mode=ring"));
+    }
+
+    #[test]
+    fn overlay_dock_blend_hotkey_and_fullscreen_commands_route_uniformly() {
+        use crate::dispatch::StudioEffect;
+        use entelechy_session::{Memory, Store};
+        use std::path::Path;
+        use std::sync::Arc;
+
+        let store = Arc::new(Memory::default());
+        store
+            .write(Path::new("scene.esn"), EMPTY_STAGE.as_bytes())
+            .expect("write root scene");
+        let runtime = Session::runtime_for("cpu", Default::default()).expect("cpu runtime");
+        let mut session = Session::open_in(store, Path::new("scene.esn"), None, runtime);
+        let _ = session.sync_settled();
+        let mut play = Play::new(|| 0.0);
+        let mut host = StudioHost::new(true);
+        let proto = ProtocolStatus::default();
+
+        // Default docked Studio uses Overlay blend so Player stays 100% full-viewport.
+        host.inspector.open_tab(InspectorTab::Graph);
+        assert_eq!(host.inspector.dock_blend(), DockBlend::Overlay);
+        assert_eq!(
+            host.scene_viewport(false, 1920, 1080, 1),
+            Placement {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            }
+        );
+
+        // Ctrl+Shift+\ toggles Overlay -> Split -> Overlay.
+        let res_split = host.handle_key_ext(
+            "\\",
+            None,
+            true,
+            false,
+            true,
+            true,
+            false,
+            false,
+            None,
+            false,
+            &mut session,
+            &mut play,
+        );
+        assert!(matches!(
+            res_split,
+            StudioKeyResult::Consumed {
+                release_pointer: true
+            }
+        ));
+        assert_eq!(host.inspector.dock_blend(), DockBlend::Split);
+        assert!(host.scene_viewport(false, 1920, 1080, 1).height < 1080);
+
+        // `:dock overlay` switches cleanly back to integrated full-viewport overlay.
+        let outcome = host.submit_console_command(":dock overlay", &mut session, &mut play);
+        let _ = host.dispatch_command_outcome(outcome, true, &mut session, &mut play, &proto);
+        assert_eq!(host.inspector.dock_blend(), DockBlend::Overlay);
+        assert_eq!(
+            host.scene_viewport(false, 1920, 1080, 1),
+            Placement {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            }
+        );
+
+        // `:fullscreen`, `:fullscreen on`, `:fullscreen off` emit SetFullscreen effects.
+        let out_toggle = host.submit_console_command(":fullscreen", &mut session, &mut play);
+        assert_eq!(
+            host.dispatch_command_outcome(out_toggle, true, &mut session, &mut play, &proto),
+            StudioEffect::SetFullscreen {
+                fullscreen: None,
+                from_console: true,
+            }
+        );
+        let out_on = host.submit_console_command(":fullscreen on", &mut session, &mut play);
+        assert_eq!(
+            host.dispatch_command_outcome(out_on, true, &mut session, &mut play, &proto),
+            StudioEffect::SetFullscreen {
+                fullscreen: Some(true),
+                from_console: true,
+            }
+        );
+        let out_off = host.submit_console_command(":fs off", &mut session, &mut play);
+        assert_eq!(
+            host.dispatch_command_outcome(out_off, true, &mut session, &mut play, &proto),
+            StudioEffect::SetFullscreen {
+                fullscreen: Some(false),
+                from_console: true,
+            }
+        );
+        assert_eq!(
+            host.dispatch_inspector_action(
+                InspectorAction::ToggleFullscreen,
+                &mut session,
+                &mut play,
+                &proto,
+            ),
+            Some(StudioEffect::SetFullscreen {
+                fullscreen: None,
+                from_console: false,
+            })
+        );
+    }
+
+    #[test]
+    fn pointer_capture_isolates_studio_drags_and_never_swallows_scene_releases() {
+        use entelechy_session::{Memory, Store};
+        use std::path::Path;
+        use std::sync::Arc;
+
+        let store = Arc::new(Memory::default());
+        store
+            .write(Path::new("scene.esn"), EMPTY_STAGE.as_bytes())
+            .expect("write root scene");
+        let runtime = Session::runtime_for("cpu", Default::default()).expect("cpu runtime");
+        let mut session = Session::open_in(store, Path::new("scene.esn"), None, runtime);
+        let _ = session.sync_settled();
+        let mut play = Play::new(|| 0.0);
+        let mut host = StudioHost::new(true);
+        let proto = ProtocolStatus::default();
+        host.inspector.open_tab(InspectorTab::Graph);
+        host.inspector.set_dock(InspectorDock::Bottom);
+        host.refresh_inspector_overlay(
+            &mut session,
+            &mut play,
+            proto.clone(),
+            "cpu",
+            false,
+            1280,
+            720,
+            1,
+            0.0,
+        );
+
+        // 1. Drag started on Studio bottom dock (y = 600 inside drawer) moved far
+        //    outside into the live scene (y = 40) must NEVER leak pointer/wheel/button
+        //    or orphan mouse-up into the scene.
+        let _ = host.handle_pointer(400.0, 600.0, false, &mut session, &mut play);
+        let down_studio = host.handle_button(
+            0,
+            true,
+            false,
+            1280,
+            720,
+            1,
+            (1280, 720),
+            0.1,
+            &proto,
+            &mut session,
+            &mut play,
+        );
+        assert!(matches!(down_studio, StudioButtonResult::Inspector(_)));
+        assert!(host.has_studio_pointer_capture());
+        assert!(!host.has_scene_pointer_capture());
+
+        let move_outside = host.handle_pointer(400.0, 40.0, false, &mut session, &mut play);
+        assert_ne!(
+            move_outside,
+            Some(InspectorAction::PassThrough),
+            "dragging a Studio control outside bounds must never leak pointer moves into scene"
+        );
+        let wheel_outside = host.handle_wheel(1.0, false, &mut session, &play);
+        assert_eq!(wheel_outside, Some(InspectorAction::Consumed));
+        let secondary_outside = host.handle_button(
+            1,
+            true,
+            false,
+            1280,
+            720,
+            1,
+            (1280, 720),
+            0.15,
+            &proto,
+            &mut session,
+            &mut play,
+        );
+        assert!(matches!(
+            secondary_outside,
+            StudioButtonResult::Inspector(_)
+        ));
+        let _ = host.handle_button(
+            1,
+            false,
+            false,
+            1280,
+            720,
+            1,
+            (1280, 720),
+            0.16,
+            &proto,
+            &mut session,
+            &mut play,
+        );
+        let up_outside = host.handle_button(
+            0,
+            false,
+            false,
+            1280,
+            720,
+            1,
+            (1280, 720),
+            0.2,
+            &proto,
+            &mut session,
+            &mut play,
+        );
+        assert!(
+            matches!(up_outside, StudioButtonResult::Inspector(_)),
+            "releasing a Studio drag outside bounds must never leak an orphan release to scene"
+        );
+        assert!(!host.has_any_pointer_capture());
+
+        // 2. Drag started in the live scene (y = 80 outside drawer) crossed into
+        //    Studio (y = 600) and released inside Studio must keep pointer motion
+        //    and deliver the matching release cleanly to the scene (zero stuck drags).
+        let _ = host.handle_pointer(400.0, 80.0, false, &mut session, &mut play);
+        let down_scene = host.handle_button(
+            0,
+            true,
+            false,
+            1280,
+            720,
+            1,
+            (1280, 720),
+            0.3,
+            &proto,
+            &mut session,
+            &mut play,
+        );
+        assert_eq!(down_scene, StudioButtonResult::PassThrough);
+        assert!(host.has_scene_pointer_capture());
+
+        let move_into_studio = host.handle_pointer(400.0, 600.0, false, &mut session, &mut play);
+        assert_eq!(
+            move_into_studio,
+            Some(InspectorAction::PassThrough),
+            "scene drag crossing over Studio must stay smooth with the scene"
+        );
+        let up_in_studio = host.handle_button(
+            0,
+            false,
+            false,
+            1280,
+            720,
+            1,
+            (1280, 720),
+            0.4,
+            &proto,
+            &mut session,
+            &mut play,
+        );
+        assert_eq!(
+            up_in_studio,
+            StudioButtonResult::PassThrough,
+            "scene button released inside Studio must pass through so scene button never sticks"
+        );
+        assert!(!host.has_any_pointer_capture());
     }
 
     #[test]

@@ -278,7 +278,8 @@ const char *entelechy_play_studio_cursor(const EntelechySession *session);
 /* Returns and clears pending clipboard text from Studio [copy] buttons (or ""). */
 const char *entelechy_play_studio_take_copy(EntelechySession *session);
 /* Returns and clears a pending host action queued by Studio SESSION commands
- * ("open:<target>", "download:<filename>", "fork-need-packages:<name>", or ""). */
+ * ("open:<target>", "download:<filename>", "fork-need-packages:<name>",
+ * "fullscreen:<toggle|on|off>", or ""). */
 const char *entelechy_play_studio_take_action(EntelechySession *session);
 /* Returns and clears verified `.entc` capsule bytes queued by `:capsule` for
  * browser download, writing the byte length into `*out_len` (NULL when empty). */
@@ -290,6 +291,8 @@ int entelechy_play_studio_fork_with_files(EntelechySession *session, const char 
 /* Sets or clears the live MCP bridge listen address shown in Studio SESSION
  * (e.g. "127.0.0.1:7788" when bridged by serve.mjs --mcp, or NULL when offline). */
 void entelechy_play_studio_set_bridge(EntelechySession *session, const char *listen_addr);
+/* Synchronizes the host fullscreen state (1 fullscreen, 0 windowed) into Studio chrome. */
+void entelechy_play_studio_set_fullscreen(EntelechySession *session, int fullscreen);
 /* Serializes the active Studio workspace layout so hosts recreating sessions on
  * drag-and-drop preserve dock/size/theme/tab/splits identically to Native Player. */
 const char *entelechy_play_studio_save_layout(EntelechySession *session);

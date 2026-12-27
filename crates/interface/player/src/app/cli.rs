@@ -12,7 +12,7 @@ usage:
               [--output <name>=<path>]... [--param <name>=<literal>]... [--scale <n>]
               [--folder <name,...> [--folder-allow <file.write,file.delete>]]
               [--replay <file.replay>] [--show-while-building]
-              [--window <w>x<h>] [--backend gpu|cpu|jit|best] [--memory <MB>] [--work <M>]
+              [--window <w>x<h>] [--fullscreen] [--backend gpu|cpu|jit|best] [--memory <MB>] [--work <M>]
               [--allow file.read|file.write|file.delete=<dir>]...
               [--allow clipboard.read|clipboard.write]... [--grant <capability,...>]
       Open a window showing the scene output once its Kernels have first
@@ -23,9 +23,12 @@ usage:
       or press Cmd/Ctrl+1..9 to route keyboard/pointer/gamepad/audio focus,
       Cmd/Ctrl+[/] or PageUp/PageDown to flip stage pages across 32+ worlds,
       double-click or press F2 to toggle grid vs fullscreen, F3 to toggle live
-      vs frozen background tiles, F12 or Cmd/Ctrl+\\ (or the edge pill) to
-      toggle the draggable/dockable 4-tab Studio Inspector (default
-      bottom-docked; 4 skins soul/void/anime/blender via header swatch or
+      vs frozen background tiles, F11 or Alt+Enter to toggle native borderless
+      fullscreen Player, F12 or Cmd/Ctrl+\\ (or the edge pill) to toggle the
+      draggable/dockable 4-tab Studio Inspector (default bottom-docked in
+      integrated overlay mode so Player stays 100% full-viewport underneath,
+      toggleable to 2-pane split via Ctrl/Cmd+Shift+\\, header icon, or
+      `:dock split`; 4 skins soul/void/anime/blender via header swatch or
       `:theme`; CAPSULE with live/signed file tree, PQ provenance, & code
       viewer; GRAPH with nebula/ring/flow/seed layouts, middle-mouse pan &
       Houdini contextual node & scene params; DEBUG with FPS, clickable GPU
@@ -99,7 +102,8 @@ usage:
       unmounted (zero pill, zero drawer chrome, zero Studio key capture; press
       Shift+F12 to mount or unmount Studio at any time, and --serve still
       accepts external Studio / AI protocol clients). --studio explicitly mounts
-      Studio on startup (default).
+      Studio on startup (default). --fullscreen launches the window directly in
+      borderless fullscreen (toggle anytime with F11, Alt+Enter, or `:fullscreen`).
       --agent <cmd> (or ENTELECHY_AGENT_CMD) starts a local resident AI worker
       connected to this Player's Creation Protocol listener (`ENTELECHY_LISTEN`)
       so `@agent <message>` prompts in `SESSION` receive live replies while
@@ -116,6 +120,7 @@ pub(crate) struct Options {
     pub(crate) extra_worlds: Vec<ExtraWorld>,
     pub(crate) scale: u32,
     pub(crate) window: Option<(u32, u32)>,
+    pub(crate) fullscreen: bool,
     pub(crate) serve: bool,
     pub(crate) listen: Option<String>,
     pub(crate) agent: Option<String>,
@@ -452,6 +457,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Options, String> {
         extra_worlds: Vec::new(),
         scale: 2,
         window: None,
+        fullscreen: false,
         serve: false,
         listen: None,
         agent: None,
@@ -490,6 +496,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Options, String> {
             }
             "--allow-origin" => options.origins.push(value("--allow-origin")?),
             "--no-audio" => options.no_audio = true,
+            "--fullscreen" => options.fullscreen = true,
             "--minimal" => options.minimal = true,
             "--studio" => options.minimal = false,
             "--show-while-building" => options.show_while_building = true,

@@ -12,6 +12,7 @@ use entelechy_stage::hud;
 use super::code_view::{contains_ci, fnv_bytes, fnv_str, render_code_viewport};
 use super::helpers::fmt_bytes;
 use super::icons::{StudioIcon, draw_icon};
+use super::render::{blend_rect_argb, draw_tapered_h, draw_tapered_v};
 use super::{
     HitTarget, Inspector, InspectorFrameInfo, InspectorTab, Rect, ScrollKind, SplitterKind,
 };
@@ -786,16 +787,26 @@ impl Inspector {
             h,
         };
         let hovered = self.hover_pos.is_some_and(|(hx, hy)| rect.contains(hx, hy));
-        let bg = if hovered { pal.row_sel_bg } else { pal.card_bg };
+        let bg = if hovered {
+            crate::theme::scale_alpha(pal.row_sel_bg, 3, 4)
+        } else {
+            crate::theme::scale_alpha(pal.card_bg, 2, 5)
+        };
         let border = if hovered {
             pal.accent
         } else {
-            pal.border_subtle
+            crate::theme::scale_alpha(pal.muted, 1, 5)
         };
-        hud::fill_rect_argb(panel, x, y, w, h, bg);
-        hud::stroke_rect_argb(panel, x, y, w, h, s, border);
+        blend_rect_argb(panel, x, y, w, h, bg);
         if wide {
-            hud::fill_rect_argb(panel, x + w.saturating_sub(2 * s), y, 2 * s, h, border);
+            draw_tapered_v(
+                panel,
+                x + w.saturating_sub(if hovered { 2 * s } else { s }),
+                y + 2 * s,
+                if hovered { 2 * s } else { s },
+                h.saturating_sub(4 * s),
+                border,
+            );
             let icon_x = x + w.saturating_sub(7 * s) / 2;
             let glyph_x = x + w.saturating_sub(char_w) / 2;
             let ink = if hovered { pal.accent } else { pal.ivory };
@@ -836,7 +847,14 @@ impl Inspector {
                 draw_icon(panel, icon_x, cy, s, ink, StudioIcon::ChevronRight);
             }
         } else {
-            hud::fill_rect_argb(panel, x, y + h.saturating_sub(2 * s), w, 2 * s, border);
+            draw_tapered_h(
+                panel,
+                x + 2 * s,
+                y + h.saturating_sub(if hovered { 2 * s } else { s }),
+                w.saturating_sub(4 * s),
+                if hovered { 2 * s } else { s },
+                border,
+            );
             let ink = if hovered { pal.accent } else { pal.ivory };
             let iy = y + h.saturating_sub(7 * s) / 2;
             draw_icon(panel, x + 5 * s, iy, s, ink, StudioIcon::TabCapsule);
@@ -1043,8 +1061,22 @@ impl Inspector {
                 _ => ("MEM", StudioIcon::TabCapsule, pal.muted),
             };
             let badge_w = (mode_badge.0.len() as u32 * cell_w + 15) * s;
-            hud::fill_rect_argb(panel, tree_x, tree_y, badge_w, hdr_h, pal.btn_bg);
-            hud::stroke_rect_argb(panel, tree_x, tree_y, badge_w, hdr_h, s, mode_badge.2);
+            blend_rect_argb(
+                panel,
+                tree_x,
+                tree_y,
+                badge_w,
+                hdr_h,
+                crate::theme::scale_alpha(pal.btn_bg, 1, 2),
+            );
+            draw_tapered_h(
+                panel,
+                tree_x + s,
+                tree_y + hdr_h.saturating_sub(s),
+                badge_w.saturating_sub(2 * s),
+                s,
+                mode_badge.2,
+            );
             draw_icon(
                 panel,
                 tree_x + 3 * s,
@@ -1148,13 +1180,13 @@ impl Inspector {
                                 .hover_pos
                                 .is_some_and(|(hx, hy)| hrect.contains(hx, hy));
                             if hovered {
-                                hud::fill_rect_argb(
+                                blend_rect_argb(
                                     panel,
                                     tree_x,
                                     ry,
                                     row_w,
                                     row_h.saturating_sub(s),
-                                    pal.row_hover_bg,
+                                    crate::theme::scale_alpha(pal.row_hover_bg, 3, 4),
                                 );
                             }
                             let col = if is_folded || hovered {
@@ -1212,22 +1244,15 @@ impl Inspector {
                             let hovered =
                                 self.hover_pos.is_some_and(|(hx, hy)| rect.contains(hx, hy));
                             let bg = if is_sel {
-                                pal.row_sel_bg
+                                crate::theme::scale_alpha(pal.row_sel_bg, 5, 6)
                             } else if hovered {
-                                pal.row_hover_bg
+                                crate::theme::scale_alpha(pal.row_hover_bg, 3, 4)
                             } else {
-                                pal.card_bg
+                                crate::theme::scale_alpha(pal.card_bg, 1, 3)
                             };
-                            hud::fill_rect_argb(
-                                panel,
-                                tree_x,
-                                ry,
-                                row_w,
-                                row_h.saturating_sub(s),
-                                bg,
-                            );
+                            blend_rect_argb(panel, tree_x, ry, row_w, row_h.saturating_sub(s), bg);
                             if is_sel {
-                                hud::fill_rect_argb(
+                                draw_tapered_v(
                                     panel,
                                     tree_x,
                                     ry,

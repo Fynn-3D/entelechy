@@ -8,6 +8,7 @@ use entelechy_stage::hud;
 
 use crate::graph_canvas::GraphLayoutMode;
 
+use super::render::{blend_rect_argb, draw_tapered_h};
 use super::{HitTarget, Inspector, InspectorTab, Rect};
 
 /// Geometric pixel icon rendered across Studio tabs, toolbars, file trees, and status badges.
@@ -26,6 +27,8 @@ pub(super) enum StudioIcon {
     ChevronRight,
     ChevronDown,
     ChevronUp,
+    Fullscreen,
+    ExitFullscreen,
     // Graph layout modes (4 icons)
     LayoutNebula,
     LayoutRing,
@@ -279,6 +282,28 @@ pub(super) fn draw_icon(
             px(panel, 3, 2, 1, 1);
             px(panel, 4, 3, 1, 1);
             px(panel, 5, 4, 1, 1);
+        }
+        StudioIcon::Fullscreen => {
+            // Four outward corner brackets (enter borderless fullscreen Player).
+            px(panel, 0, 0, 3, 1);
+            px(panel, 0, 1, 1, 2);
+            px(panel, 4, 0, 3, 1);
+            px(panel, 6, 1, 1, 2);
+            px(panel, 0, 4, 1, 2);
+            px(panel, 0, 6, 3, 1);
+            px(panel, 6, 4, 1, 2);
+            px(panel, 4, 6, 3, 1);
+        }
+        StudioIcon::ExitFullscreen => {
+            // Four inward corner brackets (restore windowed Player).
+            px(panel, 2, 0, 1, 3);
+            px(panel, 0, 2, 2, 1);
+            px(panel, 4, 0, 1, 3);
+            px(panel, 5, 2, 2, 1);
+            px(panel, 0, 4, 3, 1);
+            px(panel, 2, 5, 1, 2);
+            px(panel, 4, 4, 3, 1);
+            px(panel, 4, 5, 1, 2);
         }
         StudioIcon::LayoutNebula => {
             // Central diamond star + spiral-arm constellation stars.
@@ -716,19 +741,14 @@ impl Inspector {
         let hovered = self.hover_pos.is_some_and(|(hx, hy)| rect.contains(hx, hy));
         let bg = if accent {
             if hovered {
-                pal.row_sel_bg
+                crate::theme::scale_alpha(pal.row_sel_bg, 5, 6)
             } else {
-                pal.btn_accent_bg
+                crate::theme::scale_alpha(pal.btn_accent_bg, 2, 3)
             }
         } else if hovered {
-            pal.btn_hover_bg
+            crate::theme::scale_alpha(pal.btn_hover_bg, 3, 4)
         } else {
-            pal.btn_bg
-        };
-        let border = if accent || hovered {
-            pal.border_accent
-        } else {
-            pal.border_subtle
+            crate::theme::scale_alpha(pal.btn_bg, 1, 3)
         };
         let ink = if accent {
             pal.accent
@@ -737,8 +757,17 @@ impl Inspector {
         } else {
             pal.muted
         };
-        hud::fill_rect_argb(panel, x, y, w, h, bg);
-        hud::stroke_rect_argb(panel, x, y, w, h, s, border);
+        blend_rect_argb(panel, x, y, w, h, bg);
+        if accent {
+            draw_tapered_h(
+                panel,
+                x,
+                y + h.saturating_sub(s),
+                w,
+                s,
+                crate::theme::scale_alpha(pal.accent, 3, 4),
+            );
+        }
         let ix = x + w.saturating_sub(7 * s) / 2;
         let iy = y + h.saturating_sub(7 * s) / 2;
         draw_icon(panel, ix, iy, s, ink, icon);
@@ -779,19 +808,14 @@ impl Inspector {
         let hovered = self.hover_pos.is_some_and(|(hx, hy)| rect.contains(hx, hy));
         let bg = if accent {
             if hovered {
-                pal.row_sel_bg
+                crate::theme::scale_alpha(pal.row_sel_bg, 5, 6)
             } else {
-                pal.btn_accent_bg
+                crate::theme::scale_alpha(pal.btn_accent_bg, 2, 3)
             }
         } else if hovered {
-            pal.btn_hover_bg
+            crate::theme::scale_alpha(pal.btn_hover_bg, 3, 4)
         } else {
-            pal.btn_bg
-        };
-        let border = if accent || hovered {
-            pal.border_accent
-        } else {
-            pal.border_subtle
+            crate::theme::scale_alpha(pal.btn_bg, 2, 5)
         };
         let ink = if accent {
             pal.accent
@@ -807,8 +831,17 @@ impl Inspector {
         } else {
             pal.muted
         };
-        hud::fill_rect_argb(panel, x, y, w, h, bg);
-        hud::stroke_rect_argb(panel, x, y, w, h, s, border);
+        blend_rect_argb(panel, x, y, w, h, bg);
+        if accent {
+            draw_tapered_h(
+                panel,
+                x,
+                y + h.saturating_sub(s),
+                w,
+                s,
+                crate::theme::scale_alpha(pal.accent, 3, 4),
+            );
+        }
         let text_w = lbl.len() as u32 * cell_w * s;
         let gap = 3 * s;
         let content_w = 7 * s + gap + text_w;

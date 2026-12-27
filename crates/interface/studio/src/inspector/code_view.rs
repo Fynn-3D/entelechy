@@ -13,6 +13,7 @@ use entelechy_stage::hud;
 use crate::theme::{InspectorTheme, ThemePalette};
 
 use super::helpers::wrap_text_cols;
+use super::render::{blend_rect_argb, draw_tapered_v};
 use super::{HitTarget, Inspector, Rect, ScrollKind};
 
 pub(super) fn fnv_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
@@ -593,8 +594,14 @@ pub(super) fn render_code_viewport(
         return CodeViewportStats::default();
     }
 
-    hud::fill_rect_argb(panel, x, y, w, h, pal.card_bg);
-    hud::stroke_rect_argb(panel, x, y, w, h, s, pal.border_subtle);
+    blend_rect_argb(
+        panel,
+        x,
+        y,
+        w,
+        h,
+        crate::theme::scale_alpha(pal.card_bg, 3, 5),
+    );
 
     let pad = 5 * s;
     let sb_reserve = 8 * s;
@@ -643,15 +650,15 @@ pub(super) fn render_code_viewport(
         };
     }
 
-    // Subtle vertical gutter separator line.
+    // Subtle tapered vertical gutter hairline.
     let rule_x = x + pad + gutter_w;
-    hud::fill_rect_argb(
+    draw_tapered_v(
         panel,
         rule_x,
-        y + s,
+        y + 4 * s,
         s,
-        h.saturating_sub(2 * s),
-        pal.divider,
+        h.saturating_sub(8 * s),
+        crate::theme::scale_alpha(pal.muted, 1, 4),
     );
 
     let fold_x = x + pad + (digits as u32) * char_w + 2 * s;

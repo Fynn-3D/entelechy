@@ -8,6 +8,7 @@ use entelechy_stage::hud;
 use super::code_view::contains_ci;
 use super::helpers::{ghost_suffix, short_from, wrap_text_cols};
 use super::icons::{StudioIcon, draw_icon};
+use super::render::{blend_rect_argb, draw_tapered_h, draw_tapered_v};
 use super::{
     ConsoleLineKind, HitTarget, Inspector, InspectorFrameInfo, Rect, ScrollKind, SplitterKind,
     StreamEntry,
@@ -451,15 +452,13 @@ impl Inspector {
         let visible_rows = (stream_h.saturating_sub(4 * s) / row_h).max(1) as usize;
         self.layout.visible_cmd_lines = visible_rows;
 
-        hud::fill_rect_argb(panel, stream_x, stream_y, stream_w, stream_h, pal.card_bg);
-        hud::stroke_rect_argb(
+        blend_rect_argb(
             panel,
             stream_x,
             stream_y,
             stream_w,
             stream_h,
-            s,
-            pal.border_subtle,
+            crate::theme::scale_alpha(pal.card_bg, 1, 3),
         );
 
         enum VisualStreamRow {
@@ -604,13 +603,13 @@ impl Inspector {
                     first_line,
                 } => {
                     if *kind == ConsoleLineKind::Prompt && *first_line {
-                        hud::fill_rect_argb(
+                        draw_tapered_v(
                             panel,
                             stream_x + s,
                             y,
                             2 * s,
                             row_h.saturating_sub(s),
-                            pal.border_subtle,
+                            crate::theme::scale_alpha(pal.muted, 1, 2),
                         );
                         hud::draw_text_argb(
                             panel,
@@ -677,18 +676,18 @@ impl Inspector {
                             | "pause"
                     );
                     let bg = if is_sel {
-                        pal.row_sel_bg
+                        crate::theme::scale_alpha(pal.row_sel_bg, 5, 6)
                     } else if hovered {
-                        pal.row_hover_bg
+                        crate::theme::scale_alpha(pal.row_hover_bg, 3, 4)
                     } else if !ev.ok {
-                        pal.err_bg
+                        crate::theme::scale_alpha(pal.err_bg, 3, 4)
                     } else if is_mutation {
-                        pal.header_bg
+                        crate::theme::scale_alpha(pal.header_bg, 1, 2)
                     } else {
-                        pal.card_bg
+                        crate::theme::scale_alpha(pal.card_bg, 1, 4)
                     };
-                    hud::fill_rect_argb(panel, stream_x + s, y, row_w, row_h.saturating_sub(s), bg);
-                    hud::fill_rect_argb(
+                    blend_rect_argb(panel, stream_x + s, y, row_w, row_h.saturating_sub(s), bg);
+                    draw_tapered_v(
                         panel,
                         stream_x + s,
                         y,
@@ -697,11 +696,11 @@ impl Inspector {
                         if !ev.ok {
                             pal.err
                         } else if is_human {
-                            pal.border_subtle
+                            crate::theme::scale_alpha(pal.muted, 2, 5)
                         } else if is_mutation {
                             pal.ok
                         } else {
-                            pal.border_subtle
+                            crate::theme::scale_alpha(pal.muted, 1, 3)
                         },
                     );
                     let badge_x = stream_x + 5 * s;
@@ -808,25 +807,25 @@ impl Inspector {
                     let is_sel = self.selected_mention == Some(m.id);
                     let hovered = self.hover_pos.is_some_and(|(hx, hy)| rect.contains(hx, hy));
                     let bg = if is_sel {
-                        pal.row_sel_bg
+                        crate::theme::scale_alpha(pal.row_sel_bg, 5, 6)
                     } else if hovered {
-                        pal.row_hover_bg
+                        crate::theme::scale_alpha(pal.row_hover_bg, 3, 4)
                     } else if !is_human {
-                        pal.header_bg
+                        crate::theme::scale_alpha(pal.header_bg, 1, 2)
                     } else {
-                        pal.card_bg
+                        crate::theme::scale_alpha(pal.card_bg, 1, 4)
                     };
                     let stripe = if is_human {
                         match m.status {
                             MentionStatus::Working => pal.accent,
                             MentionStatus::Failed => pal.err,
-                            _ => pal.border_subtle,
+                            _ => crate::theme::scale_alpha(pal.muted, 2, 5),
                         }
                     } else {
                         pal.ok
                     };
-                    hud::fill_rect_argb(panel, stream_x + s, y, row_w, row_h.saturating_sub(s), bg);
-                    hud::fill_rect_argb(
+                    blend_rect_argb(panel, stream_x + s, y, row_w, row_h.saturating_sub(s), bg);
+                    draw_tapered_v(
                         panel,
                         stream_x + s,
                         y,
@@ -1014,8 +1013,22 @@ impl Inspector {
                 unreachable!()
             };
 
-            hud::fill_rect_argb(panel, side_x, dy, side_w, detail_h, pal.header_bg);
-            hud::stroke_rect_argb(panel, side_x, dy, side_w, detail_h, s, border_col);
+            blend_rect_argb(
+                panel,
+                side_x,
+                dy,
+                side_w,
+                detail_h,
+                crate::theme::scale_alpha(pal.header_bg, 3, 5),
+            );
+            draw_tapered_v(
+                panel,
+                side_x,
+                dy + 2 * s,
+                2 * s,
+                detail_h.saturating_sub(4 * s),
+                border_col,
+            );
             let copy_w = 13 * s;
             let copy_x = side_x + side_w.saturating_sub(copy_w + 4 * s);
             self.draw_icon_button(
@@ -1192,19 +1205,29 @@ impl Inspector {
             );
 
             let tray_y = tray_hdr_y + tray_hdr_h;
-            hud::fill_rect_argb(panel, side_x, tray_y, side_w, tray_h, pal.header_bg);
-            hud::stroke_rect_argb(
+            blend_rect_argb(
                 panel,
                 side_x,
                 tray_y,
                 side_w,
                 tray_h,
+                crate::theme::scale_alpha(pal.header_bg, 4, 5),
+            );
+            draw_tapered_h(
+                panel,
+                side_x,
+                tray_y,
+                side_w,
                 s,
-                if is_json {
-                    pal.secondary
-                } else {
-                    pal.border_accent
-                },
+                crate::theme::scale_alpha(
+                    if is_json {
+                        pal.secondary
+                    } else {
+                        pal.border_accent
+                    },
+                    3,
+                    4,
+                ),
             );
 
             let visible_sugs = (tray_h.saturating_sub(4 * s) / sug_row_h).max(1) as usize;
@@ -1395,28 +1418,26 @@ impl Inspector {
                 .is_some_and(|(hx, hy)| banner_rect.contains(hx, hy))
                 && !stop_hovered;
 
-            hud::fill_rect_argb(
+            blend_rect_argb(
                 panel,
                 pad_x,
                 working_y,
                 inner_w,
                 working_h,
                 if banner_hovered {
-                    pal.row_hover_bg
+                    crate::theme::scale_alpha(pal.row_hover_bg, 3, 4)
                 } else {
-                    pal.header_bg
+                    crate::theme::scale_alpha(pal.header_bg, 3, 5)
                 },
             );
-            hud::stroke_rect_argb(
+            draw_tapered_v(
                 panel,
                 pad_x,
-                working_y,
-                inner_w,
-                working_h,
-                s,
-                pal.border_subtle,
+                working_y + s,
+                2 * s,
+                working_h.saturating_sub(2 * s),
+                pal.ok,
             );
-            hud::fill_rect_argb(panel, pad_x, working_y, 2 * s, working_h, pal.ok);
 
             for dot_i in 0..3usize {
                 let lit = phase == dot_i || (phase == 3 && dot_i == 1);
@@ -1432,15 +1453,26 @@ impl Inspector {
             }
 
             let stop_ink = if stop_hovered { pal.ivory } else { pal.err };
-            hud::fill_rect_argb(
+            blend_rect_argb(
                 panel,
                 stop_x,
                 stop_y,
                 stop_w,
                 stop_h,
-                if stop_hovered { pal.err_bg } else { pal.btn_bg },
+                if stop_hovered {
+                    crate::theme::scale_alpha(pal.err_bg, 5, 6)
+                } else {
+                    crate::theme::scale_alpha(pal.btn_bg, 1, 2)
+                },
             );
-            hud::stroke_rect_argb(panel, stop_x, stop_y, stop_w, stop_h, s, pal.err);
+            draw_tapered_h(
+                panel,
+                stop_x,
+                stop_y + stop_h.saturating_sub(s),
+                stop_w,
+                s,
+                crate::theme::scale_alpha(pal.err, 3, 4),
+            );
             let stop_iy = stop_y + stop_h.saturating_sub(7 * s) / 2;
             if stop_w >= 14 * s + 4 * char_w {
                 draw_icon(
@@ -1510,20 +1542,33 @@ impl Inspector {
         } else {
             pal.accent
         };
-        hud::fill_rect_argb(panel, pad_x, input_y, inner_w, input_h, pal.input_bg);
-        hud::stroke_rect_argb(
+        blend_rect_argb(
             panel,
             pad_x,
             input_y,
             inner_w,
             input_h,
-            s,
-            if self.cmd_focused {
-                input_accent
-            } else {
-                pal.border_subtle
-            },
+            crate::theme::scale_alpha(pal.input_bg, 3, 4),
         );
+        if self.cmd_focused {
+            draw_tapered_h(
+                panel,
+                pad_x,
+                input_y + input_h.saturating_sub(s),
+                inner_w,
+                s,
+                input_accent,
+            );
+        } else {
+            draw_tapered_h(
+                panel,
+                pad_x,
+                input_y + input_h.saturating_sub(s),
+                inner_w,
+                s,
+                crate::theme::scale_alpha(pal.muted, 1, 4),
+            );
+        }
         let prompt_y = input_y + 5 * s;
         hud::draw_text_argb(
             panel,
@@ -1569,20 +1614,24 @@ impl Inspector {
                 let chip_x = pad_x + inner_w.saturating_sub(chip_w + 4 * s);
                 let chip_y = input_y + 3 * s;
                 let chip_h = input_h.saturating_sub(6 * s);
-                hud::fill_rect_argb(panel, chip_x, chip_y, chip_w, chip_h, pal.header_bg);
-                hud::stroke_rect_argb(
+                blend_rect_argb(
                     panel,
                     chip_x,
                     chip_y,
                     chip_w,
                     chip_h,
-                    s,
-                    if !info.active_strokes.is_empty() {
-                        pal.accent
-                    } else {
-                        pal.border_subtle
-                    },
+                    crate::theme::scale_alpha(pal.header_bg, 3, 5),
                 );
+                if !info.active_strokes.is_empty() {
+                    draw_tapered_h(
+                        panel,
+                        chip_x,
+                        chip_y + chip_h.saturating_sub(s),
+                        chip_w,
+                        s,
+                        crate::theme::scale_alpha(pal.accent, 3, 4),
+                    );
+                }
                 hud::draw_text_argb(
                     panel,
                     chip,

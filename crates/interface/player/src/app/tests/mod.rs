@@ -23,6 +23,10 @@ fn parses_zero_argument_empty_stage() {
     let options = parse(&[]).expect("zero args parse cleanly");
     assert!(options.session.scene.is_none());
     assert!(options.replay.is_none());
+    assert!(!options.fullscreen);
+
+    let fs_options = parse(&["--fullscreen".to_owned()]).expect("--fullscreen parses cleanly");
+    assert!(fs_options.fullscreen);
 }
 
 #[test]

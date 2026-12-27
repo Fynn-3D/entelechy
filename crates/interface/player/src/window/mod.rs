@@ -24,7 +24,7 @@ use winit::dpi::LogicalSize;
 use winit::event::MouseButton;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::ModifiersState;
-use winit::window::{CursorGrabMode, CursorIcon, CustomCursor, Window};
+use winit::window::{CursorGrabMode, CursorIcon, CustomCursor, Fullscreen, Window};
 
 use crate::audio::Audio;
 use crate::gamepad::Gamepad;
@@ -84,6 +84,8 @@ pub struct WindowConfig {
     /// Whether the optional built-in Studio UI starts mounted (`false` in
     /// standalone `entelechy-runner` and `--minimal` Player launches).
     pub studio_mounted: bool,
+    /// Whether the window launches directly into borderless fullscreen (`--fullscreen`).
+    pub fullscreen: bool,
 }
 
 /// Host callbacks differentiating the developer `entelechy-player` from a
@@ -244,6 +246,7 @@ pub struct WindowRunner<H> {
     pub hooks: H,
     scale: u32,
     requested: Option<(u32, u32)>,
+    fullscreen_requested: bool,
     window: Option<Arc<Window>>,
     #[cfg(feature = "software-blit")]
     surface: Option<softbuffer::Surface<Arc<Window>, Arc<Window>>>,
@@ -265,6 +268,7 @@ pub struct WindowRunner<H> {
     pointer_look: Option<play::PointerLook>,
     pointer_mode: PointerMode,
     cursor: (f64, f64),
+    cursor_in_window: bool,
     held: Option<(f64, f64)>,
     swallowed_button: Option<MouseButton>,
     modifiers: ModifiersState,
@@ -301,12 +305,15 @@ impl<H: WindowHooks> WindowRunner<H> {
             PointerMode::Hold => "hold",
             PointerMode::Lock => "lock",
         });
+        let mut studio = StudioSlot::new(config.studio_mounted);
+        studio.set_fullscreen(config.fullscreen);
         Self {
             session,
             play,
             hooks,
             scale: config.scale,
             requested: config.requested,
+            fullscreen_requested: config.fullscreen,
             window: None,
             #[cfg(feature = "software-blit")]
             surface: None,
@@ -326,11 +333,12 @@ impl<H: WindowHooks> WindowRunner<H> {
             pointer_look: None,
             pointer_mode: config.pointer_mode,
             cursor: (0.0, 0.0),
+            cursor_in_window: true,
             held: None,
             swallowed_button: None,
             modifiers: ModifiersState::empty(),
             composing: false,
-            studio: StudioSlot::new(config.studio_mounted),
+            studio,
             pen_cursor_applied: false,
             last_full_frame_ms: None,
             next_resting_redraw: None,
@@ -467,9 +475,14 @@ impl<H: WindowHooks> WindowRunner<H> {
     }
 
     /// Resizes the window to fit `(width, height) * scale` when no explicit
-    /// `--window` size was requested.
+    /// `--window` size or fullscreen mode was requested.
     pub fn fit_initial_output(&self, width: u32, height: u32) {
-        if self.requested.is_some() || width == 0 || height == 0 {
+        if self.requested.is_some()
+            || self.fullscreen_requested
+            || self.is_fullscreen()
+            || width == 0
+            || height == 0
+        {
             return;
         }
         let wanted = (width * self.scale, height * self.scale);
@@ -478,6 +491,35 @@ impl<H: WindowHooks> WindowRunner<H> {
         {
             let _ = window.request_inner_size(LogicalSize::new(wanted.0, wanted.1));
         }
+    }
+
+    /// Whether the native window is currently in borderless fullscreen mode.
+    pub fn is_fullscreen(&self) -> bool {
+        self.window
+            .as_ref()
+            .map_or(self.fullscreen_requested, |w| w.fullscreen().is_some())
+    }
+
+    /// Enters or exits native borderless fullscreen mode and synchronizes Studio chrome.
+    pub fn set_fullscreen(&mut self, fullscreen: bool) -> bool {
+        self.fullscreen_requested = fullscreen;
+        if let Some(window) = &self.window {
+            let mode = fullscreen.then(|| Fullscreen::Borderless(window.current_monitor()));
+            window.set_fullscreen(mode);
+        }
+        self.studio.set_fullscreen(fullscreen);
+        self.next_resting_redraw = None;
+        self.play.wake();
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+        fullscreen
+    }
+
+    /// Toggles native borderless fullscreen mode (`F11` / `Alt+Enter`) and returns the new state.
+    pub fn toggle_fullscreen(&mut self) -> bool {
+        let next = !self.is_fullscreen();
+        self.set_fullscreen(next)
     }
     #[cfg(feature = "studio")]
     fn sync_inspector_cursor(&mut self) {
@@ -567,10 +609,12 @@ impl<H: WindowHooks> WindowRunner<H> {
                 self.composing = false;
             }
             self.held = Some(self.cursor);
+            self.studio.clear_pointer_capture();
         }
     }
 
     fn let_go(&mut self) {
+        self.studio.clear_pointer_capture();
         let (Some(at), Some(window)) = (self.held.take(), &self.window) else {
             return;
         };

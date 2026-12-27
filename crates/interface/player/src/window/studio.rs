@@ -72,6 +72,43 @@ impl StudioSlot {
     }
 
     #[inline]
+    pub(super) fn set_fullscreen(&mut self, fullscreen: bool) {
+        #[cfg(feature = "studio")]
+        {
+            self.host.set_fullscreen(fullscreen);
+        }
+        #[cfg(not(feature = "studio"))]
+        {
+            let _ = fullscreen;
+        }
+    }
+
+    #[inline]
+    pub(super) fn wants_text_input(&self, standalone: bool) -> bool {
+        #[cfg(feature = "studio")]
+        {
+            self.host.wants_text_input(standalone)
+        }
+        #[cfg(not(feature = "studio"))]
+        {
+            let _ = standalone;
+            false
+        }
+    }
+
+    #[inline]
+    pub(super) fn show_toast(&mut self, standalone: bool, msg: &str, err: bool) {
+        #[cfg(feature = "studio")]
+        if self.is_active(standalone) {
+            self.host.cmd.show_toast(msg, err);
+        }
+        #[cfg(not(feature = "studio"))]
+        {
+            let _ = (standalone, msg, err);
+        }
+    }
+
+    #[inline]
     pub(super) fn mark_inspector_uploaded(&mut self) {
         #[cfg(feature = "studio")]
         {
@@ -155,6 +192,14 @@ impl StudioSlot {
         #[cfg(feature = "studio")]
         {
             self.host.on_scene_switch();
+        }
+    }
+
+    #[inline]
+    pub(super) fn clear_pointer_capture(&mut self) {
+        #[cfg(feature = "studio")]
+        {
+            self.host.clear_pointer_capture();
         }
     }
 

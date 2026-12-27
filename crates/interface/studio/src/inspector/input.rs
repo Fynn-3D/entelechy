@@ -966,6 +966,8 @@ impl Inspector {
                 | HitTarget::CopyMcp
                 | HitTarget::StartServe
                 | HitTarget::SetDock(_)
+                | HitTarget::ToggleDockBlend
+                | HitTarget::ToggleFullscreen
                 | HitTarget::CycleTheme
                 | HitTarget::ToggleMaximize
                 | HitTarget::HeaderDrag
@@ -1005,6 +1007,11 @@ impl Inspector {
             }
             HitTarget::ToggleMaximize => {
                 self.toggle_maximize();
+                InspectorAction::Consumed
+            }
+            HitTarget::ToggleFullscreen => InspectorAction::ToggleFullscreen,
+            HitTarget::ToggleDockBlend => {
+                self.toggle_dock_blend();
                 InspectorAction::Consumed
             }
             HitTarget::CycleTheme => {
@@ -1050,12 +1057,14 @@ impl Inspector {
                 InspectorAction::Consumed
             }
             HitTarget::ResizeEdge(edge) => {
-                let s = self.layout.scale.max(1) as f32;
-                let (cur_w, cur_h) = self
-                    .layout
-                    .bounds
-                    .map(|b| (b.w as f32 / s, b.h as f32 / s))
-                    .unwrap_or((self.float_w_logical, self.float_h_logical));
+                let s_u32 = self.layout.scale.max(1);
+                let s = s_u32 as f32;
+                let (_, _, dw, dh) = self.drawer_rect(self.last_win.0, self.last_win.1, s_u32);
+                let (cur_w, cur_h) = if dw > 0 && dh > 0 {
+                    (dw as f32 / s, dh as f32 / s)
+                } else {
+                    (self.float_w_logical, self.float_h_logical)
+                };
                 self.panel_resize = Some(PanelResize {
                     edge,
                     start_px: px,

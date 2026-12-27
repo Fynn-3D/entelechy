@@ -10,9 +10,10 @@ use entelechy_stage::hud;
 
 use crate::graph_canvas::{GraphLayoutMode, GraphNodeKind};
 
+use super::render::draw_tapered_v;
 use super::{
-    GraphPaneMode, HitTarget, Inspector, InspectorDock, InspectorFrameInfo, InspectorTab,
-    ResizeEdge, ScrollKind, SplitterKind,
+    DockBlend, GraphPaneMode, HitTarget, Inspector, InspectorDock, InspectorFrameInfo,
+    InspectorTab, ResizeEdge, ScrollKind, SplitterKind,
 };
 
 /// Resolved two-tone content for the bottom Hint bar.
@@ -191,6 +192,28 @@ impl Inspector {
                 if self.maximized { "RESTORE" } else { "MAX" },
                 "toggle full-window Studio layout · :dock max",
             ),
+            HitTarget::ToggleFullscreen => FooterHint::active(
+                if info.fullscreen {
+                    "EXIT FULL"
+                } else {
+                    "FULLSCREEN"
+                },
+                if info.fullscreen {
+                    "restore windowed Player · F11 / Alt+Enter · :fullscreen"
+                } else {
+                    "borderless fullscreen Player with docked Studio · F11 / Alt+Enter · :fullscreen"
+                },
+            ),
+            HitTarget::ToggleDockBlend => match self.dock_blend {
+                DockBlend::Overlay => FooterHint::active(
+                    "OVERLAY DOCK",
+                    "Player stays 100% full-viewport under glass Studio (click for split) · Ctrl+Shift+\\ · :dock split",
+                ),
+                DockBlend::Split => FooterHint::active(
+                    "SPLIT DOCK",
+                    "2-pane split shrinks Player beside Studio (click for overlay) · Ctrl+Shift+\\ · :dock overlay",
+                ),
+            },
             HitTarget::CycleTheme => FooterHint::active(
                 format!("THEME · {}", self.theme.label().to_ascii_uppercase()),
                 "cycle Studio skin (soul / void / anime / blender) · :theme",
@@ -758,15 +781,12 @@ impl Inspector {
         let (cell_w, _) = hud::glyph_cell();
         let char_w = cell_w * s;
 
-        hud::fill_rect_argb(panel, m.chrome_x, m.y, m.chrome_w, s, pal.divider);
-        hud::fill_rect_argb(
-            panel,
-            m.chrome_x,
-            m.y + s,
-            m.chrome_w,
-            m.h.saturating_sub(s),
-            pal.header_bg,
-        );
+        let footer_bg = if m.seamless {
+            crate::theme::scale_alpha(pal.header_bg, 7, 8)
+        } else {
+            pal.header_bg
+        };
+        hud::fill_rect_argb(panel, m.chrome_x, m.y, m.chrome_w, m.h, footer_bg);
         let right_reserve = if m.float_grip { 14 * s } else { 0 };
         let avail_w = (m.chrome_x + m.chrome_w).saturating_sub(m.pad_x + right_reserve + 4 * s);
         let max_cols = (avail_w / char_w) as usize;
@@ -791,7 +811,14 @@ impl Inspector {
             let after_badge = badge_cols + 2;
             if max_cols > after_badge + 3 {
                 let sep_x = m.pad_x + (badge_cols as u32) * char_w + 3 * s;
-                hud::fill_rect_argb(panel, sep_x, m.y + 4 * s, s, 6 * s, pal.divider);
+                draw_tapered_v(
+                    panel,
+                    sep_x,
+                    m.y + 4 * s,
+                    s,
+                    6 * s,
+                    crate::theme::scale_alpha(pal.muted, 1, 3),
+                );
                 let detail_x = sep_x + 5 * s;
                 let detail_cols = (m.chrome_x + m.chrome_w)
                     .saturating_sub(detail_x + right_reserve + 4 * s)
@@ -820,9 +847,9 @@ impl Inspector {
                     )
                 });
             let grip_col = if grip_hot {
-                pal.accent
+                crate::theme::scale_alpha(pal.accent, 3, 4)
             } else {
-                pal.border_accent
+                crate::theme::scale_alpha(pal.muted, 1, 4)
             };
             let width = panel.width;
             let height = panel.height;

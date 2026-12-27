@@ -65,6 +65,16 @@ impl InspectorTheme {
     }
 }
 
+/// Scales the 8-bit alpha channel of an `0xAARRGGBB` word by `num / den`
+/// (preserving RGB verbatim) for translucent overlay-docked Studio glass.
+#[inline]
+pub(crate) const fn scale_alpha(argb: u32, num: u32, den: u32) -> u32 {
+    let a = (argb >> 24) & 0xFF;
+    let scaled = (a * num + den / 2) / den;
+    let clamped = if scaled > 255 { 255 } else { scaled };
+    (clamped << 24) | (argb & 0x00FF_FFFF)
+}
+
 /// Complete color specification shared by the Studio Inspector and Node Graph.
 #[derive(Clone, Copy, Debug)]
 pub struct ThemePalette {
@@ -81,7 +91,6 @@ pub struct ThemePalette {
     pub(crate) track_fill_ai: u32,
     pub(crate) border_accent: u32,
     pub(crate) border_subtle: u32,
-    pub(crate) divider: u32,
     pub(crate) accent: u32,
     pub(crate) ivory: u32,
     pub(crate) text: u32,
@@ -145,7 +154,6 @@ const SOUL_PALETTE: ThemePalette = ThemePalette {
     track_fill_ai: 0xFF52_C990,
     border_accent: 0xAA8E_6E34,
     border_subtle: 0xCC27_2B38,
-    divider: 0xFF22_2632,
     accent: 0xFFB8_924A,
     ivory: 0xFFE8_E0D2,
     text: 0xFFD0_D4DE,
@@ -207,7 +215,6 @@ const VOID_PALETTE: ThemePalette = ThemePalette {
     track_fill_ai: 0xFF5E_EAD4,
     border_accent: 0xCCB8_6CFF,
     border_subtle: 0xCC2E_2148,
-    divider: 0xFF28_1C3F,
     accent: 0xFFC0_7BFF,
     ivory: 0xFFF6_ECFF,
     text: 0xFFD9_CFF2,
@@ -269,7 +276,6 @@ const ANIME_PALETTE: ThemePalette = ThemePalette {
     track_fill_ai: 0xFF00_E5FF,
     border_accent: 0xDDFF_2E6E,
     border_subtle: 0xCC35_1E2E,
-    divider: 0xFF2D_1827,
     accent: 0xFFFF_3B7D,
     ivory: 0xFFFF_F6FA,
     text: 0xFFE5_DAE4,
@@ -331,7 +337,6 @@ const BLENDER_PALETTE: ThemePalette = ThemePalette {
     track_fill_ai: 0xFF63_C768,
     border_accent: 0xDDF0_8418,
     border_subtle: 0xCC45_4545,
-    divider: 0xFF3B_3B3B,
     accent: 0xFFFA_9B2E,
     ivory: 0xFFEC_ECEC,
     text: 0xFFD4_D4D4,

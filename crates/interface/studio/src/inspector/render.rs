@@ -7,9 +7,395 @@ use entelechy_stage::hud;
 
 use super::icons::{StudioIcon, draw_icon};
 use super::{
-    FooterMetrics, HitTarget, Inspector, InspectorDock, InspectorFrameInfo, InspectorTab,
-    PEN_SWATCH_RGB, Rect, ResizeEdge, ScrollKind, ScrollbarMetrics, SplitterKind,
+    DockBlend, FooterMetrics, HitTarget, Inspector, InspectorDock, InspectorFrameInfo,
+    InspectorTab, PEN_SWATCH_RGB, Rect, ResizeEdge, ScrollKind, ScrollbarMetrics, SplitterKind,
 };
+
+#[inline]
+const fn div255(x: u32) -> u32 {
+    let t = x + 128;
+    (t + (t >> 8)) >> 8
+}
+
+/// Porter-Duff straight-alpha blend of `src` (`0xAARRGGBB`) over `dst`,
+/// preserving the glass surface's backdrop alpha smoothly without punching holes.
+#[inline]
+pub(super) const fn blend_word_argb(dst: u32, src: u32) -> u32 {
+    let sa = src >> 24;
+    if sa == 0 {
+        return dst;
+    }
+    if sa == 255 {
+        return src;
+    }
+    let inv = 255 - sa;
+    let r = div255(((src >> 16) & 0xFF) * sa + ((dst >> 16) & 0xFF) * inv);
+    let g = div255(((src >> 8) & 0xFF) * sa + ((dst >> 8) & 0xFF) * inv);
+    let b = div255((src & 0xFF) * sa + (dst & 0xFF) * inv);
+    let da = dst >> 24;
+    let oa = sa + div255(da * inv);
+    let oa_c = if oa > 255 { 255 } else { oa };
+    (oa_c << 24) | (r << 16) | (g << 8) | b
+}
+
+/// Alpha-blends a translucent rectangle onto `panel` without overwriting the
+/// underlying glass surface's opacity.
+pub(crate) fn blend_rect_argb(panel: &mut hud::Panel, x: u32, y: u32, w: u32, h: u32, src: u32) {
+    if w == 0 || h == 0 || (src >> 24) == 0 || panel.width == 0 || panel.height == 0 {
+        return;
+    }
+    if (src >> 24) == 255 {
+        hud::fill_rect_argb(panel, x, y, w, h, src);
+        return;
+    }
+    let x0 = x.min(panel.width) as usize;
+    let y0 = y.min(panel.height) as usize;
+    let x1 = x.saturating_add(w).min(panel.width) as usize;
+    let y1 = y.saturating_add(h).min(panel.height) as usize;
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let stride = panel.width as usize;
+    for row in y0..y1 {
+        let base = row * stride;
+        for px in &mut panel.pixels[base + x0..base + x1] {
+            *px = blend_word_argb(*px, src);
+        }
+    }
+}
+
+/// Draws a vertical soft-tapered glow line whose alpha dissolves smoothly
+/// (`0 -> peak -> 0`) at its top and bottom ends using smoothstep.
+pub(crate) fn draw_tapered_v(
+    panel: &mut hud::Panel,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    peak_argb: u32,
+) {
+    let peak_a = (peak_argb >> 24) & 0xFF;
+    if w == 0 || h == 0 || peak_a == 0 || panel.width == 0 || panel.height == 0 {
+        return;
+    }
+    let x0 = x.min(panel.width) as usize;
+    let x1 = x.saturating_add(w).min(panel.width) as usize;
+    let y0 = y.min(panel.height);
+    let y1 = y.saturating_add(h).min(panel.height);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let span = y1 - y0;
+    let taper = ((span * 3) / 10).clamp(2, 18).min((span / 2).max(1));
+    let rgb = peak_argb & 0x00FF_FFFF;
+    let stride = panel.width as usize;
+    for i in 0..span {
+        let dist = i.min(span - 1 - i);
+        let factor = if dist < taper {
+            let u = (dist + 1) as f32 / (taper + 1) as f32;
+            u * u * (3.0 - 2.0 * u)
+        } else {
+            1.0
+        };
+        let a = ((peak_a as f32) * factor).round().clamp(0.0, 255.0) as u32;
+        if a == 0 {
+            continue;
+        }
+        let src = (a << 24) | rgb;
+        let base = ((y0 + i) as usize) * stride;
+        for px in &mut panel.pixels[base + x0..base + x1] {
+            *px = blend_word_argb(*px, src);
+        }
+    }
+}
+
+/// Draws a horizontal soft-tapered glow line whose alpha dissolves smoothly
+/// (`0 -> peak -> 0`) at its left and right ends using smoothstep.
+pub(crate) fn draw_tapered_h(
+    panel: &mut hud::Panel,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    peak_argb: u32,
+) {
+    let peak_a = (peak_argb >> 24) & 0xFF;
+    if w == 0 || h == 0 || peak_a == 0 || panel.width == 0 || panel.height == 0 {
+        return;
+    }
+    let x0 = x.min(panel.width);
+    let x1 = x.saturating_add(w).min(panel.width);
+    let y0 = y.min(panel.height) as usize;
+    let y1 = y.saturating_add(h).min(panel.height) as usize;
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let span = x1 - x0;
+    let taper = ((span * 3) / 10).clamp(2, 18).min((span / 2).max(1));
+    let rgb = peak_argb & 0x00FF_FFFF;
+    let stride = panel.width as usize;
+    for i in 0..span {
+        let dist = i.min(span - 1 - i);
+        let factor = if dist < taper {
+            let u = (dist + 1) as f32 / (taper + 1) as f32;
+            u * u * (3.0 - 2.0 * u)
+        } else {
+            1.0
+        };
+        let a = ((peak_a as f32) * factor).round().clamp(0.0, 255.0) as u32;
+        if a == 0 {
+            continue;
+        }
+        let src = (a << 24) | rgb;
+        let col = (x0 + i) as usize;
+        for row in y0..y1 {
+            let idx = row * stride + col;
+            panel.pixels[idx] = blend_word_argb(panel.pixels[idx], src);
+        }
+    }
+}
+
+/// Smoothly feathers the 4 inner edges of an embedded viewport rectangle into
+/// `outer_argb` so the Node Graph canvas melts seamlessly into Studio glass.
+pub(crate) fn feather_rect_edges(
+    panel: &mut hud::Panel,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    feather: u32,
+    outer_argb: u32,
+) {
+    if feather == 0 || w < 4 || h < 4 || panel.width == 0 || panel.height == 0 {
+        return;
+    }
+    let x0 = x.min(panel.width);
+    let y0 = y.min(panel.height);
+    let x1 = x.saturating_add(w).min(panel.width);
+    let y1 = y.saturating_add(h).min(panel.height);
+    let rw = x1.saturating_sub(x0);
+    let rh = y1.saturating_sub(y0);
+    if rw < 4 || rh < 4 {
+        return;
+    }
+    let f = feather.min(rw / 4).min(rh / 4).max(1);
+    let out_a = ((outer_argb >> 24) & 0xFF) as f32;
+    let out_r = ((outer_argb >> 16) & 0xFF) as f32;
+    let out_g = ((outer_argb >> 8) & 0xFF) as f32;
+    let out_b = (outer_argb & 0xFF) as f32;
+    let stride = panel.width as usize;
+
+    for ly in 0..rh {
+        let dy = ly.min(rh - 1 - ly);
+        let row_base = ((y0 + ly) as usize) * stride + (x0 as usize);
+        if dy < f {
+            let uy = (dy + 1) as f32 / (f + 1) as f32;
+            let sy = uy * uy * (3.0 - 2.0 * uy);
+            for lx in 0..rw {
+                let dx = lx.min(rw - 1 - lx);
+                let sx = if dx < f {
+                    let ux = (dx + 1) as f32 / (f + 1) as f32;
+                    ux * ux * (3.0 - 2.0 * ux)
+                } else {
+                    1.0
+                };
+                let keep = sx.min(sy);
+                let mix_out = 1.0 - keep;
+                let dst = panel.pixels[row_base + lx as usize];
+                let da = ((dst >> 24) & 0xFF) as f32;
+                let dr = ((dst >> 16) & 0xFF) as f32;
+                let dg = ((dst >> 8) & 0xFF) as f32;
+                let db = (dst & 0xFF) as f32;
+                let a = (da * keep + out_a * mix_out).round().clamp(0.0, 255.0) as u32;
+                let r = (dr * keep + out_r * mix_out).round().clamp(0.0, 255.0) as u32;
+                let g = (dg * keep + out_g * mix_out).round().clamp(0.0, 255.0) as u32;
+                let b = (db * keep + out_b * mix_out).round().clamp(0.0, 255.0) as u32;
+                panel.pixels[row_base + lx as usize] = (a << 24) | (r << 16) | (g << 8) | b;
+            }
+        } else {
+            // Only left and right `f` columns need feathering on interior rows.
+            for lx in 0..f {
+                let ux = (lx + 1) as f32 / (f + 1) as f32;
+                let keep = ux * ux * (3.0 - 2.0 * ux);
+                let mix_out = 1.0 - keep;
+                for col in [lx as usize, (rw - 1 - lx) as usize] {
+                    let dst = panel.pixels[row_base + col];
+                    let da = ((dst >> 24) & 0xFF) as f32;
+                    let dr = ((dst >> 16) & 0xFF) as f32;
+                    let dg = ((dst >> 8) & 0xFF) as f32;
+                    let db = (dst & 0xFF) as f32;
+                    let a = (da * keep + out_a * mix_out).round().clamp(0.0, 255.0) as u32;
+                    let r = (dr * keep + out_r * mix_out).round().clamp(0.0, 255.0) as u32;
+                    let g = (dg * keep + out_g * mix_out).round().clamp(0.0, 255.0) as u32;
+                    let b = (db * keep + out_b * mix_out).round().clamp(0.0, 255.0) as u32;
+                    panel.pixels[row_base + col] = (a << 24) | (r << 16) | (g << 8) | b;
+                }
+            }
+        }
+    }
+}
+
+/// Smoothly feathers the outer 4-sided perimeter of a floating panel or pill
+/// from 0% alpha into its glass fill for a borderless flat transition.
+pub(super) fn feather_panel_perimeter(panel: &mut hud::Panel, fx: u32, fy: u32) {
+    let w = panel.width;
+    let h = panel.height;
+    if w < 4 || h < 4 || (fx == 0 && fy == 0) {
+        return;
+    }
+    let fx = fx.min(w / 4);
+    let fy = fy.min(h / 4);
+    let stride = w as usize;
+    for y in 0..h {
+        let dy = y.min(h - 1 - y);
+        let sy = if fy > 0 && dy < fy {
+            let uy = (dy + 1) as f32 / (fy + 1) as f32;
+            uy * uy * (3.0 - 2.0 * uy)
+        } else {
+            1.0
+        };
+        let row = (y as usize) * stride;
+        if sy < 1.0 {
+            for x in 0..w {
+                let dx = x.min(w - 1 - x);
+                let sx = if fx > 0 && dx < fx {
+                    let ux = (dx + 1) as f32 / (fx + 1) as f32;
+                    ux * ux * (3.0 - 2.0 * ux)
+                } else {
+                    1.0
+                };
+                let word = panel.pixels[row + x as usize];
+                let a = (((word >> 24) as f32) * (sx * sy))
+                    .round()
+                    .clamp(0.0, 255.0) as u32;
+                panel.pixels[row + x as usize] = (a << 24) | (word & 0x00FF_FFFF);
+            }
+        } else if fx > 0 {
+            for x in 0..fx {
+                let ux = (x + 1) as f32 / (fx + 1) as f32;
+                let sx = ux * ux * (3.0 - 2.0 * ux);
+                for col in [x as usize, (w - 1 - x) as usize] {
+                    let word = panel.pixels[row + col];
+                    let a = (((word >> 24) as f32) * sx).round().clamp(0.0, 255.0) as u32;
+                    panel.pixels[row + col] = (a << 24) | (word & 0x00FF_FFFF);
+                }
+            }
+        }
+    }
+}
+
+/// Highlights a docked resize edge on hover/drag with a smooth 2D gradient
+/// (cubic fade across the feathered edge band and smoothstep taper toward
+/// both ends), replacing any hard border line or short centered grip pill.
+fn draw_dock_edge_glow(
+    panel: &mut hud::Panel,
+    dock: InspectorDock,
+    feather: u32,
+    s: u32,
+    accent: u32,
+    dragging: bool,
+) {
+    if feather == 0 || panel.width == 0 || panel.height == 0 {
+        return;
+    }
+    let w = panel.width as usize;
+    let h = panel.height as usize;
+    let rgb = accent & 0x00FF_FFFF;
+    let peak_a = if dragging { 210.0_f32 } else { 148.0_f32 };
+    let inner_spill = (3 * s) as usize;
+    let f_us = feather as usize;
+
+    let smoothstep = |t: f32| {
+        let c = t.clamp(0.0, 1.0);
+        c * c * (3.0 - 2.0 * c)
+    };
+
+    match dock {
+        InspectorDock::Bottom => {
+            let taper = ((w / 8) as f32).clamp(1.0, (72 * s) as f32);
+            let max_y = (f_us + inner_spill).min(h);
+            for y in 0..max_y {
+                let cross = if y < f_us {
+                    let u = (y + 1) as f32 / f_us as f32;
+                    u * u * u
+                } else {
+                    let v = 1.0 - (y - f_us + 1) as f32 / (inner_spill + 1) as f32;
+                    v * v
+                };
+                let row = y * w;
+                for x in 0..w {
+                    let d = (x + 1).min(w - x) as f32;
+                    let along = if d < taper {
+                        smoothstep(d / taper)
+                    } else {
+                        1.0
+                    };
+                    let a = (peak_a * cross * along).round().clamp(0.0, 255.0) as u32;
+                    if a > 0 {
+                        panel.pixels[row + x] =
+                            blend_word_argb(panel.pixels[row + x], (a << 24) | rgb);
+                    }
+                }
+            }
+        }
+        InspectorDock::Right => {
+            let taper = ((h / 8) as f32).clamp(1.0, (72 * s) as f32);
+            let max_x = (f_us + inner_spill).min(w);
+            for y in 0..h {
+                let d = (y + 1).min(h - y) as f32;
+                let along = if d < taper {
+                    smoothstep(d / taper)
+                } else {
+                    1.0
+                };
+                let row = y * w;
+                for x in 0..max_x {
+                    let cross = if x < f_us {
+                        let u = (x + 1) as f32 / f_us as f32;
+                        u * u * u
+                    } else {
+                        let v = 1.0 - (x - f_us + 1) as f32 / (inner_spill + 1) as f32;
+                        v * v
+                    };
+                    let a = (peak_a * cross * along).round().clamp(0.0, 255.0) as u32;
+                    if a > 0 {
+                        panel.pixels[row + x] =
+                            blend_word_argb(panel.pixels[row + x], (a << 24) | rgb);
+                    }
+                }
+            }
+        }
+        InspectorDock::Left => {
+            let taper = ((h / 8) as f32).clamp(1.0, (72 * s) as f32);
+            let start_x = w.saturating_sub(f_us + inner_spill);
+            let crest = w.saturating_sub(f_us);
+            for y in 0..h {
+                let d = (y + 1).min(h - y) as f32;
+                let along = if d < taper {
+                    smoothstep(d / taper)
+                } else {
+                    1.0
+                };
+                let row = y * w;
+                for x in start_x..w {
+                    let cross = if x >= crest {
+                        let u = (w - x) as f32 / f_us as f32;
+                        u * u * u
+                    } else {
+                        let v = 1.0 - (crest - x) as f32 / (inner_spill + 1) as f32;
+                        v * v
+                    };
+                    let a = (peak_a * cross * along).round().clamp(0.0, 255.0) as u32;
+                    if a > 0 {
+                        panel.pixels[row + x] =
+                            blend_word_argb(panel.pixels[row + x], (a << 24) | rgb);
+                    }
+                }
+            }
+        }
+        InspectorDock::Float => {}
+    }
+}
 
 impl Inspector {
     /// Renders either the minimal collapsed edge handle pill or the full
@@ -176,16 +562,14 @@ impl Inspector {
         let hovered = self
             .hover_pos
             .is_some_and(|(hx, hy)| bounds.contains(hx, hy));
-        let bg = if hovered { pal.row_sel_bg } else { pal.pill_bg };
-        let border = if hovered || info.protocol.serving || info.pen_active {
-            pal.border_accent
+        let bg = if hovered {
+            crate::theme::scale_alpha(pal.row_sel_bg, 7, 8)
         } else {
-            pal.border_subtle
+            crate::theme::scale_alpha(pal.pill_bg, 7, 8)
         };
 
         let mut panel = std::mem::take(out_panel);
         hud::reset_panel(&mut panel, w, h, bg, false, Some((ox, oy)));
-        hud::stroke_rect_argb(&mut panel, 0, 0, w, h, s, border);
         let mut tx = pad_x;
         if has_dot {
             let dot_col = if info.pen_active {
@@ -198,6 +582,17 @@ impl Inspector {
         }
         let text_col = if hovered { pal.ivory } else { pal.accent };
         hud::draw_text_argb(&mut panel, &label, tx, 5 * s, s, label.len(), text_col);
+        feather_panel_perimeter(&mut panel, 3 * s, 2 * s);
+        if hovered || info.protocol.serving || info.pen_active {
+            draw_tapered_h(
+                &mut panel,
+                3 * s,
+                h.saturating_sub(2 * s),
+                w.saturating_sub(6 * s),
+                s,
+                crate::theme::scale_alpha(pal.accent, 3, 5),
+            );
+        }
         *out_panel = panel;
     }
 
@@ -221,7 +616,27 @@ impl Inspector {
             self.dock
         };
 
-        let (ox, oy, width, height) = self.drawer_rect(win_w, win_h, s);
+        let (base_ox, base_oy, base_w, base_h) = self.drawer_rect(win_w, win_h, s);
+
+        // Single unified seamless visual treatment for both Overlay and Split docking.
+        let docked = !is_max && visual_dock != InspectorDock::Float;
+        let top_feather = if docked && visual_dock == InspectorDock::Bottom {
+            (12 * s).min(base_oy)
+        } else {
+            0
+        };
+        let side_feather =
+            if docked && matches!(visual_dock, InspectorDock::Left | InspectorDock::Right) {
+                8 * s
+            } else {
+                0
+            };
+        let (ox, oy, width, height) = (
+            base_ox,
+            base_oy.saturating_sub(top_feather),
+            base_w,
+            base_h.saturating_add(top_feather),
+        );
 
         let drawer_rect = Rect {
             x: ox,
@@ -233,7 +648,15 @@ impl Inspector {
 
         // Register resize handles FIRST (highest hit-test priority).
         if active_drag.is_none() && !is_max {
-            let edge_t = 6 * s;
+            let edge_t = if docked {
+                if visual_dock == InspectorDock::Bottom {
+                    top_feather.max(10 * s)
+                } else {
+                    side_feather.max(10 * s)
+                }
+            } else {
+                8 * s
+            };
             match visual_dock {
                 InspectorDock::Right => {
                     self.layout.hits.push((
@@ -283,15 +706,21 @@ impl Inspector {
             }
         }
 
+        let overlaid = !is_max;
+        self.graph.set_overlay_glass(overlaid);
+        let shell_bg = if overlaid {
+            crate::theme::scale_alpha(pal.glass_bg, 7, 8)
+        } else {
+            pal.glass_bg
+        };
+        let header_bg = if overlaid {
+            crate::theme::scale_alpha(pal.header_bg, 7, 8)
+        } else {
+            pal.header_bg
+        };
+
         let mut panel = std::mem::take(out_panel);
-        hud::reset_panel(
-            &mut panel,
-            width,
-            height,
-            pal.glass_bg,
-            false,
-            Some((ox, oy)),
-        );
+        hud::reset_panel(&mut panel, width, height, shell_bg, false, Some((ox, oy)));
 
         let resize_hot = self.panel_resize.is_some()
             || self.hover_pos.is_some_and(|(hx, hy)| {
@@ -300,72 +729,30 @@ impl Inspector {
                     .iter()
                     .any(|(r, t)| matches!(t, HitTarget::ResizeEdge(_)) && r.contains(hx, hy))
             });
-        let border_col = if active_drag.is_some() || resize_hot {
-            pal.accent
-        } else {
-            pal.border_accent
-        };
-        if is_max {
-            hud::fill_rect_argb(&mut panel, 0, 0, width, s, border_col);
-        } else {
-            match visual_dock {
-                InspectorDock::Right => {
-                    hud::fill_rect_argb(&mut panel, 0, 0, s, height, border_col);
-                }
-                InspectorDock::Left => {
-                    hud::fill_rect_argb(
-                        &mut panel,
-                        width.saturating_sub(s),
-                        0,
-                        s,
-                        height,
-                        border_col,
-                    );
-                }
-                InspectorDock::Bottom => {
-                    hud::fill_rect_argb(&mut panel, 0, 0, width, s, border_col);
-                }
-                InspectorDock::Float => {
-                    hud::stroke_rect_argb(&mut panel, 0, 0, width, height, s, border_col);
-                }
-            }
-        }
 
         let pad_x = 10 * s;
-        let (chrome_x, chrome_w) = if is_max {
+        let (chrome_x, chrome_w) = if docked {
+            match visual_dock {
+                InspectorDock::Right => (side_feather, width.saturating_sub(side_feather)),
+                InspectorDock::Left => (0, width.saturating_sub(side_feather)),
+                InspectorDock::Bottom | InspectorDock::Float => (0, width),
+            }
+        } else {
             (0, width)
-        } else {
-            match visual_dock {
-                InspectorDock::Right => (s, width.saturating_sub(s)),
-                InspectorDock::Left => (0, width.saturating_sub(s)),
-                InspectorDock::Bottom => (0, width),
-                InspectorDock::Float => (s, width.saturating_sub(2 * s)),
-            }
         };
-        let top_inset = if is_max {
-            s
-        } else {
-            match visual_dock {
-                InspectorDock::Bottom | InspectorDock::Float => s,
-                InspectorDock::Right | InspectorDock::Left => 0,
-            }
-        };
+        let top_inset = if docked { top_feather } else { 0 };
 
-        // ---- Single-row Minimalist Draggable Header: [::] title · timing [SKIN] [L|B|R|F] [MAX] [v] ----
+        // ---- Single-row Minimalist Draggable Header: [::] title · timing [SKIN] [BLEND] [L|B|R|F] [FS] [MAX] [v] ----
+        let header_y = top_inset;
         let header_h = 22 * s;
         hud::fill_rect_argb(
-            &mut panel,
-            chrome_x,
-            top_inset,
-            chrome_w,
-            header_h.saturating_sub(top_inset),
-            pal.header_bg,
+            &mut panel, chrome_x, header_y, chrome_w, header_h, header_bg,
         );
 
         let close_w = 14 * s;
         let close_h = 13 * s;
-        let close_x = width.saturating_sub(pad_x + close_w);
-        let close_y = 4 * s;
+        let close_x = (chrome_x + chrome_w).saturating_sub(pad_x + close_w);
+        let close_y = header_y + 4 * s;
         let close_icon = if is_max {
             StudioIcon::Close
         } else {
@@ -390,7 +777,7 @@ impl Inspector {
             HitTarget::ToggleCollapsed,
         );
 
-        // Compact geometric Maximize/Restore + 4-way Dock selector + 1-click Theme Swatch.
+        // Compact geometric Maximize/Restore + Player Fullscreen + 4-way Dock + Overlay/Split Blend + Theme Swatch.
         let dock_btn_w = 13 * s;
         let dock_gap = 2 * s;
         let mut cursor_right = close_x.saturating_sub(4 * s);
@@ -398,7 +785,28 @@ impl Inspector {
         self.draw_maximize_button(
             &mut panel, ox, oy, max_bx, close_y, dock_btn_w, close_h, is_max, s,
         );
-        cursor_right = max_bx.saturating_sub(dock_gap + 2 * s);
+        cursor_right = max_bx.saturating_sub(dock_gap);
+
+        let fs_bx = cursor_right.saturating_sub(dock_btn_w);
+        let fs_icon = if info.fullscreen {
+            StudioIcon::ExitFullscreen
+        } else {
+            StudioIcon::Fullscreen
+        };
+        self.draw_icon_button(
+            &mut panel,
+            ox,
+            oy,
+            fs_bx,
+            close_y,
+            dock_btn_w,
+            close_h,
+            fs_icon,
+            s,
+            info.fullscreen,
+            HitTarget::ToggleFullscreen,
+        );
+        cursor_right = fs_bx.saturating_sub(dock_gap + 2 * s);
 
         let dock_modes = [
             InspectorDock::Left,
@@ -424,6 +832,21 @@ impl Inspector {
             );
             cursor_right = bx.saturating_sub(dock_gap);
         }
+
+        // 1-click Overlay (full-viewport Player) vs Split (2-pane inset) toggle beside the dock cluster.
+        let blend_bx = cursor_right.saturating_sub(dock_btn_w + 2 * s);
+        self.draw_dock_blend_button(
+            &mut panel,
+            ox,
+            oy,
+            blend_bx,
+            close_y,
+            dock_btn_w,
+            close_h,
+            self.dock_blend == DockBlend::Overlay,
+            s,
+        );
+        cursor_right = blend_bx.saturating_sub(dock_gap);
 
         // 1-click Theme Skin swatch button right beside the dock cluster.
         let theme_bx = cursor_right.saturating_sub(dock_btn_w + 2 * s);
@@ -461,19 +884,20 @@ impl Inspector {
         } else {
             pal.muted
         };
+        let grip_x0 = chrome_x + pad_x;
         for row in 0..3u32 {
             for col in 0..2u32 {
                 hud::fill_rect_argb(
                     &mut panel,
-                    pad_x + col * 3 * s,
-                    6 * s + row * 3 * s,
+                    grip_x0 + col * 3 * s,
+                    header_y + 6 * s + row * 3 * s,
                     s,
                     s,
                     grip_col,
                 );
             }
         }
-        let title_x = pad_x + 9 * s;
+        let title_x = grip_x0 + 9 * s;
         let header_cols = (header_right.saturating_sub(title_x) / char_w).max(6) as usize;
         if let Some(drag) = active_drag {
             let snap_txt = match drag.snap_preview {
@@ -484,7 +908,7 @@ impl Inspector {
                 &mut panel,
                 &snap_txt,
                 title_x,
-                7 * s,
+                header_y + 7 * s,
                 s,
                 header_cols,
                 pal.accent,
@@ -535,7 +959,7 @@ impl Inspector {
                 &mut panel,
                 &header_line,
                 title_x,
-                7 * s,
+                header_y + 7 * s,
                 s,
                 header_cols,
                 pal.ivory,
@@ -546,19 +970,18 @@ impl Inspector {
         self.layout.hits.push((
             Rect {
                 x: ox + chrome_x,
-                y: oy + top_inset,
+                y: oy + header_y,
                 w: chrome_w,
-                h: header_h.saturating_sub(top_inset),
+                h: header_h,
             },
             HitTarget::HeaderDrag,
         ));
 
-        hud::fill_rect_argb(&mut panel, chrome_x, header_h, chrome_w, s, pal.divider);
-
-        // ---- Tab strip: CAPSULE | GRAPH | DEBUG | SESSION ----
-        let tab_y = header_h + s;
+        // Seamless flat chrome across all modes (Overlay, Split, Float, Max):
+        // tonal shifts and tapered accent indicators replace hard divider lines.
+        let tab_y = header_y + header_h;
         let tab_h = 18 * s;
-        hud::fill_rect_argb(&mut panel, chrome_x, tab_y, chrome_w, tab_h, pal.header_bg);
+        hud::fill_rect_argb(&mut panel, chrome_x, tab_y, chrome_w, tab_h, header_bg);
         let capsule_lbl = if self.capsule_count_cache > 0 {
             format!("capsule({})", self.capsule_count_cache)
         } else {
@@ -606,19 +1029,27 @@ impl Inspector {
             let active = self.tab == *tab;
             let hovered = self.hover_pos.is_some_and(|(hx, hy)| rect.contains(hx, hy));
             let bg = if active {
-                pal.row_sel_bg
+                if overlaid {
+                    crate::theme::scale_alpha(pal.row_sel_bg, 7, 8)
+                } else {
+                    pal.row_sel_bg
+                }
             } else if hovered {
-                pal.row_hover_bg
+                if overlaid {
+                    crate::theme::scale_alpha(pal.row_hover_bg, 7, 8)
+                } else {
+                    pal.row_hover_bg
+                }
             } else {
-                pal.header_bg
+                header_bg
             };
             hud::fill_rect_argb(&mut panel, tx, tab_y, tw, tab_h, bg);
             if active {
-                hud::fill_rect_argb(
+                draw_tapered_h(
                     &mut panel,
-                    tx,
+                    tx + 2 * s,
                     tab_y + tab_h.saturating_sub(2 * s),
-                    tw,
+                    tw.saturating_sub(4 * s),
                     2 * s,
                     pal.accent,
                 );
@@ -700,17 +1131,8 @@ impl Inspector {
             HitTarget::ToggleSearch,
         );
 
-        hud::fill_rect_argb(
-            &mut panel,
-            chrome_x,
-            tab_y + tab_h,
-            chrome_w,
-            s,
-            pal.divider,
-        );
-
         // ---- Optional single-row contextual Search Bar (slides cleanly below tabs) ----
-        let search_bar_y = tab_y + tab_h + s;
+        let search_bar_y = tab_y + tab_h;
         let search_bar_h = if self.search_open { 18 * s } else { 0 };
         self.layout.search_current = 0;
         self.layout.search_total = 0;
@@ -718,11 +1140,7 @@ impl Inspector {
         // ---- Active tab body ----
         let body_y = search_bar_y + search_bar_h;
         let footer_h = 14 * s;
-        let bottom_inset = if !is_max && visual_dock == InspectorDock::Float {
-            s
-        } else {
-            0
-        };
+        let bottom_inset = 0;
         let body_h = height.saturating_sub(body_y + footer_h + bottom_inset);
         match self.tab {
             InspectorTab::Capsule => {
@@ -765,44 +1183,96 @@ impl Inspector {
             chrome_w,
             y: footer_y,
             h: footer_h,
-            pad_x,
+            pad_x: chrome_x + pad_x,
             scale: s,
             float_grip: !is_max && visual_dock == InspectorDock::Float,
+            seamless: overlaid,
         });
         self.draw_footer_bar(&mut panel, session, info, false);
 
-        // Draw outer dock-edge resize grip handle (matching internal pane splitters
-        // so docked Bottom / Left / Right edges look unmistakably draggable).
-        if !is_max && active_drag.is_none() {
-            let grip_col = if resize_hot {
-                pal.accent
-            } else {
-                pal.border_accent
-            };
+        // Floating Studio panels also dissolve smoothly along their 4-sided
+        // perimeter instead of drawing a rigid wireframe box.
+        if !is_max && visual_dock == InspectorDock::Float {
+            feather_panel_perimeter(&mut panel, 5 * s, 5 * s);
+            if active_drag.is_some() {
+                draw_tapered_h(
+                    &mut panel,
+                    6 * s,
+                    2 * s,
+                    width.saturating_sub(12 * s),
+                    s,
+                    crate::theme::scale_alpha(pal.accent, 3, 5),
+                );
+            }
+        }
+
+        // Dissolve the outer docked boundary smoothly from 0% alpha into the
+        // panel glass in both Overlay and Split modes. On hover/drag, highlight
+        // the full drag edge with a smooth 2D gradient glow (no short grip bar).
+        if docked {
             match visual_dock {
-                InspectorDock::Bottom => {
-                    let grip_w = (36 * s).min(width / 4);
-                    let grip_x = width.saturating_sub(grip_w) / 2;
-                    hud::fill_rect_argb(&mut panel, grip_x, 0, grip_w, 3 * s, grip_col);
+                InspectorDock::Bottom if top_feather > 0 => {
+                    let base_a = ((header_bg >> 24) & 0xFF) as f32;
+                    let rgb = header_bg & 0x00FF_FFFF;
+                    let stride = width as usize;
+                    for y in 0..top_feather.min(height) {
+                        let u = (y + 1) as f32 / (top_feather + 1) as f32;
+                        let smooth = u * u * (3.0 - 2.0 * u);
+                        let a = (base_a * smooth).round().clamp(0.0, 255.0) as u32;
+                        let px_word = (a << 24) | rgb;
+                        let off = (y as usize) * stride;
+                        panel.pixels[off..off + stride].fill(px_word);
+                    }
                 }
-                InspectorDock::Right => {
-                    let grip_h = (32 * s).min(height / 4);
-                    let grip_y = height.saturating_sub(grip_h) / 2;
-                    hud::fill_rect_argb(&mut panel, 0, grip_y, 3 * s, grip_h, grip_col);
+                InspectorDock::Right if side_feather > 0 && side_feather < width => {
+                    let stride = width as usize;
+                    let f_us = side_feather as usize;
+                    for y in 0..height as usize {
+                        let row = y * stride;
+                        let edge = panel.pixels[row + f_us];
+                        let base_a = ((edge >> 24) & 0xFF) as f32;
+                        let rgb = edge & 0x00FF_FFFF;
+                        for x in 0..f_us {
+                            let u = (x + 1) as f32 / (f_us + 1) as f32;
+                            let smooth = u * u * (3.0 - 2.0 * u);
+                            let a = (base_a * smooth).round().clamp(0.0, 255.0) as u32;
+                            panel.pixels[row + x] = (a << 24) | rgb;
+                        }
+                    }
                 }
-                InspectorDock::Left => {
-                    let grip_h = (32 * s).min(height / 4);
-                    let grip_y = height.saturating_sub(grip_h) / 2;
-                    hud::fill_rect_argb(
-                        &mut panel,
-                        width.saturating_sub(3 * s),
-                        grip_y,
-                        3 * s,
-                        grip_h,
-                        grip_col,
-                    );
+                InspectorDock::Left if side_feather > 0 && side_feather < width => {
+                    let stride = width as usize;
+                    let f_us = side_feather as usize;
+                    let start_x = stride - f_us;
+                    for y in 0..height as usize {
+                        let row = y * stride;
+                        let edge = panel.pixels[row + start_x - 1];
+                        let base_a = ((edge >> 24) & 0xFF) as f32;
+                        let rgb = edge & 0x00FF_FFFF;
+                        for i in 0..f_us {
+                            let u = (f_us - i) as f32 / (f_us + 1) as f32;
+                            let smooth = u * u * (3.0 - 2.0 * u);
+                            let a = (base_a * smooth).round().clamp(0.0, 255.0) as u32;
+                            panel.pixels[row + start_x + i] = (a << 24) | rgb;
+                        }
+                    }
                 }
-                InspectorDock::Float => {}
+                _ => {}
+            }
+            if resize_hot && active_drag.is_none() {
+                let feather = if visual_dock == InspectorDock::Bottom {
+                    top_feather
+                } else {
+                    side_feather
+                };
+                draw_dock_edge_glow(
+                    &mut panel,
+                    visual_dock,
+                    feather,
+                    s,
+                    pal.accent,
+                    self.panel_resize.is_some(),
+                );
             }
         }
 
@@ -827,8 +1297,14 @@ impl Inspector {
         let char_w = cell_w * s;
         let pad_x = 8 * s;
 
-        hud::fill_rect_argb(panel, x, y, w, h, pal.header_bg);
-        hud::fill_rect_argb(panel, x, y + h.saturating_sub(s), w, s, pal.divider);
+        hud::fill_rect_argb(
+            panel,
+            x,
+            y,
+            w,
+            h,
+            crate::theme::scale_alpha(pal.header_bg, 7, 8),
+        );
 
         let btn_h = 12 * s;
         let btn_y = y + 3 * s;
@@ -927,13 +1403,24 @@ impl Inspector {
             w: box_w,
             h: btn_h,
         };
-        let border = if self.search_focused {
-            pal.accent
-        } else {
-            pal.border_subtle
-        };
-        hud::fill_rect_argb(panel, box_x, btn_y, box_w, btn_h, pal.card_bg);
-        hud::stroke_rect_argb(panel, box_x, btn_y, box_w, btn_h, s, border);
+        blend_rect_argb(
+            panel,
+            box_x,
+            btn_y,
+            box_w,
+            btn_h,
+            crate::theme::scale_alpha(pal.card_bg, 3, 5),
+        );
+        if self.search_focused {
+            draw_tapered_h(
+                panel,
+                box_x,
+                btn_y + btn_h.saturating_sub(s),
+                box_w,
+                s,
+                pal.accent,
+            );
+        }
         draw_icon(
             panel,
             box_x + 4 * s,
@@ -1038,34 +1525,49 @@ impl Inspector {
             || self
                 .hover_pos
                 .is_some_and(|(hx, hy)| hit_rect.contains(hx, hy));
-        let line_col = if hot { pal.accent } else { pal.divider };
-        let grip_col = if hot { pal.accent } else { pal.border_accent };
         if wide {
             let div_x = x + w / 2;
-            hud::fill_rect_argb(panel, div_x, y, s, h, line_col);
-            let grip_h = (22 * s).min(h / 3);
-            let grip_y = y + h.saturating_sub(grip_h) / 2;
-            hud::fill_rect_argb(
-                panel,
-                div_x.saturating_sub(s),
-                grip_y,
-                3 * s,
-                grip_h,
-                grip_col,
-            );
+            if hot {
+                draw_tapered_v(
+                    panel,
+                    div_x.saturating_sub(s / 2),
+                    y + 4 * s,
+                    (2 * s).max(1),
+                    h.saturating_sub(8 * s),
+                    crate::theme::scale_alpha(pal.accent, 3, 4),
+                );
+            } else {
+                // Seamless flat idle breath: faint tapered hairline fading to 0 at both ends.
+                draw_tapered_v(
+                    panel,
+                    div_x,
+                    y + 8 * s,
+                    s,
+                    h.saturating_sub(16 * s),
+                    crate::theme::scale_alpha(pal.muted, 1, 6),
+                );
+            }
         } else {
             let div_y = y + h / 2;
-            hud::fill_rect_argb(panel, x, div_y, w, s, line_col);
-            let grip_w = (26 * s).min(w / 3);
-            let grip_x = x + w.saturating_sub(grip_w) / 2;
-            hud::fill_rect_argb(
-                panel,
-                grip_x,
-                div_y.saturating_sub(s),
-                grip_w,
-                3 * s,
-                grip_col,
-            );
+            if hot {
+                draw_tapered_h(
+                    panel,
+                    x + 4 * s,
+                    div_y.saturating_sub(s / 2),
+                    w.saturating_sub(8 * s),
+                    (2 * s).max(1),
+                    crate::theme::scale_alpha(pal.accent, 3, 4),
+                );
+            } else {
+                draw_tapered_h(
+                    panel,
+                    x + 8 * s,
+                    div_y,
+                    w.saturating_sub(16 * s),
+                    s,
+                    crate::theme::scale_alpha(pal.muted, 1, 6),
+                );
+            }
         }
         self.layout
             .hits
@@ -1103,11 +1605,11 @@ impl Inspector {
         let travel = h.saturating_sub(thumb_h);
         let thumb_y_local = y + ((top_pos as u32 * travel) / max_scroll as u32);
 
-        // Generous 8*s interactive hit target around the sleek 3*s visual track.
+        // Generous 10*s interactive hit target around the seamless overlay scrollbar.
         let hit_rect = Rect {
-            x: ox + x.saturating_sub(3 * s),
+            x: ox + x.saturating_sub(4 * s),
             y: oy + y,
-            w: 8 * s,
+            w: 10 * s,
             h,
         };
         let dragging = self.scroll_drag.is_some_and(|d| d.kind == kind);
@@ -1115,15 +1617,26 @@ impl Inspector {
             .hover_pos
             .is_some_and(|(hx, hy)| hit_rect.contains(hx, hy));
 
-        hud::fill_rect_argb(panel, x, y, 3 * s, h, 0x24FF_FFFF);
-        let thumb_col = if dragging {
-            pal.accent
-        } else if hovered {
-            pal.ivory
+        if dragging || hovered {
+            // Soft tapered track glow only while interacting.
+            draw_tapered_v(panel, x + s / 2, y, (2 * s).max(1), h, 0x22FF_FFFF);
+            let (tw, tx, thumb_col) = if dragging {
+                (3 * s, x, crate::theme::scale_alpha(pal.accent, 7, 8))
+            } else {
+                (2 * s, x + s / 2, crate::theme::scale_alpha(pal.ivory, 3, 4))
+            };
+            draw_tapered_v(panel, tx, thumb_y_local, tw, thumb_h, thumb_col);
         } else {
-            pal.border_accent
-        };
-        hud::fill_rect_argb(panel, x, thumb_y_local, 3 * s, thumb_h, thumb_col);
+            // Idle scrollbar: zero track box, whisper-soft 1*s tapered ghost line.
+            draw_tapered_v(
+                panel,
+                x + s,
+                thumb_y_local,
+                s,
+                thumb_h,
+                crate::theme::scale_alpha(pal.muted, 1, 4),
+            );
+        }
 
         self.layout.scrollbars.push(ScrollbarMetrics {
             kind,
@@ -1158,18 +1671,33 @@ impl Inspector {
             h,
         };
         let hovered = self.hover_pos.is_some_and(|(hx, hy)| rect.contains(hx, hy));
-        let bg = if hovered {
-            pal.btn_hover_bg
+        if hovered {
+            blend_rect_argb(
+                panel,
+                x,
+                y,
+                w,
+                h,
+                crate::theme::scale_alpha(pal.btn_hover_bg, 3, 4),
+            );
+            draw_tapered_h(
+                panel,
+                x,
+                y + h.saturating_sub(s),
+                w,
+                s,
+                crate::theme::scale_alpha(pal.accent, 3, 4),
+            );
         } else {
-            pal.btn_bg
-        };
-        let border = if hovered {
-            pal.accent
-        } else {
-            pal.border_accent
-        };
-        hud::fill_rect_argb(panel, x, y, w, h, bg);
-        hud::stroke_rect_argb(panel, x, y, w, h, s, border);
+            blend_rect_argb(
+                panel,
+                x,
+                y,
+                w,
+                h,
+                crate::theme::scale_alpha(pal.btn_bg, 1, 3),
+            );
+        }
 
         // Two-tone 7x7 skin gem preview: cosmos base + accent primary + secondary highlight.
         let ix = x + 3 * s;
@@ -1204,19 +1732,14 @@ impl Inspector {
         let hovered = self.hover_pos.is_some_and(|(hx, hy)| rect.contains(hx, hy));
         let bg = if maximized {
             if hovered {
-                pal.row_sel_bg
+                crate::theme::scale_alpha(pal.row_sel_bg, 5, 6)
             } else {
-                pal.btn_accent_bg
+                crate::theme::scale_alpha(pal.btn_accent_bg, 2, 3)
             }
         } else if hovered {
-            pal.btn_hover_bg
+            crate::theme::scale_alpha(pal.btn_hover_bg, 3, 4)
         } else {
-            pal.btn_bg
-        };
-        let border = if maximized || hovered {
-            pal.border_accent
-        } else {
-            pal.border_subtle
+            crate::theme::scale_alpha(pal.btn_bg, 1, 3)
         };
         let ink = if maximized {
             pal.accent
@@ -1225,14 +1748,23 @@ impl Inspector {
         } else {
             pal.muted
         };
-        hud::fill_rect_argb(panel, x, y, w, h, bg);
-        hud::stroke_rect_argb(panel, x, y, w, h, s, border);
+        blend_rect_argb(panel, x, y, w, h, bg);
+        if maximized {
+            draw_tapered_h(
+                panel,
+                x,
+                y + h.saturating_sub(s),
+                w,
+                s,
+                crate::theme::scale_alpha(pal.accent, 3, 4),
+            );
+        }
 
         let ix = x + 3 * s;
         let iy = y + 3 * s;
         if maximized {
             hud::stroke_rect_argb(panel, ix + 2 * s, iy, 5 * s, 5 * s, s, ink);
-            hud::fill_rect_argb(panel, ix, iy + 2 * s, 5 * s, 5 * s, bg);
+            hud::fill_rect_argb(panel, ix, iy + 2 * s, 5 * s, 5 * s, pal.header_bg);
             hud::stroke_rect_argb(panel, ix, iy + 2 * s, 5 * s, 5 * s, s, ink);
         } else {
             hud::stroke_rect_argb(panel, ix, iy, 7 * s, 7 * s, s, ink);
@@ -1265,19 +1797,14 @@ impl Inspector {
         let hovered = self.hover_pos.is_some_and(|(hx, hy)| rect.contains(hx, hy));
         let bg = if active {
             if hovered {
-                pal.row_sel_bg
+                crate::theme::scale_alpha(pal.row_sel_bg, 5, 6)
             } else {
-                pal.btn_accent_bg
+                crate::theme::scale_alpha(pal.btn_accent_bg, 2, 3)
             }
         } else if hovered {
-            pal.btn_hover_bg
+            crate::theme::scale_alpha(pal.btn_hover_bg, 3, 4)
         } else {
-            pal.btn_bg
-        };
-        let border = if active || hovered {
-            pal.border_accent
-        } else {
-            pal.border_subtle
+            crate::theme::scale_alpha(pal.btn_bg, 1, 3)
         };
         let ink = if active {
             pal.accent
@@ -1286,8 +1813,17 @@ impl Inspector {
         } else {
             pal.muted
         };
-        hud::fill_rect_argb(panel, x, y, w, h, bg);
-        hud::stroke_rect_argb(panel, x, y, w, h, s, border);
+        blend_rect_argb(panel, x, y, w, h, bg);
+        if active {
+            draw_tapered_h(
+                panel,
+                x,
+                y + h.saturating_sub(s),
+                w,
+                s,
+                crate::theme::scale_alpha(pal.accent, 3, 4),
+            );
+        }
 
         // Minimalist 7x7 geometric dock icon inside the 13x13 button.
         let ix = x + 3 * s;
@@ -1306,12 +1842,80 @@ impl Inspector {
                 hud::fill_rect_argb(panel, ix + 4 * s, iy + s, 2 * s, 5 * s, ink);
             }
             InspectorDock::Float => {
-                hud::fill_rect_argb(panel, ix + 2 * s, iy + 2 * s, 4 * s, 4 * s, bg);
+                hud::fill_rect_argb(panel, ix + 2 * s, iy + 2 * s, 4 * s, 4 * s, pal.header_bg);
                 hud::stroke_rect_argb(panel, ix + 2 * s, iy + 2 * s, 4 * s, 4 * s, s, ink);
                 hud::fill_rect_argb(panel, ix + 2 * s, iy + 2 * s, 4 * s, s, ink);
             }
         }
         self.layout.hits.push((rect, HitTarget::SetDock(mode)));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_dock_blend_button(
+        &mut self,
+        panel: &mut hud::Panel,
+        ox: u32,
+        oy: u32,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        overlay: bool,
+        s: u32,
+    ) {
+        let pal = self.theme.palette();
+        let rect = Rect {
+            x: ox + x,
+            y: oy + y,
+            w,
+            h,
+        };
+        let hovered = self.hover_pos.is_some_and(|(hx, hy)| rect.contains(hx, hy));
+        let bg = if overlay {
+            if hovered {
+                crate::theme::scale_alpha(pal.row_sel_bg, 5, 6)
+            } else {
+                crate::theme::scale_alpha(pal.btn_accent_bg, 2, 3)
+            }
+        } else if hovered {
+            crate::theme::scale_alpha(pal.btn_hover_bg, 3, 4)
+        } else {
+            crate::theme::scale_alpha(pal.btn_bg, 1, 3)
+        };
+        let ink = if overlay {
+            pal.accent
+        } else if hovered {
+            pal.ivory
+        } else {
+            pal.muted
+        };
+        blend_rect_argb(panel, x, y, w, h, bg);
+        if overlay {
+            draw_tapered_h(
+                panel,
+                x,
+                y + h.saturating_sub(s),
+                w,
+                s,
+                crate::theme::scale_alpha(pal.accent, 3, 4),
+            );
+        }
+
+        // 7x7 geometric icon:
+        // - Overlay: full-frame Player canvas with translucent overlapping drawer layer
+        // - Split: two separated side-by-side non-overlapping panes
+        let ix = x + 3 * s;
+        let iy = y + 3 * s;
+        if overlay {
+            hud::stroke_rect_argb(panel, ix, iy, 7 * s, 7 * s, s, ink);
+            hud::fill_rect_argb(panel, ix + 2 * s, iy + 2 * s, 5 * s, 5 * s, pal.header_bg);
+            hud::stroke_rect_argb(panel, ix + 2 * s, iy + 2 * s, 5 * s, 5 * s, s, ink);
+            hud::fill_rect_argb(panel, ix + 4 * s, iy + 4 * s, 2 * s, 2 * s, ink);
+        } else {
+            hud::stroke_rect_argb(panel, ix, iy, 3 * s, 7 * s, s, ink);
+            hud::stroke_rect_argb(panel, ix + 4 * s, iy, 3 * s, 7 * s, s, ink);
+        }
+        self.layout.hits.push((rect, HitTarget::ToggleDockBlend));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1340,19 +1944,14 @@ impl Inspector {
         let hovered = self.hover_pos.is_some_and(|(hx, hy)| rect.contains(hx, hy));
         let bg = if accent {
             if hovered {
-                pal.row_sel_bg
+                crate::theme::scale_alpha(pal.row_sel_bg, 5, 6)
             } else {
-                pal.btn_accent_bg
+                crate::theme::scale_alpha(pal.btn_accent_bg, 2, 3)
             }
         } else if hovered {
-            pal.btn_hover_bg
+            crate::theme::scale_alpha(pal.btn_hover_bg, 3, 4)
         } else {
-            pal.btn_bg
-        };
-        let border = if accent || hovered {
-            pal.border_accent
-        } else {
-            pal.border_subtle
+            crate::theme::scale_alpha(pal.btn_bg, 2, 5)
         };
         let ink = if accent {
             pal.accent
@@ -1361,8 +1960,17 @@ impl Inspector {
         } else {
             pal.text
         };
-        hud::fill_rect_argb(panel, x, y, w, h, bg);
-        hud::stroke_rect_argb(panel, x, y, w, h, s, border);
+        blend_rect_argb(panel, x, y, w, h, bg);
+        if accent {
+            draw_tapered_h(
+                panel,
+                x,
+                y + h.saturating_sub(s),
+                w,
+                s,
+                crate::theme::scale_alpha(pal.accent, 3, 4),
+            );
+        }
         let text_w = (label.len() as u32 * cell_w * s).min(w.saturating_sub(2 * s));
         let tx = x + w.saturating_sub(text_w) / 2;
         let ty = y + h.saturating_sub(7 * s) / 2;

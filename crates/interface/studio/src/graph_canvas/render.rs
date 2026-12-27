@@ -102,6 +102,7 @@ impl GraphCanvas {
             scale: s,
             mode: self.mode,
             theme,
+            overlay_glass: self.overlay_glass,
             layout_sig: self.layout_sig,
             drag_rev: self.drag_rev,
             cam_x_bits: self.cam_x.to_bits(),
@@ -192,9 +193,14 @@ impl GraphCanvas {
         }
         self.viewport = (vx, vy, vw, vh);
         let pal = theme.palette();
-        let bg = match self.mode {
+        let raw_bg = match self.mode {
             GraphLayoutMode::Flow | GraphLayoutMode::Seed => pal.flow_bg,
             GraphLayoutMode::Nebula | GraphLayoutMode::Ring => pal.cosmos_bg,
+        };
+        let bg = if self.overlay_glass {
+            crate::theme::scale_alpha(raw_bg, 7, 8)
+        } else {
+            raw_bg
         };
         hud::fill_rect_argb(panel, vx, vy, vw, vh, bg);
         let (src_x0, dst_x0, copy_w) = if src.width >= vw {
@@ -254,7 +260,13 @@ impl GraphCanvas {
             time_s,
             theme,
         );
-        hud::stroke_rect_argb(panel, vx, vy, vw, vh, s, theme.palette().border_subtle);
+        let pal = theme.palette();
+        let outer = if self.overlay_glass {
+            crate::theme::scale_alpha(pal.glass_bg, 7, 8)
+        } else {
+            pal.glass_bg
+        };
+        crate::inspector::render::feather_rect_edges(panel, vx, vy, vw, vh, 5 * s, outer);
         Some((vy, vy.saturating_add(vh).min(panel.height)))
     }
 
@@ -283,7 +295,12 @@ impl GraphCanvas {
         let pal = self.static_cache.theme.palette();
         self.blit_static_layer(panel, vx, vy);
         self.render_dynamic_layer(panel, vx, vy, vw, vh, s, time_s);
-        hud::stroke_rect_argb(panel, vx, vy, vw, vh, s, pal.border_subtle);
+        let outer = if self.overlay_glass {
+            crate::theme::scale_alpha(pal.glass_bg, 7, 8)
+        } else {
+            pal.glass_bg
+        };
+        crate::inspector::render::feather_rect_edges(panel, vx, vy, vw, vh, 5 * s, outer);
         Some((vy, vy.saturating_add(vh).min(panel.height)))
     }
 
@@ -319,9 +336,14 @@ impl GraphCanvas {
         bkey: BackdropKey,
     ) {
         let pal = theme.palette();
-        let bg = match self.mode {
+        let raw_bg = match self.mode {
             GraphLayoutMode::Flow | GraphLayoutMode::Seed => pal.flow_bg,
             GraphLayoutMode::Nebula | GraphLayoutMode::Ring => pal.cosmos_bg,
+        };
+        let bg = if self.overlay_glass {
+            crate::theme::scale_alpha(raw_bg, 7, 8)
+        } else {
+            raw_bg
         };
         let clip = ClipRect {
             x0: 0,

@@ -260,6 +260,7 @@ fn main() -> ExitCode {
         pointer_mode: options.pointer_mode,
         audio_allowed: !options.no_audio,
         studio_mounted: !options.minimal,
+        fullscreen: options.fullscreen,
     };
     let mut runner = WindowRunner::new(session, play, display, gamepad, config, hooks);
     if options.serve && !options.minimal {

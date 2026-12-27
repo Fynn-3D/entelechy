@@ -85,6 +85,13 @@ pub enum StudioEffect {
         /// Whether invoked from the `SESSION` console.
         from_console: bool,
     },
+    /// Toggle (`None`) or explicitly set (`Some(bool)`) OS/browser fullscreen on the Player window.
+    SetFullscreen {
+        /// Desired fullscreen state (`None` toggles).
+        fullscreen: Option<bool>,
+        /// Whether invoked from the `SESSION` console.
+        from_console: bool,
+    },
     /// Close the host application window (or report browser tab boundary).
     Quit {
         /// Whether invoked from the `SESSION` console.
@@ -229,6 +236,10 @@ impl StudioHost {
                     refresh_stage: false,
                 })
             }
+            InspectorAction::ToggleFullscreen => Some(StudioEffect::SetFullscreen {
+                fullscreen: None,
+                from_console: false,
+            }),
             InspectorAction::SelectPreviewNode(node_opt) => {
                 let target = node_opt.and_then(|id| {
                     session
@@ -359,6 +370,10 @@ impl StudioHost {
                     refresh_stage: false,
                 }
             }
+            CommandOutcome::ToggleFullscreen(fullscreen) => StudioEffect::SetFullscreen {
+                fullscreen,
+                from_console,
+            },
             CommandOutcome::AgentMention(mention) => {
                 let active_u = active_universe_name(session);
                 let stroke_ids = if !mention.explicit_strokes.is_empty() {

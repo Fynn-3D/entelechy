@@ -53,6 +53,46 @@ impl InspectorDock {
     }
 }
 
+/// How a docked Studio drawer integrates with the live Player viewport.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum DockBlend {
+    /// Integrated overlay docking (default): Player stays 100% full-viewport
+    /// behind the translucent docked Studio drawer with zero letterboxing,
+    /// zero `window()` jumps, and zero stateful `<~` buffer reallocation.
+    #[default]
+    Overlay,
+    /// Traditional 2-pane split docking: shrinks the Player viewport cleanly
+    /// alongside the docked drawer so zero scene pixels are occluded.
+    Split,
+}
+
+impl DockBlend {
+    /// Parses a blend mode name or alias (`overlay`, `split`, ...).
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "overlay" | "over" | "hud" | "blend" | "unified" | "glass" => Some(Self::Overlay),
+            "split" | "inset" | "push" | "pane" => Some(Self::Split),
+            _ => None,
+        }
+    }
+
+    /// Short lowercase label for UI hints, layout persistence, and commands.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Overlay => "overlay",
+            Self::Split => "split",
+        }
+    }
+
+    /// Switches between [`Self::Overlay`] and [`Self::Split`].
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::Overlay => Self::Split,
+            Self::Split => Self::Overlay,
+        }
+    }
+}
+
 /// Desired OS pointer cursor while hovering or dragging Inspector handles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum InspectorCursor {
@@ -221,6 +261,8 @@ pub struct InspectorFrameInfo {
     pub paused: bool,
     /// Whether the scene is currently in power-saving resting quiescence.
     pub resting: bool,
+    /// Whether the host Player window is currently in OS/browser fullscreen mode.
+    pub fullscreen: bool,
     /// Live Creation Protocol status.
     pub protocol: ProtocolStatus,
     /// Upgraded F10 telemetry snapshot (populated while `DEBUG` tab is active).
@@ -254,6 +296,8 @@ pub enum InspectorAction {
     PassThrough,
     /// Event was consumed inside the Inspector; do not forward to the scene.
     Consumed,
+    /// Toggle OS/browser fullscreen on the host Player window (`F11` / header icon).
+    ToggleFullscreen,
     /// Directly preview a specific graph node, or `None` for final output (upgraded `F6`).
     SelectPreviewNode(Option<String>),
     /// Fork the currently loaded PQ capsule into an editable live overlay.
@@ -399,6 +443,8 @@ pub(super) struct SplitterDrag {
 pub(super) enum HitTarget {
     ToggleCollapsed,
     ToggleMaximize,
+    ToggleFullscreen,
+    ToggleDockBlend,
     CycleTheme,
     SetDock(InspectorDock),
     HeaderDrag,
@@ -542,6 +588,7 @@ pub(super) struct FooterMetrics {
     pub(super) pad_x: u32,
     pub(super) scale: u32,
     pub(super) float_grip: bool,
+    pub(super) seamless: bool,
 }
 
 #[derive(Clone, Debug, Default)]

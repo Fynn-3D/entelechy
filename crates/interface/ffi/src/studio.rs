@@ -536,6 +536,25 @@ impl Held {
                 );
                 self.blank_stage_sig = None;
             }
+            StudioEffect::SetFullscreen {
+                fullscreen,
+                from_console,
+            } => {
+                let verb = match fullscreen {
+                    Some(true) => "on",
+                    Some(false) => "off",
+                    None => "toggle",
+                };
+                self.studio.pending_action = c_string(&format!("fullscreen:{verb}"));
+                let msg = match fullscreen {
+                    Some(true) => "entering fullscreen...".to_owned(),
+                    Some(false) => "exiting fullscreen...".to_owned(),
+                    None => "toggling fullscreen...".to_owned(),
+                };
+                self.studio
+                    .host
+                    .report_effect_info(msg, from_console, &mut self.play);
+            }
             StudioEffect::Quit { from_console } => {
                 self.studio.host.report_effect_info(
                     "browser tabs cannot self-close; close this tab or press Ctrl+W",
@@ -991,6 +1010,26 @@ pub unsafe extern "C" fn entelechy_play_studio_set_bridge(
         s.studio.bridge_addr = next;
         s.blank_stage_sig = None;
         s.play.wake();
+    }
+}
+
+/// Synchronizes the host browser/container fullscreen state (`1` fullscreen,
+/// `0` windowed) into Studio's header chrome.
+///
+/// # Safety
+/// `session` is NULL or a live session.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn entelechy_play_studio_set_fullscreen(
+    session: *mut EntelechySession,
+    fullscreen: c_int,
+) {
+    if let Some(mut s) = unsafe { enter(session) } {
+        let want = fullscreen != 0;
+        if s.studio.host.is_fullscreen() != want {
+            s.studio.host.set_fullscreen(want);
+            s.blank_stage_sig = None;
+            s.play.wake();
+        }
     }
 }
 
@@ -1450,6 +1489,22 @@ mod tests {
             .unwrap()
             .to_owned();
         assert_eq!(open_url, "open:/capsules/a.entc");
+
+        // 5b. `:fullscreen` queues browser fullscreen actions and state syncs cleanly.
+        run_cmd("fullscreen");
+        let fs_toggle = unsafe { CStr::from_ptr(entelechy_play_studio_take_action(sess)) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(fs_toggle, "fullscreen:toggle");
+        run_cmd("fullscreen on");
+        let fs_on = unsafe { CStr::from_ptr(entelechy_play_studio_take_action(sess)) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(fs_on, "fullscreen:on");
+        unsafe { entelechy_play_studio_set_fullscreen(sess, 1) };
+        unsafe { entelechy_play_studio_set_fullscreen(sess, 0) };
 
         // 6. Browser-bounded commands (`serve`, `agent`, `quit`) emit no bogus open actions.
         run_cmd("serve");

@@ -15,6 +15,7 @@ use entelechy_stage::hud;
 use crate::graph_canvas::{GraphNodeDetail, NodeParamEntry};
 
 use super::icons::StudioIcon;
+use super::render::{blend_rect_argb, draw_tapered_h};
 use super::{HitTarget, Inspector, InspectorFrameInfo, Rect};
 
 /// Curated 12-color studio quick-pick swatch deck (vibrant + neutral tones).
@@ -212,8 +213,22 @@ impl Inspector {
                 };
                 let bw = (lbl.chars().count() as u32) * char_w + 10 * s;
                 if bx + bw <= right_edge {
-                    hud::fill_rect_argb(panel, bx, y, bw, bar_h, pal.pill_bg);
-                    hud::stroke_rect_argb(panel, bx, y, bw, bar_h, s, pal.accent);
+                    blend_rect_argb(
+                        panel,
+                        bx,
+                        y,
+                        bw,
+                        bar_h,
+                        crate::theme::scale_alpha(pal.pill_bg, 2, 3),
+                    );
+                    draw_tapered_h(
+                        panel,
+                        bx,
+                        y + bar_h.saturating_sub(s),
+                        bw,
+                        s,
+                        crate::theme::scale_alpha(pal.accent, 3, 4),
+                    );
                     hud::draw_text_argb(
                         panel,
                         &lbl,
@@ -229,8 +244,22 @@ impl Inspector {
                 let lbl = "LIVE INPUT";
                 let bw = (lbl.len() as u32) * char_w + 14 * s;
                 if bx + bw <= right_edge {
-                    hud::fill_rect_argb(panel, bx, y, bw, bar_h, pal.pill_bg);
-                    hud::stroke_rect_argb(panel, bx, y, bw, bar_h, s, pal.ok);
+                    blend_rect_argb(
+                        panel,
+                        bx,
+                        y,
+                        bw,
+                        bar_h,
+                        crate::theme::scale_alpha(pal.pill_bg, 2, 3),
+                    );
+                    draw_tapered_h(
+                        panel,
+                        bx,
+                        y + bar_h.saturating_sub(s),
+                        bw,
+                        s,
+                        crate::theme::scale_alpha(pal.ok, 3, 4),
+                    );
                     hud::fill_rect_argb(
                         panel,
                         bx + 4 * s,
@@ -255,8 +284,22 @@ impl Inspector {
                 let lbl = "STATE <~";
                 let bw = (lbl.len() as u32) * char_w + 10 * s;
                 if bx + bw <= right_edge {
-                    hud::fill_rect_argb(panel, bx, y, bw, bar_h, pal.pill_bg);
-                    hud::stroke_rect_argb(panel, bx, y, bw, bar_h, s, pal.ok);
+                    blend_rect_argb(
+                        panel,
+                        bx,
+                        y,
+                        bw,
+                        bar_h,
+                        crate::theme::scale_alpha(pal.pill_bg, 2, 3),
+                    );
+                    draw_tapered_h(
+                        panel,
+                        bx,
+                        y + bar_h.saturating_sub(s),
+                        bw,
+                        s,
+                        crate::theme::scale_alpha(pal.ok, 3, 4),
+                    );
                     hud::draw_text_argb(
                         panel,
                         lbl,
@@ -331,8 +374,14 @@ impl Inspector {
                         self.draw_button(panel, ox, oy, bx, y, bw, btn_h, short_lbl, s, false, hit);
                     }
                 } else {
-                    hud::fill_rect_argb(panel, bx, y, bw, btn_h, pal.card_bg);
-                    hud::stroke_rect_argb(panel, bx, y, bw, btn_h, s, pal.border_subtle);
+                    blend_rect_argb(
+                        panel,
+                        bx,
+                        y,
+                        bw,
+                        btn_h,
+                        crate::theme::scale_alpha(pal.card_bg, 1, 2),
+                    );
                 }
                 bx += bw + gap;
             }
@@ -410,8 +459,14 @@ impl Inspector {
                         panel, ox, oy, bx, y, icon_w, btn_h, icon, s, active, hit,
                     );
                 } else {
-                    hud::fill_rect_argb(panel, bx, y, icon_w, btn_h, pal.card_bg);
-                    hud::stroke_rect_argb(panel, bx, y, icon_w, btn_h, s, pal.border_subtle);
+                    blend_rect_argb(
+                        panel,
+                        bx,
+                        y,
+                        icon_w,
+                        btn_h,
+                        crate::theme::scale_alpha(pal.card_bg, 1, 2),
+                    );
                 }
                 bx += icon_w + gap;
             }
@@ -505,8 +560,14 @@ impl Inspector {
                         self.draw_button(panel, ox, oy, bx, y, bw, btn_h, var_name, s, active, hit);
                     }
                 } else {
-                    hud::fill_rect_argb(panel, bx, y, bw, btn_h, pal.card_bg);
-                    hud::stroke_rect_argb(panel, bx, y, bw, btn_h, s, pal.border_subtle);
+                    blend_rect_argb(
+                        panel,
+                        bx,
+                        y,
+                        bw,
+                        btn_h,
+                        crate::theme::scale_alpha(pal.card_bg, 1, 2),
+                    );
                 }
                 bx += bw + gap;
             }
@@ -546,8 +607,14 @@ impl Inspector {
                 if it.can_edit {
                     self.draw_button(panel, ox, oy, px, y, pw, pill_h, &lbl, s, on, hit);
                 } else {
-                    hud::fill_rect_argb(panel, px, y, pw, pill_h, pal.card_bg);
-                    hud::stroke_rect_argb(panel, px, y, pw, pill_h, s, pal.border_subtle);
+                    blend_rect_argb(
+                        panel,
+                        px,
+                        y,
+                        pw,
+                        pill_h,
+                        crate::theme::scale_alpha(pal.card_bg, 1, 2),
+                    );
                     hud::draw_text_argb(
                         panel,
                         &lbl,
@@ -654,15 +721,9 @@ impl Inspector {
                     pal_item.is_some_and(|it| swatch_matches(&it.value, rgb))
                 };
                 hud::fill_rect_argb(panel, tx, y, tile_w, tile_h, col);
-                hud::stroke_rect_argb(
-                    panel,
-                    tx,
-                    y,
-                    tile_w,
-                    tile_h,
-                    s,
-                    if active { pal.ivory } else { pal.border_subtle },
-                );
+                if active {
+                    hud::stroke_rect_argb(panel, tx, y, tile_w, tile_h, s, pal.ivory);
+                }
                 if can_edit_pal {
                     let hit = if is_index_param {
                         let lbl = format!("#{ci} #{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2]);
@@ -737,15 +798,6 @@ impl Inspector {
                 && sw_x + sw_w <= pane_x + pane_w
             {
                 hud::fill_rect_argb(panel, sw_x, y + s, sw_w, row_h - 2 * s, argb);
-                hud::stroke_rect_argb(
-                    panel,
-                    sw_x,
-                    y + s,
-                    sw_w,
-                    row_h - 2 * s,
-                    s,
-                    pal.border_subtle,
-                );
             }
 
             let comps = match &it.value {
@@ -765,8 +817,14 @@ impl Inspector {
                         w: chip_w,
                         h: row_h,
                     };
-                    hud::fill_rect_argb(panel, cx, y, chip_w, row_h, pal.card_bg);
-                    hud::stroke_rect_argb(panel, cx, y, chip_w, row_h, s, pal.border_subtle);
+                    blend_rect_argb(
+                        panel,
+                        cx,
+                        y,
+                        chip_w,
+                        row_h,
+                        crate::theme::scale_alpha(pal.card_bg, 3, 5),
+                    );
                     let txt = format!("{ax}{:.1}", comps[ci].clamp(0.0, 1.0));
                     hud::draw_text_argb(panel, &txt, cx + 2 * s, y + 3 * s, s, 4, *ax_col);
                     if it.can_edit {
@@ -806,15 +864,9 @@ impl Inspector {
                     | u32::from(rgb[2]);
                 let active = swatch_matches(&it.value, rgb);
                 hud::fill_rect_argb(panel, tx, y, tile_w, tile_h, col);
-                hud::stroke_rect_argb(
-                    panel,
-                    tx,
-                    y,
-                    tile_w,
-                    tile_h,
-                    s,
-                    if active { pal.ivory } else { pal.border_subtle },
-                );
+                if active {
+                    hud::stroke_rect_argb(panel, tx, y, tile_w, tile_h, s, pal.ivory);
+                }
                 if it.can_edit {
                     let hit = match it.node_id {
                         Some(nid) => HitTarget::NodeParamSetColor {
@@ -924,8 +976,14 @@ impl Inspector {
                 );
             }
             let vx = ctrl_x + step_w + 2 * s;
-            hud::fill_rect_argb(panel, vx, y, val_w, row_h, pal.card_bg);
-            hud::stroke_rect_argb(panel, vx, y, val_w, row_h, s, pal.border_subtle);
+            blend_rect_argb(
+                panel,
+                vx,
+                y,
+                val_w,
+                row_h,
+                crate::theme::scale_alpha(pal.card_bg, 3, 5),
+            );
             let num_txt = match it.value {
                 Value::Int(i) => format!("{i}"),
                 Value::Long(l) => format!("{l}"),
@@ -979,8 +1037,14 @@ impl Inspector {
             let vx = pane_x + pane_w.saturating_sub(val_w);
             let lbl_cols = (vx.saturating_sub(pane_x + 4 * s) / char_w).max(4) as usize;
             hud::draw_text_argb(panel, it.name, pane_x, y + 3 * s, s, lbl_cols, pal.text);
-            hud::fill_rect_argb(panel, vx, y, val_w, row_h, pal.card_bg);
-            hud::stroke_rect_argb(panel, vx, y, val_w, row_h, s, pal.border_subtle);
+            blend_rect_argb(
+                panel,
+                vx,
+                y,
+                val_w,
+                row_h,
+                crate::theme::scale_alpha(pal.card_bg, 3, 5),
+            );
             let txt = match &it.value {
                 Value::Float(f) => format!("{f:.3}"),
                 Value::Double(d) => format!("{d:.3}"),

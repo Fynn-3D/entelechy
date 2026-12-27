@@ -14,7 +14,7 @@ use winit::event::{
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::keyboard::{Key, ModifiersState};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
-use winit::window::{Window, WindowId};
+use winit::window::{Fullscreen, Window, WindowId};
 
 use super::{DEFAULT_WINDOW, PointerMode, WindowHooks, WindowRunner};
 #[cfg(feature = "studio")]
@@ -30,9 +30,12 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
             None if self.last_size == (0, 0) => DEFAULT_WINDOW,
             None => (self.last_size.0 * self.scale, self.last_size.1 * self.scale),
         };
-        let attributes = Window::default_attributes()
+        let mut attributes = Window::default_attributes()
             .with_title(self.hooks.initial_title())
             .with_inner_size(LogicalSize::new(logical_width, logical_height));
+        if self.fullscreen_requested {
+            attributes = attributes.with_fullscreen(Some(Fullscreen::Borderless(None)));
+        }
         let window = match event_loop.create_window(attributes) {
             Ok(window) => Arc::new(window),
             Err(error) => {
@@ -99,6 +102,7 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
             }
         }
         window.set_ime_allowed(true);
+        self.studio.set_fullscreen(window.fullscreen().is_some());
         self.window = Some(window);
         self.update_title();
         let _ = self.frame();
@@ -110,7 +114,14 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                 let _ = self.confirm();
                 event_loop.exit();
             }
+            WindowEvent::CursorEntered { .. } => {
+                self.cursor_in_window = true;
+            }
+            WindowEvent::CursorLeft { .. } => {
+                self.cursor_in_window = false;
+            }
             WindowEvent::CursorMoved { position, .. } => {
+                self.cursor_in_window = true;
                 self.cursor = (position.x, position.y);
                 #[cfg(feature = "studio")]
                 if self.held.is_none() {
@@ -157,12 +168,14 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
             WindowEvent::MouseInput { state, button, .. } => {
                 let held = state == ElementState::Pressed;
                 #[cfg(feature = "studio")]
-                if self.held.is_none() {
-                    let which = match button {
-                        MouseButton::Left => 0u8,
-                        MouseButton::Middle => 2u8,
-                        _ => 1u8,
-                    };
+                if self.held.is_none()
+                    && let Some(which) = match button {
+                        MouseButton::Left => Some(0u8),
+                        MouseButton::Right => Some(1u8),
+                        MouseButton::Middle => Some(2u8),
+                        _ => None,
+                    }
+                {
                     let (win_w, win_h, spx) = self.window.as_ref().map_or((1, 1, 1), |w| {
                         let s = w.inner_size();
                         (
@@ -254,6 +267,11 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                     .modifiers(m.shift_key(), m.control_key(), m.alt_key(), m.super_key());
             }
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                if let Some(window) = &self.window {
+                    let fs = window.fullscreen().is_some();
+                    self.fullscreen_requested = fs;
+                    self.studio.set_fullscreen(fs);
+                }
                 self.play.wake();
             }
             WindowEvent::DroppedFile(path) => {
@@ -304,6 +322,34 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                     Key::Character(text) => Some(text.to_string()),
                     _ => None,
                 };
+
+                // Native borderless fullscreen toggle (`F11` or `Alt+Enter`),
+                // available in both integrated Studio and `--minimal` / standalone modes.
+                if down && !repeat && !self.composing {
+                    let is_f11 = matches!(key_name.as_deref(), Some("F11"))
+                        && !self.modifiers.shift_key()
+                        && !self.modifiers.control_key()
+                        && !self.modifiers.alt_key()
+                        && !self.modifiers.super_key();
+                    let is_alt_enter = matches!(key_name.as_deref(), Some("Enter"))
+                        && self.modifiers.alt_key()
+                        && !self.modifiers.control_key()
+                        && !self.modifiers.super_key()
+                        && !self.studio.wants_text_input(self.play.is_standalone());
+                    if is_f11 || is_alt_enter {
+                        let fs = self.toggle_fullscreen();
+                        self.studio.show_toast(
+                            self.play.is_standalone(),
+                            if fs {
+                                "player: fullscreen (f11 to exit)"
+                            } else {
+                                "player: windowed"
+                            },
+                            false,
+                        );
+                        return;
+                    }
+                }
 
                 #[cfg(feature = "studio")]
                 {
@@ -450,7 +496,64 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
         }
     }
 
-    fn device_event(&mut self, _event_loop: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
+    fn device_event(&mut self, event_loop: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
+        // When a user drags a Studio bar/slider or scene camera out past the OS
+        // window edge and releases outside, Windows may omit `WindowEvent::MouseInput`
+        // while still delivering raw `DeviceEvent::Button(Released)`. Finish and
+        // release held captures cleanly so neither Studio nor the scene ever sticks.
+        #[cfg(feature = "studio")]
+        if self.held.is_none()
+            && !self.cursor_in_window
+            && matches!(
+                event,
+                DeviceEvent::Button {
+                    state: ElementState::Released,
+                    ..
+                }
+            )
+            && self.studio.host.has_any_pointer_capture()
+        {
+            let studio_held = self.studio.host.held_studio_buttons();
+            let (win_w, win_h, spx) = self.window.as_ref().map_or((1, 1, 1), |w| {
+                let s = w.inner_size();
+                (
+                    s.width.max(1),
+                    s.height.max(1),
+                    w.scale_factor().round().max(1.0) as u32,
+                )
+            });
+            let proto = self.hooks.protocol_status();
+            for which in 0..3u8 {
+                if (studio_held & (1u8 << which)) != 0 {
+                    let res = self.studio.host.handle_button(
+                        which,
+                        false,
+                        self.play.is_standalone(),
+                        win_w,
+                        win_h,
+                        spx,
+                        self.last_size,
+                        clock(),
+                        &proto,
+                        &mut self.session,
+                        &mut self.play,
+                    );
+                    if let entelechy_studio::host::StudioButtonResult::Inspector(action) = res {
+                        let _ = self.handle_inspector_action(action, event_loop);
+                    }
+                }
+            }
+            let scene_held = self.studio.host.take_scene_buttons();
+            for which in 0..3u8 {
+                if (scene_held & (1u8 << which)) != 0 {
+                    self.play.button(which, false);
+                }
+            }
+            self.sync_inspector_cursor();
+            self.request_ui_redraw();
+            return;
+        }
+        let _ = event_loop;
         let (Some(at), Some(window)) = (self.held, &self.window) else {
             return;
         };

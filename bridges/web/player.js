@@ -495,6 +495,18 @@ class EntelechyPlayer {
         if (action.startsWith("download:")) {
           const filename = action.slice("download:".length) || "world.entc";
           this.drainStudioDownload(filename);
+        } else if (action.startsWith("fullscreen:")) {
+          const mode = action.slice("fullscreen:".length);
+          if (this.onStudioAction?.(action) !== true && typeof document !== "undefined") {
+            const target = this.canvas?.parentElement || this.canvas;
+            const isFs = Boolean(document.fullscreenElement);
+            const wantFs = mode === "on" ? true : mode === "off" ? false : !isFs;
+            if (wantFs && !isFs) {
+              target?.requestFullscreen?.()?.catch?.(() => {});
+            } else if (!wantFs && isFs) {
+              document.exitFullscreen?.()?.catch?.(() => {});
+            }
+          }
         } else if (action && this.onStudioAction) {
           setTimeout(() => {
             if (!this.disposed) this.onStudioAction?.(action);
@@ -848,6 +860,14 @@ class EntelechyPlayer {
     }
 
     on(window, "compositionstart", () => { this.composing = true; });
+    if (typeof document !== "undefined") {
+      on(document, "fullscreenchange", () => {
+        if (!this.session || this.disposed) return;
+        const isFs = Boolean(document.fullscreenElement);
+        this.x.entelechy_play_studio_set_fullscreen?.(this.session, isFs ? 1 : 0);
+        if (!this.running && !this.disposed) this.run();
+      });
+    }
     on(window, "compositionend", (event) => {
       if (event.target === this.imeInput) return;
       this.composing = false;

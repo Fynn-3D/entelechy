@@ -144,6 +144,23 @@ impl<H: WindowHooks> WindowRunner<H> {
                     }
                 }
             }
+            StudioEffect::SetFullscreen {
+                fullscreen,
+                from_console,
+            } => {
+                let target = fullscreen.unwrap_or_else(|| !self.is_fullscreen());
+                let fs = self.set_fullscreen(target);
+                self.studio.host.report_effect_info(
+                    if fs {
+                        "player: fullscreen (f11 to exit)"
+                    } else {
+                        "player: windowed"
+                    },
+                    from_console,
+                    &mut self.play,
+                );
+                self.request_ui_redraw();
+            }
             StudioEffect::Quit { .. } => {
                 let _ = self.confirm();
                 event_loop.exit();

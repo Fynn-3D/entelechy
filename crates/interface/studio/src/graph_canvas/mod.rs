@@ -393,6 +393,7 @@ pub(super) struct BackdropKey {
     pub(super) scale: u32,
     pub(super) mode: GraphLayoutMode,
     pub(super) theme: InspectorTheme,
+    pub(super) overlay_glass: bool,
     pub(super) layout_sig: u64,
     pub(super) drag_rev: u64,
     pub(super) cam_x_bits: u32,
@@ -565,6 +566,9 @@ pub struct GraphCanvas {
     /// True when the latest pointer interaction came from a finger touch screen
     /// (expands socket/wire/star hit targets without affecting desktop mice).
     touch_mode: bool,
+    /// True when rendering inside an overlay-docked or floating Studio glass
+    /// surface so the canvas backdrop softens its alpha slightly over the live scene.
+    pub(super) overlay_glass: bool,
     /// 3-tier pixel cache (L0 Backdrop -> L1 Static Graph -> L2 24 Hz Dynamic).
     pub(super) static_cache: StaticLayerCache,
 }
@@ -617,6 +621,7 @@ impl Default for GraphCanvas {
             splice_target: None,
             node_clipboard: Vec::new(),
             touch_mode: false,
+            overlay_glass: true,
             static_cache: StaticLayerCache::default(),
         }
     }
@@ -626,6 +631,12 @@ impl GraphCanvas {
     /// Active visual layout mode (`Nebula`, `Ring`, `Flow`, or `Seed`).
     pub fn mode(&self) -> GraphLayoutMode {
         self.mode
+    }
+
+    /// Sets whether the graph canvas backdrop uses softer translucent glass
+    /// alpha for overlay-docked rendering over a full-viewport live scene.
+    pub fn set_overlay_glass(&mut self, overlay: bool) {
+        self.overlay_glass = overlay;
     }
 
     /// Enables or disables touch-expanded hit radii for fingers/tablets.

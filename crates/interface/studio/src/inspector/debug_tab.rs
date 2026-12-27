@@ -7,6 +7,7 @@ use entelechy_stage::hud;
 use super::code_view::contains_ci;
 use super::helpers::fmt_bytes;
 use super::icons::{StudioIcon, draw_icon};
+use super::render::{blend_rect_argb, draw_tapered_v};
 use super::{HitTarget, Inspector, InspectorFrameInfo, Rect, ScrollKind, SplitterKind};
 
 impl Inspector {
@@ -72,8 +73,14 @@ impl Inspector {
         //    CPU/Wait/Present, window/output/downloads, scheduler ran/reused/fused,
         //    Host/GPU memory budget & audio clock).
         let card1_h = 68 * s;
-        hud::fill_rect_argb(panel, left_x, y, left_w, card1_h, pal.card_bg);
-        hud::stroke_rect_argb(panel, left_x, y, left_w, card1_h, s, pal.border_subtle);
+        blend_rect_argb(
+            panel,
+            left_x,
+            y,
+            left_w,
+            card1_h,
+            crate::theme::scale_alpha(pal.card_bg, 2, 5),
+        );
 
         let st = &info.stats;
         let fr = &st.frame;
@@ -335,38 +342,35 @@ impl Inspector {
                 let is_pv = info.preview_node.as_deref() == Some(name.as_str());
                 let hovered = self.hover_pos.is_some_and(|(hx, hy)| rect.contains(hx, hy));
                 let bg = if is_pv {
-                    pal.row_sel_bg
+                    crate::theme::scale_alpha(pal.row_sel_bg, 5, 6)
                 } else if hovered {
-                    pal.row_hover_bg
+                    crate::theme::scale_alpha(pal.row_hover_bg, 3, 4)
                 } else {
-                    pal.card_bg
+                    crate::theme::scale_alpha(pal.card_bg, 1, 3)
                 };
-                hud::fill_rect_argb(panel, left_x, y, left_w, row_h.saturating_sub(s), bg);
+                blend_rect_argb(panel, left_x, y, left_w, row_h.saturating_sub(s), bg);
                 let frac = (*ms / peak).clamp(0.0, 1.0) as f32;
                 let bar_w = ((left_w as f32) * frac) as u32;
                 if bar_w > 0 {
-                    hud::fill_rect_argb(
+                    blend_rect_argb(
                         panel,
                         left_x,
                         y,
                         bar_w,
                         row_h.saturating_sub(s),
-                        if is_pv {
-                            pal.heat_bar_active
-                        } else {
-                            pal.heat_bar
-                        },
+                        crate::theme::scale_alpha(
+                            if is_pv {
+                                pal.heat_bar_active
+                            } else {
+                                pal.heat_bar
+                            },
+                            3,
+                            4,
+                        ),
                     );
                 }
                 if is_pv {
-                    hud::fill_rect_argb(
-                        panel,
-                        left_x,
-                        y,
-                        2 * s,
-                        row_h.saturating_sub(s),
-                        pal.accent,
-                    );
+                    draw_tapered_v(panel, left_x, y, 2 * s, row_h.saturating_sub(s), pal.accent);
                 }
                 let pct = (*ms / total_gpu * 100.0).clamp(0.0, 100.0);
                 let right = format!("{ms:.2}ms {pct:.0}%");
@@ -535,15 +539,15 @@ impl Inspector {
             let active = info.preview_node.as_deref() == target_opt.as_deref();
             let hovered = self.hover_pos.is_some_and(|(hx, hy)| rect.contains(hx, hy));
             let bg = if active {
-                pal.row_sel_bg
+                crate::theme::scale_alpha(pal.row_sel_bg, 5, 6)
             } else if hovered {
-                pal.row_hover_bg
+                crate::theme::scale_alpha(pal.row_hover_bg, 3, 4)
             } else {
-                pal.card_bg
+                crate::theme::scale_alpha(pal.card_bg, 1, 3)
             };
-            hud::fill_rect_argb(panel, right_x, py, row_w, row_h.saturating_sub(s), bg);
+            blend_rect_argb(panel, right_x, py, row_w, row_h.saturating_sub(s), bg);
             if active {
-                hud::fill_rect_argb(
+                draw_tapered_v(
                     panel,
                     right_x,
                     py,

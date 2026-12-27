@@ -18,7 +18,7 @@ mod icons;
 mod input;
 mod keyboard;
 pub use keyboard::is_global_console_command;
-mod render;
+pub(crate) mod render;
 mod session_tab;
 #[cfg(test)]
 mod tests;
@@ -42,7 +42,7 @@ use types::{
     SplitterDrag, SplitterKind, StreamEntry,
 };
 pub use types::{
-    ConsoleLineKind, GraphPaneMode, InspectorAction, InspectorCursor, InspectorDock,
+    ConsoleLineKind, DockBlend, GraphPaneMode, InspectorAction, InspectorCursor, InspectorDock,
     InspectorFrameInfo, InspectorMouseButton, InspectorTab, ProtocolEvent, ProtocolStatus,
 };
 
@@ -61,6 +61,7 @@ pub struct Inspector {
     open: bool,
     tab: InspectorTab,
     dock: InspectorDock,
+    dock_blend: DockBlend,
     theme: InspectorTheme,
     maximized: bool,
     side_w_logical: f32,
@@ -175,6 +176,7 @@ impl Default for Inspector {
             open: false,
             tab: InspectorTab::Graph,
             dock: InspectorDock::Bottom,
+            dock_blend: DockBlend::Overlay,
             theme: InspectorTheme::Soul,
             maximized: false,
             side_w_logical: 364.0,
@@ -281,6 +283,38 @@ impl Inspector {
     /// Current docking placement (`Right`, `Left`, `Bottom`, or `Float`).
     pub fn dock(&self) -> InspectorDock {
         self.dock
+    }
+
+    /// How docked panels integrate with the Player viewport (`Overlay` full-viewport
+    /// by default, or `Split` 2-pane inset).
+    pub fn dock_blend(&self) -> DockBlend {
+        self.dock_blend
+    }
+
+    /// Sets how docked panels integrate with the Player viewport (`Overlay` or `Split`).
+    pub fn set_dock_blend(&mut self, blend: DockBlend) {
+        let changed = self.dock_blend != blend || !self.open || self.maximized;
+        self.open = true;
+        self.dock_blend = blend;
+        self.maximized = false;
+        self.panel_drag = None;
+        self.panel_resize = None;
+        self.splitter_drag = None;
+        if self.dock == InspectorDock::Float {
+            self.dock = InspectorDock::Bottom;
+        }
+        self.graph.request_fit();
+        if changed {
+            self.bump();
+        }
+    }
+
+    /// Toggles between integrated full-viewport [`DockBlend::Overlay`] and
+    /// 2-pane [`DockBlend::Split`] docking.
+    pub fn toggle_dock_blend(&mut self) -> DockBlend {
+        let next = self.dock_blend.toggle();
+        self.set_dock_blend(next);
+        next
     }
 
     /// Active Studio visual skin (`Soul`, `Void`, `Anime`, or `Blender`).
@@ -408,11 +442,14 @@ impl Inspector {
         self.open && self.maximized
     }
 
-    /// Whether the user is actively dragging a docked panel's resize edge.
+    /// Whether the user is actively dragging a split-docked panel's resize edge
+    /// (in [`DockBlend::Overlay`] mode the scene viewport stays full-window so
+    /// no resize dimension freezing is needed).
     pub fn is_resizing_dock(&self) -> bool {
         self.open
             && self.panel_resize.is_some()
             && self.dock != InspectorDock::Float
+            && self.dock_blend == DockBlend::Split
             && !self.maximized
     }
 
@@ -598,13 +635,18 @@ impl Inspector {
         }
     }
 
-    /// Returns the 2-pane split viewport rectangle reserved for the live 3D
-    /// scene inside `(win_w, win_h)`.
+    /// Returns the viewport rectangle reserved for the live 3D scene inside
+    /// `(win_w, win_h)`.
     ///
-    /// When docked to the bottom edge, the top pane preserves the window's
+    /// In [`DockBlend::Overlay`] (default) or [`InspectorDock::Float`], the
+    /// live Player fills 100% of `(win_w, win_h)` behind the translucent docked
+    /// Studio drawer with zero letterboxing, zero `window()` dimension jumps,
+    /// and zero `<~` stateful buffer reallocation.
+    ///
+    /// In [`DockBlend::Split`], docked edges inset the scene into a non-overlapping
+    /// 2-pane layout; when bottom-docked, the top pane preserves the window's
     /// natural aspect ratio centered horizontally so fixed-height 3D render
-    /// pipelines (`width = tall * (w.x / w.y)`) never get squashed into
-    /// ultra-wide strips that distort camera FOV and double GPU pixel counts.
+    /// pipelines never get squashed into ultra-wide strips.
     pub fn scene_viewport(&self, win_w: u32, win_h: u32, scale: u32) -> entelechy_stage::Placement {
         let full = entelechy_stage::Placement {
             x: 0,
@@ -621,6 +663,9 @@ impl Inspector {
         }
         if self.maximized {
             return entelechy_stage::Placement::default();
+        }
+        if self.dock_blend == DockBlend::Overlay || self.dock == InspectorDock::Float {
+            return full;
         }
         let (_, _, w, h) = self.drawer_rect(win_w, win_h, scale);
         match self.dock {
@@ -656,12 +701,13 @@ impl Inspector {
         }
     }
 
-    /// Returns the full unobstructed pane rectangle for multi-universe Stage
-    /// tile grids (`Bottom` dock keeps full horizontal span so side-by-side
-    /// universe tiles fill the whole top band).
+    /// Returns the unobstructed pane rectangle for multi-universe Stage tile
+    /// grids: full window in [`DockBlend::Overlay`], or full-width top band
+    /// when bottom-docked in [`DockBlend::Split`].
     pub fn stage_viewport(&self, win_w: u32, win_h: u32, scale: u32) -> entelechy_stage::Placement {
         if self.open
             && !self.maximized
+            && self.dock_blend == DockBlend::Split
             && self.dock == InspectorDock::Bottom
             && self.panel_drag.filter(|d| d.moved).is_none()
             && win_w > 0
@@ -1237,6 +1283,7 @@ impl Inspector {
             "open={}\n\
              maximized={}\n\
              dock={dock}\n\
+             dock_blend={}\n\
              theme={}\n\
              tab={tab}\n\
              side_w={:.2}\n\
@@ -1255,6 +1302,7 @@ impl Inspector {
              session_scope_all={}\n",
             u8::from(self.open),
             u8::from(self.maximized),
+            self.dock_blend.label(),
             self.theme.label(),
             self.side_w_logical,
             self.float_w_logical,
@@ -1305,6 +1353,12 @@ impl Inspector {
                 "dock" => {
                     if let Some(d) = InspectorDock::parse(v) {
                         self.dock = d;
+                        changed = true;
+                    }
+                }
+                "dock_blend" => {
+                    if let Some(b) = DockBlend::parse(v) {
+                        self.dock_blend = b;
                         changed = true;
                     }
                 }

@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use entelechy_session::Session;
 use entelechy_stage::hud;
 
+use crate::inspector::render::{blend_rect_argb, draw_tapered_h, draw_tapered_v};
 use crate::theme::InspectorTheme;
 
 use super::PortDirection;
@@ -19,7 +20,6 @@ use super::edit::{
     NodeSpawnSpec, WireSpawnContext, field_types_compatible, format_manifest_port_type,
     spawn_subtitle,
 };
-use super::raster::{ClipRect, fill_clipped_rect, stroke_clipped_rect};
 
 const MAX_PICKER_ROWS: usize = 8;
 
@@ -681,27 +681,22 @@ impl NodePicker {
             .max(3 * s);
         self.box_rect = (bx, by, box_w, box_h);
 
-        let clip = ClipRect {
-            x0: vx as i32,
-            y0: vy as i32,
-            x1: (vx + vw) as i32,
-            y1: (vy + vh) as i32,
-        };
-        let px = (vx + bx) as i32;
-        let py = (vy + by) as i32;
-        let pw = box_w as i32;
-        let ph = box_h as i32;
-
-        fill_clipped_rect(
+        blend_rect_argb(
             panel,
-            clip,
-            px,
-            py,
-            px + pw,
-            py + ph,
-            pal.glass_bg | 0xF400_0000,
+            vx + bx,
+            vy + by,
+            box_w,
+            box_h,
+            crate::theme::scale_alpha(pal.glass_bg, 15, 16),
         );
-        stroke_clipped_rect(panel, clip, px, py, px + pw, py + ph, s as i32, pal.accent);
+        draw_tapered_h(
+            panel,
+            vx + bx + 2 * s,
+            vy + by,
+            box_w.saturating_sub(4 * s),
+            s,
+            crate::theme::scale_alpha(pal.accent, 2, 5),
+        );
 
         let inner_x = vx + bx + pad;
         let inner_w = box_w.saturating_sub(pad * 2);
@@ -718,31 +713,28 @@ impl NodePicker {
                 let pill_w = ((lbl.chars().count() as u32) * char_w + 8 * s).min(inner_w / 2);
                 let pill_h = 10 * s;
                 let pill_x = inner_x + inner_w.saturating_sub(pill_w);
-                hud::fill_rect_argb(
+                blend_rect_argb(
                     panel,
                     pill_x,
                     cy,
                     pill_w,
                     pill_h,
                     if self.local_only {
-                        pal.pill_bg
+                        crate::theme::scale_alpha(pal.pill_bg, 5, 6)
                     } else {
-                        pal.card_bg
+                        crate::theme::scale_alpha(pal.card_bg, 1, 2)
                     },
                 );
-                hud::stroke_rect_argb(
-                    panel,
-                    pill_x,
-                    cy,
-                    pill_w,
-                    pill_h,
-                    s,
-                    if self.local_only {
-                        pal.border_accent
-                    } else {
-                        pal.border_subtle
-                    },
-                );
+                if self.local_only {
+                    draw_tapered_h(
+                        panel,
+                        pill_x + s,
+                        cy + pill_h.saturating_sub(s),
+                        pill_w.saturating_sub(2 * s),
+                        s,
+                        pal.accent,
+                    );
+                }
                 let pcols = (pill_w.saturating_sub(6 * s) / char_w).max(4) as usize;
                 hud::draw_text_argb(
                     panel,
@@ -794,8 +786,22 @@ impl NodePicker {
         }
 
         // Search input box.
-        hud::fill_rect_argb(panel, inner_x, cy, inner_w, input_h, pal.input_bg);
-        hud::stroke_rect_argb(panel, inner_x, cy, inner_w, input_h, s, pal.border_accent);
+        blend_rect_argb(
+            panel,
+            inner_x,
+            cy,
+            inner_w,
+            input_h,
+            crate::theme::scale_alpha(pal.input_bg, 3, 4),
+        );
+        draw_tapered_h(
+            panel,
+            inner_x,
+            cy + input_h.saturating_sub(s),
+            inner_w,
+            s,
+            pal.accent,
+        );
         let max_q_cols = (inner_w.saturating_sub(8 * s) / char_w).max(6) as usize;
         if self.query.is_empty() {
             hud::draw_text_argb(
@@ -852,8 +858,15 @@ impl NodePicker {
                 let entry = &self.entries[m.idx];
                 let is_sel = m_idx == self.selected;
                 if is_sel {
-                    hud::fill_rect_argb(panel, inner_x, ry, inner_w, row_h, pal.row_sel_bg);
-                    hud::fill_rect_argb(panel, inner_x, ry, 2 * s, row_h, pal.accent);
+                    blend_rect_argb(
+                        panel,
+                        inner_x,
+                        ry,
+                        inner_w,
+                        row_h,
+                        crate::theme::scale_alpha(pal.row_sel_bg, 5, 6),
+                    );
+                    draw_tapered_v(panel, inner_x, ry, 2 * s, row_h, pal.accent);
                 }
 
                 let pkg_tag = entry.package.as_deref().unwrap_or("local");
@@ -897,13 +910,13 @@ impl NodePicker {
 
         let doc_y = (vy + by + box_h).saturating_sub(doc_h + 2 * s);
         let doc_cols = (inner_w / char_w).max(8) as usize;
-        hud::fill_rect_argb(
+        draw_tapered_h(
             panel,
             inner_x,
             doc_y.saturating_sub(2 * s),
             inner_w,
             s,
-            pal.divider,
+            crate::theme::scale_alpha(pal.muted, 1, 4),
         );
         let (footer, footer_col) = self
             .matches
@@ -1026,32 +1039,21 @@ impl GraphContextMenu {
             .max(2 * s);
         self.box_rect = (bx, by, box_w, box_h);
 
-        let clip = ClipRect {
-            x0: vx as i32,
-            y0: vy as i32,
-            x1: (vx + vw) as i32,
-            y1: (vy + vh) as i32,
-        };
-        let px = (vx + bx) as i32;
-        let py = (vy + by) as i32;
-        fill_clipped_rect(
+        blend_rect_argb(
             panel,
-            clip,
-            px,
-            py,
-            px + box_w as i32,
-            py + box_h as i32,
-            pal.glass_bg | 0xF400_0000,
+            vx + bx,
+            vy + by,
+            box_w,
+            box_h,
+            crate::theme::scale_alpha(pal.glass_bg, 15, 16),
         );
-        stroke_clipped_rect(
+        draw_tapered_h(
             panel,
-            clip,
-            px,
-            py,
-            px + box_w as i32,
-            py + box_h as i32,
-            s as i32,
-            pal.border_accent,
+            vx + bx + 2 * s,
+            vy + by,
+            box_w.saturating_sub(4 * s),
+            s,
+            crate::theme::scale_alpha(pal.accent, 2, 5),
         );
 
         let inner_x = vx + bx + pad;
@@ -1070,13 +1072,13 @@ impl GraphContextMenu {
                 pal.muted,
             );
             cy += hdr_h;
-            hud::fill_rect_argb(
+            draw_tapered_h(
                 panel,
                 inner_x,
                 cy.saturating_sub(2 * s),
                 inner_w,
                 s,
-                pal.divider,
+                crate::theme::scale_alpha(pal.muted, 1, 4),
             );
         }
 
@@ -1087,8 +1089,15 @@ impl GraphContextMenu {
             }
             let hov = self.hovered == Some(idx);
             if hov {
-                hud::fill_rect_argb(panel, inner_x, ry, inner_w, row_h, pal.row_sel_bg);
-                hud::fill_rect_argb(
+                blend_rect_argb(
+                    panel,
+                    inner_x,
+                    ry,
+                    inner_w,
+                    row_h,
+                    crate::theme::scale_alpha(pal.row_sel_bg, 5, 6),
+                );
+                draw_tapered_v(
                     panel,
                     inner_x,
                     ry,

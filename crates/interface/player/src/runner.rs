@@ -30,7 +30,7 @@ use winit::event_loop::ActiveEventLoop;
 const USAGE: &str = "\
 usage:
   entelechy-runner [<file.bundle|file.entc|file.entapp>] [--backend gpu|jit|best]
-                   [--window <w>x<h>] [--scale <n>] [--no-audio]
+                   [--window <w>x<h>] [--fullscreen] [--scale <n>] [--no-audio]
                    [--hold-pointer | --lock-pointer] [--save-dir <dir>]
                    [--frames <n>]
       Run a compiled Entelechy scene bundle or signed PQ World Capsule (.entc)
@@ -44,6 +44,7 @@ struct RunnerArgs {
     file: Option<PathBuf>,
     backend: Option<String>,
     window: Option<(u32, u32)>,
+    fullscreen: bool,
     scale: u32,
     no_audio: bool,
     pointer: Option<PointerMode>,
@@ -56,6 +57,7 @@ fn parse_args(args: &[String]) -> Result<RunnerArgs, String> {
         file: None,
         backend: None,
         window: None,
+        fullscreen: false,
         scale: 2,
         no_audio: false,
         pointer: None,
@@ -76,6 +78,7 @@ fn parse_args(args: &[String]) -> Result<RunnerArgs, String> {
                 let text = iter.next().ok_or("--window needs <w>x<h>")?;
                 parsed.window = Some(parse_wh(text)?);
             }
+            "--fullscreen" => parsed.fullscreen = true,
             "--scale" => {
                 parsed.scale = iter
                     .next()
@@ -484,6 +487,7 @@ fn main() -> ExitCode {
         pointer_mode: args.pointer.unwrap_or(app.pointer),
         audio_allowed: !args.no_audio,
         studio_mounted: false,
+        fullscreen: args.fullscreen,
     };
     let mut runner = WindowRunner::new(
         session,

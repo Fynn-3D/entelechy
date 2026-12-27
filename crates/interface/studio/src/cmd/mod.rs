@@ -109,8 +109,8 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "inspector",
-        usage: "inspector [capsule|graph|debug|session|nebula|ring|flow|seed|bottom|right|left|float]",
-        summary: "toggle, switch tab/graph layout, or dock/float Studio Inspector (f12)",
+        usage: "inspector [capsule|graph|debug|session|bottom|right|left|float|overlay|split|max]",
+        summary: "toggle, switch tab/graph layout, or dock/blend Studio Inspector (f12)",
     },
     CommandSpec {
         name: "graph",
@@ -119,8 +119,13 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "dock",
-        usage: "dock [bottom|right|left|float|max]",
-        summary: "dock the Studio Inspector to bottom/right/left, float, or maximize",
+        usage: "dock [bottom|right|left|float|overlay|split|max]",
+        summary: "dock Studio Inspector (overlay full-viewport or 2-pane split), float, or maximize",
+    },
+    CommandSpec {
+        name: "fullscreen",
+        usage: "fullscreen [on|off]",
+        summary: "toggle borderless fullscreen Player with integrated Studio (f11)",
     },
     CommandSpec {
         name: "theme",
@@ -342,6 +347,8 @@ pub enum CommandOutcome {
     CancelAgent(Option<String>),
     /// Toggle or switch tab on the collapsible side Inspector Drawer.
     Inspector(Option<String>),
+    /// Toggle or explicitly set OS/browser fullscreen on the host Player window.
+    ToggleFullscreen(Option<bool>),
     /// Execute a raw JSON Creation Protocol line (`{"op": ...}`).
     ProtocolJson(String),
     /// Close the Player window cleanly.

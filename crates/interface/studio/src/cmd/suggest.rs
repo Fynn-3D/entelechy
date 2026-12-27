@@ -417,6 +417,14 @@ impl CommandPalette {
                     ("right", "dock Inspector to right edge"),
                     ("left", "dock Inspector to left edge"),
                     ("float", "detach Inspector as a movable floating panel"),
+                    (
+                        "overlay",
+                        "integrated overlay docking: Player stays 100% full-viewport (default)",
+                    ),
+                    (
+                        "split",
+                        "2-pane split docking: inset Player cleanly beside docked Studio",
+                    ),
                     ("max", "toggle full-window maximized Studio Inspector"),
                     ("soul", "Obsidian Glass + Solar-Gold theme skin"),
                     ("void", "Abyssal Black + Royal Ultraviolet Amethyst skin"),
@@ -479,6 +487,14 @@ impl CommandPalette {
                     ("right", "dock Inspector to right edge"),
                     ("left", "dock Inspector to left edge"),
                     ("float", "detach Inspector as a movable floating panel"),
+                    (
+                        "overlay",
+                        "integrated overlay docking: Player stays 100% full-viewport (default)",
+                    ),
+                    (
+                        "split",
+                        "2-pane split docking: inset Player cleanly beside docked Studio",
+                    ),
                     ("max", "toggle full-window maximized Studio Inspector"),
                 ];
                 DOCKS
@@ -489,6 +505,23 @@ impl CommandPalette {
                         detail: (*d).to_owned(),
                         completion: Some(format!("dock {t}")),
                         quick_exec: Some(format!("dock {t}")),
+                        active: false,
+                    })
+                    .collect()
+            }
+            "fullscreen" | "fs" => {
+                const MODES: &[(&str, &str)] = &[
+                    ("on", "enter borderless fullscreen Player (f11)"),
+                    ("off", "restore windowed Player (f11)"),
+                ];
+                MODES
+                    .iter()
+                    .filter(|(t, _)| t.starts_with(&needle))
+                    .map(|(t, d)| PaletteRow {
+                        primary: format!("fullscreen {t}"),
+                        detail: (*d).to_owned(),
+                        completion: Some(format!("fullscreen {t}")),
+                        quick_exec: Some(format!("fullscreen {t}")),
                         active: false,
                     })
                     .collect()

@@ -12,9 +12,9 @@ use crate::graph_canvas::GraphLayoutMode;
 
 use super::helpers::wrap_text_cols;
 use super::{
-    ConsoleLineKind, HitTarget, Inspector, InspectorAction, InspectorCursor, InspectorDock,
-    InspectorFrameInfo, InspectorMouseButton, InspectorTab, InspectorTheme, ProtocolStatus, Rect,
-    ResizeEdge, ScrollKind, SplitterKind,
+    ConsoleLineKind, DockBlend, HitTarget, Inspector, InspectorAction, InspectorCursor,
+    InspectorDock, InspectorFrameInfo, InspectorMouseButton, InspectorTab, InspectorTheme,
+    ProtocolStatus, Rect, ResizeEdge, ScrollKind, SplitterKind,
 };
 
 fn make_param_session() -> Session {
@@ -841,7 +841,8 @@ fn inspector_supports_dock_buttons_magnetic_header_drag_and_edge_resize() {
     );
     assert_eq!(insp.dock(), InspectorDock::Right);
 
-    // 4. Dragging the left resize edge of Right dock widens the drawer cleanly.
+    // 4. Dragging the left resize edge of Right dock widens the drawer cleanly
+    //    without freezing full-viewport scene dimensions in default Overlay mode.
     let p_before = insp.render_panel(&session, &info, 1280, 720, 1);
     let edge = insp
         .layout
@@ -857,7 +858,7 @@ fn inspector_supports_dock_buttons_magnetic_header_drag_and_edge_resize() {
         &mut session,
         &info.protocol,
     );
-    assert!(insp.is_resizing_dock());
+    assert!(!insp.is_resizing_dock());
     assert!(insp.is_ui_gesture_active());
     assert_eq!(insp.cursor_hint(), InspectorCursor::ResizeEW);
     let _ = insp.on_cursor_moved(
@@ -874,9 +875,37 @@ fn inspector_supports_dock_buttons_magnetic_header_drag_and_edge_resize() {
         &mut session,
         &info.protocol,
     );
-    assert!(!insp.is_resizing_dock());
     let p_after = insp.render_panel(&session, &info, 1280, 720, 1);
     assert!(p_after.width > p_before.width + 60);
+
+    // In 2-pane Split mode, resizing a docked edge engages `is_resizing_dock()`
+    // so heavy 3D scene dimensions stay frozen until drag release.
+    insp.set_dock_blend(DockBlend::Split);
+    let _ = insp.render_panel(&session, &info, 1280, 720, 1);
+    let split_edge = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| matches!(t, HitTarget::ResizeEdge(ResizeEdge::Left)).then_some(*r))
+        .expect("split right dock left resize edge");
+    let _ = insp.on_mouse_button(
+        (split_edge.x + 2) as f64,
+        (split_edge.y + 100) as f64,
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &info.protocol,
+    );
+    assert!(insp.is_resizing_dock());
+    let _ = insp.on_mouse_button(
+        (split_edge.x + 2) as f64,
+        (split_edge.y + 100) as f64,
+        false,
+        InspectorMouseButton::Left,
+        &mut session,
+        &info.protocol,
+    );
+    assert!(!insp.is_resizing_dock());
 }
 
 #[test]
@@ -1063,7 +1092,86 @@ fn houdini_graph_tab_selects_node_scopes_params_switches_layouts_and_double_clic
     );
     assert_eq!(dbl, InspectorAction::SelectPreviewNode(Some("n".into())));
 
-    // 4. 2-pane split `scene_viewport`, Maximize toggle, and draggable Graph/Params splitter.
+    // 4. Default integrated Overlay docking (Player stays 100% full-viewport),
+    //    seamless borderless alpha feathering (no hard divider line),
+    //    optional 2-pane Split toggle, Fullscreen button, Maximize toggle, and splitter.
+    assert_eq!(insp.dock_blend(), DockBlend::Overlay);
+    insp.set_dock(InspectorDock::Bottom);
+    let p_ov_bot = insp.render_panel(&session, &info, 1280, 720, 1);
+    let top_row_a = (p_ov_bot.pixels[640] >> 24) & 0xFF;
+    let body_row_a = (p_ov_bot.pixels[(16 * p_ov_bot.width + 640) as usize] >> 24) & 0xFF;
+    assert!(
+        top_row_a < 64 && body_row_a > top_row_a + 120,
+        "Bottom Overlay dock must dissolve smoothly from transparent edge (top alpha={top_row_a}, header alpha={body_row_a})"
+    );
+    insp.set_dock(InspectorDock::Right);
+    let p_ov_right = insp.render_panel(&session, &info, 1280, 720, 1);
+    let left_edge_a =
+        (p_ov_right.pixels[(p_ov_right.height / 2 * p_ov_right.width) as usize] >> 24) & 0xFF;
+    let inner_a =
+        (p_ov_right.pixels[(p_ov_right.height / 2 * p_ov_right.width + 12) as usize] >> 24) & 0xFF;
+    assert!(
+        left_edge_a < 64 && inner_a > left_edge_a + 120,
+        "Right Overlay dock must dissolve smoothly without a hard vertical border (edge alpha={left_edge_a}, inner alpha={inner_a})"
+    );
+    for dock in [
+        InspectorDock::Right,
+        InspectorDock::Left,
+        InspectorDock::Bottom,
+        InspectorDock::Float,
+    ] {
+        insp.set_dock(dock);
+        let vp = insp.scene_viewport(1280, 720, 1);
+        assert_eq!(
+            (vp.x, vp.y, vp.width, vp.height),
+            (0, 0, 1280, 720),
+            "Overlay dock ({dock:?}) must keep Player 100% full-viewport"
+        );
+        let svp = insp.stage_viewport(1280, 720, 1);
+        assert_eq!(
+            (svp.x, svp.y, svp.width, svp.height),
+            (0, 0, 1280, 720),
+            "Overlay dock ({dock:?}) must keep Multiverse Stage full-viewport"
+        );
+    }
+
+    // Clicking the header Fullscreen button emits ToggleFullscreen.
+    insp.set_dock(InspectorDock::Right);
+    let _ = insp.render_panel(&session, &info, 1280, 720, 1);
+    let fs_btn = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| matches!(t, HitTarget::ToggleFullscreen).then_some(*r))
+        .expect("fullscreen header button");
+    let fs_act = insp.on_mouse_button(
+        (fs_btn.x + 4) as f64,
+        (fs_btn.y + 4) as f64,
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &info.protocol,
+    );
+    assert_eq!(fs_act, InspectorAction::ToggleFullscreen);
+
+    // Clicking the header Overlay/Split blend button switches into 2-pane Split mode.
+    let blend_btn = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| matches!(t, HitTarget::ToggleDockBlend).then_some(*r))
+        .expect("overlay/split dock blend button");
+    let blend_act = insp.on_mouse_button(
+        (blend_btn.x + 4) as f64,
+        (blend_btn.y + 4) as f64,
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &info.protocol,
+    );
+    assert_eq!(blend_act, InspectorAction::Consumed);
+    assert_eq!(insp.dock_blend(), DockBlend::Split);
+
     insp.set_dock(InspectorDock::Right);
     let vp_right = insp.scene_viewport(1280, 720, 1);
     assert_eq!(vp_right.x, 0);
@@ -1083,7 +1191,7 @@ fn houdini_graph_tab_selects_node_scopes_params_switches_layouts_and_double_clic
     let bot_aspect = vp_bot.width as f32 / vp_bot.height as f32;
     assert!(
         (bot_aspect - native_aspect).abs() < 0.02,
-        "Bottom dock scene_viewport must preserve native window aspect ratio ({bot_aspect} vs {native_aspect})"
+        "Bottom split dock scene_viewport must preserve native window aspect ratio ({bot_aspect} vs {native_aspect})"
     );
     let stage_bot = insp.stage_viewport(1280, 720, 1);
     assert_eq!((stage_bot.x, stage_bot.width), (0, 1280));
@@ -1094,6 +1202,8 @@ fn houdini_graph_tab_selects_node_scopes_params_switches_layouts_and_double_clic
         (vp_float.x, vp_float.y, vp_float.width, vp_float.height),
         (0, 0, 1280, 720)
     );
+    insp.set_dock_blend(DockBlend::Overlay);
+    assert_eq!(insp.dock_blend(), DockBlend::Overlay);
 
     let _ = insp.render_panel(&session, &info, 1280, 720, 1);
     let max_btn = insp
@@ -4737,4 +4847,132 @@ impl Inspector {
         self.bump();
         InspectorAction::Consumed
     }
+}
+
+#[test]
+fn seamless_flat_chrome_feathers_pill_float_and_keeps_idle_scrollbars_trackless() {
+    use entelechy_session::Store;
+    let mem = Arc::new(entelechy_session::Memory::default());
+    let root = PathBuf::from("/virtual/seamless/scene.esn");
+    let mut src = String::from("param p0: Float = 0.5;\n");
+    for i in 1..28 {
+        src.push_str(&format!("param p{i}: Float = 0.25;\n"));
+    }
+    src.push_str(
+        "node paint: kernel {\n\
+           requires { field.write; }\n\
+           output result: Image;\n\
+           domain = vec2(4, 4);\n\
+           compute { return vec4(0.5, 0.2, 0.3, 1.0); }\n\
+         }\n\
+         output main <- paint.result;\n",
+    );
+    mem.write(&root, src.as_bytes()).unwrap();
+
+    let runtime = Session::runtime_for("cpu", Default::default()).unwrap();
+    let mut session = Session::open_in(mem, &root, None, runtime);
+    let events = session.sync();
+    assert!(session.graph().is_some(), "scene failed: {events:?}");
+    let info = InspectorFrameInfo {
+        title: "seamless".into(),
+        backend: "cpu".into(),
+        ..Default::default()
+    };
+
+    // 1. Collapsed corner mini pill dissolves smoothly at its perimeter.
+    let mut insp = Inspector {
+        open: false,
+        ..Default::default()
+    };
+    let pill = insp.render_panel(&session, &info, 1280, 720, 1);
+    let corner_alpha = (pill.pixels[0] >> 24) & 0xFF;
+    let center_alpha = (pill.pixels
+        [(pill.height as usize / 2) * pill.width as usize + (pill.width as usize / 2)]
+        >> 24)
+        & 0xFF;
+    assert!(
+        corner_alpha < center_alpha / 2,
+        "collapsed pill perimeter must feather smoothly (corner={corner_alpha}, center={center_alpha})"
+    );
+
+    // 2. Floating Studio drawer dissolves smoothly along its 4-sided perimeter.
+    insp.open = true;
+    insp.set_dock(InspectorDock::Float);
+    let float_panel = insp.render_panel(&session, &info, 1280, 720, 1);
+    let fl_corner_a = (float_panel.pixels[0] >> 24) & 0xFF;
+    let fl_inner_a = (float_panel.pixels[20 * float_panel.width as usize + 20] >> 24) & 0xFF;
+    assert!(
+        fl_corner_a < fl_inner_a / 2,
+        "float drawer must feather at perimeter instead of drawing a hard border (corner={fl_corner_a}, inner={fl_inner_a})"
+    );
+
+    // 3. Idle scrollbar draws no solid track rectangle (hovering reveals the track).
+    insp.set_dock(InspectorDock::Bottom);
+    insp.open_tab(InspectorTab::Graph);
+    let idle_panel = insp.render_panel(&session, &info, 1280, 720, 1);
+    let pal = insp.theme.palette();
+    let sb_rect = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| matches!(t, HitTarget::Scrollbar(ScrollKind::Params)).then_some(*r))
+        .expect("28 params must create a Params scrollbar");
+    let (ox, oy) = idle_panel.origin.expect("drawer origin");
+    // Inspect bottom pixel of the scrollbar lane (below the top thumb): when idle
+    // there must be zero opaque `track_bg` rectangle.
+    let lx = (sb_rect.x + sb_rect.w / 2).saturating_sub(ox);
+    let ly = (sb_rect.y + sb_rect.h.saturating_sub(2)).saturating_sub(oy);
+    let idle_px = idle_panel.pixels[ly as usize * idle_panel.width as usize + lx as usize];
+    assert_ne!(
+        idle_px, pal.track_bg,
+        "idle scrollbar must not paint an opaque track box"
+    );
+
+    // 4. Unified seamless edge across Overlay and Split, zero short idle grip bar,
+    //    and smooth full-edge gradient highlight when hovering the drag edge.
+    let top_row_mid = idle_panel.pixels[10 * idle_panel.width as usize + 640];
+    let top_row_quarter = idle_panel.pixels[10 * idle_panel.width as usize + 320];
+    assert_eq!(
+        top_row_mid, top_row_quarter,
+        "idle docked feather band must be uniform with no centered short grip bar"
+    );
+    insp.set_dock_blend(DockBlend::Split);
+    let split_panel = insp.render_panel(&session, &info, 1280, 720, 1);
+    assert_eq!(
+        split_panel.pixels[10 * split_panel.width as usize + 640],
+        top_row_mid,
+        "Split and Overlay modes must share the exact same seamless edge visual"
+    );
+
+    // Hovering the top drag edge illuminates the full gradient edge (brightest
+    // along the center span, smoothly tapering toward the far corners).
+    let edge_rect = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| matches!(t, HitTarget::ResizeEdge(ResizeEdge::Top)).then_some(*r))
+        .expect("bottom dock top resize edge");
+    let _ = insp.on_cursor_moved(
+        f64::from(edge_rect.x + edge_rect.w / 2),
+        f64::from(edge_rect.y + 4),
+        false,
+        &mut session,
+    );
+    let hover_panel = insp.render_panel(&session, &info, 1280, 720, 1);
+    let crest_y = 11 * hover_panel.width as usize;
+    let hover_mid = hover_panel.pixels[crest_y + 640];
+    let hover_quarter = hover_panel.pixels[crest_y + 320];
+    let hover_corner = hover_panel.pixels[crest_y + 2];
+    assert_ne!(
+        hover_mid, top_row_mid,
+        "hovering drag edge must illuminate the seam"
+    );
+    assert_eq!(
+        hover_mid, hover_quarter,
+        "gradient highlight must span the full drag edge rather than a short centered pill"
+    );
+    assert_ne!(
+        hover_mid, hover_corner,
+        "gradient highlight must taper smoothly toward the far ends"
+    );
 }
