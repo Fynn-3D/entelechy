@@ -7532,4 +7532,84 @@ fn docked_outer_resize_edge_magnetically_collapses_and_restores_prior_size() {
         restored_w, start_w,
         "reopening right dock must restore comfortable pre-drag width"
     );
+
+    // 3. Dragging inward all the way to the opposite edge stretches smoothly to 100%
+    //    full screen (Bottom -> full height, Right -> full width) and can still be dragged back!
+    insp.set_dock(InspectorDock::Bottom);
+    let _ = insp.render_panel(&session, &info, 1280, 720, 1);
+    let b_edge = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| matches!(t, HitTarget::ResizeEdge(ResizeEdge::Top)).then_some(*r))
+        .expect("bottom top resize edge");
+    let _ = insp.on_mouse_button(
+        f64::from(b_edge.x + b_edge.w / 2),
+        f64::from(b_edge.y + 4),
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &proto,
+    );
+    let _ = insp.on_cursor_moved(f64::from(b_edge.x + b_edge.w / 2), 4.0, false, &mut session);
+    let _ = insp.on_mouse_button(
+        f64::from(b_edge.x + b_edge.w / 2),
+        4.0,
+        false,
+        InspectorMouseButton::Left,
+        &mut session,
+        &proto,
+    );
+    let (bx, by, bw, bh) = insp.drawer_rect(1280, 720, 1);
+    assert_eq!(
+        (bx, by, bw, bh),
+        (0, 0, 1280, 720),
+        "dragging bottom dock to top of window must reach full 100% screen"
+    );
+    // Flush full-screen bottom dock still exposes slim top resize handle without covering header buttons.
+    let _ = insp.render_panel(&session, &info, 1280, 720, 1);
+    let flush_top = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| matches!(t, HitTarget::ResizeEdge(ResizeEdge::Top)).then_some(*r))
+        .expect("full-screen bottom dock must retain slim top resize handle");
+    assert!(
+        flush_top.h <= 4,
+        "flush top resize handle must stay slim above header buttons, got h={}",
+        flush_top.h
+    );
+
+    // Same for Right dock dragged all the way to x = 0 -> exact 100% full width.
+    insp.set_dock(InspectorDock::Right);
+    let _ = insp.render_panel(&session, &info, 1280, 720, 1);
+    let rr_edge = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| matches!(t, HitTarget::ResizeEdge(ResizeEdge::Left)).then_some(*r))
+        .expect("right left resize edge");
+    let _ = insp.on_mouse_button(
+        f64::from(rr_edge.x + 2),
+        f64::from(rr_edge.y + 120),
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &proto,
+    );
+    let _ = insp.on_cursor_moved(2.0, f64::from(rr_edge.y + 120), false, &mut session);
+    let _ = insp.on_mouse_button(
+        2.0,
+        f64::from(rr_edge.y + 120),
+        false,
+        InspectorMouseButton::Left,
+        &mut session,
+        &proto,
+    );
+    let (_, _, full_rw, full_rh) = insp.drawer_rect(1280, 720, 1);
+    assert_eq!(
+        (full_rw, full_rh),
+        (1280, 720),
+        "dragging right dock to left edge must reach full 100% screen"
+    );
 }

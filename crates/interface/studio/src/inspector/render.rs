@@ -1331,7 +1331,7 @@ impl Inspector {
         };
         let side_feather =
             if docked && matches!(visual_dock, InspectorDock::Left | InspectorDock::Right) {
-                8 * s
+                (8 * s).min(win_w.saturating_sub(base_w))
             } else {
                 0
             };
@@ -1350,13 +1350,21 @@ impl Inspector {
         };
         self.layout.bounds = Some(drawer_rect);
 
-        // Register resize handles FIRST (highest hit-test priority).
+        // Register resize handles FIRST (highest hit-test priority). When stretched
+        // flush to 100% full window, keep a slim rim handle outside header buttons
+        // so the user can always grab the edge back down without obstructing buttons.
         if active_drag.is_none() && !is_max {
             let edge_t = if docked {
                 if visual_dock == InspectorDock::Bottom {
-                    top_feather.max(10 * s)
-                } else {
+                    if top_feather > 0 {
+                        top_feather.max(10 * s)
+                    } else {
+                        4 * s
+                    }
+                } else if side_feather > 0 {
                     side_feather.max(10 * s)
+                } else {
+                    6 * s
                 }
             } else {
                 8 * s
@@ -1983,11 +1991,15 @@ impl Inspector {
                 _ => {}
             }
             if active_drag.is_none() {
-                let feather = if visual_dock == InspectorDock::Bottom {
+                let raw_feather = if visual_dock == InspectorDock::Bottom {
                     top_feather
                 } else {
                     side_feather
                 };
+                // Even when stretched flush to 100% full screen (`raw_feather == 0`),
+                // keep a whisper-slim 2px rim glow along the grabbable edge so the user
+                // can always spot and pull the drawer back without clicking Maximize.
+                let feather = raw_feather.max(2 * s);
                 // Primary seam: serene breathing ambient aurora along the docked
                 // drag edge when idle (0.15..0.36), blooming seamlessly on hover/drag.
                 let breath = seam_breath(info.anim_time);

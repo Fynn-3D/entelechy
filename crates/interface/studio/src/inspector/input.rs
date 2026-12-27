@@ -98,7 +98,7 @@ impl Inspector {
             let dy = ((py - resize.start_py) / s) as f32;
             match resize.edge {
                 ResizeEdge::Left => {
-                    let max_w = (win_w_l * 0.80).max(200.0);
+                    let max_w = win_w_l.max(200.0);
                     let raw_w = resize.start_w_logical - dx;
                     if raw_w < 110.0 {
                         // Magnetic collapse past outer edge while preserving comfortable pre-drag width.
@@ -110,12 +110,15 @@ impl Inspector {
                     resize.collapse_imminent = raw_w < 200.0;
                     self.side_w_logical = if raw_w < 200.0 {
                         (200.0 - (200.0 - raw_w) * 0.5).max(155.0)
+                    } else if raw_w >= max_w - 12.0 {
+                        // Gentle flush snap to 100% full window width.
+                        max_w
                     } else {
                         raw_w.clamp(200.0, max_w)
                     };
                 }
                 ResizeEdge::Right => {
-                    let max_w = (win_w_l * 0.80).max(200.0);
+                    let max_w = win_w_l.max(200.0);
                     let raw_w = resize.start_w_logical + dx;
                     if raw_w < 110.0 {
                         self.side_w_logical = resize.start_w_logical.clamp(200.0, max_w);
@@ -126,12 +129,14 @@ impl Inspector {
                     resize.collapse_imminent = raw_w < 200.0;
                     self.side_w_logical = if raw_w < 200.0 {
                         (200.0 - (200.0 - raw_w) * 0.5).max(155.0)
+                    } else if raw_w >= max_w - 12.0 {
+                        max_w
                     } else {
                         raw_w.clamp(200.0, max_w)
                     };
                 }
                 ResizeEdge::Top => {
-                    let max_h = (win_h_l * 0.88).max(120.0);
+                    let max_h = win_h_l.max(120.0);
                     let raw_h = resize.start_h_logical - dy;
                     if raw_h < 72.0 {
                         // Magnetic collapse past bottom edge while remembering pre-drag height.
@@ -143,14 +148,17 @@ impl Inspector {
                     resize.collapse_imminent = raw_h < 120.0;
                     let eff_h = if raw_h < 120.0 {
                         (120.0 - (120.0 - raw_h) * 0.5).max(92.0)
+                    } else if raw_h >= max_h - 12.0 {
+                        // Gentle flush snap to 100% full window height.
+                        max_h
                     } else {
                         raw_h.clamp(120.0, max_h)
                     };
                     self.bottom_h_logical = Some(eff_h);
                 }
                 ResizeEdge::BottomRight => {
-                    let max_w = (win_w_l - 16.0).max(280.0);
-                    let max_h = (win_h_l - 16.0).max(200.0);
+                    let max_w = win_w_l.max(280.0);
+                    let max_h = win_h_l.max(200.0);
                     self.float_w_logical = (resize.start_w_logical + dx).clamp(280.0, max_w);
                     self.float_h_logical = (resize.start_h_logical + dy).clamp(200.0, max_h);
                 }
