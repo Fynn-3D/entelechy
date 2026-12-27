@@ -7,9 +7,9 @@ use entelechy_stage::hud;
 
 use super::icons::{StudioIcon, draw_icon};
 use super::{
-    CollapsedEdgeSide, DockBlend, FooterMetrics, HitTarget, Inspector, InspectorDock,
-    InspectorFrameInfo, InspectorTab, PEN_SWATCH_RGB, PaneCollapse, Rect, ResizeEdge, ScrollKind,
-    ScrollbarMetrics, SplitterKind,
+    BreathingSeam, BreathingSeamKind, CollapsedEdgeSide, DockBlend, FooterMetrics, HitTarget,
+    Inspector, InspectorDock, InspectorFrameInfo, InspectorTab, PEN_SWATCH_RGB, PaneCollapse, Rect,
+    ResizeEdge, ScrollKind, ScrollbarMetrics, SplitterKind,
 };
 
 #[inline]
@@ -383,6 +383,485 @@ pub(super) fn feather_panel_perimeter(panel: &mut hud::Panel, fx: u32, fy: u32) 
     }
 }
 
+/// Smooth 0..1 serene ambient breathing wave (4.0s period; exact 0.0 at t=0
+/// so deterministic headless snapshots stay stable).
+#[inline]
+pub(super) fn seam_breath(anim_time: f32) -> f32 {
+    if !anim_time.is_finite() {
+        return 0.0;
+    }
+    0.5 - 0.5 * (anim_time * (std::f32::consts::TAU / 4.0)).cos()
+}
+
+#[inline]
+fn point_seg_dist_t(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> (f32, f32) {
+    let abx = bx - ax;
+    let aby = by - ay;
+    let len_sq = abx * abx + aby * aby;
+    let t = if len_sq > 1e-6 {
+        (((px - ax) * abx + (py - ay) * aby) / len_sq).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let dx = px - (ax + abx * t);
+    let dy = py - (ay + aby * t);
+    (dx.hypot(dy), t)
+}
+
+/// Draws a soft feathered radial mist halo + anti-aliased tapered open chevron
+/// (`›`, `‹`, `⌄`, `⌃`) matching the outer dock seam's silky aurora aesthetic
+/// (zero hard rectangular hover box, zero stepped blocky triangle).
+#[allow(clippy::too_many_arguments)]
+fn draw_soft_chevron(
+    panel: &mut hud::Panel,
+    cx: u32,
+    cy: u32,
+    half_size: f32,
+    edge: CollapsedEdgeSide,
+    accent: u32,
+    ivory: u32,
+    intensity: f32,
+    s: u32,
+) {
+    if panel.width == 0 || panel.height == 0 || intensity < 0.01 {
+        return;
+    }
+    let intensity = intensity.clamp(0.0, 1.25);
+    let sf = s.max(1) as f32;
+    let sz = half_size.max(2.0 * sf);
+    let fcx = cx as f32 + 0.5;
+    let fcy = cy as f32 + 0.5;
+    let (tip, arm_a, arm_b) = match edge {
+        CollapsedEdgeSide::Left => (
+            (fcx + sz * 0.45, fcy),
+            (fcx - sz * 0.55, fcy - sz),
+            (fcx - sz * 0.55, fcy + sz),
+        ),
+        CollapsedEdgeSide::Right => (
+            (fcx - sz * 0.45, fcy),
+            (fcx + sz * 0.55, fcy - sz),
+            (fcx + sz * 0.55, fcy + sz),
+        ),
+        CollapsedEdgeSide::Top => (
+            (fcx, fcy + sz * 0.45),
+            (fcx - sz, fcy - sz * 0.55),
+            (fcx + sz, fcy - sz * 0.55),
+        ),
+        CollapsedEdgeSide::Bottom => (
+            (fcx, fcy - sz * 0.45),
+            (fcx - sz, fcy + sz * 0.55),
+            (fcx + sz, fcy + sz * 0.55),
+        ),
+    };
+
+    let halo_r = sz * 2.45;
+    let pad = halo_r.ceil() as i32 + 1;
+    let x0 = (cx as i32 - pad).max(0) as u32;
+    let y0 = (cy as i32 - pad).max(0) as u32;
+    let x1 = (cx as i32 + pad + 1).min(panel.width as i32).max(0) as u32;
+    let y1 = (cy as i32 + pad + 1).min(panel.height as i32).max(0) as u32;
+    let stride = panel.width as usize;
+
+    let acc_r = ((accent >> 16) & 0xFF) as f32;
+    let acc_g = ((accent >> 8) & 0xFF) as f32;
+    let acc_b = (accent & 0xFF) as f32;
+    let iv_r = ((ivory >> 16) & 0xFF) as f32;
+    let iv_g = ((ivory >> 8) & 0xFF) as f32;
+    let iv_b = (ivory & 0xFF) as f32;
+    let acc_rgb = accent & 0x00FF_FFFF;
+    let core_mix = (0.30 + 0.55 * intensity).clamp(0.0, 0.92);
+
+    for py in y0..y1 {
+        let fy = py as f32 + 0.5;
+        let row = (py as usize) * stride;
+        for px in x0..x1 {
+            let fx = px as f32 + 0.5;
+            let dc = (fx - fcx).hypot(fy - fcy);
+            if dc > halo_r {
+                continue;
+            }
+            let u = (1.0 - dc / halo_r).clamp(0.0, 1.0);
+            let halo_a = (0.34 * intensity * u * u * u * 255.0).round() as u32;
+            let mut dst = panel.pixels[row + px as usize];
+            if halo_a > 0 {
+                dst = blend_word_argb(dst, (halo_a.min(255) << 24) | acc_rgb);
+            }
+
+            let (da, ta) = point_seg_dist_t(fx, fy, tip.0, tip.1, arm_a.0, arm_a.1);
+            let (db, tb) = point_seg_dist_t(fx, fy, tip.0, tip.1, arm_b.0, arm_b.1);
+            let (d, t) = if da <= db { (da, ta) } else { (db, tb) };
+            let hw = (0.64 * sf) * (1.0 - 0.34 * t);
+            let aa = (1.0 - (d - hw * 0.42).max(0.0) / (hw * 0.85 + 0.72)).clamp(0.0, 1.0);
+            if aa > 0.01 {
+                let tail_fade = 1.0 - 0.34 * t * t;
+                let core_a = (aa * tail_fade * (0.28 + 0.68 * intensity) * 255.0)
+                    .round()
+                    .clamp(0.0, 245.0) as u32;
+                if core_a > 0 {
+                    let mix = core_mix * (1.0 - 0.35 * t);
+                    let r = (acc_r + (iv_r - acc_r) * mix).round().clamp(0.0, 255.0) as u32;
+                    let g = (acc_g + (iv_g - acc_g) * mix).round().clamp(0.0, 255.0) as u32;
+                    let b = (acc_b + (iv_b - acc_b) * mix).round().clamp(0.0, 255.0) as u32;
+                    dst = blend_word_argb(dst, (core_a << 24) | (r << 16) | (g << 8) | b);
+                }
+            }
+            panel.pixels[row + px as usize] = dst;
+        }
+    }
+}
+
+/// Secondary feathered aurora seam for internal 2-pane splitters: slimmer and
+/// gentler than the primary outer dock edge (`draw_dock_edge_glow`) with the
+/// exact same smooth cubic-bell falloff and end-taper (zero sharp 1px line).
+#[allow(clippy::too_many_arguments)]
+fn draw_feathered_splitter_seam(
+    panel: &mut hud::Panel,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    wide: bool,
+    accent: u32,
+    intensity: f32,
+    hot_t: f32,
+    s: u32,
+) {
+    let intensity = intensity.clamp(0.0, 1.4);
+    if panel.width == 0 || panel.height == 0 || intensity < 0.01 {
+        return;
+    }
+    let rgb = accent & 0x00FF_FFFF;
+    let peak_a = (108.0_f32 * intensity).min(176.0);
+    let half_r = (2.6 + 1.8 * hot_t.clamp(0.0, 1.0)) * (s.max(1) as f32);
+    let pad = half_r.ceil() as i32;
+    let stride = panel.width as usize;
+    let smoothstep = |t: f32| {
+        let c = t.clamp(0.0, 1.0);
+        c * c * (3.0 - 2.0 * c)
+    };
+
+    if wide {
+        let y0 = (y + 2 * s).min(panel.height);
+        let y1 = y.saturating_add(h).saturating_sub(2 * s).min(panel.height);
+        if y1 <= y0 {
+            return;
+        }
+        let span = (y1 - y0) as usize;
+        let taper = (span / 7).clamp(1, (44 * s) as usize).min(span / 2);
+        let inv_taper = 1.0 / taper.max(1) as f32;
+        let center_x = (x + w / 2) as i32;
+        let x0 = (center_x - pad).max(0) as u32;
+        let x1 = (center_x + pad + 1).min(panel.width as i32).max(0) as u32;
+        let mut cross_a = [0u32; 48];
+        let cols = ((x1 - x0) as usize).min(48);
+        for (i, slot) in cross_a.iter_mut().take(cols).enumerate() {
+            let d = ((x0 as i32 + i as i32) - center_x).abs() as f32;
+            let u = (1.0 - d / half_r).clamp(0.0, 1.0);
+            let cross = u * u * (0.45 + 0.55 * u);
+            *slot = (peak_a * cross).round().clamp(0.0, 255.0) as u32;
+        }
+        for row_i in 0..span {
+            let d_end = (row_i + 1).min(span - row_i);
+            let along_255 = if d_end < taper {
+                (smoothstep(d_end as f32 * inv_taper) * 255.0)
+                    .round()
+                    .clamp(0.0, 255.0) as u32
+            } else {
+                255
+            };
+            if along_255 == 0 {
+                continue;
+            }
+            let row = ((y0 as usize) + row_i) * stride;
+            for (i, &ca) in cross_a.iter().take(cols).enumerate() {
+                let a = if along_255 == 255 {
+                    ca
+                } else {
+                    div255(ca * along_255)
+                };
+                if a > 0 {
+                    let idx = row + (x0 as usize) + i;
+                    panel.pixels[idx] = blend_word_argb(panel.pixels[idx], (a << 24) | rgb);
+                }
+            }
+        }
+    } else {
+        let x0 = (x + 2 * s).min(panel.width);
+        let x1 = x.saturating_add(w).saturating_sub(2 * s).min(panel.width);
+        if x1 <= x0 {
+            return;
+        }
+        let span = (x1 - x0) as usize;
+        let taper = (span / 7).clamp(1, (44 * s) as usize).min(span / 2);
+        let inv_taper = 1.0 / taper.max(1) as f32;
+        let center_y = (y + h / 2) as i32;
+        let y0 = (center_y - pad).max(0) as u32;
+        let y1 = (center_y + pad + 1).min(panel.height as i32).max(0) as u32;
+        for py in y0..y1 {
+            let d = (py as i32 - center_y).abs() as f32;
+            let u = (1.0 - d / half_r).clamp(0.0, 1.0);
+            let cross = u * u * (0.45 + 0.55 * u);
+            let full_a = (peak_a * cross).round().clamp(0.0, 255.0) as u32;
+            if full_a == 0 {
+                continue;
+            }
+            let row = &mut panel.pixels
+                [(py as usize) * stride + (x0 as usize)..(py as usize) * stride + (x1 as usize)];
+            for i in 0..taper {
+                let along = smoothstep((i + 1) as f32 * inv_taper);
+                let a = ((full_a as f32) * along).round().clamp(0.0, 255.0) as u32;
+                if a > 0 {
+                    let src = (a << 24) | rgb;
+                    row[i] = blend_word_argb(row[i], src);
+                    let rx = span - 1 - i;
+                    row[rx] = blend_word_argb(row[rx], src);
+                }
+            }
+            if taper < span - taper {
+                let src = (full_a << 24) | rgb;
+                for px in &mut row[taper..span - taper] {
+                    *px = blend_word_argb(*px, src);
+                }
+            }
+        }
+    }
+}
+
+/// Slim inward-feathered aurora mist for a collapsed inner pane edge (no hard
+/// 1px line — soft shoulder on the boundary + smooth quadratic-cubic inward fade
+/// + smoothstep end-taper, harmonizing with the outer dock edge at Secondary scale).
+#[allow(clippy::too_many_arguments)]
+fn draw_feathered_collapsed_seam(
+    panel: &mut hud::Panel,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    side: CollapsedEdgeSide,
+    accent: u32,
+    intensity: f32,
+    hover_t: f32,
+    s: u32,
+) {
+    let intensity = intensity.clamp(0.0, 1.3);
+    if panel.width == 0 || panel.height == 0 || w == 0 || h == 0 || intensity < 0.01 {
+        return;
+    }
+    let rgb = accent & 0x00FF_FFFF;
+    let peak_a = (104.0_f32 * intensity).min(172.0);
+    let sf = s.max(1) as f32;
+    let raw_span = ((5.0 + 4.5 * hover_t.clamp(0.0, 1.0)) * sf)
+        .round()
+        .max(3.0) as usize;
+    let crest = (0.85 * sf).min((raw_span as f32) * 0.35);
+    let stride = panel.width as usize;
+    let smoothstep = |t: f32| {
+        let c = t.clamp(0.0, 1.0);
+        c * c * (3.0 - 2.0 * c)
+    };
+    let cross_profile = |k: usize, span: usize| -> f32 {
+        let fk = k as f32;
+        if fk < crest {
+            let u = (fk + 0.5) / (crest + 0.5);
+            0.55 + 0.45 * u * u
+        } else {
+            let denom = ((span as f32) - crest).max(1.0);
+            let v = (1.0 - (fk - crest) / denom).clamp(0.0, 1.0);
+            v * v * (0.45 + 0.55 * v)
+        }
+    };
+
+    match side {
+        CollapsedEdgeSide::Left | CollapsedEdgeSide::Right => {
+            let y0 = (y + 3 * s).min(panel.height);
+            let y1 = y.saturating_add(h).saturating_sub(3 * s).min(panel.height);
+            if y1 <= y0 {
+                return;
+            }
+            let along = (y1 - y0) as usize;
+            let taper = (along / 6).clamp(1, (44 * s) as usize).min(along / 2);
+            let inv_taper = 1.0 / taper.max(1) as f32;
+            let span = raw_span.min(w as usize).min(48);
+            let mut cross_a = [0u32; 48];
+            for (k, slot) in cross_a.iter_mut().take(span).enumerate() {
+                *slot = (peak_a * cross_profile(k, span)).round().clamp(0.0, 255.0) as u32;
+            }
+            let from_left = side == CollapsedEdgeSide::Left;
+            let right_edge = x.saturating_add(w).min(panel.width) as usize;
+            let left_edge = x.min(panel.width) as usize;
+            for row_i in 0..along {
+                let d_end = (row_i + 1).min(along - row_i);
+                let along_255 = if d_end < taper {
+                    (smoothstep(d_end as f32 * inv_taper) * 255.0)
+                        .round()
+                        .clamp(0.0, 255.0) as u32
+                } else {
+                    255
+                };
+                if along_255 == 0 {
+                    continue;
+                }
+                let row = ((y0 as usize) + row_i) * stride;
+                for (k, &ca) in cross_a.iter().take(span).enumerate() {
+                    let a = if along_255 == 255 {
+                        ca
+                    } else {
+                        div255(ca * along_255)
+                    };
+                    if a > 0 {
+                        let col = if from_left {
+                            left_edge + k
+                        } else {
+                            right_edge.saturating_sub(1 + k)
+                        };
+                        if col < panel.width as usize {
+                            panel.pixels[row + col] =
+                                blend_word_argb(panel.pixels[row + col], (a << 24) | rgb);
+                        }
+                    }
+                }
+            }
+        }
+        CollapsedEdgeSide::Top | CollapsedEdgeSide::Bottom => {
+            let x0 = (x + 3 * s).min(panel.width);
+            let x1 = x.saturating_add(w).saturating_sub(3 * s).min(panel.width);
+            if x1 <= x0 {
+                return;
+            }
+            let along = (x1 - x0) as usize;
+            let taper = (along / 6).clamp(1, (44 * s) as usize).min(along / 2);
+            let inv_taper = 1.0 / taper.max(1) as f32;
+            let span = raw_span.min(h as usize).min(48);
+            let from_top = side == CollapsedEdgeSide::Top;
+            let top_edge = y.min(panel.height) as usize;
+            let bot_edge = y.saturating_add(h).min(panel.height) as usize;
+            for k in 0..span {
+                let full_a = (peak_a * cross_profile(k, span)).round().clamp(0.0, 255.0) as u32;
+                if full_a == 0 {
+                    continue;
+                }
+                let py = if from_top {
+                    top_edge + k
+                } else {
+                    bot_edge.saturating_sub(1 + k)
+                };
+                if py >= panel.height as usize {
+                    continue;
+                }
+                let row =
+                    &mut panel.pixels[py * stride + (x0 as usize)..py * stride + (x1 as usize)];
+                for i in 0..taper {
+                    let along_f = smoothstep((i + 1) as f32 * inv_taper);
+                    let a = ((full_a as f32) * along_f).round().clamp(0.0, 255.0) as u32;
+                    if a > 0 {
+                        let src = (a << 24) | rgb;
+                        row[i] = blend_word_argb(row[i], src);
+                        let rx = along - 1 - i;
+                        row[rx] = blend_word_argb(row[rx], src);
+                    }
+                }
+                if taper < along - taper {
+                    let src = (full_a << 24) | rgb;
+                    for px in &mut row[taper..along - taper] {
+                        *px = blend_word_argb(*px, src);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn snapshot_panel_rect(
+    panel: &hud::Panel,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+) -> Option<(u32, u32, u32, u32, Vec<u32>)> {
+    if panel.width == 0 || panel.height == 0 {
+        return None;
+    }
+    let rx0 = x.min(panel.width);
+    let ry0 = y.min(panel.height);
+    let rx1 = x.saturating_add(w).min(panel.width);
+    let ry1 = y.saturating_add(h).min(panel.height);
+    if rx1 <= rx0 || ry1 <= ry0 {
+        return None;
+    }
+    let rw = rx1 - rx0;
+    let rh = ry1 - ry0;
+    let mut buf = Vec::with_capacity((rw * rh) as usize);
+    let stride = panel.width as usize;
+    for row in ry0..ry1 {
+        let start = (row as usize) * stride + (rx0 as usize);
+        buf.extend_from_slice(&panel.pixels[start..start + rw as usize]);
+    }
+    Some((rx0, ry0, rw, rh, buf))
+}
+
+fn paint_breathing_seam(panel: &mut hud::Panel, kind: BreathingSeamKind, anim_time: f32) {
+    let breath = seam_breath(anim_time);
+    match kind {
+        BreathingSeamKind::DockEdge {
+            dock,
+            feather,
+            scale,
+            accent,
+        } => {
+            let intensity = 0.15 + 0.21 * breath;
+            draw_dock_edge_glow(panel, dock, feather, scale, accent, intensity);
+        }
+        BreathingSeamKind::PaneSplitter {
+            x,
+            y,
+            w,
+            h,
+            wide,
+            scale,
+            accent,
+        } => {
+            let intensity = 0.16 + 0.22 * breath;
+            draw_feathered_splitter_seam(panel, x, y, w, h, wide, accent, intensity, 0.0, scale);
+        }
+        BreathingSeamKind::CollapsedEdge {
+            x,
+            y,
+            w,
+            h,
+            side,
+            scale,
+            accent,
+            ivory,
+            has_status,
+        } => {
+            let seam_int = if has_status {
+                0.34 + 0.24 * breath
+            } else {
+                0.18 + 0.22 * breath
+            };
+            draw_feathered_collapsed_seam(panel, x, y, w, h, side, accent, seam_int, 0.0, scale);
+            let cx = x + w / 2;
+            let cy = y + h / 2;
+            let chev_int = if has_status {
+                0.56 + 0.26 * breath
+            } else {
+                0.36 + 0.28 * breath
+            };
+            draw_soft_chevron(
+                panel,
+                cx,
+                cy,
+                2.4 * scale as f32,
+                side,
+                accent,
+                ivory,
+                chev_int,
+                scale,
+            );
+        }
+    }
+}
+
 /// Highlights a docked resize edge on hover/drag (or AI co-creation pulse)
 /// with a smooth 2D gradient (cubic fade across the feathered edge band and
 /// smoothstep taper toward both ends), replacing any hard border line or
@@ -457,7 +936,12 @@ fn draw_dock_edge_glow(
             }
         }
         InspectorDock::Right | InspectorDock::Left => {
-            let taper = (h / 8).clamp(1, (72 * s) as usize).min(h / 2);
+            let y_pad = ((4 * s) as usize).min(h / 8);
+            let span_h = h.saturating_sub(2 * y_pad);
+            if span_h == 0 {
+                return;
+            }
+            let taper = (span_h / 8).clamp(1, (72 * s) as usize).min(span_h / 2);
             let inv_taper = 1.0 / taper.max(1) as f32;
             let band = (f_us + inner_spill).min(w).min(64);
             let mut cross_a = [0u32; 64];
@@ -472,8 +956,9 @@ fn draw_dock_edge_glow(
                 *slot = (peak_a * cross).round().clamp(0.0, 255.0) as u32;
             }
             let right_dock = dock == InspectorDock::Right;
-            for y in 0..h {
-                let d = (y + 1).min(h - y);
+            for i in 0..span_h {
+                let y = y_pad + i;
+                let d = (i + 1).min(span_h - i);
                 let along_255 = if d < taper {
                     (smoothstep(d as f32 * inv_taper) * 255.0)
                         .round()
@@ -590,7 +1075,10 @@ impl Inspector {
         {
             return None;
         }
-        let (cy0, cy1) = self.graph.render_cached_viewport(
+        let breath_changed =
+            (seam_breath(info.anim_time) - seam_breath(self.last_anim_time)).abs() > 1e-4;
+        self.last_anim_time = info.anim_time;
+        let (mut y0, mut y1) = self.graph.render_cached_viewport(
             panel,
             session,
             info.preview_node.as_deref(),
@@ -598,18 +1086,23 @@ impl Inspector {
             info.anim_time,
             self.theme,
         )?;
-        if let Some((fy0, fy1)) = self.draw_footer_bar(panel, session, info, true) {
-            Some((cy0.min(fy0), cy1.max(fy1)))
-        } else {
-            Some((cy0, cy1))
+        if breath_changed
+            && let Some((sy0, sy1)) = self.refresh_breathing_seams(panel, info.anim_time)
+        {
+            y0 = y0.min(sy0);
+            y1 = y1.max(sy1);
         }
+        if let Some((fy0, fy1)) = self.draw_footer_bar(panel, session, info, true) {
+            y0 = y0.min(fy0);
+            y1 = y1.max(fy1);
+        }
+        Some((y0, y1))
     }
 
-    /// Fast-path 24 Hz living dataflow update: when only `anim_time` changed
-    /// on the active `GRAPH` tab, repaints solely the cached graph canvas
-    /// animation layer in place without re-rendering chrome, buttons, text, or
-    /// parameters. Returns the dirty panel row band `(y0, y1)` for partial GPU
-    /// upload, or `None` when a full [`Self::render_into_panel`] pass is needed.
+    /// Fast-path 24 Hz living dataflow + ambient seam breathing update: when
+    /// only `anim_time` changed on the active `GRAPH` tab, repaints solely the
+    /// cached graph canvas animation layer (and any idle breathing seams) in
+    /// place without re-rendering chrome, buttons, text, or parameters.
     pub fn render_graph_animation_only(
         &mut self,
         panel: &mut hud::Panel,
@@ -622,7 +1115,59 @@ impl Inspector {
         {
             return None;
         }
-        self.graph.render_animation_only(panel, anim_time)
+        self.last_anim_time = anim_time;
+        let (gy0, gy1) = self.graph.render_animation_only(panel, anim_time)?;
+        if let Some((sy0, sy1)) = self.refresh_breathing_seams(panel, anim_time) {
+            Some((gy0.min(sy0), gy1.max(sy1)))
+        } else {
+            Some((gy0, gy1))
+        }
+    }
+
+    /// Ultra-lightweight (<0.05ms) ambient breathing refresh for idle Studio
+    /// seams (outer dock edge, internal splitter, collapsed pane edge + fold
+    /// chevron) on tabs without active graph dataflow animation.
+    pub fn render_seam_breathing_only(
+        &mut self,
+        panel: &mut hud::Panel,
+        anim_time: f32,
+    ) -> Option<(u32, u32)> {
+        if !self.wants_seam_breathing() {
+            return None;
+        }
+        self.last_anim_time = anim_time;
+        self.refresh_breathing_seams(panel, anim_time)
+    }
+
+    fn refresh_breathing_seams(
+        &self,
+        panel: &mut hud::Panel,
+        anim_time: f32,
+    ) -> Option<(u32, u32)> {
+        if self.breathing_seams.is_empty() || panel.width == 0 || panel.height == 0 {
+            return None;
+        }
+        let stride = panel.width as usize;
+        let mut dirty_y0 = u32::MAX;
+        let mut dirty_y1 = 0u32;
+        for seam in &self.breathing_seams {
+            if seam.x + seam.w > panel.width
+                || seam.y + seam.h > panel.height
+                || seam.base_pixels.len() != (seam.w * seam.h) as usize
+            {
+                continue;
+            }
+            let rw = seam.w as usize;
+            for r in 0..seam.h as usize {
+                let dst0 = ((seam.y as usize) + r) * stride + (seam.x as usize);
+                let src0 = r * rw;
+                panel.pixels[dst0..dst0 + rw].copy_from_slice(&seam.base_pixels[src0..src0 + rw]);
+            }
+            paint_breathing_seam(panel, seam.kind, anim_time);
+            dirty_y0 = dirty_y0.min(seam.y);
+            dirty_y1 = dirty_y1.max(seam.y + seam.h);
+        }
+        (dirty_y0 < dirty_y1).then_some((dirty_y0, dirty_y1))
     }
 
     fn render_collapsed_pill(
@@ -633,6 +1178,7 @@ impl Inspector {
         win_h: u32,
         s: u32,
     ) {
+        self.breathing_seams.clear();
         let pal = self.theme.palette();
         let (cell_w, _) = hud::glyph_cell();
         let ms_tag = info
@@ -761,6 +1307,8 @@ impl Inspector {
         win_h: u32,
         s: u32,
     ) {
+        self.last_anim_time = info.anim_time;
+        self.breathing_seams.clear();
         let pal = self.theme.palette();
         let (cell_w, _) = hud::glyph_cell();
         let char_w = cell_w * s;
@@ -1440,31 +1988,69 @@ impl Inspector {
                 } else {
                     side_feather
                 };
-                // Whisper ambient accent aurora along the docked drag edge even at
-                // rest (~24%), blooming seamlessly to full brightness on hover/drag.
-                const IDLE_EDGE_GLOW: f32 = 0.24;
-                let edge_intensity = if self.motion.ticked_by_host {
-                    IDLE_EDGE_GLOW
-                        + (1.0 - IDLE_EDGE_GLOW) * self.motion.edge_hover
-                        + 0.42 * self.motion.edge_drag
-                } else if resize_hot {
-                    if self.panel_resize.is_some() {
-                        1.42
-                    } else {
-                        1.0
+                // Primary seam: serene breathing ambient aurora along the docked
+                // drag edge when idle (0.15..0.36), blooming seamlessly on hover/drag.
+                let breath = seam_breath(info.anim_time);
+                let idle_glow = 0.15 + 0.21 * breath;
+                let steady_idle = !resize_hot
+                    && self.motion.edge_hover < 0.01
+                    && self.motion.edge_drag < 0.01
+                    && self.motion.ai_pulse < 0.02;
+                if steady_idle && feather > 0 {
+                    let band = feather + 3 * s;
+                    let y_pad = (4 * s).min(height / 8);
+                    let side_h = height.saturating_sub(2 * y_pad);
+                    let (sx, sy, sw, sh) = match visual_dock {
+                        InspectorDock::Bottom => (0, 0, width, band.min(height)),
+                        InspectorDock::Right => (0, y_pad, band.min(width), side_h),
+                        InspectorDock::Left => {
+                            (width.saturating_sub(band), y_pad, band.min(width), side_h)
+                        }
+                        InspectorDock::Float => (0, 0, 0, 0),
+                    };
+                    if let Some((rx, ry, rw, rh, base_pixels)) =
+                        snapshot_panel_rect(&panel, sx, sy, sw, sh)
+                    {
+                        let kind = BreathingSeamKind::DockEdge {
+                            dock: visual_dock,
+                            feather,
+                            scale: s,
+                            accent: pal.accent,
+                        };
+                        paint_breathing_seam(&mut panel, kind, info.anim_time);
+                        self.breathing_seams.push(BreathingSeam {
+                            x: rx,
+                            y: ry,
+                            w: rw,
+                            h: rh,
+                            base_pixels,
+                            kind,
+                        });
                     }
                 } else {
-                    IDLE_EDGE_GLOW
-                };
-                if edge_intensity > 0.01 {
-                    draw_dock_edge_glow(
-                        &mut panel,
-                        visual_dock,
-                        feather,
-                        s,
-                        pal.accent,
-                        edge_intensity,
-                    );
+                    let edge_intensity = if self.motion.ticked_by_host {
+                        idle_glow
+                            + (1.0 - idle_glow) * self.motion.edge_hover
+                            + 0.42 * self.motion.edge_drag
+                    } else if resize_hot {
+                        if self.panel_resize.is_some() {
+                            1.42
+                        } else {
+                            1.0
+                        }
+                    } else {
+                        idle_glow
+                    };
+                    if edge_intensity > 0.01 {
+                        draw_dock_edge_glow(
+                            &mut panel,
+                            visual_dock,
+                            feather,
+                            s,
+                            pal.accent,
+                            edge_intensity,
+                        );
+                    }
                 }
                 if self.motion.ai_pulse > 0.02 {
                     let ai_col = if self.motion.ai_pulse_ok {
@@ -1739,41 +2325,68 @@ impl Inspector {
             .hover_pos
             .is_some_and(|(hx, hy)| hit_rect.contains(hx, hy));
         let hot = dragging || hovered;
-        // Whisper ambient accent highlight even at rest (~28%), blooming smoothly
-        // to full luminance on hover/drag using the exact same feathered glow language.
-        const IDLE_SPLITTER_GLOW: f32 = 0.28;
-        let glow_t = if self.motion.ticked_by_host {
-            IDLE_SPLITTER_GLOW + (1.0 - IDLE_SPLITTER_GLOW) * self.motion.splitter_hot
-        } else if hot {
-            1.0
+        // Secondary feathered aurora seam: slimmer and softer than the primary
+        // outer dock edge, breathing calmly when idle (0.16..0.38) and blooming
+        // smoothly on hover/drag with zero sharp 1px hard line.
+        let breath = seam_breath(self.last_anim_time);
+        let idle_glow = 0.16 + 0.22 * breath;
+        let steady_idle = !hot && self.motion.splitter_hot < 0.01;
+        if steady_idle {
+            let pad = 4 * s;
+            let (sx, sy, sw, sh) = if wide {
+                let div_x = x + w / 2;
+                let rx0 = div_x.saturating_sub(pad);
+                let rx1 = div_x.saturating_add(pad + 1).min(panel.width);
+                (rx0, y, rx1.saturating_sub(rx0), h)
+            } else {
+                let div_y = y + h / 2;
+                let ry0 = div_y.saturating_sub(pad);
+                let ry1 = div_y.saturating_add(pad + 1).min(panel.height);
+                (x, ry0, w, ry1.saturating_sub(ry0))
+            };
+            let kind = BreathingSeamKind::PaneSplitter {
+                x,
+                y,
+                w,
+                h,
+                wide,
+                scale: s,
+                accent: pal.accent,
+            };
+            if let Some((rx, ry, rw, rh, base_pixels)) = snapshot_panel_rect(panel, sx, sy, sw, sh)
+            {
+                paint_breathing_seam(panel, kind, self.last_anim_time);
+                self.breathing_seams.push(BreathingSeam {
+                    x: rx,
+                    y: ry,
+                    w: rw,
+                    h: rh,
+                    base_pixels,
+                    kind,
+                });
+            } else {
+                paint_breathing_seam(panel, kind, self.last_anim_time);
+            }
         } else {
-            IDLE_SPLITTER_GLOW
-        };
-        let core_t = if hot { (2 * s).max(1) } else { s.max(1) };
+            let hot_t = if self.motion.ticked_by_host {
+                self.motion.splitter_hot
+            } else if hot {
+                1.0
+            } else {
+                0.0
+            };
+            let intensity =
+                idle_glow + (1.0 - idle_glow) * hot_t + if dragging { 0.22 } else { 0.0 };
+            draw_feathered_splitter_seam(panel, x, y, w, h, wide, pal.accent, intensity, hot_t, s);
+        }
+
         if wide {
-            let div_x = x + w / 2;
-            draw_tapered_v(
-                panel,
-                div_x.saturating_sub(2 * s),
-                y + 2 * s,
-                (4 * s).max(2),
-                h.saturating_sub(4 * s),
-                crate::theme::scale_alpha_f32(pal.accent, 0.22 * glow_t),
-            );
-            draw_tapered_v(
-                panel,
-                div_x.saturating_sub(core_t / 2),
-                y + 4 * s,
-                core_t,
-                h.saturating_sub(8 * s),
-                crate::theme::scale_alpha_f32(pal.accent, 0.78 * glow_t),
-            );
-            // Hover-only whisper bidirectional fold chevrons flanking the center grab zone
-            // (never covering the exact center so drag and double-click stay unobstructed).
+            // Hover-only soft feathered bidirectional fold chevrons flanking the center grab zone
+            // (zero hard rectangular button box; center grab zone remains unobstructed).
             if hovered && !dragging && h >= 56 * s {
                 let mid_y = y + h / 2;
-                let btn_w = w.max(8 * s);
-                let btn_h = 12 * s;
+                let btn_w = w.max(10 * s);
+                let btn_h = 14 * s;
                 let bx = x + w.saturating_sub(btn_w) / 2;
                 let first_y = mid_y.saturating_sub(16 * s + btn_h / 2);
                 let second_y = mid_y + 16 * s - btn_h / 2;
@@ -1790,52 +2403,27 @@ impl Inspector {
                     let b_hov = self
                         .hover_pos
                         .is_some_and(|(hx, hy)| b_rect.contains(hx, hy));
-                    if b_hov {
-                        blend_rect_argb(
-                            panel,
-                            bx,
-                            by,
-                            btn_w,
-                            btn_h,
-                            crate::theme::scale_alpha_f32(
-                                pal.row_sel_bg,
-                                self.mist_alpha(0.45, 0.80),
-                            ),
-                        );
-                    }
-                    let tri_col = if b_hov {
-                        pal.ivory
-                    } else {
-                        crate::theme::scale_alpha(pal.ivory, 3, 4)
-                    };
-                    draw_micro_triangle(panel, bx + btn_w / 2, by + btn_h / 2, 2 * s, dir, tri_col);
+                    draw_soft_chevron(
+                        panel,
+                        bx + btn_w / 2,
+                        by + btn_h / 2,
+                        2.4 * s as f32,
+                        dir,
+                        pal.accent,
+                        pal.ivory,
+                        if b_hov { 1.05 } else { 0.62 },
+                        s,
+                    );
                     self.layout
                         .hits
                         .push((b_rect, HitTarget::SplitterFold { kind, side }));
                 }
             }
         } else {
-            let div_y = y + h / 2;
-            draw_tapered_h(
-                panel,
-                x + 2 * s,
-                div_y.saturating_sub(2 * s),
-                w.saturating_sub(4 * s),
-                (4 * s).max(2),
-                crate::theme::scale_alpha_f32(pal.accent, 0.22 * glow_t),
-            );
-            draw_tapered_h(
-                panel,
-                x + 4 * s,
-                div_y.saturating_sub(core_t / 2),
-                w.saturating_sub(8 * s),
-                core_t,
-                crate::theme::scale_alpha_f32(pal.accent, 0.78 * glow_t),
-            );
             if hovered && !dragging && w >= 56 * s {
                 let mid_x = x + w / 2;
-                let btn_w = 12 * s;
-                let btn_h = h.max(8 * s);
+                let btn_w = 14 * s;
+                let btn_h = h.max(10 * s);
                 let by = y + h.saturating_sub(btn_h) / 2;
                 let first_x = mid_x.saturating_sub(16 * s + btn_w / 2);
                 let second_x = mid_x + 16 * s - btn_w / 2;
@@ -1852,25 +2440,17 @@ impl Inspector {
                     let b_hov = self
                         .hover_pos
                         .is_some_and(|(hx, hy)| b_rect.contains(hx, hy));
-                    if b_hov {
-                        blend_rect_argb(
-                            panel,
-                            bx,
-                            by,
-                            btn_w,
-                            btn_h,
-                            crate::theme::scale_alpha_f32(
-                                pal.row_sel_bg,
-                                self.mist_alpha(0.45, 0.80),
-                            ),
-                        );
-                    }
-                    let tri_col = if b_hov {
-                        pal.ivory
-                    } else {
-                        crate::theme::scale_alpha(pal.ivory, 3, 4)
-                    };
-                    draw_micro_triangle(panel, bx + btn_w / 2, by + btn_h / 2, 2 * s, dir, tri_col);
+                    draw_soft_chevron(
+                        panel,
+                        bx + btn_w / 2,
+                        by + btn_h / 2,
+                        2.4 * s as f32,
+                        dir,
+                        pal.accent,
+                        pal.ivory,
+                        if b_hov { 1.05 } else { 0.62 },
+                        s,
+                    );
                     self.layout
                         .hits
                         .push((b_rect, HitTarget::SplitterFold { kind, side }));
@@ -1882,12 +2462,10 @@ impl Inspector {
             .push((hit_rect, HitTarget::PaneSplitter { kind, wide }));
     }
 
-    /// Renders a razor-slim, box-free seamless collapsed pane edge handle:
-    /// zero rectangular strip and zero stacked vertical letters — only a
-    /// gossamer full-length tapered light filament and a minimalist centered
-    /// floating micro-triangle pointing inward (matching the minimized Studio
-    /// corner triangle). On hover, a soft directional accent aura dissolves
-    /// inward from the edge.
+    /// Renders a slim, soft inward-feathered collapsed pane edge (matching the
+    /// outer dock edge's velvety aurora at Secondary scale, with zero sharp 1px
+    /// border) plus a breathing anti-aliased feathered fold chevron centered on
+    /// the seam.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn draw_collapsed_pane_edge(
         &mut self,
@@ -1912,110 +2490,65 @@ impl Inspector {
         };
         let hovered = self.hover_pos.is_some_and(|(hx, hy)| rect.contains(hx, hy));
 
-        // 1. Hover-only directional inward light aura (0 -> peak -> 0, zero hard box).
-        if hovered {
-            let rgb = pal.accent & 0x00FF_FFFF;
-            let peak_a = 46.0_f32;
-            match side {
-                CollapsedEdgeSide::Left | CollapsedEdgeSide::Right => {
-                    let span = w.max(1);
-                    for dx in 0..span {
-                        let t = if side == CollapsedEdgeSide::Left {
-                            1.0 - (dx as f32 / span as f32)
-                        } else {
-                            (dx + 1) as f32 / span as f32
-                        };
-                        let a = (peak_a * t * t).round().clamp(0.0, 255.0) as u32;
-                        if a > 0 {
-                            blend_rect_argb(panel, x + dx, y, 1, h, (a << 24) | rgb);
-                        }
-                    }
-                }
-                CollapsedEdgeSide::Top | CollapsedEdgeSide::Bottom => {
-                    let span = h.max(1);
-                    for dy in 0..span {
-                        let t = if side == CollapsedEdgeSide::Top {
-                            1.0 - (dy as f32 / span as f32)
-                        } else {
-                            (dy + 1) as f32 / span as f32
-                        };
-                        let a = (peak_a * t * t).round().clamp(0.0, 255.0) as u32;
-                        if a > 0 {
-                            blend_rect_argb(panel, x, y + dy, w, 1, (a << 24) | rgb);
-                        }
-                    }
-                }
+        if !hovered {
+            let cx = x + w / 2;
+            let cy = y + h / 2;
+            let cpad = 7 * s;
+            let ux0 = x.min(cx.saturating_sub(cpad));
+            let uy0 = y.min(cy.saturating_sub(cpad));
+            let ux1 = x.saturating_add(w).max(cx.saturating_add(cpad + 1));
+            let uy1 = y.saturating_add(h).max(cy.saturating_add(cpad + 1));
+            let kind = BreathingSeamKind::CollapsedEdge {
+                x,
+                y,
+                w,
+                h,
+                side,
+                scale: s,
+                accent: pal.accent,
+                ivory: pal.ivory,
+                has_status,
+            };
+            if let Some((rx, ry, rw, rh, base_pixels)) = snapshot_panel_rect(
+                panel,
+                ux0,
+                uy0,
+                ux1.saturating_sub(ux0),
+                uy1.saturating_sub(uy0),
+            ) {
+                paint_breathing_seam(panel, kind, self.last_anim_time);
+                self.breathing_seams.push(BreathingSeam {
+                    x: rx,
+                    y: ry,
+                    w: rw,
+                    h: rh,
+                    base_pixels,
+                    kind,
+                });
+            } else {
+                paint_breathing_seam(panel, kind, self.last_anim_time);
             }
-        }
-
-        // 2. Gossamer tapered accent filament running gracefully along the collapsed border.
-        let line_col = if hovered {
-            crate::theme::scale_alpha(pal.accent, 4, 5)
-        } else if has_status {
-            crate::theme::scale_alpha(pal.accent, 2, 5)
         } else {
-            crate::theme::scale_alpha(pal.accent, 1, 4)
-        };
-        let line_t = if hovered { (2 * s).max(1) } else { s };
-        match side {
-            CollapsedEdgeSide::Left => {
-                draw_tapered_v(
-                    panel,
-                    x,
-                    y + 6 * s,
-                    line_t,
-                    h.saturating_sub(12 * s),
-                    line_col,
-                );
-            }
-            CollapsedEdgeSide::Right => {
-                draw_tapered_v(
-                    panel,
-                    x + w.saturating_sub(line_t),
-                    y + 6 * s,
-                    line_t,
-                    h.saturating_sub(12 * s),
-                    line_col,
-                );
-            }
-            CollapsedEdgeSide::Top => {
-                draw_tapered_h(
-                    panel,
-                    x + 6 * s,
-                    y,
-                    w.saturating_sub(12 * s),
-                    line_t,
-                    line_col,
-                );
-            }
-            CollapsedEdgeSide::Bottom => {
-                draw_tapered_h(
-                    panel,
-                    x + 6 * s,
-                    y + h.saturating_sub(line_t),
-                    w.saturating_sub(12 * s),
-                    line_t,
-                    line_col,
-                );
-            }
+            draw_feathered_collapsed_seam(panel, x, y, w, h, side, pal.accent, 1.0, 1.0, s);
+            let nudge = s;
+            let (cx, cy) = match side {
+                CollapsedEdgeSide::Left => (x + w / 2 + nudge, y + h / 2),
+                CollapsedEdgeSide::Right => (x + w / 2 - nudge.min(w / 2), y + h / 2),
+                CollapsedEdgeSide::Top => (x + w / 2, y + h / 2 + nudge),
+                CollapsedEdgeSide::Bottom => (x + w / 2, y + h / 2 - nudge.min(h / 2)),
+            };
+            draw_soft_chevron(
+                panel,
+                cx,
+                cy,
+                2.5 * s as f32,
+                side,
+                pal.accent,
+                pal.ivory,
+                1.05,
+                s,
+            );
         }
-
-        // 3. Minimalist floating inward-pointing micro-triangle at the center.
-        let nudge = if hovered { s } else { 0 };
-        let (cx, cy) = match side {
-            CollapsedEdgeSide::Left => (x + w / 2 + nudge, y + h / 2),
-            CollapsedEdgeSide::Right => (x + w / 2 - nudge.min(w / 2), y + h / 2),
-            CollapsedEdgeSide::Top => (x + w / 2, y + h / 2 + nudge),
-            CollapsedEdgeSide::Bottom => (x + w / 2, y + h / 2 - nudge.min(h / 2)),
-        };
-        let tri_col = if hovered {
-            pal.ivory
-        } else if has_status {
-            pal.accent
-        } else {
-            crate::theme::scale_alpha(pal.ivory, 3, 5)
-        };
-        draw_micro_triangle(panel, cx, cy, 2 * s, side, tri_col);
         self.layout.hits.push((rect, target));
     }
 

@@ -613,6 +613,10 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                 self.pace_resting_redraw(event_loop, Duration::from_millis(40));
                 return;
             }
+            if self.studio.wants_seam_breathing(self.play.is_standalone()) && !self.play.paused() {
+                self.pace_resting_redraw(event_loop, Duration::from_millis(66));
+                return;
+            }
             let has_active_mention = self.play.attention().mentions().iter().any(|m| {
                 m.role == play::attention::MentionRole::Human
                     && matches!(

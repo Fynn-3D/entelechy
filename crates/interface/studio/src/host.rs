@@ -839,7 +839,9 @@ impl StudioHost {
         self.is_active(suppressed)
             && (self.cmd.is_open()
                 || self.cmd.active_toast().is_some()
-                || (self.inspector.wants_graph_animation() && !paused)
+                || ((self.inspector.wants_graph_animation()
+                    || self.inspector.wants_seam_breathing())
+                    && !paused)
                 || self.inspector.has_active_flash()
                 || self.inspector.is_ui_gesture_active())
     }
@@ -1025,6 +1027,8 @@ impl StudioHost {
         };
         let graph_tick = if self.inspector.wants_graph_animation() && !play.paused() {
             (now_s * graph_anim_hz) as u64
+        } else if self.inspector.wants_seam_breathing() && !play.paused() {
+            (now_s * 15.0) as u64
         } else {
             0
         };
@@ -1092,6 +1096,10 @@ impl StudioHost {
                 && let Some(dirty) = self
                     .inspector
                     .render_graph_animation_only(&mut panel, anim_time)
+                    .or_else(|| {
+                        self.inspector
+                            .render_seam_breathing_only(&mut panel, anim_time)
+                    })
             {
                 self.sync_prev_inspector_rows(&panel, dirty.0, dirty.1);
                 self.record_inspector_partial_dirty(dirty);
@@ -2971,15 +2979,15 @@ mod tests {
             1.1,
         );
         host.mark_inspector_uploaded();
-        let rev_after_fold = host.inspector_overlay_rev();
-        let clean_pixels = host
+        let clean_panel = host
             .inspector_ref(false)
             .expect("folded inspector panel")
             .panel
-            .pixels
             .clone();
 
-        // 3. Advancing host timestamps across many 24 Hz ticks must neither bump rev nor overwrite Params.
+        // 3. Advancing host timestamps across many ticks must NEVER overwrite the
+        //    Params pane interior (only the thin docked/collapsed seams breathe softly).
+        let stride = clean_panel.width as usize;
         for step in 1..=12 {
             let t = 1.1 + f64::from(step) * 0.05;
             host.refresh_inspector_overlay(
@@ -2993,11 +3001,15 @@ mod tests {
                 1,
                 t,
             );
-            assert_eq!(host.inspector_overlay_rev(), rev_after_fold);
-            assert_eq!(
-                host.inspector_ref(false).unwrap().panel.pixels,
-                clean_pixels
-            );
+            let cur = &host.inspector_ref(false).unwrap().panel;
+            for y in 24..(clean_panel.height as usize).saturating_sub(24) {
+                let row = y * stride;
+                assert_eq!(
+                    cur.pixels[row + 24..row + stride - 24],
+                    clean_panel.pixels[row + 24..row + stride - 24],
+                    "collapsed graph canvas must never bleed into Params interior at row {y}"
+                );
+            }
         }
 
         // 4. Switching scenes/capsules preserves folded state and never re-enables ghost animation.

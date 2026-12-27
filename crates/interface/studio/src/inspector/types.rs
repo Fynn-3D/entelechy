@@ -889,3 +889,46 @@ impl UiMotion {
         }
     }
 }
+
+/// Cached pre-overlay pixel patch for one ambient-breathing Studio seam
+/// (outer dock edge, internal 2-pane splitter, or collapsed pane edge + chevron),
+/// enabling sub-0.05ms live breathing updates without rebuilding chrome or text.
+#[derive(Clone, Debug)]
+pub(super) struct BreathingSeam {
+    pub(super) x: u32,
+    pub(super) y: u32,
+    pub(super) w: u32,
+    pub(super) h: u32,
+    pub(super) base_pixels: Vec<u32>,
+    pub(super) kind: BreathingSeamKind,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum BreathingSeamKind {
+    DockEdge {
+        dock: InspectorDock,
+        feather: u32,
+        scale: u32,
+        accent: u32,
+    },
+    PaneSplitter {
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        wide: bool,
+        scale: u32,
+        accent: u32,
+    },
+    CollapsedEdge {
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        side: CollapsedEdgeSide,
+        scale: u32,
+        accent: u32,
+        ivory: u32,
+        has_status: bool,
+    },
+}

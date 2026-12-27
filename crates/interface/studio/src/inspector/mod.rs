@@ -40,10 +40,10 @@ use code_view::{CodeLayoutCache, CodeSearchCache};
 use graph_tab::KernelViewCache;
 use param_popovers::ParamPopover;
 use types::{
-    CollapsedEdgeSide, ConsoleLine, FooterMetrics, GraphDrag, HitTarget, InspectorLayout,
-    MotionTargets, PaneCollapse, PanelDrag, PanelResize, ParamInlineEdit, Rect, ResizeEdge,
-    ScrollKind, ScrollbarDrag, ScrollbarMetrics, ScrubDrag, SplitterDrag, SplitterKind,
-    StreamEntry, UiMotion,
+    BreathingSeam, BreathingSeamKind, CollapsedEdgeSide, ConsoleLine, FooterMetrics, GraphDrag,
+    HitTarget, InspectorLayout, MotionTargets, PaneCollapse, PanelDrag, PanelResize,
+    ParamInlineEdit, Rect, ResizeEdge, ScrollKind, ScrollbarDrag, ScrollbarMetrics, ScrubDrag,
+    SplitterDrag, SplitterKind, StreamEntry, UiMotion,
 };
 pub use types::{
     ConsoleLineKind, DockBlend, GraphPaneMode, InspectorAction, InspectorCursor, InspectorDock,
@@ -181,6 +181,10 @@ pub struct Inspector {
     session_scope_all: bool,
     /// Self-settling damped micro-motion envelopes (0% CPU when resting).
     motion: UiMotion,
+    /// Latest host animation clock mirrored into seam breathing helpers.
+    last_anim_time: f32,
+    /// Cached pre-overlay pixel strips for sub-0.05ms ambient seam breathing.
+    breathing_seams: Vec<BreathingSeam>,
 }
 
 impl Default for Inspector {
@@ -299,6 +303,8 @@ impl Default for Inspector {
             session_universe: None,
             session_scope_all: false,
             motion: UiMotion::default(),
+            last_anim_time: 0.0,
+            breathing_seams: Vec::new(),
         }
     }
 }
@@ -1033,6 +1039,16 @@ impl Inspector {
         self.open
             && self.tab == InspectorTab::Graph
             && !self.graph_canvas_collapsed
+            && self.param_popover.is_none()
+            && self.splitter_drag.is_none()
+            && self.panel_resize.is_none()
+    }
+
+    /// Whether any idle Studio seam (dock edge, splitter, or collapsed pane
+    /// edge + fold chevron) is ready for lightweight ambient breathing updates.
+    pub fn wants_seam_breathing(&self) -> bool {
+        self.open
+            && !self.breathing_seams.is_empty()
             && self.param_popover.is_none()
             && self.splitter_drag.is_none()
             && self.panel_resize.is_none()

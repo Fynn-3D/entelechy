@@ -7327,3 +7327,93 @@ fn graph_canvas_hover_edge_delete_and_hud_fit_click() {
         "Delete over hovered wire must disconnect it cleanly, got {del:?}"
     );
 }
+
+#[test]
+fn idle_drag_seams_breathe_softly_with_primary_secondary_hierarchy_and_zero_drift() {
+    let session = make_param_session();
+    let mut info = InspectorFrameInfo {
+        title: "breath".to_owned(),
+        backend: "cpu".to_owned(),
+        anim_time: 0.0,
+        ..Default::default()
+    };
+    let mut insp = Inspector::default();
+    insp.open_tab(InspectorTab::Graph);
+    insp.set_dock(InspectorDock::Bottom);
+    insp.set_glass_opacity(0.0);
+
+    // 1. Expanded split Graph/Params has both Primary dock edge + Secondary internal splitter breathing.
+    let mut panel = insp.render_panel(&session, &info, 1280, 720, 1);
+    assert!(
+        insp.wants_seam_breathing(),
+        "docked Studio with idle seams must enable lightweight seam breathing"
+    );
+    let baseline = panel.pixels.clone();
+    let dock_crest_y = 11 * panel.width as usize;
+    let dock_a_t0 = (panel.pixels[dock_crest_y + 640] >> 24) & 0xFF;
+
+    let sp_rect = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| {
+            matches!(
+                t,
+                HitTarget::PaneSplitter {
+                    kind: SplitterKind::Graph,
+                    ..
+                }
+            )
+            .then_some(*r)
+        })
+        .expect("graph splitter");
+    let (ox, oy) = panel.origin.expect("drawer origin");
+    let sp_x = (sp_rect.x + sp_rect.w / 2).saturating_sub(ox) as usize;
+    let sp_y = (sp_rect.y + sp_rect.h / 2).saturating_sub(oy) as usize;
+    let sp_a_t0 = (panel.pixels[sp_y * panel.width as usize + sp_x] >> 24) & 0xFF;
+
+    // 2. Peak inhale (t = 2.0s) softly lifts both Primary dock edge & Secondary splitter
+    //    while preserving Primary > Secondary luminance hierarchy.
+    let dirty = insp.render_seam_breathing_only(&mut panel, 2.0);
+    assert!(
+        dirty.is_some(),
+        "seam breathing pass must return dirty row band"
+    );
+    let dock_a_peak = (panel.pixels[dock_crest_y + 640] >> 24) & 0xFF;
+    let sp_a_peak = (panel.pixels[sp_y * panel.width as usize + sp_x] >> 24) & 0xFF;
+    assert!(
+        dock_a_peak > dock_a_t0 + 10,
+        "outer dock edge must gently inhale ({dock_a_t0} -> {dock_a_peak})"
+    );
+    assert!(
+        sp_a_peak > sp_a_t0 + 8,
+        "internal splitter must gently inhale ({sp_a_t0} -> {sp_a_peak})"
+    );
+    assert!(
+        dock_a_peak > sp_a_peak,
+        "primary outer dock edge ({dock_a_peak}) must stay richer than secondary internal splitter ({sp_a_peak})"
+    );
+
+    // 3. Full 4.0s exhale returns bit-identically to baseline (zero cumulative blend drift!).
+    let _ = insp.render_seam_breathing_only(&mut panel, 4.0);
+    assert_eq!(
+        panel.pixels, baseline,
+        "restoring cached seam patches must eliminate cumulative alpha drift"
+    );
+
+    // 4. Collapsed inner pane edge & soft chevron also breathe smoothly with zero drift.
+    insp.set_splitter_collapse(SplitterKind::Graph, super::PaneCollapse::Second);
+    info.anim_time = 0.0;
+    let mut folded = insp.render_panel(&session, &info, 1280, 720, 1);
+    let folded_base = folded.pixels.clone();
+    let _ = insp.render_seam_breathing_only(&mut folded, 2.0);
+    assert_ne!(
+        folded.pixels, folded_base,
+        "collapsed edge + fold chevron must visibly breathe at peak inhale"
+    );
+    let _ = insp.render_seam_breathing_only(&mut folded, 4.0);
+    assert_eq!(
+        folded.pixels, folded_base,
+        "collapsed edge + fold chevron must exhale cleanly back to baseline"
+    );
+}

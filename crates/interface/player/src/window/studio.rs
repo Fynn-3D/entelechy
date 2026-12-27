@@ -285,6 +285,19 @@ impl StudioSlot {
     }
 
     #[inline]
+    pub(super) fn wants_seam_breathing(&self, standalone: bool) -> bool {
+        #[cfg(feature = "studio")]
+        {
+            self.is_active(standalone) && self.host.inspector.wants_seam_breathing()
+        }
+        #[cfg(not(feature = "studio"))]
+        {
+            let _ = standalone;
+            false
+        }
+    }
+
+    #[inline]
     pub(super) fn has_active_flash(&self, standalone: bool) -> bool {
         #[cfg(feature = "studio")]
         {
