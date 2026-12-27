@@ -300,8 +300,11 @@ pub struct Tile<'a> {
     pub height: u32,
     /// Source buffer pixel encoding.
     pub encoding: Encoding,
-    /// Target sub-rectangle `(x, y, width, height)` in physical window pixels.
+    /// Target sub-rectangle `(x, y, width, height)` in physical window pixels (clipping region).
     pub cell: Placement,
+    /// Optional explicit signed placement rect (e.g., shared Backdrop pan/zoom across clipped
+    /// A/B compare halves). When `None`, fits the image cleanly inside [`Self::cell`].
+    pub placed: Option<PlacedRect>,
     /// Optional reticle rendered inside this tile (for the focused universe).
     pub reticle: Option<Reticle>,
 }
@@ -1448,13 +1451,13 @@ impl WgpuDisplay {
             width: u32,
             height: u32,
             cell: Placement,
-            placed: Placement,
+            placed: PlacedRect,
             reticle: Option<Reticle>,
         }
         let mut resolved = Vec::with_capacity(tiles.len());
         let mut placements = Vec::with_capacity(tiles.len());
         for tile in tiles {
-            let (image, enc, placed) = match tile.device {
+            let (image, enc, out_place, placed_rect) = match tile.device {
                 Some(dev) => {
                     let enc = encoding_code(tile.encoding)?;
                     let img = dev
@@ -1464,19 +1467,20 @@ impl WgpuDisplay {
                         "resident compressed texture cannot be presented directly without unpacking"
                             .to_string()
                     })?;
-                    let placed = placement_in(tile.width, tile.height, tile.cell);
-                    (Some((img.id, buf)), enc, placed)
+                    let fit = placement_in(tile.width, tile.height, tile.cell);
+                    let placed_rect = tile.placed.unwrap_or_else(|| PlacedRect::from(fit));
+                    (Some((img.id, buf)), enc, fit, placed_rect)
                 }
-                None => (None, 0.0, Placement::default()),
+                None => (None, 0.0, Placement::default(), PlacedRect::default()),
             };
-            placements.push(placed);
+            placements.push(out_place);
             resolved.push(ResolvedTile {
                 image,
                 enc,
                 width: tile.width,
                 height: tile.height,
                 cell: tile.cell,
-                placed,
+                placed: placed_rect,
                 reticle: tile.reticle,
             });
         }
@@ -1513,10 +1517,10 @@ impl WgpuDisplay {
                     window_height as f32,
                     rt.width as f32,
                     rt.height as f32,
-                    rt.placed.x as f32,
-                    rt.placed.y as f32,
-                    rt.placed.width as f32,
-                    rt.placed.height as f32,
+                    rt.placed.x,
+                    rt.placed.y,
+                    rt.placed.width,
+                    rt.placed.height,
                     srgb,
                     0.0,
                     0.0,

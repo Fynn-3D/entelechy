@@ -148,6 +148,11 @@ const COMMANDS: &[CommandSpec] = &[
         summary: "toggle live HDR Pixel / Field Probe over Player canvas (Alt+I)",
     },
     CommandSpec {
+        name: "compare",
+        usage: "compare [branch_b | branch_a branch_b | swap | off | <pct>]",
+        summary: "live Multiverse A/B wipe curtain comparison over Player viewport",
+    },
+    CommandSpec {
         name: "fork",
         usage: "fork [name] [from] [k=v...]",
         summary: "CoW-fork a universe, or fork a PQ capsule into a live editable world",

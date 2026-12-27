@@ -360,6 +360,52 @@ impl StudioSlot {
     }
 
     #[inline]
+    pub(super) fn compare_branches(&self, standalone: bool) -> Option<(String, String)> {
+        #[cfg(feature = "studio")]
+        if self.is_active(standalone) {
+            return self
+                .host
+                .compare
+                .branches()
+                .map(|(a, b)| (a.to_owned(), b.to_owned()));
+        }
+        let _ = standalone;
+        None
+    }
+
+    #[cfg(feature = "studio")]
+    #[inline]
+    pub(super) fn compare_split_clips(
+        &self,
+        standalone: bool,
+        vp: Placement,
+    ) -> (Placement, Placement) {
+        if self.is_active(standalone) {
+            return self.host.compare.split_clips(vp);
+        }
+        (vp, Placement::default())
+    }
+
+    #[cfg(feature = "studio")]
+    #[inline]
+    pub(super) fn update_compare_meta(
+        &mut self,
+        standalone: bool,
+        left: (String, f64),
+        right: (String, f64),
+    ) {
+        if self.is_active(standalone) {
+            self.host.compare.update_meta(left, right);
+        }
+    }
+
+    #[cfg(feature = "studio")]
+    #[inline]
+    pub(super) fn close_compare(&mut self) {
+        self.host.compare.close();
+    }
+
+    #[inline]
     pub(super) fn is_backdrop_gliding(&self, standalone: bool) -> bool {
         #[cfg(feature = "studio")]
         {

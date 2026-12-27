@@ -242,6 +242,7 @@ struct PenOverlayKey {
     hud_sig: Option<(u32, u32, u64)>,
     mark_label: Option<(i32, i32, u8, String)>,
     probe_rev: u64,
+    compare_rev: u64,
 }
 
 /// Hardware-independent Studio Host shared by Native Rust Player and Web Player.
@@ -256,6 +257,8 @@ pub struct StudioHost {
     pub stage: StageComposer,
     /// Live Player canvas Pixel / Field Probe (strictly zero GPU readback when inactive).
     pub probe: crate::probe::PixelProbe,
+    /// Live Multiverse A/B Wipe Curtain comparison over the Player viewport.
+    pub compare: crate::compare::CompareCurtain,
     cmd_overlay: Option<(CmdOverlayKey, hud::Panel)>,
     inspector_overlay: Option<(InspectorOverlayKey, hud::Panel)>,
     inspector_prev_pixels: Vec<u32>,
@@ -314,6 +317,7 @@ impl StudioHost {
             cmd: CommandPalette::default(),
             stage: StageComposer::new(),
             probe: crate::probe::PixelProbe::default(),
+            compare: crate::compare::CompareCurtain::default(),
             cmd_overlay: None,
             inspector_overlay: None,
             inspector_prev_pixels: Vec::new(),
@@ -580,6 +584,8 @@ impl StudioHost {
     pub fn sync_cursor_hint(&mut self) -> bool {
         let next = if self.backdrop_drag.is_some() {
             InspectorCursor::Grabbing
+        } else if self.compare.dragging || self.compare.hover_divider {
+            InspectorCursor::ResizeEW
         } else {
             let insp = self.inspector.cursor_hint();
             if insp != InspectorCursor::Default {
@@ -801,6 +807,7 @@ impl StudioHost {
             self.backdrop = BackdropTransform::IDENTITY;
             self.backdrop_rev = self.backdrop_rev.wrapping_add(1);
             self.probe.reset();
+            self.compare.reset();
             self.frozen_resize_dims = None;
             self.scene_buttons = 0;
             self.studio_buttons = 0;
@@ -827,6 +834,7 @@ impl StudioHost {
         self.backdrop = BackdropTransform::IDENTITY;
         self.backdrop_rev = self.backdrop_rev.wrapping_add(1);
         self.probe.reset();
+        self.compare.reset();
         self.frozen_resize_dims = None;
         self.scene_buttons = 0;
         self.studio_buttons = 0;
@@ -873,6 +881,7 @@ impl StudioHost {
             let _ = play.pen_end();
         }
         self.backdrop_drag = None;
+        self.compare.on_release();
         self.inspector.cancel_drags();
         self.frozen_resize_dims = None;
         self.scene_buttons = 0;
@@ -1101,7 +1110,8 @@ impl StudioHost {
             && (self.inspector.is_open()
                 || self.cmd.is_open()
                 || play.pen_active()
-                || self.probe.active)
+                || self.probe.active
+                || self.compare.is_active())
     }
 
     /// Refreshes the command palette / toast overlay panel. Returns `true` if
@@ -1560,13 +1570,15 @@ impl StudioHost {
         });
         let need_probe =
             self.is_active(suppressed) && self.probe.active && self.probe.sample.is_some();
+        let need_compare = self.is_active(suppressed) && self.compare.is_active();
         let need_pen = play.pen_active()
             || play.attention().has_strokes_for(active_u.as_deref())
             || mark_label_sig.is_some();
         let has_insp = self.inspector_ref(suppressed).is_some();
         let has_hud = play.panel().is_some();
         let has_cmd = self.cmd_panel(suppressed).is_some();
-        let need_composite = need_pen || need_probe || (has_insp && (has_hud || has_cmd));
+        let need_composite =
+            need_pen || need_probe || need_compare || (has_insp && (has_hud || has_cmd));
         if !need_composite {
             self.pen_overlay = None;
             return;
@@ -1603,6 +1615,7 @@ impl StudioHost {
             hud_sig,
             mark_label: mark_label_sig,
             probe_rev: if need_probe { self.probe.rev() } else { 0 },
+            compare_rev: if need_compare { self.compare.rev() } else { 0 },
         };
         if self.pen_overlay.as_ref().is_some_and(|(k, _)| *k == key) {
             return;
@@ -1676,6 +1689,11 @@ impl StudioHost {
                 scale_px,
             );
             hud::stamp_panel_keyed(&mut panel, &pill);
+        }
+        if need_compare {
+            let vp = self.scene_viewport(suppressed, win_w, win_h, scale_px);
+            self.compare
+                .draw_overlay(&mut panel, vp, scale_px, self.inspector.theme());
         }
         if need_probe {
             self.probe.draw_canvas_overlay(
@@ -1813,6 +1831,35 @@ impl StudioHost {
             play.wake();
             return Some(InspectorAction::BackdropChanged);
         }
+        if self.is_active(suppressed) && self.compare.is_active() {
+            let vp = if self.last_backdrop_vp.width > 0 && self.last_backdrop_vp.height > 0 {
+                self.last_backdrop_vp
+            } else {
+                let w = play.attention().window();
+                Placement {
+                    x: 0,
+                    y: 0,
+                    width: w[0].round().max(1.0) as u32,
+                    height: w[1].round().max(1.0) as u32,
+                }
+            };
+            let over_insp = self.inspector.contains_point(f64::from(x), f64::from(y));
+            if self.compare.dragging {
+                let _ = self
+                    .compare
+                    .on_pointer_move(f64::from(x), f64::from(y), vp, 1);
+                self.sync_cursor_hint();
+                play.wake();
+                return Some(InspectorAction::BackdropChanged);
+            } else if !over_insp
+                && self
+                    .compare
+                    .on_pointer_move(f64::from(x), f64::from(y), vp, 1)
+            {
+                self.sync_cursor_hint();
+                play.wake();
+            }
+        }
         if let Some((place, out_size)) = self.pen_drag {
             let [ox, oy] = play::to_output_rect(place, x, y, out_size.0, out_size.1);
             let inside = place.width > 0.0
@@ -1892,6 +1939,10 @@ impl StudioHost {
             self.studio_buttons &= !bit;
             if self.backdrop_drag.is_some_and(|(_, _, _, _, b)| b == which) {
                 self.backdrop_drag = None;
+                self.sync_cursor_hint();
+                return StudioButtonResult::Inspector(InspectorAction::BackdropChanged);
+            }
+            if which == 0 && self.compare.on_release() {
                 self.sync_cursor_hint();
                 return StudioButtonResult::Inspector(InspectorAction::BackdropChanged);
             }
@@ -2058,6 +2109,32 @@ impl StudioHost {
 
         let res = if res != StudioButtonResult::PassThrough {
             res
+        } else if active
+            && self.compare.is_active()
+            && down
+            && which == 0
+            && !session.stage_is_active()
+        {
+            let vp = self.scene_viewport(suppressed, win_w, win_h, scale_px);
+            self.last_backdrop_vp = vp;
+            if let Some(hit) =
+                self.compare
+                    .on_press(self.cursor_pos.0, self.cursor_pos.1, vp, scale_px, now_s)
+            {
+                if hit == crate::compare::CompareHit::Close {
+                    self.cmd.show_toast("A/B compare: closed", false);
+                } else if hit == crate::compare::CompareHit::Swap
+                    && let Some((a, b)) = self.compare.branches()
+                {
+                    self.cmd
+                        .show_toast(format!("A/B compare: {a} | {b}"), false);
+                }
+                self.sync_cursor_hint();
+                play.wake();
+                StudioButtonResult::Inspector(InspectorAction::BackdropChanged)
+            } else {
+                StudioButtonResult::PassThrough
+            }
         } else if active
             && self.probe.active
             && down
@@ -2461,6 +2538,16 @@ impl StudioHost {
                 };
             }
 
+            // `Escape` when A/B Wipe Curtain is active closes it cleanly.
+            if down && !repeat && name == "Escape" && self.compare.close() {
+                self.cmd.show_toast("A/B compare: closed", false);
+                self.sync_cursor_hint();
+                play.wake();
+                return StudioKeyResult::Consumed {
+                    release_pointer: false,
+                };
+            }
+
             // `Alt+I`: toggle live HDR Pixel / Field Probe over Player canvas.
             if down && !repeat && alt && !shortcut && !shift && name.eq_ignore_ascii_case("i") {
                 let on = self.probe.toggle();
@@ -2826,6 +2913,38 @@ impl StudioHost {
                 || raw.eq_ignore_ascii_case("full")
             {
                 self.inspector.toggle_maximize();
+            } else if let Some(rest) = raw.strip_prefix("compare:") {
+                if rest == "off" {
+                    if self.compare.close() {
+                        self.cmd.show_toast("A/B compare: closed", false);
+                    } else {
+                        self.cmd.show_toast("A/B compare is not active", false);
+                    }
+                } else if rest == "swap" {
+                    if self.compare.swap()
+                        && let Some((a, b)) = self.compare.branches()
+                    {
+                        self.cmd
+                            .show_toast(format!("A/B compare: {a} | {b}"), false);
+                    } else {
+                        self.cmd.show_toast("A/B compare is not active", true);
+                    }
+                } else if let Some(ratio_str) = rest.strip_prefix("split:") {
+                    if let Ok(r) = ratio_str.parse::<f32>() {
+                        self.compare.set_split(r);
+                        let pct = (self.compare.split * 100.0).round() as u32;
+                        self.cmd.show_toast(format!("A/B curtain: {pct}%"), false);
+                    }
+                } else if let Some(pair) = rest.strip_prefix("open:")
+                    && let Some((a, b)) = pair.split_once('|')
+                {
+                    self.compare.open(a, b);
+                    self.cmd.show_toast(
+                        format!("A/B compare: {a} | {b} (drag divider · Esc exit)"),
+                        false,
+                    );
+                }
+                self.sync_cursor_hint();
             } else if let Some(rest) = raw.strip_prefix("probe:") {
                 match rest {
                     "on" => {
@@ -3928,5 +4047,137 @@ output result <- paint.result;
 
         host.on_scene_switch();
         assert!(!host.probe.active && host.probe.sample.is_none());
+    }
+
+    #[test]
+    fn multiverse_ab_compare_curtain_commands_drag_swap_and_eval() {
+        use entelechy_session::{Memory, Store};
+        use std::path::Path;
+        use std::sync::Arc;
+
+        let src = "\
+param tint: Float = 0.2;
+node paint: kernel {
+    requires { field.write; }
+    param tint: Float = tint;
+    output result: Image;
+    domain = vec2(32, 32);
+    compute { return vec4(tint, 0.3, 0.8, 1.0); }
+}
+output result <- paint.result;
+";
+        let store = Arc::new(Memory::default());
+        store
+            .write(Path::new("scene.esn"), src.as_bytes())
+            .expect("write scene");
+        let runtime = Session::runtime_for("cpu", Default::default()).expect("cpu runtime");
+        let mut session = Session::open_in(store, Path::new("scene.esn"), None, runtime);
+        let _ = session.sync_settled();
+        let mut play = Play::new(|| 0.5);
+        let proto = ProtocolStatus::default();
+        let mut host = StudioHost::new(true);
+
+        // Fork a second universe with different param override.
+        let fork_out = host.submit_console_command("fork warm tint=0.9", &mut session, &mut play);
+        let _ = host.dispatch_command_outcome(fork_out, true, &mut session, &mut play, &proto);
+        // Disable grid stage so A/B wipe runs on single viewport.
+        let _ = session.universe_stage(entelechy_session::StageConfig {
+            enabled: Some(false),
+            ..Default::default()
+        });
+
+        let cmp_out = host.submit_console_command("compare warm", &mut session, &mut play);
+        let _ = host.dispatch_command_outcome(cmp_out, true, &mut session, &mut play, &proto);
+        assert_eq!(host.compare.branches(), Some(("main", "warm")));
+
+        // Evaluate both branches synchronously via `evaluate_compare_pair`.
+        let ctx = play.context(View {
+            window: [640.0, 360.0],
+            scale: 1.0,
+            rate: 0.0,
+            queued: 0,
+        });
+        let pair = session
+            .evaluate_compare_pair("main", "warm", &ctx, &ctx, 640, 360, 1.0, false)
+            .expect("compare pair eval");
+        let px_a = session
+            .read_pixel(pair.left.picture.expect("left pic"), 16, 16)
+            .expect("read left");
+        let px_b = session
+            .read_pixel(pair.right.picture.expect("right pic"), 16, 16)
+            .expect("read right");
+        assert!((px_a[0] - 0.2).abs() < 1e-3);
+        assert!((px_b[0] - 0.9).abs() < 1e-3);
+
+        // Render curtain overlay and drag divider from 50% to 70%.
+        host.refresh_pen_overlay(
+            &session,
+            &play,
+            false,
+            1000,
+            500,
+            1,
+            PlacedRect {
+                x: 0.0,
+                y: 0.0,
+                width: 1000.0,
+                height: 500.0,
+            },
+            (32, 32),
+        );
+        assert!(host.pen_panel().is_some());
+        host.cursor_pos = (500.0, 250.0);
+        let _ = host.handle_button(
+            0,
+            true,
+            false,
+            1000,
+            500,
+            1,
+            (32, 32),
+            1.0,
+            &proto,
+            &mut session,
+            &mut play,
+        );
+        assert!(host.compare.dragging);
+        let _ = host.handle_pointer(700.0, 250.0, false, &mut session, &mut play);
+        assert!((host.compare.split - 0.70).abs() < 0.02);
+        let _ = host.handle_button(
+            0,
+            false,
+            false,
+            1000,
+            500,
+            1,
+            (32, 32),
+            1.1,
+            &proto,
+            &mut session,
+            &mut play,
+        );
+        assert!(!host.compare.dragging);
+
+        // `:compare swap` swaps branches; Escape closes curtain cleanly.
+        let swap_out = host.submit_console_command("compare swap", &mut session, &mut play);
+        let _ = host.dispatch_command_outcome(swap_out, true, &mut session, &mut play, &proto);
+        assert_eq!(host.compare.branches(), Some(("warm", "main")));
+
+        let esc = host.handle_key_ext(
+            "Escape",
+            None,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            None,
+            false,
+            &mut session,
+            &mut play,
+        );
+        assert!(matches!(esc, StudioKeyResult::Consumed { .. }));
+        assert!(!host.compare.is_active());
     }
 }

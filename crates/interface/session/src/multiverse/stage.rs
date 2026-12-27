@@ -828,6 +828,165 @@ impl Session {
             focused_report,
         }
     }
+
+    /// Evaluates two parallel Multiverse branches (`branch_a` on the left,
+    /// `branch_b` on the right) at identical viewport resolution for live A/B
+    /// wipe curtain comparison without appending persistent DAG nodes.
+    ///
+    /// Evaluates `branch_b` first and `branch_a` last so `branch_a` stays
+    /// installed as live `HEAD` with warm audio and attention state.
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_compare_pair(
+        &mut self,
+        branch_a: &str,
+        branch_b: &str,
+        focused_ctx: &Context,
+        base_ctx: &Context,
+        vp_w: u32,
+        vp_h: u32,
+        scale: f32,
+        sync_due: bool,
+    ) -> Result<ComparePairFrame, String> {
+        if self.overlaps() {
+            let _ = self.confirm();
+            let _ = self.set_overlap(false);
+        }
+        let live = self.multiverse_branches();
+        if !live.iter().any(|b| b == branch_a) {
+            return Err(format!("compare branch `{branch_a}` does not exist"));
+        }
+        if !live.iter().any(|b| b == branch_b) {
+            return Err(format!("compare branch `{branch_b}` does not exist"));
+        }
+
+        let eval_one = |session: &mut Self,
+                        branch: &str,
+                        is_left: bool|
+         -> (CompareSide, Option<Handle>, Option<entelechy_graph::Report>) {
+            if session.multiverse.current_head_branch() != Some(branch)
+                && let Err(err) = session.switch_branch_live(branch)
+            {
+                return (
+                    CompareSide {
+                        branch: branch.to_owned(),
+                        world_hash_short: String::new(),
+                        picture: None,
+                        frame_ms: 0.0,
+                        error: Some(err),
+                    },
+                    None,
+                    None,
+                );
+            }
+            #[cfg(feature = "documents")]
+            if sync_due {
+                if session.world.backing.try_docs().is_some() {
+                    let _ = session.sync();
+                } else {
+                    let _ = session.sync_lines();
+                }
+            }
+            #[cfg(not(feature = "documents"))]
+            let _ = sync_due;
+
+            let mut ctx = if is_left { *focused_ctx } else { *base_ctx };
+            ctx.window = [vp_w.max(1) as f32, vp_h.max(1) as f32];
+            ctx.scale = scale.max(1.0);
+            session.set_window(Some((ctx.window, ctx.scale)));
+
+            let hash_short = session
+                .multiverse_head()
+                .map(|(_, _, h, ..)| h.short())
+                .unwrap_or_default();
+            let started = clock::now();
+            match session.evaluate(&ctx) {
+                Ok(report) => {
+                    let frame_ms = clock::since(started).as_secs_f64() * 1000.0;
+                    let picture = primary_image_output(session, &report);
+                    if let Some(h) = picture {
+                        session.multiverse_cache_tile_output(branch, h);
+                    }
+                    session
+                        .multiverse
+                        .record_tile_telemetry(branch, frame_ms, None);
+                    let sound = if is_left {
+                        primary_sound_output(session, &report)
+                    } else {
+                        None
+                    };
+                    let rep = if is_left { Some(report) } else { None };
+                    (
+                        CompareSide {
+                            branch: branch.to_owned(),
+                            world_hash_short: hash_short,
+                            picture,
+                            frame_ms,
+                            error: None,
+                        },
+                        sound,
+                        rep,
+                    )
+                }
+                Err(err) => {
+                    let frame_ms = clock::since(started).as_secs_f64() * 1000.0;
+                    let msg = err.to_string();
+                    let cached = session
+                        .multiverse
+                        .cached_tile_output(branch)
+                        .map(|(h, _, _)| h);
+                    (
+                        CompareSide {
+                            branch: branch.to_owned(),
+                            world_hash_short: hash_short,
+                            picture: cached,
+                            frame_ms,
+                            error: Some(msg),
+                        },
+                        None,
+                        None,
+                    )
+                }
+            }
+        };
+
+        let (right, _, _) = eval_one(self, branch_b, false);
+        let (left, focused_sound, focused_report) = eval_one(self, branch_a, true);
+        Ok(ComparePairFrame {
+            left,
+            right,
+            focused_sound,
+            focused_report,
+        })
+    }
+}
+
+/// One rendered half (`A` or `B`) of a live Multiverse A/B Wipe Curtain frame.
+#[derive(Clone, Debug)]
+pub struct CompareSide {
+    /// Universe branch name.
+    pub branch: String,
+    /// Short content-addressed `world_hash` prefix.
+    pub world_hash_short: String,
+    /// Primary GPU/Host resident image handle for this universe.
+    pub picture: Option<Handle>,
+    /// Evaluation duration in milliseconds.
+    pub frame_ms: f64,
+    /// Evaluation error message, if any.
+    pub error: Option<String>,
+}
+
+/// Result of [`Session::evaluate_compare_pair`]: two parallel universes
+/// evaluated into the same viewport for live A/B wipe curtain comparison.
+#[derive(Clone, Debug)]
+pub struct ComparePairFrame {
+    /// Left (`A`) side universe output (stays installed as live `HEAD`).
+    pub left: CompareSide,
+    /// Right (`B`) side universe output.
+    pub right: CompareSide,
+    /// Sound output handle from the focused (`A`) universe, if any.
+    pub focused_sound: Option<Handle>,
+    /// Evaluation report from the focused (`A`) universe, if any.
+    pub focused_report: Option<entelechy_graph::Report>,
 }
 
 fn primary_image_output(session: &Session, report: &entelechy_graph::Report) -> Option<Handle> {

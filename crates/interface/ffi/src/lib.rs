@@ -522,6 +522,7 @@ impl Held {
                     height: h,
                     encoding,
                     cell: tile.cell,
+                    placed: None,
                     reticle: if tile.focused { focused_reticle } else { None },
                 });
             } else {
@@ -531,6 +532,7 @@ impl Held {
                     height: 0,
                     encoding: entelechy_kernel::Encoding::Word,
                     cell: tile.cell,
+                    placed: None,
                     reticle: None,
                 });
             }

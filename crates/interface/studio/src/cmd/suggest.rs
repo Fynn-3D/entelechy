@@ -236,10 +236,28 @@ impl CommandPalette {
 
         match cmd.as_str() {
             "focus" | "checkout" | "co" | "drop" | "rm" | "merge" | "adopt" | "diff" | "sleep"
-            | "save" | "step" => {
-                let safe_quick =
-                    matches!(cmd.as_str(), "focus" | "checkout" | "co" | "sleep" | "diff");
+            | "save" | "step" | "compare" | "wipe" | "ab" => {
+                let safe_quick = matches!(
+                    cmd.as_str(),
+                    "focus" | "checkout" | "co" | "sleep" | "diff" | "compare" | "wipe" | "ab"
+                );
                 let mut out = Vec::new();
+                if matches!(cmd.as_str(), "compare" | "wipe" | "ab") && prefix_tokens.len() == 1 {
+                    for &(sub, desc) in &[
+                        ("swap", "swap left (A) and right (B) comparison universes"),
+                        ("off", "close live A/B wipe curtain"),
+                    ] {
+                        if sub.starts_with(&needle) {
+                            out.push(PaletteRow {
+                                primary: format!("{base} {sub}"),
+                                detail: desc.to_owned(),
+                                completion: Some(format!("{base} {sub}")),
+                                quick_exec: Some(format!("{base} {sub}")),
+                                active: false,
+                            });
+                        }
+                    }
+                }
                 if cmd == "step" && "all".starts_with(&needle) && prefix_tokens.len() == 1 {
                     out.push(PaletteRow {
                         primary: "all".to_owned(),

@@ -27,6 +27,11 @@ impl<H: WindowHooks> WindowRunner<H> {
             let view = self.view();
             return self.frame_stage(view);
         }
+        if let Some((branch_a, branch_b)) = self.studio.compare_branches(self.play.is_standalone())
+        {
+            let view = self.view();
+            return self.frame_compare(view, &branch_a, &branch_b);
+        }
         // When minimized on Windows (`0x0`), avoid burning GPU work or touching
         // swapchain unless background protocol serving, replay, or audio needs ticks.
         let window_minimized = self.window.as_ref().is_some_and(|w| {
@@ -217,6 +222,7 @@ impl<H: WindowHooks> WindowRunner<H> {
                             height: h,
                             encoding,
                             cell: tile.cell,
+                            placed: None,
                             reticle: if tile.focused { focused_reticle } else { None },
                         });
                     } else {
@@ -226,6 +232,7 @@ impl<H: WindowHooks> WindowRunner<H> {
                             height: 0,
                             encoding: entelechy_kernel::Encoding::Word,
                             cell: tile.cell,
+                            placed: None,
                             reticle: None,
                         });
                     }
@@ -331,6 +338,224 @@ impl<H: WindowHooks> WindowRunner<H> {
             }
         }
         stage_frame.focused_report
+    }
+
+    /// Evaluates two parallel Multiverse branches side-by-side and presents
+    /// them through the live optical-glass A/B Wipe Curtain in a single
+    /// zero-readback GPU pass (sharing Backdrop pan/zoom synchronously on both
+    /// universes), with full software-blit fallback for CPU/JIT backends.
+    #[cfg(feature = "studio")]
+    fn frame_compare(
+        &mut self,
+        view: View,
+        branch_a: &str,
+        branch_b: &str,
+    ) -> Option<entelechy_graph::Report> {
+        let window_minimized = self.window.as_ref().is_some_and(|w| {
+            let s = w.inner_size();
+            s.width == 0 || s.height == 0
+        });
+        if window_minimized {
+            return None;
+        }
+        let standalone = self.play.is_standalone();
+        let (win_w, win_h) = self.window_pixel_size(view);
+        let scale_px = view.scale.round().max(1.0) as u32;
+        let _ = self.studio.tick_backdrop(standalone);
+        let _ = self.studio.take_backdrop_changed(standalone);
+        let vp = self.scene_viewport(win_w, win_h, scale_px);
+        let (focused_ctx, base_ctx, sync_due) = self.play.take_stage_contexts(view);
+        let pair = match self.session.evaluate_compare_pair(
+            branch_a,
+            branch_b,
+            &focused_ctx,
+            &base_ctx,
+            vp.width.max(1),
+            vp.height.max(1),
+            view.scale,
+            sync_due,
+        ) {
+            Ok(pair) => pair,
+            Err(why) => {
+                self.studio.close_compare();
+                self.studio.show_toast(standalone, &why, true);
+                return None;
+            }
+        };
+        self.say();
+        self.studio
+            .record_frame_ms(standalone, pair.left.frame_ms as f32);
+        self.studio.update_compare_meta(
+            standalone,
+            (pair.left.world_hash_short.clone(), pair.left.frame_ms),
+            (pair.right.world_hash_short.clone(), pair.right.frame_ms),
+        );
+        if let Some(audio) = &mut self.audio {
+            audio.set_paused(self.play.paused());
+        }
+        self.sound(pair.focused_sound);
+
+        let backdrop = self.studio.backdrop_transform(standalone);
+        let (clip_a, clip_b) = self.studio.compare_split_clips(standalone, vp);
+
+        let mut presented_place: Option<PlacedRect> = None;
+        let mut presented_size = self.last_size;
+
+        // Zero-readback GPU A/B wipe curtain presentation (2 clipped tiles sharing Backdrop rect).
+        if self.window.is_some()
+            && self.presenter.is_some()
+            && self.display.is_some()
+            && vp.width > 0
+            && vp.height > 0
+        {
+            let dev_a = pair.left.picture.and_then(|h| self.session.on_device(h));
+            let dev_b = pair.right.picture.and_then(|h| self.session.on_device(h));
+            if let (Some((_, wa, ha, _)), Some((_, wb, hb, _))) = (dev_a, dev_b) {
+                let place_a = place_in_viewport(wa, ha, vp, backdrop);
+                let place_b = place_in_viewport(wb, hb, vp, backdrop);
+                presented_size = (wa, ha);
+                if let Some(h) = pair.left.picture {
+                    let _ = self.studio.sample_probe_if_due(
+                        standalone,
+                        &mut self.session,
+                        &self.play,
+                        h,
+                    );
+                }
+                let _ = self.refresh_cmd_overlay(view);
+                self.refresh_inspector_overlay(view);
+                self.refresh_pen_overlay(win_w, win_h, scale_px, place_a);
+
+                let dev_a = pair.left.picture.and_then(|h| self.session.on_device(h));
+                let dev_b = pair.right.picture.and_then(|h| self.session.on_device(h));
+                if let (Some((da, wa, ha, ea)), Some((db, wb, hb, eb))) = (dev_a, dev_b) {
+                    let gpu_tiles = [
+                        Tile {
+                            device: Some(da),
+                            width: wa,
+                            height: ha,
+                            encoding: ea,
+                            cell: clip_a,
+                            placed: Some(place_a),
+                            reticle: None,
+                        },
+                        Tile {
+                            device: Some(db),
+                            width: wb,
+                            height: hb,
+                            encoding: eb,
+                            cell: clip_b,
+                            placed: Some(place_b),
+                            reticle: None,
+                        },
+                    ];
+                    let overlay = Self::build_overlay(&self.studio, &self.play);
+                    let result = {
+                        let window = self.window.as_ref().expect("checked");
+                        let presenter = self.presenter.as_mut().expect("checked");
+                        let display = self.display.as_ref().expect("checked");
+                        window.pre_present_notify();
+                        display.present_tiles(presenter, &gpu_tiles, win_w, win_h, overlay)
+                    };
+                    if let Ok(Some(_)) = result {
+                        self.studio.mark_inspector_uploaded();
+                        self.last_present_error = None;
+                        presented_place = Some(place_a);
+                    }
+                }
+            }
+        }
+
+        // Software blit fallback (CPU / JIT backends or non-resident outputs).
+        #[cfg(feature = "software-blit")]
+        if presented_place.is_none() && self.window.is_some() && self.surface.is_some() {
+            let size = self.window.as_ref().expect("checked").inner_size();
+            let img_a = pair.left.picture.and_then(|h| self.session.picture(h).ok());
+            let img_b = pair
+                .right
+                .picture
+                .and_then(|h| self.session.picture(h).ok());
+            let (wa, ha) = img_a
+                .as_ref()
+                .map(|i| (i.width(), i.height()))
+                .unwrap_or(self.last_size);
+            let place_a = if vp.width > 0 && vp.height > 0 {
+                place_in_viewport(wa, ha, vp, backdrop)
+            } else {
+                PlacedRect::default()
+            };
+            presented_size = (wa, ha);
+            if let Some(h) = pair.left.picture {
+                let _ =
+                    self.studio
+                        .sample_probe_if_due(standalone, &mut self.session, &self.play, h);
+            }
+            let _ = self.refresh_cmd_overlay(view);
+            self.refresh_inspector_overlay(view);
+            self.refresh_pen_overlay(size.width, size.height, scale_px, place_a);
+            if let Some(surface) = &mut self.surface
+                && let (Some(w), Some(h)) =
+                    (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
+                && surface.resize(w, h).is_ok()
+                && let Ok(mut buffer) = surface.buffer_mut()
+            {
+                buffer.fill(0x000A_0B0E);
+                if let Some(img) = &img_a {
+                    let _ = play::present_into_transformed(
+                        img.pixels(),
+                        img.width(),
+                        img.height(),
+                        clip_a,
+                        place_a,
+                        size.width,
+                        size.height,
+                        &mut buffer,
+                    );
+                }
+                if let Some(img) = &img_b {
+                    let place_b = place_in_viewport(img.width(), img.height(), vp, backdrop);
+                    let _ = play::present_into_transformed(
+                        img.pixels(),
+                        img.width(),
+                        img.height(),
+                        clip_b,
+                        place_b,
+                        size.width,
+                        size.height,
+                        &mut buffer,
+                    );
+                }
+                self.studio.stamp_cpu_pixels(
+                    &self.play,
+                    standalone,
+                    &mut buffer,
+                    size.width,
+                    size.height,
+                );
+                let _ = buffer.present();
+                self.studio.mark_inspector_uploaded();
+                presented_place = Some(place_a);
+            }
+        }
+
+        if let Some(h) = pair.left.picture {
+            self.last_output = Some(h);
+        }
+        if presented_size != (0, 0) {
+            self.last_size = presented_size;
+        }
+        self.play.landed_rect(presented_place, presented_size);
+        pair.focused_report
+    }
+
+    #[cfg(not(feature = "studio"))]
+    fn frame_compare(
+        &mut self,
+        _view: View,
+        _branch_a: &str,
+        _branch_b: &str,
+    ) -> Option<entelechy_graph::Report> {
+        None
     }
 
     #[cfg(not(feature = "studio"))]

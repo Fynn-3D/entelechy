@@ -8,6 +8,7 @@
 //! zero windowing, audio, GPU, or third-party crate dependencies.
 
 pub mod cmd;
+pub mod compare;
 pub mod dispatch;
 pub mod graph_canvas;
 pub mod host;

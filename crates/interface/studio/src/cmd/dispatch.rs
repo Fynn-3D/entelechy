@@ -579,6 +579,65 @@ impl CommandPalette {
                 };
                 Ok(DispatchResult::Inspector(target))
             }
+            "compare" | "wipe" | "ab" => {
+                let target = match args {
+                    [] => {
+                        let branches = session.multiverse_branches();
+                        let head = session
+                            .multiverse_head()
+                            .and_then(|(b, ..)| b.map(str::to_owned))
+                            .unwrap_or_else(|| "main".to_owned());
+                        let other = branches.iter().find(|b| b.as_str() != head.as_str());
+                        match other {
+                            Some(b) => Some(format!("compare:open:{head}|{b}")),
+                            None => Some("compare:off".to_owned()),
+                        }
+                    }
+                    [first] => {
+                        let lower = first.trim().to_ascii_lowercase();
+                        if matches!(lower.as_str(), "off" | "close" | "stop" | "clear" | "none") {
+                            Some("compare:off".to_owned())
+                        } else if matches!(lower.as_str(), "swap" | "flip") {
+                            Some("compare:swap".to_owned())
+                        } else if let Ok(pct) = lower.trim_end_matches('%').parse::<f32>()
+                            && (2.0..=98.0).contains(&pct)
+                        {
+                            Some(format!("compare:split:{:.4}", pct / 100.0))
+                        } else {
+                            let branches = session.multiverse_branches();
+                            if !branches.iter().any(|b| b == first) {
+                                return Err(format!(
+                                    "unknown Multiverse branch `{first}` (try `:ls` or `:fork {first}`)"
+                                ));
+                            }
+                            let head = session
+                                .multiverse_head()
+                                .and_then(|(b, ..)| b.map(str::to_owned))
+                                .unwrap_or_else(|| "main".to_owned());
+                            if head == *first {
+                                return Err(format!(
+                                    "cannot compare branch `{first}` with itself; name a second branch"
+                                ));
+                            }
+                            Some(format!("compare:open:{head}|{first}"))
+                        }
+                    }
+                    [a, b, ..] => {
+                        let branches = session.multiverse_branches();
+                        if !branches.iter().any(|br| br == a) {
+                            return Err(format!("unknown Multiverse branch `{a}`"));
+                        }
+                        if !branches.iter().any(|br| br == b) {
+                            return Err(format!("unknown Multiverse branch `{b}`"));
+                        }
+                        if a == b {
+                            return Err(format!("cannot compare `{a}` with itself"));
+                        }
+                        Some(format!("compare:open:{a}|{b}"))
+                    }
+                };
+                Ok(DispatchResult::Inspector(target))
+            }
             "probe" | "eyedrop" | "pixel" => {
                 let target = match args.first().map(|s| s.trim().to_ascii_lowercase()) {
                     None => Some("probe:toggle".to_owned()),

@@ -527,7 +527,7 @@ pub(super) fn command_completion(name: &str) -> String {
     match name {
         "ls" | "tree" | "grid" | "live" | "frozen" | "mem" | "pause" | "reset" | "debug"
         | "hud" | "trust" | "serve" | "stop" | "inspector" | "graph" | "dock" | "fullscreen"
-        | "backdrop" | "probe" | "help" | "quit" => name.to_owned(),
+        | "backdrop" | "probe" | "compare" | "help" | "quit" => name.to_owned(),
         _ => format!("{name} "),
     }
 }
