@@ -210,7 +210,7 @@ impl Inspector {
                 let pct = (self.glass_opacity * 100.0).round() as u32;
                 FooterHint::active(
                     format!("OPACITY · {pct}%"),
-                    "drag or scroll wheel to adjust glass opacity · right-click resets (0%) · :opacity",
+                    "drag or scroll wheel to adjust glass opacity · right-click resets (20%) · :opacity",
                 )
             }
             HitTarget::SetDock(mode) => FooterHint::active(

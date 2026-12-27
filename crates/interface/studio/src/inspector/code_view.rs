@@ -678,10 +678,24 @@ pub(super) fn render_code_viewport(
                 .is_some_and(|sc| sc.match_lines.binary_search(&vline.src_line).is_ok());
 
         if is_active_match {
-            hud::fill_rect_argb(panel, rule_x + s, ry, code_row_w, line_h, pal.row_sel_bg);
+            blend_rect_argb(
+                panel,
+                rule_x + s,
+                ry,
+                code_row_w,
+                line_h,
+                crate::theme::scale_alpha(pal.row_sel_bg, 5, 6),
+            );
             hud::fill_rect_argb(panel, rule_x + s, ry, 2 * s, line_h, pal.accent);
         } else if is_match {
-            hud::fill_rect_argb(panel, rule_x + s, ry, code_row_w, line_h, pal.row_hover_bg);
+            blend_rect_argb(
+                panel,
+                rule_x + s,
+                ry,
+                code_row_w,
+                line_h,
+                crate::theme::scale_alpha(pal.row_hover_bg, 3, 4),
+            );
         }
 
         if let Some(n) = vline.line_no {

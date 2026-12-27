@@ -622,7 +622,7 @@ impl Default for GraphCanvas {
             splice_target: None,
             node_clipboard: Vec::new(),
             touch_mode: false,
-            glass_alpha_scale: 0,
+            glass_alpha_scale: 51,
             static_cache: StaticLayerCache::default(),
         }
     }

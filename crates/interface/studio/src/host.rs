@@ -2609,13 +2609,13 @@ mod tests {
             }
         );
 
-        // `:opacity 55` and `:opacity` (reset to 0%) adjust Studio translucency live.
+        // `:opacity 55` and `:opacity` (reset to 20% default) adjust Studio translucency live.
         let out_op = host.submit_console_command(":opacity 55", &mut session, &mut play);
         let _ = host.dispatch_command_outcome(out_op, true, &mut session, &mut play, &proto);
         assert!((host.inspector.glass_opacity() - 0.55).abs() < 0.01);
         let out_reset = host.submit_console_command(":opacity", &mut session, &mut play);
         let _ = host.dispatch_command_outcome(out_reset, true, &mut session, &mut play, &proto);
-        assert_eq!(host.inspector.glass_opacity(), 0.0);
+        assert!((host.inspector.glass_opacity() - 0.20).abs() < 0.005);
     }
 
     #[test]

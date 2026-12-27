@@ -659,6 +659,7 @@ pub(super) struct ParamInlineEdit {
 /// Target states for Studio's self-settling micro-motion envelopes.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct MotionTargets {
+    pub(super) open: bool,
     pub(super) edge_hover: f32,
     pub(super) edge_drag: f32,
     pub(super) splitter_hot: f32,
@@ -734,7 +735,7 @@ impl UiMotion {
             || (self.scroll_vis - t.scroll_vis).abs() >= Self::SNAP_EPS
             || (self.pill_hover - t.pill_hover).abs() >= Self::SNAP_EPS
             || (self.ai_pulse - ai_target).abs() >= Self::SNAP_EPS
-            || self.scroll_hold_active(now)
+            || (t.open && self.scroll_hold_active(now))
     }
 
     /// Advances all envelopes by `dt_s` seconds with asymmetric exponential

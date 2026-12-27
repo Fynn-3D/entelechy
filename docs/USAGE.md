@@ -244,8 +244,8 @@ default in **integrated Overlay mode** so the Player stays 100%
 full-viewport beneath the translucent docked glass drawer with zero
 letterboxing or viewport resets, and optionally switchable to 2-pane
 **Split mode** via the header blend button, `Ctrl/Cmd+Shift+\`, or
-`:dock split` (with live adjustable glass opacity from `0%` full-transparent
-default up to `100%` via the header slider or `:opacity <0..100>`, 4 theme
+`:dock split` (with live adjustable glass opacity from `0%` to `100%`,
+defaulting to `20%`, via the header slider or `:opacity <0..100>`, 4 theme
 skins — `soul`, `dark`, `anime`, `blender` — switched via the header swatch
 button or `:theme <name>`, plus draggable scrollbars):
 `CAPSULE` (virtual project & signed `.entc` capsule file tree with

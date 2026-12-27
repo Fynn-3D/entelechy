@@ -135,7 +135,7 @@ const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "opacity",
         usage: "opacity [0..100]",
-        summary: "adjust Studio glass translucency percentage (or omit to reset to 0% transparent)",
+        summary: "adjust Studio glass translucency percentage (or omit to reset to 20% default)",
     },
     CommandSpec {
         name: "fork",

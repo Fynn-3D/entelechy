@@ -19,6 +19,18 @@ pub(super) const fn div255(x: u32) -> u32 {
     (t + (t >> 8)) >> 8
 }
 
+/// Fixed-point reciprocals `round(65536 / oa)` for `oa in 1..=255`, replacing
+/// 3 per-pixel integer divisions in straight-alpha Porter-Duff blending.
+const RECIP_U16: [u32; 256] = {
+    let mut t = [0u32; 256];
+    let mut i = 1usize;
+    while i < 256 {
+        t[i] = ((1u32 << 16) + (i as u32) / 2) / (i as u32);
+        i += 1;
+    }
+    t
+};
+
 #[inline]
 pub(super) const fn blend_word(dst: u32, src: u32) -> u32 {
     let a = src >> 24;
@@ -42,9 +54,13 @@ pub(super) const fn blend_word(dst: u32, src: u32) -> u32 {
     let w_dst = div255(da * inv);
     let oa = a + w_dst;
     let oa_c = if oa > 255 { 255 } else { oa };
-    let r = (((src >> 16) & 0xFF) * a + ((dst >> 16) & 0xFF) * w_dst + oa / 2) / oa;
-    let g = (((src >> 8) & 0xFF) * a + ((dst >> 8) & 0xFF) * w_dst + oa / 2) / oa;
-    let b = ((src & 0xFF) * a + (dst & 0xFF) * w_dst + oa / 2) / oa;
+    let recip = RECIP_U16[oa_c as usize];
+    let r = ((((src >> 16) & 0xFF) * a + ((dst >> 16) & 0xFF) * w_dst) * recip + 32768) >> 16;
+    let g = ((((src >> 8) & 0xFF) * a + ((dst >> 8) & 0xFF) * w_dst) * recip + 32768) >> 16;
+    let b = (((src & 0xFF) * a + (dst & 0xFF) * w_dst) * recip + 32768) >> 16;
+    let r = if r > 255 { 255 } else { r };
+    let g = if g > 255 { 255 } else { g };
+    let b = if b > 255 { 255 } else { b };
     (oa_c << 24) | (r << 16) | (g << 8) | b
 }
 

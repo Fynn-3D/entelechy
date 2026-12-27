@@ -556,9 +556,9 @@ impl CommandPalette {
             }
             "opacity" | "alpha" => {
                 const LEVELS: &[(&str, &str)] = &[
-                    ("0", "full transparent backdrop over live Player (default)"),
-                    ("30", "sheer ghost glass tint"),
-                    ("55", "airy translucent overlay"),
+                    ("0", "full transparent backdrop over live Player"),
+                    ("20", "sheer seamless ghost veil (default)"),
+                    ("50", "balanced translucent overlay"),
                     ("80", "deep seamless dark glass"),
                     ("100", "solid studio backdrop"),
                 ];

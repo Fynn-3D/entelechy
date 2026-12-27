@@ -17,6 +17,18 @@ const fn div255(x: u32) -> u32 {
     (t + (t >> 8)) >> 8
 }
 
+/// Fixed-point reciprocals `round(65536 / oa)` for `oa in 1..=255`, replacing
+/// 3 per-pixel integer divisions in straight-alpha Porter-Duff blending.
+const RECIP_U16: [u32; 256] = {
+    let mut t = [0u32; 256];
+    let mut i = 1usize;
+    while i < 256 {
+        t[i] = ((1u32 << 16) + (i as u32) / 2) / (i as u32);
+        i += 1;
+    }
+    t
+};
+
 /// Porter-Duff straight-alpha blend of `src` (`0xAARRGGBB`) over `dst`,
 /// preserving the glass surface's backdrop alpha smoothly without punching holes
 /// or dark-fringing transparent (`alpha = 0`) pixels.
@@ -43,9 +55,13 @@ pub(super) const fn blend_word_argb(dst: u32, src: u32) -> u32 {
     let w_dst = div255(da * inv);
     let oa = sa + w_dst;
     let oa_c = if oa > 255 { 255 } else { oa };
-    let r = (((src >> 16) & 0xFF) * sa + ((dst >> 16) & 0xFF) * w_dst + oa / 2) / oa;
-    let g = (((src >> 8) & 0xFF) * sa + ((dst >> 8) & 0xFF) * w_dst + oa / 2) / oa;
-    let b = ((src & 0xFF) * sa + (dst & 0xFF) * w_dst + oa / 2) / oa;
+    let recip = RECIP_U16[oa_c as usize];
+    let r = ((((src >> 16) & 0xFF) * sa + ((dst >> 16) & 0xFF) * w_dst) * recip + 32768) >> 16;
+    let g = ((((src >> 8) & 0xFF) * sa + ((dst >> 8) & 0xFF) * w_dst) * recip + 32768) >> 16;
+    let b = (((src & 0xFF) * sa + (dst & 0xFF) * w_dst) * recip + 32768) >> 16;
+    let r = if r > 255 { 255 } else { r };
+    let g = if g > 255 { 255 } else { g };
+    let b = if b > 255 { 255 } else { b };
     (oa_c << 24) | (r << 16) | (g << 8) | b
 }
 
@@ -67,10 +83,20 @@ pub(crate) fn blend_rect_argb(panel: &mut hud::Panel, x: u32, y: u32, w: u32, h:
         return;
     }
     let stride = panel.width as usize;
+    let first_dst = panel.pixels[y0 * stride + x0];
+    let mut last_dst = first_dst;
+    let mut last_out = blend_word_argb(first_dst, src);
     for row in y0..y1 {
         let base = row * stride;
         for px in &mut panel.pixels[base + x0..base + x1] {
-            *px = blend_word_argb(*px, src);
+            let d = *px;
+            if d == last_dst {
+                *px = last_out;
+            } else {
+                last_dst = d;
+                last_out = blend_word_argb(d, src);
+                *px = last_out;
+            }
         }
     }
 }
@@ -166,6 +192,23 @@ pub(crate) fn draw_tapered_h(
     }
 }
 
+#[inline]
+const fn lerp_word_argb(
+    dst: u32,
+    out_a: u32,
+    out_r: u32,
+    out_g: u32,
+    out_b: u32,
+    keep: u32,
+) -> u32 {
+    let mix = 255 - keep;
+    let a = div255(((dst >> 24) & 0xFF) * keep + out_a * mix);
+    let r = div255(((dst >> 16) & 0xFF) * keep + out_r * mix);
+    let g = div255(((dst >> 8) & 0xFF) * keep + out_g * mix);
+    let b = div255((dst & 0xFF) * keep + out_b * mix);
+    (a << 24) | (r << 16) | (g << 8) | b
+}
+
 /// Smoothly feathers the 4 inner edges of an embedded viewport rectangle into
 /// `outer_argb` so the Node Graph canvas melts seamlessly into Studio glass.
 pub(crate) fn feather_rect_edges(
@@ -184,63 +227,46 @@ pub(crate) fn feather_rect_edges(
     let y0 = y.min(panel.height);
     let x1 = x.saturating_add(w).min(panel.width);
     let y1 = y.saturating_add(h).min(panel.height);
-    let rw = x1.saturating_sub(x0);
-    let rh = y1.saturating_sub(y0);
+    let rw = x1.saturating_sub(x0) as usize;
+    let rh = y1.saturating_sub(y0) as usize;
     if rw < 4 || rh < 4 {
         return;
     }
-    let f = feather.min(rw / 4).min(rh / 4).max(1);
-    let out_a = ((outer_argb >> 24) & 0xFF) as f32;
-    let out_r = ((outer_argb >> 16) & 0xFF) as f32;
-    let out_g = ((outer_argb >> 8) & 0xFF) as f32;
-    let out_b = (outer_argb & 0xFF) as f32;
+    let f = (feather as usize).min(rw / 4).min(rh / 4).clamp(1, 64);
+    let mut ramp = [0u32; 64];
+    let inv = 1.0 / (f + 1) as f32;
+    for (i, slot) in ramp.iter_mut().take(f).enumerate() {
+        let u = (i + 1) as f32 * inv;
+        let s = u * u * (3.0 - 2.0 * u);
+        *slot = (s * 255.0).round().clamp(0.0, 255.0) as u32;
+    }
+    let out_a = (outer_argb >> 24) & 0xFF;
+    let out_r = (outer_argb >> 16) & 0xFF;
+    let out_g = (outer_argb >> 8) & 0xFF;
+    let out_b = outer_argb & 0xFF;
     let stride = panel.width as usize;
 
     for ly in 0..rh {
         let dy = ly.min(rh - 1 - ly);
-        let row_base = ((y0 + ly) as usize) * stride + (x0 as usize);
+        let row_base = ((y0 as usize) + ly) * stride + (x0 as usize);
+        let row = &mut panel.pixels[row_base..row_base + rw];
         if dy < f {
-            let uy = (dy + 1) as f32 / (f + 1) as f32;
-            let sy = uy * uy * (3.0 - 2.0 * uy);
-            for lx in 0..rw {
-                let dx = lx.min(rw - 1 - lx);
-                let sx = if dx < f {
-                    let ux = (dx + 1) as f32 / (f + 1) as f32;
-                    ux * ux * (3.0 - 2.0 * ux)
-                } else {
-                    1.0
-                };
-                let keep = sx.min(sy);
-                let mix_out = 1.0 - keep;
-                let dst = panel.pixels[row_base + lx as usize];
-                let da = ((dst >> 24) & 0xFF) as f32;
-                let dr = ((dst >> 16) & 0xFF) as f32;
-                let dg = ((dst >> 8) & 0xFF) as f32;
-                let db = (dst & 0xFF) as f32;
-                let a = (da * keep + out_a * mix_out).round().clamp(0.0, 255.0) as u32;
-                let r = (dr * keep + out_r * mix_out).round().clamp(0.0, 255.0) as u32;
-                let g = (dg * keep + out_g * mix_out).round().clamp(0.0, 255.0) as u32;
-                let b = (db * keep + out_b * mix_out).round().clamp(0.0, 255.0) as u32;
-                panel.pixels[row_base + lx as usize] = (a << 24) | (r << 16) | (g << 8) | b;
+            let sy = ramp[dy];
+            for lx in 0..f {
+                let keep = ramp[lx].min(sy);
+                row[lx] = lerp_word_argb(row[lx], out_a, out_r, out_g, out_b, keep);
+                let rx = rw - 1 - lx;
+                row[rx] = lerp_word_argb(row[rx], out_a, out_r, out_g, out_b, keep);
+            }
+            for px in &mut row[f..rw - f] {
+                *px = lerp_word_argb(*px, out_a, out_r, out_g, out_b, sy);
             }
         } else {
             // Only left and right `f` columns need feathering on interior rows.
-            for lx in 0..f {
-                let ux = (lx + 1) as f32 / (f + 1) as f32;
-                let keep = ux * ux * (3.0 - 2.0 * ux);
-                let mix_out = 1.0 - keep;
-                for col in [lx as usize, (rw - 1 - lx) as usize] {
-                    let dst = panel.pixels[row_base + col];
-                    let da = ((dst >> 24) & 0xFF) as f32;
-                    let dr = ((dst >> 16) & 0xFF) as f32;
-                    let dg = ((dst >> 8) & 0xFF) as f32;
-                    let db = (dst & 0xFF) as f32;
-                    let a = (da * keep + out_a * mix_out).round().clamp(0.0, 255.0) as u32;
-                    let r = (dr * keep + out_r * mix_out).round().clamp(0.0, 255.0) as u32;
-                    let g = (dg * keep + out_g * mix_out).round().clamp(0.0, 255.0) as u32;
-                    let b = (db * keep + out_b * mix_out).round().clamp(0.0, 255.0) as u32;
-                    panel.pixels[row_base + col] = (a << 24) | (r << 16) | (g << 8) | b;
-                }
+            for (lx, &keep) in ramp.iter().take(f).enumerate() {
+                row[lx] = lerp_word_argb(row[lx], out_a, out_r, out_g, out_b, keep);
+                let rx = rw - 1 - lx;
+                row[rx] = lerp_word_argb(row[rx], out_a, out_r, out_g, out_b, keep);
             }
         }
     }
@@ -249,47 +275,53 @@ pub(crate) fn feather_rect_edges(
 /// Smoothly feathers the outer 4-sided perimeter of a floating panel or pill
 /// from 0% alpha into its glass fill for a borderless flat transition.
 pub(super) fn feather_panel_perimeter(panel: &mut hud::Panel, fx: u32, fy: u32) {
-    let w = panel.width;
-    let h = panel.height;
+    let w = panel.width as usize;
+    let h = panel.height as usize;
     if w < 4 || h < 4 || (fx == 0 && fy == 0) {
         return;
     }
-    let fx = fx.min(w / 4);
-    let fy = fy.min(h / 4);
-    let stride = w as usize;
+    let fx = (fx as usize).min(w / 4).min(64);
+    let fy = (fy as usize).min(h / 4).min(64);
+    let mut rx_ramp = [255u32; 64];
+    let mut ry_ramp = [255u32; 64];
+    if fx > 0 {
+        let inv = 1.0 / (fx + 1) as f32;
+        for (i, slot) in rx_ramp.iter_mut().take(fx).enumerate() {
+            let u = (i + 1) as f32 * inv;
+            *slot = (u * u * (3.0 - 2.0 * u) * 255.0).round().clamp(0.0, 255.0) as u32;
+        }
+    }
+    if fy > 0 {
+        let inv = 1.0 / (fy + 1) as f32;
+        for (i, slot) in ry_ramp.iter_mut().take(fy).enumerate() {
+            let u = (i + 1) as f32 * inv;
+            *slot = (u * u * (3.0 - 2.0 * u) * 255.0).round().clamp(0.0, 255.0) as u32;
+        }
+    }
     for y in 0..h {
         let dy = y.min(h - 1 - y);
-        let sy = if fy > 0 && dy < fy {
-            let uy = (dy + 1) as f32 / (fy + 1) as f32;
-            uy * uy * (3.0 - 2.0 * uy)
-        } else {
-            1.0
-        };
-        let row = (y as usize) * stride;
-        if sy < 1.0 {
-            for x in 0..w {
-                let dx = x.min(w - 1 - x);
-                let sx = if fx > 0 && dx < fx {
-                    let ux = (dx + 1) as f32 / (fx + 1) as f32;
-                    ux * ux * (3.0 - 2.0 * ux)
-                } else {
-                    1.0
-                };
-                let word = panel.pixels[row + x as usize];
-                let a = (((word >> 24) as f32) * (sx * sy))
-                    .round()
-                    .clamp(0.0, 255.0) as u32;
-                panel.pixels[row + x as usize] = (a << 24) | (word & 0x00FF_FFFF);
+        let row = &mut panel.pixels[y * w..(y + 1) * w];
+        if fy > 0 && dy < fy {
+            let sy = ry_ramp[dy];
+            for x in 0..fx {
+                let s_xy = div255(rx_ramp[x] * sy);
+                let l = row[x];
+                row[x] = (div255((l >> 24) * s_xy) << 24) | (l & 0x00FF_FFFF);
+                let r_idx = w - 1 - x;
+                let r = row[r_idx];
+                row[r_idx] = (div255((r >> 24) * s_xy) << 24) | (r & 0x00FF_FFFF);
+            }
+            for px in &mut row[fx..w - fx] {
+                let word = *px;
+                *px = (div255((word >> 24) * sy) << 24) | (word & 0x00FF_FFFF);
             }
         } else if fx > 0 {
-            for x in 0..fx {
-                let ux = (x + 1) as f32 / (fx + 1) as f32;
-                let sx = ux * ux * (3.0 - 2.0 * ux);
-                for col in [x as usize, (w - 1 - x) as usize] {
-                    let word = panel.pixels[row + col];
-                    let a = (((word >> 24) as f32) * sx).round().clamp(0.0, 255.0) as u32;
-                    panel.pixels[row + col] = (a << 24) | (word & 0x00FF_FFFF);
-                }
+            for (x, &sx) in rx_ramp.iter().take(fx).enumerate() {
+                let l = row[x];
+                row[x] = (div255((l >> 24) * sx) << 24) | (l & 0x00FF_FFFF);
+                let r_idx = w - 1 - x;
+                let r = row[r_idx];
+                row[r_idx] = (div255((r >> 24) * sx) << 24) | (r & 0x00FF_FFFF);
             }
         }
     }
@@ -325,7 +357,8 @@ fn draw_dock_edge_glow(
 
     match dock {
         InspectorDock::Bottom => {
-            let taper = ((w / 8) as f32).clamp(1.0, (72 * s) as f32);
+            let taper = (w / 8).clamp(1, (72 * s) as usize).min(w / 2);
+            let inv_taper = 1.0 / taper.max(1) as f32;
             let max_y = (f_us + inner_spill).min(h);
             for y in 0..max_y {
                 let cross = if y < f_us {
@@ -335,73 +368,76 @@ fn draw_dock_edge_glow(
                     let v = 1.0 - (y - f_us + 1) as f32 / (inner_spill + 1) as f32;
                     v * v
                 };
-                let row = y * w;
-                for x in 0..w {
-                    let d = (x + 1).min(w - x) as f32;
-                    let along = if d < taper {
-                        smoothstep(d / taper)
-                    } else {
-                        1.0
-                    };
-                    let a = (peak_a * cross * along).round().clamp(0.0, 255.0) as u32;
+                let full_a = (peak_a * cross).round().clamp(0.0, 255.0) as u32;
+                if full_a == 0 {
+                    continue;
+                }
+                let row = &mut panel.pixels[y * w..(y + 1) * w];
+                for x in 0..taper {
+                    let along = smoothstep((x + 1) as f32 * inv_taper);
+                    let a = ((full_a as f32) * along).round().clamp(0.0, 255.0) as u32;
                     if a > 0 {
-                        panel.pixels[row + x] =
-                            blend_word_argb(panel.pixels[row + x], (a << 24) | rgb);
+                        let src = (a << 24) | rgb;
+                        row[x] = blend_word_argb(row[x], src);
+                        let rx = w - 1 - x;
+                        row[rx] = blend_word_argb(row[rx], src);
+                    }
+                }
+                if taper < w - taper {
+                    let src = (full_a << 24) | rgb;
+                    let mut last_d = row[taper];
+                    let mut last_o = blend_word_argb(last_d, src);
+                    for px in &mut row[taper..w - taper] {
+                        let d = *px;
+                        if d == last_d {
+                            *px = last_o;
+                        } else {
+                            last_d = d;
+                            last_o = blend_word_argb(d, src);
+                            *px = last_o;
+                        }
                     }
                 }
             }
         }
-        InspectorDock::Right => {
-            let taper = ((h / 8) as f32).clamp(1.0, (72 * s) as f32);
-            let max_x = (f_us + inner_spill).min(w);
-            for y in 0..h {
-                let d = (y + 1).min(h - y) as f32;
-                let along = if d < taper {
-                    smoothstep(d / taper)
+        InspectorDock::Right | InspectorDock::Left => {
+            let taper = (h / 8).clamp(1, (72 * s) as usize).min(h / 2);
+            let inv_taper = 1.0 / taper.max(1) as f32;
+            let band = (f_us + inner_spill).min(w).min(64);
+            let mut cross_a = [0u32; 64];
+            for (k, slot) in cross_a.iter_mut().take(band).enumerate() {
+                let cross = if k < f_us {
+                    let u = (k + 1) as f32 / f_us as f32;
+                    u * u * u
                 } else {
-                    1.0
+                    let v = 1.0 - (k - f_us + 1) as f32 / (inner_spill + 1) as f32;
+                    v * v
                 };
-                let row = y * w;
-                for x in 0..max_x {
-                    let cross = if x < f_us {
-                        let u = (x + 1) as f32 / f_us as f32;
-                        u * u * u
-                    } else {
-                        let v = 1.0 - (x - f_us + 1) as f32 / (inner_spill + 1) as f32;
-                        v * v
-                    };
-                    let a = (peak_a * cross * along).round().clamp(0.0, 255.0) as u32;
-                    if a > 0 {
-                        panel.pixels[row + x] =
-                            blend_word_argb(panel.pixels[row + x], (a << 24) | rgb);
-                    }
-                }
+                *slot = (peak_a * cross).round().clamp(0.0, 255.0) as u32;
             }
-        }
-        InspectorDock::Left => {
-            let taper = ((h / 8) as f32).clamp(1.0, (72 * s) as f32);
-            let start_x = w.saturating_sub(f_us + inner_spill);
-            let crest = w.saturating_sub(f_us);
+            let right_dock = dock == InspectorDock::Right;
             for y in 0..h {
-                let d = (y + 1).min(h - y) as f32;
-                let along = if d < taper {
-                    smoothstep(d / taper)
+                let d = (y + 1).min(h - y);
+                let along_255 = if d < taper {
+                    (smoothstep(d as f32 * inv_taper) * 255.0)
+                        .round()
+                        .clamp(0.0, 255.0) as u32
                 } else {
-                    1.0
+                    255
                 };
-                let row = y * w;
-                for x in start_x..w {
-                    let cross = if x >= crest {
-                        let u = (w - x) as f32 / f_us as f32;
-                        u * u * u
+                if along_255 == 0 {
+                    continue;
+                }
+                let row = &mut panel.pixels[y * w..(y + 1) * w];
+                for (k, &ca) in cross_a.iter().take(band).enumerate() {
+                    let a = if along_255 == 255 {
+                        ca
                     } else {
-                        let v = 1.0 - (crest - x) as f32 / (inner_spill + 1) as f32;
-                        v * v
+                        div255(ca * along_255)
                     };
-                    let a = (peak_a * cross * along).round().clamp(0.0, 255.0) as u32;
                     if a > 0 {
-                        panel.pixels[row + x] =
-                            blend_word_argb(panel.pixels[row + x], (a << 24) | rgb);
+                        let col = if right_dock { k } else { w - 1 - k };
+                        row[col] = blend_word_argb(row[col], (a << 24) | rgb);
                     }
                 }
             }
@@ -848,7 +884,7 @@ impl Inspector {
         let mut cursor_right = close_x.saturating_sub(4 * s);
         let max_bx = cursor_right.saturating_sub(dock_btn_w);
         self.draw_maximize_button(
-            &mut panel, ox, oy, max_bx, close_y, dock_btn_w, close_h, is_max, s,
+            &mut panel, ox, oy, max_bx, close_y, dock_btn_w, close_h, is_max, header_bg, s,
         );
         cursor_right = max_bx.saturating_sub(dock_gap + 2 * s);
 
@@ -872,6 +908,7 @@ impl Inspector {
                 close_h,
                 mode,
                 is_active || is_snap,
+                header_bg,
                 s,
             );
             cursor_right = bx.saturating_sub(dock_gap);
@@ -888,6 +925,7 @@ impl Inspector {
             dock_btn_w,
             close_h,
             self.dock_blend == DockBlend::Overlay,
+            header_bg,
             s,
         );
         cursor_right = blend_bx.saturating_sub(dock_gap);
@@ -899,11 +937,15 @@ impl Inspector {
         );
         cursor_right = theme_bx.saturating_sub(dock_gap);
 
-        // Live Studio glass opacity scrubber right beside the Theme swatch.
-        let op_w = 26 * s;
-        let op_bx = cursor_right.saturating_sub(op_w + 2 * s);
-        self.draw_opacity_slider(&mut panel, ox, oy, op_bx, close_y, op_w, close_h, s);
-        cursor_right = op_bx.saturating_sub(dock_gap);
+        // Live Studio glass opacity scrubber right beside the Theme swatch
+        // (gracefully compacts or hides on ultra-narrow drawers to protect the drag grip/title).
+        let op_w = if chrome_w >= 270 * s { 26 * s } else { 18 * s };
+        let min_op_x = chrome_x + pad_x + 32 * s;
+        if cursor_right >= min_op_x + op_w + 2 * s {
+            let op_bx = cursor_right.saturating_sub(op_w + 2 * s);
+            self.draw_opacity_slider(&mut panel, ox, oy, op_bx, close_y, op_w, close_h, s);
+            cursor_right = op_bx.saturating_sub(dock_gap);
+        }
 
         let mut header_right = cursor_right.saturating_sub(4 * s);
         if let Some(trust) = session.capsule_trust()
@@ -1922,6 +1964,7 @@ impl Inspector {
         w: u32,
         h: u32,
         maximized: bool,
+        cutout_bg: u32,
         s: u32,
     ) {
         let pal = self.theme.palette();
@@ -1968,7 +2011,7 @@ impl Inspector {
         let iy = y + 3 * s;
         if maximized {
             hud::stroke_rect_argb(panel, ix + 2 * s, iy, 5 * s, 5 * s, s, ink);
-            hud::fill_rect_argb(panel, ix, iy + 2 * s, 5 * s, 5 * s, pal.header_bg);
+            hud::fill_rect_argb(panel, ix, iy + 2 * s, 5 * s, 5 * s, cutout_bg);
             hud::stroke_rect_argb(panel, ix, iy + 2 * s, 5 * s, 5 * s, s, ink);
         } else {
             hud::stroke_rect_argb(panel, ix, iy, 7 * s, 7 * s, s, ink);
@@ -1989,6 +2032,7 @@ impl Inspector {
         h: u32,
         mode: InspectorDock,
         active: bool,
+        cutout_bg: u32,
         s: u32,
     ) {
         let pal = self.theme.palette();
@@ -2048,7 +2092,7 @@ impl Inspector {
                 hud::fill_rect_argb(panel, ix + 4 * s, iy + s, 2 * s, 5 * s, ink);
             }
             InspectorDock::Float => {
-                hud::fill_rect_argb(panel, ix + 2 * s, iy + 2 * s, 4 * s, 4 * s, pal.header_bg);
+                hud::fill_rect_argb(panel, ix + 2 * s, iy + 2 * s, 4 * s, 4 * s, cutout_bg);
                 hud::stroke_rect_argb(panel, ix + 2 * s, iy + 2 * s, 4 * s, 4 * s, s, ink);
                 hud::fill_rect_argb(panel, ix + 2 * s, iy + 2 * s, 4 * s, s, ink);
             }
@@ -2067,6 +2111,7 @@ impl Inspector {
         w: u32,
         h: u32,
         overlay: bool,
+        cutout_bg: u32,
         s: u32,
     ) {
         let pal = self.theme.palette();
@@ -2116,7 +2161,7 @@ impl Inspector {
         let iy = y + 3 * s;
         if overlay {
             hud::stroke_rect_argb(panel, ix, iy, 7 * s, 7 * s, s, ink);
-            hud::fill_rect_argb(panel, ix + 2 * s, iy + 2 * s, 5 * s, 5 * s, pal.header_bg);
+            hud::fill_rect_argb(panel, ix + 2 * s, iy + 2 * s, 5 * s, 5 * s, cutout_bg);
             hud::stroke_rect_argb(panel, ix + 2 * s, iy + 2 * s, 5 * s, 5 * s, s, ink);
             hud::fill_rect_argb(panel, ix + 4 * s, iy + 4 * s, 2 * s, 2 * s, ink);
         } else {

@@ -1093,16 +1093,23 @@ fn houdini_graph_tab_selects_node_scopes_params_switches_layouts_and_double_clic
     assert_eq!(dbl, InspectorAction::SelectPreviewNode(Some("n".into())));
 
     // 4. Default integrated Overlay docking (Player stays 100% full-viewport),
-    //    0% full-transparent default glass backdrop, seamless borderless alpha
-    //    feathering when tinted, optional 2-pane Split toggle, and Maximize toggle.
+    //    20% sheer default glass backdrop, seamless borderless alpha
+    //    feathering, optional 2-pane Split toggle, and Maximize toggle.
     assert_eq!(insp.dock_blend(), DockBlend::Overlay);
-    assert_eq!(insp.glass_opacity(), 0.0);
+    assert!((insp.glass_opacity() - 0.20).abs() < 0.005);
     insp.set_dock(InspectorDock::Bottom);
+    let p_default_20 = insp.render_panel(&session, &info, 1280, 720, 1);
+    let default_20_a = (p_default_20.pixels[(16 * p_default_20.width + 640) as usize] >> 24) & 0xFF;
+    assert!(
+        (35..=80).contains(&default_20_a),
+        "default 20% opacity must produce sheer translucent header alpha (got {default_20_a})"
+    );
+    insp.set_glass_opacity(0.0);
     let p_clear = insp.render_panel(&session, &info, 1280, 720, 1);
     assert_eq!(
         (p_clear.pixels[(16 * p_clear.width + 640) as usize] >> 24) & 0xFF,
         0,
-        "default 0% glass opacity must keep header/backdrop completely transparent"
+        "0% glass opacity must keep header/backdrop completely transparent"
     );
     insp.set_glass_opacity(0.875);
     let p_ov_bot = insp.render_panel(&session, &info, 1280, 720, 1);
@@ -4873,12 +4880,13 @@ fn seamless_flat_chrome_feathers_pill_float_and_keeps_idle_scrollbars_trackless(
         ..Default::default()
     };
 
-    // 1. Collapsed corner mini pill defaults to 0% full-transparent backdrop,
+    // 1. Collapsed corner mini pill defaults to 20% sheer veil, supports 0% clear,
     //    and dissolves smoothly at its perimeter when tinted.
     let mut insp = Inspector {
         open: false,
         ..Default::default()
     };
+    insp.set_glass_opacity(0.0);
     let pill_clear = insp.render_panel(&session, &info, 1280, 720, 1);
     assert_eq!((pill_clear.pixels[0] >> 24) & 0xFF, 0);
     insp.set_glass_opacity(0.875);
@@ -5051,12 +5059,12 @@ fn adjustable_glass_opacity_scrubs_wheels_resets_and_persists_in_layout() {
     };
     let mut insp = Inspector::default();
     insp.open_tab(InspectorTab::Graph);
-    assert_eq!(insp.glass_opacity(), 0.0);
+    assert!((insp.glass_opacity() - 0.20).abs() < 0.005);
     let p_default = insp.render_panel(&session, &info, 1280, 720, 1);
     let default_body_a = (p_default.pixels[40 * p_default.width as usize + 40] >> 24) & 0xFF;
-    assert_eq!(
-        default_body_a, 0,
-        "default 0% opacity must render fully transparent backdrop"
+    assert!(
+        (30..=75).contains(&default_body_a),
+        "default 20% opacity must render sheer glass backdrop (got {default_body_a})"
     );
 
     let slider = insp
@@ -5065,6 +5073,30 @@ fn adjustable_glass_opacity_scrubs_wheels_resets_and_persists_in_layout() {
         .iter()
         .find_map(|(r, t)| matches!(t, HitTarget::GlassOpacity).then_some(*r))
         .expect("header glass opacity slider");
+
+    // Drag to left edge -> 0% full transparent backdrop.
+    let _ = insp.on_mouse_button(
+        f64::from(slider.x + 2),
+        f64::from(slider.y + 4),
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &info.protocol,
+    );
+    let _ = insp.on_mouse_button(
+        f64::from(slider.x + 2),
+        f64::from(slider.y + 4),
+        false,
+        InspectorMouseButton::Left,
+        &mut session,
+        &info.protocol,
+    );
+    assert_eq!(insp.glass_opacity(), 0.0);
+    let p_zero = insp.render_panel(&session, &info, 1280, 720, 1);
+    assert_eq!(
+        (p_zero.pixels[40 * p_zero.width as usize + 40] >> 24) & 0xFF,
+        0
+    );
 
     // Drag to right edge -> 100% opaque studio glass.
     let _ = insp.on_mouse_button(
@@ -5108,7 +5140,7 @@ fn adjustable_glass_opacity_scrubs_wheels_resets_and_persists_in_layout() {
     restored.import_layout_state(&saved);
     assert!((restored.glass_opacity() - insp.glass_opacity()).abs() < 0.01);
 
-    // Right-click resets straight back to default full-transparent 0%.
+    // Right-click resets straight back to default 20%.
     let _ = insp.on_mouse_button(
         f64::from(slider.x + 6),
         f64::from(slider.y + 4),
@@ -5117,5 +5149,9 @@ fn adjustable_glass_opacity_scrubs_wheels_resets_and_persists_in_layout() {
         &mut session,
         &info.protocol,
     );
-    assert_eq!(insp.glass_opacity(), 0.0);
+    assert!((insp.glass_opacity() - 0.20).abs() < 0.005);
+
+    // Edge case: ultra-narrow drawer renders cleanly without header overlap or panic.
+    let narrow = insp.render_panel(&session, &info, 160, 220, 1);
+    assert!(narrow.width > 0 && narrow.height > 0);
 }

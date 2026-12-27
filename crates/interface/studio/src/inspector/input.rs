@@ -1970,19 +1970,23 @@ impl Inspector {
                 }
             }
             InspectorTab::Debug => {
+                let prev = self.debug_preview_scroll;
                 let total = if self.layout.debug_preview_count > 0 {
                     self.layout.debug_preview_count
                 } else {
                     session.graph().map(|g| g.nodes.len() + 1).unwrap_or(1)
                 };
                 let max_scroll = total.saturating_sub(self.layout.visible_debug_nodes.max(1));
-                if steps > 0 {
-                    self.debug_preview_scroll = self.debug_preview_scroll.saturating_sub(1);
+                let next = if steps > 0 {
+                    prev.saturating_sub(1)
                 } else {
-                    self.debug_preview_scroll = (self.debug_preview_scroll + 1).min(max_scroll);
+                    (prev + 1).min(max_scroll)
+                };
+                if next != prev {
+                    self.debug_preview_scroll = next;
+                    self.motion.poke_scroll();
+                    self.bump();
                 }
-                self.motion.poke_scroll();
-                self.bump();
             }
             InspectorTab::Session => {
                 let hit = self.layout.hit_test(ux, uy);
@@ -2003,37 +2007,47 @@ impl Inspector {
                             | HitTarget::Scrollbar(ScrollKind::SessionDetail)
                     )
                 );
-                if on_suggestions {
+                let changed = if on_suggestions {
+                    let prev = self.cmd_suggest_scroll;
                     let total = self.cmd_suggestions.len();
                     let max_scroll =
                         total.saturating_sub(self.layout.visible_cmd_suggestions.max(1));
-                    if steps > 0 {
-                        self.cmd_suggest_scroll = self.cmd_suggest_scroll.saturating_sub(1);
+                    let next = if steps > 0 {
+                        prev.saturating_sub(1)
                     } else {
-                        self.cmd_suggest_scroll = (self.cmd_suggest_scroll + 1).min(max_scroll);
-                    }
+                        (prev + 1).min(max_scroll)
+                    };
+                    self.cmd_suggest_scroll = next;
+                    next != prev
                 } else if on_detail {
+                    let prev = self.detail_scroll;
                     let max_scroll = self
                         .layout
                         .total_detail_lines
                         .saturating_sub(self.layout.visible_detail_lines.max(1));
-                    if steps > 0 {
-                        self.detail_scroll = self.detail_scroll.saturating_sub(2);
+                    let next = if steps > 0 {
+                        prev.saturating_sub(2)
                     } else {
-                        self.detail_scroll = (self.detail_scroll + 2).min(max_scroll);
-                    }
+                        (prev + 2).min(max_scroll)
+                    };
+                    self.detail_scroll = next;
+                    next != prev
                 } else {
+                    let prev = self.cmd_scroll_from_bottom;
                     let total = self.layout.total_cmd_visual_lines.max(self.stream.len());
                     let max_scroll = total.saturating_sub(self.layout.visible_cmd_lines.max(1));
-                    if steps > 0 {
-                        self.cmd_scroll_from_bottom =
-                            (self.cmd_scroll_from_bottom + 2).min(max_scroll);
+                    let next = if steps > 0 {
+                        (prev + 2).min(max_scroll)
                     } else {
-                        self.cmd_scroll_from_bottom = self.cmd_scroll_from_bottom.saturating_sub(2);
-                    }
+                        prev.saturating_sub(2)
+                    };
+                    self.cmd_scroll_from_bottom = next;
+                    next != prev
+                };
+                if changed {
+                    self.motion.poke_scroll();
+                    self.bump();
                 }
-                self.motion.poke_scroll();
-                self.bump();
             }
         }
         InspectorAction::Consumed

@@ -53,7 +53,7 @@ const AI_TOUCH_FLASH: Duration = Duration::from_millis(2500);
 const GRAPH_WHEEL_COOLDOWN: Duration = Duration::from_millis(120);
 
 const PEN_SWATCH_RGB: [u32; 4] = [0x00FF_4B5C, 0x00FF_B000, 0x0038_D8FF, 0x003F_E08A];
-pub(crate) const DEFAULT_GLASS_OPACITY: f32 = 0.0;
+pub(crate) const DEFAULT_GLASS_OPACITY: f32 = 0.20;
 pub(super) const MIN_GLASS_OPACITY: f32 = 0.0;
 
 /// Interactive collapsible, draggable, and multi-dockable Studio Inspector
@@ -309,6 +309,7 @@ impl Inspector {
         self.panel_drag = None;
         self.panel_resize = None;
         self.splitter_drag = None;
+        self.opacity_drag = None;
         if self.dock == InspectorDock::Float {
             self.dock = InspectorDock::Bottom;
         }
@@ -347,7 +348,7 @@ impl Inspector {
         next
     }
 
-    /// Current Studio glass opacity multiplier in `0.0..=1.0` (default `0.0`, full transparent).
+    /// Current Studio glass opacity multiplier in `0.0..=1.0` (default `0.20`).
     pub fn glass_opacity(&self) -> f32 {
         self.glass_opacity
     }
@@ -582,6 +583,7 @@ impl Inspector {
         self.panel_drag = None;
         self.panel_resize = None;
         self.splitter_drag = None;
+        self.opacity_drag = None;
         self.graph.request_fit();
         self.bump();
     }
@@ -814,6 +816,7 @@ impl Inspector {
         self.panel_drag = None;
         self.panel_resize = None;
         self.splitter_drag = None;
+        self.opacity_drag = None;
         self.graph.request_fit();
         if self.tab == InspectorTab::Session {
             self.cmd_focused = true;
@@ -1048,6 +1051,7 @@ impl Inspector {
         let drag_scroll = self.scroll_drag.is_some();
         let hold_scroll = self.motion.scroll_hold_active(now);
         MotionTargets {
+            open: self.open,
             edge_hover: if self.open && (hover_edge || drag_edge) {
                 1.0
             } else {
@@ -1169,6 +1173,7 @@ impl Inspector {
             self.scrub = None;
             self.scroll_drag = None;
             self.opacity_drag = None;
+            self.motion.scroll_active_at = None;
             self.panel_drag = None;
             self.panel_resize = None;
             self.splitter_drag = None;
@@ -1248,6 +1253,7 @@ impl Inspector {
         self.panel_drag = None;
         self.panel_resize = None;
         self.splitter_drag = None;
+        self.opacity_drag = None;
         self.graph_drag = None;
         self.last_graph_wheel = None;
         self.graph.on_scene_switch();
