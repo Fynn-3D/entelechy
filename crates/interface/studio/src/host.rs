@@ -378,9 +378,31 @@ impl StudioHost {
         changed
     }
 
-    /// Immediately sets the Backdrop transform (cancelling any glide).
+    /// Whether the live Player Backdrop is currently visible and accepts 2D
+    /// pan/zoom gestures (disabled in standalone mode, opaque maximized Studio,
+    /// or 0×0 occluded Split viewports).
+    #[inline]
+    fn backdrop_visible(&self, suppressed: bool) -> bool {
+        self.is_active(suppressed)
+            && !self.inspector.is_maximized()
+            && (self.last_backdrop_vp.width == 0
+                || (self.last_backdrop_vp.width > 0 && self.last_backdrop_vp.height > 0))
+            && !(self.inspector.is_open()
+                && self.inspector.dock_blend() == DockBlend::Split
+                && self.last_backdrop_vp.width == 0)
+    }
+
+    /// Immediately sets the Backdrop transform (cancelling any glide and softly
+    /// clamping pan so at least 48px always remains visible inside the viewport).
     pub fn set_backdrop_transform(&mut self, next: BackdropTransform) {
-        let clean = next.sanitized();
+        let mut clean = next.sanitized();
+        if self.last_backdrop_vp.width > 0 && self.last_backdrop_vp.height > 0 {
+            clean = clean.clamped_in(
+                self.last_output_size.0,
+                self.last_output_size.1,
+                self.last_backdrop_vp,
+            );
+        }
         let clean = if clean.is_identity() {
             BackdropTransform::IDENTITY
         } else {
@@ -1213,12 +1235,29 @@ impl StudioHost {
         };
         let stage_branch_sig = fnv_opt_str(st.focused_branch.as_deref());
         let stage_worlds = st.total_branches.max(1);
-        let backdrop_zoom_pct = self.backdrop_zoom_pct(suppressed);
-        self.last_backdrop_vp = self.scene_viewport(suppressed, win_w, win_h, scale_px);
+        let next_vp = self.scene_viewport(suppressed, win_w, win_h, scale_px);
+        let vp_changed = next_vp != self.last_backdrop_vp;
+        self.last_backdrop_vp = next_vp;
         let out_sz = play.output_size();
         if out_sz != (0, 0) {
             self.last_output_size = out_sz;
         }
+        // Keep panned Backdrop gently inside bounds after OS window resize or Overlay<->Split switch.
+        if vp_changed
+            && !self.backdrop.is_identity()
+            && next_vp.width > 0
+            && next_vp.height > 0
+            && self.backdrop_glide.is_none()
+        {
+            let clamped =
+                self.backdrop
+                    .clamped_in(self.last_output_size.0, self.last_output_size.1, next_vp);
+            if clamped != self.backdrop {
+                self.backdrop = clamped;
+                self.backdrop_rev = self.backdrop_rev.wrapping_add(1);
+            }
+        }
+        let backdrop_zoom_pct = self.backdrop_zoom_pct(suppressed);
         let key = InspectorOverlayKey {
             base: InspectorStaticKey {
                 width: win_w,
@@ -1841,6 +1880,20 @@ impl StudioHost {
             StudioButtonResult::Inspector(InspectorAction::Consumed)
         } else if active
             && down
+            && which == 1
+            && !self.inspector.is_open()
+            && !self.backdrop.is_identity()
+            && self
+                .inspector
+                .contains_point(self.cursor_pos.0, self.cursor_pos.1)
+        {
+            // Right-clicking the collapsed corner mini-pill (`bg 240% · ...`)
+            // smoothly resets Backdrop back to 100% Fit without opening Studio.
+            self.glide_backdrop_reset();
+            play.wake();
+            StudioButtonResult::Inspector(InspectorAction::BackdropChanged)
+        } else if self.backdrop_visible(suppressed)
+            && down
             && self.modifiers.2
             && !self.modifiers.1
             && !self.modifiers.3
@@ -1854,18 +1907,23 @@ impl StudioHost {
             // Blender Compositor Backdrop pan: `Alt+Middle-Drag` works anywhere
             // (even straight through translucent Studio/Node Graph), and
             // `Alt+Left-Drag` works on bare Player area outside Studio.
-            self.last_backdrop_vp = self.scene_viewport(suppressed, win_w, win_h, scale_px);
-            self.backdrop_glide = None;
-            self.backdrop_drag = Some((
-                self.cursor_pos.0,
-                self.cursor_pos.1,
-                self.backdrop.pan_x,
-                self.backdrop.pan_y,
-                which,
-            ));
-            self.sync_cursor_hint();
-            play.wake();
-            StudioButtonResult::Inspector(InspectorAction::BackdropChanged)
+            let vp = self.scene_viewport(suppressed, win_w, win_h, scale_px);
+            self.last_backdrop_vp = vp;
+            if vp.width == 0 || vp.height == 0 {
+                StudioButtonResult::PassThrough
+            } else {
+                self.backdrop_glide = None;
+                self.backdrop_drag = Some((
+                    self.cursor_pos.0,
+                    self.cursor_pos.1,
+                    self.backdrop.pan_x,
+                    self.backdrop.pan_y,
+                    which,
+                ));
+                self.sync_cursor_hint();
+                play.wake();
+                StudioButtonResult::Inspector(InspectorAction::BackdropChanged)
+            }
         } else if !down && which == 0 && self.pen_drag.take().is_some() {
             let _ = play.pen_end();
             StudioButtonResult::Inspector(InspectorAction::Consumed)
@@ -2016,8 +2074,10 @@ impl StudioHost {
                 return Some(InspectorAction::Consumed);
             }
             // Blender Compositor Backdrop zoom: `Alt+Wheel` anywhere except
-            // directly over a parameter slider row (where `Alt+Wheel` nudges values).
-            if self.modifiers.2
+            // directly over a parameter slider row (where `Alt+Wheel` nudges values)
+            // or when Player is occluded by a maximized Studio panel.
+            if self.backdrop_visible(suppressed)
+                && self.modifiers.2
                 && !self.modifiers.1
                 && !self.modifiers.3
                 && !session.stage_is_active()
@@ -2280,7 +2340,12 @@ impl StudioHost {
 
             // Blender-style Backdrop hotkeys (`Alt+Home` / `Alt+0` fit reset,
             // `Alt+1` crisp 1:1 native pixels, `Alt+=` / `Alt+-` zoom in/out).
-            if down && alt && !shortcut && !session.stage_is_active() {
+            if down
+                && alt
+                && !shortcut
+                && !session.stage_is_active()
+                && self.backdrop_visible(suppressed)
+            {
                 let handled = match name {
                     "Home" | "0" | "Digit0" => {
                         self.glide_backdrop_reset();
@@ -3477,6 +3542,48 @@ mod tests {
             }
         }
         assert!((host.backdrop_transform(false).zoom - 2.5).abs() < 0.01);
+
+        // 6. Maximized Studio blocks hidden Backdrop mutation; extreme pan stays softly clamped.
+        host.inspector.toggle_maximize();
+        host.refresh_inspector_overlay(
+            &mut session,
+            &mut play,
+            proto.clone(),
+            "cpu",
+            false,
+            1280,
+            720,
+            1,
+            0.3,
+        );
+        let z_before_max = host.backdrop_transform(false).zoom;
+        let _ = host.handle_wheel(1.0, false, &mut session, &play);
+        assert!(
+            (host.backdrop_transform(false).zoom - z_before_max).abs() < 1e-4,
+            "maximized Studio must not secretly zoom occluded Backdrop"
+        );
+        host.inspector.toggle_maximize();
+        host.refresh_inspector_overlay(
+            &mut session,
+            &mut play,
+            proto.clone(),
+            "cpu",
+            false,
+            1280,
+            720,
+            1,
+            0.4,
+        );
+        host.set_backdrop_transform(BackdropTransform {
+            pan_x: 9999.0,
+            pan_y: -9999.0,
+            zoom: 1.0,
+        });
+        assert!(
+            host.backdrop_transform(false).pan_x < 1280.0,
+            "extreme Backdrop pan must clamp softly inside viewport"
+        );
+
         host.on_scene_switch();
         assert!(host.backdrop_transform(false).is_identity());
     }

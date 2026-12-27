@@ -703,6 +703,8 @@ pub(super) struct InspectorLayout {
     pub(super) footer: Option<FooterMetrics>,
     /// Last rendered bottom Hint bar content to skip redundant footer uploads on pure pan/zoom.
     pub(super) last_footer_hint: Option<super::hints::FooterHint>,
+    /// Last rendered Backdrop zoom badge percentage in the footer bar.
+    pub(super) last_footer_backdrop_pct: Option<u32>,
     /// Hit zones in priority order (most specific first).
     pub(super) hits: Vec<(Rect, HitTarget)>,
     pub(super) scrollbars: Vec<ScrollbarMetrics>,

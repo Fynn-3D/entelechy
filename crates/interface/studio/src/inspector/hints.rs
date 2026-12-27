@@ -10,6 +10,7 @@ use entelechy_stage::hud;
 
 use crate::graph_canvas::{GraphLayoutMode, GraphNodeKind};
 
+use super::icons::{StudioIcon, draw_icon};
 use super::render::draw_tapered_v;
 use super::{
     DockBlend, GraphPaneMode, HitTarget, Inspector, InspectorDock, InspectorFrameInfo,
@@ -891,7 +892,10 @@ impl Inspector {
             return None;
         }
         let hint = self.resolve_footer_hint(session, info);
-        if only_if_changed && self.layout.last_footer_hint.as_ref() == Some(&hint) {
+        if only_if_changed
+            && self.layout.last_footer_hint.as_ref() == Some(&hint)
+            && self.layout.last_footer_backdrop_pct == info.backdrop_zoom_pct
+        {
             return None;
         }
         let pal = self.theme.palette();
@@ -901,10 +905,11 @@ impl Inspector {
 
         hud::fill_rect_argb(panel, m.chrome_x, m.y, m.chrome_w, m.h, m.bg_argb);
         let right_reserve = if m.float_grip { 14 * s } else { 0 };
-        let bg_badge_str = info.backdrop_zoom_pct.map(|pct| format!("bg {pct}% ↺"));
-        let bg_badge_w = bg_badge_str
-            .as_ref()
-            .map_or(0, |t| (hud::str_display_cols(t) as u32) * char_w + 10 * s);
+        let bg_badge_str = info.backdrop_zoom_pct.map(|pct| format!("bg {pct}%"));
+        let icon_span = 9 * s;
+        let bg_badge_w = bg_badge_str.as_ref().map_or(0, |t| {
+            (hud::str_display_cols(t) as u32) * char_w + icon_span + 10 * s
+        });
         let total_right_reserve = right_reserve
             + if bg_badge_w > 0 {
                 bg_badge_w + 6 * s
@@ -1002,14 +1007,24 @@ impl Inspector {
                 s,
                 crate::theme::scale_alpha_f32(pal.accent, if hovered { 0.85 } else { 0.45 }),
             );
+            let txt_ink = if hovered { pal.ivory } else { pal.accent };
+            let txt_cols = hud::str_display_cols(&bg_txt);
             hud::draw_text_argb(
                 panel,
                 &bg_txt,
                 bx + 5 * s,
                 m.y + 4 * s,
                 s,
-                hud::str_display_cols(&bg_txt),
-                if hovered { pal.ivory } else { pal.accent },
+                txt_cols,
+                txt_ink,
+            );
+            draw_icon(
+                panel,
+                bx + 5 * s + (txt_cols as u32) * char_w + 2 * s,
+                m.y + 4 * s,
+                s,
+                txt_ink,
+                StudioIcon::Reset,
             );
             if !only_if_changed && let Some(b) = self.layout.bounds {
                 self.layout.hits.push((
@@ -1062,6 +1077,7 @@ impl Inspector {
         }
 
         self.layout.last_footer_hint = Some(hint);
+        self.layout.last_footer_backdrop_pct = info.backdrop_zoom_pct;
         Some((m.y, (m.y + m.h).min(panel.height)))
     }
 }

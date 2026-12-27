@@ -1020,6 +1020,7 @@ impl Inspector {
         self.layout.bounds = None;
         self.layout.footer = None;
         self.layout.last_footer_hint = None;
+        self.layout.last_footer_backdrop_pct = None;
         let s = scale.max(1);
         self.layout.scale = s;
         self.last_win = (win_w, win_h);

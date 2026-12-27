@@ -135,13 +135,56 @@ impl BackdropTransform {
             return cur;
         }
         let next_zoom = (cur.zoom * factor).clamp(MIN_BACKDROP_ZOOM, MAX_BACKDROP_ZOOM);
+        // Subtle 100% magnetic detent so wheeling back to Fit settles cleanly without drift.
+        let next_zoom = if (next_zoom - 1.0).abs() < 0.035 {
+            1.0
+        } else {
+            next_zoom
+        };
         let ratio = next_zoom / cur.zoom;
         let dx = cursor_x - base_cx;
         let dy = cursor_y - base_cy;
+        let pan_x = dx - (dx - cur.pan_x) * ratio;
+        let pan_y = dy - (dy - cur.pan_y) * ratio;
+        if (next_zoom - 1.0).abs() < 1e-3 && pan_x.abs() < 8.0 && pan_y.abs() < 8.0 {
+            return Self::IDENTITY;
+        }
         Self {
-            pan_x: dx - (dx - cur.pan_x) * ratio,
-            pan_y: dy - (dy - cur.pan_y) * ratio,
+            pan_x,
+            pan_y,
             zoom: next_zoom,
+        }
+    }
+
+    /// Softly clamps `pan_x`/`pan_y` so at least `min(48px, half image)` always
+    /// stays visible inside `viewport` (prevents accidentally flinging the
+    /// Backdrop completely off-screen into black void).
+    #[inline]
+    pub fn clamped_in(self, img_w: u32, img_h: u32, viewport: Placement) -> Self {
+        let cur = self.sanitized();
+        if viewport.width == 0 || viewport.height == 0 {
+            return cur;
+        }
+        let base = if img_w > 0 && img_h > 0 {
+            placement(img_w, img_h, viewport.width, viewport.height)
+        } else {
+            Placement {
+                x: 0,
+                y: 0,
+                width: viewport.width,
+                height: viewport.height,
+            }
+        };
+        let pw = (base.width as f32 * cur.zoom).max(1.0);
+        let ph = (base.height as f32 * cur.zoom).max(1.0);
+        let margin_x = 48.0_f32.min(pw * 0.5).min(viewport.width as f32 * 0.45);
+        let margin_y = 48.0_f32.min(ph * 0.5).min(viewport.height as f32 * 0.45);
+        let limit_x = (viewport.width as f32 * 0.5 + pw * 0.5 - margin_x).max(0.0);
+        let limit_y = (viewport.height as f32 * 0.5 + ph * 0.5 - margin_y).max(0.0);
+        Self {
+            pan_x: cur.pan_x.clamp(-limit_x, limit_x),
+            pan_y: cur.pan_y.clamp(-limit_y, limit_y),
+            zoom: cur.zoom,
         }
     }
 }
@@ -237,5 +280,26 @@ mod tests {
         assert!((u1 - u0).abs() < 1e-4, "cursor U drifted: {u0} -> {u1}");
         assert!((v1 - v0).abs() < 1e-4, "cursor V drifted: {v0} -> {v1}");
         assert!((zoom_for_native_1_to_1(640, 360, vp) - 0.5).abs() < 1e-3);
+
+        // Extreme pan always keeps >= 48px inside viewport.
+        let extreme = BackdropTransform {
+            pan_x: 9999.0,
+            pan_y: -9999.0,
+            zoom: 1.0,
+        }
+        .clamped_in(640, 360, vp);
+        let rc = place_in_viewport(640, 360, vp, extreme);
+        assert!(
+            rc.x <= vp.width as f32 - 47.5,
+            "right pan leaked offscreen: {rc:?}"
+        );
+        assert!(rc.y + rc.height >= 47.5, "top pan leaked offscreen: {rc:?}");
+
+        // Zooming back within 3.5% of 100% snaps cleanly to IDENTITY.
+        let back = t1.zoom_at(cursor.0, cursor.1, 1.0 / 2.5, 640.0, 360.0);
+        assert!(
+            back.is_identity(),
+            "100% zoom detent must snap cleanly: {back:?}"
+        );
     }
 }

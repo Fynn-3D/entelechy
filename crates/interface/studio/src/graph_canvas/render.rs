@@ -740,31 +740,36 @@ impl GraphCanvas {
                 .map(|p| port_type_color(&p.norm_ty, pal));
 
             let col = if is_hov_edge {
-                pal.accent
+                crate::theme::scale_alpha_f32(pal.accent, 0.86)
             } else if e.is_draft {
-                pal.wire_state
+                crate::theme::scale_alpha_f32(pal.wire_state, 0.64)
             } else if e.state {
-                if is_connected || focus_id.is_none() {
-                    pal.wire_state
+                if is_connected {
+                    crate::theme::scale_alpha_f32(pal.wire_state, 0.70)
+                } else if focus_id.is_none() {
+                    crate::theme::scale_alpha_f32(pal.wire_state, 0.48)
                 } else {
-                    pal.wire_state_dim
+                    crate::theme::scale_alpha_f32(pal.wire_state_dim, 0.64)
                 }
             } else if ai_edge {
-                pal.wire_ai
+                crate::theme::scale_alpha_f32(pal.wire_ai, 0.74)
             } else if is_in {
-                port_tint
+                let c = port_tint
                     .map(|pt| mix_argb_rgb(pal.wire_in, pt, 55))
-                    .unwrap_or(pal.wire_in)
+                    .unwrap_or(pal.wire_in);
+                crate::theme::scale_alpha_f32(c, 0.66)
             } else if is_out {
-                port_tint
+                let c = port_tint
                     .map(|pt| mix_argb_rgb(pal.wire_out, pt, 55))
-                    .unwrap_or(pal.wire_out)
+                    .unwrap_or(pal.wire_out);
+                crate::theme::scale_alpha_f32(c, 0.66)
             } else if focus_id.is_some() {
-                pal.wire_dim
+                crate::theme::scale_alpha_f32(pal.wire_dim, 0.60)
             } else {
-                port_tint
+                let c = port_tint
                     .map(|pt| mix_argb_rgb(pal.wire_normal, pt, 38))
-                    .unwrap_or(pal.wire_normal)
+                    .unwrap_or(pal.wire_normal);
+                crate::theme::scale_alpha_f32(c, 0.52)
             };
 
             let thickness = if is_hov_edge {
@@ -816,11 +821,11 @@ impl GraphCanvas {
                 1.0
             };
             let pulse_bright = (if is_connected || ai_edge {
-                0.92
+                0.72
             } else if e.state {
-                0.76
-            } else {
                 0.50
+            } else {
+                0.34
             }) * far_pulse;
 
             if e.from_idx == e.to_idx {
@@ -1719,16 +1724,16 @@ impl GraphCanvas {
                 } else if is_pv {
                     pal.ok
                 } else if is_hov {
-                    (accent & 0x00FF_FFFF) | 0xCC00_0000
+                    (accent & 0x00FF_FFFF) | 0xB800_0000
                 } else if dimmed {
-                    (accent & 0x00FF_FFFF) | 0x2400_0000
+                    (accent & 0x00FF_FFFF) | 0x1C00_0000
                 } else {
-                    (accent & 0x00FF_FFFF) | 0x5200_0000
+                    (accent & 0x00FF_FFFF) | 0x3800_0000
                 };
                 let bot_fil = if is_sel || is_pv || is_ai || is_hov {
-                    (top_fil & 0x00FF_FFFF) | 0x8800_0000
+                    (top_fil & 0x00FF_FFFF) | 0x7000_0000
                 } else {
-                    0x22FF_FFFF
+                    0x18FF_FFFF
                 };
                 draw_tapered_h_clipped(panel, clip, rx0 + stripe_w, ry0, rx1, s as i32, top_fil);
                 draw_tapered_h_clipped(
