@@ -5157,9 +5157,42 @@ fn adjustable_glass_opacity_scrubs_wheels_resets_and_persists_in_layout() {
 }
 
 #[test]
-fn param_pane_hairline_scrubbers_melt_into_sheer_glass_without_opaque_bricks() {
-    let mut session = make_param_session();
-    session.set_param("gain", Value::Float(0.25)).unwrap();
+fn param_pane_swiss_grid_capsules_int_steppers_grouping_and_true_color_swatches() {
+    use entelechy_session::Store;
+    let mem = Arc::new(entelechy_session::Memory::default());
+    let root = PathBuf::from("/virtual/swiss_params/scene.esn");
+    let src = r#"
+param target: Vec3 = vec3(0.0, 0.88, 0.0);
+param exposure: Float = 0.25;
+param start_pose: Int = 0;
+param start_mood: Int = 1;
+param tint_col: Vec3 = vec3(0.2, 0.8, 0.4);
+kernel k.p@1 {
+  requires { field.write; }
+  param target: Vec3 = vec3(0.0, 0.88, 0.0);
+  param exposure: Float = 0.25;
+  param start_pose: Int = 0;
+  param start_mood: Int = 1;
+  param tint_col: Vec3 = vec3(0.2, 0.8, 0.4);
+  output out: Image;
+  compute { return vec4(exposure, target.y, float(start_pose + start_mood) * 0.1 + tint_col.r, 1.0); }
+}
+node n: k.p@1 {
+  domain = vec2(4, 4);
+  target = target;
+  exposure = exposure;
+  start_pose = start_pose;
+  start_mood = start_mood;
+  tint_col = tint_col;
+}
+output main <- n.out;
+"#;
+    mem.write(&root, src.as_bytes()).unwrap();
+    let runtime = Session::runtime_for("cpu", Default::default()).unwrap();
+    let mut session = Session::open_in(mem, &root, None, runtime);
+    let events = session.sync();
+    assert!(session.graph().is_some(), "scene failed: {events:?}");
+
     let mut insp = Inspector::default();
     insp.open_tab(InspectorTab::Graph);
     insp.set_glass_opacity(0.0);
@@ -5171,75 +5204,127 @@ fn param_pane_hairline_scrubbers_melt_into_sheer_glass_without_opaque_bricks() {
     let panel = insp.render_panel(&session, &info, 1280, 720, 1);
     let bounds = insp.layout.bounds.expect("drawer bounds");
 
-    let scrub_hits: Vec<Rect> = insp
+    // 1. Contiguous `start_*` params automatically insert 1 group header:
+    //    5 params + 1 `START` section header = 6 display items.
+    assert_eq!(insp.layout.param_total_count, 6);
+
+    // 2. Float capsule on 0% glass stays translucent (never an opaque 0xFF brick)
+    //    while its bottom progress filament glows cleanly on the filled side.
+    let exp_rect = insp
         .layout
         .hits
         .iter()
-        .filter_map(|(r, t)| match t {
+        .find_map(|(r, t)| match t {
             HitTarget::ParamScrub {
                 name,
                 component: None,
-            } if name == "gain" => Some(*r),
+            } if name == "exposure" => Some(*r),
             _ => None,
         })
-        .collect();
+        .expect("exposure float capsule hit rect");
+    let lx_right = (exp_rect.x + exp_rect.w - 36).saturating_sub(bounds.x);
+    let lx_left = (exp_rect.x + 8).saturating_sub(bounds.x);
+    let ly_top = (exp_rect.y + 2).saturating_sub(bounds.y);
+    let trough_a = (panel.pixels[(ly_top * panel.width + lx_right) as usize] >> 24) & 0xFF;
     assert!(
-        scrub_hits.len() >= 2,
-        "scalar param should expose both hairline track and line-1 readout scrub targets"
+        trough_a < 96,
+        "0% glass float trough must stay sheer, not an opaque brick (got alpha={trough_a})"
     );
-    let track = scrub_hits[0];
-    let readout = scrub_hits[1];
-
-    // 1. Resting scalar row at 0% glass has zero opaque card/track bricks:
-    //    the empty strip above the hairline (y0) stays 0% sheer, the unfilled
-    //    right tail of the hairline is a subtle translucent filament (never
-    //    0xFF solid track_bg), and the filled left quarter glows cleanly.
-    let lx_right = (track.x + track.w - 16).saturating_sub(bounds.x);
-    let lx_left = (track.x + 12).saturating_sub(bounds.x);
-    let ly_top = track.y.saturating_sub(bounds.y);
-    let top_strip_a = (panel.pixels[(ly_top * panel.width + lx_right) as usize] >> 24) & 0xFF;
-    assert_eq!(
-        top_strip_a, 0,
-        "resting scalar row above hairline must stay 0% transparent on sheer glass (got alpha={top_strip_a})"
-    );
-    let ly_mid = (track.y + track.h / 2).saturating_sub(bounds.y);
-    let unfilled_rail_a = (panel.pixels[(ly_mid * panel.width + lx_right) as usize] >> 24) & 0xFF;
+    let ly_bot = (exp_rect.y + exp_rect.h - 1).saturating_sub(bounds.y);
+    let filled_fil_a = (panel.pixels[(ly_bot * panel.width + lx_left) as usize] >> 24) & 0xFF;
     assert!(
-        unfilled_rail_a > 0 && unfilled_rail_a < 96,
-        "unfilled hairline rail must be a subtle translucent filament, not an opaque brick (got alpha={unfilled_rail_a})"
-    );
-    let filled_rail_a = (panel.pixels[(ly_mid * panel.width + lx_left) as usize] >> 24) & 0xFF;
-    assert!(
-        filled_rail_a > 160,
-        "filled hairline progress filament must glow crisply on sheer glass (got alpha={filled_rail_a})"
+        filled_fil_a > 160,
+        "bottom progress filament must glow crisply (got alpha={filled_fil_a})"
     );
 
-    // 2. Dragging directly on the right-aligned numeric readout scrubs live too.
-    let rx = f64::from(readout.x + readout.w / 2);
-    let ry = f64::from(readout.y + readout.h / 2);
-    assert_eq!(
-        insp.on_mouse_button(
-            rx,
-            ry,
-            true,
-            InspectorMouseButton::Left,
-            &mut session,
-            &info.protocol,
-        ),
-        InspectorAction::Consumed
-    );
-    let moved = insp.on_cursor_moved(rx + 80.0, ry, false, &mut session);
-    assert!(matches!(moved, InspectorAction::ParamChanged { ref name, .. } if name == "gain"));
-    let _ = insp.on_mouse_button(
-        rx + 80.0,
-        ry,
-        false,
+    // 3. Int params render crisp `[ - | value | + ]` steppers whose `+` button
+    //    increments `start_pose` directly from 0 -> 1.
+    let inc_rect = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| match t {
+            HitTarget::ParamStepInt { name, delta, .. } if name == "start_pose" && *delta > 0 => {
+                Some(*r)
+            }
+            _ => None,
+        })
+        .expect("int stepper `+` button for start_pose");
+    let res = insp.on_mouse_button(
+        f64::from(inc_rect.x + inc_rect.w / 2),
+        f64::from(inc_rect.y + inc_rect.h / 2),
+        true,
         InspectorMouseButton::Left,
         &mut session,
         &info.protocol,
     );
+    assert!(matches!(
+        res,
+        InspectorAction::ParamChanged {
+            ref name,
+            value: Value::Int(1)
+        } if name == "start_pose"
+    ));
 
-    // 3. Collapsed params rail also melts cleanly into 0% sheer glass at rest.
+    // 4. Non-color Vec3 (`target = (0, 0.88, 0)`) must NOT paint a neon green swatch
+    //    on its left label slot, while genuine color `tint_col` DOES paint its swatch.
+    let target_x0 = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| match t {
+            HitTarget::ParamScrub {
+                name,
+                component: Some(0),
+            } if name == "target" => Some(*r),
+            _ => None,
+        })
+        .expect("target vec3 chip");
+    let tint_x0 = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| match t {
+            HitTarget::ParamScrub {
+                name,
+                component: Some(0),
+            } if name == "tint_col" => Some(*r),
+            _ => None,
+        })
+        .expect("tint_col vec3 chip");
+    let count_green_pixels = |row_y: u32, x_end: u32| -> usize {
+        let mut count = 0usize;
+        let ly0 = row_y.saturating_sub(bounds.y);
+        let lx1 = x_end.saturating_sub(bounds.x);
+        for dy in 0..14 {
+            let py = ly0 + dy;
+            if py >= panel.height {
+                continue;
+            }
+            for px in 0..lx1.min(panel.width) {
+                let w = panel.pixels[(py * panel.width + px) as usize];
+                let a = (w >> 24) & 0xFF;
+                let r = (w >> 16) & 0xFF;
+                let g = (w >> 8) & 0xFF;
+                let b = w & 0xFF;
+                if a == 255 && g > 180 && r < 90 && b < 140 {
+                    count += 1;
+                }
+            }
+        }
+        count
+    };
+    assert_eq!(
+        count_green_pixels(target_x0.y, target_x0.x),
+        0,
+        "non-color position Vec3 `target` must not display a fake green swatch"
+    );
+    assert!(
+        count_green_pixels(tint_x0.y, tint_x0.x) >= 24,
+        "color Vec3 `tint_col` should render its color swatch gem"
+    );
+
+    // 5. Collapsed params rail melts cleanly into 0% sheer glass at rest.
     insp.set_graph_params_collapsed(true);
     let folded = insp.render_panel(&session, &info, 1280, 720, 1);
     let folded_bounds = insp.layout.bounds.expect("folded drawer bounds");

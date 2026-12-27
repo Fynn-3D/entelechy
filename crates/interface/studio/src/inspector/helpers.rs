@@ -151,17 +151,30 @@ pub(super) fn vec_color_swatch(val: &Value) -> Option<u32> {
     Some((to_u8(rgb.0) << 16) | (to_u8(rgb.1) << 8) | to_u8(rgb.2))
 }
 
-pub(super) fn scalar_fill_ratio(cur: f64, default: &Value) -> f32 {
+pub(super) fn scalar_fill_ratio(
+    cur: f64,
+    default: &Value,
+    ui_meta: Option<&entelechy_session::ParamUiMeta>,
+) -> f32 {
+    if let Some(meta) = ui_meta
+        && let (Some(lo), Some(hi)) = (meta.min, meta.max)
+        && hi > lo
+    {
+        return ((cur - lo) / (hi - lo)).clamp(0.0, 1.0) as f32;
+    }
     let def = match default {
         Value::Float(f) => *f as f64,
         Value::Double(d) => *d,
         Value::Int(i) => *i as f64,
         _ => 1.0,
     };
-    let span = if def.abs() <= 1.0 && (0.0..=1.0).contains(&cur) {
-        1.0
+    if def > 0.0 && def < 1.0 && (0.0..=1.0).contains(&cur) {
+        return cur.clamp(0.0, 1.0) as f32;
+    }
+    let span = if def.abs() >= 1.0 {
+        (def.abs() * 2.0).max(1.0)
     } else {
-        (def.abs() * 2.0).max(cur.abs()).max(1.0)
+        cur.abs().max(1.0)
     };
     if cur < 0.0 {
         ((cur + span) / (2.0 * span)).clamp(0.0, 1.0) as f32

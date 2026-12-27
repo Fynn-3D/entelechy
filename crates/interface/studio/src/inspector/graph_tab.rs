@@ -844,17 +844,28 @@ impl Inspector {
                 );
                 right_edge = rst_x.saturating_sub(4 * s);
             }
-            let lbl = if overridden_count > 0 {
-                format!(
-                    "scene params ({}) · {overridden_count} mod",
-                    graph.params.len()
-                )
+            let lbl_base = "scene params";
+            let cnt_tag = format!(" ({})", graph.params.len());
+            let mod_tag = if overridden_count > 0 {
+                format!(" · {overridden_count} mod")
             } else {
-                format!("scene params ({})", graph.params.len())
+                String::new()
             };
-            let hdr_cols = (right_edge.saturating_sub(pane_x) / char_w).max(6) as usize;
-            hud::draw_text_argb(panel, &lbl, pane_x, list_y + 2 * s, s, hdr_cols, pal.accent);
-            list_y += hdr_h + 2 * s;
+            let hdr_y = list_y + 2 * s;
+            let mut hx = pane_x;
+            let base_cols = (right_edge.saturating_sub(hx) / char_w).max(4) as usize;
+            hud::draw_text_argb(panel, lbl_base, hx, hdr_y, s, base_cols, pal.ivory);
+            hx += (lbl_base.chars().count().min(base_cols) as u32) * char_w;
+            if hx + char_w <= right_edge {
+                let cnt_cols = (right_edge.saturating_sub(hx) / char_w) as usize;
+                hud::draw_text_argb(panel, &cnt_tag, hx, hdr_y, s, cnt_cols, pal.muted);
+                hx += (cnt_tag.chars().count().min(cnt_cols) as u32) * char_w;
+            }
+            if !mod_tag.is_empty() && hx + char_w <= right_edge {
+                let mod_cols = (right_edge.saturating_sub(hx) / char_w) as usize;
+                hud::draw_text_argb(panel, &mod_tag, hx, hdr_y, s, mod_cols, pal.accent);
+            }
+            list_y += hdr_h + 3 * s;
 
             graph.params.iter().collect()
         };
@@ -868,7 +879,7 @@ impl Inspector {
         } else {
             self.graph_pane_mode
         };
-        let mode_h = 12 * s;
+        let mode_h = 13 * s;
         let params_w = (6 * cell_w + 17) * s;
         let tool_w = (4 * cell_w + 17) * s;
         let kernel_w = (6 * cell_w + 17) * s;
@@ -951,7 +962,7 @@ impl Inspector {
         draw_tapered_h(
             panel,
             pane_x,
-            list_y + mode_h + s,
+            list_y + mode_h + 2 * s,
             pane_w,
             s,
             crate::theme::scale_alpha(pal.muted, 1, 7),
@@ -960,7 +971,7 @@ impl Inspector {
         if effective_mode == GraphPaneMode::Tool
             && let Some(ref detail) = selected_detail
         {
-            list_y += mode_h + 5 * s;
+            list_y += mode_h + 6 * s;
             self.render_tool_pane(
                 panel,
                 session,
@@ -984,7 +995,7 @@ impl Inspector {
             self.layout.visible_param_rows = 0;
 
             let btn_y = list_y;
-            let mut body_top = list_y + mode_h + 4 * s;
+            let mut body_top = list_y + mode_h + 5 * s;
             if !kview.meta_line.is_empty() && body_top + 10 * s < pane_bottom {
                 hud::draw_text_argb(
                     panel,
@@ -1084,7 +1095,7 @@ impl Inspector {
             return;
         }
 
-        list_y += mode_h + 4 * s;
+        list_y += mode_h + 5 * s;
 
         let scoped_params: Vec<&entelechy_graph::GraphParam> =
             if self.search_open && !self.search_query.trim().is_empty() {
@@ -1136,6 +1147,14 @@ impl Inspector {
                 can_edit: bool,
             },
         }
+        impl<'a> ParamRow<'a> {
+            fn name(&self) -> &'a str {
+                match self {
+                    Self::Scene(p) => p.name.as_str(),
+                    Self::Node { entry, .. } => entry.name.as_str(),
+                }
+            }
+        }
 
         let mut rows: Vec<ParamRow<'_>> =
             Vec::with_capacity(scoped_params.len() + node_params_filtered.len());
@@ -1155,7 +1174,57 @@ impl Inspector {
             }
         }
 
-        let total = rows.len();
+        // Automatically group contiguous runs of 2+ parameters sharing an
+        // underscore prefix (`start_*`, `force_*`, `eye_*`, `sun_*`, ...) into
+        // crisp Swiss-grid sections with stripped child labels (zero hardcoding).
+        enum DisplayItem<'a> {
+            GroupHeader {
+                title: String,
+                count: usize,
+            },
+            Param {
+                row: ParamRow<'a>,
+                display_name: &'a str,
+            },
+        }
+        let mut display_items: Vec<DisplayItem<'_>> = Vec::with_capacity(rows.len() + 4);
+        let mut queue = std::collections::VecDeque::from(rows);
+        while let Some(first) = queue.pop_front() {
+            if let Some((pfx, first_rest)) = split_param_prefix(first.name())
+                && queue
+                    .front()
+                    .and_then(|next| split_param_prefix(next.name()))
+                    .is_some_and(|(next_pfx, _)| next_pfx == pfx)
+            {
+                let mut group_rows = vec![(first, first_rest)];
+                while queue
+                    .front()
+                    .and_then(|next| split_param_prefix(next.name()))
+                    .is_some_and(|(next_pfx, _)| next_pfx == pfx)
+                {
+                    let next = queue.pop_front().expect("checked front");
+                    let rest = split_param_prefix(next.name())
+                        .map(|(_, r)| r)
+                        .unwrap_or_else(|| next.name());
+                    group_rows.push((next, rest));
+                }
+                display_items.push(DisplayItem::GroupHeader {
+                    title: pfx.to_ascii_uppercase(),
+                    count: group_rows.len(),
+                });
+                for (row, display_name) in group_rows {
+                    display_items.push(DisplayItem::Param { row, display_name });
+                }
+                continue;
+            }
+            let display_name = first.name();
+            display_items.push(DisplayItem::Param {
+                row: first,
+                display_name,
+            });
+        }
+
+        let total = display_items.len();
         self.layout.param_total_count = total;
 
         // Reserve space at the bottom for compact node wiring / draft params when inspecting a node.
@@ -1248,8 +1317,16 @@ impl Inspector {
             return;
         }
 
+        let scene_ui_meta = self.ensure_scene_param_ui_meta(session);
         let list_h = pane_bottom.saturating_sub(list_y + info_h + 2 * s);
-        let row_h = 24 * s;
+        let has_sb_guess = total * (19 * s) as usize > list_h as usize;
+        let card_w_est = if has_sb_guess {
+            pane_w.saturating_sub(7 * s)
+        } else {
+            pane_w
+        };
+        let single_line = card_w_est >= 176 * s;
+        let row_h = if single_line { 19 * s } else { 25 * s };
         let visible = (list_h / row_h).max(1) as usize;
         self.layout.visible_param_rows = visible;
         let start = self.param_scroll.min(total.saturating_sub(visible));
@@ -1277,632 +1354,700 @@ impl Inspector {
             );
         }
 
+        let has_promote_gutter = selected_detail.as_ref().is_some_and(|d| {
+            d.kind == GraphNodeKind::Node && !d.id.contains('.') && !d.node_params.is_empty()
+        });
+        let gutter_w = if has_promote_gutter { 24 * s } else { 13 * s };
+
         let now = clock_now();
         let mut y = list_y;
-        for row in &rows[start..end] {
-            let (
-                node_opt,
-                name,
-                ty_str,
-                default_val,
-                val_owned,
-                is_overridden,
-                is_ai_flash,
-                can_edit,
-            ) = match row {
-                ParamRow::Scene(param) => {
-                    let val = overrides.get(&param.name).unwrap_or(&param.default).clone();
-                    let is_ov = overrides.contains_key(&param.name);
-                    let is_ai = now.is_some_and(|now| {
-                        self.param_ai_touch
-                            .get(&param.name)
-                            .is_some_and(|at| now.since(*at) < AI_TOUCH_FLASH)
-                    });
-                    (
-                        None,
-                        param.name.as_str(),
-                        param.ty.to_string(),
-                        &param.default,
-                        val,
-                        is_ov,
-                        is_ai,
-                        true,
-                    )
+        for item in &display_items[start..end] {
+            match item {
+                DisplayItem::GroupHeader { title, count } => {
+                    let hdr_y = y + row_h.saturating_sub(11 * s);
+                    let gx = pane_x + 4 * s;
+                    let title_w = (title.len() as u32) * char_w;
+                    let cnt_txt = format!(" {count}");
+                    let cnt_w = (cnt_txt.len() as u32) * char_w;
+                    let max_hdr = card_w.saturating_sub(12 * s);
+                    if title_w < max_hdr {
+                        hud::draw_text_argb(
+                            panel,
+                            title,
+                            gx,
+                            hdr_y,
+                            s,
+                            title.len(),
+                            crate::theme::scale_alpha(pal.accent, 4, 5),
+                        );
+                        let after_title = gx + title_w;
+                        let line_start = if title_w + cnt_w + 8 * s < max_hdr {
+                            hud::draw_text_argb(
+                                panel,
+                                &cnt_txt,
+                                after_title,
+                                hdr_y,
+                                s,
+                                cnt_txt.len(),
+                                crate::theme::scale_alpha(pal.muted, 2, 3),
+                            );
+                            after_title + cnt_w + 5 * s
+                        } else {
+                            after_title + 5 * s
+                        };
+                        let line_end = pane_x + card_w.saturating_sub(4 * s);
+                        if line_end > line_start + 8 * s {
+                            draw_tapered_h(
+                                panel,
+                                line_start,
+                                hdr_y + 3 * s,
+                                line_end - line_start,
+                                s,
+                                crate::theme::scale_alpha(pal.accent, 1, 4),
+                            );
+                        }
+                    }
+                    y += row_h;
+                    continue;
                 }
-                ParamRow::Node {
-                    node_id,
-                    entry,
-                    can_edit,
-                } => {
-                    let live_val = self
+                DisplayItem::Param { row, display_name } => {
+                    let (
+                        node_opt,
+                        name,
+                        ty_str,
+                        default_val,
+                        val_owned,
+                        is_overridden,
+                        is_ai_flash,
+                        can_edit,
+                        ui_meta_opt,
+                    ) = match row {
+                        ParamRow::Scene(param) => {
+                            let val = overrides.get(&param.name).unwrap_or(&param.default).clone();
+                            let is_ov = overrides.contains_key(&param.name);
+                            let is_ai = now.is_some_and(|now| {
+                                self.param_ai_touch
+                                    .get(&param.name)
+                                    .is_some_and(|at| now.since(*at) < AI_TOUCH_FLASH)
+                            });
+                            let meta = selected_detail
+                                .as_ref()
+                                .and_then(|d| d.param_ui_meta.get(&param.name))
+                                .or_else(|| scene_ui_meta.get(&param.name));
+                            (
+                                None,
+                                param.name.as_str(),
+                                param.ty.to_string(),
+                                &param.default,
+                                val,
+                                is_ov,
+                                is_ai,
+                                true,
+                                meta,
+                            )
+                        }
+                        ParamRow::Node {
+                            node_id,
+                            entry,
+                            can_edit,
+                        } => {
+                            let live_val = self
+                                .scrub
+                                .as_ref()
+                                .filter(|d| {
+                                    d.node.as_deref() == Some(*node_id) && d.name == entry.name
+                                })
+                                .map(|d| d.current_value.clone())
+                                .unwrap_or_else(|| entry.value.clone());
+                            (
+                                Some(*node_id),
+                                entry.name.as_str(),
+                                entry.ty.clone(),
+                                &entry.default,
+                                live_val,
+                                entry.is_overridden,
+                                false,
+                                *can_edit,
+                                Some(&entry.ui_meta),
+                            )
+                        }
+                    };
+                    let val = &val_owned;
+                    let empty_meta = entelechy_session::ParamUiMeta::default();
+                    let ui_meta = ui_meta_opt.unwrap_or(&empty_meta);
+
+                    let row_body_h = row_h.saturating_sub(s);
+                    let row_rect = Rect {
+                        x: ox + pane_x,
+                        y: oy + y,
+                        w: card_w,
+                        h: row_body_h,
+                    };
+                    let is_editing = self
+                        .param_edit
+                        .as_ref()
+                        .is_some_and(|e| e.node.as_deref() == node_opt && e.name == name);
+                    let is_scrubbing = self
                         .scrub
                         .as_ref()
-                        .filter(|d| d.node.as_deref() == Some(*node_id) && d.name == entry.name)
-                        .map(|d| d.current_value.clone())
-                        .unwrap_or_else(|| entry.value.clone());
-                    (
-                        Some(*node_id),
-                        entry.name.as_str(),
-                        entry.ty.clone(),
-                        &entry.default,
-                        live_val,
-                        entry.is_overridden,
-                        false,
-                        *can_edit,
-                    )
-                }
-            };
-            let val = &val_owned;
+                        .is_some_and(|d| d.node.as_deref() == node_opt && d.name == name);
+                    let row_hovered = self
+                        .hover_pos
+                        .is_some_and(|(hx, hy)| row_rect.contains(hx, hy));
 
-            let row_body_h = row_h.saturating_sub(2 * s);
-            let row_rect = Rect {
-                x: ox + pane_x,
-                y: oy + y,
-                w: card_w,
-                h: row_body_h,
-            };
-            let is_editing = self
-                .param_edit
-                .as_ref()
-                .is_some_and(|e| e.node.as_deref() == node_opt && e.name == name);
-            let is_scrubbing = self
-                .scrub
-                .as_ref()
-                .is_some_and(|d| d.node.as_deref() == node_opt && d.name == name);
-            let row_hovered = self
-                .hover_pos
-                .is_some_and(|(hx, hy)| row_rect.contains(hx, hy));
+                    // Seamless Swiss-grid row: zero outer card or zebra border at rest;
+                    // soft translucent mist illuminates only on hover, active drag, or AI pulse.
+                    if is_scrubbing || is_editing {
+                        blend_rect_argb(
+                            panel,
+                            pane_x,
+                            y,
+                            card_w,
+                            row_body_h,
+                            crate::theme::scale_alpha_f32(
+                                pal.row_sel_bg,
+                                self.mist_alpha(0.28, 0.58),
+                            ),
+                        );
+                    } else if is_ai_flash {
+                        blend_rect_argb(
+                            panel,
+                            pane_x,
+                            y,
+                            card_w,
+                            row_body_h,
+                            crate::theme::scale_alpha_f32(pal.ok_bg, self.mist_alpha(0.22, 0.48)),
+                        );
+                    } else if row_hovered {
+                        blend_rect_argb(
+                            panel,
+                            pane_x,
+                            y,
+                            card_w,
+                            row_body_h,
+                            crate::theme::scale_alpha_f32(
+                                pal.row_hover_bg,
+                                self.mist_alpha(0.16, 0.38),
+                            ),
+                        );
+                    }
 
-            // Borderless floating row: zero card brick at rest; soft translucent
-            // mist blooms only on hover, active scrub/edit, or AI resonance.
-            if is_scrubbing || is_editing {
-                blend_rect_argb(
-                    panel,
-                    pane_x,
-                    y,
-                    card_w,
-                    row_body_h,
-                    crate::theme::scale_alpha_f32(pal.row_sel_bg, self.mist_alpha(0.32, 0.64)),
-                );
-            } else if is_ai_flash {
-                blend_rect_argb(
-                    panel,
-                    pane_x,
-                    y,
-                    card_w,
-                    row_body_h,
-                    crate::theme::scale_alpha_f32(pal.ok_bg, self.mist_alpha(0.24, 0.52)),
-                );
-            } else if row_hovered {
-                blend_rect_argb(
-                    panel,
-                    pane_x,
-                    y,
-                    card_w,
-                    row_body_h,
-                    crate::theme::scale_alpha_f32(pal.row_hover_bg, self.mist_alpha(0.22, 0.48)),
-                );
-            }
-            draw_tapered_h(
-                panel,
-                pane_x + 4 * s,
-                y + row_body_h,
-                card_w.saturating_sub(8 * s),
-                s,
-                crate::theme::scale_alpha(pal.muted, 1, 14),
-            );
+                    // Far-left semantic resonance filament (modified / AI / active hover).
+                    if is_ai_flash {
+                        draw_tapered_v(
+                            panel,
+                            pane_x,
+                            y + s,
+                            2 * s,
+                            row_body_h.saturating_sub(2 * s),
+                            pal.ok,
+                        );
+                    } else if is_overridden {
+                        draw_tapered_v(
+                            panel,
+                            pane_x,
+                            y + s,
+                            2 * s,
+                            row_body_h.saturating_sub(2 * s),
+                            pal.accent,
+                        );
+                    } else if is_scrubbing || is_editing || row_hovered {
+                        draw_tapered_v(
+                            panel,
+                            pane_x,
+                            y + 2 * s,
+                            s,
+                            row_body_h.saturating_sub(4 * s),
+                            crate::theme::scale_alpha(pal.accent, 2, 3),
+                        );
+                    } else if node_opt.is_some() {
+                        draw_tapered_v(
+                            panel,
+                            pane_x,
+                            y + 3 * s,
+                            s,
+                            row_body_h.saturating_sub(6 * s),
+                            crate::theme::scale_alpha(pal.muted, 1, 4),
+                        );
+                    }
 
-            if is_ai_flash {
-                draw_tapered_v(
-                    panel,
-                    pane_x,
-                    y + s,
-                    2 * s,
-                    row_body_h.saturating_sub(2 * s),
-                    pal.ok,
-                );
-            } else if is_overridden {
-                draw_tapered_v(
-                    panel,
-                    pane_x,
-                    y + s,
-                    2 * s,
-                    row_body_h.saturating_sub(2 * s),
-                    pal.accent,
-                );
-            } else if is_scrubbing || is_editing || row_hovered {
-                draw_tapered_v(
-                    panel,
-                    pane_x,
-                    y + 2 * s,
-                    s,
-                    row_body_h.saturating_sub(4 * s),
-                    crate::theme::scale_alpha(pal.accent, 2, 3),
-                );
-            } else if node_opt.is_some() {
-                draw_tapered_v(
-                    panel,
-                    pane_x,
-                    y + 3 * s,
-                    s,
-                    row_body_h.saturating_sub(6 * s),
-                    crate::theme::scale_alpha(pal.muted, 1, 4),
-                );
-            }
-
-            let name_x = pane_x + 5 * s;
-            let line1_y = y + 2 * s;
-            let mut right_edge = pane_x + card_w - 3 * s;
-            if let Some(nid) = node_opt {
-                if can_edit {
-                    let pw = 11 * s;
-                    let px = right_edge.saturating_sub(pw);
-                    self.draw_icon_button(
-                        panel,
-                        ox,
-                        oy,
-                        px,
-                        y + s,
-                        pw,
-                        10 * s,
-                        StudioIcon::Promote,
-                        s,
-                        false,
-                        HitTarget::NodeParamPromote {
-                            node: nid.to_owned(),
-                            name: name.to_owned(),
-                            ty: ty_str.clone(),
-                        },
-                    );
-                    right_edge = px.saturating_sub(2 * s);
-                    if is_overridden {
+                    // Fixed right-hand action gutter so every numeric value column aligns cleanly.
+                    let icon_h = 11 * s;
+                    let icon_y = if single_line {
+                        y + row_body_h.saturating_sub(icon_h) / 2
+                    } else {
+                        y + s
+                    };
+                    let mut action_right = pane_x + card_w - s;
+                    if let Some(nid) = node_opt {
+                        if can_edit {
+                            let pw = 11 * s;
+                            let px = action_right.saturating_sub(pw);
+                            self.draw_icon_button(
+                                panel,
+                                ox,
+                                oy,
+                                px,
+                                icon_y,
+                                pw,
+                                icon_h,
+                                StudioIcon::Promote,
+                                s,
+                                false,
+                                HitTarget::NodeParamPromote {
+                                    node: nid.to_owned(),
+                                    name: name.to_owned(),
+                                    ty: ty_str.clone(),
+                                },
+                            );
+                            action_right = px.saturating_sub(2 * s);
+                            if is_overridden {
+                                let rw = 11 * s;
+                                let rx = action_right.saturating_sub(rw);
+                                self.draw_icon_button(
+                                    panel,
+                                    ox,
+                                    oy,
+                                    rx,
+                                    icon_y,
+                                    rw,
+                                    icon_h,
+                                    StudioIcon::Reset,
+                                    s,
+                                    false,
+                                    HitTarget::NodeParamReset {
+                                        node: nid.to_owned(),
+                                        name: name.to_owned(),
+                                    },
+                                );
+                            }
+                        }
+                    } else if is_overridden {
                         let rw = 11 * s;
-                        let rx = right_edge.saturating_sub(rw);
+                        let rx = action_right.saturating_sub(rw);
                         self.draw_icon_button(
                             panel,
                             ox,
                             oy,
                             rx,
-                            y + s,
+                            icon_y,
                             rw,
-                            10 * s,
+                            icon_h,
                             StudioIcon::Reset,
                             s,
                             false,
-                            HitTarget::NodeParamReset {
-                                node: nid.to_owned(),
-                                name: name.to_owned(),
-                            },
+                            HitTarget::ParamReset(name.to_owned()),
                         );
-                        right_edge = rx.saturating_sub(3 * s);
                     }
-                }
-            } else if is_overridden {
-                let rw = 11 * s;
-                let rx = right_edge.saturating_sub(rw);
-                self.draw_icon_button(
-                    panel,
-                    ox,
-                    oy,
-                    rx,
-                    y + s,
-                    rw,
-                    10 * s,
-                    StudioIcon::Reset,
-                    s,
-                    false,
-                    HitTarget::ParamReset(name.to_owned()),
-                );
-                right_edge = rx.saturating_sub(3 * s);
-            }
 
-            if let Some(swatch_rgb) = vec_color_swatch(val) {
-                let sw = 10 * s;
-                let sx = right_edge.saturating_sub(sw);
-                hud::fill_rect_argb(panel, sx, line1_y, sw, 6 * s, 0xFF00_0000 | swatch_rgb);
-                hud::stroke_rect_argb(panel, sx, line1_y, sw, 6 * s, s, 0x55FF_FFFF);
-                right_edge = sx.saturating_sub(4 * s);
-            }
+                    // Show a color swatch ONLY for genuine color params (never 3D positions like `target`).
+                    let true_color_swatch = if super::tool_tab::is_color_param(name, ui_meta) {
+                        vec_color_swatch(val)
+                    } else {
+                        None
+                    };
 
-            let scalar_readout: Option<String> = if is_editing {
-                None
-            } else {
-                match val {
-                    Value::Float(f) => Some(format_float(*f)),
-                    Value::Double(d) => Some(format_float(*d as f32)),
-                    Value::Int(i) => Some(format!("{i}")),
-                    _ => None,
-                }
-            };
+                    let name_x = pane_x + 5 * s;
+                    let name_ink = if is_ai_flash {
+                        pal.ok
+                    } else if is_overridden || is_scrubbing {
+                        pal.accent
+                    } else if row_hovered || is_editing {
+                        pal.ivory
+                    } else {
+                        pal.text
+                    };
 
-            let mut scalar_val_rect: Option<Rect> = None;
-            if let Some(ref readout) = scalar_readout {
-                let val_chars = readout.chars().count();
-                let val_w = ((val_chars as u32) * char_w).min(card_w / 2);
-                let val_x = right_edge.saturating_sub(val_w);
-                let val_ink = if is_ai_flash {
-                    pal.ok
-                } else if is_scrubbing || is_overridden {
-                    pal.accent
-                } else {
-                    pal.ivory
-                };
-                hud::draw_text_argb(
-                    panel,
-                    readout,
-                    val_x,
-                    line1_y,
-                    s,
-                    (val_w / char_w).max(1) as usize,
-                    val_ink,
-                );
-                if can_edit {
-                    scalar_val_rect = Some(Rect {
-                        x: ox + val_x.saturating_sub(2 * s),
-                        y: oy + y,
-                        w: val_w + 4 * s,
-                        h: 10 * s,
-                    });
-                }
-                right_edge = val_x.saturating_sub(4 * s);
-
-                let name_cols = (right_edge.saturating_sub(name_x) / char_w).max(4) as usize;
-                let name_ink = if is_ai_flash {
-                    pal.ok
-                } else if is_overridden {
-                    pal.accent
-                } else if row_hovered || is_scrubbing || node_opt.is_none() {
-                    pal.ivory
-                } else {
-                    pal.text
-                };
-                hud::draw_text_argb(panel, name, name_x, line1_y, s, name_cols, name_ink);
-
-                // Quiet inline type whisper right beside name when generous width allows.
-                let drawn_name_w = (name.chars().count().min(name_cols) as u32) * char_w;
-                let ty_x = name_x + drawn_name_w + 5 * s;
-                let ty_w = (ty_str.len() as u32) * char_w;
-                if ty_x + ty_w + 2 * s <= right_edge {
-                    hud::draw_text_argb(
-                        panel,
-                        &ty_str,
-                        ty_x,
-                        line1_y,
-                        s,
-                        ty_str.len(),
-                        crate::theme::scale_alpha(pal.muted, 3, 4),
-                    );
-                }
-            } else {
-                let ty_w = (ty_str.len() as u32 * cell_w * s).min(64 * s);
-                let ty_x = right_edge.saturating_sub(ty_w);
-                hud::draw_text_argb(
-                    panel,
-                    &ty_str,
-                    ty_x,
-                    line1_y,
-                    s,
-                    ty_str.len(),
-                    crate::theme::scale_alpha(pal.muted, 3, 4),
-                );
-
-                let name_cols = (ty_x.saturating_sub(name_x + 4 * s) / char_w).max(4) as usize;
-                let name_ink = if is_ai_flash {
-                    pal.ok
-                } else if is_overridden {
-                    pal.accent
-                } else if row_hovered || is_editing || node_opt.is_none() {
-                    pal.ivory
-                } else {
-                    pal.text
-                };
-                hud::draw_text_argb(panel, name, name_x, line1_y, s, name_cols, name_ink);
-            }
-
-            let ctrl_y = y + 11 * s;
-            let ctrl_h = 10 * s;
-            let ctrl_w = card_w.saturating_sub(8 * s);
-
-            if let Some(edit) = &self.param_edit
-                && edit.node.as_deref() == node_opt
-                && edit.name == name
-            {
-                let edit_rect = Rect {
-                    x: ox + name_x,
-                    y: oy + ctrl_y,
-                    w: ctrl_w,
-                    h: ctrl_h,
-                };
-                blend_rect_argb(
-                    panel,
-                    name_x,
-                    ctrl_y,
-                    ctrl_w,
-                    ctrl_h,
-                    crate::theme::scale_alpha_f32(pal.input_bg, self.mist_alpha(0.38, 0.80)),
-                );
-                draw_tapered_h(
-                    panel,
-                    name_x,
-                    ctrl_y + ctrl_h.saturating_sub(s),
-                    ctrl_w,
-                    s,
-                    pal.accent,
-                );
-                let label_prefix = edit
-                    .component
-                    .map(|c| format!("{}: ", component_label(c)))
-                    .unwrap_or_default();
-                let shown = format!("{label_prefix}{}", edit.input);
-                let cols = (ctrl_w.saturating_sub(6 * s) / char_w).max(4) as usize;
-                hud::draw_text_argb(
-                    panel,
-                    &shown,
-                    name_x + 3 * s,
-                    ctrl_y + s,
-                    s,
-                    cols,
-                    pal.ivory,
-                );
-                let caret_col = (label_prefix.len() + edit.cursor).min(cols);
-                let caret_x = name_x + 3 * s + caret_col as u32 * char_w;
-                if caret_x + 2 * s < name_x + ctrl_w {
-                    hud::fill_rect_argb(panel, caret_x, ctrl_y + s, 2 * s, 8 * s, pal.accent);
-                }
-                self.layout.hits.push((edit_rect, HitTarget::ParamEditBox));
-            } else {
-                match val {
-                    Value::Bool(b) => {
-                        let pill_w = 50 * s;
-                        let rect = Rect {
-                            x: ox + name_x,
-                            y: oy + ctrl_y,
-                            w: pill_w,
-                            h: ctrl_h,
-                        };
-                        let hovered = self.hover_pos.is_some_and(|(hx, hy)| rect.contains(hx, hy));
-                        let sw_w = 18 * s;
-                        let sw_h = 8 * s;
-                        let sw_y = ctrl_y + s;
-                        let track_col = if *b {
-                            crate::theme::scale_alpha(pal.ok, if hovered { 2 } else { 1 }, 3)
-                        } else {
-                            crate::theme::scale_alpha_f32(
-                                pal.track_bg,
-                                self.mist_alpha(
-                                    if hovered { 0.34 } else { 0.22 },
-                                    if hovered { 0.68 } else { 0.52 },
-                                ),
-                            )
-                        };
-                        blend_rect_argb(panel, name_x, sw_y, sw_w, sw_h, track_col);
-                        draw_tapered_h(
-                            panel,
-                            name_x,
-                            sw_y + sw_h.saturating_sub(s),
-                            sw_w,
-                            s,
-                            if *b {
-                                crate::theme::scale_alpha(pal.ok, 3, 4)
-                            } else if hovered {
-                                crate::theme::scale_alpha(pal.accent, 1, 2)
-                            } else {
-                                0x24FF_FFFF
-                            },
-                        );
-                        let knob = 6 * s;
-                        let kx = if *b {
-                            name_x + sw_w.saturating_sub(knob + s)
-                        } else {
-                            name_x + s
-                        };
-                        let knob_col = if *b {
-                            pal.ok
-                        } else if hovered {
-                            pal.ivory
-                        } else {
-                            pal.muted
-                        };
-                        blend_rect_argb(panel, kx, sw_y + s, knob, knob, knob_col);
-
-                        let ink = if *b {
-                            pal.ok
-                        } else if hovered {
-                            pal.ivory
-                        } else {
-                            pal.muted
-                        };
-                        let lbl = if *b { "true" } else { "false" };
+                    let (ctrl_x, ctrl_y, ctrl_w, ctrl_h) = if single_line {
+                        let avail_w = card_w.saturating_sub(5 * s + gutter_w);
+                        let label_w = ((avail_w as f32) * 0.36).round().clamp(
+                            (54 * s).min(avail_w / 2) as f32,
+                            (124 * s).min((avail_w * 45) / 100) as f32,
+                        ) as u32;
+                        let label_y = y + row_body_h.saturating_sub(7 * s) / 2;
+                        let mut text_x = name_x;
+                        if let Some(swatch_rgb) = true_color_swatch {
+                            let sw = 8 * s;
+                            let sy = y + row_body_h.saturating_sub(sw) / 2;
+                            hud::fill_rect_argb(
+                                panel,
+                                text_x,
+                                sy,
+                                sw,
+                                sw,
+                                0xFF00_0000 | swatch_rgb,
+                            );
+                            hud::stroke_rect_argb(panel, text_x, sy, sw, sw, s, 0x60FF_FFFF);
+                            text_x += sw + 3 * s;
+                        }
+                        let lbl_cols =
+                            ((name_x + label_w).saturating_sub(text_x) / char_w).max(3) as usize;
                         hud::draw_text_argb(
                             panel,
-                            lbl,
-                            name_x + sw_w + 5 * s,
-                            ctrl_y + s,
+                            display_name,
+                            text_x,
+                            label_y,
                             s,
-                            5,
-                            ink,
+                            lbl_cols,
+                            name_ink,
                         );
-                        if can_edit {
-                            let target = match node_opt {
-                                Some(nid) => HitTarget::NodeParamToggleBool {
-                                    node: nid.to_owned(),
-                                    name: name.to_owned(),
-                                },
-                                None => HitTarget::ParamToggleBool(name.to_owned()),
-                            };
-                            self.layout.hits.push((rect, target));
+                        let cx = name_x + label_w + 5 * s;
+                        let cw = (pane_x + card_w)
+                            .saturating_sub(gutter_w + 2 * s + cx)
+                            .max(36 * s);
+                        let ch = 14 * s;
+                        let cy = y + row_body_h.saturating_sub(ch) / 2;
+                        (cx, cy, cw, ch)
+                    } else {
+                        let line1_y = y + 2 * s;
+                        let mut text_x = name_x;
+                        if let Some(swatch_rgb) = true_color_swatch {
+                            let sw = 8 * s;
+                            hud::fill_rect_argb(
+                                panel,
+                                text_x,
+                                line1_y,
+                                sw,
+                                6 * s,
+                                0xFF00_0000 | swatch_rgb,
+                            );
+                            hud::stroke_rect_argb(
+                                panel,
+                                text_x,
+                                line1_y,
+                                sw,
+                                6 * s,
+                                s,
+                                0x60FF_FFFF,
+                            );
+                            text_x += sw + 3 * s;
+                        }
+                        let right_lim = (pane_x + card_w).saturating_sub(gutter_w + 2 * s);
+                        let lbl_cols = (right_lim.saturating_sub(text_x) / char_w).max(3) as usize;
+                        hud::draw_text_argb(
+                            panel,
+                            display_name,
+                            text_x,
+                            line1_y,
+                            s,
+                            lbl_cols,
+                            name_ink,
+                        );
+                        (name_x, y + 11 * s, card_w.saturating_sub(7 * s), 12 * s)
+                    };
+
+                    if let Some(edit) = &self.param_edit
+                        && edit.node.as_deref() == node_opt
+                        && edit.name == name
+                    {
+                        let edit_rect = Rect {
+                            x: ox + ctrl_x,
+                            y: oy + ctrl_y,
+                            w: ctrl_w,
+                            h: ctrl_h,
+                        };
+                        blend_rect_argb(
+                            panel,
+                            ctrl_x,
+                            ctrl_y,
+                            ctrl_w,
+                            ctrl_h,
+                            crate::theme::scale_alpha_f32(
+                                pal.input_bg,
+                                self.mist_alpha(0.50, 0.88),
+                            ),
+                        );
+                        draw_tapered_h(
+                            panel,
+                            ctrl_x,
+                            ctrl_y + ctrl_h.saturating_sub(s),
+                            ctrl_w,
+                            s,
+                            pal.accent,
+                        );
+                        let label_prefix = edit
+                            .component
+                            .map(|c| format!("{}: ", component_label(c)))
+                            .unwrap_or_default();
+                        let shown = format!("{label_prefix}{}", edit.input);
+                        let cols = (ctrl_w.saturating_sub(8 * s) / char_w).max(4) as usize;
+                        let ty = ctrl_y + ctrl_h.saturating_sub(7 * s) / 2;
+                        hud::draw_text_argb(panel, &shown, ctrl_x + 4 * s, ty, s, cols, pal.ivory);
+                        let caret_col = (label_prefix.len() + edit.cursor).min(cols);
+                        let caret_x = ctrl_x + 4 * s + caret_col as u32 * char_w;
+                        if caret_x + 2 * s < ctrl_x + ctrl_w {
+                            hud::fill_rect_argb(
+                                panel,
+                                caret_x,
+                                ctrl_y + 2 * s,
+                                2 * s,
+                                ctrl_h.saturating_sub(4 * s).max(7 * s),
+                                pal.accent,
+                            );
+                        }
+                        self.layout.hits.push((edit_rect, HitTarget::ParamEditBox));
+                    } else {
+                        match val {
+                            Value::Bool(b) => {
+                                let pill_w = 54 * s;
+                                let rect = Rect {
+                                    x: ox + ctrl_x,
+                                    y: oy + ctrl_y,
+                                    w: pill_w.min(ctrl_w),
+                                    h: ctrl_h,
+                                };
+                                let hovered =
+                                    self.hover_pos.is_some_and(|(hx, hy)| rect.contains(hx, hy));
+                                let sw_w = 20 * s;
+                                let sw_h = 10 * s;
+                                let sw_y = ctrl_y + ctrl_h.saturating_sub(sw_h) / 2;
+                                let track_col = if *b {
+                                    crate::theme::scale_alpha(
+                                        pal.ok,
+                                        if hovered { 2 } else { 1 },
+                                        3,
+                                    )
+                                } else {
+                                    crate::theme::scale_alpha_f32(
+                                        pal.track_bg,
+                                        self.mist_alpha(
+                                            if hovered { 0.34 } else { 0.20 },
+                                            if hovered { 0.66 } else { 0.50 },
+                                        ),
+                                    )
+                                };
+                                blend_rect_argb(panel, ctrl_x, sw_y, sw_w, sw_h, track_col);
+                                draw_tapered_h(
+                                    panel,
+                                    ctrl_x,
+                                    sw_y + sw_h.saturating_sub(s),
+                                    sw_w,
+                                    s,
+                                    if *b {
+                                        crate::theme::scale_alpha(pal.ok, 3, 4)
+                                    } else if hovered {
+                                        crate::theme::scale_alpha(pal.accent, 1, 2)
+                                    } else {
+                                        0x26FF_FFFF
+                                    },
+                                );
+                                let knob = 6 * s;
+                                let kx = if *b {
+                                    ctrl_x + sw_w.saturating_sub(knob + 2 * s)
+                                } else {
+                                    ctrl_x + 2 * s
+                                };
+                                let knob_col = if *b {
+                                    pal.ok
+                                } else if hovered {
+                                    pal.ivory
+                                } else {
+                                    pal.muted
+                                };
+                                blend_rect_argb(panel, kx, sw_y + 2 * s, knob, knob, knob_col);
+
+                                let ink = if *b {
+                                    pal.ok
+                                } else if hovered {
+                                    pal.ivory
+                                } else {
+                                    pal.muted
+                                };
+                                let lbl = if *b { "true" } else { "false" };
+                                let ty = ctrl_y + ctrl_h.saturating_sub(7 * s) / 2;
+                                hud::draw_text_argb(
+                                    panel,
+                                    lbl,
+                                    ctrl_x + sw_w + 5 * s,
+                                    ty,
+                                    s,
+                                    5,
+                                    ink,
+                                );
+                                if can_edit {
+                                    let target = match node_opt {
+                                        Some(nid) => HitTarget::NodeParamToggleBool {
+                                            node: nid.to_owned(),
+                                            name: name.to_owned(),
+                                        },
+                                        None => HitTarget::ParamToggleBool(name.to_owned()),
+                                    };
+                                    self.layout.hits.push((rect, target));
+                                }
+                            }
+                            Value::Float(f) => {
+                                self.render_float_capsule(
+                                    panel,
+                                    ox,
+                                    oy,
+                                    ctrl_x,
+                                    ctrl_y,
+                                    ctrl_w,
+                                    ctrl_h,
+                                    node_opt,
+                                    name,
+                                    format_float(*f),
+                                    scalar_fill_ratio(*f as f64, default_val, ui_meta_opt),
+                                    is_ai_flash,
+                                    is_overridden,
+                                    row_hovered,
+                                    can_edit,
+                                    s,
+                                );
+                            }
+                            Value::Double(d) => {
+                                self.render_float_capsule(
+                                    panel,
+                                    ox,
+                                    oy,
+                                    ctrl_x,
+                                    ctrl_y,
+                                    ctrl_w,
+                                    ctrl_h,
+                                    node_opt,
+                                    name,
+                                    format_float(*d as f32),
+                                    scalar_fill_ratio(*d, default_val, ui_meta_opt),
+                                    is_ai_flash,
+                                    is_overridden,
+                                    row_hovered,
+                                    can_edit,
+                                    s,
+                                );
+                            }
+                            Value::Int(i) => {
+                                self.render_int_stepper(
+                                    panel,
+                                    ox,
+                                    oy,
+                                    ctrl_x,
+                                    ctrl_y,
+                                    ctrl_w,
+                                    ctrl_h,
+                                    node_opt,
+                                    name,
+                                    *i,
+                                    ui_meta,
+                                    is_ai_flash,
+                                    is_overridden,
+                                    row_hovered,
+                                    can_edit,
+                                    s,
+                                );
+                            }
+                            Value::Vec2(v) => {
+                                self.render_vec_chips(
+                                    panel,
+                                    ox,
+                                    oy,
+                                    ctrl_x,
+                                    ctrl_y,
+                                    ctrl_w,
+                                    ctrl_h,
+                                    node_opt,
+                                    name,
+                                    &v.iter().map(|x| format_float(*x)).collect::<Vec<_>>(),
+                                    is_ai_flash,
+                                    can_edit,
+                                    s,
+                                );
+                            }
+                            Value::Vec3(v) => {
+                                self.render_vec_chips(
+                                    panel,
+                                    ox,
+                                    oy,
+                                    ctrl_x,
+                                    ctrl_y,
+                                    ctrl_w,
+                                    ctrl_h,
+                                    node_opt,
+                                    name,
+                                    &v.iter().map(|x| format_float(*x)).collect::<Vec<_>>(),
+                                    is_ai_flash,
+                                    can_edit,
+                                    s,
+                                );
+                            }
+                            Value::Vec4(v) => {
+                                self.render_vec_chips(
+                                    panel,
+                                    ox,
+                                    oy,
+                                    ctrl_x,
+                                    ctrl_y,
+                                    ctrl_w,
+                                    ctrl_h,
+                                    node_opt,
+                                    name,
+                                    &v.iter().map(|x| format_float(*x)).collect::<Vec<_>>(),
+                                    is_ai_flash,
+                                    can_edit,
+                                    s,
+                                );
+                            }
+                            Value::IVec2(v) => {
+                                self.render_vec_chips(
+                                    panel,
+                                    ox,
+                                    oy,
+                                    ctrl_x,
+                                    ctrl_y,
+                                    ctrl_w,
+                                    ctrl_h,
+                                    node_opt,
+                                    name,
+                                    &v.iter().map(|x| x.to_string()).collect::<Vec<_>>(),
+                                    is_ai_flash,
+                                    can_edit,
+                                    s,
+                                );
+                            }
+                            Value::IVec3(v) => {
+                                self.render_vec_chips(
+                                    panel,
+                                    ox,
+                                    oy,
+                                    ctrl_x,
+                                    ctrl_y,
+                                    ctrl_w,
+                                    ctrl_h,
+                                    node_opt,
+                                    name,
+                                    &v.iter().map(|x| x.to_string()).collect::<Vec<_>>(),
+                                    is_ai_flash,
+                                    can_edit,
+                                    s,
+                                );
+                            }
+                            Value::IVec4(v) => {
+                                self.render_vec_chips(
+                                    panel,
+                                    ox,
+                                    oy,
+                                    ctrl_x,
+                                    ctrl_y,
+                                    ctrl_w,
+                                    ctrl_h,
+                                    node_opt,
+                                    name,
+                                    &v.iter().map(|x| x.to_string()).collect::<Vec<_>>(),
+                                    is_ai_flash,
+                                    can_edit,
+                                    s,
+                                );
+                            }
+                            other => {
+                                let shown = format!("{other}");
+                                let cols = (ctrl_w / char_w).max(6) as usize;
+                                let ty = ctrl_y + ctrl_h.saturating_sub(7 * s) / 2;
+                                hud::draw_text_argb(panel, &shown, ctrl_x, ty, s, cols, pal.text);
+                            }
                         }
                     }
-                    Value::Float(f) => {
-                        self.render_scalar_scrub(
-                            panel,
-                            ox,
-                            oy,
-                            name_x,
-                            ctrl_y,
-                            ctrl_w,
-                            ctrl_h,
-                            node_opt,
-                            name,
-                            scalar_fill_ratio(*f as f64, default_val),
-                            is_ai_flash,
-                            is_overridden,
-                            row_hovered,
-                            can_edit,
-                            scalar_val_rect,
-                            s,
-                        );
-                    }
-                    Value::Double(d) => {
-                        self.render_scalar_scrub(
-                            panel,
-                            ox,
-                            oy,
-                            name_x,
-                            ctrl_y,
-                            ctrl_w,
-                            ctrl_h,
-                            node_opt,
-                            name,
-                            scalar_fill_ratio(*d, default_val),
-                            is_ai_flash,
-                            is_overridden,
-                            row_hovered,
-                            can_edit,
-                            scalar_val_rect,
-                            s,
-                        );
-                    }
-                    Value::Int(i) => {
-                        self.render_scalar_scrub(
-                            panel,
-                            ox,
-                            oy,
-                            name_x,
-                            ctrl_y,
-                            ctrl_w,
-                            ctrl_h,
-                            node_opt,
-                            name,
-                            scalar_fill_ratio(*i as f64, default_val),
-                            is_ai_flash,
-                            is_overridden,
-                            row_hovered,
-                            can_edit,
-                            scalar_val_rect,
-                            s,
-                        );
-                    }
-                    Value::Vec2(v) => {
-                        self.render_vec_chips(
-                            panel,
-                            ox,
-                            oy,
-                            name_x,
-                            ctrl_y,
-                            ctrl_w,
-                            ctrl_h,
-                            node_opt,
-                            name,
-                            &v.iter().map(|x| format_float(*x)).collect::<Vec<_>>(),
-                            is_ai_flash,
-                            can_edit,
-                            s,
-                        );
-                    }
-                    Value::Vec3(v) => {
-                        self.render_vec_chips(
-                            panel,
-                            ox,
-                            oy,
-                            name_x,
-                            ctrl_y,
-                            ctrl_w,
-                            ctrl_h,
-                            node_opt,
-                            name,
-                            &v.iter().map(|x| format_float(*x)).collect::<Vec<_>>(),
-                            is_ai_flash,
-                            can_edit,
-                            s,
-                        );
-                    }
-                    Value::Vec4(v) => {
-                        self.render_vec_chips(
-                            panel,
-                            ox,
-                            oy,
-                            name_x,
-                            ctrl_y,
-                            ctrl_w,
-                            ctrl_h,
-                            node_opt,
-                            name,
-                            &v.iter().map(|x| format_float(*x)).collect::<Vec<_>>(),
-                            is_ai_flash,
-                            can_edit,
-                            s,
-                        );
-                    }
-                    Value::IVec2(v) => {
-                        self.render_vec_chips(
-                            panel,
-                            ox,
-                            oy,
-                            name_x,
-                            ctrl_y,
-                            ctrl_w,
-                            ctrl_h,
-                            node_opt,
-                            name,
-                            &v.iter().map(|x| x.to_string()).collect::<Vec<_>>(),
-                            is_ai_flash,
-                            can_edit,
-                            s,
-                        );
-                    }
-                    Value::IVec3(v) => {
-                        self.render_vec_chips(
-                            panel,
-                            ox,
-                            oy,
-                            name_x,
-                            ctrl_y,
-                            ctrl_w,
-                            ctrl_h,
-                            node_opt,
-                            name,
-                            &v.iter().map(|x| x.to_string()).collect::<Vec<_>>(),
-                            is_ai_flash,
-                            can_edit,
-                            s,
-                        );
-                    }
-                    Value::IVec4(v) => {
-                        self.render_vec_chips(
-                            panel,
-                            ox,
-                            oy,
-                            name_x,
-                            ctrl_y,
-                            ctrl_w,
-                            ctrl_h,
-                            node_opt,
-                            name,
-                            &v.iter().map(|x| x.to_string()).collect::<Vec<_>>(),
-                            is_ai_flash,
-                            can_edit,
-                            s,
-                        );
-                    }
-                    other => {
-                        let shown = format!("{other}");
-                        let cols = (ctrl_w / char_w).max(6) as usize;
-                        hud::draw_text_argb(panel, &shown, name_x, ctrl_y + s, s, cols, pal.text);
-                    }
+                    y += row_h;
                 }
             }
-            y += row_h;
         }
 
         // Compact node law / wiring summary lines below the bound param sliders.
@@ -1918,8 +2063,60 @@ impl Inspector {
         }
     }
 
+    fn ensure_scene_param_ui_meta(
+        &mut self,
+        session: &Session,
+    ) -> Arc<std::collections::HashMap<String, entelechy_session::ParamUiMeta>> {
+        let graph_ptr = session
+            .graph()
+            .map_or(0, |g| std::ptr::from_ref(g) as usize);
+        let runtime_rev = session.runtime().revision();
+        if let Some((gp, rev, ref cached)) = self.scene_param_ui_cache
+            && gp == graph_ptr
+            && rev == runtime_rev
+        {
+            return Arc::clone(cached);
+        }
+        let mut map = std::collections::HashMap::new();
+        if let Some(graph) = session.graph() {
+            let mut kernel_cache: std::collections::HashMap<
+                &entelechy_kernel::KernelId,
+                entelechy_session::KernelUiMeta,
+            > = std::collections::HashMap::new();
+            for node in &graph.nodes {
+                let has_graph_param = node
+                    .params
+                    .values()
+                    .any(|v| matches!(v, entelechy_graph::ParamValue::Graph(_)));
+                if !has_graph_param {
+                    continue;
+                }
+                let kui = kernel_cache
+                    .entry(&node.kernel)
+                    .or_insert_with(|| session.kernel_ui_meta(&node.kernel));
+                if kui.params.is_empty() {
+                    continue;
+                }
+                for (kname, pval) in &node.params {
+                    if let entelechy_graph::ParamValue::Graph(gname) = pval
+                        && let Some(pmeta) = kui.params.get(kname)
+                    {
+                        map.entry(gname.clone()).or_insert_with(|| pmeta.clone());
+                    }
+                }
+            }
+        }
+        let arc = Arc::new(map);
+        self.scene_param_ui_cache = Some((graph_ptr, runtime_rev, Arc::clone(&arc)));
+        arc
+    }
+
+    /// Renders a single-line luminous glass capsule for continuous `Float` / `Double`
+    /// parameters: subtle translucent trough, whisper-soft proportion glow, crisp
+    /// `2*s` bottom progress filament + jewel tip, and right-aligned tabular readout
+    /// cleanly separated above the filament.
     #[allow(clippy::too_many_arguments)]
-    fn render_scalar_scrub(
+    fn render_float_capsule(
         &mut self,
         panel: &mut hud::Panel,
         ox: u32,
@@ -1930,15 +2127,17 @@ impl Inspector {
         h: u32,
         node: Option<&str>,
         name: &str,
+        value_text: String,
         ratio: f32,
         ai_flash: bool,
         overridden: bool,
         row_hovered: bool,
         can_edit: bool,
-        val_hit_rect: Option<Rect>,
         s: u32,
     ) {
         let pal = self.theme.palette();
+        let (cell_w, _) = hud::glyph_cell();
+        let char_w = cell_w * s;
         let rect = Rect {
             x: ox + x,
             y: oy + y,
@@ -1949,25 +2148,20 @@ impl Inspector {
             .scrub
             .as_ref()
             .is_some_and(|d| d.node.as_deref() == node && d.name == name && d.component.is_none());
-        let track_hovered = active
-            || self.hover_pos.is_some_and(|(hx, hy)| {
-                rect.contains(hx, hy) || val_hit_rect.is_some_and(|vr| vr.contains(hx, hy))
-            });
-        let hot = track_hovered && can_edit;
+        let hovered = active || self.hover_pos.is_some_and(|(hx, hy)| rect.contains(hx, hy));
+        let hot = hovered && can_edit;
 
-        // Luminous hairline rail matching the top header opacity slider —
-        // zero opaque rectangular track brick and zero alpha overwrite bugs.
-        let rail_h = if hot || active { 3 * s } else { 2 * s };
-        let track_y = y + h.saturating_sub(rail_h) / 2;
-        let rail_col = if hot || active {
-            0x4AFF_FFFF
-        } else if row_hovered {
-            0x38FF_FFFF
+        // 1. Subtle glass trough scaled with `glass_opacity` (never an opaque brick).
+        let trough_col = if active {
+            crate::theme::scale_alpha_f32(pal.row_sel_bg, self.mist_alpha(0.34, 0.68))
+        } else if hot {
+            crate::theme::scale_alpha_f32(pal.row_hover_bg, self.mist_alpha(0.24, 0.52))
         } else {
-            0x28FF_FFFF
+            crate::theme::scale_alpha_f32(pal.track_bg, self.mist_alpha(0.14, 0.40))
         };
-        draw_tapered_h(panel, x, track_y, w, rail_h, rail_col);
+        blend_rect_argb(panel, x, y, w, h, trough_col);
 
+        // 2. Soft proportion wash + crisp `2*s` luminous bottom filament + tip jewel.
         let fill_w = ((w as f32) * ratio.clamp(0.0, 1.0)).round() as u32;
         let filament_col = if ai_flash {
             pal.track_fill_ai
@@ -1978,48 +2172,88 @@ impl Inspector {
         } else {
             crate::theme::scale_alpha(pal.track_fill, 4, 5)
         };
-        if fill_w > 0 {
-            if active || hot || ai_flash {
-                blend_rect_argb(
-                    panel,
-                    x,
-                    track_y.saturating_sub(s),
-                    fill_w,
-                    rail_h + 2 * s,
-                    crate::theme::scale_alpha_f32(filament_col, if active { 0.24 } else { 0.16 }),
-                );
-            }
-            blend_rect_argb(panel, x, track_y, fill_w, rail_h, filament_col);
+        let fil_h = 2 * s;
+        let wash_h = h.saturating_sub(fil_h);
+        if fill_w > 0 && wash_h > 0 {
+            let wash_a = if active {
+                0.24
+            } else if hot || ai_flash {
+                0.16
+            } else if overridden {
+                0.13
+            } else {
+                0.09
+            };
+            blend_rect_argb(
+                panel,
+                x,
+                y,
+                fill_w,
+                wash_h,
+                crate::theme::scale_alpha_f32(filament_col, wash_a),
+            );
         }
-
-        // Tactile luminous vertical pip parked cleanly on the rail.
+        draw_tapered_h(
+            panel,
+            x,
+            y + h.saturating_sub(s),
+            w,
+            s,
+            if active || hot {
+                0x3EFF_FFFF
+            } else {
+                0x1EFF_FFFF
+            },
+        );
+        if fill_w > 0 {
+            blend_rect_argb(
+                panel,
+                x,
+                y + h.saturating_sub(fil_h),
+                fill_w,
+                fil_h,
+                filament_col,
+            );
+        }
         let pip_w = 2 * s;
         let pip_h = if active {
-            8 * s
-        } else if hot {
-            7 * s
-        } else if row_hovered {
             6 * s
-        } else {
+        } else if hot {
             5 * s
+        } else {
+            4 * s
         };
         let pip_x = x + fill_w
             .saturating_sub(pip_w / 2)
             .min(w.saturating_sub(pip_w));
-        let pip_y = y + h.saturating_sub(pip_h) / 2;
+        let pip_y = y + h.saturating_sub(pip_h);
         let pip_col = if ai_flash {
             pal.track_fill_ai
         } else if active || hot {
             pal.ivory
-        } else if overridden || row_hovered {
+        } else if overridden {
             pal.accent
         } else {
             crate::theme::scale_alpha(pal.ivory, 3, 4)
         };
         blend_rect_argb(panel, pip_x, pip_y, pip_w, pip_h, pip_col);
 
+        // 3. Crisp right-aligned tabular numeric readout cleanly above the bottom filament.
+        let max_cols = (w.saturating_sub(8 * s) / char_w).max(2) as usize;
+        let shown_len = value_text.chars().count().min(max_cols) as u32;
+        let vx = x + w.saturating_sub(shown_len * char_w + 5 * s).max(3 * s);
+        let vy = y + wash_h.saturating_sub(7 * s) / 2;
+        let val_ink = if ai_flash {
+            pal.ok
+        } else if active || overridden {
+            pal.accent
+        } else {
+            pal.ivory
+        };
+        hud::draw_text_argb(panel, &value_text, vx, vy, s, max_cols, val_ink);
+
         if can_edit {
-            let make_target = || match node {
+            let target = match node {
                 Some(nid) => HitTarget::NodeParamScrub {
                     node: nid.to_owned(),
                     name: name.to_owned(),
@@ -2030,10 +2264,248 @@ impl Inspector {
                     component: None,
                 },
             };
-            self.layout.hits.push((rect, make_target()));
-            if let Some(vr) = val_hit_rect {
-                self.layout.hits.push((vr, make_target()));
+            self.layout.hits.push((rect, target));
+        }
+    }
+
+    /// Renders a precision `[ − |  value  | + ]` tactile stepper + scrub capsule
+    /// for discrete `Int` parameters (honoring `@range(min, max, step)` and
+    /// `enum` variant names when available).
+    #[allow(clippy::too_many_arguments)]
+    fn render_int_stepper(
+        &mut self,
+        panel: &mut hud::Panel,
+        ox: u32,
+        oy: u32,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        node: Option<&str>,
+        name: &str,
+        value: i32,
+        ui_meta: &entelechy_session::ParamUiMeta,
+        ai_flash: bool,
+        overridden: bool,
+        row_hovered: bool,
+        can_edit: bool,
+        s: u32,
+    ) {
+        let pal = self.theme.palette();
+        let (cell_w, _) = hud::glyph_cell();
+        let char_w = cell_w * s;
+        let min_i = ui_meta.min.map(|v| v.round() as i32);
+        let max_i = ui_meta.max.map(|v| v.round() as i32);
+        let step_i = ui_meta.step.map(|v| (v.round() as i32).max(1)).unwrap_or(1);
+
+        let show_caps = can_edit && w >= 54 * s;
+        let step_w = if show_caps { (15 * s).min(w / 4) } else { 0 };
+        let seam = if show_caps { s } else { 0 };
+        let mid_x = x + step_w + seam;
+        let mid_w = w.saturating_sub((step_w + seam) * 2).max(20 * s);
+
+        let mid_rect = Rect {
+            x: ox + mid_x,
+            y: oy + y,
+            w: mid_w,
+            h,
+        };
+        let dec_rect = Rect {
+            x: ox + x,
+            y: oy + y,
+            w: step_w,
+            h,
+        };
+        let inc_x = mid_x + mid_w + seam;
+        let inc_rect = Rect {
+            x: ox + inc_x,
+            y: oy + y,
+            w: step_w,
+            h,
+        };
+
+        let active = self
+            .scrub
+            .as_ref()
+            .is_some_and(|d| d.node.as_deref() == node && d.name == name && d.component.is_none());
+        let mid_hov = active
+            || self
+                .hover_pos
+                .is_some_and(|(hx, hy)| mid_rect.contains(hx, hy));
+        let dec_hov = show_caps
+            && self
+                .hover_pos
+                .is_some_and(|(hx, hy)| dec_rect.contains(hx, hy));
+        let inc_hov = show_caps
+            && self
+                .hover_pos
+                .is_some_and(|(hx, hy)| inc_rect.contains(hx, hy));
+
+        let mid_bg = if active {
+            crate::theme::scale_alpha_f32(pal.row_sel_bg, self.mist_alpha(0.36, 0.70))
+        } else if mid_hov && can_edit {
+            crate::theme::scale_alpha_f32(pal.row_hover_bg, self.mist_alpha(0.24, 0.52))
+        } else {
+            crate::theme::scale_alpha_f32(pal.track_bg, self.mist_alpha(0.14, 0.40))
+        };
+        blend_rect_argb(panel, mid_x, y, mid_w, h, mid_bg);
+
+        let bottom_col = if ai_flash {
+            pal.ok
+        } else if active || (mid_hov && can_edit) {
+            pal.accent
+        } else if overridden {
+            crate::theme::scale_alpha(pal.accent, 3, 5)
+        } else if row_hovered {
+            0x30FF_FFFF
+        } else {
+            0x1EFF_FFFF
+        };
+        draw_tapered_h(panel, mid_x, y + h.saturating_sub(s), mid_w, s, bottom_col);
+
+        let enum_lbl = ui_meta
+            .enum_variants
+            .iter()
+            .find(|(_, v)| *v == value)
+            .map(|(n, _)| n.as_str());
+        let num_str = format!("{value}");
+        let display_txt = if let Some(elbl) = enum_lbl {
+            let full = format!("{value} · {elbl}");
+            if (full.chars().count() as u32) * char_w + 6 * s <= mid_w {
+                full
+            } else {
+                num_str
             }
+        } else {
+            num_str
+        };
+        let max_cols = (mid_w.saturating_sub(4 * s) / char_w).max(1) as usize;
+        let shown_len = display_txt.chars().count().min(max_cols) as u32;
+        let tx = mid_x + mid_w.saturating_sub(shown_len * char_w) / 2;
+        let ty = y + h.saturating_sub(7 * s) / 2;
+        let val_ink = if ai_flash {
+            pal.ok
+        } else if active || overridden {
+            pal.accent
+        } else {
+            pal.ivory
+        };
+        hud::draw_text_argb(panel, &display_txt, tx, ty, s, max_cols, val_ink);
+
+        if can_edit {
+            let scrub_target = match node {
+                Some(nid) => HitTarget::NodeParamScrub {
+                    node: nid.to_owned(),
+                    name: name.to_owned(),
+                    component: None,
+                },
+                None => HitTarget::ParamScrub {
+                    name: name.to_owned(),
+                    component: None,
+                },
+            };
+            self.layout.hits.push((mid_rect, scrub_target));
+        }
+
+        if show_caps {
+            let cap_rest = crate::theme::scale_alpha_f32(pal.track_bg, self.mist_alpha(0.10, 0.34));
+            let cap_hot =
+                crate::theme::scale_alpha_f32(pal.btn_hover_bg, self.mist_alpha(0.34, 0.70));
+
+            let at_min = min_i.is_some_and(|lo| value <= lo);
+            blend_rect_argb(
+                panel,
+                x,
+                y,
+                step_w,
+                h,
+                if dec_hov && !at_min {
+                    cap_hot
+                } else {
+                    cap_rest
+                },
+            );
+            if dec_hov && !at_min {
+                draw_tapered_h(panel, x, y + h.saturating_sub(s), step_w, s, pal.accent);
+            }
+            let minus_ink = if at_min {
+                crate::theme::scale_alpha(pal.muted, 1, 2)
+            } else if dec_hov {
+                pal.ivory
+            } else if row_hovered {
+                pal.text
+            } else {
+                pal.muted
+            };
+            let mx = x + step_w.saturating_sub(5 * s) / 2;
+            let my = y + h.saturating_sub(s) / 2;
+            blend_rect_argb(panel, mx, my, 5 * s, s, minus_ink);
+
+            let at_max = max_i.is_some_and(|hi| value >= hi);
+            blend_rect_argb(
+                panel,
+                inc_x,
+                y,
+                step_w,
+                h,
+                if inc_hov && !at_max {
+                    cap_hot
+                } else {
+                    cap_rest
+                },
+            );
+            if inc_hov && !at_max {
+                draw_tapered_h(panel, inc_x, y + h.saturating_sub(s), step_w, s, pal.accent);
+            }
+            let plus_ink = if at_max {
+                crate::theme::scale_alpha(pal.muted, 1, 2)
+            } else if inc_hov {
+                pal.ivory
+            } else if row_hovered {
+                pal.text
+            } else {
+                pal.muted
+            };
+            let px = inc_x + step_w.saturating_sub(5 * s) / 2;
+            let py_h = y + h.saturating_sub(s) / 2;
+            let py_v = y + h.saturating_sub(5 * s) / 2;
+            blend_rect_argb(panel, px, py_h, 5 * s, s, plus_ink);
+            blend_rect_argb(panel, px + 2 * s, py_v, s, 5 * s, plus_ink);
+
+            let (dec_hit, inc_hit) = match node {
+                Some(nid) => (
+                    HitTarget::NodeParamStepInt {
+                        node: nid.to_owned(),
+                        name: name.to_owned(),
+                        delta: -step_i,
+                        min: min_i,
+                        max: max_i,
+                    },
+                    HitTarget::NodeParamStepInt {
+                        node: nid.to_owned(),
+                        name: name.to_owned(),
+                        delta: step_i,
+                        min: min_i,
+                        max: max_i,
+                    },
+                ),
+                None => (
+                    HitTarget::ParamStepInt {
+                        name: name.to_owned(),
+                        delta: -step_i,
+                        min: min_i,
+                        max: max_i,
+                    },
+                    HitTarget::ParamStepInt {
+                        name: name.to_owned(),
+                        delta: step_i,
+                        min: min_i,
+                        max: max_i,
+                    },
+                ),
+            };
+            self.layout.hits.push((dec_rect, dec_hit));
+            self.layout.hits.push((inc_rect, inc_hit));
         }
     }
 
@@ -2057,7 +2529,7 @@ impl Inspector {
         const AXIS_COLS: [u32; 4] = [0xFFE0_7A88, 0xFF6C_D8A4, 0xFF70_B4F4, 0xFFC6_8CF4];
         let pal = self.theme.palette();
         let count = values.len().max(1) as u32;
-        let gap = 3 * s;
+        let gap = 2 * s;
         let chip_w = w.saturating_sub(gap * (count - 1)) / count;
         let (cell_w, _) = hud::glyph_cell();
         let char_w = cell_w * s;
@@ -2076,49 +2548,48 @@ impl Inspector {
             let axis_col = AXIS_COLS[idx.min(3)];
 
             let chip_bg = if active {
-                Some(crate::theme::scale_alpha_f32(
-                    pal.row_sel_bg,
-                    self.mist_alpha(0.38, 0.72),
-                ))
+                crate::theme::scale_alpha_f32(pal.row_sel_bg, self.mist_alpha(0.36, 0.70))
             } else if hovered && can_edit {
-                Some(crate::theme::scale_alpha_f32(
-                    pal.row_hover_bg,
-                    self.mist_alpha(0.28, 0.56),
-                ))
+                crate::theme::scale_alpha_f32(pal.row_hover_bg, self.mist_alpha(0.24, 0.52))
             } else {
-                let rest_a = self.mist_alpha(0.08, 0.30);
-                (rest_a > 0.02).then(|| crate::theme::scale_alpha_f32(pal.track_bg, rest_a))
+                crate::theme::scale_alpha_f32(pal.track_bg, self.mist_alpha(0.14, 0.40))
             };
-            if let Some(fill) = chip_bg {
-                blend_rect_argb(panel, cx, y, chip_w, h, fill);
-            }
-            let glow = if active {
-                pal.accent
-            } else if ai_flash {
-                pal.ok
-            } else if hovered && can_edit {
-                crate::theme::scale_alpha(pal.accent, 3, 4)
-            } else {
-                crate::theme::scale_alpha(axis_col, 2, 5)
-            };
-            draw_tapered_h(panel, cx, y + h.saturating_sub(s), chip_w, s, glow);
+            blend_rect_argb(panel, cx, y, chip_w, h, chip_bg);
 
-            let prefix = format!("{}:", component_label(idx));
-            let ty = y + s;
-            let val_ink = if active { pal.accent } else { pal.ivory };
-            if chip_w >= 4 * char_w + 4 * s {
-                hud::draw_text_argb(panel, &prefix, cx + 2 * s, ty, s, 2, axis_col);
-                let vx = cx + 2 * s + 2 * char_w;
-                let vcols = (cx + chip_w)
-                    .saturating_sub(vx + 2 * s)
-                    .checked_div(char_w)
-                    .unwrap_or(1)
-                    .max(1) as usize;
-                hud::draw_text_argb(panel, val_str, vx, ty, s, vcols, val_ink);
+            // Crisp 2*s left axis color accent bar (Blender/Houdini RGB/XYZ tactile feel).
+            let bar_col = if active || (hovered && can_edit) {
+                axis_col
             } else {
-                let label = format!("{prefix}{val_str}");
-                let cols = (chip_w.saturating_sub(4 * s) / char_w).max(3) as usize;
-                hud::draw_text_argb(panel, &label, cx + 2 * s, ty, s, cols, val_ink);
+                crate::theme::scale_alpha(axis_col, 3, 4)
+            };
+            blend_rect_argb(panel, cx, y + s, 2 * s, h.saturating_sub(2 * s), bar_col);
+            if active || ai_flash || (hovered && can_edit) {
+                let glow = if active {
+                    pal.accent
+                } else if ai_flash {
+                    pal.ok
+                } else {
+                    axis_col
+                };
+                draw_tapered_h(panel, cx, y + h.saturating_sub(s), chip_w, s, glow);
+            }
+
+            let ax_txt = component_label(idx).to_string();
+            let ty = y + h.saturating_sub(7 * s) / 2;
+            let val_ink = if active { pal.accent } else { pal.ivory };
+            if chip_w >= 4 * char_w + 6 * s {
+                hud::draw_text_argb(panel, &ax_txt, cx + 4 * s, ty, s, 1, axis_col);
+                let val_left = cx + 4 * s + char_w + 2 * s;
+                let max_vcols =
+                    ((cx + chip_w).saturating_sub(val_left + 3 * s) / char_w).max(1) as usize;
+                let shown_len = val_str.chars().count().min(max_vcols) as u32;
+                let vx = (cx + chip_w)
+                    .saturating_sub(shown_len * char_w + 3 * s)
+                    .max(val_left);
+                hud::draw_text_argb(panel, val_str, vx, ty, s, max_vcols, val_ink);
+            } else {
+                let cols = (chip_w.saturating_sub(5 * s) / char_w).max(2) as usize;
+                hud::draw_text_argb(panel, val_str, cx + 4 * s, ty, s, cols, val_ink);
             }
             if can_edit {
                 let target = match node {
@@ -2797,4 +3268,14 @@ fn format_compiled_ir_law(session: &Session, version: &entelechy_kernel::KernelV
     }
     out.push_str(")\n}\n");
     out
+}
+
+/// Splits a snake_case parameter name into `(prefix, suffix)` for automatic
+/// contiguous prefix grouping (`start_pose` -> `("start", "pose")`).
+fn split_param_prefix(name: &str) -> Option<(&str, &str)> {
+    let idx = name.find('_')?;
+    if idx < 2 || idx + 1 >= name.len() {
+        return None;
+    }
+    Some((&name[..idx], &name[idx + 1..]))
 }

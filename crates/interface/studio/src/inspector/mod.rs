@@ -56,6 +56,9 @@ const PEN_SWATCH_RGB: [u32; 4] = [0x00FF_4B5C, 0x00FF_B000, 0x0038_D8FF, 0x003F_
 pub(crate) const DEFAULT_GLASS_OPACITY: f32 = 0.20;
 pub(super) const MIN_GLASS_OPACITY: f32 = 0.0;
 
+pub(super) type SceneParamUiMap =
+    Arc<std::collections::HashMap<String, entelechy_session::ParamUiMeta>>;
+
 /// Interactive collapsible, draggable, and multi-dockable Studio Inspector
 /// owned by `WindowRunner`.
 #[derive(Debug)]
@@ -106,6 +109,7 @@ pub struct Inspector {
     param_scroll: usize,
     kernel_scroll: usize,
     kernel_view_cache: Option<Arc<KernelViewCache>>,
+    scene_param_ui_cache: Option<(usize, u64, SceneParamUiMap)>,
     scrub: Option<ScrubDrag>,
     param_edit: Option<ParamInlineEdit>,
     param_ai_touch: BTreeMap<String, Moment>,
@@ -224,6 +228,7 @@ impl Default for Inspector {
             param_scroll: 0,
             kernel_scroll: 0,
             kernel_view_cache: None,
+            scene_param_ui_cache: None,
             scrub: None,
             param_edit: None,
             param_ai_touch: BTreeMap::new(),
@@ -1248,6 +1253,7 @@ impl Inspector {
         self.param_scroll = 0;
         self.kernel_scroll = 0;
         self.kernel_view_cache = None;
+        self.scene_param_ui_cache = None;
         self.selected_capsule_item = None;
         self.capsule_universe = None;
         self.capsule_tree_scroll = 0;
