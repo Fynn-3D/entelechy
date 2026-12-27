@@ -2343,7 +2343,7 @@ impl GraphCanvas {
             return None;
         }
         let s = self.static_cache.scale.max(1) as f32;
-        let eff = (self.zoom * s).max(0.05);
+        let eff = (self.zoom * s).max(super::MIN_EFF_SCALE);
         let cx = vw as f32 * 0.5 + (item.x + item.w * 0.5 - self.cam_x) * eff;
         let cy = vh as f32 * 0.5 + (item.y + item.h * 0.5 - self.cam_y) * eff;
         let max_r = (24.0 * s).max((item.h * eff) * 0.65);

@@ -2073,3 +2073,106 @@ output picture <- bg.result;
             .contains("prev <~ paint.strokes from bg.result;")
     );
 }
+
+#[test]
+fn fit_frames_every_node_of_dense_graph_across_all_four_modes_in_short_drawer() {
+    use entelechy_session::Store;
+    let mem = Arc::new(entelechy_session::Memory::default());
+    let root = PathBuf::from("/virtual/dense_fit/scene.esn");
+    let mut src = String::from(
+        "kernel fit.seed@1 {\n\
+           requires { field.write; }\n\
+           output out: Image;\n\
+           compute { return vec4(0.2, 0.3, 0.4, 1.0); }\n\
+         }\n\
+         kernel fit.step@1 {\n\
+           requires { field.read; field.write; }\n\
+           input src: Image;\n\
+           output out: Image;\n\
+           compute { return sample(src); }\n\
+         }\n\
+         node n0: fit.seed@1 { domain = vec2(4, 4); }\n",
+    );
+    // 64 chained nodes spanning a huge world bounding box across 64 topological ranks.
+    for i in 1..64 {
+        let prev = i - 1;
+        src.push_str(&format!(
+            "node n{i}: fit.step@1 {{ domain = vec2(4, 4); src <- n{prev}.out; }}\n"
+        ));
+    }
+    src.push_str("output main <- n63.out;\n");
+    mem.write(&root, src.as_bytes()).unwrap();
+
+    let runtime = Session::runtime_for("cpu", Default::default()).unwrap();
+    let mut session = Session::open_in(mem, &root, None, runtime);
+    let events = session.sync();
+    assert!(session.graph().is_some(), "dense scene failed: {events:?}");
+
+    let mut canvas = GraphCanvas::default();
+    let mut panel = hud::Panel::default();
+    for s in [1u32, 2u32] {
+        let (vw, vh) = (560u32 * s, 170u32 * s);
+        hud::reset_panel(&mut panel, vw, vh, 0xFF00_0000, false, None);
+
+        for mode in [
+            GraphLayoutMode::Nebula,
+            GraphLayoutMode::Ring,
+            GraphLayoutMode::Flow,
+            GraphLayoutMode::Seed,
+        ] {
+            canvas.set_mode(mode);
+            canvas.request_fit();
+            canvas.render_into(
+                &mut panel,
+                &session,
+                0,
+                0,
+                vw,
+                vh,
+                s,
+                None,
+                &[],
+                0.0,
+                InspectorTheme::Soul,
+            );
+            let total = canvas.items().len();
+            assert!(
+                total >= 65,
+                "{mode:?} s={s} expected >= 65 items, got {total}"
+            );
+            let hits = canvas.local_hits();
+            assert_eq!(
+                hits.len(),
+                total,
+                "{mode:?} s={s} FIT must keep all {total} nodes inside a short {vw}x{vh} drawer (zoom={}, visible={})",
+                canvas.zoom(),
+                hits.len()
+            );
+            let min_margin = 4 * s;
+            for hit in hits {
+                let (x, y, w, h) = hit.rect;
+                let cx = x + w / 2;
+                let cy = y + h / 2;
+                assert!(
+                    cx >= min_margin
+                        && cx + min_margin <= vw
+                        && cy >= min_margin
+                        && cy + min_margin <= vh,
+                    "{mode:?} s={s} node {} center ({cx},{cy}) clipped near edge of {vw}x{vh} (rect={:?}, zoom={})",
+                    hit.id,
+                    hit.rect,
+                    canvas.zoom()
+                );
+                if matches!(mode, GraphLayoutMode::Flow | GraphLayoutMode::Seed) {
+                    assert!(
+                        x > 0 && y > 0 && x + w < vw && y + h < vh,
+                        "{mode:?} s={s} card {} rect {:?} clipped against {vw}x{vh} (zoom={})",
+                        hit.id,
+                        hit.rect,
+                        canvas.zoom()
+                    );
+                }
+            }
+        }
+    }
+}

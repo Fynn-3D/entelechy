@@ -384,6 +384,9 @@ pub(super) const CARD_H: f32 = 34.0;
 pub(super) const AI_NODE_FLASH: Duration = Duration::from_millis(2400);
 pub(super) const MAX_AMBIENT_PULSES: usize = 42;
 pub(super) const MAX_AMBIENT_TWINKLES: usize = 28;
+pub(super) const MIN_GRAPH_ZOOM: f32 = 0.005;
+pub(super) const MAX_GRAPH_ZOOM: f32 = 2.4;
+pub(super) const MIN_EFF_SCALE: f32 = 0.004;
 
 /// L0 backdrop cache key (camera/viewport/theme/layout invariant to hover, select, pv, and timings).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -736,6 +739,7 @@ impl GraphCanvas {
     /// Centers and frames the currently selected node(s) (`F` key), or frames the
     /// whole graph when nothing is selected.
     pub fn focus_selection(&mut self) {
+        let cosmic_stars = matches!(self.mode, GraphLayoutMode::Nebula | GraphLayoutMode::Ring);
         let mut min_x = f32::INFINITY;
         let mut min_y = f32::INFINITY;
         let mut max_x = f32::NEG_INFINITY;
@@ -743,10 +747,19 @@ impl GraphCanvas {
         let mut count = 0usize;
         for it in &self.items {
             if self.is_selected(&it.id) {
-                min_x = min_x.min(it.x);
-                min_y = min_y.min(it.y);
-                max_x = max_x.max(it.x + it.w);
-                max_y = max_y.max(it.y + it.h);
+                if cosmic_stars {
+                    let cx = it.x + it.w * 0.5;
+                    let cy = it.y + it.h * 0.5;
+                    min_x = min_x.min(cx);
+                    min_y = min_y.min(cy);
+                    max_x = max_x.max(cx);
+                    max_y = max_y.max(cy);
+                } else {
+                    min_x = min_x.min(it.x);
+                    min_y = min_y.min(it.y);
+                    max_x = max_x.max(it.x + it.w);
+                    max_y = max_y.max(it.y + it.h);
+                }
                 count += 1;
             }
         }
@@ -759,11 +772,13 @@ impl GraphCanvas {
         let (_, _, vw, vh) = self.viewport;
         if vw > 0 && vh > 0 {
             let s = self.static_cache.scale.max(1) as f32;
-            let bw = (max_x - min_x).max(160.0);
-            let bh = (max_y - min_y).max(96.0);
-            let avail_w = (vw as f32 - 48.0 * s).max(40.0) / s;
-            let avail_h = (vh as f32 - 48.0 * s).max(40.0) / s;
-            self.zoom = (avail_w / bw).min(avail_h / bh).clamp(0.45, 1.35);
+            let bw = (max_x - min_x).max(if cosmic_stars { 80.0 } else { 160.0 });
+            let bh = (max_y - min_y).max(if cosmic_stars { 60.0 } else { 96.0 });
+            let pad_x = (if cosmic_stars { 36.0 } else { 29.0 } * s).min(vw as f32 * 0.18);
+            let pad_y = (if cosmic_stars { 28.0 } else { 25.0 } * s).min(vh as f32 * 0.18);
+            let avail_w = (vw as f32 - pad_x * 2.0).max(24.0 * s) / s;
+            let avail_h = (vh as f32 - pad_y * 2.0).max(24.0 * s) / s;
+            self.zoom = (avail_w / bw).min(avail_h / bh).clamp(MIN_GRAPH_ZOOM, 1.35);
         } else if self.zoom < 0.72 {
             self.zoom = 0.72;
         }
@@ -990,7 +1005,7 @@ impl GraphCanvas {
 
     /// Pans the camera by `(dx_px, dy_px)` in physical pixels.
     pub fn pan_by(&mut self, dx_px: f64, dy_px: f64, scale: u32) {
-        let denom = (self.zoom * scale.max(1) as f32).max(0.05) as f64;
+        let denom = (self.zoom * scale.max(1) as f32).max(MIN_EFF_SCALE) as f64;
         self.cam_x -= (dx_px / denom) as f32;
         self.cam_y -= (dy_px / denom) as f32;
         self.needs_fit = false;
@@ -1017,13 +1032,13 @@ impl GraphCanvas {
         let s = scale.max(1) as f32;
         let cx = vx as f32 + vw as f32 * 0.5;
         let cy = vy as f32 + vh as f32 * 0.5;
-        let old_scale = (self.zoom * s).max(0.05);
+        let old_scale = (self.zoom * s).max(MIN_EFF_SCALE);
         let wx = self.cam_x + (lx as f32 - cx) / old_scale;
         let wy = self.cam_y + (ly as f32 - cy) / old_scale;
 
         let clamped_factor = factor.clamp(0.5, 2.0);
-        self.zoom = (self.zoom * clamped_factor).clamp(0.16, 2.4);
-        let new_scale = (self.zoom * s).max(0.05);
+        self.zoom = (self.zoom * clamped_factor).clamp(MIN_GRAPH_ZOOM, MAX_GRAPH_ZOOM);
+        let new_scale = (self.zoom * s).max(MIN_EFF_SCALE);
         self.cam_x = wx - (lx as f32 - cx) / new_scale;
         self.cam_y = wy - (ly as f32 - cy) / new_scale;
         self.needs_fit = false;
@@ -1032,7 +1047,7 @@ impl GraphCanvas {
     /// Moves a single node's per-mode drag offset (or draft world position) by
     /// `(dx_px, dy_px)` physical pixels.
     pub fn drag_node_by(&mut self, id: &str, dx_px: f64, dy_px: f64, scale: u32) {
-        let denom = (self.zoom * scale.max(1) as f32).max(0.05) as f64;
+        let denom = (self.zoom * scale.max(1) as f32).max(MIN_EFF_SCALE) as f64;
         let dwx = (dx_px / denom) as f32;
         let dwy = (dy_px / denom) as f32;
         if let Some(draft) = self.draft_nodes.iter_mut().find(|d| d.id == id) {
@@ -1235,7 +1250,7 @@ impl GraphCanvas {
         }
         let cx = vx as f32 + vw as f32 * 0.5;
         let cy = vy as f32 + vh as f32 * 0.5;
-        let eff = (self.zoom * scale.max(1) as f32).max(0.05);
+        let eff = (self.zoom * scale.max(1) as f32).max(MIN_EFF_SCALE);
         (
             self.cam_x + (lx as f32 - cx) / eff,
             self.cam_y + (ly as f32 - cy) / eff,

@@ -28,8 +28,8 @@ use super::raster::{
 use super::{
     AI_NODE_FLASH, BackdropKey, CachedEdgePulse, CachedStarOrbiter, CachedStarTooltip,
     CachedTwinkle, GraphCanvas, GraphEdgeHit, GraphHit, GraphItem, GraphLayoutMode, GraphNodeKind,
-    GraphPortHit, MAX_AMBIENT_PULSES, MAX_AMBIENT_TWINKLES, PortDirection, PulseCurve,
-    StaticLayerKey,
+    GraphPortHit, MAX_AMBIENT_PULSES, MAX_AMBIENT_TWINKLES, MIN_EFF_SCALE, MIN_GRAPH_ZOOM,
+    PortDirection, PulseCurve, StaticLayerKey,
 };
 
 impl GraphCanvas {
@@ -354,7 +354,7 @@ impl GraphCanvas {
         let sf = s as f32;
         let cx = vw as f32 * 0.5;
         let cy = vh as f32 * 0.5;
-        let eff_scale = (self.zoom * sf).max(0.05);
+        let eff_scale = (self.zoom * sf).max(MIN_EFF_SCALE);
         let to_screen = |wx: f32, wy: f32| -> (f32, f32) {
             (
                 cx + (wx - self.cam_x) * eff_scale,
@@ -643,7 +643,7 @@ impl GraphCanvas {
         let sf = s as f32;
         let cx = vw as f32 * 0.5;
         let cy = vh as f32 * 0.5;
-        let eff_scale = (self.zoom * sf).max(0.05);
+        let eff_scale = (self.zoom * sf).max(MIN_EFF_SCALE);
         let to_screen = |wx: f32, wy: f32| -> (f32, f32) {
             (
                 cx + (wx - self.cam_x) * eff_scale,
@@ -1082,11 +1082,11 @@ impl GraphCanvas {
         let state_rgb_u = pal.wire_state & 0x00FF_FFFF;
 
         for (item_idx, it) in self.items.iter().enumerate() {
-            let (sx0, sy0) = to_screen(it.x, it.y);
+            let (star_cx, star_cy) = to_screen(it.x + it.w * 0.5, it.y + it.h * 0.5);
             let sw = (it.w * eff_scale).max(10.0 * sf);
             let sh = (it.h * eff_scale).max(10.0 * sf);
-            let star_cx = sx0 + sw * 0.5;
-            let star_cy = sy0 + sh * 0.5;
+            let sx0 = star_cx - sw * 0.5;
+            let sy0 = star_cy - sh * 0.5;
 
             let is_sel = self.selected.as_deref() == Some(it.id.as_str())
                 || self.selected_set.contains(&it.id);
@@ -2332,24 +2332,47 @@ impl GraphCanvas {
             self.zoom = 1.0;
             return;
         }
+        let cosmic_stars = matches!(self.mode, GraphLayoutMode::Nebula | GraphLayoutMode::Ring);
         let mut min_x = f32::INFINITY;
         let mut min_y = f32::INFINITY;
         let mut max_x = f32::NEG_INFINITY;
         let mut max_y = f32::NEG_INFINITY;
         for it in &self.items {
-            min_x = min_x.min(it.x);
-            min_y = min_y.min(it.y);
-            max_x = max_x.max(it.x + it.w);
-            max_y = max_y.max(it.y + it.h);
+            if cosmic_stars {
+                let cx = it.x + it.w * 0.5;
+                let cy = it.y + it.h * 0.5;
+                min_x = min_x.min(cx);
+                min_y = min_y.min(cy);
+                max_x = max_x.max(cx);
+                max_y = max_y.max(cy);
+            } else {
+                min_x = min_x.min(it.x);
+                min_y = min_y.min(it.y);
+                max_x = max_x.max(it.x + it.w);
+                max_y = max_y.max(it.y + it.h);
+            }
         }
-        let bw = (max_x - min_x).max(120.0);
-        let bh = (max_y - min_y).max(80.0);
-        let pad = 24.0 * s as f32;
-        let avail_w = (vw as f32 - pad * 2.0).max(40.0) / s.max(1) as f32;
-        let avail_h = (vh as f32 - pad * 2.0).max(40.0) / s.max(1) as f32;
+        let sf = s.max(1) as f32;
+        let (bw, bh, pad_x, pad_y) = if cosmic_stars {
+            (
+                (max_x - min_x).max(80.0),
+                (max_y - min_y).max(60.0),
+                (36.0 * sf).min(vw as f32 * 0.18),
+                (28.0 * sf).min(vh as f32 * 0.18),
+            )
+        } else {
+            (
+                (max_x - min_x).max(120.0),
+                (max_y - min_y).max(80.0),
+                (24.0 * sf).min(vw as f32 * 0.16) + 5.0 * sf,
+                (20.0 * sf).min(vh as f32 * 0.16) + 5.0 * sf,
+            )
+        };
+        let avail_w = (vw as f32 - pad_x * 2.0).max(24.0 * sf) / sf;
+        let avail_h = (vh as f32 - pad_y * 2.0).max(24.0 * sf) / sf;
         self.cam_x = (min_x + max_x) * 0.5;
         self.cam_y = (min_y + max_y) * 0.5;
-        self.zoom = (avail_w / bw).min(avail_h / bh).clamp(0.32, 1.35);
+        self.zoom = (avail_w / bw).min(avail_h / bh).clamp(MIN_GRAPH_ZOOM, 1.35);
     }
 }
 
