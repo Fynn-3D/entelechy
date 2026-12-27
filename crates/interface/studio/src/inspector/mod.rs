@@ -750,39 +750,43 @@ impl Inspector {
         };
         let compact_tool =
             self.tab == InspectorTab::Graph && self.graph_canvas_collapsed && self.graph_tool_solo;
+        let active_resize = self.panel_resize.is_some();
         match visual_dock {
             InspectorDock::Right => {
-                let max_w = ((win_w as f32) * 0.65) as u32;
+                let max_w = ((win_w as f32) * 0.80) as u32;
+                let min_w = if active_resize { 155 * s } else { 200 * s };
                 let w = if compact_tool {
                     (246 * s).min(win_w)
                 } else {
                     ((self.side_w_logical * s as f32).round() as u32)
-                        .clamp(240 * s, max_w.max(240 * s))
+                        .clamp(min_w, max_w.max(min_w))
                         .min(win_w)
                 };
                 (win_w.saturating_sub(w), 0, w, win_h)
             }
             InspectorDock::Left => {
-                let max_w = ((win_w as f32) * 0.65) as u32;
+                let max_w = ((win_w as f32) * 0.80) as u32;
+                let min_w = if active_resize { 155 * s } else { 200 * s };
                 let w = if compact_tool {
                     (246 * s).min(win_w)
                 } else {
                     ((self.side_w_logical * s as f32).round() as u32)
-                        .clamp(240 * s, max_w.max(240 * s))
+                        .clamp(min_w, max_w.max(min_w))
                         .min(win_w)
                 };
                 (0, 0, w, win_h)
             }
             InspectorDock::Bottom => {
                 let portrait_phone = win_w < 520 * s && win_h > win_w;
-                let max_h = ((win_h as f32) * if portrait_phone { 0.80 } else { 0.72 }) as u32;
+                let max_h = ((win_h as f32) * if portrait_phone { 0.90 } else { 0.88 }) as u32;
+                let min_h = if active_resize { 92 * s } else { 120 * s };
                 let default_h =
                     ((win_h as f32) * if portrait_phone { 0.54 } else { 0.40 }).round() as u32;
                 let desired = self
                     .bottom_h_logical
                     .map(|lh| (lh * s as f32).round() as u32)
                     .unwrap_or_else(|| default_h.max(192 * s));
-                let h = desired.clamp(180 * s, max_h.max(180 * s)).min(win_h);
+                let h = desired.clamp(min_h, max_h.max(min_h)).min(win_h);
                 (0, win_h.saturating_sub(h), win_w, h)
             }
             InspectorDock::Float => {
@@ -1697,7 +1701,7 @@ impl Inspector {
                     if let Ok(x) = v.parse::<f32>()
                         && x.is_finite()
                     {
-                        self.side_w_logical = x.clamp(240.0, 2400.0);
+                        self.side_w_logical = x.clamp(200.0, 2400.0);
                         changed = true;
                     }
                 }
@@ -1713,7 +1717,7 @@ impl Inspector {
                     if let Ok(x) = v.parse::<f32>()
                         && x.is_finite()
                     {
-                        self.bottom_h_logical = Some(x.clamp(180.0, 1600.0));
+                        self.bottom_h_logical = Some(x.clamp(120.0, 1600.0));
                         changed = true;
                     }
                 }

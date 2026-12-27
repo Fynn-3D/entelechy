@@ -7417,3 +7417,119 @@ fn idle_drag_seams_breathe_softly_with_primary_secondary_hierarchy_and_zero_drif
         "collapsed edge + fold chevron must exhale cleanly back to baseline"
     );
 }
+
+#[test]
+fn docked_outer_resize_edge_magnetically_collapses_and_restores_prior_size() {
+    let mut session = make_param_session();
+    let info = InspectorFrameInfo {
+        title: "mag_collapse".to_owned(),
+        backend: "cpu".to_owned(),
+        ..Default::default()
+    };
+    let proto = info.protocol.clone();
+    let mut insp = Inspector::default();
+    insp.open_tab(InspectorTab::Graph);
+    insp.set_dock(InspectorDock::Bottom);
+
+    // 1. Bottom dock opens at ~288px on 720p; pulling top edge downward into the
+    //    rubber-band zone (< 120px) stays open, then crossing < 72px magnetically
+    //    collapses Studio while remembering the comfortable pre-drag height.
+    let _ = insp.render_panel(&session, &info, 1280, 720, 1);
+    let (_, _, _, start_h) = insp.drawer_rect(1280, 720, 1);
+    assert!(
+        start_h >= 240,
+        "expected standard bottom height, got {start_h}"
+    );
+    let edge = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| matches!(t, HitTarget::ResizeEdge(ResizeEdge::Top)).then_some(*r))
+        .expect("bottom dock top resize edge");
+    let _ = insp.on_mouse_button(
+        f64::from(edge.x + edge.w / 2),
+        f64::from(edge.y + 4),
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &proto,
+    );
+    // Pull into rubber-band zone (~100px raw height): compresses gently, stays open.
+    let pull_rubber_y = f64::from(edge.y + 4) + f64::from(start_h.saturating_sub(100));
+    let _ = insp.on_cursor_moved(
+        f64::from(edge.x + edge.w / 2),
+        pull_rubber_y,
+        false,
+        &mut session,
+    );
+    assert!(
+        insp.is_open(),
+        "rubber-band zone must not collapse prematurely"
+    );
+    let (_, _, _, rubber_h) = insp.drawer_rect(1280, 720, 1);
+    assert!(
+        (92..120).contains(&rubber_h),
+        "rubber-band resistance should smoothly compress below 120px, got {rubber_h}"
+    );
+
+    // Continue pulling past 72px threshold -> magnetically collapses Studio!
+    let pull_collapse_y = f64::from(edge.y + 4) + f64::from(start_h.saturating_sub(50));
+    let _ = insp.on_cursor_moved(
+        f64::from(edge.x + edge.w / 2),
+        pull_collapse_y,
+        false,
+        &mut session,
+    );
+    assert!(
+        !insp.is_open(),
+        "pulling bottom dock past 72px threshold must magnetically collapse Studio"
+    );
+    assert!(
+        !insp.is_ui_gesture_active(),
+        "magnetic collapse must cleanly clear active resize drag"
+    );
+
+    // Reopening Studio restores the exact pre-drag comfortable height!
+    insp.toggle();
+    assert!(insp.is_open());
+    let (_, _, _, restored_h) = insp.drawer_rect(1280, 720, 1);
+    assert_eq!(
+        restored_h, start_h,
+        "reopening after magnetic collapse must restore pre-drag height"
+    );
+
+    // 2. Right dock pulling past outer edge (< 110px) also magnetically collapses and restores width.
+    insp.set_dock(InspectorDock::Right);
+    let _ = insp.render_panel(&session, &info, 1280, 720, 1);
+    let (_, _, start_w, _) = insp.drawer_rect(1280, 720, 1);
+    let r_edge = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| matches!(t, HitTarget::ResizeEdge(ResizeEdge::Left)).then_some(*r))
+        .expect("right dock left resize edge");
+    let _ = insp.on_mouse_button(
+        f64::from(r_edge.x + 2),
+        f64::from(r_edge.y + 120),
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &proto,
+    );
+    let _ = insp.on_cursor_moved(
+        f64::from(r_edge.x + 2) + f64::from(start_w.saturating_sub(80)),
+        f64::from(r_edge.y + 120),
+        false,
+        &mut session,
+    );
+    assert!(
+        !insp.is_open(),
+        "pulling right dock past outer edge must magnetically collapse Studio"
+    );
+    insp.toggle();
+    let (_, _, restored_w, _) = insp.drawer_rect(1280, 720, 1);
+    assert_eq!(
+        restored_w, start_w,
+        "reopening right dock must restore comfortable pre-drag width"
+    );
+}

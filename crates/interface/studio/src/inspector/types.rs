@@ -408,6 +408,7 @@ pub(super) struct PanelResize {
     pub(super) start_py: f64,
     pub(super) start_w_logical: f32,
     pub(super) start_h_logical: f32,
+    pub(super) collapse_imminent: bool,
 }
 
 #[derive(Clone, Debug)]

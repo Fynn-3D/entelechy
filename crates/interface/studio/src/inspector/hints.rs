@@ -55,6 +55,15 @@ impl Inspector {
     ) -> FooterHint {
         // Active inline typing modes take priority over ambient idle text,
         // while still letting explicit button hovers explain themselves.
+        if let Some(resize) = self.panel_resize
+            && resize.collapse_imminent
+        {
+            return FooterHint::active(
+                "COLLAPSE",
+                "keep pulling past edge to collapse Studio · release to keep",
+            );
+        }
+
         if let Some((hx, hy)) = self.hover_pos
             && let Some(pop_hint) = self.popover_hover_hint(hx, hy)
         {
@@ -237,9 +246,11 @@ impl Inspector {
                 "RESIZE",
                 match edge {
                     ResizeEdge::Left | ResizeEdge::Right => {
-                        "drag edge horizontally to resize drawer"
+                        "drag edge horizontally to resize · pull past outer edge to collapse"
                     }
-                    ResizeEdge::Top => "drag top edge vertically to resize drawer",
+                    ResizeEdge::Top => {
+                        "drag top edge vertically to resize · pull past bottom edge to collapse"
+                    }
                     ResizeEdge::BottomRight => "drag corner to resize floating window",
                 },
             ),

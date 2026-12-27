@@ -88,7 +88,7 @@ impl Inspector {
             return InspectorAction::Consumed;
         }
 
-        if let Some(resize) = self.panel_resize {
+        if let Some(mut resize) = self.panel_resize {
             self.hover_pos = live_hover;
             let s = self.layout.scale.max(1) as f64;
             let (win_w, win_h) = self.last_win;
@@ -98,16 +98,55 @@ impl Inspector {
             let dy = ((py - resize.start_py) / s) as f32;
             match resize.edge {
                 ResizeEdge::Left => {
-                    let max_w = (win_w_l * 0.65).max(240.0);
-                    self.side_w_logical = (resize.start_w_logical - dx).clamp(240.0, max_w);
+                    let max_w = (win_w_l * 0.80).max(200.0);
+                    let raw_w = resize.start_w_logical - dx;
+                    if raw_w < 110.0 {
+                        // Magnetic collapse past outer edge while preserving comfortable pre-drag width.
+                        self.side_w_logical = resize.start_w_logical.clamp(200.0, max_w);
+                        self.panel_resize = None;
+                        self.close();
+                        return InspectorAction::Consumed;
+                    }
+                    resize.collapse_imminent = raw_w < 200.0;
+                    self.side_w_logical = if raw_w < 200.0 {
+                        (200.0 - (200.0 - raw_w) * 0.5).max(155.0)
+                    } else {
+                        raw_w.clamp(200.0, max_w)
+                    };
                 }
                 ResizeEdge::Right => {
-                    let max_w = (win_w_l * 0.65).max(240.0);
-                    self.side_w_logical = (resize.start_w_logical + dx).clamp(240.0, max_w);
+                    let max_w = (win_w_l * 0.80).max(200.0);
+                    let raw_w = resize.start_w_logical + dx;
+                    if raw_w < 110.0 {
+                        self.side_w_logical = resize.start_w_logical.clamp(200.0, max_w);
+                        self.panel_resize = None;
+                        self.close();
+                        return InspectorAction::Consumed;
+                    }
+                    resize.collapse_imminent = raw_w < 200.0;
+                    self.side_w_logical = if raw_w < 200.0 {
+                        (200.0 - (200.0 - raw_w) * 0.5).max(155.0)
+                    } else {
+                        raw_w.clamp(200.0, max_w)
+                    };
                 }
                 ResizeEdge::Top => {
-                    let max_h = (win_h_l * 0.72).max(180.0);
-                    self.bottom_h_logical = Some((resize.start_h_logical - dy).clamp(180.0, max_h));
+                    let max_h = (win_h_l * 0.88).max(120.0);
+                    let raw_h = resize.start_h_logical - dy;
+                    if raw_h < 72.0 {
+                        // Magnetic collapse past bottom edge while remembering pre-drag height.
+                        self.bottom_h_logical = Some(resize.start_h_logical.clamp(120.0, max_h));
+                        self.panel_resize = None;
+                        self.close();
+                        return InspectorAction::Consumed;
+                    }
+                    resize.collapse_imminent = raw_h < 120.0;
+                    let eff_h = if raw_h < 120.0 {
+                        (120.0 - (120.0 - raw_h) * 0.5).max(92.0)
+                    } else {
+                        raw_h.clamp(120.0, max_h)
+                    };
+                    self.bottom_h_logical = Some(eff_h);
                 }
                 ResizeEdge::BottomRight => {
                     let max_w = (win_w_l - 16.0).max(280.0);
@@ -116,6 +155,7 @@ impl Inspector {
                     self.float_h_logical = (resize.start_h_logical + dy).clamp(200.0, max_h);
                 }
             }
+            self.panel_resize = Some(resize);
             self.bump();
             return InspectorAction::Consumed;
         }
@@ -519,7 +559,18 @@ impl Inspector {
                 }
                 return InspectorAction::Consumed;
             }
-            if is_left && self.panel_resize.take().is_some() {
+            if is_left && let Some(resize) = self.panel_resize.take() {
+                if resize.collapse_imminent {
+                    match resize.edge {
+                        ResizeEdge::Top => {
+                            self.bottom_h_logical = Some(120.0);
+                        }
+                        ResizeEdge::Left | ResizeEdge::Right => {
+                            self.side_w_logical = 200.0;
+                        }
+                        ResizeEdge::BottomRight => {}
+                    }
+                }
                 self.bump();
                 return InspectorAction::Consumed;
             }
@@ -1307,6 +1358,7 @@ impl Inspector {
                     start_py: py,
                     start_w_logical: cur_w,
                     start_h_logical: cur_h,
+                    collapse_imminent: false,
                 });
                 self.bump();
                 InspectorAction::Consumed
