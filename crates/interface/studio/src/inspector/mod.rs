@@ -839,7 +839,7 @@ impl Inspector {
 
     /// Desired OS pointer cursor for the current hover or drag state.
     pub fn cursor_hint(&self) -> InspectorCursor {
-        if self.opacity_drag.is_some() {
+        if self.opacity_drag.is_some() || self.scrub.is_some() {
             return InspectorCursor::ResizeEW;
         }
         if let Some(sp) = self.splitter_drag {
@@ -882,7 +882,9 @@ impl Inspector {
         match self.layout.hit_test(hx, hy) {
             Some(HitTarget::ResizeEdge(ResizeEdge::Left | ResizeEdge::Right))
             | Some(HitTarget::PaneSplitter { wide: true, .. })
-            | Some(HitTarget::GlassOpacity) => InspectorCursor::ResizeEW,
+            | Some(HitTarget::GlassOpacity)
+            | Some(HitTarget::ParamScrub { .. })
+            | Some(HitTarget::NodeParamScrub { .. }) => InspectorCursor::ResizeEW,
             Some(HitTarget::ResizeEdge(ResizeEdge::Top))
             | Some(HitTarget::PaneSplitter { wide: false, .. }) => InspectorCursor::ResizeNS,
             Some(HitTarget::ResizeEdge(ResizeEdge::BottomRight)) => InspectorCursor::ResizeNWSE,
@@ -1219,6 +1221,7 @@ impl Inspector {
     pub fn cancel_drags(&mut self) {
         let mut changed = false;
         changed |= self.scrub.take().is_some();
+        changed |= self.opacity_drag.take().is_some();
         changed |= self.scroll_drag.take().is_some();
         changed |= self.panel_drag.take().is_some();
         changed |= self.panel_resize.take().is_some();

@@ -1995,6 +1995,26 @@ impl StudioHost {
                 return StudioKeyResult::InspectorAction(action);
             }
 
+            // `Escape` cleanly cancels any active Studio drag (slider scrub,
+            // opacity bar, panel resize/drag, splitter, scrollbar, graph drag)
+            // and clears button capture so a drag can never feel stuck.
+            if down
+                && !repeat
+                && name == "Escape"
+                && (self.studio_buttons != 0
+                    || self.inspector.is_ui_gesture_active()
+                    || self.inspector.is_param_scrubbing())
+            {
+                self.inspector.cancel_drags();
+                self.frozen_resize_dims = None;
+                self.studio_buttons = 0;
+                self.sync_cursor_hint();
+                play.wake();
+                return StudioKeyResult::Consumed {
+                    release_pointer: false,
+                };
+            }
+
             // `Space` hold in `GRAPH` tab enables Blender/Pixel-Composer hand-panning.
             if name == "Space"
                 && self.inspector.is_open()

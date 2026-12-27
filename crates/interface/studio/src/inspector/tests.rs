@@ -5257,3 +5257,84 @@ fn param_pane_hairline_scrubbers_melt_into_sheer_glass_without_opaque_bricks() {
         "collapsed params rail must stay sheer at rest on 0% glass (got alpha={rail_bg_a})"
     );
 }
+
+#[test]
+fn drag_release_and_cancel_never_leave_cursor_or_opacity_drag_stuck() {
+    let mut session = make_param_session();
+    let mut insp = Inspector::default();
+    insp.open_tab(InspectorTab::Graph);
+    let info = InspectorFrameInfo {
+        title: "demo".into(),
+        backend: "cpu".into(),
+        ..Default::default()
+    };
+    let _ = insp.render_panel(&session, &info, 1280, 720, 1);
+
+    // 1. Start dragging the top opacity slider -> cursor becomes ResizeEW.
+    let slider = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| matches!(t, HitTarget::GlassOpacity).then_some(*r))
+        .expect("opacity slider");
+    let sx = f64::from(slider.x + slider.w / 2);
+    let sy = f64::from(slider.y + slider.h / 2);
+    let _ = insp.on_cursor_moved(sx, sy, false, &mut session);
+    assert_eq!(insp.cursor_hint(), InspectorCursor::ResizeEW);
+    let _ = insp.on_mouse_button(
+        sx,
+        sy,
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &info.protocol,
+    );
+    assert!(insp.is_ui_gesture_active());
+
+    // `cancel_drags()` (e.g. window focus loss or Esc) clears `opacity_drag` too.
+    insp.cancel_drags();
+    assert!(!insp.is_ui_gesture_active());
+
+    // 2. Dragging a scalar parameter out into the 3D scene and releasing outside
+    //    immediately restores cursor_hint() to Default without stale hover_pos.
+    let track = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| match t {
+            HitTarget::ParamScrub {
+                name,
+                component: None,
+            } if name == "gain" => Some(*r),
+            _ => None,
+        })
+        .expect("gain scrub track");
+    let gx = f64::from(track.x + 12);
+    let gy = f64::from(track.y + track.h / 2);
+    let _ = insp.on_cursor_moved(gx, gy, false, &mut session);
+    assert_eq!(insp.cursor_hint(), InspectorCursor::ResizeEW);
+    let _ = insp.on_mouse_button(
+        gx,
+        gy,
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &info.protocol,
+    );
+    let _ = insp.on_cursor_moved(gx + 60.0, 20.0, false, &mut session);
+    assert_eq!(insp.cursor_hint(), InspectorCursor::ResizeEW);
+    let _ = insp.on_mouse_button(
+        gx + 60.0,
+        20.0,
+        false,
+        InspectorMouseButton::Left,
+        &mut session,
+        &info.protocol,
+    );
+    assert!(!insp.is_param_scrubbing());
+    assert_eq!(
+        insp.cursor_hint(),
+        InspectorCursor::Default,
+        "releasing a scrub outside Studio must immediately reset cursor_hint to Default"
+    );
+}

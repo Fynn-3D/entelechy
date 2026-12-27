@@ -121,7 +121,18 @@ impl<H: WindowHooks> ApplicationHandler for WindowRunner<H> {
                 self.cursor_in_window = false;
             }
             WindowEvent::CursorMoved { position, .. } => {
-                self.cursor_in_window = true;
+                // On Windows, `SetCapture` keeps delivering `CursorMoved` with
+                // negative or out-of-bounds coordinates while dragging outside
+                // the client area (e.g. over the titlebar or taskbar); derive
+                // `cursor_in_window` from actual client bounds so out-of-window
+                // `DeviceEvent::Button(Released)` recovery is never suppressed.
+                self.cursor_in_window = self.window.as_ref().is_some_and(|w| {
+                    let sz = w.inner_size();
+                    position.x >= 0.0
+                        && position.y >= 0.0
+                        && position.x < f64::from(sz.width)
+                        && position.y < f64::from(sz.height)
+                });
                 self.cursor = (position.x, position.y);
                 #[cfg(feature = "studio")]
                 if self.held.is_none() {

@@ -35,14 +35,17 @@ impl Inspector {
         let ux = px.max(0.0) as u32;
         let uy = py.max(0.0) as u32;
         self.shift_held = shift;
+        let live_hover = self.contains_point(px, py).then_some((ux, uy));
 
         if let Some((rx, rw)) = self.opacity_drag {
+            self.hover_pos = live_hover;
             let next = self.opacity_from_x(px, rx, rw);
             self.set_glass_opacity(next);
             return InspectorAction::Consumed;
         }
 
         if let Some(mut sp) = self.splitter_drag {
+            self.hover_pos = live_hover;
             let s = self.layout.scale.max(1) as f64;
             let delta = if sp.wide {
                 px - sp.start_px
@@ -68,6 +71,7 @@ impl Inspector {
         }
 
         if let Some(resize) = self.panel_resize {
+            self.hover_pos = live_hover;
             let s = self.layout.scale.max(1) as f64;
             let (win_w, win_h) = self.last_win;
             let win_w_l = (win_w as f64 / s).max(320.0) as f32;
@@ -99,6 +103,7 @@ impl Inspector {
         }
 
         if let Some(mut drag) = self.panel_drag {
+            self.hover_pos = live_hover;
             let s = self.layout.scale.max(1) as f64;
             if !drag.moved {
                 let d_logical = (px - drag.start_px).hypot(py - drag.start_py) / s;
@@ -135,6 +140,7 @@ impl Inspector {
         }
 
         if self.graph.wire_drag().is_some() {
+            self.hover_pos = live_hover;
             if let Some(bounds) = self.layout.bounds {
                 let lx = (px - bounds.x as f64).max(0.0);
                 let ly = (py - bounds.y as f64).max(0.0);
@@ -146,6 +152,7 @@ impl Inspector {
         }
 
         if self.graph.box_select().is_some() {
+            self.hover_pos = live_hover;
             if let Some(bounds) = self.layout.bounds {
                 let lx = (px - bounds.x as f64).max(0.0);
                 let ly = (py - bounds.y as f64).max(0.0);
@@ -156,6 +163,7 @@ impl Inspector {
         }
 
         if self.graph.wire_cut().is_some() {
+            self.hover_pos = live_hover;
             if let Some(bounds) = self.layout.bounds {
                 let lx = (px - bounds.x as f64).max(0.0);
                 let ly = (py - bounds.y as f64).max(0.0);
@@ -166,6 +174,7 @@ impl Inspector {
         }
 
         if let Some(mut drag) = self.graph_drag.take() {
+            self.hover_pos = live_hover;
             let s = self.layout.scale.max(1);
             if !drag.moved {
                 let d_logical = (px - drag.start_px).hypot(py - drag.start_py) / s as f64;
@@ -195,11 +204,13 @@ impl Inspector {
         }
 
         if let Some(drag) = self.scroll_drag {
+            self.hover_pos = live_hover;
             self.apply_scrollbar_drag(drag, py);
             return InspectorAction::Consumed;
         }
 
         if let Some(mut drag) = self.scrub.take() {
+            self.hover_pos = live_hover;
             let scale = self.layout.scale.max(1) as f64;
             let dx_logical = (px - drag.start_x) / scale;
             if dx_logical.abs() >= 3.0 {
@@ -321,6 +332,9 @@ impl Inspector {
         let is_right = button == InspectorMouseButton::Right;
 
         if !pressed {
+            self.hover_pos = self
+                .contains_point(px, py)
+                .then_some((px.max(0.0) as u32, py.max(0.0) as u32));
             if is_left && let Some(drag) = self.graph.take_wire_drag() {
                 if let Some(target) = drag.snap_target {
                     let outcome = match drag.anchor_dir {
