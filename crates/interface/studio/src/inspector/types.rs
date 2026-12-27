@@ -543,6 +543,7 @@ pub(super) enum HitTarget {
     CopyMention(u64),
     DetailCardArea,
     ToggleParamGroup(String),
+    ToggleRecordParam(String),
     ParamOpenDropdown {
         node: Option<String>,
         name: String,
@@ -553,6 +554,44 @@ pub(super) enum HitTarget {
         node: Option<String>,
         name: String,
         anchor: Rect,
+    },
+    ParamOpenXyPad {
+        node: Option<String>,
+        name: String,
+        anchor: Rect,
+    },
+    ParamOpenDirSphere {
+        node: Option<String>,
+        name: String,
+        anchor: Rect,
+    },
+    ParamOpenMatrix {
+        node: Option<String>,
+        name: String,
+        anchor: Rect,
+    },
+    ParamToggleFlag {
+        node: Option<String>,
+        name: String,
+        mask: i64,
+        label: String,
+    },
+    RecordFieldToggleBool {
+        node: Option<String>,
+        name: String,
+        field: usize,
+    },
+    RecordFieldStepInt {
+        node: Option<String>,
+        name: String,
+        field: usize,
+        delta: i32,
+    },
+    RecordFieldScrub {
+        node: Option<String>,
+        name: String,
+        field: usize,
+        component: Option<usize>,
     },
     ParamToggleBool(String),
     ParamReset(String),
@@ -696,6 +735,8 @@ pub(super) struct ScrubDrag {
     /// literal parameter (previews smoothly during drag, commits once on release).
     pub(super) node: Option<String>,
     pub(super) name: String,
+    /// Optional subfield index when scrubbing a child element of a `Value::Record`.
+    pub(super) record_field: Option<usize>,
     pub(super) component: Option<usize>,
     pub(super) start_x: f64,
     pub(super) start_value: Value,
@@ -708,6 +749,8 @@ pub(super) struct ScrubDrag {
 pub(super) struct ParamInlineEdit {
     pub(super) node: Option<String>,
     pub(super) name: String,
+    /// Optional subfield index when editing a child element of a `Value::Record`.
+    pub(super) record_field: Option<usize>,
     pub(super) component: Option<usize>,
     pub(super) input: String,
     pub(super) cursor: usize,

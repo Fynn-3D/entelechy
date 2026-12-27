@@ -645,6 +645,10 @@ impl Inspector {
                 group.to_ascii_uppercase(),
                 "click to fold or unfold parameter group",
             ),
+            HitTarget::ToggleRecordParam(_) => FooterHint::active(
+                "RECORD",
+                "click to expand or fold struct / array child fields",
+            ),
             HitTarget::ParamOpenDropdown { name, .. } => FooterHint::active(
                 name.to_ascii_uppercase(),
                 "click to open dropdown · wheel to cycle options",
@@ -652,6 +656,36 @@ impl Inspector {
             HitTarget::ParamOpenColor { name, .. } => FooterHint::active(
                 name.to_ascii_uppercase(),
                 "click swatch to open HSV / Alpha / #HEX color picker",
+            ),
+            HitTarget::ParamOpenXyPad { name, .. } => FooterHint::active(
+                name.to_ascii_uppercase(),
+                "click pad icon to open 2D XY glass touchpad",
+            ),
+            HitTarget::ParamOpenDirSphere { name, .. } => FooterHint::active(
+                name.to_ascii_uppercase(),
+                "click orb to aim normalized 3D direction sphere",
+            ),
+            HitTarget::ParamOpenMatrix { name, .. } => FooterHint::active(
+                name.to_ascii_uppercase(),
+                "click to open N×N matrix grid editor",
+            ),
+            HitTarget::ParamToggleFlag { name, label, .. } => FooterHint::active(
+                label.to_ascii_uppercase(),
+                format!("click to toggle bitmask flag `{label}` on `{name}`"),
+            ),
+            HitTarget::RecordFieldToggleBool { name, field, .. } => FooterHint::active(
+                format!("{}[{field}]", name.to_ascii_uppercase()),
+                "click to toggle boolean field",
+            ),
+            HitTarget::RecordFieldStepInt {
+                name, field, delta, ..
+            } => FooterHint::active(
+                if *delta < 0 { "STEP -" } else { "STEP +" },
+                format!("step `{name}[{field}]` by {delta:+}"),
+            ),
+            HitTarget::RecordFieldScrub { name, field, .. } => FooterHint::active(
+                format!("{}[{field}]", name.to_ascii_uppercase()),
+                "drag L/R to scrub (Shift = fine) · click to type value",
             ),
             HitTarget::ParamToggleBool(name) => FooterHint::active(
                 name.to_ascii_uppercase(),

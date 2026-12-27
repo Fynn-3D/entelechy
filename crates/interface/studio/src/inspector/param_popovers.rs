@@ -13,6 +13,7 @@ use super::helpers::{
     insert_at, parse_hex_rgba, rgba_to_value, value_to_rgba,
 };
 use super::hints::FooterHint;
+use super::param_math_popovers::{DirSpherePopover, MatrixPopover, XyPadPopover};
 use super::render::{blend_rect_argb, draw_tapered_h, draw_tapered_v, feather_rect_edges};
 use super::tool_tab::TOOL_SWATCHES;
 use super::{Inspector, InspectorAction, InspectorCursor, InspectorMouseButton, Rect};
@@ -134,6 +135,9 @@ impl ColorPickerPopover {
 pub(super) enum ParamPopover {
     Dropdown(DropdownPopover),
     Color(ColorPickerPopover),
+    XyPad(XyPadPopover),
+    DirSphere(DirSpherePopover),
+    Matrix(MatrixPopover),
 }
 
 pub(super) fn rgb_to_hsv(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
@@ -200,6 +204,15 @@ impl Inspector {
         matches!(
             &self.param_popover,
             Some(ParamPopover::Color(cp)) if cp.drag.is_some()
+        ) || matches!(
+            &self.param_popover,
+            Some(ParamPopover::XyPad(xy)) if xy.dragging
+        ) || matches!(
+            &self.param_popover,
+            Some(ParamPopover::DirSphere(ds)) if ds.dragging
+        ) || matches!(
+            &self.param_popover,
+            Some(ParamPopover::Matrix(mp)) if mp.drag.is_some()
         )
     }
 
@@ -223,6 +236,9 @@ impl Inspector {
                 cp.panel_rect
                     .contains(hx, hy)
                     .then_some(InspectorCursor::Default)
+            }
+            ParamPopover::XyPad(_) | ParamPopover::DirSphere(_) | ParamPopover::Matrix(_) => {
+                self.math_popover_cursor_hint(hx, hy)
             }
         }
     }
@@ -260,17 +276,35 @@ impl Inspector {
                     "drag SV / Hue / Alpha live · click swatch · Esc close",
                 ))
             }
+            ParamPopover::XyPad(_) | ParamPopover::DirSphere(_) | ParamPopover::Matrix(_) => {
+                self.math_popover_hover_hint(hx, hy)
+            }
         }
     }
 
-    /// Returns live node-local color preview value while a Color Picker Popover is
-    /// actively open for `(node_id, name)`.
-    pub(super) fn active_color_popover_preview(&self, node_id: &str, name: &str) -> Option<Value> {
+    /// Returns live node-local popover preview value while a Color / XY / Dir / Matrix
+    /// popover is actively open for `(node_id, name)`.
+    pub(super) fn active_popover_node_preview(&self, node_id: &str, name: &str) -> Option<Value> {
         match &self.param_popover {
             Some(ParamPopover::Color(cp))
                 if cp.node.as_deref() == Some(node_id) && cp.name == name =>
             {
                 Some(cp.current_value())
+            }
+            Some(ParamPopover::XyPad(xy))
+                if xy.node.as_deref() == Some(node_id) && xy.name == name =>
+            {
+                Some(xy.current_value())
+            }
+            Some(ParamPopover::DirSphere(ds))
+                if ds.node.as_deref() == Some(node_id) && ds.name == name =>
+            {
+                Some(ds.current_value())
+            }
+            Some(ParamPopover::Matrix(mp))
+                if mp.node.as_deref() == Some(node_id) && mp.name == name =>
+            {
+                mp.current_value()
             }
             _ => None,
         }
@@ -422,7 +456,7 @@ impl Inspector {
         }
     }
 
-    fn apply_color_value(
+    pub(super) fn apply_popover_value(
         &mut self,
         node: Option<&str>,
         name: &str,
@@ -450,6 +484,17 @@ impl Inspector {
         }
     }
 
+    fn apply_color_value(
+        &mut self,
+        node: Option<&str>,
+        name: &str,
+        val: Value,
+        commit_node: bool,
+        session: &mut Session,
+    ) -> InspectorAction {
+        self.apply_popover_value(node, name, val, commit_node, session)
+    }
+
     /// Renders the active floating glass Parameter Popover on top of the drawer body.
     pub(super) fn render_active_param_popover(
         &mut self,
@@ -471,11 +516,20 @@ impl Inspector {
             ParamPopover::Color(cp) => {
                 self.render_color_popover(panel, ox, oy, s, cp);
             }
+            ParamPopover::XyPad(xy) => {
+                self.render_xy_popover(panel, ox, oy, s, xy);
+            }
+            ParamPopover::DirSphere(ds) => {
+                self.render_dir_popover(panel, ox, oy, s, ds);
+            }
+            ParamPopover::Matrix(mp) => {
+                self.render_matrix_popover(panel, ox, oy, s, mp);
+            }
         }
         self.param_popover = Some(pop);
     }
 
-    fn popover_surface_bg(&self) -> u32 {
+    pub(super) fn popover_surface_bg(&self) -> u32 {
         let pal = self.theme.palette();
         // Maintain floating readability over 0% sheer glass while still breathing
         // with translucent glass character.
@@ -1063,8 +1117,16 @@ impl Inspector {
         &mut self,
         px: f64,
         py: f64,
+        shift: bool,
         session: &mut Session,
     ) -> Option<InspectorAction> {
+        let is_math = matches!(
+            self.param_popover,
+            Some(ParamPopover::XyPad(_) | ParamPopover::DirSphere(_) | ParamPopover::Matrix(_))
+        );
+        if is_math {
+            return self.math_popover_on_cursor_moved(px, py, shift, session);
+        }
         let pop = self.param_popover.as_mut()?;
         let ux = px.max(0.0) as u32;
         let uy = py.max(0.0) as u32;
@@ -1112,6 +1174,7 @@ impl Inspector {
                 let val = cp.current_value();
                 Some(self.apply_color_value(node.as_deref(), &name, val, false, session))
             }
+            _ => None,
         }
     }
 
@@ -1124,6 +1187,12 @@ impl Inspector {
         session: &mut Session,
     ) -> Option<InspectorAction> {
         self.param_popover.as_ref()?;
+        if matches!(
+            self.param_popover,
+            Some(ParamPopover::XyPad(_) | ParamPopover::DirSphere(_) | ParamPopover::Matrix(_))
+        ) {
+            return self.math_popover_on_mouse_button(px, py, pressed, button, session);
+        }
         let ux = px.max(0.0) as u32;
         let uy = py.max(0.0) as u32;
 
@@ -1282,6 +1351,10 @@ impl Inspector {
                 self.bump();
                 Some(InspectorAction::Consumed)
             }
+            other => {
+                self.param_popover = Some(other);
+                None
+            }
         }
     }
 
@@ -1290,7 +1363,15 @@ impl Inspector {
         px: f64,
         py: f64,
         steps: i32,
+        shift: bool,
+        session: &mut Session,
     ) -> Option<InspectorAction> {
+        if matches!(
+            self.param_popover,
+            Some(ParamPopover::XyPad(_) | ParamPopover::DirSphere(_) | ParamPopover::Matrix(_))
+        ) {
+            return self.math_popover_on_wheel(px, py, steps, shift, session);
+        }
         let pop = self.param_popover.as_mut()?;
         let ux = px.max(0.0) as u32;
         let uy = py.max(0.0) as u32;
@@ -1316,6 +1397,7 @@ impl Inspector {
                 .panel_rect
                 .contains(ux, uy)
                 .then_some(InspectorAction::Consumed),
+            _ => None,
         }
     }
 
@@ -1327,6 +1409,12 @@ impl Inspector {
         session: &mut Session,
         clipboard_text: Option<String>,
     ) -> Option<InspectorAction> {
+        if matches!(
+            self.param_popover,
+            Some(ParamPopover::XyPad(_) | ParamPopover::DirSphere(_) | ParamPopover::Matrix(_))
+        ) {
+            return self.math_popover_on_key(key_name, text, shortcut, session);
+        }
         let pop = self.param_popover.take()?;
         match pop {
             ParamPopover::Dropdown(mut dd) => {
@@ -1546,6 +1634,10 @@ impl Inspector {
                     }
                 }
             }
+            other => {
+                self.param_popover = Some(other);
+                None
+            }
         }
     }
 
@@ -1578,6 +1670,20 @@ impl Inspector {
                 insert_at(&mut cp.hex_input, &mut cp.hex_cursor, &clean);
                 self.bump();
                 true
+            }
+            ParamPopover::Matrix(mp) if mp.editing.is_some() => {
+                if let Some(ed) = &mut mp.editing {
+                    let clean: String = text
+                        .chars()
+                        .filter(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E'))
+                        .collect();
+                    if !clean.is_empty() && ed.input.len() + clean.len() <= 14 {
+                        insert_at(&mut ed.input, &mut ed.cursor, &clean);
+                        self.bump();
+                        return true;
+                    }
+                }
+                false
             }
             _ => false,
         }

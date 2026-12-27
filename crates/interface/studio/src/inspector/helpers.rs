@@ -145,6 +145,26 @@ pub(super) fn rgba_to_value(rgba: [f32; 4], has_alpha: bool, is_double: bool) ->
 /// Parses a user-typed literal and coerces it into `template`'s value shape.
 pub(super) fn parse_value_like(raw: &str, template: &Value, name: &str) -> Result<Value, String> {
     let s = raw.trim();
+    if let Some(pct_str) = s.strip_suffix('%')
+        && let Ok(pct) = pct_str.trim().parse::<f64>()
+        && pct.is_finite()
+    {
+        return match template {
+            Value::Float(_) => Ok(Value::Float((pct / 100.0) as f32)),
+            Value::Double(_) => Ok(Value::Double(pct / 100.0)),
+            _ => Err(format!("percent `{raw}` does not match `{name}` type")),
+        };
+    }
+    if let Some(deg_str) = s.strip_suffix('°').or_else(|| s.strip_suffix("deg"))
+        && let Ok(deg) = deg_str.trim().parse::<f64>()
+        && deg.is_finite()
+    {
+        return match template {
+            Value::Float(_) => Ok(Value::Float(deg as f32)),
+            Value::Double(_) => Ok(Value::Double(deg)),
+            _ => Err(format!("angle `{raw}` does not match `{name}` type")),
+        };
+    }
     if let Some([r, g, b, a]) = parse_hex_rgba(s) {
         return match template {
             Value::Vec3(_) => Ok(Value::Vec3([r, g, b])),
@@ -337,7 +357,222 @@ pub(super) fn value_differs_from_default(cur: &Value, default: &Value) -> bool {
         (Value::DVec4(a), Value::DVec4(b)) => {
             a.iter().zip(b.iter()).any(|(x, y)| (x - y).abs() > EPS_F64)
         }
+        (Value::Mat2(a), Value::Mat2(b)) => {
+            a.iter().zip(b.iter()).any(|(x, y)| (x - y).abs() > EPS_F32)
+        }
+        (Value::Mat3(a), Value::Mat3(b)) => {
+            a.iter().zip(b.iter()).any(|(x, y)| (x - y).abs() > EPS_F32)
+        }
+        (Value::Mat4(a), Value::Mat4(b)) => {
+            a.iter().zip(b.iter()).any(|(x, y)| (x - y).abs() > EPS_F32)
+        }
+        (Value::DMat2(a), Value::DMat2(b)) => {
+            a.iter().zip(b.iter()).any(|(x, y)| (x - y).abs() > EPS_F64)
+        }
+        (Value::DMat3(a), Value::DMat3(b)) => {
+            a.iter().zip(b.iter()).any(|(x, y)| (x - y).abs() > EPS_F64)
+        }
+        (Value::DMat4(a), Value::DMat4(b)) => {
+            a.iter().zip(b.iter()).any(|(x, y)| (x - y).abs() > EPS_F64)
+        }
+        (Value::Record(a), Value::Record(b)) => {
+            a.len() != b.len()
+                || a.iter()
+                    .zip(b.iter())
+                    .any(|(x, y)| value_differs_from_default(x, y))
+        }
         _ => cur != default,
+    }
+}
+
+/// Returns `(dim, is_double, col_major_f64_values)` for any `Mat*` / `DMat*` value.
+pub(super) fn matrix_cells(val: &Value) -> Option<(usize, bool, Vec<f64>)> {
+    match val {
+        Value::Mat2(m) => Some((2, false, m.iter().map(|&x| f64::from(x)).collect())),
+        Value::Mat3(m) => Some((3, false, m.iter().map(|&x| f64::from(x)).collect())),
+        Value::Mat4(m) => Some((4, false, m.iter().map(|&x| f64::from(x)).collect())),
+        Value::DMat2(m) => Some((2, true, m.to_vec())),
+        Value::DMat3(m) => Some((3, true, m.to_vec())),
+        Value::DMat4(m) => Some((4, true, m.to_vec())),
+        _ => None,
+    }
+}
+
+/// Rebuilds a `Mat*` / `DMat*` value from column-major `cells`.
+pub(super) fn matrix_from_cells(dim: usize, is_double: bool, cells: &[f64]) -> Option<Value> {
+    let q32 = |x: f64| ((x * 1000.0).round() / 1000.0) as f32;
+    let q64 = |x: f64| (x * 1000.0).round() / 1000.0;
+    match (dim, is_double) {
+        (2, false) if cells.len() == 4 => Some(Value::Mat2([
+            q32(cells[0]),
+            q32(cells[1]),
+            q32(cells[2]),
+            q32(cells[3]),
+        ])),
+        (3, false) if cells.len() == 9 => {
+            let mut arr = [0.0f32; 9];
+            for (dst, &src) in arr.iter_mut().zip(cells.iter()) {
+                *dst = q32(src);
+            }
+            Some(Value::Mat3(Box::new(arr)))
+        }
+        (4, false) if cells.len() == 16 => {
+            let mut arr = [0.0f32; 16];
+            for (dst, &src) in arr.iter_mut().zip(cells.iter()) {
+                *dst = q32(src);
+            }
+            Some(Value::Mat4(Box::new(arr)))
+        }
+        (2, true) if cells.len() == 4 => Some(Value::DMat2(Box::new([
+            q64(cells[0]),
+            q64(cells[1]),
+            q64(cells[2]),
+            q64(cells[3]),
+        ]))),
+        (3, true) if cells.len() == 9 => {
+            let mut arr = [0.0f64; 9];
+            for (dst, &src) in arr.iter_mut().zip(cells.iter()) {
+                *dst = q64(src);
+            }
+            Some(Value::DMat3(Box::new(arr)))
+        }
+        (4, true) if cells.len() == 16 => {
+            let mut arr = [0.0f64; 16];
+            for (dst, &src) in arr.iter_mut().zip(cells.iter()) {
+                *dst = q64(src);
+            }
+            Some(Value::DMat4(Box::new(arr)))
+        }
+        _ => None,
+    }
+}
+
+/// Returns a crisp human-readable summary label for a matrix (`mat4 · identity`, `mat3 · diag`, `mat4 · 4x4`).
+pub(super) fn matrix_summary(val: &Value) -> Option<String> {
+    let (dim, is_double, cells) = matrix_cells(val)?;
+    let prefix = if is_double { "dmat" } else { "mat" };
+    let mut is_id = true;
+    let mut is_diag = true;
+    for col in 0..dim {
+        for row in 0..dim {
+            let v = cells[col * dim + row];
+            if col == row {
+                if (v - 1.0).abs() > 1e-4 {
+                    is_id = false;
+                }
+            } else if v.abs() > 1e-4 {
+                is_id = false;
+                is_diag = false;
+            }
+        }
+    }
+    let tag = if is_id {
+        "identity".to_owned()
+    } else if is_diag {
+        let diag: Vec<String> = (0..dim)
+            .map(|i| format_float(cells[i * dim + i] as f32))
+            .collect();
+        format!("diag({})", diag.join(","))
+    } else {
+        format!("{dim}x{dim}")
+    };
+    Some(format!("{prefix}{dim} · {tag}"))
+}
+
+/// Returns the `(x, y)` floats of any 2D vector (`Vec2`/`DVec2`/`IVec2`/`LVec2`).
+pub(super) fn value_to_xy(val: &Value) -> Option<(f64, f64)> {
+    match val {
+        Value::Vec2(v) => Some((f64::from(v[0]), f64::from(v[1]))),
+        Value::DVec2(v) => Some((v[0], v[1])),
+        Value::IVec2(v) => Some((f64::from(v[0]), f64::from(v[1]))),
+        Value::LVec2(v) => Some((v[0] as f64, v[1] as f64)),
+        _ => None,
+    }
+}
+
+/// Rebuilds a 2D vector matching `template` from `(x, y)`.
+pub(super) fn xy_to_value_like(x: f64, y: f64, template: &Value) -> Option<Value> {
+    let q = |v: f64| (v * 1000.0).round() / 1000.0;
+    match template {
+        Value::Vec2(_) => Some(Value::Vec2([q(x) as f32, q(y) as f32])),
+        Value::DVec2(_) => Some(Value::DVec2([q(x), q(y)])),
+        Value::IVec2(_) => Some(Value::IVec2([
+            x.round().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32,
+            y.round().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32,
+        ])),
+        Value::LVec2(_) => Some(Value::LVec2([x.round() as i64, y.round() as i64])),
+        _ => None,
+    }
+}
+
+/// Extracts normalized unit 3D direction `[x, y, z]` and `is_double` from `Vec3` / `DVec3`.
+pub(super) fn value_to_dir3(val: &Value) -> Option<([f32; 3], bool)> {
+    let (raw, is_double) = match val {
+        Value::Vec3(v) => (*v, false),
+        Value::DVec3(v) => ([v[0] as f32, v[1] as f32, v[2] as f32], true),
+        _ => return None,
+    };
+    let len = (raw[0] * raw[0] + raw[1] * raw[1] + raw[2] * raw[2]).sqrt();
+    if len < 1e-5 {
+        Some(([0.0, 0.0, 1.0], is_double))
+    } else {
+        Some(([raw[0] / len, raw[1] / len, raw[2] / len], is_double))
+    }
+}
+
+/// Rebuilds a unit `Vec3` or `DVec3` from direction `[x, y, z]`.
+pub(super) fn dir3_to_value(dir: [f32; 3], is_double: bool) -> Value {
+    let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2])
+        .sqrt()
+        .max(1e-5);
+    let q = |v: f32| ((v / len) * 1000.0).round() / 1000.0;
+    let [x, y, z] = [q(dir[0]), q(dir[1]), q(dir[2])];
+    if is_double {
+        Value::DVec3(Box::new([f64::from(x), f64::from(y), f64::from(z)]))
+    } else {
+        Value::Vec3([x, y, z])
+    }
+}
+
+/// Returns a cloned `Value` with its `field_idx` inside a `Value::Record` replaced.
+pub(super) fn replace_record_field(
+    parent: &Value,
+    field_idx: usize,
+    child: Value,
+) -> Option<Value> {
+    let Value::Record(items) = parent else {
+        return None;
+    };
+    if field_idx >= items.len() {
+        return None;
+    }
+    let mut next = items.clone();
+    next[field_idx] = child;
+    Some(Value::Record(next))
+}
+
+/// Extracts a single child value from a `Value::Record` when `field` is `Some(idx)`.
+pub(super) fn resolve_field_value(parent: &Value, field: Option<usize>) -> Option<Value> {
+    match field {
+        None => Some(parent.clone()),
+        Some(idx) => match parent {
+            Value::Record(items) => items.get(idx).cloned(),
+            _ => None,
+        },
+    }
+}
+
+/// Computes the bitmask for an option in `@param(widget = "flags")`:
+/// if all declared values are powers of 2, uses `v` directly; otherwise uses `1 << v`.
+pub(super) fn flag_option_mask(options: &[(String, i32)], opt_val: i32) -> i64 {
+    let all_pow2 =
+        !options.is_empty() && options.iter().all(|(_, v)| *v > 0 && (*v & (*v - 1)) == 0);
+    if all_pow2 {
+        i64::from(opt_val)
+    } else if (0..63).contains(&opt_val) {
+        1i64 << opt_val
+    } else {
+        i64::from(opt_val)
     }
 }
 

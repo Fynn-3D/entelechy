@@ -616,6 +616,26 @@ pub fn parse_param_value(session: &Session, name: &str, raw: &str) -> Result<Val
     let decl = session
         .graph()
         .and_then(|g| g.params.iter().find(|p| p.name == name));
+    if let Some(pct_str) = s.strip_suffix('%')
+        && let Ok(pct) = pct_str.trim().parse::<f64>()
+        && pct.is_finite()
+    {
+        return match decl.map(|d| &d.default) {
+            Some(Value::Float(_)) | None => Ok(Value::Float((pct / 100.0) as f32)),
+            Some(Value::Double(_)) => Ok(Value::Double(pct / 100.0)),
+            Some(_) => Err(format!("percent `{raw}` does not match `{name}` type")),
+        };
+    }
+    if let Some(deg_str) = s.strip_suffix('°').or_else(|| s.strip_suffix("deg"))
+        && let Ok(deg) = deg_str.trim().parse::<f64>()
+        && deg.is_finite()
+    {
+        return match decl.map(|d| &d.default) {
+            Some(Value::Float(_)) | None => Ok(Value::Float(deg as f32)),
+            Some(Value::Double(_)) => Ok(Value::Double(deg)),
+            Some(_) => Err(format!("angle `{raw}` does not match `{name}` type")),
+        };
+    }
     if let Some(hex) = s.strip_prefix('#') {
         let bytes = hex.as_bytes();
         let hex_byte = |hi: u8, lo: u8| -> Option<u8> {

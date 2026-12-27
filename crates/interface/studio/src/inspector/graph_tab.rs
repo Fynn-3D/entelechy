@@ -13,7 +13,8 @@ use crate::graph_canvas::{GraphLayoutMode, GraphNodeKind};
 
 use super::code_view::{contains_ci, fnv_str, render_code_viewport};
 use super::helpers::{
-    component_label, format_float, scalar_fill_ratio, value_differs_from_default, vec_color_swatch,
+    component_label, flag_option_mask, format_float, matrix_summary, scalar_fill_ratio,
+    value_differs_from_default, value_to_dir3, value_to_xy, vec_color_swatch,
 };
 use super::icons::StudioIcon;
 use super::render::{
@@ -1133,7 +1134,87 @@ impl Inspector {
                 row: ParamRow<'a>,
                 display_name: &'a str,
             },
+            RecordField {
+                node_opt: Option<String>,
+                parent_name: String,
+                field_idx: usize,
+                value: Value,
+                default: Value,
+                can_edit: bool,
+            },
         }
+        let expanded_records = &self.expanded_records;
+        let scrub_ref = &self.scrub;
+        let collect_record_children = |row: &ParamRow<'_>| match row {
+            ParamRow::Scene(p) => {
+                let key = format!("rec:scene:{}", p.name);
+                let val = overrides.get(&p.name).unwrap_or(&p.default);
+                if expanded_records.contains(&key)
+                    && let Value::Record(fields) = val
+                {
+                    let def_fields = match &p.default {
+                        Value::Record(df) => Some(df.as_slice()),
+                        _ => None,
+                    };
+                    Some((
+                        None::<String>,
+                        p.name.clone(),
+                        true,
+                        fields
+                            .iter()
+                            .enumerate()
+                            .map(|(i, v)| {
+                                let d = def_fields
+                                    .and_then(|df| df.get(i))
+                                    .cloned()
+                                    .unwrap_or_else(|| v.clone());
+                                (i, v.clone(), d)
+                            })
+                            .collect::<Vec<_>>(),
+                    ))
+                } else {
+                    None
+                }
+            }
+            ParamRow::Node {
+                node_id,
+                entry,
+                can_edit,
+            } => {
+                let key = format!("rec:node:{node_id}:{}", entry.name);
+                let live_val = scrub_ref
+                    .as_ref()
+                    .filter(|d| d.node.as_deref() == Some(*node_id) && d.name == entry.name)
+                    .map(|d| &d.current_value)
+                    .unwrap_or(&entry.value);
+                if expanded_records.contains(&key)
+                    && let Value::Record(fields) = live_val
+                {
+                    let def_fields = match &entry.default {
+                        Value::Record(df) => Some(df.as_slice()),
+                        _ => None,
+                    };
+                    Some((
+                        Some((*node_id).to_owned()),
+                        entry.name.clone(),
+                        *can_edit,
+                        fields
+                            .iter()
+                            .enumerate()
+                            .map(|(i, v)| {
+                                let d = def_fields
+                                    .and_then(|df| df.get(i))
+                                    .cloned()
+                                    .unwrap_or_else(|| v.clone());
+                                (i, v.clone(), d)
+                            })
+                            .collect::<Vec<_>>(),
+                    ))
+                } else {
+                    None
+                }
+            }
+        };
         let row_explicit_group = |row: &ParamRow<'_>| -> Option<String> {
             let meta = match row {
                 ParamRow::Scene(p) => selected_detail
@@ -1170,7 +1251,21 @@ impl Inspector {
                 if !folded {
                     for row in group_rows {
                         let display_name = row.name();
+                        let expanded_children = collect_record_children(&row);
                         display_items.push(DisplayItem::Param { row, display_name });
+                        if let Some((node_opt, parent_name, can_edit, children)) = expanded_children
+                        {
+                            for (field_idx, value, default) in children {
+                                display_items.push(DisplayItem::RecordField {
+                                    node_opt: node_opt.clone(),
+                                    parent_name: parent_name.clone(),
+                                    field_idx,
+                                    value,
+                                    default,
+                                    can_edit,
+                                });
+                            }
+                        }
                     }
                 }
                 continue;
@@ -1204,16 +1299,43 @@ impl Inspector {
                 });
                 if !folded {
                     for (row, display_name) in group_rows {
+                        let expanded_children = collect_record_children(&row);
                         display_items.push(DisplayItem::Param { row, display_name });
+                        if let Some((node_opt, parent_name, can_edit, children)) = expanded_children
+                        {
+                            for (field_idx, value, default) in children {
+                                display_items.push(DisplayItem::RecordField {
+                                    node_opt: node_opt.clone(),
+                                    parent_name: parent_name.clone(),
+                                    field_idx,
+                                    value,
+                                    default,
+                                    can_edit,
+                                });
+                            }
+                        }
                     }
                 }
                 continue;
             }
             let display_name = first.name();
+            let expanded_children = collect_record_children(&first);
             display_items.push(DisplayItem::Param {
                 row: first,
                 display_name,
             });
+            if let Some((node_opt, parent_name, can_edit, children)) = expanded_children {
+                for (field_idx, value, default) in children {
+                    display_items.push(DisplayItem::RecordField {
+                        node_opt: node_opt.clone(),
+                        parent_name: parent_name.clone(),
+                        field_idx,
+                        value,
+                        default,
+                        can_edit,
+                    });
+                }
+            }
         }
 
         let total = display_items.len();
@@ -1508,7 +1630,7 @@ impl Inspector {
                                     d.node.as_deref() == Some(*node_id) && d.name == entry.name
                                 })
                                 .map(|d| d.current_value.clone())
-                                .or_else(|| self.active_color_popover_preview(node_id, &entry.name))
+                                .or_else(|| self.active_popover_node_preview(node_id, &entry.name))
                                 .unwrap_or_else(|| entry.value.clone());
                             (
                                 Some(*node_id),
@@ -1526,6 +1648,12 @@ impl Inspector {
                     let val = &val_owned;
                     let empty_meta = entelechy_session::ParamUiMeta::default();
                     let ui_meta = ui_meta_opt.unwrap_or(&empty_meta);
+                    let is_readonly = ui_meta.widget.as_deref().is_some_and(|w| {
+                        w.eq_ignore_ascii_case("readonly")
+                            || w.eq_ignore_ascii_case("meter")
+                            || w.eq_ignore_ascii_case("gauge")
+                    });
+                    let can_edit = can_edit && !is_readonly;
 
                     let row_body_h = row_h.saturating_sub(s);
                     let row_rect = Rect {
@@ -1534,14 +1662,12 @@ impl Inspector {
                         w: card_w,
                         h: row_body_h,
                     };
-                    let is_editing = self
-                        .param_edit
-                        .as_ref()
-                        .is_some_and(|e| e.node.as_deref() == node_opt && e.name == name);
-                    let is_scrubbing = self
-                        .scrub
-                        .as_ref()
-                        .is_some_and(|d| d.node.as_deref() == node_opt && d.name == name);
+                    let is_editing = self.param_edit.as_ref().is_some_and(|e| {
+                        e.node.as_deref() == node_opt && e.name == name && e.record_field.is_none()
+                    });
+                    let is_scrubbing = self.scrub.as_ref().is_some_and(|d| {
+                        d.node.as_deref() == node_opt && d.name == name && d.record_field.is_none()
+                    });
                     let row_hovered = self
                         .hover_pos
                         .is_some_and(|(hx, hy)| row_rect.contains(hx, hy));
@@ -1691,9 +1817,31 @@ impl Inspector {
                         );
                     }
 
-                    // Show a color swatch ONLY for genuine color params (never 3D positions like `target`).
+                    // Interactive left-hand visual badge for semantic params:
+                    // color swatch, 2D XY pad glyph, or 3D direction normal orb.
                     let true_color_swatch = if super::tool_tab::is_color_param(name, ui_meta) {
                         vec_color_swatch(val)
+                    } else {
+                        None
+                    };
+                    let xy_badge = if true_color_swatch.is_none()
+                        && ui_meta.widget.as_deref().is_some_and(|w| {
+                            w.eq_ignore_ascii_case("xy")
+                                || w.eq_ignore_ascii_case("pad")
+                                || w.eq_ignore_ascii_case("vec2")
+                        }) {
+                        value_to_xy(val)
+                    } else {
+                        None
+                    };
+                    let dir_badge = if true_color_swatch.is_none()
+                        && xy_badge.is_none()
+                        && ui_meta.widget.as_deref().is_some_and(|w| {
+                            w.eq_ignore_ascii_case("dir")
+                                || w.eq_ignore_ascii_case("normal")
+                                || w.eq_ignore_ascii_case("sun")
+                        }) {
+                        value_to_dir3(val).map(|(d, _)| d)
                     } else {
                         None
                     };
@@ -1758,6 +1906,60 @@ impl Inspector {
                                 self.layout.hits.push((
                                     sw_rect,
                                     HitTarget::ParamOpenColor {
+                                        node: node_opt.map(str::to_owned),
+                                        name: name.to_owned(),
+                                        anchor: sw_rect,
+                                    },
+                                ));
+                            }
+                            text_x += sw + 4 * s;
+                        } else if let Some((vx, vy)) = xy_badge {
+                            let sw = 10 * s;
+                            let sy = y + row_body_h.saturating_sub(sw) / 2;
+                            let sw_rect = Rect {
+                                x: ox + text_x,
+                                y: oy + sy,
+                                w: sw,
+                                h: sw,
+                            };
+                            let open = self.is_xy_popover_open_for(node_opt, name);
+                            let hov = open
+                                || self
+                                    .hover_pos
+                                    .is_some_and(|(hx, hy)| sw_rect.contains(hx, hy));
+                            self.draw_xy_mini_badge(
+                                panel, text_x, sy, sw, vx, vy, ui_meta, open, hov, s,
+                            );
+                            if can_edit {
+                                self.layout.hits.push((
+                                    sw_rect,
+                                    HitTarget::ParamOpenXyPad {
+                                        node: node_opt.map(str::to_owned),
+                                        name: name.to_owned(),
+                                        anchor: sw_rect,
+                                    },
+                                ));
+                            }
+                            text_x += sw + 4 * s;
+                        } else if let Some(dir) = dir_badge {
+                            let sw = 10 * s;
+                            let sy = y + row_body_h.saturating_sub(sw) / 2;
+                            let sw_rect = Rect {
+                                x: ox + text_x,
+                                y: oy + sy,
+                                w: sw,
+                                h: sw,
+                            };
+                            let open = self.is_dir_popover_open_for(node_opt, name);
+                            let hov = open
+                                || self
+                                    .hover_pos
+                                    .is_some_and(|(hx, hy)| sw_rect.contains(hx, hy));
+                            self.draw_dir_mini_badge(panel, text_x, sy, sw, dir, open, hov, s);
+                            if can_edit {
+                                self.layout.hits.push((
+                                    sw_rect,
+                                    HitTarget::ParamOpenDirSphere {
                                         node: node_opt.map(str::to_owned),
                                         name: name.to_owned(),
                                         anchor: sw_rect,
@@ -1835,6 +2037,58 @@ impl Inspector {
                                 ));
                             }
                             text_x += sw + 4 * s;
+                        } else if let Some((vx, vy)) = xy_badge {
+                            let sw = 8 * s;
+                            let sw_rect = Rect {
+                                x: ox + text_x,
+                                y: oy + line1_y,
+                                w: sw,
+                                h: sw,
+                            };
+                            let open = self.is_xy_popover_open_for(node_opt, name);
+                            let hov = open
+                                || self
+                                    .hover_pos
+                                    .is_some_and(|(hx, hy)| sw_rect.contains(hx, hy));
+                            self.draw_xy_mini_badge(
+                                panel, text_x, line1_y, sw, vx, vy, ui_meta, open, hov, s,
+                            );
+                            if can_edit {
+                                self.layout.hits.push((
+                                    sw_rect,
+                                    HitTarget::ParamOpenXyPad {
+                                        node: node_opt.map(str::to_owned),
+                                        name: name.to_owned(),
+                                        anchor: sw_rect,
+                                    },
+                                ));
+                            }
+                            text_x += sw + 4 * s;
+                        } else if let Some(dir) = dir_badge {
+                            let sw = 8 * s;
+                            let sw_rect = Rect {
+                                x: ox + text_x,
+                                y: oy + line1_y,
+                                w: sw,
+                                h: sw,
+                            };
+                            let open = self.is_dir_popover_open_for(node_opt, name);
+                            let hov = open
+                                || self
+                                    .hover_pos
+                                    .is_some_and(|(hx, hy)| sw_rect.contains(hx, hy));
+                            self.draw_dir_mini_badge(panel, text_x, line1_y, sw, dir, open, hov, s);
+                            if can_edit {
+                                self.layout.hits.push((
+                                    sw_rect,
+                                    HitTarget::ParamOpenDirSphere {
+                                        node: node_opt.map(str::to_owned),
+                                        name: name.to_owned(),
+                                        anchor: sw_rect,
+                                    },
+                                ));
+                            }
+                            text_x += sw + 4 * s;
                         }
                         let right_lim = (pane_x + card_w).saturating_sub(gutter_w + 2 * s);
                         let lbl_cols = (right_lim.saturating_sub(text_x) / char_w).max(3) as usize;
@@ -1853,6 +2107,7 @@ impl Inspector {
                     if let Some(edit) = &self.param_edit
                         && edit.node.as_deref() == node_opt
                         && edit.name == name
+                        && edit.record_field.is_none()
                     {
                         let edit_rect = Rect {
                             x: ox + ctrl_x,
@@ -1990,6 +2245,8 @@ impl Inspector {
                                 }
                             }
                             Value::Float(f) => {
+                                let (txt, ratio, dial_rad) =
+                                    format_float_semantic(f64::from(*f), default_val, ui_meta_opt);
                                 self.render_float_capsule(
                                     panel,
                                     ox,
@@ -2000,8 +2257,10 @@ impl Inspector {
                                     ctrl_h,
                                     node_opt,
                                     name,
-                                    format_float(*f),
-                                    scalar_fill_ratio(*f as f64, default_val, ui_meta_opt),
+                                    None,
+                                    txt,
+                                    ratio,
+                                    dial_rad,
                                     is_ai_flash,
                                     is_overridden,
                                     row_hovered,
@@ -2010,6 +2269,8 @@ impl Inspector {
                                 );
                             }
                             Value::Double(d) => {
+                                let (txt, ratio, dial_rad) =
+                                    format_float_semantic(*d, default_val, ui_meta_opt);
                                 self.render_float_capsule(
                                     panel,
                                     ox,
@@ -2020,8 +2281,10 @@ impl Inspector {
                                     ctrl_h,
                                     node_opt,
                                     name,
-                                    format_float(*d as f32),
-                                    scalar_fill_ratio(*d, default_val, ui_meta_opt),
+                                    None,
+                                    txt,
+                                    ratio,
+                                    dial_rad,
                                     is_ai_flash,
                                     is_overridden,
                                     row_hovered,
@@ -2264,14 +2527,83 @@ impl Inspector {
                                     s,
                                 );
                             }
-                            other => {
-                                let shown = format!("{other}");
-                                let cols = (ctrl_w / char_w).max(6) as usize;
-                                let ty = ctrl_y + ctrl_h.saturating_sub(7 * s) / 2;
-                                hud::draw_text_argb(panel, &shown, ctrl_x, ty, s, cols, pal.text);
+                            Value::Mat2(_)
+                            | Value::Mat3(_)
+                            | Value::Mat4(_)
+                            | Value::DMat2(_)
+                            | Value::DMat3(_)
+                            | Value::DMat4(_) => {
+                                let summary =
+                                    matrix_summary(val).unwrap_or_else(|| format!("{val}"));
+                                self.render_matrix_capsule(
+                                    panel,
+                                    ox,
+                                    oy,
+                                    ctrl_x,
+                                    ctrl_y,
+                                    ctrl_w,
+                                    ctrl_h,
+                                    node_opt,
+                                    name,
+                                    &summary,
+                                    is_ai_flash,
+                                    is_overridden,
+                                    row_hovered,
+                                    can_edit,
+                                    s,
+                                );
+                            }
+                            Value::Record(fields) => {
+                                let rec_key = match node_opt {
+                                    Some(nid) => format!("rec:node:{nid}:{name}"),
+                                    None => format!("rec:scene:{name}"),
+                                };
+                                self.render_record_capsule(
+                                    panel,
+                                    ox,
+                                    oy,
+                                    ctrl_x,
+                                    ctrl_y,
+                                    ctrl_w,
+                                    ctrl_h,
+                                    &rec_key,
+                                    fields.len(),
+                                    is_ai_flash,
+                                    is_overridden,
+                                    row_hovered,
+                                    s,
+                                );
                             }
                         }
                     }
+                    y += row_h;
+                }
+                DisplayItem::RecordField {
+                    node_opt,
+                    parent_name,
+                    field_idx,
+                    value,
+                    default,
+                    can_edit,
+                } => {
+                    self.render_record_field_row(
+                        panel,
+                        ox,
+                        oy,
+                        pane_x,
+                        y,
+                        card_w,
+                        row_h,
+                        gutter_w,
+                        single_line,
+                        node_opt.as_deref(),
+                        parent_name.as_str(),
+                        *field_idx,
+                        value,
+                        default,
+                        *can_edit,
+                        s,
+                    );
                     y += row_h;
                 }
             }
@@ -2398,8 +2730,10 @@ impl Inspector {
         h: u32,
         node: Option<&str>,
         name: &str,
+        record_field: Option<usize>,
         value_text: String,
         ratio: f32,
+        dial_rad: Option<f32>,
         ai_flash: bool,
         overridden: bool,
         row_hovered: bool,
@@ -2415,10 +2749,12 @@ impl Inspector {
             w,
             h,
         };
-        let active = self
-            .scrub
-            .as_ref()
-            .is_some_and(|d| d.node.as_deref() == node && d.name == name && d.component.is_none());
+        let active = self.scrub.as_ref().is_some_and(|d| {
+            d.node.as_deref() == node
+                && d.name == name
+                && d.record_field == record_field
+                && d.component.is_none()
+        });
         let hovered = active || self.hover_pos.is_some_and(|(hx, hy)| rect.contains(hx, hy));
         let hot = hovered && can_edit;
 
@@ -2509,13 +2845,64 @@ impl Inspector {
         };
         blend_rect_argb(panel, pip_x, pip_y, pip_w, pip_h, pip_col);
 
+        // Optional crisp miniature compass dial on the left for `angle` / `deg` / `rad`.
+        let dial_space = if let Some(ang) = dial_rad
+            && w >= 42 * s
+        {
+            let d_rad = 3 * s;
+            let cx = x + 6 * s;
+            let cy = y + wash_h / 2;
+            let ring_col = if active || hot {
+                crate::theme::scale_alpha(pal.accent, 3, 4)
+            } else {
+                crate::theme::scale_alpha(pal.muted, 2, 3)
+            };
+            // Minimalist 8-point octagonal ring + glowing directional pointer tip.
+            for &(dx, dy) in &[
+                (0i32, -1i32),
+                (1, -1),
+                (1, 0),
+                (1, 1),
+                (0, 1),
+                (-1, 1),
+                (-1, 0),
+                (-1, -1),
+            ] {
+                let px = (cx as i32 + dx * d_rad as i32).max(0) as u32;
+                let py = (cy as i32 + dy * d_rad as i32).max(0) as u32;
+                blend_rect_argb(panel, px, py, s, s, ring_col);
+            }
+            let nx = (cx as f32 + ang.cos() * (d_rad as f32)).round().max(0.0) as u32;
+            let ny = (cy as f32 - ang.sin() * (d_rad as f32)).round().max(0.0) as u32;
+            blend_rect_argb(panel, cx, cy, s, s, pal.muted);
+            blend_rect_argb(
+                panel,
+                nx.saturating_sub(s / 2),
+                ny.saturating_sub(s / 2),
+                (2 * s).min(w),
+                (2 * s).min(h),
+                if active || overridden {
+                    pal.accent
+                } else {
+                    pal.ivory
+                },
+            );
+            13 * s
+        } else {
+            0
+        };
+
         // 3. Crisp right-aligned tabular numeric readout cleanly above the bottom filament.
-        let max_cols = (w.saturating_sub(8 * s) / char_w).max(2) as usize;
+        let max_cols = (w.saturating_sub(8 * s + dial_space) / char_w).max(2) as usize;
         let shown_len = value_text.chars().count().min(max_cols) as u32;
-        let vx = x + w.saturating_sub(shown_len * char_w + 5 * s).max(3 * s);
+        let vx = x + w
+            .saturating_sub(shown_len * char_w + 5 * s)
+            .max(3 * s + dial_space);
         let vy = y + wash_h.saturating_sub(7 * s) / 2;
         let val_ink = if ai_flash {
             pal.ok
+        } else if !can_edit {
+            pal.muted
         } else if active || overridden {
             pal.accent
         } else {
@@ -2524,13 +2911,19 @@ impl Inspector {
         hud::draw_text_argb(panel, &value_text, vx, vy, s, max_cols, val_ink);
 
         if can_edit {
-            let target = match node {
-                Some(nid) => HitTarget::NodeParamScrub {
+            let target = match (record_field, node) {
+                (Some(field), _) => HitTarget::RecordFieldScrub {
+                    node: node.map(str::to_owned),
+                    name: name.to_owned(),
+                    field,
+                    component: None,
+                },
+                (None, Some(nid)) => HitTarget::NodeParamScrub {
                     node: nid.to_owned(),
                     name: name.to_owned(),
                     component: None,
                 },
-                None => HitTarget::ParamScrub {
+                (None, None) => HitTarget::ParamScrub {
                     name: name.to_owned(),
                     component: None,
                 },
@@ -2585,6 +2978,28 @@ impl Inspector {
             return;
         }
         if !ui_meta.enum_variants.is_empty() {
+            if widget.eq_ignore_ascii_case("flags")
+                || widget.eq_ignore_ascii_case("bits")
+                || widget.eq_ignore_ascii_case("mask")
+            {
+                self.render_flag_chips(
+                    panel,
+                    ox,
+                    oy,
+                    x,
+                    y,
+                    w,
+                    h,
+                    node,
+                    name,
+                    value,
+                    &ui_meta.enum_variants,
+                    ai_flash,
+                    can_edit,
+                    s,
+                );
+                return;
+            }
             let force_dropdown = widget.eq_ignore_ascii_case("dropdown")
                 || widget.eq_ignore_ascii_case("select")
                 || widget.eq_ignore_ascii_case("combo");
@@ -3259,6 +3674,965 @@ impl Inspector {
                     },
                 };
                 self.layout.hits.push((rect, target));
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_flag_chips(
+        &mut self,
+        panel: &mut hud::Panel,
+        ox: u32,
+        oy: u32,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        node: Option<&str>,
+        name: &str,
+        value: i64,
+        options: &[(String, i32)],
+        ai_flash: bool,
+        can_edit: bool,
+        s: u32,
+    ) {
+        let pal = self.theme.palette();
+        let (cell_w, _) = hud::glyph_cell();
+        let char_w = cell_w * s;
+        let n = options.len().max(1) as u32;
+        let gap = 2 * s;
+        let chip_w = w.saturating_sub(gap * (n - 1)) / n;
+        for (idx, (label, opt_val)) in options.iter().enumerate() {
+            let px = x + idx as u32 * (chip_w + gap);
+            let pw = if idx + 1 == options.len() {
+                (x + w).saturating_sub(px)
+            } else {
+                chip_w
+            };
+            let rect = Rect {
+                x: ox + px,
+                y: oy + y,
+                w: pw,
+                h,
+            };
+            let mask = flag_option_mask(options, *opt_val);
+            let on = (value & mask) != 0;
+            let hovered = self.hover_pos.is_some_and(|(hx, hy)| rect.contains(hx, hy));
+            let bg = if on {
+                crate::theme::scale_alpha_f32(
+                    pal.row_sel_bg,
+                    self.mist_alpha(
+                        if hovered { 0.44 } else { 0.32 },
+                        if hovered { 0.78 } else { 0.64 },
+                    ),
+                )
+            } else if hovered && can_edit {
+                crate::theme::scale_alpha_f32(pal.row_hover_bg, self.mist_alpha(0.24, 0.52))
+            } else {
+                crate::theme::scale_alpha_f32(pal.track_bg, self.mist_alpha(0.12, 0.34))
+            };
+            blend_rect_argb(panel, px, y, pw, h, bg);
+            if on {
+                draw_tapered_h(
+                    panel,
+                    px,
+                    y + h.saturating_sub(2 * s),
+                    pw,
+                    2 * s,
+                    if ai_flash { pal.ok } else { pal.accent },
+                );
+            } else if hovered && can_edit {
+                draw_tapered_h(
+                    panel,
+                    px,
+                    y + h.saturating_sub(s),
+                    pw,
+                    s,
+                    crate::theme::scale_alpha(pal.accent, 2, 4),
+                );
+            }
+            let max_cols = (pw.saturating_sub(4 * s) / char_w).max(1) as usize;
+            let shown_len = label.chars().count().min(max_cols) as u32;
+            let tx = px + pw.saturating_sub(shown_len * char_w) / 2;
+            let ty = y + h.saturating_sub(7 * s) / 2;
+            let ink = if on {
+                if ai_flash { pal.ok } else { pal.accent }
+            } else if hovered && can_edit {
+                pal.ivory
+            } else {
+                pal.muted
+            };
+            hud::draw_text_argb(panel, label, tx, ty, s, max_cols, ink);
+            if can_edit {
+                self.layout.hits.push((
+                    rect,
+                    HitTarget::ParamToggleFlag {
+                        node: node.map(str::to_owned),
+                        name: name.to_owned(),
+                        mask,
+                        label: label.clone(),
+                    },
+                ));
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_xy_mini_badge(
+        &self,
+        panel: &mut hud::Panel,
+        x: u32,
+        y: u32,
+        sw: u32,
+        vx: f64,
+        vy: f64,
+        ui_meta: &entelechy_session::ParamUiMeta,
+        open: bool,
+        hovered: bool,
+        s: u32,
+    ) {
+        let pal = self.theme.palette();
+        blend_rect_argb(
+            panel,
+            x,
+            y,
+            sw,
+            sw,
+            crate::theme::scale_alpha_f32(
+                pal.track_bg,
+                self.mist_alpha(
+                    if open || hovered { 0.42 } else { 0.24 },
+                    if open || hovered { 0.78 } else { 0.54 },
+                ),
+            ),
+        );
+        let mid = sw / 2;
+        blend_rect_argb(
+            panel,
+            x + mid,
+            y + s,
+            s,
+            sw.saturating_sub(2 * s),
+            0x36FF_FFFF,
+        );
+        blend_rect_argb(
+            panel,
+            x + s,
+            y + mid,
+            sw.saturating_sub(2 * s),
+            s,
+            0x36FF_FFFF,
+        );
+        let (lo, hi) = if let (Some(a), Some(b)) = (ui_meta.min, ui_meta.max)
+            && b > a
+        {
+            (a, b)
+        } else {
+            let span = vx.abs().max(vy.abs()).max(1.0);
+            (-span, span)
+        };
+        let tx = ((vx - lo) / (hi - lo)).clamp(0.0, 1.0);
+        let ty = (1.0 - (vy - lo) / (hi - lo)).clamp(0.0, 1.0);
+        let dx = x + s + ((sw.saturating_sub(3 * s) as f64) * tx).round() as u32;
+        let dy = y + s + ((sw.saturating_sub(3 * s) as f64) * ty).round() as u32;
+        blend_rect_argb(
+            panel,
+            dx,
+            dy,
+            2 * s,
+            2 * s,
+            if open { pal.ivory } else { pal.accent },
+        );
+        hud::stroke_rect_argb(
+            panel,
+            x,
+            y,
+            sw,
+            sw,
+            s,
+            if open {
+                pal.accent
+            } else if hovered {
+                pal.ivory
+            } else {
+                0x48FF_FFFF
+            },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_dir_mini_badge(
+        &self,
+        panel: &mut hud::Panel,
+        x: u32,
+        y: u32,
+        sw: u32,
+        dir: [f32; 3],
+        open: bool,
+        hovered: bool,
+        s: u32,
+    ) {
+        let pal = self.theme.palette();
+        let tint = if dir[2] < 0.0 {
+            pal.secondary
+        } else {
+            pal.accent
+        };
+        let tr = ((tint >> 16) & 0xFF) as f32 / 255.0;
+        let tg = ((tint >> 8) & 0xFF) as f32 / 255.0;
+        let tb = (tint & 0xFF) as f32 / 255.0;
+        let half = (sw as f32 - 1.0) * 0.5;
+        let inv_r = 1.0 / half.max(1.0);
+        let x0 = x.min(panel.width) as usize;
+        let y0 = y.min(panel.height) as usize;
+        let x1 = x.saturating_add(sw).min(panel.width) as usize;
+        let y1 = y.saturating_add(sw).min(panel.height) as usize;
+        let stride = panel.width as usize;
+        for py in y0..y1 {
+            let ny = -((py - y0) as f32 - half) * inv_r;
+            for px in x0..x1 {
+                let nx = ((px - x0) as f32 - half) * inv_r;
+                let r2 = nx * nx + ny * ny;
+                if r2 > 1.0 {
+                    continue;
+                }
+                let nz = (1.0 - r2).sqrt();
+                let ndl = (nx * dir[0] + ny * dir[1] + nz * dir[2].abs().max(0.1)).max(0.0);
+                let rim = if r2 > 0.72 && (open || hovered) {
+                    0.45
+                } else {
+                    0.0
+                };
+                let b = 0.14 + 0.65 * ndl + rim;
+                let r = ((b * (0.35 + 0.65 * tr)).min(1.0) * 255.0).round() as u32;
+                let g = ((b * (0.35 + 0.65 * tg)).min(1.0) * 255.0).round() as u32;
+                let bl = ((b * (0.35 + 0.65 * tb)).min(1.0) * 255.0).round() as u32;
+                panel.pixels[py * stride + px] = 0xFF00_0000 | (r << 16) | (g << 8) | bl;
+            }
+        }
+        let dot_x = (x as f32 + half + dir[0] * half * 0.72).round().max(0.0) as u32;
+        let dot_y = (y as f32 + half - dir[1] * half * 0.72).round().max(0.0) as u32;
+        blend_rect_argb(
+            panel,
+            dot_x.saturating_sub(s / 2),
+            dot_y.saturating_sub(s / 2),
+            (2 * s).min(sw),
+            (2 * s).min(sw),
+            pal.ivory,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_matrix_capsule(
+        &mut self,
+        panel: &mut hud::Panel,
+        ox: u32,
+        oy: u32,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        node: Option<&str>,
+        name: &str,
+        summary: &str,
+        ai_flash: bool,
+        overridden: bool,
+        row_hovered: bool,
+        can_edit: bool,
+        s: u32,
+    ) {
+        let pal = self.theme.palette();
+        let (cell_w, _) = hud::glyph_cell();
+        let char_w = cell_w * s;
+        let rect = Rect {
+            x: ox + x,
+            y: oy + y,
+            w,
+            h,
+        };
+        let is_open = self.is_matrix_popover_open_for(node, name);
+        let hovered = is_open || self.hover_pos.is_some_and(|(hx, hy)| rect.contains(hx, hy));
+        let hot = hovered && can_edit;
+
+        let bg = if is_open {
+            crate::theme::scale_alpha_f32(pal.row_sel_bg, self.mist_alpha(0.38, 0.72))
+        } else if hot {
+            crate::theme::scale_alpha_f32(pal.row_hover_bg, self.mist_alpha(0.24, 0.54))
+        } else {
+            crate::theme::scale_alpha_f32(pal.track_bg, self.mist_alpha(0.14, 0.40))
+        };
+        blend_rect_argb(panel, x, y, w, h, bg);
+        draw_tapered_h(
+            panel,
+            x,
+            y + h.saturating_sub(s),
+            w,
+            s,
+            if ai_flash {
+                pal.ok
+            } else if is_open || hot {
+                pal.accent
+            } else if overridden {
+                crate::theme::scale_alpha(pal.accent, 3, 5)
+            } else if row_hovered {
+                0x32FF_FFFF
+            } else {
+                0x1EFF_FFFF
+            },
+        );
+        let chev_space = 13 * s;
+        let max_cols = (w.saturating_sub(chev_space + 6 * s) / char_w).max(2) as usize;
+        let ty = y + h.saturating_sub(7 * s) / 2;
+        let ink = if ai_flash {
+            pal.ok
+        } else if is_open || overridden {
+            pal.accent
+        } else {
+            pal.ivory
+        };
+        hud::draw_text_argb(panel, summary, x + 5 * s, ty, s, max_cols, ink);
+        draw_micro_triangle(
+            panel,
+            x + w.saturating_sub(7 * s),
+            y + h / 2,
+            2 * s,
+            if is_open {
+                CollapsedEdgeSide::Bottom
+            } else {
+                CollapsedEdgeSide::Top
+            },
+            if is_open || hot {
+                pal.accent
+            } else {
+                pal.muted
+            },
+        );
+        if can_edit {
+            self.layout.hits.push((
+                rect,
+                HitTarget::ParamOpenMatrix {
+                    node: node.map(str::to_owned),
+                    name: name.to_owned(),
+                    anchor: rect,
+                },
+            ));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_record_capsule(
+        &mut self,
+        panel: &mut hud::Panel,
+        ox: u32,
+        oy: u32,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        rec_key: &str,
+        field_count: usize,
+        ai_flash: bool,
+        overridden: bool,
+        row_hovered: bool,
+        s: u32,
+    ) {
+        let pal = self.theme.palette();
+        let (cell_w, _) = hud::glyph_cell();
+        let char_w = cell_w * s;
+        let rect = Rect {
+            x: ox + x,
+            y: oy + y,
+            w,
+            h,
+        };
+        let expanded = self.expanded_records.contains(rec_key);
+        let hovered = self.hover_pos.is_some_and(|(hx, hy)| rect.contains(hx, hy));
+        let bg = if expanded {
+            crate::theme::scale_alpha_f32(pal.row_sel_bg, self.mist_alpha(0.30, 0.60))
+        } else if hovered {
+            crate::theme::scale_alpha_f32(pal.row_hover_bg, self.mist_alpha(0.22, 0.50))
+        } else {
+            crate::theme::scale_alpha_f32(pal.track_bg, self.mist_alpha(0.14, 0.38))
+        };
+        blend_rect_argb(panel, x, y, w, h, bg);
+        draw_tapered_h(
+            panel,
+            x,
+            y + h.saturating_sub(s),
+            w,
+            s,
+            if ai_flash {
+                pal.ok
+            } else if expanded || hovered {
+                pal.accent
+            } else if overridden {
+                crate::theme::scale_alpha(pal.accent, 3, 5)
+            } else if row_hovered {
+                0x32FF_FFFF
+            } else {
+                0x1EFF_FFFF
+            },
+        );
+        let summary = if field_count == 1 {
+            "{ 1 field }".to_owned()
+        } else {
+            format!("{{ {field_count} fields }}")
+        };
+        let chev_space = 13 * s;
+        let max_cols = (w.saturating_sub(chev_space + 6 * s) / char_w).max(2) as usize;
+        let ty = y + h.saturating_sub(7 * s) / 2;
+        hud::draw_text_argb(
+            panel,
+            &summary,
+            x + 5 * s,
+            ty,
+            s,
+            max_cols,
+            if expanded || overridden {
+                pal.accent
+            } else {
+                pal.ivory
+            },
+        );
+        draw_micro_triangle(
+            panel,
+            x + w.saturating_sub(7 * s),
+            y + h / 2,
+            2 * s,
+            if expanded {
+                CollapsedEdgeSide::Bottom
+            } else {
+                CollapsedEdgeSide::Top
+            },
+            if expanded || hovered {
+                pal.accent
+            } else {
+                pal.muted
+            },
+        );
+        self.layout
+            .hits
+            .push((rect, HitTarget::ToggleRecordParam(rec_key.to_owned())));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_record_field_row(
+        &mut self,
+        panel: &mut hud::Panel,
+        ox: u32,
+        oy: u32,
+        pane_x: u32,
+        y: u32,
+        card_w: u32,
+        row_h: u32,
+        gutter_w: u32,
+        single_line: bool,
+        node_opt: Option<&str>,
+        parent_name: &str,
+        field_idx: usize,
+        val: &Value,
+        default_val: &Value,
+        can_edit: bool,
+        s: u32,
+    ) {
+        let pal = self.theme.palette();
+        let (cell_w, _) = hud::glyph_cell();
+        let char_w = cell_w * s;
+        let row_body_h = row_h.saturating_sub(s);
+        let row_rect = Rect {
+            x: ox + pane_x,
+            y: oy + y,
+            w: card_w,
+            h: row_body_h,
+        };
+        let is_overridden = value_differs_from_default(val, default_val);
+        let row_hovered = self
+            .hover_pos
+            .is_some_and(|(hx, hy)| row_rect.contains(hx, hy));
+        let is_editing = self.param_edit.as_ref().is_some_and(|e| {
+            e.node.as_deref() == node_opt
+                && e.name == parent_name
+                && e.record_field == Some(field_idx)
+        });
+        let is_scrubbing = self.scrub.as_ref().is_some_and(|d| {
+            d.node.as_deref() == node_opt
+                && d.name == parent_name
+                && d.record_field == Some(field_idx)
+        });
+
+        if is_scrubbing || is_editing {
+            blend_rect_argb(
+                panel,
+                pane_x,
+                y,
+                card_w,
+                row_body_h,
+                crate::theme::scale_alpha_f32(pal.row_sel_bg, self.mist_alpha(0.24, 0.52)),
+            );
+        } else if row_hovered {
+            blend_rect_argb(
+                panel,
+                pane_x,
+                y,
+                card_w,
+                row_body_h,
+                crate::theme::scale_alpha_f32(pal.row_hover_bg, self.mist_alpha(0.14, 0.34)),
+            );
+        }
+        // Subtle vertical tree filament connecting expanded Record children.
+        draw_tapered_v(
+            panel,
+            pane_x + 7 * s,
+            y,
+            s,
+            row_body_h,
+            if is_overridden || is_scrubbing {
+                crate::theme::scale_alpha(pal.accent, 3, 5)
+            } else {
+                crate::theme::scale_alpha(pal.muted, 1, 3)
+            },
+        );
+
+        let label = format!("[{field_idx}]");
+        let name_x = pane_x + 13 * s;
+        let (ctrl_x, ctrl_y, ctrl_w, ctrl_h) = if single_line {
+            let avail_w = card_w.saturating_sub(5 * s + gutter_w);
+            let label_w = ((avail_w as f32) * 0.36).round().clamp(
+                (54 * s).min(avail_w / 2) as f32,
+                (124 * s).min((avail_w * 45) / 100) as f32,
+            ) as u32;
+            let ty = y + row_body_h.saturating_sub(7 * s) / 2;
+            hud::draw_text_argb(
+                panel,
+                &label,
+                name_x,
+                ty,
+                s,
+                label.len(),
+                if is_overridden || is_scrubbing {
+                    pal.accent
+                } else if row_hovered {
+                    pal.ivory
+                } else {
+                    pal.muted
+                },
+            );
+            let cx = pane_x + 5 * s + label_w + 5 * s;
+            let cw = (pane_x + card_w)
+                .saturating_sub(gutter_w + 2 * s + cx)
+                .max(36 * s);
+            let ch = 14 * s;
+            let cy = y + row_body_h.saturating_sub(ch) / 2;
+            (cx, cy, cw, ch)
+        } else {
+            hud::draw_text_argb(
+                panel,
+                &label,
+                name_x,
+                y + 2 * s,
+                s,
+                label.len(),
+                if is_overridden { pal.accent } else { pal.muted },
+            );
+            (name_x, y + 11 * s, card_w.saturating_sub(15 * s), 12 * s)
+        };
+
+        if let Some(edit) = &self.param_edit
+            && edit.node.as_deref() == node_opt
+            && edit.name == parent_name
+            && edit.record_field == Some(field_idx)
+        {
+            let edit_rect = Rect {
+                x: ox + ctrl_x,
+                y: oy + ctrl_y,
+                w: ctrl_w,
+                h: ctrl_h,
+            };
+            blend_rect_argb(
+                panel,
+                ctrl_x,
+                ctrl_y,
+                ctrl_w,
+                ctrl_h,
+                crate::theme::scale_alpha_f32(pal.input_bg, self.mist_alpha(0.50, 0.88)),
+            );
+            draw_tapered_h(
+                panel,
+                ctrl_x,
+                ctrl_y + ctrl_h.saturating_sub(s),
+                ctrl_w,
+                s,
+                pal.accent,
+            );
+            let cols = (ctrl_w.saturating_sub(8 * s) / char_w).max(4) as usize;
+            let ty = ctrl_y + ctrl_h.saturating_sub(7 * s) / 2;
+            hud::draw_text_argb(panel, &edit.input, ctrl_x + 4 * s, ty, s, cols, pal.ivory);
+            let caret_x = ctrl_x + 4 * s + (edit.cursor.min(cols) as u32) * char_w;
+            if caret_x + 2 * s < ctrl_x + ctrl_w {
+                hud::fill_rect_argb(
+                    panel,
+                    caret_x,
+                    ctrl_y + 2 * s,
+                    2 * s,
+                    ctrl_h.saturating_sub(4 * s).max(7 * s),
+                    pal.accent,
+                );
+            }
+            self.layout.hits.push((edit_rect, HitTarget::ParamEditBox));
+            return;
+        }
+
+        match val {
+            Value::Bool(b) => {
+                let pill_w = 54 * s;
+                let rect = Rect {
+                    x: ox + ctrl_x,
+                    y: oy + ctrl_y,
+                    w: pill_w.min(ctrl_w),
+                    h: ctrl_h,
+                };
+                let hovered = self.hover_pos.is_some_and(|(hx, hy)| rect.contains(hx, hy));
+                let sw_w = 20 * s;
+                let sw_h = 10 * s;
+                let sw_y = ctrl_y + ctrl_h.saturating_sub(sw_h) / 2;
+                let track_col = if *b {
+                    crate::theme::scale_alpha(pal.ok, if hovered { 2 } else { 1 }, 3)
+                } else {
+                    crate::theme::scale_alpha_f32(pal.track_bg, self.mist_alpha(0.20, 0.50))
+                };
+                blend_rect_argb(panel, ctrl_x, sw_y, sw_w, sw_h, track_col);
+                let knob = 6 * s;
+                let kx = if *b {
+                    ctrl_x + sw_w.saturating_sub(knob + 2 * s)
+                } else {
+                    ctrl_x + 2 * s
+                };
+                blend_rect_argb(
+                    panel,
+                    kx,
+                    sw_y + 2 * s,
+                    knob,
+                    knob,
+                    if *b { pal.ok } else { pal.muted },
+                );
+                let ty = ctrl_y + ctrl_h.saturating_sub(7 * s) / 2;
+                hud::draw_text_argb(
+                    panel,
+                    if *b { "true" } else { "false" },
+                    ctrl_x + sw_w + 5 * s,
+                    ty,
+                    s,
+                    5,
+                    if *b { pal.ok } else { pal.muted },
+                );
+                if can_edit {
+                    self.layout.hits.push((
+                        rect,
+                        HitTarget::RecordFieldToggleBool {
+                            node: node_opt.map(str::to_owned),
+                            name: parent_name.to_owned(),
+                            field: field_idx,
+                        },
+                    ));
+                }
+            }
+            Value::Float(f) => {
+                self.render_float_capsule(
+                    panel,
+                    ox,
+                    oy,
+                    ctrl_x,
+                    ctrl_y,
+                    ctrl_w,
+                    ctrl_h,
+                    node_opt,
+                    parent_name,
+                    Some(field_idx),
+                    format_float(*f),
+                    scalar_fill_ratio(f64::from(*f), default_val, None),
+                    None,
+                    false,
+                    is_overridden,
+                    row_hovered,
+                    can_edit,
+                    s,
+                );
+            }
+            Value::Double(d) => {
+                self.render_float_capsule(
+                    panel,
+                    ox,
+                    oy,
+                    ctrl_x,
+                    ctrl_y,
+                    ctrl_w,
+                    ctrl_h,
+                    node_opt,
+                    parent_name,
+                    Some(field_idx),
+                    format_float(*d as f32),
+                    scalar_fill_ratio(*d, default_val, None),
+                    None,
+                    false,
+                    is_overridden,
+                    row_hovered,
+                    can_edit,
+                    s,
+                );
+            }
+            Value::Int(_) | Value::Long(_) => {
+                let v_i64 = match val {
+                    Value::Int(i) => i64::from(*i),
+                    Value::Long(l) => *l,
+                    _ => 0,
+                };
+                let step_w = if can_edit && ctrl_w >= 54 * s {
+                    (14 * s).min(ctrl_w / 4)
+                } else {
+                    0
+                };
+                let seam = if step_w > 0 { s } else { 0 };
+                let mid_x = ctrl_x + step_w + seam;
+                let mid_w = ctrl_w.saturating_sub((step_w + seam) * 2).max(20 * s);
+                let mid_rect = Rect {
+                    x: ox + mid_x,
+                    y: oy + ctrl_y,
+                    w: mid_w,
+                    h: ctrl_h,
+                };
+                blend_rect_argb(
+                    panel,
+                    mid_x,
+                    ctrl_y,
+                    mid_w,
+                    ctrl_h,
+                    crate::theme::scale_alpha_f32(pal.track_bg, self.mist_alpha(0.14, 0.40)),
+                );
+                let txt = format!("{v_i64}");
+                let max_cols = (mid_w.saturating_sub(4 * s) / char_w).max(1) as usize;
+                let tx = mid_x + mid_w.saturating_sub(txt.len().min(max_cols) as u32 * char_w) / 2;
+                let ty = ctrl_y + ctrl_h.saturating_sub(7 * s) / 2;
+                hud::draw_text_argb(
+                    panel,
+                    &txt,
+                    tx,
+                    ty,
+                    s,
+                    max_cols,
+                    if is_overridden { pal.accent } else { pal.ivory },
+                );
+                if can_edit {
+                    self.layout.hits.push((
+                        mid_rect,
+                        HitTarget::RecordFieldScrub {
+                            node: node_opt.map(str::to_owned),
+                            name: parent_name.to_owned(),
+                            field: field_idx,
+                            component: None,
+                        },
+                    ));
+                    if step_w > 0 {
+                        let dec_rect = Rect {
+                            x: ox + ctrl_x,
+                            y: oy + ctrl_y,
+                            w: step_w,
+                            h: ctrl_h,
+                        };
+                        let inc_x = mid_x + mid_w + seam;
+                        let inc_rect = Rect {
+                            x: ox + inc_x,
+                            y: oy + ctrl_y,
+                            w: step_w,
+                            h: ctrl_h,
+                        };
+                        let cap_bg = crate::theme::scale_alpha_f32(
+                            pal.track_bg,
+                            self.mist_alpha(0.10, 0.34),
+                        );
+                        blend_rect_argb(panel, ctrl_x, ctrl_y, step_w, ctrl_h, cap_bg);
+                        blend_rect_argb(panel, inc_x, ctrl_y, step_w, ctrl_h, cap_bg);
+                        blend_rect_argb(
+                            panel,
+                            ctrl_x + step_w.saturating_sub(5 * s) / 2,
+                            ctrl_y + ctrl_h.saturating_sub(s) / 2,
+                            5 * s,
+                            s,
+                            pal.muted,
+                        );
+                        let px = inc_x + step_w.saturating_sub(5 * s) / 2;
+                        blend_rect_argb(
+                            panel,
+                            px,
+                            ctrl_y + ctrl_h.saturating_sub(s) / 2,
+                            5 * s,
+                            s,
+                            pal.muted,
+                        );
+                        blend_rect_argb(
+                            panel,
+                            px + 2 * s,
+                            ctrl_y + ctrl_h.saturating_sub(5 * s) / 2,
+                            s,
+                            5 * s,
+                            pal.muted,
+                        );
+                        self.layout.hits.push((
+                            dec_rect,
+                            HitTarget::RecordFieldStepInt {
+                                node: node_opt.map(str::to_owned),
+                                name: parent_name.to_owned(),
+                                field: field_idx,
+                                delta: -1,
+                            },
+                        ));
+                        self.layout.hits.push((
+                            inc_rect,
+                            HitTarget::RecordFieldStepInt {
+                                node: node_opt.map(str::to_owned),
+                                name: parent_name.to_owned(),
+                                field: field_idx,
+                                delta: 1,
+                            },
+                        ));
+                    }
+                }
+            }
+            Value::Vec2(v) => {
+                self.render_record_vec_chips(
+                    panel,
+                    ox,
+                    oy,
+                    ctrl_x,
+                    ctrl_y,
+                    ctrl_w,
+                    ctrl_h,
+                    node_opt,
+                    parent_name,
+                    field_idx,
+                    &v.iter().map(|x| format_float(*x)).collect::<Vec<_>>(),
+                    can_edit,
+                    s,
+                );
+            }
+            Value::Vec3(v) => {
+                self.render_record_vec_chips(
+                    panel,
+                    ox,
+                    oy,
+                    ctrl_x,
+                    ctrl_y,
+                    ctrl_w,
+                    ctrl_h,
+                    node_opt,
+                    parent_name,
+                    field_idx,
+                    &v.iter().map(|x| format_float(*x)).collect::<Vec<_>>(),
+                    can_edit,
+                    s,
+                );
+            }
+            Value::Vec4(v) => {
+                self.render_record_vec_chips(
+                    panel,
+                    ox,
+                    oy,
+                    ctrl_x,
+                    ctrl_y,
+                    ctrl_w,
+                    ctrl_h,
+                    node_opt,
+                    parent_name,
+                    field_idx,
+                    &v.iter().map(|x| format_float(*x)).collect::<Vec<_>>(),
+                    can_edit,
+                    s,
+                );
+            }
+            other => {
+                let shown = format!("{other}");
+                let cols = (ctrl_w / char_w).max(6) as usize;
+                let ty = ctrl_y + ctrl_h.saturating_sub(7 * s) / 2;
+                hud::draw_text_argb(panel, &shown, ctrl_x, ty, s, cols, pal.text);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_record_vec_chips(
+        &mut self,
+        panel: &mut hud::Panel,
+        ox: u32,
+        oy: u32,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        node: Option<&str>,
+        parent_name: &str,
+        field_idx: usize,
+        values: &[String],
+        can_edit: bool,
+        s: u32,
+    ) {
+        const AXIS_COLS: [u32; 4] = [0xFFE0_7A88, 0xFF6C_D8A4, 0xFF70_B4F4, 0xFFC6_8CF4];
+        let pal = self.theme.palette();
+        let count = values.len().max(1) as u32;
+        let gap = 2 * s;
+        let chip_w = w.saturating_sub(gap * (count - 1)) / count;
+        let (cell_w, _) = hud::glyph_cell();
+        let char_w = cell_w * s;
+        for (idx, val_str) in values.iter().enumerate() {
+            let cx = x + idx as u32 * (chip_w + gap);
+            let rect = Rect {
+                x: ox + cx,
+                y: oy + y,
+                w: chip_w,
+                h,
+            };
+            let active = self.scrub.as_ref().is_some_and(|d| {
+                d.node.as_deref() == node
+                    && d.name == parent_name
+                    && d.record_field == Some(field_idx)
+                    && d.component == Some(idx)
+            });
+            let hovered = self.hover_pos.is_some_and(|(hx, hy)| rect.contains(hx, hy));
+            let axis_col = AXIS_COLS[idx.min(3)];
+            blend_rect_argb(
+                panel,
+                cx,
+                y,
+                chip_w,
+                h,
+                if active {
+                    crate::theme::scale_alpha_f32(pal.row_sel_bg, self.mist_alpha(0.36, 0.70))
+                } else if hovered && can_edit {
+                    crate::theme::scale_alpha_f32(pal.row_hover_bg, self.mist_alpha(0.24, 0.52))
+                } else {
+                    crate::theme::scale_alpha_f32(pal.track_bg, self.mist_alpha(0.14, 0.40))
+                },
+            );
+            blend_rect_argb(panel, cx, y + s, 2 * s, h.saturating_sub(2 * s), axis_col);
+            let ty = y + h.saturating_sub(7 * s) / 2;
+            let cols = (chip_w.saturating_sub(5 * s) / char_w).max(2) as usize;
+            hud::draw_text_argb(
+                panel,
+                val_str,
+                cx + 4 * s,
+                ty,
+                s,
+                cols,
+                if active { pal.accent } else { pal.ivory },
+            );
+            if can_edit {
+                self.layout.hits.push((
+                    rect,
+                    HitTarget::RecordFieldScrub {
+                        node: node.map(str::to_owned),
+                        name: parent_name.to_owned(),
+                        field: field_idx,
+                        component: Some(idx),
+                    },
+                ));
             }
         }
     }
@@ -3938,6 +5312,52 @@ fn format_compiled_ir_law(session: &Session, version: &entelechy_kernel::KernelV
     }
     out.push_str(")\n}\n");
     out
+}
+
+/// Formats a continuous `Float` / `Double` readout according to declarative
+/// semantic widget hints (`percent`, `angle` / `deg`, `rad`, or plain numeric),
+/// returning `(label, fill_ratio, optional_compass_dial_radians)`.
+fn format_float_semantic(
+    val: f64,
+    default_val: &Value,
+    ui_meta: Option<&entelechy_session::ParamUiMeta>,
+) -> (String, f32, Option<f32>) {
+    let widget = ui_meta.and_then(|m| m.widget.as_deref()).unwrap_or("");
+    if widget.eq_ignore_ascii_case("percent") || widget.eq_ignore_ascii_case("pct") || widget == "%"
+    {
+        let pct = format!("{}%", format_float((val * 100.0) as f32));
+        return (pct, (val as f32).clamp(0.0, 1.0), None);
+    }
+    if widget.eq_ignore_ascii_case("angle") || widget.eq_ignore_ascii_case("deg") {
+        let lbl = format!("{}°", format_float(val as f32));
+        let ratio = if let Some(m) = ui_meta
+            && let (Some(lo), Some(hi)) = (m.min, m.max)
+            && hi > lo
+        {
+            ((val - lo) / (hi - lo)).clamp(0.0, 1.0) as f32
+        } else {
+            (val.rem_euclid(360.0) / 360.0) as f32
+        };
+        return (lbl, ratio, Some((val as f32).to_radians()));
+    }
+    if widget.eq_ignore_ascii_case("rad") {
+        let deg = (val as f32).to_degrees();
+        let lbl = format!("{}°", format_float(deg));
+        let ratio = if let Some(m) = ui_meta
+            && let (Some(lo), Some(hi)) = (m.min, m.max)
+            && hi > lo
+        {
+            ((val - lo) / (hi - lo)).clamp(0.0, 1.0) as f32
+        } else {
+            (val.rem_euclid(std::f64::consts::TAU) / std::f64::consts::TAU) as f32
+        };
+        return (lbl, ratio, Some(val as f32));
+    }
+    (
+        format_float(val as f32),
+        scalar_fill_ratio(val, default_val, ui_meta),
+        None,
+    )
 }
 
 /// Splits a snake_case parameter name into `(prefix, suffix)` for automatic

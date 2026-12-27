@@ -6255,3 +6255,502 @@ output result <- main.result;
         "active Studio search must surface matching params inside folded groups"
     );
 }
+
+#[test]
+fn param_pane_phase2_semantic_formats_flags_xy_pad_dir_sphere_matrix_and_record_expansion() {
+    use entelechy_session::{Memory, Store};
+    use std::path::Path;
+
+    let store = Arc::new(Memory::default());
+    let root = Path::new("/virtual/studio_phase2/scene.esn");
+    let kern = Path::new("/virtual/studio_phase2/kernels/math_widgets.ent");
+    store
+        .write(
+            kern,
+            br#"
+struct Spec { enabled: Bool; count: Int; gain: Float; }
+
+kernel mw.demo@1 {
+    requires { field.write; }
+    output result: Image;
+
+    @param(widget = "angle", min = 0.0, max = 360.0)
+    param spin: Float = 45.0;
+
+    @param(widget = "percent")
+    param sheen: Float = 0.65;
+
+    @param(widget = "readonly")
+    param telemetry_load: Float = 0.42;
+
+    @param(widget = "flags", options = "Grid=1,Rings=2,Halo=4")
+    param layers: Int = 5;
+
+    @param(widget = "xy", min = -2.0, max = 2.0)
+    param offset_xy: Vec2 = vec2(0.25, -0.5);
+
+    @param(widget = "dir")
+    param sun_dir: Vec3 = vec3(0.0, 0.6, 0.8);
+
+    param xform: Mat3 = mat3(1.0);
+
+    param spec: Spec = Spec { enabled: true, count: 3, gain: 0.5 };
+
+    compute {
+        let m = xform * sun_dir;
+        let on = if spec.enabled { spec.gain } else { 0.0 };
+        return vec4(
+            clamp(spin * 0.001 + sheen + telemetry_load + float(layers) * 0.01 + offset_xy.x + m.x + on + float(spec.count) * 0.01, 0.0, 1.0),
+            0.2,
+            0.4,
+            1.0
+        );
+    }
+}
+"#,
+        )
+        .expect("write kernel");
+    store
+        .write(
+            root,
+            br#"
+use "kernels/math_widgets.ent";
+
+param spin: Float = 45.0;
+param sheen: Float = 0.65;
+param telemetry_load: Float = 0.42;
+param layers: Int = 5;
+param offset_xy: Vec2 = vec2(0.25, -0.5);
+param sun_dir: Vec3 = vec3(0.0, 0.6, 0.8);
+param xform: Mat3 = mat3(1.0);
+param spec: Spec = Spec { enabled: true, count: 3, gain: 0.5 };
+
+node main: mw.demo@1 {
+    domain = vec2(4, 4);
+    spin = spin;
+    sheen = sheen;
+    telemetry_load = telemetry_load;
+    layers = layers;
+    offset_xy = offset_xy;
+    sun_dir = sun_dir;
+    xform = xform;
+    spec = spec;
+}
+output result <- main.result;
+"#,
+        )
+        .expect("write scene");
+
+    let runtime = Session::runtime_for("cpu", Default::default()).expect("cpu runtime");
+    let mut session = Session::open_in(store, root, None, runtime);
+    let _ = session.sync_settled();
+    assert!(
+        session.graph().is_some(),
+        "phase2 scene must compile cleanly: {:?}",
+        session.why_no_scene()
+    );
+
+    let info = InspectorFrameInfo {
+        title: "phase2".to_owned(),
+        backend: "cpu".to_owned(),
+        ..Default::default()
+    };
+    let proto = info.protocol.clone();
+    let palette = crate::cmd::CommandPalette::default();
+    let mut insp = Inspector::default();
+    insp.open_tab(InspectorTab::Graph);
+    insp.set_dock(InspectorDock::Right);
+    insp.set_splitter_collapse(SplitterKind::Graph, super::PaneCollapse::First);
+    let _ = insp.render_panel(&session, &info, 1280, 900, 1);
+
+    // 1. `readonly` param must never expose an editable scrub hit target.
+    assert!(
+        !insp.layout.hits.iter().any(|(_, t)| matches!(
+            t,
+            HitTarget::ParamScrub { name, .. } if name == "telemetry_load"
+        )),
+        "readonly param must stay strictly non-editable"
+    );
+
+    // 2. `percent` accepts inline `%` input (`40%` -> `0.4`) and `angle` accepts `90°` -> `90.0`.
+    let sheen_rect = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| match t {
+            HitTarget::ParamScrub { name, .. } if name == "sheen" => Some(*r),
+            _ => None,
+        })
+        .expect("sheen percent capsule");
+    let _ = insp.on_mouse_button(
+        f64::from(sheen_rect.x + 12),
+        f64::from(sheen_rect.y + 6),
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &proto,
+    );
+    let _ = insp.on_mouse_button(
+        f64::from(sheen_rect.x + 12),
+        f64::from(sheen_rect.y + 6),
+        false,
+        InspectorMouseButton::Left,
+        &mut session,
+        &proto,
+    );
+    let _ = insp.on_key_ext("u", None, true, false, &mut session, &palette, None);
+    for ch in "40%".chars() {
+        let s = ch.to_string();
+        let _ = insp.on_key_ext(&s, Some(&s), false, false, &mut session, &palette, None);
+    }
+    let pct_act = insp.on_key_ext("Enter", None, false, false, &mut session, &palette, None);
+    assert_eq!(
+        pct_act,
+        InspectorAction::ParamChanged {
+            name: "sheen".to_owned(),
+            value: Value::Float(0.4)
+        }
+    );
+
+    // 3. Bitmask `flags` toggles individual bit (`5 ^ 2 = 7`, then `7 ^ 1 = 6`).
+    let _ = insp.render_panel(&session, &info, 1280, 900, 1);
+    let rings_flag = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| match t {
+            HitTarget::ParamToggleFlag { name, mask: 2, .. } if name == "layers" => Some(*r),
+            _ => None,
+        })
+        .expect("Rings=2 flag toggle chip");
+    let flag_act = insp.on_mouse_button(
+        f64::from(rings_flag.x + 6),
+        f64::from(rings_flag.y + 6),
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &proto,
+    );
+    assert_eq!(
+        flag_act,
+        InspectorAction::ParamChanged {
+            name: "layers".to_owned(),
+            value: Value::Int(7)
+        }
+    );
+
+    // 4. 2D XY Touchpad Popover opens, drags live, snaps to [0], and reverts to [orig].
+    let xy_btn = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| match t {
+            HitTarget::ParamOpenXyPad { name, .. } if name == "offset_xy" => Some(*r),
+            _ => None,
+        })
+        .expect("XY mini badge trigger");
+    let _ = insp.on_mouse_button(
+        f64::from(xy_btn.x + 4),
+        f64::from(xy_btn.y + 4),
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &proto,
+    );
+    let _ = insp.render_panel(&session, &info, 1280, 900, 1);
+    let (pad_rx, pad_ry, zero_rx, zero_ry, orig_rx, orig_ry) = match insp.param_popover.as_ref() {
+        Some(super::param_popovers::ParamPopover::XyPad(xy)) => (
+            f64::from(xy.pad_rect.x + xy.pad_rect.w - 2),
+            f64::from(xy.pad_rect.y + 2),
+            f64::from(xy.zero_rect.x + 4),
+            f64::from(xy.zero_rect.y + 4),
+            f64::from(xy.orig_rect.x + 4),
+            f64::from(xy.orig_rect.y + 4),
+        ),
+        other => panic!("expected XyPad popover, got {other:?}"),
+    };
+    let _ = insp.on_mouse_button(
+        pad_rx,
+        pad_ry,
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &proto,
+    );
+    let _ = insp.on_mouse_button(
+        pad_rx,
+        pad_ry,
+        false,
+        InspectorMouseButton::Left,
+        &mut session,
+        &proto,
+    );
+    match session.params().get("offset_xy") {
+        Some(Value::Vec2([x, y])) => {
+            assert!(
+                *x > 1.5 && *y > 1.5,
+                "top-right of XY pad must map near (+2,+2), got ({x},{y})"
+            );
+        }
+        other => panic!("expected Vec2 update, got {other:?}"),
+    }
+    let _ = insp.on_mouse_button(
+        zero_rx,
+        zero_ry,
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &proto,
+    );
+    assert_eq!(
+        session.params().get("offset_xy"),
+        Some(&Value::Vec2([0.0, 0.0]))
+    );
+    let _ = insp.on_mouse_button(
+        orig_rx,
+        orig_ry,
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &proto,
+    );
+    assert_eq!(
+        session.params().get("offset_xy"),
+        Some(&Value::Vec2([0.25, -0.5]))
+    );
+    let _ = insp.on_key_ext("Escape", None, false, false, &mut session, &palette, None);
+    assert!(insp.param_popover.is_none());
+
+    // 5. 3D Direction Sphere Popover drags unit vector, flips hemisphere [+Z/-Z], and reverts.
+    let _ = insp.render_panel(&session, &info, 1280, 900, 1);
+    let dir_btn = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| match t {
+            HitTarget::ParamOpenDirSphere { name, .. } if name == "sun_dir" => Some(*r),
+            _ => None,
+        })
+        .expect("3D dir sphere mini badge trigger");
+    let _ = insp.on_mouse_button(
+        f64::from(dir_btn.x + 4),
+        f64::from(dir_btn.y + 4),
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &proto,
+    );
+    let _ = insp.render_panel(&session, &info, 1280, 900, 1);
+    let (sp_x, sp_y, hemi_x, hemi_y) = match insp.param_popover.as_ref() {
+        Some(super::param_popovers::ParamPopover::DirSphere(ds)) => (
+            f64::from(ds.sphere_rect.x + ds.sphere_rect.w * 3 / 4),
+            f64::from(ds.sphere_rect.y + ds.sphere_rect.h / 4),
+            f64::from(ds.hemi_rect.x + 6),
+            f64::from(ds.hemi_rect.y + 6),
+        ),
+        other => panic!("expected DirSphere popover, got {other:?}"),
+    };
+    let _ = insp.on_mouse_button(
+        sp_x,
+        sp_y,
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &proto,
+    );
+    let _ = insp.on_mouse_button(
+        sp_x,
+        sp_y,
+        false,
+        InspectorMouseButton::Left,
+        &mut session,
+        &proto,
+    );
+    match session.params().get("sun_dir") {
+        Some(Value::Vec3([x, y, z])) => {
+            let len = (x * x + y * y + z * z).sqrt();
+            assert!(
+                (len - 1.0).abs() < 0.02,
+                "direction sphere must stay unit normalized, len={len}"
+            );
+            assert!(*x > 0.2 && *y > 0.2 && *z > 0.0);
+        }
+        other => panic!("expected normalized Vec3, got {other:?}"),
+    }
+    let _ = insp.on_mouse_button(
+        hemi_x,
+        hemi_y,
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &proto,
+    );
+    match session.params().get("sun_dir") {
+        Some(Value::Vec3([_, _, z])) => assert!(*z < 0.0, "hemisphere flip must negate Z"),
+        other => panic!("expected Vec3 after hemisphere flip, got {other:?}"),
+    }
+    let _ = insp.on_key_ext("Escape", None, false, false, &mut session, &palette, None);
+
+    // 6. Mat3 opens Matrix Popover, wheels cell, types + Tab advances, and [id] resets identity.
+    let _ = insp.render_panel(&session, &info, 1280, 900, 1);
+    let mat_btn = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| match t {
+            HitTarget::ParamOpenMatrix { name, .. } if name == "xform" => Some(*r),
+            _ => None,
+        })
+        .expect("Mat3 summary capsule trigger");
+    let _ = insp.on_mouse_button(
+        f64::from(mat_btn.x + 12),
+        f64::from(mat_btn.y + 6),
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &proto,
+    );
+    let _ = insp.render_panel(&session, &info, 1280, 900, 1);
+    let (c0_x, c0_y, id_x, id_y) = match insp.param_popover.as_ref() {
+        Some(super::param_popovers::ParamPopover::Matrix(mp)) => {
+            assert_eq!(mp.dim, 3);
+            assert_eq!(mp.cell_rects.len(), 9);
+            (
+                f64::from(mp.cell_rects[0].0.x + 8),
+                f64::from(mp.cell_rects[0].0.y + 6),
+                f64::from(mp.id_rect.x + 6),
+                f64::from(mp.id_rect.y + 6),
+            )
+        }
+        other => panic!("expected Matrix popover, got {other:?}"),
+    };
+    let _ = insp.on_wheel(c0_x, c0_y, 1.0, false, &mut session);
+    match session.params().get("xform") {
+        Some(Value::Mat3(m)) => assert!(
+            (m[0] - 1.1).abs() < 0.01,
+            "wheel must nudge cell 0 -> 1.1, got {}",
+            m[0]
+        ),
+        other => panic!("expected Mat3, got {other:?}"),
+    }
+    // Click cell 0 without dragging to open inline edit, type 2.5, press Tab to advance & commit.
+    let _ = insp.on_mouse_button(
+        c0_x,
+        c0_y,
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &proto,
+    );
+    let _ = insp.on_mouse_button(
+        c0_x,
+        c0_y,
+        false,
+        InspectorMouseButton::Left,
+        &mut session,
+        &proto,
+    );
+    let _ = insp.on_key_ext("u", None, true, false, &mut session, &palette, None);
+    for ch in "2.5".chars() {
+        let s = ch.to_string();
+        let _ = insp.on_key_ext(&s, Some(&s), false, false, &mut session, &palette, None);
+    }
+    let _ = insp.on_key_ext("Tab", None, false, false, &mut session, &palette, None);
+    match session.params().get("xform") {
+        Some(Value::Mat3(m)) => assert!(
+            (m[0] - 2.5).abs() < 0.01,
+            "Tab commit must set cell 0 -> 2.5, got {}",
+            m[0]
+        ),
+        other => panic!("expected Mat3 after Tab commit, got {other:?}"),
+    }
+    assert!(
+        matches!(
+            insp.param_popover.as_ref(),
+            Some(super::param_popovers::ParamPopover::Matrix(mp))
+                if mp.editing.as_ref().is_some_and(|e| e.cell_idx == 3)
+        ),
+        "Tab from (row 0, col 0) must advance to (row 0, col 1) = col-major idx 3"
+    );
+    let _ = insp.on_mouse_button(
+        id_x,
+        id_y,
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &proto,
+    );
+    match session.params().get("xform") {
+        Some(Value::Mat3(m)) => assert!((m[0] - 1.0).abs() < 1e-4 && m[1].abs() < 1e-4),
+        other => panic!("expected identity Mat3, got {other:?}"),
+    }
+    let _ = insp.on_key_ext("Escape", None, false, false, &mut session, &palette, None);
+
+    // 7. Record (`struct Spec`) expands inline child fields and edits Bool + Int fields live!
+    let _ = insp.render_panel(&session, &info, 1280, 900, 1);
+    let rec_btn = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| match t {
+            HitTarget::ToggleRecordParam(k) if k == "rec:scene:spec" => Some(*r),
+            _ => None,
+        })
+        .expect("Record disclosure capsule");
+    let _ = insp.on_mouse_button(
+        f64::from(rec_btn.x + 12),
+        f64::from(rec_btn.y + 6),
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &proto,
+    );
+    let _ = insp.render_panel(&session, &info, 1280, 900, 1);
+    let f0_bool = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| match t {
+            HitTarget::RecordFieldToggleBool { name, field: 0, .. } if name == "spec" => Some(*r),
+            _ => None,
+        })
+        .expect("expanded Record field [0] bool toggle");
+    let _ = insp.on_mouse_button(
+        f64::from(f0_bool.x + 8),
+        f64::from(f0_bool.y + 6),
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &proto,
+    );
+    let f1_inc = insp
+        .layout
+        .hits
+        .iter()
+        .find_map(|(r, t)| match t {
+            HitTarget::RecordFieldStepInt {
+                name,
+                field: 1,
+                delta: 1,
+                ..
+            } if name == "spec" => Some(*r),
+            _ => None,
+        })
+        .expect("expanded Record field [1] int stepper +");
+    let _ = insp.on_mouse_button(
+        f64::from(f1_inc.x + 4),
+        f64::from(f1_inc.y + 4),
+        true,
+        InspectorMouseButton::Left,
+        &mut session,
+        &proto,
+    );
+    assert_eq!(
+        session.params().get("spec"),
+        Some(&Value::Record(vec![
+            Value::Bool(false),
+            Value::Int(4),
+            Value::Float(0.5),
+        ]))
+    );
+}

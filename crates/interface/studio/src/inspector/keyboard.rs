@@ -837,12 +837,30 @@ impl Inspector {
             }
             "Enter" => {
                 let raw = edit.input.trim();
+                let cur_parent = match edit.node.as_deref() {
+                    Some(nid) => current_node_param_value(session, nid, &edit.name),
+                    None => current_param_value(session, &edit.name),
+                };
+                let next_val = if let Some(fidx) = edit.record_field {
+                    cur_parent.and_then(|parent| {
+                        let cur_child = super::helpers::resolve_field_value(&parent, Some(fidx))?;
+                        let next_child = match edit.component {
+                            Some(comp) => replace_component(&cur_child, comp, raw)?,
+                            None => parse_value_like(raw, &cur_child, &edit.name).ok()?,
+                        };
+                        super::helpers::replace_record_field(&parent, fidx, next_child)
+                    })
+                } else if edit.node.is_some() {
+                    cur_parent.and_then(|cur| match edit.component {
+                        Some(comp) => replace_component(&cur, comp, raw),
+                        None => parse_value_like(raw, &cur, &edit.name).ok(),
+                    })
+                } else if let Some(comp) = edit.component {
+                    cur_parent.and_then(|cur| replace_component(&cur, comp, raw))
+                } else {
+                    crate::cmd::parse_param_value(session, &edit.name, raw).ok()
+                };
                 if let Some(node_id) = edit.node {
-                    let next_val = current_node_param_value(session, &node_id, &edit.name)
-                        .and_then(|cur| match edit.component {
-                            Some(comp) => replace_component(&cur, comp, raw),
-                            None => parse_value_like(raw, &cur, &edit.name).ok(),
-                        });
                     if let Some(val) = next_val {
                         let out = self
                             .graph
@@ -856,29 +874,21 @@ impl Inspector {
                         self.bump();
                         InspectorAction::Consumed
                     }
-                } else {
-                    let next_val = if let Some(comp) = edit.component {
-                        current_param_value(session, &edit.name)
-                            .and_then(|cur| replace_component(&cur, comp, raw))
-                    } else {
-                        crate::cmd::parse_param_value(session, &edit.name, raw).ok()
-                    };
-                    if let Some(val) = next_val
-                        && session.set_param(&edit.name, val.clone()).is_ok()
-                    {
-                        self.bump();
-                        InspectorAction::ParamChanged {
-                            name: edit.name,
-                            value: val,
-                        }
-                    } else {
-                        self.push_console_line(
-                            ConsoleLineKind::Err,
-                            format!("invalid value `{raw}` for param `{}`", edit.name),
-                        );
-                        self.bump();
-                        InspectorAction::Consumed
+                } else if let Some(val) = next_val
+                    && session.set_param(&edit.name, val.clone()).is_ok()
+                {
+                    self.bump();
+                    InspectorAction::ParamChanged {
+                        name: edit.name,
+                        value: val,
                     }
+                } else {
+                    self.push_console_line(
+                        ConsoleLineKind::Err,
+                        format!("invalid value `{raw}` for param `{}`", edit.name),
+                    );
+                    self.bump();
+                    InspectorAction::Consumed
                 }
             }
             "Backspace" => {

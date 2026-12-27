@@ -18,6 +18,7 @@ mod icons;
 mod input;
 mod keyboard;
 pub use keyboard::is_global_console_command;
+mod param_math_popovers;
 mod param_popovers;
 pub(crate) mod render;
 mod session_tab;
@@ -118,6 +119,7 @@ pub struct Inspector {
     param_edit: Option<ParamInlineEdit>,
     param_popover: Option<ParamPopover>,
     folded_param_groups: BTreeSet<String>,
+    expanded_records: BTreeSet<String>,
     param_ai_touch: BTreeMap<String, Moment>,
     // Living Capsule X-Ray tab state
     selected_capsule_item: Option<String>,
@@ -243,6 +245,7 @@ impl Default for Inspector {
             param_edit: None,
             param_popover: None,
             folded_param_groups: BTreeSet::new(),
+            expanded_records: BTreeSet::new(),
             param_ai_touch: BTreeMap::new(),
             selected_capsule_item: None,
             capsule_universe: None,
@@ -994,7 +997,8 @@ impl Inspector {
             | Some(HitTarget::PaneSplitter { wide: true, .. })
             | Some(HitTarget::GlassOpacity)
             | Some(HitTarget::ParamScrub { .. })
-            | Some(HitTarget::NodeParamScrub { .. }) => InspectorCursor::ResizeEW,
+            | Some(HitTarget::NodeParamScrub { .. })
+            | Some(HitTarget::RecordFieldScrub { .. }) => InspectorCursor::ResizeEW,
             Some(HitTarget::ResizeEdge(ResizeEdge::Top))
             | Some(HitTarget::PaneSplitter { wide: false, .. }) => InspectorCursor::ResizeNS,
             Some(HitTarget::ResizeEdge(ResizeEdge::BottomRight)) => InspectorCursor::ResizeNWSE,
@@ -1350,8 +1354,20 @@ impl Inspector {
     pub fn cancel_drags(&mut self) {
         let mut changed = false;
         changed |= self.scrub.take().is_some();
-        if let Some(ParamPopover::Color(cp)) = &mut self.param_popover {
-            changed |= cp.drag.take().is_some();
+        match &mut self.param_popover {
+            Some(ParamPopover::Color(cp)) => {
+                changed |= cp.drag.take().is_some();
+            }
+            Some(ParamPopover::XyPad(xy)) => {
+                changed |= std::mem::take(&mut xy.dragging);
+            }
+            Some(ParamPopover::DirSphere(ds)) => {
+                changed |= std::mem::take(&mut ds.dragging);
+            }
+            Some(ParamPopover::Matrix(mp)) => {
+                changed |= mp.drag.take().is_some();
+            }
+            _ => {}
         }
         changed |= self.opacity_drag.take().is_some();
         changed |= self.scroll_drag.take().is_some();
@@ -1406,6 +1422,7 @@ impl Inspector {
         self.param_edit = None;
         self.param_popover = None;
         self.folded_param_groups.clear();
+        self.expanded_records.clear();
         self.param_ai_touch.clear();
         self.cmd_selected = 0;
         self.cmd_suggest_scroll = 0;

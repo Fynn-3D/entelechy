@@ -14,8 +14,8 @@ use crate::graph_canvas::{
 };
 
 use super::helpers::{
-    current_node_param_value, current_param_value, format_edit_value, nudge_value, scrub_value,
-    value_differs_from_default,
+    current_node_param_value, current_param_value, format_edit_value, nudge_value,
+    replace_record_field, resolve_field_value, scrub_value, value_differs_from_default,
 };
 use super::{
     GraphDrag, GraphPaneMode, HitTarget, Inspector, InspectorAction, InspectorDock,
@@ -39,7 +39,7 @@ impl Inspector {
         self.shift_held = shift;
         let live_hover = self.contains_point(px, py).then_some((ux, uy));
 
-        if let Some(act) = self.popover_on_cursor_moved(px, py, session) {
+        if let Some(act) = self.popover_on_cursor_moved(px, py, shift, session) {
             return act;
         }
 
@@ -235,13 +235,20 @@ impl Inspector {
                 drag.moved = true;
             }
             let action = if drag.moved {
-                if let Some(next_val) = scrub_value(
-                    &drag.start_value,
-                    drag.component,
-                    dx_logical,
-                    shift,
-                    drag.ui_meta.as_ref(),
-                ) {
+                let scrub_src = resolve_field_value(&drag.start_value, drag.record_field);
+                if let Some(child_start) = scrub_src
+                    && let Some(next_child) = scrub_value(
+                        &child_start,
+                        drag.component,
+                        dx_logical,
+                        shift,
+                        drag.ui_meta.as_ref(),
+                    )
+                    && let Some(next_val) = match drag.record_field {
+                        Some(fidx) => replace_record_field(&drag.start_value, fidx, next_child),
+                        None => Some(next_child),
+                    }
+                {
                     drag.current_value = next_val.clone();
                     if drag.node.is_some() {
                         // Preview smoothly at 60 FPS; commit once atomically into `.esn` on release.
@@ -616,17 +623,20 @@ impl Inspector {
             }
             if is_left && let Some(drag) = self.scrub.take() {
                 if !drag.moved {
-                    let cur = match &drag.node {
+                    let cur_parent = match &drag.node {
                         Some(nid) => current_node_param_value(session, nid, &drag.name)
                             .unwrap_or_else(|| drag.start_value.clone()),
                         None => current_param_value(session, &drag.name)
                             .unwrap_or_else(|| drag.start_value.clone()),
                     };
+                    let cur =
+                        resolve_field_value(&cur_parent, drag.record_field).unwrap_or(cur_parent);
                     let text = format_edit_value(&cur, drag.component);
                     let cursor = text.chars().count();
                     self.param_edit = Some(ParamInlineEdit {
                         node: drag.node,
                         name: drag.name,
+                        record_field: drag.record_field,
                         component: drag.component,
                         input: text,
                         cursor,
@@ -1474,6 +1484,14 @@ impl Inspector {
                 self.bump();
                 InspectorAction::Consumed
             }
+            HitTarget::ToggleRecordParam(rec_key) => {
+                self.param_popover = None;
+                if !self.expanded_records.remove(&rec_key) {
+                    self.expanded_records.insert(rec_key);
+                }
+                self.bump();
+                InspectorAction::Consumed
+            }
             HitTarget::ParamOpenDropdown {
                 node,
                 name,
@@ -1485,6 +1503,108 @@ impl Inspector {
             }
             HitTarget::ParamOpenColor { node, name, anchor } => {
                 self.open_color_popover(node, name, anchor, session);
+                InspectorAction::Consumed
+            }
+            HitTarget::ParamOpenXyPad { node, name, anchor } => {
+                self.open_xy_popover(node, name, anchor, session);
+                InspectorAction::Consumed
+            }
+            HitTarget::ParamOpenDirSphere { node, name, anchor } => {
+                self.open_dir_popover(node, name, anchor, session);
+                InspectorAction::Consumed
+            }
+            HitTarget::ParamOpenMatrix { node, name, anchor } => {
+                self.open_matrix_popover(node, name, anchor, session);
+                InspectorAction::Consumed
+            }
+            HitTarget::ParamToggleFlag {
+                node, name, mask, ..
+            } => {
+                let cur = match node.as_deref() {
+                    Some(nid) => current_node_param_value(session, nid, &name),
+                    None => current_param_value(session, &name),
+                };
+                let next = match cur {
+                    Some(Value::Int(i)) => Some(Value::Int(i ^ (mask as i32))),
+                    Some(Value::Long(l)) => Some(Value::Long(l ^ mask)),
+                    _ => None,
+                };
+                if let Some(val) = next {
+                    self.apply_popover_value(node.as_deref(), &name, val, true, session)
+                } else {
+                    InspectorAction::Consumed
+                }
+            }
+            HitTarget::RecordFieldToggleBool { node, name, field } => {
+                let parent = match node.as_deref() {
+                    Some(nid) => current_node_param_value(session, nid, &name),
+                    None => current_param_value(session, &name),
+                };
+                if let Some(parent) = parent
+                    && let Some(Value::Bool(b)) = resolve_field_value(&parent, Some(field))
+                    && let Some(next) = replace_record_field(&parent, field, Value::Bool(!b))
+                {
+                    self.apply_popover_value(node.as_deref(), &name, next, true, session)
+                } else {
+                    InspectorAction::Consumed
+                }
+            }
+            HitTarget::RecordFieldStepInt {
+                node,
+                name,
+                field,
+                delta,
+            } => {
+                let parent = match node.as_deref() {
+                    Some(nid) => current_node_param_value(session, nid, &name),
+                    None => current_param_value(session, &name),
+                };
+                if let Some(parent) = parent
+                    && let Some(child) = resolve_field_value(&parent, Some(field))
+                {
+                    let next_child = match child {
+                        Value::Int(i) => Some(Value::Int(i.saturating_add(delta))),
+                        Value::Long(l) => Some(Value::Long(l.saturating_add(i64::from(delta)))),
+                        _ => None,
+                    };
+                    if let Some(nc) = next_child
+                        && let Some(next) = replace_record_field(&parent, field, nc)
+                    {
+                        return self.apply_popover_value(
+                            node.as_deref(),
+                            &name,
+                            next,
+                            true,
+                            session,
+                        );
+                    }
+                }
+                InspectorAction::Consumed
+            }
+            HitTarget::RecordFieldScrub {
+                node,
+                name,
+                field,
+                component,
+            } => {
+                let cur = match node.as_deref() {
+                    Some(nid) => current_node_param_value(session, nid, &name),
+                    None => current_param_value(session, &name),
+                };
+                if let Some(cur) = cur {
+                    self.scrub = Some(ScrubDrag {
+                        node,
+                        name,
+                        record_field: Some(field),
+                        component,
+                        start_x: px,
+                        start_value: cur.clone(),
+                        current_value: cur,
+                        ui_meta: None,
+                        moved: false,
+                    });
+                    self.bump();
+                }
                 InspectorAction::Consumed
             }
             HitTarget::ParamToggleBool(name) => {
@@ -1550,6 +1670,7 @@ impl Inspector {
                     self.scrub = Some(ScrubDrag {
                         node: None,
                         name,
+                        record_field: None,
                         component,
                         start_x: px,
                         start_value: cur.clone(),
@@ -1756,6 +1877,7 @@ impl Inspector {
                     self.scrub = Some(ScrubDrag {
                         node: Some(node),
                         name,
+                        record_field: None,
                         component,
                         start_x: px,
                         start_value: cur.clone(),
@@ -1911,7 +2033,7 @@ impl Inspector {
             return InspectorAction::Consumed;
         };
 
-        if let Some(act) = self.popover_on_wheel(px, py, steps) {
+        if let Some(act) = self.popover_on_wheel(px, py, steps, shift, session) {
             return act;
         }
 
@@ -2028,6 +2150,25 @@ impl Inspector {
                         name,
                         value: next_val,
                     };
+                }
+            }
+            if let Some(HitTarget::RecordFieldScrub {
+                node,
+                name,
+                field,
+                component,
+            }) = self.layout.hit_test(ux, uy).cloned()
+            {
+                let parent = match node.as_deref() {
+                    Some(nid) => current_node_param_value(session, nid, &name),
+                    None => current_param_value(session, &name),
+                };
+                if let Some(parent) = parent
+                    && let Some(child) = resolve_field_value(&parent, Some(field))
+                    && let Some(next_child) = nudge_value(&child, component, steps, shift, None)
+                    && let Some(next) = replace_record_field(&parent, field, next_child)
+                {
+                    return self.apply_popover_value(node.as_deref(), &name, next, true, session);
                 }
             }
             if let Some(HitTarget::NodeParamScrub {
